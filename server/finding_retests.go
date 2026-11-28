@@ -25,6 +25,40 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+// applyRetestScopeSuggestions 按各 finding 所属任务当前的执行画像（难度/资源模式
+// → ResolveProfile().RetestScope）给发现列表补「建议复测」标记。C-02 收尾
+// （0.15.125）：范围规则此前只活在前端副本里，agent.RetestSuggested 自落地起无
+// 生产调用方——这里补上服务端权威面，复测派发建议与任务画像每次现读对齐（任务改
+// 难度/模式后下一页即按新范围，不缓存快照）。只标记不拦截：人工复测不受范围限制，
+// 旧能力不变。现读失败按「标记缺失」处理，不影响列表本身（与 impacts 失败口径一致）。
+func (s *Server) applyRetestScopeSuggestions(out []FindingDTO, fs []*db.DBFinding) {
+	ids := make([]int64, 0, len(fs))
+	for _, f := range fs {
+		if f.TaskID != nil && *f.TaskID > 0 {
+			ids = append(ids, *f.TaskID)
+		}
+	}
+	fields, err := s.m.pg.TaskResourceFieldsByIDs(ids)
+	if err != nil {
+		log.Printf("[retest-scope] 任务画像现读失败: %v", err)
+		return
+	}
+	scopes := make(map[int64]string, len(fields))
+	for id, f := range fields {
+		scopes[id] = agent.ResolveProfile(f.Difficulty, f.ExecutionMode).RetestScope
+	}
+	for i := range fs {
+		if fs[i].TaskID == nil || *fs[i].TaskID <= 0 {
+			continue
+		}
+		scope, ok := scopes[*fs[i].TaskID]
+		if !ok {
+			continue
+		}
+		out[i].RetestSuggested = agent.RetestSuggested(scope, fs[i].Severity)
+	}
+}
+
 func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {

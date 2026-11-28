@@ -20,6 +20,8 @@ import type { Finding, FindingsPage } from "@/lib/types";
 const PAGE_SIZE = 20;
 
 // 与 agent.RetestSuggested 同一口径。只标记建议，不隐藏条目，人工复测按钮仍在。
+// 0.15.125 起服务端在发现列表按任务画像现算 retest_suggested（权威面），本副本
+// 仅为旧 payload 缺字段时的兜底；两者口径一致，优先用服务端值。
 function retestSuggested(scope: string, severity: string): boolean {
   const level = severity.toLowerCase();
   if (scope === "all") return level === "critical" || level === "high" || level === "medium" || level === "low";
@@ -127,7 +129,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                   <span className="flex flex-wrap items-center gap-2">
                     <StatusBadge domain="severity" value={finding.severity} dot />
                     <StatusBadge domain="finding" value={finding.status} dot />
-                    {retestSuggested(retestScope, finding.severity) ? (
+                    {(finding.retest_suggested ?? retestSuggested(retestScope, finding.severity)) ? (
                       <span className="rounded-full border border-primary/40 px-2 py-0.5 text-[10px] text-primary">
                         建议复测
                       </span>

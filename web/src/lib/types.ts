@@ -536,6 +536,9 @@ export interface Finding {
   evidence_level_requested?: number;
   evidence_level_reason?: string;
   evidence_insufficient?: boolean;
+  // C-02 复测派发面（0.15.125）：服务端按 finding 所属任务当前执行画像的复测范围
+  // 现算的「建议复测」权威值；缺省（旧 payload/false 被省略）时前端按同口径兜底。
+  retest_suggested?: boolean;
   intent_id?: string;
   param_id?: string;
   task_id?: string;

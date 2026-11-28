@@ -255,6 +255,58 @@ func resolveCreateDifficulty(p *string) (string, error) {
 	return v, nil
 }
 
+// TaskResourceFields 是任务行里参与执行画像解析的两个现读字段。
+// 空 ExecutionMode 表示跟随难度默认（映射见 agent.ResolveProfile）。
+type TaskResourceFields struct {
+	Difficulty    string
+	ExecutionMode string
+}
+
+// TaskResourceFieldsByIDs 批量现读任务的难度与资源模式（按 tasks.id）。
+// 供服务端按任务画像解析复测范围这类「每任务现算」的派发面使用；查不到的
+// 任务不在返回表里，调用方按缺失处理（不落标记），不猜默认档。
+// 与单任务的 ExplorationStore.TaskResourceFields 同一读法：现读，不缓存快照——
+// 任务改难度/模式后下一批读取即按新值。
+func (d *DB) TaskResourceFieldsByIDs(ids []int64) (map[int64]TaskResourceFields, error) {
+	out := map[int64]TaskResourceFields{}
+	uniq := map[int64]struct{}{}
+	ordered := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := uniq[id]; ok {
+			continue
+		}
+		uniq[id] = struct{}{}
+		ordered = append(ordered, id)
+	}
+	if len(ordered) == 0 {
+		return out, nil
+	}
+	conds := make([]string, 0, len(ordered))
+	args := make([]any, 0, len(ordered))
+	for _, id := range ordered {
+		args = append(args, id)
+		conds = append(conds, fmt.Sprintf("id = $%d", len(args)))
+	}
+	rows, err := d.Query(`SELECT id, COALESCE(difficulty,'medium'), COALESCE(execution_mode,'')
+FROM tasks WHERE deleted_at IS NULL AND (`+strings.Join(conds, " OR ")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var f TaskResourceFields
+		if err := rows.Scan(&id, &f.Difficulty, &f.ExecutionMode); err != nil {
+			return nil, err
+		}
+		out[id] = f
+	}
+	return out, rows.Err()
+}
+
 // ValidTaskExecutionMode 报告 s 是否可落库。空串合法（跟随难度）。
 // 三值与 agent.ValidResourceMode 相同，且大小写敏感。
 // auto/simple/medium/hard 是 0.15.17 执行档，不是本列的值。

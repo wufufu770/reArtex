@@ -342,6 +342,10 @@ type FindingDTO struct {
 	EvidenceLevelRequested int    `json:"evidence_level_requested"`
 	EvidenceLevelReason    string `json:"evidence_level_reason,omitempty"`
 	EvidenceInsufficient   bool   `json:"evidence_insufficient"`
+	// C-02 复测派发面（0.15.125）：服务端按该 finding 所属任务当前的执行画像
+	// （难度/资源模式 → RetestScope）现算的「建议复测」判定。false 用 omitempty
+	// 省略（响应形状与旧版一致）；只标记不拦截，人工复测不受它限制。
+	RetestSuggested bool `json:"retest_suggested,omitempty"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`

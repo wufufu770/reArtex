@@ -5,6 +5,29 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.125] - 2026-11-28
+
+### 收尾（C-02：复测派发按 RetestScope 的服务端权威接线）
+
+- 背景：C-02 卡「复测派发按 RetestScope 决定复测范围」此前只落了前端副本（0.15.105 的
+  C-02D2 卡自述「建议复测标记与 oracle 只展示」并声明 C-02 到此停止）——
+  `agent.RetestSuggested` 自落地起无生产调用方，范围规则没有服务端权威面；复测页
+  的标记读任务元数据里的 `retest_scope` 展示键，与画像映射是两条路。
+- 本批（C 阶段收尾）：`GET /api/exploration/findings` 分页响应给每条 finding 现算
+  `retest_suggested`——按其所属任务**当前**难度/资源模式批量现读（新增
+  `db.TaskResourceFieldsByIDs`）→ `agent.ResolveProfile().RetestScope` →
+  `agent.RetestSuggested`。现读失败只缺标记不影响列表；false 用 omitempty 省略，
+  响应形状与旧版一致。前端复测页标记改用服务端值，旧 payload 缺字段时回落本地
+  同口径副本。只标记不拦截：人工复测入口与旧能力不变。
+- 边界如实：复测的**自动批量派发**本仓不存在（复测发起=人工单条，POST
+  `/api/exploration/findings/{id}/retests`），卡面「复测派发按范围决定」在本仓
+  语义=派发建议面按范围执行；范围对人工复测的拦截性约束不属于本卡（执行约束
+  「不得删除现有能力」）。expert 的 oracle_required 仍为展示标注（等 E-02 落地，
+  卡面原文如此）；TokenBudget 仍为相对档位（留给 G-06/H-05，非 C 阶段）。
+- 测试：`server/finding_retest_scope_test.go`（PG 用例：easy→只标 critical、覆盖
+  super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
+  映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
+
 ## [0.15.124] - 2026-11-27
 
 ### 新增（D-01A：Autonomous Supervisor 确定性状态机）
