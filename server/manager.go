@@ -2160,9 +2160,15 @@ func (m *Manager) claimIntentWithinGroupCap(taskID, explorationID, intentID int6
 //
 // 条件与 db.ExplorationStore.ClaimIntent 完全一致：同一张图、同一种节点、只有 open
 // 能被领走 —— 认领权仍然只属于 exploration_nodes.state 这一个权威。
+// D-05（0.15.128）：SET 列也对齐 ClaimIntent（claimed_by/claimed_at/attempts/
+// lease_expires_at）——此前本路径只写 owner，claimed_by 是观测数据时无碍；
+// 租约把 claimed_by 升级为调度依据（心跳按它续租）后，两条认领路径必须一致，
+// 否则群组模式认领的意图没有租约归属，心跳第一次续租就会停手。
 func claimIntentInTx(tx *sql.Tx, explorationID, intentID int64, owner string) (bool, error) {
-	res, err := tx.Exec(`UPDATE exploration_nodes SET state='running', owner=$1
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, intentID, explorationID)
+	res, err := tx.Exec(`UPDATE exploration_nodes SET state='running', owner=$1, attempts=attempts+1,
+claimed_by=$1, claimed_at=now(), lease_expires_at = now() + make_interval(secs => $4)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`,
+		owner, intentID, explorationID, int(pgdb.IntentLeaseTTL.Seconds()))
 	if err != nil {
 		return false, fmt.Errorf("认领意图失败: %w", err)
 	}

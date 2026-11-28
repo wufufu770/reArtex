@@ -479,6 +479,14 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureFindingLevelsSchema(); err != nil {
 			return fmt.Errorf("apply finding levels schema: %w", err)
 		}
+		// D-01B/D-02/D-05（0.15.126-128）：Plan DAG 三表 + Supervisor 落库列 +
+		// exploration_nodes.lease_expires_at。认领路径（ClaimIntent 与
+		// claimIntentInTx）与 planning 镜像都引用这些列/表——漏接启动期会让
+		// 第一次认领直接报 42703（2026-11-28 实证：漏接时 auto dispatcher
+		// 测试的群组认领全断）。幂等 DDL，见 db/schema_plan_dag.sql。
+		if err := schemaDB.EnsurePlanDagSchema(); err != nil {
+			return fmt.Errorf("apply plan dag schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。

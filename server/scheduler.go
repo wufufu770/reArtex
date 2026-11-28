@@ -154,6 +154,7 @@ func (sc *Scheduler) step() {
 	// 不能被这个提前返回挡掉（否则没配 trigger 时策略永远不晋级）。
 	sc.dispatchStrategyCurator()
 	sc.sweepStaleReviews()
+	sc.sweepExpiredLeases() // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
 	sc.maybeCVEMatch()
 	sc.maybeMonitorPoll() // B-09F：Monitor 增量轮询（节流水位+轮次互斥，形态同 maybeCVEMatch；实现与状态全在 monitor_poller.go）
 	// Amber curator 观察模式（0.15.40，批次 J2）：每小时水位闸内扫隔离区产
@@ -202,6 +203,47 @@ func (sc *Scheduler) dispatchStrategyCurator() {
 		defer sc.curatorRunning.Store(false)
 		sc.runStrategyCurator()
 	}()
+}
+
+// schedKeyLeaseSweep 是租约回收的调度水位键（30s 节流，形态同 schedKeyCVEMatchSweep）。
+const schedKeyLeaseSweep = "lease_sweep_last"
+
+// leaseSweepInterval 是租约回收周期（卡面默认 30s；tick 本身 5s，靠水位节流）。
+const leaseSweepInterval = 30 * time.Second
+
+// sweepExpiredLeases（D-05，0.15.128）：把租约过期的 running 意图收回 open。
+// 每 30s 一次（水位节流）；回收走 transitionIntentState——CAS 是唯一回 open
+// 的写路径，失败=已被接管或已结算，跳过；成功后 outcomes 记 LEASE_EXPIRED、
+// plan DAG 镜像由咽喉点钩子自动回 pending、唤醒本任务 worker（有意图可再认领）。
+// Supervisor 的 lease_expired 事件属 D-01 引擎接线批，本批不含。
+func (sc *Scheduler) sweepExpiredLeases() {
+	if sc.pg == nil || sc.s == nil || sc.s.m == nil {
+		return
+	}
+	last, _ := strconv.ParseInt(sc.mustState(schedKeyLeaseSweep), 10, 64)
+	now := sc.now().Unix()
+	if now-last < int64(leaseSweepInterval/time.Second) {
+		return
+	}
+	_ = sc.pg.SetSchedState(schedKeyLeaseSweep, strconv.FormatInt(now, 10))
+	expired, err := sc.pg.ExpiredLeases(100)
+	if err != nil {
+		log.Printf("[lease] 过期租约扫描失败: %v", err)
+		return
+	}
+	for _, lx := range expired {
+		store := sc.pg.Exploration(lx.ExplorationID)
+		if err := transitionIntentState(store, lx.IntentID, "running", "open"); err != nil {
+			continue // CAS 失败：已被接管/已结算，不重复处置
+		}
+		if err := store.AppendLeaseExpiredOutcome(lx.IntentID); err != nil {
+			log.Printf("[lease] 意图 #%d LEASE_EXPIRED 标注失败: %v", lx.IntentID, err)
+		}
+		if t := sc.s.m.ResolveTask(strconv.FormatInt(lx.TaskID, 10)); t != nil {
+			t.Notify()
+		}
+		log.Printf("[lease] task %d 意图 #%d 租约过期，已回 open 可再认领", lx.TaskID, lx.IntentID)
+	}
 }
 
 // sweepStaleReviews 每小时跑一次：把挂起超 24h 的 needs_review 项自动结案为

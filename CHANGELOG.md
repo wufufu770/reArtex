@@ -28,6 +28,49 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.128] - 2026-11-28
+
+### 新增（D-05 意图租约/心跳：running 意图带时限租约，崩了过期即回 open）
+
+- 背景：claimed_by/claimed_at 此前是「观测数据，不是调度依据」（T5 注释口径）——
+  worker 崩溃/LLM 挂起/run 卡住后，running 意图永久卡住，只能等下次进程重启才被
+  重置。本批给 running 意图加时限租约：认领发租约、心跳续租、过期回收，
+  三面合力把「卡死意图」从「等重启」变成「TTL 内自动回收」。
+- 租约列（并入 schema_plan_dag.sql，幂等）：`exploration_nodes.lease_expires_at
+  TIMESTAMPTZ` + 部分索引 `idx_nodes_lease_sweep`（仅 running 行）。
+- 认领发租约：**两条认领路径都发**——① db.ClaimIntent（单机路径）；② server 的
+  claimIntentInTx（群组容量闸路径）。后者发现与前者不一致：此前只写 owner，不写
+  claimed_by/claimed_at/attempts——租约把 claimed_by 升级为调度依据（心跳按它
+  续租）后，不一致=群组模式认领的意图没有租约归属，心跳第一次续租就会停手。
+  本批对齐（多写 claimed_by/claimed_at/attempts+1），行为变化如实申报：群组
+  模式的认领观测列从「不写」变「与单机路径一致」。
+- 心跳续租（server/engine.go runIntent）：workCtx 建立后起心跳 goroutine，每
+  IntentLeaseHeartbeat（60s）调 store.RenewLease(intentID, worker, TTL)；续租
+  失败（ErrLeaseNotHeld：过期/易主/非 running）→ cancel workCtx 立即停手，
+  后续写回被状态机 CAS 拒绝（state 已不是 running）——双写保护由状态机兜底，
+  心跳只负责「尽早发现」。兼容口径：lease_expires_at IS NULL 的存量行（租约
+  机制前认领的）心跳照常放行，续上即纳入管理；存量运行中任务不被误杀。
+- 过期回收（server/scheduler.go sweepExpiredLeases）：30s 节流水位
+  （schedKeyLeaseSweep，形态同 cve_match）；ExpiredLeases(100) 最旧优先，
+  回收走 transitionIntentState——**CAS 是唯一回 open 的写路径**，失败=已被接管/
+  已结算，跳过；成功后 outcomes 记一条 LEASE_EXPIRED（to_jsonb(text) 生成，
+  裸字面量不是合法 JSON，2026-11-28 实证 SQLSTATE 22P02）+ 唤醒本任务 worker
+  （t.Notify）。plan DAG 镜像回 pending 由迁移咽喉点钩子自动完成（0.15.127）。
+- 启动期接线（本批补上的关键一环）：EnsurePlanDagSchema 接进 db.Open 的启动期
+  schema 应用块——0.15.126 引入该函数时只接了测试没接生产，租约列落进 SQL 后
+  两条认领路径立刻引用它，漏接=第一次认领直接 42703（auto dispatcher 测试实证
+  群组认领全断）。教训与 schema_task_difficulty 的注释同一条：新列进 SQL 的
+  同一批必须接启动期，不能只靠测试显式调。
+- 边界如实：① Supervisor 的 lease_expired 事件属 D-01 引擎接线批，本批不含；
+  ② attempts 语义对齐（群组路径此前不 +1，现与单机路径一致）——重试计数面
+  （plan_nodes.retries_used）不受影响（那是 D-02 的独立计数）；③ 回收器与
+  D-06 事件驱动的 Notify 唤醒共用，是 D-06 的发送点之一。
+- 测试：`db/intent_lease_test.go` 四用例（认领发租约 TTL 窗口断言、持有者/他人/
+  过期三态续租、NULL 存量行兼容、过期清单 JOIN 任务行）+ `server/lease_sweep_test.go`
+  两用例（回收全链：回 open+标注+镜像 pending+旧持有者 CAS 被拒+他人再认领成功；
+  30s 节流水位三段验证）。实证修过的两个坑如实记录：outcomes 追加的裸 JSON
+  字面量（SQLSTATE 22P02）、跨测试共享调度水位导致的节流误伤。
+
 ## [0.15.127] - 2026-11-28
 
 ### 新增（D-02 第二批：意图生命周期镜像 + planner DAG 视图 + 双侧检查点）

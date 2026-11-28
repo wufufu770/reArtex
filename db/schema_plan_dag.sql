@@ -76,3 +76,12 @@ CREATE TABLE IF NOT EXISTS plan_checkpoints (
     snapshot JSONB NOT NULL DEFAULT '{}',        -- {nodes:[{id,status,version}], frontier:[...]}
     created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS idx_plan_cp_exp_round ON plan_checkpoints(exploration_id, round_no DESC);
+
+-- ── 意图租约（D-05，0.15.128）────────────────────────────────────────────────
+-- running 意图带有时限租约：worker 心跳续租；崩了（panic/LLM 挂起/run 卡住）
+-- 租约过期后自动回 open 可被重新认领。claimed_by/claimed_at 由此从「观测数据」
+-- 升级为调度依据（T5 注释的旧口径作废——两条认领路径都必须写这三个列）。
+-- NULL = 旧行无租约（兼容：心跳对 NULL 也放行续租，回收器只回收显式过期的行）。
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_nodes_lease_sweep
+    ON exploration_nodes(state, lease_expires_at) WHERE state = 'running';

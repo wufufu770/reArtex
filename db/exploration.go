@@ -2093,8 +2093,9 @@ WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exist
 // 租约时长 = 处置时刻 - claimed_at）。无人为清除：列是观测数据，不是调度依据。
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1, attempts=attempts+1,
-claimed_by=$1, claimed_at=now()
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID)
+claimed_by=$1, claimed_at=now(), lease_expires_at = now() + make_interval(secs => $4)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`,
+		owner, id, s.expID, int(IntentLeaseTTL.Seconds()))
 	if err != nil {
 		return false, err
 	}

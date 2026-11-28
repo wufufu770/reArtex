@@ -2296,6 +2296,31 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWorkForTask(intent.ID, t, workCancel)
+	// D-05（0.15.128）：租约心跳——执行期间每 IntentLeaseHeartbeat 续一次租。
+	// 续租失败（租约已过期易主）= 本 work 对意图已无所有权 ⇒ 立即停手：cancel
+	// workCtx 收束本轮执行，后续写回会被状态机 CAS 拒绝（state 已不是 running）
+	// ——双写保护由状态机兜底，心跳只负责「尽早发现」。存量无租约行（NULL）
+	// 心跳照常放行（兼容口径见 db/intent_lease.go）。
+	hbStop := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(db.IntentLeaseHeartbeat)
+		defer tick.Stop()
+		for {
+			select {
+			case <-hbStop:
+				return
+			case <-workCtx.Done():
+				return
+			case <-tick.C:
+				if err := t.Store.RenewLease(intent.ID, name, db.IntentLeaseTTL); err != nil {
+					log.Printf("[lease] task %s 意图 #%d 续租失败（%v）——停手防双写", t.ID, intent.ID, err)
+					workCancel(errors.New("lease lost: " + err.Error()))
+					return
+				}
+			}
+		}
+	}()
+	defer close(hbStop)
 	// 补投上次没交付完的纠偏：它们在库里（崩溃/收场都没丢），这次执行接着给。
 	e.replayPendingSteers(t, intent.ID)
 	// wrap the guard hooks so steer_work can inject a mid-run course-correction
