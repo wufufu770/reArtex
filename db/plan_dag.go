@@ -59,6 +59,35 @@ const (
 	PlanNodeSkipped    = "skipped"
 )
 
+// PlanStatusForIntentState 把意图节点的权威 state 映射成 plan 节点状态——
+// 引擎迁移同步与 RebuildAfterRestart 共用的唯一映射源（库内两处 CASE 与它
+// 语义一致，改动必须三处同步）。未知/不参与映射的状态返回 ""（调用方跳过）。
+func PlanStatusForIntentState(state string) string {
+	switch state {
+	case "running", "paused":
+		return PlanNodeInProgress
+	case "done":
+		return PlanNodeCompleted
+	case "stopped", "exhausted", "blocked":
+		return PlanNodeFailed
+	case "open":
+		return PlanNodePending
+	case "deleted":
+		return PlanNodeSkipped
+	}
+	return ""
+}
+
+// IsSettledIntentState 报告一个意图 state 是否为「结算类」（本轮到此为止，
+// 值得写一条规划检查点）。open/running/paused 是过程态，不结算。
+func IsSettledIntentState(state string) bool {
+	switch state {
+	case "done", "stopped", "exhausted", "blocked", "deleted":
+		return true
+	}
+	return false
+}
+
 // planNodeStatusValid 是状态白名单（与 schema CHECK 同表，双保险）。
 func planNodeStatusValid(s string) bool {
 	switch s {
@@ -294,6 +323,32 @@ func (s *PlanStore) AddEdge(fromNode, toNode int64, rel string) error {
 		VALUES ($1,$2,$3,$4) ON CONFLICT (exploration_id, from_node, to_node, rel) DO NOTHING`,
 		s.expID, fromNode, toNode, rel)
 	return err
+}
+
+// SnapshotJSON 序列化当前 DAG 节点状态为检查点的 snapshot 形态：
+// {nodes:[{id,status,version}], open_intents:N}。检查点是加速物不是权威
+// （权威永远是 exploration_nodes 的真实 state）。
+func (s *PlanStore) SnapshotJSON() (json.RawMessage, error) {
+	nodes, _, _, err := s.LoadPlan()
+	if err != nil {
+		return nil, err
+	}
+	type snapNode struct {
+		ID      int64  `json:"id"`
+		Status  string `json:"status"`
+		Version int    `json:"version"`
+	}
+	snap := struct {
+		Nodes       []snapNode `json:"nodes"`
+		OpenIntents int        `json:"open_intents"`
+	}{Nodes: []snapNode{}}
+	for _, n := range nodes {
+		snap.Nodes = append(snap.Nodes, snapNode{ID: n.NodeID, Status: n.Status, Version: n.Version})
+		if n.Status == PlanNodePending {
+			snap.OpenIntents++
+		}
+	}
+	return json.Marshal(snap)
 }
 
 // WriteCheckpoint 写一条规划快照，返回检查点 id 并把它挂到本轮有更新的节点上。

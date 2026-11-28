@@ -266,6 +266,111 @@ func renderPlannerTodos(items []actool.Todo) string {
 	return b.String()
 }
 
+// renderPlanDagProgress 把 Plan DAG（plan_nodes 镜像）渲染成进度块，注入规划
+// 唤醒 prompt（D-02，0.15.127）。只列「进行中 / 下一步可派 / 失败」三类——
+// 不全文倾倒清单；空 DAG（旧任务、镜像缺失、无库形态）返回空串，不改变既有
+// prompt 形状。状态权威性：每轮规划入口已先 RebuildAfterRestart 对齐，这里读到
+// 的就是意图节点的真实生命周期。与 TodoWrite 待办并存：待办=模型自记的串行链
+// （可能尚无意图行），DAG=已派意图的真实生命周期。
+func renderPlanDagProgress(ts *db.ExplorationStore) string {
+	if ts == nil {
+		return ""
+	}
+	pg := ts.DB()
+	if pg == nil {
+		return ""
+	}
+	ps := pg.Plan(ts.ID())
+	nodes, _, _, err := ps.LoadPlan()
+	if err != nil || len(nodes) == 0 {
+		return ""
+	}
+	ready := map[int64]bool{}
+	if rn, rerr := ps.ReadyNodes(len(nodes)); rerr == nil {
+		for _, n := range rn {
+			ready[n.NodeID] = true
+		}
+	}
+	var running, next, failed []string
+	for _, n := range nodes {
+		label := planNodeLabel(n)
+		switch n.Status {
+		case db.PlanNodeInProgress:
+			running = append(running, label)
+		case db.PlanNodePending:
+			if ready[n.NodeID] {
+				next = append(next, label)
+			}
+		case db.PlanNodeFailed:
+			failed = append(failed, label)
+		}
+	}
+	if len(running)+len(next)+len(failed) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n【Plan DAG 进度（已派意图的库内权威状态，每轮自动对齐）】：\n")
+	writeList := func(title string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		b.WriteString("  " + title + "\n")
+		for _, it := range items {
+			b.WriteString("    - " + it + "\n")
+		}
+	}
+	writeList("进行中：", running)
+	writeList("下一步可派（前置已满足）：", next)
+	writeList("已失败（勿原样重派，先看原因）：", failed)
+	b.WriteString("据此派活：只派「下一步可派」里的步骤；进行中的等它的产出 fact；失败项先判原因再决定重试或换路。")
+	return b.String()
+}
+
+// planNodeLabel 渲染一条 DAG 节点的人话标签（#节点号 + payload.summary 摘要）。
+func planNodeLabel(n *db.PlanNode) string {
+	summary := ""
+	var p struct {
+		Summary string `json:"summary"`
+	}
+	if len(n.Payload) > 0 && json.Unmarshal(n.Payload, &p) == nil {
+		summary = strings.TrimSpace(p.Summary)
+	}
+	if summary == "" {
+		summary = "(无摘要)"
+	}
+	if len([]rune(summary)) > 60 {
+		summary = string([]rune(summary)[:60]) + "…"
+	}
+	return fmt.Sprintf("#%d 「%s」", n.NodeID, summary)
+}
+
+// writePlannerCheckpoint 在每轮规划结束时写一条 DAG 快照检查点（D-02）：
+// 每轮一个 + 每意图结算各一个（结算侧在 engine 的迁移咽喉点）。
+// best-effort：写失败只记日志——检查点是加速物，不是权威。
+func writePlannerCheckpoint(taskID int64, ts *db.ExplorationStore) {
+	if ts == nil {
+		return
+	}
+	pg := ts.DB()
+	if pg == nil {
+		return
+	}
+	ps := pg.Plan(ts.ID())
+	snap, err := ps.SnapshotJSON()
+	if err != nil {
+		log.Printf("[plan-dag] task %d 检查点快照失败: %v", taskID, err)
+		return
+	}
+	round, err := ts.RoundNo()
+	if err != nil {
+		log.Printf("[plan-dag] task %d round_no 读取失败: %v", taskID, err)
+		return
+	}
+	if _, err := ps.WriteCheckpoint(round, snap); err != nil {
+		log.Printf("[plan-dag] task %d 检查点写入失败: %v", taskID, err)
+	}
+}
+
 // TriggerEvent describes what concretely caused this planning round to fire, so
 // the planner looks first at the actual change instead of re-scanning the whole
 // overview. Kind:
@@ -503,6 +608,16 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// — 同步段会做冷图增量维护，量级随图增长（并非固定几次查询）；the LLM compaction
 	// runs in a detached goroutine so it never adds latency to this round.
 	p.compactor.OnPlannerRound(ctx, ts)
+	// D-02（0.15.127）：本轮规划入口先把 Plan DAG 对齐权威状态（意图节点的真实
+	// state；重启恢复与过期状态纠偏，diff-only 更新代价低）。best-effort：对齐
+	// 失败按现状继续——权威面不受影响，只是 DAG 视图滞后一轮。无库形态 no-op。
+	if ts != nil {
+		if pg := ts.DB(); pg != nil {
+			if rerr := pg.Plan(ts.ID()).RebuildAfterRestart(); rerr != nil {
+				log.Printf("[plan-dag] task %d DAG 对齐失败（按现状继续）: %v", taskID, rerr)
+			}
+		}
+	}
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
 	if as != nil {
@@ -666,6 +781,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		input += "\n\n【收尾评估轮（本轮特殊规则，覆盖上一段的硬底线）】：本轮【允许且预期】产出 0 个新意图。你只应做两件事之一：① prove_goal（目标确已达成、有证据）；② 用 record_fact 写一条 subtype=conclusion 的如实 partial 结论（已确认什么/未竟什么/为什么停），然后直接结束本轮。禁止为了凑产出而派边际/重复意图。"
 	}
 	input += renderPlannerTodos(opts.Todos.List())
+	// D-02（0.15.127）：Plan DAG 进度块——plan_nodes 有镜像行时注入「进行中 /
+	// 下一步可派 / 失败」的结构化进度（权威状态每轮入口已对齐）。空 DAG 返回
+	// 空（旧任务/无镜像行不改变既有 prompt 形状）；与 TodoWrite 待办**并存**
+	// 而非替换——待办承载模型自己记的串行链（尚无意图行），DAG 承载已派意图
+	// 的真实生命周期，两者语义不同（执行约束：不得删除现有能力）。
+	input += renderPlanDagProgress(ts)
 	// T5（方案 v10 §6 三期）：积压水位——settings 键 backlog_watermark（int，
 	// 默认 0 = off）。open 意图数超阈时往本轮 input 注入「只做验证与收口，不产
 	// 新意图」段（照 hint/终局收尾的注入通道：拼进本轮 user 输入，不进 system）。
@@ -683,6 +804,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				emit(r)
 			}
 		})
+	// D-02（0.15.127）：本轮规划结束写一条 DAG 快照检查点（每轮一个；意图结算侧
+	// 的检查点在 engine 迁移咽喉点）。best-effort——检查点是加速物不是权威。
+	writePlannerCheckpoint(taskID, ts)
 	return tsx.GoalMet, tsx.Reason, err
 }
 

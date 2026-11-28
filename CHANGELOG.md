@@ -28,6 +28,44 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.127] - 2026-11-28
+
+### 新增（D-02 第二批：意图生命周期镜像 + planner DAG 视图 + 双侧检查点）
+
+- 背景：0.15.126 交付了 Plan DAG 读写层但**无人写入**——planner 的待办仍是纯内存
+  （重启即丢），意图生命周期不进 DAG。本批把镜像接进真实执行链，保持
+  「权威永远是 exploration_nodes」的纪律不变。
+- 意图创建镜像（`agent/tools.go` addOneIntent）：意图节点落库后 best-effort 写
+  plan_nodes（node_id 外键指向意图节点，payload 带摘要，kind=step）。镜像失败
+  只记日志不阻塞意图创建——权威面不受记账面影响；旧任务（镜像机制前建的意图）
+  镜像行缺失按 no-row 静默跳过。
+- 生命周期同步（`server/engine.go`）：① `transitionIntentState` 是全部意图迁移的
+  单一咽喉点——CAS 成功后镜像 `db.PlanStatusForIntentState(state)`（running、
+  paused→in_progress；done→completed；stopped、exhausted、blocked→failed；
+  open→pending；deleted→skipped，权威写 expectVersion<0）；② `claimIntent`
+  拆出 claimIntentCAS，认领成功镜像 in_progress。结算类迁移（done/stopped/
+  exhausted/blocked/deleted）顺带写一条 DAG 快照检查点（每意图结算各一个，
+  round_no 对齐 explorations.round_no）。
+- planner 三段接线（`agent/planner.go` Plan()）：① 入口 RebuildAfterRestart——
+  按意图节点权威状态 diff-only 纠偏（重启恢复与过期状态修正，代价=一次条件
+  UPDATE）；② 唤醒 prompt 注入「Plan DAG 进度」块（进行中/下一步可派（依赖门
+  放行）/已失败三类，**不全文倾倒**；空 DAG 返回空，旧任务 prompt 形状零变化）；
+  ③ 每轮结束 WriteCheckpoint（每轮一个）。best-effort 三处：失败只记日志，
+  权威面不受影响。
+- 【与卡面差异（如实说明）】① TodoWrite 语义未收敛——TodoStore 是 norma 的
+  工具（third_party/norma 是 Tier-0 不可动），卡面「TodoWrite 变 DAG 状态变更」
+  在本仓的落地形式=DAG 进度块与待办清单**并存**：待办承载模型自记的串行链
+  （可能尚无意图行），DAG 承载已派意图的真实生命周期；替换会丢串行链能力
+  （执行约束：不得删除现有能力）。② 卡面并发测试的「两 planner 轮同写一节点」
+  场景在当前实现中不存在镜像写冲突面（生命周期同步全是权威写）——乐观锁的
+  消费方是 D-08 续跳/D-05 回收这些未来写入面，冲突语义已由
+  TestPlanDagUpsertAndCas 钉住。
+- 测试：`server/plan_dag_sync_test.go`（迁移咽喉点镜像：open→running→done 的
+  in_progress/completed+检查点、过期 CAS 不动镜像、stopped→failed；
+  claimIntent 认领镜像）+ `agent/plan_dag_render_test.go`（进度块三段渲染、
+  依赖门挡住未就绪节点、空 DAG/nil store 静默）。验证口径：go build/vet/gofmt
+  全绿；本地临时集群实测 agent/db/server 三包 `-count=1 -timeout 25m` 全绿。
+
 ## [0.15.126] - 2026-11-28
 
 ### 新增（D-01B：Supervisor 落库不丢 + D-02 地基：Plan DAG 读写层）

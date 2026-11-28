@@ -1277,6 +1277,20 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	// D-02（0.15.127）：意图落 Plan DAG 镜像（plan_nodes，node_id 指向本意图节点）。
+	// best-effort：权威面永远是 exploration_nodes，镜像行缺失只损失 DAG 进度视图
+	// 与依赖调度，RebuildAfterRestart 每轮规划入口会按权威状态纠偏；底层 pg 未装配
+	// （部分测试/无库形态）直接跳过。
+	if pg := t.ts.DB(); pg != nil {
+		pl, merr := json.Marshal(payload)
+		if merr == nil {
+			if uerr := pg.Plan(t.ts.ID()).UpsertNode(&db.PlanNode{
+				NodeID: id, Kind: "step", Priority: priority, Payload: json.RawMessage(pl),
+			}); uerr != nil {
+				log.Printf("[plan-dag] 意图 %d 写 DAG 镜像失败: %v", id, uerr)
+			}
+		}
+	}
 	// upstream lineage: link each (validated) fact/finding parent → this intent, so
 	// "multiple facts combine into one new intent" is expressible.
 	for _, parent := range parents {

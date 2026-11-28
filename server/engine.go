@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -673,7 +674,49 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 	if !changed {
 		return fmt.Errorf("%w: 意图 %d 不再是 %s 状态", db.ErrIntentStateConflict, intentID, expected)
 	}
+	syncPlanNodeOnTransition(store, intentID, state)
 	return nil
+}
+
+// syncPlanNodeOnTransition 把一次意图状态迁移镜像进 plan_nodes（D-02，0.15.127）。
+// 权威永远是 exploration_nodes 的真实 state；镜像走权威写通道（expectVersion<0，
+// 回收/结算类权威写，见 db.PlanStore.SetNodeStatus）。镜像缺失（意图建在镜像
+// 机制之前）按 no-row 静默跳过；其余失败只记日志——绝不能让记账面反过来
+// 阻塞执行面。结算类迁移顺带写一条规划检查点（D-02 卡：每意图结算后各一个）。
+func syncPlanNodeOnTransition(store *db.ExplorationStore, intentID int64, state string) {
+	pg := store.DB()
+	if pg == nil {
+		return
+	}
+	status := db.PlanStatusForIntentState(state)
+	if status == "" {
+		return
+	}
+	ps := pg.Plan(store.ID())
+	if err := ps.SetNodeStatus(intentID, status, -1, false); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("[plan-dag] 意图 #%d 迁移 %s 镜像到 %s 失败: %v", intentID, state, status, err)
+		return
+	}
+	if db.IsSettledIntentState(state) {
+		if err := writePlanCheckpoint(ps, store); err != nil {
+			log.Printf("[plan-dag] 意图 #%d 结算检查点写入失败: %v", intentID, err)
+		}
+	}
+}
+
+// writePlanCheckpoint 写一条 DAG 快照检查点（加速物，不是权威）。
+// 快照 = 节点状态集 + open 意图数；round_no 对齐 explorations.round_no。
+func writePlanCheckpoint(ps *db.PlanStore, store *db.ExplorationStore) error {
+	snap, err := ps.SnapshotJSON()
+	if err != nil {
+		return err
+	}
+	round, err := store.RoundNo()
+	if err != nil {
+		return err
+	}
+	_, err = ps.WriteCheckpoint(round, snap)
+	return err
 }
 
 // SteerWork queues a mid-run course-correction for the work running intentID (the
@@ -2809,6 +2852,16 @@ func (e *Engine) taskNumericID(t *Task) (int64, bool) {
 // 从前完全一致。有群组的 task 走"带闸门的认领"：上限判定与认领在**同一个事务**
 // 里完成 ⇒ 两个并发认领不会都越过上限（原子性见 manager.claimIntentWithinGroupCap）。
 func (e *Engine) claimIntent(t *Task, intentID int64, name string) bool {
+	claimed := e.claimIntentCAS(t, intentID, name)
+	if claimed {
+		// D-02（0.15.127）：认领成功 = 意图进入执行 → DAG 镜像置 in_progress
+		// （权威写；认领者是权威，不存在版本冲突面）。
+		e.syncPlanNodeStatus(t, intentID, db.PlanNodeInProgress, false)
+	}
+	return claimed
+}
+
+func (e *Engine) claimIntentCAS(t *Task, intentID int64, name string) bool {
 	if _, hasGroup := e.groupConcurrencyLimit(t); !hasGroup {
 		claimed, err := t.Store.ClaimIntent(intentID, name)
 		if err != nil {
@@ -2830,6 +2883,18 @@ func (e *Engine) claimIntent(t *Task, intentID int64, name string) bool {
 		return false
 	}
 	return claimed
+}
+
+// syncPlanNodeStatus 是 Engine 侧的 DAG 镜像写入口（认领/结算等生命周期事件）。
+// 权威写（expectVersion<0）；镜像行缺失（旧意图）静默跳过；失败只记日志，
+// 不阻塞执行面。
+func (e *Engine) syncPlanNodeStatus(t *Task, intentID int64, status string, countsAsRetry bool) {
+	if e == nil || e.m == nil || e.m.pg == nil || t == nil || t.Store == nil {
+		return
+	}
+	if err := e.m.pg.Plan(t.Store.ID()).SetNodeStatus(intentID, status, -1, countsAsRetry); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("[plan-dag] task %s 意图 #%d 镜像 %s 失败: %v", t.ID, intentID, status, err)
+	}
 }
 
 // terminateCauseLabel 把终态原因渲染成一句人话（裸退出标记用）。
