@@ -28,6 +28,54 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.126] - 2026-11-28
+
+### 新增（D-01B：Supervisor 落库不丢 + D-02 地基：Plan DAG 读写层）
+
+- 背景：02-original-118 D 阶段 15 卡盘点——仅 D-01A（0.15.124，内存状态机）已落地。
+  D-01 卡「怎么做 1」要求状态持久化与 Plan DAG 共用同一批迁移避免两次 DDL；
+  D-02 卡要求待办清单的库内权威状态与乐观并发。本批交付两者的共同地基：
+  迁移文件 + 读写层 + 持久化监督器，**不改 planner 主循环、不接引擎事件**——
+  D-01A 起声明的「引擎接线下一批、默认关闭」边界保持不变。
+- 迁移 `db/schema_plan_dag.sql`（幂等，`db/schema.sql` 是 RESERVED 不动）：
+  ① Supervisor 面——explorations 加 `supervisor_state`（十值 CHECK，默认
+  PREPARING）与 `supervisor_state_entered_at`（MaxStay/停留时长的读数）+
+  `supervisor_history` 表（from/to/event/actor/reason，按探索挂靠）；② Plan DAG
+  面——`plan_nodes`（node_id 外键引用 exploration_nodes，不复制意图行；status
+  五值、priority/budget/retries/version 乐观锁）、`plan_edges`（from=前置、
+  to=依赖方；depends_on/derived_from/yields 三值对齐 RelDerivedFrom/RelYields）、
+  `plan_checkpoints`（round_no 对齐 explorations.round_no）。
+- 读写层 `db/plan_dag.go`：PlanStore（`LoadPlan/UpsertNode/SetNodeStatus/
+  ReadyNodes/AddEdge/WriteCheckpoint/LatestCheckpoint/RebuildAfterRestart`）。
+  并发语义：`SetNodeStatus` 带 expectVersion 乐观锁，冲突返回
+  `ErrPlanVersionConflict`（禁止 last-write-wins）；expectVersion<0 为权威写
+  通道（回收/重建类调用，仍然 bump 版本）；countsAsRetry 决定重试计数是否递增
+  （D-04/D-09 的「换模型重试不计重试预算」预埋）。`ReadyNodes` 只放行依赖全部
+  completed 的 pending 节点（替代 TodoWrite 文本判断依赖的调度依据）。
+  `RebuildAfterRestart` 以 exploration_nodes 真实 state 为权威回位（intent：
+  done→completed/open→pending/running、paused→in_progress/stopped、exhausted、
+  blocked→failed/deleted→skipped；goal：met→completed/abandoned→skipped），
+  检查点只是加速不是权威。
+- 持久化监督器 `server/supervisor_pg.go`：`NewDatabaseSupervisor(pg)`——实现
+  D-01A 的 supervisorStore 接口（load/mutate/history），mutate 在同一事务
+  SELECT…FOR UPDATE 行锁读态 → decide → store 层再校验转移表（与 memStore 双保险
+  同款）→ 写态+写历史；键面解析：taskID（tasks.id）→ tasks.exploration_id →
+  explorations 行；任务不存在 mutate 报错（fail-closed，不猜）；Noop 不写历史、
+  拒绝不写历史；pg=nil 回退内存实现。装配就绪、无人调用——引擎事件发出点
+  （plannerLoop/runIntent/claimNext/超时扫描）与 planner 的 PlanStore 接线是
+  下一批（卡面明确「默认关闭」）。
+- 边界如实：本批**不含** ① planner todoFor→PlanStore 的权威切换（D-02 的
+  kill -9 丢失测试依赖它，单独一批带集成测试落地）；② supervisor 事件接线与
+  终态同步 OnTerminal→SetTaskStatusGuarded（下一批，接通即按 D-01A 已验收的
+  转移表生效）；③ D-03～D-15 全部未开始（盘点见下）。
+- 测试：`db/plan_dag_test.go` 四用例（迁移幂等×2、CAS 冲突/权威写/重试计数、
+  依赖门逐级放行、检查点读写、权威回位五映射）+ `server/supervisor_pg_test.go`
+  四用例（迁移链落库、「重启」恢复状态/进入时间/历史、Noop 不写历史、非法迁移
+  拒绝且状态不变、goal_gate 过闸 EXECUTING→COMPLETING→DONE、终态拒绝、任务
+  缺失 fail-closed、entered_at 随迁移刷新）；既有 8 个内存状态机测试零回归。
+  验证口径：go build/vet/gofmt 全绿；本地 initdb 临时集群（unix socket）实测
+  `go test ./db/ ./server/ -count=1 -timeout 25m` 全绿（134.6s/318.0s）。
+
 ## [0.15.124] - 2026-11-27
 
 ### 新增（D-01A：Autonomous Supervisor 确定性状态机）
