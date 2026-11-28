@@ -28,6 +28,39 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.131] - 2026-11-28
+
+### 新增（D-01-W2：五类事件发出点接线——监督器开始看见真实生命周期）
+
+- 背景：0.15.130 装配了监督器但无人发事件。本批把四类事件接进既有回调点，
+  全部经 `supervisor_enabled` 守卫（默认关=零消费=行为零变化）。
+- 统一入口 `Engine.superviseEvent(taskID, ev)`：开关关/未装配直接返回；事件与
+  业务 ctx 解耦（业务 ctx 会随 pause/kill 取消，监督器必须知道已发生的迁移——
+  Background+5s 超时防 DB 挂死拖住 worker）；panic recover；SupRejectError
+  （转移表正常裁决，如 PREPARING 上的认领）静默，其余失败记日志。
+- 四个发出点（每生命周期恰一次）：① `plannerLoop` 每轮 Plan 返回后 →
+  plan_round_done（PREPARING→PLANNING→EXECUTING 的推进源，EXECUTING 中是
+  noop）；② `claimNext` 认领 CAS 成功后 → intent_claimed（PLANNING/PAUSED/
+  VERIFYING→EXECUTING；EXECUTING 中再认领 noop）；③ `runIntent` 尾部结算 →
+  intent_settled（经 superviseIntentSettled helper：IntentsLeft=open+running
+  未结算数，0 → EXECUTING→VERIFYING，>0/未知 → 保持）；④ `engine_timeout.go`
+  任务级超时落定（CAS 唯一胜者）→ timeout（fail-closed：PAUSED 或 FAILED，
+  永不 DONE）。
+- **lease_expired 未接线（如实声明）**：发出一个转移表未知的事件只会被
+  「未知事件」拒绝——消费它需要 supervisor.go 的 eventTarget 增加 lease_expired
+  映射（状态机语义变更：EXECUTING 上的租约过期是否 fail-closed 到 PAUSED 是
+  一个待拍板的语义决策），独立成小卡 D-01-W3，不在本批顺手改状态机。
+- 测试：server/supervisor_events_test.go 六用例——认领链（PREPARING 上认领被
+  转移表拒绝且不写历史 / plan_round_done 推进 / EXECUTING 中认领 noop）、结算
+  进 VERIFYING（IntentsLeft=0 全链到任务行 done）、开关关闭零消费（动作照常、
+  历史零增长）、并发 8 worker 单胜者单事件、timeout fail-closed（PAUSED 且
+  resume 后再超时仍 PAUSED 永不 DONE）、未知事件包容（SupRejectError 不
+  panic 主路径照常）；`-race` 绿。过程实证：settings 表跨测试共享，events 用例
+  留下的 supervisor_enabled=true 会污染 wiring 用例的默认态断言——两处用例改为
+  显式清键/还原（顺序无关）。
+- 验证：build/vet/gofmt 全绿；三包 `-count=1` 回归（agent/db 全绿；server 首轮
+  因上述 settings 污染 FAIL，修复后全包复跑 green）。
+
 ## [0.15.130] - 2026-11-28
 
 ### 新增（D-01-W1：Supervisor 装配 + 总开关 + OnTerminal 终态映射）

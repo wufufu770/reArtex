@@ -52,6 +52,11 @@ func wiringTaskStatus(t *testing.T, m *Manager, id int64) string {
 func TestSupervisorEnabledFlag(t *testing.T) {
 	m := newSupervisorWiringTest(t)
 
+	// settings 表跨测试共享（events 用例会写 true）——先清键还原「未设置」默认态，
+	// 断言才与测试顺序无关。
+	if err := m.pg.SetSetting(SupervisorEnabledSettingKey, ""); err != nil {
+		t.Fatal(err)
+	}
 	if m.supervisorEnabled() {
 		t.Fatal("默认必须关闭")
 	}

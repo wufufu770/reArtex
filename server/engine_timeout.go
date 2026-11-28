@@ -248,6 +248,11 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		if live := e.m.TaskStatus(t.ID); live != "" {
 			status = live
 		}
+		// D-01-W2（0.15.131）：任务级超时落定（CAS 唯一胜者）→ timeout 事件
+		// （fail-closed：EXECUTING/PLANNING 等 → PAUSED 或 FAILED，永不 DONE）。
+		if status == "timeout" {
+			e.superviseEvent(t.ID, SupEvent{Kind: SupEventTimeout, Detail: "任务级超时到点"})
+		}
 	}
 	switch {
 	case err != nil:

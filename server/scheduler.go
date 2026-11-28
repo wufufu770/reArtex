@@ -239,6 +239,9 @@ func (sc *Scheduler) sweepExpiredLeases() {
 		if err := store.AppendLeaseExpiredOutcome(lx.IntentID); err != nil {
 			log.Printf("[lease] 意图 #%d LEASE_EXPIRED 标注失败: %v", lx.IntentID, err)
 		}
+		// D-01-W2：lease_expired 事件的消费需要 supervisor.go 转移表增加
+		// lease_expired 映射（状态机语义变更，独立小卡 D-01-W3）——本批先不消费，
+		// 避免发出必然被「未知事件」拒绝的哑事件。
 		if t := sc.s.m.ResolveTask(strconv.FormatInt(lx.TaskID, 10)); t != nil {
 			t.Notify()
 		}

@@ -666,6 +666,59 @@ func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action s
 	e.workMu.Unlock()
 }
 
+// superviseEvent 是监督器事件消费的唯一入口（D-01-W2，0.15.131）：开关关闭/
+// 未装配直接返回（默认关=零消费=行为零变化）；Apply 是短事务同步执行（每意图
+// 生命周期 1-2 次，可接受）；事件与业务 ctx 解耦（业务 ctx 会随 pause/kill 取消，
+// 而监督器必须知道已发生的迁移——5s 超时防 DB 挂死拖住 worker）；panic 与
+// SupRejectError（转移表的正常裁决，如 PREPARING 上的认领）都不影响主路径。
+func (e *Engine) superviseEvent(taskID string, ev SupEvent) {
+	if e == nil || e.m == nil {
+		return
+	}
+	if !e.m.supervisorEnabled() {
+		return
+	}
+	sup := e.m.Supervisor()
+	if sup == nil {
+		return
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[supervisor] task %s 事件 %s 消费 panic（不影响主路径）: %v", taskID, ev.Kind, rec)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := sup.Apply(ctx, taskID, ev); err != nil {
+		var rej *SupRejectError
+		if !errors.As(err, &rej) {
+			log.Printf("[supervisor] task %s 事件 %s 消费失败: %v", taskID, ev.Kind, err)
+		}
+	}
+}
+
+// superviseIntentSettled 在意图结算后消费 intent_settled 事件（仅终态调用——
+// paused/open 回退路径不触发）。IntentsLeft = open+running 的未结算意图数：
+// 0 → 监督器可进 VERIFYING，>0 → 保持 EXECUTING，读取失败 → 数量未知（nil，
+// 监督器保持 EXECUTING 不据此离开）。开关关闭时先返回，不做两次计数查询。
+func (e *Engine) superviseIntentSettled(t *Task, intentID int64, state string) {
+	if e == nil || e.m == nil || !e.m.supervisorEnabled() {
+		return
+	}
+	open, err := t.Store.CountIntentsInState("open")
+	if err != nil {
+		e.superviseEvent(t.ID, SupEvent{Kind: SupEventIntentSettled, IntentID: intentID, Detail: state})
+		return
+	}
+	running, err := t.Store.CountIntentsInState("running")
+	if err != nil {
+		e.superviseEvent(t.ID, SupEvent{Kind: SupEventIntentSettled, IntentID: intentID, Detail: state})
+		return
+	}
+	left := open + running
+	e.superviseEvent(t.ID, SupEvent{Kind: SupEventIntentSettled, IntentID: intentID, Detail: state, IntentsLeft: &left})
+}
+
 func transitionIntentState(store *db.ExplorationStore, intentID int64, expected, state string) error {
 	changed, err := store.CompareAndSetIntentState(intentID, expected, state)
 	if err != nil {
@@ -2120,6 +2173,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
+		// D-01-W2（0.15.131）：每轮规划结束 → plan_round_done 事件（开关守卫，
+		// 默认关）。监督器据转移表裁决：PREPARING→PLANNING→EXECUTING 的任务
+		// 生命周期由此推进，EXECUTING 中的规划轮是 noop。
+		e.superviseEvent(t.ID, SupEvent{Kind: SupEventPlanRoundDone})
 		// C4：收尾评估模式下结算本轮（0 新意图累计，达上限确定性收尾）。
 		e.noteWrapupRoundResult(t, intentsBefore)
 		switch {
@@ -2595,6 +2652,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
+	// D-01-W2（0.15.131）：意图结算（终态才发；paused/open 回退路径不触发）→
+	// intent_settled 事件。IntentsLeft = open+running 未结算数：0 → 监督器可进
+	// VERIFYING，>0/未知 → 保持 EXECUTING（eventTarget 语义）。
+	e.superviseIntentSettled(t, intent.ID, state)
 	// 子任务级归因：意图落到终态时归因一次（计划 Task 4 Step 6）。
 	//
 	// 为什么挂在【意图】终态而不是每个工具步骤：归因是按子任务聚合的，逐工具
@@ -2714,6 +2775,9 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 			continue
 		}
 		if e.claimIntent(t, in.ID, name) {
+			// D-01-W2（0.15.131）：认领成功（CAS 唯一胜者）→ intent_claimed 事件。
+			// PLANNING/PAUSED/VERIFYING→EXECUTING；EXECUTING 中再认领是 noop。
+			e.superviseEvent(t.ID, SupEvent{Kind: SupEventIntentClaimed, IntentID: in.ID})
 			return in
 		}
 	}
