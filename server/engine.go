@@ -133,6 +133,10 @@ type Engine struct {
 	m        *Manager
 	debounce time.Duration
 
+	// workerIdleFallback 是 worker 空闲兜底轮询间隔（D-06，默认 30s，<=0 时
+	// workerLoop 取默认）。生产零值=默认；测试注入短间隔驱动兜底路径。
+	workerIdleFallback time.Duration
+
 	// vetoServer 是 Veto exporter 的宿主引用（0.15.32）：engine 在 Server 之下
 	// 装配、不能反向 import，由 server.New 在装配期回填；nil = exporter 不跑。
 	vetoServer *Server
@@ -469,6 +473,9 @@ func (e *Engine) Resume(t *Task) {
 	// v0.10.1：人工恢复 = 额度止损闸重新武装（下次链耗尽可再次自动暂停）。
 	e.quotaPausedOnce.Delete(t.ID)
 	t.Notify()
+	// D-06（0.15.132）：恢复 = worker 群也要被唤醒（挂起中的 worker 等的是
+	// workerWake 广播，不是 notify）。
+	t.NotifyWorkers()
 }
 
 // execContextFor returns a live per-task context derived from parent, recreating
@@ -2177,6 +2184,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// 默认关）。监督器据转移表裁决：PREPARING→PLANNING→EXECUTING 的任务
 		// 生命周期由此推进，EXECUTING 中的规划轮是 noop。
 		e.superviseEvent(t.ID, SupEvent{Kind: SupEventPlanRoundDone})
+		// D-06（0.15.132）：planner 派了新意图 → 广播唤醒空闲 worker
+		//（挂起中的 worker 不轮询，全靠这条广播发现新活）。
+		if intentsAfter, _ := t.Store.CountIntents(); intentsAfter > intentsBefore {
+			t.NotifyWorkers()
+		}
 		// C4：收尾评估模式下结算本轮（0 新意图累计，达上限确定性收尾）。
 		e.noteWrapupRoundResult(t, intentsBefore)
 		switch {
@@ -2240,21 +2252,33 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 }
 
 func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
+	// D-06（0.15.132）：空闲兜底间隔——默认 30s，测试可注入（<=0 → 默认）。
+	// 兜底只防「广播丢失」一类故障，不是主路径：广播（NotifyWorkers）覆盖
+	// 新意图入列/意图结算/租约回收/任务恢复等全部 frontier 变化。
+	fallback := e.workerIdleFallback
+	if fallback <= 0 {
+		fallback = 30 * time.Second
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
+		wake := t.WorkerWakeCh() // 广播快照：close 即全员唤醒（含挂起期间发生的 close）
+
 		_, worker := e.snapshotFor(t)
 		if worker == nil {
+			// LLM 未装配：保持短轮询（装配热改后的等待面，无 DB 查询；与空闲
+			// 挂起是两种状态——装配完成的空闲任务才享受广播零查询）。
 			if sleepCtx(ctx, 1500*time.Millisecond) {
 				return
 			}
 			continue
 		}
 		if e.IsPaused(t.ID) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			// user-paused: 等广播（Resume 会 NotifyWorkers 广播唤醒）或兜底。
+			if e.sleepUntilWake(ctx, wake, fallback) {
 				return
 			}
 			continue // user-paused: don't claim/execute intents
@@ -2263,10 +2287,11 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			return
 		}
 		if e.isSettling(t.ID) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			// 任务超时收尾中:不再领新意图(在跑的自行收尾,协调器等其 drain)。
+			if e.sleepUntilWake(ctx, wake, fallback) {
 				return
 			}
-			continue // 任务超时收尾中:不再领新意图(在跑的自行收尾,协调器等其 drain)
+			continue
 		}
 		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			// 任务进入终态 ⇒ 冻结重放语料（计划 Task 4 Step 6）。
@@ -2275,7 +2300,9 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			// 超时收尾（engine_timeout.go 的 settleTask）走的是另一条路。任务终态后
 			// worker 循环仍在空转，这里正好是引擎观察到终态的那一刻。
 			e.freezeReplayCorpus(t.ID)
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			// 终态后不再领意图；等待与兜底保留（freeze 幂等，终态广播到达时
+			// 重进本分支零代价），busy 轮询消除。
+			if e.sleepUntilWake(ctx, wake, fallback) {
 				return
 			}
 			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
@@ -2285,9 +2312,32 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		}
 		claimed := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
-		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
+		if claimed {
+			// 刚领到活：广播一次让姊妹 worker 也看一眼（frontier 可能还有）——
+			// 单 worker 串行排空之外保住多 worker 并行度；无活可领的姊妹醒来
+			// 读一次 Frontier 后重新挂起。
+			t.NotifyWorkers()
+			continue // 自己也立刻再试（串行排空）
+		}
+		// 无活：挂起等广播或兜底。
+		if e.sleepUntilWake(ctx, wake, fallback) {
 			return
 		}
+	}
+}
+
+// sleepUntilWake 挂起等待广播/兜底/取消（D-06）。返回 true = ctx 已取消
+// （调用方退出循环）；广播与兜底返回 false（回循环顶重读权威状态）。
+func (e *Engine) sleepUntilWake(ctx context.Context, wake <-chan struct{}, fallback time.Duration) bool {
+	timer := time.NewTimer(fallback)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return true
+	case <-wake:
+		return false
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -2359,6 +2409,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// ——双写保护由状态机兜底，心跳只负责「尽早发现」。存量无租约行（NULL）
 	// 心跳照常放行（兼容口径见 db/intent_lease.go）。
 	hbStop := make(chan struct{})
+	// 心跳盯住的是【打标前】的 ctx 快照：workCtx 变量随后会被 WithTaskContext
+	// 重赋值（下方），goroutine 闭包读变量会与该赋值构成数据竞态（-race 实证，
+	// 0.15.128 引入、0.15.132 修复）——取消传播不受影响（包装 ctx 的 cancel
+	// 会传递到基 ctx 的 Done）。
+	hbCtx := workCtx
 	go func() {
 		tick := time.NewTicker(db.IntentLeaseHeartbeat)
 		defer tick.Stop()
@@ -2366,7 +2421,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			select {
 			case <-hbStop:
 				return
-			case <-workCtx.Done():
+			case <-hbCtx.Done():
 				return
 			case <-tick.C:
 				if err := t.Store.RenewLease(intent.ID, name, db.IntentLeaseTTL); err != nil {
@@ -2652,6 +2707,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
+	// D-06（0.15.132）：结算释放并发位 → 广播唤醒姊妹 worker（组内容量闸挡住的
+	// 认领现在可通行）。
+	t.NotifyWorkers()
 	// D-01-W2（0.15.131）：意图结算（终态才发；paused/open 回退路径不触发）→
 	// intent_settled 事件。IntentsLeft = open+running 未结算数：0 → 监督器可进
 	// VERIFYING，>0/未知 → 保持 EXECUTING（eventTarget 语义）。

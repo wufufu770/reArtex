@@ -244,6 +244,8 @@ func (sc *Scheduler) sweepExpiredLeases() {
 		// 避免发出必然被「未知事件」拒绝的哑事件。
 		if t := sc.s.m.ResolveTask(strconv.FormatInt(lx.TaskID, 10)); t != nil {
 			t.Notify()
+			// D-06（0.15.132）：意图回 open → 广播唤醒空闲 worker 再认领。
+			t.NotifyWorkers()
 		}
 		log.Printf("[lease] task %d 意图 #%d 租约过期，已回 open 可再认领", lx.TaskID, lx.IntentID)
 	}

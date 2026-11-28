@@ -28,6 +28,45 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.132] - 2026-11-28
+
+### 新增（D-06-W1：worker 事件驱动化——空闲挂起等广播，消灭空转轮询）
+
+- 背景：workerLoop 空闲时每 800ms 打一次 Frontier（外加暂停/收尾/终态分支的
+  1s/1.5s 轮询）——空闲任务的 DB 查询永不归零。plannerLoop 已是事件驱动
+  （select t.notify + debounce），worker 侧补齐同一模式。
+- **卡面假设与现状的冲突（本批的关键设计裁决）**：卡面设想 worker 直接 select
+  `t.notify`——核对发现 plannerLoop 正是 t.notify 的消费者（`case <-t.notify:
+  runRound("edge")`，engine.go:2061 区），worker 加入消费会形成 N+1 消费者竞争：
+  worker 抢走单令牌 → planner 漏唤醒 → 规划轮延迟回归 + worker 误触发规划轮
+  （token 烧耗）。触发卡面停止条款「多 channel 竞争 → 先修发送端语义再改收端」。
+- 发送端修复（manager.go，Task 增广播原语）：`workerWake` 广播 channel +
+  `NotifyWorkers()`（close 即全员唤醒，随后换新——连续调用合并为一次广播、
+  无令牌竞争、无丢失；醒来读 Frontier 权威状态，信号不携带荷载）+
+  `WorkerWakeCh()`（挂起前取快照，与广播的 close 竞争安全）。**notify/planner
+  唤醒语义零改动**——两者正交。
+- workerLoop 重写（server/engine.go）：所有分支保留原语义（终态 freeze/删除
+  退出/暂停挡认领/收尾不领新），sleep 换 `sleepUntilWake`（广播/兜底/ctx 三路
+  select）；认领成功后广播一次让姊妹 worker 并行认领（保住多 worker 并行度，
+  不再单 worker 串行排空）；无活挂起等广播或兜底；`workerIdleFallback`
+  （默认 30s，<=0 取默认，测试注入）。worker==nil（LLM 未装配）分支保留 1.5s
+  短轮询——那是装配热改的等待面，无 DB 查询。
+- 发送点接线：plannerLoop 派新意图（intentsBefore/after 对比）→ NotifyWorkers；
+  runIntent 尾部结算 → NotifyWorkers（结算释放并发位）；Resume → NotifyWorkers
+  （挂起中的 worker 等的是广播不是 notify）；scheduler 租约回收 → NotifyWorkers。
+  **遗留（如实）**：主 agent 人工直投意图的路径（mainagent 的 resume/notify
+  闭包，agent 层文件不在本卡允许清单）暂靠 30s 兜底——需在 mainagent.go 补
+  NotifyWorkers（下一批或与 D-13-W3 队列批同做）。
+- 测试：server/worker_loop_idle_test.go 五用例——广播唤醒延迟（挂起后新意图
+  ≤2s 被认领）、广播丢失时兜底仍领活（注入 300ms 兜底）、一次广播并行唤醒
+  3 worker 领 3 意图、暂停闸（广播不突破暂停）+ 恢复唤醒、ctx 取消退出无泄漏；
+  `-race` 绿。
+- **顺手修复的既有竞态（如实）**：0.15.128 引入的租约心跳 goroutine 闭包读
+  workCtx 变量，而主流程随后 `workCtx = WithTaskContext(...)` 重赋值——数据竞态
+  （本批首次对 workerLoop 跑 -race 实证）。修复：goroutine 捕获打标前快照
+  hbCtx（取消传播不受影响，包装 ctx 的 cancel 传递到基 ctx 的 Done）。
+- 验证：build/vet/gofmt 全绿；三包 `-count=1` 回归（结果见提交时点）。
+
 ## [0.15.131] - 2026-11-28
 
 ### 新增（D-01-W2：五类事件发出点接线——监督器开始看见真实生命周期）

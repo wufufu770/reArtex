@@ -66,8 +66,13 @@ type Task struct {
 	Store                *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
 	notify               chan struct{}
-	lifecycleMu          sync.RWMutex
-	llmMu                sync.RWMutex
+	// workerWake 是空闲 worker 的广播唤醒面（D-06，0.15.132）：close 即全员唤醒，
+	// 随后换新 channel——广播语义没有单令牌的消费者竞争/合并丢失问题，与 notify
+	// （planner 专用唤醒）正交，planner 的既有语义零改动。
+	workerWakeMu sync.Mutex
+	workerWake   chan struct{}
+	lifecycleMu  sync.RWMutex
+	llmMu        sync.RWMutex
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -2012,6 +2017,31 @@ func (t *Task) Notify() {
 	case t.notify <- struct{}{}:
 	default:
 	}
+}
+
+// NotifyWorkers 广播唤醒本任务所有空闲 worker（D-06，0.15.132）：frontier 变化
+// （新意图入列/意图结算释放并发位/租约回收/任务恢复）时调用。close 即全员唤醒，
+// 随后换新 channel——连续多次调用合并为一次广播，无令牌竞争、无丢失；醒来后
+// worker 自己读 Frontier 权威状态（信号不携带荷载）。与 Notify 正交。
+func (t *Task) NotifyWorkers() {
+	t.workerWakeMu.Lock()
+	defer t.workerWakeMu.Unlock()
+	if t.workerWake != nil {
+		close(t.workerWake)
+	}
+	t.workerWake = make(chan struct{})
+}
+
+// WorkerWakeCh 返回当前广播 channel 快照（close 即唤醒）。worker 在挂起前取
+// 快照、select 上等它——广播与其间发生的 close 竞争安全（close 过的 channel
+// 的接收立即返回）。
+func (t *Task) WorkerWakeCh() <-chan struct{} {
+	t.workerWakeMu.Lock()
+	defer t.workerWakeMu.Unlock()
+	if t.workerWake == nil {
+		t.workerWake = make(chan struct{})
+	}
+	return t.workerWake
 }
 
 // NotifyDone is Notify plus a hint: a worker just finished intentID and that is
