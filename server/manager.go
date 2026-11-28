@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -247,6 +248,12 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+
+	// sup 是任务监督器（D-01）。懒装配（Supervisor() 首次调用时），事件面是否
+	// 被消费由 supervisorEnabled 决定——装配与开关是两件事：监督器先就位，
+	// 开关打开前任何事件发出点都不得消费它（D-01A 起的批次边界）。
+	sup     *Supervisor
+	supOnce sync.Once
 }
 
 // Settings keys the UI toggles at runtime.
@@ -1533,6 +1540,97 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	// 终态已经落库。评级失败不回滚状态。没抢到终态的写入不评级。
 	noteTaskGrade(m.pg, n, status)
 	return true, nil
+}
+
+// ── Supervisor（D-01-W1，0.15.130）───────────────────────────────────────────
+//
+// 装配纪律：Manager 懒装配一个监督器（pg 就绪 → 落库版 NewDatabaseSupervisor，
+// 重启状态不丢；无库形态回退内存版）。事件面（engine/scheduler 的发出点）全部
+// 经 supervisorEnabled 守卫，**默认关闭**——监督器装配了但无人消费 = 行为零变化
+// （D-01A 起声明的批次边界，0.15.124 卡面明示「监督器默认不参与运行」）。
+// OnTerminal 是监督器终态 → 任务行的唯一同步通道，走 SetTaskStatusGuarded
+// （won=false 是其他写入方抢先的正常竞争路径）。
+
+// SupervisorEnabledSettingKey 是监督器事件开关的 settings 键（D-01-W1）。
+// 仅 "true"（去空白、大小写不敏感）视为开；空/未设置/其他值一律关——fail-closed
+// 到默认关闭。settings 而非 config.json：监督器事件是运行期行为，热改可关，
+// 与 dispatch_kind_caps/backlog_watermark 同一机制先例。
+const SupervisorEnabledSettingKey = "supervisor_enabled"
+
+// supervisorEnabled 读监督器事件开关。每次消费现读（不缓存）——开关热改立即生效，
+// 读失败按关闭处理（fail-open 到默认态的代价是多等一轮规划，不是放权）。
+func (m *Manager) supervisorEnabled() bool {
+	if m == nil || m.pg == nil {
+		return false
+	}
+	v, ok, err := m.pg.GetSetting(SupervisorEnabledSettingKey)
+	if err != nil || !ok {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(v), "true")
+}
+
+// Supervisor 返回 Manager 的监督器（懒装配，连接池就绪后一次装配终身复用）。
+// GoalsMet/OnTerminal 在装配期接线：GoalsMet 用 C-05 的未达成口径（同
+// UnmetGoalsByTask 谓词——零目标不拦 done，与引擎 goalless 分支一致）；OnTerminal
+// 是终态 → 任务行的唯一同步通道。开关与装配无关：开关只管事件是否被消费。
+func (m *Manager) Supervisor() *Supervisor {
+	if m == nil {
+		return nil
+	}
+	m.supOnce.Do(func() {
+		if m.pg == nil {
+			m.sup = NewMemorySupervisor()
+			return
+		}
+		sup := NewDatabaseSupervisor(m.pg)
+		sup.GoalsMet = m.supervisorGoalsMet
+		sup.OnTerminal = m.supervisorOnTerminal
+		m.sup = sup
+	})
+	return m.sup
+}
+
+// supervisorGoalsMet 是 DONE 迁移的目标闸门输入：无未达成目标（unmet==0，
+// state NOT IN ('met','abandoned')）即达成。读失败按未达成处理（fail-closed，
+// 与 supervisor.goals 的兜底一致）。零目标任务不拦 done（引擎 goalless 分支
+// 同口径）。
+func (m *Manager) supervisorGoalsMet(_ context.Context, taskID string) (bool, error) {
+	id, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+	if err != nil || id <= 0 {
+		return false, nil
+	}
+	unmet, err := m.pg.UnmetGoalsByTask(id)
+	if err != nil {
+		log.Printf("[supervisor] task %s 目标闸门读取失败，按未达成处理: %v", taskID, err)
+		return false, nil
+	}
+	return len(unmet) == 0, nil
+}
+
+// supervisorOnTerminal 是监督器终态 → 任务行的唯一同步通道：
+// DONE→SetTaskStatusGuarded("done")、FAILED→"failed"（won=false = 终态已被
+// 引擎/人工抢先落定，正常竞争路径记日志不算错）；ABORTED 不同步任务行——
+// 人工中止有自己的 UI/引擎路径，监督器二次落状态只会制造第二个写入方
+// （人工决策 #3-B）。
+func (m *Manager) supervisorOnTerminal(_ context.Context, taskID string, to SupervisorState) error {
+	var status string
+	switch to {
+	case SupDone:
+		status = "done"
+	case SupFailed:
+		status = "failed"
+	default:
+		return nil
+	}
+	won, err := m.SetTaskStatusGuarded(taskID, status)
+	if err != nil {
+		return err
+	}
+	if !won {
+		log.Printf("[supervisor] task %s 终态 %s 已被其他写入方落定，跳过同步", taskID, to)
+	}
+	return nil
 }
 
 // SetTaskStatus persists a task's lifecycle status (e.g. "done") and reflects it

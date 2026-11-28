@@ -28,6 +28,36 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.130] - 2026-11-28
+
+### 新增（D-01-W1：Supervisor 装配 + 总开关 + OnTerminal 终态映射）
+
+- 背景：0.15.124 落地状态机、0.15.126 落库——但监督器没有生产装配点，无人持有。
+  本批补装配与开关；**事件发出点接线是下一批（W2），本批零行为变化**：
+  开关默认关、无人消费监督器，与 0.15.124 卡面「监督器默认不参与运行」一致。
+- 装配（server/manager.go）：Manager 懒装配（sync.Once）`Supervisor()`——
+  pg 就绪 → NewDatabaseSupervisor（落库版，重启状态不丢）；无库形态回退内存版。
+  装配期接线 GoalsMet/OnTerminal。
+- 开关：settings 键 `supervisor_enabled`（SupervisorEnabledSettingKey）——仅
+  "true"（去空白、大小写不敏感）视为开，空/未设置/其他值一律关（fail-closed 到
+  默认关闭）；每次消费现读不缓存，热改立即生效。机制选型依据：settings 是本仓
+  既有运行期开关先例（dispatch_kind_caps/backlog_watermark/traffic_capture），
+  config.json 是启动期装配面——监督器事件是运行期行为（人工决策 #1）。
+- GoalsMet 接线：C-05 同口径——`UnmetGoalsByTask`（state NOT IN
+  ('met','abandoned')）为空即达成；零目标任务不拦 done（引擎 goalless 分支一致）；
+  读失败按未达成（fail-closed）。
+- OnTerminal 终态映射（监督器终态 → 任务行的唯一同步通道）：
+  DONE→SetTaskStatusGuarded("done")、FAILED→"failed"；won=false（终态已被引擎/
+  人工抢先落定）是正常竞争路径，记日志不算错；**ABORTED 不同步任务行**——人工
+  中止有自己的 UI/引擎直改路径，监督器二次落状态只会制造第二个写入方（决策 #3-B）。
+- 测试：server/supervisor_wiring_test.go 三用例——开关三态（默认关/true 开/
+  其余值关）+ 装配稳定（同一实例）；终态同步端到端（零目标口径 DONE→任务行
+  done；ABORTED 不同步，任务行保持 created）；活闸门端到端（unmet>0 时
+  goal_gate 被 SupRejectError 拒绝且原地不动、目标真实 met 后同一事件重试 DONE
+  成功并同步任务行——证明接线读的是权威目标态）。
+- 边界如实：本批不改任何事件发出点（engine/scheduler 零触碰）；既有 12 个
+  supervisor 状态机测试语义零影响。
+
 ## [0.15.129] - 2026-11-28
 
 ### 修复（D-02-W3：Plan DAG 节点 ID 空间混用缺陷）
