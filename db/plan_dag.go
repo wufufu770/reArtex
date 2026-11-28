@@ -312,6 +312,12 @@ func (s *PlanStore) ReadyNodes(limit int) ([]*PlanNode, error) {
 }
 
 // AddEdge 写一条依赖/血缘边（幂等：同 (from,to,rel) 重复写是空操作）。
+//
+// ⚠️ 契约：fromNode/toNode 是 **plan_nodes 代理 id**（本表主键），不是
+// exploration_nodes 的业务节点 id——两者是独立 BIGSERIAL 序列，数值可能撞号，
+// 撞号会让外键「偶然通过」然后换一个库/序列状态就爆 23503（2026-11-28 实证，
+// 见 TestPlanDagReadyNodes 的修复）。调用方手里是业务节点 id 时，用
+// EdgeByNodeIDs，由它内部解析代理 id。
 func (s *PlanStore) AddEdge(fromNode, toNode int64, rel string) error {
 	if err := s.db.EnsurePlanDagSchema(); err != nil {
 		return err
@@ -323,6 +329,35 @@ func (s *PlanStore) AddEdge(fromNode, toNode int64, rel string) error {
 		VALUES ($1,$2,$3,$4) ON CONFLICT (exploration_id, from_node, to_node, rel) DO NOTHING`,
 		s.expID, fromNode, toNode, rel)
 	return err
+}
+
+// EdgeByNodeIDs 按业务节点 id 写依赖/血缘边：fromNodeID/toNodeID 是
+// exploration_nodes 的业务节点 id（意图/目标节点——调用方从 AddIntentInScope、
+// TriggerEvent 等处拿到的那种），本方法解析出它们在本探索的 plan_nodes 代理 id
+// 后复用 AddEdge。任一端在本探索没有 plan_nodes 镜像行 → 报可读错误
+// （调用方应先 UpsertNode，不静默建边到不存在的端点）。
+func (s *PlanStore) EdgeByNodeIDs(fromNodeID, toNodeID int64, rel string) error {
+	if fromNodeID == toNodeID {
+		return fmt.Errorf("plan edge 两端不能是同一节点 %d", fromNodeID)
+	}
+	resolve := func(nodeID int64) (int64, error) {
+		var proxy int64
+		err := s.db.QueryRow(`SELECT id FROM plan_nodes
+WHERE exploration_id=$1 AND node_id=$2`, s.expID, nodeID).Scan(&proxy)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("节点 %d 在本探索没有 plan_nodes 镜像行：先 UpsertNode 再建边", nodeID)
+		}
+		return proxy, err
+	}
+	from, err := resolve(fromNodeID)
+	if err != nil {
+		return err
+	}
+	to, err := resolve(toNodeID)
+	if err != nil {
+		return err
+	}
+	return s.AddEdge(from, to, rel)
 }
 
 // SnapshotJSON 序列化当前 DAG 节点状态为检查点的 snapshot 形态：

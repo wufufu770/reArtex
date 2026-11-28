@@ -3,6 +3,7 @@ package db
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -98,11 +99,18 @@ func TestPlanDagReadyNodes(t *testing.T) {
 	mustUpsert(second, 20)
 	mustUpsert(third, 30)
 	// third depends_on second depends_on first（from=前置，to=依赖方）。
-	if err := ps.AddEdge(first, second, "depends_on"); err != nil {
+	// 用 EdgeByNodeIDs 走业务节点 id 语义——AddEdge 收 plan_nodes 代理 id，
+	// 直接传意图节点 id 是 ID 空间混用缺陷（两序列撞号会让 FK「偶然通过」，
+	// 2026-11-28 实证；修复后无论序列如何推进都不依赖撞号）。
+	if err := ps.EdgeByNodeIDs(first, second, "depends_on"); err != nil {
 		t.Fatalf("edge1: %v", err)
 	}
-	if err := ps.AddEdge(second, third, "depends_on"); err != nil {
+	if err := ps.EdgeByNodeIDs(second, third, "depends_on"); err != nil {
 		t.Fatalf("edge2: %v", err)
+	}
+	// 边界：无镜像行的节点建边必须报可读错误（不得静默建边到不存在的端点）。
+	if err := ps.EdgeByNodeIDs(first, 999999999, "depends_on"); err == nil || !strings.Contains(err.Error(), "plan_nodes 镜像行") {
+		t.Fatalf("无镜像端点应报镜像缺失错误，得到 %v", err)
 	}
 
 	// 初始：三个都 pending，但只有 first 无前置（second/third 的前置未完成）。

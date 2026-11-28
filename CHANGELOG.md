@@ -28,6 +28,27 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.129] - 2026-11-28
+
+### 修复（D-02-W3：Plan DAG 节点 ID 空间混用缺陷）
+
+- 缺陷：TestPlanDagReadyNodes 把 exploration_nodes 的业务节点 id 直接传给
+  AddEdge——而 AddEdge/plan_edges 外键要求的是 plan_nodes 代理 id。两条
+  BIGSERIAL 序列数值可能撞号，撞号时 FK「偶然通过」、序列错位时稳定爆 23503
+  （核对轮三次连跑实证），属「依赖 ID 撞号通过」的测试缺陷，非偶发波动。
+- 修复：① 新增 `db.PlanStore.EdgeByNodeIDs(fromNodeID, toNodeID, rel)`——输入
+  明确为业务节点 id，内部按 (exploration_id, node_id) 参数化解析代理 id 后
+  复用 AddEdge；任一端无镜像行报可读错误（先 UpsertNode 再建边，不静默建边到
+  不存在的端点）；同节点自环直接拒绝；② AddEdge 契约注释加粗强调代理 id 语义
+  与撞号陷阱（D-08 血缘去重的调用方统一走 EdgeByNodeIDs）；③ 测试改用
+  EdgeByNodeIDs + 无镜像端点边界断言。
+- 根因修复而非规避：未重置序列、未调整测试顺序、未改任何 Schema——修复后
+  测试不再依赖两条序列的相对推进状态。
+- 验证：目标测试单跑 PASS；连续 10 次全过（修前该批次 3/3 稳定 FAIL）；曾复现
+  缺陷的 PlanDag 批组合 green；db 全包 130.6s green；`go test -race` green；
+  gofmt/vet 零 diff；变更面仅 db/plan_dag.go(+35)/plan_dag_test.go(+12)，
+  零无关生产代码/Schema/配置变更。
+
 ## [0.15.128] - 2026-11-28
 
 ### 新增（D-05 意图租约/心跳：running 意图带时限租约，崩了过期即回 open）
