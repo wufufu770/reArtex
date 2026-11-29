@@ -28,6 +28,41 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.133] - 2026-11-29
+
+### 新增（D-04-W1：标准错误分类器——七类失败码 + 恢复策略令牌）
+
+- 背景：worker 失败此前只有 harness.TerminalReason 原始值（11 个终端原因），
+  恢复面（D-09 恢复策略表、D-13 扩缩信号）没有统一的确定性分类。本批交付
+  分类器纯函数（agent/worker_errors.go，新文件，零 IO/零 LLM/零 DB）。
+- 七类失败码：MODEL_ERROR（模型面，按状态码分硬/软——401/402/403/404 与
+  400/形态问题硬失败不重试，5xx/传输/408 软失败换模型重试）；RATE_LIMITED
+  （429 瞬时限流——换模型重试且**不计重试预算**，消费方走 D-02 的
+  countsAsRetry=false 通道）；TIMEOUT（墙钟/超时参数/ReasonMaxTurns 预算墙
+  三源同归——检查点续跑）；TOOL_ERROR（钩子停止/收尾处理错误——确定性失败
+  不重试）；SCOPE_DENIED（范围拒绝——绝不重试）；EVIDENCE_WEAK（进验证
+  队列 E-05，未落地前按 fail+标注）；UNKNOWN（用户主动取消不自动重试/未识别
+  形态升级人工 D-12）。
+- Next 恢复令牌：retry_same/retry_other_model/retry_checkpoint/verify_queue/
+  escalate/fail——与卡面策略表逐字对齐。
+- **口径缺口如实登记**：SCOPE_DENIED 与 EVIDENCE_WEAK 从终端信号（reason/
+  err/timedOut）不可达——guard/pathguard 的运行中拒绝是工具级错误（模型自
+  适应不终态），证据质量是 finding 属性。两类以类型化哨兵预留通道
+  （ErrWorkerScopeDenied/ErrWorkerEvidenceWeak，errors.Is 识别；命名带
+  Worker 前缀与同名的 Kind 常量区分），未来执行面包装后即达——哨兵是新增
+  类型化通道，不是第二套解释体系。
+- 429 口径：与 llmpool.statusOf 同源的单条窄模式（`status (\d{3})`）——漂移
+  风险在文件头声明；quota 语义（isQuotaExhausted 宽正则）仍归 llmpool 本体
+  不复制——配额型错误若不带 status 429 文本会落 MODEL_ERROR 硬失败（保守
+  不自动重试），影响面如实登记。
+- 优先级：SCOPE_DENIED > RATE_LIMITED > 超时（卡面明示）；取消（aborted_*）
+  绝不自动重试（重试决策归用户）。
+- 测试：agent/worker_errors_test.go 七用例——验收七类真值表（模型 500/429/
+  超时/工具报错/scope 拒绝/证据不足/未知各一例）、终端原因全枚举矩阵（任何
+  Reason 都落七类不 panic）、多信号叠加优先级、模型面硬/软分界、超时三源、
+  取消不自动重试、确定性重算一致。
+- 验证：go build/vet/gofmt 全绿；agent 全包 36.1s `-count=1` 绿。
+
 ## [0.15.132] - 2026-11-28
 
 ### 新增（D-06-W1：worker 事件驱动化——空闲挂起等广播，消灭空转轮询）
