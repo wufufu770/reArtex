@@ -5,6 +5,44 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.146] - 2026-11-29
+
+### D-07-W2：graphOverviewData 增量改造——快照命中直返/按桶重算/写回（读加速闭环）
+
+- 快照接线（D-07-W2 原子卡，`agent/tools.go` 独占）：`graphOverviewData` 改为
+  「读 W1 写驱动派生版本 → 命中直接返回（0 查询重算）；未命中按桶重算 → 写回
+  快照」，签名不变（graph_overview 工具/planner 每轮/worker 每意图三读路径共用）。
+  命中路径**每次独立反序列化**成新 map——worker 渲染会 delete 键
+  （renderWorkerGraphOverview 删 coverage），绝不共享实例。
+- 失效语义写死（卡面①）：任何写（content_version bump / 新节点）推版本 → 快照
+  失效；planner 空转轮（BumpRound）不推版本 → 无写轮次 0 查询命中。快照落
+  【重算前】读到的版本名下——重算期间发生的写自然推版本，该快照不会被命中
+  （自愈）；并发另一路已写更大版本时单调护栏不回灌。TTL 冷图缓存
+  （loadColdGraphCached）与 cold-digest 折叠两项既有缓解原样保留（在其上增量，
+  不推翻）。
+- finding/fact 桶分页（卡面②）：精确总数走 `CountByKindVisible`（与窗口同一套
+  可见性关系——旧实现是 len(≤1000 窗口)，超过 1000 的任务会把 total 报成 1000）；
+  窗口走 `ListByKindVisible(…, 51)` 取前 50 + has_more 探测（新增
+  findings_has_more/facts_has_more 两个加法键，既有键名/形状零改动——不动
+  findings_total/facts/finding_list/recent_facts 的消费面）。可见性过滤不弱化：
+  窗口与总数同走范围版读接口；来源任务内容仍走 related_tasks 分场——原方案点
+  名的 WithSources 页查询会把继承内容带进概览主桶，改用本地版同语义组合（有理
+  由的差异）。
+- Edges 增量（卡面③）：血缘（parentsOf/yieldsOf/factFrom）只对【本轮会渲染的
+  节点】（frontier+running+recentDone+finding/fact 窗口，≤~85 个）取
+  `EdgesTouching`，取代 Edges(5000) 全量拉。边只增不删，对本集合逐条等价；旧
+  实现 5000 条帽反而可能截断大任务渲染节点的血缘（新写法只会更完整）。W1 的
+  ChangedSince 保留给后续消费者，本卡未用（合并血缘需在快照里存全量映射，
+  复杂度不值）。
+- 快照写回失败只记日志（卡面④）：版本读取失败→本次纯重算不写回（没有可信版
+  本宁可不加速）；读失败/正文损坏→全量重算。读路径永不因加速物失败而失败。
+- 测试：`agent/graph_overview_test.go` 四用例——连续 5 轮无写：第 1 轮重算 1
+  次、第 2-5 轮 0 次且命中字节与首轮一致；写一条 finding 后下一轮必须重算且新
+  内容出现、再一轮恢复命中；2000 fact 任务：facts=2000 精确总数 + recent_facts
+  ≤50 + facts_has_more=true；快照轮 vs 全量轮关键字节一致（两轮图状态下都验
+  证）。既有 graph_overview 范围/可见性用例（Expands/Hides/Keeps/InScope）不改
+  一字全过——重构未破坏既有语义。
+
 ## [0.15.145] - 2026-11-29
 
 ### D-07-W1：graph_snapshots 表 + db 层——读加速三件套（命中/单调覆盖/增量）

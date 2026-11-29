@@ -8,6 +8,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
@@ -453,7 +454,92 @@ func (t *ToolSet) scopeOverview() []map[string]any {
 	return out
 }
 
+// graphOverviewSnapshotWindow 是 finding/fact 桶进概览的窗口上限（前 N 条 +
+// has_more 探测；更早/更全的下钻走既有 node_detail/list_facts/list_findings）。
+const graphOverviewSnapshotWindow = 50
+
+// graphOverviewRecompiles 是 graphOverviewData 全量重算的累计次数（包内观测面：
+// D-07-W2 测试「连续 5 轮无写第 2-5 轮重算 0 次 / 写一条 finding 后下一轮必须
+// 重算」靠它断言；命中路径不计数）。
+var graphOverviewRecompiles atomic.Int64
+
+// graphOverviewData computes the distilled situational snapshot shared by the
+// graph_overview tool and the planner's wake-up prompt (which pre-injects it so
+// the model needn't spend a turn calling the tool — every plan round starts with
+// an empty context and always needs this first).
+//
+// D-07-W2 增量快照：先读写驱动派生版本（db.SnapshotVersion——任何写都会推它，
+// planner 空转轮不动它）→ 快照命中直接返回（0 查询重算）；未命中按桶全量重算
+// （goals/hints/frontier/open_intents 仍全量；finding/fact 只取前 50 窗口 +
+// 精确总数；血缘只算渲染节点的 EdgesTouching）→ 写回快照（best-effort，失败只
+// 记日志——读路径永不因加速物失败而失败）。命中返回的是【每次独立反序列化】
+// 的新 map：worker 渲染会 delete 键（renderWorkerGraphOverview），绝不能共享
+// 同一实例。TTL 冷图缓存（loadColdGraphCached）与 cold-digest 折叠两项既有
+// 缓解原样保留——本快照层在其之上，不推翻。
 func (t *ToolSet) graphOverviewData() map[string]any {
+	v, ok := t.graphOverviewVersion()
+	if ok {
+		if out := t.graphOverviewSnapshotLoad(v); out != nil {
+			return out
+		}
+	}
+	graphOverviewRecompiles.Add(1)
+	out := t.graphOverviewCompute()
+	if ok {
+		t.graphOverviewSnapshotStore(v, out)
+	}
+	return out
+}
+
+// graphOverviewVersion 读当前快照版本。读失败 → (0,false)：本次退化为纯重算且
+// 不写回（没有可信版本就不能落快照——宁可不加速，不可错加速）。
+func (t *ToolSet) graphOverviewVersion() (int64, bool) {
+	if t == nil || t.ts == nil {
+		return 0, false
+	}
+	v, err := t.ts.SnapshotVersion()
+	if err != nil {
+		log.Printf("[graph-overview] task %d 快照版本读取失败（本次全量重算）: %v", t.ts.ID(), err)
+		return 0, false
+	}
+	return v, true
+}
+
+// graphOverviewSnapshotLoad 按 (task_id, version) 读快照正文。未命中/读失败/
+// 正文损坏 → nil（调用方全量重算）。
+func (t *ToolSet) graphOverviewSnapshotLoad(v int64) map[string]any {
+	g, err := t.ts.LoadSnapshot(t.ts.ID(), v)
+	if err != nil {
+		log.Printf("[graph-overview] task %d 快照读取失败（全量重算）: %v", t.ts.ID(), err)
+		return nil
+	}
+	if g == nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(g.Snapshot, &m); err != nil {
+		log.Printf("[graph-overview] task %d 快照正文损坏（全量重算）: %v", t.ts.ID(), err)
+		return nil
+	}
+	return m
+}
+
+// graphOverviewSnapshotStore 把重算结果写回快照（best-effort，卡面④：失败只记
+// 日志）。快照落在 v（重算【前】读到的版本）名下——它忠实代表 v 时刻的图；重算
+// 期间发生的写会推版本，本快照自然不会再被命中（自愈）。并发另一路已写过更大
+// 版本时，单调护栏让本次写回静默失效（旧不盖新）。
+func (t *ToolSet) graphOverviewSnapshotStore(v int64, out map[string]any) {
+	raw, err := json.Marshal(out)
+	if err != nil {
+		log.Printf("[graph-overview] task %d 快照编码失败（不写回）: %v", t.ts.ID(), err)
+		return
+	}
+	if err := t.ts.SaveSnapshot(t.ts.ID(), v, raw); err != nil {
+		log.Printf("[graph-overview] task %d 快照写回失败（只影响下次读加速）: %v", t.ts.ID(), err)
+	}
+}
+
+func (t *ToolSet) graphOverviewCompute() map[string]any {
 	out := map[string]any{}
 	// goals summary folded in so the planner needn't call list_goals each round.
 	goals, _ := t.ts.ListByKind(db.KindGoal, 100)
@@ -478,23 +564,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		hsum = append(hsum, hint)
 	}
 	out["hints"] = hsum
-	// lineage from the exploration edges: an intent's parents (what it
-	// derived_from — possibly several facts combined) and its yields (the
-	// facts/findings it produced). factFrom maps a fact → the intent that
-	// produced it. This is the relationship layer the flat lists lacked.
-	edges, _ := t.ts.Edges(5000)
-	parentsOf := map[int64][]int64{}
-	yieldsOf := map[int64][]int64{}
-	factFrom := map[int64]int64{}
-	for _, e := range edges {
-		switch e.Rel {
-		case db.RelDerivedFrom, db.RelSpawns: // upstream: derived_from (fact/finding/intent→intent) or spawns (origin fact→goal, legacy begin→intent)
-			parentsOf[e.To] = append(parentsOf[e.To], e.From)
-		case db.RelYields: // intent --yields--> fact/finding
-			yieldsOf[e.From] = append(yieldsOf[e.From], e.To)
-			factFrom[e.To] = e.From
-		}
-	}
 	// cold-digest §6: members folded into an active digest are shown via cold_digests
 	// (below), not the flat recent_* lists. `covered` maps member id → its digest id.
 	// §6 render-time revival check: a covered member that has become hot again (a new
@@ -514,7 +583,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	hidden := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
 	const openIntentsCap = 30
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC —— 优先级最高的前 N 条；真实总数见 frontier_open
-	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
 	all, _ := t.ts.ListByKind(db.KindIntent, 300)
 	var running, recentDone []*db.Node
 	for _, n := range all {
@@ -528,6 +596,68 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			recentDone = append(recentDone, n) // 最新在前（all 按 id 降序）；折叠的已剔除，输出时截最新 N
 		}
 	}
+	// findings/facts 桶（D-07-W2）：精确总数走 CountByKindVisible（与窗口同一套
+	// 可见性关系；旧实现是 len(≤1000 窗口)——超过 1000 的任务会把 total 报成
+	// 1000）；窗口只取前 50（fetch limit+1 探测 has_more），更早的下钻走既有
+	// node_detail/list_facts。窗口走 ListByKindVisible 同一条查询——可见性过滤
+	// 不弱化（卡面安全要求）。来源任务内容仍走 related_tasks 分场，不混进本桶
+	// （原方案点名的 WithSources 页查询会把继承内容带进概览主桶，故改用本地版
+	// 同语义组合——有理由的差异）。
+	scopeID := t.scopeTaskID()
+	findingsTotal, _ := t.ts.CountByKindVisible(scopeID, db.KindFinding)
+	factsTotal, _ := t.ts.CountByKindVisible(scopeID, db.KindFact)
+	out["findings_total"] = findingsTotal
+	out["facts"] = factsTotal // 总数口径含 refuted（键注释本就是「含否定结论」）；窗口投影仍排除 refuted（P4 分层）
+	vulnWin, _ := t.ts.ListByKindVisible(scopeID, db.KindFinding, graphOverviewSnapshotWindow+1)
+	out["findings_has_more"] = len(vulnWin) > graphOverviewSnapshotWindow
+	if len(vulnWin) > graphOverviewSnapshotWindow {
+		vulnWin = vulnWin[:graphOverviewSnapshotWindow]
+	}
+	factWinAll, _ := t.ts.ListByKindVisible(scopeID, db.KindFact, graphOverviewSnapshotWindow+1)
+	out["facts_has_more"] = len(factWinAll) > graphOverviewSnapshotWindow
+	if len(factWinAll) > graphOverviewSnapshotWindow {
+		factWinAll = factWinAll[:graphOverviewSnapshotWindow]
+	}
+	// P4 分层投影：refuted 默认排除（血缘保留、可显式下钻看历史——红队 P2-5 口径）。
+	factNodes := factWinAll[:0:0]
+	for _, fn := range factWinAll {
+		if fn != nil && nodeStateOf(fn) == "refuted" {
+			continue
+		}
+		factNodes = append(factNodes, fn)
+	}
+	// lineage from the exploration edges: an intent's parents (what it
+	// derived_from — possibly several facts combined) and its yields (the
+	// facts/findings it produced). factFrom maps a fact → the intent that
+	// produced it. This is the relationship layer the flat lists lacked.
+	//
+	// D-07-W2 增量口径：血缘只算【本轮会渲染的节点】（frontier + running +
+	// recentDone + finding/fact 窗口——parentsOf/yieldsOf/factFrom 只被这些节点的
+	// 渲染消费）的 EdgesTouching，取代 Edges(5000) 全量拉。边只增不删（Link 的
+	// ON CONFLICT DO NOTHING），对本集合逐条等价；旧实现的 5000 条帽反而可能把
+	// 大任务渲染节点的血缘截断（本写法只会更完整）。
+	lineageIDs := make([]int64, 0, len(fr)+len(running)+len(recentDone)+len(vulnWin)+len(factNodes))
+	for _, ns := range [][]*db.Node{fr, running, recentDone, vulnWin, factNodes} {
+		for _, n := range ns {
+			if n != nil {
+				lineageIDs = append(lineageIDs, n.ID)
+			}
+		}
+	}
+	edges, _ := t.ts.EdgesTouching(lineageIDs)
+	parentsOf := map[int64][]int64{}
+	yieldsOf := map[int64][]int64{}
+	factFrom := map[int64]int64{}
+	for _, e := range edges {
+		switch e.Rel {
+		case db.RelDerivedFrom, db.RelSpawns: // upstream: derived_from (fact/finding/intent→intent) or spawns (origin fact→goal, legacy begin→intent)
+			parentsOf[e.To] = append(parentsOf[e.To], e.From)
+		case db.RelYields: // intent --yields--> fact/finding
+			yieldsOf[e.From] = append(yieldsOf[e.From], e.To)
+			factFrom[e.To] = e.From
+		}
+	}
+	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
 	// done_intents_total：已结束意图（done/blocked/exhausted）总数，与 recent_done_intents
 	// 平行命名——后者只是它的最新窗口截断视图。两键并排即自描述："看到的是 N/总数"，
@@ -547,31 +677,19 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// via node_detail(id).
 	//
 	// ⚠️ finding / fact 是【资产锚定节点】：它们的正文是「某个资产的侦察结论」，
-	// 可见性由锚点决定（db.ExplorationStore.ListByKindVisible）。所以这里必须走
-	// 范围版读接口 —— 锚到范围外资产的结论会整条被挡掉（半截保留才是泄露）。
-	// goal / hint / intent 是【任务自有节点】（不锚资产），它们的可见性由探索归属
-	// 决定，走的是上面那几条 ListByKind，别把它们也换成范围版：范围版按锚点判
-	// 可见性，会把没有锚点的任务自有节点整体清空，规划者的视图就没了。
-	scopeID := t.scopeTaskID()
-	vulnNodes, _ := t.ts.ListByKindVisible(scopeID, db.KindFinding, 1000)
-	factNodesAll, _ := t.ts.ListByKindVisible(scopeID, db.KindFact, 1000) // newest first
-	// P4 分层投影：refuted 默认排除（血缘保留、可显式下钻看历史——红队 P2-5 口径）。
-	factNodes := factNodesAll[:0:0]
-	for _, fn := range factNodesAll {
-		if fn != nil && nodeStateOf(fn) == "refuted" {
-			continue
-		}
-		factNodes = append(factNodes, fn)
-	}
-	out["findings_total"] = len(vulnNodes) // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
-	out["facts"] = len(factNodes)          // 探索事实/结论数（含否定结论）
-	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
+	// 可见性由锚点决定（db.ExplorationStore.ListByKindVisible）。所以窗口与总数
+	// 都走范围版读接口（上方桶拉取）——锚到范围外资产的结论会整条被挡掉（半截
+	// 保留才是泄露）。goal / hint / intent 是【任务自有节点】（不锚资产），它们
+	// 的可见性由探索归属决定，走的是上面那几条 ListByKind，别把它们也换成范围
+	// 版：范围版按锚点判可见性，会把没有锚点的任务自有节点整体清空，规划者的
+	// 视图就没了。
+	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnWin 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
 	const findingListCap = 10
 	findingList := make([]map[string]any, 0, findingListCap)
-	for _, n := range vulnNodes {
+	for _, n := range vulnWin {
 		if len(findingList) >= findingListCap {
 			break
 		}
