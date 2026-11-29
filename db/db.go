@@ -501,6 +501,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureWorkerKnowledgeSchema(); err != nil {
 			return fmt.Errorf("apply worker knowledge schema: %w", err)
 		}
+		// D-08-W1（0.15.137）：攻击链续跳映射表（含六条验证语义种子）。首次读
+		// 取在 finding confirmed 的派发点——漏接启动期会让第一个 confirmed
+		// finding 的续跳派发报 42P01。受限运行角色建不了表，必须启动期建。
+		// 幂等 DDL+种子，见 db/schema_chain_hops.sql。
+		if err := schemaDB.EnsureChainHopsSchema(); err != nil {
+			return fmt.Errorf("apply chain hops schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。

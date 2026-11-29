@@ -28,6 +28,44 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.137] - 2026-11-29
+
+### 新增（D-08-W1：chain_hops 表 + 种子映射 + db 层）
+
+- 背景：finding 确认 high/critical 后按「类别→下一跳映射表」确定性派发续跳
+  意图（D-08）。本批落映射表与 db 访问层；派发器接线归 D-08-W2。
+- 新文件 `db/schema_chain_hops.sql` + `db/chain_hops.go`：
+  - 表按原卡列清单（from_category/to_kind/to_template/min_severity 默认
+    high/min_impact_level 默认 0=不限/max_hops 默认 3/enabled 默认 TRUE，
+    UNIQUE(from_category,to_kind)）。全局映射表（不含 exploration_id）。
+  - 种子六条按卡面原文（sqli×2/upload×2/xss/ssrf），全部【验证】语义模板：
+    只读元数据不批量拖库 / 枚举登录态判断 / 只写无害标记不留 webshell /
+    复核路径权限 / 只测自有测试账号 / 只发探测请求不读敏感内容——无任何直接
+    利用载荷。ON CONFLICT DO NOTHING：人工改过的行不被重跑覆盖。
+  - 访问面：ListChainHops（按类别精确匹配、读侧过滤 enabled=false）+
+    HopDispatched（(finding,to_kind) 去重查询）。
+- **去重通道口径校正（如实登记）**：卡面③写「查 plan_edges derived_from 边」，
+  实作权威血缘=探索图边（exploration_edges rel=derived_from，src=finding 的
+  图节点）+ 续跳意图 payload.hop.to_kind 标记。原因：plan_edges 是规划层镜像
+  且 kind CHECK 只允许 step/milestone——finding 没有合法镜像行，用它去重会
+  漏判（或需造语义错误的镜像行）。D-08-W2 派发即写这两样，本查询读回。
+- **finding category 词汇核对结论（卡面停止条件项，不触发停止）**：
+  vulnclass 是模型自由文本（report_finding payload），无既有归一函数；模型
+  提示词已鼓励小写英文 token——sqli/xss/ssrf 在例表原文中
+  （agent/tools.go:1346 predicted_vulnclass），upload 属自然 token，与种子
+  from_category 词表对得上。大小写/别名归一方案（本报告登记，W2 落实现）：
+  派发器入口 findingCategory 做确定性归一（小写 + 代码常量别名表，同
+  NormalizeIntentKind 手法；认不出 → 空 = 不派发任何跳，fail-closed）——
+  不在 report_finding 入库侧归一（W2 禁改入库校验链），匹配侧归一即可。
+- db/db.go 启动期一行：EnsureChainHopsSchema（首次读取在 finding confirmed
+  派发点，漏接报 42P01；受限运行角色必须启动期建表）。
+- 测试：db/chain_hops_test.go 四用例——种子六行落库且二次应用幂等（默认值
+  逐列断言）、按类别过滤（sqli×2/upload×2/xss/ssrf/未知/空）、enabled=false
+  排除与恢复、去重查询回环（派发前 false→血缘边+payload.hop 标记后 true→
+  不同 to_kind/不同 finding 互不影响）。
+- 验证：`-run TestChainHops -count=1 -race` 全绿；三包回归 db 163.0s / agent
+  45.8s / server 360.7s 全绿。
+
 ## [0.15.136] - 2026-11-29
 
 ### 新增（D-04-W4：Model Router 选择层——纯选择不接线，接线按卡面停止条件报告）
