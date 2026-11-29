@@ -520,6 +520,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureRunProfileSchema(); err != nil {
 			return fmt.Errorf("apply run profile schema: %w", err)
 		}
+		// D-07-W1（0.15.145）：图读快照表（graphOverviewData 增量改造的落点，
+		// D-07-W2 接线；exploration_nodes 是图权威，本表只是读加速）。漏接启动期
+		// 会让第一次读写快照报 42P01。受限运行角色建不了表，必须启动期建。幂等
+		// DDL，见 db/schema_graph_snapshot.sql。
+		if err := schemaDB.EnsureGraphSnapshotSchema(); err != nil {
+			return fmt.Errorf("apply graph snapshot schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。

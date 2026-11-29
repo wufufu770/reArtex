@@ -5,6 +5,38 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.145] - 2026-11-29
+
+### D-07-W1：graph_snapshots 表 + db 层——读加速三件套（命中/单调覆盖/增量）
+
+- 图读快照（D-07-W1 原子卡）：`db/schema_graph_snapshot.sql`（新，幂等 DDL，
+  task_id 主键 + explorations 级联删除）+ `db/graph_snapshot.go`（新）+
+  db/db.go 启动期一行接线（0.15.128 纪律）。权威纪律：exploration_nodes 是图
+  权威，本表只是读加速——LoadSnapshot 未命中/读失败一律由调用方全量重算。
+- 三件套：**LoadSnapshot**（按 (task_id, version) 命中；未命中/跨任务 → nil,nil
+  触发重算，不是错误）；**SaveSnapshot**（`ON CONFLICT (task_id) DO UPDATE ...
+  WHERE version < EXCLUDED.version`——version 单调才覆盖，并发重算的旧结果不
+  回灌；空正文拒绝）；**ChangedSince**（增量拉取，id 降序与分页同序）。
+- 版本语义（卡面停止条件核对结论）：round_no 只归 BumpRound（每 planner 唤醒
+  一次，digest.go），权威写路径只 bump content_version 不动 round_no——原方案
+  「写路径提交后 bump round_no」的写路径不在本卡允许文件内。以**写驱动派生版
+  本** `SnapshotVersion = Σcontent_version + COUNT(*)` 承载同一失效语义：任何写
+  （bump/新增）严格前进，BumpRound 不动它（无写轮次 0 查询命中 = W2 测试口径），
+  不引入第二套持久化版本。
+- ChangedSince 双游标（有理由的签名差异）：新建节点 content_version 恒 0（
+  AddNode 不 bump），单 cv 游标会永久漏掉一切新建节点——测试首跑即暴露，增为
+  `(content_version > sinceCv OR id > sinceID)`，W2 快照一并存两游标。
+- 安全要求：方法全部绑定 ExplorationStore（expID）+ 显式 taskID 一致性护栏
+  （Load 侧跨任务按未命中、Save/ChangedSince 侧跨任务报错——读 fail-open 到
+  重算、写 fail-closed）；全部参数化查询；增量行的资产可见性过滤留给 W2 接线
+  （卡面「增量行同样过 visible 过滤」）。
+- 测试：`db/graph_snapshot_test.go` 四用例（命中——同版本往返/版本前进未命中/
+  无行未命中/跨任务未命中；失效——BumpRound 不推版本仍命中、写 finding 推版本
+  新版本未命中旧版本行仍在；单调覆盖——旧/同版本 no-op、新版本覆盖、空正文拒
+  绝、跨任务写拒绝不落行；增量——基线/双游标归零无增量/bump 拉恰 A/新建拉恰
+  F/kind 隔离/跨任务报错）全过。`go test ./db/ -run TestGraphSnapshot -count=1
+  -v` 绿。
+
 ## [0.15.144] - 2026-11-29
 
 ### D-03-W3：运行档位改档 API + 审计 + 任务详情页选择器（人工改档闭环）
