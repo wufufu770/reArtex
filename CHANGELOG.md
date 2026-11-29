@@ -5,6 +5,43 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.149] - 2026-11-30
+
+### D-11-W3：Tier B 隔离裁决器客户端——adjudicator.go（零工具、零执行上下文、全 fail-closed）
+
+- `server/adjudicator.go`（新，本卡唯一改动文件）：**Adjudicator.Adjudicate(ctx, req)**
+  一次性裁决客户端——TierGuard 分流的 Tier B 动作由它向「与执行模型分离」的
+  llmpool 成员发起裁决，严格 JSON 结论契约
+  `{"action":"allow|deny|escalate","risk_class":…,"scope_verified":bool,"reason":…}`。
+  本卡只交付客户端本体（卡面允许文件仅此一件）；TierGuard B 路径接线在 D-11-W4
+  落地。
+- **隔离纪律四条**：① 成员隔离——settings 键 `adjudicator_profile_id` 显式指定
+  裁决成员（D-04-W4 RoleJudge 未落地，本卡自带成员选择降级：settings 直指
+  profile，W4 经 providerForProfile 注入 resolver）；② 零工具访问——请求不携带
+  任何工具定义，系统提示明示「你没有工具、只依据给定材料裁决」；③ 零执行上下文
+  ——载荷是固定白名单结构体（task/tool/类别/动作摘要 512B 截断/策略摘要/目的地/
+  scope 结论），无对话历史、无原始 payload 全文，调用方塞不进额外上下文；④
+  token 独立计量——`llmrec.WithWorker(ctx, "adjudicator")` 落 llm_usage 独立
+  lane，与 planner/worker/judge 分账（复用判官 judgeWorkerLane 同机制）。
+- **fail-closed 分支全集**（每条独立测试）：成员未配置/不可用/选择面未装配 ⇒
+  deny（**绝不回落执行模型**——用被执行者裁决被执行者=防线失效，且零模型调用
+  即时返回）；调用失败/超时（卡面钉死 15s，缺省同值，W4 接线以策略包
+  adjudicator_timeout_s 注入）⇒ deny；畸形（非 JSON/非法 action/缺
+  risk_class/围栏内非 JSON）⇒ deny；**越权 allow（scope_verified≠true）⇒ 改判
+  deny**（双保险设计：裁决器提示词明示填 false 的 allow 会被平台拒绝）。
+  deny / escalate / 合法 allow 原样透传（escalate 由 W4 升级流消费）。
+- 留痕：每条路径（含 fail-closed 修正）产出 AdjudicationAudit（原始 action +
+  修正后 final_action + 失败原因 + 延迟 + 计量标记），经 AuditSink 落审计
+  （W4 注入 AppendAuditEvent 包装；测试收集断言）。
+- 停止条件核对：**未触发**——成员选择面是注入式 resolver，无「池只有执行模型」
+  的硬性前提；裁决成员未配置时走 deny（fail-closed），不存在降级用执行模型的
+  路径（正是卡面要求③）。
+- 测试：`server/adjudicator_test.go` 八用例全绿（内存假 provider，零数据库零真
+  模型）——卡面六路径（allow+scope_verified / deny / escalate / 超时 deny / 畸形
+  deny×6 变体 / 越权 allow→deny）+ 成员不可用三态（含「不得触碰模型调用」的
+  时长反证）+ 载荷安全（白名单字段集断言、系统提示零工具声明、512B UTF-8 安全
+  截断、缺省超时=15s）。
+
 ## [0.15.148] - 2026-11-29
 
 ### D-11-W2：Tier A 确定性放行接线——三级守卫分流闸（流水线宿主 + 接线点一处）
