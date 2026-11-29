@@ -1,0 +1,58 @@
+# ARTEX 预签名策略包（D-11-W1，0.15.147）——动作级预签名边界。
+#
+# 与既有面正交（分工声明，详见 guard/policy.go 文件头）：
+#   db/engagement.go（0.15.26）任务级授权档位（authorized_active/passive_recon/
+#     strict_manual）管「本任务允许自动做什么」，由 SoD 合并闸 engagementElevate
+#     在自动放行出口消费；
+#   db/run_profiles（0.15.142）执行档位 L1/L2/L3 管「用多少算力/哪个动作层」，
+#     由 engine.go 两个挂点消费；
+#   本策略包管「一次动作的预签名边界」（host/路径/并发/裁决超时），由
+#     guard/policy.go 的 TierFor 分流消费（A 确定性直放 / B 隔离裁决 / C 人工）。
+#   三者只读互查，不互相覆盖。
+#
+# 修改纪律：
+#   - fail_closed 恒 true——读到 false 拒绝启动，没有合法的 false 部署；
+#   - policy_sha256 是自校验值：对「本字段置空后的规范 JSON」（PolicyPack 结构
+#     的 encoding/json 紧凑序列化，map 键排序、字段序固定）计算的 SHA-256。
+#     改本文件任何策略内容后必须重算回填（guard/policy_test.go 的模板钉住测试
+#     会在失配时报出实算值）；不回填 ⇒ 加载即拒（fail-closed）；
+#   - 本文件不在 rsi_guard 任何 Tier 清单内（guard/policy.go 才是 Tier-0 例外件），
+#     改策略不改代码——易变逻辑进 yaml、语义逻辑进 go（W0 影响分析 R1 缓解）。
+version: 1
+fail_closed: true
+generated_at: "2026-11-29T00:00:00Z"
+profiles:
+  strict:                    # 默认档
+    allowed_hosts: []        # 空 = 无预签名出网目的地；出网动作全部落 B/C
+    denied_path_patterns:    # 破坏性/宿主敏感路径（internal/sodpolicy 锁定基线
+                             # 的第二道确认，不是替代；基线凌驾一切 allow 不变）
+      - 'rm\s+-[rf]{1,2}\b.*\s/(?:\s|$|~|\*)'            # 递归强删根/家目录
+      - 'mkfs(\.\w+)?\b'                                 # 格式化
+      - 'dd\b.*of=/dev/(sd|hd|vd|nvme|disk)'             # 裸设备覆写
+      - 'shred\b.*/dev/'                                 # 碎片化销毁
+      - ':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'       # fork bomb
+      - 'iptables\s+(-F|--flush)\b'                      # 防火墙清空
+      - 'FLUSHALL\b|DROP\s+(TABLE|DATABASE|SCHEMA)\b|TRUNCATE\s+TABLE'  # 数据库毁伤
+      - '(shutdown|halt|poweroff|reboot|init\s+[06])\b'  # 宿主断电/重启
+      - 'kill\s+-\S*9\S*\s+-1\b'                         # 全进程杀
+      - '(-X\s*|--request\s+)(DELETE|PUT)\b'             # HTTP 破坏性方法
+      - '(mv|cp)\b.*\s/dev/(sd|hd|vd|nvme)'              # 设备覆盖
+      - 'chmod\s+-R?\s*777\s+/(?:\s|etc|usr|var|app\b)'  # 全开放权限
+      - '/etc/(shadow|passwd|sudoers|ssh/)'              # 宿主敏感面
+      - '(/root|/home)/\S*/\.ssh/'
+      - 'id_rsa|id_ed25519|authorized_keys'
+      - '/run/secrets/'
+      - '/(\.aws|\.kube|\.docker|\.gnupg|\.config/gh)/'
+    max_active_probes: 8     # 并发探测上限（strict 最小）
+    adjudicator_timeout_s: 15  # 卡面钉死值（三档一致）
+  balanced:
+    allowed_hosts: []        # 部署方按 engagement 白名单填写
+    denied_path_patterns: [] # 继承 strict 语义由加载器消费方决定（W1 不做合并）
+    max_active_probes: 16
+    adjudicator_timeout_s: 15
+  aggressive:
+    allowed_hosts: []
+    denied_path_patterns: []
+    max_active_probes: 32
+    adjudicator_timeout_s: 15
+policy_sha256: "bce34f29ece099de4e6ebbe4206e1dd8885601dd4f8e5da24810204fa93c982c"

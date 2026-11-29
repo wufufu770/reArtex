@@ -5,6 +5,50 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.147] - 2026-11-29
+
+### D-11-W1：预签名策略包——guard/policy.go（Tier-0 例外批，人工决策 #2 已批准）
+
+- `guard/policy.go`（新文件，`guard/` 前缀 Tier-0 整目录硬锁内——按 A-16 例外流程落地，
+  理由串原样进本提交信息首行，登记见 docs/SECURITY-HARDENING.md「Tier-0 例外登记」）：
+  **PolicyPack 三 Profile**（strict/balanced/aggressive，allowed_hosts/denied_path_patterns/
+  max_active_probes/adjudicator_timeout_s）+ **Verify 哈希校验**（规范 JSON = PolicyPack
+  结构的 encoding/json 紧凑序列化、sha 字段置空、nil/空切片归一——同一策略内容同一
+  哈希，yaml 往返不漂移；失配拒绝加载）+ **TierFor 分流唯一入口**（Tier1/2/3 ×
+  TierCategory → A/B/C 映射表，D-11-W0 影响分析 §5.1 人工确认版；不在映射表的组合
+  一律 Tier C——fail-closed 到人工）。
+- **fail-closed 三铁律**：① `fail_closed=false` 拒绝加载（没有合法的 false 部署——
+  「关闸」只能以「策略包整体不可加载」的形式失败，不能以「宽松模式」的形式成功）；
+  ② 哈希失配拒载（篡改/损坏不可信）；③ 未知组合落 Tier C。加载期结构校验：三档
+  缺一拒载、非法正则拒载（坏正则绝不静默降级成「不匹配」）、超时/并发上限非正值
+  拒载、未知版本拒载。
+- 分流输入是两个稳定标量（tier int + category string）：guard 不能 import agent
+  （agent→guard 是既有依赖方向，反向即导入环），调用方（W2 的 server/tier_guard.go）
+  从 `agent.TierVerdict` 转换传入；类别字面量与 `agent.TierCategory` 的 String 值
+  一一对应，跨包穷举护栏测试登记进 W2（guard 包内做不了——导入环）。
+  `TierForVerdict(tier, cat, scopeIn)` 提供显式收紧口径（Tier2 未盖章 scope 落 B 不落
+  A——基础映射保持 TierFor 不隐性收紧，需要更紧口径的调用方显式选它）。
+- `config/policy.yaml` 模板（无 Tier 约束）：strict 档 denied_path_patterns 移植
+  internal/sodpolicy 锁定基线的破坏性/宿主敏感路径类别（第二道确认不是替代——基线
+  凌驾一切 allow 的语义不变；措辞按 yaml 独立书写，不逐字节复制 Tier-0 源码形状）；
+  `adjudicator_timeout_s` 三档恒 15（卡面钉死）；模板自校验哈希已回填，
+  `TestPolicyTemplateVerifies` 钉住模板漂移（失配报实算值，照抄回填即可）。
+- 正交分工声明（卡面硬要求）写进 policy.go 文件头与 yaml 头注释：db/engagement.go
+  （任务级授权档，SoD 合并闸出口消费）、db/run_profiles（执行档位 L1/L2/L3，engine.go
+  两挂点消费）、agent/tier_judge.go（动作分层 Tier1/2/3，本包只读消费）、本包（动作级
+  预签名边界）——四者正交，互不覆盖。原卡「EngagementPolicy」命名刻意改为 PolicyPack，
+  避开与 db/engagement.go 任务级授权档位的词汇冲突（卡面「不得互相覆盖」的最强分隔）。
+- 本提交零行为变化：policy.go 目前无消费方（W2 才接线 tier_guard.go）——revert 本提交
+  单文件即回 0.15.146 基线（回滚方案见 D-11-W0 影响分析 §8.2）。
+- 测试：`guard/policy_test.go` 六用例——Verify 双路径（匹配通过/改字段、垃圾值、缺
+  声明值三路篡改拒绝 + 规范哈希确定性）、TierFor 映射全表（W0 §5.1 十行逐条断言 +
+  13 个未知组合全落 C + 全组合穷举结果恒在 {A,B,C} + TierForVerdict 收紧口径）、
+  fail_closed=false 拒载（哈希自洽也拒）、结构校验边角（缺档/坏正则/零超时/未知版本/
+  文件缺失全拒载）、模板钉住（加载+哈希+三档齐全+timeout 恒 15+strict 并发 8+预签
+  出网为空）、host 归一化口径。guard 全包绿（go test ./guard/ -count=1）。
+- go.mod 零改动：yaml 解析用已在依赖树的 gopkg.in/yaml.v3 v3.0.1（原 // indirect，
+  直接 import 不动 go.mod/go.sum）。
+
 ## [0.15.146] - 2026-11-29
 
 ### D-07-W2：graphOverviewData 增量改造——快照命中直返/按桶重算/写回（读加速闭环）
