@@ -230,6 +230,7 @@ type Manager struct {
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	chainHop    *ChainHopper           // 攻击链续跳确定性派发器（D-08-W2；nil=未装配）
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -434,6 +435,13 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 	wireToolDenialRecorder(m.interceptor)
+	// D-08-W2（0.15.138）：攻击链续跳派发器装配 + validate_finding confirmed 的
+	// db 回调注入（一处覆盖三条 agent lane 的 verifier 工具）。人工分诊触发点
+	// 在分诊处理器单独接线（server.go）。回调只发信号，派发决策全在 ChainHopper。
+	m.chainHop = &ChainHopper{m: m}
+	pgdb.SetChainHopNotify(func(findingNodeID int64) {
+		m.chainHop.OnFindingConfirmedByNode(findingNodeID)
+	})
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {

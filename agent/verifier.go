@@ -1,9 +1,9 @@
 package agent
 
 import (
-	"fmt"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -114,6 +114,11 @@ func (t *ToolSet) validateFindingTool() actool.CoreTool {
 				ReworkTarget: a.OriginIntent,
 			}); err != nil {
 				return actool.Text("裁决被确定性层拒绝：" + err.Error()), nil
+			}
+			if verdict == FindingVerdictConfirmed {
+				// D-08-W2（0.15.138）：验证态 confirmed → 攻击链续跳信号（db 层
+				// nil 安全回调，未装配=no-op；派发决策与执行全在 server 侧）。
+				db.NotifyChainHop(a.FindingNodeID)
 			}
 			return actool.Text("verdict recorded: " + verdict), nil
 		})

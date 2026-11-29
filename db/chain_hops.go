@@ -1,7 +1,9 @@
 package db
 
 import (
+	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -99,4 +101,81 @@ WHERE e.exploration_id=$1 AND e.src_id=$2 AND e.rel=$3 AND n.kind=$4
 		return false, fmt.Errorf("chain hops: 去重查询: %w", err)
 	}
 	return ok, nil
+}
+
+// ---------- D-08-W2 派发器支撑面（不改 W1 访问语义；文件归属偏差已登记）----------
+
+// ChainHopFinding 是续跳派发所需的最小 finding 行投影。
+type ChainHopFinding struct {
+	ID          int64
+	TaskID      int64 // 0 = 无任务上下文（findings.task_id NULL）——派发跳过
+	NodeID      int64 // 0 = 无图节点（历史行）——派发跳过
+	VulnClass   string
+	Name        string
+	Summary     string
+	Severity    string
+	ImpactLevel int    // C-04 影响层级（0=未分档）
+	Status      string // findings.status（分诊状态机；与节点验证态平行，见下）
+}
+
+// ChainHopFindingByNode 按 finding 的图节点 id 读最小投影（多条取最新——
+// node_id 不是 findings 的唯一键）。查不到返回 nil（无错误）。
+func (d *DB) ChainHopFindingByNode(nodeID int64) (*ChainHopFinding, error) {
+	if d == nil {
+		return nil, fmt.Errorf("chain hops: db 为空")
+	}
+	f := &ChainHopFinding{}
+	var taskID, nodeIDCol sql.NullInt64
+	err := d.QueryRow(`SELECT id, task_id, node_id, COALESCE(vulnclass,''), COALESCE(name,''),
+COALESCE(summary,''), COALESCE(severity,''), COALESCE(impact_level,0), COALESCE(status,'pending')
+FROM findings WHERE node_id=$1 ORDER BY id DESC LIMIT 1`, nodeID).
+		Scan(&f.ID, &taskID, &nodeIDCol, &f.VulnClass, &f.Name, &f.Summary, &f.Severity, &f.ImpactLevel, &f.Status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("chain hops: 按 node 读 finding: %w", err)
+	}
+	f.TaskID = taskID.Int64
+	f.NodeID = nodeIDCol.Int64
+	return f, nil
+}
+
+// HopDepthOf 返回 finding 节点当前所处的续跳深度：产出它的链上意图（intent
+// --RelYields--> finding 节点，RecordFinding 写边）里 payload.hop.hop_depth 的
+// 最大值；非续跳产出（常规 planner/人工意图）返回 0——链的起点。
+func (s *ExplorationStore) HopDepthOf(findingNodeID int64) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, fmt.Errorf("chain hops: store 为空")
+	}
+	var depth sql.NullInt64
+	err := s.db.QueryRow(`SELECT max((n.payload->'hop'->>'hop_depth')::int)
+FROM exploration_edges e
+JOIN exploration_nodes n ON n.id=e.src_id AND n.exploration_id=e.exploration_id
+WHERE e.exploration_id=$1 AND e.dst_id=$2 AND e.rel=$3 AND n.kind=$4
+  AND n.payload->'hop' IS NOT NULL`,
+		s.expID, findingNodeID, RelYields, KindIntent).Scan(&depth)
+	if err != nil {
+		return 0, fmt.Errorf("chain hops: 读链深度: %w", err)
+	}
+	return int(depth.Int64), nil
+}
+
+// chainHopNotify 是 validate_finding（verifier lane）confirmed 裁决的宿主回调
+// （D-08-W2）：db 层只发信号，派发决策与执行全在 server 的 ChainHopper。包级
+// 变量 + Set/Notify 两个 nil 安全入口——与 db.SetToolTableFallback 同款手法
+// （宿主启动期注入一次，未装配 = 行为与从前完全一致）。
+var chainHopNotify func(findingNodeID int64)
+
+// SetChainHopNotify 装配续跳回调（server 启动期一次）。fn=nil 清除。
+func SetChainHopNotify(fn func(findingNodeID int64)) {
+	chainHopNotify = fn
+}
+
+// NotifyChainHop 通知「finding 节点已验证为 confirmed」（nil 回调 = no-op）。
+// 由 agent 侧 validate_finding 工具的成功路径调用。
+func NotifyChainHop(findingNodeID int64) {
+	if chainHopNotify != nil {
+		chainHopNotify(findingNodeID)
+	}
 }

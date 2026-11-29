@@ -28,6 +28,58 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.138] - 2026-11-29
+
+### 新增（D-08-W2：攻击链续跳确定性派发器接线——无 LLM，绝不执行动作）
+
+- 背景：finding 确认 high/critical 后不再等 planner「想起来」——按 D-08-W1
+  的映射表确定性派发下一跳意图（查表→去重→派意图→写血缘→Notify）。
+  派发器只建意图节点，续跳意图与其他意图一样走 claimNext 全链
+  （D-03 Gate/SoD/出网/Tier 判定），不因续跳身份获得任何执行特权。
+- 新文件 `server/chain_hop.go`：ChainHopper（per-Manager）。dispatch 逐跳四闸：
+  ① 严重度闸（severity 排序口径 critical>high>medium>low>info，种子
+  min_severity=high → medium 及以下不派发；未知严重度 fail-closed 不派发）；
+  ② 去重（db.HopDispatched：血缘边 + payload.hop.to_kind 两半证据）；③ 防环
+  （hop_depth ≥ max_hops 停；链深=产出该 finding 的链上意图 payload.hop
+  .hop_depth 最大值，db.HopDepthOf 经 RelYields 边追溯）；④ 层级推进
+  （target_impact_level=min(L+1,4)，L4 强制 payload["tier3_required"]=true
+  ——执行面据此强制人工）。优先级 critical→90/high→70；单条失败不阻塞其他
+  跳（⑥）；派发后 best-effort Notify+NotifyWorkers（⑦——任务不在内存=
+  停着的任务，意图已在 frontier，恢复后可领）。
+- **confirmed 触发点全量清单（卡面停止条件项——卡面假定路径与实况不符，按
+  「报告全量清单后接线」执行）**：
+  1. `validate_finding` 工具（agent/verifier.go）verdict=confirmed 成功路径
+     ——验证态状态机（节点 state pending→confirmed）。接线一行：db.NotifyChainHop
+     （db/chain_hops.go 的 nil 安全包级回调，未装配=行为与从前一致）。
+  2. 人工分诊处理器（server.go）SetFindingStatusWithNotify 设 confirmed
+     ——分诊状态机（findings.status）。接线一行。
+  卡面假定的「report_finding 写路径」**不是**触发点：出生态是 pending
+  （finding_traffic.go「出生态是 pending，不是 confirmed」——candidate 天然
+  不派发，安全要求自动满足）；「复测升 confirmed」路径**不存在**（E-05 未
+  实施，finding_retests.go 只判 fixed）；AddStandaloneFinding 无生产调用方
+  且出生态 pending。共两条真实触发点，无第三条（导入路径不存在）。
+- **两套 confirmed 状态机边界**：ValidateFinding 只写节点验证态、不动
+  findings.status；分诊只动 findings.status、不动节点态——平行状态机。派发
+  器的 confirmed 判定=触发点语义保证（两个入口只在各自 confirmed 转移时被
+  调用）；两套状态机的 confirmed 都是合法触发面（验证流水线通过 / 人工确认）。
+- 派发落点按任务行直接解析探索（不依赖任务在内存运行）；Notify 仅对在内存
+  任务 best-effort。词汇归一落实现（W1 登记方案）：chainHopCategory——小写
+  +去空白 → 精确词表 → 保守别名（含「xss」即 xss；「sql」+「注入」同现才归
+  sqli，避免命令注入/XXE 误归；认不出 → 空 = 不派发任何跳，fail-closed）。
+- 模板渲染：{asset}=漏洞名称（空退 vulnclass/摘要首段）、{param}=vulnclass，
+  追加源 finding 血缘行（worker 据此 list_findings 读上下文）；未识别占位符
+  原样保留（可读性优先于静默擦除）。
+- db/chain_hops.go 追加 W2 支撑面（不改 W1 访问语义；文件归属偏差登记）：
+  ChainHopFindingByNode / HopDepthOf / SetChainHopNotify+NotifyChainHop
+  （包级回调，与 db.SetToolTableFallback 同款手法）。
+- 测试：server/chain_hop_test.go 七用例——六种子映射全派发（kind/优先级/
+  层级/Tier3 标注逐项）、medium 不触发、三次派发仍 2 跳（去重）、血缘边
+  存在、链深 2 派发且 depth=3 / 链深 3 停止（防环）、L4 Tier3 标注与 L2
+  无标注、验证态回调全链（提出人自验被确定性层挡下不派发，异体复核 confirmed
+  派发）。
+- 验证：`-run TestChainHop -count=1` 与 `-race` 全绿；三包回归 db 148.7s /
+  agent 46.5s / server 355.7s 全绿；go vet/gofmt 干净。
+
 ## [0.15.137] - 2026-11-29
 
 ### 新增（D-08-W1：chain_hops 表 + 种子映射 + db 层）

@@ -3056,6 +3056,11 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		if !notified && from != *body.Status {
 			log.Printf("[notify] 状态变更事件未登记 finding=%d %s→%s（状态已更新）", id, from, *body.Status)
 		}
+		// D-08-W2（0.15.138）：人工分诊 confirmed → 攻击链续跳确定性派发
+		//（best-effort：candidate 分诊态不经此分支；派发失败不影响分诊响应）。
+		if *body.Status == db.FindingConfirmed {
+			s.m.chainHop.OnFindingConfirmed(id)
+		}
 	}
 	if body.Severity != nil {
 		if !db.ValidSeverity(*body.Severity) {
