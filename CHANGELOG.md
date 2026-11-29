@@ -5,6 +5,51 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.148] - 2026-11-29
+
+### D-11-W2：Tier A 确定性放行接线——三级守卫分流闸（流水线宿主 + 接线点一处）
+
+- `server/tier_guard.go`（新，流水线宿主）：**TierGuard 判定核**——agent.TierOf
+  （Tier-0 单文件只读消费）→ guard.TierFor（W1 映射表）→ A/B/C 分流。A 级确定性
+  直放（判定面全程纯函数，零 LLM、零人工）；B/C 在裁决面未装配（W3/W4 待落地）
+  前 fail-closed 拒绝，回执明示「平台管控·非目标防御」+「不是审批等待」。
+- **本闸是加法不是旁路**（安全核心）：blocked=false 只是本闸放行，工具调用随后
+  照常走 guard 短路表 → intercept DB 规则 → 判官 → SoD 合并闸 → netguard/
+  pathguard 全套既有防线——既有安全管道零绕开，A 级获得的审查只会多不会少。
+- **接线点一处**：engine.go runIntent 的 gateTool 闭包（既有「审批判定前的分流」
+  点）插入 tierGuardGateTool 一个判定步——guard 链与 SoD 链之前、runProfile 动作
+  闸之前。chat 链未接线（卡面「接线点一处」字面满足 + W0 影响分析 §8.1 R5 风险
+  规避：chat 工具面落 C 会打断对话，等 W3/W4 就绪后评估）。
+- **fail-closed 三路**：① 策略包加载失败/哈希校验失败 ⇒ 对**一切**动作（含 Tier A
+  只读）拒绝——策略篡改全拒的最严档，Tier B/C 也不放；② 确定性规则 panic ⇒
+  recover 后拒绝（纯函数没有超时面，失败面只有 panic 与未知组合，绝不把异常当
+  放行）；③ 未知组合由 TierFor 底座落 C。A 级直放前先过 strict 档
+  denied_path_patterns（raw + intercept.NormalizeToolInput 的 Audit#42 递归解码
+  双面匹配——\u 转义藏路径不漏），命中即否决直放。
+- **全链审计**（要求③）：allow 与 deny 同构留痕（TierGuardAudit：ts/task/tool/
+  verdict_tier/category/tier/decision/reason），走 AppendAuditEvent
+  （tier_guard.allow / tier_guard.deny），best-effort 写失败只记日志不阻断。
+- **灰度开关**：settings 键 `tier_guard_enabled`（默认关=闸整体透传，连策略包都
+  不装载，零行为变化；读失败不收紧）——与 run_profile_l2l3_enabled（0.15.143）
+  同一款纪律。策略包进程级单例懒装载（ARTEX_POLICY_PACK 环境变量可指路，缺省
+  config/policy.yaml），装载结果粘滞（失败态稳定 fail-closed，不重试掩盖），
+  装载失败留启动面可见日志。
+- 提议级声明沿用 agent 自身模式：IsStrategyProposalTool(key) 命中 ⇒ 以 Proposal
+  语义进判定器（judgeProposalWrite 内部仍对入参藏 state/owner 的「提议」
+  fail-closed 落 Tier3）；真正隔离保证在写面守卫照常执行。
+- 卡面差异说明：①「allowlist 的 scope 内 GET/HEAD/OPTIONS 自动放行」按 W0 §5.1
+  人工确认版映射执行——范围内出网（egress_in_scope）落 Tier B 不入 A，方法级
+  确定性判定留给 W3 裁决器输入准备；② max_active_probes 本卡不实施（无探测计数
+  载体，与 W3/W4 裁决面一起落，策略包字段已就位）；③ Tier A「直放」语义 = 本闸
+  显式背书 + 判定面零 LLM 零人工，下游 DB 规则 ask 等既有审批面原样保留（绕链
+  必须改 guard/（Tier-0 冻结）或 intercept/（卡面禁止），白名单内无可行旁路）。
+- 测试：`server/tier_guard_test.go` 五用例全绿——只读直放（五工具 A/allow 留痕 +
+  scope 内 finding/proposal 直放）、写转 B（Bash/MCP/web_search/prove_goal 落 B
+  拒绝 + 范围外 finding/文件写家族/扩权落 C 拒绝 + 回执框架断言）、策略篡改全拒
+  （loadErr/未装载/坏正则三态全拒含只读）、Audit#42 解码匹配（\u 转义藏路径否决
+  直放 + 无命中不收窄）、全链留痕（allow/deny 同构字段）。纯函数判定核直接注入，
+  不依赖数据库。
+
 ## [0.15.147] - 2026-11-29
 
 ### D-11-W1：预签名策略包——guard/policy.go（Tier-0 例外批，人工决策 #2 已批准）

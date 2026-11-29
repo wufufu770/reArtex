@@ -2499,6 +2499,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	hooks := steerHooks{
 		inner: WrapHookRunner(agent.NewLoopGuardRunner(t.Guard.Hooks(), agent.NewLoopGuard())),
 		gateTool: func(toolKey string, input []byte) (bool, string) {
+			// D-11-W2（0.15.148）：三级守卫分流闸——flag（tier_guard_enabled）关
+			// 恒透传（零行为变化）；A 级确定性直放（本闸是加法不是旁路，下游
+			// guard/SoD 全链照常），B/C 裁决面未装配前 fail-closed 拒绝。
+			// 判定核 tierGuardGateTool 定义在 server/tier_guard.go。
+			if b, msg := e.tierGuardGateTool(t, toolKey, input); b {
+				return b, msg
+			}
 			// inPolicy 恒 true：策略包（D-11）落地前执行层无覆盖判定源；deny
 			// 分支语义已在 runProfileGateTool 完整实现并测试钉死。
 			return e.runProfileGateTool(t, gateProf, toolKey, input, true)
