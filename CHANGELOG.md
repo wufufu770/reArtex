@@ -28,6 +28,45 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.136] - 2026-11-29
+
+### 新增（D-04-W4：Model Router 选择层——纯选择不接线，接线按卡面停止条件报告）
+
+- 背景：角色（planner/worker/judge/retester）→成员的选择层。本批交付选择
+  算法本体 `agent/model_router.go`（新文件），**未接线**——接线点核对触发
+  卡面停止条件，证据见下。
+- **停止条件触发报告（接线不做）**：现有 Provider 注入语义是
+  taskLLMRuntime.current() 的四级解析（agentBindingProvider 显式绑定 →
+  role_policy lane → 任务链 → 全局，server/task_llm.go:119）。任何 Router
+  接线都必须改这个函数的解析序与结构=「改 Provider 注入语义」，卡面明示
+  「停止报告——那是结构变更，需拆独立评审」。另外两条核对证据：
+  ① role_policy（P2 分层经济）已实现「角色→档位 + 按失败分类换员/重派」，
+  Router 并行接线会形成双选择权威（违反单一真相源）；② Router 选出的成员
+  若被直接执行（member.Prov）会绕开 Pool 的 health/凭据熔断/窗口过滤纪律
+  （order()）——绕开现有安全管道。三条证据已写入 model_router.go 文件头，
+  作为未来就位评审的输入。
+- 选择层语义（按卡面①-④逐条落地）：
+  ① bindings 显式绑定永不换（G-07 同款硬规则——失败记录不影响绑定角色；
+  绑定指向链外 profile 时 fail-closed 报错不顶默认）；
+  ② 无绑定候选=Pool.Members() 按现有顺序（现状读法：Pool 无 per-role 分段
+  结构，候选=全链现有顺序；「角色段」若引入属结构变更，归就位评审）；
+  ③ 上次失败按 WorkerFailure（D-04-W1 分类器输出）决定：RATE_LIMITED→同级
+  换员（先同 Rank 后顺延）、MODEL_ERROR 软失败→降一档（严格更低 Rank）、
+  其它可重试→顺延、不可重试→fail-closed；Clear 成功清账回基线；
+  ④ 无可用成员一律返回 ErrNoRouteMember（fail-closed），不静默顶默认。
+- **角色词汇错位如实登记**：卡面词表 planner/worker/judge/retester；代码库
+  既有 lane 词表是 planner/worker/mainagent/normalizer/auditor
+  （rolePolicyLanes）——judge/retester 现状无对应 lane，映射属于就位评审
+  决策项，本层不擅自定。
+- 执行边界钉死：Router 只做选择从不执行请求（不改 llmpool 内置 failover；
+  测试里成员 Prov 保持 nil——任何误执行会 nil-deref 暴露）。
+- 测试：agent/model_router_test.go 六用例——基线链头、绑定不换（含 429 不
+  换 + 链外绑定 fail-closed）、429 同级换员（含单成员 fail-closed）、模型
+  软失败逐级降档到底 fail-closed（含硬失败不换员）、TIMEOUT 顺延 + Clear
+  回基线、nil/空链 fail-closed。
+- 验证：`-run TestModelRouter -count=1` 与 `-race` 全绿；agent 全包 39.2s
+  `-count=1` 绿；go vet/gofmt 干净。
+
 ## [0.15.135] - 2026-11-29
 
 ### 新增（D-04-W3：worker_knowledge 结构化共享知识）
