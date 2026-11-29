@@ -514,6 +514,12 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureHealthSchema(); err != nil {
 			return fmt.Errorf("apply health schema: %w", err)
 		}
+		// D-03-W1（0.15.142）：运行档位表（claimNext/runIntent 的 Gate 裁决数据
+		// 落点，D-03-W2 接线）。漏接启动期会让第一次读档报 42P01。受限运行角色
+		// 建不了表，必须启动期建。幂等 DDL，见 db/schema_run_profile.sql。
+		if err := schemaDB.EnsureRunProfileSchema(); err != nil {
+			return fmt.Errorf("apply run profile schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。

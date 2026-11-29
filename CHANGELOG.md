@@ -28,6 +28,40 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.142] - 2026-11-29
+
+### 新增（D-03-W1：run_profiles 表 + Gate 真值表）
+
+- 背景：运行档位（人工监督 L1 / 半自动 L2 / 自主 L3）是派发与执行裁决的数据
+  落点。本批落表 + 纯函数 Gate；接线归 D-03-W2（本卡 engine.go 零改动）。
+- 新文件 `db/schema_run_profile.sql` + `db/run_profile.go`：
+  - 表：task_id UNIQUE（FK tasks ON DELETE CASCADE）、level CHECK 三值
+    （L1/L2/L3）、version 乐观锁、created_by/updated_by 恒人工身份、
+    budget_tokens/max_concurrency 硬上限列**先落库不接线**（D-13 消费，
+    0=未设）。独立表方案（tasks 无 run_profile 列——核对确认）。
+  - **Gate 真值表**（纯函数，卡面③）：L1={T1 allow, T2 allow, T3 escalate}
+    包内外同表；L2 同 L1（T3 升级落 D-12，未落地前=既有人工审批）；
+    L3={T3 escalate → !inPolicy deny → 其余 allow}（自主档只信包内、高风险层
+    一律升级）；未知档 deny；nil 档 deny；**TierUnknown(0)/非法 tier 值按
+    fail-closed 归 escalate**（与 tier_judge 的 TierUnknown 注释同口径）。
+    Gate 不重做任何安全判定——只消费 Tier 判定/范围校验/SoD 的结论按档位裁决。
+  - GetRunProfile（无记录 nil）/GetOrDefaultRunProfile（无记录 → L1 默认行
+    **fail-closed 到最严档，不是放行**，不落库）/UpsertRunProfile（人工变更
+    通道专用：首建 version=0 → INSERT；改档乐观锁 UPDATE，冲突
+    ErrRunProfileVersionConflict；非法档位白名单拒绝；缺操作者报错）。
+  - tier 输入取 agent.Tier 的 int 值（词表权威在 tier_judge.go；db 不反向
+    import、不重定义词表）。
+- **停止条件核对：不触发**——tier_judge 常量为 Tier1/2/3 + TierUnknown
+  （fail-closed 占位），无 Tier0；卡面假设成立，TierUnknown 映射已在 Gate
+  注释与测试钉死。
+- db.go 启动一行 EnsureRunProfileSchema（42P01 预防，0.15.128 教训同款）。
+- 测试：db/run_profile_test.go 四用例——真值表 18 格逐格钉死、fail-closed
+  边界（未知档/nil 档/TierUnknown/非法 tier）、GetOrDefault 默认 L1 不落库、
+  Upsert 乐观锁全流程（首建/改档 version 1→2/旧 version 冲突/并发首建冲突/
+  非法档位/缺操作者）。
+- 验证：`-run TestRunProfile -count=1` 与 `-race` 全绿；三包回归 db 146.6s /
+  agent 43.6s / server 344.3s 全绿；go vet/gofmt 干净。
+
 ## [0.15.141] - 2026-11-29
 
 ### 新增（D-09-W3：自愈恢复策略表 + 检查点续跑——热路径独占批）
