@@ -527,6 +527,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureGraphSnapshotSchema(); err != nil {
 			return fmt.Errorf("apply graph snapshot schema: %w", err)
 		}
+		// D-12-W1（0.15.150）：异常登记表（Exception Center 数据面，D-12-W2 接
+		// 触发点；五类白名单 kind CHECK + llm-proposal 初始 pending_review）。
+		// 漏接启动期会让第一次立案报 42P01。受限运行角色建不了表，必须启动期建。
+		// 幂等 DDL，见 db/schema_exceptions.sql。
+		if err := schemaDB.EnsureExceptionsSchema(); err != nil {
+			return fmt.Errorf("apply exceptions schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。

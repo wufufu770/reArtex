@@ -5,6 +5,40 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.150] - 2026-11-30
+
+### D-12-W1：异常登记表 + db 层——exceptions（五类白名单立案 / Resolve 落审计 / OpenByTask）
+
+- `db/schema_exceptions.sql`（新）+ `db/exceptions.go`（新）+ `db/db.go`（启动期
+  一行接线）：**Exception Center 数据面**。`exceptions` 表——task_id 引用
+  explorations(id) ON DELETE CASCADE（任务删除级联清账，与 graph_snapshots 同
+  款）；**kind 五值 CHECK**（env_failure/evidence_conflict/budget_exhausted/
+  goal_changed/cannot_judge_safely，与 db/exceptions.go 常量一一对应）；
+  **status 四值**（pending_review/open/resolved/dismissed）；payload JSONB；
+  resolution 三件套（resolution/resolved_by/resolved_at）；索引
+  (task_id, status)。
+- **五类之外不立案**：`RaiseException` 白名单是第一道——第六类返回显式错误，
+  不静默改写、不落库、不降级成日志；schema CHECK 是数据库兜底。payload 必须
+  合法 JSON（空按 {} 处理）；task_id/raised_by 必填（立案必须留来源）。
+- **llm-proposal 不得直接 open**：raised_by=llm-proposal（保留字面量）的立案
+  初始 status=pending_review，复核后才 open（复核接线在 D-01-W2）——防模型用
+  立案通道制造人工打扰；人工/确定性触发源直接 open。pending_review 不进
+  `OpenByTask` 角标口径（未复核不打扰人）。
+- **Resolve 落全字段 + 审计一条**：`ResolveException` 写 resolution 三件套并置
+  status=resolved（open 与 pending_review 均可处置），RETURNING kind/task_id
+  落审计链一条（AppendAuditEvent，action=exception.resolved，Actor=resolvedBy，
+  payload 带 exception_id/task_id/kind——审计计数按 payload 过滤）；不存在或
+  已终态 ⇒ 报错（处置不可重复）。立案本身不落审计（「审计一条」挂在处置）。
+- **本卡只做登记与状态机**：五类默认处置、超时自动处置、触发点接线全部在
+  D-12-W2（server/exception_center.go），本文件不重新发明权限、不做处置语义。
+- 分工与边界保留：D-11-W4 的 escalate 升级载体复用 cannot_judge_safely 类，
+  exception id 即 escalation_id。
+- 测试：`db/exceptions_test.go`（新）卡面五组——五类逐一立案（字段/payload
+  往返/open 口径）、第六类拒绝（含大小写/空白变体与参数面校验，不落库验证）、
+  llm-proposal 初始 pending_review 且不进 open、Resolve 落全字段 + 二次处置/
+  终态/缺 resolved_by 报错、处置审计恰好一条（按 exception_id 过滤）+ 立案
+  零审计；另含 schema 幂等与空切片口径。
+
 ## [0.15.149] - 2026-11-30
 
 ### D-11-W3：Tier B 隔离裁决器客户端——adjudicator.go（零工具、零执行上下文、全 fail-closed）
