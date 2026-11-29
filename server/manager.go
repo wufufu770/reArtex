@@ -342,6 +342,40 @@ func (m *Manager) SetConcurrency(enabled bool, limit int) error {
 	return m.pg.SetSetting(settingConcurrencyOn, strconv.FormatBool(enabled))
 }
 
+// ---------- 运行档位人工通道（D-03-W2，0.15.143）----------
+
+// SetTaskRunProfile 是人工改档通道（D-03-W3 API 的服务端入口）：读旧档（无记录
+// 按默认 L1 计）→ Upsert（乐观锁，ErrRunProfileVersionConflict 原样上抛）→
+// 变更审计恰一条（action=run_profile.changed，Actor 与 payload.updated_by 同为
+// 人工账号——Upsert 通道拒绝空 operator，两层同源）。
+//
+// 审计写失败不掩盖变更事实：档位已生效，错误原样上抛给调用方（W3 决定 HTTP
+// 语义），同时日志报警——特权变更的审计缺口必须可见，不得静默。
+func (m *Manager) SetTaskRunProfile(taskID int64, level string, expectedVersion int, operator string) (string, error) {
+	if m == nil || m.pg == nil {
+		return "", fmt.Errorf("run profile: manager 未就绪")
+	}
+	old, err := m.pg.GetOrDefaultRunProfile(taskID)
+	if err != nil {
+		return "", err
+	}
+	if err := m.pg.UpsertRunProfile(&pgdb.RunProfile{TaskID: taskID, Level: level}, expectedVersion, operator); err != nil {
+		return old.Level, err
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"task_id": taskID, "old_level": old.Level, "new_level": level, "updated_by": operator,
+	})
+	if _, err := m.pg.AppendAuditEvent(pgdb.AuditEvent{
+		Actor: operator, ToolName: "run_profile", Action: "run_profile.changed",
+		Reason:  fmt.Sprintf("运行档位 %s → %s", old.Level, level),
+		Payload: payload,
+	}); err != nil {
+		log.Printf("[run-profile] task %d 档位变更审计写入失败（变更已生效，请人工核对审计链）: %v", taskID, err)
+		return old.Level, fmt.Errorf("档位已变更但审计写入失败: %w", err)
+	}
+	return old.Level, nil
+}
+
 // Workers returns the configured concurrent work-agent count (default 3). Read
 // per-task at engine.Run, so a change applies to tasks started afterwards.
 func (m *Manager) Workers() int {

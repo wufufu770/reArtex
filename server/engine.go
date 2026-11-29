@@ -1194,6 +1194,11 @@ func (e *Engine) replayPendingSteers(t *Task, intentID int64) {
 type steerHooks struct {
 	inner harness.HookRunner
 	drain func() (string, bool)
+	// gateTool 是运行档位动作闸（D-03-W2，0.15.143）：每次工具调用先过档位裁决，
+	// deny 直接拒绝（guard 链从未见到该调用 ⇒ 审批卡片无从产生），escalate/allow
+	// 透传内层。nil = 旧构造点兼容（纯透传）。档位快照由 runIntent 组装闭包时
+	// 现读一次（无跨批缓存）。
+	gateTool func(toolKey string, input []byte) (block bool, msg string)
 	// drainFollowUp 是 0.15.16 排队档的消费口：Stop 钩子（run 自然收场边界）
 	// 取走并注入。nil = 不挂（旧构造点兼容）。
 	drainFollowUp func() (string, bool)
@@ -1244,6 +1249,15 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
 	if msg, ok := h.drain(); ok {
 		return true, steerDeliveryText(msg), nil
+	}
+	// D-03-W2（0.15.143）：运行档位动作闸（卡面挂点二 = runIntent 的 Tier3 动作
+	// 审批判定处的上游总入口）。deny 在 guard 链之前拒绝 ⇒ 审批卡片无从产生；
+	// escalate/allow 原样进内层（既有审批/SoD 语义不动——flag 关恒 L1，T3 恒
+	// escalate = 照旧审批，零行为变化）。纠偏注入保持在闸之前（既有快路径）。
+	if h.gateTool != nil {
+		if block, msg := h.gateTool(name, input); block {
+			return true, msg, nil
+		}
 	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
@@ -2479,8 +2493,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, agent.SodScopeAgentKey(iid), taskEmit)
 	// nudges 有意建在 model_error 重跑循环之外:空转续跑的上限是「这条意图」的总量，
 	// 重跑一轮不该把额度清零重来。
+	// D-03-W2（0.15.143）：动作闸的档位快照——每次意图执行现读一次（无跨批缓存；
+	// 档位变更对下一次执行即时生效）。flag 关恒 L1（闸对一切裁决透传）。
+	gateProf := e.effectiveRunProfile(t)
 	hooks := steerHooks{
 		inner: WrapHookRunner(agent.NewLoopGuardRunner(t.Guard.Hooks(), agent.NewLoopGuard())),
+		gateTool: func(toolKey string, input []byte) (bool, string) {
+			// inPolicy 恒 true：策略包（D-11）落地前执行层无覆盖判定源；deny
+			// 分支语义已在 runProfileGateTool 完整实现并测试钉死。
+			return e.runProfileGateTool(t, gateProf, toolKey, input, true)
+		},
 		drain: func() (string, bool) {
 			msg, ok := e.drainSteer(iid)
 			if ok {
@@ -2884,6 +2906,13 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 		if !e.intentBreakers.allows(in.ID) {
 			continue
 		}
+		// D-03-W2（0.15.143）：运行档位派发闸（卡面挂点一）——认领前按档位裁决。
+		// deny 跳过候选（不认领不记 outcomes）；escalate/allow 照常认领。flag 关
+		// 恒 L1 ⇒ 恒不 deny，行为与从前一致。inPolicy 恒 true：策略包（D-11）
+		// 落地前派发层无覆盖判定源，deny 分支暂无真实触发面。
+		if !e.runProfileAllowsClaim(t, in, true) {
+			continue
+		}
 		if e.claimIntent(t, in.ID, name) {
 			// D-01-W2（0.15.131）：认领成功（CAS 唯一胜者）→ intent_claimed 事件。
 			// PLANNING/PAUSED/VERIFYING→EXECUTING；EXECUTING 中再认领是 noop。
@@ -2945,6 +2974,135 @@ func (e *Engine) kindCapAllowsClaim(t *Task, in *db.Node, caps map[string]int) b
 		return true
 	}
 	return running < capN
+}
+
+// ---------- 运行档位 Gate 接线（D-03-W2，0.15.143）----------
+//
+// 卡面两处挂点：claimNext 认领前（派发闸 runProfileAllowsClaim）、runIntent 的
+// Tier3 动作审批判定处（动作闸 = steerHooks.PreToolUse——guard 链（审批/SoD）
+// 的总入口，在 runIntent 组装时接上）。纪律：
+//   - flag 关（run_profile_l2l3_enabled，默认）恒按 L1 裁决：L1 表 = {T1/T2
+//     allow, T3 escalate}，两闸对 escalate/allow 都放行 ⇒ 行为与从前一致（本卡
+//     零行为变化，只立裁决骨架）；档位行即使落了 L2/L3 也不提前生效。
+//   - 读档每任务现读、无跨批缓存：派发闸每认领批一次；动作闸每次意图执行组装
+//     闭包时一次（档位变更对下一条意图/下一次执行即时生效）。读取失败按 L1
+//     （= 现行为，不是放行——fail-closed 口径）。
+//   - Gate 只消费既有结论，不重做任何安全判定：Tier 输入来自 payload 的
+//     tier3_required 标注（派发闸）或 agent.TierOf 的判定（动作闸，判定语义
+//     零改动）；inPolicy（策略包覆盖）的判定源随 D-11 落地，W2 两闸接线恒传
+//     true ⇒ deny 分支已完整实现（拒绝 + 审计 + 不产生审批卡片）但暂无真实
+//     触发面，测试以直调方式钉死其语义。
+
+// RunProfileL2L3SettingKey 是 L2/L3 自动能力的 feature flag（settings 键）。
+// 只认 "true"；缺省/其余值/读取失败都按关（fail-closed 到现行为——开关读不出
+// 来时绝不能偷偷开启 L2/L3 自动能力）。
+const RunProfileL2L3SettingKey = "run_profile_l2l3_enabled"
+
+// runProfileL2L3Enabled 读 feature flag。
+func (e *Engine) runProfileL2L3Enabled() bool {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return false
+	}
+	v, ok, err := e.m.pg.GetSetting(RunProfileL2L3SettingKey)
+	if err != nil || !ok {
+		return false
+	}
+	return strings.TrimSpace(v) == "true"
+}
+
+// effectiveRunProfile 读档 helper（卡面①）。flag 关 → 静态 L1 行（不查档位表：
+// L2/L3 行为未启用时档位行不参与裁决，热路径省一次查询）；flag 开 → 每任务现读
+// GetOrDefault（无记录 = L1 默认档，最严而非放行）。
+func (e *Engine) effectiveRunProfile(t *Task) *db.RunProfile {
+	l1 := &db.RunProfile{Level: db.RunProfileL1}
+	if e == nil || e.m == nil || e.m.pg == nil || t == nil || !e.runProfileL2L3Enabled() {
+		return l1
+	}
+	tid, ok := e.taskNumericID(t)
+	if !ok {
+		return l1
+	}
+	p, err := e.m.pg.GetOrDefaultRunProfile(tid)
+	if err != nil || p == nil {
+		log.Printf("[run-profile] task %s 读档失败（按 L1 裁决）: %v", t.ID, err)
+		return l1
+	}
+	return p
+}
+
+// intentGateTier 是派发闸的 Tier 输入：意图层唯一既有的分层标注是链跳 L4 的
+// tier3_required（0.15.138，chain_hop.go——「执行面（D-03 Gate）据此强制人工」
+// 的约定即本卡兑现）。无标注的普通意图按 Tier1 参与派发裁决：派发层不重做
+// Tier 判定（权威在 agent/tier_judge.go，执行层逐动作生效），Gate 只消费结论。
+func intentGateTier(in *db.Node) int {
+	if in == nil || len(in.Payload) == 0 {
+		return 1
+	}
+	var p struct {
+		Tier3Required bool `json:"tier3_required"`
+	}
+	if err := json.Unmarshal(in.Payload, &p); err != nil || !p.Tier3Required {
+		return 1
+	}
+	return 3
+}
+
+// runProfileAllowsClaim 派发闸（挂点一，claimNext 认领批内、claimIntent 之前）。
+// deny = 跳过该候选（frontier 保留、不认领、不记 outcomes——与熔断闸同款跳过
+// 语义）并记审计（best-effort，写失败留日志不阻断派发）；escalate/allow 照常
+// 认领——escalate 的既有人工审批在执行层逐动作发生，派发层不代管。inPolicy 由
+// 调用方传入，claimNext 接线恒 true（策略包覆盖判定源随 D-11 落地）。
+func (e *Engine) runProfileAllowsClaim(t *Task, in *db.Node, inPolicy bool) bool {
+	prof := e.effectiveRunProfile(t)
+	if d := prof.Gate(intentGateTier(in), inPolicy); d == db.GateDeny {
+		detail := fmt.Sprintf("意图 #%d 被运行档位 %s deny（策略包外，派发跳过，不产生审批卡片）", in.ID, prof.Level)
+		log.Printf("[run-profile] task %s %s", t.ID, detail)
+		e.auditRunProfileDeny(t, prof.Level, "dispatch", detail)
+		return false
+	}
+	return true
+}
+
+// runProfileGateTool 动作闸（挂点二）：一次工具调用的档位裁决。deny → block +
+// 审计（guard 链从未见到该调用 ⇒ 审批卡片无从产生——卡面「deny 不产生审批
+// 卡片」）；escalate/allow → 放行进 guard 链（既有审批/SoD 语义零改动——flag
+// 关时 T3 恒 escalate = 照旧走既有审批）。inPolicy 由调用方传入，runIntent 接线
+// 恒 true（同上，判定源随 D-11）。
+func (e *Engine) runProfileGateTool(t *Task, prof *db.RunProfile, toolKey string, input []byte, inPolicy bool) (bool, string) {
+	if prof == nil {
+		return false, ""
+	}
+	v := agent.TierOf(toolKey, input)
+	if d := prof.Gate(int(v.Tier), inPolicy); d == db.GateDeny {
+		detail := fmt.Sprintf("工具 %s（%s）被运行档位 %s deny（策略包外，不产生审批卡片）", toolKey, v.Tier.String(), prof.Level)
+		log.Printf("[run-profile] task %s %s", t.ID, detail)
+		e.auditRunProfileDeny(t, prof.Level, "action", detail)
+		return true, runProfileDenyMessage(toolKey, prof.Level)
+	}
+	return false, ""
+}
+
+// runProfileDenyMessage 是动作闸 deny 的工具回执文案（harness 以 isErr 工具结果
+// 回给模型）。明示这是终局拒绝不是审批等待——防止模型把 deny 当成「再试一次就
+// 能过审批」而反复重试同一越界动作。
+func runProfileDenyMessage(toolKey, level string) string {
+	return fmt.Sprintf("运行档位 %s 已直接拒绝该动作（%s 越出策略包范围）。这不是审批等待、不会产生审批卡片，请停止该方向的后续尝试。", level, toolKey)
+}
+
+// auditRunProfileDeny 记一次 deny（best-effort：审计写失败不阻断派发/执行，
+// 但必须留日志——卡面安全要求「audit 链写失败不阻断派发但必须留日志」）。
+func (e *Engine) auditRunProfileDeny(t *Task, level, source, detail string) {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return
+	}
+	tid, _ := e.taskNumericID(t)
+	payload, _ := json.Marshal(map[string]any{"task_id": t.ID, "task_numeric_id": tid, "level": level, "source": source})
+	if _, err := e.m.pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "system", ToolName: "run_profile", Action: "run_profile.deny",
+		Reason: detail, Payload: payload,
+	}); err != nil {
+		log.Printf("[run-profile] task %s deny 审计写入失败: %v", t.ID, err)
+	}
 }
 
 // ---------- worker 能力注册与匹配（D-04-W2，0.15.134）----------

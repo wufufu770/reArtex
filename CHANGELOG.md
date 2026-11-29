@@ -5,6 +5,37 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.143] - 2026-11-29
+
+### D-03-W2：运行档位 Gate 接线——claimNext/runIntent 两处挂点，L2/L3 flag 默认关（零行为变化）
+
+- 派发与执行路径读档裁决（D-03-W2 原子卡）：`server/engine.go` 新增运行档位段——
+  读档 helper `effectiveRunProfile`（每任务现读、无跨批缓存，flag 关恒 L1、读取
+  失败按 L1=fail-closed 到现行为）+ 两处挂点：**派发闸** `runProfileAllowsClaim`
+  （claimNext 认领批内、熔断闸之后，deny 跳过候选不认领）与**动作闸**
+  `runProfileGateTool`（`steerHooks.PreToolUse`——guard 链（审批/SoD）的总入口，
+  deny 在 guard 之前拒绝 ⇒ 审批卡片无从产生；escalate/allow 原样透传）。
+- 行为纪律：feature flag `run_profile_l2l3_enabled`（settings 键）默认关——关时
+  恒按 L1 裁决（{T1/T2 allow, T3 escalate}），两闸对 escalate/allow 都放行，行为
+  与从前一致（本卡零行为变化，只立裁决骨架）；档位行即使落了 L2/L3 也不提前生效。
+  Tier 输入只消费既有结论（派发闸读 payload 顶层 `tier3_required` 标注——0.15.138
+  链跳 L4「执行面据此强制人工」的约定即此兑现；动作闸用 `agent.TierOf`，判定语义
+  零改动）。inPolicy（策略包覆盖）判定源随 D-11 落地，两闸接线恒传 true——L3 的
+  `!inPolicy deny` 分支已完整实现（拒绝 + `run_profile.deny` 审计 + 无卡片）但暂无
+  真实触发面，测试以直调钉死语义。
+- 人工改档通道：`Manager.SetTaskRunProfile`（D-03-W3 API 的服务端入口）——读旧档
+  （无记录按默认 L1 计）→ 乐观锁 Upsert → 变更审计恰一条（action=`run_profile.changed`，
+  Actor/payload.updated_by 同为人工账号）；审计写失败不掩盖变更事实（错误上抛 +
+  日志报警，不得静默）。
+- 安全要求落实：agent/ 包 grep 测试钉死零运行档位引用（`TestAgentNoRunProfileWrites`，
+  含测试文件全扫——模型侧既读不到也写不着档位）。
+- 测试：`server/run_profile_gate_test.go` 四用例（L1 行为不变快照——档位行落 L3 但
+  flag 关时派发闸照常认领普通/tier3 标注意图、动作闸对 T1/T3 全透传；flag 开 + L3——
+  包内 T1 自动、T3 仍 escalate、包外 T1 deny 无审批卡片 + deny 审计恰一条、派发闸
+  包外 deny/包内 allow/T3 恒 escalate 直调钉死；改档审计恰一条 + payload
+  old/new/updated_by 齐全 + 版本冲突不写审计；agent 隔离 grep）全过（-race）。
+  三包回归绿。
+
 ## [0.15.125] - 2026-11-28
 
 ### 收尾（C-02：复测派发按 RetestScope 的服务端权威接线）
