@@ -155,6 +155,7 @@ func (sc *Scheduler) step() {
 	sc.dispatchStrategyCurator()
 	sc.sweepStaleReviews()
 	sc.sweepExpiredLeases() // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
+	sc.runHealthProbes()    // D-09-W2（0.15.140）：四类健康探针（60s 节流，见 healthcheck.go）
 	sc.maybeCVEMatch()
 	sc.maybeMonitorPoll() // B-09F：Monitor 增量轮询（节流水位+轮次互斥，形态同 maybeCVEMatch；实现与状态全在 monitor_poller.go）
 	// Amber curator 观察模式（0.15.40，批次 J2）：每小时水位闸内扫隔离区产

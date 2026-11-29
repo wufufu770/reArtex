@@ -28,6 +28,42 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.140] - 2026-11-29
+
+### 新增（D-09-W2：四类健康探针 + health_status 表）
+
+- 背景：worker 池/LLM 链/DB/出网四面的健康状态没有统一观测面。本批交付
+  四探针（scheduler 每 60s 节流跑一轮），结果写 health_status 表供 D-10
+  控制中心读；探针失败不杀任务。
+- 新文件 `db/schema_health.sql` + `db/health_status.go` + `server/healthcheck.go`：
+  - 表 probe 主键 = 每探针一行最新结果（UPSERT 覆盖）；LatestHealthStatus
+    全表读即「最近一条」查询接口（供 D-10）。
+  - 四探针（各自独立失败，单探针 panic 也被 recover 隔离——卡面①）：
+    1. db：SELECT 1 读延时 + 一次轻量写延时（调度状态 KV 的 UPSERT——真实写）；
+    2. worker_pool：租约过期数（db.ExpiredLeases，D-05）——>0 = worker 失员
+       残留（回收器已回 open，任务不受损但池子曾失员）→ fail；
+    3. llm：复用 llmpool health Registry（s.llmHealth，进程级共享，卡面核对
+       确认可读——Snapshot/IsOpen）——非排除成员全部熔断 = fail；未配置 LLM
+       视为正常（探针不因「没用上」告警）；
+    4. egress：**只读回归探针**（卡面②）——读范围判定入口对未归属任务
+       （task 0）的允许集，断言为空（TrafficScopeHosts 对 taskID<=0 返回平台
+       范围默认空集 ⇒「未归属拒绝」基线成立）；非空 = 基线漂移需人工核查。
+       绝不改策略、绝不发流量（卡面安全要求）。
+- scheduler 一行接线（step 内，形态同 sweepExpiredLeases 的水位节流）；
+  db.go 启动一行 EnsureHealthSchema（42P01 预防 + 受限角色 DDL 纪律）。
+- **Supervisor 推送缺口（如实登记，与 D-05 lease_expired 同款先例）**：
+  eventTarget 词表无 health 类——发出必然被「未知事件」拒收成哑事件
+  （sweepExpiredLeases 的 D-01-W2 注释确立过这条纪律：不发出哑事件）。本批
+  结果面由 health_status 表承载 + 失败探针逐条记日志（非静默）；Supervisor
+  事件词表扩展（health + lease_expired 一并）归 D-01-W3 统一小卡。停止条件
+  「llm 健康信号不可读时降级」不触发——信号可读（Snapshot/IsOpen）。
+- 测试：server/healthcheck_test.go 四用例——健康库四探针全过 + 落表断言
+  （4 行、每探针一行、带时间戳）、故障库四探针独立失败（无 panic、各有
+  detail）、探针失败不杀任务（任务状态不变 + 探索图不变）、60s 水位节流
+  （同窗口第二轮时间戳不推进）。
+- 验证：`-run TestHealthProbe -count=1` 与 `-race` 全绿；三包回归 db 145.2s /
+  agent 45.4s / server 339.9s 全绿；go vet 干净。
+
 ## [0.15.139] - 2026-11-29
 
 ### 新增（D-09-W1：通用三态熔断器 + 意图派发熔断）
