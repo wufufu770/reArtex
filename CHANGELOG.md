@@ -28,6 +28,47 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.134] - 2026-11-29
+
+### 新增（D-04-W2：worker 能力注册表 + claimNext 能力匹配）
+
+- 背景：认领路径此前对全部 worker 一视同仁——recon-only 与 exploit-only 的
+  worker 会互相抢对方的意图。本批交付能力注册（静态声明，非模型自报）与
+  claimNext 的能力匹配闸。
+- 新文件 `db/schema_worker_capabilities.sql` + `db/worker_capabilities.go`：
+  注册表（幂等 upsert / 读回 / 单 worker 清理 / 按任务清场 / 防饿死反查
+  五个访问面）。词表基座是 intent_kind 的规范四词——注册入口过
+  NormalizeIntentKind 归一（大写/自由文本别名归一去重；拼错词降级为只认
+  general，不静默变全放行）。
+- **键设计口径偏差（如实登记）**：卡面写作 (worker_name, capability)，实作
+  PRIMARY KEY (task_id, worker_name, capability)。原因：worker 名在认领路径
+  按任务重编（engine.Run 每个任务都从 work#1 重新编号），群组路径还拿名字
+  与分发者键 auto 比较——全局按名字存取会跨任务串注册、退出清理误删并行
+  任务的行，这正是卡面停止条件点名的「群组重名」面。按任务作用域后
+  (task_id, worker_name) 复合键内名字可靠，停止条件不触发；匹配、防饿死、
+  清理三个口径全部收在同一任务的行集合内。
+- engine 接线（三处，均在既有结构上做增量）：
+  1. `WorkerCapabilitySource` 注入点（静态清单，宿主装配/测试注入；nil =
+     零 DB 写入，行为与从前完全一致——默认装配不带能力源，生产零变化）；
+  2. workerLoop 入口注册 + 退出删行（防僵尸）；engine.Run 启动期按任务
+     清场一次（重启后 worker 编号/清单可能变化，残留行会让防饿死反查把
+     能力错记为「有人能做」而饿死真实意图）；注册先于本 goroutine 的任何
+     认领尝试（同 goroutine 串行保证）；
+  3. claimNext 在 kindCap 闸之后加 `capabilityAllowsClaim`：意图
+     payload.kind ∈ 能力集才 CAS；无注册 = 全放行（兼容）；认领者不具备且
+     全任务没有任何注册 worker 具备 → 放行（防饿死，卡面明示）。反查读
+     失败 fail-open 放行（与 kindCap 同口径：能力门治理倾斜，不制造新
+     故障面）。匹配失败只跳过候选，不记 outcomes（观测面不污染）。
+- db/db.go 启动期一行：EnsureWorkerCapabilitiesSchema（漏接会让第一次读
+  注册报 42P01，与 0.15.128 Plan DAG 教训同款预防）。
+- 测试：server/worker_capability_test.go 五用例——recon/exploit 双 worker
+  互不越界 + 意图总数不变、无注册全放行且零注册行、全不匹配防饿死、词表
+  归一基座、退出清理。确定性设计：意图在全员注册可见后才创建（启动窗口
+  「尚无人注册」会让防饿死口径提前放行——生产语义正确，测试测的是注册
+  齐备后的门控）。
+- 验证：目标测试 `-count=1` 与 `-race` 全绿；三包回归 db 150.2s / agent
+  47.2s / server 359.8s 全绿。
+
 ## [0.15.133] - 2026-11-29
 
 ### 新增（D-04-W1：标准错误分类器——七类失败码 + 恢复策略令牌）

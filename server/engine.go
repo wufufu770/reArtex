@@ -295,6 +295,14 @@ type Engine struct {
 	// GroupDispatcherClaimable 判定当前 worker 是否应把这次认领让给 auto（分发者）。
 	// 返回 true = 让位（本次不认领）；false = 正常参与。
 	GroupDispatcherClaimable func(taskID int64, worker string) bool
+
+	// WorkerCapabilitySource 是 worker 静态能力清单的注入点（D-04-W2，0.15.134）：
+	// 返回该 worker 在该任务上声明的能力词（规范四词 recon/exploit/verify/general，
+	// 词表基座是 db.NormalizeIntentKind，注册入口会归一）。nil = 全部 worker 不注册
+	// ——claimNext 无注册全放行，行为与从前完全一致（默认零变化）。能力是宿主
+	// 装配的静态声明，不是模型可写面；清单按任务注入（worker 名跨任务重编，
+	// 注册表按任务作用域，见 db/schema_worker_capabilities.sql 键设计说明）。
+	WorkerCapabilitySource func(t *Task, workerName string) []string
 }
 
 type taskRuntime struct {
@@ -2010,6 +2018,13 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	rt := e.registerTaskRoutines(ctx, t.ID, 1+workers)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
+	// D-04-W2（0.15.134）：能力注册表按任务清场——重启后 worker 编号/静态清单
+	// 可能与上一轮不同，上一轮残留行会让防饿死反查把能力错记为「有人能做」
+	// （真实可领的意图反而被饿死）。清场后由各 workerLoop 入口重新注册。
+	// 仅在配置了能力源时发生：nil = 零 DB 写入，行为与从前一致。
+	if e.WorkerCapabilitySource != nil {
+		e.resetWorkerCapabilities(t)
+	}
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	for i := 0; i < workers; i++ {
 		name := fmt.Sprintf("work#%d", i+1)
@@ -2252,6 +2267,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 }
 
 func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
+	// D-04-W2（0.15.134）：能力注册——workerLoop 入口先注册静态能力再进认领
+	// 循环（本 goroutine 串行，注册必然先于本 worker 的任何一次认领尝试）；
+	// 退出时删自己的行，防僵尸能力。未配置能力源 / 无 PG / 任务 id 非数字时
+	// 均为 no-op（worker 未注册 → 认领侧全放行，旧行为）。
+	e.registerWorkerCapabilities(t, name)
+	defer e.releaseWorkerCapabilities(t, name)
 	// D-06（0.15.132）：空闲兜底间隔——默认 30s，测试可注入（<=0 → 默认）。
 	// 兜底只防「广播丢失」一类故障，不是主路径：广播（NotifyWorkers）覆盖
 	// 新意图入列/意图结算/租约回收/任务恢复等全部 frontier 变化。
@@ -2827,9 +2848,16 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 	// （认领频率低，不值得缓存）；计数与认领非同一事务 ⇒ 极端并发下可能瞬时超
 	// 一两个，这是快路径口径（与群组上限的快路径同一取舍，权威CAS认领不变）。
 	kindCaps := e.dispatchKindCaps()
+	// D-04-W2（0.15.134）：能力注册快照——本 worker 的注册能力集（未注册 =
+	// nil = 全放行）。每认领批读一次（认领频率低）；读失败按未注册放行，
+	// 与 kindCap 的 fail-open 同口径。
+	capSet := e.workerCapabilitySet(t, name)
 	fr, _ := t.Store.Frontier(20)
 	for _, in := range fr {
 		if !e.kindCapAllowsClaim(t, in, kindCaps) {
+			continue
+		}
+		if !e.capabilityAllowsClaim(t, capSet, in) {
 			continue
 		}
 		if e.claimIntent(t, in.ID, name) {
@@ -2893,6 +2921,117 @@ func (e *Engine) kindCapAllowsClaim(t *Task, in *db.Node, caps map[string]int) b
 		return true
 	}
 	return running < capN
+}
+
+// ---------- worker 能力注册与匹配（D-04-W2，0.15.134）----------
+//
+// 三条口径（卡面明示）：
+//  1. worker 无能力注册 = 全放行（旧行为，兼容）；
+//  2. 注册后：意图 payload.kind ∈ worker 能力集才 CAS（在 kindCap 闸之后）；
+//  3. 全 worker 不匹配 → 谁都能领（防饿死）：认领者不具备且全任务没有任何
+//     注册 worker 具备该能力时放行。
+// 观测面纪律：匹配失败只是跳过候选，不记 outcomes（不污染观测）。
+
+// workerCapabilitySet 读本 worker 在本任务的注册能力集。未配置能力源 / 无 PG /
+// 任务 id 非数字 / 读失败 → nil（未注册，全放行——读失败不收紧派发）。
+func (e *Engine) workerCapabilitySet(t *Task, name string) map[string]bool {
+	if e == nil || e.m == nil || e.m.pg == nil || e.WorkerCapabilitySource == nil {
+		return nil
+	}
+	tid, ok := e.taskNumericID(t)
+	if !ok {
+		return nil
+	}
+	caps, err := e.m.pg.WorkerCapabilities(tid, name)
+	if err != nil {
+		log.Printf("[engine] task %s worker %s 能力注册读取失败（按未注册放行）: %v", t.ID, name, err)
+		return nil
+	}
+	if len(caps) == 0 {
+		return nil // 未注册（含注册空清单）→ 全放行，旧行为
+	}
+	set := make(map[string]bool, len(caps))
+	for _, c := range caps {
+		set[c] = true
+	}
+	return set
+}
+
+// capabilityAllowsClaim 报告本 worker 能不能认领候选意图（能力匹配闸）。
+// capSet==nil（未注册）恒放行；注册后意图 kind ∈ 能力集才放行；不在能力集时
+// 反查全任务是否还有任何注册 worker 具备该能力——没有任何 worker 具备 ⇒ 放行
+// （防饿死，卡面明示）。反查读失败 fail-open 放行并记日志：能力门是治理
+// 倾斜的手段，不制造新故障面（与 kindCapAllowsClaim 同一口径）。
+func (e *Engine) capabilityAllowsClaim(t *Task, capSet map[string]bool, in *db.Node) bool {
+	if len(capSet) == 0 || in == nil {
+		return true
+	}
+	kind := db.IntentKindFromPayload(in.Payload) // 与 kindCap 同一归一入口
+	if capSet[kind] {
+		return true
+	}
+	tid, ok := e.taskNumericID(t)
+	if !ok {
+		return true
+	}
+	any, err := e.m.pg.TaskHasWorkerCapability(tid, kind)
+	if err != nil {
+		log.Printf("[engine] task %s 意图 #%d 的能力反查失败（放行防饿死口径维持）: %v",
+			t.ID, in.ID, err)
+		return true
+	}
+	return !any // 全任务没人具备 ⇒ 放行；有人具备（不是我）⇒ 跳过
+}
+
+// registerWorkerCapabilities 把 worker 的静态能力清单幂等写入注册表。
+// workerLoop 入口调用（注册先于本 goroutine 的任何认领）。任何前置不满足
+// （未配置能力源/无 PG/任务 id 非数字）都是 no-op；写入失败只记日志——
+// 注册失败的 worker 视为未注册（全放行），不能因能力注册失败而停摆认领。
+func (e *Engine) registerWorkerCapabilities(t *Task, name string) {
+	if e == nil || e.m == nil || e.m.pg == nil || e.WorkerCapabilitySource == nil {
+		return
+	}
+	tid, ok := e.taskNumericID(t)
+	if !ok {
+		return
+	}
+	caps := e.WorkerCapabilitySource(t, name)
+	if err := e.m.pg.RegisterWorkerCapabilities(tid, name, caps); err != nil {
+		log.Printf("[engine] task %s worker %s 能力注册失败（按未注册全放行）: %v", t.ID, name, err)
+	}
+}
+
+// releaseWorkerCapabilities 删除本 worker 的注册行（workerLoop 退出时防僵尸）。
+// 与注册同样的 best-effort 口径：清理失败只记日志，下一次 engine.Run 的按任务
+// 清场（resetWorkerCapabilities）兜底。
+func (e *Engine) releaseWorkerCapabilities(t *Task, name string) {
+	if e == nil || e.m == nil || e.m.pg == nil || e.WorkerCapabilitySource == nil {
+		return
+	}
+	tid, ok := e.taskNumericID(t)
+	if !ok {
+		return
+	}
+	if err := e.m.pg.DeleteWorkerCapabilities(tid, name); err != nil {
+		log.Printf("[engine] task %s worker %s 能力注册清理失败: %v", t.ID, name, err)
+	}
+}
+
+// resetWorkerCapabilities 清掉本任务的全部注册行（engine.Run 启动期调用）。
+// 重启后 worker 编号与静态清单都可能变化：残留行会让防饿死反查把能力错记为
+// 「有人能做」，饿死真实可领的意图——清场是权威口径，各 worker 入口注册随后
+// 重建。失败只记日志（注册侧 upsert 幂等，极端残留由下一轮清场兜底）。
+func (e *Engine) resetWorkerCapabilities(t *Task) {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return
+	}
+	tid, ok := e.taskNumericID(t)
+	if !ok {
+		return
+	}
+	if err := e.m.pg.DeleteTaskWorkerCapabilities(tid); err != nil {
+		log.Printf("[engine] task %s 能力注册清场失败: %v", t.ID, err)
+	}
 }
 
 // dispatcherMayClaim 判定当前 worker 这次能不能参与认领。

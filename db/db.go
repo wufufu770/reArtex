@@ -487,6 +487,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsurePlanDagSchema(); err != nil {
 			return fmt.Errorf("apply plan dag schema: %w", err)
 		}
+		// D-04-W2（0.15.134）：worker 能力注册表（claimNext 能力匹配的数据落点）。
+		// 认领路径按 (task_id, worker_name) 读注册——漏接启动期会让第一次读注册
+		// 直接报 42P01（表不存在），与 Plan DAG 同款教训。幂等 DDL，见
+		// db/schema_worker_capabilities.sql。
+		if err := schemaDB.EnsureWorkerCapabilitiesSchema(); err != nil {
+			return fmt.Errorf("apply worker capabilities schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。
