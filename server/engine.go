@@ -2415,6 +2415,11 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
 	hasChatMessage := message != ""
+	// D-09-W3（0.15.141）：检查点续跑注入（claim 后、agent run 前）——可重试
+	// 失败后重新认领时，把检查点里的「已完成步骤」就地追加进 intent payload
+	//（内存态；worker 渲染整个 payload 原文），第 1 步不重做。无检查点/无已完成
+	// 步骤均 no-op，prompt 形状不变。
+	e.injectSelfHealResume(t, intent)
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
@@ -2697,6 +2702,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			// D-09-W1（0.15.139）：意图派发熔断记账——done=成功清零；可重试类
 			// 失败计数，达阈值熔断打开（审计必落，绝不静默）。
 			e.recordIntentBreaker(t, intent.ID, state, reason, err)
+			// D-09-W3（0.15.141）：自愈恢复——可重试类失败按策略表 requeue/
+			// 停止/标注（消费 D-04-W1 分类；预算=plan_nodes.max_retries）。
+			e.selfHealOnSettlement(t, intent, state, reason, err)
 		}
 	}
 	// C4 停滞闸记账：按写回量更新停滞状态（0 写回递增 / 有效写回清零）。

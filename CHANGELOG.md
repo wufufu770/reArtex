@@ -28,6 +28,50 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.141] - 2026-11-29
+
+### 新增（D-09-W3：自愈恢复策略表 + 检查点续跑——热路径独占批）
+
+- 背景：可重试类失败（限流/软模型错误/超时）此前一律落终态，重新认领后从头
+  重跑——第 1 步做了的又做一遍。本批补两个半边：结算侧恢复策略 + 认领侧
+  检查点注入。
+- 新文件 `server/selfheal.go`：
+  - **恢复策略表**（selfHealPolicy，消费 D-04-W1 的 WorkerFailure——不造第二套
+    分类）：RATE_LIMITED→换模型重试**不计 retries**（卡面明示）；TIMEOUT→
+    检查点重试（计）；MODEL_ERROR 软失败→降档重试（计）/硬失败→fail；
+    TOOL_ERROR/SCOPE_DENIED→直接失败；EVIDENCE_WEAK→验证队列标注
+    （E-05 未落地前=标注+终态维持）；UNKNOWN→升级人工日志。
+  - **selfHealOnSettlement**（结算侧，runIntent 终态写成功后）：可重试类 →
+    显式权威写 plan_nodes failed+countsAsRetry（咽喉点 syncPlanNodeOnTransition
+    恒传 false，计数由本文件承担；RATE_LIMITED 跳过计数写）→ 预算判定
+    （max_retries = 允许的重试次数：第 N 次失败把 retries_used 推到 N，
+    N ≤ max_retries 时 requeue——那次 requeue 就是第 N 次重试本身）→ 超预算
+    transitionIntentState(blocked→stopped) + 审计（action=retry_exhausted）
+    不再认领；未超 → requeue 回 open + NotifyWorkers（下一轮认领走 claimNext
+    全链：D-03 Gate/SoD/出网 + D-09-W1 熔断闸 + 检查点注入——恢复不绕过
+    ActionGate/SoD）。EVIDENCE_WEAK 标注与 UNKNOWN 升级均维持终态。
+  - **injectSelfHealResume**（认领侧，runIntent 入口 claim 后、agent run 前）：
+    读 LatestCheckpoint 的 completed 节点集 → LoadPlan 解析描述 → 就地追加
+    intent payload 的 selfheal_resume 字段（**内存态不落库**——worker 把整个
+    payload 原文渲染进 prompt，agent 结构零改动），「已完成步骤勿重做」。
+    无检查点/无已完成步骤均 no-op（prompt 形状不变）。**恢复幂等**（卡面④）：
+    注入块是（检查点快照 × plan payload）的纯函数，同一检查点重复恢复产出一致。
+  - 长度边界（安全要求）：每行 ≤120 字符、整块 ≤800 字符截断。
+- **停止条件核对：不触发**——SnapshotJSON 含节点 id+状态，描述经 LoadPlan 的
+  payload 解析，「已完成步骤」可表达；未造第二套检查点格式（无检查点即 no-op）。
+- **时序正交核对**：租约回收只改 state（running→open，无结算 Record）；恢复
+  发生在结算后/再认领后——无共享路径。与 D-09-W1 熔断闸叠加：requeue 后的
+  意图同受熔断闸约束（连败意图不会借恢复通道绕过跳过）。
+- engine.go 两处热路径接线（允许文件内）：runIntent 入口 injectSelfHealResume、
+  结算分流 selfHealOnSettlement（与 W1 熔断记账并排）。
+- 测试：server/selfheal_test.go 七用例——3 步计划第 1 步 completed：注入块列
+  第 1 步（勿重做）不含自身/未完成步骤 + 双跑幂等 + DB payload 不落库、无
+  检查点 no-op、可重试→requeue（计数 1/1）→ 第二次失败超 max_retries=1 →
+  stopped 不再认领 + 审计、RATE_LIMITED requeue 不计数、TOOL_ERROR/UNKNOWN
+  维持终态、策略表七类钉值、注入块 800 字符截断。
+- 验证：`-run TestSelfHeal -count=1` 与 `-race` 全绿；三包回归 db 135.7s /
+  agent 42.6s / server 341.0s 全绿；go vet/gofmt 干净。
+
 ## [0.15.140] - 2026-11-29
 
 ### 新增（D-09-W2：四类健康探针 + health_status 表）
