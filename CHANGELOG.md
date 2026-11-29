@@ -5,6 +5,40 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.144] - 2026-11-29
+
+### D-03-W3：运行档位改档 API + 审计 + 任务详情页选择器（人工改档闭环）
+
+- 改档 API（D-03-W3 原子卡）：`server/run_profile_api.go`（新）——`/api/tasks/{id}/profile`
+  单行 mux 注册（`server/server.go` 一行，handler 内 GET/POST 分流）：**GET** 读当前
+  档位（level/version/is_default + flag_enabled/effective_level——乐观锁的 version 读
+  源）；**POST** 人工改档（requireAuth 会话，接 0.15.143 的 `Manager.SetTaskRunProfile`
+  ——审计 action=`run_profile.changed` 恰一条、Actor/payload.updated_by 同为人工账号、
+  old/new level 同载）。白名单 L1/L2/L3 非法 400（db 层 Upsert 第二层同款白名单）；
+  version 必填且 ≥0，冲突 409 并回带 current_level/current_version（客户端刷新重试的
+  常规回路）；任务不存在 404；方法不允许 405；请求正文 16KB 上限（与任务元数据同款）。
+- 操作者身份：从请求 JWT subject 提取（当前单账号恒 ARTEX，取不出兜底 ARTEX——审计
+  操作者不落空）。flag 关时 L2/L3 变更仍落库留审计，但 effective_level 恒 L1（两闸
+  0.15.143 口径）——GET/POST 同时回 flag_enabled，前端据此给「能力未开」提示。
+- 前端（任务详情页概览 tab）：`RunProfileCard` 选择器组件（api.ts 新增
+  `runProfile`/`setRunProfile`）——显示当前档位/默认档口径/最后修改者，L1/L2/L3 圆钮
+  切换（悬停给三档裁决说明），flag 关时常显「L2/L3 能力受 run_profile_l2l3_enabled
+  控制，当前未开启——落库留审计但按 L1 执行」黄条提示；409 时读回最新档位再提示重试；
+  旧后端端点不可用时整卡隐去。biome 对改动文件零新增诊断（对比 HEAD 同数：1 error/
+  5 warnings/62 infos 全部预存在）；`npm run build:static` 通过。
+- 测试：`server/run_profile_api_test.go` 两用例（改档闭环 200/400/409 + 审计恰两条 +
+  载荷 old/new/updated_by/task_id 齐全 + 未登录 GET/POST 均 401 + PUT 405 + 默认档
+  读面 + 不存在任务 404；flag 开 + L3 → effective_level=L3 生效面与 flag 关对照）
+  全过。`go test ./server/ -run TestRunProfileAPI -count=1 -v` 绿，server 全包回归
+  零失败。
+- 测试卫生两课（共享 PG 集群跨用例污染，本版修掉）：① 审计计数一律按
+  `payload::jsonb->>'task_id'` 过滤（audit_events 跨用例持久，全局计数会把同
+  action 其他用例的行数进去——API 用例先跑让 W2 的 Gate 审计断言见了 4 条），
+  `countAuditAction`/API 审计断言同步收口；② API 用例必须 `t.Cleanup(m.Close)`
+  并删除所建任务（与 wiringServer/wiringTask 同款）——泄漏的 manager 带着后台
+  循环跨用例存活，曾确定性地干扰 strategy_wiring 用例（clean HEAD 全绿、本版
+  2/2 复现、修复后全绿归因链完整）。
+
 ## [0.15.143] - 2026-11-29
 
 ### D-03-W2：运行档位 Gate 接线——claimNext/runIntent 两处挂点，L2/L3 flag 默认关（零行为变化）

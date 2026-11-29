@@ -485,6 +485,36 @@ export const api = {
       profile: { difficulty: string; mode: string; reasoning_effort: string };
       engagement_profile: string;
     }>(`/tasks/${taskId}/execution-profile`, body),
+  // 运行档位（D-03-W3，0.15.144）：治理裁决档 L1/L2/L3——动作自动/升级人工/直接
+  // 拒绝的口径，与执行档位（上面 execution-profile，请求级推理强度）不同面。
+  // 乐观锁：改档必须带 version（GET 读当前版本）；409 回带 current_*。
+  // flag（run_profile_l2l3_enabled）关时 L2/L3 只落库留审计，effective_level 恒 L1。
+  runProfile: (taskId: string) =>
+    get<{
+      task_id: string;
+      level: string;
+      version: number;
+      is_default: boolean;
+      flag_enabled: boolean;
+      effective_level: string;
+      created_by: string;
+      updated_by: string;
+      budget_tokens?: number;
+      max_concurrency?: number;
+    }>(`/tasks/${taskId}/profile`),
+  setRunProfile: (taskId: string, body: { level: string; version: number }) =>
+    post<{
+      ok: boolean;
+      task_id: string;
+      old_level: string;
+      level: string;
+      version: number;
+      flag_enabled: boolean;
+      effective_level: string;
+      current_level?: string;
+      current_version?: number;
+      error?: string;
+    }>(`/tasks/${taskId}/profile`, body),
   taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
   // 重跑一条没跑成功的意图(blocked/exhausted/stopped)：置回 open，worker 会重新认领、从头再跑。
   rerunIntent: (taskId: string, intentId: string) =>

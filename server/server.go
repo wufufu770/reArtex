@@ -1102,6 +1102,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
+	mux.HandleFunc("/api/tasks/{id}/profile", s.taskRunProfile) // 运行档位读/改（D-03-W3；GET 读档+乐观锁版本，POST 人工改档）
 	mux.HandleFunc("POST /api/tasks/{id}/regrade", s.regradeTask)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	// 任务级资产拦截/允许规则

@@ -497,6 +497,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       </Card>
       {/* 执行档位（0.15.17）：难度×模式，只调请求级推理强度与资源帽——切档即时生效且缓存安全 */}
       <ExecutionProfileCard taskId={taskId} />
+      {/* 运行档位（D-03-W3）：治理裁决档 L1/L2/L3——动作自动/升级人工/直接拒绝的口径 */}
+      <RunProfileCard taskId={taskId} />
       <ResourceModeCard taskId={taskId} />
       {Array.isArray(task?.unmet_goals) && (
         <Card>
@@ -1542,6 +1544,119 @@ function ExecutionProfileCard({ taskId }: { taskId: string }) {
             </TooltipContent>
           </Tooltip>
         ))}
+      </CardContent>
+    </Card>
+  );
+}
+
+// RunProfileCard（D-03-W3，0.15.144）：运行档位查看与人工改档。level 是治理
+// 裁决档位（T1/T2/T3 动作 自动/升级人工/直接拒绝 的口径），与上面的执行档位
+// （请求级推理强度）不同面。乐观锁：保存带 version，409（他人先改）时读回最新
+// 档位提示重试。L2/L3 的自动能力受 run_profile_l2l3_enabled 控制：flag 关时
+// 变更仍落库留审计，但实际裁决按 L1（effective_level）——提示常显不藏错。
+function RunProfileCard({ taskId }: { taskId: string }) {
+  const [prof, setProf] = React.useState<{
+    level: string;
+    version: number;
+    is_default: boolean;
+    flag_enabled: boolean;
+    effective_level: string;
+    updated_by: string;
+  } | null>(null);
+  const [loaded, setLoaded] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+
+  const load = React.useCallback(() => {
+    api
+      .runProfile(taskId)
+      .then(setProf)
+      .catch(() => setLoaded(true))
+      .finally(() => setLoaded(true));
+  }, [taskId]);
+
+  React.useEffect(() => {
+    load();
+  }, [load]);
+
+  const switchTo = (level: string) => {
+    if (!prof) return;
+    setSaving(true);
+    api
+      .setRunProfile(taskId, { level, version: prof.version })
+      .then(() => {
+        load(); // 版本由后端推进，局部合并会拿旧 version——重拉全量
+        toast.success("运行档位已变更（审计已留痕）");
+      })
+      .catch((e) => {
+        load(); // 409 = 他人已先改：读回最新档位与版本再提示
+        toast.error(`改档失败：${(e as Error).message}`);
+      })
+      .finally(() => setSaving(false));
+  };
+
+  const LEVEL_LABEL: Record<string, string> = { L1: "L1 人工监督", L2: "L2 半自动", L3: "L3 自主" };
+  const LEVEL_HINT: Record<string, string> = {
+    L1: "T1/T2 放行，T3 一律升级人工（默认档，最严）",
+    L2: "同 L1；T3 升级的异常中心能力未上线前与 L1 等效",
+    L3: "包内 T1/T2 自动，包外直接拒绝（不产生审批卡片），T3 仍升级人工",
+  };
+  const levelOptions = ["L1", "L2", "L3"] as const;
+
+  if (loaded && !prof) return null; // 端点不可用（旧后端）时整卡隐去
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <ShieldCheckIcon className="size-4 text-primary" /> 运行档位
+          <span className="text-muted-foreground text-xs font-normal">
+            治理裁决档位（与执行档位不同面）
+            {prof && !prof.is_default && prof.effective_level !== prof.level
+              ? `；当前生效 ${prof.effective_level}`
+              : ""}
+          </span>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {levelOptions.map((lv) => (
+            <Tooltip key={lv}>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  disabled={saving || !prof}
+                  onClick={() => switchTo(lv)}
+                  className={cn(
+                    "rounded-full border px-2.5 py-0.5 text-xs transition-colors disabled:opacity-50",
+                    prof?.level === lv
+                      ? "border-primary bg-primary/10 text-primary"
+                      : "text-muted-foreground hover:text-foreground",
+                    lv !== "L1" && prof?.level !== lv && "border-amber-500/40",
+                  )}
+                >
+                  {LEVEL_LABEL[lv] ?? lv}
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-xs">
+                {LEVEL_HINT[lv]}
+              </TooltipContent>
+            </Tooltip>
+          ))}
+          {saving && <Spinner className="size-3.5" />}
+          {prof && !prof.is_default ? (
+            <span className="text-muted-foreground text-xs">最后修改：{prof.updated_by}</span>
+          ) : (
+            <span className="text-muted-foreground text-xs">默认档（未落库）</span>
+          )}
+        </div>
+        <p className="text-muted-foreground text-xs">{LEVEL_HINT[prof?.level ?? "L1"] ?? ""}</p>
+        {/* 卡面提示：L2/L3 自动能力受全局 flag 控制，关时变更仍落库但不生效 */}
+        {prof && !prof.flag_enabled ? (
+          <p className="flex items-start gap-1 text-xs text-amber-600">
+            <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+            L2/L3 的自动能力受 run_profile_l2l3_enabled 控制，当前未开启——选择 L2/L3 仍可落库并留审计，但实际裁决按 L1 执行。
+          </p>
+        ) : null}
       </CardContent>
     </Card>
   );

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -46,12 +47,15 @@ func setL2L3Flag(t *testing.T, pg *db.DB, on bool) {
 	t.Cleanup(func() { _ = pg.SetSetting(RunProfileL2L3SettingKey, "false") })
 }
 
-// countAuditAction 数审计链上某 action 的事件数（payload 是 TEXT 列——读
-// JSON 字段必须 ::jsonb 显式转型，42883 教训）。
-func countAuditAction(t *testing.T, pg *db.DB, action string) int {
+// countAuditAction 数审计链上某 action 对某任务的事件数（payload 是 TEXT 列——
+// 读 JSON 字段必须 ::jsonb 显式转型，42883 教训）。必须按 payload.task_id 过滤：
+// audit_events 跨用例持久在共享 PG 集群上，全局计数会被同 action 的其他用例
+// 污染（0.15.144 教训：API 用例先跑，Gate 审计断言把别用例的行数了进去）。
+func countAuditAction(t *testing.T, pg *db.DB, action, payloadTaskID string) int {
 	t.Helper()
 	var n int
-	if err := pg.QueryRow(`SELECT count(*) FROM audit_events WHERE action=$1`, action).Scan(&n); err != nil {
+	if err := pg.QueryRow(`SELECT count(*) FROM audit_events
+WHERE action=$1 AND payload::jsonb->>'task_id'=$2`, action, payloadTaskID).Scan(&n); err != nil {
 		t.Fatalf("数审计 %s: %v", action, err)
 	}
 	return n
@@ -168,7 +172,7 @@ func TestRunProfileGateL3FlagOn(t *testing.T) {
 	if after := pendingCards(t, pg, task); after != before {
 		t.Fatalf("deny 不得产生审批卡片：before=%d after=%d", before, after)
 	}
-	if n := countAuditAction(t, pg, "run_profile.deny"); n != 1 {
+	if n := countAuditAction(t, pg, "run_profile.deny", task.ID); n != 1 {
 		t.Fatalf("deny 审计应恰 1 条，实际 %d", n)
 	}
 	// 派发闸包外 deny / 包内 allow（直调钉死语义）。
@@ -204,7 +208,7 @@ func TestRunProfileChangeAudit(t *testing.T) {
 	if old != db.RunProfileL1 {
 		t.Fatalf("无记录旧档应按默认 L1 计，实际 %s", old)
 	}
-	if n := countAuditAction(t, pg, "run_profile.changed"); n != 1 {
+	if n := countAuditAction(t, pg, "run_profile.changed", strconv.FormatInt(tid, 10)); n != 1 {
 		t.Fatalf("首建改档审计应恰 1 条，实际 %d", n)
 	}
 	var actor, updatedBy, oldLevel, newLevel string
@@ -228,14 +232,14 @@ FROM audit_events WHERE action='run_profile.changed' ORDER BY seq DESC LIMIT 1`)
 	if _, err := m.SetTaskRunProfile(tid, db.RunProfileL2, prof.Version, "operator-b"); err != nil {
 		t.Fatalf("改档 L3→L2: %v", err)
 	}
-	if n := countAuditAction(t, pg, "run_profile.changed"); n != 2 {
+	if n := countAuditAction(t, pg, "run_profile.changed", strconv.FormatInt(tid, 10)); n != 2 {
 		t.Fatalf("两次变更审计应恰 2 条，实际 %d", n)
 	}
 	// 版本冲突：变更没发生，不得写审计。
 	if _, err := m.SetTaskRunProfile(tid, db.RunProfileL1, 1, "operator-a"); !errors.Is(err, db.ErrRunProfileVersionConflict) {
 		t.Fatalf("旧 version 应冲突，实际 %v", err)
 	}
-	if n := countAuditAction(t, pg, "run_profile.changed"); n != 2 {
+	if n := countAuditAction(t, pg, "run_profile.changed", strconv.FormatInt(tid, 10)); n != 2 {
 		t.Fatalf("冲突变更不得写审计，实际 %d 条", n)
 	}
 	// 缺操作者：人工通道专用，报错不落库。
