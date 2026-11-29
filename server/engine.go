@@ -137,6 +137,10 @@ type Engine struct {
 	// workerLoop 取默认）。生产零值=默认；测试注入短间隔驱动兜底路径。
 	workerIdleFallback time.Duration
 
+	// intentBreakers 是意图派发熔断表（D-09-W1，键=意图 id，零值可用）。cfg
+	// 默认 3 连败/10 分钟/半开 1 次；测试可注入短时长驱动半开路径。
+	intentBreakers IntentBreakers
+
 	// vetoServer 是 Veto exporter 的宿主引用（0.15.32）：engine 在 Server 之下
 	// 装配、不能反向 import，由 server.New 在装配期回填；nil = exporter 不跑。
 	vetoServer *Server
@@ -2690,6 +2694,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			// D-04-W3（0.15.135）：done 结算的结构化知识提取——交接结论确定性
 			// 截取成 candidate 行（best-effort，失败只记日志不阻塞结算）。
 			e.recordWorkerKnowledge(t, intent, state)
+			// D-09-W1（0.15.139）：意图派发熔断记账——done=成功清零；可重试类
+			// 失败计数，达阈值熔断打开（审计必落，绝不静默）。
+			e.recordIntentBreaker(t, intent.ID, state, reason, err)
 		}
 	}
 	// C4 停滞闸记账：按写回量更新停滞状态（0 写回递增 / 有效写回清零）。
@@ -2861,6 +2868,12 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 			continue
 		}
 		if !e.capabilityAllowsClaim(t, capSet, in) {
+			continue
+		}
+		// D-09-W1（0.15.139）：意图派发熔断闸——同一意图连续【可重试类】失败达
+		// 阈值（3 次）后熔断 10 分钟，claimNext 跳过（frontier 仍有、无人认领；
+		// 半开试探期放行一次）。不可重试类失败不计数（确定性失败重试无意义）。
+		if !e.intentBreakers.allows(in.ID) {
 			continue
 		}
 		if e.claimIntent(t, in.ID, name) {
@@ -3073,6 +3086,46 @@ func (e *Engine) recordWorkerKnowledge(t *Task, intent *db.Node, state string) {
 	condition = truncateRunes(condition, 120)
 	if _, err := t.Store.AddWorkerKnowledge(intent.ID, db.IntentKindFromPayload(intent.Payload), condition, content); err != nil {
 		log.Printf("[worker-knowledge] task %s 意图 #%d 知识写入失败（忽略）: %v", t.ID, intent.ID, err)
+	}
+}
+
+// recordIntentBreaker 是意图派发熔断的结算记账（D-09-W1，0.15.139）：
+//   - done = 成功：清零并收表（半开试探成功 → closed，卡面④）；
+//   - 失败按 D-04-W1 分类器归类：【可重试类】（RATE_LIMITED/软 MODEL_ERROR/
+//     TIMEOUT）才计数——不可重试类（TOOL_ERROR/SCOPE_DENIED/UNKNOWN/硬模型
+//     失败）是确定性失败，重试无意义，不计数（卡面②）；
+//   - 达阈值熔断打开：审计必落（安全要求「绝不静默」）+ 日志。Supervisor
+//     health 事件词表缺口如实登记（eventTarget 十类事件无 health，supervisor.go
+//     不在本卡允许文件——扩展归后续批次，见交付报告）。
+//
+// 与租约回收的时序正交：回收只把 running 改回 open（无结算 Record），本函数
+// 只在 runIntent 终态分流处被调——无共享路径，无冲突（停止条件核对结论）。
+func (e *Engine) recordIntentBreaker(t *Task, intentID int64, state string, reason harness.TerminalReason, runErr error) {
+	if e == nil || t == nil {
+		return
+	}
+	if state == "done" {
+		e.intentBreakers.clear(intentID)
+		return
+	}
+	fail := agent.ClassifyWorkerFailure(reason, runErr, false)
+	if !fail.Retryable {
+		return
+	}
+	if tripped := e.intentBreakers.recordFail(intentID); !tripped {
+		return
+	}
+	detail := fmt.Sprintf("意图 #%d 连续可重试类失败达阈值（%s），派发熔断 %v 后半开试探",
+		intentID, fail.Kind, IntentBreakerConfig().OpenDuration)
+	log.Printf("[breaker] task %s %s", t.ID, detail)
+	if e.m != nil && e.m.pg != nil {
+		payload, _ := json.Marshal(map[string]any{"task_id": t.ID, "intent_id": intentID, "kind": string(fail.Kind)})
+		if _, err := e.m.pg.AppendAuditEvent(db.AuditEvent{
+			Actor: "system", ToolName: "breaker", Action: "intent_breaker_open",
+			Reason: detail, Payload: payload,
+		}); err != nil {
+			log.Printf("[breaker] task %s 意图 #%d 熔断审计写入失败: %v", t.ID, intentID, err)
+		}
 	}
 }
 

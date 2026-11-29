@@ -28,6 +28,52 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.139] - 2026-11-29
+
+### 新增（D-09-W1：通用三态熔断器 + 意图派发熔断）
+
+- 背景：同一意图反复失败时 worker 会无限重试撞墙。本批交付三态熔断器
+  （closed→open→half-open）并接入意图派发：同一意图连续【可重试类】失败
+  3 次 → 熔断 10 分钟，claimNext 跳过（frontier 仍有、无人认领；半开试探
+  放行一次）。
+- 新文件 `server/breaker.go`：
+  - Breaker 纯内存三态（可配）：通用默认 5 连败/开 5 分钟/半开 1 次；
+    意图实例 3 连败/开 10 分钟/半开 1 次（卡面两个参数面分开）。
+  - Allow：open 经过时长后转 half_open 放行试探；试探消耗后一直没等到
+    Record（执行中断/丢失）超过一个试探窗口时限重放——**防永久阻断**
+    （安全要求：熔断不得永久阻断）。
+  - Record(success)：半开试探成功 → closed 清零（卡面④）；失败达阈值 →
+    open（返回 tripped，调用方落审计）；半开试探失败 → 回 open 重新计时
+    （不重复报 tripped——首次打开才告警）。
+  - IntentBreakers：意图熔断表（键=意图 id，exploration_nodes 全局唯一；
+    零值可用；done 结算时收表清零；条目体量受失败意图数约束，不做后台清扫）。
+- engine 接线（两处，均在允许文件内）：
+  1. claimNext 在能力匹配闸之后加熔断闸——跳过 ≠ 移除（frontier 保留）；
+  2. runIntent 结算分流处 recordIntentBreaker：done=成功清零收表；失败按
+     D-04-W1 分类器归类——**可重试类**（RATE_LIMITED/软 MODEL_ERROR/TIMEOUT）
+     才计数，不可重试类（TOOL_ERROR/SCOPE_DENIED/UNKNOWN/硬模型失败）是
+     确定性失败不计数（卡面②）。
+- 熔断打开时：审计必落（audit_events，action=intent_breaker_open，payload 带
+  task/intent/kind——安全要求「绝不静默」）+ 日志。
+- **Supervisor health 事件词表缺口（如实登记）**：卡面假定「health 类，
+  D-01-W2 已有通道」不成立——eventTarget 词表是十类生命周期事件，无 health，
+  未知种类被拒收；supervisor.go 不在本卡允许文件。本批落地=审计+日志
+  （「不静默」要求由审计满足）；Supervisor 侧扩展（SupEventHealth 常量 +
+  eventTarget 映射）登记为后续批次遗留。
+- **Edge 侧评估结论（卡面⑤，本卡不动 internal/edge/）**：
+  DegenerateTracker（3 连败）与 StallTracker（4 轮停滞）是 Edge 假设退化/
+  判据停滞的专属计数，键是假设/判据；本熔断键是意图、管跨轮派发失败；
+  loopguard（H-03）管轮内重复——三者正交，不收编不替换。
+- **停止条件核对：不触发**——租约回收（sweepExpiredLeases）只把 running 改回
+  open、不产生结算 Record；计数只发生在 runIntent 终态分流处，两者无共享
+  路径，时序正交。
+- 测试：server/breaker_test.go 四用例——三态流转真值表（含半开失败回开、
+  试探丢失时限重放）、意图 3 连败熔断期 claimNext 跳过（frontier 仍有 +
+  claimed_by 不变 + 审计一条）+ 半开恢复可领 + 成功收表清零、不可重试类
+  （TOOL_ERROR/取消）×5 不计数且正常可领、两套默认参数钉值。
+- 验证：`-run TestBreaker -count=1` 与 `-race` 全绿；三包回归 db 157.0s /
+  agent 48.8s / server 360.4s 全绿；go vet 干净。
+
 ## [0.15.138] - 2026-11-29
 
 ### 新增（D-08-W2：攻击链续跳确定性派发器接线——无 LLM，绝不执行动作）
