@@ -494,6 +494,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureWorkerCapabilitiesSchema(); err != nil {
 			return fmt.Errorf("apply worker capabilities schema: %w", err)
 		}
+		// D-04-W3（0.15.135）：worker 结构化共享知识（planner Top-N 注入的数据
+		// 落点）。首次写入在意图 done 结算点——漏接启动期会让第一个 done 意图
+		// 的知识提取报 42P01。受限运行角色建不了表，必须启动期用有 DDL 权限的
+		// 连接建好。幂等 DDL，见 db/schema_worker_knowledge.sql。
+		if err := schemaDB.EnsureWorkerKnowledgeSchema(); err != nil {
+			return fmt.Errorf("apply worker knowledge schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。

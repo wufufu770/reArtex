@@ -2687,6 +2687,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			// 此前「判据进度随终态更新」只是一句回执文案——没有任何回写路径，
 			// 格点永远停在 dispatched、判据哈希建完格就冻结 ⇒ 停滞熔断必然误杀。
 			e.settleEdgeCellOnIntentDone(t, intent.ID, state)
+			// D-04-W3（0.15.135）：done 结算的结构化知识提取——交接结论确定性
+			// 截取成 candidate 行（best-effort，失败只记日志不阻塞结算）。
+			e.recordWorkerKnowledge(t, intent, state)
 		}
 	}
 	// C4 停滞闸记账：按写回量更新停滞状态（0 写回递增 / 有效写回清零）。
@@ -3031,6 +3034,45 @@ func (e *Engine) resetWorkerCapabilities(t *Task) {
 	}
 	if err := e.m.pg.DeleteTaskWorkerCapabilities(tid); err != nil {
 		log.Printf("[engine] task %s 能力注册清场失败: %v", t.ID, err)
+	}
+}
+
+// recordWorkerKnowledge 把成功结算（done）意图的交接结论提取成一条结构化知识
+// （D-04-W3，0.15.135）。确定性提取纪律（卡面）：
+//   - 结论摘要唯一来源 = worker 交接轮写的 handoff 事实（不造第二套提取）；
+//     无 handoff / 摘要为空的 done 意图不产知识行；
+//   - 模板化截取：content=handoff 摘要（≤300 字符）、condition=意图摘要/文本
+//     （≤120 字符）——入库前定长（安全要求：注入面不再放大）；
+//   - capability = intent_kind 词汇基座归一（与 D-04-W2 注册表同源）；
+//   - 只认 done（blocked/exhausted 的兜底 marker 不是结论）；best-effort：
+//     任何失败只记日志，不阻塞结算、不改写终态。
+func (e *Engine) recordWorkerKnowledge(t *Task, intent *db.Node, state string) {
+	if e == nil || t == nil || t.Store == nil || intent == nil || state != "done" {
+		return
+	}
+	summary, ok, err := t.Store.IntentHandoffSummary(intent.ID)
+	if err != nil {
+		log.Printf("[worker-knowledge] task %s 意图 #%d 交接摘要读取失败（跳过）: %v", t.ID, intent.ID, err)
+		return
+	}
+	content := truncateRunes(strings.TrimSpace(summary), 300)
+	if !ok || content == "" {
+		return
+	}
+	condition := ""
+	var p struct {
+		Summary string `json:"summary"`
+		Text    string `json:"text"`
+	}
+	if json.Unmarshal(intent.Payload, &p) == nil {
+		condition = strings.TrimSpace(p.Summary)
+		if condition == "" {
+			condition = strings.TrimSpace(p.Text)
+		}
+	}
+	condition = truncateRunes(condition, 120)
+	if _, err := t.Store.AddWorkerKnowledge(intent.ID, db.IntentKindFromPayload(intent.Payload), condition, content); err != nil {
+		log.Printf("[worker-knowledge] task %s 意图 #%d 知识写入失败（忽略）: %v", t.ID, intent.ID, err)
 	}
 }
 

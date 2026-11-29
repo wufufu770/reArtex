@@ -28,6 +28,45 @@
   super_heavy→全标、改回跟随难度→恢复、难度改 expert→全标，四步验现读不缓存）；
   映射表 4 档 × 覆盖/不覆盖单测沿用 0.15.103 批次。
 
+## [0.15.135] - 2026-11-29
+
+### 新增（D-04-W3：worker_knowledge 结构化共享知识）
+
+- 背景：worker 之间的经验只活在图轨迹里，planner 每轮重新摸索——前序 worker
+  的交接结论没有结构化复用面。本批交付「结算时确定性提取 + planner 每轮
+  Top-N 注入」的最小闭环。
+- 新文件 `db/schema_worker_knowledge.sql` + `db/worker_knowledge.go`：
+  知识表（exploration_id 键，与 plan_nodes 同约定；source_intent_id 血缘
+  ON DELETE SET NULL）+ 四个访问面（handoff 摘要读取 / candidate 写入 /
+  Top-N 读取 / schema 确保）。status 三态 candidate/active/retired 落表，
+  **晋升机制留空**（卡面明示「不实现，只留列」）——当前全部行停留
+  candidate，读侧排除 retired，未来晋升/退役只改 status 不改读取口径。
+- 提取纪律（卡面「确定性提取=模板化截取，不调 LLM」）：结论摘要唯一来源 =
+  worker 交接轮写的 handoff 事实（subtype=handoff，复用 P3 继任注入的同一
+  数据通道——不造第二套提取）；无 handoff / 摘要为空的 done 意图不产知识行；
+  只认 done（blocked/exhausted 的引擎兜底 marker 不是结论）。截断在入库前
+  定长：content≤300、condition≤120（安全要求：注入面不再放大）；capability
+  走 intent_kind 词汇基座归一（与 D-04-W2 注册表同源）。
+- 注入纪律：planner 输入在 renderPlanDagProgress 旁并列注入
+  「同任务结构化知识」块——confidence DESC 限 5 条、低于 0.3 不注入、retired
+  永不注入；块内明示 candidate 性质并要求派意图前先核对图上 fact（提示
+  辅助不是事实依据）；不读聊天原文；不跨任务（db 层 WHERE exploration_id）；
+  与 memory.go 规则索引正交（N-9 裁决：那是 append-only RuleRef 索引，这是
+  任务内工作知识，互不替代）。
+- engine 结算写入一行区：transitionIntentState 成功分支内、与
+  detectContradiction/settleGapOnIntentDone/settleEdgeCellOnIntentDone 同区
+  调 recordWorkerKnowledge（best-effort，失败只记日志不阻塞结算）。
+- **允许文件口径偏差（如实登记）**：卡面允许文件未列 db/db.go，但本批加了
+  启动期一行 EnsureWorkerKnowledgeSchema——首次写入发生在意图 done 结算点，
+  漏接会让第一个 done 意图的知识提取报 42P01；且受限运行角色建不了表，
+  必须启动期用有 DDL 权限的连接建好（db.go 内注释同款纪律）。与 D-02
+  （EnsurePlanDagSchema）同款先例。
+- 测试：db/worker_knowledge_test.go 三用例（handoff 摘要读取与 candidate
+  字段回读 / Top-N 排序+低置信过滤+retired 排除+limit 生效 / 跨任务隔离）+
+  agent/worker_knowledge_test.go 注入块渲染（字段/顺序/过滤/空形态/nil 安全）。
+- 验证：验收命令 `-run TestWorkerKnowledge` 与 `-race` 全绿；三包回归 db
+  147.7s / agent 48.8s / server 338.3s 全绿；go vet/gofmt 干净。
+
 ## [0.15.134] - 2026-11-29
 
 ### 新增（D-04-W2：worker 能力注册表 + claimNext 能力匹配）

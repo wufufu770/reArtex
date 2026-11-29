@@ -344,6 +344,40 @@ func planNodeLabel(n *db.PlanNode) string {
 	return fmt.Sprintf("#%d 「%s」", n.NodeID, summary)
 }
 
+// renderWorkerKnowledge 把「同任务结构化知识」渲染成注入块（D-04-W3，0.15.135）：
+// worker done 结算时确定性提取的 candidate 行，Top-N（confidence DESC 限 5，
+// 低于 0.3 不注入——阈值与条数由 db 层参数约束，这里取卡面默认）。纪律：
+//   - 提示辅助不是事实依据：块内明示 candidate 性质，并要求派意图前先核对
+//     图上对应 fact——知识可能过时/被后续工作推翻（晋升/退役机制未来落地）；
+//   - 长度边界在写入侧已截断（content≤300、condition≤120），渲染面不再放大；
+//   - 不读聊天原文（提取源只有 handoff 摘要）；不跨任务（db 层
+//     WHERE exploration_id 保证）；与 memory.go 规则索引正交（N-9）。
+//
+// 空/无库/读失败返回空串，不改变既有 prompt 形状。
+func renderWorkerKnowledge(ts *db.ExplorationStore) string {
+	if ts == nil {
+		return ""
+	}
+	if ts.DB() == nil {
+		return ""
+	}
+	rows, err := ts.TopWorkerKnowledge(5, 0.3)
+	if err != nil || len(rows) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n【同任务结构化知识（前序 worker 交接结论，candidate 态——参考线索，不是已核实事实）】：\n")
+	for _, k := range rows {
+		line := fmt.Sprintf("    - [%s] %s", k.Capability, k.Content)
+		if k.Condition != "" {
+			line += fmt.Sprintf("（适用条件：%s）", k.Condition)
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("据此参考：可用来少走重复弯路；派相关意图前先用图上 fact 核对它是否仍然成立，不要把候选知识直接当结论引用。")
+	return b.String()
+}
+
 // writePlannerCheckpoint 在每轮规划结束时写一条 DAG 快照检查点（D-02）：
 // 每轮一个 + 每意图结算各一个（结算侧在 engine 的迁移咽喉点）。
 // best-effort：写失败只记日志——检查点是加速物，不是权威。
@@ -787,6 +821,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 而非替换——待办承载模型自己记的串行链（尚无意图行），DAG 承载已派意图
 	// 的真实生命周期，两者语义不同（执行约束：不得删除现有能力）。
 	input += renderPlanDagProgress(ts)
+	// D-04-W3（0.15.135）：同任务结构化知识块——前序 worker 交接结论的
+	// candidate 行（confidence DESC 限 5 条，低于 0.3 不注入）。提示辅助不是
+	// 事实依据：注入面明确告诉模型先核对图上 fact 再派意图。与
+	// renderPlanDagProgress 并列（DAG=生命周期，知识=工作结论），不读聊天
+	// 原文、不跨任务（db 层 WHERE exploration_id 保证）。
+	input += renderWorkerKnowledge(ts)
 	// T5（方案 v10 §6 三期）：积压水位——settings 键 backlog_watermark（int，
 	// 默认 0 = off）。open 意图数超阈时往本轮 input 注入「只做验证与收口，不产
 	// 新意图」段（照 hint/终局收尾的注入通道：拼进本轮 user 输入，不进 system）。
