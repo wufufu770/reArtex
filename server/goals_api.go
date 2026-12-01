@@ -124,8 +124,9 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	t.NotifyGoalEdited(oldText, text) // 记「人修改了目标由 old 变为 new」触发并唤醒 planner
-	s.reviveTask(t)                   // 与新增一致:复活任务据新目标重判
+	t.NotifyGoalEdited(oldText, text)                      // 记「人修改了目标由 old 变为 new」触发并唤醒 planner
+	s.exceptionCenter().RaiseGoalChanged(t, oldText, text) // D-12-W2（0.15.151）：人工改目标 → goal_changed 异常立案（open 去重，best-effort 不阻断改目标）
+	s.reviveTask(t)                                        // 与新增一致:复活任务据新目标重判
 	updated, _ := t.Store.GetNode(gid)
 	if updated == nil {
 		writeErr(w, 500, "目标更新后读取失败")

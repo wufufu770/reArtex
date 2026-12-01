@@ -5,6 +5,52 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.151] - 2026-12-01
+
+### D-12-W2：Exception Center 处置面——五类默认处置 + 超时自动处置 + 四个确定性触发点
+
+- `server/exception_center.go`（新）：**ExceptionCenter**——异常登记的处置面。
+  **DefaultDisposition**（原方案钉死映射，逐类 fail-closed）：env_failure→
+  pause_task；evidence_conflict/goal_changed/cannot_judge_safely→reject_action；
+  budget_exhausted→settle_task。reject_action 在 sweep 语境下无「本次动作」可拒
+  ⇒ 执行为同一条暂停控制链（fail-closed 超集，resolution 文本可回放）。
+  **ActionsFor** 五类动作菜单（卡面①）按 Tier 分层——改目标/批预算/一次性授权
+  =Tier3；暂停/收尾/重新验证=Tier2。**ExecuteAction**：Tier3 一律拒绝自动执行
+  （不另起权限）；Tier1/2 确定性子集（pause_task/reject_action/settle_task/
+  abandon_goal）走既有方法可自动；其余显式「未装配（W3/W4）」不假装成功。
+  **SweepTimeouts**（scheduler 5s tick 上 60s 内部水位）：open 超 30 分钟未处理
+  →按 DefaultDisposition 处置，resolution 标 `auto-default:` + ResolveException
+  落审计；**pending_review 永不自动处置**（复核是 Supervisor 的权，D-01-W2）；
+  窗口内新卡不动；表缺行的 kind 不处置（fail-closed 于「不动」）。
+- **处置动作全部调用既有方法**（卡面①纪律）：暂停走人工暂停同一条控制链
+  （applyTaskControlWithCause + agent.AbortPausedByOrchestrator，与
+  autoPauseTaskOnLLMQuota 同款）；收尾走 **C-05 闸门**（停领 + 取消在飞 →
+  SetTaskStatusGuarded("timeout") CAS——**自动路径只写 timeout 绝不写 done**，
+  rewriteDoneIfUnmet 保 done 门槛 → settleIntentsOnConclude 清残留意图 → 播报）。
+- **四个确定性触发点接线**（各一处，均非 LLM 自由立案）：
+  ① goal_changed＝`server/goals_api.go` NotifyGoalEdited 之后一行
+  RaiseGoalChanged（open 去重：一张卡够人处理；best-effort 不阻断改目标）；
+  ② env_failure＝`server/healthcheck.go` 探针结果循环后一行 OnProbeResults——
+  **连续 3 轮失败阈值去抖**（≈3 分钟持续故障才打扰人）+ 同任务 open 去重 +
+  立案失败降级为日志（卡面停止条件的落地形态，db 探针失败时库不可写即走此路）；
+  ③ cannot_judge_safely＝`server/adjudicator.go` 新增 **EscalateSink** 钩子
+  （FinalAction==escalate 时 defer 内同步送达；**修复：成功路径回写 out**——
+  否则 sink 只见到初值 deny 零值）；由 `AttachAdjudicator` 装配（D-11-W4 接
+  TierGuard B 时同点装配，本卡钩子本体直接可测）；任务不在册降级为日志；
+  ④ budget_exhausted＝**llm_usage 聚合近似**（CheckBudgets，input+output 不含
+  cache；阈值 settings 键 `task_budget_tokens`，0/缺省=关闭——H-05 判定源落地
+  前的诚实近似口径）；evidence_conflict（E-03/E-05）信号未就绪——降级不接，
+  只保留默认处置与动作表。
+- 单例形态与 tier_guard 同款（进程级 sync.Once）；测试直接构造注入，不走单例。
+- 测试：`server/exception_center_test.go`（新）八用例——goal_changed 触发+
+  去重+payload、探针阈值去抖/去重/恢复清零、预算超限立案/近似口径标注/去重/
+  阈值关闭、escalate 立案+上下文 payload/deny 不立案/任务不在册降级、超时暂停
+  处置四类（含 evidence_conflict 语义）+窗口内新卡不动、pending_review 永不
+  自动处置、budget 超时收尾终态=timeout+审计恰好一条、Tier3 拒绝自动+白名单外
+  拒绝+Tier2 可自动+终态 won=false 显式报错。夹具走包契约（TestMain 派生库，
+  每用例自建任务按 ExpID 隔离——不重建库，schemaApplied memo 按库身份只应用
+  一次）。
+
 ## [0.15.150] - 2026-11-30
 
 ### D-12-W1：异常登记表 + db 层——exceptions（五类白名单立案 / Resolve 落审计 / OpenByTask）

@@ -118,6 +118,12 @@ type Adjudicator struct {
 	Member  AdjudicatorMemberResolver
 	// AuditSink 留痕出口（生产：AppendAuditEvent 包装，W4 注入；测试收集）。
 	AuditSink func(AdjudicationAudit)
+	// EscalateSink 是 escalate 结论的宿主落点（D-12-W2，0.15.151）：非 nil 时
+	// escalate 结论同步送达异常登记（cannot_judge_safely，exception id 即
+	// escalation_id）——升级必有落点不静默消失。由 ExceptionCenter.
+	// AttachAdjudicator 装配（D-11-W4 接 TierGuard B 时同点装配）；sink 必须
+	// 快速返回，不阻塞裁决路径。
+	EscalateSink func(req AdjudicationRequest, v AdjudicationVerdict, rec AdjudicationAudit)
 	// Now 可注入（测试钉延迟计时）；nil 用 time.Now。
 	Now func() time.Time
 }
@@ -149,6 +155,10 @@ func (a *Adjudicator) Adjudicate(ctx context.Context, req AdjudicationRequest) (
 		rec.LatencyMs = time.Since(started).Milliseconds()
 		if a.AuditSink != nil {
 			a.AuditSink(rec)
+		}
+		// D-12-W2：escalate 结论同步送达异常登记（fail-closed 升级必有落点）。
+		if rec.FinalAction == "escalate" && a.EscalateSink != nil {
+			a.EscalateSink(req, out, rec)
 		}
 	}()
 
@@ -206,6 +216,7 @@ func (a *Adjudicator) Adjudicate(ctx context.Context, req AdjudicationRequest) (
 	}
 
 	rec.FinalAction = v.Action
+	out = v // D-12-W2：escalate 落点（EscalateSink）在 defer 里拿的是最终结论——成功路径必须回写 out，否则 sink 只见到初值 deny
 	return v, rec
 }
 

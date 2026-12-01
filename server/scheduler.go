@@ -154,8 +154,9 @@ func (sc *Scheduler) step() {
 	// 不能被这个提前返回挡掉（否则没配 trigger 时策略永远不晋级）。
 	sc.dispatchStrategyCurator()
 	sc.sweepStaleReviews()
-	sc.sweepExpiredLeases() // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
-	sc.runHealthProbes()    // D-09-W2（0.15.140）：四类健康探针（60s 节流，见 healthcheck.go）
+	sc.sweepExpiredLeases()                                    // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
+	sc.runHealthProbes()                                       // D-09-W2（0.15.140）：四类健康探针（60s 节流，见 healthcheck.go）
+	sc.s.exceptionCenter().SweepTimeouts(context.Background()) // D-12-W2（0.15.151）：异常超时默认处置 + 近似预算触发（60s 内部水位，见 exception_center.go）
 	sc.maybeCVEMatch()
 	sc.maybeMonitorPoll() // B-09F：Monitor 增量轮询（节流水位+轮次互斥，形态同 maybeCVEMatch；实现与状态全在 monitor_poller.go）
 	// Amber curator 观察模式（0.15.40，批次 J2）：每小时水位闸内扫隔离区产

@@ -54,7 +54,8 @@ func (sc *Scheduler) runHealthProbes() {
 	}
 	_ = sc.pg.SetSchedState(schedKeyHealthProbe, strconv.FormatInt(now, 10))
 
-	for _, r := range sc.healthProbes() {
+	probes := sc.healthProbes()
+	for _, r := range probes {
 		if err := sc.pg.UpsertHealthStatus(r.Probe, r.OK, fmt.Sprintf("%s（%dms）", r.Detail, r.LatencyMs)); err != nil {
 			log.Printf("[health] 探针结果落表失败 probe=%s: %v", r.Probe, err)
 		}
@@ -62,6 +63,9 @@ func (sc *Scheduler) runHealthProbes() {
 			log.Printf("[health] 探针异常 probe=%s detail=%s", r.Probe, r.Detail)
 		}
 	}
+	// D-12-W2（0.15.151）：探针连续失败（阈值去抖）→ 运行中任务 env_failure
+	// 立案（异常登记的确定性触发源②；去抖/去重/降级全在 exception_center.go）。
+	sc.s.exceptionCenter().OnProbeResults(probes)
 }
 
 // healthProbes 跑四探针（各自独立失败：错误/panic 都收敛为本探针的 fail 结果）。
