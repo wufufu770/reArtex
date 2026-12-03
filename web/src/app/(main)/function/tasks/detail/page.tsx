@@ -227,6 +227,7 @@ function TaskDetailInner() {
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("sessions");
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
+  const [openExceptionCount, setOpenExceptionCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
 
@@ -236,6 +237,26 @@ function TaskDetailInner() {
       .then(setProfiles)
       .catch(() => setProfiles([]));
   }, []);
+
+  // D-12-W3：未处理异常角标（open 计数）。
+  React.useEffect(() => {
+    if (!id) {
+      setOpenExceptionCount(0);
+      return;
+    }
+    let active = true;
+    api
+      .controlCenterExceptions(id)
+      .then((res) => {
+        if (active) setOpenExceptionCount(res?.total ?? 0);
+      })
+      .catch(() => {
+        if (active) setOpenExceptionCount(0);
+      });
+    return () => {
+      active = false;
+    };
+  }, [id]);
 
   React.useEffect(() => {
     let alive = true;
@@ -439,6 +460,13 @@ function TaskDetailInner() {
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          {openExceptionCount > 0 ? (
+            <Link href="/control-center">
+              <Badge variant="destructive" className="cursor-pointer">
+                {openExceptionCount} 个待处理异常
+              </Badge>
+            </Link>
+          ) : null}
           {/* 软截止可见化（0.15.42 A3）：徽章 + 一键恢复派发 */}
           {drained && !terminal && (
             <>

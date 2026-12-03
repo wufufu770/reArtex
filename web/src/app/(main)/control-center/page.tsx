@@ -8,7 +8,7 @@ import { ArrowUpRightIcon, RadioIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { api, sseUrl } from "@/lib/api";
-import type { ControlCenterDAGNode, ControlCenterSummary, Task } from "@/lib/types";
+import type { ControlCenterDAGNode, ControlCenterExceptionItem, ControlCenterSummary, Task } from "@/lib/types";
 
 import { BudgetCard } from "./_components/budget-card";
 import { ExceptionList } from "./_components/exception-list";
@@ -31,6 +31,7 @@ export default function ControlCenterPage() {
   const [dagNextBefore, setDagNextBefore] = React.useState<number | undefined>(undefined);
   const [dagStatus, setDagStatus] = React.useState<string>("");
   const [loadingMore, setLoadingMore] = React.useState(false);
+  const [exceptions, setExceptions] = React.useState<ControlCenterExceptionItem[]>([]);
 
   const [syncMode, setSyncMode] = React.useState<"sse" | "poll">("poll");
 
@@ -85,11 +86,22 @@ export default function ControlCenterPage() {
     }
   }, []);
 
+  const refreshExceptions = React.useCallback(async (id: string) => {
+    if (!id) return;
+    try {
+      const res = await api.controlCenterExceptions(id);
+      setExceptions(Array.isArray(res.items) ? res.items : []);
+    } catch {
+      setExceptions([]);
+    }
+  }, []);
+
   React.useEffect(() => {
     if (!taskId) return;
     void refreshSummary(taskId);
     void refreshDAG(taskId, dagStatus);
-  }, [taskId, dagStatus, refreshSummary, refreshDAG]);
+    void refreshExceptions(taskId);
+  }, [taskId, dagStatus, refreshSummary, refreshDAG, refreshExceptions]);
 
   // 3. SSE 增量信号（复用 /api/logs/stream），断线自动回退 5s 轮询。
   React.useEffect(() => {
@@ -216,7 +228,16 @@ export default function ControlCenterPage() {
         <SupervisorCard data={summary?.supervisor} error={errs.supervisor} />
         <WorkerPoolCard data={summary?.worker_pool} error={errs.worker_pool} />
         <BudgetCard data={summary?.budget} error={errs.budget} />
-        <ExceptionList data={summary?.exceptions} error={errs.exceptions} />
+        <ExceptionList
+          taskId={taskId}
+          data={summary?.exceptions}
+          items={exceptions}
+          error={errs.exceptions}
+          onResolved={() => {
+            void refreshSummary(taskId);
+            void refreshExceptions(taskId);
+          }}
+        />
         <PlanDagView
           counts={summary?.dag}
           countsError={errs.dag}

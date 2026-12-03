@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.155] - 2026-12-04
+
+### D-12-W3：Exception Center 异常前端（任务详情页角标 + 控制中心异常卡片与分层处置）
+
+- `server/control_center_api.go`、`server/server.go`：
+  - 新增 `GET /api/control-center/tasks/{id}/exceptions`：返回本任务全部 `open` 异常，附带 `ActionsFor(kind)` 分层动作清单（`tier <= 2` 标 `auto_allowed: true`，`tier >= 3` 需人工二次确认）及 `default_disposition`。
+  - 新增 `POST /api/control-center/tasks/{id}/exceptions/{eid}/resolve`：`cannot_judge_safely` 的 `one_time_grant`/`reject_action` 直连 D-11-W4 `RespondTierCEscalation` 原子先响应锁；其余异常先经 `ResolveException` 原子 CAS 抢锁落审计再按需执行既有 Tier 2 动作；重复响应返回 409 Conflict；成功返回审计回执。
+- `server/control_center_api_test.go`：新增 `TestExceptionAPIListAndResolve`（列表分层、非法动作 400、首次处置 200+审计回执、重复处置 409）。
+- `web/src/lib/types.ts`、`web/src/lib/api.ts`：新增异常列表与处置回执类型及客户端方法。
+- `web/src/app/(main)/control-center/_components/exception-list.tsx`、`page.tsx`：`ExceptionList` 实数据化，按 Tier 分层渲染按钮（Tier 3 动作二次点击确认），处置后展示审计回执。
+- `web/src/app/(main)/function/tasks/detail/page.tsx`：任务详情页顶栏新增未处理异常角标（`open` 计数 > 0 时显示并直达 `/control-center`）。
+
 ## [0.15.154] - 2026-12-04
 
 ### D-10-W2：控制中心只读页面 + SSE 增量（断线回退轮询）

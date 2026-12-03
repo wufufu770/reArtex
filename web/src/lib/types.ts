@@ -2790,3 +2790,40 @@ export interface ControlCenterDAGPage {
   next_before?: number;
   total: number;
 }
+
+// ── D-12-W3：异常卡片列表与处置回执 ──────────────────────────────────────────
+
+export interface ControlCenterExceptionAction {
+  id: string;
+  label: string;
+  tier: number;
+  auto_allowed: boolean;
+}
+
+export interface ControlCenterExceptionItem {
+  id: number;
+  task_id: number;
+  kind: string;
+  status: string;
+  raised_by: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+  default_disposition: string;
+  actions: ControlCenterExceptionAction[];
+}
+
+export interface ControlCenterExceptionList {
+  task_id: string;
+  exp_id: number;
+  items: ControlCenterExceptionItem[];
+  total: number;
+}
+
+export interface ControlCenterExceptionResolveReceipt {
+  ok: boolean;
+  exception_id: number;
+  action: string;
+  resolved_by: string;
+  resolution: string;
+  audit_recorded: boolean;
+}

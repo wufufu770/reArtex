@@ -570,3 +570,213 @@ func (s *Server) ccReadExceptions(_ context.Context, t *Task) (*ccExceptionsDTO,
 	}
 	return out, nil
 }
+
+// ── D-12-W3：异常列表与处置端点 ───────────────────────────────────────────────
+
+type ccExceptionActionDTO struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Tier        int    `json:"tier"`
+	AutoAllowed bool   `json:"auto_allowed"`
+}
+
+type ccExceptionItemDTO struct {
+	ID                 int64                  `json:"id"`
+	TaskID             int64                  `json:"task_id"`
+	Kind               string                 `json:"kind"`
+	Status             string                 `json:"status"`
+	RaisedBy           string                 `json:"raised_by"`
+	Payload            json.RawMessage        `json:"payload"`
+	CreatedAt          time.Time              `json:"created_at"`
+	DefaultDisposition string                 `json:"default_disposition"`
+	Actions            []ccExceptionActionDTO `json:"actions"`
+}
+
+type ccExceptionListResponse struct {
+	TaskID string               `json:"task_id"`
+	ExpID  int64                `json:"exp_id"`
+	Items  []ccExceptionItemDTO `json:"items"`
+	Total  int                  `json:"total"`
+}
+
+type ccExceptionResolveRequest struct {
+	Action string `json:"action"`
+	Note   string `json:"note"`
+}
+
+type ccExceptionResolveReceipt struct {
+	OK            bool   `json:"ok"`
+	ExceptionID   int64  `json:"exception_id"`
+	Action        string `json:"action"`
+	ResolvedBy    string `json:"resolved_by"`
+	Resolution    string `json:"resolution"`
+	AuditRecorded bool   `json:"audit_recorded"`
+}
+
+// controlCenterTaskExceptions 处理 GET /api/control-center/tasks/{id}/exceptions。
+// 返回本任务全部 open 异常，附带按类分层的动作清单（Tier 1/2 可自动，Tier 3 人工二次确认）。
+func (s *Server) controlCenterTaskExceptions(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(r.PathValue("id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "缺少任务 id")
+		return
+	}
+	t, ok := s.m.Task(taskID)
+	if !ok || t == nil {
+		writeErr(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未就绪")
+		return
+	}
+	open, err := s.m.pg.OpenByTask(t.ExpID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("查询异常列表失败: %v", err))
+		return
+	}
+	items := make([]ccExceptionItemDTO, 0, len(open))
+	for _, ex := range open {
+		acts := ActionsFor(ex.Kind)
+		actDTOs := make([]ccExceptionActionDTO, 0, len(acts))
+		for _, a := range acts {
+			actDTOs = append(actDTOs, ccExceptionActionDTO{
+				ID:          a.Key,
+				Label:       a.Label,
+				Tier:        a.Tier,
+				AutoAllowed: a.Tier <= 2,
+			})
+		}
+		payload := ex.Payload
+		if len(payload) == 0 {
+			payload = json.RawMessage(`{}`)
+		}
+		items = append(items, ccExceptionItemDTO{
+			ID:                 ex.ID,
+			TaskID:             ex.TaskID,
+			Kind:               ex.Kind,
+			Status:             ex.Status,
+			RaisedBy:           ex.RaisedBy,
+			Payload:            payload,
+			CreatedAt:          ex.CreatedAt,
+			DefaultDisposition: DefaultDisposition[ex.Kind],
+			Actions:            actDTOs,
+		})
+	}
+	writeJSON(w, http.StatusOK, ccExceptionListResponse{
+		TaskID: t.ID,
+		ExpID:  t.ExpID,
+		Items:  items,
+		Total:  len(items),
+	})
+}
+
+// controlCenterResolveException 处理 POST /api/control-center/tasks/{id}/exceptions/{eid}/resolve。
+// 复用 D-11-W4 原子先响应锁与 D-12-W2 处置语义；重复响应返回 409 Conflict。
+func (s *Server) controlCenterResolveException(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(r.PathValue("id"))
+	eidStr := strings.TrimSpace(r.PathValue("eid"))
+	eid, err := strconv.ParseInt(eidStr, 10, 64)
+	if taskID == "" || err != nil || eid <= 0 {
+		writeErr(w, http.StatusBadRequest, "任务 id 或异常 id 非法")
+		return
+	}
+	t, ok := s.m.Task(taskID)
+	if !ok || t == nil {
+		writeErr(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未就绪")
+		return
+	}
+	var req ccExceptionResolveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体 JSON 非法")
+		return
+	}
+	req.Action = strings.TrimSpace(req.Action)
+	req.Note = strings.TrimSpace(req.Note)
+	if req.Action == "" {
+		writeErr(w, http.StatusBadRequest, "缺少必填字段 action")
+		return
+	}
+
+	ex, err := s.m.pg.ExceptionByID(eid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("查询异常失败: %v", err))
+		return
+	}
+	if ex == nil || ex.TaskID != t.ExpID {
+		writeErr(w, http.StatusNotFound, "异常不存在")
+		return
+	}
+
+	var matched *ExceptionAction
+	for _, a := range ActionsFor(ex.Kind) {
+		if a.Key == req.Action {
+			cp := a
+			matched = &cp
+			break
+		}
+	}
+	if matched == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("动作 %q 不属于异常类型 %q 的合法处置集", req.Action, ex.Kind))
+		return
+	}
+
+	actor := "operator"
+	resolution := fmt.Sprintf("manual:%s", req.Action)
+	if req.Note != "" {
+		resolution = fmt.Sprintf("manual:%s (%s)", req.Action, req.Note)
+	}
+
+	// cannot_judge_safely 的一次性授权/拒绝直接走 D-11-W4 原子先响应锁（含授权/恢复/审计）。
+	if ex.Kind == db.ExceptionCannotJudgeSafely && (req.Action == "one_time_grant" || req.Action == "reject_action") {
+		if err := s.engine.RespondTierCEscalation(eid, req.Action == "one_time_grant", actor); err != nil {
+			if strings.Contains(err.Error(), "终态") {
+				writeErr(w, http.StatusConflict, "该异常已被处理")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if updated, gerr := s.m.pg.ExceptionByID(eid); gerr == nil && updated != nil {
+			resolution = updated.Resolution
+		}
+		writeJSON(w, http.StatusOK, ccExceptionResolveReceipt{
+			OK:            true,
+			ExceptionID:   eid,
+			Action:        req.Action,
+			ResolvedBy:    actor,
+			Resolution:    resolution,
+			AuditRecorded: true,
+		})
+		return
+	}
+
+	// 其余异常：先用 ResolveException 原子 CAS 抢先响应锁并落审计，再按需执行既有 Tier 2 动作。
+	if err := s.m.pg.ResolveException(eid, resolution, actor); err != nil {
+		if strings.Contains(err.Error(), "终态") {
+			writeErr(w, http.StatusConflict, "该异常已被处理")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if matched.Tier <= 2 {
+		switch req.Action {
+		case "pause_task", "settle_task", "abandon_goal":
+			_ = s.exceptionCenter().ExecuteAction(t, ex.Kind, req.Action)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, ccExceptionResolveReceipt{
+		OK:            true,
+		ExceptionID:   eid,
+		Action:        req.Action,
+		ResolvedBy:    actor,
+		Resolution:    resolution,
+		AuditRecorded: true,
+	})
+}

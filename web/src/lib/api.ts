@@ -2135,4 +2135,13 @@ export const api = {
       `/control-center/tasks/${encodeURIComponent(taskId)}/dag${qs ? `?${qs}` : ""}`,
     );
   },
+  controlCenterExceptions: (taskId: string) =>
+    get<import("./types").ControlCenterExceptionList>(
+      `/control-center/tasks/${encodeURIComponent(taskId)}/exceptions`,
+    ),
+  controlCenterResolveException: (taskId: string, exceptionId: number, action: string, note?: string) =>
+    post<import("./types").ControlCenterExceptionResolveReceipt>(
+      `/control-center/tasks/${encodeURIComponent(taskId)}/exceptions/${exceptionId}/resolve`,
+      { action, note: note ?? "" },
+    ),
 };

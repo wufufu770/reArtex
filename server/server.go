@@ -1093,6 +1093,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("GET /api/control-center/summary", s.controlCenterSummary)       // D-10-W1：控制中心只读聚合（requireAuth 内）
 	mux.HandleFunc("GET /api/control-center/tasks/{id}/dag", s.controlCenterTaskDAG) // D-10-W1：控制中心 Plan DAG 分页（requireAuth 内）
+	mux.HandleFunc("GET /api/control-center/tasks/{id}/exceptions", s.controlCenterTaskExceptions)             // D-12-W3：任务未处理异常列表（requireAuth 内）
+	mux.HandleFunc("POST /api/control-center/tasks/{id}/exceptions/{eid}/resolve", s.controlCenterResolveException) // D-12-W3：异常处置+审计回执（requireAuth 内）
 	mux.HandleFunc("GET /api/task-categories", s.pgListTaskCategories)
 	mux.HandleFunc("POST /api/task-categories", s.pgCreateTaskCategory)
 	mux.HandleFunc("PATCH /api/task-categories/{id}", s.pgRenameTaskCategory)

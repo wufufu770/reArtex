@@ -262,3 +262,74 @@ func TestControlCenterDAGPagination(t *testing.T) {
 		}
 	}
 }
+
+// ── ⑤ D-12-W3：异常列表 + 分层动作 + 处置审计回执 + 重复响应 409 ─────────────
+
+func TestExceptionAPIListAndResolve(t *testing.T) {
+	f := newExceptionCenterFixture(t, "异常API", "列表与处置回执")
+
+	eid, err := f.pg.RaiseException(f.task.ExpID, db.ExceptionEnvFailure, json.RawMessage(`{"probe":"pg"}`), "system")
+	if err != nil {
+		t.Fatalf("RaiseException: %v", err)
+	}
+
+	// 1. GET /api/control-center/tasks/{id}/exceptions 返回 open 列表及分层动作。
+	listReq := httptest.NewRequest(http.MethodGet, "/api/control-center/tasks/"+f.task.ID+"/exceptions", nil)
+	listReq.SetPathValue("id", f.task.ID)
+	listRec := httptest.NewRecorder()
+	f.server.controlCenterTaskExceptions(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET exceptions 期望 200，实际 %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp ccExceptionListResponse
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("解析列表响应: %v", err)
+	}
+	if listResp.Total != 1 || len(listResp.Items) != 1 || listResp.Items[0].ID != eid {
+		t.Fatalf("异常列表内容异常: %+v", listResp)
+	}
+	hasTier3 := false
+	for _, a := range listResp.Items[0].Actions {
+		if a.Tier >= 3 && !a.AutoAllowed {
+			hasTier3 = true
+		}
+	}
+	if !hasTier3 {
+		t.Fatalf("env_failure 应包含 Tier 3 人工动作: %+v", listResp.Items[0].Actions)
+	}
+
+	// 2. POST resolve：合法动作 → 200 + 审计回执 + DB 落审计。
+	resolve := func(action string) *httptest.ResponseRecorder {
+		body := bytes.NewBufferString(fmt.Sprintf(`{"action":%q,"note":"ops"}`, action))
+		req := httptest.NewRequest(http.MethodPost,
+			fmt.Sprintf("/api/control-center/tasks/%s/exceptions/%d/resolve", f.task.ID, eid), body)
+		req.SetPathValue("id", f.task.ID)
+		req.SetPathValue("eid", strconv.FormatInt(eid, 10))
+		rec := httptest.NewRecorder()
+		f.server.controlCenterResolveException(rec, req)
+		return rec
+	}
+
+	// 非法动作 → 400。
+	if rec := resolve("not_a_real_action"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法动作应 400，实际 %d", rec.Code)
+	}
+
+	rec1 := resolve("pause_task")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("首次处置期望 200，实际 %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var receipt ccExceptionResolveReceipt
+	if err := json.Unmarshal(rec1.Body.Bytes(), &receipt); err != nil {
+		t.Fatalf("解析处置回执: %v", err)
+	}
+	if !receipt.OK || !receipt.AuditRecorded || receipt.ExceptionID != eid {
+		t.Fatalf("处置回执异常: %+v", receipt)
+	}
+
+	// 3. 重复处置 → 409 Conflict（原子先响应锁）。
+	rec2 := resolve("switch_target")
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("重复处置应 409，实际 %d: %s", rec2.Code, rec2.Body.String())
+	}
+}
