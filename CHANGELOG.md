@@ -5,6 +5,17 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.156] - 2026-12-04
+
+### D-10-W3：控制中心写操作 API（改档 / 暂停 / 恢复 / 中止 + 审计回执）
+
+- `server/control_center_api.go`、`server/server.go`：
+  - 新增 `POST /api/control-center/tasks/{id}/profile`（复用 D-03-W3 `setTaskRunProfile` 通道，含乐观锁与 `run_profile` 审计）；
+  - 新增 `POST /api/control-center/tasks/{id}/pause`、`resume`（走既有 `applyTaskControl`，分别落 `control_center.task_paused` / `control_center.task_resumed` 审计并返回审计回执）；
+  - 新增 `POST /api/control-center/tasks/{id}/abort`（走既有 `Engine.StopTask` 人工中止路径，不同步 Supervisor `ABORTED`，与决策 #3-B 口径一致，落 `control_center.task_aborted` 审计并返回审计回执）；
+  - 四条写路由均挂在 `requireAuth` 中间件内，异常处置复用 D-12-W3 / D-11-W4 原子先响应锁（重复响应 409 Conflict）。
+- `server/control_center_write_test.go`（新建）：3 个测试覆盖四写操作 200+审计一条、abort 不同步 Supervisor ABORTED、重复响应 409「已被处理」、未登录 401。
+
 ## [0.15.155] - 2026-12-04
 
 ### D-12-W3：Exception Center 异常前端（任务详情页角标 + 控制中心异常卡片与分层处置）

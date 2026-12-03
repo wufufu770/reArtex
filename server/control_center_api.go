@@ -780,3 +780,100 @@ func (s *Server) controlCenterResolveException(w http.ResponseWriter, r *http.Re
 		AuditRecorded: true,
 	})
 }
+
+// ── D-10-W3：控制中心写操作 API（改档 / 暂停 / 恢复 / 中止）──────────────────
+
+type ccActionReceipt struct {
+	OK            bool   `json:"ok"`
+	TaskID        string `json:"task_id"`
+	Action        string `json:"action"`
+	Actor         string `json:"actor"`
+	AuditID       string `json:"audit_id,omitempty"`
+	AuditRecorded bool   `json:"audit_recorded"`
+}
+
+// controlCenterTaskProfile 处理 POST /api/control-center/tasks/{id}/profile。
+// 复用 D-03-W3 setTaskRunProfile 通道（含乐观锁与 run_profile 审计），不造第二入口。
+func (s *Server) controlCenterTaskProfile(w http.ResponseWriter, r *http.Request) {
+	s.setTaskRunProfile(w, r)
+}
+
+func (s *Server) controlCenterTaskPause(w http.ResponseWriter, r *http.Request) {
+	s.controlCenterTaskAction(w, r, "pause")
+}
+
+func (s *Server) controlCenterTaskResume(w http.ResponseWriter, r *http.Request) {
+	s.controlCenterTaskAction(w, r, "resume")
+}
+
+// controlCenterTaskAbort 处理 POST /api/control-center/tasks/{id}/abort。
+// 走人工中止通道（applyTaskControl "cancel"），不同步 Supervisor ABORTED（决策 #3-B）。
+func (s *Server) controlCenterTaskAbort(w http.ResponseWriter, r *http.Request) {
+	s.controlCenterTaskAction(w, r, "abort")
+}
+
+func (s *Server) controlCenterTaskAction(w http.ResponseWriter, r *http.Request, action string) {
+	taskID := strings.TrimSpace(r.PathValue("id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "缺少任务 id")
+		return
+	}
+	t, ok := s.m.Task(taskID)
+	if !ok || t == nil {
+		writeErr(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未就绪")
+		return
+	}
+
+	auditAction := "control_center.task_" + action
+	switch action {
+	case "abort":
+		auditAction = "control_center.task_aborted"
+		if s.engine != nil {
+			s.engine.StopTask(t.ID)
+		}
+	case "pause":
+		auditAction = "control_center.task_paused"
+		if _, err := s.applyTaskControl(t, "pause"); err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+	case "resume":
+		auditAction = "control_center.task_resumed"
+		if _, err := s.applyTaskControl(t, "resume"); err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+	default:
+		writeErr(w, http.StatusBadRequest, "不支持的操作")
+		return
+	}
+
+	actor := "operator"
+	payload, _ := json.Marshal(map[string]any{
+		"task_id": t.ID,
+		"exp_id":  t.ExpID,
+		"action":  action,
+	})
+	auditID, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
+		Action:  auditAction,
+		Actor:   actor,
+		Source:  "control_center",
+		Payload: payload,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("审计写入失败: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, ccActionReceipt{
+		OK:            true,
+		TaskID:        t.ID,
+		Action:        action,
+		Actor:         actor,
+		AuditID:       auditID,
+		AuditRecorded: true,
+	})
+}
