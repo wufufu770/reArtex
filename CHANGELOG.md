@@ -5,6 +5,41 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.152] - 2026-12-04
+
+### D-11-W4：Tier C 升级流 + 原子先响应锁——立案升级单/暂停冻结/批准一次性授权/超时 deny
+
+- `server/tier_guard.go`（扩展）：Tier C 分支落升级流——闸拒 Tier C 动作后
+  **立案升级单**（复用 D-12 cannot_judge_safely 异常，exception id 即
+  escalation_id；open 去重：在办单未裁决时不堆卡、回执引用同一单）→ 审计
+  一条（tier_c.escalated，payload 带 exception_id）→ 会话播报（Web UI 广播面，
+  D-14 桥接按卡面「就绪后」再接）→ **Engine.Pause 冻结现场**（立案/审计/播报
+  全部落定后才暂停）。立案基础设施不可用 ⇒ 退回纯拒绝（绝不因升级面故障放行）。
+- **原子先响应锁**：`RespondTierCEscalation`——人工响应入口（approve/deny +
+  responder），复用 ResolveException 的 DB 原子 CAS（UPDATE … WHERE status IN
+  ('open','pending_review') RETURNING）：第一个响应者赢，输家拿「已终态」错误
+  （**锁竞争失败不产生第二次裁决**）；resolution 用 approve:/deny: 前缀可回放；
+  非 cannot_judge_safely 异常拒走此通道。HTTP 端点在 D-10-W3 接线。
+- **批准 = 恢复 + 一次性授权**：approve ⇒ 先登记 (task, tool) 授权（进程内
+  LoadAndDelete 原子消费，**消费一次即失效**——并发重试同工具只有一个拿到）
+  再 Engine.Resume；授权消费落审计（tier_c.grant_used，放行也留痕）。授权重启
+  即丢 ⇒ 重试重新立案再等人（fail-closed 方向）。deny ⇒ 任务保持暂停、无授权。
+- **超时 deny 不是放行**：升级单超时由 D-12-W2 既有 SweepTimeouts 处置
+  （DefaultDisposition[cannot_judge_safely]=reject_action：resolution 标
+  auto-default、任务转 DB 暂停等人）——零新增扫描线，不触碰 ExceptionCenter
+  处置语义（本卡对 exception_center.go **零改动**）。
+- 停止条件核对通过：D-09 selfheal 只在认领侧注入检查点、监督循环无自动恢复、
+  goals revive 均为人工动作——升级暂停与自愈正交，不触发停止条件。
+- 边界如实登记：① Tier B 裁决面接线**不在本卡范围**（卡面唯一目标/测试全是
+  Tier C；B 需 Server 侧 providerForProfile 装配，超出允许文件）——B 分支维持
+  fail-closed 拒绝，接线归属待派发决策；② 升级粒度：Engine.Pause 为进程内
+  暂停（DB paused 列不动，保住 sweep 扫描可见性），重启后任务恢复运行但闸会
+  重新拒绝+引用同一在办升级单——动作层面始终 fail-closed。
+- 测试：`server/tier_c_test.go`（新）五用例——立案+暂停+审计+去重+活动播报 /
+  批准恢复+授权消费一次+审计 / 拒绝保持暂停+无授权 / 超时 auto-default
+  reject_action+DB 暂停+审计 / 双响应单生效（第一响应者赢、第二响应报已终态、
+  恰一条生效审计）+ 非升级单拒响应 + 参数面。
+
 ## [0.15.151] - 2026-12-01
 
 ### D-12-W2：Exception Center 处置面——五类默认处置 + 超时自动处置 + 四个确定性触发点

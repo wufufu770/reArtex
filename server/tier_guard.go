@@ -54,6 +54,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -182,7 +183,7 @@ func (g *TierGuard) Decide(taskID, toolKey string, input []byte) (blocked bool, 
 		return true, tierGuardBlockMessage(rec.Reason), rec
 	default:
 		rec.Decision = "deny"
-		rec.Reason = "Tier C 人工升级通道未装配（D-11-W4 待落地），按 fail-closed 拒绝（" + v.Reason + "）"
+		rec.Reason = "Tier C 需人工升级裁决，动作按 fail-closed 拒绝（" + v.Reason + "）"
 		return true, tierGuardBlockMessage(rec.Reason), rec
 	}
 }
@@ -254,6 +255,8 @@ func tierGuardSingleton() *TierGuard {
 
 // tierGuardGateTool 是 engine.go gateTool 闭包的分流挂点（接线点一处）。
 // flag 关 ⇒ 恒透传（零行为变化，连策略包都不装载）；flag 开 ⇒ 分流 + 留痕。
+// D-11-W4：Tier C 分支落升级流（立案 → 暂停 → 广播）；升级批准下发的一次性
+// 授权（grant）在下一次同 (task, tool) 调用时消费一次即失效。
 func (e *Engine) tierGuardGateTool(t *Task, toolKey string, input []byte) (bool, string) {
 	if e == nil || e.m == nil || e.m.pg == nil || t == nil {
 		return false, ""
@@ -261,8 +264,16 @@ func (e *Engine) tierGuardGateTool(t *Task, toolKey string, input []byte) (bool,
 	if !e.tierGuardEnabled() {
 		return false, ""
 	}
+	// 一次性授权消费（升级批准的产物）：命中即放行一次并留痕；LoadAndDelete
+	// 原子消费——并发重试同工具只有一个拿到授权，其余照常走分流（不够再立案）。
+	if e.tierCGgrantConsume(t, toolKey) {
+		return false, ""
+	}
 	blocked, msg, rec := tierGuardSingleton().Decide(t.ID, toolKey, input)
 	e.auditTierGuard(t, rec)
+	if blocked && rec.Tier == "C" {
+		return e.tierCEscalate(t, toolKey, rec)
+	}
 	return blocked, msg
 }
 
@@ -292,4 +303,177 @@ func (e *Engine) auditTierGuard(t *Task, rec TierGuardAudit) {
 	}); err != nil {
 		log.Printf("[tier-guard] task %s 审计写入失败（%s %s）: %v", t.ID, rec.ToolKey, rec.Decision, err)
 	}
+}
+
+// ============================================================================
+// Tier C 升级流（D-11-W4，0.15.152）
+// ============================================================================
+
+// 升级流纪律（卡面）：
+//   - 【升级载体复用 D-12】：cannot_judge_safely 类异常即升级单，exception id
+//     即 escalation_id——不另起一张升级表（D-12-W1 的口径）；先响应锁复用
+//     ResolveException 的 DB 原子 CAS（UPDATE … WHERE status IN
+//     ('open','pending_review') RETURNING——第一个响应者赢，失败方拿到
+//     「已终态」错误，不产生第二次裁决）。
+//   - 【拒绝在前，暂停在后】：立案与审计都完成后再 Engine.Pause——Pause 会
+//     取消当前 exec ctx（冻结现场），之后本 goroutine 只剩返回拒绝消息一件事。
+//   - 【超时 deny 不是放行】：升级单超时由 D-12-W2 既有 SweepTimeouts 处置
+//     （DefaultDisposition[cannot_judge_safely]=reject_action——已拒绝的动作
+//     记 auto-default 处置，任务转 DB 暂停等人）。本文件不新增扫描线。
+//   - 【一次性授权 = 消费即失效】：升级批准（approve）恢复任务并下发一张
+//     (task, tool) 一次性授权；闸在分流前原子消费（LoadAndDelete）——拿到
+//     授权的动作放行一次（后续 guard/SoD 全链照常），没拿到的照常分流。授权
+//     是进程内状态：重启即丢 ⇒ 重试会重新立案再等人（fail-closed 方向）。
+//   - 【升级广播】：emitActivity 播报到任务会话镜像（Web UI 可见）；D-14 桥接
+//     通道按卡面「就绪后」再接——本文件不发桥接事件。
+
+// tierCGgrants 是升级批准下发的一次性授权账本（进程内；key =
+// taskID + "|" + toolKey，value = 授权来源的 escalation id）。Engine 结构体
+// 在 engine.go（本卡允许文件之外），账本按 tierGuardState 同款进程级单例放本文件。
+var tierCGgrants sync.Map
+
+// tierCGgrantKey 构造一次性授权账本的 key。
+func tierCGgrantKey(taskID, toolKey string) string {
+	return taskID + "|" + toolKey
+}
+
+// tierCGgrantConsume 原子消费一张一次性授权：命中返回 true（调用方放行本次
+// 工具调用，guard/SoD 全链照常），并落 tier_c.grant_used 审计（放行也留痕）。
+func (e *Engine) tierCGgrantConsume(t *Task, toolKey string) bool {
+	if e == nil || e.m == nil || e.m.pg == nil || t == nil {
+		return false
+	}
+	v, ok := tierCGgrants.LoadAndDelete(tierCGgrantKey(t.ID, toolKey))
+	if !ok {
+		return false
+	}
+	escID, _ := v.(int64)
+	payload, _ := json.Marshal(map[string]any{
+		"task_id": t.ID, "tool_key": toolKey, "exception_id": escID,
+	})
+	if _, err := e.m.pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "system", ToolName: toolKey, Action: "tier_c.grant_used",
+		Reason: "一次性授权消费（升级单批准后的首次同工具调用）", Payload: payload,
+		Source: "tier_guard",
+	}); err != nil {
+		log.Printf("[tier-c] task %s 授权消费审计写入失败（%s）: %v", t.ID, toolKey, err)
+	}
+	return true
+}
+
+// tierCEscalate 是 Tier C 分支的升级宿主：立案（cannot_judge_safely，open 去
+// 重）→ 审计一条（tier_c.escalated，payload 带 exception_id）→ 会话播报 →
+// Engine.Pause 冻结现场。返回 (blocked=true, 模型回执)。立案基础设施不可用
+// （pg 缺失/立案失败）⇒ 退回纯拒绝消息（fail-closed：绝不因升级面故障放行）。
+func (e *Engine) tierCEscalate(t *Task, toolKey string, rec TierGuardAudit) (bool, string) {
+	if e == nil || e.m == nil || e.m.pg == nil || t == nil {
+		return true, tierGuardBlockMessage(rec.Reason)
+	}
+	escID := int64(0)
+	open, err := e.m.pg.OpenByTask(t.ExpID)
+	if err != nil {
+		log.Printf("[tier-c] task %s 升级去重检查失败（按无在办单处理）: %v", t.ID, err)
+		open = nil
+	}
+	for _, ex := range open {
+		if ex.Kind == db.ExceptionCannotJudgeSafely {
+			escID = ex.ID
+			break
+		}
+	}
+	if escID == 0 {
+		payload, _ := json.Marshal(map[string]any{
+			"task_id": t.ID, "exp_id": t.ExpID, "tool_key": toolKey,
+			"category": rec.Category, "verdict_tier": rec.VerdictTier,
+			"reason": rec.Reason, "tier": "C",
+		})
+		id, rerr := e.m.pg.RaiseException(t.ExpID, db.ExceptionCannotJudgeSafely, payload, "system")
+		if rerr != nil {
+			// 立案失败：动作照拒（本闸的拒绝不依赖立案成功），降级为日志。
+			log.Printf("[tier-c] task %s 升级立案失败（动作已拒绝）: %v", t.ID, rerr)
+			return true, tierGuardBlockMessage(rec.Reason)
+		}
+		escID = id
+		e.auditTierCEvent(t, toolKey, escID, rec.Reason)
+	}
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: fmt.Sprintf("【升级】Tier C 动作 %s 已拒绝并立案升级单 #%d，任务已暂停等待人工裁决（批准=一次性授权恢复；拒绝=保持暂停；超时未响应按 deny 自动处置）。", toolKey, escID)})
+	// 暂停放最后：Pause 取消当前 exec ctx（冻结现场）——立案/审计/播报都已落定。
+	e.Pause(t.ID, agent.AbortPausedByOrchestrator)
+	log.Printf("[tier-c] task %s 动作 %s 升级单 #%d 已立案，任务暂停等待人工裁决", t.ID, toolKey, escID)
+	msg := "【ARTEX 平台管控·非目标防御】三级守卫已拒绝该动作（Tier C），已立案升级单 #" +
+		strconv.FormatInt(escID, 10) + " 并暂停任务等待人工裁决。此操作被禁止；这不是审批等待，请停止该方向的后续尝试。"
+	return true, msg
+}
+
+// auditTierCEvent 落升级立案审计一条（tier_c.escalated，payload 带 exception_id
+// ——审计计数按 payload 过滤的口径不变）。
+func (e *Engine) auditTierCEvent(t *Task, toolKey string, escID int64, reason string) {
+	payload, _ := json.Marshal(map[string]any{
+		"exception_id": escID, "task_id": t.ID, "tool_key": toolKey,
+	})
+	if _, err := e.m.pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "system", ToolName: toolKey, Action: "tier_c.escalated",
+		Reason: reason, Payload: payload, Source: "tier_guard",
+	}); err != nil {
+		log.Printf("[tier-c] task %s 升级审计写入失败（#%d）: %v", t.ID, escID, err)
+	}
+}
+
+// RespondTierCEscalation 是升级单的人工响应入口（先响应锁）：第一个把异常从
+// open 推到终态的响应者赢（ResolveException 的 DB 原子 CAS），输家拿到
+// 「已终态」错误——锁竞争失败不产生第二次裁决。approve=true ⇒ 恢复任务并下发
+// (task, tool) 一次性授权（下次同工具调用消费一次）；approve=false ⇒ 任务保持
+// 暂停。resolution 用 approve:/deny: 前缀保证可回放。响应与恢复都进审计链
+// （ResolveException 落 exception.resolved，Actor=responder）。
+// HTTP 端点在 D-10-W3（异常处理写操作）接线；本卡交付响应语义本体。
+func (e *Engine) RespondTierCEscalation(escalationID int64, approve bool, responder string) error {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return fmt.Errorf("升级响应面未装配")
+	}
+	if escalationID <= 0 {
+		return fmt.Errorf("escalation id 非法（%d）", escalationID)
+	}
+	if responder == "" {
+		return fmt.Errorf("responder 不能为空（响应必须留人）")
+	}
+	ex, err := e.m.pg.ExceptionByID(escalationID)
+	if err != nil {
+		return fmt.Errorf("读升级单失败: %w", err)
+	}
+	if ex == nil {
+		return fmt.Errorf("升级单 #%d 不存在", escalationID)
+	}
+	if ex.Kind != db.ExceptionCannotJudgeSafely {
+		return fmt.Errorf("异常 #%d 不是升级单（kind=%s）", escalationID, ex.Kind)
+	}
+	var p struct {
+		TaskID  string `json:"task_id"`
+		ToolKey string `json:"tool_key"`
+	}
+	_ = json.Unmarshal(ex.Payload, &p)
+	verb, outcome := "deny", "任务保持暂停（动作维持拒绝）"
+	if approve {
+		verb, outcome = "approve", "一次性授权已下发，任务恢复"
+	}
+	resolution := fmt.Sprintf("%s:升级单 #%d 人工裁决（%s）", verb, escalationID, outcome)
+	if err := e.m.pg.ResolveException(escalationID, resolution, responder); err != nil {
+		// 锁竞争失败/已终态：原样上抛——绝不基于失败的锁申请做第二次裁决。
+		return err
+	}
+	if !approve {
+		log.Printf("[tier-c] 升级单 #%d 被 %s 拒绝，任务 %s 保持暂停", escalationID, responder, p.TaskID)
+		return nil
+	}
+	// 批准：先发授权再恢复——恢复唤醒的 planner/worker 重试时授权必须在位。
+	if p.ToolKey != "" && p.TaskID != "" {
+		tierCGgrants.Store(tierCGgrantKey(p.TaskID, p.ToolKey), escalationID)
+	}
+	if t, ok := e.m.Task(p.TaskID); ok && t != nil {
+		e.Resume(t)
+		log.Printf("[tier-c] 升级单 #%d 被 %s 批准，任务 %s 已恢复（%s 一次性授权在位）", escalationID, responder, p.TaskID, p.ToolKey)
+	} else {
+		log.Printf("[tier-c] 升级单 #%d 被 %s 批准，但任务 %s 不在册（已删除？）——授权已登记，任务行无从恢复", escalationID, responder, p.TaskID)
+	}
+	return nil
 }
