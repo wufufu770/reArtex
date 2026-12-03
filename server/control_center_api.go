@@ -1,0 +1,572 @@
+package server
+
+// 控制中心只读聚合 API（D-10-W1，0.15.153）。
+//
+// 职责：面向控制中心只读视图，把 Supervisor / Plan DAG / Worker 池 / 预算近似 /
+// 异常计数一次聚合返回（GET /api/control-center/summary?task={id}），并提供
+// Plan DAG 游标分页（GET /api/control-center/tasks/{id}/dag）。
+//
+// 纪律：
+//   - 只读聚合，不造第二真相源：所有分区直接读既有表/服务（Supervisor、
+//     plan_nodes、worker_capabilities、exploration_nodes、llm_usage、exceptions）。
+//   - 单分区降级：任一子数据源失败 → 该分区置 null 并在 errors[section] 记录错误，
+//     不影响整体 HTTP 200 与其余分区返回。
+//   - 查询有界：summary 单次最多 9 条 SQL（≤10，无 N+1）。
+//   - 鉴权：挂在 Server.Handler() 的 requireAuth 中间件内，与 /api/tasks 同口径。
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+const (
+	ccDefaultDAGPageLimit = 50
+	ccMaxDAGPageLimit     = 200
+	ccMaxHistoryItems     = 20
+)
+
+// ── 响应 DTO ──────────────────────────────────────────────────────────────────
+
+type ccSummaryResponse struct {
+	TaskID      string            `json:"task_id"`
+	ExpID       int64             `json:"exp_id"`
+	GeneratedAt time.Time         `json:"generated_at"`
+	Supervisor  *ccSupervisorDTO  `json:"supervisor"`
+	DAG         *ccDAGCountsDTO   `json:"dag"`
+	WorkerPool  *ccWorkerPoolDTO  `json:"worker_pool"`
+	Budget      *ccBudgetDTO      `json:"budget"`
+	Exceptions  *ccExceptionsDTO  `json:"exceptions"`
+	Errors      map[string]string `json:"errors,omitempty"`
+}
+
+type ccSupervisorTransitionDTO struct {
+	From   SupervisorState `json:"from"`
+	To     SupervisorState `json:"to"`
+	Event  string          `json:"event"`
+	Actor  string          `json:"actor"`
+	Reason string          `json:"reason"`
+	At     time.Time       `json:"at"`
+}
+
+type ccSupervisorDTO struct {
+	State         SupervisorState             `json:"state"`
+	EnteredAt     time.Time                   `json:"entered_at"`
+	StaySeconds   int64                       `json:"stay_seconds"`
+	RecentHistory []ccSupervisorTransitionDTO `json:"recent_history"`
+}
+
+type ccDAGCountsDTO struct {
+	Pending    int `json:"pending"`
+	InProgress int `json:"in_progress"`
+	Completed  int `json:"completed"`
+	Failed     int `json:"failed"`
+	Skipped    int `json:"skipped"`
+	Total      int `json:"total"`
+}
+
+type ccWorkerItemDTO struct {
+	WorkerName        string   `json:"worker_name"`
+	Capabilities      []string `json:"capabilities"`
+	RunningIntentID   *int64   `json:"running_intent_id,omitempty"`
+	LeaseExpiresAt    *string  `json:"lease_expires_at,omitempty"`
+	LeaseRemainingSec *int64   `json:"lease_remaining_sec,omitempty"`
+}
+
+type ccWorkerPoolDTO struct {
+	Workers      []ccWorkerItemDTO `json:"workers"`
+	ActiveCount  int               `json:"active_count"`
+	RunningCount int               `json:"running_count"`
+}
+
+type ccBudgetDTO struct {
+	TokensUsed int64  `json:"tokens_used"`
+	TokenLimit int64  `json:"token_limit"`
+	Approx     bool   `json:"approx"`
+	Source     string `json:"source"`
+}
+
+type ccExceptionsDTO struct {
+	OpenCount          int `json:"open_count"`
+	PendingReviewCount int `json:"pending_review_count"`
+}
+
+type ccDAGNodeDTO struct {
+	ID           int64           `json:"id"`
+	NodeID       int64           `json:"node_id"`
+	Kind         string          `json:"kind"`
+	Status       string          `json:"status"`
+	Priority     int             `json:"priority"`
+	BudgetTokens int             `json:"budget_tokens"`
+	MaxRetries   int             `json:"max_retries"`
+	RetriesUsed  int             `json:"retries_used"`
+	CheckpointID *int64          `json:"checkpoint_id,omitempty"`
+	Version      int             `json:"version"`
+	Payload      json.RawMessage `json:"payload"`
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+}
+
+type ccDAGPageResponse struct {
+	TaskID     string         `json:"task_id"`
+	ExpID      int64          `json:"exp_id"`
+	Items      []ccDAGNodeDTO `json:"items"`
+	HasMore    bool           `json:"has_more"`
+	NextBefore int64          `json:"next_before,omitempty"`
+	Total      int            `json:"total"`
+}
+
+// ── 可替换的数据源函数表（生产走真实 PG/Supervisor，单测可注入单分区故障）─────
+
+type ccDataSource struct {
+	readSupervisor func(ctx context.Context, t *Task) (*ccSupervisorDTO, error)
+	readDAGCounts  func(ctx context.Context, t *Task) (*ccDAGCountsDTO, error)
+	readWorkerPool func(ctx context.Context, t *Task) (*ccWorkerPoolDTO, error)
+	readBudget     func(ctx context.Context, t *Task) (*ccBudgetDTO, error)
+	readExceptions func(ctx context.Context, t *Task) (*ccExceptionsDTO, error)
+}
+
+func (s *Server) defaultCCDataSource() ccDataSource {
+	return ccDataSource{
+		readSupervisor: s.ccReadSupervisor,
+		readDAGCounts:  s.ccReadDAGCounts,
+		readWorkerPool: s.ccReadWorkerPool,
+		readBudget:     s.ccReadBudget,
+		readExceptions: s.ccReadExceptions,
+	}
+}
+
+// ── HTTP 处理器 ───────────────────────────────────────────────────────────────
+
+// controlCenterSummary 处理 GET /api/control-center/summary?task={id}。
+func (s *Server) controlCenterSummary(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(r.URL.Query().Get("task"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "缺少必填查询参数 task")
+		return
+	}
+	t, ok := s.m.Task(taskID)
+	if !ok || t == nil {
+		writeErr(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	resp := s.buildControlCenterSummary(r.Context(), t, s.defaultCCDataSource())
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) buildControlCenterSummary(ctx context.Context, t *Task, ds ccDataSource) ccSummaryResponse {
+	resp := ccSummaryResponse{
+		TaskID:      t.ID,
+		ExpID:       t.ExpID,
+		GeneratedAt: time.Now().UTC(),
+	}
+	errs := map[string]string{}
+
+	if v, err := ds.readSupervisor(ctx, t); err != nil {
+		errs["supervisor"] = err.Error()
+	} else {
+		resp.Supervisor = v
+	}
+	if v, err := ds.readDAGCounts(ctx, t); err != nil {
+		errs["dag"] = err.Error()
+	} else {
+		resp.DAG = v
+	}
+	if v, err := ds.readWorkerPool(ctx, t); err != nil {
+		errs["worker_pool"] = err.Error()
+	} else {
+		resp.WorkerPool = v
+	}
+	if v, err := ds.readBudget(ctx, t); err != nil {
+		errs["budget"] = err.Error()
+	} else {
+		resp.Budget = v
+	}
+	if v, err := ds.readExceptions(ctx, t); err != nil {
+		errs["exceptions"] = err.Error()
+	} else {
+		resp.Exceptions = v
+	}
+	if len(errs) > 0 {
+		resp.Errors = errs
+	}
+	return resp
+}
+
+// controlCenterTaskDAG 处理 GET /api/control-center/tasks/{id}/dag。
+// 分页口径复用 ExplorationStore.ListByKindPage：before 游标（id < before）+
+// limit + ORDER BY id DESC LIMIT limit+1 判断 has_more。
+func (s *Server) controlCenterTaskDAG(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(r.PathValue("id"))
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "缺少任务 id")
+		return
+	}
+	t, ok := s.m.Task(taskID)
+	if !ok || t == nil {
+		writeErr(w, http.StatusNotFound, "任务不存在")
+		return
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未就绪")
+		return
+	}
+
+	var before int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("before")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeErr(w, http.StatusBadRequest, "before 参数必须为非负整数")
+			return
+		}
+		before = v
+	}
+	limit := ccDefaultDAGPageLimit
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeErr(w, http.StatusBadRequest, "limit 参数必须为正整数")
+			return
+		}
+		if v > ccMaxDAGPageLimit {
+			v = ccMaxDAGPageLimit
+		}
+		limit = v
+	}
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	if statusFilter != "" && !ccValidPlanNodeStatus(statusFilter) {
+		writeErr(w, http.StatusBadRequest, "status 参数非法")
+		return
+	}
+
+	var total int
+	if err := s.m.pg.QueryRow(
+		`SELECT COUNT(*) FROM plan_nodes WHERE exploration_id=$1 AND ($2 = '' OR status=$2)`,
+		t.ExpID, statusFilter,
+	).Scan(&total); err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("查询 DAG 总数失败: %v", err))
+		return
+	}
+
+	rows, err := s.m.pg.Query(
+		`SELECT id, node_id, kind, status, priority, budget_tokens,
+		        max_retries, retries_used, checkpoint_id, version,
+		        payload, created_at, updated_at
+		   FROM plan_nodes
+		  WHERE exploration_id=$1
+		    AND ($2 = '' OR status=$2)
+		    AND ($3 <= 0 OR id < $3)
+		  ORDER BY id DESC
+		  LIMIT $4`,
+		t.ExpID, statusFilter, before, limit+1,
+	)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("查询 DAG 节点失败: %v", err))
+		return
+	}
+	defer rows.Close()
+
+	items := make([]ccDAGNodeDTO, 0, limit)
+	for rows.Next() {
+		var item ccDAGNodeDTO
+		var cpID sql.NullInt64
+		var payload []byte
+		if err := rows.Scan(
+			&item.ID, &item.NodeID, &item.Kind, &item.Status, &item.Priority, &item.BudgetTokens,
+			&item.MaxRetries, &item.RetriesUsed, &cpID, &item.Version,
+			&payload, &item.CreatedAt, &item.UpdatedAt,
+		); err != nil {
+			writeErr(w, http.StatusInternalServerError, fmt.Sprintf("扫描 DAG 节点失败: %v", err))
+			return
+		}
+		if cpID.Valid {
+			v := cpID.Int64
+			item.CheckpointID = &v
+		}
+		if len(payload) > 0 {
+			item.Payload = json.RawMessage(payload)
+		} else {
+			item.Payload = json.RawMessage(`{}`)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("遍历 DAG 节点失败: %v", err))
+		return
+	}
+
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+	var nextBefore int64
+	if hasMore && len(items) > 0 {
+		nextBefore = items[len(items)-1].ID
+	}
+
+	writeJSON(w, http.StatusOK, ccDAGPageResponse{
+		TaskID:     t.ID,
+		ExpID:      t.ExpID,
+		Items:      items,
+		HasMore:    hasMore,
+		NextBefore: nextBefore,
+		Total:      total,
+	})
+}
+
+func ccValidPlanNodeStatus(s string) bool {
+	switch s {
+	case db.PlanNodePending, db.PlanNodeInProgress, db.PlanNodeCompleted, db.PlanNodeFailed, db.PlanNodeSkipped:
+		return true
+	}
+	return false
+}
+
+// ── 五个只读子数据源（合计数 ≤ 9 条 SQL，无 N+1）──────────────────────────────
+
+func (s *Server) ccReadSupervisor(ctx context.Context, t *Task) (*ccSupervisorDTO, error) {
+	if s.m == nil {
+		return nil, fmt.Errorf("manager 未就绪")
+	}
+	sup := s.m.Supervisor()
+	if sup == nil {
+		return nil, fmt.Errorf("supervisor 未就绪")
+	}
+	cur, err := sup.Current(ctx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	enteredAt, err := sup.EnteredAt(ctx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	hist, err := sup.History(ctx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(hist) > ccMaxHistoryItems {
+		hist = hist[len(hist)-ccMaxHistoryItems:]
+	}
+	recent := make([]ccSupervisorTransitionDTO, 0, len(hist))
+	for _, h := range hist {
+		recent = append(recent, ccSupervisorTransitionDTO{
+			From:   h.From,
+			To:     h.To,
+			Event:  h.Event,
+			Actor:  h.Actor,
+			Reason: h.Reason,
+			At:     h.At,
+		})
+	}
+	stay := int64(time.Since(enteredAt).Seconds())
+	if stay < 0 {
+		stay = 0
+	}
+	return &ccSupervisorDTO{
+		State:         cur,
+		EnteredAt:     enteredAt,
+		StaySeconds:   stay,
+		RecentHistory: recent,
+	}, nil
+}
+
+func (s *Server) ccReadDAGCounts(_ context.Context, t *Task) (*ccDAGCountsDTO, error) {
+	if s.m == nil || s.m.pg == nil {
+		return nil, fmt.Errorf("数据库未就绪")
+	}
+	rows, err := s.m.pg.Query(
+		`SELECT status, COUNT(*) FROM plan_nodes WHERE exploration_id=$1 GROUP BY status`,
+		t.ExpID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := &ccDAGCountsDTO{}
+	for rows.Next() {
+		var st string
+		var cnt int
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return nil, err
+		}
+		switch st {
+		case db.PlanNodePending:
+			out.Pending = cnt
+		case db.PlanNodeInProgress:
+			out.InProgress = cnt
+		case db.PlanNodeCompleted:
+			out.Completed = cnt
+		case db.PlanNodeFailed:
+			out.Failed = cnt
+		case db.PlanNodeSkipped:
+			out.Skipped = cnt
+		}
+		out.Total += cnt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Server) ccReadWorkerPool(_ context.Context, t *Task) (*ccWorkerPoolDTO, error) {
+	if s.m == nil || s.m.pg == nil {
+		return nil, fmt.Errorf("数据库未就绪")
+	}
+	byName := map[string]*ccWorkerItemDTO{}
+
+	// 查询 1：本任务注册的 worker 能力声明。
+	capRows, err := s.m.pg.Query(
+		`SELECT worker_name, capability FROM worker_capabilities WHERE task_id=$1 ORDER BY worker_name, capability`,
+		t.ExpID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer capRows.Close()
+	for capRows.Next() {
+		var name, capName string
+		if err := capRows.Scan(&name, &capName); err != nil {
+			return nil, err
+		}
+		item, ok := byName[name]
+		if !ok {
+			item = &ccWorkerItemDTO{WorkerName: name, Capabilities: []string{}}
+			byName[name] = item
+		}
+		item.Capabilities = append(item.Capabilities, capName)
+	}
+	if err := capRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 查询 2：本任务 running 意图与租约剩余时间。
+	runRows, err := s.m.pg.Query(
+		`SELECT id, COALESCE(claimed_by, ''), lease_expires_at
+		   FROM exploration_nodes
+		  WHERE exploration_id=$1 AND kind=$2 AND state='running'
+		  ORDER BY id`,
+		t.ExpID, db.KindIntent,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer runRows.Close()
+
+	now := time.Now()
+	runningCount := 0
+	for runRows.Next() {
+		var intentID int64
+		var claimedBy string
+		var leaseExp sql.NullTime
+		if err := runRows.Scan(&intentID, &claimedBy, &leaseExp); err != nil {
+			return nil, err
+		}
+		runningCount++
+		name := claimedBy
+		if name == "" {
+			name = fmt.Sprintf("unclaimed#%d", intentID)
+		}
+		item, ok := byName[name]
+		if !ok {
+			item = &ccWorkerItemDTO{WorkerName: name, Capabilities: []string{}}
+			byName[name] = item
+		}
+		idCopy := intentID
+		item.RunningIntentID = &idCopy
+		if leaseExp.Valid {
+			ts := leaseExp.Time.UTC().Format(time.RFC3339)
+			item.LeaseExpiresAt = &ts
+			rem := int64(leaseExp.Time.Sub(now).Seconds())
+			if rem < 0 {
+				rem = 0
+			}
+			item.LeaseRemainingSec = &rem
+		}
+	}
+	if err := runRows.Err(); err != nil {
+		return nil, err
+	}
+
+	names := make([]string, 0, len(byName))
+	for k := range byName {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	workers := make([]ccWorkerItemDTO, 0, len(names))
+	for _, name := range names {
+		workers = append(workers, *byName[name])
+	}
+	return &ccWorkerPoolDTO{
+		Workers:      workers,
+		ActiveCount:  len(workers),
+		RunningCount: runningCount,
+	}, nil
+}
+
+func (s *Server) ccReadBudget(_ context.Context, t *Task) (*ccBudgetDTO, error) {
+	if s.m == nil || s.m.pg == nil {
+		return nil, fmt.Errorf("数据库未就绪")
+	}
+	used, err := s.m.pg.TotalTokensForTask(t.ID)
+	if err != nil {
+		return nil, err
+	}
+	var limit int64
+	if v, ok, err := s.m.pg.GetSetting(TaskBudgetTokensSettingKey); err == nil && ok {
+		if n, perr := strconv.ParseInt(strings.TrimSpace(v), 10, 64); perr == nil && n > 0 {
+			limit = n
+		}
+	}
+	return &ccBudgetDTO{
+		TokensUsed: used,
+		TokenLimit: limit,
+		Approx:     true,
+		Source:     "llm_usage_aggregate",
+	}, nil
+}
+
+func (s *Server) ccReadExceptions(_ context.Context, t *Task) (*ccExceptionsDTO, error) {
+	if s.m == nil || s.m.pg == nil {
+		return nil, fmt.Errorf("数据库未就绪")
+	}
+	rows, err := s.m.pg.Query(
+		`SELECT status, COUNT(*)
+		   FROM exceptions
+		  WHERE task_id=$1 AND status IN ($2, $3)
+		  GROUP BY status`,
+		t.ExpID, db.ExceptionStatusOpen, db.ExceptionStatusPendingReview,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := &ccExceptionsDTO{}
+	for rows.Next() {
+		var st string
+		var cnt int
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return nil, err
+		}
+		switch st {
+		case db.ExceptionStatusOpen:
+			out.OpenCount = cnt
+		case db.ExceptionStatusPendingReview:
+			out.PendingReviewCount = cnt
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

@@ -5,6 +5,26 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.153] - 2026-12-04
+
+### D-10-W1：控制中心只读聚合 API——五分区一次聚合 + Plan DAG 游标分页
+
+- `server/control_center_api.go`（新建）：
+  - `GET /api/control-center/summary?task={id}`：只读聚合五分区——Supervisor
+    当前态/停留时长/最近迁移历史（最多 20 条）、Plan DAG 四态+skipped 计数、
+    Worker 池（`worker_capabilities` + running 意图 + `lease_remaining_sec`）、
+    预算近似（`TotalTokensForTask` + `task_budget_tokens` 设置，`approx:true`）、
+    异常计数（`open` / `pending_review`）。单次最多 9 条 SQL（≤10，无 N+1）；
+    任一子数据源失败时该分区置 `null` 并在 `errors[section]` 记录错误，不影响整体
+    HTTP 200 与其余分区返回。
+  - `GET /api/control-center/tasks/{id}/dag`：复用 `ListByKindPage` 游标分页口径
+    （`before` + `limit` + `ORDER BY id DESC LIMIT limit+1` 判定 `has_more` 与
+    `next_before`，另返回 `total`），支持按 `plan_nodes` 五态白名单过滤 `status`。
+- `server/server.go`：在 `Handler()` 内注册上述两条只读路由，自动受 `requireAuth`
+  中间件保护（与 `/api/tasks` 同口径，未登录返回 401）。
+- `server/control_center_api_test.go`（新建）：4 个单测覆盖五分区聚合、单分区降级
+  `null+errors` 与 400/404 校验、未登录 401、DAG 游标分页与状态过滤。
+
 ## [0.15.152] - 2026-12-04
 
 ### D-11-W4：Tier C 升级流 + 原子先响应锁——立案升级单/暂停冻结/批准一次性授权/超时 deny

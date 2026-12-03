@@ -1091,6 +1091,8 @@ func (s *Server) Handler() http.Handler {
 	s.RegisterSessionRoutes(mux)
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
+	mux.HandleFunc("GET /api/control-center/summary", s.controlCenterSummary)       // D-10-W1：控制中心只读聚合（requireAuth 内）
+	mux.HandleFunc("GET /api/control-center/tasks/{id}/dag", s.controlCenterTaskDAG) // D-10-W1：控制中心 Plan DAG 分页（requireAuth 内）
 	mux.HandleFunc("GET /api/task-categories", s.pgListTaskCategories)
 	mux.HandleFunc("POST /api/task-categories", s.pgCreateTaskCategory)
 	mux.HandleFunc("PATCH /api/task-categories/{id}", s.pgRenameTaskCategory)
