@@ -2700,3 +2700,93 @@ export interface CoverageGap {
   created_at: string;
   updated_at: string;
 }
+
+// ── 控制中心只读聚合（D-10-W1 / D-10-W2，0.15.154）────────────────────────────
+
+export interface ControlCenterSupervisorTransition {
+  from: string;
+  to: string;
+  event: string;
+  actor: string;
+  reason: string;
+  at: string;
+}
+
+export interface ControlCenterSupervisor {
+  state: string;
+  entered_at: string;
+  stay_seconds: number;
+  recent_history: ControlCenterSupervisorTransition[];
+}
+
+export interface ControlCenterDAGCounts {
+  pending: number;
+  in_progress: number;
+  completed: number;
+  failed: number;
+  skipped: number;
+  total: number;
+}
+
+export interface ControlCenterWorkerItem {
+  worker_name: string;
+  capabilities: string[];
+  running_intent_id?: number;
+  lease_expires_at?: string;
+  lease_remaining_sec?: number;
+}
+
+export interface ControlCenterWorkerPool {
+  workers: ControlCenterWorkerItem[];
+  active_count: number;
+  running_count: number;
+}
+
+export interface ControlCenterBudget {
+  tokens_used: number;
+  token_limit: number;
+  approx: boolean;
+  source: string;
+}
+
+export interface ControlCenterExceptions {
+  open_count: number;
+  pending_review_count: number;
+}
+
+export interface ControlCenterSummary {
+  task_id: string;
+  exp_id: number;
+  generated_at: string;
+  supervisor: ControlCenterSupervisor | null;
+  dag: ControlCenterDAGCounts | null;
+  worker_pool: ControlCenterWorkerPool | null;
+  budget: ControlCenterBudget | null;
+  exceptions: ControlCenterExceptions | null;
+  errors?: Record<string, string>;
+}
+
+export interface ControlCenterDAGNode {
+  id: number;
+  node_id: number;
+  kind: string;
+  status: string;
+  priority: number;
+  budget_tokens: number;
+  max_retries: number;
+  retries_used: number;
+  checkpoint_id?: number;
+  version: number;
+  payload: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ControlCenterDAGPage {
+  task_id: string;
+  exp_id: number;
+  items: ControlCenterDAGNode[];
+  has_more: boolean;
+  next_before?: number;
+  total: number;
+}

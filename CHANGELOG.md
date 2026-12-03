@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.154] - 2026-12-04
+
+### D-10-W2：控制中心只读页面 + SSE 增量（断线回退轮询）
+
+- `web/src/lib/types.ts`、`web/src/lib/api.ts`：新增控制中心聚合与 Plan DAG 分页类型，以及 `api.controlCenterSummary` / `api.controlCenterDAG` 只读客户端方法。
+- `web/src/app/(main)/control-center/`（新建）：
+  - `page.tsx`：六分区只读控制中心页（顶部任务选择/状态条/只读入口 + 五张只读卡片），无任何写操作按钮；复用 `(main)/layout.tsx` 既有登录路由守卫。
+  - `_components/supervisor-card.tsx`（`SupervisorCard`）、`plan-dag-view.tsx`（`PlanDagView`，支持五态过滤与游标加载更多）、`worker-pool-card.tsx`（`WorkerPoolCard`）、`budget-card.tsx`（`BudgetCard`）、`exception-list.tsx`（`ExceptionList` 只读计数占位，异常卡片与处置动作待 D-12-W3 / D-10-W3 接入）。
+  - 实时同步：复用 `sseUrl("/api/logs/stream?since=0")` 触发防抖刷新，SSE 断线或不可用时自动降级 5s 轮询，顶部徽章标注 `SSE 实时` / `轮询降级`；空数据态与单分区降级态均安全渲染「—」或分区降级提示。
+
 ## [0.15.153] - 2026-12-04
 
 ### D-10-W1：控制中心只读聚合 API——五分区一次聚合 + Plan DAG 游标分页

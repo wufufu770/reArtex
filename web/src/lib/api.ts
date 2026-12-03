@@ -2121,4 +2121,18 @@ export const api = {
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+
+  // ---- 控制中心只读聚合（D-10-W1 / D-10-W2）----
+  controlCenterSummary: (taskId: string) =>
+    get<import("./types").ControlCenterSummary>(`/control-center/summary?task=${encodeURIComponent(taskId)}`),
+  controlCenterDAG: (taskId: string, opts?: { before?: number; limit?: number; status?: string }) => {
+    const p = new URLSearchParams();
+    if (opts?.before && opts.before > 0) p.set("before", String(opts.before));
+    if (opts?.limit && opts.limit > 0) p.set("limit", String(opts.limit));
+    if (opts?.status) p.set("status", opts.status);
+    const qs = p.toString();
+    return get<import("./types").ControlCenterDAGPage>(
+      `/control-center/tasks/${encodeURIComponent(taskId)}/dag${qs ? `?${qs}` : ""}`,
+    );
+  },
 };
