@@ -714,6 +714,9 @@ func (e *Engine) superviseEvent(taskID string, ev SupEvent) {
 			log.Printf("[supervisor] task %s 事件 %s 消费失败: %v", taskID, ev.Kind, err)
 		}
 	}
+	if ev.Kind == SupEventPlanRoundDone {
+		e.evaluateComputeScaling(taskID)
+	}
 }
 
 // superviseIntentSettled 在意图结算后消费 intent_settled 事件（仅终态调用——

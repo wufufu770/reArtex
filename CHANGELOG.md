@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.157] - 2026-12-04
+
+### D-13-W1：自适应算力扩缩决策器 + Supervisor 规划轮末消费接线
+
+- `server/compute_selector.go`（新建）：
+  - `DecideScaling(signals, cur, lastScaleAt, now)` 纯函数：只消费 C-02 既有三档（`fast`/`balanced`/`super_heavy`），严格执行滞回（升档需连续 2 轮、降档需连续 3 轮）、单次一档与 2 分钟冷却防震荡；预算/收尾降档优先于升档。
+  - `ComputeSelector.EvaluateAndApply`：通过既有 `tasks.execution_mode` 通道落库（不改已跑部分、不触碰 scope/策略包/SoD/Tier），落 `compute.scaled` 审计（含信号快照、决策、生效档位）并调用 `t.Notify()`。
+- `server/engine.go`：在 `superviseEvent` 的 `SupEventPlanRoundDone` 分支接入 `e.evaluateComputeScaling(taskID)`（3 行接线）。
+- `server/compute_selector_test.go`（新建）：10 组真值表（升/降/hold/滞回/单次一档/边界/冷却）+ 扩缩落库与 `compute.scaled` 审计 + `guard.PolicySHA256` 不变断言。
+
 ## [0.15.156] - 2026-12-04
 
 ### D-10-W3：控制中心写操作 API（改档 / 暂停 / 恢复 / 中止 + 审计回执）
