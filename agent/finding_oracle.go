@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -48,17 +49,25 @@ type OracleProbe struct {
 	// 尝试 {token}.{OOBBase} 子域形态。本仓无 OOB 接收端服务时留空——留空则只跑
 	// 内容特征断言，绝不虚判 pass（卡面「接收端形态需核实」的裁决：无服务不虚构）。
 	OOBBase string
+	// Headers 可选附加请求头（E-07 对抗性探针的客户端指纹变体用：换 UA 等）。
+	// 只改应用层指纹，绝不替换 transport Client——受守卫客户端是策略边界，
+	// 换客户端库等于绕过 egress/ActionGate 纪律（E-07 差异留档）。
+	Headers map[string]string
+	// SortQueryDesc 变体标记（E-07 参数序变体）：探针注入后查询串按字母序**降序**
+	// 重建（默认 url.Values.Encode 恒为升序）——靠「固定参数序才成立」的假漏洞
+	// 在逆序下现形。
+	SortQueryDesc bool
 }
 
 // OracleResult 是机械断言的结论。
 type OracleResult struct {
-	Verdict        OracleVerdict
-	Assertion      string // 命中/未命中的断言名：rce_echo_token / rce_timing / xss_reflect_context / csp_blocks / ssrf_content_feature / baseline_effect_pre_existed / oob_callback
-	Detail         string
-	Token          string // 本次验证实际使用的唯一 token（探针未预置时由 oracle 生成回填——调用方落台账要用它）
-	EvidenceMarker string // 通过时为 "validate:<token>:pass"，失败为空
-	EffectPreExisted bool // baseline 已存在同类效果（不判 pass 的机械标注，与 FindingRetest 同口径）
-	ElapsedMs      int64
+	Verdict          OracleVerdict
+	Assertion        string // 命中/未命中的断言名：rce_echo_token / rce_timing / xss_reflect_context / csp_blocks / ssrf_content_feature / baseline_effect_pre_existed / oob_callback
+	Detail           string
+	Token            string // 本次验证实际使用的唯一 token（探针未预置时由 oracle 生成回填——调用方落台账要用它）
+	EvidenceMarker   string // 通过时为 "validate:<token>:pass"，失败为空
+	EffectPreExisted bool   // baseline 已存在同类效果（不判 pass 的机械标注，与 FindingRetest 同口径）
+	ElapsedMs        int64
 }
 
 // newOracleToken 生成 16 字节 crypto/rand hex token（与 E-07 对抗性自检共用生成器）。
@@ -141,10 +150,19 @@ func probeGet(ctx context.Context, p OracleProbe, payload string) (string, time.
 	} else {
 		q.Set(p.Param, payload)
 	}
-	u.RawQuery = q.Encode()
+	if p.SortQueryDesc {
+		u.RawQuery = encodeQueryDesc(q) // 参数序变体：降序重建（Encode 恒升序）
+	} else {
+		u.RawQuery = q.Encode()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", 0, 0, err
+	}
+	for k, v := range p.Headers {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	start := time.Now()
 	resp, err := p.Client.Do(req)
@@ -155,6 +173,23 @@ func probeGet(ctx context.Context, p OracleProbe, payload string) (string, time.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1MB 帽子：断言只看正文特征
 	elapsed := time.Since(start)
 	return string(body), elapsed, resp.StatusCode, err
+}
+
+// encodeQueryDesc 查询串按参数名降序重建（url.Values.Encode 恒升序——参数序
+// 变体的对照面）。
+func encodeQueryDesc(q url.Values) string {
+	names := make([]string, 0, len(q))
+	for k := range q {
+		names = append(names, k)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	var pairs []string
+	for _, k := range names {
+		for _, v := range q[k] {
+			pairs = append(pairs, k+"="+url.QueryEscape(v))
+		}
+	}
+	return strings.Join(pairs, "&")
 }
 
 // probeRCE：两条机械断言任一命中即 pass。

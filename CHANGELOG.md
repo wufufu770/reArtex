@@ -5,6 +5,14 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.176] - 2026-12-05
+
+### feat(E-07a)：对抗性自检矩阵——换身份/换参数序/换客户端重验，「只对固定条件有效」的假漏洞现形
+
+- **实现**：agent/adversarial.go——变体矩阵常量单源（identity/param_order/client），复用 RunFindingOracle（同一 token 生成器、同一机械断言、baseline/effect_pre_existed 语义内建）；变体失败最多重跑 1 次（抖动排除）仍败即定论；VariantsForSeverity 成本门（high/critical 全量，medium/low 只跑 identity）。RunAdversarialSelfCheck(base, variants)：变体只做确定性变换，不改目标/token。
+- **差异留档**：①「换客户端」只换应用层 UA 指纹，**不换 transport Client**——受守卫客户端是 egress/ActionGate 策略边界，换客户端库=绕过守卫，纪律不允许；②「换身份」=剥离 URL 内嵌凭据的未认证形态重放（本仓无任务级测试身份注入面，不伪造真实凭据是卡面红线；oracle 探针本身无会话态，变体针对「利用依赖 URL 内嵌凭据」的假漏洞类）；③「换参数顺序」实现为探针查询串**降序重建**标记（OracleProbe.SortQueryDesc，probeGet 注入载荷后按参数名降序 encode——默认 Encode 恒升序；URL 无其他参数时跳过，攻击参数自己是唯一参数无顺序可换），变体不在装配前改 URL——否则会被 probeGet 的 Encode 重排吞掉；④OracleProbe 增 Headers/SortQueryDesc 两字段（探针能力扩展，向后兼容）。
+- 测试：agent/adversarial_test.go——httptest 假目标矩阵：无条件回显三变体全过/参数序假漏洞 param_order 现形/客户端指纹假漏洞 client 现形/凭据依赖假漏洞 identity 现形/成本门（critical·high=3 组，medium·low·空=1 组 identity）。
+
 ## [0.15.175] - 2026-12-05
 
 ### feat(E-05)：自动验证队列——过门 finding 自动进队，租约/退避/死信+两路共识回写（0.15.35 验证态原语与 E-02 oracle 的调度层）
