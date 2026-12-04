@@ -1315,6 +1315,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm/budgets", s.pgSetTokenBudget)
 	mux.HandleFunc("DELETE /api/llm/budgets", s.pgDeleteTokenBudget)
 	mux.HandleFunc("GET /api/llm/attribution", s.pgTaskAttribution)
+	// G-08 优化顾问（0.15.193）：建议清单 + operator 状态流转 + 手动评估。
+	mux.HandleFunc("GET /api/advisor/reports", s.pgAdvisorReports)
+	mux.HandleFunc("POST /api/advisor/reports/{id}/status", s.pgAdvisorReportStatus)
+	mux.HandleFunc("POST /api/advisor/run", s.pgAdvisorRun)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组

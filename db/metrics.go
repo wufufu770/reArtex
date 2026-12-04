@@ -239,3 +239,49 @@ func priceOf(byName map[string]ProfilePrice, lane UsageByLane, missing *[]string
 		float64(lane.CacheRead)/1e6*price.PerMCacheRead
 	return cost
 }
+
+// UsageLanesByWindow 返回时间窗（ts >= now()-days 天；days<=0 = 全史）内按
+// worker lane 聚合的用量行，priceOf 计价（与 RunMetricsSnapshot 同函数同口径
+// ——G-08 顾问的判官成本占比规则直接消费，不自算一份价格表）。models 列必须
+// to_jsonb（裸 text[] 是 PG 字面量，Go 侧 JSON 解析会静默失败——0.15.191 缺陷
+// 同源）。返回 (lanes, prices_missing)。
+func (d *DB) UsageLanesByWindow(days int) ([]UsageByLane, []string, error) {
+	window := ""
+	if days > 0 {
+		window = fmt.Sprintf(" WHERE ts >= now() - (%d * interval '1 day')", days)
+	}
+	rows, err := d.Query(`SELECT COALESCE(NULLIF(worker,''),'(unknown)'), count(*),
+ COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+ COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
+ COALESCE(to_jsonb(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL AND model <> '')), '[]'::jsonb)
+FROM llm_usage` + window + ` GROUP BY 1`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	prices, perr := d.ProfilePrices()
+	if perr != nil {
+		prices = nil
+	}
+	byName := map[string]ProfilePrice{}
+	for _, p := range prices {
+		byName[p.ProfileName] = p
+	}
+	var missing []string
+	seen := map[string]bool{}
+	out := []UsageByLane{}
+	for rows.Next() {
+		var lane UsageByLane
+		var models []byte
+		if err := rows.Scan(&lane.Worker, &lane.Calls, &lane.InputTokens, &lane.OutputTokens,
+			&lane.CacheRead, &lane.CacheWrite, &models); err != nil {
+			return nil, nil, err
+		}
+		if err := json.Unmarshal(models, &lane.Models); err != nil {
+			lane.Models = nil
+		}
+		lane.Cost = priceOf(byName, lane, &missing, seen)
+		out = append(out, lane)
+	}
+	return out, missing, rows.Err()
+}

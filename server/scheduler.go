@@ -157,6 +157,7 @@ func (sc *Scheduler) step() {
 	sc.sweepExpiredLeases()                                    // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
 	sc.sweepKnowledgeCache()                                   // G-04（0.15.189）：知识缓存过期行清理（30min 节流，复用本调度器）
 	sc.sweepTokenBudgets()                                     // G-06（0.15.191）：token 预算超线告警（1h 节流，度量层只告警不拦截）
+	sc.sweepTokenAdvisor()                                     // G-08（0.15.193）：优化顾问每周评估（7d 水位，确定性规则零 LLM）
 	sc.runHealthProbes()                                       // D-09-W2（0.15.140）：四类健康探针（60s 节流，见 healthcheck.go）
 	sc.s.exceptionCenter().SweepTimeouts(context.Background()) // D-12-W2（0.15.151）：异常超时默认处置 + 近似预算触发（60s 内部水位，见 exception_center.go）
 	sc.sweepRSITriggers()                                      // D-15-W1（0.15.164）：RSI 失败聚类触发器（30min 水位，只产提案不自动改文件，见 rsi_trigger.go）

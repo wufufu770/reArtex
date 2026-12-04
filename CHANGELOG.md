@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.193] - 2026-12-05
+
+### feat(G-08)：优化顾问——5 条确定性规则（零 LLM）+ token_advisor_reports 表 + 每周作业 + operator 状态流转
+
+- **现状核对**：无 advisor 业务模块（strategy_api 的 advisory 是策略 pin、norma noa 是压缩 nudge，均非用量顾问）→ 全新建表 + 规则引擎。输入全走既有聚合（llm_usage 窗口 SQL + G-04 ListKnowledgeCacheStats），**不新增埋点、零 LLM 调用**（建议本身不可再花 token；验收 3 以 llm_usage 行数前后不变断言）。
+- **db/token_advisor.go（新建）**：token_advisor_reports 小表（周期起止/规则 id/定位 task_id·profile_name·worker/metric_value+threshold 对照数字/建议文本/状态 CHECK open|done|ignored）；SaveAdvisorFindings 批量落库；AdvisorReports（open 优先、新在前、limit 上限 500）；**UpdateAdvisorReportStatus 是唯一状态流转口**（目标状态白名单 done|ignored——流转只由 operator 在管理接口点，不自动消失）；CountAdvisorReportsByStatus。
+- **db/metrics.go 增量**：UsageLanesByWindow(days)——时间窗按 worker lane 聚合 + priceOf 计价（与 RunMetricsSnapshot 同函数同口径，models 列 to_jsonb 防 0.15.191 同源缺陷），判官成本占比规则直接消费，不自算一份价格表。
+- **server/token_advisor.go（新建）**：EvaluateAdvisor 五条确定性规则（阈值代码常量，调它=改代码+评审）：①low-cache-hit-rate 缓存命中率<50% 且调用量 Top-5 任务 → 查 G-02 稳定段污染（hit_rate=SUM(cache_read)/SUM(input_tokens)，G-01 口径）；②role-token-dominance 单角色 token 占比>60% → 核查 G-07 降档/G-09 瘦身；③cache-write-heavy cache_write 占 input>50% → 检查 Assembly Cache 失效频率；④knowledge-zero-hit 知识缓存 scope 存 ≥5 条命中 0 次 → 查 G-04 键归一化与查询重复度；⑤judge-cost-dominance 判官成本占比>20% → 判官档位过高或复测过多（priceOf 口径）。每条带定位+数字+预期动作文本。
+- **每周作业**：sweepTokenAdvisor（7d 水位节流，复用调度器不新增常驻进程）评估 7 天窗→落库→日志摘要；管理接口三件：GET /api/advisor/reports（J-06 Token Intelligence 页消费）、POST /api/advisor/reports/{id}/status（operator 流转）、POST /api/advisor/run?days=7（手动评估+落库）。
+- **不做自动执行（卡面铁律）**：顾问只建议——不自动改配置、不自动换模型、状态不自动流转。
+- 测试：三组夹具（30 调用低命中率 0.1 / 单角色 800/900≈0.889 / 判官单价 5 倍占比≈0.83）分别命中对应规则；metric 对账用**测试侧独立实现的手工 SQL 聚合**（窗口含其它测试数据，硬编码期望值会漂——0.805 实测教训留档）；落库/清单/非法状态拒绝/open→ignored 流转/零 LLM 断言；周作业节流（同周不重复落库、水位到点可再产）。server 定向全绿。
+
 ## [0.15.192] - 2026-12-05
 
 ### feat(G-07)：自适应模型路由——角色档位层（能力要求非模型名）+ 显式绑定硬规则 + fail-closed 不降档 + 决策可解释
