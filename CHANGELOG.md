@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.181] - 2026-12-05
+
+### feat(F-06)：脱敏诊断包补二次扫描门（fail-closed）+ 限流——宁可不出包，不出带密钥的包
+
+- **现状裁决**：0.15.43 #8 已落诊断包（GET /api/diagnostics/bundle，五 part，redactText 统一脱敏口）。卡面的 POST 形态/四件文件名集/非 operator 403 不采纳（交接流程已按现口径运转；单 operator 控制台无角色矩阵可判 403——留档）；真实增量按卡面验收补两件。
+- **二次扫描门**：buildDiagnosticsBundle 改为先收集成员→逐份再扫→通过才打包。两套规则合用：宿主敏感路径 sodpolicy.SensitiveHit（与脱敏同源）+ 凭据形态网 bundleGateHit（server 本地）。残留敏感面/凭据形态 → 整包作废返回错误，不出半包（卡面验收：脱敏规则外留测试密钥）。
+- **裁决留档（Tier-0）**：凭据形态网本想并源进 internal/sod（与 redactPatterns 同源+补 AKIA 形态），但 internal/sod 与 internal/sodpolicy 均属 A-16 Tier-0 不可变安全边界，例外流程需人工显式确认——本批改走无锁路径：网落 server 本地（语义对齐 redactPatterns：认证方案+凭据/认证与 Cookie 头/敏感键赋值/长 base64/长 hex），补 AKIA 形态（20 字符达不到长串规则的 32 长度线）；双网并存=漂移面，并源留待人工批准的 Tier-0 例外（登记在案待批）。邮箱/手机号掩码不采纳：过掩码会把正常业务证据（邮件类发现）一并抹掉，以凭据形态为界。
+- **限流**：diagRateLimit 1 分钟窗口（每 Server 实例独立，零值可用），窗口内重复取包 429——诊断包要扫全库状态，防连点拖库。F-04 合并 ZIP 内嵌诊断包走 buildDiagnosticsBundle 单源，不经端点限流（合成一次只算一份）。
+- 测试：二次扫描门（AKIA 残留作废/干净包放行/空成员跳过）+ 限流（首取 200/窗口内 429）；既有诊断包回归全绿（真实内容过二次扫描无误伤）。
+
 ## [0.15.180] - 2026-12-05
 
 ### feat(F-04)：报告合并导出——findings docx/docx-zip（manifest SHA-256）+ 报告中心 /api/reports/combine

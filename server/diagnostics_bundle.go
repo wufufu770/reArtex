@@ -12,9 +12,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"regexp"
 	"runtime"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/internal/sodpolicy"
@@ -52,6 +55,11 @@ func redactText(s string) string {
 }
 
 func (s *Server) diagnosticsBundle(w http.ResponseWriter, r *http.Request) {
+	// F-06 验收·限流：诊断包要扫全库状态，1 分钟窗口防连点拖库。
+	if !s.diagLimit.allow(time.Minute) {
+		writeErr(w, http.StatusTooManyRequests, "诊断包 1 分钟内一份，请稍后再取")
+		return
+	}
 	body, err := s.buildDiagnosticsBundle()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -63,20 +71,93 @@ func (s *Server) diagnosticsBundle(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+// diagRateLimit 是诊断包端点的简易限流器（单 operator 控制台口径：全局一个
+// 窗口，不看调用者身份——本仓无角色矩阵）。
+type diagRateLimit struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (l *diagRateLimit) allow(window time.Duration) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if !l.last.IsZero() && now.Sub(l.last) < window {
+		return false
+	}
+	l.last = now
+	return true
+}
+
+// diagPart 是诊断包成员：先收集→二次扫描→再打包（fail-closed 的顺序前提）。
+type diagPart struct {
+	name    string
+	content []byte
+}
+
+// bundleGateHitRes 是二次扫描门的凭据形态网（server 本地单源）。
+//
+// 为什么不在 internal/sod 里加：internal/sod 与 internal/sodpolicy 都是 A-16
+// Tier-0 不可变安全边界，改动需走人工确认的例外流程；本网与 sod redactPatterns
+// 的语义对齐（认证方案+凭据/认证与 Cookie 头/敏感键赋值/长 base64/长 hex）并补
+// AKIA 形态（20 字符达不到长串规则的 32 长度线），但独立成网留档——并源留待
+// 人工批准的 Tier-0 例外。同纪律：代码常量，不读配置、不读 DB。
+var bundleGateHitRes = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`),
+	regexp.MustCompile(`(?i)(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;&]+)`),
+	regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(token|password|passwd|secret|apikey|api_key|private_key)[A-Za-z0-9_]*)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;&]+)`),
+	regexp.MustCompile(`(?i)\b(password|passwd|pwd|token|secret|api_key)\s*=\s*([^\s&;"']+)`),
+	regexp.MustCompile(`\b[A-Za-z0-9+/]{32,}={0,2}\b`),
+	regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`),
+	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+}
+
+// bundleGateHit 报告载荷是否命中凭据形态网（返回首个命中片段，最长 80 rune）。
+func bundleGateHit(payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	text := string(payload)
+	for _, re := range bundleGateHitRes {
+		if m := re.FindString(text); m != "" {
+			if r := []rune(m); len(r) > 80 {
+				m = string(r[:80])
+			}
+			return m
+		}
+	}
+	return ""
+}
+
+// scanBundleParts 二次扫描门：所有成员在脱敏后再过一次敏感面（两套规则合用：
+// 宿主敏感路径 sodpolicy.SensitiveHit（脱敏同源）+ 凭据形态网 bundleGateHit
+// （server 本地，见上）），残留即整包作废（卡面验收：故意在脱敏规则外留测试
+// 密钥 → 不返回半包）。
+func scanBundleParts(parts []diagPart) error {
+	for _, p := range parts {
+		if len(p.content) == 0 {
+			continue
+		}
+		if hit := sodpolicy.SensitiveHit(p.content); hit != "" {
+			return fmt.Errorf("诊断包二次扫描命中敏感面（%s），整包作废", hit)
+		}
+		if hit := bundleGateHit(p.content); hit != "" {
+			return fmt.Errorf("诊断包二次扫描命中凭据形态（%s），整包作废", hit)
+		}
+	}
+	return nil
+}
+
 // buildDiagnosticsBundle 产出脱敏诊断包字节流（handler 与 F-04 报告合并 ZIP
 // 的 include_diagnostic 内嵌共用——单源）。
 func (s *Server) buildDiagnosticsBundle() ([]byte, error) {
-	buf := newZipBuffer()
-	zw := zip.NewWriter(buf)
-
+	parts := make([]diagPart, 0, 8)
 	addJSON := func(name string, v any) {
 		body, err := json.MarshalIndent(v, "", "  ")
 		if err != nil {
 			return
 		}
-		h := &zip.FileHeader{Name: name, Modified: time.Now().UTC()}
-		f, _ := zw.CreateHeader(h)
-		_, _ = f.Write(body)
+		parts = append(parts, diagPart{name: name, content: body})
 	}
 
 	// ① manifest：版本与运行环境（无任何动态配置值）。
@@ -159,6 +240,22 @@ func (s *Server) buildDiagnosticsBundle() ([]byte, error) {
 	addJSON("sod-recent.json", map[string]any{"decisions": decisions})
 	addJSON("activities-recent.json", map[string]any{"activities": activities})
 
+	// F-06 验收·二次扫描门：扫描通过才打包——宁可不出包，不出带密钥的包。
+	if err := scanBundleParts(parts); err != nil {
+		return nil, err
+	}
+	buf := newZipBuffer()
+	zw := zip.NewWriter(buf)
+	for _, p := range parts {
+		h := &zip.FileHeader{Name: p.name, Modified: time.Now().UTC()}
+		f, err := zw.CreateHeader(h)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := f.Write(p.content); err != nil {
+			return nil, err
+		}
+	}
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}

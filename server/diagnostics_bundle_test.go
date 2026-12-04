@@ -115,3 +115,40 @@ func TestDiagnosticsBundleJSONValid(t *testing.T) {
 		}
 	}
 }
+
+// F-06（0.15.181）验收增量：二次扫描门（fail-closed）+ 限流。
+
+func TestDiagnosticsBundleRescanGate(t *testing.T) {
+	// 脱敏规则外残留敏感样本 → 整包作废，不出半包；干净包放行。
+	parts := []diagPart{
+		{name: "manifest.json", content: []byte(`{"version":"test"}`)},
+		{name: "logs-redacted.txt", content: []byte("正常行\nAKIAIOSFODNN7EXAMPLE 残留\n")},
+	}
+	err := scanBundleParts(parts)
+	if err == nil || !strings.Contains(err.Error(), "作废") {
+		t.Fatalf("残留敏感面应整包作废: %v", err)
+	}
+	if err := scanBundleParts(parts[:1]); err != nil {
+		t.Fatalf("干净包不应拒绝: %v", err)
+	}
+	// 空内容成员不参与扫描（zip 元数据件）。
+	if err := scanBundleParts([]diagPart{{name: "empty", content: nil}}); err != nil {
+		t.Fatalf("空成员应跳过: %v", err)
+	}
+}
+
+func TestDiagnosticsBundleRateLimited(t *testing.T) {
+	s, _ := taskHallTestServer(t)
+	mux := http.NewServeMux()
+	s.registerDiagnosticsRoutes(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/diagnostics/bundle", nil))
+	if rec.Code != 200 {
+		t.Fatalf("首取应 200: %d %s", rec.Code, rec.Body.String())
+	}
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequest("GET", "/api/diagnostics/bundle", nil))
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("窗口内二取应 429: %d %s", rec2.Code, rec2.Body.String())
+	}
+}
