@@ -421,6 +421,19 @@ func (d *DB) RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingIn
 	// 没有任务上下文（TaskID<=0）⇒ 没有授权边 ⇒ 不建立任何锚点（fail-closed）。
 	if in.TaskID > 0 {
 		if err := d.anchorAssetsInScope(in.TaskID, in.AssetIDs); err != nil {
+			// E-06（0.15.172）：越权写回拒绝必须留审计痕（卡面②）——拒绝本身是
+			// 事实，与本次事务回滚无关，走池连接独立落 HMAC 审计链（不另起表）。
+			// agent 收到 403 口径错误后应请 operator 扩权；换资产 id 重试同样
+			// 被拒并同样记审计。
+			payload, _ := json.Marshal(map[string]any{
+				"task_id": in.TaskID, "exploration_id": in.ExplorationID,
+				"asset_ids": in.AssetIDs, "reason": "foreign_asset",
+			})
+			_, _ = d.AppendAuditEvent(AuditEvent{
+				Actor: "worker", ToolName: "report_finding", Action: "writeback_rejected",
+				Source: "agent", Reason: "锚定资产超出本次任务授权范围，写回被拒绝",
+				Payload: payload,
+			})
 			return nil, err
 		}
 	}

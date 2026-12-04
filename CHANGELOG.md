@@ -5,6 +5,15 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.172] - 2026-12-04
+
+### feat(E-06)：写回守卫审计闭环——越权锚定拒绝留 writeback_rejected 审计痕（守卫本体 0.15.x 已在，增量是留痕）
+
+- **现状裁决（实现前复核）**：卡面的写回守卫本体已存在且更严——`db.anchorAssetsInScope`（exploration.go:533）是平台唯一范围判定入口：整单拒绝（不跳过越界项照写其余，防 asset_ids/推送 payload 逐处过滤漏一处即泄露）、「不存在」与「越界」同错误文案（拒绝不构成存在性探测器）、fail-closed（TaskID<=0 即无授权边不锚定）。report_finding 路径（RecordFindingTx:423，anchor_scope_test 实证）与 evidence Store.Record（经同函数）均已受守卫；bind_finding_traffic 绑定的是流量 id 非资产，无锚定面。
+- 本卡真实增量：拒绝点补审计（db/finding_traffic.go）——越权写回拒绝落 `writeback_rejected` 审计事件（payload 含 task_id/exploration_id/asset_ids/reason=foreign_asset），走池连接独立落 HMAC 审计链（拒绝是事实，与本次事务回滚无关）；重试同样被拒并同样记审计（agent 应请 operator 扩权而非换 id 重试）。
+- **裁决差异留档**：①卡面 own/source/foreign 三类中的 source 类（有依赖边的上游资产放行）**不采纳**——会放宽现有二值模型；本仓发现资产经 insert_assets 入册即进任务范围，卡面 source 意图已被更严口径覆盖；②`agent/CheckWritebackScope` 平行判定函数**不建**（违反「唯一判定入口」纪律）；③record_fact 在本仓无 asset_ids 锚定参数（写探索节点连 intent），卡面的 record_fact 守卫为 N/A。
+- 测试：db/writeback_audit_test.go（拒绝恰增 1 条审计+payload 字段完整+重试再记；放行路径零审计噪声）。
+
 ## [0.15.171] - 2026-12-04
 
 ### feat(E-02)：程序化验证 oracle——RCE/XSS/SSRF 唯一 token 机械断言（pass/fail/unsupported，fail-closed）
