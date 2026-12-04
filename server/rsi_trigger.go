@@ -98,19 +98,26 @@ func resetRSISweepWatermark() {
 	rsiSweepMu.Unlock()
 }
 
+// rsiSweepDue 判定并推进水位（30 分钟窗口，写水位先行）。纯时钟逻辑可离线测：
+// 窗口内返回 false（不扫描）；窗口外/首扫返回 true 并写入新水位。
+func rsiSweepDue(now time.Time) bool {
+	rsiSweepMu.Lock()
+	defer rsiSweepMu.Unlock()
+	if !rsiSweepLast.IsZero() && now.Sub(rsiSweepLast) < rsiSweepInterval {
+		return false
+	}
+	rsiSweepLast = now
+	return true
+}
+
 // sweepRSITriggers 是 scheduler.step() 的唯一接线点（水位节流内做全量扫描）。
 func (sc *Scheduler) sweepRSITriggers() {
 	if sc == nil || sc.pg == nil {
 		return
 	}
-	now := sc.now()
-	rsiSweepMu.Lock()
-	if !rsiSweepLast.IsZero() && now.Sub(rsiSweepLast) < rsiSweepInterval {
-		rsiSweepMu.Unlock()
+	if !rsiSweepDue(sc.now()) {
 		return
 	}
-	rsiSweepLast = now
-	rsiSweepMu.Unlock()
 
 	if err := sc.pg.EnsureRSIMergesSchema(); err != nil {
 		log.Printf("[rsi] schema 应用失败（下一窗口重试）: %v", err)
@@ -125,7 +132,7 @@ func (sc *Scheduler) sweepRSITriggers() {
 	if !triggered {
 		return
 	}
-	evoID, id, err := sc.proposeRSIEvolution(now, stats)
+	evoID, id, err := sc.proposeRSIEvolution(sc.now(), stats)
 	if err != nil {
 		log.Printf("[rsi] 提案登记失败（下一窗口重试）: %v", err)
 		return

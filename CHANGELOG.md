@@ -5,6 +5,15 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.166] - 2026-12-04
+
+### fix(d15-w1)：批量回归修正——共享持久库全局残留下的幂等与水位测试
+
+- 全量回归暴露 D-15-W1 两个测试在套件上下文失败（单跑通过）：共享测试库跨运行残留 rsimerges open 提案（部分唯一索引挡新提案）+ 全库噪声 failed plan_nodes 使「14 条低于阈值」前提不成立。生产代码行为正确，是测试对全局态的假设错误。
+- `server/rsi_trigger.go`：水位判定提取为 `rsiSweepDue(now)` 纯时钟门（首扫放行 → 窗口内拒绝且不推进水位 → 窗口外放行），`sweepRSITriggers` 消费之。
+- `server/rsi_trigger_test.go`：提案测试 setup 先 `rsiMergeAnyOpenProposal` 清占位（断言只依赖差值，对泄漏 scheduler 竞态容忍）；DB 级水位测试替换为 `TestRSISweepWatermarkGate` 纯时钟离线测试（拒绝路径不偷写水位由窗口整点放行证明）；扫描/立案路径由 ProposesAndAudits 覆盖。
+- 验证：`go test ./server/ -count=1`（547s）全包 ok；`go test ./db/ -count=1`（203s）ok。
+
 ## [0.15.165] - 2026-12-04
 
 ### D-15-W2：Veto paired_exact 门禁封装 + 人工合并落账

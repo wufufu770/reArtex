@@ -1,10 +1,11 @@
 package server
 
-// D-15-W1 RSI 触发器单测（0.15.164）。
+// D-15-W1 RSI 触发器单测（0.15.164；0.15.165 批量回归修正）。
 // 覆盖卡面：阈值边界（14/15 traces、簇 2/3、目标 1/2）+ 触发记录（提案行 +
-// 审计）+ 水位节流。纯函数离线可测；扫描面走测试库夹具。
-// 注意：rsi_merges / audit_events 是共享库全局表，断言一律用「基线计数法」
-//（前后差值），不假设当日序号，跨运行残留安全。
+// 审计 + 全局 open 不变量幂等）+ 水位门（纯时钟离线测）。
+// 共享持久库纪律：rsi_merges / audit_events / plan_nodes 全是跨运行残留的
+// 全局表——提案断言一律「基线计数法」且 setup 先清 open 占位；扫描/立案路径
+// 的断言只依赖差值，不假设绝对阈值噪声面。
 
 import (
 	"encoding/json"
@@ -121,6 +122,9 @@ func TestRSISweepProposesAndAudits(t *testing.T) {
 	t.Cleanup(resetRSISweepWatermark)
 	f1 := newExceptionCenterFixture(t, "RSI 触发-目标1", "验证失败聚类提案")
 	f2 := newExceptionCenterFixture(t, "RSI 触发-目标2", "验证失败聚类提案")
+	// 清掉历史运行遗留的 open 提案占位（全局至多一条 open；不清水位外残余会
+	// 把「我的扫描」误判成被唯一索引挡下）。
+	rsiMergeAnyOpenProposal(t, f1)
 	before := rsiProposalBaseline(t, f1)
 
 	// 两个目标各插若干 failed：f1 14 条 timeout + f2 1 条 → 15 条/2 目标/簇 14。
@@ -181,33 +185,26 @@ func rsiMergeAnyOpenProposal(t *testing.T, f *exceptionCenterFixture) {
 	}
 }
 
-func TestRSISweepWatermarkThrottle(t *testing.T) {
+// TestRSISweepWatermarkGate 水位门纯时钟测试（离线、零 DB、免受共享库全局
+// 噪声 failed 节点影响——DB 级扫描/提案/幂等行为已由 ProposesAndAudits 覆盖）：
+// 首扫放行 → 窗口内拒绝（且不推进水位）→ 窗口外放行 → 随后再次拒绝。
+func TestRSISweepWatermarkGate(t *testing.T) {
 	resetRSISweepWatermark()
 	t.Cleanup(resetRSISweepWatermark)
-	f := newExceptionCenterFixture(t, "RSI 水位", "验证水位节流")
-	f2 := newExceptionCenterFixture(t, "RSI 水位-目标2", "验证水位节流")
-	rsiMergeAnyOpenProposal(t, f) // 清掉其他测试遗留的 open 提案占位（全局至多一条 open）
-	before := rsiProposalBaseline(t, f)
-	// 第一轮：14 条单目标（低于总量线）——不提案。
-	for i := 0; i < 14; i++ {
-		rsiInsertFailedNode(t, f, "timeout")
-	}
-	sc := &Scheduler{s: f.server, pg: f.server.m.pg, now: time.Now}
-	sc.sweepRSITriggers()
+	t0 := time.Now()
 
-	// 水位内第二轮：补上第 15 条（跨第 2 目标，达到阈值）——若水位失效就会
-	// 立刻提案，从而把「节流失效」暴露成提案行出现。
-	rsiInsertFailedNode(t, f2, "timeout")
-	sc.sweepRSITriggers()
-	if after := rsiProposalBaseline(t, f); after != before {
-		t.Fatalf("水位内第二轮不得扫描提案（节流失效）: before=%d after=%d", before, after)
+	if !rsiSweepDue(t0) {
+		t.Fatal("首扫（水位为零）必须放行")
 	}
-
-	// 水位推进（注入 now 前移 31min）：第三轮达到阈值即提案。
-	sc2 := &Scheduler{s: f.server, pg: f.server.m.pg,
-		now: func() time.Time { return time.Now().Add(31 * time.Minute) }}
-	sc2.sweepRSITriggers()
-	if after := rsiProposalBaseline(t, f); after != before+1 {
-		t.Fatalf("水位过后达到阈值应提案恰 1 条: before=%d after=%d", before, after)
+	if rsiSweepDue(t0.Add(29 * time.Minute)) {
+		t.Fatal("29 分钟 < 30 分钟窗口必须拒绝")
+	}
+	// 拒绝路径不得推进水位：窗口边缘（首扫 +30min 整）必须放行——证明 29 分
+	// 钟那次拒绝没有偷偷写水位。
+	if !rsiSweepDue(t0.Add(30 * time.Minute)) {
+		t.Fatal("窗口整点必须放行（拒绝路径不应推进水位）")
+	}
+	if rsiSweepDue(t0.Add(30*time.Minute + time.Second)) {
+		t.Fatal("新窗口内必须拒绝")
 	}
 }
