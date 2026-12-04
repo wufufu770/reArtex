@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.192] - 2026-12-05
+
+### feat(G-07)：自适应模型路由——角色档位层（能力要求非模型名）+ 显式绑定硬规则 + fail-closed 不降档 + 决策可解释
+
+- **现状核对（第三轮登记）**：agent/model_router.go（D-04-W4，0.15.136）是「失败分类驱动的换员/降档」选择层，文件头明示**未接线**；实际选型跑 taskLLMRuntime.current() 四级解析（agentBindingProvider 显式绑定最先）+ role_policy lane 档位。接线=改 Provider 注入语义，属 D-04-W4 停止条件（结构变更需独立评审）——本卡交付卡面的**档位路由层**，不碰 order()、不碰注入语义、不碰 model_router.go。
+- **agent/modelrouter.go（新建）**：RoleTier 档位=能力要求（MinContextK/NeedsReasoning/MaxCostPerMTok），不写死模型名；defaultRoleTiers 代码常量（planner 强推理 128K+推理 / worker·mainagent 中档 64K / judge·tier_judge 便宜档 32K+单价上限 judgeTierCostCap=2（CNY/百万 token 输入+输出合计，刻意低于中档 3——调它=改代码+评审）/ chat 中档 32K）；Route(ctx, store, role, explicitProfileID)——①显式绑定硬规则：直接返回该绑定不做任何替换（绑定通道熔断由 llmpool 执行纪律处理，路由层越权换绑定=擅自换用户模型，禁止；id 不可解析时 "#id" 占位仍返回）；②档位匹配按候选序取第一个满足者（db 实现按 failover 链优先级读法，不改 order()）；③fail-closed：档位内无可用通道（全部熔断/单价超限/未配置/无推理档）返回 ErrNoHealthyProfileForTier——不自动降弱模型凑合；路由表外角色 ErrUnknownRouteRole 不猜档位。
+- **候选供给**：RouteStore 接口（RouteCandidates/RouteOpenProfiles/RouteProfileName，测试替身化）；DBRouteStore=db 实现——候选=llm_profiles − llm_profile_health 熔断中(open_until>now) − pool_exclude（显式绑定专用语义不进回退选择），Reasoning=ThinkingType=enabled 或 ReasoningEffort 非空，CostPerMTok=PerMInput+PerMOutput（缺价=0 即单价未知，上限校验跳过不挡路——与缺价记 0 度量口径一致）。
+- **可解释决策**：RouteDecision（角色/ExplicitBinding/选中/Reason/Excluded 熔断排除名单/Err）；每次路由（含失败路径）进进程内 128 条环形账 SnapshotRouteDecisions()（G-08 供数）+ RouteDecisionNotify 钩子（server.go 装配为审计链事件 action=model.route）。Reason 词表差异留档：卡面三值 failover-excluded 落地为 Excluded 字段（结构性事实放字段不塞 reason 字符串），实际词表 explicit-binding/tier-match/fail-closed。
+- 测试（卡面验收三条全覆盖）：档位选择（planner→strong；judge/tier_judge 单价上限排除 strong/mid 落 cheap；worker 候选序语义+无强推理档时 planner fail-closed 不凑合）；显式绑定（熔断名单内绑定原样返回 Reason=explicit-binding、悬挂 id 占位）；fail-closed（唯一候选熔断→错误+Excluded 可解释、解除→恢复、store 故障透传、未知角色）；决策记录（环形账+钩子各验一次）。agent 全量 48s 绿（新旧 TestModelRouter* 共存不冲突）。
+
 ## [0.15.191] - 2026-12-05
 
 ### feat(G-06)：Token 预算（成本预算与用量归因）——token_budgets 表 + 三维归因 + 每小时超线告警；顺带修复 CostTotal 恒 0 缺陷

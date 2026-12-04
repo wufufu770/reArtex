@@ -301,6 +301,21 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				log.Printf("[prompt] 分离降级告警写入失败（忽略）: %v", err)
 			}
 		}
+		// G-07（0.15.192）：模型路由决策接进审计链——每次选型（含显式绑定与
+		// fail-closed）可解释可追责，G-08 优化顾问与审计页共用此读面。
+		agent.RouteDecisionNotify = func(d agent.RouteDecision) {
+			payload, _ := json.Marshal(d)
+			if _, err := m.pg.AppendAuditEvent(db.AuditEvent{
+				Actor:    "model-router",
+				ToolName: "model-route",
+				Action:   "model.route",
+				Reason:   d.Reason + " role=" + d.Role + " profile=" + d.ChosenProfile,
+				Payload:  payload,
+				Source:   "model-router",
+			}); err != nil {
+				log.Printf("[model-route] 决策记录写入失败（忽略）: %v", err)
+			}
+		}
 		// Wire DB-stored wrap-up (settlement) prompts. Empty column → built-in default.
 		agent.WrapupOverride = func(key string) (string, bool) {
 			a, err := m.pg.GetAgentByKey(key)
