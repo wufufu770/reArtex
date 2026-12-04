@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.160] - 2026-12-04
+
+### D-14-W1：零端口升级桥接骨架 + Dispatch 唯一出口与三条拒绝路径
+
+- `server/bridge/bridge.go`（新建）：
+  - `Bridge` 最小接口（`Name`/`Connect`/`Poll`/`Send`）与 `InboundCommand` 五字段白名单语义形态（`Channel`/`Sender`/`EscalationID`/`Action`/`Actor`），通道铁律写死：只做人工收通知与 approve/reject，绝非反向 shell 或命令执行通道；零端口主动出站，无凭据 `Connect` 返回 `ErrNoCredentials`。
+  - `Dispatcher.Dispatch` 唯一出口：通道白名单 → 发件人 allowlist → `approve`/`reject` 二值精确匹配 → `EscalationID > 0` → `Actor` 非空 → 注入的原子先响应锁（D-11-W4 `RespondTierCEscalation`）；任一步失败即丢弃+落 `bridge.rejected` 审计，绝无第二执行路径。
+  - `Backoff` 指数退避骨架：硬上限 `MaxReconnectBackoff`（5 分钟）+ `Reset` 归零。
+- `server/bridge/bridge_test.go`（新建）：5 个单测覆盖三条拒绝路径（非 allowlist 发件人/无 ID/任意 shell 命令内容）、`approve`/`reject` 二值白名单、双响应单生效先响应锁、无凭据 `ErrNoCredentials`、退避 5 分钟封顶与归零。
+
 ## [0.15.159] - 2026-12-04
 
 ### D-13-W3：follow_up / barge_in 指令三队列（barge_in 独占 + cancel 后派新）
