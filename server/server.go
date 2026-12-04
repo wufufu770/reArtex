@@ -1166,6 +1166,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/reports/{id}", s.reportsUpdate)
 	mux.HandleFunc("DELETE /api/reports/{id}", s.reportsDelete)
 	mux.HandleFunc("GET /api/reports/{id}/download", s.reportsDownload)
+	mux.HandleFunc("POST /api/reports/combine", s.reportsCombine) // F-04：多报告合并导出（0.15.180）
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
@@ -2851,7 +2852,8 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 //
 //	scope   = filtered（沿用页面筛选）| all（全部）| selected（勾选的 ids）
 //	format  = md-single（整合一份 .md）| md-zip（一漏洞一 .md,打包 zip）
-//	          | csv | json
+//	          | csv | json | docx（F-04 合并单文档 pro 版式）
+//	          | docx-zip（F-04 一漏洞一 docx + manifest.json SHA-256）
 //	ids     = 逗号分隔的 finding id（scope=selected 时必填）
 //	筛选参数 severity/status/vulnclass/task_id/q/sort 与列表接口一致（scope=filtered 用）。
 func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
@@ -2970,6 +2972,27 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		// 唤起打印对话框。inline 展示（.pdf.html 后缀）。
 		setDownload("text/html; charset=utf-8", "findings-"+stamp+".pdf.html")
 		_, _ = w.Write(report.FindingsPrintHTML(fs, now))
+	case "docx":
+		// F-04：合并单文档 pro 版式（封面/严重度矩阵/同根因折叠/路线图）。
+		body, err := s.renderFindingsDocx(fs, now)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		setDownload("application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			"findings-"+stamp+".docx")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
+	case "docx-zip":
+		// F-04：一漏洞一 docx + manifest.json（SHA-256 逐成员现算）。
+		body, err := s.buildFindingsDocxZip(fs, now)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		setDownload("application/zip", "findings-docx-"+stamp+".zip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
 	default:
 		writeErr(w, 400, "bad format: "+format)
 	}

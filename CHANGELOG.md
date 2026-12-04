@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.180] - 2026-12-05
+
+### feat(F-04)：报告合并导出——findings docx/docx-zip（manifest SHA-256）+ 报告中心 /api/reports/combine
+
+- **findings 面**（server/finding_docx_export.go + server.go findingsExport）：`format=docx` 合并单文档 pro 版式——封面（严重度矩阵+覆盖任务数+折叠数）/目录域/执行摘要/逐 finding 章（严重度序；同 root_cause_key 只留首条，后续折进「📌 同根因折叠」来源徽章；duplicate 行不单独成章）/合并修复路线图/附录。`format=docx-zip` 一漏洞一 docx——非 duplicate 各一份单漏洞 pro docx（finding-<id>-<root_cause_key 前 8 位>.docx，文件名只留安全字符）+ manifest.json（name/sha256/size/format/source_report_ids 逐成员现算）。
+- **报告中心面**（server/reports_combine.go，POST /api/reports/combine）：`mode=single`（md/docx：统一封面→执行摘要→各报告一章，内层 ATX 标题降一级（demoteHeadings，代码围栏内不动）；docx 走 F-03 builder）；`mode=zip`（每份 .md 强制 + 可选 docx 成员 + include_diagnostic 内嵌脱敏诊断包 + manifest.json）。**F-05 纪律**：只允许带 reartex:report 系统标签的报告参与，混入未打标签的手工/导入件 → 409 全单拒绝（卡面验收）。
+- **差异留档**：卡面 MergeIR/Export 注册表不另起包——repo 的 IR 即 []*DBFinding（F-01 裁决），合并/折叠在导出层做且只影响导出物（E-04：标记是提议，合并是人权）；卡面「合并 3 份 PDF」由打印就绪视图面（0.15.43 #8）+ findings docx 承载，报告中心单文档面先落 md/docx（自由 Markdown 无结构 IR，html/doc/pdf 渲染器是 findings 专用）；manifest 的 source_report_ids 在 findings 模式语义=来源任务 id。
+- 诊断包抽取 buildDiagnosticsBundle 单源（server/diagnostics_bundle.go），handler 与合并 ZIP 内嵌共用。
+- 测试：server/finding_docx_export_test.go——折叠规则（同 key 折徽章/duplicate 计数/无 key 不误折）/文件名安全字符/合并 docx 逐节断言/docx-zip 接收方口径逐成员重算 SHA-256/报告中心 409 拒绝+single docx 章节+降级+zip 成员与 SHA-256+内嵌诊断包合法性，全绿。
+
 ## [0.15.179] - 2026-12-05
 
 ### feat(F-03)：finding 报告 DOCX 升 pro 版式——封面/目录域/页眉脚/严重度着色/表格 + 复测/流量/路线图富化

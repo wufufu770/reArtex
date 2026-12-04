@@ -52,6 +52,20 @@ func redactText(s string) string {
 }
 
 func (s *Server) diagnosticsBundle(w http.ResponseWriter, r *http.Request) {
+	body, err := s.buildDiagnosticsBundle()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	stamp := time.Now().Format("20060102-150405")
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", "attachment; filename=\"artex-diagnostics-"+stamp+".zip\"")
+	_, _ = w.Write(body)
+}
+
+// buildDiagnosticsBundle 产出脱敏诊断包字节流（handler 与 F-04 报告合并 ZIP
+// 的 include_diagnostic 内嵌共用——单源）。
+func (s *Server) buildDiagnosticsBundle() ([]byte, error) {
 	buf := newZipBuffer()
 	zw := zip.NewWriter(buf)
 
@@ -146,11 +160,7 @@ func (s *Server) diagnosticsBundle(w http.ResponseWriter, r *http.Request) {
 	addJSON("activities-recent.json", map[string]any{"activities": activities})
 
 	if err := zw.Close(); err != nil {
-		writeErr(w, 500, err.Error())
-		return
+		return nil, err
 	}
-	stamp := time.Now().Format("20060102-150405")
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", "attachment; filename=\"artex-diagnostics-"+stamp+".zip\"")
-	_, _ = w.Write(buf.bytes())
+	return buf.bytes(), nil
 }

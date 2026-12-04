@@ -1,0 +1,299 @@
+package server
+
+// F-04（0.15.180）报告中心合并导出：POST /api/reports/combine。
+//
+// 卡面的 MergeIR 在 IR 层合并——repo 报告中心正文是自由 Markdown（无结构 IR，
+// F-01 裁决），合并落两个面：
+//   mode=single（默认）：统一封面（来源报告清单）→ 执行摘要（各报告首段摘录）
+//     → 各报告作为一章（内层标题统一降一级，避免章节冲突）；format=md|docx
+//     （docx 走 F-03 docxBuilder pro 版式）。
+//   mode=zip：每份报告的 .md（卡面强制）+ 自选 docx 成员（可选）+ 脱敏诊断包
+//     （include_diagnostic，F-06 单源 buildDiagnosticsBundle）+ manifest.json
+//     （name/sha256/size/format/source_report_ids，逐成员现算 SHA-256）。
+//
+// F-05 纪律：只有带 reartex:report 系统标签的报告可参与合并（生成端产出），
+// 选中未打标签的手工/导入旧报告 → 409 拒绝，不静默混入。
+
+import (
+	"archive/zip"
+	"bytes"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+type reportsCombineReq struct {
+	IDs               []int64 `json:"ids"`
+	Mode              string  `json:"mode"`               // single | zip（空=single）
+	Format            string  `json:"format"`             // single: md|docx（空=md）；zip: 成员格式 md|docx（空=md）
+	IncludeDiagnostic bool    `json:"include_diagnostic"` // zip 模式附加脱敏诊断包
+}
+
+func reportsCombineStamp() string { return time.Now().Format("20060102-150405") }
+
+func (s *Server) reportsCombine(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req reportsCombineReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(req.IDs) < 2 {
+		writeErr(w, 400, "合并至少需要 2 份报告")
+		return
+	}
+	rps := make([]*db.Report, 0, len(req.IDs))
+	seen := map[int64]bool{}
+	for _, id := range req.IDs {
+		if id <= 0 || seen[id] {
+			writeErr(w, 400, "bad report id")
+			return
+		}
+		seen[id] = true
+		rp, err := pg.GetReport(id)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if rp == nil {
+			writeErr(w, 404, fmt.Sprintf("报告 %d 不存在", id))
+			return
+		}
+		// F-05 纪律：未带系统标签的旧报告不混入（fail-closed 全单拒绝）。
+		if !reportHasSystemTag(rp.Tags) {
+			writeErr(w, 409, fmt.Sprintf("报告 %d（%s）未带 %s 系统标签：只有平台生成的报告可合并，手工/导入件不静默混入", id, rp.Title, db.ReportSystemTag))
+			return
+		}
+		rps = append(rps, rp)
+	}
+	now := time.Now()
+	switch req.Mode {
+	case "", "single":
+		s.reportsCombineSingle(w, rps, req.Format, now)
+	case "zip":
+		s.reportsCombineZip(w, r, rps, req, now)
+	default:
+		writeErr(w, 400, "bad mode: "+req.Mode)
+	}
+}
+
+func reportHasSystemTag(tags string) bool {
+	// 与 db 层 forward-only 守卫同一判定式（db/reports.go：raw 逗号环Containment）。
+	return strings.Contains(","+tags+",", ","+db.ReportSystemTag+",")
+}
+
+func setDownloadHeaders(w http.ResponseWriter, contentType, filename string, size int) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Length", strconv.Itoa(size))
+}
+
+// reportsCombineSingle 单文档合并：md（合并 Markdown）| docx（pro 版式）。
+func (s *Server) reportsCombineSingle(w http.ResponseWriter, rps []*db.Report, format string, now time.Time) {
+	switch format {
+	case "", "md":
+		body := mergeReportsMarkdown(rps, now)
+		setDownloadHeaders(w, "text/markdown; charset=utf-8", "reports-combine-"+reportsCombineStamp()+".md", len(body))
+		_, _ = w.Write([]byte(body))
+	case "docx":
+		body, err := mergeReportsDocx(rps, now)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		setDownloadHeaders(w, "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			"reports-combine-"+reportsCombineStamp()+".docx", len(body))
+		_, _ = w.Write(body)
+	default:
+		writeErr(w, 400, "single 模式 format 支持 md|docx")
+	}
+}
+
+var reportHeadingRe = regexp.MustCompile(`^(#{1,5})(\s+)`)
+
+// demoteHeadings 把 Markdown ATX 标题整体降 n 级（代码围栏内不动——报告里
+// 常见 # 注释行）；第 6 级封顶不再降。
+func demoteHeadings(md string, n int) string {
+	if n <= 0 {
+		return md
+	}
+	var b strings.Builder
+	inFence := false
+	for _, line := range strings.Split(md, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inFence = !inFence
+			b.WriteString(line)
+			b.WriteString("\n")
+			continue
+		}
+		if !inFence {
+			if m := reportHeadingRe.FindStringSubmatch(line); m != nil {
+				level := len(m[1]) + n
+				if level > 6 {
+					level = 6
+				}
+				b.WriteString(strings.Repeat("#", level) + m[2] + line[len(m[0]):])
+				b.WriteString("\n")
+				continue
+			}
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func reportExcerpt(content string, maxRunes int) string {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ">") || strings.HasPrefix(line, "```") {
+			continue
+		}
+		if r := []rune(line); len(r) > maxRunes {
+			return string(r[:maxRunes]) + "…"
+		}
+		return line
+	}
+	return "（正文为空）"
+}
+
+// mergeReportsMarkdown 单文档合并的 Markdown 面。
+func mergeReportsMarkdown(rps []*db.Report, now time.Time) string {
+	var b strings.Builder
+	b.WriteString("# 渗透测试合并报告\n\n")
+	b.WriteString("> 生成时间：" + now.Format("2006-01-02 15:04") + "\n")
+	b.WriteString("> 来源报告：" + reportTitlesJoined(rps, "、") + "\n\n")
+	b.WriteString("## 执行摘要\n\n")
+	for _, rp := range rps {
+		b.WriteString("- **" + rp.Title + "**：" + reportExcerpt(rp.Content, 120) + "\n")
+	}
+	b.WriteString("\n---\n\n")
+	for i, rp := range rps {
+		b.WriteString(fmt.Sprintf("## 第 %d 部分：%s\n\n", i+1, rp.Title))
+		b.WriteString(demoteHeadings(rp.Content, 1))
+		b.WriteString("\n---\n\n")
+	}
+	return b.String()
+}
+
+func reportTitlesJoined(rps []*db.Report, sep string) string {
+	titles := make([]string, 0, len(rps))
+	for _, rp := range rps {
+		titles = append(titles, rp.Title)
+	}
+	return strings.Join(titles, sep)
+}
+
+// mergeReportsDocx 单文档合并的 pro docx 面：封面（来源报告清单）/目录域/
+// 执行摘要/各报告一章（内层标题降一级）。
+func mergeReportsDocx(rps []*db.Report, now time.Time) ([]byte, error) {
+	b := newDocxBuilder()
+	b.headerFooter("reArtex 渗透测试报告")
+	meta := [][2]string{
+		{"生成时间", now.Format("2006-01-02 15:04")},
+		{"来源报告数", strconv.Itoa(len(rps))},
+	}
+	for i, rp := range rps {
+		if i >= 8 {
+			meta = append(meta, [][2]string{{"其余来源", fmt.Sprintf("另有 %d 份，见发现清单", len(rps)-i)}}...)
+			break
+		}
+		meta = append(meta, [][2]string{{fmt.Sprintf("来源 %d", i+1), rp.Title}}...)
+	}
+	b.cover("渗透测试合并报告", meta, nil)
+	b.toc()
+	b.heading(1, "执行摘要", "")
+	b.para(fmt.Sprintf("本报告合并 %d 份平台生成报告；各报告作为独立章节，内层标题已统一降级避免章节冲突。", len(rps)))
+	for i, rp := range rps {
+		b.heading(2, fmt.Sprintf("第 %d 部分：%s", i+1, rp.Title), "")
+		b.para("摘要：" + reportExcerpt(rp.Content, 160))
+		b.md(demoteHeadings(rp.Content, 1))
+	}
+	b.heading(1, "附录", "")
+	b.heading(2, "方法说明", "")
+	b.para(docxMethodNote)
+	b.heading(2, "范围声明", "")
+	b.para("本报告仅覆盖授权测试范围内的资产与发现，范围外资产未做任何探测；各来源报告的范围声明见其正文。")
+	return b.build()
+}
+
+// reportsCombineZip ZIP 打包：每份报告 .md（强制）+ 可选 docx 成员 + 可选
+// 脱敏诊断包 + manifest.json（SHA-256 逐成员现算）。
+func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps []*db.Report, req reportsCombineReq, now time.Time) {
+	format := req.Format
+	if format == "" {
+		format = "md"
+	}
+	if format != "md" && format != "docx" {
+		writeErr(w, 400, "zip 成员 format 支持 md|docx")
+		return
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	entries := make([]exportManifestEntry, 0, len(rps)*2+2)
+	add := func(name string, data []byte, format string, sourceIDs []int64) error {
+		h := &zip.FileHeader{Name: name, Modified: now.UTC()}
+		fw, err := zw.CreateHeader(h)
+		if err != nil {
+			return err
+		}
+		if _, err := fw.Write(data); err != nil {
+			return err
+		}
+		if sourceIDs == nil {
+			sourceIDs = []int64{}
+		}
+		entries = append(entries, exportManifestEntry{
+			Name: name, SHA256: sha256Hex(data), Size: int64(len(data)),
+			Format: format, SourceReportIDs: sourceIDs,
+		})
+		return nil
+	}
+	for _, rp := range rps {
+		// 每份报告的 .md（卡面强制成员）。
+		if err := add(fmt.Sprintf("report-%d.md", rp.ID), []byte(rp.Content), "md", []int64{rp.ID}); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if format == "docx" {
+			body, err := renderDocx(rp.Content)
+			if err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+			if err := add(fmt.Sprintf("report-%d.docx", rp.ID), body, "docx", []int64{rp.ID}); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+	}
+	if req.IncludeDiagnostic {
+		diag, err := s.buildDiagnosticsBundle()
+		if err != nil {
+			writeErr(w, 500, "诊断包生成失败: "+err.Error())
+			return
+		}
+		if err := add("artex-diagnostics.zip", diag, "zip", nil); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if err := add("manifest.json", buildExportManifest(entries), "json", nil); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := zw.Close(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	setDownloadHeaders(w, "application/zip", "reports-combine-"+reportsCombineStamp()+".zip", buf.Len())
+	_, _ = w.Write(buf.Bytes())
+}
