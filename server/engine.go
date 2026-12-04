@@ -106,6 +106,11 @@ const steerPayloadKind = "steer"
 const (
 	steerModeSteer    = "steer"
 	steerModeFollowUp = "follow_up"
+	// steerModeBargeIn 是打断档（D-13-W3）：ControlWork("cancel") 停掉当前意图后
+	// 立即派新——与其余两档共享 hint 节点持久化与 append-only 历史。
+	steerModeBargeIn = "barge_in"
+	// bargeInQueueMax 是 barge_in 的独立容量（满则明确拒绝，不静默丢）。
+	bargeInQueueMax = 5
 )
 
 // steerScanLimit bounds how many hint nodes one steering read walks. Hints are
@@ -236,6 +241,7 @@ type Engine struct {
 	steerMu     sync.Mutex
 	steerBox    map[int64][]string
 	followUpBox map[int64][]string // 0.15.16：排队档——run 自然收场边界注入（Stop 钩子）
+	bargeInBox  map[int64][]string // D-13-W3：打断档——cancel 后派新（独占队列，容量 5）
 
 	// taskAutoScalers 是 0.15.17 执行档位的 per-task 自动缩放器（settings 门控，
 	// 默认 off；开启后 planner 轮界评估升降档）。
@@ -561,7 +567,8 @@ func NewEngine(m *Manager) *Engine {
 	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{}, followUpBox: map[int64][]string{},
-		runtimes: map[string]*taskRuntime{}, killSettleGrace: KillSettleGrace}
+		bargeInBox: map[int64][]string{},
+		runtimes:   map[string]*taskRuntime{}, killSettleGrace: KillSettleGrace}
 	// 群组闸门的默认实现装在 manager 侧（manager.go）：判据（群成员能不能用、组内
 	// 上限、额度状态）都是 server 侧的数据层口径，engine 不查群组表。装配区
 	// （server.go 的 New）属别的单元的文件域，所以这里先按 manager 侧回调装上，
@@ -1012,6 +1019,93 @@ func (e *Engine) enqueueFollowUp(intentID int64, msg string) error {
 	return nil
 }
 
+// ---------- D-13-W3：barge_in 打断档（cancel 后派新，独占队列）──────────────
+
+// BargeInWork 打断一个运行中的意图：复用既有 ControlWork(ctx, "cancel") 停掉
+// 当前 work（走既有审计），然后把 msg 以 barge_in 模式持久化（append-only hint
+// 节点）并入独占队列，等待下一轮派发消费。容量 bargeInQueueMax，满则明确拒绝。
+func (e *Engine) BargeInWork(ctx context.Context, intentID int64, msg string) error {
+	if strings.TrimSpace(msg) == "" {
+		return fmt.Errorf("打断消息不能为空")
+	}
+	if n := len([]rune(msg)); n > steerMsgMaxRunes {
+		return fmt.Errorf("打断消息过长（%d 字符，上限 %d）", n, steerMsgMaxRunes)
+	}
+	e.workMu.Lock()
+	run := e.work[intentID]
+	e.workMu.Unlock()
+	if run == nil {
+		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
+	}
+	task := run.task
+	e.steerMu.Lock()
+	if len(e.bargeInBox[intentID]) >= bargeInQueueMax {
+		e.steerMu.Unlock()
+		return fmt.Errorf("意图 %d 的打断队列已满（上限 %d 条），请稍后再试", intentID, bargeInQueueMax)
+	}
+	e.steerMu.Unlock()
+	// cancel 走既有 ControlWork（自带审计与冲突语义）。
+	if err := e.ControlWork(ctx, intentID, "cancel"); err != nil {
+		return fmt.Errorf("打断（cancel）失败: %w", err)
+	}
+	// 先落库再入队（与 Steer/FollowUp 同序：崩溃窗口内消息不丢）。
+	if err := e.persistSteerMode(task, intentID, msg, steerModeBargeIn); err != nil {
+		log.Printf("[steer] intent #%d 打断消息落库失败（本次仍会投递）: %v", intentID, err)
+	}
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	e.bargeInBox[intentID] = append(e.bargeInBox[intentID], msg)
+	return nil
+}
+
+// enqueueBargeIn appends a barge-in message to the in-memory queue of intentID.
+func (e *Engine) enqueueBargeIn(intentID int64, msg string) error {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	if len(e.bargeInBox[intentID]) >= bargeInQueueMax {
+		return fmt.Errorf("意图 %d 的打断队列已满（上限 %d 条）", intentID, bargeInQueueMax)
+	}
+	e.bargeInBox[intentID] = append(e.bargeInBox[intentID], msg)
+	return nil
+}
+
+// drainBargeIn pops the oldest queued barge-in message for intentID (FIFO), if any.
+func (e *Engine) drainBargeIn(intentID int64) (string, bool) {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	q := e.bargeInBox[intentID]
+	if len(q) == 0 {
+		return "", false
+	}
+	msg := q[0]
+	if len(q) == 1 {
+		delete(e.bargeInBox, intentID)
+	} else {
+		e.bargeInBox[intentID] = q[1:]
+	}
+	return msg, true
+}
+
+// pendingInstructionCounts 返回三队列的当前深度（内存队列 + 持久化待投递），
+// 供容量拒绝信息与历史可查面使用。
+func (e *Engine) pendingInstructionCounts(t *Task, intentID int64) (steer, followUp, bargeIn int, err error) {
+	msgs, err := e.LoadPendingSteerMsgs(t, intentID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for _, m := range msgs {
+		switch m.mode {
+		case steerModeFollowUp:
+			followUp++
+		case steerModeBargeIn:
+			bargeIn++
+		default:
+			steer++
+		}
+	}
+	return steer, followUp, bargeIn, nil
+}
+
 // drainFollowUp pops the oldest queued follow-up message for intentID (FIFO), if any.
 func (e *Engine) drainFollowUp(intentID int64) (string, bool) {
 	e.steerMu.Lock()
@@ -1137,7 +1231,9 @@ func steerPayloadOf(n *db.Node, intentID int64) (text, mode string, ok bool) {
 		return "", "", false
 	}
 	mode, _ = p["mode"].(string)
-	if mode != steerModeFollowUp {
+	switch mode {
+	case steerModeFollowUp, steerModeBargeIn:
+	default:
 		mode = steerModeSteer
 	}
 	return text, mode, true
@@ -1205,6 +1301,9 @@ type steerHooks struct {
 	// drainFollowUp 是 0.15.16 排队档的消费口：Stop 钩子（run 自然收场边界）
 	// 取走并注入。nil = 不挂（旧构造点兼容）。
 	drainFollowUp func() (string, bool)
+	// drainBargeIn 是 D-13-W3 打断档的消费口：PreToolUse 边界优先于 steer 消费
+	//（cancel 后派新的消息不排队等待）。nil = 不挂（旧构造点兼容）。
+	drainBargeIn func() (string, bool)
 	// nudges 是本条意图已注入的空转续跑次数，上限 limit。指针:harness 持有的是
 	// steerHooks 的值拷贝，计数必须共享同一份。
 	nudges *atomic.Int64
@@ -1250,6 +1349,12 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 }
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	// D-13-W3 打断档：barge_in 优先消费——打断消息不排在纠偏之后。
+	if h.drainBargeIn != nil {
+		if msg, ok := h.drainBargeIn(); ok {
+			return true, bargeInDeliveryText(msg), nil
+		}
+	}
 	if msg, ok := h.drain(); ok {
 		return true, steerDeliveryText(msg), nil
 	}
@@ -1280,6 +1385,13 @@ func steerDeliveryText(msg string) string {
 func followUpDeliveryText(msg string) string {
 	return "【排队指令】" + msg +
 		"\n（这是你此前收到的排队消息，在本次工作自然收场的边界投递。若指令隐含新的工作，请继续执行；否则在结论里回应它。）"
+}
+
+// bargeInDeliveryText 包装一条打断档注入的消息（D-13-W3）：当前意图已被 cancel
+// 停掉、消息即刻派新——措辞明示优先级最高。
+func bargeInDeliveryText(msg string) string {
+	return "【打断指令】" + msg +
+		"\n（这是对当前意图的打断指令：原工作已被取消，请立即按本指令开始新的工作，不要继续原计划。）"
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
@@ -2529,6 +2641,17 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			if ok {
 				if err := e.consumeSteer(t, iid, msg); err != nil {
 					log.Printf("[steer] task %s 意图 #%d 标记排队消息已消费失败: %v", t.ID, iid, err)
+				}
+			}
+			return msg, ok
+		},
+		// D-13-W3 打断档：处理顺序 barge_in 优先——PreToolUse 边界先于 steer 消费，
+		// cancel 后派新的消息不排队等待。
+		drainBargeIn: func() (string, bool) {
+			msg, ok := e.drainBargeIn(iid)
+			if ok {
+				if err := e.consumeSteer(t, iid, msg); err != nil {
+					log.Printf("[steer] task %s 意图 #%d 标记打断消息已消费失败: %v", t.ID, iid, err)
 				}
 			}
 			return msg, ok

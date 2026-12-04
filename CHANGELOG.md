@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.159] - 2026-12-04
+
+### D-13-W3：follow_up / barge_in 指令三队列（barge_in 独占 + cancel 后派新）
+
+- `server/engine.go`：
+  - 新增 `steerModeBargeIn`（`barge_in`）模式常量与 `bargeInBox` 独占内存队列（容量 `bargeInQueueMax=5`，满则明确拒绝并报当前上限，不静默丢）。
+  - 新增 `BargeInWork(ctx, intentID, msg)`：打断 = 先走既有 `ControlWork(ctx, "cancel")`（自带审计），再以 barge_in 模式持久化（append-only hint 节点，active→consumed）并入队。
+  - `steerPayloadOf` 三值扩展：`mode` 白名单 `steer` / `follow_up` / `barge_in`，旧节点缺 `mode` 仍按 `steer` 兜底（向后兼容）。
+  - `steerHooks` 新增 `drainBargeIn` 消费口：PreToolUse 边界 **barge_in 优先于 steer** 消费，注入 `【打断指令】` 文本；既有 steer_soft 与 follow_up 行为零变化。
+  - 新增 `pendingInstructionCounts`：三队列持久化待投递深度（历史可查面）。
+- `server/instruction_queue_test.go`（新建）：三队列各 3 条处理顺序（barge_in 优先 + 各自追加序）、append-only 历史可查（consumed 标记后行仍在）、第 6 条 barge_in 明确拒绝（含容量）、旧节点向后兼容。
+
 ## [0.15.158] - 2026-12-04
 
 ### D-13-W2：cache_strategy 三档（只做策略选择，旁路兼容）
