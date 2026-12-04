@@ -1,7 +1,6 @@
 package server
 
 import (
-	"os"
 	"strings"
 	"testing"
 )
@@ -29,8 +28,10 @@ func TestToolScriptBaseEnvAllowlist(t *testing.T) {
 }
 
 func TestToolScriptBaseEnvDropsEmptyValues(t *testing.T) {
-	os.Setenv("PATH", "/usr/bin")
-	defer os.Unsetenv("PATH")
+	// t.Setenv 测试结束自动还原原 PATH——曾用 os.Setenv+Unsetenv，把 PATH 整个
+	// 删掉不恢复，包内其后所有测试都在空 PATH 下跑（pdftoppm/npx 全找不到，
+	// 0.15.184 阶段尾回归暴露）。
+	t.Setenv("PATH", "/usr/bin")
 	for _, kv := range toolScriptBaseEnv() {
 		if strings.HasSuffix(kv, "=") {
 			t.Fatalf("空值变量不应保留: %q", kv)

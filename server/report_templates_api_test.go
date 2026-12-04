@@ -122,7 +122,9 @@ VALUES ($1,'sqli','注入','critical','摘要','证据','work#1','pending') RETU
 		t.Fatalf("应 template_rendered=true: %v", out)
 	}
 	content := getReport(int64(out["report_id"].(float64)))
-	for _, want := range []string{"# 模板生成夹具测试报告", "拿下目标 x", "critical 1", "#1 | sqli", "{{nope}} 保留"} {
+	// 发现清单行渲染 DB id（共享测试库 id 随累计增长，期望值必须动态取 fixture id）。
+	wantRow := "#" + strconv.FormatInt(fid, 10) + " | sqli"
+	for _, want := range []string{"# 模板生成夹具测试报告", "拿下目标 x", "critical 1", wantRow, "{{nope}} 保留"} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("模板正文缺 %q:\n%s", want, content)
 		}
