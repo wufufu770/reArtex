@@ -5,6 +5,14 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.158] - 2026-12-04
+
+### D-13-W2：cache_strategy 三档（只做策略选择，旁路兼容）
+
+- `server/cache_strategy.go`（新建）：`CacheStrategy` 三档枚举（`auto_prefix` / `anthropic_breakpoints` / `none` 旁路语义）+ `ResolveCacheStrategy(mode)` 按执行档默认配（Fast→`auto_prefix`、Balanced→`anthropic_breakpoints`、SuperHeavy→`anthropic_breakpoints`+更长前缀；空档/auto/unknown 回落 balanced）；`DynamicPrefixKeys` 登记禁止固化进稳定前缀的动态内容键（`Now`/`nowStr`/`timestamp`/`random`/`nonce`）。
+- 不动 `assemblycache` 本体、`llmpool` 与 prompt 拼装语义（只选策略不改内容）；每任务档位人工覆盖复用 D-10-W3 既有 `/api/control-center/tasks/{id}/profile` PATCH 通道与 `run_profile` 审计链，不新增权限通道。
+- `server/cache_strategy_test.go`（新建）：三档解析 6 组用例、动态内容隔离断言、人工覆盖走既有通道验证。
+
 ## [0.15.157] - 2026-12-04
 
 ### D-13-W1：自适应算力扩缩决策器 + Supervisor 规划轮末消费接线
