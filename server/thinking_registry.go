@@ -34,8 +34,8 @@ const (
 
 // thinkingCapability 是注册表查询单条结果。
 type thinkingCapability struct {
-	Shape   thinkingShape `json:"shape"`            // effort|switch
-	Levels  []string      `json:"levels"`           // shape=effort 的合法档位；switch 固定 [enabled,disabled]
+	Shape   thinkingShape `json:"shape"`             // effort|switch
+	Levels  []string      `json:"levels"`            // shape=effort 的合法档位；switch 固定 [enabled,disabled]
 	Default string        `json:"default,omitempty"` // 该模型默认档位（已知时）
 	Note    string        `json:"note,omitempty"`    // 面向用户的注记（实测结论/映射说明）
 	Known   bool          `json:"known"`             // false=未收录模型（回退保守全集）
@@ -43,11 +43,11 @@ type thinkingCapability struct {
 
 // effortCap 是一条 effort 形态的注册表条目。
 type effortCap struct {
-	prefix  string // 模型名小写前缀匹配（"" = 包含匹配）
+	prefix   string // 模型名小写前缀匹配（"" = 包含匹配）
 	contains string
-	levels  []string
-	def     string
-	note    string
+	levels   []string
+	def      string
+	note     string
 }
 
 // thinkingRegistry 按「先具体后一般」排序，首个命中即返回。
@@ -179,8 +179,8 @@ func (s *Server) pgThinkingProbe(w http.ResponseWriter, r *http.Request) {
 		ProfileID        *int64   `json:"profile_id"`
 		Streaming        *bool    `json:"streaming"`
 		SessionHeaderKey string   `json:"session_header_key"`
-		Shape            string   `json:"shape"`   // effort|switch（省略时按注册表）
-		Levels           []string `json:"levels"`  // 待探测档位；空=用注册表全集
+		Shape            string   `json:"shape"`  // effort|switch（省略时按注册表）
+		Levels           []string `json:"levels"` // 待探测档位；空=用注册表全集
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())

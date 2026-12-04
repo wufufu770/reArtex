@@ -43,7 +43,7 @@ type NormalizerEvent struct {
 	ToolName  string // 触发规整的工具
 	TaskID    int64
 	Detail    string // 失败原因（截断到 200 字符）
-	LatencyMs int64 // 含 malformed 重试一次的总耗时
+	LatencyMs int64  // 含 malformed 重试一次的总耗时
 }
 
 // 动作类型（代码常量）。
@@ -69,8 +69,8 @@ const (
 // knownActionTypes 是规整器允许产出的动作类型全集。
 var knownActionTypes = map[string]bool{
 	actionTypeCommandExecution: true,
-	actionTypeHTTPRequest:     true,
-	actionTypeToolInvocation:  true,
+	actionTypeHTTPRequest:      true,
+	actionTypeToolInvocation:   true,
 }
 
 // ProviderFunc 解析一个 LLM profile → provider。返回 ok=false 表示该 profile 不可用。

@@ -973,14 +973,14 @@ func (c *Chain) evaluate(ctx context.Context, call chainCall, normalized Normali
 		}
 	}
 	return c.deps.Gate.Evaluate(ctx, GateInput{
-		ToolName:          call.toolName,
-		SourceAgent:       call.sourceAgent,
-		TaskID:            call.taskID,
-		ConversationID:    call.conversationID,
-		PayloadDigest:     call.payloadDigest,
-		ScopeDigest:       call.scopeDigest,
-		Normalized:        normalized,
-		FindingID:         findingIDFromInput(call.payload),
+		ToolName:       call.toolName,
+		SourceAgent:    call.sourceAgent,
+		TaskID:         call.taskID,
+		ConversationID: call.conversationID,
+		PayloadDigest:  call.payloadDigest,
+		ScopeDigest:    call.scopeDigest,
+		Normalized:     normalized,
+		FindingID:      findingIDFromInput(call.payload),
 		// 0.15.52：任务内识别按【解包后的内层名】过闸（与 enforceGate 的
 		// effName 同一口径）。此前这里按外层名查表 ⇒ 延迟形态（ExecuteExtraTool
 		// 载荷 tool_name=record_cell 等）虽然跳过了规整，却在闸门侧判不成
@@ -1166,7 +1166,7 @@ var taskInternalWriteTools = map[string]bool{
 	"list_assets": true, "list_companies": true,
 	"get_task_graph": true, "list_task_findings": true,
 	"get_task_node_detail": true, "get_task_worker_trace": true,
-	"list_worker_traces": true,
+	"list_worker_traces":   true,
 	"bind_finding_traffic": true, "arbiter_resolve": true,
 	// 0.15.52 偏锋数据面 + finding 报告写侧：同一家族——目标是任务/图/账本
 	// 引用而非主机。实测（生产 sod_decisions 实锤）：worker 经 ExecuteExtraTool

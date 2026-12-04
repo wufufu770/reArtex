@@ -283,6 +283,7 @@ func (s *Server) finishSessionWakeTurn(sessionID int64, agentKey string, c *db.C
 //   - 热加入：回复里 @ 到不在席的成员先入席再被定向 —— 否则 agent 之间的转交
 //     永远叫不动没入席的人（「人 @ 谁谁都醒」的既有体验，agent 回复同样享受）；
 //   - 不存在的 key（agents 表里没有）：转交意图不能凭空消失 ⇒ 兜底建任务承接。
+//
 // 错误只记日志：镜像失败不影响已完成的 turn。
 func (s *Server) deliverAgentReplyToSession(sessionID int64, agentKey, text string, depth int, chainID string) {
 	body := truncateRunes(text, sessionWakeReplyMaxRunes)

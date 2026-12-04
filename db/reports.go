@@ -96,7 +96,7 @@ func normalizeReportTags(tags string) string {
 }
 
 // ListReports 列报告中心（元信息，按更新时间倒序）。tagFilter 非空时按标签过滤
-//（命中标签之一即返回——标签是逗号分隔集合）。
+// （命中标签之一即返回——标签是逗号分隔集合）。
 func (d *DB) ListReports(limit int, tagFilter string) ([]ReportMeta, error) {
 	if err := d.ensureReportsSchema(); err != nil {
 		return nil, err

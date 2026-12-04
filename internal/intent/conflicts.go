@@ -26,12 +26,12 @@ type Signal struct {
 
 // Found 是一次命中的冲突（含规则裁决结论——winner 为空表示交 arbiter）。
 type Found struct {
-	RuleID    string         `json:"rule_id"`
-	Basis     map[string]any `json:"basis"`
-	Winner    string         `json:"winner,omitempty"`    // "a"|"b"|""（空=交 arbiter）
-	Reason    string         `json:"reason,omitempty"`    // tie-break 理由（写审计）
-	SideA     Signal         `json:"-"`
-	SideB     Signal         `json:"-"`
+	RuleID string         `json:"rule_id"`
+	Basis  map[string]any `json:"basis"`
+	Winner string         `json:"winner,omitempty"` // "a"|"b"|""（空=交 arbiter）
+	Reason string         `json:"reason,omitempty"` // tie-break 理由（写审计）
+	SideA  Signal         `json:"-"`
+	SideB  Signal         `json:"-"`
 }
 
 // Rule 是一条冲突检测规则（代码常量注册表；ID 落 intent_conflicts.detect_rule，
@@ -109,11 +109,11 @@ var conflictRules = []Rule{
 				return nil, false
 			}
 			return map[string]any{
-				"asset_ids":    shared,
-				"class_a":      ca,
-				"class_b":      cb,
-				"a_mutating":   ca == "mutating",
-				"b_mutating":   cb == "mutating",
+				"asset_ids":  shared,
+				"class_a":    ca,
+				"class_b":    cb,
+				"a_mutating": ca == "mutating",
+				"b_mutating": cb == "mutating",
 			}, true
 		},
 		TieBreak: func(a, b Signal) (string, string) {

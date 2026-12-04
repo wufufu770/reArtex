@@ -67,7 +67,7 @@ func intentState(t *testing.T, task *Task, intentID int64) string {
 }
 
 // TestWorkerLoopWakeClaimsIntent：挂起中的 worker 收到广播后立即认领新意图
-//（唤醒延迟 ≤2s——广播是即时的，2s 窗口已含 stub Execute 的失败路径）。
+// （唤醒延迟 ≤2s——广播是即时的，2s 窗口已含 stub Execute 的失败路径）。
 func TestWorkerLoopWakeClaimsIntent(t *testing.T) {
 	s, e, pg := newWorkerLoopTest(t)
 	task, _ := concurrencyTestTask(t, s, pg, "广播唤醒")

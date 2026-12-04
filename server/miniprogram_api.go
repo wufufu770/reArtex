@@ -44,23 +44,23 @@ func (s *Server) mpTokensHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{"tokens": tokens})
 	case http.MethodPost:
-	var req struct {
-		TaskID int64  `json:"task_id"`
-		AppID  string `json:"app_id"`
-		Label  string `json:"label"`
-		Value  string `json:"value"`
-		Scope  string `json:"scope"`
-	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeErr(w, 400, "请求体非法")
-		return
-	}
-	// 凭据强制加密模式（0.14.6 E2）：开启后未配置主密钥时拒绝明文凭据写入。
-	if requireMasterKeyBlocked(s) {
-		writeErr(w, 409, "已开启凭据强制加密模式（require_master_key）：未配置主密钥（ARTEX_MASTER_KEY_FILE），请先配置主密钥再保存 token")
-		return
-	}
+		var req struct {
+			TaskID int64  `json:"task_id"`
+			AppID  string `json:"app_id"`
+			Label  string `json:"label"`
+			Value  string `json:"value"`
+			Scope  string `json:"scope"`
+		}
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeErr(w, 400, "请求体非法")
+			return
+		}
+		// 凭据强制加密模式（0.14.6 E2）：开启后未配置主密钥时拒绝明文凭据写入。
+		if requireMasterKeyBlocked(s) {
+			writeErr(w, 409, "已开启凭据强制加密模式（require_master_key）：未配置主密钥（ARTEX_MASTER_KEY_FILE），请先配置主密钥再保存 token")
+			return
+		}
 		fp, encrypted, err := pg.UpsertMiniprogramToken(req.TaskID, req.AppID, req.Label, req.Value, req.Scope)
 		if err != nil {
 			writeErr(w, 400, err.Error())
@@ -106,7 +106,7 @@ func (s *Server) mpTokenDeleteHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // mpArtifactsHandler 处理 GET /api/miniprogram/artifacts：列解包产物目录
-//（data_dir/artifacts/miniprogram/<appid>/），每目录给产物文件名清单。
+// （data_dir/artifacts/miniprogram/<appid>/），每目录给产物文件名清单。
 func (s *Server) mpArtifactsHandler(w http.ResponseWriter, r *http.Request) {
 	base, ok := s.wsResolve("artifacts/miniprogram")
 	if !ok {
@@ -190,7 +190,7 @@ func (s *Server) mpRuntimeGetHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // mpRuntimeSetHandler 处理 PUT /api/miniprogram/runtime：设置运行时地址
-//（http/https；单固定目标——SSRF 面关闭：agent 不可改，路径转发 host 恒等配置值）。
+// （http/https；单固定目标——SSRF 面关闭：agent 不可改，路径转发 host 恒等配置值）。
 func (s *Server) mpRuntimeSetHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URL string `json:"url"`

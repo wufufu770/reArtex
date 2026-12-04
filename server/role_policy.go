@@ -42,9 +42,9 @@ const RolePolicySettingKey = "llm.role_policy"
 
 // RoleLanePolicy 是一个 lane 的模型档（profile id + 可选模型，E1 多模型）。
 type RoleLanePolicy struct {
-	PrimaryID int64  `json:"primary"`
+	PrimaryID    int64  `json:"primary"`
 	PrimaryModel string `json:"primary_model,omitempty"` // 空=该 profile 默认模型
-	BackupID  int64  `json:"backup,omitempty"` // planner/mainagent 必须为 0（结构性禁止降级）
+	BackupID     int64  `json:"backup,omitempty"`        // planner/mainagent 必须为 0（结构性禁止降级）
 }
 
 // RolePolicy 是 settings 里的整份策略（lane → 档）。

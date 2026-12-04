@@ -8,7 +8,7 @@ import (
 
 // G3（方案 v10 §15）收敛证据：候选流 MetGoalsActive 有界——
 // ① 活跃任务的 met goal 在窗内；② 刚终态（1h 内）任务的 met goal 仍在窗内
-//（prove_goal 与落 done 间隔亚秒级，5s tick 可能跳过活跃窗，收窄不能漏这类）；
+// （prove_goal 与落 done 间隔亚秒级，5s tick 可能跳过活跃窗，收窄不能漏这类）；
 // ③ 终态超 1h 的任务的 met goal 不再进候选流——这就是「不再每 5s 全表扫」的
 // 语义锚点（全表口径 MetGoals 仍能看到它：重启播种用全表，两边口径各司其职）。
 func TestMetGoalsActiveBounded(t *testing.T) {

@@ -215,9 +215,9 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 
 	temp := 0.0
 	llmReq := llm.CompletionRequest{
-		System:      []string{s.auditorPromptText()},
-		Messages:    []llm.Message{llm.UserText(string(userPayload))},
-		Tools:       []llm.ToolSchema{auditorVerdictSchema()},
+		System:   []string{s.auditorPromptText()},
+		Messages: []llm.Message{llm.UserText(string(userPayload))},
+		Tools:    []llm.ToolSchema{auditorVerdictSchema()},
 		// 4096（v9-batch1e）：网关默认开思考，1024 会被 thinking 吃光（同规整器教训）
 		MaxTokens:   4096,
 		Temperature: &temp,

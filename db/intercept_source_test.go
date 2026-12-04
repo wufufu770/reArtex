@@ -7,11 +7,11 @@ import "testing"
 // 与本包之间的约定，改了会静默失效（标签落回 unknown 而不报错）。
 func TestInterceptSource(t *testing.T) {
 	cases := []struct {
-		desc    string
-		ruleID  int64
-		reason  string
-		audits  []*InterceptAudit
-		want    string
+		desc   string
+		ruleID int64
+		reason string
+		audits []*InterceptAudit
+		want   string
 	}{
 		{
 			desc:   "DB 规则命中",

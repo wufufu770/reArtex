@@ -232,17 +232,17 @@ const (
 type SodCategory struct {
 	ID           int64  `json:"id"`
 	SuggestionID int64  `json:"suggestion_id,omitempty"` // 采纳来源回链（0=非采纳产物）
-	Name       string `json:"name"`
-	Kind       string `json:"kind"`    // builtin | custom
-	Pattern    string `json:"pattern"` // builtin=识别器名；custom=正则
-	Action     string `json:"action"`  // hard_deny | ask | auditor | pass
-	CapPerTask int    `json:"cap_per_task"`
-	Fallback   string `json:"fallback"` // deny | ask | pass
-	Locked     bool   `json:"locked"`   // 锁定基线行：动作不可改
-	Enabled    bool   `json:"enabled"`
-	Priority   int    `json:"priority"`
-	Reason     string `json:"reason"`
-	CreatedBy  string `json:"created_by"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"`    // builtin | custom
+	Pattern      string `json:"pattern"` // builtin=识别器名；custom=正则
+	Action       string `json:"action"`  // hard_deny | ask | auditor | pass
+	CapPerTask   int    `json:"cap_per_task"`
+	Fallback     string `json:"fallback"` // deny | ask | pass
+	Locked       bool   `json:"locked"`   // 锁定基线行：动作不可改
+	Enabled      bool   `json:"enabled"`
+	Priority     int    `json:"priority"`
+	Reason       string `json:"reason"`
+	CreatedBy    string `json:"created_by"`
 }
 
 // Builtin recognizer 名（种类表 pattern 字段的 builtin 取值）。

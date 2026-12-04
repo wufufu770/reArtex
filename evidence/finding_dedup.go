@@ -71,7 +71,7 @@ func dedupHex(h [32]byte) string {
 
 // RootCauseKeyFromEvidence 是 evidence 里抓 URL 归因的兜底：finding 没有结构化
 // URL 字段（evidence 是自由文本），从 evidence 首条 URL 抽取。找不到 → 空键
-//（不参与合并标记——自由文本证据归因不可靠，宁缺勿错）。
+// （不参与合并标记——自由文本证据归因不可靠，宁缺勿错）。
 func RootCauseKeyFromEvidence(vulnClass, evidence string) string {
 	u := firstURL(evidence)
 	if u == "" {

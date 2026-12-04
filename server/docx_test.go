@@ -47,7 +47,7 @@ func TestRenderDocxMarkdownSubset(t *testing.T) {
 	for _, want := range []string{
 		`<w:pStyle w:val="Heading1"/>`, // 一级标题
 		`<w:pStyle w:val="Heading2"/>`, // 二级标题
-		`SQL 注入`,                      // 加粗文本保留
+		`SQL 注入`,                       // 加粗文本保留
 		`<w:b/>`,                       // 加粗属性
 		`ListParagraph`,                // 列表样式
 		`>• <`,                         // 无序 marker（独立 run）

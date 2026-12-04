@@ -103,7 +103,7 @@ func TestSteerHooksStopInjectsFollowUp(t *testing.T) {
 
 	t.Run("inner 硬停优先于排队注入", func(t *testing.T) {
 		h := steerHooks{
-			inner: fakeHooks{prevent: true, blocking: []string{"guard 拦停"}},
+			inner:  fakeHooks{prevent: true, blocking: []string{"guard 拦停"}},
 			nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges,
 			drainFollowUp: func() (string, bool) { return "不该被投递", true },
 		}

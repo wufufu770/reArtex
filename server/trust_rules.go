@@ -63,7 +63,9 @@ func (s *Server) trustRuleList(w http.ResponseWriter, r *http.Request) {
 
 // trustRuleCreate 创建一条信任规则。
 // 体：{"tool":"Bash","pattern":"^grep .* /app/data/tasks/\\d+.*$","task_id":0,
-//      "reason":"...","operator":"...","confirm":false}
+//
+//	"reason":"...","operator":"...","confirm":false}
+//
 // task_id>0 ⇒ 落任务级拦截规则（只对该任务生效）；否则全局。
 func (s *Server) trustRuleCreate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)

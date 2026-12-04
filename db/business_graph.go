@@ -55,13 +55,13 @@ func (d *DB) ensureBizSchema() error { return d.EnsureBizSchema() }
 // ---------- 业务节点类型（biz_nodes.node_type）----------
 
 const (
-	BizNodeEntity    = "biz_entity"    // 业务实体：账户、订单、商品、凭证……
-	BizNodeAction    = "biz_action"    // 业务动作：下单、退款、审批、转账……
-	BizNodeState     = "biz_state"     // 业务状态：待支付/已支付/已退款……
-	BizNodeRole      = "biz_role"      // 业务角色：管理员/商家/买家……
-	BizNodeTrust     = "biz_trust"     // 信任边界：内部服务/第三方回调/管理面……
-	BizNodeDataflow  = "biz_dataflow"  // 数据流：同步/导出/通知……
-	BizNodeExternal  = "biz_external"  // 外部系统：支付网关/短信/OAuth IdP……
+	BizNodeEntity   = "biz_entity"   // 业务实体：账户、订单、商品、凭证……
+	BizNodeAction   = "biz_action"   // 业务动作：下单、退款、审批、转账……
+	BizNodeState    = "biz_state"    // 业务状态：待支付/已支付/已退款……
+	BizNodeRole     = "biz_role"     // 业务角色：管理员/商家/买家……
+	BizNodeTrust    = "biz_trust"    // 信任边界：内部服务/第三方回调/管理面……
+	BizNodeDataflow = "biz_dataflow" // 数据流：同步/导出/通知……
+	BizNodeExternal = "biz_external" // 外部系统：支付网关/短信/OAuth IdP……
 )
 
 // 业务图层（biz_nodes.layer）：design=系统声称自己是什么（前端产物/路由/权限矩阵），
@@ -99,55 +99,55 @@ var BizDiffRules = map[string]BizDiffRule{
 
 // BizNode 是 biz_nodes 的一行。
 type BizNode struct {
-	ID           int64             `json:"id"`
-	CompanyID    int64             `json:"company_id"`
-	TaskID       sql.NullInt64     `json:"-"`
-	TaskIDVal    int64             `json:"task_id"` // 0 = 无归属任务
-	Layer        string            `json:"layer"`
-	NodeType     string            `json:"node_type"`
-	Name         string            `json:"name"`
-	RawName      string            `json:"raw_name"`
-	Description  string            `json:"description"`
-	Props        json.RawMessage   `json:"props"`
-	Confidence   string            `json:"confidence"`
-	Source       string            `json:"source"`
-	SupersededBy sql.NullInt64     `json:"-"`
-	Superseded   int64             `json:"superseded_by"` // 0 = 未失效
-	AssetIDs     []int64           `json:"asset_ids"`     // 锚点（查询时填充）
-	CreatedAt    time.Time         `json:"created_at"`
-	UpdatedAt    time.Time         `json:"updated_at"`
-}
-
-// BizEdge 是 biz_edges 的一行。
-type BizEdge struct {
 	ID           int64           `json:"id"`
 	CompanyID    int64           `json:"company_id"`
-	TaskIDVal    int64           `json:"task_id"`
+	TaskID       sql.NullInt64   `json:"-"`
+	TaskIDVal    int64           `json:"task_id"` // 0 = 无归属任务
 	Layer        string          `json:"layer"`
-	SrcID        int64           `json:"src_id"`
-	DstID        int64           `json:"dst_id"`
-	Rel          string          `json:"rel"`
+	NodeType     string          `json:"node_type"`
+	Name         string          `json:"name"`
+	RawName      string          `json:"raw_name"`
+	Description  string          `json:"description"`
 	Props        json.RawMessage `json:"props"`
 	Confidence   string          `json:"confidence"`
-	Superseded   int64           `json:"superseded_by"`
+	Source       string          `json:"source"`
+	SupersededBy sql.NullInt64   `json:"-"`
+	Superseded   int64           `json:"superseded_by"` // 0 = 未失效
+	AssetIDs     []int64         `json:"asset_ids"`     // 锚点（查询时填充）
 	CreatedAt    time.Time       `json:"created_at"`
 	UpdatedAt    time.Time       `json:"updated_at"`
 }
 
+// BizEdge 是 biz_edges 的一行。
+type BizEdge struct {
+	ID         int64           `json:"id"`
+	CompanyID  int64           `json:"company_id"`
+	TaskIDVal  int64           `json:"task_id"`
+	Layer      string          `json:"layer"`
+	SrcID      int64           `json:"src_id"`
+	DstID      int64           `json:"dst_id"`
+	Rel        string          `json:"rel"`
+	Props      json.RawMessage `json:"props"`
+	Confidence string          `json:"confidence"`
+	Superseded int64           `json:"superseded_by"`
+	CreatedAt  time.Time       `json:"created_at"`
+	UpdatedAt  time.Time       `json:"updated_at"`
+}
+
 // BizLayerDiff 是 biz_layer_diffs 的一行。
 type BizLayerDiff struct {
-	ID           int64           `json:"id"`
-	CompanyID    int64           `json:"company_id"`
-	TaskIDVal    int64           `json:"task_id"`
-	DiffType     string          `json:"diff_type"`
-	Severity     string          `json:"severity"`
-	DesignRef    json.RawMessage `json:"design_ref"`
-	BehaviorRef  json.RawMessage `json:"behavior_ref"`
-	Description  string          `json:"description"`
-	WSTGRef      string          `json:"wstg_ref"`
-	StrIDERef    string          `json:"stride_ref"`
-	Status       string          `json:"status"`
-	CreatedAt    time.Time       `json:"created_at"`
+	ID          int64           `json:"id"`
+	CompanyID   int64           `json:"company_id"`
+	TaskIDVal   int64           `json:"task_id"`
+	DiffType    string          `json:"diff_type"`
+	Severity    string          `json:"severity"`
+	DesignRef   json.RawMessage `json:"design_ref"`
+	BehaviorRef json.RawMessage `json:"behavior_ref"`
+	Description string          `json:"description"`
+	WSTGRef     string          `json:"wstg_ref"`
+	StrIDERef   string          `json:"stride_ref"`
+	Status      string          `json:"status"`
+	CreatedAt   time.Time       `json:"created_at"`
 }
 
 // BizModelVersion 是 biz_model_versions 的一行。

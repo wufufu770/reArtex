@@ -107,7 +107,7 @@ ON CONFLICT DO NOTHING`
 }
 
 // markScopeConfigured 把 scope_configured 翻回 true，与主写在同一连接/事务上
-//（AssetStore 可能持有 tx）。best-effort：失败不影响主写。
+// （AssetStore 可能持有 tx）。best-effort：失败不影响主写。
 func (s *AssetStore) markScopeConfigured(taskID int64) {
 	if taskID <= 0 {
 		return

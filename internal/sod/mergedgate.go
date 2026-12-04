@@ -86,7 +86,9 @@ func (c *Chain) denyWithChecks(ctx context.Context, call chainCall, reasonCode, 
 func (c *Chain) mergedVerdict(ctx context.Context, call chainCall, name string) mergedDecision {
 	intelSource := c.deps.IntelSource
 	cls := Classify(call.taskID, name, call.payload, intelSource)
-	mk := func(kind string) mergedDecision { return mergedDecision{kind: kind, markers: map[string]string{}, cls: cls} }
+	mk := func(kind string) mergedDecision {
+		return mergedDecision{kind: kind, markers: map[string]string{}, cls: cls}
+	}
 
 	var cats []sodpolicy.SodCategory
 	if c.deps.Categories != nil {

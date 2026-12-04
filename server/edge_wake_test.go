@@ -53,15 +53,15 @@ func TestDecideEdgeWake(t *testing.T) {
 	const th = edge.StallThreshold
 
 	cases := []struct {
-		name          string
-		hasCells      bool
-		doctrineReady bool
-		inWatermark   bool
+		name           string
+		hasCells       bool
+		doctrineReady  bool
+		inWatermark    bool
 		controllerBusy bool
-		workInFlight  bool
-		stallAdvances bool
-		stallRounds   int
-		want          edgeWakeVerdict
+		workInFlight   bool
+		stallAdvances  bool
+		stallRounds    int
+		want           edgeWakeVerdict
 	}{
 		{name: "判据成立优先于一切", hasCells: true, doctrineReady: true, inWatermark: true, stallAdvances: true, stallRounds: th, want: edgeWakeDoctrine},
 		{name: "水位期内跳过", hasCells: true, doctrineReady: false, inWatermark: true, stallAdvances: true, stallRounds: th, want: edgeWakeSkip},

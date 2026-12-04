@@ -113,7 +113,7 @@ func (s *Server) VetoResponseForTask(taskIDInt int64) (map[string]any, error) {
 }
 
 // ExportVetoResponses 把任务终态的 reartex_pentest_v1 responses 落盘
-//（<dataDir>/veto/<taskID>/responses.json + identity.json）。best-effort。
+// （<dataDir>/veto/<taskID>/responses.json + identity.json）。best-effort。
 func (s *Server) ExportVetoResponses(t *Task) {
 	if s == nil || s.m == nil || s.m.pg == nil || t == nil {
 		return

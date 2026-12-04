@@ -342,7 +342,7 @@ func TestTaskInternalWriteClassifier(t *testing.T) {
 }
 
 // TestSoDGateLocalTaskDirScope 钉住 B5：本地任务目录 Bash 的 scope 按构造通过
-//（pass(local_task_dir)），且熔断/额度检查照跑。
+// （pass(local_task_dir)），且熔断/额度检查照跑。
 func TestSoDGateLocalTaskDirScope(t *testing.T) {
 	stub := gateStubAllowAll()
 	g := &Gate{deps: stub}
@@ -402,11 +402,11 @@ func TestBashLocalTaskDirClassifier(t *testing.T) {
 		`{"command":"ls /app/data/tasks/10 /app/data/tasks/10/i94"}`,
 	}
 	bad := []string{
-		`{"command":"grep -r flag /app/data/tasks/10 /etc/passwd"}`,   // 混入出界路径
-		`{"command":"cat /app/data/tasks/10-evil/x"}`,                 // 前缀混淆
+		`{"command":"grep -r flag /app/data/tasks/10 /etc/passwd"}`,                     // 混入出界路径
+		`{"command":"cat /app/data/tasks/10-evil/x"}`,                                   // 前缀混淆
 		`{"command":"curl -s http://203.0.113.10:8090/ --output /app/data/tasks/10/x"}`, // 含外部目标（URL 不算路径但命令非纯本地……URL 不被抽为路径 ⇒ 仍判 true？）
-		`{"command":"echo hello"}`,                                    // 无路径 token ⇒ 不豁免
-		`{"command":"cat /etc/passwd"}`,                               // 纯出界
+		`{"command":"echo hello"}`,                                                      // 无路径 token ⇒ 不豁免
+		`{"command":"cat /etc/passwd"}`,                                                 // 纯出界
 	}
 	for _, p := range ok[:3] {
 		if !BashLocalTaskDir(10, []byte(p)) {

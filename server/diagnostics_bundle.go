@@ -23,9 +23,9 @@ import (
 // zipBuffer 是诊断包的内存 zip 载体（单次响应写完即弃）。
 type zipBuffer struct{ buf bytes.Buffer }
 
-func newZipBuffer() *zipBuffer { return &zipBuffer{} }
+func newZipBuffer() *zipBuffer                   { return &zipBuffer{} }
 func (z *zipBuffer) Write(p []byte) (int, error) { return z.buf.Write(p) }
-func (z *zipBuffer) bytes() []byte              { return z.buf.Bytes() }
+func (z *zipBuffer) bytes() []byte               { return z.buf.Bytes() }
 
 // diagnosticsSettingsSafeKeys 是诊断包里允许出现的 settings 键白名单
 // （布尔位/数值/非凭据 URL——与 settings GET 回显同一纪律：密钥类永不出）。

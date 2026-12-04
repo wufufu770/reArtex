@@ -28,9 +28,9 @@ func TestSelfEvolveStatusDisabled(t *testing.T) {
 	}
 	var out struct {
 		Amber struct {
-			Enabled         bool   `json:"enabled"`
-			OwnerTokenSet   bool   `json:"owner_token_set"`
-			WorkerTokenSet  bool   `json:"worker_token_set"`
+			Enabled        bool `json:"enabled"`
+			OwnerTokenSet  bool `json:"owner_token_set"`
+			WorkerTokenSet bool `json:"worker_token_set"`
 		} `json:"amber"`
 		Veto struct {
 			ExportCount int `json:"export_count"`

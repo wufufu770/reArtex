@@ -17,8 +17,8 @@
 package db
 
 import (
-	_ "embed"
 	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
 	"sort"
@@ -54,8 +54,8 @@ var chatGroupMessageKinds = map[string]bool{
 
 // ChatGroup 是一次群聊。
 type ChatGroup struct {
-	ID     int64  `json:"id"`
-	TaskID int64  `json:"task_id"`
+	ID     int64 `json:"id"`
+	TaskID int64 `json:"task_id"`
 	// TaskExpID 是该群 task 的 exploration_id：成员会话注入任务上下文时要用。
 	TaskExpID        int64      `json:"task_exploration_id"`
 	ConversationID   int64      `json:"conversation_id"`
@@ -100,8 +100,8 @@ type ChatGroupMessage struct {
 	// BlockedReason 非空表示这条消息在投递前被拦下（Status=blocked）。
 	BlockedReason string `json:"blocked_reason,omitempty"`
 	// ClaimsAuthorization 标记"发送方声称本消息携带已批准"——只留痕，不授权。
-	ClaimsAuthorization bool      `json:"claims_authorization,omitempty"`
-	CreatedAt           time.Time `json:"created_at"`
+	ClaimsAuthorization bool       `json:"claims_authorization,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
 	ReadAt              *time.Time `json:"read_at,omitempty"`
 }
 
@@ -458,7 +458,7 @@ func (d *DB) chatGroupAdmissionReason(g *ChatGroup, m *ChatGroupMessage) (string
 
 // UnreadChatGroupMessages 读一个成员还没读过的消息：给它的定向消息 + 全群广播。
 //
-// 拆成两条查询是刻意的：收取条件 (to_agent='' OR to_agent=<me>) 会让
+// 拆成两条查询是刻意的：收取条件 (to_agent=” OR to_agent=<me>) 会让
 // (group_id,to_agent,status) 索引失效，退化成扫全组消息再过滤。拆开后分别命中
 // idx_cgm_broadcast_unread 与 idx_cgm_direct_unread 两条部分索引。
 // status='unread' 天然排除被拦截（blocked）的消息 —— 它们不进入接收方上下文。

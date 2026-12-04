@@ -18,18 +18,18 @@ func (s *Server) registerSodFeedRoutes(mux *http.ServeMux) {
 
 // sodFeedRow 是 recent 里的一行（与 sod_decisions 列对齐，裁剪到展示所需）。
 type sodFeedRow struct {
-	ID         int64             `json:"id"`
-	ToChar     string            `json:"ts"`
-	Agent      string            `json:"agent"`
-	Tool       string            `json:"tool"`
-	Verdict    string            `json:"verdict"`
-	ReasonCode string            `json:"reason_code"`
-	Category   string            `json:"category"`
-	Auditor    string            `json:"auditor"`
-	Relevance  string            `json:"relevance"`
+	ID         int64  `json:"id"`
+	ToChar     string `json:"ts"`
+	Agent      string `json:"agent"`
+	Tool       string `json:"tool"`
+	Verdict    string `json:"verdict"`
+	ReasonCode string `json:"reason_code"`
+	Category   string `json:"category"`
+	Auditor    string `json:"auditor"`
+	Relevance  string `json:"relevance"`
 	// E1-3：字段名与账本真实列对齐（anomaly_reason=行级异常理由）。此前借
 	// 「note」这个名字装 anomaly_reason 的内容，看 API 的人会去找不存在的 note 列。
-	AnomalyReason string            `json:"anomaly_reason"`
+	AnomalyReason string `json:"anomaly_reason"`
 	// E1-2（方案 v10 §9）：改判放行行在大屏可见——checks 里带 manual_override 标记。
 	Overridden string            `json:"overridden"`
 	Checks     map[string]string `json:"-"`

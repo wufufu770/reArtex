@@ -128,11 +128,11 @@ func (s *Server) sodCategoryUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action     string `json:"action"`
-		CapPerTask *int   `json:"cap_per_task"`
-		Fallback   string `json:"fallback"`
-		Enabled    *bool  `json:"enabled"`
-		Priority   *int   `json:"priority"`
+		Action     string  `json:"action"`
+		CapPerTask *int    `json:"cap_per_task"`
+		Fallback   string  `json:"fallback"`
+		Enabled    *bool   `json:"enabled"`
+		Priority   *int    `json:"priority"`
 		Reason     *string `json:"reason"`
 	}
 	if err := decode(r, &req); err != nil {

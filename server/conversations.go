@@ -129,8 +129,8 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		LLMProfileID *int64 `json:"llm_profile_id"` // null clears the override
-		LLMModel     *string `json:"llm_model"`     // E1：会话级模型（null=不改，""=清除）
+		LLMProfileID *int64  `json:"llm_profile_id"` // null clears the override
+		LLMModel     *string `json:"llm_model"`      // E1：会话级模型（null=不改，""=清除）
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return

@@ -14,10 +14,10 @@ import (
 // desktopRuleSeeds 的 name 一一对应，正则级验证按它找族。顺序无关。
 func families() map[string][]string {
 	return map[string][]string{
-		"[桌面] 观测类放行":   desktopObservationTools,
-		"[桌面] 动作类审批":    desktopActionTools,
+		"[桌面] 观测类放行":  desktopObservationTools,
+		"[桌面] 动作类审批":  desktopActionTools,
 		"[桌面] 敏感读取审批": desktopSensitiveReadTools,
-		"[桌面] 高危动作拒绝":  desktopHighRiskTools,
+		"[桌面] 高危动作拒绝": desktopHighRiskTools,
 	}
 }
 

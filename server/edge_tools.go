@@ -60,9 +60,9 @@ type edgeBreakerState struct {
 	StallRounds           int    `json:"stall_rounds"`
 }
 
-func edgeBreakerKey(taskID int64) string  { return fmt.Sprintf("edge_breaker:%d", taskID) }
-func edgeWakeKey(taskID int64) string     { return fmt.Sprintf("edge_wake:%d", taskID) }
-func edgeWakeMinInterval() time.Duration  { return 60 * time.Second }
+func edgeBreakerKey(taskID int64) string { return fmt.Sprintf("edge_breaker:%d", taskID) }
+func edgeWakeKey(taskID int64) string    { return fmt.Sprintf("edge_wake:%d", taskID) }
+func edgeWakeMinInterval() time.Duration { return 60 * time.Second }
 
 func (s *Server) loadEdgeBreaker(taskID int64) *edgeBreakerState {
 	raw, _, _ := s.m.pg.GetSetting(edgeBreakerKey(taskID))
@@ -96,7 +96,7 @@ func (s *Server) edgeTools() []actool.CoreTool {
 }
 
 // seedEdgeTools 播种偏锋工具 + 默认绑定（首插生效）+ edge_exec 运行策略
-//（serial+by_task+1：同一任务的偏锋轮串行、跨任务互不合并——与 bizmodeler 同款）。
+// （serial+by_task+1：同一任务的偏锋轮串行、跨任务互不合并——与 bizmodeler 同款）。
 func (s *Server) seedEdgeTools() {
 	const refreshFlag = "edge_tools_seed_v1"
 	bind := map[string][]string{
@@ -250,9 +250,9 @@ func (s *Server) StartEdgeExploration(goal, description, methodologyID string, c
 		return 0, 0, fmt.Errorf("「偏锋探索」任务类别不存在（种子缺失）")
 	}
 	t, err := s.m.CreateTaskWithOptions(description, goal, db.TaskCreateOptions{
-		CategoryID:     &category.ID,
-		CompanyIDs:     companyIDs,
-		SourceTaskIDs:  sourceTaskIDs,
+		CategoryID:    &category.ID,
+		CompanyIDs:    companyIDs,
+		SourceTaskIDs: sourceTaskIDs,
 		// timeout 0 = 不限时（无预算上限：任务层不设墙钟；终止靠判据+熔断+人设兜底）。
 		TimeoutSeconds: 0,
 	})
@@ -291,19 +291,19 @@ func (s *Server) toolEdgeRun() actool.CoreTool {
 	return wrTool("edge_run",
 		"发起一次完整偏锋探索：建独立任务（类别=偏锋探索、不限时）并启动「偏锋探索·执行」做总控——它查判据进度、下发偏锋假设、判完成。无上限模式取消的是探索量上限；scope 边界、职责分离、审批、流量录制、审计链一条都不动。methodology_id 从 edge_methodologies 里选（不传用优先级最高的启用条目）。",
 		objSchema(map[string]any{
-			"goal":           strParam("任务目标一句话（必填，如「对 example.com 的登录与权限面做偏锋探索」）"),
-			"description":    strParam("任务描述/范围说明（必填）"),
-			"methodology_id": strParam("方法论 id（可选；不传用轮换表首位）"),
-			"company_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "公司范围 id（可选，绑定资产范围）"},
+			"goal":            strParam("任务目标一句话（必填，如「对 example.com 的登录与权限面做偏锋探索」）"),
+			"description":     strParam("任务描述/范围说明（必填）"),
+			"methodology_id":  strParam("方法论 id（可选；不传用轮换表首位）"),
+			"company_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "公司范围 id（可选，绑定资产范围）"},
 			"source_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "只读继承的来源任务 id（可选）"},
 		}, "goal", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Goal           string   `json:"goal"`
-				Description    string   `json:"description"`
-				MethodologyID  string   `json:"methodology_id"`
-				CompanyIDs     []int64  `json:"company_ids"`
-				SourceTaskIDs  []int64  `json:"source_task_ids"`
+				Goal          string  `json:"goal"`
+				Description   string  `json:"description"`
+				MethodologyID string  `json:"methodology_id"`
+				CompanyIDs    []int64 `json:"company_ids"`
+				SourceTaskIDs []int64 `json:"source_task_ids"`
 			}
 			_ = json.Unmarshal(in, &a)
 			taskID, runID, err := s.StartEdgeExploration(a.Goal, a.Description, a.MethodologyID, a.CompanyIDs, a.SourceTaskIDs)
@@ -458,15 +458,15 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 	return wrTool("edge_dispatch",
 		"下发一条偏锋假设：先过溯因门禁（确定性判定，零 LLM）——observation_basis 为空、引用已证伪事实、prediction 与 falsifier 不可判定，都算退化；连续 3 条退化会触发假设退化熔断（运行被终止，转人工确认）。通过后假设落成探索图意图（带可证伪预测，created_by=edge），格点尝试数 +1。同格点同时只允许一条假设在飞（复投等验证落定）；2 次尝试落定仍未确证后，第 3 次下发时强制封格（disproven）退出候选集。",
 		objSchema(map[string]any{
-			"task_id":            map[string]any{"type": "integer", "description": "任务 id（必填）"},
-			"cell_id":            strParam("格点 id（必填；不存在时自动建格——建全坐标系仍推荐先用 edge_init_cells）"),
-			"summary":            strParam("假设一句话：探索什么+为什么（必填）"),
-			"observation_basis":  strParam("观察依据：来自哪些已有事实/输出（必填；空=自提自证，直接判退化）"),
+			"task_id":             map[string]any{"type": "integer", "description": "任务 id（必填）"},
+			"cell_id":             strParam("格点 id（必填；不存在时自动建格——建全坐标系仍推荐先用 edge_init_cells）"),
+			"summary":             strParam("假设一句话：探索什么+为什么（必填）"),
+			"observation_basis":   strParam("观察依据：来自哪些已有事实/输出（必填；空=自提自证，直接判退化）"),
 			"predicted_vulnclass": strParam("预测的漏洞类别（必填，可证伪）"),
-			"prediction":         strParam("可证伪预测：期待观察到什么（必填）"),
-			"falsifier":          strParam("证伪条件：看到什么算这条假设被反驳（必填）"),
-			"asset_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "目标资产 id"},
-			"priority":           map[string]any{"type": "integer", "description": "优先级 0-10，默认 6（偏锋假设默认略高于常规）"},
+			"prediction":          strParam("可证伪预测：期待观察到什么（必填）"),
+			"falsifier":           strParam("证伪条件：看到什么算这条假设被反驳（必填）"),
+			"asset_ids":           map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "目标资产 id"},
+			"priority":            map[string]any{"type": "integer", "description": "优先级 0-10，默认 6（偏锋假设默认略高于常规）"},
 		}, "task_id", "cell_id", "summary", "observation_basis", "predicted_vulnclass", "prediction", "falsifier"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -556,13 +556,13 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 			}
 			// ④ 意图落图：带可证伪预测 + created_by=edge（范围/拦截/parent 校验全继承基座写路径）。
 			payload := map[string]any{
-				"summary":              a.Summary,
-				"predicted_vulnclass":  strings.TrimSpace(a.PredictedVulnclass),
-				"predicted_actions":    []string{a.Prediction},
-				"kind":                 db.IntentKindVerify,
-				"edge_cell":            a.CellID,
-				"edge_falsifier":       a.Falsifier,
-				"proposed_by":          "edge",
+				"summary":             a.Summary,
+				"predicted_vulnclass": strings.TrimSpace(a.PredictedVulnclass),
+				"predicted_actions":   []string{a.Prediction},
+				"kind":                db.IntentKindVerify,
+				"edge_cell":           a.CellID,
+				"edge_falsifier":      a.Falsifier,
+				"proposed_by":         "edge",
 			}
 			anchors := a.AssetIDs
 			if anchors == nil {
@@ -590,14 +590,14 @@ func (s *Server) toolEdgeConclude() actool.CoreTool {
 	return wrTool("edge_conclude",
 		"偏锋收尾判定：四门 = 底座三门（无在飞意图/有产出/流程允许）+ 方法论判据成立（全部格点到达终态）。四门全过才真正收尾（stop_reason=doctrine_complete）；判据未成立时返回未终态格点清单——那是正常路径（等熔断或人工判断），不是错误。兜底熔断（退化/停滞/封顶）触发后的收尾也走本工具，stop_reason 用对应熔断值。",
 		objSchema(map[string]any{
-			"task_id":    map[string]any{"type": "integer", "description": "任务 id（必填）"},
-			"summary":    strParam("收尾总结（必填）"),
+			"task_id":     map[string]any{"type": "integer", "description": "任务 id（必填）"},
+			"summary":     strParam("收尾总结（必填）"),
 			"stop_reason": strParam("强制指定终止原因（可选；兜底熔断路径用，如 degenerate_hypothesis/criterion_stalled）"),
 		}, "task_id", "summary"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				TaskID    int64  `json:"task_id"`
-				Summary   string `json:"summary"`
+				TaskID     int64  `json:"task_id"`
+				Summary    string `json:"summary"`
 				StopReason string `json:"stop_reason"`
 			}
 			_ = json.Unmarshal(in, &a)
@@ -629,18 +629,18 @@ func (s *Server) toolEdgeConclude() actool.CoreTool {
 					undone = append(undone, fmt.Sprintf("%s(%s,尝试%d)", c.CellID, c.State, c.Attempts))
 				}
 			}
-		if len(cells) == 0 || len(undone) > 0 {
-			return actool.Text(fmt.Sprintf("第四门未过：判据未成立（%d/%d 格点终态；未终态：%s）。继续下发假设或换方法论；确要提前收尾请人工确认（stop_reason 会如实记 operator_guard）。",
-				len(cells)-len(undone), len(cells), strings.Join(undone, "、"))), nil
-		}
-		// 0.15.55 与调度器 doctrine 守卫同口径：全终态但假设验证还在飞 ⇒ 判据
-		// 没有落定，不收（封顶 falsity 会把格点批量打成终态，此时收运行等于把
-		// 还没验证完的假设判了死刑）。
-		if tt, ok := s.m.Task(strconv.FormatInt(a.TaskID, 10)); ok && tt.Store != nil {
-			if inflight, ierr := tt.Store.HasActiveEdgeIntent(); ierr == nil && inflight {
-				return actool.Text("第四门未过：格点虽已全终态，但仍有假设在验证（在飞意图未落定）——等验证回写落定后判据才算成立。"), nil
+			if len(cells) == 0 || len(undone) > 0 {
+				return actool.Text(fmt.Sprintf("第四门未过：判据未成立（%d/%d 格点终态；未终态：%s）。继续下发假设或换方法论；确要提前收尾请人工确认（stop_reason 会如实记 operator_guard）。",
+					len(cells)-len(undone), len(cells), strings.Join(undone, "、"))), nil
 			}
-		}
+			// 0.15.55 与调度器 doctrine 守卫同口径：全终态但假设验证还在飞 ⇒ 判据
+			// 没有落定，不收（封顶 falsity 会把格点批量打成终态，此时收运行等于把
+			// 还没验证完的假设判了死刑）。
+			if tt, ok := s.m.Task(strconv.FormatInt(a.TaskID, 10)); ok && tt.Store != nil {
+				if inflight, ierr := tt.Store.HasActiveEdgeIntent(); ierr == nil && inflight {
+					return actool.Text("第四门未过：格点虽已全终态，但仍有假设在验证（在飞意图未落定）——等验证回写落定后判据才算成立。"), nil
+				}
+			}
 			if err := s.m.pg.ConcludeEdgeRun(run.ID, db.StopReasonDoctrine, map[string]any{"summary": a.Summary}); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

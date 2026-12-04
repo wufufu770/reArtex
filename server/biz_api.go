@@ -273,7 +273,7 @@ func (s *Server) taskEdgeCoverageHandler(w http.ResponseWriter, r *http.Request)
 }
 
 // edgeTasksHandler 处理 GET /api/edge/tasks：全部偏锋任务的总览
-//（判据进度 + 未收尾运行 + stop_reason 统计——判据触发率的评测口径数据源）。
+// （判据进度 + 未收尾运行 + stop_reason 统计——判据触发率的评测口径数据源）。
 func (s *Server) edgeTasksHandler(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {

@@ -146,19 +146,19 @@ func (t *ToolSet) strategyGetResult(in json.RawMessage) (actool.Result, error) {
 		return actool.Errorf(fmt.Sprintf("策略当前状态为 %s，只有已激活（active）的策略可被读取", s.State)), nil
 	}
 	return jsonResult(map[string]any{
-		"id":               s.ID,
-		"name":             s.Name,
-		"summary":          s.Summary,
-		"activation":       s.Activation,
-		"steps":            s.Steps,
-		"preconditions":    s.Preconditions,
+		"id":                s.ID,
+		"name":              s.Name,
+		"summary":           s.Summary,
+		"activation":        s.Activation,
+		"steps":             s.Steps,
+		"preconditions":     s.Preconditions,
 		"tool_requirements": s.ToolRequirements,
-		"success_criteria": s.SuccessCriteria,
-		"failure_modes":    s.FailureModes,
-		"parameters":       s.Parameters,
-		"utility":          s.Utility,
-		"version":          s.Version,
-		"note":             "本阶段不执行策略：以上正文只是参考文本，没有渲染、没有执行路径。",
+		"success_criteria":  s.SuccessCriteria,
+		"failure_modes":     s.FailureModes,
+		"parameters":        s.Parameters,
+		"utility":           s.Utility,
+		"version":           s.Version,
+		"note":              "本阶段不执行策略：以上正文只是参考文本，没有渲染、没有执行路径。",
 	})
 }
 
@@ -169,9 +169,9 @@ func (t *ToolSet) strategyGetResult(in json.RawMessage) (actool.Result, error) {
 func (t *ToolSet) strategyPropose() actool.CoreTool {
 	return t.writeExpTool(strategyProposalToolKey, "提议一条可复用的策略。**只提议**：提议会进隔离态，需要 curator 复核并过重放闸门才会生效。",
 		obj(map[string]any{
-			"name":     str("策略短名（≤64 字符）"),
-			"summary":  str("一句话描述（≤1024 字符）"),
-			"reason":   str("提议理由（为什么这条值得沉淀）"),
+			"name":    str("策略短名（≤64 字符）"),
+			"summary": str("一句话描述（≤1024 字符）"),
+			"reason":  str("提议理由（为什么这条值得沉淀）"),
 			"activation": map[string]any{
 				"type":        "object",
 				"description": "激活条件（资产图谓词：asset_type / service_type / category / record_type）",
@@ -289,11 +289,11 @@ func (t *ToolSet) strategyProposeResult(in json.RawMessage) (actool.Result, erro
 		return actool.Errorf(fmt.Sprintf("策略 %d 已建（隔离态），但提议登记失败: %v", strategyID, err)), nil
 	}
 	return jsonResult(map[string]any{
-		"strategy_id": strategyID,
-		"proposal_id": proposalID,
-		"state":       db.StrategyQuarantined,
+		"strategy_id":     strategyID,
+		"proposal_id":     proposalID,
+		"state":           db.StrategyQuarantined,
 		"proposal_status": db.StrategyProposalPending,
-		"note":        "只提议：策略停在隔离态，需 curator 复核并过重放闸门后才可能生效。",
+		"note":            "只提议：策略停在隔离态，需 curator 复核并过重放闸门后才可能生效。",
 	})
 }
 

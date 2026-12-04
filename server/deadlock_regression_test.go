@@ -33,7 +33,7 @@ func TestRecentConclusionLockedNoReentry(t *testing.T) {
 }
 
 // 全链形态：noteIntentWriteBack 零产出达到阈值时内部走 recentConclusionLocked
-//（修复前此处死锁）。用最小 Engine 验证整条路径（不依赖 Manager——
+// （修复前此处死锁）。用最小 Engine 验证整条路径（不依赖 Manager——
 // noteIntentWriteBack/recentConclusionLocked 都只碰 stagnation 状态）。
 func TestNoteIntentWriteBackZeroStreakNoDeadlock(t *testing.T) {
 	e := &Engine{lastConclusionAt: map[string]time.Time{}}

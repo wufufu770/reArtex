@@ -178,7 +178,7 @@ func TestBizEdgeIntegration(t *testing.T) {
 	if err != nil || n1 != 1 {
 		t.Fatalf("首次下发计数应 1，got %d (err=%v)", n1, err)
 	}
-	_, _ = d.RecordEdgeDispatch(tid, "auth:uca-1") // 第二次（达上限）
+	_, _ = d.RecordEdgeDispatch(tid, "auth:uca-1")            // 第二次（达上限）
 	attempts3, err := d.RecordEdgeDispatch(tid, "auth:uca-1") // 第三次：超上限，调用方应封格
 	if err != nil {
 		t.Fatalf("第三次下发: %v", err)
@@ -285,7 +285,7 @@ func TestEdgeTasksOverview(t *testing.T) {
 	tid := task.ID
 	t.Cleanup(func() { _, _ = d.Exec(`UPDATE tasks SET deleted_at=now() WHERE id=$1`, tid) })
 
-	if err := d.SetTaskEdgeMode(tid, true, "pre-mortem"); err !=  nil {
+	if err := d.SetTaskEdgeMode(tid, true, "pre-mortem"); err != nil {
 		t.Fatalf("set edge mode: %v", err)
 	}
 	for _, c := range []string{"cause:1", "cause:2", "cause:3"} {

@@ -3,8 +3,8 @@ package db
 import (
 	"database/sql"
 	_ "embed"
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -67,7 +67,7 @@ const (
 
 // edge_cells.state 白名单常量。
 const (
-	EdgeCellOpen      = "open"
+	EdgeCellOpen       = "open"
 	EdgeCellDispatched = "dispatched"
 	EdgeCellConfirmed  = "confirmed"
 	EdgeCellDisproven  = "disproven"
@@ -94,14 +94,14 @@ type EdgeCell struct {
 
 // EdgeRun 是 edge_runs 的一行。
 type EdgeRun struct {
-	ID              int64           `json:"id"`
-	TaskID          int64           `json:"task_id"`
-	MethodologyID   string          `json:"methodology_id"`
-	CriterionTrace  json.RawMessage `json:"criterion_trace"`
-	StopReason      string          `json:"stop_reason"`
-	StopDetail      json.RawMessage `json:"stop_detail"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
+	ID             int64           `json:"id"`
+	TaskID         int64           `json:"task_id"`
+	MethodologyID  string          `json:"methodology_id"`
+	CriterionTrace json.RawMessage `json:"criterion_trace"`
+	StopReason     string          `json:"stop_reason"`
+	StopDetail     json.RawMessage `json:"stop_detail"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
 }
 
 // StartEdgeRun 开一次偏锋运行（edge_run 工具建任务后调用；edge_activate 在
@@ -358,7 +358,7 @@ type EdgeTaskOverview struct {
 }
 
 // ListEdgeTasksOverview 列全部 edge_mode 的未删任务及其判据进度
-//（偏锋总览页的数据源；零 LLM，纯机械汇总）。判据进度 = 终态格点 / 总格点。
+// （偏锋总览页的数据源；零 LLM，纯机械汇总）。判据进度 = 终态格点 / 总格点。
 func (d *DB) ListEdgeTasksOverview() ([]*EdgeTaskOverview, error) {
 	rows, err := d.Query(`
 SELECT t.id, t.description, t.goal, t.status, COALESCE(t.methodology_id,'')

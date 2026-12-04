@@ -36,19 +36,19 @@ func (d *DB) EnsureIntent2Schema() error {
 
 // IntentConflict 是一行冲突记录（清单面字段全量）。
 type IntentConflict struct {
-	ID            int64      `json:"id"`
-	ExplorationID int64      `json:"exploration_id"`
-	ANodeID       int64      `json:"a_node_id"`
-	BNodeID       int64      `json:"b_node_id"`
-	DetectRule    string     `json:"detect_rule"`
-	Basis         []byte     `json:"basis"`
-	State         string     `json:"state"`
-	Verdict       *string    `json:"verdict"`
-	VerdictReason string     `json:"verdict_reason"`
-	ResolvedBy    string     `json:"resolved_by"`
-	ReopenCount   int        `json:"reopen_count"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	ID            int64     `json:"id"`
+	ExplorationID int64     `json:"exploration_id"`
+	ANodeID       int64     `json:"a_node_id"`
+	BNodeID       int64     `json:"b_node_id"`
+	DetectRule    string    `json:"detect_rule"`
+	Basis         []byte    `json:"basis"`
+	State         string    `json:"state"`
+	Verdict       *string   `json:"verdict"`
+	VerdictReason string    `json:"verdict_reason"`
+	ResolvedBy    string    `json:"resolved_by"`
+	ReopenCount   int       `json:"reopen_count"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // conflictPair 归一冲突对的存储方向（小 id 在前——与对端无关的稳定序）。

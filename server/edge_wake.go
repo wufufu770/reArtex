@@ -291,8 +291,8 @@ func (e *Engine) settleEdgeCellOnIntentDone(t *Task, intentID int64, state strin
 }
 
 // edgeControllerBusy 报偏锋控制轮（edge_exec）是否有在跑/排队的触发运行
-//（0.15.53：停滞熔断的排队守卫）。触发队列是进程内状态；查不到按不忙处理
-//（照旧唤醒——最坏是多一条合并消息，不会误杀运行）。
+// （0.15.53：停滞熔断的排队守卫）。触发队列是进程内状态；查不到按不忙处理
+// （照旧唤醒——最坏是多一条合并消息，不会误杀运行）。
 func (s *Server) edgeControllerBusy() bool {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()

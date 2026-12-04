@@ -46,15 +46,15 @@ const mirrorMergeWindow = 10 * time.Second
 
 // mirrorPending 是合并窗口的 accumulating 条目。
 type mirrorPending struct {
-	bodies []string     // 窗口内到达的正文（去重后合并）
-	timer  *time.Timer  // 窗口冲刷
+	bodies []string    // 窗口内到达的正文（去重后合并）
+	timer  *time.Timer // 窗口冲刷
 }
 
 type taskSessionMirror struct {
 	mu       sync.Mutex
-	bindings map[int64]int64            // task id -> session id
-	lastSay  map[string]time.Time       // 节流键 "task:worker:kind" -> 上次播报时刻
-	pending  map[string]*mirrorPending  // 合并窗口内的条目（A6）
+	bindings map[int64]int64           // task id -> session id
+	lastSay  map[string]time.Time      // 节流键 "task:worker:kind" -> 上次播报时刻
+	pending  map[string]*mirrorPending // 合并窗口内的条目（A6）
 }
 
 // newTaskSessionMirror 建空缓存；绑定从库里加载（loadTaskSessionBindings）。
@@ -272,6 +272,7 @@ func (s *Server) say(sessionID, taskID int64, worker, from, body string) {
 //   - kind='tool_result' 且 tool='report_finding'（漏洞登记确认）
 //   - kind='text' 且 worker='system' 且前缀【治理收尾】（任务终局判定播报，
 //     0.14.6 B5 收口 v1 妥协——精确前缀匹配，不泛化 text 防洪水）
+//
 // 其余（thinking/tool_use/usage/round/progress/…）不进会话流。
 func mirrorDecision(r db.Activity) (string, string, bool) {
 	worker := strings.TrimSpace(r.Worker)

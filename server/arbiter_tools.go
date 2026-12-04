@@ -106,9 +106,12 @@ const conflictRescanKey = "conflict_rescan"
 
 // fireConflictArbitration 每 tick 由 step() 调：
 // ① 周期重扫（60s 水位）：全部持有 open 意图的探索重跑冲突检测——新增意图
-//    进对，三条派生入路统一覆盖；
+//
+//	进对，三条派生入路统一覆盖；
+//
 // ② open 冲突按水位（60s/冲突）唤醒 arbiter 做一轮调研判定（serial+by_task
-//    队列兜并发）。任务缺失的冲突行跳过（留人工收，不自动判）。
+//
+//	队列兜并发）。任务缺失的冲突行跳过（留人工收，不自动判）。
 func (sc *Scheduler) fireConflictArbitration() {
 	now := sc.now().Unix()
 	needRescan := true

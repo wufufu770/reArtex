@@ -26,16 +26,16 @@ import (
 // methodologyPayload 是导入/导出的统一 JSON 形状（internal/edge.Methodology 的
 // JSON 友好投影：criterion 走它自己的 json tag）。
 type methodologyPayload struct {
-	ID            string                  `json:"id"`
-	Name          string                  `json:"name"`
-	Tier          int                     `json:"tier"`
-	EvidenceGrade string                  `json:"evidence_grade"`
-	Summary       string                  `json:"summary"`
+	ID            string                    `json:"id"`
+	Name          string                    `json:"name"`
+	Tier          int                       `json:"tier"`
+	EvidenceGrade string                    `json:"evidence_grade"`
+	Summary       string                    `json:"summary"`
 	Criterion     *edge.CompletionCriterion `json:"criterion,omitempty"`
-	HeuristicTags []string                `json:"heuristic_tags"` // 无 omitempty：空标签也输出 []，旧前端对 undefined.length 无防御（0.14.7 序列化回归根因）
-	Enabled       bool                    `json:"enabled"`
-	Priority      int                     `json:"priority"`
-	Source        string                  `json:"source,omitempty"` // 导出时标注
+	HeuristicTags []string                  `json:"heuristic_tags"` // 无 omitempty：空标签也输出 []，旧前端对 undefined.length 无防御（0.14.7 序列化回归根因）
+	Enabled       bool                      `json:"enabled"`
+	Priority      int                       `json:"priority"`
+	Source        string                    `json:"source,omitempty"` // 导出时标注
 }
 
 // rowCriterion 解出配置行的判据 JSON（无/损坏返回 nil）。
@@ -101,7 +101,7 @@ func (s *Server) mergedMethodologies() ([]methodologyPayload, error) {
 			p = methodologyPayload{
 				ID: ov.ID, Name: ov.Name, Tier: ov.Tier,
 				EvidenceGrade: ov.EvidenceGrade, Summary: ov.Summary,
-				Criterion: rowCriterion(ov.Criterion),
+				Criterion:     rowCriterion(ov.Criterion),
 				HeuristicTags: tagsOrEmpty(ov.HeuristicTags),
 				Enabled:       ov.Enabled, Priority: ov.Priority,
 				Source: "builtin-override",

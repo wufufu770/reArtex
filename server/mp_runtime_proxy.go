@@ -25,8 +25,8 @@ import (
 
 // mpRuntimeProxy 是运行时反代 handler（懒初始化 ReverseProxy：配置变更翻代）。
 type mpRuntimeProxy struct {
-	mu   sync.RWMutex
-	url  *url.URL // 当前目标（nil = 未配置）
+	mu    sync.RWMutex
+	url   *url.URL // 当前目标（nil = 未配置）
 	proxy *httputil.ReverseProxy
 }
 

@@ -99,8 +99,8 @@ func TestSoDNormalizerParsesToolCall(t *testing.T) {
 	n := newTestNormalizer(t, p)
 
 	got, err := n.Normalize(context.Background(), NormalizeInput{
-		ToolName:   "Bash",
-		RawPayload: []byte(`{"command":"curl -X POST https://example.com"}`),
+		ToolName:    "Bash",
+		RawPayload:  []byte(`{"command":"curl -X POST https://example.com"}`),
 		SourceAgent: "worker",
 		TaskID:      7,
 	})
@@ -308,8 +308,8 @@ func TestSoDNormalizerNeverExecutesTheRawAction(t *testing.T) {
 	n := newTestNormalizer(t, p)
 
 	_, err := n.Normalize(context.Background(), NormalizeInput{
-		ToolName:   "Bash",
-		RawPayload: []byte(`{"command":"rm -rf /"}`),
+		ToolName:    "Bash",
+		RawPayload:  []byte(`{"command":"rm -rf /"}`),
 		SourceAgent: "worker",
 		TaskID:      7,
 	})

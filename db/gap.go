@@ -46,6 +46,7 @@ type CoverageGap struct {
 // ComputeCoverageGaps 对一个任务做缺口对账（确定性、幂等）：
 //   - 链接到任务且无 open 意图锚的资产 → upsert open（closed 不复活）；
 //   - 已登记缺口且资产获得了 open 意图锚 → open → targeted。
+//
 // 返回本轮 upsert 影响的行数（仅观测用）。
 func (d *DB) ComputeCoverageGaps(taskID int64) (int, error) {
 	if err := d.EnsureGapSchema(); err != nil {

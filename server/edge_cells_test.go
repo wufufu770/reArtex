@@ -12,12 +12,13 @@ import (
 )
 
 // TestEdgeInitCellsAndDispatchAutoCreate 钉住 0.15.52 建格缺口修复：
-//   ① edge_init_cells 建格幂等（重复调用不覆盖、不重复计数）；
-//   ② edge_dispatch 对不存在的格点自动建格（此前直接报「先用 edge_activate
-//      的 cells 参数初始化坐标系」——而 edge_activate 只绑 mainagent，
-//      edge_exec 的工具箱里没有任何建格入口，坐标系永远建不起来，
-//      实测 3 条偏锋运行全部 criterion_stalled 收场）；
-//   ③ 尝试数记账照旧：同格点第 3 次下发触发封顶（2 次后强制封格）。
+//
+//	① edge_init_cells 建格幂等（重复调用不覆盖、不重复计数）；
+//	② edge_dispatch 对不存在的格点自动建格（此前直接报「先用 edge_activate
+//	   的 cells 参数初始化坐标系」——而 edge_activate 只绑 mainagent，
+//	   edge_exec 的工具箱里没有任何建格入口，坐标系永远建不起来，
+//	   实测 3 条偏锋运行全部 criterion_stalled 收场）；
+//	③ 尝试数记账照旧：同格点第 3 次下发触发封顶（2 次后强制封格）。
 func TestEdgeInitCellsAndDispatchAutoCreate(t *testing.T) {
 	s, _ := taskHallTestServer(t)
 	task := drainTestTask(t, s, "edge 建格缺口修复")
@@ -219,7 +220,7 @@ func TestSettleEdgeCellOnIntentDone(t *testing.T) {
 }
 
 // TestEdgeCellHashesMovesOnBookkeeping 钉住 0.15.53 哈希拓宽：下发记账
-//（attempts/state）与判据状态同权重算推进——只吃 criterion_state 时建完格
+// （attempts/state）与判据状态同权重算推进——只吃 criterion_state 时建完格
 // 哈希就冻结，停滞熔断必然误杀（实测 3 条运行全灭）。
 func TestEdgeCellHashesMovesOnBookkeeping(t *testing.T) {
 	base := &db.EdgeCell{CellID: "c1", State: db.EdgeCellOpen, Attempts: 0, CriterionState: json.RawMessage(`{}`)}

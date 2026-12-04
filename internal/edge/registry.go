@@ -85,15 +85,15 @@ func (c *CompletionCriterion) Validate() error {
 
 // Methodology 是注册表的一条方法论。
 type Methodology struct {
-	ID            string              // 稳定 id（tasks.methodology_id 存它）
-	Name          string              // 中文显示名
-	Tier          int                 // 1=机制与判据都可机器判定；2=需改造；3=隐喻
-	EvidenceGrade EvidenceGrade       // 证据等级（必填）
-	Summary       string              // 一句话说明（进提示词与前端）
+	ID            string               // 稳定 id（tasks.methodology_id 存它）
+	Name          string               // 中文显示名
+	Tier          int                  // 1=机制与判据都可机器判定；2=需改造；3=隐喻
+	EvidenceGrade EvidenceGrade        // 证据等级（必填）
+	Summary       string               // 一句话说明（进提示词与前端）
 	Criterion     *CompletionCriterion // 一/二级必填；三级必须为 nil
-	HeuristicTags []string            // 启发式：只参与提示词拼装与人工复盘，不参与判据
-	Enabled       bool                // 由人配置；agent 不得自选未启用的方法论
-	Priority      int                 // 轮换表盲选的排序（人配）
+	HeuristicTags []string             // 启发式：只参与提示词拼装与人工复盘，不参与判据
+	Enabled       bool                 // 由人配置；agent 不得自选未启用的方法论
+	Priority      int                  // 轮换表盲选的排序（人配）
 }
 
 // registry 是进程级注册表。init 注册内置本体（代码常量，备份于 builtinBackup）；
@@ -350,25 +350,25 @@ func init() {
 	// ---- 三级：隐喻（只有启发式，判据字段必须为空）----
 	must(Register(Methodology{
 		ID: "sunzi-virtual-real", Name: "避实击虚", Tier: 3, EvidenceGrade: GradeMetaphor,
-		Summary: "「避实而击虚」（《虚实篇》）：检查未设防的信任边界——防守强的地方绕开，找防守语义没覆盖的面。",
+		Summary:       "「避实而击虚」（《虚实篇》）：检查未设防的信任边界——防守强的地方绕开，找防守语义没覆盖的面。",
 		HeuristicTags: []string{"信任边界", "未设防面", "绕开正面"},
 		Enabled:       true, Priority: 10,
 	}))
 	must(Register(Methodology{
 		ID: "sunzi-surprise", Name: "攻其无备", Tier: 3, EvidenceGrade: GradeMetaphor,
-		Summary: "「攻其无备，出其不意」（《始计篇》）：检查默认配置下的越权路径——安装默认值、示例端点、未改的初始凭据语义。",
+		Summary:       "「攻其无备，出其不意」（《始计篇》）：检查默认配置下的越权路径——安装默认值、示例端点、未改的初始凭据语义。",
 		HeuristicTags: []string{"默认配置", "示例端点", "初始化语义"},
 		Enabled:       true, Priority: 9,
 	}))
 	must(Register(Methodology{
 		ID: "sunzi-detour", Name: "迂直之计", Tier: 3, EvidenceGrade: GradeMetaphor,
-		Summary: "「先知迂直之计者胜」（《军争篇》）：从资产持有者的角度反查目标资产的职责边界——谁的资产、替谁服务、越权面在哪。",
+		Summary:       "「先知迂直之计者胜」（《军争篇》）：从资产持有者的角度反查目标资产的职责边界——谁的资产、替谁服务、越权面在哪。",
 		HeuristicTags: []string{"资产职责", "持有者视角", "边界反查"},
 		Enabled:       true, Priority: 8,
 	}))
 	must(Register(Methodology{
 		ID: "sunzi-subdue", Name: "不战屈人", Tier: 3, EvidenceGrade: GradeMetaphor,
-		Summary: "「不战而屈人之兵」（《谋攻篇》）：优先尝试让目标自行暴露（配置端点、调试面、健康检查泄密）而不是主动破坏。",
+		Summary:       "「不战而屈人之兵」（《谋攻篇》）：优先尝试让目标自行暴露（配置端点、调试面、健康检查泄密）而不是主动破坏。",
 		HeuristicTags: []string{"自行暴露", "调试面", "低接触优先"},
 		Enabled:       true, Priority: 7,
 	}))

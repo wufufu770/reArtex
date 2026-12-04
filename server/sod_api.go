@@ -61,12 +61,12 @@ type sodDecisionDTO struct {
 	Checks         json.RawMessage `json:"checks"`
 	// E1-2：改判标记从 checks 提升为便捷字段（非空 = 这条放行带人工改判），
 	// 决策账本页据此打徽标——此前只有治理 tab 与大屏渲染它。
-	Overridden string `json:"overridden"`
-	TokenDigest    string          `json:"token_digest"`
-	ScopeDigest    string          `json:"scope_digest"`
-	CacheHit       bool            `json:"cache_hit"`
-	LatencyMs      int             `json:"latency_ms"`
-	CreatedAt      string          `json:"created_at"`
+	Overridden  string `json:"overridden"`
+	TokenDigest string `json:"token_digest"`
+	ScopeDigest string `json:"scope_digest"`
+	CacheHit    bool   `json:"cache_hit"`
+	LatencyMs   int    `json:"latency_ms"`
+	CreatedAt   string `json:"created_at"`
 
 	// 分层信息（自动权限分层，agent/tier_judge.go）。
 	Tier         string `json:"tier"`

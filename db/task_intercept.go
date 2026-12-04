@@ -189,7 +189,9 @@ var taskCommandRuleSchemaReady sync.Map
 // EnsureTaskInterceptSchema 放宽任务拦截规则的 kind 枚举，并加命令级唯一索引。
 //
 // 在 db.Open 里调用（与 EnsureChatGroupSchema / EnsureQuotaSchema /
-//  EnsureStrategySchema 同范式）：DDL 只在进程启动时补一次，不在写路径上懒执行 ——
+//
+//	EnsureStrategySchema 同范式）：DDL 只在进程启动时补一次，不在写路径上懒执行 ——
+//
 // 写路径上懒执行会在同库并发时反复拿表级锁。
 //
 // 幂等：约束已放行 'command_regex' 时立刻返回，什么都不做。

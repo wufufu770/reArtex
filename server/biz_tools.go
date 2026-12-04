@@ -342,16 +342,16 @@ func (s *Server) toolUpsertBizNode() actool.CoreTool {
 	return wrTool("upsert_biz_node",
 		"写一个业务建模节点。★必须先有依据：props.fact_id 填依据的探索图 fact 节点 id（没有 fact 依据的猜测不许落图）；asset_ids 必须传该节点接触的资产 id（强制锚点——不锚资产的节点不写）。同名同层同类的节点只留一行（重复建模是更新不是新增）。",
 		objSchema(map[string]any{
-			"company_id": map[string]any{"type": "integer", "description": "公司 id（必填）"},
-			"task_id":    map[string]any{"type": "integer", "description": "任务 id（必填）：无任务上下文整单拒绝"},
-			"layer":      strParam("design（系统声称）| behavior（系统实际）——必填"),
-			"node_type":  strParam("biz_entity|biz_action|biz_state|biz_role|biz_trust|biz_dataflow|biz_external——必填"),
-			"name":       strParam("规范化名称（必填）；名字不明先记 raw_name"),
-			"raw_name":   strParam("原始出处名（路由名/权限码/接口名）"),
+			"company_id":  map[string]any{"type": "integer", "description": "公司 id（必填）"},
+			"task_id":     map[string]any{"type": "integer", "description": "任务 id（必填）：无任务上下文整单拒绝"},
+			"layer":       strParam("design（系统声称）| behavior（系统实际）——必填"),
+			"node_type":   strParam("biz_entity|biz_action|biz_state|biz_role|biz_trust|biz_dataflow|biz_external——必填"),
+			"name":        strParam("规范化名称（必填）；名字不明先记 raw_name"),
+			"raw_name":    strParam("原始出处名（路由名/权限码/接口名）"),
 			"description": strParam("一句话说明"),
-			"props":      map[string]any{"type": "object", "description": "自由属性；约定键 fact_id（依据的 fact 节点 id）、route、code 等"},
-			"confidence": strParam("observed（输出里直接看到）| inferred（据现象推断），默认 inferred——与探索图 fact 同一口径"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "锚定资产 id（必填，≥1 个；list_assets 返回的资产 id）"},
+			"props":       map[string]any{"type": "object", "description": "自由属性；约定键 fact_id（依据的 fact 节点 id）、route、code 等"},
+			"confidence":  strParam("observed（输出里直接看到）| inferred（据现象推断），默认 inferred——与探索图 fact 同一口径"),
+			"asset_ids":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "锚定资产 id（必填，≥1 个；list_assets 返回的资产 id）"},
 		}, "company_id", "task_id", "layer", "node_type", "name"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -523,10 +523,10 @@ func (s *Server) toolProposeBizIntent() actool.CoreTool {
 				return actool.Errorf(fmt.Sprintf("parent_fact_id %d 是 %s 节点：意图只能锚在 fact/finding 上（两段式：先 fact 后 intent）", a.ParentFactID, node.Kind)), nil
 			}
 			payload := map[string]any{
-				"summary":              a.Summary,
-				"predicted_vulnclass":  strings.TrimSpace(a.PredictedVulnclass),
-				"kind":                 edgeKindOrVerify(a.Kind),
-				"proposed_by":          "bizmodeler",
+				"summary":             a.Summary,
+				"predicted_vulnclass": strings.TrimSpace(a.PredictedVulnclass),
+				"kind":                edgeKindOrVerify(a.Kind),
+				"proposed_by":         "bizmodeler",
 			}
 			if len(a.PredictedActions) > 0 {
 				payload["predicted_actions"] = a.PredictedActions
@@ -584,7 +584,7 @@ func (s *Server) toolBizAdjudicate() actool.CoreTool {
 	return wrTool("biz_adjudicate",
 		"冲突裁决的执行入口（宿主侧落笔+审计）。三种动作：supersede_asset（资产图记录与实际行为矛盾、己方证据更强时：old_asset_id 指向 new_asset_id，旧记录标失效；证据同级且差距小时不要调用——转人工）；supersede_biz_node（业务关系被证伪：old_node_id 指向 new_node_id）；revert_diff（人工/复核判定某条 diff 是误报：diff_id 标 false_positive）。每次调用都进审计哈希链，可被 /api/audit/chain 复算。",
 		objSchema(map[string]any{
-			"action":      strParam("supersede_asset|supersede_biz_node|revert_diff——必填"),
+			"action":       strParam("supersede_asset|supersede_biz_node|revert_diff——必填"),
 			"old_asset_id": map[string]any{"type": "integer", "description": "supersede_asset：旧资产 id"},
 			"new_asset_id": map[string]any{"type": "integer", "description": "supersede_asset：新资产 id"},
 			"old_node_id":  map[string]any{"type": "integer", "description": "supersede_biz_node：旧业务节点 id"},
@@ -594,13 +594,13 @@ func (s *Server) toolBizAdjudicate() actool.CoreTool {
 		}, "action", "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Action      string `json:"action"`
-				OldAssetID  int64  `json:"old_asset_id"`
-				NewAssetID  int64  `json:"new_asset_id"`
-				OldNodeID   int64  `json:"old_node_id"`
-				NewNodeID   int64  `json:"new_node_id"`
-				DiffID      int64  `json:"diff_id"`
-				Reason      string `json:"reason"`
+				Action     string `json:"action"`
+				OldAssetID int64  `json:"old_asset_id"`
+				NewAssetID int64  `json:"new_asset_id"`
+				OldNodeID  int64  `json:"old_node_id"`
+				NewNodeID  int64  `json:"new_node_id"`
+				DiffID     int64  `json:"diff_id"`
+				Reason     string `json:"reason"`
 			}
 			_ = json.Unmarshal(in, &a)
 			reason := strings.TrimSpace(a.Reason)

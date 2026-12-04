@@ -587,10 +587,11 @@ type SodManualOverride struct {
 
 // CreateSodManualOverride 登记一条人工改判放行凭据（review API 的写入口）。
 // scope 语义（E1-5，方案 v10 §9）：
-//   once      —— 四元组全等、用后即焚；
-//   task      —— 四元组全等、随任务终态过期；
-//   task_tool —— (task, tool, agent) 级通配（payload_digest 留空），ask 批准
-//                「同时放行本任务后续同类调用」时签发；仅限非基线工具（调用方校验）。
+//
+//	once      —— 四元组全等、用后即焚；
+//	task      —— 四元组全等、随任务终态过期；
+//	task_tool —— (task, tool, agent) 级通配（payload_digest 留空），ask 批准
+//	             「同时放行本任务后续同类调用」时签发；仅限非基线工具（调用方校验）。
 func (d *DB) CreateSodManualOverride(o *SodManualOverride) (int64, error) {
 	if err := d.ensureSoDSchema(); err != nil {
 		return 0, err
@@ -617,7 +618,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
 }
 
 // LookupSodManualOverride 链侧步骤⑤.5 的查表：四元组全等 + 未过期 ⇒ 放行凭据；
-// 未命中时回落 task_tool 通配（(tool, task, agent) 全等、payload_digest=''）。
+// 未命中时回落 task_tool 通配（(tool, task, agent) 全等、payload_digest=”）。
 // 命中即把 use_count+1 并盖章 last_used_at（once 用后即焚由 Consume 完成）。
 func (d *DB) LookupSodManualOverride(toolKey string, taskID int64, agentKey, payloadDigest string) (*SodManualOverride, error) {
 	if err := d.ensureSoDSchema(); err != nil {

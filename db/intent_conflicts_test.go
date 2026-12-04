@@ -34,7 +34,7 @@ func TestIntentConflictLifecycle(t *testing.T) {
 	}
 	mkNode := func(tag string) int64 {
 		var nid int64
-		if err := d.QueryRow(`INSERT INTO exploration_nodes (exploration_id, kind, payload) VALUES ($1,'intent','{"summary":"` + tag + `"}') RETURNING id`, eid).Scan(&nid); err != nil {
+		if err := d.QueryRow(`INSERT INTO exploration_nodes (exploration_id, kind, payload) VALUES ($1,'intent','{"summary":"`+tag+`"}') RETURNING id`, eid).Scan(&nid); err != nil {
 			t.Fatalf("seed intent node: %v", err)
 		}
 		return nid

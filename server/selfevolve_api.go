@@ -93,8 +93,8 @@ func (s *Server) selfEvolveStatus(w http.ResponseWriter, r *http.Request) {
 	// veto 导出计数（终态任务自动导出的 reartex_pentest_v1 responses）。
 	exports := s.vetoExportScan()
 	status["veto"] = map[string]any{
-		"export_count":     len(exports),
-		"latest_task_ids":  latestVetoTaskIDs(exports, 5),
+		"export_count":    len(exports),
+		"latest_task_ids": latestVetoTaskIDs(exports, 5),
 	}
 	writeJSON(w, 200, status)
 }

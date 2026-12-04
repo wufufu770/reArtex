@@ -348,11 +348,11 @@ func TestSodDecisionLedgerFailsClosedWhenUnreadable(t *testing.T) {
 func TestSodReviewQueueIsAdvisoryNotApproval(t *testing.T) {
 	pg, _, h, tok := sodAPIServer(t)
 	id, err := pg.EnqueueAdversarialReview(&db.AdversarialReviewItem{
-		SourceAgent:    "work#2",
-		ToolName:       "Bash",
-		PayloadDigest:  "digest-" + strconv.FormatInt(sodAPISuffix(), 10),
-		AnomalyFlag:    true,
-		AnomalyReason:  "命令含管道",
+		SourceAgent:      "work#2",
+		ToolName:         "Bash",
+		PayloadDigest:    "digest-" + strconv.FormatInt(sodAPISuffix(), 10),
+		AnomalyFlag:      true,
+		AnomalyReason:    "命令含管道",
 		StructuredIntent: json.RawMessage(`{"action_type":"command_execution"}`),
 	})
 	if err != nil {

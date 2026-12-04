@@ -162,8 +162,8 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	temp := 0.2
 	reqMsg := llm.CompletionRequest{
-		System: []string{ingestSystemPrompt()},
-		Messages: []llm.Message{llm.UserText("【待学习素材】\n" + material)},
+		System:      []string{ingestSystemPrompt()},
+		Messages:    []llm.Message{llm.UserText("【待学习素材】\n" + material)},
 		MaxTokens:   8192,
 		Temperature: &temp,
 	}

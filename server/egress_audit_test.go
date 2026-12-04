@@ -19,7 +19,7 @@ func TestNetguardDenialByPrefix(t *testing.T) {
 		{errors.New("[" + deny + "] 拒绝连接 169.254.169.254（如确需访问，设置 ARTEX_AGENT_EGRESS_ALLOW_LOCAL=1）"), true},
 		{errors.New("[" + deny + "] \"example.com\" 解析出的 2 个地址全部被拒（提示）"), true},
 		{errors.New("[" + deny + "] 无法解析目标地址 \"bad host\""), false}, // 同前缀非判定
-		{errors.New("[MCP 出网] 拒绝连接 169.254.169.254"), false},       // 别家策略
+		{errors.New("[MCP 出网] 拒绝连接 169.254.169.254"), false},        // 别家策略
 		{errors.New("普通网络错误"), false},
 		{nil, false},
 	}

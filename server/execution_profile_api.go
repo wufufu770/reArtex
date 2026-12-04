@@ -46,12 +46,12 @@ func (s *Server) executionProfileGet(w http.ResponseWriter, r *http.Request) {
 		engagement = s.m.pg.TaskEngagementProfile(taskIDInt)
 	}
 	writeJSON(w, 200, map[string]any{
-		"profile":      p,
-		"auto_scaling": autoOn,
+		"profile":            p,
+		"auto_scaling":       autoOn,
 		"engagement_profile": engagement,
 		"options": map[string]any{
-			"difficulties":       []string{"auto", "simple", "medium", "hard"},
-			"modes":              []string{"auto", "fast", "balanced", "super_heavy"},
+			"difficulties":        []string{"auto", "simple", "medium", "hard"},
+			"modes":               []string{"auto", "fast", "balanced", "super_heavy"},
 			"engagement_profiles": []string{db.EngagementAuthorizedActive, db.EngagementPassiveRecon, db.EngagementStrictManual},
 		},
 	})

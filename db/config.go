@@ -15,21 +15,21 @@ import (
 // ---------- LLM profiles ----------
 
 type LLMProfile struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	Format     string `json:"format"`
-	BaseURL    string `json:"base_url,omitempty"`
-	Proxy      string `json:"proxy,omitempty"` // LLM 出站代理(http/https/socks5);空=用环境变量
-	Model      string `json:"model"`
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Format  string `json:"format"`
+	BaseURL string `json:"base_url,omitempty"`
+	Proxy   string `json:"proxy,omitempty"` // LLM 出站代理(http/https/socks5);空=用环境变量
+	Model   string `json:"model"`
 	// Models 是该 profile 可用的模型列表（E1 多模型）。空/缺省视为 [Model]；
 	// Model 恒为「默认模型」——列表的第一个语义槽位。引用方可用列表里的任何
 	// 一个模型名构造变体（同 key/网关/限流，只换 model 参数）。
 	Models []string `json:"models,omitempty"`
 	// BaseURLs 是网关候选地址（方案 v5 G1）：有序（第一项为主）。空 = 只用
 	// BaseURL 单地址。provider 在连接类失败后自动切下一候选，主地址恢复回切。
-	BaseURLs []string `json:"base_urls,omitempty"`
-	APIKey     string `json:"-"` // never serialized to UI
-	APIKeyHint string `json:"api_key_hint,omitempty"`
+	BaseURLs   []string `json:"base_urls,omitempty"`
+	APIKey     string   `json:"-"` // never serialized to UI
+	APIKeyHint string   `json:"api_key_hint,omitempty"`
 	// APIKeyCipher 是加密落库的 key（AAD 绑定 Name）。不序列化。
 	APIKeyCipher  string  `json:"-"`
 	RatePerSecond float64 `json:"rate_per_second"`
@@ -821,7 +821,7 @@ func (d *DB) SetAgentWebSearch(key string, on bool) error {
 }
 
 // SetAgentThinkingEffort stores the agent-level thinking-effort override
-// (方案 v9.2 批次 B). ''=跟随绑定 profile 默认；'enabled'/'disabled'=强制思考
+// (方案 v9.2 批次 B). ”=跟随绑定 profile 默认；'enabled'/'disabled'=强制思考
 // 开关；其余=effort 档位。合法值由服务端白名单校验后传入。
 func (d *DB) SetAgentThinkingEffort(key, effort string) error {
 	_, err := d.Exec(`UPDATE agents SET thinking_effort=NULLIF($1,'') WHERE key=$2`, effort, key)

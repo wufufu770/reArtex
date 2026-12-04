@@ -31,14 +31,14 @@ const peakSearchUIHeader = "X-Peak-Search-UI"
 
 // peakProposal 是一次蒸馏提议（批准前不落库）。
 type peakProposal struct {
-	ID        string          `json:"id"`
-	Query     string          `json:"query"`
-	Pathway   string          `json:"pathway"`
-	Sources   []peaksearch.SourceDocument `json:"sources"`
-	Draft     struct {
-		Title  string `json:"title"`
-		Body   string `json:"body"`
-		Repo   string `json:"repo"` // strategy | legacy
+	ID      string                      `json:"id"`
+	Query   string                      `json:"query"`
+	Pathway string                      `json:"pathway"`
+	Sources []peaksearch.SourceDocument `json:"sources"`
+	Draft   struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		Repo  string `json:"repo"` // strategy | legacy
 	} `json:"draft"`
 	CreatedAt string `json:"created_at"`
 }
@@ -120,7 +120,7 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 	defer peakState.mu.Unlock()
 	peakState.seq++
 	p := &peakProposal{
-		ID: fmt.Sprintf("peak-%d-%d", timeNowUnix(), peakState.seq),
+		ID:    fmt.Sprintf("peak-%d-%d", timeNowUnix(), peakState.seq),
 		Query: req.Query, Pathway: pathway, Sources: docs,
 		CreatedAt: timeNowRFC3339(),
 	}
@@ -131,9 +131,9 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 
 // peakDistill 蒸馏草稿（LLM 可用时提炼，否则原文摘录兜底）。
 func (s *Server) peakDistill(query string, docs []peaksearch.SourceDocument, repo string) (d struct {
-	Title  string `json:"title"`
-	Body   string `json:"body"`
-	Repo   string `json:"repo"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+	Repo  string `json:"repo"`
 }) {
 	d.Repo = repo
 	d.Title = "蒸馏草稿：" + truncatePeak(query, 40)

@@ -489,8 +489,8 @@ func normalizeEvidenceLine(s string) string {
 }
 
 // markEvidenceAndRootCause 在 finding 落库后同事务补两列：evidence_status
-//（交叉验证态）与 root_cause_key（同根因合并标记）。失败不回滚主写入
-//（best-effort 旁路；两列有默认值，缺一次标记无审计破坏）。
+// （交叉验证态）与 root_cause_key（同根因合并标记）。失败不回滚主写入
+// （best-effort 旁路；两列有默认值，缺一次标记无审计破坏）。
 func (s *Store) markEvidenceAndRootCause(ctx context.Context, tx *sql.Tx, findingID, explorationID int64, vulnClass, evidence string) {
 	status, err := s.VerifyEvidenceAgainstActivity(ctx, tx, explorationID, evidence)
 	if err != nil {

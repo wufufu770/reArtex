@@ -27,11 +27,11 @@ func TestScanBucketOf(t *testing.T) {
 
 func TestMeterPlannerScanEmitsBuckets(t *testing.T) {
 	data := map[string]any{
-		"recent_facts":       []map[string]any{{"id": 1, "summary": "abc"}},
-		"open_intents":       []map[string]any{{"id": 2}},
+		"recent_facts":        []map[string]any{{"id": 1, "summary": "abc"}},
+		"open_intents":        []map[string]any{{"id": 2}},
 		"recent_done_intents": []map[string]any{},
-		"goals":              []map[string]any{{"id": 3}},
-		"finding_list":       []map[string]any{},
+		"goals":               []map[string]any{{"id": 3}},
+		"finding_list":        []map[string]any{},
 	}
 	var got db.Activity
 	emit := func(a db.Activity) { got = a }
@@ -60,6 +60,6 @@ func TestMeterPlannerScanEmitsBuckets(t *testing.T) {
 }
 
 func TestMeterPlannerScanNilSafe(t *testing.T) {
-	MeterPlannerScan(nil, nil, 0)       // 不 panic
+	MeterPlannerScan(nil, nil, 0)                  // 不 panic
 	MeterPlannerScan(func(db.Activity) {}, nil, 0) // 不 panic
 }

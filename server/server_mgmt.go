@@ -494,7 +494,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 // validThinkingEffort 是 thinking_effort 的写入白名单（方案 v9.2 批次 B）：
-// ''=跟随默认；enabled/disabled=开关（switch 形态模型：mimo/glm/deepseek）；
+// ”=跟随默认；enabled/disabled=开关（switch 形态模型：mimo/glm/deepseek）；
 // 其余=各厂 effort 档位（gpt-5.1 的 none、5.1 前的 minimal、xhigh/max 等）。
 // 未收录模型的值也在此集合内——前端对未知模型只提供这组保守全集。
 func validThinkingEffort(v string) bool {

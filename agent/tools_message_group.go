@@ -58,7 +58,7 @@ func (t *ToolSet) messageGroupTool() actool.CoreTool {
 			}
 			g, err := t.memoryDB.GroupByTask(t.taskID)
 			if err != nil {
-				return actool.Errorf("查询任务大厅失败: "+err.Error()), nil
+				return actool.Errorf("查询任务大厅失败: " + err.Error()), nil
 			}
 			if g == nil {
 				return actool.Errorf("本任务没有绑定任务大厅群，无法投递群消息"), nil
@@ -66,7 +66,7 @@ func (t *ToolSet) messageGroupTool() actool.CoreTool {
 			// T7：出口消毒（fail-closed：HIGH 丢弃；SOFT 消毒放行并留痕日志）。
 			clean, action, serr := ingestsanitize.Sanitize("message_group", []byte(body))
 			if action == ingestsanitize.ActionDropped {
-				return actool.Errorf("消息命中注入特征被拦截（"+serr.Error()+"）"), nil
+				return actool.Errorf("消息命中注入特征被拦截（" + serr.Error() + "）"), nil
 			}
 			if action == ingestsanitize.ActionWarned {
 				log.Printf("[message_group] %s 消息命中注入软特征，消毒后放行", ingestsanitize.Marker("message_group"))
@@ -86,7 +86,7 @@ func (t *ToolSet) messageGroupTool() actool.CoreTool {
 			}
 			id, err := t.memoryDB.AddChatGroupMessage(m)
 			if err != nil {
-				return actool.Errorf("投递失败: "+err.Error()), nil
+				return actool.Errorf("投递失败: " + err.Error()), nil
 			}
 			if m.Status == db.ChatGroupMessageBlocked {
 				return jsonResult(map[string]any{"id": id, "blocked": true, "blocked_reason": m.BlockedReason})

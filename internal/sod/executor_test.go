@@ -23,7 +23,7 @@ func (t *countingTool) Prompt() string      { return "" }
 func (t *countingTool) InputSchema() map[string]any {
 	return map[string]any{"type": "object"}
 }
-func (t *countingTool) IsReadOnly(json.RawMessage) bool       { return false }
+func (t *countingTool) IsReadOnly(json.RawMessage) bool        { return false }
 func (t *countingTool) IsConcurrencySafe(json.RawMessage) bool { return true }
 func (t *countingTool) CheckPermissions(context.Context, json.RawMessage, acperm.Context) acperm.Decision {
 	return acperm.Allowed()

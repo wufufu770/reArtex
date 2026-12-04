@@ -130,7 +130,10 @@ func TestEngagementElevateAuditorVerdicts(t *testing.T) {
 			}
 			return AuditorVerdict{Verdict: "pass", Reason: "范围内被动查询"}, nil
 		},
-		ElevateAsk: func(ctx context.Context, req AskRequest) (bool, string, error) { asked = true; return true, "human", nil },
+		ElevateAsk: func(ctx context.Context, req AskRequest) (bool, string, error) {
+			asked = true
+			return true, "human", nil
+		},
 	}}
 	markers := map[string]string{}
 	if block, _ := pass.engagementElevate(t.Context(), mkCall(), cls, &markers); block || asked {
@@ -149,7 +152,10 @@ func TestEngagementElevateAuditorVerdicts(t *testing.T) {
 		Adjudicator: func(ctx context.Context, req AuditorRequest) (AuditorVerdict, error) {
 			return AuditorVerdict{Verdict: "deny", Reason: "破坏性写"}, nil
 		},
-		ElevateAsk: func(ctx context.Context, req AskRequest) (bool, string, error) { asked = true; return true, "human", nil },
+		ElevateAsk: func(ctx context.Context, req AskRequest) (bool, string, error) {
+			asked = true
+			return true, "human", nil
+		},
 	}}
 	markers = map[string]string{}
 	block, note := deny.engagementElevate(t.Context(), mkCall(), cls, &markers)
@@ -169,7 +175,10 @@ func TestEngagementElevateAuditorVerdicts(t *testing.T) {
 		Adjudicator: func(ctx context.Context, req AuditorRequest) (AuditorVerdict, error) {
 			return AuditorVerdict{Verdict: "ask"}, nil
 		},
-		ElevateAsk: func(ctx context.Context, req AskRequest) (bool, string, error) { asked = true; return true, "human", nil },
+		ElevateAsk: func(ctx context.Context, req AskRequest) (bool, string, error) {
+			asked = true
+			return true, "human", nil
+		},
 	}}
 	asked = false
 	markers = map[string]string{}
@@ -183,10 +192,13 @@ func TestEngagementElevateAuditorVerdicts(t *testing.T) {
 	// 裁决失败（模型不可用）→ 人工兜底（宁问人不断链）。
 	failed := &Chain{deps: ChainDeps{
 		EngagementProfileOf: func(int64) string { return "passive_recon" },
-		Adjudicator:        func(ctx context.Context, req AuditorRequest) (AuditorVerdict, error) {
+		Adjudicator: func(ctx context.Context, req AuditorRequest) (AuditorVerdict, error) {
 			return AuditorVerdict{}, errors.New("auditor 模型不可用")
 		},
-		ElevateAsk: func(ctx context.Context, req AskRequest) (bool, string, error) { asked = true; return true, "human", nil },
+		ElevateAsk: func(ctx context.Context, req AskRequest) (bool, string, error) {
+			asked = true
+			return true, "human", nil
+		},
 	}}
 	asked = false
 	markers = map[string]string{}

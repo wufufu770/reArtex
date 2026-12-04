@@ -155,12 +155,12 @@ func (s *Server) reportsDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.Header().Set("Content-Disposition",
-		mime.FormatMediaType("attachment", map[string]string{"filename": name+".md"}))
+		mime.FormatMediaType("attachment", map[string]string{"filename": name + ".md"}))
 	_, _ = w.Write([]byte(rp.Content))
 }
 
 // reportsDiscover GET /api/reports/discover —— 扫工作空间里像报告的文件
-//（*.md / *.txt / *.html；跳过流量/转录/删除暂存与隐藏目录），供「导入」选择。
+// （*.md / *.txt / *.html；跳过流量/转录/删除暂存与隐藏目录），供「导入」选择。
 // 只读扫目录，不改任何文件；条数封顶防大库拖死。
 func (s *Server) reportsDiscover(w http.ResponseWriter, r *http.Request) {
 	base := filepath.Clean(s.m.dir)

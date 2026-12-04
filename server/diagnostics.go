@@ -72,7 +72,7 @@ func (s *Server) diagnosticsHandler(w http.ResponseWriter, _ *http.Request) {
 
 	// ⑤ 小程序运行时地址（内嵌浏览器面板的数据面）。
 	if raw, ok, _ := s.m.pg.GetSetting("miniprogram_runtime_url"); ok && raw != "" {
-		add("mp_runtime_url", true, "已配置：" + raw)
+		add("mp_runtime_url", true, "已配置："+raw)
 	} else {
 		add("mp_runtime_url", false, "未配置——内嵌浏览器面板不可用（小程序页设置）")
 	}

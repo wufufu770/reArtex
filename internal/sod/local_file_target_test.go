@@ -7,8 +7,8 @@ import "testing"
 // 本地文件，真实主机形态必须判网络目标（保守方向：形态不明一律网络目标）。
 func TestLocalFileTargetHint(t *testing.T) {
 	local := []string{
-		"hostmap.py",                                   // 0.15.48 实测误拒
-		"catalog.html",                                 // 同上
+		"hostmap.py",   // 0.15.48 实测误拒
+		"catalog.html", // 同上
 		"page__.html, page_adp_.html, page_login.html", // 逗号列表形态（实测）
 		"page__.html,page_adp_.html,",                  // 尾逗号
 		"bGet.body",                                    // 0.15.49 实测误拒（curl -o 输出件）
@@ -28,19 +28,19 @@ func TestLocalFileTargetHint(t *testing.T) {
 		}
 	}
 	network := []string{
-		"console.bce.baidu.com",   // 实测被正确拒的目标（不在授权范围）
-		"adp.tencentcloud.com",    // 授权范围主机
-		"example.com",             // 两段域名
-		"https://example.com/x",   // URL 形态
-		"example.com/path.py",     // URL 路径形态（主机在前）
-		"example.com:8443/x",      // 带端口
-		"example.com:8443",        // 带端口无路径
-		"10.0.0.5",                // IP 字面量
-		"hostmap",                 // 无扩展名——形态不明，保守网络
-		"my.data",                 // 扩展名不在白名单
+		"console.bce.baidu.com",            // 实测被正确拒的目标（不在授权范围）
+		"adp.tencentcloud.com",             // 授权范围主机
+		"example.com",                      // 两段域名
+		"https://example.com/x",            // URL 形态
+		"example.com/path.py",              // URL 路径形态（主机在前）
+		"example.com:8443/x",               // 带端口
+		"example.com:8443",                 // 带端口无路径
+		"10.0.0.5",                         // IP 字面量
+		"hostmap",                          // 无扩展名——形态不明，保守网络
+		"my.data",                          // 扩展名不在白名单
 		"page.html, console.bce.baidu.com", // 混入主机段 ⇒ 整体网络
-		"file:///etc/passwd",      // file:// 也保守按网络
-		"/dev/tcp/evil/80",        // bash 网络端点（看着是路径实际出网）
+		"file:///etc/passwd",               // file:// 也保守按网络
+		"/dev/tcp/evil/80",                 // bash 网络端点（看着是路径实际出网）
 	}
 	for _, hint := range network {
 		if localFileTargetHint(hint) {

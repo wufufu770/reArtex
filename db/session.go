@@ -270,7 +270,6 @@ func (d *DB) EnsureSessionSchema() error {
 // ensureSessionSchema 是访问层的幂等入口：首次调用时建表，之后只是一次 map 查表。
 func (d *DB) ensureSessionSchema() error { return d.EnsureSessionSchema() }
 
-
 // backfillSessions 只做回填（DDL 由调用方保证已应用）。
 func (d *DB) backfillSessions() error {
 	tx, err := d.Begin()
@@ -1198,7 +1197,7 @@ func (d *DB) SessionConversationFor(sessionID int64, agentKey string) (*Conversa
 	err := d.QueryRow(`SELECT id FROM conversations WHERE session_id=$1 AND agent_key=$2
 ORDER BY id LIMIT 1`, sessionID, agentKey).Scan(&id)
 	if err == nil {
-		c, err := scanConv(d.QueryRow(`SELECT ` + convCols + ` FROM conversations WHERE id=$1`, id))
+		c, err := scanConv(d.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
 		if err != nil {
 			return nil, fmt.Errorf("读会话对话线程失败: %w", err)
 		}
@@ -1223,7 +1222,7 @@ VALUES ($1, $2, $3, $4) RETURNING `+convCols, agentKey, sessName+"/"+agentKey, s
 		// 回表重读一次；仍读不到就如实报错。
 		if inner := d.QueryRow(`SELECT id FROM conversations WHERE session_id=$1 AND agent_key=$2
 ORDER BY id LIMIT 1`, sessionID, agentKey).Scan(&id); inner == nil {
-			c, err = scanConv(d.QueryRow(`SELECT ` + convCols + ` FROM conversations WHERE id=$1`, id))
+			c, err = scanConv(d.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
 			if err == nil {
 				return &c, nil
 			}
