@@ -175,6 +175,10 @@ func RecallMemory(pg *db.DB, scope db.MemoryScope) (string, error) {
 // （每行「- [topic] title — summary」），块头带上下文分级（complete/partial/
 // insufficient 必须显式给出——不把不完整的上下文当成完整的交出去）。
 // 检索失败或零命中返回错误/空串 ⇒ 调用方回退到 RecallMemory 的纯文本导出路径。
+//
+// G-04 知识缓存：同一 scope+query 在 TTL 内直返缓存结果（键含 scope 身份，
+// task_hall/chat 不同会话互不串）；检索与渲染实现在 retrieve 闭包里原样不动，
+// 缓存层只做查—存（写失效落在记忆写入路径，见 db.AppendMemoryEntry*/Promote）。
 func SearchMemory(pg *db.DB, scope db.MemoryScope, query string) (string, error) {
 	if pg == nil {
 		return "", fmt.Errorf("记忆层未接线")
@@ -182,36 +186,42 @@ func SearchMemory(pg *db.DB, scope db.MemoryScope, query string) (string, error)
 	if !scope.Valid() {
 		return "", fmt.Errorf("记忆作用域非法")
 	}
-	res, err := pg.RetrieveMemory(db.MemoryRetrievalQuery{Scope: scope, Text: strings.TrimSpace(query)})
-	if err != nil {
-		return "", err
-	}
-	if len(res.Hits) == 0 {
-		return "", nil
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "## 记忆检索结果（混合检索；上下文分级：%s）", res.Grade)
-	b.WriteString("\n")
-	for _, h := range res.Hits {
-		if h == nil {
-			continue
+	out, _, err := cachedKnowledgeRetrieve(pg, db.KnowledgeScopeMemory, query, 0, map[string]string{
+		"scope_type": scope.Type,
+		"scope_id":   strconv.FormatInt(scope.ID, 10),
+	}, func() (string, error) {
+		res, err := pg.RetrieveMemory(db.MemoryRetrievalQuery{Scope: scope, Text: strings.TrimSpace(query)})
+		if err != nil {
+			return "", err
 		}
-		topic := h.TopicKey
-		if topic == "" {
-			topic = "topic"
+		if len(res.Hits) == 0 {
+			return "", nil
 		}
-		title := h.Title
-		if title == "" {
-			title = h.SummaryLine
-		}
-		fmt.Fprintf(&b, "- [%s] %s", topic, title)
-		if h.SummaryLine != "" && h.SummaryLine != title {
-			fmt.Fprintf(&b, " — %s", h.SummaryLine)
-		}
-		fmt.Fprintf(&b, "（RRF 分 %.4f）", h.Score)
+		var b strings.Builder
+		fmt.Fprintf(&b, "## 记忆检索结果（混合检索；上下文分级：%s）", res.Grade)
 		b.WriteString("\n")
-	}
-	return b.String(), nil
+		for _, h := range res.Hits {
+			if h == nil {
+				continue
+			}
+			topic := h.TopicKey
+			if topic == "" {
+				topic = "topic"
+			}
+			title := h.Title
+			if title == "" {
+				title = h.SummaryLine
+			}
+			fmt.Fprintf(&b, "- [%s] %s", topic, title)
+			if h.SummaryLine != "" && h.SummaryLine != title {
+				fmt.Fprintf(&b, " — %s", h.SummaryLine)
+			}
+			fmt.Fprintf(&b, "（RRF 分 %.4f）", h.Score)
+			b.WriteString("\n")
+		}
+		return b.String(), nil
+	})
+	return out, err
 }
 
 // memoryScopeOfTaskID 把任务号翻译成记忆 scope（供工具内部使用）。

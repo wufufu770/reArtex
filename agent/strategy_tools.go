@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -82,24 +83,42 @@ func (t *ToolSet) strategySearchResult(in json.RawMessage) (actool.Result, error
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("算任务资产签名失败: %v", err)), nil
 	}
-	matches, err := store.SearchActiveStrategies(taskID, sig, limit, db.StrategyMinRelevance)
+	// G-04 知识缓存：策略检索面（查询词 + 资产签名 + 条数）在 TTL 内直返缓存；
+	// 检索/摘要组装实现在闭包里原样不动。签名/阈值是过滤条件，进缓存键——
+	// 换任务（签名变）必 miss，绝不把 A 任务的结构匹配结果给 B 任务。
+	sigJSON, _ := json.Marshal(sig)
+	payload, _, err := cachedKnowledgeRetrieve(store, db.KnowledgeScopeStrategy, args.Query, limit, map[string]string{
+		"task_id":    strconv.FormatInt(taskID, 10),
+		"sig":        string(sigJSON),
+		"min_relev":  strconv.FormatFloat(db.StrategyMinRelevance, 'f', -1, 64),
+	}, func() (string, error) {
+		matches, err := store.SearchActiveStrategies(taskID, sig, limit, db.StrategyMinRelevance)
+		if err != nil {
+			return "", err
+		}
+		matches = strategySearchKeeps(matches, args.Query)
+		items := make([]map[string]any, 0, len(matches))
+		for _, m := range matches {
+			// 只输出摘要字段。**不输出 steps / activation / preconditions**：
+			// 正文不进检索结果（反模式 8）。
+			items = append(items, map[string]any{
+				"id":      m.ID,
+				"name":    m.Name,
+				"summary": m.Summary,
+				"utility": m.Utility,
+				"version": m.Version,
+			})
+		}
+		b, err := json.Marshal(map[string]any{"strategies": items, "count": len(items)})
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	})
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("检索策略失败: %v", err)), nil
 	}
-	matches = strategySearchKeeps(matches, args.Query)
-	items := make([]map[string]any, 0, len(matches))
-	for _, m := range matches {
-		// 只输出摘要字段。**不输出 steps / activation / preconditions**：
-		// 正文不进检索结果（反模式 8）。
-		items = append(items, map[string]any{
-			"id":      m.ID,
-			"name":    m.Name,
-			"summary": m.Summary,
-			"utility": m.Utility,
-			"version": m.Version,
-		})
-	}
-	return jsonResult(map[string]any{"strategies": items, "count": len(items)})
+	return actool.Text(payload), nil
 }
 
 // strategyGet 按需加载一条策略的完整内容。

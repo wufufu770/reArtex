@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"regexp"
@@ -168,6 +169,11 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
 		jsonOrEmptyObject(s.Parameters), jsonOrEmptyArray(s.AppliesTo), s.State).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("建策略失败: %w", err)
+	}
+	// G-04：新打法落库 → 按 scope 失效知识缓存（缓存是纯优化层，表还没建时
+	// 静默成功，绝不打断写路径）。
+	if err := d.KnowledgeCacheInvalidateScope(KnowledgeScopeStrategy); err != nil {
+		log.Printf("[knowledge-cache] strategy scope 失效失败（忽略）: %v", err)
 	}
 	s.ID = id
 	return id, nil

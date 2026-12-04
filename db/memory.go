@@ -37,6 +37,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -393,6 +394,11 @@ func (d *DB) appendMemoryEntryWithDefault(scope MemoryScope, in MemoryEntryInput
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("提交记忆写入事务失败: %w", err)
 	}
+	// G-04：记忆写入（append/active/checked 三通道共用本写入体）→ 按 scope 失效
+	// 知识缓存（表未建时静默成功，绝不打断写路径）。
+	if err := d.KnowledgeCacheInvalidateScope(KnowledgeScopeMemory); err != nil {
+		log.Printf("[knowledge-cache] memory scope 失效失败（忽略）: %v", err)
+	}
 	return entry, nil
 }
 
@@ -450,6 +456,10 @@ func (d *DB) SupersedeMemoryEntry(scope MemoryScope, oldID int64, in MemoryEntry
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("提交记忆取代事务失败: %w", err)
 	}
+	// G-04：取代（晋级走此通道）→ 按 scope 失效知识缓存。
+	if err := d.KnowledgeCacheInvalidateScope(KnowledgeScopeMemory); err != nil {
+		log.Printf("[knowledge-cache] memory scope 失效失败（忽略）: %v", err)
+	}
 	return entry, nil
 }
 
@@ -489,6 +499,10 @@ func (d *DB) RetireMemoryEntry(scope MemoryScope, id int64, actor string) error 
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("提交记忆退役事务失败: %w", err)
+	}
+	// G-04：退役（检索索引收窄）→ 按 scope 失效知识缓存。
+	if err := d.KnowledgeCacheInvalidateScope(KnowledgeScopeMemory); err != nil {
+		log.Printf("[knowledge-cache] memory scope 失效失败（忽略）: %v", err)
 	}
 	return nil
 }

@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 )
 
@@ -314,7 +315,17 @@ func (d *DB) PromoteStrategyToActive(strategyID int64) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("晋级策略 %d 失败: %w", strategyID, err)
 	}
-	return rowsAffected(res)
+	changed, err := rowsAffected(res)
+	if err != nil {
+		return false, err
+	}
+	if changed {
+		// G-04：知识晋级（激活面变化）→ 按 scope 失效知识缓存。
+		if ierr := d.KnowledgeCacheInvalidateScope(KnowledgeScopeStrategy); ierr != nil {
+			log.Printf("[knowledge-cache] strategy scope 失效失败（忽略）: %v", ierr)
+		}
+	}
+	return changed, nil
 }
 
 // AutoRetireStrategy 把一条 active 策略**自动**退役。
@@ -336,7 +347,17 @@ UPDATE strategies
 	if err != nil {
 		return false, fmt.Errorf("退役策略 %d 失败: %w", strategyID, err)
 	}
-	return rowsAffected(res)
+	changed, err := rowsAffected(res)
+	if err != nil {
+		return false, err
+	}
+	if changed {
+		// G-04：淘汰出激活面 → 按 scope 失效知识缓存。
+		if ierr := d.KnowledgeCacheInvalidateScope(KnowledgeScopeStrategy); ierr != nil {
+			log.Printf("[knowledge-cache] strategy scope 失效失败（忽略）: %v", ierr)
+		}
+	}
+	return changed, nil
 }
 
 // TombstoneStrategyByTTL 把一条到期策略墓碑化（**软删除**：行与证据都留着）。
@@ -352,7 +373,17 @@ func (d *DB) TombstoneStrategyByTTL(strategyID int64) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("墓碑化策略 %d 失败: %w", strategyID, err)
 	}
-	return rowsAffected(res)
+	changed, err := rowsAffected(res)
+	if err != nil {
+		return false, err
+	}
+	if changed {
+		// G-04：TTL 墓碑（激活面变化）→ 按 scope 失效知识缓存。
+		if ierr := d.KnowledgeCacheInvalidateScope(KnowledgeScopeStrategy); ierr != nil {
+			log.Printf("[knowledge-cache] strategy scope 失效失败（忽略）: %v", ierr)
+		}
+	}
+	return changed, nil
 }
 
 // ApplyStrategyPin 置位 / 解除 pin（**自动**通道：条件更新，无操作人、无审计）。

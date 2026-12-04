@@ -155,6 +155,7 @@ func (sc *Scheduler) step() {
 	sc.dispatchStrategyCurator()
 	sc.sweepStaleReviews()
 	sc.sweepExpiredLeases()                                    // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
+	sc.sweepKnowledgeCache()                                   // G-04（0.15.189）：知识缓存过期行清理（30min 节流，复用本调度器）
 	sc.runHealthProbes()                                       // D-09-W2（0.15.140）：四类健康探针（60s 节流，见 healthcheck.go）
 	sc.s.exceptionCenter().SweepTimeouts(context.Background()) // D-12-W2（0.15.151）：异常超时默认处置 + 近似预算触发（60s 内部水位，见 exception_center.go）
 	sc.sweepRSITriggers()                                      // D-15-W1（0.15.164）：RSI 失败聚类触发器（30min 水位，只产提案不自动改文件，见 rsi_trigger.go）
@@ -215,6 +216,13 @@ const schedKeyLeaseSweep = "lease_sweep_last"
 // leaseSweepInterval 是租约回收周期（卡面默认 30s；tick 本身 5s，靠水位节流）。
 const leaseSweepInterval = 30 * time.Second
 
+// schedKeyKnowledgeCacheSweep 是知识缓存过期行清理的水位键（G-04：30min 节流，
+// 复用调度器既有周期清扫——不新增常驻进程）。
+const schedKeyKnowledgeCacheSweep = "knowledge_cache_sweep_last"
+
+// knowledgeCacheSweepInterval 是过期行清理周期（与缓存 TTL 默认值同量级）。
+const knowledgeCacheSweepInterval = 30 * time.Minute
+
 // sweepExpiredLeases（D-05，0.15.128）：把租约过期的 running 意图收回 open。
 // 每 30s 一次（水位节流）；回收走 transitionIntentState——CAS 是唯一回 open
 // 的写路径，失败=已被接管或已结算，跳过；成功后 outcomes 记 LEASE_EXPIRED、
@@ -252,6 +260,29 @@ func (sc *Scheduler) sweepExpiredLeases() {
 			t.NotifyWorkers()
 		}
 		log.Printf("[lease] task %d 意图 #%d 租约过期，已回 open 可再认领", lx.TaskID, lx.IntentID)
+	}
+}
+
+// sweepKnowledgeCache 每 30 分钟跑一次（G-04）：删 knowledge_cache 里已过期
+// 的行（db.PurgeExpiredKnowledgeCache）。缓存表是惰性 DDL——没建过表时静默
+// 返回。水位未到点时是一次字符串比较，零开销。
+func (sc *Scheduler) sweepKnowledgeCache() {
+	if sc.pg == nil {
+		return
+	}
+	last, _ := strconv.ParseInt(sc.mustState(schedKeyKnowledgeCacheSweep), 10, 64)
+	now := sc.now().Unix()
+	if now-last < int64(knowledgeCacheSweepInterval/time.Second) {
+		return
+	}
+	_ = sc.pg.SetSchedState(schedKeyKnowledgeCacheSweep, strconv.FormatInt(now, 10))
+	n, err := sc.pg.PurgeExpiredKnowledgeCache()
+	if err != nil {
+		log.Printf("[knowledge-cache] 过期行清理失败（下轮重试）: %v", err)
+		return
+	}
+	if n > 0 {
+		log.Printf("[knowledge-cache] 清理过期缓存行 %d 条", n)
 	}
 }
 

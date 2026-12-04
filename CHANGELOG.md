@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.189] - 2026-12-05
+
+### feat(G-04)：知识缓存——knowledge_cache 表 + 查存失效三件事 + 敏感复核不入缓存
+
+- **现状核对（卡面「统一入口需核实」的答案）**：知识检索是分散的——amber 记忆检索 = agent.SearchMemory（平台 PG 记忆混合检索唯一入口；外部 Amber 服务是观察态 HTTP 面，检索工具 H-02 才接）；策略检索 = strategySearchResult 工具层；**kb/legacy 检索实现不存在**（scope 常量预留）；Amber 晋升 = PromoteMemoryEntry/Supersede（双时态）。无 Redis/新组件（不换技术栈）。
+- **db/knowledge_cache.go（新建）**：knowledge_cache 表（惰性 DDL，sync.Map 按连接池幂等，与 llm_usage 同风格）；键 = SHA-256(scope + 归一化查询（小写/空白折叠/去首尾标点）+ topK + 排序后过滤条件)；值 = 结构化 JSON（不缓存原始全文大块）；Get 只取未过期行并累计 hit_count/last_hit_at；Put UPSERT（interval 用秒数文本形态——pgx 从 `||` 推断 TEXT，实测 int64 直传编码失败）；KnowledgeCacheInvalidateScope **42P01 容忍**（缓存是纯优化层，表没建时静默成功，绝不打断写路径）；PurgeExpiredKnowledgeCache 删过期行；ListKnowledgeCacheStats 按 scope 聚合命中观测（G-08 供数）。TTL 默认 30 分钟（KnowledgeCacheTTLDefault）。
+- **agent/knowledge.go（新建）**：cachedKnowledgeRetrieve 缓存前置（nil 句柄/空查询透传不过缓存；命中敏感 = 删键弃用当 miss——「不出缓存」）；敏感复核 = sensitive_result.go 元信息化标记 + KnowledgeSearchScreen 服务器钩子——「不入缓存」；缓存层错误降级直查不阻断检索。
+- **接入两点**：SearchMemory（scope=memory，键含 scope_type/scope_id 身份——task_hall/chat 互不串）与 strategySearchResult（scope=strategy，键含 task_id+资产签名+阈值——换任务必 miss，绝不把 A 任务的结构匹配给 B 任务）；检索/渲染实现在闭包里原样不动。
+- **写失效落在写入处**：CreateStrategy（新打法落库）、Promote/AutoRetire/Tombstone（curator 知识晋级/淘汰）、记忆 append 三通道写入体 + Supersede + Retire（Amber 晋升/退役通道）——各写点成功后按 scope 失效，仅在实际变更行时触发。
+- **过期清理复用既有调度器**：sweepKnowledgeCache（30min 水位节流，形态同租约回收），不新增常驻进程。
+- 测试：键归一化（大小写/空白/标点抖动同键、scope/topK/过滤条件参与、map 无序稳定）；Put/Get/TTL 过期 miss/按 scope 失效（他 scope 不受累）/purge 只删过期；缓存前置 hit/miss/字节一致/写失效再 miss/敏感不入缓存（次轮真检索）/手工塞敏感缓存被弃且物理删键/钩子路径/透传。agent 49.2s、db 149.4s 全量绿。
+
 ## [0.15.188] - 2026-12-05
 
 ### feat(G-03)：工具 schema 指纹——AugmentTools 收口处指纹比对 + 命中/未命中计数（G-08 供数）
