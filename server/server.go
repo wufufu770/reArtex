@@ -338,6 +338,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// 把树钉住）。幂等：重复启动零开销。失败不阻断启动——判定路径对无记录
 		// fail-closed，最坏是既有 skill 按不可信注入而不是放水。
 		reconcileSkillTrust(m.pg, s.skillDir)
+		// E-08：finding-audit 教义装配——SKILL.template.md 锚点由门规则常量单源
+		// 生成替换，产物 SKILL.md 供加载器读取。失败记错误且不产产物（该 Skill
+		// 不被加载），服务不静默带病；每次启动重装，改门规则教义自动跟随。
+		if err := seedFindingDoctrineSkill(s.skillDir); err != nil {
+			log.Printf("[doctrine] %v", err)
+		}
 		// SoD 链：先绑定运行上下文读法，再装链。
 		//
 		// 为什么必须绑定读法：链铸的凭证与执行器查的凭证都靠四元组里的 agent_key

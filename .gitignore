@@ -84,3 +84,6 @@ veto_eval.egg-info/
 
 # reartex-cve-mcp 本地构建产物（源码入库，二进制不入库）
 /reartex-cve-mcp/reartex-cve-mcp
+
+# E-08：finding-audit 教义装配产物（启动时由模板+门规则常量生成，不提交）
+skills/finding-audit/SKILL.md

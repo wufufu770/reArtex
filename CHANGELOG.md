@@ -5,6 +5,14 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.173] - 2026-12-04
+
+### feat(E-08)：教义装配生成——门规则常量单源生成教义，锚点占位+fail-closed 装配
+
+- **现状裁决（实现前复核）**：skills/ 下的教义 md 与 agent/finding_gate.go 的门规则（E-01，0.15.169）此前各自为政——阈值/词表改动要人肉同步两处，漂移即教义与执行门不一致。卡面的「装配生成」思路被采纳：静态 md 只留锚点占位，启动时由确定性代码从 Go 常量单源生成注入。
+- 实现：agent/doctrine_assembly.go——4 个锚点（质量门要点/权限门要点/命名模板与示例/复测工具分工），段落文案从 MinFindingEvidenceRunes/maxFindingNameRunes 等门常量派生；硬门与软建议（命名）分开装配且软建议明示只告警。装配 fail-closed：缺任一锚点或装配后仍有 `{{装配生成:` 残留 → 报错，绝不静默出半份教义。skills/finding-audit/SKILL.template.md 为锚点占位模板（不含规则字面）；生成的 SKILL.md gitignore（启动产物不提交）。server/doctrine_seed.go 接线在 reconcileSkillTrust 之后：模板缺失→记日志跳过不阻断启动；装配失败→删除旧 SKILL.md 拒绝加载该 Skill（半份教义比没有更危险）。每次启动重装：改门规则常量，教义自动跟随。
+- 测试：agent/doctrine_assembly_test.go（静态模板无规则字面/装配后无锚点残留/产物数字与常量一致/缺锚点与未知锚点残留均失败且报出锚点名）；server/doctrine_seed_test.go（happy path 产出含生成段的 SKILL.md/锚点改坏→报错+旧产物删除/模板缺失→跳过）。
+
 ## [0.15.172] - 2026-12-04
 
 ### feat(E-06)：写回守卫审计闭环——越权锚定拒绝留 writeback_rejected 审计痕（守卫本体 0.15.x 已在，增量是留痕）
