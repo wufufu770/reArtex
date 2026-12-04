@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Autumn-27/artex/renderstore"
 )
 
 // ── Markdown → 块序列 ────────────────────────────────────────────────────────
@@ -224,15 +226,23 @@ func renderDocx(markdown string) ([]byte, error) {
 //
 // 卡面要 pro 版式（封面/目录域/页眉脚/表格/分页/严重度着色），但不另起
 // report/docx.go 平行实现——0.15.29 的 server/docx.go 已是单源写入器，扩展它。
-// word/media/ 图片分区随 F-08 红框标注图落地（卡面明确允许 F-08 未落地时该节
-// 留空注明），本版不产空 media 目录。
+// word/media/ 图片分区随 F-08 落地（docxBuilder.image，按需产出；无图不产空
+// media 目录）。
 
-// docxBuilder 是结构化 DOCX 组装器：封面/TOC 域/页眉脚/表格/分页/严重度着色，
-// 最后 build() 出完整 docx 字节流。页眉脚分区按需产出（不用不产）。
+// docxBuilder 是结构化 DOCX 组装器：封面/TOC 域/页眉脚/表格/分页/严重度着色/
+// 图片嵌帧（F-08），最后 build() 出完整 docx 字节流。页眉脚分区按需产出（不用
+// 不产）；media 图片分区同样按需产出（无图不产 word/media/）。
 type docxBuilder struct {
 	body   strings.Builder
 	header string // 页眉文本；空 = 不产 header1.xml
 	footer bool   // true = footer1.xml 带页码域
+	media  []docxMediaPart
+}
+
+// docxMediaPart 是一张待嵌入图片：分区名 word/media/imageN.png + PNG 字节。
+type docxMediaPart struct {
+	name string
+	data []byte
 }
 
 func newDocxBuilder() *docxBuilder { return &docxBuilder{} }
@@ -303,6 +313,55 @@ func (d *docxBuilder) para(text string) *docxBuilder {
 
 func (d *docxBuilder) code(text string) *docxBuilder {
 	d.body.WriteString(docxParagraph(docxBlock{kind: "code", text: text}))
+	return d
+}
+
+// docxMaxImageWidthPx 页面可用宽（A4 减页边距）≈ 602px @96dpi；超宽等比缩。
+const docxMaxImageWidthPx = 600
+
+// image 嵌一张 PNG：等比缩到页宽内（EMU = px×9525 @96dpi），居中 + 灰色小字图
+// 题。命名空间（wp/a/pic/r）全部就地声明在 drawing 元素上——不依赖根节点，Word
+// /WPS/LibreOffice 兼容。解析不出尺寸的图直接报错（call-site fail-fast，不出
+// 损坏 docx）。
+func (d *docxBuilder) image(png []byte, caption string) *docxBuilder {
+	w, h, err := renderstore.PNGDimensions(png)
+	if err != nil {
+		panic("docxBuilder.image: " + err.Error())
+	}
+	const emuPerPx = 9525
+	cx, cy := int64(w)*emuPerPx, int64(h)*emuPerPx
+	if int64(w) > docxMaxImageWidthPx {
+		cx = int64(docxMaxImageWidthPx) * emuPerPx
+		cy = int64(float64(h) * float64(docxMaxImageWidthPx) / float64(w)) * emuPerPx
+	}
+	n := len(d.media) + 1
+	name := "image" + strconv.Itoa(n) + ".png"
+	rid := "rIdArtexImg" + strconv.Itoa(n)
+	d.media = append(d.media, docxMediaPart{name: "word/media/" + name, data: png})
+	docPrID := n // docPr id 在文档内需唯一；media 序号即够用
+	var sb strings.Builder
+	sb.WriteString(`<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="120"/></w:pPr><w:r><w:drawing>`)
+	sb.WriteString(`<wp:inline distT="0" distB="0" distL="0" distR="0" ` +
+		`xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">`)
+	sb.WriteString(`<wp:extent cx="` + strconv.FormatInt(cx, 10) + `" cy="` + strconv.FormatInt(cy, 10) + `"/>`)
+	sb.WriteString(`<wp:effectExtent l="0" t="0" r="0" b="0"/>`)
+	sb.WriteString(`<wp:docPr id="` + strconv.Itoa(docPrID) + `" name="artex-` + name + `"/>`)
+	sb.WriteString(`<wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr>`)
+	sb.WriteString(`<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">`)
+	sb.WriteString(`<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">`)
+	sb.WriteString(`<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">`)
+	sb.WriteString(`<pic:nvPicPr><pic:cNvPr id="` + strconv.Itoa(docPrID) + `" name="` + name + `"/><pic:cNvPicPr/></pic:nvPicPr>`)
+	sb.WriteString(`<pic:blipFill><a:blip r:embed="` + rid + `"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>`)
+	sb.WriteString(`<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="` + strconv.FormatInt(cx, 10) +
+		`" cy="` + strconv.FormatInt(cy, 10) + `"/></a:xfrm>`)
+	sb.WriteString(`<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>`)
+	sb.WriteString(`</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`)
+	if caption = strings.TrimSpace(caption); caption != "" {
+		sb.WriteString(`<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="120"/></w:pPr>` +
+			`<w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr>` +
+			`<w:t xml:space="preserve">` + docxEscape(caption) + `</w:t></w:r></w:p>`)
+	}
+	d.body.WriteString(sb.String())
 	return d
 }
 
@@ -440,26 +499,42 @@ func (d *docxBuilder) build() ([]byte, error) {
 
 	contentTypes := docxContentTypesXML
 	docRels := docxDocRels
-	type part struct{ name, content string }
-	parts := []part{{"word/document.xml", doc}, {"word/styles.xml", docxStylesXML}}
+	type part struct {
+		name    string
+		content string
+		data    []byte // 非空 = 二进制分区（media 图片），忽略 content
+	}
+	parts := []part{{name: "word/document.xml", content: doc}, {name: "word/styles.xml", content: docxStylesXML}}
 	if d.header != "" {
 		contentTypes = strings.Replace(contentTypes, "</Types>",
 			`<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>`, 1)
 		docRels = strings.Replace(docRels, "</Relationships>",
 			`<Relationship Id="rIdArtexH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>`, 1)
-		parts = append(parts, part{"word/header1.xml", docxHeaderXML(d.header)})
+		parts = append(parts, part{name: "word/header1.xml", content: docxHeaderXML(d.header)})
 	}
 	if d.footer {
 		contentTypes = strings.Replace(contentTypes, "</Types>",
 			`<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>`, 1)
 		docRels = strings.Replace(docRels, "</Relationships>",
 			`<Relationship Id="rIdArtexF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>`, 1)
-		parts = append(parts, part{"word/footer1.xml", docxFooterXML})
+		parts = append(parts, part{name: "word/footer1.xml", content: docxFooterXML})
+	}
+	// media 图片分区（按需，无图不产）：png 扩展名 Default 声明一次 + 每图一条
+	// 关系 + 二进制分区。
+	if len(d.media) > 0 {
+		contentTypes = strings.Replace(contentTypes, "</Types>",
+			`<Default Extension="png" ContentType="image/png"/></Types>`, 1)
+		for i, m := range d.media {
+			base := m.name[strings.LastIndex(m.name, "/")+1:]
+			docRels = strings.Replace(docRels, "</Relationships>",
+				`<Relationship Id="rIdArtexImg`+strconv.Itoa(i+1)+`" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/`+base+`"/></Relationships>`, 1)
+			parts = append(parts, part{name: m.name, data: m.data})
+		}
 	}
 	files := []part{
-		{"[Content_Types].xml", contentTypes},
-		{"_rels/.rels", docxRelsXML},
-		{"word/_rels/document.xml.rels", docRels},
+		{name: "[Content_Types].xml", content: contentTypes},
+		{name: "_rels/.rels", content: docxRelsXML},
+		{name: "word/_rels/document.xml.rels", content: docRels},
 	}
 	files = append(files, parts...)
 
@@ -470,7 +545,11 @@ func (d *docxBuilder) build() ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := w.Write([]byte(f.content)); err != nil {
+		payload := f.data
+		if payload == nil {
+			payload = []byte(f.content)
+		}
+		if _, err := w.Write(payload); err != nil {
 			return nil, err
 		}
 	}

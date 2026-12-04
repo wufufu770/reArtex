@@ -5,8 +5,10 @@ package server
 // 目录域/页眉脚/严重度着色/表格 + 卡面要求的动态内容——复测记录（finding_retests，
 // 三态结论+时间）、流量证据引用（finding_traffic_bindings，只写绑定 id 与角色，
 // 完整正文留在证据链不塞 Word）、修复路线图（严重度→优先级）、证据状态标注
-// （unverified 正文可见警示，fail-visible）。红框标注图（F-08）未落地，图片节
-// 留空（卡面允许）。报告为空时仍 404（0.15.29 契约不变）。
+// （unverified 正文可见警示，fail-visible）。红框标注图随 F-08（0.15.183）落地：
+// render_images 里 kind=annotation 的图全部嵌入「证据标注图」节（字节读失败
+// 跳过该图并记错误行——单图损坏不炸整份报告）。报告为空时仍 404（0.15.29
+// 契约不变）。
 
 import (
 	"context"
@@ -130,6 +132,31 @@ func (s *Server) buildFindingDocx(f *db.DBFinding, now time.Time) ([]byte, error
 			})
 		}
 		b.table([]string{"绑定 ID", "角色", "快照", "说明"}, rows)
+	}
+
+	// 证据标注图（F-08）：红框标注图按入库顺序全量嵌入；单图字节缺失跳过并
+	// 记错误行（fail-visible，不静默丢内容也不炸整份报告）。
+	images, err := s.m.pg.ListRenderImagesForFinding(id, db.RenderImageAnnotation)
+	if err != nil {
+		return nil, err
+	}
+	if len(images) > 0 {
+		b.heading(1, "证据标注图", "")
+		for _, img := range images {
+			png, err := s.renderStore().ReadAll(img.Hash)
+			if err != nil {
+				b.para("⚠ 标注图 #" + strconv.FormatInt(img.ID, 10) + " 字节读取失败（已跳过）：" + err.Error())
+				continue
+			}
+			caption := strings.TrimSpace(img.Summary)
+			if caption == "" {
+				caption = "标注图 #" + strconv.FormatInt(img.ID, 10)
+			}
+			if img.SnapshotID != "" {
+				caption += " · 快照 " + img.SnapshotID
+			}
+			b.image(png, caption)
+		}
 	}
 
 	// 修复路线图：严重度→优先级（单 finding 一行；多 finding 批量导出的合并

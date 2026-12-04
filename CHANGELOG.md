@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.183] - 2026-12-05
+
+### feat(F-08)：红框标注三包打通——annotate 解析 → renderpipeline 出图 → renderstore 存图 → DOCX 嵌图
+
+- **annotate（纯逻辑，零 IO）**：三选一选择器（行号区间 from/to 缺省 to=from / 精确子串全命中 / JSON 点分路径含数组下标）；错误分工按卡面——结构性错（side 非法/选择器缺失冲突/行号越界）= 参数错整体拒绝，真实未命中 = hits=0 不是错、图照出；MaxAnnotations=32 成本门。
+- **renderstore（内容寻址）**：PNG 字节 SHA-256 前缀目录落盘（与 evidence blobs 同构），同图只存一份；入口强制 PNG 合法性（magic+IHDR 尺寸），坏图拒收不留给报告端。
+- **renderpipeline**：Renderer 接口（单测用 fake 不碰浏览器）+ playwright 无头实现（npx playwright screenshot --full-page，零新依赖，Dockerfile 已预装）；HTML 全量转义——报文是证据原文绝不当标记渲染；ErrRendererUnavailable（环境缺）与 ErrRenderFailed（执行事故）分型，超时/失败明确报错，不出空白图假装成功。
+- **db.render_images**：kind CHECK（annotation/attachment_page，F-09 复用同表同通道）+ finding FK 级联；字节归 renderstore、索引归表。
+- **端点**（E-03 来源纪律延伸）：POST /api/exploration/findings/{id}/annotate 只允许标注已绑定快照（绑定表即白名单，未绑定 409），报文从快照读（head 列+OpenBody，body 截 512KB 出图）——请求体不收任何报文文本；GET …/annotations 列表 + GET …/annotations/{image_id} 下载（跨 finding 404 不泄露存在性）；渲染器不可用 503 / 渲染失败 422。线上标注形状扁平（side 缺省继承请求级，一面一图）。
+- **DOCX 嵌图**：docxBuilder.image()——PNG IHDR 尺寸解析、超宽等比缩页宽内（EMU=px×9525 @96dpi）、wp/a/pic 命名空间就地声明、[Content_Types] png Default + rels + 二进制分区三处对齐（0.15.29 纪律）；finding 报告「证据标注图」节全量嵌入，单图字节缺失跳过并记错误行（fail-visible 不炸整份报告）；无图不产 media 目录。
+- 测试：annotate（选择器规则/三模式解析/JSON 走断未命中/转义）；renderstore（幂等/拒坏图/hash 形态）；renderpipeline fake 全流程 + **真实 playwright 出图冒烟 PASS**（本机 chromium 实跑 24s 出合法 PNG，缺环境自动跳过）；db CRUD+级联；docx image 四处对齐/超宽缩放/多图序；server API 全链路（含真实出图→列表→下载→DOCX 嵌图→删除回落）全绿。
+
 ## [0.15.182] - 2026-12-05
 
 ### feat(F-07)：报告中心搜索筛选/归档/Markdown 模板——生成初稿可按模板渲染，失败回退默认拼装
