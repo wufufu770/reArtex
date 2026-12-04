@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.161] - 2026-12-04
+
+### D-14-W2：飞书长连接 / 企业微信入站通道（验签先于解析 + 二词白名单）
+
+- `server/bridge/feishu_ws.go`（新建）：
+  - 飞书通道凭据 `FeishuConfig` 全部来自 env `ARTEX_BRIDGE_FEISHU_*` 或同名 `*_FILE` secret 文件（`_FILE` 优先，人工决策 #4 注入形态）；无凭据 `ErrNoCredentials` 通道禁用；`readSecret` 绝不回显值。
+  - 验签序铁律：`VerifyFeishuToken` 在一切业务解析**之前**；`FeishuDecrypt`（key = md5(encrypt_key)，AES-256-CBC + PKCS7）解密失败即丢弃；`FeishuChallenge` 只处理 `url_verification` 握手回执，不进入 Dispatch。
+  - `ParseFeishuCommand` 只认 `reartex-esc-N` + `approve`/`reject` 二词（大小写敏感精确匹配）；自由文本、中文别名、shell 语句一律不进入 `InboundCommand`。
+- `server/bridge/wecom.go`（新建）：企业微信口径 `msg_signature = sha1(sort(token,timestamp,nonce,encrypt))` 验签先于解密；AES-256-CBC（EncodingAESKey 43 字符 + "=" base64）解密后强制 `receiveid == CorpID`；`ParseWeComCommand` 复用同一二词白名单。
+- 零端口纪律：通道仅含可离线单测的验签/解密/解析面，长连接泵由装配点在凭据就绪后接入；真实连通性不做（无凭据）。
+- `server/bridge/feishu_ws_test.go` / `wecom_test.go`（新建）：6 个离线单测覆盖 token/签名不匹配拒绝（先于解析）、篡改密文丢弃、challenge 提取、ID 绑定、动作白名单（shell 内容与中文别名丢弃）、receiveid 不匹配拒绝、无凭据禁用。
+
 ## [0.15.160] - 2026-12-04
 
 ### D-14-W1：零端口升级桥接骨架 + Dispatch 唯一出口与三条拒绝路径
