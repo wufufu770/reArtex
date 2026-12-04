@@ -1,0 +1,300 @@
+// finding 自动验证队列的访问层（E-05，0.15.175）。
+//
+// 分工纪律：**队列是机械，裁决是人权+独立验证方**——本文件只管进出与租约，
+// 不做任何验证判断。入队点（都是 best-effort，不阻塞 finding 落库）：
+//   - agent report_finding 成功后（EnqueueFindingValidationIfVerifiable：
+//     evidence_status='unverified' 不入队——先补证据；E-03 通过后由
+//     SetFindingEvidenceStatus(verified) 触发补入队）；
+//   - 处置死亡状态（duplicate/ignored/false_positive/fixed/resolved/risk_accepted）
+//     不入队——已裁决的记录不需要自动验证。
+//
+// 租约纪律（与 D-05 意图租约同款独立实现）：取租约即 attempts+1 并置
+// lease_owner/lease_until；worker 崩了租约过期，下次 Lease 由先到者收回；取租约
+// 前先收过期、再判死信（attempts 已达 max 的不再发租约，直接 dead）——无进展的
+// 崩溃循环也计费，不会无限重试。
+//
+// 退避：失败重排 next_run_at = now() + 2^attempts 分钟（封顶 32 分钟）。
+package db
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+var (
+	//go:embed schema_finding_validation_queue.sql
+	findingValidationQueueSchemaSQL string
+	findingValidationQueueReady     sync.Map
+)
+
+// 队列状态（与 db/finding_validation.go 的验证态三值正交——那个回答「结论有没有
+// 被独立复核过」，这个回答「自动验证流水线走到哪了」）。
+const (
+	ValidationQueued = "queued"
+	ValidationLeased = "leased"
+	ValidationDone   = "done"
+	ValidationFailed = "failed"
+	ValidationDead   = "dead"
+)
+
+// EnsureFindingValidationQueueSchema 幂等应用队列 DDL。
+func (d *DB) EnsureFindingValidationQueueSchema() error {
+	if _, ok := findingValidationQueueReady.Load(d.DB); ok {
+		return nil
+	}
+	if _, err := d.Exec(findingValidationQueueSchemaSQL); err != nil {
+		return fmt.Errorf("应用验证队列 schema 失败: %w", err)
+	}
+	findingValidationQueueReady.Store(d.DB, struct{}{})
+	return nil
+}
+
+// QueuedValidation 是队列一行。
+type QueuedValidation struct {
+	ID          int64      `json:"id"`
+	FindingID   int64      `json:"finding_id"`
+	Status      string     `json:"status"`
+	Priority    int        `json:"priority"`
+	Attempts    int        `json:"attempts"`
+	MaxAttempts int        `json:"max_attempts"`
+	LeaseOwner  string     `json:"lease_owner"`
+	LeaseUntil  *time.Time `json:"lease_until,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	NextRunAt   time.Time  `json:"next_run_at"`
+	RetestID    int64      `json:"retest_id"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+const valqCols = `id, finding_id, status, priority, attempts, max_attempts, lease_owner,
+ lease_until, last_error, next_run_at, retest_id, created_at, updated_at`
+
+func scanValq(scanner interface{ Scan(...any) error }) (*QueuedValidation, error) {
+	var v QueuedValidation
+	if err := scanner.Scan(&v.ID, &v.FindingID, &v.Status, &v.Priority, &v.Attempts,
+		&v.MaxAttempts, &v.LeaseOwner, &v.LeaseUntil, &v.LastError, &v.NextRunAt,
+		&v.RetestID, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &v, nil
+}
+
+// EnqueueFindingValidation 入队（重复入队 no-op：在途唯一索引兜底）。失败记
+// validation_enqueue_failed 审计（卡面：入队失败不阻塞 finding 落库，但必须留痕）。
+func (d *DB) EnqueueFindingValidation(ctx context.Context, findingID int64, priority int) error {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return err
+	}
+	_, err := d.ExecContext(ctx, `INSERT INTO finding_validation_queue(finding_id, priority)
+VALUES ($1, $2) ON CONFLICT DO NOTHING`, findingID, priority)
+	if err != nil {
+		err = fmt.Errorf("finding %d 入队失败: %w", findingID, err)
+		if payload, jerr := json.Marshal(map[string]any{"finding_id": findingID, "error": err.Error()}); jerr == nil {
+			_, _ = d.AppendAuditEvent(AuditEvent{
+				Actor: "platform", ToolName: "finding_validation_queue",
+				Action: "validation_enqueue_failed", Reason: err.Error(),
+				Payload: payload, Source: "platform",
+			})
+		}
+		return err
+	}
+	return nil
+}
+
+// validationEligibleStatuses 允许自动验证的处置状态：还没被人工裁决死亡的记录。
+func validationEligible(status, evidenceStatus string) bool {
+	switch status {
+	case FindingPending, FindingInProgress:
+	default:
+		return false
+	}
+	return evidenceStatus != "unverified" // 先补证据，E-03 通过后由状态变更触发入队
+}
+
+// EnqueueFindingValidationIfVerifiable 按门控入队：finding 不存在/不在待验证状态/
+// 证据未验证 → 静默跳过（nil，正常流）；入队原语失败由原语自身记审计。
+// 调用方一律 best-effort（finding 已落库，队列是异步增强）。
+func (d *DB) EnqueueFindingValidationIfVerifiable(ctx context.Context, findingID int64) error {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return err
+	}
+	var status, evStatus, severity string
+	err := d.QueryRowContext(ctx, `SELECT status, COALESCE(evidence_status, 'na'),
+ COALESCE(severity, '') FROM findings WHERE id=$1`, findingID).Scan(&status, &evStatus, &severity)
+	if err != nil {
+		return fmt.Errorf("finding %d 读取入队门控失败: %w", findingID, err)
+	}
+	if !validationEligible(status, evStatus) {
+		return nil
+	}
+	return d.EnqueueFindingValidation(ctx, findingID, FindingValidationPriority(severity))
+}
+
+// FindingValidationPriority 严重度→队列优先级：critical 3 / high 2 / medium 1 / 其余 0。
+func FindingValidationPriority(severity string) int {
+	switch severity {
+	case "critical":
+		return 3
+	case "high":
+		return 2
+	case "medium":
+		return 1
+	}
+	return 0
+}
+
+// LeaseDueValidations 收过期租约 → 判死信 → 发新租约（FOR UPDATE SKIP LOCKED，
+// 多实例安全：先到先得，撞锁的行跳过留给下轮）。
+func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, lease time.Duration) ([]*QueuedValidation, error) {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	// 1) 崩了租约过期即回 queued（回队列不清 attempts——无进展的重试也计费）。
+	if _, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+ SET status='queued', lease_owner='', lease_until=NULL, updated_at=now()
+ WHERE status='leased' AND lease_until < now()`); err != nil {
+		return nil, fmt.Errorf("收回过期租约失败: %w", err)
+	}
+	// 2) 重试预算耗尽 → 死信（人工处理，卡面验收）。
+	if _, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+ SET status='dead', lease_owner='', lease_until=NULL, updated_at=now()
+ WHERE status='queued' AND attempts >= max_attempts`); err != nil {
+		return nil, fmt.Errorf("死信判定失败: %w", err)
+	}
+	// 3) 发租约：到期的 queued 行按优先级/先进先出，SKIP LOCKED 防多实例抢同行。
+	rows, err := d.QueryContext(ctx, `UPDATE finding_validation_queue q
+ SET status='leased', lease_owner=$1, lease_until=now()+make_interval(secs=>$2),
+     attempts=attempts+1, updated_at=now()
+ WHERE q.id IN (
+   SELECT id FROM finding_validation_queue
+   WHERE status='queued' AND next_run_at <= now()
+   ORDER BY priority DESC, created_at ASC
+   LIMIT $3
+   FOR UPDATE SKIP LOCKED)
+ RETURNING `+valqCols, owner, lease.Seconds(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("取验证租约失败: %w", err)
+	}
+	defer rows.Close()
+	out := []*QueuedValidation{}
+	for rows.Next() {
+		v, err := scanValq(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// RenewValidationLeases 续租本实例名下全部 leased 行（retester 会话是异步的，
+// 队列行要在等待期间保活；崩溃后自然过期回队）。
+func (d *DB) RenewValidationLeases(ctx context.Context, owner string, lease time.Duration) error {
+	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+ SET lease_until=now()+make_interval(secs=>$2), updated_at=now()
+ WHERE status='leased' AND lease_owner=$1`, owner, lease.Seconds())
+	return err
+}
+
+// FinishValidation 收尾：ok → done；失败且还有重试预算 → queued+退避；
+// 预算耗尽 → dead（死信，人工处理）。last_error 永远落最新原因。
+func (d *DB) FinishValidation(ctx context.Context, id int64, ok bool, errMsg string) error {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return err
+	}
+	if ok {
+		_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+ SET status='done', lease_owner='', lease_until=NULL, last_error='', updated_at=now()
+ WHERE id=$1`, id)
+		if err != nil {
+			return fmt.Errorf("验证收尾失败: %w", err)
+		}
+		return nil
+	}
+	if len(errMsg) > 2000 {
+		errMsg = errMsg[:2000]
+	}
+	// 退避 2^attempts 分钟封顶 32（attempts 在取租约时已 +1，首次失败 attempts=1 → 2 分钟）。
+	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+ SET status=CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+     lease_owner='', lease_until=NULL, last_error=$2,
+     next_run_at=now()+make_interval(mins=>LEAST(power(2, attempts)::int, 32)),
+     updated_at=now()
+ WHERE id=$1`, id, errMsg)
+	if err != nil {
+		return fmt.Errorf("验证失败收尾失败: %w", err)
+	}
+	return nil
+}
+
+// SetValidationRetest 记 spawn 的 retester 会话句柄（崩溃重租后靠它重新挂会话）。
+func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64) error {
+	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue SET retest_id=$2, updated_at=now()
+ WHERE id=$1 AND status='leased'`, id, retestID)
+	return err
+}
+
+// FailValidationConflict 两路结论冲突的终态：failed 待人工（与可重试的退避失败
+// 不同源——结论冲突重试无意义，重复跑 oracle/会话只会得到同一个矛盾）。
+func (d *DB) FailValidationConflict(ctx context.Context, id int64, reason string) error {
+	if len(reason) > 2000 {
+		reason = reason[:2000]
+	}
+	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+ SET status='failed', lease_owner='', lease_until=NULL, last_error=$2, updated_at=now()
+ WHERE id=$1`, id, reason)
+	return err
+}
+
+// ListValidationQueue 队列读面（最新在前）。
+func (d *DB) ListValidationQueue(ctx context.Context, limit int) ([]*QueuedValidation, error) {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+valqCols+` FROM finding_validation_queue ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("读验证队列失败: %w", err)
+	}
+	defer rows.Close()
+	out := []*QueuedValidation{}
+	for rows.Next() {
+		v, err := scanValq(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// LatestValidationForFinding 一条 finding 的最新队列行（无行=nil，前端「验证状态」
+// 列与执行器的崩溃恢复共用）。
+func (d *DB) LatestValidationForFinding(ctx context.Context, findingID int64) (*QueuedValidation, error) {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return nil, err
+	}
+	return scanValq(d.QueryRowContext(ctx, `SELECT `+valqCols+` FROM finding_validation_queue
+ WHERE finding_id=$1 ORDER BY id DESC LIMIT 1`, findingID))
+}
+
+// EnqueueFindingValidationIfVerifiable（ExplorationStore 视角）把本探索刚落库的
+// finding 送进自动验证队列——agent 的 report_finding 在 Record 成功后调用
+// （E-05 入队点 1；入队点 2 是 SetFindingEvidenceStatus(verified) 的自动钩子）。
+func (s *ExplorationStore) EnqueueFindingValidationIfVerifiable(ctx context.Context, findingID int64) error {
+	return s.db.EnqueueFindingValidationIfVerifiable(ctx, findingID)
+}

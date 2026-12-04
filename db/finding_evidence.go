@@ -54,11 +54,19 @@ ORDER BY id DESC LIMIT $2`, explorationID, limit)
 // SetFindingEvidenceStatus 重验回写 evidence_status 并镜像进节点 payload
 // （setFindingCol，col 是受信常量）。合法值 = 0.15.35 三态；非法值拒绝——
 // 静默写入未知状态会让 fail-closed 判定失去对照面。
+//
+// E-05 入队钩子：补证据转 verified 的瞬间自动补入队（卡面「E-03 验证通过后由
+// 状态变更触发入队」）。best-effort：入队失败不影响状态回写（finding 已存在，
+// 队列是异步增强），失败留 validation_enqueue_failed 审计（在入队函数内）。
 func (d *DB) SetFindingEvidenceStatus(id int64, status string) (int64, error) {
 	switch status {
 	case "verified", "unverified", "na":
 	default:
 		return 0, fmt.Errorf("evidence_status 只能是 verified/unverified/na，收到 %q", status)
 	}
-	return d.setFindingCol(id, "evidence_status", "evidence_status", status)
+	n, err := d.setFindingCol(id, "evidence_status", "evidence_status", status)
+	if err == nil && status == FindingEvidenceStatusVerified {
+		_ = d.EnqueueFindingValidationIfVerifiable(context.Background(), id)
+	}
+	return n, err
 }

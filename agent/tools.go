@@ -1981,6 +1981,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			t.notify()
 		}
 		t.writes.Findings++
+		// E-05：过门 finding 自动进验证队列（best-effort：finding 已落库，队列是
+		// 异步增强；unverified 的不入队，补证据转 verified 由状态变更触发补入队）。
+		_ = t.ts.EnqueueFindingValidationIfVerifiable(ctx, recorded.FindingID)
 		// Keep the first line's node-ID contract for existing reporter triggers.
 		for i := range recorded.Traffic.Bindings {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""

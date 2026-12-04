@@ -5,6 +5,15 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.175] - 2026-12-05
+
+### feat(E-05)：自动验证队列——过门 finding 自动进队，租约/退避/死信+两路共识回写（0.15.35 验证态原语与 E-02 oracle 的调度层）
+
+- **现状裁决（实现前复核）**：验证面原语已齐但没人调度——db.ValidateFinding（验证态三值+SoD 验证者≠提出者）、agent.ApplyRetestVerdict（E-01 复测结论回写）、agent.RunFindingOracle（E-02 三探针）、CreateFindingRetest（在途幂等：已有 pending/running 会话直接返回 created=false——卡面「不重复建会话」的天然实现）。缺的是把它们串起来的队列与执行器。
+- 实现（拆两个子任务，队列机制与执行器同一版本落地）：①db/finding_validation_queue.go——EnqueueFindingValidation（ON CONFLICT DO NOTHING 重复入队 no-op）+ EnqueueFindingValidationIfVerifiable（门控：unverified/死亡处置状态不入队）+ LeaseDueValidations（收过期租约→死信判定→FOR UPDATE SKIP LOCKED 发租约，attempts 取租约时 +1——无进展的崩溃循环也计费）+ RenewValidationLeases（会话异步等待期间保活）+ FinishValidation（ok→done；失败退避 2^attempts 分钟封顶 32；预算耗尽→dead 死信）+ FailValidationConflict（冲突终态 failed，重试无意义不入退避链）+ 入队失败 validation_enqueue_failed 审计。**形态修正留档**：卡面 UNIQUE(finding_id,status) 会阻塞同一 finding 的再次验证（历史 done 行撞唯一）→ 改部分唯一索引只锁在途态（queued/leased），done/dead/failed 保留台账史；retest_id 增列为会话挂靠句柄（卡面骨架没有，崩溃重租后靠它重新挂上异步会话）。②入队点两处：agent report_finding 成功后（best-effort 不阻塞落库）+ SetFindingEvidenceStatus(verified) 自动补入队（卡面「E-03 通过后由状态变更触发」）。③server/finding_validation_queue.go——validationWorker（10s 轮询，hostname:pid 租约，启动 goroutine）：证据门（unverified 退回等补证据）→ E-02 oracle（复用 retester 任务守卫客户端；台账只落已知 kind，无 run=不参与共识）→ retester 会话（复用 CreateFindingRetest/runConversation/findindingRetestBaseline，在途直接挂靠）→ 停租约等会话 → 完结后两路共识矩阵（validationConsensus 纯函数）→ ApplyRetestVerdict 回写。共识裁决：reproduced+unsupported→confirmed（oracle 无探针不参与共识，否则非三类永不能自动确认）；冲突（reproduced+fail/fixed+pass/inconclusive+pass）→ failed 转人工；inconclusive+(fail|无) → 双否不动（fail-conservative，与 E-01 inconclusive 零操作同款）；人工优先——回写前再查处置状态，重放永不覆盖人工裁决。④队列读面 GET /api/exploration/findings/validation-queue（发现列表列属 F 面，先独立端点不挤列表契约）；手动复测面零变更（经 CreateFindingRetest 在途幂等共享同一验证运行）。
+- **风险与遗留**：端到端（3 条 finding 全自动 confirmed）需配置好的 retester agent+模型才能观测——执行器以共识矩阵单测（9 态全矩阵）+队列机制单测（门控/租约/退避/死信/审计）验证，落库链路与现有复测面共用；队列在无 retester 配置时按退避循环等待，不误判不降级。
+- 测试：db/finding_validation_queue_test.go（门控三态/重复入队 no-op/租约与多实例隔离/崩溃收回重租/退避 future/死信/成功 done/入队失败审计）+ server/finding_validation_queue_test.go（共识矩阵 9 态+URL 参数抽取）。
+
 ## [0.15.174] - 2026-12-04
 
 ### feat(E-04)：finding 去重的人工合并原语——0.15.35「自动标记不自动合并」补执行面（守卫 fail-closed+审计）

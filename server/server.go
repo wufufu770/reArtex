@@ -233,6 +233,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 不许在额度死态下被收尾成「已完成」）。走人工暂停同一条控制链。
 	s.engine.OnLLMQuotaExhausted = s.autoPauseTaskOnLLMQuota
 	go s.RunSupervisionLoop(s.ctx)
+	// E-05：自动验证队列执行器（带租约的轮询；D-06 事件驱动落地后可改 Notify 唤醒）。
+	go s.runValidationWorker()
 	s.engine.AuditSummary = s.emitAuditSummary
 	s.loadTaskSessionBindings()
 	log.Printf("[boot] loadTaskSessionBindings ok")
@@ -1215,6 +1217,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/dedup-candidates", s.findingDedupCandidates)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/merge", s.getFindingMerge)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/merge", s.mergeFinding)
+	// E-05：自动验证队列读面（发现列表列属 F 面，先给独立读端点）。
+	mux.HandleFunc("GET /api/exploration/findings/validation-queue", s.validationQueueList)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/report.docx", s.findingReportDocx)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
