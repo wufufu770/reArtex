@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -234,7 +235,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.OnLLMQuotaExhausted = s.autoPauseTaskOnLLMQuota
 	go s.RunSupervisionLoop(s.ctx)
 	// E-05：自动验证队列执行器（带租约的轮询；D-06 事件驱动落地后可改 Notify 唤醒）。
-	go s.runValidationWorker()
+	// go test 下不启动：一次测试进程里多个 New() 各拉一个 worker，对着共享测试库
+	// 轮询/开会话（测试库里 retester 种子是启用态），与测试断言互相踩。执行器逻辑
+	// 的可测面在 db 层（队列机制）与纯函数（共识矩阵），不经 goroutine。
+	if !testing.Testing() {
+		go s.runValidationWorker()
+	}
 	s.engine.AuditSummary = s.emitAuditSummary
 	s.loadTaskSessionBindings()
 	log.Printf("[boot] loadTaskSessionBindings ok")
