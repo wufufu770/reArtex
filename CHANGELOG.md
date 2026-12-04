@@ -5,6 +5,19 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.194] - 2026-12-05
+
+### feat(G-09)：worker 情境瘦身（全量态势改按需拉取 + meter）+ 未测资产聚类排序（planner Top-N）+ http_probe 批量存活检测
+
+- **现状核对**：①worker 启动消息整包下发 renderWorkerGraphOverview（graphOverviewData 每轮 10+ 次查询）——瘦身的落点；②无聚类逻辑（list_untested_assets 平铺分页）；③无名为 http_probe 的 agent 工具——唯一的探活是 enrich.Engine.ProbeSite（引擎侧异步补全，非 agent 工具）→ 按卡面核实结论新建批量工具，不改编名现有工具。
+- **agent/worker_context.go（新建）**：WorkerRoundContext 四块最小情境——意图目标（payload text/goal 截 500 字）/ 同簇相关资产摘要 Top-10（意图锚定资产的 assetClusterKey 同簇伴随，锚定资产本身不重复；「同簇」是联想面不是操作授权，操作边界仍由范围闸把守）/ 近期发现 Top-3（ListByKindVisible 同概览口径）/ 上一轮结论（latestHandoffSummary P3 继任并入不丢）。各块独立降级（读失败只瘦掉该块）。renderWorkerSlimContext 逐字保留原「发散是好事/写进 fact 交规划者」纪律段。
+- **瘦身穿线（worker.go）**：execute 启动装配处全量态势块替换为瘦身上下文；graphOverviewData 不再在启动路径调用（为算「省了多少」跑一遍全量查询=把要省的成本原样花掉）；瘦身体量记 meter context-slim（token 下降对照基线=0.15.193 及以前的历史 llm_usage.input_tokens）。
+- **按需拉取（tools.go/tools_insert.go）**：graph_overview 进 worker 工具面，每次拉取记 meter context-pull:graph_overview（带 bytes 体量，供「瘦身是否把成本转嫁成工具调用」审计）；工具绑定钉住测试同步更新（graph_overview 绑定 +worker，G-09 刻意变更）。
+- **agent/assetcluster.go（新建）**：确定性聚类零 LLM——键=技术栈指纹（排序小写并集，空栈 "(unknown)" 不猜栈）+ 端点/路径词干（URL 首段/域名首标签/IP /24，尾缀版本号数字折叠，E-04 同思路，不引入 SimHash）；簇内按可达性×价值打分降序（URL 1.0>域名 0.6>IP 0.5，探明状态码+0.2、认证面+0.3、栈密度加分）；簇优先级=均分×√数量（质量×规模平衡）；planner 每轮态势只进 Top-N 簇（settings planner_cluster_topn 可配默认 5，坏值回落），其余簇不进提示词。数据源=list_untested_assets 同款 backlog 查询（上限 500）+ GetByIDsInScope 全行（CoverageAsset 摘要行没有技术栈）。
+- **agent/http_probe.go（新建，G-09 起注册进 worker 工具面）**：批量存活检测一次调用返回结构化存活表 {total,batches,results:[{asset_id,url,host,alive,status,latency_ms,error}]}。出网治理四段：①任务身份 RunInfoFrom.TaskID<=0 整批拒绝（A-01 fail-closed）；②任务范围=平台唯一判定入口 TrafficScopeHosts（与 traffic/egress.go DBEgressScope 同源），判定失败整批拒绝，**逐项目标拨号前显式预检**（netguard.Transport 拨号路径只跑字面段规则，AllowHostFunc 不在拨号路径上——范围校验必须在工具代码显式做，这是本次实现的实锚点）；③netguard.AgentEgress 拨号守卫（黑面/环回/私网字面规则+解析一次按 IP 建连挡 DNS 重绑定）+不跨主机重定向，与 server/customtool.go 直连模式同一套接线；④每目标 5s 超时+批内有界并发 8。上限 50/次超限同调用内自动分批；单项目标失败只记该项 error；任何 HTTP 响应（含 4xx/5xx）都算存活；结果不进 G-05 白名单（实时状态非确定性结果，天然不缓存）。探测正文丢弃不喂模型。
+- 测试：TestAssetCluster*（100 资产 5 栈≤5 簇且同簇栈一致、Top-N 截断且其余簇不进提示词、确定性、词干归一化、簇内价值序、√数量规模平衡）；TestWorkerRoundContext*（四块装配与 Top-10/Top-3 截断、锚定资产不重复、逐块降级、e2e 启动消息是瘦身影且全量态势块不再整包出现+context-slim meter、graph_overview 拉取 meter 带 bytes）；TestHTTPProbe*（50 目标 1 超时 1 无效不影响其余 48 项、55 目标自动分 2 批、无任务身份整批拒、范围外逐项拒不影响同批范围内目标）；TestPlannerClusterBlockSettingsKey（settings 配 2→Top-2，坏值回落）。agent 包全量回归绿。
+- 夹具修正留档：本仓库 assets_type_check 白名单无 'site' 类型——URL 载体是 type='service'（service_type='http'）；finding 节点合法状态是 pending/confirmed/dismissed 不是 open。
+
 ## [0.15.193] - 2026-12-05
 
 ### feat(G-08)：优化顾问——5 条确定性规则（零 LLM）+ token_advisor_reports 表 + 每周作业 + operator 状态流转

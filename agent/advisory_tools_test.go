@@ -105,7 +105,7 @@ func TestAdvisoryAgentsCannotWriteSharedGraph(t *testing.T) {
 // 尾部追加了自己，既有 agent 的条目一个没动。
 func TestExistingAgentToolBindingsUnchanged(t *testing.T) {
 	want := map[string][]string{
-		"graph_overview":           {"mainagent", "planner", "creative"},
+		"graph_overview":           {"mainagent", "planner", "worker", "creative"}, // G-09：worker 情境瘦身——全量态势改按需拉取，graph_overview 进 worker 工具面
 		"list_findings":            {"mainagent", "planner", "worker", "pentest", "recon", "verifier", "redteam"},
 		"list_facts":               {"mainagent", "planner"},
 		"node_detail":              {"mainagent", "planner", "worker"},

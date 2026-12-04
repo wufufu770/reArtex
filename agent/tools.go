@@ -403,8 +403,28 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 	return t.readExpTool("graph_overview",
 		"(探索链路图)探索态势蒸馏摘要：资产计数、无接口的站点、frontier、发现、hints(人类/主 agent 的战略提示，生成意图时须纳入)。规划时先调它。",
 		obj(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
-			return jsonResult(t.graphOverviewData())
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			// G-09 情境瘦身的按需拉取观测：全量态势不再随 worker 启动消息整包下发
+			//（瘦身后 worker 要全局态势必须显式调本工具）——每次拉取记一条 meter
+			//（G-01 可观测），带拉取者与数据体量，供「瘦身是否把 token 成本转嫁成
+			// 了工具调用」审计。meter 失败不拦读取（观测层不是职责层）。
+			data := t.graphOverviewData()
+			if ri := RunInfoFrom(ctx); ri.TaskID > 0 && t.ts != nil {
+				if b, err := json.Marshal(data); err == nil {
+					meta, _ := json.Marshal(map[string]any{
+						"bytes":  len(b),
+						"task":   ri.TaskID,
+						"intent": ri.IntentID,
+					})
+					_, _ = t.ts.AppendActivity(db.Activity{
+						Worker:   t.worker,
+						Kind:     "meter",
+						Summary:  "context-pull:graph_overview",
+						Metadata: meta,
+					})
+				}
+			}
+			return jsonResult(data)
 		})
 }
 

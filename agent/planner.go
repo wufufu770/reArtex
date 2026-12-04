@@ -690,6 +690,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 用 sysBody（含 constraintBlock，完整口径）。
 	scanData := tsx.graphOverviewData()
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(scanData)
+	// G-09 未测资产聚类排序：planner 每轮只看 Top-N 簇（settings
+	// planner_cluster_topn 可配，默认 5），其余簇不进提示词——派发不再
+	// 「先扫一遍全量资产」。聚类确定性零 LLM；块失败只瘦掉本块（态势增强层）。
+	if block := tsx.plannerClusterBlock(taskID); block != "" {
+		situational += "\n" + block
+	}
 	// 策略摘要：只注入摘要，不注入正文（反模式 8）。
 	situational += p.strategyContextBlock(taskID)
 	// 业务建模摘要段 + 偏锋判据段（合并施工 G-19）：偏锋任务（edge_mode=true）

@@ -525,11 +525,27 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	// P3 继任注入（方案 v3.1 §7.4）：本图最新一条 handoff 事实的摘要随启动消息下发
-	// —— 跨模型/跨厂商接管不丢上下文。正文按不可信数据围栏处理（读图即消费不可信输入）。
-	if h := tsx.latestHandoffSummary(); h != "" {
-		overview += "\n\n" + h
+	// G-09 情境瘦身：启动消息不再整包下发全量态势（graphOverviewData 每轮 10+ 次
+	// 查询，且 worker 常态用不到几成——深度分析原文），改为「本轮最小情境」：
+	// 意图目标 / 同簇相关资产摘要 Top-10 / 近期发现 Top-3 / 上一轮结论（handoff
+	// P3 继任并入，不丢）。全量图谱降级为按需工具拉取（graph_overview 进 worker
+	// 工具面，每次拉取记 meter context-pull:graph_overview——G-01 可观测）。
+	// 刻意不在启动路径调 graphOverviewData：为算「省了多少」而跑一遍全量查询，
+	// 等于把要省的成本原样花掉。基线对照用瘦身前的历史 llm_usage.input_tokens
+	//（0.15.193 及以前）对比本版；本次启动块体量记 meter context-slim 留档。
+	rc := BuildWorkerRoundContext(tsx, as, taskID, intent)
+	overview := renderWorkerSlimContext(rc)
+	if ri := RunInfoFrom(ctx); ri.TaskID > 0 && ts != nil {
+		if meta, err := json.Marshal(map[string]any{
+			"slim_bytes": len(overview),
+		}); err == nil {
+			_, _ = ts.AppendActivity(db.Activity{
+				Worker:   name,
+				Kind:     "meter",
+				Summary:  "context-slim",
+				Metadata: meta,
+			})
+		}
 	}
 	sysBody, sysDynamic := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	if w.wantConstraints() {

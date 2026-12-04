@@ -815,6 +815,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// message_group（设计 §1 Tier 2 ④）：向本任务绑定的任务大厅群信箱投递消息
 		// （进展汇报/请求决策，可定向）。Tier2 结构化写；出口过消毒链；准入在存储层。
 		t.messageGroupTool(),
+		// G-09 情境瘦身：全量态势不再随启动消息整包下发 ⇒ graph_overview 进 worker
+		// 工具面（按需拉取，拉取记 meter）；http_probe 批量存活检测（50/批，逐项
+		// 隔离，出网走任务范围三段判据）。
+		t.graphOverview(), t.httpProbeTool(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
