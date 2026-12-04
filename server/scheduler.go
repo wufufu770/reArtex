@@ -156,6 +156,7 @@ func (sc *Scheduler) step() {
 	sc.sweepStaleReviews()
 	sc.sweepExpiredLeases()                                    // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
 	sc.sweepKnowledgeCache()                                   // G-04（0.15.189）：知识缓存过期行清理（30min 节流，复用本调度器）
+	sc.sweepTokenBudgets()                                     // G-06（0.15.191）：token 预算超线告警（1h 节流，度量层只告警不拦截）
 	sc.runHealthProbes()                                       // D-09-W2（0.15.140）：四类健康探针（60s 节流，见 healthcheck.go）
 	sc.s.exceptionCenter().SweepTimeouts(context.Background()) // D-12-W2（0.15.151）：异常超时默认处置 + 近似预算触发（60s 内部水位，见 exception_center.go）
 	sc.sweepRSITriggers()                                      // D-15-W1（0.15.164）：RSI 失败聚类触发器（30min 水位，只产提案不自动改文件，见 rsi_trigger.go）
@@ -284,6 +285,128 @@ func (sc *Scheduler) sweepKnowledgeCache() {
 	if n > 0 {
 		log.Printf("[knowledge-cache] 清理过期缓存行 %d 条", n)
 	}
+}
+
+// ── G-06（0.15.191）token 预算超线告警 ─────────────────────────────────
+// 度量层只告警不拦截（拦截是 H-05 的事）：每小时跑一次归因作业（复用本调度器
+// 的水位节流，不新增常驻进程），预算使用率 ≥warn_ratio 记 warn 告警、≥100% 记
+// critical 严重告警——两档都落审计链（AppendAuditEvent，operator 在审计页可见）
+// + 服务器日志。升级水位（sched 状态键）保证同一预算同档只报一次：warn 已报过
+// 不再重复报，warn→critical 升档才再报；回落 ok 清水位。评估范围：
+//  1. 所有任务级预算行逐行评估；
+//  2. 存在全局默认行时，扫「自上次 sweep 以来有用量」且无任务级行的任务，
+//     按全局兜底逐任务评估——只配全局默认的任务也能被覆盖到。
+//
+// 全局行自身不单独评估（它没有自己的用量；兜底默认值语义见 db/token_budget.go）。
+// 水位键按（预算来源 + 任务 + 口径）区分：全局兜底下不同任务档位互不覆盖。
+const (
+	schedKeyTokenBudgetSweep = "token_budget_sweep_last" // unix sec：节流水位
+	tokenBudgetSweepInterval = time.Hour                 // 卡面：每小时一次
+)
+
+// budgetAlertStateKey 是单预算的升级水位键（值 = 上次已告警档位）。
+func budgetAlertStateKey(source, taskID, period string) string {
+	return "budget_alert_" + source + "_" + taskID + "_" + period
+}
+
+func (sc *Scheduler) sweepTokenBudgets() {
+	if sc.pg == nil {
+		return
+	}
+	last, _ := strconv.ParseInt(sc.mustState(schedKeyTokenBudgetSweep), 10, 64)
+	now := sc.now().Unix()
+	if now-last < int64(tokenBudgetSweepInterval/time.Second) {
+		return
+	}
+	_ = sc.pg.SetSchedState(schedKeyTokenBudgetSweep, strconv.FormatInt(now, 10))
+	budgets, err := sc.pg.TokenBudgets()
+	if err != nil {
+		log.Printf("[budget] 预算配置读取失败（下轮重试）: %v", err)
+		return
+	}
+	hasGlobal := false
+	ownRows := map[string]bool{}
+	for _, b := range budgets {
+		if b.Scope == db.BudgetScopeGlobal {
+			hasGlobal = true
+			continue // 全局行走下面的兜底评估路径
+		}
+		ownRows[b.TaskID] = true
+		usage, err := sc.pg.EvaluateTokenBudgetRow(b)
+		if err != nil {
+			log.Printf("[budget] task %s 预算评估失败: %v", b.TaskID, err)
+			continue
+		}
+		sc.recordBudgetAlert(usage, budgetAlertStateKey("task", b.TaskID, b.Period))
+	}
+	if !hasGlobal {
+		return
+	}
+	// 全局兜底：上次 sweep 以来有用量、且无任务级行的任务。
+	since := time.Unix(last, 0)
+	if last == 0 {
+		since = sc.now().Add(-tokenBudgetSweepInterval) // 首跑只看最近一小时，不回扫全史
+	}
+	rows, err := sc.pg.Query(`
+SELECT DISTINCT task_id FROM llm_usage
+WHERE COALESCE(task_id,'') <> '' AND ts >= $1`, since)
+	if err != nil {
+		log.Printf("[budget] 活跃任务扫描失败（下轮重试）: %v", err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var taskID string
+		if err := rows.Scan(&taskID); err != nil {
+			continue
+		}
+		if ownRows[taskID] {
+			continue // 任务有自己的行 → 上面逐行评估已覆盖
+		}
+		usage, err := sc.pg.EvaluateTokenBudget(taskID) // 全局兜底解析 + 任务用量评估
+		if err != nil {
+			log.Printf("[budget] task %s 兜底评估失败: %v", taskID, err)
+			continue
+		}
+		if usage == nil {
+			continue
+		}
+		sc.recordBudgetAlert(usage, budgetAlertStateKey("global_default", taskID, usage.Period))
+	}
+}
+
+// recordBudgetAlert 按升级水位发告警（同档只报一次，warn→critical 升档再报，
+// 回落 ok 清水位）。告警 = 审计链事件 + 日志。
+func (sc *Scheduler) recordBudgetAlert(usage *db.TokenBudgetUsage, alertKey string) {
+	prev := sc.mustState(alertKey)
+	if usage.Level == db.BudgetLevelOK {
+		if prev != "" {
+			_ = sc.pg.SetSchedState(alertKey, "") // 回落清水位
+		}
+		return
+	}
+	if prev == usage.Level {
+		return // 同档只报一次
+	}
+	_ = sc.pg.SetSchedState(alertKey, usage.Level)
+	target := usage.TaskID
+	if target == "" {
+		target = "(全局默认)"
+	}
+	reason := fmt.Sprintf("预算告警[%s] 任务 %s %s 口径 token 用量 %d（%.0f%%）、成本 %.4f CNY（%.0f%%）",
+		usage.Level, target, usage.Period, usage.TokensUsed, usage.TokenRatio*100,
+		usage.CostUsedCNY, usage.CostRatio*100)
+	payload, _ := json.Marshal(usage)
+	if _, err := sc.pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "scheduler", ToolName: "token-budget",
+		Action:  "budget." + usage.Level, // budget.warn / budget.critical
+		Reason:  reason,
+		Payload: payload,
+		Source:  "token-budget",
+	}); err != nil {
+		log.Printf("[budget] 告警落审计链失败: %v", err)
+	}
+	log.Printf("[budget] %s", reason)
 }
 
 // sweepStaleReviews 每小时跑一次：把挂起超 24h 的 needs_review 项自动结案为

@@ -1295,6 +1295,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/stats", s.llmStats)
 	mux.HandleFunc("GET /api/metrics/loop", s.loopMetrics)
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
+	// G-06 Token 预算管理面（0.15.191）：写路径只挂这里，不注册为 agent 工具。
+	mux.HandleFunc("GET /api/llm/budgets", s.pgListTokenBudgets)
+	mux.HandleFunc("POST /api/llm/budgets", s.pgSetTokenBudget)
+	mux.HandleFunc("DELETE /api/llm/budgets", s.pgDeleteTokenBudget)
+	mux.HandleFunc("GET /api/llm/attribution", s.pgTaskAttribution)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组

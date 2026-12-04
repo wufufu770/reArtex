@@ -142,10 +142,13 @@ func (d *DB) RunMetricsSnapshot(taskID int64) (*RunMetricsSnapshot, error) {
 	// exploration id（meter 事件与 blocked 计数都挂探索图）。
 	_ = d.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&snap.ExplorationID)
 
-	// 1) tokens by lane（llm_usage.task_id 是 TEXT）。
+	// 1) tokens by lane（llm_usage.task_id 是 TEXT）。models 列必须走 to_jsonb：
+	// pgx stdlib 对裸 text[] 返回的是 PG 数组字面量（"{a,b}"）而非 JSON，
+	// Go 侧 json.Unmarshal 会静默失败 → lane.Models 恒空 → priceOf 恒 0
+	//（0.15.191 前的真实缺陷：CostTotal/prices_missing 从未真正算出来过）。
 	rows, err := d.Query(`SELECT COALESCE(worker,''), count(*), sum(input_tokens), sum(output_tokens),
  sum(cache_read), sum(cache_write), count(*) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status<>'ok'),
- COALESCE(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL), '{}')
+ COALESCE(to_jsonb(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL)), '[]'::jsonb)
 FROM llm_usage WHERE task_id=$1 GROUP BY 1 ORDER BY 1`, fmt.Sprint(taskID))
 	if err != nil {
 		return nil, fmt.Errorf("聚合 llm_usage 失败: %w", err)

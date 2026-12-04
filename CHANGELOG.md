@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.191] - 2026-12-05
+
+### feat(G-06)：Token 预算（成本预算与用量归因）——token_budgets 表 + 三维归因 + 每小时超线告警；顺带修复 CostTotal 恒 0 缺陷
+
+- **现状核对**：QuotaGate 是群组级 token 预算（预扣/结算/拒绝），per-task 只有软口径字段（settings task_budget_tokens——exception_center 近似闸在用、plan budget_tokens）无归因作业；RunMetricsSnapshot 已按 lane 聚合 + priceOf 计价可复用。**顺带发现并修复既有缺陷**：metrics.go 的 models 列是裸 text[]，pgx stdlib 返回 PG 数组字面量（`{a,b}`）而非 JSON，`json.Unmarshal` 静默失败 → `lane.Models` 恒空 → **priceOf 恒 0、CostTotal/prices_missing 从未真正算出来过**；SQL 改 `to_jsonb(array_agg(...))`（token_budget.go 归因查询同形态），测试加「成本必须非零」防假相等回归。
+- **db/token_budget.go（新建，度量层只告警不拦截，拦截归 H-05）**：token_budgets 表（task_id TEXT NOT NULL DEFAULT '' 而非卡面 nullable 骨架——UNIQUE 对 NULL 不去重，'' 哨兵让 UNIQUE(scope,task_id,period) 真正生效，global 行固定 ''）；SetTokenBudget（Go 侧校验先行：scope/period 枚举、task 行必带 id、限额>0、warn_ratio∈[0,1] 缺省 0.8、global 强制哨兵 id）；resolveTokenBudget 任务级优先、全局兜底；**AttributionByTask** 通道(profile)×角色(worker)×任务三维归因——复用 metrics.go 的 priceOf（同函数同口径，缺价记 0 进 prices_missing）+ 挂生效限额 + UsageRatio（NULL 限额 =0）；**EvaluateTokenBudget/EvaluateTokenBudgetRow**：per_task 全量 / daily UTC 当日双口径，level=token 与成本两维较大者分档（≥1 critical、≥warn_ratio warn）。
+- **server/token_budget_api.go（新建）**：GET/POST/DELETE /api/llm/budgets（管理面 CRUD）+ GET /api/llm/attribution?task=N（归因+预算评估+TotalTokensForTask 复核锚，G-08 顾问与 J-06 页共用读口径）。**写路径只挂管理接口，不注册为 agent 工具**（grep agent/ 无写预算工具——agent/ 内 "budget" 命中全是响应截断的字节预算 helper，无关）。
+- **server/scheduler.go**：sweepTokenBudgets（1h 水位节流，复用本调度器不新增常驻进程）——任务级预算行逐行评估 + 全局兜底（上次 sweep 以来有用量且无任务级行的任务按全局默认评估，全局行自身无用量不单独评估）；**升级水位**（sched 状态键按预算来源+任务+口径区分，全局兜底下不同任务互不覆盖）：同档只报一次、warn→critical 升档再报、回落 ok 清水位；告警=审计链事件（action=budget.warn/budget.critical，payload=评估快照）+ 日志。
+- 测试：db 五件（CRUD+校验拒绝面/归因 token 求和==TotalTokensForTask 精确、成本求和==RunMetricsSnapshot.CostTotal 非零精确/全局兜底+任务级优先/80%→warn 100%→critical+NULL 限额 ratio=0+成本维 critical/daily 与 per_task 口径分窗）；server sweep 一件（800→warn 恰 1 条、同档去重、节流水位、1000→升档 critical、回落无新告警）。db/server 定向全绿。
+
 ## [0.15.190] - 2026-12-05
 
 ### feat(G-05)：确定性结果缓存（白名单制）——3 个只读工具起步，命中不绕安全检查
