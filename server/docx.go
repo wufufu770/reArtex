@@ -1,6 +1,7 @@
 package server
 
-// 纯标准库 docx 生成器（0.15.29）：finding Markdown 报告 → Word 文档。
+// 纯标准库 docx 生成器（0.15.29 Markdown 子集；0.15.179 F-03 pro 组装器：
+// 封面/目录域/页眉脚/表格/分页/严重度着色）：finding Markdown 报告 → Word 文档。
 //
 // 为什么手写 OOXML 而不引依赖：docx = ZIP + XML（OOXML），标题/列表/代码块/
 // 行内样式用最小包即可正确表达——引一个第三方库换全功能不值得（go.mod 零新增）。
@@ -213,26 +214,257 @@ const docxDocRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>`
 
-// renderDocx 把 Markdown 渲染成完整 docx 字节流。
+// renderDocx 把 Markdown 渲染成完整 docx 字节流（0.15.179 起走 docxBuilder
+// 单源装配——分区/rels/content-types 只有一个出口，Markdown 入口是它的薄壳）。
 func renderDocx(markdown string) ([]byte, error) {
-	blocks := markdownToBlocks(markdown)
-	var body strings.Builder
-	for _, bl := range blocks {
-		body.WriteString(docxParagraph(bl))
+	return newDocxBuilder().md(markdown).build()
+}
+
+// ── F-03 pro 组装器（0.15.179）───────────────────────────────────────────────
+//
+// 卡面要 pro 版式（封面/目录域/页眉脚/表格/分页/严重度着色），但不另起
+// report/docx.go 平行实现——0.15.29 的 server/docx.go 已是单源写入器，扩展它。
+// word/media/ 图片分区随 F-08 红框标注图落地（卡面明确允许 F-08 未落地时该节
+// 留空注明），本版不产空 media 目录。
+
+// docxBuilder 是结构化 DOCX 组装器：封面/TOC 域/页眉脚/表格/分页/严重度着色，
+// 最后 build() 出完整 docx 字节流。页眉脚分区按需产出（不用不产）。
+type docxBuilder struct {
+	body   strings.Builder
+	header string // 页眉文本；空 = 不产 header1.xml
+	footer bool   // true = footer1.xml 带页码域
+}
+
+func newDocxBuilder() *docxBuilder { return &docxBuilder{} }
+
+// md 追加 Markdown 块序列（复用 markdownToBlocks 子集，宁朴素勿丢内容）。
+func (d *docxBuilder) md(markdown string) *docxBuilder {
+	for _, bl := range markdownToBlocks(markdown) {
+		d.body.WriteString(docxParagraph(bl))
 	}
-	now := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
-		body.String() +
-		`<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>`
+	return d
+}
+
+// docxSeverityCN 严重度中文标签（封面统计/正文着色/路线图共用）。
+func docxSeverityCN(sev string) string {
+	switch sev {
+	case "critical":
+		return "严重"
+	case "high":
+		return "高危"
+	case "medium":
+		return "中危"
+	case "low":
+		return "低危"
+	case "info":
+		return "信息"
+	}
+	return sev
+}
+
+// docxSeverityProps 返回严重度着色的 rPr 内容：critical/high 红底白字加粗、
+// medium 黄底、low 灰底（卡面验收抽查点）；其余/空 = 无着色。
+func docxSeverityProps(sev string) string {
+	switch sev {
+	case "critical", "high":
+		return `<w:b/><w:bCs/><w:color w:val="FFFFFF"/><w:shd w:val="clear" w:fill="C00000"/>`
+	case "medium":
+		return `<w:b/><w:color w:val="000000"/><w:shd w:val="clear" w:fill="FFE699"/>`
+	case "low":
+		return `<w:shd w:val="clear" w:fill="D9D9D9"/>`
+	}
+	return ""
+}
+
+// heading 写真 Heading 样式标题（Word 导航窗格可见）；sev 非空时整行挂严重度
+// 着色（红底色块等）。
+func (d *docxBuilder) heading(level int, text, sev string) *docxBuilder {
+	if level < 1 || level > 3 {
+		level = 3
+	}
+	var b strings.Builder
+	b.WriteString(`<w:p><w:pPr><w:pStyle w:val="Heading` + strconv.Itoa(level) + `"/></w:pPr>`)
+	if props := docxSeverityProps(sev); props != "" {
+		b.WriteString(`<w:r><w:rPr>` + props + `</w:rPr><w:t xml:space="preserve">` +
+			docxEscape(text) + `</w:t></w:r>`)
+	} else {
+		b.WriteString(docxRenderRuns(docxInlineRuns(text)))
+	}
+	b.WriteString(`</w:p>`)
+	d.body.WriteString(b.String())
+	return d
+}
+
+// para 写正文段落；code 写等宽代码块（复用既有段落渲染，样式单源）。
+func (d *docxBuilder) para(text string) *docxBuilder {
+	d.body.WriteString(docxParagraph(docxBlock{kind: "p", text: text}))
+	return d
+}
+
+func (d *docxBuilder) code(text string) *docxBuilder {
+	d.body.WriteString(docxParagraph(docxBlock{kind: "code", text: text}))
+	return d
+}
+
+// pageBreak 强制分页。
+func (d *docxBuilder) pageBreak() *docxBuilder {
+	d.body.WriteString(`<w:p><w:r><w:br w:type="page"/></w:r></w:p>`)
+	return d
+}
+
+// cover 写封面：大标题居中 + 元信息行 + 严重度统计表 + 分页。
+func (d *docxBuilder) cover(title string, meta [][2]string, counts map[string]int) *docxBuilder {
+	d.body.WriteString(`<w:p><w:pPr><w:spacing w:before="2400" w:after="360"/><w:jc w:val="center"/></w:pPr>` +
+		`<w:r><w:rPr><w:b/><w:bCs/><w:sz w:val="56"/></w:rPr><w:t xml:space="preserve">` +
+		docxEscape(title) + `</w:t></w:r></w:p>`)
+	for _, kv := range meta {
+		d.body.WriteString(`<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="60"/></w:pPr>` +
+			`<w:r><w:rPr><w:color w:val="595959"/></w:rPr><w:t xml:space="preserve">` +
+			docxEscape(kv[0]+"："+kv[1]) + `</w:t></w:r></w:p>`)
+	}
+	if len(counts) > 0 {
+		rows := make([][]string, 0, len(counts))
+		for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
+			if n, ok := counts[sev]; ok && n > 0 {
+				rows = append(rows, []string{docxSeverityCN(sev), strconv.Itoa(n)})
+			}
+		}
+		if len(rows) > 0 {
+			d.body.WriteString(`<w:p><w:pPr><w:spacing w:before="240"/></w:pPr></w:p>`)
+			d.table([]string{"严重度", "数量"}, rows)
+		}
+	}
+	d.pageBreak()
+	return d
+}
+
+// toc 写目录域（complex field）：Word/WPS 打开后按 F9/更新域生成页码；
+// 域内占位文本保证未更新域时不空白。目录标题不用 Heading1（否则目录会收录自己）。
+func (d *docxBuilder) toc() *docxBuilder {
+	d.body.WriteString(`<w:p><w:pPr><w:spacing w:before="240" w:after="120"/></w:pPr>` +
+		`<w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t xml:space="preserve">目录</w:t></w:r></w:p>`)
+	d.body.WriteString(`<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>` +
+		`<w:r><w:instrText xml:space="preserve"> TOC \o &quot;1-3&quot; \h \z \u </w:instrText></w:r>` +
+		`<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
+		`<w:r><w:rPr><w:color w:val="808080"/></w:rPr><w:t xml:space="preserve">（在 Word/WPS 中打开后按 F9 更新域生成目录页码）</w:t></w:r>` +
+		`<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`)
+	d.pageBreak()
+	return d
+}
+
+// table 写表格：表头加粗+底纹+跨页重复，单元格内容走行内样式切分；边框内联
+// （不依赖 styles.xml 表样式，Word/WPS 表现一致）。表后补空段——OOXML 两个
+// 表格相邻会被 Word 合并成一个。
+func (d *docxBuilder) table(headers []string, rows [][]string) *docxBuilder {
+	const borders = `<w:tblBorders>` +
+		`<w:top w:val="single" w:sz="4" w:space="0" w:color="999999"/>` +
+		`<w:left w:val="single" w:sz="4" w:space="0" w:color="999999"/>` +
+		`<w:bottom w:val="single" w:sz="4" w:space="0" w:color="999999"/>` +
+		`<w:right w:val="single" w:sz="4" w:space="0" w:color="999999"/>` +
+		`<w:insideH w:val="single" w:sz="4" w:space="0" w:color="999999"/>` +
+		`<w:insideV w:val="single" w:sz="4" w:space="0" w:color="999999"/></w:tblBorders>`
+	cell := func(text string, head bool) string {
+		var b strings.Builder
+		b.WriteString(`<w:tc><w:tcPr>`)
+		if head {
+			b.WriteString(`<w:shd w:val="clear" w:fill="EDEDED"/>`)
+		}
+		b.WriteString(`</w:tcPr>`)
+		for _, line := range strings.Split(text, "\n") {
+			b.WriteString(`<w:p>`)
+			if head {
+				b.WriteString(`<w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t xml:space="preserve">`)
+				b.WriteString(docxEscape(line))
+				b.WriteString(`</w:t></w:r>`)
+			} else {
+				b.WriteString(docxRenderRuns(docxInlineRuns(line)))
+			}
+			b.WriteString(`</w:p>`)
+		}
+		b.WriteString(`</w:tc>`)
+		return b.String()
+	}
+	d.body.WriteString(`<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>` + borders + `</w:tblPr>`)
+	if len(headers) > 0 {
+		d.body.WriteString(`<w:tr><w:trPr><w:tblHeader/></w:trPr>`)
+		for _, h := range headers {
+			d.body.WriteString(cell(h, true))
+		}
+		d.body.WriteString(`</w:tr>`)
+	}
+	for _, row := range rows {
+		d.body.WriteString(`<w:tr>`)
+		for _, c := range row {
+			d.body.WriteString(cell(c, false))
+		}
+		d.body.WriteString(`</w:tr>`)
+	}
+	d.body.WriteString(`</w:tbl><w:p><w:pPr><w:spacing w:after="0"/></w:pPr></w:p>`)
+	return d
+}
+
+// headerFooter 启用页眉（文本，右对齐灰字）与页脚页码域（PAGE field）。
+func (d *docxBuilder) headerFooter(headerText string) *docxBuilder {
+	d.header = headerText
+	d.footer = true
+	return d
+}
+
+func docxHeaderXML(text string) string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">` + docxEscape(text) + `</w:t></w:r></w:p></w:hdr>`
+}
+
+const docxFooterXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">第 </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve"> 页</w:t></w:r></w:p></w:ftr>`
+
+// buildSectPr 组装节属性：页眉脚引用（按需）+ A4 页面。headerReference 的
+// r:id 需要 r 命名空间，document 根上固定声明。
+func (d *docxBuilder) buildSectPr() string {
+	refs := ""
+	if d.header != "" {
+		refs += `<w:headerReference w:type="default" r:id="rIdArtexH"/>`
+	}
+	if d.footer {
+		refs += `<w:footerReference w:type="default" r:id="rIdArtexF"/>`
+	}
+	return `<w:sectPr>` + refs +
+		`<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>`
+}
+
+// build 组装完整 docx 字节流。header1.xml/footer1.xml 与 [Content_Types].xml、
+// document.xml.rels 三处引用按需对齐（缺一处 Word 报损坏——0.15.29 纪律）。
+func (d *docxBuilder) build() ([]byte, error) {
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>` +
+		d.body.String() + d.buildSectPr() + `</w:body></w:document>`
+
+	contentTypes := docxContentTypesXML
+	docRels := docxDocRels
+	type part struct{ name, content string }
+	parts := []part{{"word/document.xml", doc}, {"word/styles.xml", docxStylesXML}}
+	if d.header != "" {
+		contentTypes = strings.Replace(contentTypes, "</Types>",
+			`<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>`, 1)
+		docRels = strings.Replace(docRels, "</Relationships>",
+			`<Relationship Id="rIdArtexH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>`, 1)
+		parts = append(parts, part{"word/header1.xml", docxHeaderXML(d.header)})
+	}
+	if d.footer {
+		contentTypes = strings.Replace(contentTypes, "</Types>",
+			`<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>`, 1)
+		docRels = strings.Replace(docRels, "</Relationships>",
+			`<Relationship Id="rIdArtexF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>`, 1)
+		parts = append(parts, part{"word/footer1.xml", docxFooterXML})
+	}
+	files := []part{
+		{"[Content_Types].xml", contentTypes},
+		{"_rels/.rels", docxRelsXML},
+		{"word/_rels/document.xml.rels", docRels},
+	}
+	files = append(files, parts...)
 
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	files := []struct{ name, content string }{
-		{"[Content_Types].xml", docxContentTypesXML},
-		{"_rels/.rels", docxRelsXML},
-		{"word/document.xml", now},
-		{"word/_rels/document.xml.rels", docxDocRels},
-		{"word/styles.xml", docxStylesXML},
-	}
 	for _, f := range files {
 		w, err := zw.Create(f.name)
 		if err != nil {

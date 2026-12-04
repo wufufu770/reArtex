@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.179] - 2026-12-05
+
+### feat(F-03)：finding 报告 DOCX 升 pro 版式——封面/目录域/页眉脚/严重度着色/表格 + 复测/流量/路线图富化
+
+- **现状裁决**：卡面「新建 report/docx.go」不采纳——仓内 0.15.29 的 server/docx.go 已是纯 stdlib OOXML 单源写入器，扩展它而非建平行实现；F-01/F-02/F-05 核对为已实现（findingsExport 9 格式 + reartex:report 系统标签 0.15.43 #8），仅留档无代码增量。
+- **写入器**（server/docx.go docxBuilder）：封面（大标题/元信息/严重度统计表/分页）、TOC 域（complex field，Word/WPS 打开 F9 生成页码）、页眉（右对齐灰字）+ 页脚页码域（PAGE field），header1.xml/footer1.xml 与 [Content_Types].xml/document.xml.rels 三处引用按需对齐（不用不产）；表格（表头加粗+底纹+跨页重复+内联边框，表后补空段防 Word 合并相邻表）；严重度着色（critical/high 红底白字、medium 黄底、low 灰底）；renderDocx(Markdown) 改走 builder 单源装配，Markdown 子集行为不变（0.15.29 测试原样绿）。
+- **内容富化**（server/finding_docx.go）：封面/目录/漏洞详情（标题严重度着色）→ unverified 可见警示（fail-visible）→ 摘要/原始证据/详细报告 → 复测记录表（finding_retests 三态结论+时间）→ 流量证据引用表（finding_traffic_bindings 只写绑定 id 与角色，完整正文留证据链）→ 修复路线图（严重度→P0/P1/P2+时限）→ 附录（方法说明/范围声明）。装配抽取为 buildFindingDocx 单源（F-04 一漏洞一 docx 批量复用）。
+- **差异留档**：word/media/ 图片分区随 F-08 红框标注图落地（卡面明确允许 F-08 未落地时该节留空注明）；报告为空仍 404（0.15.29 契约不变）；本环境无 LibreOffice，「soffice 转 PDF 打开性验收」以分区完整性/引用对齐测试代偿（zip 合法性+五 part 最小包+三处引用一致性断言）。
+- 测试：server/docx_test.go——pro 分区与三处引用对齐/PAGE 域/TOC 域/严重度着色分档/纯 Markdown 路径不产页眉脚/富化内容逐项断言（含 unverified 警示与复测/流量/路线图节），全绿。
+
 ## [0.15.178] - 2026-12-05
 
 ### fix(E-05)：go test 下不启动验证队列执行器——修全量回归偶发红（0.15.177 引入）

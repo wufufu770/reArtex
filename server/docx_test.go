@@ -3,6 +3,9 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -110,4 +113,173 @@ func TestDocxLargeReportRenders(t *testing.T) {
 		t.Fatal(err)
 	}
 	openDocx(t, body)
+}
+
+// ── F-03 pro 组装器（0.15.179）───────────────────────────────────────────────
+
+func TestDocxBuilderProParts(t *testing.T) {
+	// pro 版式：封面/目录域/页眉脚/表格/分页/严重度着色——分区与引用三处对齐。
+	b := newDocxBuilder()
+	b.headerFooter("reArtex 渗透测试报告")
+	b.cover("合并测试报告", [][2]string{{"生成时间", "2026-12-05 10:00"}},
+		map[string]int{"critical": 1, "high": 2, "medium": 1})
+	b.toc()
+	b.heading(1, "漏洞详情", "")
+	b.heading(2, "注入［严重］", "critical")
+	b.para("正文一段 **加粗**。")
+	b.code("curl http://target/?id=1")
+	b.table([]string{"时间", "结论"}, [][]string{{"2026-12-05", "复现"}})
+	b.pageBreak()
+	body, err := b.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := openDocx(t, body)
+	doc := parts["word/document.xml"]
+
+	// 页眉脚分区 + 三处引用对齐（content-types / doc rels / sectPr）。
+	for _, name := range []string{"word/header1.xml", "word/footer1.xml"} {
+		if _, ok := parts[name]; !ok {
+			t.Fatalf("缺少 %s", name)
+		}
+	}
+	for _, want := range []string{
+		"/word/header1.xml", "/word/footer1.xml", // [Content_Types].xml
+		`relationships/header" Target="header1.xml"`, // document.xml.rels
+		`relationships/footer" Target="footer1.xml"`,
+		`<w:headerReference w:type="default" r:id="rIdArtexH"/>`, // sectPr
+		`<w:footerReference w:type="default" r:id="rIdArtexF"/>`,
+	} {
+		where := parts["[Content_Types].xml"] + parts["word/_rels/document.xml.rels"] + doc
+		if !strings.Contains(where, want) {
+			t.Fatalf("页眉脚引用缺失 %q", want)
+		}
+	}
+	if !strings.Contains(parts["word/footer1.xml"], `<w:instrText xml:space="preserve"> PAGE </w:instrText>`) {
+		t.Fatal("页脚应有 PAGE 域")
+	}
+	if !strings.Contains(parts["word/header1.xml"], "reArtex 渗透测试报告") {
+		t.Fatal("页眉文本缺失")
+	}
+	// 目录域：instrText 是 TOC 且带标题层级开关。
+	if !strings.Contains(doc, ` TOC \o &quot;1-3&quot; \h \z \u `) {
+		t.Fatal("目录域缺失")
+	}
+	// 严重度着色（红底）与表格、分页。
+	for _, want := range []string{
+		`w:fill="C00000"`,       // critical 红底
+		`<w:tbl>`,               // 表格
+		`<w:tblHeader/>`,        // 表头跨页重复
+		`<w:br w:type="page"/>`, // 分页
+		`>合并测试报告<`,             // 封面标题
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("document.xml 缺少 %q", want)
+		}
+	}
+	// 封面统计表带中文严重度标签。
+	if !strings.Contains(doc, ">严重<") || !strings.Contains(doc, ">高危<") {
+		t.Fatal("封面严重度统计缺失")
+	}
+}
+
+func TestRenderDocxPlainNoHeaderFooter(t *testing.T) {
+	// 纯 Markdown 入口不产页眉脚分区（不用不产，分区按需对齐）。
+	body, err := renderDocx("# 标题\n\n正文")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range zr.File {
+		if f.Name == "word/header1.xml" || f.Name == "word/footer1.xml" {
+			t.Fatalf("纯 Markdown 路径不应产 %s", f.Name)
+		}
+	}
+	if got := string(body); strings.Contains(got, "headerReference") {
+		t.Fatal("纯 Markdown 路径不应引用页眉")
+	}
+}
+
+func TestDocxSeverityPropsTiers(t *testing.T) {
+	// 着色分档：critical/high 红底白字、medium 黄底、low 灰底、其余无。
+	if got := docxSeverityProps("critical"); !strings.Contains(got, `w:fill="C00000"`) || !strings.Contains(got, `w:val="FFFFFF"`) {
+		t.Fatalf("critical 应红底白字: %s", got)
+	}
+	if got := docxSeverityProps("high"); !strings.Contains(got, `w:fill="C00000"`) {
+		t.Fatalf("high 应红底: %s", got)
+	}
+	if got := docxSeverityProps("medium"); !strings.Contains(got, `w:fill="FFE699"`) {
+		t.Fatalf("medium 应黄底: %s", got)
+	}
+	if got := docxSeverityProps("low"); !strings.Contains(got, `w:fill="D9D9D9"`) {
+		t.Fatalf("low 应灰底: %s", got)
+	}
+	if got := docxSeverityProps("info"); got != "" {
+		t.Fatalf("info 应无着色: %s", got)
+	}
+}
+
+func TestFindingReportDocxEnriched(t *testing.T) {
+	// 富化内容：封面/着色/unverified 可见标注/复测记录/流量引用/路线图/附录。
+	s, pg := taskHallTestServer(t)
+	row, err := pg.CreateTask("docx pro 夹具", "fixture 目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(row.ID) })
+	var fid int64
+	if err := pg.QueryRow(`
+INSERT INTO findings(task_id, vulnclass, name, severity, summary, evidence, worker, status, report, evidence_status)
+VALUES ($1,'sqli','订单查询注入','critical','可直接拖库','GET /api/order?id=1'' OR 1=1--','work#1','pending',
+'# 订单查询注入
+
+## 修复建议
+
+- 参数化查询', 'unverified') RETURNING id`,
+		row.ID).Scan(&fid); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM findings WHERE id=$1`, fid) })
+	if _, err := pg.Exec(`
+INSERT INTO finding_retests(finding_id, verdict, summary, evidence, snapshot)
+VALUES ($1,'reproduced','复测复现','同 payload 重放命中','{}')`, fid); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/exploration/findings/1/report.docx", nil)
+	req.SetPathValue("id", strconv.FormatInt(fid, 10))
+	s.findingReportDocx(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	parts := openDocx(t, rec.Body.Bytes())
+	doc := parts["word/document.xml"]
+	for _, want := range []string{
+		">目录<",                          // 目录标题
+		` TOC \o &quot;1-3&quot; \h \z \u `, // 目录域
+		`w:fill="C00000"`,               // critical 标题红底
+		">严重<",                          // 中文严重度
+		"⚠ 证据状态：未验证",                    // unverified 可见标注（fail-visible）
+		">复测记录<",                        // 复测记录节
+		">复测复现<",                        // 复测摘要进表
+		">复现<",                          // verdict 中文
+		">流量证据引用<",                      // 流量节
+		"（未绑定流量证据）",                     // 无绑定时明说
+		">修复路线图<",                       // 路线图节
+		">P0<",                          // critical → P0
+		"24 小时内启动修复",
+		">附录<", // 附录节
+		">参数化查询<", // reporter 正文进详细报告
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("富化内容缺失 %q", want)
+		}
+	}
+	if _, ok := parts["word/header1.xml"]; !ok {
+		t.Fatal("应有页眉分区")
+	}
 }
