@@ -80,6 +80,12 @@ func RootCauseKeyFromEvidence(vulnClass, evidence string) string {
 	return RootCauseKey(vulnClass, u)
 }
 
+// FirstEvidenceURL 导出证据首条 URL 抽取（E-04 人工合并装配 affected_locations
+// 用）：找不到返回空串（自由文本归因不可靠时不硬造出处，宁缺勿错口径）。
+func FirstEvidenceURL(s string) string {
+	return firstURL(s)
+}
+
 var urlRe = regexp.MustCompile(`https?://[^\s"'<>\)\]]+`)
 
 func firstURL(s string) string {

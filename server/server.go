@@ -1211,6 +1211,10 @@ func (s *Server) Handler() http.Handler {
 	s.registerFindingTraffic(mux)
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
+	// E-04：人工合并原语（自动标记不自动合并——合并是显式 operator 动作）。
+	mux.HandleFunc("GET /api/exploration/findings/dedup-candidates", s.findingDedupCandidates)
+	mux.HandleFunc("GET /api/exploration/findings/{id}/merge", s.getFindingMerge)
+	mux.HandleFunc("POST /api/exploration/findings/{id}/merge", s.mergeFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/report.docx", s.findingReportDocx)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)

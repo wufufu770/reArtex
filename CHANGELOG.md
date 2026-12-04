@@ -5,6 +5,15 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.174] - 2026-12-04
+
+### feat(E-04)：finding 去重的人工合并原语——0.15.35「自动标记不自动合并」补执行面（守卫 fail-closed+审计）
+
+- **现状裁决（实现前复核）**：卡面的去重键与归一化 0.15.35 已落且活——evidence/finding_dedup.go 的 RootCauseKey（vulnclass|host|归一化路径模式：query 全剥+变体段→{var}）、findings.root_cause_key 列+部分索引、evidence store 记录时同事务标记、DTO 已暴露。**核心冲突**：卡面要求「上报时自动合并（子置 duplicate、父聚合）」——直接违反 0.15.35 已裁决模型（文件头注：「自动合并会破坏复核流……标记是提议，合并是人权」），不采纳；卡面自己的 fail-closed 精神（宁可重复不可错并）恰恰要求合并决策留在人手里。
+- **真实增量：0.15.35 只给了标记，没给行使人权的工具**——本卡补齐：①台账列 findings.parent_finding_id/affected_locations(JSONB)/merge_count（db/schema_finding_dedup.sql，幂等 ensure；卡面 root_cause_key 全局唯一索引不建——唯一索引禁止同 key 多行共存，直接否定「标记待人工裁决」模型）；②db/finding_dedup.go：MergeFindingIntoParent（操作者显式调用，单事务：FOR UPDATE 锁两行→守卫→子置 duplicate（复用 SetFindingStatusTx 推送链）+指回父→父追加位置（首并先补父自己位置，卡面「3 条合并后 affected_locations 长度 3」验收对齐）→merge_count+1→提交→finding_merged 审计落链）；守卫可区分错误：自并/空 key/key 不一致/已并/父自身是 duplicate（禁链式，合并树两层）/严重度冲突需显式 override（override 记审计 payload）；③ListDedupCandidates 待裁决清单（同 key≥2 条聚组，severity_conflict/cross_task 标志；task 过滤选中组不裁成员——人工需要跨任务全貌）；④GetFindingMergeView 合并视图持久读面；⑤HTTP 面：POST /api/exploration/findings/{id}/merge（operator，错误码 409/404 映射）、GET dedup-candidates、GET {id}/merge。
+- **差异留档**：①卡面自动合并不采纳（见上）；②卡面 RootCauseKey(cwe,sink,file-stem) 键公式不采纳——本仓 finding 无 cwe/sink/组件字段（DAST 模型：自由文本证据+URL 归因），换公式作废已存 key，归一化目标 NormalizePathPattern 已覆盖；③跨任务「operator 确认开关」N/A——本模型下合并本身即操作者显式动作，确认内嵌于动作，无任何自动路径可开关；④affected_locations 的 param 字段恒空（findings 无参数字段）；⑤「报告导出计数 1」由合并后 status=duplicate+现有 status 过滤达成，导出行为零变更。
+- 测试：db/finding_dedup_test.go（happy path：3 条同根因合并→父账本 3 位置/2 次/子 duplicate 指回父/来源 task_id/审计 2 条；守卫矩阵：自并/空 key/key 不一致/严重度冲突拒绝+override 成功且留痕/链式拒绝/重复合并拒绝/子视图；候选清单：冲突组/跨任务组/无标记与死状态排除/任务过滤选中组/合并后组消失）。
+
 ## [0.15.173] - 2026-12-04
 
 ### feat(E-08)：教义装配生成——门规则常量单源生成教义，锚点占位+fail-closed 装配
