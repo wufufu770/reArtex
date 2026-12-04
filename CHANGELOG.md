@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.164] - 2026-12-04
+
+### D-15-W1：RSI 失败聚类触发器 + rsi_merges 台账表
+
+- `db/schema_rsi.sql`（新建）：`rsi_merges` 台账（evo_id UNIQUE / sha / gate_summary JSONB / status CHECK proposed|merged|rolled_back 单向 / merged_by / proposed_at / merged_at / rollback_reason）+ **全局至多一条 open 提案**部分唯一索引（`uq_rsi_single_open_proposed`，WHERE status='proposed'）——提案是合并队列入口不是告警管道，防失败量持续超标时的提案洪水，同簇重复触发天然幂等。
+- `db/rsi_merges.go`（新建，卡面"db 层一个文件"约束：不动 db.go）：embed schema + `EnsureRSIMergesSchema` 懒加载幂等应用（每 *sql.DB 一次 sync.Map 防抖）；`ProposeRSIMerge`（ON CONFLICT DO NOTHING，冲突返回 0 = 已有 open 提案/重复 evo_id，绝不重复立案）；`RSIProposalCountForDate`（EVO 序号生成）；`MarkRSIMergeMerged`（CAS proposed→merged，回填 sha/操作人/门控报告）；`MarkRSIMergeRolledBack`（CAS merged→rolled_back，回滚原因必填——W2/W3 消费面）。
+- `server/rsi_trigger.go`（新建）：`DetectRSIFailureCluster` 纯函数（≥15 失败轨迹 && ≥1 同类簇 ≥3 && ≥2 不同目标三者同时成立；TriggerClass 取最大簇、并列取字典序最小保证确定性）；`sweepRSITriggers` 水位节流（30 分钟、写水位先行——查询轻、失败多为持续性 DB 问题，宁可慢不可每 tick 打爆库）；扫描 7 日窗 failed plan_nodes（LIMIT 500 有界），类别 `COALESCE(payload->>'failure_class','unknown')` 前向兼容（写径未落笔期退化为失败量触发，见 W0 设计第 5 节）；触发只产提案行 + `rsi.evo_proposed` 审计，**绝不自动改文件**。
+- `server/scheduler.go`：step() 接线一行（`sc.sweepRSITriggers()`）。
+- `server/rsi_trigger_test.go`（新建）：3 测试——阈值边界全表（1 目标 20 条不触发 / 14→15 总量边界 / 全异类簇 1 / 簇 2→3 边界 / 空输入）；扫描提案 + 审计恰一条 + 重复触发幂等；水位内不扫描 / 水位推进后立案（共享库全局表断言一律基线计数法，跨运行残留安全）。
+
 ## [0.15.163] - 2026-12-04
 
 ### D-15-W0：RSI 适配设计（零代码，文档存计划目录）
