@@ -114,7 +114,7 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		// 「表没装」而不是「链没批」）。链重建（换新表）也是同一个病。
 		//
 		// 现读单例把「装配顺序」这个变量彻底去掉：执行器与链永远读同一张表。
-		out[i] = enforceToolPolicy(guardPanic(sod.WrapExecutor(t, nil, sod.GatedTool(t.Name()))))
+		out[i] = enforceToolPolicy(resultCacheWrap(guardPanic(sod.WrapExecutor(t, nil, sod.GatedTool(t.Name())))))
 	}
 	// G-03：装饰器只透传不改变 Name/Description/InputSchema ⇒ 对最终列表算
 	// schema 指纹如实反映模型可见的工具面（含 deferred 解锁边界，见

@@ -5,6 +5,17 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.190] - 2026-12-05
+
+### feat(G-05)：确定性结果缓存（白名单制）——3 个只读工具起步，命中不绕安全检查
+
+- **现状核对**：sensitive_result.go 判定（isSensitiveResultTool）可直接复用作 sensitive_never 源；loopguard.go:73 loopSignature（工具名+键排序 canonical 参数 JSON 的 SHA-256）直接复用作键（H-03 同源，不另写一套）；仓库无现成输出秘密清单（toolpolicy 的「秘密」指控制面短路表）→ 自建保守模式表；expand_digest 虽只读语义但注册为 writeExpTool → 不进白名单。
+- **白名单（默认拒绝，代码常量 + 评审纪律）**：node_detail / list_goals（只读查询档 15 分钟）、strategy_get（静态按需加载档 60 分钟）——以 tools.go 实际注册名逐一核对；其余全部 ResultCacheNonCacheable；isSensitiveResultTool 命中一律 ResultCacheNever（优先级最高）。
+- **agent/resultcache.go（新建）**：进程内 sync.Map + 512 条目上限（超限弃写，纯优化层）；值 = 完整内容块 JSON + cached_at + TTL（写入时点按当时 allowlist 固化，缩小名单不追溯已写条目）；输出内容扫描（私钥 PEM/AWS AKIA/GitHub PAT/Slack token/通用令牌赋值五模式）命中即**静默丢弃** + meter——「不缓存」不是故障；错误结果与带 Extra 注入的结果一律不缓存。
+- **命中可观测**：命中返回追加独立标注块 `[cached=true cache_key=<前8位>]`（actool.Result 无元数据通道，以追加块落地——首个内容块逐字节不变，卡面「返回内容一致」按块级口径留档）；SnapshotResultCacheStats() 供 G-08（hits/secret_drops）。
+- **命中 ≠ 跳过安全检查（验收 #3）**：缓存壳插在 enforceToolPolicy 内侧（assembly.go 装饰链 enforceToolPolicy→resultCacheWrap→guardPanic→sod 执行器→真实工具）——CheckPermissions 在更外层先行，读权限收紧后命中照样拒绝、Call 根本不发生。
+- 测试：分类表（白名单内/敏感/白名单外）；同参两调命中（执行 1 次、首块逐字节一致、cached 标注块）；换参数重执行；TTL 过期重执行（写入时点固化语义留档）；敏感工具与白名单外永不缓存；模拟凭据输出两次扫描即弃 + meter；权限收紧拒在缓存之前（装饰完整性 + Call 次数不动）。agent 包全量 48.6s 绿。
+
 ## [0.15.189] - 2026-12-05
 
 ### feat(G-04)：知识缓存——knowledge_cache 表 + 查存失效三件事 + 敏感复核不入缓存
