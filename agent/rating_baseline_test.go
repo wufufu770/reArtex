@@ -10,9 +10,12 @@ import (
 // 各自口径但核心句不得缺失。
 func TestRatingBaselineInjectedIntoPrompts(t *testing.T) {
 	core := "纯信息泄露与暴露类一律 info"
+	// G-02：builder 返回 [stable, dynamic] 两段；评级基准在 stable（缓存边界内）。
+	wStable, _ := workerSystem("", "", "/tmp/data", "/tmp/run")
+	pStable, _ := plannerSystem("goal", "/tmp/data", "/tmp/work")
 	for name, sys := range map[string]string{
-		"worker":  workerSystem("", "", "/tmp/data", "/tmp/run"),
-		"planner": plannerSystem("goal", "/tmp/data", "/tmp/work"),
+		"worker":  wStable,
+		"planner": pStable,
 	} {
 		if !strings.Contains(sys, core) {
 			t.Fatalf("%s 系统提示词缺评级基准核心句", name)

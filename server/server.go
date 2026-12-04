@@ -285,6 +285,22 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return t, true
 		}
+		// G-02：提示词稳定/动态分离的降级告警接进审计链。模板违规（{{.Now}} 出现在
+		// 非末段）或动态段渲染失败都不阻断会话（agent 侧降级），但必须可观测——
+		// 同 PromptOverride 的包级钩子模式。
+		agent.PromptSplitWarn = func(key, reason string) {
+			payload, _ := json.Marshal(map[string]string{"agent": key})
+			if _, err := m.pg.AppendAuditEvent(db.AuditEvent{
+				Actor:    key,
+				ToolName: "prompt-split",
+				Action:   "prompt.split_degrade",
+				Reason:   reason,
+				Payload:  payload,
+				Source:   "prompt-split",
+			}); err != nil {
+				log.Printf("[prompt] 分离降级告警写入失败（忽略）: %v", err)
+			}
+		}
 		// Wire DB-stored wrap-up (settlement) prompts. Empty column → built-in default.
 		agent.WrapupOverride = func(key string) (string, bool) {
 			a, err := m.pg.GetAgentByKey(key)

@@ -400,8 +400,12 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
-	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
+// G-02：返回 [stable, dynamic] 两段——stable 是可缓存的系统提示词主体（不含
+// {{.Now}}，同一配置下逐字不变），dynamic 是动态时间行（每轮重算）。代码持有
+// 的尾段（trafficTool / 中间产物输出规约 / 写回纪律 / 评级基准）全部拼在 stable
+// 上：它们只随配置变化，仍留在缓存边界之内。
+func workerSystem(proxyAddr, caCert, dataDir, runDir string) (string, string) {
+	stable, dynamic, _ := renderSystemSplit("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir})
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
@@ -411,7 +415,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// E1-7：评级基准进 worker 系统提示词——「决定报不报/怎么判级」的当下就要能看到
 	// 标准，不能等 report_finding 传错 severity 才被报错文案教一次（唯一语义源见
 	// rating_baseline.go）。
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + writeBackDiscipline + RatingBaselineDoc
+	return stable + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + writeBackDiscipline + RatingBaselineDoc, dynamic
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -527,7 +531,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if h := tsx.latestHandoffSummary(); h != "" {
 		overview += "\n\n" + h
 	}
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	sysBody, sysDynamic := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
@@ -566,6 +570,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
 	system, boundary := deferredSystem(sysBody, def)
+	if sysDynamic != "" {
+		// G-02：动态时间行追加为边界之外的最后一段（boundary 在 deferredSystem 里
+		// 按 stable 段数取值，append 不改变它）——时间戳不再破坏 provider 缓存前缀。
+		system = append(system, sysDynamic)
+	}
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)

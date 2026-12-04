@@ -131,7 +131,10 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// Description rides in the user message (same channel as the goal), NOT via the
 	// {{.EngagementDescription}} template var — else a prompt that references the var
 	// would inject the description twice. System prompt stays pure static instructions.
-	sys := renderSystem("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()})
+	// G-02：renderSystemSplit 返回 [stable, dynamic] 两段；sys 只装稳定段（含
+	// goalsScopeTail 等代码尾段），dynamic 若非空则作为缓存边界之外的末段下发。
+	stable, goalsDynamic, _ := renderSystemSplit("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir})
+	sys := stable
 	// set_constraints 始终可用(不依赖 asset store):正文已含「先抽操作约束再拆目标」这步
 	// (可在 agent 编辑页改措辞),这里只需接上工具。
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
@@ -154,9 +157,18 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 			emit(r)
 		}
 	}
+	// G-02：goals 原先不设 DynamicBoundary（整段系统提示无缓存断点）。现在稳定段
+	// 整体作为边界（同一探索逐字不变 ⇒ 缓存跨轮命中），动态时间行（若覆盖模板带
+	// {{.Now}}）作为边界之外的末段。
+	sysSegs := []string{sys}
+	goalsBoundary := len(sysSegs)
+	if goalsDynamic != "" {
+		sysSegs = append(sysSegs, goalsDynamic)
+	}
 	captureRun(ctx, agentcore.Options{
 		Provider:               prov,
-		SystemPrompt:           []string{sys},
+		SystemPrompt:           sysSegs,
+		DynamicBoundary:        goalsBoundary,
 		Tools:                  tools,
 		PermissionMode:         acperm.ModeBypass,
 		DisableBackgroundTasks: true,

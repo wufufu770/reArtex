@@ -108,8 +108,11 @@ func chatWorkDirSpec(workDir string) string {
 
 // chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
 // no per-key in-code default, so DefaultAssistantPrompt is the render fallback.
-func chatSystem(agentKey, dataDir, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
+// G-02：返回 [stable, dynamic] 两段——dynamic 只含 {{.Now}} 时间行（每轮重算），
+// 调用方把它放在缓存边界之外；稳定段同一 agentKey 下逐字不变，可命中缓存。
+func chatSystem(agentKey, dataDir, workDir string) (string, string) {
+	stable, dynamic, _ := renderSystemSplit(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir})
+	return stable + chatWorkDirSpec(workDir), dynamic
 }
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
@@ -188,7 +191,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// （函数自带空串兜底：未授权/额度冻结/读不出来 ⇒ 空串，调用方不必特判）。
 	shared := c.collectSessionSharedContext(ctx, agentKey)
 
-	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir)+groupDigest+shared, def)
+	chatStable, chatDynamic := chatSystem(agentKey, c.workDir, sessionWorkDir)
+	system, boundary := deferredSystem(chatStable+groupDigest+shared, def)
+	if chatDynamic != "" {
+		// G-02：动态时间行放缓存边界之外（boundary 按 stable 段数取值，append 不变）。
+		system = append(system, chatDynamic)
+	}
 	// 触发词闸门（EDGE E6，合并施工）：确定性检测「用户明确提出偏锋探索」。
 	// 注入走【本轮】（拼进传给 runner 的消息），不拼死进 system——chat 是常驻
 	// 会话（transcript 跨轮复用），system 前缀直接关系 KV 缓存（W3 记忆块为

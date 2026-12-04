@@ -5,6 +5,33 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.187] - 2026-12-05
+
+### feat(G-02)：prompt 缓存稳定/动态分离——nowStr() 退出缓存前缀，动态时间行只走边界外末段
+
+- **现状核对（与卡面前提的差异，如实留档）**：五个调用点（chat/mainagent/planner/worker/goals）此前把 `Now: nowStr()` 塞进 vars，但**全部内置模板都不引用 `{{.Now}}`**（text/template 对未用字段不报错）——时间戳实际从未进过提示词，缓存前缀也没被它污染过；`{{.Now}}` 只有用户在 DB 覆盖模板（agent_prompts）里手写才会生效。因此本卡的真实缺口是：分段/降级/告警机制不存在，覆盖模板一旦引用 `{{.Now}}` 会整体渲染进稳定段（破坏缓存边界）。
+- **agent/prompt.go**：新增 `splitStableDynamic`（按空行切段，`{{.Now}}` 只许出现在最后一个非空段——无 `{{.Now}}` 全稳定/末段含则末段为动态段模板/中段含 = errNowNotInTail）、`stripNowLines`、`splitParagraphs`；新增 `renderSystemSplit(agentKey, def, vars) (stable, dynamic, warn)`——**降级非拒绝**：违规 → 稳定段 = 去 `{{.Now}}` 行后的模板 + `PromptSplitWarn` 告警留痕（1 小时同因去重，防高频唤醒刷爆审计链）；稳定段渲染失败沿用旧回退链（def 模板 → def 原文，绝不带半渲染提示词上路）；动态段渲染失败只丢动态段。动态段时间由 `renderSystemSplit` 内部新鲜调用 `nowStr()` 注入（调用点不再传）。`renderSystem` 保留为兼容包装（两段按原序拼回）。
+- **五调用点改双段**：workerSystem/chatSystem/plannerSystem/mainAgentSystem 返回 (stable, dynamic)，代码持有的尾段（trafficTool/输出规约/写回纪律/评级基准）全部拼在 stable（留在缓存边界内）；装配点在 `deferredSystem(...)`（签名与 `boundary=len(system)` 语义不变）之后把 dynamic 追加为**边界之外的最后一段**；goals 原先不设 DynamicBoundary（整段无缓存断点），现在稳定段整体作为边界、动态行（若覆盖模板带 `{{.Now}}`）放边界外。vars 结构体 Now 字段保留（兼容存量覆盖模板引用）。
+- **server 接线**：`agent.PromptSplitWarn` → 审计链（Actor=agentKey，Action=prompt.split_degrade，Source=prompt-split），同 PromptOverride 的包级钩子模式。
+- **压缩协同**：compaction 只重建会话历史，系统段每次从同一 stable 字符串重建（同一 agentKey+同模板 ⇒ 逐字节不变 ⇒ 缓存继续命中），动态段每次 run 天然重算——无需额外代码，留档说明。
+- 测试：split 契约/stripNowLines/renderSystemSplit 尾段渲染·中段降级（含告警恰好一次断言）·动态段失败只丢动态段·稳定段逐字节稳定·兼容包装/boundary 之外契约；三个既有提示词测试随双段签名更新（{{.Now}} 用例断言时间只落动态段）；`grep -rn "Now: nowStr()" agent/*.go | grep -v _test` 为空（卡面验收 #1）。agent 包全量 47.7s 全绿；server 冒烟绿。
+
+## [0.15.186] - 2026-12-05
+
+### feat(G-01)：用量度量以 llm_usage 为准——stats 切常开账本/派生缓存共享三档/调试口径标注（补记）
+
+- llmStats（GET /api/llm/records/stats）度量来源从门控调试录制 llm_records 切到常开账本 llm_usage（门关着时聚合残缺；度量必须成功失败都记）；响应形状不变前端零改，带 source 标注；记录列表端点带 debug_only 口径标注。
+- 派生度量 CacheShareStat 三档（任务/通道/全局）：命中率 cache_read/input + 读共享度（cache_read>0 调用占比）；recordUsage 无条件写（在 recordBodies 门控之外）确认即正确形态，留档不改。
+- 测试：db 三档精确值/失败行计入分母；server 钉死来源切换（llm_records 大额行不进统计）。
+
+## [0.15.185] - 2026-12-05
+
+### fix(test)：阶段尾回归两处测试卫生修复（补记）
+
+- customtool_env_test：os.Setenv("PATH")+defer Unsetenv 把 PATH 整个删掉不恢复——包内其后所有测试空 PATH 运行（附件转换/标注渲染假失败）；改 t.Setenv（测后自动还原）。
+- report_templates_api_test：'#1 | sqli' 硬编码 DB id 随共享测试库累计增长必红；期望值动态取 fixture finding id。
+- 两处均测试侧，零生产代码变更；阶段尾全量回归暴露。
+
 ## [0.15.184] - 2026-12-05
 
 ### feat(F-09)：附件自动转图片——PDF 真转换（pdftoppm），Office 运行时探测留选型，截图直通；证据链不断

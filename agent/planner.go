@@ -607,12 +607,14 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 不重复、不硬凑；但目标未达成、又有未覆盖且更深的打法时，该派就派。简洁、聚焦、高效。`
 
-func plannerSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
+// G-02：返回 [stable, dynamic] 两段——代码持有的尾段（中间产物输出规约 / 评级
+// 基准）拼在 stable 上（仍留在缓存边界内），dynamic 是动态时间行（边界之外）。
+func plannerSystem(goal, dataDir, workDir string) (string, string) {
+	stable, dynamic, _ := renderSystemSplit("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir})
 	// E1-7：评级基准进 planner 系统提示词——规划者做态势研判、可经 report_finding
 	// 直接登记发现（与 worker 同工具），判级标准同样要在它的视野里（唯一语义源见
 	// rating_baseline.go）。
-	return body + artifactSpec(workDir) + RatingBaselineDoc
+	return stable + artifactSpec(workDir) + RatingBaselineDoc, dynamic
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -715,12 +717,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir)
+	sysBody, sysDynamic := plannerSystem(goal, p.workDir, taskDir)
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
 	MeterPlannerScan(emit, scanData, len(sysBody))
 	system, boundary := deferredSystem(sysBody, def)
+	if sysDynamic != "" {
+		// G-02：动态时间行放缓存边界之外——planner 是最高频唤醒面，缓存前缀里
+		// 一次时间戳就意味着每轮全价重读系统段。
+		system = append(system, sysDynamic)
+	}
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)

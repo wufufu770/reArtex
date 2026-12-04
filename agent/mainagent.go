@@ -114,9 +114,11 @@ const mainAgentDefaultTmpl = `你是一个授权渗透测试系统的"主 agent"
 
 不要编造发现；只根据工具返回的真实数据回答。`
 
-func mainAgentSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir)
+// G-02：返回 [stable, dynamic] 两段——代码持有的尾段（中间产物输出规约）拼在
+// stable 上（留在缓存边界内），dynamic 是动态时间行（每轮重算，边界之外）。
+func mainAgentSystem(goal, dataDir, workDir string) (string, string) {
+	stable, dynamic, _ := renderSystemSplit("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir})
+	return stable + artifactSpec(workDir), dynamic
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -157,7 +159,12 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
+	mainStable, mainDynamic := mainAgentSystem(goal, m.workDir, mainDir)
+	system, boundary := deferredSystem(mainStable, def)
+	if mainDynamic != "" {
+		// G-02：动态时间行追加为边界之外的最后一段（boundary 按 stable 段数取值）。
+		system = append(system, mainDynamic)
+	}
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,
