@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.170] - 2026-12-04
+
+### feat(E-03)：证据逐字比对——现状复核证实 0.15.35 已落地核心，本批补重验生命周期与失败审计
+
+- **现状裁决（与派发顺序初稿相反，实现前复核修正）**：E-03 的核心机制 0.15.35 已交付——真值环=activity 表（agent/capture.go 每执行步写 tool_result 含 detail 全文），逐字比对=`evidence.VerifyEvidenceAgainstActivity`（行级 ≥8 rune 前 8 行，扫描 500，verified/unverified/na 三态 fail-closed），状态列 findings.evidence_status 已存在且 DTO 已暴露。实现中曾按卡面骨架建平行 tool_outputs 环+类型化校验器，复核 activity 写入链后**拆除平行件**（冗余双记录+违反单源），改为对齐现状的增量。
+- `db/finding_evidence.go`（新建）：①`ListActivityToolResults`——环读出原语（原先环查询锁在 evidence 包 tx 内部），E-05 队列调度前重验用；②`SetFindingEvidenceStatus`——重验生命周期回写（verified/unverified/na 三态校验拒绝第四态，复用 setFindingCol 连节点 payload 镜像）。
+- `evidence/store.go`：Record 内联验证逻辑并补审计缺口——验证失败不再静默落 na，提交后补 `evidence_verify_failed` 审计事件（fail-closed 落 na 行为不变，审计补「为什么 na」的出处；卡面「写入失败不阻塞但记审计」）。
+- **裁决差异留档**：卡面类型化声明抽取（代码块/file:line/HTTP/CVE 分类）不替换已裁决已测试的行级口径；'pending' 态不引入（与 'na' fail-closed 同效，第四态破坏现有 UI/比对对照面）。
+- 测试：`db/finding_evidence_test.go`（环读出 DESC 序+kind 过滤+空探索安全；状态生命周期 na↔unverified↔verified 可逆+payload 镜像+非法值拒绝+不存在幂等 0 行）。db/evidence 包全量绿。
+
 ## [0.15.169] - 2026-12-04
 
 ### feat(E-01)：finding_gate 确定性质量门升级——机器可读拒绝码 + 硬编码类利用证据门 + 命名/权限门 + 复测结论回写原语

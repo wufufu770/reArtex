@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -180,6 +181,7 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 }
 
 func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {
+	var verifyErr error
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 			return err
@@ -193,9 +195,30 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 			return err
 		}
 		// 证据交叉验证 + root_cause 标记（0.15.35）：同事务 best-effort 旁路。
-		s.markEvidenceAndRootCause(ctx, tx, out.FindingID, in.ExplorationID, in.VulnClass, in.Evidence)
+		// E-03（0.15.170）：验证失败不静默——错误带出事务，提交后补审计留痕
+		//（状态已 fail-closed 落 'na'，审计只补「为什么 na」的出处）。
+		status, verr := s.VerifyEvidenceAgainstActivity(ctx, tx, in.ExplorationID, in.Evidence)
+		if verr != nil {
+			verifyErr = verr
+			status = "na"
+		}
+		rck := RootCauseKeyFromEvidence(in.VulnClass, in.Evidence)
+		_, _ = tx.ExecContext(ctx,
+			`UPDATE findings SET evidence_status=$2, root_cause_key=$3 WHERE id=$1`,
+			out.FindingID, status, rck)
 		return nil
 	})
+	if err == nil && verifyErr != nil {
+		payload, _ := json.Marshal(map[string]any{
+			"finding_id": out.FindingID, "exploration_id": in.ExplorationID, "error": verifyErr.Error(),
+		})
+		_, _ = s.DB.AppendAuditEvent(db.AuditEvent{
+			Actor: "platform", Action: "evidence_verify_failed", Source: "server",
+			ToolName: "report_finding",
+			Reason:   "evidence 交叉验证失败，fail-closed 记 na（不阻塞落库）",
+			Payload:  payload,
+		})
+	}
 	return
 }
 
@@ -488,16 +511,6 @@ func normalizeEvidenceLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// markEvidenceAndRootCause 在 finding 落库后同事务补两列：evidence_status
-// （交叉验证态）与 root_cause_key（同根因合并标记）。失败不回滚主写入
-// （best-effort 旁路；两列有默认值，缺一次标记无审计破坏）。
-func (s *Store) markEvidenceAndRootCause(ctx context.Context, tx *sql.Tx, findingID, explorationID int64, vulnClass, evidence string) {
-	status, err := s.VerifyEvidenceAgainstActivity(ctx, tx, explorationID, evidence)
-	if err != nil {
-		status = "na"
-	}
-	rck := RootCauseKeyFromEvidence(vulnClass, evidence)
-	_, _ = tx.ExecContext(ctx,
-		`UPDATE findings SET evidence_status=$2, root_cause_key=$3 WHERE id=$1`,
-		findingID, status, rck)
-}
+// markEvidenceAndRootCause 的逻辑已并入 Store.Record（E-03，0.15.170）：验证失败
+// 需带出事务补审计留痕（fail-closed 落 na 不变，审计补「为什么 na」的出处）。
+
