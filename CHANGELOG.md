@@ -5,6 +5,17 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.165] - 2026-12-04
+
+### D-15-W2：Veto paired_exact 门禁封装 + 人工合并落账
+
+- `server/rsi_gate.go`（新建）：
+  - `EvaluateRSIGate` 四条件纯函数（release_eligible / recompute_verified / n_10==0 / n_01>=1），逐条件证据报告；n_10>0 一票否决（N10Veto 标记）；16 组合真值表全测。
+  - **自动合并分支默认关闭**（决策 #5-B）：`AutoMerge` 恒 false 且仓库内不存在任何消费该字段的执行路径；`RegisterRSIMergeOutcome` 三前置缺一不可（门控全过 + `GuardTier1Verified`（rsi_guard --tier 1 在流程内）+ 操作者非空），落 rsi_merges CAS merged + `rsi.merged` 审计。
+  - `RSIVetoClient`：Veto v0.5.0 REST `/api/eval/compare` 客户端（loopback 默认、Bearer 从 `ARTEX_VETO_TOKEN_FILE` secret 文件、10s 超时、显式 `stat_method=paired_exact` + `require_recompute=true` 不依赖服务端默认）；n_01/n_10 从 limitations 文本解析；**任何失败（未配置/鉴权/不可达/计数缺失/全零歧义）一律 fail-closed 报错转人工**，rsiGateUnavailable 报告绝不放行、不造评估集（holdout 基线未录制的 W0 如实缺口由此兜住）。
+  - 不动 veto_export.go 本体、不抄 CLI 命令文本（W0 设计 §4 语义对齐）。
+- `server/rsi_gate_test.go`（新建）：4 测试——16 组合真值表逐一断言（含唯一全过组合 + 否决压倒改进 + AutoMerge 恒 false + 证据齐四条）；fail-closed 报告；登记三前置各自拒绝（守卫未验证/门控未过/操作者空）且不落账；REST 客户端在线桩（计数解析/条件映射/错误 token/计数缺失/不可达/未配置六路径）。
+
 ## [0.15.164] - 2026-12-04
 
 ### D-15-W1：RSI 失败聚类触发器 + rsi_merges 台账表
