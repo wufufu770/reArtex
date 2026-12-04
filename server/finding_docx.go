@@ -159,6 +159,29 @@ func (s *Server) buildFindingDocx(f *db.DBFinding, now time.Time) ([]byte, error
 		}
 	}
 
+	// 附件页图（F-09）：附件自动转图结果按附件名分节嵌入（报告可直接看图，
+	// 不用下载原文件）；单图字节缺失跳过并记错误行，同标注图口径。
+	pages, err := s.m.pg.ListRenderImagesForFinding(id, db.RenderImageAttachmentPage)
+	if err != nil {
+		return nil, err
+	}
+	if len(pages) > 0 {
+		b.heading(1, "附件页图", "")
+		lastSource := ""
+		for _, img := range pages {
+			png, err := s.renderStore().ReadAll(img.Hash)
+			if err != nil {
+				b.para("⚠ 附件页图 #" + strconv.FormatInt(img.ID, 10) + " 字节读取失败（已跳过）：" + err.Error())
+				continue
+			}
+			if img.SourceName != "" && img.SourceName != lastSource {
+				b.heading(2, "附件："+img.SourceName, "")
+				lastSource = img.SourceName
+			}
+			b.image(png, img.Summary)
+		}
+	}
+
 	// 修复路线图：严重度→优先级（单 finding 一行；多 finding 批量导出的合并
 	// 路线图在 F-04 的 docx 导出里按严重度排序成表）。
 	b.heading(1, "修复路线图", "")

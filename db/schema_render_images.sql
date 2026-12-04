@@ -18,3 +18,8 @@ CREATE TABLE IF NOT EXISTS render_images (
 	created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_render_images_finding ON render_images(finding_id, kind, id);
+-- F-09（0.15.184）附件页归档：page 是源附件内的 1 基页码（标注图为 0），
+-- source_name 是源附件文件名（attachment_page 按附件名回查页序）。
+ALTER TABLE render_images ADD COLUMN IF NOT EXISTS page INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE render_images ADD COLUMN IF NOT EXISTS source_name TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_render_images_source ON render_images(finding_id, kind, source_name, page);

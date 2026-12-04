@@ -160,6 +160,10 @@ type Server struct {
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
 
+	// 附件异步转换（F-09）：上传接口立即返回，转换在后台带超时执行；
+	// attWG 供测试/关闭路径等待在途转换收尾。
+	attWG sync.WaitGroup
+
 	// quotaGate 是共享的群组预算闸门（C2）：所有 profile 的 provider 链共用同一个
 	// 实例——阈值预警的「已发过」记录与「预算耗尽」判定都靠它的持续记忆，每条
 	// provider 各建一个会把记忆打散。
@@ -1222,7 +1226,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/stats", s.findingStats)
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
 	s.registerFindingTraffic(mux)
-	s.registerFindingAnnotate(mux) // F-08：红框标注出图/下载（0.15.183）
+	s.registerFindingAnnotate(mux)      // F-08：红框标注出图/下载（0.15.183）
+	s.registerFindingAttachments(mux)   // F-09：附件上传/列表/下载/页图（0.15.184）
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
 	// E-04：人工合并原语（自动标记不自动合并——合并是显式 operator 动作）。

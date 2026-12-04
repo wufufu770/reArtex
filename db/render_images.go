@@ -49,6 +49,8 @@ type RenderImage struct {
 	Width      int       `json:"width"`
 	Height     int       `json:"height"`
 	Size       int64     `json:"size"`
+	Page       int       `json:"page"`       // 附件页页码（1 基）；标注图为 0
+	SourceName string    `json:"source_name"` // attachment_page：源附件文件名
 	CreatedAt  time.Time `json:"created_at"`
 }
 
@@ -63,6 +65,8 @@ type InsertRenderImageInput struct {
 	Width      int
 	Height     int
 	Size       int64
+	Page       int    // 附件页页码（1 基）；标注图留 0
+	SourceName string // attachment_page：源附件文件名
 }
 
 // InsertRenderImage 登记一张已存盘的渲染图。finding 必须已存在（FK 兜底）
@@ -82,10 +86,10 @@ func (d *DB) InsertRenderImage(in InsertRenderImageInput) (int64, error) {
 	}
 	var id int64
 	err := d.QueryRow(`INSERT INTO render_images
-		(finding_id, kind, side, snapshot_id, summary, hash, width, height, size)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+		(finding_id, kind, side, snapshot_id, summary, hash, width, height, size, page, source_name)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
 		in.FindingID, in.Kind, in.Side, in.SnapshotID, in.Summary,
-		in.Hash, in.Width, in.Height, in.Size).Scan(&id)
+		in.Hash, in.Width, in.Height, in.Size, in.Page, in.SourceName).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("登记渲染图失败: %w", err)
 	}
@@ -98,8 +102,8 @@ func (d *DB) ListRenderImagesForFinding(findingID int64, kind string) ([]RenderI
 	if err := d.ensureRenderImagesSchema(); err != nil {
 		return nil, err
 	}
-	q := `SELECT id, finding_id, kind, side, snapshot_id, summary, hash, width, height, size, created_at
-		FROM render_images WHERE finding_id = $1`
+	const renderImageCols = `id, finding_id, kind, side, snapshot_id, summary, hash, width, height, size, page, source_name, created_at`
+	q := `SELECT ` + renderImageCols + ` FROM render_images WHERE finding_id = $1`
 	args := []any{findingID}
 	if kind != "" {
 		q += ` AND kind = $2`
@@ -115,7 +119,33 @@ func (d *DB) ListRenderImagesForFinding(findingID int64, kind string) ([]RenderI
 	for rows.Next() {
 		var m RenderImage
 		if err := rows.Scan(&m.ID, &m.FindingID, &m.Kind, &m.Side, &m.SnapshotID, &m.Summary,
-			&m.Hash, &m.Width, &m.Height, &m.Size, &m.CreatedAt); err != nil {
+			&m.Hash, &m.Width, &m.Height, &m.Size, &m.Page, &m.SourceName, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListAttachmentPagesForAttachment 按源附件名回查页图（1 基页序）——附件列表
+// 接口展示转换结果用。
+func (d *DB) ListAttachmentPagesForAttachment(findingID int64, sourceName string) ([]RenderImage, error) {
+	if err := d.ensureRenderImagesSchema(); err != nil {
+		return nil, err
+	}
+	rows, err := d.Query(`SELECT id, finding_id, kind, side, snapshot_id, summary, hash, width, height, size, page, source_name, created_at
+		FROM render_images
+		WHERE finding_id = $1 AND kind = $2 AND source_name = $3 AND page > 0
+		ORDER BY page`, findingID, RenderImageAttachmentPage, sourceName)
+	if err != nil {
+		return nil, fmt.Errorf("查询附件页图失败: %w", err)
+	}
+	defer rows.Close()
+	var out []RenderImage
+	for rows.Next() {
+		var m RenderImage
+		if err := rows.Scan(&m.ID, &m.FindingID, &m.Kind, &m.Side, &m.SnapshotID, &m.Summary,
+			&m.Hash, &m.Width, &m.Height, &m.Size, &m.Page, &m.SourceName, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -129,10 +159,10 @@ func (d *DB) GetRenderImage(id int64) (*RenderImage, error) {
 		return nil, err
 	}
 	var m RenderImage
-	err := d.QueryRow(`SELECT id, finding_id, kind, side, snapshot_id, summary, hash, width, height, size, created_at
+	err := d.QueryRow(`SELECT id, finding_id, kind, side, snapshot_id, summary, hash, width, height, size, page, source_name, created_at
 		FROM render_images WHERE id = $1`, id).
 		Scan(&m.ID, &m.FindingID, &m.Kind, &m.Side, &m.SnapshotID, &m.Summary,
-			&m.Hash, &m.Width, &m.Height, &m.Size, &m.CreatedAt)
+			&m.Hash, &m.Width, &m.Height, &m.Size, &m.Page, &m.SourceName, &m.CreatedAt)
 	if err != nil {
 		return nil, err
 	}

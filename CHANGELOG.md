@@ -5,6 +5,17 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.184] - 2026-12-05
+
+### feat(F-09)：附件自动转图片——PDF 真转换（pdftoppm），Office 运行时探测留选型，截图直通；证据链不断
+
+- **attachment.Store**：字节按 finding_id 分目录落盘（`<dir>/<finding_id>/<sha256>`），元数据归 db.finding_attachments（UNIQUE(finding_id,name)，同名重传显式 409 不静默覆盖）；文件名清洗（拒绝分隔符/相对段/控制字符——拒绝优于改名：证据名与操作者所见必须一致）+ Resolve「解析真实路径后再比对」复核（pathguard 口径）；类型 allowlist（png/jpg/jpeg/doc/docx/xls/xlsx/ppt/pptx/pdf，余者 415）；单文件 50MB（边读边算超限即断）+ 单 finding 总量 200MB（413）；Orphans 只报告不动手删。
+- **转换流水线（Converter 接口，不写死命令——附录 N-11 口径）**：PDF→图片走 pdftoppm（-r 110 DPI，真实启用真转换）；Word/Excel/PPT 走 LibreOffice headless（--norestore + 独立 profile，不打开宏只做静态转换），**部署镜像未装 soffice——运行时探测，缺 = ErrConverterUnavailable 可区分错误**（「工具未装」≠「文件坏了」），接口已定死换后端零改动，装不装进镜像留人工裁决；截图（PNG/JPEG）直接入库只做结构校验，JPEG 经纯标准库（image/jpeg→image/png）转码进统一 PNG 通道，缩略图归前端（零新依赖裁决）。
+- **转图进证据链**：复用 F-08 renderstore + render_images 表（kind='attachment_page'，新列 page/source_name 幂等 ALTER 记页码与源附件名）；120s 转换超时（超时/失败置 convert_error 原样可见，附件行不删——fail-visible 不丢证据）；上传接口立即返回，转换异步（attWG 供测试等待）。
+- **端点**（路由沿用本仓 /api/exploration/findings/{id} 前缀——卡面 /api/findings/{id} 与 0.15.43 起 finding 路由口径不符，差异留档；下载按数值 id——清洗过的名字仍可能有 URL 不友好字符）：POST 上传（multipart，field=file）/ GET 列表（含转换状态+页图清单）/ GET {att_id} 原附件字节 / DELETE（**页图不删，证据链不断**，卡面验收）/ GET pages/{image_id} 页图 PNG（跨 finding 404）。
+- **报告嵌图**：finding DOCX 新增「附件页图」节按附件名分节嵌入（与 F-08 标注图同口径：单图字节缺失跳过并记错误行，不炸整份报告）。
+- 测试：真实 3 页 PDF 上传→异步转换→3 页图全链路 PASS（手工拼含 xref 的合法 PDF 夹具，零依赖）；损坏 PDF/超时 fail-visible；.exe 415 / 相对段名 400 / 同名 409 / 删除后页图仍可读；JPEG→PNG 转码；soffice 缺失可区分错误。夹具发现并修复同名冲突孤儿字节问题（唯一约束预检挪到落盘前）。
+
 ## [0.15.183] - 2026-12-05
 
 ### feat(F-08)：红框标注三包打通——annotate 解析 → renderpipeline 出图 → renderstore 存图 → DOCX 嵌图
