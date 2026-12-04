@@ -5,6 +5,21 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.171] - 2026-12-04
+
+### feat(E-02)：程序化验证 oracle——RCE/XSS/SSRF 唯一 token 机械断言（pass/fail/unsupported，fail-closed）
+
+- `agent/finding_oracle.go`（新建）：`RunFindingOracle` 三类确定性探针，全部机械断言不调 LLM。命名避开已占用的 db.ValidateFinding（卡面明示）。
+  - RCE 双断言任一命中即 pass：回显（`;echo token` 响应体逐字节含 token）+ 计时（`;sleep N` 耗时 ≥ N*0.8 且 baseline < N/2——baseline 本身慢则计时不可判，记 effect_pre_existed 不判 pass）。
+  - XSS 三断言须同时成立：唯一标记反射 + 可执行上下文（原始 `<script>` 包装未被转义——纯文本转义区不算）+ 无拦截 CSP（正文 meta CSP 兜底判定；响应头 CSP 由调用方依 RespHead 判定）。
+  - SSRF 内容特征断言（裁决形态）：baseline 先行（无载荷已含特征 = effect_pre_existed 不判 pass）→ 云元数据字段/`/etc/passwd` 特征行才算命中（错误页不算）。OOB 回调留接口（`OOBBase`）：本仓无 OOB 接收端服务，留空只跑内容断言**绝不虚判 pass**；配置后只发起不判过（token 子域，结论以接收端离线核验为准）。
+  - unsupported 语义：映射表外类别（`OracleKindForClass` 只认 rce/xss/ssrf 词系）= 不判通过交 retester；nil Client / 空 TargetURL/Param 直接报错——**oracle 绝不自建直连客户端**（探针全部走调用方注入的受守卫客户端，server 侧接 E-05 时用 retestBaselineClient 同款任务身份）。
+  - API 修正：内部生成的 token 经 `OracleResult.Token` 回填（初版调用方拿不到 token 是设计缺陷，单测抓出后修正）。
+- `db/finding_oracle.go` + `db/schema_finding_oracle.sql`（新建）：finding_oracle_runs 台账（幂等 DDL + EnsureSchema 防抖），Insert/List；verdict/kind CHECK 兜底；FK 拒幽灵 finding（不给不存在的 finding 记机械结论）。与 finding_retests 正交：oracle 是机械结论，retest 是会话结论。
+- 落证据链：通过时 `validate:<token>:pass` 标记（`OracleEvidenceMarker`，token 与台账一致，不含目标敏感信息）；fail 无标记、finding 保持 pending。
+- 集成调度由 E-05 队列承接（本卡交付能力 + 台账 + 单测，不自起调度——卡面依赖关系）。
+- 测试：agent 侧 httptest 假目标矩阵（回显命中/无回显 fail/计时命中/baseline 过慢 pre_existed/XSS 三态含转义与 CSP/SSRF 特征+错误页+baseline 特征/unsupported 映射/nil client fail-closed/token 唯一性）；db 侧台账（落行/CHECK 拒非法 verdict/FK 拒幽灵/DESC 历史读出）。全绿。
+
 ## [0.15.170] - 2026-12-04
 
 ### feat(E-03)：证据逐字比对——现状复核证实 0.15.35 已落地核心，本批补重验生命周期与失败审计
