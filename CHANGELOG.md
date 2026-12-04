@@ -5,6 +5,22 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.169] - 2026-12-04
+
+### feat(E-01)：finding_gate 确定性质量门升级——机器可读拒绝码 + 硬编码类利用证据门 + 命名/权限门 + 复测结论回写原语
+
+- E 阶段开批（卡源：任务包 v1 `02-original-118/E-01..E-08`，已建 `~/E阶段执行计划/` 含派发顺序与现状核对）。批次 E-1 = E-01→E-03→E-02→E-06→E-08，批次 E-2 = E-04→E-05→E-07。
+- `agent/finding_gate.go`（0.15.25 基座上升级）：
+  - `CheckFindingGate` 升为 `FindingGateResult{Pass,Code,Reason,Suggest}`：拒绝带机器可读原因码（evidence_too_short/self_negation/exploit_not_proven）与可执行改写建议。
+  - R1 升级：证据最短 20 rune（`MinFindingEvidenceRunes`，中文一字算一字），不再只拒空白。
+  - R4 新增（exploit_not_proven）：硬编码/凭据类 + 有 HTTP 交互证据 + 无利用证据（伪造请求/签名成功/服务端接受）→ 拒——「密钥存在≠密钥可用」；无 HTTP 交互（纯反编译场景）不触发，保住小程序合法工作流。
+  - `CheckFindingName` 命名门：三段式模板/长度上限/禁等级字样，默认只告警（`FindingNameGateBlocking=false`，源码常量形态不进热改面）——告警折叠进 report_finding 返回 JSON 的 `gate_warning` 字段，第二行 JSON 契约不破坏。
+  - `CheckFindingAuthority` 权限门：越权类（vulnclass+name 词表）必须在 evidence 声明执行身份，硬拦（fail-closed）；「声明与证据矛盾」交验证态与人工。
+  - `ApplyRetestVerdict`：复测结论回写原语（E-05 队列消费）——reproduced→confirmed（带通知状态机 SetFindingStatusTx）+ 节点验证态 confirmed（verifier=retester，验证者≠提出者）；fixed→status=fixed + 节点 dismissed（仓库既有裁决：已修复≠误报）；inconclusive→幂等 no-op（仓库裁决：没法确认交人工）；节点已结案重放不覆盖人工裁决。
+  - **裁决差异留档（卡面约束 7）**：卡面 source_only（decompiled 字面拦）与 no_interaction（无 HTTP 即拒）两条维持 0.15.25 不移植裁决——分别误伤小程序反编译工作流与 TCP 非 HTTP 漏洞；测试用「合法上报零误伤」用例反向钉死。
+- `agent/tools.go`：report_finding 接线两道门（质量门→权限门→写回）；`agent/grading.go`：CountEvidenceComplete 适配新签名（存量 R1 口径注释同步）。
+- 测试：`agent/finding_gate_test.go` 重写（19/20 rune 边界、自否矩阵、exploit_not_proven 四路径含反编译回归、命名/权限门正反例、接线钉死、常量单源钉死）；`agent/finding_gate_verdict_test.go` 新建（reproduced 双升/fixed 映射/inconclusive no-op/非法 verdict/重放幂等，真任务+真节点夹具）；`finding_recorder_test.go` 夹具证据过 20-rune 门槛。agent 包全量绿（39.2s）。
+
 ## [0.15.168] - 2026-12-04
 
 ### style：D 阶段收尾——全库 gofmt 格式清欠（86 文件，纯格式化零语义变更）

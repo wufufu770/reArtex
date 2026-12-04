@@ -74,7 +74,8 @@ func ComputeGrade(in GradeInput) GradeResult {
 // CountEvidenceComplete 统计证据完整的发现数。
 // 走过 C-04 写入的发现：evidence_level ≥ 3 算完整，不再看 finding_gate。
 // 存量发现（自报仍是默认 L1，且没有降级原因）：仍以 CheckFindingGate 为准。
-// 门的 R1 已经拒绝空白证据。不读 evidence_status。已验证发现仍只数 confirmed。
+// 门的 R1 在 E-01（0.15.169）后拒绝不足 20 rune 的证据。不读 evidence_status。
+// 已验证发现仍只数 confirmed。
 // 本函数不改已经落库的等级；调用方只在新的终态结算或显式重新评级时使用它。
 func CountEvidenceComplete(findings []GradeFinding) int {
 	n := 0
@@ -111,7 +112,7 @@ func evidenceFindingComplete(f GradeFinding) bool {
 	if evidenceGradedByLevel(f) {
 		return f.EvidenceLevel >= 3
 	}
-	return CheckFindingGate(f.Summary, f.Evidence) == nil
+	return CheckFindingGate(f.Evidence, "", f.Summary, "").Pass
 }
 
 // ValidGrade 只认 S/A/B/C。空串表示还没评，不是一个等级。
