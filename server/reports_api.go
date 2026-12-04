@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // ---------- 报告中心（/system/reports）----------
@@ -14,13 +17,37 @@ import (
 // 导入时拷贝正文进来，两边从此独立。下载从库里出（Content-Disposition 附件），
 // 与工作空间的下载体验一致。
 
-// reportsList GET /api/reports —— 列表（元信息；?tag= 按标签过滤，0.15.43 #8）。
+// reportsList GET /api/reports —— 列表（元信息；?tag= 按标签过滤 0.15.43 #8；
+// F-07 增 ?q= 标题/正文模糊检索、?date_from=/date_to=（YYYY-MM-DD，含当天）、
+// ?archived=1 归档视图——默认只列未归档）。
 func (s *Server) reportsList(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	items, err := pg.ListReports(200, r.URL.Query().Get("tag"))
+	q := r.URL.Query()
+	opts := db.ListReportsOpts{
+		Tag:      q.Get("tag"),
+		Q:        q.Get("q"),
+		Archived: q.Get("archived") == "1" || q.Get("archived") == "true",
+	}
+	if v := q.Get("date_from"); v != "" {
+		d, err := time.Parse("2006-01-02", v)
+		if err != nil {
+			writeErr(w, 400, "date_from 需要 YYYY-MM-DD")
+			return
+		}
+		opts.DateFrom = d
+	}
+	if v := q.Get("date_to"); v != "" {
+		d, err := time.Parse("2006-01-02", v)
+		if err != nil {
+			writeErr(w, 400, "date_to 需要 YYYY-MM-DD")
+			return
+		}
+		opts.DateTo = d.AddDate(0, 0, 1) // 含当天
+	}
+	items, err := pg.ListReportsFiltered(200, opts)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -127,6 +154,31 @@ func (s *Server) reportsDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// reportsArchive POST /api/reports/{id}/archive —— 归档（状态变更不删数据）；
+// DELETE 同路径 = 还原。归档报告走 ?archived=1 归档视图可查，内容与导出不受影响。
+func (s *Server) reportsArchive(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 400, "bad id")
+		return
+	}
+	archived := r.Method != http.MethodDelete
+	changed, err := pg.ArchiveReport(id, archived)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !changed {
+		writeErr(w, 404, "报告不存在")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "archived": archived})
 }
 
 // reportsDownload GET /api/reports/{id}/download —— 附件下载（与工作空间下载同体验）。

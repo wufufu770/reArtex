@@ -32,28 +32,30 @@ func (d *DB) ensureReportsSchema() error { return d.EnsureReportsSchema() }
 
 // Report 是报告中心一行：最终报告的正文整篇存库（见 schema_reports.sql 头注释）。
 type Report struct {
-	ID         int64     `json:"id"`
-	Title      string    `json:"title"`
-	TaskID     *int64    `json:"task_id,omitempty"`
-	SourcePath string    `json:"source_path,omitempty"`
-	Tags       string    `json:"tags"` // 逗号分隔；系统标签 reartex:report forward-only（0.15.43 #8）
-	Content    string    `json:"content"`
-	CreatedBy  string    `json:"created_by"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID         int64      `json:"id"`
+	Title      string     `json:"title"`
+	TaskID     *int64     `json:"task_id,omitempty"`
+	SourcePath string     `json:"source_path,omitempty"`
+	Tags       string     `json:"tags"` // 逗号分隔；系统标签 reartex:report forward-only（0.15.43 #8）
+	Content    string     `json:"content"`
+	CreatedBy  string     `json:"created_by"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	ArchivedAt *time.Time `json:"archived_at,omitempty"` // 0.15.182 F-07：归档时间（空=未归档）
 }
 
 // ReportMeta 是列表行（不带正文，列表不拖整篇内容）。
 type ReportMeta struct {
-	ID         int64     `json:"id"`
-	Title      string    `json:"title"`
-	TaskID     *int64    `json:"task_id,omitempty"`
-	SourcePath string    `json:"source_path,omitempty"`
-	Tags       string    `json:"tags"`
-	Size       int       `json:"size"`
-	CreatedBy  string    `json:"created_by"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID         int64      `json:"id"`
+	Title      string     `json:"title"`
+	TaskID     *int64     `json:"task_id,omitempty"`
+	SourcePath string     `json:"source_path,omitempty"`
+	Tags       string     `json:"tags"`
+	Size       int        `json:"size"`
+	CreatedBy  string     `json:"created_by"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	ArchivedAt *time.Time `json:"archived_at,omitempty"` // 0.15.182 F-07
 }
 
 // ReportSystemTag 是报告中心的系统标签（forward-only：人工更新不可移除）。
@@ -95,9 +97,24 @@ func normalizeReportTags(tags string) string {
 	return strings.Join(out, ",")
 }
 
+// ListReportsOpts 是报告列表的筛选参数（0.15.182 F-07）。零值 = 不过滤。
+// Q 走 title/content ILIKE（N-08 口径：无现成 FTS 先 ILIKE，数据量上来再建索引）。
+type ListReportsOpts struct {
+	Tag      string    // 命中标签之一即返回（逗号分隔集合的精确成员匹配）
+	Q        string    // 标题/正文模糊检索
+	DateFrom time.Time // created_at >= DateFrom（零值 = 不过滤）
+	DateTo   time.Time // created_at <  DateTo（零值 = 不过滤）
+	Archived bool      // false = 只看未归档（默认）；true = 只看已归档视图
+}
+
 // ListReports 列报告中心（元信息，按更新时间倒序）。tagFilter 非空时按标签过滤
 // （命中标签之一即返回——标签是逗号分隔集合）。
 func (d *DB) ListReports(limit int, tagFilter string) ([]ReportMeta, error) {
+	return d.ListReportsFiltered(limit, ListReportsOpts{Tag: tagFilter})
+}
+
+// ListReportsFiltered 列报告中心（F-07 搜索筛选面）。所有条件参数化，绝不拼接 SQL。
+func (d *DB) ListReportsFiltered(limit int, opts ListReportsOpts) ([]ReportMeta, error) {
 	if err := d.ensureReportsSchema(); err != nil {
 		return nil, err
 	}
@@ -105,14 +122,38 @@ func (d *DB) ListReports(limit int, tagFilter string) ([]ReportMeta, error) {
 		limit = 200
 	}
 	q := `
-SELECT id, title, task_id, COALESCE(source_path,''), COALESCE(tags,''), LENGTH(content), created_by, created_at, updated_at
+SELECT id, title, task_id, COALESCE(source_path,''), COALESCE(tags,''), LENGTH(content), created_by, created_at, updated_at, archived_at
 FROM reports`
-	args := []any{limit}
-	if tf := strings.TrimSpace(tagFilter); tf != "" {
-		// 参数化精确匹配：tags 是归一化逗号集合（normalizeReportTags），
-		// 过滤值只作参数绝不拼接 SQL。
-		q += ` WHERE $2 = ANY(string_to_array(tags, ','))`
-		args = append(args, tf)
+	var conds []string
+	args := []any{limit} // $1 = LIMIT（放在 WHERE 占位之后引用，Postgres 允许乱序）
+	ph := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if tf := strings.TrimSpace(opts.Tag); tf != "" {
+		// 参数化精确匹配：tags 是归一化逗号集合（normalizeReportTags）。
+		p := ph(tf)
+		conds = append(conds, fmt.Sprintf("%s = ANY(string_to_array(tags, ','))", p))
+	}
+	if query := strings.TrimSpace(opts.Q); query != "" {
+		// ILIKE 兜底（N-08 口径：无现成 FTS 先 ILIKE，数据量上来再建索引）；
+		// 同一占位可引用两次（标题或正文命中即返回）。
+		p := ph("%" + query + "%")
+		conds = append(conds, fmt.Sprintf("(title ILIKE %s OR content ILIKE %s)", p, p))
+	}
+	if !opts.DateFrom.IsZero() {
+		conds = append(conds, fmt.Sprintf("created_at >= %s", ph(opts.DateFrom)))
+	}
+	if !opts.DateTo.IsZero() {
+		conds = append(conds, fmt.Sprintf("created_at < %s", ph(opts.DateTo)))
+	}
+	if opts.Archived {
+		conds = append(conds, "archived_at IS NOT NULL")
+	} else {
+		conds = append(conds, "archived_at IS NULL")
+	}
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
 	}
 	q += ` ORDER BY updated_at DESC, id DESC LIMIT $1`
 	rows, err := d.Query(q, args...)
@@ -123,12 +164,25 @@ FROM reports`
 	out := []ReportMeta{}
 	for rows.Next() {
 		var m ReportMeta
-		if err := rows.Scan(&m.ID, &m.Title, &m.TaskID, &m.SourcePath, &m.Tags, &m.Size, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.Title, &m.TaskID, &m.SourcePath, &m.Tags, &m.Size, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt, &m.ArchivedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// ArchiveReport 归档/还原一份报告（状态变更不删数据）。返回是否真的改了。
+func (d *DB) ArchiveReport(id int64, archived bool) (bool, error) {
+	if err := d.ensureReportsSchema(); err != nil {
+		return false, err
+	}
+	tag, err := d.Exec(`UPDATE reports SET archived_at = CASE WHEN $2 THEN now() ELSE NULL END WHERE id=$1`, id, archived)
+	if err != nil {
+		return false, err
+	}
+	n, _ := tag.RowsAffected()
+	return n > 0, nil
 }
 
 // GetReport 读整篇（编辑器/下载用）。不存在 ⇒ (nil, nil)。
@@ -138,9 +192,9 @@ func (d *DB) GetReport(id int64) (*Report, error) {
 	}
 	var r Report
 	err := d.QueryRow(`
-SELECT id, title, task_id, COALESCE(source_path,''), COALESCE(tags,''), content, created_by, created_at, updated_at
+SELECT id, title, task_id, COALESCE(source_path,''), COALESCE(tags,''), content, created_by, created_at, updated_at, archived_at
 FROM reports WHERE id=$1`, id).
-		Scan(&r.ID, &r.Title, &r.TaskID, &r.SourcePath, &r.Tags, &r.Content, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt)
+		Scan(&r.ID, &r.Title, &r.TaskID, &r.SourcePath, &r.Tags, &r.Content, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &r.ArchivedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil

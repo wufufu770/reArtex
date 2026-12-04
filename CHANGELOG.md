@@ -5,6 +5,17 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.182] - 2026-12-05
+
+### feat(F-07)：报告中心搜索筛选/归档/Markdown 模板——生成初稿可按模板渲染，失败回退默认拼装
+
+- **列表搜索筛选**（db.ListReportsOpts + reportsList）：`?q=` 标题/正文 ILIKE（N-08 口径：无现成 FTS 先 ILIKE，不建索引；数据量上来再议）、`?date_from=/date_to=`（YYYY-MM-DD，date_to 含当天）、`?archived=1` 归档视图；全部条件参数化绝不拼接 SQL。卡面的 severity/verification_status 筛选不采纳——那是 finding 概念，报告中心存自由 Markdown 无此列（留档）。
+- **归档**：reports 表加 `archived_at TIMESTAMPTZ`（幂等 ALTER）；POST /api/reports/{id}/archive 归档、DELETE 同路径还原（ArchiveReport 状态变更不删数据）；默认列表只列未归档。
+- **Markdown 模板**：db/schema_report_templates.sql（UNIQUE(name)，同名创建=覆盖更新）+ 模板 CRUD（GET/POST /api/report-templates、PUT/DELETE /{id}）；report_gen 增 `template_id`——`{{title}} {{goal}} {{generated_at}} {{task_status}} {{severity_counts}} {{findings}} {{findings_count}} {{diffs_count}} {{gaps_count}}` 占位整体替换（{{findings}} 与默认拼装共用同一张发现清单表——单源），**未提供的占位保留原样**（fail-visible，模板作者看得到写错哪）；模板读不到/正文为空=渲染失败，回退默认确定性拼装并记错误——不出半份报告。
+- **前端**（/system/reports）：搜索框 + 归档视图切换 + 行级归档/还原 + 勾选 ≥2 份「合并导出 ZIP」（F-04 单源，每份 .md+docx 成员+manifest SHA-256，可选附脱敏诊断包）+ 生成初稿模板下拉；api.ts/types.ts 同步（reports 改参数对象、archiveReport/unarchiveReport/reportTemplates/reportsCombineZip、ReportTemplate 类型）。
+- **差异留档**：卡面「ListReports 已在 F-05 改为只返回带标签行」与本仓不符——本仓 tag 是可选过滤参数、列表返回全部（0.15.43 裁决），保留现状；ZIP 打包下载复用 F-04 combine（不另起 BuildBundle）；软删除不另做（reportsDelete 已是既有契约）。
+- 测试：db（归档生命周期/筛选四路/模板 CRUD 含同名覆盖与空正文拒绝）+ server（归档端点/生成按模板渲染且未知占位保留/回退默认+template_rendered 标记/占位替换单测）全绿；前端 tsc + biome 全绿。
+
 ## [0.15.181] - 2026-12-05
 
 ### feat(F-06)：脱敏诊断包补二次扫描门（fail-closed）+ 限流——宁可不出包，不出带密钥的包

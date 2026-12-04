@@ -2649,6 +2649,8 @@ export interface ReportMeta {
   created_by: string;
   created_at: string;
   updated_at: string;
+  /** 0.15.182 F-07：归档时间（缺省 = 未归档，默认列表只列未归档） */
+  archived_at?: string | null;
 }
 
 // ReportFull 是整篇（编辑器/查看用）。
@@ -2659,6 +2661,19 @@ export interface ReportFull {
   source_path?: string;
   tags: string;
   content: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  archived_at?: string | null;
+}
+
+// ReportTemplate 是报告模板（0.15.182 F-07）：Markdown + {{变量}} 占位，
+// 生成初稿指定 template_id 时按模板渲染（失败回退默认拼装）。
+export interface ReportTemplate {
+  id: number;
+  name: string;
+  description: string;
+  body: string;
   created_by: string;
   created_at: string;
   updated_at: string;

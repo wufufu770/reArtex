@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,15 +22,20 @@ func (s *Server) registerReportGenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/reports/generate", s.reportGenerate)
 }
 
-// reportGenerate POST /api/reports/generate {"task_id":N, "title"?}。
+// reportGenerate POST /api/reports/generate {"task_id":N, "title"?, "template_id"?}。
+// F-07（0.15.182）：template_id 指定 Markdown 模板（{{title}} {{goal}}
+// {{generated_at}} {{task_status}} {{severity_counts}} {{findings}}
+// {{findings_count}} {{diffs_count}} {{gaps_count}} 占位）时按模板渲染正文；
+// 模板读不到/正文为空 = 渲染失败，回退默认确定性拼装并记错误——不出半份报告。
 func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
 	var req struct {
-		TaskID int64  `json:"task_id"`
-		Title  string `json:"title"`
+		TaskID     int64  `json:"task_id"`
+		Title      string `json:"title"`
+		TemplateID int64  `json:"template_id"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -174,19 +180,24 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 		b.WriteString(fmt.Sprintf("- 偏锋运行：%s\n", strings.Join(parts, "、")))
 	}
 
-	b.WriteString("\n## 二、发现清单\n\n")
-	if len(fRows) == 0 {
-		b.WriteString("（无登记发现）\n")
-	} else {
-		b.WriteString("| # | 类别 | 严重度 | 状态 | 摘要 |\n|---|---|---|---|---|\n")
+	// 发现清单（默认拼装与 {{findings}} 模板变量共用同一张表——单源）。
+	findingsTable := func() string {
+		if len(fRows) == 0 {
+			return "（无登记发现）\n"
+		}
+		var tb strings.Builder
+		tb.WriteString("| # | 类别 | 严重度 | 状态 | 摘要 |\n|---|---|---|---|---|\n")
 		for _, f := range fRows {
 			summary := oneLine(f.summary)
 			if summary == "" {
 				summary = fmt.Sprintf("finding #%d", f.id)
 			}
-			b.WriteString(fmt.Sprintf("| #%d | %s | %s | %s | %s |\n", f.id, f.class, f.sev, f.status, summary))
+			tb.WriteString(fmt.Sprintf("| #%d | %s | %s | %s | %s |\n", f.id, f.class, f.sev, f.status, summary))
 		}
+		return tb.String()
 	}
+	b.WriteString("\n## 二、发现清单\n\n")
+	b.WriteString(findingsTable())
 
 	b.WriteString("\n## 三、业务差异\n\n")
 	if len(diffs) == 0 {
@@ -216,17 +227,56 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 	}
 	b.WriteString("\n---\n\n*本初稿由平台确定性拼装生成（数据截至生成时刻）；结论与定稿以人工复核为准。*\n")
 
+	body := b.String()
+	templateRendered := false
+	if req.TemplateID > 0 {
+		tpl, err := pg.GetReportTemplate(req.TemplateID)
+		switch {
+		case err != nil:
+			log.Printf("[report-gen] task=%d 模板 %d 读取失败（%v），回退默认拼装", req.TaskID, req.TemplateID, err)
+		case tpl == nil:
+			log.Printf("[report-gen] task=%d 模板 %d 不存在，回退默认拼装", req.TaskID, req.TemplateID)
+		case strings.TrimSpace(tpl.Body) == "":
+			log.Printf("[report-gen] task=%d 模板 %d 正文为空，回退默认拼装", req.TaskID, req.TemplateID)
+		default:
+			body = renderReportTemplate(tpl.Body, map[string]string{
+				"title":           title,
+				"goal":            oneLine(goal),
+				"generated_at":    time.Now().Format("2006-01-02 15:04"),
+				"task_status":     status + doneSuffix(done),
+				"severity_counts": fmt.Sprintf("critical %d / high %d / medium %d / low %d",
+					sevCount["critical"], sevCount["high"], sevCount["medium"], sevCount["low"]),
+				"findings":      findingsTable(),
+				"findings_count": strconv.Itoa(len(fRows)),
+				"diffs_count":   strconv.Itoa(len(diffs)),
+				"gaps_count":    strconv.Itoa(len(gaps)),
+			})
+			templateRendered = true
+		}
+	}
+
 	var taskPtr = &req.TaskID
 	// 0.15.43 #8：任务生成初稿自动打系统标签 reartex:report（forward-only，
 	// 人工更新不可移除——db 层强制保留）。
-	id, err := pg.CreateReport(title, b.String(), "report-gen", taskPtr, "", db.ReportSystemTag)
+	id, err := pg.CreateReport(title, body, "report-gen", taskPtr, "", db.ReportSystemTag)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[report-gen] task=%d 生成初稿 report=%d（findings=%d diffs=%d）", req.TaskID, id, len(fRows), len(diffs))
+	log.Printf("[report-gen] task=%d 生成初稿 report=%d（findings=%d diffs=%d template_rendered=%t）",
+		req.TaskID, id, len(fRows), len(diffs), templateRendered)
 	writeJSON(w, 200, map[string]any{"ok": true, "report_id": id, "title": title,
-		"findings": len(fRows), "diffs": len(diffs)})
+		"findings": len(fRows), "diffs": len(diffs), "template_rendered": templateRendered})
+}
+
+// renderReportTemplate 按模板渲染：{{变量}} 占位整体替换；未提供的变量保留
+// 原样——不静默吞掉，模板作者能看到哪里写错了（fail-visible）。
+func renderReportTemplate(tpl string, vars map[string]string) string {
+	out := tpl
+	for k, v := range vars {
+		out = strings.ReplaceAll(out, "{{"+k+"}}", v)
+	}
+	return out
 }
 
 // oneLine 取多行文本的首行（表格/概览里的单行化）。

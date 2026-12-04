@@ -97,6 +97,7 @@ import type {
   ReportCandidate,
   ReportFull,
   ReportMeta,
+  ReportTemplate,
   RerateCandidate,
   SelfEvolveStatus,
   SessionTokenUsage,
@@ -615,11 +616,16 @@ export const api = {
   coverageGapClose: (taskId: string, gid: number, reason: string) =>
     post<{ ok: boolean }>(`/tasks/${taskId}/gaps/${gid}/close`, { reason }),
   // 报告生成器（0.14.5 批次四：确定性拼装初稿；终审人工）。
-  reportGenerate: (taskId: number, title?: string) =>
-    post<{ ok: boolean; report_id: number; title: string; findings: number; diffs: number }>("/reports/generate", {
-      task_id: taskId,
-      title: title ?? "",
-    }),
+  // F-07（0.15.182）：templateId 指定 Markdown 模板，渲染失败服务端回退默认拼装。
+  reportGenerate: (taskId: number, title?: string, templateId?: number) =>
+    post<{ ok: boolean; report_id: number; title: string; findings: number; diffs: number; template_rendered?: boolean }>(
+      "/reports/generate",
+      {
+        task_id: taskId,
+        title: title ?? "",
+        ...(templateId ? { template_id: templateId } : {}),
+      },
+    ),
   // 存量重评（E1-7：确定性规则出候选；默认 dry-run，apply=true 才落库）。
   findingsRerate: (taskId: number | null, apply: boolean) =>
     post<{ items: RerateCandidate[]; count: number; applied: number; apply: boolean }>("/exploration/findings/rerate", {
@@ -766,15 +772,58 @@ export const api = {
   },
 
   // ---- 报告中心（/system/reports）----
-  reports: (tag?: string) =>
-    get<{ reports: ReportMeta[]; count: number }>(`/reports${tag ? `?tag=${encodeURIComponent(tag)}` : ""}`).then(
-      (r) => r.reports ?? [],
-    ),
+  // F-07（0.15.182）：搜索筛选 q/date_from/date_to（YYYY-MM-DD）+ archived 归档视图
+  // （默认只列未归档）+ tag 标签过滤（0.15.43 #8）。
+  reports: (opts?: { tag?: string; q?: string; date_from?: string; date_to?: string; archived?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.tag?.trim()) qs.set("tag", opts.tag.trim());
+    if (opts?.q?.trim()) qs.set("q", opts.q.trim());
+    if (opts?.date_from) qs.set("date_from", opts.date_from);
+    if (opts?.date_to) qs.set("date_to", opts.date_to);
+    if (opts?.archived) qs.set("archived", "1");
+    const s = qs.toString();
+    return get<{ reports: ReportMeta[]; count: number }>(`/reports${s ? `?${s}` : ""}`).then((r) => r.reports ?? []);
+  },
   reportGet: (id: number) => get<ReportFull>(`/reports/${id}`),
   createReport: (title: string, content = "") => post<{ id: number }>("/reports", { title, content }),
   updateReport: (id: number, patch: { title?: string; content?: string; tags?: string }) =>
     put<{ ok: boolean }>(`/reports/${id}`, patch),
   deleteReport: (id: number) => del<{ ok: boolean }>(`/reports/${id}`),
+  archiveReport: (id: number) => post<{ ok: boolean }>(`/reports/${id}/archive`),
+  unarchiveReport: (id: number) => del<{ ok: boolean }>(`/reports/${id}/archive`),
+  // F-04/F-07：合并导出 ZIP（每份 .md + docx 成员 + 可选脱敏诊断包 + manifest SHA-256）。
+  reportsCombineZip: async (ids: number[], includeDiagnostic = false) => {
+    const token = getToken();
+    const r = await fetch(`/api/reports/combine`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify({ ids, mode: "zip", format: "docx", include_diagnostic: includeDiagnostic }),
+    });
+    if (!r.ok) {
+      let msg = `合并导出失败: ${r.status}`;
+      try {
+        msg = (await r.json())?.error ?? msg;
+      } catch {
+        // 非 JSON 错误体就用状态码
+      }
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = `reports-combine-${new Date().toISOString().slice(0, 10)}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objUrl);
+  },
+  // 报告模板（F-07）：Markdown 模板 + {{变量}} 占位。
+  reportTemplates: () =>
+    get<{ templates: ReportTemplate[]; count: number }>("/report-templates").then((r) => r.templates ?? []),
+  saveReportTemplate: (name: string, description: string, body: string) =>
+    post<{ id: number }>("/report-templates", { name, description, body }),
+  deleteReportTemplate: (id: number) => del<{ ok: boolean }>(`/report-templates/${id}`),
   reportsDiscover: () =>
     get<{ items: ReportCandidate[]; count: number }>("/reports/discover").then((r) => r.items ?? []),
   importReport: (path: string) => post<{ id: number; title: string }>("/reports/import", { path }),

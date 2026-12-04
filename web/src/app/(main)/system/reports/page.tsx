@@ -2,19 +2,29 @@
 
 import * as React from "react";
 
-import { DownloadIcon, FileTextIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  DownloadIcon,
+  FileTextIcon,
+  PencilIcon,
+  PlusIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { ReportCandidate, ReportFull, ReportMeta } from "@/lib/types";
+import type { ReportCandidate, ReportFull, ReportMeta, ReportTemplate } from "@/lib/types";
 
 // fmtBytes 报告体积的人话（列表列）。
 function fmtBytes(n: number): string {
@@ -49,15 +59,19 @@ export default function ReportsPage() {
   const [importing, setImporting] = React.useState("");
 
   // 从任务生成（0.14.5 批次四）：确定性拼装初稿，终审人工。
+  // F-07：可选 Markdown 模板（渲染失败服务端回退默认拼装并记错误）。
   const [genTaskID, setGenTaskID] = React.useState("");
+  const [genTemplateID, setGenTemplateID] = React.useState("");
   const [genBusy, setGenBusy] = React.useState(false);
+  const [templates, setTemplates] = React.useState<ReportTemplate[]>([]);
 
   const doGenerate = async () => {
     if (!genTaskID.trim()) return;
     setGenBusy(true);
     try {
-      const r = await api.reportGenerate(Number(genTaskID));
-      toast.success(`初稿已生成：「${r.title}」（报告中心可编辑）`);
+      const tplID = Number(genTemplateID) || undefined;
+      const r = await api.reportGenerate(Number(genTaskID), undefined, tplID);
+      toast.success(`初稿已生成：「${r.title}」（报告中心可编辑${r.template_rendered ? " · 按模板渲染" : ""}）`);
       setGenTaskID("");
       load();
     } catch (e) {
@@ -70,17 +84,35 @@ export default function ReportsPage() {
   // 标签过滤（0.15.43 #8）：reartex:report 为系统标签（生成初稿自动打标，
   // forward-only——人工编辑不可移除）。
   const [tagFilter, setTagFilter] = React.useState("");
+  // F-07：搜索（q 命中标题/正文）+ 归档视图 + 勾选合并导出 ZIP。
+  const [searchQ, setSearchQ] = React.useState("");
+  const [showArchived, setShowArchived] = React.useState(false);
+  const [selected, setSelected] = React.useState<number[]>([]);
+  const [includeDiag, setIncludeDiag] = React.useState(false);
+  const [combining, setCombining] = React.useState(false);
+
   const load = React.useCallback(() => {
     api
-      .reports(tagFilter.trim() || undefined)
-      .then(setReports)
+      .reports({ tag: tagFilter, q: searchQ, archived: showArchived })
+      .then((items) => {
+        setReports(items);
+        setSelected((cur) => cur.filter((id) => items.some((r) => r.id === id)));
+      })
       .catch((e) => toast.error(`读取报告列表失败：${(e as Error).message}`))
       .finally(() => setLoaded(true));
-  }, [tagFilter]);
+  }, [tagFilter, searchQ, showArchived]);
 
   React.useEffect(() => {
     load();
   }, [load]);
+
+  // 模板列表（生成初稿的下拉）——一次性拉，失败静默（模板是可选件）。
+  React.useEffect(() => {
+    api
+      .reportTemplates()
+      .then(setTemplates)
+      .catch(() => undefined);
+  }, []);
 
   function openEditor(full: ReportFull) {
     setEditing(full);
@@ -136,6 +168,42 @@ export default function ReportsPage() {
         load();
       })
       .catch((e) => toast.error(`删除失败：${(e as Error).message}`));
+  }
+
+  // F-07：归档/还原（状态变更不删数据，归档视图 ?archived=1 可查）。
+  function archiveRow(r: ReportMeta) {
+    api
+      .archiveReport(r.id)
+      .then(() => {
+        toast.success("已归档（归档视图可查）");
+        load();
+      })
+      .catch((e) => toast.error(`归档失败：${(e as Error).message}`));
+  }
+
+  function unarchiveRow(r: ReportMeta) {
+    api
+      .unarchiveReport(r.id)
+      .then(() => {
+        toast.success("已还原");
+        load();
+      })
+      .catch((e) => toast.error(`还原失败：${(e as Error).message}`));
+  }
+
+  function toggleSelect(id: number) {
+    setSelected((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  }
+
+  // F-04/F-07：勾选 ≥2 份 → 合并导出 ZIP（每份 .md + docx 成员 + manifest SHA-256）。
+  function combineSelected() {
+    if (selected.length < 2 || combining) return;
+    setCombining(true);
+    api
+      .reportsCombineZip(selected, includeDiag)
+      .then(() => toast.success(`已合并导出 ${selected.length} 份报告（ZIP + manifest）`))
+      .catch((e) => toast.error((e as Error).message))
+      .finally(() => setCombining(false));
   }
 
   function openImport() {
@@ -206,29 +274,50 @@ export default function ReportsPage() {
     if (reports.length === 0) {
       return (
         <p className="py-8 text-center text-muted-foreground text-sm">
-          还没有报告——右上角「新建报告」或「从工作空间导入」把任务产出的报告收进来。
+          {showArchived
+            ? "归档视图为空——默认列表里点「归档」把报告移进来。"
+            : "还没有报告——右上角「新建报告」或「从工作空间导入」把任务产出的报告收进来。"}
         </p>
       );
     }
+    const allSelected = reports.length > 0 && reports.every((r) => selected.includes(r.id));
     return (
       <div className="overflow-hidden rounded-md border">
         <Table>
           <TableHeader>
             <TableRow>
+              <TableHead className="w-8">
+                <Checkbox
+                  aria-label="全选本页"
+                  checked={allSelected}
+                  onCheckedChange={(v) => setSelected(v === true ? reports.map((r) => r.id) : [])}
+                />
+              </TableHead>
               <TableHead>名称</TableHead>
               <TableHead className="w-24">大小</TableHead>
               <TableHead className="w-36">标签</TableHead>
               <TableHead className="hidden w-56 md:table-cell">来源</TableHead>
               <TableHead className="w-40">更新时间</TableHead>
-              <TableHead className="w-32 text-right">操作</TableHead>
+              <TableHead className="w-36 text-right">操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {reports.map((r) => (
               <TableRow key={r.id} className="cursor-pointer hover:bg-muted/40" onClick={() => openRow(r)}>
+                <TableCell onClick={(e) => e.stopPropagation()}>
+                  <Checkbox
+                    aria-label={`选中 ${r.title}`}
+                    checked={selected.includes(r.id)}
+                    onCheckedChange={() => toggleSelect(r.id)}
+                  />
+                </TableCell>
                 <TableCell className="font-medium">
                   <span className="flex items-center gap-2">
-                    <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
+                    {r.archived_at ? (
+                      <ArchiveIcon className="size-4 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
+                    )}
                     {r.title}
                   </span>
                 </TableCell>
@@ -273,6 +362,27 @@ export default function ReportsPage() {
                     <Button size="icon" variant="ghost" className="size-7" title="下载 .md" onClick={() => download(r)}>
                       <DownloadIcon className="size-3.5" />
                     </Button>
+                    {r.archived_at ? (
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="size-7"
+                        title="还原到默认列表"
+                        onClick={() => unarchiveRow(r)}
+                      >
+                        <ArchiveRestoreIcon className="size-3.5" />
+                      </Button>
+                    ) : (
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="size-7"
+                        title="归档（默认列表隐藏，归档视图可查，不删数据）"
+                        onClick={() => archiveRow(r)}
+                      >
+                        <ArchiveIcon className="size-3.5" />
+                      </Button>
+                    )}
                     <Button size="icon" variant="ghost" className="size-7" title="删除" onClick={() => remove(r)}>
                       <Trash2Icon className="size-3.5 text-destructive" />
                     </Button>
@@ -290,7 +400,7 @@ export default function ReportsPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">报告中心</h1>
+          <h1 className="font-semibold text-xl tracking-tight">报告中心</h1>
           <p className="text-muted-foreground text-sm">
             最终报告统一管理 · 点击直接展示、实时编辑 · 下载导出为 .md（与工作空间下载同体验）
           </p>
@@ -305,8 +415,31 @@ export default function ReportsPage() {
             if (e.key === "Enter") load();
           }}
         />
+        {/* F-07：搜索命中标题/正文；归档视图切换 */}
+        <Input
+          className="h-8 w-48"
+          placeholder="搜索标题 / 正文…"
+          value={searchQ}
+          onChange={(e) => setSearchQ(e.target.value)}
+          onBlur={() => load()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") load();
+          }}
+        />
+        <Button
+          variant={showArchived ? "default" : "outline"}
+          className="h-8 text-xs"
+          title={showArchived ? "正在看归档视图，点回默认列表" : "查看已归档报告"}
+          onClick={() => {
+            setShowArchived((v) => !v);
+            setSelected([]);
+          }}
+        >
+          <ArchiveIcon />
+          {showArchived ? "归档视图" : "归档"}
+        </Button>
         <div className="flex gap-2">
-          {/* 从任务生成（0.14.5 批次四）：确定性拼装初稿，终审人工 */}
+          {/* 从任务生成（0.14.5 批次四）：确定性拼装初稿，终审人工；F-07 可选模板 */}
           <div className="flex items-center gap-1.5 rounded-md border px-2">
             <input
               className="h-8 w-28 bg-transparent text-sm outline-none"
@@ -314,6 +447,19 @@ export default function ReportsPage() {
               value={genTaskID}
               onChange={(e) => setGenTaskID(e.target.value)}
             />
+            <NativeSelect
+              className="h-8 w-36 text-xs"
+              value={genTemplateID}
+              onChange={(e) => setGenTemplateID(e.target.value)}
+              title="可选 Markdown 模板；不选 = 默认确定性拼装"
+            >
+              <option value="">默认拼装</option>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  模板：{t.name}
+                </option>
+              ))}
+            </NativeSelect>
             <Button
               variant="ghost"
               size="sm"
@@ -334,9 +480,36 @@ export default function ReportsPage() {
       </div>
 
       <Card>
-        <CardHeader>
-          <CardTitle className="text-base">全部报告（{reports.length}）</CardTitle>
-          <CardDescription>按更新时间倒序 · 正文整篇存库，工作空间原始文件不受影响</CardDescription>
+        <CardHeader className="gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-base">
+              {showArchived ? `归档视图（${reports.length}）` : `全部报告（${reports.length}）`}
+            </CardTitle>
+            {/* F-04/F-07：勾选 ≥2 份合并导出 ZIP（每份 .md + docx 成员 + manifest SHA-256 + 可选诊断包） */}
+            <div className="flex items-center gap-2">
+              <label htmlFor="combine-diag" className="flex items-center gap-1.5 text-muted-foreground text-xs">
+                <Checkbox id="combine-diag" checked={includeDiag} onCheckedChange={(v) => setIncludeDiag(v === true)} />
+                附脱敏诊断包
+              </label>
+              <Button
+                variant="outline"
+                className="h-8 text-xs"
+                disabled={selected.length < 2 || combining}
+                title={
+                  selected.length < 2 ? "勾选至少 2 份报告" : "合并导出 ZIP（含每份 .md + docx + manifest SHA-256）"
+                }
+                onClick={combineSelected}
+              >
+                <DownloadIcon />
+                {combining ? "打包中…" : `合并导出 ZIP（${selected.length}）`}
+              </Button>
+            </div>
+          </div>
+          <CardDescription>
+            {showArchived
+              ? "已归档的报告——「还原」后回到默认列表；内容与导出不受归档影响"
+              : "按更新时间倒序 · 正文整篇存库，工作空间原始文件不受影响 · 勾选后可合并导出"}
+          </CardDescription>
         </CardHeader>
         <CardContent>{renderListBody()}</CardContent>
       </Card>

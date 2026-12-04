@@ -1169,6 +1169,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/reports/{id}", s.reportsDelete)
 	mux.HandleFunc("GET /api/reports/{id}/download", s.reportsDownload)
 	mux.HandleFunc("POST /api/reports/combine", s.reportsCombine) // F-04：多报告合并导出（0.15.180）
+	mux.HandleFunc("POST /api/reports/{id}/archive", s.reportsArchive)   // F-07：归档（0.15.182）
+	mux.HandleFunc("DELETE /api/reports/{id}/archive", s.reportsArchive) // F-07：还原
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
@@ -1458,8 +1460,9 @@ func (s *Server) Handler() http.Handler {
 	s.registerIntentConflictRoutes(mux)
 	// 覆盖缺口（0.14.3）：缺口清单 + 人工闭合。
 	s.registerGapRoutes(mux)
-	// 报告生成器（0.14.5）。
+	// 报告生成器（0.14.5）；模板 CRUD（0.15.182 F-07）。
 	s.registerReportGenRoutes(mux)
+	s.registerReportTemplateRoutes(mux)
 	// 启动诊断清单（0.14.6 E3）：降级/未配置状态聚合面。
 	mux.HandleFunc("GET /api/diagnostics", s.diagnosticsHandler)
 	// 偏锋运行 REST（0.15.2）：发起/人工停止。
