@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.188] - 2026-12-05
+
+### feat(G-03)：工具 schema 指纹——AugmentTools 收口处指纹比对 + 命中/未命中计数（G-08 供数）
+
+- **现状核对**：Assembly Cache（agent/assemblycache.go，路线 2 只缓存连接与解析产物）与两条失效通道（包级 generation 计数器 + 宿主 validate 探针）已在；AugmentTools（agent/assembly.go:54）是工具装配唯一收口，装饰器（enforceToolPolicy/guardPanic/sod 执行器）只透传不改变 Name/Description/InputSchema ⇒ 装饰后列表即模型可见工具面。**norma/llm provider 属 Tier-0 第三方目录不可改**——provider 侧「工具定义不变则不重传」短路作为第二步，本轮按卡面「若不支持，先落指纹比对 + 命中日志 + 跳过重建」执行。
+- **agent/schemafingerprint.go（新建）**：`SchemaFingerprint`（按工具名排序 + 参数 JSON 规范化——反序列化重序列化吃掉 key 顺序/空白，语义相同必同指纹，SHA-256）；`AugmentToolsFingerprint`（最终工具列表 + **deferred 解锁边界**：已解锁 skill-gated MCP 工具名排序后以伪工具行进入指纹，未解锁的不进入——解锁状态改变模型可调用面，必须参与）；`schemaFPStore.match` 按 agentKey 存上一轮指纹并绑定 Assembly generation（gen 变即清空——InvalidateAssembly 自动失效指纹，不另建失效通道不改调用方）；`InvalidateSchemaFingerprints` 兜底入口。
+- **观测**：`SchemaFingerprintStat`（hits/misses/tools_count/指纹前 8 位/时间）按 agentKey 进程内计数，`SnapshotSchemaFingerprintStats()` 供 G-08 优化顾问消费；指纹计算失败只跳过观测不阻断装配。
+- **接线**：AugmentTools 返回处 `fingerprintAssembly(agentKey, out, def.Unlock)` 一行收口。
+- 测试（卡面验收全覆盖）：key 顺序/空白不同语义相同 ⇒ 同指纹；描述差一字符/工具名不同/增删工具 ⇒ 指纹变；解锁一个 MCP ⇒ 指纹变、`seedUnlockFromHistory` 重放后与直接解锁一致；命中/未命中计数 + `InvalidateAssembly()` 后下一轮必未命中。首跑暴露 seen map 未初始化 panic（非测试路径首装配即踩），已修并全量回归。
+
 ## [0.15.187] - 2026-12-05
 
 ### feat(G-02)：prompt 缓存稳定/动态分离——nowStr() 退出缓存前缀，动态时间行只走边界外末段

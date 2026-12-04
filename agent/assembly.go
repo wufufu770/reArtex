@@ -116,6 +116,11 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		// 现读单例把「装配顺序」这个变量彻底去掉：执行器与链永远读同一张表。
 		out[i] = enforceToolPolicy(guardPanic(sod.WrapExecutor(t, nil, sod.GatedTool(t.Name()))))
 	}
+	// G-03：装饰器只透传不改变 Name/Description/InputSchema ⇒ 对最终列表算
+	// schema 指纹如实反映模型可见的工具面（含 deferred 解锁边界，见
+	// schemafingerprint.go）。失效上游 = Assembly Cache 的 generation 计数器
+	// （InvalidateAssembly ⇒ match 按代清空），不另建失效通道。
+	fingerprintAssembly(agentKey, out, def.Unlock)
 	return out, def, cleanup
 }
 
