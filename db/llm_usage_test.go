@@ -138,3 +138,63 @@ func TestCountOrphanLLMUsageIgnoresAttributedRows(t *testing.T) {
 		t.Fatalf("有归属的行被算成孤儿: %d → %d", before, after)
 	}
 }
+
+// G-01 派生度量：缓存命中率（cache_read/input）与读共享度（cache_read>0 的调
+// 用占比）按任务/通道/全局三档——隔离数据用唯一 key，断言精确值。
+func TestCacheShareScopes(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	taskID := "usage-share-" + uuid.NewString()
+	prof := "usage-share-prof-" + uuid.NewString()
+	// 4 次调用：2 次有 cache_read（共享率 2/4=0.5）；input=100+100+50+50=300，
+	// cache_read=80+80+0+0=160 → 命中率 160/300；error 行也计入分母。
+	for _, u := range []LLMUsage{
+		{TaskID: taskID, Model: "m", InputTokens: 100, CacheRead: 80, Status: "ok"},
+		{TaskID: taskID, Model: "m", InputTokens: 100, CacheRead: 80, Status: "ok"},
+		{TaskID: taskID, Model: "m", InputTokens: 50, Status: "ok"},
+		{TaskID: taskID, Model: "m", InputTokens: 50, Status: "error", OutputTokens: 1},
+	} {
+		u.ProfileName = prof
+		if err := d.InsertLLMUsage(&u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { d.Exec(`DELETE FROM llm_usage WHERE profile_name=$1`, prof) })
+
+	// 任务档
+	st, err := d.CacheShareByTask(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Calls != 4 || st.InputTokens != 300 || st.CacheRead != 160 || st.SharedReads != 2 {
+		t.Fatalf("task 档原始值: %+v", st)
+	}
+	if st.HitRate != 160.0/300.0 || st.SharedRatio != 0.5 {
+		t.Fatalf("task 档比率: hit=%v shared=%v", st.HitRate, st.SharedRatio)
+	}
+	// 失败调用也计量（error 行计入分母）
+	// 通道档
+	pst, err := d.CacheShareByProfile(prof)
+	if err != nil || pst.Calls != 4 || pst.HitRate != 160.0/300.0 {
+		t.Fatalf("profile 档: %+v err=%v", pst, err)
+	}
+	// 全局档：至少含本夹具数据（不与其他用例比精确值，比下界与口径一致性）
+	g, err := d.CacheShareGlobal()
+	if err != nil || g.Calls < 4 || g.InputTokens < 300 {
+		t.Fatalf("global 档: %+v err=%v", g, err)
+	}
+	if g.HitRate < 0 || g.HitRate > 1 || g.SharedRatio < 0 || g.SharedRatio > 1 {
+		t.Fatalf("global 档比率越界: %+v", g)
+	}
+	// 不存在的 key = 全零而非错
+	empty, err := d.CacheShareByTask("usage-share-none-" + uuid.NewString())
+	if err != nil || empty.Calls != 0 || empty.HitRate != 0 {
+		t.Fatalf("空档: %+v err=%v", empty, err)
+	}
+}

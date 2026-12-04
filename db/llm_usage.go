@@ -1,6 +1,7 @@
 package db
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"sync"
@@ -384,4 +385,72 @@ func ParseExpID(s string) int64 {
 		return 0
 	}
 	return n
+}
+
+// ── G-01 派生度量（0.15.186）：缓存命中率 + 读共享度，只读 llm_usage 不新增
+// 埋点。口径同全局既有口径：input_tokens 已含缓存（cache_read/write 是其子
+// 集），命中率 = cache_read / input_tokens；读共享 = cache_read>0 的调用占比
+// ——命中率衡量省了多少 token，共享率衡量缓存覆盖了多少次调用。
+// 供 G-06 归因扩展与 G-08 顾问消费。
+
+// CacheShareStat 是一档范围的缓存命中/读共享统计。
+type CacheShareStat struct {
+	Scope       string  `json:"scope"` // "task" | "profile" | "global"
+	Key         string  `json:"key"`   // task_id / profile_name / ""
+	Calls       int64   `json:"calls"`
+	InputTokens int64   `json:"input_tokens"`
+	CacheRead   int64   `json:"cache_read"`
+	HitRate     float64 `json:"cache_hit_rate"`
+	SharedReads int64   `json:"shared_read_calls"`
+	SharedRatio float64 `json:"shared_read_ratio"`
+}
+
+func (s *CacheShareStat) finalize() {
+	if s.InputTokens > 0 {
+		s.HitRate = float64(s.CacheRead) / float64(s.InputTokens)
+	}
+	if s.Calls > 0 {
+		s.SharedRatio = float64(s.SharedReads) / float64(s.Calls)
+	}
+}
+
+const cacheShareSelect = `COUNT(*),
+	COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read),0),
+	COUNT(*) FILTER (WHERE cache_read > 0)`
+
+// CacheShareByTask 按任务档（llm_usage.task_id 是字符串；空任务行不参与——
+// 空 key 的「任务」没有业务语义）。
+func (d *DB) CacheShareByTask(taskID string) (*CacheShareStat, error) {
+	s := &CacheShareStat{Scope: "task", Key: taskID}
+	err := d.QueryRow(`SELECT `+cacheShareSelect+` FROM llm_usage WHERE COALESCE(task_id,'') = $1`, taskID).
+		Scan(&s.Calls, &s.InputTokens, &s.CacheRead, &s.SharedReads)
+	if err != nil {
+		return nil, fmt.Errorf("缓存共享统计失败: %w", err)
+	}
+	s.finalize()
+	return s, nil
+}
+
+// CacheShareByProfile 按通道档（profile_name）。
+func (d *DB) CacheShareByProfile(profile string) (*CacheShareStat, error) {
+	s := &CacheShareStat{Scope: "profile", Key: profile}
+	err := d.QueryRow(`SELECT `+cacheShareSelect+` FROM llm_usage WHERE COALESCE(profile_name,'') = $1`, profile).
+		Scan(&s.Calls, &s.InputTokens, &s.CacheRead, &s.SharedReads)
+	if err != nil {
+		return nil, fmt.Errorf("缓存共享统计失败: %w", err)
+	}
+	s.finalize()
+	return s, nil
+}
+
+// CacheShareGlobal 全局档。
+func (d *DB) CacheShareGlobal() (*CacheShareStat, error) {
+	s := &CacheShareStat{Scope: "global"}
+	err := d.QueryRow(`SELECT `+cacheShareSelect+` FROM llm_usage`).
+		Scan(&s.Calls, &s.InputTokens, &s.CacheRead, &s.SharedReads)
+	if err != nil {
+		return nil, fmt.Errorf("缓存共享统计失败: %w", err)
+	}
+	s.finalize()
+	return s, nil
 }

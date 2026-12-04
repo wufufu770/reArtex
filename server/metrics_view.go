@@ -50,6 +50,9 @@ func (e *Engine) recordPlannerWake(taskID, src string) {
 // llmStats GET /api/llm/records/stats —— 缓存命中率与分位延迟（M3）。
 // 口径：input_tokens 已含缓存（cache_read/write 是其子集），命中率 =
 // sum(cache_read)/sum(input_tokens)；分位用 percentile_cont。
+// G-01（0.15.186）：来源从 llm_records 切到 llm_usage 常开账本——llm_records 是
+// 门控调试录制，门关着时聚合量残缺（度量必须全量）；两表列同形，响应形状不变
+// （前端零改动），另补 G-01 派生的读共享度。路径保留旧名仅为兼容。
 func (s *Server) llmStats(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -61,19 +64,19 @@ SELECT count(*),
        COALESCE(sum(input_tokens),0), COALESCE(sum(output_tokens),0),
        COALESCE(sum(cache_read),0), COALESCE(sum(cache_write),0),
        count(*) FILTER (WHERE status='error')
-FROM llm_records`).Scan(&total, &inputSum, &outputSum, &cacheRead, &cacheWrite, &errN)
+FROM llm_usage`).Scan(&total, &inputSum, &outputSum, &cacheRead, &cacheWrite, &errN)
 	var p50, p95 int64
 	_ = pg.QueryRow(`
 SELECT COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0),
        COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)
-FROM llm_records WHERE latency_ms > 0`).Scan(&p50, &p95)
+FROM llm_usage WHERE latency_ms > 0`).Scan(&p50, &p95)
 	byWorker := []map[string]any{}
 	rows, err := pg.Query(`
 SELECT COALESCE(worker,''), count(*),
        COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0),
        COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0),
        COALESCE(sum(input_tokens),0), COALESCE(sum(cache_read),0)
-FROM llm_records WHERE latency_ms > 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
+FROM llm_usage WHERE latency_ms > 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
@@ -94,17 +97,31 @@ FROM llm_records WHERE latency_ms > 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
 		}
 	}
 	hitRate := 0.0
+	sharedRatio := 0.0
 	if inputSum > 0 {
 		hitRate = float64(cacheRead) / float64(inputSum)
+	}
+	var share *db.CacheShareStat
+	if sh, err := pg.CacheShareGlobal(); err == nil {
+		share = sh
+		sharedRatio = sh.SharedRatio
 	}
 	writeJSON(w, 200, map[string]any{
 		"total_calls": total, "errors": errN,
 		"input_tokens": inputSum, "output_tokens": outputSum,
 		"cache_read": cacheRead, "cache_write": cacheWrite,
 		"cache_hit_rate": hitRate,
+		"shared_read_calls": func() int64 {
+			if share != nil {
+				return share.SharedReads
+			}
+			return 0
+		}(),
+		"shared_read_ratio": sharedRatio,
 		"latency_p50_ms": p50, "latency_p95_ms": p95,
 		"by_worker": byWorker,
-		"note":      "total=input+output；cache_read/write⊆input，只做比率不参与求和（方案 v10 §6 W9 口径）",
+		"source":    "llm_usage（常开账本，成功失败都记）",
+		"note":      "total=input+output；cache_read/write⊆input，只做比率不参与求和（方案 v10 §6 W9 口径）；llm_records 仅调试录制，不用于度量（G-01）",
 	})
 }
 

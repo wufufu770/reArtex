@@ -60,6 +60,9 @@ func commandTaskFilter(v string) *int64 {
 }
 
 // pgListLLMRecords returns paginated LLM call records.
+// G-01（0.15.186）口径标注：llm_records 是门控调试录制（全量请求/响应体），
+// 只用于排障回放，**不用于度量**——度量一律走 llm_usage 账本
+// （/api/llm/records/stats、/api/tokens/usage 等）。响应带 debug_only 标记。
 func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
@@ -73,7 +76,8 @@ func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"records": records, "total": total})
+	writeJSON(w, 200, map[string]any{"records": records, "total": total,
+		"debug_only": "llm_records 是门控调试录制；度量以 llm_usage 为准（G-01）"})
 }
 
 // pgTokenByModel returns a task's LLM token usage grouped by model, from the
