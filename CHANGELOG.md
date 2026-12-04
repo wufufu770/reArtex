@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.162] - 2026-12-04
+
+### D-14-W3：邮件入站通道（allowlist + 附件零处理）；iLink 子项 SKIP
+
+- `server/bridge/email_intake.go`（新建）：
+  - allowlist 是配置非代码常量：env `ARTEX_BRIDGE_EMAIL_ALLOWLIST` 或 `*_FILE`，逗号/换行分隔，归一化小写 bare address（支持 `Name <a@b.c>` 形态）；拉取凭据 `ARTEX_BRIDGE_EMAIL_IMAP_HOST/_IMAP_PORT/_USERNAME/_PASSWORD` 同注入形态。
+  - `ParseEmail` 校验序即丢弃序：凭据（`no_credentials`）→ 发件人 allowlist（`sender_not_allowed`，外发件人零处理）→ 主题 `reartex-esc-N` 引用（`missing_escalation_id`）→ 正文 `approve`/`reject` 二词（`action_not_allowed`）；丢弃原因逐项返回供装配点落 `bridge.rejected` 审计。
+  - 附件零处理：签名只收文件名列表且不参与任何语义，内容绝不下载/解包（附件是攻击面）。
+  - `Connect` 仅作凭据闸门（无凭据 `ErrNoCredentials`）；IMAP 拉取泵由装配点在凭据就绪后接线——真实连通性不做（离线桩，卡面口径）。
+- **iLink 子项 SKIP**（卡面停止条件）：无 iLink 账号与接入资料（N-6 接入方式未核），不猜协议，记录在案待账号确认后另起。
+- `server/bridge/email_intake_test.go`（新建）：5 个离线单测覆盖 allowlist 内/外、主题有/无 ID、正文二词/派生词/大小写、附件存在不改裁决序且无附件痕迹进入指令、无凭据 `ErrNoCredentials`、allowlist 未配置全部丢弃。
+
 ## [0.15.161] - 2026-12-04
 
 ### D-14-W2：飞书长连接 / 企业微信入站通道（验签先于解析 + 二词白名单）
