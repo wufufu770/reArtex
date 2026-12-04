@@ -5,6 +5,14 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.177] - 2026-12-05
+
+### feat(E-07b)：对抗性自检接入验证队列——升 confirmed 前的最后一道机械门（变体台账+人工裁决面）
+
+- **实现**：db/schema_finding_adversarial.sql + db/finding_adversarial.go（finding_adversarial_checks 台账，每变体一行 variant/passed/detail，CHECK 锁三变体名，批落一个事务；与 oracle 运行台账正交——变体是「同一探针不同条件」的复验，不是新验证会话）。server/finding_validation_queue.go 接入 E-05 执行器：aggregateValidation 的 apply+reproduced 分支（升 confirmed 前）调 adversarialGateBlocked——oracle 有 pass run 才跑（同一 token/目标/守卫客户端打底，VariantsForSeverity 按严重度裁变体），任一变体重跑定论仍败 → finding **不升 confirmed** 保持 pending，失败变体落台账+日志转人工（卡面「真漏洞但条件苛刻 vs 假漏洞」人工裁决）；自检未过是确定性结论，队列项 done（重试无意义）。fixed 是降级路径不经对抗门；自检执行失败≠假漏洞证据，不挡升级。
+- **差异留档**：非 RCE/XSS/SSRF 类不做对抗自检（无机械探针可变异，维持 E-05 单独立票口径，绝不虚判）；卡面「验证记录可见失败变体」由台账表承载，F 面渲染后置。
+- 测试：db/finding_adversarial_test.go（批落 3 行/最新在前/恰 1 行失败/未知变体 CHECK 拒落）+ 共识与队列回归全绿。
+
 ## [0.15.176] - 2026-12-05
 
 ### feat(E-07a)：对抗性自检矩阵——换身份/换参数序/换客户端重验，「只对固定条件有效」的假漏洞现形

@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -292,6 +293,15 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 			_ = pg.FinishValidation(s.ctx, it.ID, true, "")
 			return
 		}
+		// E-07 对抗性自检阶段：oracle 适用类别在升 confirmed 前先过变体矩阵
+		//（换身份/换参数序/换客户端），任一变体失败不升级、失败变体落台账供人工。
+		// fixed 是降级路径，无需对抗确认。
+		if verdict == "reproduced" && s.adversarialGateBlocked(pg, f) {
+			// 自检未过是确定性结论（done，重试无意义）：finding 保持 pending，
+			// 失败变体在 finding_adversarial_checks 台账+日志供人工裁决。
+			_ = pg.FinishValidation(s.ctx, it.ID, true, "")
+			return
+		}
 		var nodeID int64
 		if f.NodeID != nil {
 			nodeID = *f.NodeID
@@ -302,6 +312,60 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 		}
 	}
 	_ = pg.FinishValidation(s.ctx, it.ID, true, "")
+}
+
+// adversarialGateBlocked E-07 升级门：oracle 适用类别（有 pass 台账 run）才跑
+// 变体矩阵（非三类无机械探针可变异——不做对抗自检，维持 E-05 口径，绝不虚判）。
+// 任一变体失败（重跑定论后）返回 true。台账每变体一行，全量落库。
+func (s *Server) adversarialGateBlocked(pg *db.DB, f *db.DBFinding) bool {
+	runs, err := pg.ListFindingOracleRuns(s.ctx, f.ID, 1)
+	if err != nil || len(runs) == 0 || runs[0].Verdict != string(agent.OraclePass) {
+		return false // 无 pass run：无可变异的机械基线，不做对抗自检
+	}
+	target := evidence.FirstEvidenceURL(f.Evidence)
+	base := agent.OracleProbe{
+		FindingID: f.ID,
+		Kind:      runs[0].Kind,
+		TargetURL: target,
+		Param:     firstQueryParamName(target),
+		Token:     runs[0].Token, // 同一 token 打到底：变体判的是同一利用在不同条件下是否成立
+		Client:    s.retestBaselineClient(ptrTaskID(f.TaskID)),
+		Timeout:   30 * time.Second,
+	}
+	if base.TargetURL == "" || base.Param == "" || base.Client == nil {
+		return false // 无可注入面/守卫客户端不可用：跳过自检（不虚判，也不误伤升级）
+	}
+	res, err := agent.RunAdversarialSelfCheck(s.ctx, base, agent.VariantsForSeverity(f.Severity))
+	if err != nil {
+		log.Printf("[validation-queue] 对抗自检执行失败（finding=%d）: %v", f.ID, err)
+		return false // 执行失败不是「假漏洞证据」——不挡升级，oracle/retester 已过
+	}
+	rows := make([]db.AdversarialCheckRow, 0, len(res.Variants))
+	for _, v := range res.Variants {
+		rows = append(rows, db.AdversarialCheckRow{Variant: v.Name, Passed: v.Passed, Detail: v.Detail})
+	}
+	if err := pg.InsertAdversarialChecks(s.ctx, f.ID, rows); err != nil {
+		log.Printf("[validation-queue] 自检台账落库失败（finding=%d）: %v", f.ID, err)
+	}
+	if res.Passed {
+		return false
+	}
+	var failed []string
+	for _, v := range res.Variants {
+		if !v.Passed {
+			failed = append(failed, v.Name)
+		}
+	}
+	log.Printf("[validation-queue] finding=%d 对抗自检未过（%s）——不升 confirmed，转人工", f.ID, strings.Join(failed, ","))
+	return true
+}
+
+// ptrTaskID 解引用任务 id（nil → 0）。
+func ptrTaskID(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 // validationQueueList 是 GET /api/exploration/findings/validation-queue：队列读面
