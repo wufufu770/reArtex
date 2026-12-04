@@ -5,6 +5,23 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.167] - 2026-12-04
+
+### D-15-W3：3 次运行看门狗——守卫违规 0 容忍自动回滚（仅 Tier-1 域）
+
+- `server/rsi_watchdog.go`（新建，D 阶段最后一张卡）：
+  - `EvaluateRSIWatchdog` 判定纯函数：守卫违规（SoD 账本 verdict=deny）**0 容忍立即回滚**（不看次数）；不足 3 次运行只观察；3 次后 confirmed 通过率（findings confirmed/total 现算，total==0 记 1.0 无发现即无回归证据）跌破基线下限（默认 0.6，env `ARTEX_RSI_PASS_RATE_FLOOR`，待人工校准）回滚。
+  - 观察：merged 态台账（merged_at ASC 有界 16）各取合并后最早 ≤3 个终态运行（done/failed/timeout，全局窗口）；通过率/守卫违规逐运行有界采集。
+  - 自动 revert 只针对 **Tier-1 域**（Go 侧白名单镜像 rsi_guard：`skills/**` + 8 支域提示词）；提交路径含白名单外文件一律拒绝自动回滚（`rsi.rollback_refused` 审计 + env_failure 立案转人工），**绝不 revert Tier-0/业务代码**。
+  - `RSIReverter` git 执行器（`-C ARTEX_REPO_ROOT` 默认工作树；30s 超时；`git show --name-only` 核路径 → `git revert --no-edit` → `rev-parse HEAD`；**绝不 push**）。
+  - 审计闭环（卡面②）：revert 前 `rsi.rollback_started`（原因+sha）→ 后 `rsi.rollback_done`（old_sha→new_sha）；台账 `MarkRSIMergeRolledBack` CAS merged→rolled_back（重放防御）。
+  - 立案与事件（卡面③）：`goal_changed` 异常立案挂最近一次运行（附回滚原因/evo/sha）+ `SupEventHuman` Supervisor 事件留痕（`rsi_rollback:<evo>:<reason>`，不驱动状态迁移）。
+  - 自身失败不静默（卡面④）：任一步失败 → 日志 + `rsi.watchdog_error` 审计 + 锚点可用时 env_failure 立案；revert 失败台账保持 merged 下一窗口重试。
+  - 节流：10 分钟水位（写先行）；每窗口至多一次 revert（多 EVO 顺序回退易冲突，宁慢勿乱）。
+- `server/scheduler.go`：step() 接线一行（`sc.sweepRSIWatchdogs()`）。
+- `server/rsi_watchdog_test.go`（新建）：5 测试——判定矩阵七路径（达标/跌破/0 容忍立即/守卫压倒达标率/次数不足观察/零发现/恰在下限）；Tier-1 白名单正反例；git 夹具（CommitFiles 路径核对 + Revert 新 sha + 无效仓库报错）；守卫违规 sweep 全流程（双审计 + goal_changed 立案挂锚点 + 水位内不重复回滚）；达标 sweep 保持 merged。
+- 修正过程（如实在案）：①watchdogMetrics 逐运行计数曾被 `Scan` 覆盖而非累加（守卫违规漏计）——单测矩阵+日志定位后修复；②`resolveGitBin` PATH 兜底（LookPath → /usr/bin、/usr/local/bin、/snap 绝对路径探测）——全量回归暴露 `customtool_env_test.go` 的 `defer os.Unsetenv("PATH")` 会删掉整个测试进程的 PATH，git 执行器 LookPath 失败；兜底同时让生产最小环境（如 systemd 无 PATH）更稳；③回归测试锚点/窗口隔离纪律同 W1（merged_at=now()-3s + 关闭同套件遗留 merged 行）。
+
 ## [0.15.166] - 2026-12-04
 
 ### fix(d15-w1)：批量回归修正——共享持久库全局残留下的幂等与水位测试
