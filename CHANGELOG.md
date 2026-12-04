@@ -5,6 +5,16 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.163] - 2026-12-04
+
+### D-15-W0：RSI 适配设计（零代码，文档存计划目录）
+
+- 产出《D-15-RSI适配设计.md》（`~/D阶段执行计划/`，不入仓库）：rsi_guard.py `--tier 1` 能力盘点、Tier-1 域逐文件核对、Veto paired_exact 门可用差距、触发器信号源数据可得性、分支工作流、回滚部署形态核实、人工合并工作流、W1/W2/W3 实施要点。
+- 逐文件核对结论（2026-12-04 文件树实测）：Tier-1 可改域 = `skills/` 帽内 6 个（audit-auth-access 53 / audit-config-hardening 54 / audit-taint 49 / desktop-ops 31 / finding-synthesis 58 / wechat-miniprogram 50）+ `TIER_1_PROMPTS` 8 支全存在；**api-recon 425 / playwright-cli 421 / scopesentry 367 三支 SKILL.md 已超 300 绝对帽，只能缩不涨**；`intent-normalizer`/`policy-gate` 属 Tier-2 人工域，非冲突。无根本冲突，停止条件不触发。
+- 两处如实缺口（不阻断骨架，处置已定）：①holdout 套件定义（`eval/suite.json` 15 任务）存在但**基线从未录制**（无 LLM+授权靶场）→ 门禁 n_10/n_01 数据缺失时 fail-closed 转人工，不造评估集；②`plan_nodes.payload.failure_class` 写径未落笔（SetNodeStatus 只写 status）→ 聚类类别初期归 `unknown` 单簇（语义退化为失败量触发），前向兼容设计，后续注解落地自动精细化。
+- 卡面冲突③更新：Veto v0.5.0 已部署（决策 #5，127.0.0.1:8001，Bearer+secret 文件），自动合并分支仍默认关闭（决策 #5-B 不变）。
+- 仓库侧零代码变更，仅版本号推进。
+
 ## [0.15.162] - 2026-12-04
 
 ### D-14-W3：邮件入站通道（allowlist + 附件零处理）；iLink 子项 SKIP
