@@ -14,58 +14,57 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// channelFixture 造三个轮换池通道（+1 个 pool_exclude 专用通道），返回
-// id → profile_name：chA 有用量有价（命中率 800/1000=0.8）、chB 有用量缺价
-// （命中率 0.1）、chC 无用量有价（全 0）。
-func channelFixture(t *testing.T, pg *db.DB) map[int64]string {
+// channelNames 是夹具三个通道的 profile 名（确定性返回——不用 map 迭代，
+// Go map 遍历顺序随机会让断言选错通道）。
+type channelNames struct {
+	A string // 有用量有价（命中率 800/1000=0.8）
+	B string // 有用量缺价（命中率 0.1）
+	C string // 无用量有价（全 0）
+}
+
+// channelFixture 造三个轮换池通道（+1 个 pool_exclude 专用通道）。
+func channelFixture(t *testing.T, pg *db.DB) channelNames {
 	t.Helper()
 	stamp := time.Now().UnixNano()
-	mk := func(tag string, exclude bool) int64 {
+	mk := func(tag string, exclude bool) string {
 		id, err := pg.SaveProfile(&db.LLMProfile{Name: fmt.Sprintf("ch-%s-%d", tag, stamp),
 			Format: "openai", Model: "m", BaseURL: "http://127.0.0.1:9/v1",
 			APIKey: "sk-test", PoolExclude: exclude})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return id
-	}
-	chA, chB, chC := mk("a", false), mk("b", false), mk("c", false)
-	mk("x", true) // 专用通道：不进视图
-	ids := []int64{chA, chB, chC}
-	names := map[int64]string{}
-	for _, id := range ids {
 		p, err := pg.ProfileByID(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		names[id] = p.Name
+		t.Cleanup(func() { _ = pg.DeleteProfile(id) })
+		return p.Name
 	}
+	names := channelNames{A: mk("a", false), B: mk("b", false), C: mk("c", false)}
+	mk("x", true) // 专用通道：不进视图
+	all := []string{names.A, names.B, names.C}
 	t.Cleanup(func() {
-		pg.Exec(`DELETE FROM llm_profiles WHERE id=ANY($1::bigint[]) OR name=$2`,
-			ids, fmt.Sprintf("ch-x-%d", stamp))
-		pg.Exec(`DELETE FROM llm_profile_prices WHERE profile_name IN ($1,$2,$3)`,
-			names[chA], names[chB], names[chC])
-		pg.Exec(`DELETE FROM llm_usage WHERE profile_name IN ($1,$2,$3)`,
-			names[chA], names[chB], names[chC])
+		pg.Exec(`DELETE FROM llm_profile_prices WHERE profile_name = ANY($1::text[])`, all)
+		pg.Exec(`DELETE FROM llm_usage WHERE profile_name = ANY($1::text[])`, all)
 	})
 
 	// 用量：chA 10 次调用 in=1000 cache=800（命中率 0.8）；chB 5 次 in=100 cache=10。
 	for i := 0; i < 10; i++ {
-		if err := pg.InsertLLMUsage(&db.LLMUsage{TaskID: fmt.Sprint(93_000_000_0000 + chA),
-			Worker: "worker", Model: names[chA], ProfileName: names[chA],
+		if err := pg.InsertLLMUsage(&db.LLMUsage{TaskID: fmt.Sprintf("93_%s", names.A),
+			Worker: "worker", Model: names.A, ProfileName: names.A,
 			InputTokens: 100, OutputTokens: 50, CacheRead: 80, Status: "ok"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 0; i < 5; i++ {
-		if err := pg.InsertLLMUsage(&db.LLMUsage{TaskID: fmt.Sprint(93_000_000_0000 + chB),
-			Worker: "worker", Model: names[chB], ProfileName: names[chB],
+		if err := pg.InsertLLMUsage(&db.LLMUsage{TaskID: fmt.Sprintf("93_%s", names.B),
+			Worker: "worker", Model: names.B, ProfileName: names.B,
 			InputTokens: 20, OutputTokens: 10, CacheRead: 2, Status: "ok"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// 单价：chA、chC 有；chB 缺（验收：HasPrice=false、成本 0、进 issues）。
-	for _, name := range []string{names[chA], names[chC]} {
+	for _, name := range []string{names.A, names.C} {
 		if err := pg.SaveProfilePrice(db.ProfilePrice{ProfileName: name,
 			PerMInput: 2, PerMOutput: 2, PerMCacheRead: 0.2}); err != nil {
 			t.Fatal(err)
@@ -96,14 +95,6 @@ func issueMentions(issues []string, name string) bool {
 func TestChannelHealthViewMatchesDirectAggregation(t *testing.T) {
 	_, pg := taskHallTestServer(t)
 	names := channelFixture(t, pg)
-	// 夹具返回 map 只保序不保键名——按插入顺序重建三个 id。
-	var ids []int64
-	for id := range names {
-		ids = append(ids, id)
-	}
-	if len(ids) != 3 {
-		t.Fatalf("夹具应 3 个池通道: %d", len(ids))
-	}
 
 	channels, issues, err := ValidateLLMChannels(pg, 7)
 	if err != nil {
@@ -111,9 +102,9 @@ func TestChannelHealthViewMatchesDirectAggregation(t *testing.T) {
 	}
 
 	// 逐通道与直接聚合对账（验收 3）。chA 的特征：有用量、有价、命中率 0.8。
-	a := byChannelName(channels, names[ids[0]])
+	a := byChannelName(channels, names.A)
 	if a == nil {
-		t.Fatalf("视图缺通道 %s: %+v", names[ids[0]], channels)
+		t.Fatalf("视图缺通道 %s: %+v", names.A, channels)
 	}
 	var calls, inTok, cacheRead int64
 	if err := pg.QueryRow(`SELECT count(*), COALESCE(sum(input_tokens),0), COALESCE(sum(cache_read),0)
@@ -131,9 +122,9 @@ FROM llm_usage WHERE profile_name=$1`, a.ProfileName).Scan(&calls, &inTok, &cach
 	}
 
 	// 缺价通道（验收 3 后半）：有用量、HasPrice=false、成本 0、进 issues。
-	b := byChannelName(channels, names[ids[1]])
+	b := byChannelName(channels, names.B)
 	if b == nil {
-		t.Fatalf("视图缺通道 %s", names[ids[1]])
+		t.Fatalf("视图缺通道 %s", names.B)
 	}
 	if b.Calls == 0 {
 		t.Fatalf("夹具 chB 应有用量: %+v", b)
@@ -146,7 +137,7 @@ FROM llm_usage WHERE profile_name=$1`, a.ProfileName).Scan(&calls, &inTok, &cach
 	}
 
 	// 无用量通道：全 0 但有价、不缺报。
-	c := byChannelName(channels, names[ids[2]])
+	c := byChannelName(channels, names.C)
 	if c == nil || c.Calls != 0 || c.HitRate != 0 || c.Cost != 0 || !c.HasPrice {
 		t.Fatalf("无用量有价通道应全 0 且 HasPrice=true: %+v", c)
 	}
