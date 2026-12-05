@@ -1,3 +1,10 @@
+## 0.15.206 — H-10 三门子 agent 规则：ShouldSpawn 纯函数+escalation advisory 裁决留痕（0.15.206）
+
+- 新增 `agent/subagent_gate.go`：SpawnGate 三门常量（context_blowup/parallel_branches/independent_verify）+ SpawnSignals 全可度量输入 + ShouldSpawn 纯函数（卡面骨架原样落形）：① 上下文占用 ≥75%（与 H-07 同口径）且压缩后仍 ≥75% → context_blowup；② 待办分支 ≥2 且无共享写依赖 → parallel_branches（D-02 DAG 未落库前以「写入目标集合无交集」静态判定，卡面原口径）；③ 需要隔离上下文验证/SoD 裁决 → independent_verify；或关系任一成立即派生，否则「三门均不成立：单循环内排队执行，不派生子 agent」。零值信号永不满足门（fail-closed：拿不出度量就不拿门当理由）；VerdictSummary 一次成形的留痕形态（门名+度量值+结论）。
+- 裁决修正（更正本批「裁决（H-2）」原拟方案并登记）：原拟给 propose_intent 加「第六道闸」——细读卡面后撤销：卡面第 4 点明令 Tasks/Overview/Group Chat 不动、三门只约束「从单循环向外派生」的决策；而 propose_intent 只是 member 把意图提议进 frontier 待规划者裁决，不是派生决策本身（规划者不采纳即无事发生），加闸只会虚假收紧并破坏既有 intent_guard 测试。三门在本仓的真实落点：单循环向外派生已由 H-01 结构性收口（spawn_task 物理剥离+分发器拒收——比运行时门更强）；planner 分支派发点（D-01/D-02 Supervisor/Plan DAG）尚未存在，登记为 ShouldSpawn 的预留集成点（D-01 接线时派发决策必须调用本函数）。
+- `propose_task_escalation` 三门接线（server/orchestration.go）：新增可选参数 needs_isolated_verify（三门 ③ 的度量声明）；每次提交先算 ShouldSpawn 裁决，随 payload（新增 spawn_gate/spawn_gate_verdict 键）与 govRecord 留痕——**advisory 不阻断**：人工批准路径（escalation_api approve → spawnTaskCore 确定性重放）不受三门约束（卡面：人工决策高于确定性门）；重放 spawnArgs struct 解码忽略新增键，payload 兼容性不破坏。
+- 测试：`agent/subagent_gate_test.go` 全矩阵（卡面验收 1 逐条：70% 不派生/80% 压缩后 60% 不派生/压缩后仍 80% 派生/恰好 75% ≥ 语义成立/2 独立分支派生/共享写不派生/单分支不派生/隔离验证派生/零值 fail-closed/VerdictSummary 双形态）；`server/subagent_gate_test.go`（advisory 留痕进 payload、门成立不阻断提交、人工批准照常建任务、未声明信号裁决=三门均不成立、原始 spawn 参数保留）。
+
 ## 0.15.205 — H-09 渐进披露：Skill 速查表+装配度量+UnlockSet 隔离钉证（0.15.205）
 
 - 新增 `agent/skillcheatsheet.go`：BuildSkillCheatSheet——1 行/技能（`- <name>：<trigger_intent>（CWE：…）`）注入系统提示词稳定段；norma frontmatter 只解析 8 键（Tier-0），trigger_intent/related_cwe 由 artex 侧对 SKILL.md 轻量自解析（H-08 已写入四审计 Skill；无该键回退 description 截断）；按名排序确定性输出；总量 <400 tokens（~4 chars/token 估算），超限报错不静默（卡面纪律）。

@@ -386,9 +386,17 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 // 出口）：**只提议不执行**——写一张 pending 提议（任务页升级提议卡人工裁决），
 // 不建任务、不碰引擎。SoD 口径：LLM 只提议，确定性代码（人工批准 →
 // spawnTaskCore）才建任务。
+//
+// H-10（0.15.206）三门接线：每次提议先过 agent.ShouldSpawn 三门（可度量的
+// 上下文膨胀/并行独立分支/独立验证），裁决（门名+度量值+结论）作为 **advisory
+// 依据** 存进提议 payload 与 govRecord——供人工 Promote 决策参考，**永不阻断**
+// 提交（卡面：人点是人工决策，高于确定性门；门只约束“agent 自己想派生”的
+// 路径，而本工具本就只是提议）。本调用点可度量的信号是 needs_isolated_verify
+// 声明；上下文占用/分支数在本侧不可测，填零值（零值永不满足门——fail-closed，
+// 拿不出度量就不拿门当理由），度量输入随裁决一起留痕。
 func (s *Server) toolProposeTaskEscalation() actool.CoreTool {
 	return wrTool("propose_task_escalation",
-		"把一件事提议升级为独立任务（只提交提议，不执行；人工在任务页「升级提议」卡批准后才真正建任务）。用于：你想派任务但当前会话/角色没有 spawn 权限，或事情需要人工确认投入时。参数与 spawn_task 一致，全部存档进提议。",
+		"把一件事提议升级为独立任务（只提交提议，不执行；人工在任务页「升级提议」卡批准后才真正建任务）。用于：你想派任务但当前会话/角色没有 spawn 权限，或事情需要人工确认投入时。参数与 spawn_task 一致，全部存档进提议。提交时会附带三门子 agent 规则的裁决留痕（仅供人工参考，不影响提交）。",
 		objSchema(map[string]any{
 			"description": strParam("提议的任务描述(简短标题)"),
 			"goal":        strParam("提议的任务目标"),
@@ -400,6 +408,8 @@ func (s *Server) toolProposeTaskEscalation() actool.CoreTool {
 				"type": "array", "items": map[string]any{"type": "string"},
 				"description": "可选：只读继承的来源任务 id 列表（同 spawn_task）",
 			},
+			"needs_isolated_verify": map[string]any{"type": "boolean",
+				"description": "可选：三门声明——该工作需要与主循环隔离的上下文做独立验证/裁决（如 Veto/只读审计员）时置 true；随提议留痕供人工参考"},
 			"timeout_seconds":        map[string]any{"type": "integer", "description": "可选：任务级超时(秒)"},
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "可选：planner 心跳间隔(秒)"},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": "可选：创建即下发种子意图"},
@@ -413,6 +423,7 @@ func (s *Server) toolProposeTaskEscalation() actool.CoreTool {
 				Category             string          `json:"category"`
 				ParentRef            string          `json:"parent_ref"`
 				SourceTaskIDs        []string        `json:"source_task_ids"`
+				NeedsIsolatedVerify  bool            `json:"needs_isolated_verify"`
 				LLMProfileID         json.RawMessage `json:"llm_profile_id"`
 				TimeoutSeconds       int             `json:"timeout_seconds"`
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
@@ -425,6 +436,11 @@ func (s *Server) toolProposeTaskEscalation() actool.CoreTool {
 			if strings.TrimSpace(a.Goal) == "" {
 				return actool.Errorf("goal 为必填"), nil
 			}
+			// H-10 三门裁决（advisory）：可度量信号只有 needs_isolated_verify 声明；
+			// 上下文占用与分支数在本调用点不可测 ⇒ 零值（零值永不满足门）。
+			signals := agent.SpawnSignals{NeedsIsolatedVerify: a.NeedsIsolatedVerify}
+			spawn, gate, reason := agent.ShouldSpawn(signals)
+			verdict := agent.VerdictSummary(spawn, gate, reason, signals)
 			// payload 存原始 spawn 参数（批准时确定性重放同一套 spawnTaskCore）。
 			payload, _ := json.Marshal(map[string]any{
 				"description":            a.Description,
@@ -432,10 +448,13 @@ func (s *Server) toolProposeTaskEscalation() actool.CoreTool {
 				"category":               a.Category,
 				"parent_ref":             a.ParentRef,
 				"source_task_ids":        a.SourceTaskIDs,
+				"needs_isolated_verify":  a.NeedsIsolatedVerify,
 				"llm_profile_id":         a.LLMProfileID,
 				"timeout_seconds":        a.TimeoutSeconds,
 				"plan_heartbeat_seconds": a.PlanHeartbeatSeconds,
 				"seed_first_intent":      a.SeedFirstIntent,
+				"spawn_gate":             string(gate),
+				"spawn_gate_verdict":     verdict,
 			})
 			ri := agent.RunInfoFrom(ctx)
 			ak := agent.AgentKeyFrom(ctx)
@@ -447,7 +466,8 @@ func (s *Server) toolProposeTaskEscalation() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			s.govRecord(a.TaskRef, "propose_task_escalation",
-				fmt.Sprintf("升级提议 #%d 已提交（%s → 人工批准后才建任务）", id, trimGov(a.Description)))
+				fmt.Sprintf("升级提议 #%d 已提交（%s → 人工批准后才建任务）；三门裁决：%s",
+					id, trimGov(a.Description), verdict))
 			return actool.Text(fmt.Sprintf("escalation proposal #%d submitted (pending human approval)", id)), nil
 		})
 }

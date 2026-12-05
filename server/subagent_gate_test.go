@@ -1,0 +1,109 @@
+package server
+
+// H-10 三门接线钉证（server 侧）：propose_task_escalation 每次提交附带
+// agent.ShouldSpawn 的 advisory 裁决（payload 的 spawn_gate/spawn_gate_verdict
+// + govRecord 留痕），**永不阻断提交**；人工 approve 不受三门约束（人工决策
+// 高于确定性门，卡面验收 2 后半）。
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+func gateEscalationDecide(t *testing.T, s *Server, id int64, action string) *httptest.ResponseRecorder {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/task-escalations/{id}/decide", s.taskEscalationDecide)
+	req := httptest.NewRequest("POST", "/api/task-escalations/"+strconv.FormatInt(id, 10)+"/decide",
+		strings.NewReader(`{"action":"`+action+`"}`))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestEscalationSpawnGateAdvisory：三门裁决随提议留痕且不阻断；人工批准路径
+// 在「门成立」的提议上照常建任务（不受门约束）。
+func TestEscalationSpawnGateAdvisory(t *testing.T) {
+	s, pg := taskHallTestServer(t)
+	tool := s.toolProposeTaskEscalation()
+
+	// ① needs_isolated_verify=true ⇒ advisory 裁决 = independent_verify 允许派生。
+	res, err := tool.Call(context.Background(), json.RawMessage(`{
+		"description":"veto 复核专项",
+		"goal":"对主循环结论做与主循环隔离的独立复核",
+		"needs_isolated_verify":true
+	}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resultText(res), "submitted") {
+		t.Fatalf("门成立也不得阻断提交: %s", resultText(res))
+	}
+	p := gateProposal(t, pg)
+	if got := payloadStr(p.Payload, "spawn_gate"); got != "independent_verify" {
+		t.Fatalf("payload.spawn_gate = %q, want independent_verify", got)
+	}
+	if verdict := payloadStr(p.Payload, "spawn_gate_verdict"); !strings.Contains(verdict, "subagent_gate[independent_verify] 允许派生") {
+		t.Fatalf("payload.spawn_gate_verdict 应为允许派生裁决: %q", verdict)
+	}
+
+	// 人工批准照常通过（门不约束人工路径）→ 提议转任务。
+	if rec := gateEscalationDecide(t, s, p.ID, "approve"); rec.Code != 200 {
+		t.Fatalf("门成立的提议人工批准应照常通过: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// ② 未声明任何门信号 ⇒ 裁决 = 三门均不成立（advisory），提交照常成功。
+	res, err = tool.Call(context.Background(), json.RawMessage(`{
+		"description":"常规专项",
+		"goal":"单循环内排队即可完成的常规工作"
+	}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resultText(res), "submitted") {
+		t.Fatalf("三门不成立同样只留痕不阻断: %s", resultText(res))
+	}
+	p2 := gateProposal(t, pg) // 上一张已 approve 出 pending，剩余 pending 只有这张
+	if got := payloadStr(p2.Payload, "spawn_gate"); got != "" {
+		t.Fatalf("未声明信号时 spawn_gate 应为空: %q", got)
+	}
+	verdict := payloadStr(p2.Payload, "spawn_gate_verdict")
+	if !strings.Contains(verdict, "subagent_gate[none] 不派生") || !strings.Contains(verdict, "三门均不成立") {
+		t.Fatalf("不派生裁决应留痕（门名 none + 三门均不成立）: %q", verdict)
+	}
+	if payloadStr(p2.Payload, "description") != "常规专项" {
+		t.Fatalf("payload 应保留原始 spawn 参数（重放不受影响）")
+	}
+}
+
+// gateProposal 取当前唯一 pending 提议（测试串行，够用）。
+func gateProposal(t *testing.T, pg *db.DB) *db.TaskEscalationProposal {
+	t.Helper()
+	items, err := pg.ListTaskEscalationProposals("pending", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("应恰好 1 张 pending 提议, got %d", len(items))
+	}
+	p, err := pg.GetTaskEscalationProposal(items[0].ID)
+	if err != nil || p == nil {
+		t.Fatalf("读提议失败: %v", err)
+	}
+	return p
+}
+
+// payloadStr 从提议 payload JSON 里取字符串字段。
+func payloadStr(payload []byte, key string) string {
+	m := map[string]any{}
+	_ = json.Unmarshal(payload, &m)
+	v, _ := m[key].(string)
+	return v
+}
