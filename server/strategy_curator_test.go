@@ -734,36 +734,40 @@ func TestCuratorNeverConsultsAModel(t *testing.T) {
 	}
 	forbiddenIdents := []string{"llm", "model", "prompt", "judge", "completion"}
 
-	path := filepath.Join(".", "strategy_curator.go")
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, nil, 0)
-	if err != nil {
-		t.Fatalf("解析 %s: %v", path, err)
-	}
-	for _, spec := range file.Imports {
-		p, err := strconv.Unquote(spec.Path.Value)
+	// I-01（0.15.211）扩展：knowledge_engine.go（学习闭环上游）与裁决文件同一条
+	// 铁律——提取/分析/重放触发全确定性，不 import 任何能拿到模型的包。
+	for _, name := range []string{"strategy_curator.go", "knowledge_engine.go"} {
+		path := filepath.Join(".", name)
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
-			t.Fatalf("解析 import 路径: %v", err)
+			t.Fatalf("解析 %s: %v", path, err)
 		}
-		for _, bad := range forbiddenImports {
-			if p == bad || strings.Contains(p, bad) {
-				t.Fatalf("裁决文件引入了能拿到模型的包 %q", p)
+		for _, spec := range file.Imports {
+			p, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				t.Fatalf("解析 import 路径: %v", err)
+			}
+			for _, bad := range forbiddenImports {
+				if p == bad || strings.Contains(p, bad) {
+					t.Fatalf("%s 引入了能拿到模型的包 %q", name, p)
+				}
 			}
 		}
-	}
-	ast.Inspect(file, func(n ast.Node) bool {
-		id, ok := n.(*ast.Ident)
-		if !ok {
+		ast.Inspect(file, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			low := strings.ToLower(id.Name)
+			for _, bad := range forbiddenIdents {
+				if strings.Contains(low, bad) {
+					t.Fatalf("%s 里出现了与模型相关的标识符 %q", name, id.Name)
+				}
+			}
 			return true
-		}
-		low := strings.ToLower(id.Name)
-		for _, bad := range forbiddenIdents {
-			if strings.Contains(low, bad) {
-				t.Fatalf("裁决文件里出现了与模型相关的标识符 %q", id.Name)
-			}
-		}
-		return true
-	})
+		})
+	}
 }
 
 // TestPinReleaseHasNoModelAndNoAgePath 钉住 pin 的自动解除只有两条机械条件。

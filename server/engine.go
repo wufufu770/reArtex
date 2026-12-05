@@ -1673,6 +1673,31 @@ func (e *Engine) emitTaskTokenTotal(t *Task) {
 		// Amber 隔离区（agent 通道，晋升走 curator/人工）。开关默认关。
 		s.amberWriteTaskExperience(t)
 	}
+	// I-01（0.15.211）Knowledge Engine：任务终态提取候选经验（quarantined 态
+	// 入库，晋级走既有 Curator）。best-effort：失败只记日志，不影响终态。
+	e.knowledgeExtractBestEffort(t)
+}
+
+// knowledgeExtractBestEffort 在任务终态跑一次候选经验提取（I-01 学习闭环上游）。
+// 与 veto exporter / amber 写入同挂 emitTaskTokenTotal 汇合点——四个终态落点
+// 全覆盖且只随任务终态跑一次；失败只记日志，不阻塞终态（卡面验收 1 后半）。
+func (e *Engine) knowledgeExtractBestEffort(t *Task) {
+	if e == nil || e.m == nil || e.m.pg == nil || t == nil {
+		return
+	}
+	numeric, ok := e.taskNumericID(t)
+	if !ok {
+		return
+	}
+	ke := NewKnowledgeEngine(e.m.pg)
+	cands, err := ke.ExtractOnTaskSettle(context.Background(), numeric)
+	if err != nil {
+		log.Printf("[knowledge] 任务 %s 候选经验提取失败（不阻塞终态）: %v", t.ID, err)
+		return
+	}
+	if len(cands) > 0 {
+		log.Printf("[knowledge] 任务 %s 提取候选经验 %d 条（quarantined，待 Curator 晋级）", t.ID, len(cands))
+	}
 }
 
 // amberWriteTaskExperience 把任务终态经验摘要写进 Amber（best-effort，开关关/

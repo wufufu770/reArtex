@@ -1,3 +1,11 @@
+## 0.15.211 — feat(I-01)：Knowledge Engine 学习闭环——提取→模式分析→重放评估→Curator 晋级（0.15.211）
+
+- server/knowledge_engine.go（新建）：任务终态候选经验提取——confirmed finding 经 yields 边回溯产出意图 → NormalizeIntentSummary 归一化去重 → 同键冲突结论（不同 vulnclass）进 contradictions 表待人工裁决不自动合并 → quarantined 态 CreateStrategy（applies_to=任务资产签名扁平值、activation=非空组、steps=意图链、success_criteria=里程碑 finding:<vulnclass>）→ 逐 finding 记 strategy_evidence（role=created_by，content_digest=SHA-256）。重放评估 ReplayEvaluate 复用 Curator 冻结语料口径（db.ReplayScore，before==after 退化语义同 EvaluatePromotion——晋级不改内容）；不另造「重放分」。写目标白名单 strategies/strategy_evidence/legacy_nodes 代码常量，白名单外目标入口拒绝+审计事件（knowledge.write_reject 进哈希链）。
+- 接线：emitTaskTokenTotal 汇合点（四个终态落点全覆盖）knowledgeExtractBestEffort——best-effort，提取失败只记日志不阻塞任务终态。
+- 关键坑：activation 带**空组**（service_type:[] 等）会让 activationIntersects 永判不相交——序列化只保留非空组（knowledgeActivationJSON）。测试基建事实：server 包 TestMain 经 testdb.Setup 派生独立库，psql 查主库看不到派生库行——调试时勿混淆。
+- TestCuratorNeverConsultsAModel 扩展双文件断言（strategy_curator.go+knowledge_engine.go 均不 import agent/llm 系/net/http、无 model 相关标识符）。
+- 测试：knowledge_engine_test 5 例全绿（提取 quarantined+去重键+证据链+重复提取不重建；冲突进 contradictions；重放评估 comparable+before==after+不存在策略报错；提取失败不阻塞终态；写白名单拒绝+审计）。
+
 ## 0.15.210 — test(H-10)：escalation 共享库测试基线过滤（0.15.210）
 
 - H-3 批尾全量回归抓到 TestEscalationSpawnGateAdvisory 误报：该测试断言「全局恰好 1 张 pending 提议」，而 H-3 新增的 TestEscalationApproveRefusedWhenSnapshotFails 按设计故意留一张 pending（无快照不交接路径的验证产物）——共享 PG 的全量套件里两者相遇即撞。产品行为无恙（H-10 提交时定向测试绿、H-3 三条 escalation 新测试绿），是测试对共享库状态写脆了。
