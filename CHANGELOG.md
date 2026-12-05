@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.127] - 2026-12-05
+
+### 新增（D-02A：Plan DAG 落 PostgreSQL，规划循环不动）
+
+- 背景：规划待办仍是 `agent/planner.go` 的 `todoFor()`，每个探索一份内存 `TodoStore`（`third_party/norma/tool/todo.go` 的 `[]Todo` + 锁）。进程重启即丢，`TodoWrite` 每次整表替换，没有版本。卡面要把节点、依赖、优先级、预算、重试、检查点落进 PostgreSQL，并用版本号做乐观并发。整卡还要改 `Plan()` 和 `TodoWrite`。那一步会碰到「待办是自由文本、计划节点必须外键到已有探索节点」：现在就把所有任务切过去，会改变正在跑的规划循环。本批只做库和读写（D-02A）。`planner.go` 不改，内存清单仍是唯一被规划循环读取的那份。
+- `db/schema_plan_dag.sql`：`plan_nodes`、`plan_edges`、`plan_checkpoints`。`plan_nodes.node_id` 指向 `exploration_nodes(id)`。边的两端是 `plan_nodes.id`。`depends_on` 的方向是前置 → 后续。`db/schema.sql` 仍是 RESERVED。监督器的列留在 `db/schema_supervisor.sql`，没有并进这份文件。
+- `db.PlanDAG()` 与 `ExplorationStore` 共用连接池。`LoadPlan` 按可重复读返回节点、边，以及节点版本的最大值。`SetNodeStatus` 用 `UPDATE ... WHERE version=$old`，0 行且节点还在时返回 `ErrPlanVersionConflict`。`UpsertNode` 只改种类、优先级、预算、重试上限和载荷，不改已有行的状态和版本。`ReadyNodes` 只把 `depends_on` 当调度依赖：前置是 `completed` 或 `skipped` 时，后续的 `pending` 才就绪。`WriteCheckpoint` 只追加快照。`RebuildAfterRestart` 先读最新检查点，再按探索节点的真实状态重算；快照里的 status 不写回。不增删探索节点。
+- 启动期 `EnsurePlanDagSchema` 用迁移连接建表。受限运行角色在 `markRuntimeSchemasReady` 里标成就位，运行期不再执行这段 DDL。
+- 【与卡面差异（如实说明）】① 没有改 `Planner.todoFor()`，也没有删 `TodoWrite` 的整表替换。`planner.go` 里无版本的全量写还在。默认路径与现在一致。② 没有做 `kill -9` 之后再拉起进程。丢失场景是在库里把三步链跑到第 2 步（第 1 步意图 `done`，第 2 步计划 `in_progress`），关掉连接池再打开，调用 `RebuildAfterRestart`。第 1 步保持 `completed` 且不会出现在就绪集里，第 2 步回到 `pending` 并成为唯一下一步，意图总数不变。意图行的 `running` 没有改回 `open`，那是 D-05。③ 卡面把 0 行都叫版本冲突。节点不存在，或要挂的探索节点不属于这条探索，返回 `ErrPlanNodeNotFound`，两句不分开，避免拿错误文案探测别的探索。④ 单列外键挡不住跨探索挂接。直写由触发器拒绝。没有在 `exploration_nodes` 上加索引，避免给还没读这张表的意图写入加成本。边用 `(exploration_id, plan_nodes.id)` 复合外键，两端必须属于同一条探索。⑤ `UpsertNode` 在冲突时不更新 status / version。状态只走 `SetNodeStatus`。零值 `MaxRetries` 按默认 2 写入。⑥ `LoadPlan` 的 version 是节点版本的最大值，不是单独的计划级计数器。并发以每个节点自己的 version 为准。⑦ 只有 `depends_on` 参与就绪。`derived_from` 和 `yields` 与 `db/constants.go` 的字面量对齐，只记血缘。`skipped` 的前置不挡住后续。⑧ `blocked` / `exhausted` / `stopped` 记 `failed`，用户假删除记 `skipped`，目标 `met` 记 `completed`，`abandoned` 记 `skipped`。非终态只把 `in_progress` 打回 `pending`，不把已经写成 `completed` 的计划节点打回。⑨ 没有租约列。`RebuildAfterRestart` 把所有 `in_progress` 当成无租约。不要放进每一轮规划。⑩ 检查点的 `checkpoint_id` 本批不回填。`plan_nodes` 多了 `updated_at` 触发器，以及预算、重试、版本、轮次的非负 CHECK。卡面骨架没有这些。⑪ 多了 `UpsertEdge`。骨架有 `PlanEdge`，没有插入函数，否则串行链测不了。
+- 验证：`gofmt -l` 对改动的 Go 文件无输出。`go vet ./db/` 干净。`ARTEX_PG_DSN` 指向本机测试库后，`go test -race -count=1 ./db/ -run 'TestPlanDag' -timeout 180s -v` 通过（1.960s）：三表在，重复 Ensure 不报错；空计划版本 0；三步串行链一开始只就绪第 1 步，完成后就绪第 2 步，前置失败时第 3 步不就绪；`yields` 不挡就绪；两个写者只有一个成功，另一个是 `ErrPlanVersionConflict`，旧版本不能盖掉胜者，重读后用新版本能写；更新描述不改状态和版本；跨探索挂接和直写都被拒；恢复后第 1 步不重复派、第 2 步继续，意图总数不变，意图仍是 `running`；关掉连接池再打开，节点、边和检查点还在，别的探索看不见。`go test -race -count=1 ./db/ -timeout 25m` 全包通过（15.317s，exit 0）。未跑 `./server/`、`./agent/`（本批不改这两个包）。`rsi_guard --staged --enforce --tier 2` 在提交前跑。
+- 留下：接线还没做。见报告里的三个选项。不开始 D-03。
+
 ## [0.15.126] - 2026-12-05
 
 ### 新增（D-01C：监督器接到现有循环，默认关闭）

@@ -485,6 +485,12 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureSupervisorSchema(); err != nil {
 			return fmt.Errorf("apply supervisor schema: %w", err)
 		}
+		// D-02A：plan_nodes / plan_edges / plan_checkpoints。不在 db/schema.sql
+		// （RESERVED），也不写进监督器那份 DDL。启动期补一次，受限运行角色不再执行这段 DDL。
+		// 规划循环本批不读这三张表。
+		if err := schemaDB.EnsurePlanDagSchema(); err != nil {
+			return fmt.Errorf("apply plan dag schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。
