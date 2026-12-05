@@ -12,9 +12,13 @@ package server
 // 单机 UI 面）→ 人工批准 → 原子写 knowledge 文件库 + PG 索引表。
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +27,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/netguard"
 	"github.com/Autumn-27/artex/peaksearch"
 )
 
@@ -31,11 +37,12 @@ const peakSearchUIHeader = "X-Peak-Search-UI"
 
 // peakProposal 是一次蒸馏提议（批准前不落库）。
 type peakProposal struct {
-	ID      string                      `json:"id"`
-	Query   string                      `json:"query"`
-	Pathway string                      `json:"pathway"`
-	Sources []peaksearch.SourceDocument `json:"sources"`
-	Draft   struct {
+	ID       string                      `json:"id"`
+	Query    string                      `json:"query"`
+	Pathway  string                      `json:"pathway"`
+	Sources  []peaksearch.SourceDocument `json:"sources"`
+	Overlaps []peakOverlapHit            `json:"overlaps,omitempty"` // I-04：建议合并提示
+	Draft    struct {
 		Title string `json:"title"`
 		Body  string `json:"body"`
 		Repo  string `json:"repo"` // strategy | legacy
@@ -99,14 +106,20 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 		repo = "strategy"
 	}
 
-	// ① 检索：query 是 URL 时走 WebFetch；有 text 时走手动路径（优先）。
-	chain := peaksearch.NewChain(&peaksearch.ManualRetriever{}, &peaksearch.WebFetchRetriever{})
+	// ① 检索：手动导入（text 非空）= 只走路径 4（离线兜底，优先且不落网络）；
+	// 其余按 1→2（可选）→3 故障链（0.15.214 修正：此前 manual 排链首会以查询词
+	// 短路任何网络路径——URL 检索永远到不了 WebFetch，登记为接线修复）。
 	q := req.Query
+	var chain *peaksearch.Chain
 	if strings.TrimSpace(req.Text) != "" {
+		chain = peaksearch.NewChain(&peaksearch.ManualRetriever{})
 		q = req.Text
+	} else {
+		chain = peaksearch.NewChain(s.peakNetworkRetrievers()...)
 	}
 	docs, pathway, err := chain.Fetch(r.Context(), q)
 	if err != nil {
+		// 全路失败如实报错，不返回「空结果当作无结论」（卡面纪律）。
 		writeErr(w, 502, "检索失败: "+err.Error())
 		return
 	}
@@ -115,18 +128,263 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 	// 保证审批流不因 LLM 缺席而断）。
 	draft := s.peakDistill(req.Query, docs, repo)
 
-	// ③ 提议入队。
+	// ③ 写前重叠检测（I-04 增量②）：目标库已有高度相似条目 ⇒ 提议带「建议合并」。
+	overlaps := s.peakOverlaps(repo, draft.Title, draft.Body)
+
+	// ④ 提议入队。
 	peakState.mu.Lock()
 	defer peakState.mu.Unlock()
 	peakState.seq++
 	p := &peakProposal{
-		ID:    fmt.Sprintf("peak-%d-%d", timeNowUnix(), peakState.seq),
-		Query: req.Query, Pathway: pathway, Sources: docs,
+		ID:      fmt.Sprintf("peak-%d-%d", timeNowUnix(), peakState.seq),
+		Query:   req.Query, Pathway: pathway, Sources: docs,
+		Overlaps: overlaps,
 		CreatedAt: timeNowRFC3339(),
 	}
 	p.Draft = draft
 	peakState.proposals[p.ID] = p
+	// 审计（I-04 增量③）：检索留痕——不含正文全文（正文在 md 文件里），只含
+	// 查询词、路径与来源 URL 摘要。
+	s.peakAudit("search", map[string]any{
+		"query": req.Query, "repo": repo, "pathway": pathway,
+		"sources": peakSourceURLs(docs), "overlaps": len(overlaps),
+	})
 	writeJSON(w, 200, map[string]any{"ok": true, "proposal": p})
+}
+
+// peakNetworkRetrievers 组装网络检索链（顺序=优先级，卡面 1→2→3；路径 4 手动
+// 不在链上，由请求显式携带 text 时独占）：
+//  1. 内置 WebFetch（egress 治理复用）；
+//  2. MCP 故障转移（可选：mcp_servers 表注册了 enabled + http/sse + 检索类
+//     关键字的 MCP 才装配；本机未注册 ⇒ 不在链上，链=3 路，差异登记）；
+//  3. 目标域直取（录制代理口径客户端 + 授权范围 host 白名单，空范围 = 本路关）。
+func (s *Server) peakNetworkRetrievers() []peaksearch.Retriever {
+	out := []peaksearch.Retriever{&peaksearch.WebFetchRetriever{}}
+	if mr := s.peakMCPRetriever(); mr != nil {
+		out = append(out, mr)
+	}
+	client := s.peakProxyClient()
+	return append(out, &peaksearch.DomainRetriever{Client: client, AllowedHosts: s.peakScopeHosts()})
+}
+
+// peakMCPRetriever 找检索类 MCP（可选路径）。判定口径（确定性关键字，登记）：
+// enabled 且 transport http/sse 且 name/url 命中检索类关键字。
+func (s *Server) peakMCPRetriever() peaksearch.Retriever {
+	pg := s.m.pg
+	if pg == nil {
+		return nil
+	}
+	rows, err := pg.Query(`
+SELECT name, COALESCE(url,'') FROM mcp_servers
+ WHERE enabled AND transport IN ('http','sse')`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	keywords := []string{"search", "fetch", "searx", "brave", "tavily", "exa", "firecrawl"}
+	for rows.Next() {
+		var name, endpoint string
+		if err := rows.Scan(&name, &endpoint); err != nil {
+			continue
+		}
+		hay := strings.ToLower(name + " " + endpoint)
+		for _, kw := range keywords {
+			if strings.Contains(hay, kw) {
+				return &peaksearch.MCPRetriever{NameStr: "mcp:" + name, Endpoint: endpoint, Client: s.peakProxyClient()}
+			}
+		}
+	}
+	return nil
+}
+
+// peakProxyClient 录制代理口径出口客户端（与 retestBaselineClient 同一取舍）：
+// 代理在 → 走录制代理（MITM 重签 + 靶标自签 ⇒ 跳过 TLS 校验）；代理不在 →
+// 直连仍过 netguard 段守卫。Peak Search 无任务身份（人工面），不带任务 userinfo。
+func (s *Server) peakProxyClient() *http.Client {
+	tr := &http.Transport{
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		DisableKeepAlives:   true,
+		TLSHandshakeTimeout: 8 * time.Second,
+	}
+	if proxyAddr := s.m.ProxyAddr(); proxyAddr != "" {
+		if pu, perr := url.Parse(proxyAddr); perr == nil && (pu.Scheme == "http" || pu.Scheme == "https") {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+	} else {
+		tr.DialContext = netguard.AgentEgress.Transport(nil).DialContext
+	}
+	return &http.Client{Timeout: 20 * time.Second, Transport: tr}
+}
+
+// peakScopeHosts 授权目标域范围：资产库里已发现的 host（去重截断）。人工直取
+// 只允许落在已授权发现过的域内——范围外一律本路拒绝（fail-closed）。
+func (s *Server) peakScopeHosts() []string {
+	pg := s.m.pg
+	if pg == nil {
+		return nil
+	}
+	rows, err := pg.Query(`SELECT COALESCE(url,'') FROM assets WHERE COALESCE(url,'') <> '' LIMIT 500`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	hosts := []string{}
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		h := strings.ToLower(u.Hostname())
+		if !seen[h] {
+			seen[h] = true
+			hosts = append(hosts, h)
+		}
+		if len(hosts) >= 200 {
+			break
+		}
+	}
+	return hosts
+}
+
+// peakOverlapHit 是一条重叠候选（建议合并目标）。
+type peakOverlapHit struct {
+	Slug  string `json:"slug"`
+	Title string `json:"title"`
+	Repo  string `json:"repo"`
+	Hint  string `json:"hint"`
+}
+
+// peakOverlaps 写前重叠检测（I-04 增量②）：对目标库做标题词 ILIKE 前置检索
+//（knowledge_entries + strategies/legacy_nodes 同库对照；PG FTS 索引不建——
+// 量小不值，差异登记）。命中即给「建议合并到 <slug>」提示；最终合并与否仍是
+// 人工裁决。
+func (s *Server) peakOverlaps(repo, title, body string) []peakOverlapHit {
+	pg := s.m.pg
+	if pg == nil {
+		return nil
+	}
+	// 标题分词取 ≥2 rune 的显著词（中文按整串 + ASCII 按词），ILIKE 任一命中即算。
+	tokens := peakTitleTokens(title)
+	if len(tokens) == 0 {
+		return nil
+	}
+	out := []peakOverlapHit{}
+	like := func(col string) string {
+		conds := make([]string, 0, len(tokens))
+		for _, tk := range tokens {
+			conds = append(conds, col+" ILIKE '%"+strings.ReplaceAll(strings.ReplaceAll(tk, "'", "''"), "%", "\\%")+"%'")
+		}
+		return "(" + strings.Join(conds, " OR ") + ")"
+	}
+	// 知识条目索引（主本文件的去重面）。
+	rows, err := pg.Query(`SELECT slug, title, repo FROM knowledge_entries WHERE `+like("title")+` ORDER BY updated_at DESC LIMIT 5`)
+	if err == nil {
+		for rows.Next() {
+			var h peakOverlapHit
+			if rows.Scan(&h.Slug, &h.Title, &h.Repo) == nil {
+				h.Hint = "建议合并到 " + h.Slug
+				out = append(out, h)
+			}
+		}
+		rows.Close()
+	}
+	// 策略库（repo=strategy 的对照面）：同名/同摘要 ⇒ 打法已在，不必新建。
+	if rows, err := pg.Query(`SELECT name, COALESCE(summary,'') FROM strategies
+WHERE state IN ('active','quarantined') AND `+like("name")+` LIMIT 5`); err == nil {
+		for rows.Next() {
+			var name, summary string
+			if rows.Scan(&name, &summary) == nil {
+				out = append(out, peakOverlapHit{Slug: "strategy:" + name, Title: name, Repo: "strategy",
+					Hint: "策略库已有相似条目，建议合并/复用：" + name})
+			}
+		}
+		rows.Close()
+	}
+	// 遗留知识库（repo=legacy 的对照面）。
+	if rows, err := pg.Query(`SELECT COALESCE(title,''), COALESCE(summary,'') FROM legacy_nodes
+WHERE `+like("title")+` LIMIT 5`); err == nil {
+		for rows.Next() {
+			var title2, summary string
+			if rows.Scan(&title2, &summary) == nil {
+				out = append(out, peakOverlapHit{Slug: "legacy:" + title2, Title: title2, Repo: "legacy",
+					Hint: "遗留知识库已有相似条目，建议合并/复用：" + title2})
+			}
+		}
+		rows.Close()
+	}
+	if len(out) > 5 {
+		out = out[:5]
+	}
+	return out
+}
+
+// peakTitleTokens 标题分词：ASCII 词（≥3 字符）+ 中文整串（≥2 rune，截 40）。
+func peakTitleTokens(title string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, w := range strings.FieldsFunc(title, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r > 127)
+	}) {
+		if len(w) >= 3 {
+			add(w)
+		}
+	}
+	// 非 ASCII（中文等）整串作为一个 token（截 40 rune）。
+	var sb strings.Builder
+	for _, r := range title {
+		if r > 127 {
+			sb.WriteRune(r)
+		}
+	}
+	if cn := []rune(sb.String()); len(cn) >= 2 {
+		add(truncatePeak(string(cn), 40))
+	}
+	return out
+}
+
+// peakSourceURLs 提取来源 URL 列表（审计摘要用，不含正文）。
+func peakSourceURLs(docs []peaksearch.SourceDocument) []string {
+	urls := make([]string, 0, len(docs))
+	for _, d := range docs {
+		urls = append(urls, d.URL)
+	}
+	return urls
+}
+
+// peakAudit 审计留痕（I-04 增量③）：audit_events 哈希链，Actor 标人工面
+//（单用户 JWT 模型无 caller 区分——差异登记），payload 只含摘要与哈希不含正文。
+func (s *Server) peakAudit(action string, detail map[string]any) {
+	pg := s.m.pg
+	if pg == nil {
+		return
+	}
+	if body, ok := detail["body"].(string); ok && body != "" {
+		sum := sha256.Sum256([]byte(body))
+		detail["body_sha256"] = hex.EncodeToString(sum[:8])
+		delete(detail, "body")
+	}
+	payload, _ := json.Marshal(detail)
+	if _, err := pg.AppendAuditEvent(db.AuditEvent{
+		Actor:    "peak-search:human",
+		ToolName: "peak_search",
+		Action:   action,
+		Payload:  payload,
+		Source:   "peaksearch",
+	}); err != nil {
+		_ = err // 审计失败不阻塞检索/写面（best-effort；失败有 db 侧日志）
+	}
 }
 
 // peakDistill 蒸馏草稿（LLM 可用时提炼，否则原文摘录兜底）。
@@ -163,17 +421,20 @@ func (s *Server) peakProposalsGet(w http.ResponseWriter, r *http.Request) {
 }
 
 // peakProposalDecide 人工裁决：approve（按草稿库写）/ edit_approve（改后写）/
-// reject（丢弃）。批准才原子写 knowledge 文件 + PG 索引。
+// reject（丢弃）；approve|edit_approve 可带 merge_into=<slug>（I-04：重叠提示下
+// 的人工合并——新内容追加进旧文件带日期小节，不新建条目）。批准才写；拒绝不写
+// 任何东西，只记一条审阅日志（audit_events）。
 func (s *Server) peakProposalDecide(w http.ResponseWriter, r *http.Request) {
 	if !requirePeakUI(w, r) {
 		return
 	}
 	id := r.PathValue("id")
 	var req struct {
-		Action string `json:"action"` // approve | edit_approve | reject
-		Title  string `json:"title,omitempty"`
-		Body   string `json:"body,omitempty"`
-		Repo   string `json:"repo,omitempty"`
+		Action    string `json:"action"` // approve | edit_approve | reject
+		Title     string `json:"title,omitempty"`
+		Body      string `json:"body,omitempty"`
+		Repo      string `json:"repo,omitempty"`
+		MergeInto string `json:"merge_into,omitempty"` // I-04：合并目标 slug
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10)).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -190,6 +451,8 @@ func (s *Server) peakProposalDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Action == "reject" {
+		// 审阅日志：拒绝不写任何东西（文件与索引均无变化，卡面验收）。
+		s.peakAudit("reject", map[string]any{"proposal": id, "query": p.Query, "pathway": p.Pathway})
 		writeJSON(w, 200, map[string]any{"ok": true, "action": "rejected"})
 		return
 	}
@@ -205,10 +468,24 @@ func (s *Server) peakProposalDecide(w http.ResponseWriter, r *http.Request) {
 		}
 		title, body, repo = req.Title, req.Body, orDefaultRepo(req.Repo, repo)
 	}
+	// 合并：新内容追加进既有条目（版本语义=文件内日期小节 + 索引 updated_at 刷新）。
+	if mergeInto := strings.TrimSpace(req.MergeInto); mergeInto != "" {
+		if err := s.mergeKnowledgeEntry(repo, mergeInto, title, body); err != nil {
+			writeErr(w, 500, "合并写入失败: "+err.Error())
+			return
+		}
+		s.peakAudit("merge", map[string]any{"proposal": id, "repo": repo, "slug": mergeInto,
+			"query": p.Query, "pathway": p.Pathway, "sources": peakSourceURLs(p.Sources), "body": body})
+		writeJSON(w, 200, map[string]any{"ok": true, "action": "merged", "repo": repo, "slug": mergeInto})
+		return
+	}
 	if err := s.writeKnowledgeEntry(repo, title, body, p.Query, p.Pathway); err != nil {
 		writeErr(w, 500, "知识条目写入失败: "+err.Error())
 		return
 	}
+	slug := peakSlug(title)
+	s.peakAudit("commit", map[string]any{"proposal": id, "repo": repo, "slug": slug,
+		"query": p.Query, "pathway": p.Pathway, "sources": peakSourceURLs(p.Sources), "body": body})
 	writeJSON(w, 200, map[string]any{"ok": true, "action": "committed", "repo": repo})
 }
 
@@ -239,9 +516,42 @@ ON CONFLICT(slug) DO UPDATE SET title=excluded.title, updated_at=now()`, slug, r
 	return err
 }
 
+// mergeKnowledgeEntry 把新内容追加进既有条目（I-04 合并路径）：文件是「人类可读
+// 主本」，版本语义=追加日期小节；索引刷新 updated_at（合并只在既有条目上，不新建）。
+// slug 走 Base 清洗（路径穿越拒绝——merge_into 来自请求体，不可信）。
+func (s *Server) mergeKnowledgeEntry(repo, slug, title, body string) error {
+	if s.m == nil || s.m.pg == nil {
+		return fmt.Errorf("数据库不可用")
+	}
+	clean := filepath.Base(filepath.Clean(strings.TrimSpace(slug)))
+	if clean == "" || clean == "." || clean == ".." || clean == "/" || strings.ContainsAny(clean, "/\\") {
+		return fmt.Errorf("合并目标 slug 不合法")
+	}
+	if !strings.HasSuffix(clean, ".md") {
+		clean += ".md"
+	}
+	path := filepath.Join(s.dataDir, "knowledge", repo, clean)
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("合并目标不存在: %s", clean)
+	}
+	section := fmt.Sprintf("\n\n## 合并增量 %s（Peak Search：%s）\n\n%s\n",
+		timeNowRFC3339(), truncatePeak(title, 60), body)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.WriteString(section); err != nil {
+		return err
+	}
+	// 索引刷新（best-effort：主本是文件，索引行缺表/缺行都不回滚文件追加）。
+	_, _ = s.m.pg.Exec(`UPDATE knowledge_entries SET updated_at=now() WHERE slug=$1`,
+		strings.TrimSuffix(clean, ".md"))
+	return nil
+}
+
 // peakSlug 标题 → 文件名安全 slug。
-func peakSlug(title string) string {
-	s := strings.TrimSpace(title)
+func peakSlug(title string) string {	s := strings.TrimSpace(title)
 	s = strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-':

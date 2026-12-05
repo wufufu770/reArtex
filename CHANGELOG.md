@@ -1,3 +1,13 @@
+## 0.15.214 — feat(I-04)：Peak Search 增量——检索链补路（域直取+可选 MCP）+重叠合并+审计留痕+零暴露断言（0.15.214）
+
+- peaksearch/retriever.go：补路径 3 域名直取器 DomainRetriever——host 必须在授权范围（AssetScope 注入的 host 后缀白名单；空范围=fail-closed 本路关闭；子域后缀匹配且拒绝 example.com.evil.io 反向绕过）；路径 2 可选 MCP 检索适配器 MCPRetriever——POST {"query"} 宽容解析 {"results":[{url,title,snippet|content}]}（非结构化响应整段成文；结果全空/非 200 报错走链降级）。是否装配由 server 侧按 mcp_servers 表（enabled+http/sse+检索类关键字 search/fetch/searx/brave/tavily/exa/firecrawl）决定——本机未注册 ⇒ 链=3 路（差异登记）。
+- server/peaksearch_api.go：检索链装配修正（登记接线修复）——原 manual 排链首会以查询词文本短路任何网络路径（URL 检索永远到不了 WebFetch）；现手动导入（text 非空）独占路径 4，网络检索走 1→2(可选)→3。域直取出口客户端走录制代理口径（与 retestBaselineClient 同一取舍：MITM 重签+靶标自签 ⇒ 跳 TLS 校验；无代理时直连过 netguard 段守卫）；授权域范围取资产库已发现 host（≤200，范围外拒绝）。
+- 写前重叠检测（增量②）：目标库标题词 ILIKE 前置检索（knowledge_entries+strategies+legacy_nodes 三面对照；PG FTS 索引不建——量小不值，差异登记），提议带「建议合并到 <slug>」提示；decide 新增 merge_into——人工合并=新内容追加进旧文件（日期小节即版本语义，人类可读主本不破坏）+索引 updated_at 刷新，不新建条目；merge_into 走 filepath.Base 清洗拒绝路径穿越。
+- 审计留痕（增量③）：search/commit/merge/reject 全写 audit_events 哈希链（Actor=peak-search:human，Source=peaksearch；payload 只含查询词/路径/slug/来源 URL/正文 SHA-256 摘要——不含正文全文，正文在 md 文件里）。
+- agent 零工具暴露断言（增量④）：真实 buildAgentAssembly（worker）产物逐工具断言无 peak 名（tools 表 key+mcp_servers name 同查）；peaksearch 包不注册任何 actool 工具定义的结构纪律维持（包内零 actool 导入）。
+- 人工隔离矩阵测试：卡面「四调用者×有/无动作头」在仓内单用户 JWT 模型下的等价 8 组合——无 JWT/worker-task 伪 token/伪 JWT 有无 UI 头全部 401（requireAuth），有效人工 JWT 无 UI 头 403（peak 守卫），有效 JWT+UI 头进入检索面（裁决差异登记：无 caller_kind claim，UI 头+JWT 双要求即人工隔离的仓内兑现）。
+- 测试：peaksearch 包 5 例全绿（范围门三态+子域判定；MCP 结构化/宽容/500；429 降级路径 3；熔断窗+manual 兜底+ResetCooldowns；全路失败明确报错）；server 峰值面 6 例全绿（守卫+手动批准+隔离矩阵 8 组合+全路失败 502 如实报错+重叠提示/合并追加/拒绝零写入/审计 ≥4 行/路径穿越拒+零暴露断言）。
+
 ## 0.15.213 — feat(I-03)：skills/kb 实战打法库——Top-3 自动注入+确定性记账+连败退役+草稿人工审批（0.15.213）
 
 - db/schema_kb.sql+db/kb_ledger.go（新建）：kb_ledger（hit/miss 明细账，UNIQUE(strategy_id,intent_id,outcome) 幂等护栏——F2 并发写回放弃/租约回收重跑同一意图结算两次不重复计数）+ kb_drafts（draft→approved|rejected 单向状态机，approved/rejected 终态不可再审）。打法本体=strategies 表 active 行（不另建存储）；记账累计复用 strategies 既有 usage_count/hit_count/miss_count/run_utility 列。RecordKBHit（hit_count+1/usage_count+1/run_utility+1）、RecordKBMiss（miss_count+1/run_utility-1，返回连败数——从明细推导不另设计数列）、KBConsecutiveMisses、ReviveKBStrategy（人工复活：retired→active+miss_count 归零+清 miss 明细——连败数从明细推导不清即被旧账打死；hit 明细与证据链保留；审计进哈希链 Source=kb）。
