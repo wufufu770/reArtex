@@ -23,6 +23,7 @@ type DeferredInfo struct {
 	GlobalNames     []string          // MCP names to list in the system-prompt block
 	Unlock          *actool.UnlockSet // shared call-gate; nil when no MCP tools
 	UnlockSkill     func(skillName string)
+	SkillCheatSheet string // H-09（0.15.205）：1 行/技能速查表（装配缓存产物，稳定段注入）
 }
 
 // ToolAugment, if set, returns the EXTRA tools an agent should see beyond its

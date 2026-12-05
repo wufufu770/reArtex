@@ -204,7 +204,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	shared := c.collectSessionSharedContext(ctx, agentKey)
 
 	chatStable, chatDynamic := chatSystem(agentKey, c.workDir, sessionWorkDir)
-	system, boundary := deferredSystem(chatStable+groupDigest+shared, def)
+	// H-09（0.15.205）：Skill 速查表拼进稳定段（装配缓存产物，会话内不变 ⇒
+	// G-02 缓存继续命中；无技能的 agent 为空串不注入）。
+	system, boundary := deferredSystem(chatStable+groupDigest+shared+def.SkillCheatSheet, def)
 	if chatDynamic != "" {
 		// G-02：动态时间行放缓存边界之外（boundary 按 stable 段数取值，append 不变）。
 		system = append(system, chatDynamic)

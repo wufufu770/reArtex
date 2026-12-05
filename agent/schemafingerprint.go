@@ -202,4 +202,10 @@ func fingerprintAssembly(agentKey string, tools []actool.CoreTool, unlock *actoo
 	}
 	hit := schemaFPs.match(agentKey, fp, assemblyGen.Load())
 	recordSchemaFingerprint(agentKey, fp, count, hit)
+	if !hit {
+		// H-09（0.15.205）度量观测点：活跃工具定义数随工具面变更打点（卡面精益
+		// 线 <30；单循环会话由 LeanCore 收口 ≤8）——数值面进 G-03 的
+		// SnapshotSchemaFingerprintStats（ToolsCount），此处只留日志轨迹。
+		log.Printf("[assembly] agent=%s 工具面变更：活跃工具定义数=%d", agentKey, count)
+	}
 }

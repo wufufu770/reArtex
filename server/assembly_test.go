@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -89,5 +90,69 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	defer c2()
 	if !hasSkillTool(combined) {
 		t.Fatalf("AugmentTools should surface the Skill meta-tool")
+	}
+}
+
+// TestAssemblyCheatSheetAndUnlockIsolation（H-09，0.15.205）钉两件事：
+//  1. 可见 skill 的 agent 装配产物带 Skill 速查表（trigger_intent/related_cwe 自
+//     解析进 DeferredInfo.SkillCheatSheet，chat 稳定段数据源）。
+//  2. UnlockSet 每 run 重建：两次 AugmentTools 拿到不同实例——run A 解锁的名字
+//     不泄漏进 run B（卡面「UnlockSet 会话隔离」的确定性保证在 rebuild 拷贝）。
+func TestAssemblyCheatSheetAndUnlockIsolation(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v) — skipping", err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer pg.Close()
+
+	skillDir := t.TempDir()
+	const skillName = "t-cheatsheet"
+	if err := os.MkdirAll(filepath.Join(skillDir, skillName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md := "---\nname: t-cheatsheet\ndescription: do the thing\ntrigger_intent: 专项核查手册\nrelated_cwe: [CWE-89]\n---\nbody"
+	if err := os.WriteFile(filepath.Join(skillDir, skillName, "SKILL.md"), []byte(md), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wireAgentAugment(pg, skillDir, nil)
+	t.Cleanup(func() { agent.ToolAugment = nil })
+
+	ag, _ := pg.GetAgentByKey("planner")
+	if ag == nil {
+		t.Fatal("planner agent missing")
+	}
+	orig, _ := pg.AgentSkillNames(ag.ID)
+	if err := pg.SetAgentSkillVisibility(ag.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(ag.ID, orig) })
+	if err := pg.ToggleSkillVisibility(ag.ID, skillName, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.ToggleSkillVisibility(ag.ID, skillName, false) })
+
+	_, def1, c1 := agent.ToolAugment(context.Background(), "planner")
+	defer c1()
+	if !strings.Contains(def1.SkillCheatSheet, "t-cheatsheet：专项核查手册（CWE：CWE-89）") {
+		t.Fatalf("速查表应随装配产物带 trigger_intent/related_cwe:\n%q", def1.SkillCheatSheet)
+	}
+	if def1.Unlock == nil {
+		t.Fatal("有可见技能的 agent 应有 UnlockSet")
+	}
+	// run 间隔离：第二次装配的 UnlockSet 是全新实例——run A 后续 Add 的名字
+	// 不会出现在 run B 的集合里。
+	_, def2, c2 := agent.ToolAugment(context.Background(), "planner")
+	defer c2()
+	if def2.Unlock == nil || def2.Unlock == def1.Unlock {
+		t.Fatal("两次装配应各自重建 UnlockSet（不共享实例）")
+	}
+	def1.Unlock.Add("run-a-only-tool")
+	if def2.Unlock.Has("run-a-only-tool") {
+		t.Fatal("run A 解锁的名字不应泄漏进 run B（UnlockSet 会话隔离）")
 	}
 }

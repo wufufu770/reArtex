@@ -1,3 +1,10 @@
+## 0.15.205 — H-09 渐进披露：Skill 速查表+装配度量+UnlockSet 隔离钉证（0.15.205）
+
+- 新增 `agent/skillcheatsheet.go`：BuildSkillCheatSheet——1 行/技能（`- <name>：<trigger_intent>（CWE：…）`）注入系统提示词稳定段；norma frontmatter 只解析 8 键（Tier-0），trigger_intent/related_cwe 由 artex 侧对 SKILL.md 轻量自解析（H-08 已写入四审计 Skill；无该键回退 description 截断）；按名排序确定性输出；总量 <400 tokens（~4 chars/token 估算），超限报错不静默（卡面纪律）。
+- 装配接线：DeferredInfo.SkillCheatSheet 字段——buildAgentAssembly 生成（随 Assembly Cache 缓存：技能增删改变 skillNames ⇒ fresh() 探针失效 ⇒ 下一会话重建，G-03 同链路）；rebuild 透传；chat lane 拼进稳定段（chatStable+groupDigest+shared+速查表）。已知边界登记：trigger_intent 文案热改不改变名字单，速查表到下次技能增删才刷新。
+- 度量观测点：fingerprintAssembly 指纹未命中时打 `活跃工具定义数` 日志（卡面精益线 <30；单循环会话由 H-02 LeanCore 收口 ≤8）；数值面进 G-03 SnapshotSchemaFingerprintStats.ToolsCount。>80% 提示词削减需 Phase-2 前基线，不可回溯——如实登记。
+- 分组披露差异登记：卡面的 Semgrep/Bandit/SBOM 外部分析器仓内不存在；仓内 deferred 集=CVE 四工具+custom deferred（个位数），分组渲染收益不存在——N/A 留档，deferred 集扩大后再议；SearchExtraTools/ExecuteExtraTool 发现+解锁链路（norma 已统一注册）原样保留。
+- 测试：skillcheatsheet_test 4 例（frontmatter 双键渲染+description 回退/超限报错/空输入零注入/坏文件鲁棒）；assembly_test 增 TestAssemblyCheatSheetAndUnlockIsolation（速查表随装配产物+UnlockSet 每 run 重建、run A 解锁不泄漏进 run B——卡面会话隔离的确定性钉证）。
 ## 0.15.204 — H-08 四个安全审计 Skill：结构化 schema+CWE 映射+路由（0.15.204）
 
 - 四个审计 Skill 正文补齐三件（卡面骨架的仓内落法）：①frontmatter 加 `trigger_intent`/`related_cwe` 两键（norma skill.go 只解析 8 键会静默忽略——为 H-09 速查表 artex 侧自解析留档，不改 Tier-0）；②正文新增「结构化输出 schema」段（severity/location/root_cause/impact/evidence/recommended_patch 六字段，evidence 必须引用真实工具输出）；③三个专项另加「CWE 映射与路由」段（audit-taint←CWE-20/78/79/89/918、audit-auth-access←CWE-287/306/639/862/863、audit-config-hardening←CWE-16/200/522/798）。

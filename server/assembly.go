@@ -105,10 +105,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 // per-run 可变状态（Unlock、globalSet 的 host 追加、name 名单的 host 追加）不在这里，
 // rebuild 里每次拷贝重建。
 type agentAssembly struct {
-	agentID  int64
-	agentKey string
-	skills   []skill.Skill     // 该 agent 可见的 skills（按目录名过滤后的解析产物）；空 = 无 Skill 工具
-	mcpTools []actool.CoreTool // 活连接上的 MCP 工具（服务端遍历序，与全量装配一致）
+	agentID    int64
+	agentKey   string
+	skills     []skill.Skill     // 该 agent 可见的 skills（按目录名过滤后的解析产物）；空 = 无 Skill 工具
+	cheatSheet string            // H-09：Skill 速查表（装配产物，技能增删才刷新）
+	mcpTools   []actool.CoreTool // 活连接上的 MCP 工具（服务端遍历序，与全量装配一致）
 	// server 名 → 工具名；unlockSkill / OnInvoke 按它解锁与揭示
 	serverTools map[string][]string
 	allNames    []string        // deferred 名单的 MCP 部分（host 部分每 run 追加）
@@ -224,6 +225,20 @@ func buildAgentAssembly(pg *db.DB, skillDir, agentKey string, ctx context.Contex
 			}
 		} else if err != nil {
 			cacheable = false // LoadDir 失败：本轮无 Skill 工具（同旧），下轮重试
+		}
+	}
+	// H-09（0.15.205）：Skill 速查表（1 行/技能）随装配产物缓存——技能增删改变
+	// skillNames ⇒ fresh() 探针失效 ⇒ 重建即刷新（G-03 同链路）。生成失败跳过
+	// 不阻断（速查表是提示不是契约），超限错误记日志供精简。
+	if len(art.skills) > 0 {
+		entries := make([]agent.SkillCheatEntry, 0, len(art.skills))
+		for _, s := range art.skills {
+			entries = append(entries, agent.SkillCheatEntry{Name: s.Name, Dir: s.Dir, Description: s.Description})
+		}
+		if sheet, err := agent.BuildSkillCheatSheet(entries); err == nil {
+			art.cheatSheet = sheet
+		} else {
+			log.Printf("[assembly] %s skill 速查表生成失败（跳过，不阻断）: %v", agentKey, err)
 		}
 	}
 	// A server named by any visible skill's `mcps:` is skill-gated: its tools
@@ -412,10 +427,11 @@ func (asm *agentAssembly) rebuild(ctx context.Context, pg *db.DB, skillDir strin
 	}
 
 	def := agent.DeferredInfo{
-		Deferred:    allNames,
-		GlobalNames: globalNames,
-		Unlock:      unlock,
-		UnlockSkill: unlockSkill,
+		Deferred:        allNames,
+		GlobalNames:     globalNames,
+		Unlock:          unlock,
+		UnlockSkill:     unlockSkill,
+		SkillCheatSheet: asm.cheatSheet,
 	}
 	return extra, def, cleanup
 }
