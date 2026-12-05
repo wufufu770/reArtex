@@ -698,6 +698,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
+		// H-06（0.15.202）：严格网关 400 拒收 reasoning 参数的剥参重试+能力标志
+		// 缓存（内层包装——recorder 只见最终结果，400 尝试走 log 不进 llm_records）。
+		prov = newThinkingFallbackProvider(prov, s.m.PG(), profName, cfg.BaseURL, cfg.Model)
 		prov = llmrec.Wrap(installQuotaGate(prov, s.sharedQuotaGate()), s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
@@ -927,6 +930,10 @@ func (s *Server) providerForProfileModelRaw(id int64, model string) (llm.Provide
 	}
 	// Wrap with recorder, tagged with this profile's name.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
+		// H-06（0.15.202）：剥参 fallback 内层包装（Pool 成员同源生效——本函数是
+		// Pool 成员构建专用入口；池路径的宽判定剥参重试仍在外层，两层并存不重复请求：
+		// 本层剥参后池的 stripThinkingParams 判无可剥不重试）。
+		prov = newThinkingFallbackProvider(prov, s.m.PG(), p.Name, cfg.BaseURL, cfg.Model)
 		prov = llmrec.Wrap(installQuotaGate(prov, s.sharedQuotaGate()), s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 		// T4（方案 v10 §6 / X8）：profile 配置了多个 base_urls 时装配端点切换
@@ -996,6 +1003,8 @@ func (s *Server) providerForProfileBareURL(id int64, baseURL string) (llm.Provid
 	if err != nil {
 		return nil, agent.Config{}, false
 	}
+	// H-06（0.15.202）：剥参 fallback 内层包装（同 providerForProfileModelRaw）。
+	prov = newThinkingFallbackProvider(prov, s.m.PG(), p.Name, cfg.BaseURL, cfg.Model)
 	prov = llmrec.Wrap(installQuotaGate(prov, s.sharedQuotaGate()), s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 	prov = bindSideProvider(prov, cfg, id, p.Name)
 	return prov, cfg, true

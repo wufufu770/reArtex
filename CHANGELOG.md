@@ -1,3 +1,10 @@
+## 0.15.202 — H-06 thinking_fallback：严格网关 400 拒收 reasoning 参数的自动剥离重试（0.15.202）
+
+- 新增 `server/thinking_fallback.go`：llm.Provider 包装层——400 且错误体点名 reasoning/thinking 字段（卡面「参数拒绝」判定，比 llmpool 现行「任何 400」窄）时剥离请求级 Thinking/ReasoningEffort 重试一次；重试仍败返回原始错误不循环；流式只在首事件前安全窗口重放（llmpool 同款 attempt 结构，range-over-func break 语义对齐）。
+- 能力标志证明式写入：剥参重试【成功】才记 `reasoning_unsupported`（新表 `llm_capability_flags`，db/thinking_flag.go，幂等 DDL+UNIQUE(profile,endpoint,model,flag)，token_budgets 同款 sync.Map ready）；进程内缓存 10 分钟 TTL 回查表；标志命中后直接发剥参请求不试错。标志只影响发不发 reasoning 字段，不进路由选型（G-07 不读）。
+- 三处运行时构建点接线（cfg.NewProvider() 之后、quota gate/llmrec 之内侧——recorder 只见最终结果，400 尝试走 log 不进 llm_records）：applyLLM 全局路径、providerForProfile（agent 绑定/任务链）、providerForProfileModelRaw（Pool 成员同源生效——本层剥参后池的 stripThinkingParams 判无可剥不重复请求，两层并存）。
+- 与既有机器分界：thinking_registry 是事前知识不重写；llmpool 池内剥参重试（0.15.44 #6）不动，本层补非池路径（单配置直连/轮询关闭）。
+- 测试：server/thinking_fallback_test.go 8 例（参数拒绝判定矩阵/重试+标志写入/持久标志预剥离/非 reasoning 400 不重试/重试仍败返原始错误恰 2 次/无参不重试/流式首事件前重放/首事件后不重放）。
 # 更新日志
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
