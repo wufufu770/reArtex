@@ -328,6 +328,40 @@ export const api = {
     }));
   },
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  // J-05（0.15.223）：进度/结果总结——GET 读面 + PATCH 人工编辑文案。
+  taskSummary: (id: string) =>
+    get<{
+      task_id: number;
+      status: string;
+      terminal: boolean;
+      progress?: {
+        plan_total: number;
+        plan_completed: number;
+        findings_total: number;
+        findings_pending: number;
+        findings_confirmed: number;
+        findings_by_severity: Record<string, number> | null;
+        delegation_blocked: boolean;
+        budget: { used: number; limit: number; used_pct: number };
+      } | null;
+      result?: {
+        grade: string;
+        grade_summary: string;
+        goals_met: number;
+        goals_total: number;
+        findings_total: number;
+        findings_verified: number;
+        top_severity: string;
+        top_impact: number;
+        retest_reproduced: number;
+        retest_fixed: number;
+        retest_inconclusive: number;
+      } | null;
+      headline: string;
+      llm_rejected: boolean;
+      edited_by: string;
+    }>(`/tasks/${encodeURIComponent(id)}/summary`),
+  editTaskSummary: (id: string, headline: string) => patch(`/tasks/${encodeURIComponent(id)}/summary`, { headline }),
   createTask: (input: {
     name?: string;
     categoryId?: number;
@@ -618,14 +652,18 @@ export const api = {
   // 报告生成器（0.14.5 批次四：确定性拼装初稿；终审人工）。
   // F-07（0.15.182）：templateId 指定 Markdown 模板，渲染失败服务端回退默认拼装。
   reportGenerate: (taskId: number, title?: string, templateId?: number) =>
-    post<{ ok: boolean; report_id: number; title: string; findings: number; diffs: number; template_rendered?: boolean }>(
-      "/reports/generate",
-      {
-        task_id: taskId,
-        title: title ?? "",
-        ...(templateId ? { template_id: templateId } : {}),
-      },
-    ),
+    post<{
+      ok: boolean;
+      report_id: number;
+      title: string;
+      findings: number;
+      diffs: number;
+      template_rendered?: boolean;
+    }>("/reports/generate", {
+      task_id: taskId,
+      title: title ?? "",
+      ...(templateId ? { template_id: templateId } : {}),
+    }),
   // 存量重评（E1-7：确定性规则出候选；默认 dry-run，apply=true 才落库）。
   findingsRerate: (taskId: number | null, apply: boolean) =>
     post<{ items: RerateCandidate[]; count: number; applied: number; apply: boolean }>("/exploration/findings/rerate", {
@@ -2185,9 +2223,7 @@ export const api = {
     );
   },
   controlCenterExceptions: (taskId: string) =>
-    get<import("./types").ControlCenterExceptionList>(
-      `/control-center/tasks/${encodeURIComponent(taskId)}/exceptions`,
-    ),
+    get<import("./types").ControlCenterExceptionList>(`/control-center/tasks/${encodeURIComponent(taskId)}/exceptions`),
   controlCenterResolveException: (taskId: string, exceptionId: number, action: string, note?: string) =>
     post<import("./types").ControlCenterExceptionResolveReceipt>(
       `/control-center/tasks/${encodeURIComponent(taskId)}/exceptions/${exceptionId}/resolve`,

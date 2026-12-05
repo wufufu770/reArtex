@@ -11,6 +11,7 @@ import {
   CoinsIcon,
   GaugeIcon,
   ListChecksIcon,
+  Loader2Icon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -32,8 +33,9 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -48,17 +50,223 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+// J-05（0.15.223）任务总结卡片：跑动=确定性进度面（计划节点/发现分布/预算），
+// 终态=结果面（一句话 headline + 结构化数字 + C-03 评级 + 人工编辑）。与
+// Delegations 抽屉同源（/tasks/{id}/summary）——同一份摘要，两处呈现。
+type TaskSummaryView = {
+  task_id: number;
+  status: string;
+  terminal: boolean;
+  progress?: {
+    plan_total: number;
+    plan_completed: number;
+    findings_total: number;
+    findings_pending: number;
+    findings_confirmed: number;
+    findings_by_severity: Record<string, number> | null;
+    delegation_blocked: boolean;
+    budget: { used: number; limit: number; used_pct: number };
+  } | null;
+  result?: {
+    grade: string;
+    grade_summary: string;
+    goals_met: number;
+    goals_total: number;
+    findings_total: number;
+    findings_verified: number;
+    top_severity: string;
+    top_impact: number;
+    retest_reproduced: number;
+    retest_fixed: number;
+    retest_inconclusive: number;
+  } | null;
+  headline: string;
+  llm_rejected: boolean;
+  edited_by: string;
+};
+
+const SUMMARY_SEVERITY_LABELS: Record<string, string> = {
+  critical: "严重",
+  high: "高危",
+  medium: "中危",
+  low: "低危",
+  informational: "信息",
+};
+
+function TaskSummaryCard({ taskId }: { taskId: string }) {
+  const [sum, setSum] = React.useState<TaskSummaryView | null>(null);
+  const [editing, setEditing] = React.useState(false);
+  const [draft, setDraft] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+
+  const load = React.useCallback(async () => {
+    try {
+      setSum(await api.taskSummary(taskId));
+    } catch {
+      // 总结读失败不打断详情页主面（主面有自己的错误呈现）。
+      setSum(null);
+    }
+  }, [taskId]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const save = async () => {
+    if (!draft.trim()) return;
+    setSaving(true);
+    try {
+      await api.editTaskSummary(taskId, draft.trim());
+      setEditing(false);
+      toast.success("总结已保存（人工编辑后自动重算不再覆盖）");
+      await load();
+    } catch (e) {
+      const msg =
+        e instanceof ApiError ? `保存失败（HTTP ${e.status}）：${e.message}` : `保存失败：${(e as Error).message}`;
+      toast.error(msg);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!sum) return null;
+  const prog = sum.progress ?? null;
+  const res = sum.result ?? null;
+  const sevRows = Object.entries(sum.progress?.findings_by_severity ?? {}).sort((a, b) => b[1] - a[1]);
+  // 无 headline 时的占位文案（终态=可能仍在生成/失败；跑动=尚未到生成点）。
+  let headlineText = sum.headline;
+  if (!headlineText) {
+    headlineText = sum.terminal ? "（总结生成中/生成失败——稍后刷新）" : "（跑动中——终态收口时生成一句话总结）";
+  }
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-base">任务总结</CardTitle>
+          <div className="flex items-center gap-2">
+            {sum.edited_by === "owner" && <Badge variant="outline">人工编辑</Badge>}
+            {sum.llm_rejected && (
+              <Badge variant="outline" className="border-amber-500/50 bg-amber-500/10 text-amber-600">
+                模板（LLM 文案未过数字校验）
+              </Badge>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setDraft(sum.headline);
+                setEditing(true);
+              }}
+            >
+              <PencilIcon /> 编辑
+            </Button>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        {editing ? (
+          <div className="flex flex-col gap-2">
+            <Textarea
+              aria-label="总结文案"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder="一句话总结（300 字以内）"
+              rows={2}
+            />
+            <div className="flex items-center gap-2">
+              <Button size="sm" onClick={() => void save()} disabled={saving || !draft.trim()}>
+                {saving ? <Loader2Icon className="animate-spin" /> : <CheckIcon />}
+                保存
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setEditing(false)}>
+                取消
+              </Button>
+            </div>
+            <p className="text-muted-foreground text-xs">人工编辑后，终态自动重算不再覆盖这条文案。</p>
+          </div>
+        ) : (
+          <p className="text-sm">{headlineText}</p>
+        )}
+        {res && (
+          <div className="flex flex-wrap gap-x-6 gap-y-1.5 text-sm">
+            <span>
+              <span className="text-muted-foreground">目标：</span>
+              {res.goals_met}/{res.goals_total}
+            </span>
+            <span>
+              <span className="text-muted-foreground">发现：</span>
+              {res.findings_total}（人工确认 {res.findings_verified}）
+            </span>
+            {res.top_severity && (
+              <span>
+                <span className="text-muted-foreground">最高严重度：</span>
+                {SUMMARY_SEVERITY_LABELS[res.top_severity] ?? res.top_severity}
+              </span>
+            )}
+            {res.top_impact > 0 && (
+              <span>
+                <span className="text-muted-foreground">最高影响层级：</span>L{res.top_impact}
+              </span>
+            )}
+            {(res.retest_reproduced > 0 || res.retest_fixed > 0 || res.retest_inconclusive > 0) && (
+              <span>
+                <span className="text-muted-foreground">复测：</span>
+                复现 {res.retest_reproduced} · 修复 {res.retest_fixed} · 无结论 {res.retest_inconclusive}
+              </span>
+            )}
+            {res.grade && <GradeBadge g={res.grade} />}
+          </div>
+        )}
+        {!res && prog && (
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap gap-x-6 gap-y-1.5 text-sm">
+              <span>
+                <span className="text-muted-foreground">计划节点：</span>
+                {prog.plan_completed}/{prog.plan_total}
+              </span>
+              <span>
+                <span className="text-muted-foreground">发现：</span>共 {prog.findings_total}（待复核{" "}
+                {prog.findings_pending} · 已确认 {prog.findings_confirmed}）
+              </span>
+              {prog.delegation_blocked && <span className="text-amber-600">委派链阻塞中——需要关注</span>}
+            </div>
+            {sevRows.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {sevRows.map(([sev, n]) => (
+                  <Badge key={sev} variant="outline">
+                    {SUMMARY_SEVERITY_LABELS[sev] ?? sev} ×{n}
+                  </Badge>
+                ))}
+              </div>
+            )}
+            {prog.budget.limit > 0 && (
+              <div className="flex items-center gap-2 text-sm">
+                <span className="text-muted-foreground">Token 预算：</span>
+                <Progress value={Math.min(100, prog.budget.used_pct)} className="h-2 w-40" />
+                <span>
+                  {fmtTokens(prog.budget.used)} / {fmtTokens(prog.budget.limit)}（{prog.budget.used_pct.toFixed(0)}%）
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 // 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
 function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
   return String(n);
 }
 
 // 缓存命中率 = 缓存读 / 输入（InputTokens 已含 cache_read 子集，故比值在 0–100%）。
 function cacheHitRate(cacheRead: number, input: number): string {
   if (input <= 0) return "—";
-  return Math.round((cacheRead / input) * 100) + "%";
+  return `${Math.round((cacheRead / input) * 100)}%`;
 }
 
 // 测试范围一条的显示值：域名 / 网段 / 公司。
@@ -105,7 +313,7 @@ function StatCard({
         </CardDescription>
         <CardTitle className="text-2xl tabular-nums">{value}</CardTitle>
       </CardHeader>
-      {sub && <CardContent className="text-xs text-muted-foreground">{sub}</CardContent>}
+      {sub && <CardContent className="text-muted-foreground text-xs">{sub}</CardContent>}
     </Card>
   );
 }
@@ -441,6 +649,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
+      {/* J-05（0.15.223）顶部总结卡片：跑动=确定性进度面，终态=结果面（一句话
+          headline + 结构化数字）。与 Delegations 抽屉同源（/tasks/{id}/summary）。 */}
+      <TaskSummaryCard taskId={taskId} />
       <Card>
         <CardHeader>
           <CardTitle className="text-base">难度与评级</CardTitle>
@@ -448,13 +659,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">难度</div>
+            <div className="font-medium text-muted-foreground text-xs">难度</div>
             <DifficultyBadge d={task?.task_difficulty} title={task?.difficulty_reason} />
             {task?.difficulty_reason?.trim() ? (
-              <p className="text-xs break-words text-muted-foreground">{task.difficulty_reason.trim()}</p>
+              <p className="break-words text-muted-foreground text-xs">{task.difficulty_reason.trim()}</p>
             ) : null}
             {task?.suggested_difficulty ? (
-              <p className="text-xs break-words text-muted-foreground">
+              <p className="break-words text-muted-foreground text-xs">
                 系统建议：{task.suggested_difficulty}
                 {task.suggested_difficulty_reason?.trim() ? `（${task.suggested_difficulty_reason.trim()}）` : ""}
                 {suggestionDiffers ? "" : "，与已存难度一致"}
@@ -462,16 +673,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             ) : null}
           </div>
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">评级</div>
+            <div className="font-medium text-muted-foreground text-xs">评级</div>
             <GradeBadge g={task?.grade} />
           </div>
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">最高影响层级</div>
+            <div className="font-medium text-muted-foreground text-xs">最高影响层级</div>
             <ImpactBadge level={task?.max_impact_level} />
           </div>
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">评级摘要</div>
-            <p className="text-sm break-words whitespace-pre-wrap">
+            <div className="font-medium text-muted-foreground text-xs">评级摘要</div>
+            <p className="whitespace-pre-wrap break-words text-sm">
               {task?.grade_summary?.trim() ? task.grade_summary.trim() : "—"}
             </p>
           </div>
@@ -486,12 +697,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">描述</div>
-            <p className="text-sm whitespace-pre-wrap break-words">{task?.description?.trim() || "—"}</p>
+            <div className="font-medium text-muted-foreground text-xs">描述</div>
+            <p className="whitespace-pre-wrap break-words text-sm">{task?.description?.trim() || "—"}</p>
           </div>
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">目标</div>
-            <p className="text-sm whitespace-pre-wrap break-words">{task?.goal?.trim() || "—"}</p>
+            <div className="font-medium text-muted-foreground text-xs">目标</div>
+            <p className="whitespace-pre-wrap break-words text-sm">{task?.goal?.trim() || "—"}</p>
           </div>
         </CardContent>
       </Card>
@@ -505,12 +716,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <TargetIcon className="size-4 text-primary" /> 未达成目标
-              <span className="text-muted-foreground text-xs font-normal">（还有条目时，收尾不会记为完成）</span>
+              <span className="font-normal text-muted-foreground text-xs">（还有条目时，收尾不会记为完成）</span>
             </CardTitle>
           </CardHeader>
           <CardContent>
             {task.unmet_goals.length === 0 ? (
-              <p className="text-sm text-muted-foreground">无未达成目标</p>
+              <p className="text-muted-foreground text-sm">无未达成目标</p>
             ) : (
               <ul className="flex flex-col gap-2">
                 {task.unmet_goals.map((g) => (
@@ -531,7 +742,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <ListChecksIcon className="size-4 text-primary" /> 目标管理
-            <span className="text-muted-foreground text-xs font-normal">
+            <span className="font-normal text-muted-foreground text-xs">
               （最终可核验的目标，共 {goals.length} 条；新增/修改会通知规划者并复活任务）
             </span>
           </CardTitle>
@@ -562,7 +773,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <Button size="sm" variant="outline" disabled={goalBusy || !goalText.trim()} onClick={() => void addGoal()}>
               <PlusIcon className="size-3.5" /> 添加
             </Button>
-            {goalErr && <span className="text-xs text-red-500">{goalErr}</span>}
+            {goalErr && <span className="text-red-500 text-xs">{goalErr}</span>}
           </div>
           {/* 目标列表 */}
           {goals.length > 0 ? (
@@ -616,7 +827,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     <StatusBadge domain="goal" value={g.state} />
                     <span className="min-w-0 flex-1 break-words">{g.text}</span>
                     {g.vulnclass && (
-                      <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs">
                         {g.vulnclass}
                       </span>
                     )}
@@ -654,7 +865,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldAlertIcon className="size-4 text-amber-500" /> 操作约束
-            <span className="text-muted-foreground text-xs font-normal">
+            <span className="font-normal text-muted-foreground text-xs">
               （框定 planner/worker 的探索边界，共 {constraints.length} 条；改动下一轮规划生效）
             </span>
           </CardTitle>
@@ -688,7 +899,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             >
               <PlusIcon className="size-3.5" /> 添加
             </Button>
-            {conErr && <span className="text-xs text-red-500">{conErr}</span>}
+            {conErr && <span className="text-red-500 text-xs">{conErr}</span>}
           </div>
           {/* 约束列表 */}
           {constraints.length > 0 ? (
@@ -776,18 +987,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
       <TaskInterceptRulesCard taskId={taskId} />
-      {coverage && coverage.enabled && coverage.scope_rows > 0 && (
+      {coverage?.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <TargetIcon className="size-4 text-emerald-500" /> 资产测试覆盖度
-              <span className="text-muted-foreground text-xs font-normal">（粗估，仅供参考）</span>
+              <span className="font-normal text-muted-foreground text-xs">（粗估，仅供参考）</span>
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-baseline gap-3">
-              <span className="text-2xl font-semibold tabular-nums">
-                {coverage.pct != null ? Math.round(coverage.pct * 100) + "%" : "—"}
+              <span className="font-semibold text-2xl tabular-nums">
+                {coverage.pct != null ? `${Math.round(coverage.pct * 100)}%` : "—"}
               </span>
               <span className="text-muted-foreground text-sm">
                 已测 {coverage.tested} / 范围内 {coverage.denominator}
@@ -797,9 +1008,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             {coverage.by_type.length > 0 && (
               <div className="flex flex-wrap gap-1.5 text-xs">
                 {coverage.by_type.map((b) => (
-                  <span key={b.type} className="bg-muted rounded px-1.5 py-0.5">
+                  <span key={b.type} className="rounded bg-muted px-1.5 py-0.5">
                     <span className="text-muted-foreground">{b.type}</span>{" "}
-                    <span className="tabular-nums font-medium">
+                    <span className="font-medium tabular-nums">
                       {b.tested}/{b.total}
                     </span>
                   </span>
@@ -814,7 +1025,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <CoinsIcon className="size-4 text-amber-500" /> LLM Token 用量
-            <span className="text-muted-foreground text-xs font-normal">
+            <span className="font-normal text-muted-foreground text-xs">
               （按模型统计{tokenTotals.calls > 0 ? `，共 ${tokenTotals.calls} 次调用` : ""}）
             </span>
           </CardTitle>
@@ -847,7 +1058,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead>
-                    <tr className="text-muted-foreground border-b text-left text-xs">
+                    <tr className="border-b text-left text-muted-foreground text-xs">
                       <th className="py-1.5 pr-3 font-medium">模型</th>
                       <th className="py-1.5 pr-3 text-right font-medium">调用</th>
                       <th className="py-1.5 pr-3 text-right font-medium">输入</th>
@@ -866,7 +1077,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                         <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.input_tokens)}</td>
                         <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.output_tokens)}</td>
                         <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.cache_read_tokens)}</td>
-                        <td className="py-1.5 text-right tabular-nums text-emerald-500">
+                        <td className="py-1.5 text-right text-emerald-500 tabular-nums">
                           {cacheHitRate(m.cache_read_tokens, m.input_tokens)}
                         </td>
                       </tr>
@@ -885,7 +1096,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldCheckIcon className="size-4 text-emerald-500" /> 测试范围
-            <span className="text-muted-foreground text-xs font-normal">
+            <span className="font-normal text-muted-foreground text-xs">
               （覆盖度分母 + 授权边界，共 {scope.length} 条）
             </span>
           </CardTitle>
@@ -934,18 +1145,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             >
               <PlusIcon className="size-3.5" /> 添加
             </Button>
-            {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
+            {scopeErr && <span className="text-red-500 text-xs">{scopeErr}</span>}
           </div>
           {/* 范围列表 */}
           {scope.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               {scope.map((row) => (
                 <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                  <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs">
                     {SCOPE_KIND_LABELS[row.kind]}
                   </span>
                   <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
-                  <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
+                  <span className="shrink-0 text-muted-foreground text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
                   {row.task_id.toString() === taskId ? (
                     <Button
                       size="sm"
@@ -956,7 +1167,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       <Trash2Icon className="size-3.5 text-red-500" />
                     </Button>
                   ) : (
-                    <span className="text-muted-foreground shrink-0 text-xs">继承</span>
+                    <span className="shrink-0 text-muted-foreground text-xs">继承</span>
                   )}
                 </div>
               ))}
@@ -975,7 +1186,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardHeader>
         <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <div>
-            <div className="text-xs text-muted-foreground">引擎态</div>
+            <div className="text-muted-foreground text-xs">引擎态</div>
             <StatusBadge
               domain="engine"
               value={stats?.engine_mode ?? task?.engine_mode ?? "idle"}
@@ -984,25 +1195,25 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             />
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">运行中 Worker</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums">{running.length}</div>
+            <div className="text-muted-foreground text-xs">运行中 Worker</div>
+            <div className="mt-1 font-semibold text-lg tabular-nums">{running.length}</div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">最近活动</div>
+            <div className="text-muted-foreground text-xs">最近活动</div>
             <div className="mt-1 inline-flex items-center gap-1 text-sm">
               <ClockIcon className="size-3.5" />
               {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
             </div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">
+            <div className="text-muted-foreground text-xs">
               目标 {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
             </div>
             <Progress value={goalsPct} className="mt-2" />
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
-              <div className="text-xs text-muted-foreground">完成时间</div>
+              <div className="text-muted-foreground text-xs">完成时间</div>
               <div className="mt-1 inline-flex items-center gap-1 text-sm">
                 <ClockIcon className="size-3.5" />
                 {new Date(task.completed_unix * 1000).toLocaleString("zh-CN")}
@@ -1027,7 +1238,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 <span className="min-w-0 flex-1 truncate">{i.payload}</span>
               </div>
             ))}
-            {running.length === 0 && <p className="text-sm text-muted-foreground">暂无进行中意图</p>}
+            {running.length === 0 && <p className="text-muted-foreground text-sm">暂无进行中意图</p>}
           </CardContent>
         </Card>
 
@@ -1039,20 +1250,20 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
-              <div className="text-xs text-muted-foreground">确认漏洞</div>
+              <div className="font-semibold text-2xl text-red-600 tabular-nums">{taskFindings.length}</div>
+              <div className="text-muted-foreground text-xs">确认漏洞</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
-              <div className="text-xs text-muted-foreground">执行中</div>
+              <div className="font-semibold text-2xl text-blue-600 tabular-nums">{running.length}</div>
+              <div className="text-muted-foreground text-xs">执行中</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
-              <div className="text-xs text-muted-foreground">frontier 待领</div>
+              <div className="font-semibold text-2xl tabular-nums">{open.length}</div>
+              <div className="text-muted-foreground text-xs">frontier 待领</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
-              <div className="text-xs text-muted-foreground">被拦意图</div>
+              <div className="font-semibold text-2xl text-red-600 tabular-nums">{blocked.length}</div>
+              <div className="text-muted-foreground text-xs">被拦意图</div>
             </div>
           </CardContent>
         </Card>
@@ -1070,7 +1281,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 <span className="min-w-0 flex-1 truncate">{f.summary}</span>
               </div>
             ))}
-            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">暂无发现</p>}
+            {taskFindings.length === 0 && <p className="text-muted-foreground text-sm">暂无发现</p>}
           </CardContent>
         </Card>
       </div>
@@ -1082,7 +1293,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
             <CardTitle className="flex items-center gap-2 text-sm">
               <AlertTriangleIcon className="size-4 text-red-500" /> 被拦/出错意图
-              <span className="text-xs font-normal text-muted-foreground">（共 {blocked.length} 条，可重跑）</span>
+              <span className="font-normal text-muted-foreground text-xs">（共 {blocked.length} 条，可重跑）</span>
             </CardTitle>
             <Button size="sm" variant="outline" disabled={rerunning.has("__all__")} onClick={() => void rerunAll()}>
               <RefreshCwIcon className={`size-3.5 ${rerunning.has("__all__") ? "animate-spin" : ""}`} />
@@ -1107,7 +1318,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               </div>
             ))}
             {blocked.length > 20 && (
-              <p className="text-xs text-muted-foreground">
+              <p className="text-muted-foreground text-xs">
                 仅显示前 20 条，点「全部重跑」处理剩余 {blocked.length - 20} 条。
               </p>
             )}
@@ -1244,7 +1455,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldCheckIcon className="size-4 text-sky-500" /> 任务级资产拦截 / 允许
-          <span className="text-muted-foreground text-xs font-normal">
+          <span className="font-normal text-muted-foreground text-xs">
             （仅本任务生效，不进全局；先拦截后允许，共 {rules.length} 条）
           </span>
         </CardTitle>
@@ -1283,7 +1494,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           <Button size="sm" variant="outline" disabled={busy || !newPattern.trim()} onClick={() => void add()}>
             <PlusIcon className="size-3.5" /> 添加
           </Button>
-          {err && <span className="text-xs text-red-500">{err}</span>}
+          {err && <span className="text-red-500 text-xs">{err}</span>}
         </div>
         {/* 规则列表 */}
         {rules.length > 0 ? (
@@ -1358,17 +1569,17 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                   >
                     {r.action === "allow" ? "允许" : "拦截"}
                   </span>
-                  <span className="text-muted-foreground shrink-0 text-xs">
+                  <span className="shrink-0 text-muted-foreground text-xs">
                     {TASK_RULE_KIND_LABEL[r.kind] ?? (r.kind === "command_regex" ? "命令级" : r.kind)}
                   </span>
-                  <code className="bg-muted min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-xs">{r.pattern}</code>
+                  <code className="min-w-0 flex-1 truncate rounded bg-muted px-1.5 py-0.5 text-xs">{r.pattern}</code>
                   {r.note && (
-                    <span className="text-muted-foreground max-w-[120px] shrink-0 truncate text-xs">{r.note}</span>
+                    <span className="max-w-[120px] shrink-0 truncate text-muted-foreground text-xs">{r.note}</span>
                   )}
                   {r.kind === "command_regex" ? (
                     // W11②：命令级规则是任务的安全控制本身（证据保全策略装的）——
                     // 只读展示 + 锁标，不提供启停/编辑/删除（API 侧同样拒改）。
-                    <span className="text-muted-foreground flex shrink-0 items-center gap-1 text-xs">
+                    <span className="flex shrink-0 items-center gap-1 text-muted-foreground text-xs">
                       <ShieldCheckIcon className="size-3.5 text-sky-500" /> 证据保全 · 不可改
                     </span>
                   ) : (
@@ -1480,7 +1691,7 @@ function ExecutionProfileCard({ taskId }: { taskId: string }) {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <GaugeIcon className="size-4 text-primary" /> 执行档位
-          <span className="text-muted-foreground text-xs font-normal">
+          <span className="font-normal text-muted-foreground text-xs">
             只调请求级推理强度与资源帽，上下文与工具面不变
             {autoScaling && "；自动缩放已开启（按轮信号升降档）"}
           </span>
@@ -1609,7 +1820,7 @@ function RunProfileCard({ taskId }: { taskId: string }) {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldCheckIcon className="size-4 text-primary" /> 运行档位
-          <span className="text-muted-foreground text-xs font-normal">
+          <span className="font-normal text-muted-foreground text-xs">
             治理裁决档位（与执行档位不同面）
             {prof && !prof.is_default && prof.effective_level !== prof.level
               ? `；当前生效 ${prof.effective_level}`
@@ -1652,9 +1863,10 @@ function RunProfileCard({ taskId }: { taskId: string }) {
         <p className="text-muted-foreground text-xs">{LEVEL_HINT[prof?.level ?? "L1"] ?? ""}</p>
         {/* 卡面提示：L2/L3 自动能力受全局 flag 控制，关时变更仍落库但不生效 */}
         {prof && !prof.flag_enabled ? (
-          <p className="flex items-start gap-1 text-xs text-amber-600">
+          <p className="flex items-start gap-1 text-amber-600 text-xs">
             <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
-            L2/L3 的自动能力受 run_profile_l2l3_enabled 控制，当前未开启——选择 L2/L3 仍可落库并留审计，但实际裁决按 L1 执行。
+            L2/L3 的自动能力受 run_profile_l2l3_enabled 控制，当前未开启——选择 L2/L3 仍可落库并留审计，但实际裁决按 L1
+            执行。
           </p>
         ) : null}
       </CardContent>

@@ -260,6 +260,11 @@ type Manager struct {
 	// 开关打开前任何事件发出点都不得消费它（D-01A 起的批次边界）。
 	sup     *Supervisor
 	supOnce sync.Once
+
+	// TaskHeadlineGen 是终态总结一句话的生成器（J-05，0.15.223）。Server 装配期
+	// 注入（激活 profile 的一次性 Complete）；nil = 无模型形态，模板兜底。签名见
+	// server/task_summary.go 的 HeadlineGen。
+	TaskHeadlineGen HeadlineGen
 }
 
 // Settings keys the UI toggles at runtime.
@@ -1586,6 +1591,10 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	m.mu.Unlock()
 	// 终态已经落库。评级失败不回滚状态。没抢到终态的写入不评级。
 	noteTaskGrade(m.pg, n, status)
+	// J-05（0.15.223）：终态总结同点生成一次（与评级同守卫语义——只有抢到
+	// 终态的写入才生成；失败只记日志，不回滚状态）。人工编辑过的行在 db 层
+	// 被拒覆盖。
+	m.noteTaskSummary(n, status)
 	return true, nil
 }
 

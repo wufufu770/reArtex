@@ -254,6 +254,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.runValidationWorker()
 	}
 	s.engine.AuditSummary = s.emitAuditSummary
+	// J-05（0.15.223）：终态总结一句话生成器——激活 profile 的一次性 Complete。
+	// profile/provider 缺位时生成器自己返回错误（模板兜底），这里只装配不预检。
+	s.m.TaskHeadlineGen = s.taskHeadlineFromLLM
 	s.loadTaskSessionBindings()
 	log.Printf("[boot] loadTaskSessionBindings ok")
 	s.initSideQuestions()
@@ -1184,6 +1187,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("/api/tasks/{id}/profile", s.taskRunProfile) // 运行档位读/改（D-03-W3；GET 读档+乐观锁版本，POST 人工改档）
 	mux.HandleFunc("POST /api/tasks/{id}/regrade", s.regradeTask)
+	// J-05（0.15.223）：进度/结果总结——GET 读面（进度恒给+终态结果+headline），
+	// PATCH 人工编辑文案（置 edited_by，此后自动重算在 db 层被拒）。
+	mux.HandleFunc("GET /api/tasks/{id}/summary", s.taskSummaryGet)
+	mux.HandleFunc("PATCH /api/tasks/{id}/summary", s.taskSummaryPatch)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)

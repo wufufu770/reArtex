@@ -92,6 +92,8 @@ export default function DelegationsPage() {
   const [timeline, setTimeline] = React.useState<TimelineRow[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [flagReason, setFlagReason] = React.useState("");
+  // J-05（0.15.223）：任务总结 headline（与任务详情页同源 /tasks/{id}/summary）。
+  const [taskHeadline, setTaskHeadline] = React.useState<{ text: string; edited: boolean } | null>(null);
 
   const load = React.useCallback(async () => {
     setLoading(true);
@@ -122,6 +124,17 @@ export default function DelegationsPage() {
       setDetail(d);
       setTimeline(Array.isArray(tl.timeline) ? tl.timeline : []);
       setFlagReason("");
+      setTaskHeadline(null);
+      // 同一份总结（J-05）：任务详情页顶部卡片与这里读同一端点；读失败不拦抽屉。
+      const tid = d.delegation.task_id;
+      if (typeof tid === "number" && tid > 0) {
+        try {
+          const s = await http<{ headline: string; edited_by: string }>(`/tasks/${tid}/summary`);
+          setTaskHeadline({ text: s.headline || "", edited: s.edited_by === "owner" });
+        } catch {
+          setTaskHeadline(null);
+        }
+      }
     } catch (e) {
       const msg =
         e instanceof ApiError
@@ -310,6 +323,17 @@ export default function DelegationsPage() {
                   </Button>
                 </div>
               </div>
+
+              {/* J-05：同一份总结——headline 与任务详情页顶部卡片同源展示。 */}
+              {taskHeadline?.text && (
+                <div className="rounded-md border p-2 text-sm">
+                  <div className="mb-0.5 flex items-center gap-2 font-medium text-muted-foreground text-xs">
+                    任务总结
+                    {taskHeadline.edited && <Badge variant="outline">人工编辑</Badge>}
+                  </div>
+                  {taskHeadline.text}
+                </div>
+              )}
 
               <div>
                 <div className="mb-1 font-medium text-sm">生命周期时间线</div>
