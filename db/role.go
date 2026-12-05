@@ -316,4 +316,6 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	findingLevelsSchemaReady.Store(pool, struct{}{})
 	// D-01B：监督器状态列与 supervisor_history（db/supervisor.go）——启动期已应用，运行期免 DDL。
 	supervisorSchemaReady.Store(pool, struct{}{})
+	// D-02A：计划 DAG 三表（db/plan_dag.go）——启动期已应用，运行期免 DDL。
+	planDagSchemaReady.Store(pool, struct{}{})
 }
