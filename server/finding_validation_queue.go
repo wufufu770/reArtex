@@ -387,13 +387,38 @@ func (s *Server) validationQueueList(w http.ResponseWriter, r *http.Request) {
 }
 
 // firstQueryParamName 取 URL 第一个 query 参数名（oracle 探针的注入位）；无参数返回空。
+//
+// 0.15.207 修复：旧实现 `for k := range u.Query()` 迭代的是 map（url.Values），
+// Go map 遍历顺序随机化——多参数时「第一个」是随机的（H-2 批尾回归抓到的存量
+// flaky，E-07b 0.15.177 引入）。改为按 RawQuery 原始顺序取首个非空参数名；
+// 键做与 url.Query() 一致的 unescape（失败回退原样，契约不变）。
 func firstQueryParamName(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}
-	for k := range u.Query() {
-		return k
+	q := u.RawQuery
+	for i := 0; i < len(q); {
+		for i < len(q) && q[i] == '&' {
+			i++
+		}
+		j := i
+		for j < len(q) && q[j] != '&' {
+			j++
+		}
+		if j > i {
+			kv := q[i:j]
+			if eq := strings.IndexByte(kv, '='); eq >= 0 {
+				kv = kv[:eq]
+			}
+			if kv != "" {
+				if k, uerr := url.QueryUnescape(kv); uerr == nil {
+					kv = k
+				}
+				return kv
+			}
+		}
+		i = j + 1
 	}
 	return ""
 }

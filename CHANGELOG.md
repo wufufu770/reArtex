@@ -1,3 +1,9 @@
+## 0.15.207 — fix(E-07b 存量 flaky)：firstQueryParamName 按 RawQuery 原始顺序取参（0.15.207）
+
+- H-2 批尾 8 包全量回归抓到 `TestFirstQueryParamName` 闪失败（`firstQueryParamName("https://h/a?id=1&x=2")` 得 `x` 期望 `id`）：旧实现 `for k := range u.Query()` 迭代 map（url.Values），Go map 遍历顺序随机化——多参数 URL 的「第一个参数」是随机的，约半数运行挂掉。E-07b（0.15.177）引入的存量 flaky，与本批（H-06..H-10）改动面无关，其后多轮批尾回归靠单参数用例与运气通过。
+- 修复：改为按 `u.RawQuery` 原始字节顺序取首个非空参数名（跳过空段/连续 &），键做与 url.Query() 一致的 unescape（失败回退原样）——契约（「第一个 query 参数名」）兑现为确定性。oracle 探针注入位选择不再随运行漂移。
+- 测试：`-run TestFirstQueryParamName -count=30` 全绿（修复前该频率下必现失败）；validation queue 相关测试同跑全绿。H-2 批尾回归以修复后的全量重跑为准。
+
 ## 0.15.206 — H-10 三门子 agent 规则：ShouldSpawn 纯函数+escalation advisory 裁决留痕（0.15.206）
 
 - 新增 `agent/subagent_gate.go`：SpawnGate 三门常量（context_blowup/parallel_branches/independent_verify）+ SpawnSignals 全可度量输入 + ShouldSpawn 纯函数（卡面骨架原样落形）：① 上下文占用 ≥75%（与 H-07 同口径）且压缩后仍 ≥75% → context_blowup；② 待办分支 ≥2 且无共享写依赖 → parallel_branches（D-02 DAG 未落库前以「写入目标集合无交集」静态判定，卡面原口径）；③ 需要隔离上下文验证/SoD 裁决 → independent_verify；或关系任一成立即派生，否则「三门均不成立：单循环内排队执行，不派生子 agent」。零值信号永不满足门（fail-closed：拿不出度量就不拿门当理由）；VerdictSummary 一次成形的留痕形态（门名+度量值+结论）。
