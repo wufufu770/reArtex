@@ -21,6 +21,7 @@ import {
   MessageSquare,
   Network,
   Plug,
+  Radar,
   Radio,
   RefreshCcw,
   ScrollText,
@@ -108,6 +109,8 @@ export const sidebarItems: NavGroup[] = [
       { id: "sync", title: "资产同步", url: "/function/sync", icon: FolderSync },
       { id: "workspace", title: "工作空间", url: "/function/workspace", icon: FolderOpen },
       { id: "peak-search", title: "尖峰探索", url: "/function/peak-search", icon: Telescope },
+      // K-01（0.15.226）Nuclei POC 库：模板检索/订阅源管理/同步记录（只读引用面）。
+      { id: "nuclei", title: "Nuclei 库", url: "/nuclei", icon: Radar },
     ],
   },
   {

@@ -492,6 +492,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureTaskSummarySchema(); err != nil {
 			return fmt.Errorf("apply task summary schema: %w", err)
 		}
+		// K-01（0.15.226）：nuclei 三表（POC 库与订阅，模板只读引用面）。
+		// 幂等 DDL，见 db/schema_nuclei.sql。
+		if err := schemaDB.EnsureNucleiSchema(); err != nil {
+			return fmt.Errorf("apply nuclei schema: %w", err)
+		}
 		// C-04A：findings.impact_level / evidence_level（及自报值、降级原因）。
 		// 列不在 db/schema.sql（RESERVED）。findingSelectCols 已引用这些列，
 		// 漏接会让受限运行角色的第一次发现读报 42703。

@@ -168,6 +168,10 @@ func (sc *Scheduler) step() {
 	// 待复核超 SLA、项目闲置），24h 去重 + 既有通知管线投递；无 LLM、无常驻
 	// goroutine——实现与状态全在 personal_reminders.go。
 	sc.dispatchPersonalReminders()
+	// Nuclei 订阅定时同步（0.15.226 K-01）：cron 命中 + 同分钟去重，每 tick 至多
+	// 一源（内联无 goroutine 增量）；无启用源/无 schedule 时零开销。实现全在
+	// nuclei_sync.go。
+	sc.dispatchNucleiSyncs()
 	// Amber curator 观察模式（0.15.40，批次 J2）：每小时水位闸内扫隔离区产
 	// 拟晋升清单——观察态不落写；amber 关闭时函数内直接返回（零开销）。
 	go sc.s.AmberCuratorObserve()

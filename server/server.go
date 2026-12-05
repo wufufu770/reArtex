@@ -1546,6 +1546,9 @@ func (s *Server) Handler() http.Handler {
 	s.registerIntentConflictRoutes(mux)
 	// 覆盖缺口（0.14.3）：缺口清单 + 人工闭合。
 	s.registerGapRoutes(mux)
+	// K-01（0.15.226）Nuclei POC 库：模板检索/详情（纯读）+ 订阅源管理（operator
+	// 配置面，写操作落审计）+ 手动/定时同步 + 同步历史。
+	s.nucleiRoutes(mux)
 	// 报告生成器（0.14.5）；模板 CRUD（0.15.182 F-07）。
 	s.registerReportGenRoutes(mux)
 	s.registerReportTemplateRoutes(mux)
