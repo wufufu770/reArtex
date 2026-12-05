@@ -126,6 +126,21 @@ func (d *DB) SetPersonalProjectStatus(id int64, status string) error {
 	return err
 }
 
+// SetPersonalProjectDetail 更新项目的名称与描述（人工编辑通道，J-02 PATCH 端点）。
+func (d *DB) SetPersonalProjectDetail(id int64, name, description string) error {
+	if err := d.ensurePersonalSchema(); err != nil {
+		return err
+	}
+	res, err := d.Exec(`UPDATE personal_projects SET name=$2, description=$3, updated_at=now() WHERE id=$1`, id, name, description)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("项目不存在")
+	}
+	return nil
+}
+
 // PersonalObjective 是项目内的一个目标（criterion = 可验证判定标准）。
 type PersonalObjective struct {
 	ID        int64     `json:"id"`
@@ -182,6 +197,63 @@ func (d *DB) SetObjectiveStatus(id int64, status string) error {
 	}
 	_, err := d.Exec(`UPDATE objectives SET status=$2, updated_at=now() WHERE id=$1`, id, status)
 	return err
+}
+
+// GetObjective 按 id 取目标（不存在返回 nil, nil）。
+func (d *DB) GetObjective(id int64) (*PersonalObjective, error) {
+	if err := d.ensurePersonalSchema(); err != nil {
+		return nil, err
+	}
+	var o PersonalObjective
+	err := d.QueryRow(`SELECT id, project_id, title, criterion, status, created_at, updated_at
+		FROM objectives WHERE id=$1`, id).Scan(&o.ID, &o.ProjectID, &o.Title, &o.Criterion, &o.Status, &o.CreatedAt, &o.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+// SetObjectiveDetail 更新目标的标题与判定标准（人工编辑通道，J-02 PATCH 端点）。
+func (d *DB) SetObjectiveDetail(id int64, title, criterion string) error {
+	if err := d.ensurePersonalSchema(); err != nil {
+		return err
+	}
+	res, err := d.Exec(`UPDATE objectives SET title=$2, criterion=$3, updated_at=now() WHERE id=$1`, id, title, criterion)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("目标不存在")
+	}
+	return nil
+}
+
+// ListObjectivesByTask 按任务取相关目标（任务 → 委派 → 项目 → 目标链路，
+// J-02 任务详情页 goals 区块联动用；task_id 不带外键，链路读是唯一锚）。
+func (d *DB) ListObjectivesByTask(taskID int64) ([]*PersonalObjective, error) {
+	if err := d.ensurePersonalSchema(); err != nil {
+		return nil, err
+	}
+	rows, err := d.Query(`SELECT o.id, o.project_id, o.title, o.criterion, o.status, o.created_at, o.updated_at
+		FROM objectives o
+		WHERE o.project_id IN (SELECT project_id FROM delegations WHERE task_id=$1 AND project_id IS NOT NULL)
+		ORDER BY o.id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*PersonalObjective{}
+	for rows.Next() {
+		var o PersonalObjective
+		if err := rows.Scan(&o.ID, &o.ProjectID, &o.Title, &o.Criterion, &o.Status, &o.CreatedAt, &o.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &o)
+	}
+	return out, rows.Err()
 }
 
 // Delegation 是一次委派记录（project ↔ task 的桥；J-03 扩展监控面）。

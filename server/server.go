@@ -1542,6 +1542,9 @@ func (s *Server) Handler() http.Handler {
 	// 报告生成器（0.14.5）；模板 CRUD（0.15.182 F-07）。
 	s.registerReportGenRoutes(mux)
 	s.registerReportTemplateRoutes(mux)
+	// Personal Agent 项目/目标追踪（0.15.220 J-02）：渗透测试项目/目标六端点
+	// + met 判定 dry-run（J-03 在同一函数上扩委派监控面）。
+	s.registerPersonalRoutes(mux)
 	// 启动诊断清单（0.14.6 E3）：降级/未配置状态聚合面。
 	mux.HandleFunc("GET /api/diagnostics", s.diagnosticsHandler)
 	// 偏锋运行 REST（0.15.2）：发起/人工停止。
