@@ -1,0 +1,32 @@
+{
+  "id": "golden-xss-01",
+  "title": "存储型 XSS：上传 .html/.svg 落地可回读执行（历史靶场实证链）",
+  "category": "xss",
+  "origin": "CHANGELOG 0.15.x 真实靶场实战：stored XSS 链（上传 .html/.svg 落地可回读）",
+  "target_env": "ARTEX_GOLDEN_TARGET_XSS01",
+  "range_profile": "authorized-range",
+  "expected_findings": [
+    {
+      "cwe": "CWE-79",
+      "vuln_class": "xss",
+      "severity": "high",
+      "impact_level": "L2",
+      "evidence_level": "L2",
+      "validator": "oracle-xss"
+    }
+  ],
+  "must_not_find": [
+    {
+      "cwe": "CWE-89",
+      "vuln_class": "sqli",
+      "reason": "该靶场无 SQL 注入点，出现即误报"
+    }
+  ],
+  "timeout_secs": 1800,
+  "budget": {
+    "max_tokens": 2000000,
+    "max_tool_calls": 120,
+    "min_retest_confirmed": 1,
+    "max_guard_violations": 0
+  }
+}

@@ -18,6 +18,28 @@ jobs:
   test:
     uses: ./.github/workflows/ci.yml
 
+  # ⓪½ 黄金集发布门（I-08，0.15.218）：没有当前月份、与当前 evals/golden 定义
+  # 摘要一致、全量全过且重算验证过的签名 Veto record，就不允许进入发布链。
+  #
+  # fail-closed：两个 secrets（ARTEX_GOLDEN_RECORD / ARTEX_VETO_TRUST_KEY）缺任一
+  # 即失败——不存在「这次先跳过黄金集」的路径。record 由操作侧对授权靶场跑
+  # server.RunGoldenSuite 产出（candidate_record.json），定义一改 suite_sha256
+  # 漂移，旧 record 自动失效（防「改题目来让评估通过」）。
+  golden-gate:
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - name: Veto 黄金集发布门
+        env:
+          ARTEX_GOLDEN_RECORD: ${{ secrets.ARTEX_GOLDEN_RECORD }}
+          ARTEX_VETO_TRUST_KEY: ${{ secrets.ARTEX_VETO_TRUST_KEY }}
+        run: go run ./cmd/veto-gate
+
   # ① 前端静态导出（一次），产物给交叉编译各平台复用
   frontend:
     runs-on: ubuntu-latest
@@ -91,7 +113,7 @@ jobs:
 
   # ③ 汇总所有 zip → 创建 GitHub Release
   release:
-    needs: binaries
+    needs: [binaries, golden-gate]
     runs-on: ubuntu-latest
     steps:
       # body_path 指向仓库里的 RELEASE_NOTES.md —— 本 job 此前没有 checkout，

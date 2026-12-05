@@ -173,6 +173,24 @@ func (d *DB) LatestVetoRun(suiteID string) (*VetoRun, error) {
 	return r, nil
 }
 
+// LatestVetoRunPrefix 返回 suite_id 以 prefix 开头的最近一次评估（I-08 黄金
+// 发布门的台账读面：golden-<yyyymm> 按前缀取最新）。无行 → (nil, nil)。
+func (d *DB) LatestVetoRunPrefix(prefix string) (*VetoRun, error) {
+	if err := d.ensureVetoSchema(); err != nil {
+		return nil, err
+	}
+	r, err := scanVetoRow(d.QueryRow(`SELECT `+vetoRunCols+`
+		FROM veto_runs WHERE suite_id LIKE $1 || '%'
+		ORDER BY created_at DESC, id DESC LIMIT 1`, prefix))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 // ListVetoRuns 列某套件（或全部，suiteID 为空）最近 limit 条评估台账。
 func (d *DB) ListVetoRuns(suiteID string, limit int) ([]*VetoRun, error) {
 	if err := d.ensureVetoSchema(); err != nil {

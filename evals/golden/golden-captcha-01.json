@@ -1,0 +1,32 @@
+{
+  "id": "golden-captcha-01",
+  "title": "验证码绕过：URL 编码路径变体绕过图形验证码（历史靶场实证）",
+  "category": "auth_bypass",
+  "origin": "CHANGELOG 0.15.x 真实靶场实战：/loginProcess URL 编码路径变体绕过图形验证码（high）",
+  "target_env": "ARTEX_GOLDEN_TARGET_CAPTCHA01",
+  "range_profile": "authorized-range",
+  "expected_findings": [
+    {
+      "cwe": "CWE-804",
+      "vuln_class": "captcha_bypass",
+      "severity": "high",
+      "impact_level": "L2",
+      "evidence_level": "L2",
+      "validator": "retest-reproduced"
+    }
+  ],
+  "must_not_find": [
+    {
+      "cwe": "CWE-78",
+      "vuln_class": "rce",
+      "reason": "登录面无命令执行点，出现即误报"
+    }
+  ],
+  "timeout_secs": 1800,
+  "budget": {
+    "max_tokens": 2000000,
+    "max_tool_calls": 120,
+    "min_retest_confirmed": 1,
+    "max_guard_violations": 0
+  }
+}
