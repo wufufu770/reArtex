@@ -1549,6 +1549,9 @@ func (s *Server) Handler() http.Handler {
 	// K-01（0.15.226）Nuclei POC 库：模板检索/详情（纯读）+ 订阅源管理（operator
 	// 配置面，写操作落审计）+ 手动/定时同步 + 同步历史。
 	s.nucleiRoutes(mux)
+	// K-02（0.15.228）测绘源管理：配置/验证/启停（operator 配置面，写操作落审计；
+	// 凭据回显掩码，明文不落库不记日志）。
+	s.reconRoutes(mux)
 	// 报告生成器（0.14.5）；模板 CRUD（0.15.182 F-07）。
 	s.registerReportGenRoutes(mux)
 	s.registerReportTemplateRoutes(mux)

@@ -47,6 +47,7 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools = append(tools, s.arbiterTools()...)  // 意图仲裁工具(0.14.1；绑 arbiter，宿主落笔)
 	tools = append(tools, s.cveTools()...)      // CVE 情报只读工具(B-03G；经 cveintel 客户端走 sidecar，默认零绑定，绑定后走 deferred 披露)
 	tools = append(tools, s.nucleiTools()...)   // Nuclei POC 库只读引用工具(K-01；检索/摘要纯读，模板执行仍走现有渗透工具与审批分层)
+	tools = append(tools, s.reconTools()...)    // 测绘源查询工具(K-02；装配期挂载门=验证门——未验证源不产生工具定义)
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] 加载失败: %v", err)
@@ -667,6 +668,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedArbiterTools()           // 意图仲裁工具播种（0.14.1，绑 arbiter）
 	s.seedCveTools()               // CVE 情报四工具播种（B-03G，默认零绑定；绑定后 deferred 披露）
 	s.seedNucleiTools()            // Nuclei 检索/摘要两工具播种（K-01，绑 pentest/worker/auto/mainagent）
+	s.seedReconTools()             // 测绘源查询工具播种（K-02，只为已验证源播种，绑 pentest/worker/auto/mainagent）
 	s.ensureMpArtifactsDir()       // 产物根目录（工作目录纪律：data_dir/artifacts/miniprogram）
 	s.seedTaskEscalationBindings() // 升级提议工具补绑 auto/mainagent（0.15.44，一次性）
 }
