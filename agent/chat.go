@@ -297,6 +297,13 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		// 改写后的最终字节）。接口类型声明：Guard.Hooks() 返回具体类型
 		// *hook.Registry，包装器返回 harness.HookRunner 接口。
 		var h harness.HookRunner = c.guard.Hooks()
+		if singleLoop {
+			// H-03（0.15.199）：单循环会话在钩子层挂重复调用守卫（与 worker 同构：
+			// 每次 Chat = 一枚 LoopGuard，per-run 计数；链外层顺序与 worker 一致——
+			// loopguard 在 SoD 包装之内）。卡面「多 agent 的 Tasks 不受其约束」
+			// 不回退 worker 侧既有覆盖（0.15.34 起 worker 一直挂着——不删现有能力）。
+			h = NewLoopGuardRunner(h, NewLoopGuard())
+		}
 		if c.hookWrapper != nil {
 			h = c.hookWrapper(h)
 		}

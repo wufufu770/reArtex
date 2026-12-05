@@ -5,6 +5,12 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## 0.15.199 - H-03 loopguard 增量：软警告+振荡检测+volatile 剥离+Stop 优雅 halt
+
+- agent/loopguard.go：①第 2 次同签名调用软警告（LoopVerdict.Warn——norma 放行分支忽略 message 参数（Tier-0），警告降级为日志人可见，硬拦语义不变，差异登记）；②振荡检测（卡面骨架算法：周期 2 交替检出给环内另一签名 +1——A,B,A,B 在 t4 即拦，比纯同签名计数早一拍；0.15.34「刻意不做」的担心是换参数交替，不同签名不受影响，已有测试钉住）；③volatile 字段整键剥离（timestamp/request_id/requestId/nonce/trace_id/traceId——参数只差时间戳算同一签名）；④BlockedCount/HaltSummary——拦满 4 次 Stop 边界优雅 halt
+- agent/loopguard_runner.go：Stop 边界 halt 通道（prevent=true → ReasonStopHookPrevented，摘要即收场文本，先于内层）；软警告落日志
+- agent/chat.go：单循环会话钩子层挂 LoopGuardRunner（与 worker 同构，链序一致）；worker 侧 0.15.34 既有覆盖不回退（卡面「多 agent 不受约束」与仓内现状冲突，按「不删现有能力」保留）
+
 ## 0.15.198 - H-02 单循环精益常驻核心（≤8 工具）
 
 - agent/singleloop_core.go：LeanCoreTools 常驻清单（Edit/Glob/Grep/Read/Skill/Write/propose_task_escalation，7 个）+ LeanCoreMaxTools=8 硬上限 + LeanCoreSelfCheck（测试断言+装配期日志双通道）+ StripToLeanCore（清单∩实际存在，输入序保持）+ LeanCoreCount（M-03 徽章计数源）
