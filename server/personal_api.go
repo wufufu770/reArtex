@@ -30,9 +30,10 @@ import (
 )
 
 // registerPersonalRoutes 注册 Personal Agent 项目/目标路由（requireAuth 之内）。
-// 端点对账（J-02 注册 8 条 + J-03 增 23 条 = 31 条；卡面骨架清单 29 条，差额 =
-// objectives/{id}/evaluate（J-02 的 met dry-run，前端先判定后写库用）与
-// delegations/approve-scope（扩范围审批记录面，验收「无审批通过记录不建委派」）。
+// 端点对账（J-02 注册 8 条 + J-03 增 23 条 = 31 条 + J-06 增 2 条 = 33 条；卡面
+// 骨架清单 29 条，差额 = objectives/{id}/evaluate（J-02 的 met dry-run，前端先
+// 判定后写库用）、delegations/approve-scope（扩范围审批记录面）、token/daily 与
+// token/budget（J-06 卡面要求的三个 token 端点中，summary 已在 J-03 落地）。
 func (s *Server) registerPersonalRoutes(mux *http.ServeMux) {
 	// Profile / Preferences（J-03）
 	mux.HandleFunc("GET /api/personal/profile", s.personalGetProfile)
@@ -70,8 +71,11 @@ func (s *Server) registerPersonalRoutes(mux *http.ServeMux) {
 	// Summaries（J-03 确定性摘要；J-05 在此口径上扩进度总结）
 	mux.HandleFunc("GET /api/personal/summaries", s.personalListSummaries)
 	mux.HandleFunc("GET /api/personal/summaries/{task_id}", s.personalGetSummary)
-	// Token（转调 llm_usage 既有聚合，与 /api/tokens/usage 同口径，不另造数）
+	// Token（J-06 扩至三条只读聚合：总览/每日/预算——全部转调 llm_usage 与
+	// token_budgets 既有聚合，与 /api/tokens/usage 同口径，不另造数）
 	mux.HandleFunc("GET /api/personal/token/summary", s.personalTokenSummary)
+	mux.HandleFunc("GET /api/personal/token/daily", s.personalTokenDaily)
+	mux.HandleFunc("GET /api/personal/token/budget", s.personalTokenBudget)
 }
 
 // personalProjectStats 是项目列表/详情的聚合位（进行中任务数 / 阻塞数 / 闲置天数）。
@@ -1380,8 +1384,13 @@ func (s *Server) personalGetSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, row)
 }
 
-// personalTokenSummary 处理 GET /api/personal/token/summary：转调 llm_usage 的既有
-// 聚合（UsageByProfile/UsageDaily——与 /api/tokens/usage 同口径，J-06 页面不另造数）。
+// personalTokenSummary 处理 GET /api/personal/token/summary：J-03 时是转调
+// UsageByProfile/UsageDaily 的两键读面；J-06（0.15.224）扩成 Token Intelligence
+// 总览——总量（input+output，缓存含在 input 不重加，TotalTokensForTask 同口径）、
+// 总成本（llm_profile_prices 单价×token，无单价按 0 计不猜价，priceOf 同口径）、
+// 缓存命中率（cache_read/(cache_read+input)——分母 input 已含 cache_read，故该
+// 比值 ≤1，口径在页面注明）、按模型/角色（lane=worker）/任务 Top-N 归因。既有
+// by_profile/daily 两键保留（J-03 消费面不破坏）。全程只读聚合，不写库。
 func (s *Server) personalTokenSummary(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1397,5 +1406,161 @@ func (s *Server) personalTokenSummary(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"by_profile": byProfile, "daily": daily})
+	byModel, err := pg.UsageByModelTop(10)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	byTask, err := pg.UsageByTaskTop(10)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	lanes, pricesMissing, err := pg.UsageLanesByWindow(0)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// 总量/命中率/成本从 by_profile 汇总（与 UsageByProfile 同源，含归档合并的
+	// 全史口径）；成本按 profile 单价配（缺价 profile 按 0 计）。
+	var totalTokens, cacheRead, cacheWrite, input, output int64
+	totalCost := 0.0
+	prices, perr := pg.ProfilePrices()
+	priceByName := map[string]db.ProfilePrice{}
+	if perr == nil {
+		for _, p := range prices {
+			priceByName[p.ProfileName] = p
+		}
+	}
+	missing := map[string]bool{}
+	for _, p := range byProfile {
+		totalTokens += int64(p.InputTokens) + int64(p.OutputTokens)
+		input += int64(p.InputTokens)
+		output += int64(p.OutputTokens)
+		cacheRead += int64(p.CacheReadTokens)
+		cacheWrite += int64(p.CacheWriteTokens)
+		if price, ok := priceByName[p.ProfileName]; ok {
+			totalCost += float64(p.InputTokens)/1e6*price.PerMInput +
+				float64(p.OutputTokens)/1e6*price.PerMOutput +
+				float64(p.CacheReadTokens)/1e6*price.PerMCacheRead
+		} else if p.InputTokens+p.OutputTokens > 0 {
+			missing[p.ProfileName] = true
+		}
+	}
+	cacheHit := 0.0
+	if input > 0 {
+		cacheHit = float64(cacheRead) / float64(input)
+	}
+	missingList := make([]string, 0, len(missing))
+	for m := range missing {
+		missingList = append(missingList, m)
+	}
+	for _, m := range pricesMissing {
+		missingList = append(missingList, m)
+	}
+	// 缓存分层（卡面口径）：prompt 层 = llm_usage cache_read/write（落地）；知识层
+	// = knowledge_cache hit_count（G-04 落地）；schema 指纹层无落地表 → 前端显示
+	// 「未启用」。
+	kc, kerr := pg.KnowledgeCacheTotals()
+	if kerr != nil {
+		kc = db.KnowledgeCacheTotals{} // 统计读失败按零值呈现（展示位不是边界）
+	}
+	writeJSON(w, 200, map[string]any{
+		"by_profile": byProfile, "daily": daily, // J-03 既有键
+		"total": map[string]any{
+			"tokens": totalTokens, "input": input, "output": output,
+			"cache_read": cacheRead, "cache_write": cacheWrite,
+			"cost": totalCost, "currency": "CNY",
+			"cache_hit_rate": cacheHit, "prices_missing": missingList,
+		},
+		"top_by_model": byModel, "top_by_task": byTask, "by_role": lanes,
+		"knowledge_cache": kc,
+	})
+}
+
+// personalTokenDaily 处理 GET /api/personal/token/daily?days=30：近 N 天每日用量
+// （UsageDaily 行是 (profile,day) 粒度，前端按日归并）+ 判官五项累计与日序列
+// （JudgeUsageStats，worker='judge' 同源）。days 上限 365（UsageDaily 同界）。
+func (s *Server) personalTokenDaily(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	days := 30
+	if raw := r.URL.Query().Get("days"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			days = n
+		}
+	}
+	if days > 365 {
+		days = 365
+	}
+	daily, err := pg.UsageDaily(days)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	judge, err := pg.JudgeUsageStats(days)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"days": days, "daily": daily, "judge": judge})
+}
+
+// personalTokenBudget 处理 GET /api/personal/token/budget：G-06 预算面直读——
+// 各预算行（task/global × per_task/daily）配 EvaluateTokenBudgetRow 的用量与
+// 占比（TokenRatio/CostRatio），页面按占比上色（≥80% 黄、≥100% 红，只提示不
+// 停任务——停任务是 H-05 的职责）。预算未配行返回空表（不是错误）。
+func (s *Server) personalTokenBudget(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	budgets, err := pg.TokenBudgets()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	type budgetRow struct {
+		ID           int64    `json:"id"`
+		Scope        string   `json:"scope"`
+		TaskID       string   `json:"task_id"`
+		TaskLabel    string   `json:"task_label"`
+		Period       string   `json:"period"`
+		TokenLimit   *int64   `json:"token_limit"`
+		CostLimitCNY *float64 `json:"cost_limit_cny"`
+		TokensUsed   int64    `json:"tokens_used"`
+		CostUsedCNY  float64  `json:"cost_used_cny"`
+		TokenRatio   float64  `json:"token_ratio"`
+		CostRatio    float64  `json:"cost_ratio"`
+		Level        string   `json:"level"`
+	}
+	rows := []budgetRow{}
+	for _, b := range budgets {
+		u, err := pg.EvaluateTokenBudgetRow(b)
+		if err != nil {
+			continue // 单行评估失败不拖垮整个预算面（缺行=页面少一条，不是错数）
+		}
+		row := budgetRow{
+			ID: b.ID, Scope: b.Scope, TaskID: b.TaskID, Period: b.Period,
+			TokenLimit: b.TokenLimit, CostLimitCNY: b.CostLimitCNY,
+			TokensUsed: u.TokensUsed, CostUsedCNY: u.CostUsedCNY,
+			TokenRatio: u.TokenRatio, CostRatio: u.CostRatio, Level: u.Level,
+		}
+		if b.Scope == db.BudgetScopeTask {
+			var name string
+			if id, perr := strconv.ParseInt(b.TaskID, 10, 64); perr == nil {
+				if err := pg.QueryRow(`SELECT COALESCE(NULLIF(name,''), '任务 '||id::text)
+FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&name); err == nil {
+					row.TaskLabel = name
+				}
+			}
+		}
+		if row.TaskLabel == "" {
+			row.TaskLabel = row.TaskID
+		}
+		rows = append(rows, row)
+	}
+	writeJSON(w, 200, map[string]any{"budgets": rows})
 }

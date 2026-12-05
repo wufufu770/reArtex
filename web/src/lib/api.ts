@@ -362,6 +362,105 @@ export const api = {
       edited_by: string;
     }>(`/tasks/${encodeURIComponent(id)}/summary`),
   editTaskSummary: (id: string, headline: string) => patch(`/tasks/${encodeURIComponent(id)}/summary`, { headline }),
+  // J-06（0.15.224）Token Intelligence 三条只读聚合（/personal/token/*）。
+  tokenIntelSummary: () =>
+    get<{
+      total: {
+        tokens: number;
+        input: number;
+        output: number;
+        cache_read: number;
+        cache_write: number;
+        cost: number;
+        currency: string;
+        cache_hit_rate: number;
+        prices_missing: string[] | null;
+      };
+      top_by_model: {
+        rows: {
+          key: string;
+          label: string;
+          calls: number;
+          input_tokens: number;
+          output_tokens: number;
+          cache_read_tokens: number;
+          cache_write_tokens: number;
+          cost: number;
+        }[];
+        prices_missing: string[] | null;
+      };
+      top_by_task: {
+        rows: {
+          key: string;
+          label: string;
+          calls: number;
+          input_tokens: number;
+          output_tokens: number;
+          cache_read_tokens: number;
+          cache_write_tokens: number;
+          cost: number;
+        }[];
+        prices_missing: string[] | null;
+      };
+      by_role: {
+        worker: string;
+        calls: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read: number;
+        cache_write: number;
+        ok: number;
+        fails: number;
+        cost: number;
+        models: string[] | null;
+      }[];
+      by_profile: {
+        profile_name: string;
+        calls: number;
+        tasks: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read_tokens: number;
+        cache_write_tokens: number;
+      }[];
+      knowledge_cache: { entries: number; hits: number };
+    }>("/personal/token/summary"),
+  tokenIntelDaily: (days: number) =>
+    get<{
+      days: number;
+      daily: {
+        profile_name: string;
+        date: string;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read_tokens: number;
+      }[];
+      judge: {
+        calls: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read_tokens: number;
+        cache_write_tokens: number;
+        daily: { date: string; calls: number; input_tokens: number; output_tokens: number }[];
+      };
+    }>(`/personal/token/daily?days=${days}`),
+  tokenIntelBudget: () =>
+    get<{
+      budgets: {
+        id: number;
+        scope: string;
+        task_id: string;
+        task_label: string;
+        period: string;
+        token_limit: number | null;
+        cost_limit_cny: number | null;
+        tokens_used: number;
+        cost_used_cny: number;
+        token_ratio: number;
+        cost_ratio: number;
+        level: string;
+      }[];
+    }>("/personal/token/budget"),
   createTask: (input: {
     name?: string;
     categoryId?: number;
