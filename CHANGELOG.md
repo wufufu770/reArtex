@@ -1,3 +1,9 @@
+## 0.15.210 — test(H-10)：escalation 共享库测试基线过滤（0.15.210）
+
+- H-3 批尾全量回归抓到 TestEscalationSpawnGateAdvisory 误报：该测试断言「全局恰好 1 张 pending 提议」，而 H-3 新增的 TestEscalationApproveRefusedWhenSnapshotFails 按设计故意留一张 pending（无快照不交接路径的验证产物）——共享 PG 的全量套件里两者相遇即撞。产品行为无恙（H-10 提交时定向测试绿、H-3 三条 escalation 新测试绿），是测试对共享库状态写脆了。
+- 修复：按表内 id 基线过滤——测试开头记 `SELECT MAX(id)`，gateProposal 只认 id>基线的新增 pending 提议；与其它 escalation 测试同批跑共享库验证绿。
+- 登记：同类「断言全局唯一资源」的测试写法在共享 PG 套件里都脆——后续批次写测试一律带基线/命名空间隔离。
+
 ## 0.15.209 — H-12 上下文快照：context_snapshots+强制 pre_compact/pre_promote+三处检查点（0.15.209）
 
 - 新增 `db/context_snapshot.go`+schema：context_snapshots 表（session_id/name/kind CHECK(manual|auto|pre_compact|pre_promote)/messages JSONB/unlocked_tools TEXT[]/usage_tokens/created_by(human|agent|system)/created_at）+ SaveContextSnapshot（只增不改）/RestoreContextSnapshot/ListContextSnapshots/PruneAutoSnapshots（每会话 20 个 auto 超量删最旧；manual/pre_compact/pre_promote 永不自动删）。数组列沿用仓内 marshalStringArray `$N::text[]` 写入+字面量解析读取口径。与既有快照类能力（业务模型/证据快照）无复用——对象不同，卡面明示只新建表。**职责切分差异登记**：骨架把敏感判定放 db 层，db 不能 import agent（环）——脱敏移调用侧，db 是纯存储。
