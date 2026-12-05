@@ -1,3 +1,9 @@
+## 0.15.225 — fix(J-01)：NewEngine(nil) 轻量构造的 ownerContext 惰性判空——批末回归抓到的装配期段错误（0.15.225）
+
+- J 批末 8 包全量回归（TestPauseCancelsWithNamedCause）实证：J-01 的 ownerContextProvider 在**装配期**就解引用 `e.m.pg`（`NewPersonalMemory(e.m.pg)` 写在闭包外）——`NewEngine(nil)` 的轻量构造路径（cancelcause 类测试用它拿一个无 Manager 的裸 Engine 验证取消语义）没有 Manager，装配即段错误，整个 server 测试进程被带走（panic 后同包后续测试未执行）。strategyContextProvider（G 阶段同位代码）的判空写在闭包内惰性做，本修复对齐同一纪律：`e==nil || e.m==nil || e.m.pg==nil` 全部移进闭包，mem 在判空后构造。
+- 教训登记：J-01 落卡时的定向测试（TestOwnerContext* 全绿）没覆盖 `NewEngine(nil)` 这条装配支路——支路覆盖缺口由批末全量回归兜住（这正是「每卡定向测试 + 批末全量回归」双层纪律存在的理由）。修复后 TestPauseCancelsWithNamedCause 单测 PASS，随后重跑 8 包全量回归确认全绿。
+- server/engine.go 一处改动（ownerContextProvider 判空内移），无接口/数据面变化。
+
 ## 0.15.224 — feat(J-06)：Token Intelligence 页——用量/缓存/预算三面可视化+personal/token 三条只读聚合端点+缓存分层诚实呈现（未落地层显示未启用）（0.15.224）
 
 - 现状核对：G-01 度量全在（llm_usage 四 token 列 + TokenByModel/UsageByProfile/UsageDaily/JudgeUsageStats）；G-06 预算落地（token_budgets + EvaluateTokenBudgetRow，TokenRatio/CostRatio/Level）；J-03 已落地 GET /api/personal/token/summary（但只有 by_profile/daily 两键）；缓存分层——G-04 知识缓存落地且带 hit_count/last_hit_at 命中字段，**G-03 工具 schema 指纹缓存无落地表**（全库 grep 无 schema_cache/fingerprint_cache 表或访问器）→ 页面该层显示「未启用」，不编造数字（卡面验收口径）。

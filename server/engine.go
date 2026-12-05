@@ -1575,9 +1575,15 @@ func (e *Engine) strategyContextProvider() func(taskID int64) string {
 // 与任务相关键值（任务→委派→项目链路取项目级；空串=无相关记忆不注入）。
 // 读失败只瘦掉本块（态势增强层），不影响规划。
 func (e *Engine) ownerContextProvider() func(taskID int64) string {
-	mem := NewPersonalMemory(e.m.pg)
 	return func(taskID int64) string {
-		if mem == nil || taskID <= 0 {
+		// e.m/pg 判空在闭包内惰性做（与 strategyContextProvider 同款）——
+		// NewEngine(nil) 的轻量构造（cancelcause 测试等）没有 Manager，
+		// 装配期解引用会把整个进程带走（2026-12-06 回归实证）。
+		if e == nil || e.m == nil || e.m.pg == nil || taskID <= 0 {
+			return ""
+		}
+		mem := NewPersonalMemory(e.m.pg)
+		if mem == nil {
 			return ""
 		}
 		block, err := mem.ResolveForTask(taskID)
