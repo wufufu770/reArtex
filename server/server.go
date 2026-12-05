@@ -1552,6 +1552,9 @@ func (s *Server) Handler() http.Handler {
 	// K-02（0.15.228）测绘源管理：配置/验证/启停（operator 配置面，写操作落审计；
 	// 凭据回显掩码，明文不落库不记日志）。
 	s.reconRoutes(mux)
+	// K-03（0.15.229）MCP 与插件中心：聚合读面+服务器路由别名+插件注册表
+	//（前端入口同源相对路径硬校验，加载门=启用+operator）。
+	s.mcpCenterRoutes(mux)
 	// 报告生成器（0.14.5）；模板 CRUD（0.15.182 F-07）。
 	s.registerReportGenRoutes(mux)
 	s.registerReportTemplateRoutes(mux)

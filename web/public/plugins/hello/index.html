@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hello 插件（仓内示例）</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 16px; color: #222; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px; max-width: 560px; }
+    code { background: #f4f4f5; padding: 1px 4px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h2>Hello 插件</h2>
+  <div class="card">
+    <p>这是 K-03 插件中心的仓内示例页（本站同源相对路径 <code>/plugins/hello/index.html</code>）——
+    用于验收「插件自带前端页在控制台内嵌正常渲染、不触发 CSP/跨域错误」。</p>
+    <p>插件前端入口只允许站内相对路径：<code>http(s)://</code>、<code>//</code> 与 <code>..</code> 在
+    db.ValidatePluginFrontendEntry 被硬拒；<code>/frontend</code> 加载门只在插件启用时回入口。</p>
+  </div>
+</body>
+</html>

@@ -2,6 +2,7 @@ import {
   Activity,
   Ban,
   BellRing,
+  Blocks,
   Bot,
   Brain,
   Bug,
@@ -123,6 +124,8 @@ export const sidebarItems: NavGroup[] = [
       { id: "recon-sources", title: "测绘源", url: "/system/recon", icon: Globe },
       { id: "agents", title: "Agent", url: "/system/agents", icon: Bot },
       { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug },
+      // K-03（0.15.229）MCP 与插件中心：聚合读面+插件注册表+同源前端挂载点。
+      { id: "mcp-center", title: "MCP 插件中心", url: "/mcp", icon: Blocks },
       { id: "skills", title: "Skill", url: "/system/skills", icon: Sparkles },
       { id: "tools", title: "工具", url: "/system/tools", icon: Wrench },
       { id: "notify", title: "通知推送", url: "/system/notify", icon: BellRing },

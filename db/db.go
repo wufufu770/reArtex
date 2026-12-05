@@ -502,6 +502,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureReconSchema(); err != nil {
 			return fmt.Errorf("apply recon schema: %w", err)
 		}
+		// K-03（0.15.229）：mcp_plugins（插件注册表，前端入口同源相对路径）。
+		// 幂等 DDL，见 db/schema_mcp_plugins.sql。
+		if err := schemaDB.EnsureMCPPluginsSchema(); err != nil {
+			return fmt.Errorf("apply mcp plugins schema: %w", err)
+		}
 		// C-04A：findings.impact_level / evidence_level（及自报值、降级原因）。
 		// 列不在 db/schema.sql（RESERVED）。findingSelectCols 已引用这些列，
 		// 漏接会让受限运行角色的第一次发现读报 42703。
