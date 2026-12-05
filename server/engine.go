@@ -323,6 +323,11 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 func (e *Engine) Pause(taskID string, cause error) {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)
+	// 只有用户暂停才记入监督器。编排暂停（超时、额度）已经由事件本身迁移，
+	// 再记一次会在已经 PAUSED 时被转移表拒绝。开关关闭时这个调用直接返回。
+	if supervisorCauseIsUser(cause) {
+		e.noteSupervisorUserPause(taskID)
+	}
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.
@@ -462,6 +467,11 @@ func (e *Engine) Resume(t *Task) {
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
 	if e.IsDeleting(t.ID) {
+		return
+	}
+	// 监督器停在 PAUSED 时，先迁回执行再清引擎暂停。迁不走就保持暂停。
+	// 开关关闭时这里直接通过，下面的清暂停与原来一致。
+	if !e.resumeSupervisorIfPaused(t) {
 		return
 	}
 	e.paused.Delete(t.ID)
@@ -1980,6 +1990,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if e.IsPaused(t.ID) {
 			return // user-paused: don't plan
 		}
+		// 监督器打开且当前阶段不允许规划时直接返回。关闭时恒为真，不改变原循环。
+		if !e.supervisorAllowsPlan(t) {
+			return
+		}
 		if e.IsDeleting(t.ID) {
 			return
 		}
@@ -2011,31 +2025,20 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				if e.refuseDoneIfNoOutput(t, "goalless 收尾") {
 					return
 				}
+				// 监督器打开时，收尾只沿合法边走到 DONE，不再直接写任务状态。
+				// 开关关闭时下面的 SetTaskStatusGuarded 与原来一致。
+				if e.supervisorEnabled(t) {
+					if e.walkSupervisorGoalless(ctx, t) {
+						e.afterGoallessTerminal(t)
+					}
+					return
+				}
 				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
 				// pause/delete/超时收尾的状态转换。
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
 					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
 				} else if won {
-					timedOut := e.m.TaskStatus(t.ID) == "timeout"
-					summary := "目标已全部达成，直投意图已执行完毕，任务结束"
-					if timedOut {
-						summary = "【完成闸】拒绝记 done，终态记 timeout"
-						if detail, ok := e.unmetTimeoutDetail(t, "【完成闸】目标未全部达成，拒绝记 done，终态记 timeout"); ok {
-							summary = detail
-						}
-					}
-					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
-					// 任务进入终态 ⇒ 冻结重放语料（计划 Task 4 Step 6）。
-					e.freezeReplayCorpus(t.ID)
-					// P5 传承图：终局蒸馏（异步，draft 待人工评审）。未达成改记 timeout 时不蒸馏。
-					if !timedOut && e.LegacyDistiller != nil {
-						e.LegacyDistiller(t)
-					}
-					e.emitAuditSummary(t)
-					e.emitTaskTokenTotal(t) // W9（方案 v10 §6）：终态播报 token 总量
-					// B①（方案 v10 §15）：终态洁癖补挂之一——goalless 落 done 同样清残留意图
-					// （任务 #2 残留 19 意图的根因：5 条终态路径只接了 2 条）。
-					e.settleIntentsOnConclude(t, "goalless 落 done：残留非终态意图统一 stopped")
+					e.afterGoallessTerminal(t)
 				}
 			}
 			return // goalless 分支永不进入 planner.Plan
@@ -2086,12 +2089,22 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			if isTaskLLMChainExhausted(err) {
 				e.noteLLMQuotaExhausted(t)
 			}
+			e.noteSupervisorPlanRound(ectx, t, "规划出错")
 		case met:
 			// v0.10.1 门4（task#9 现场）：额度死态下 planner 判出的「达成」不可信——
 			// worker 全堵死、无新鲜事实，照样可能判 14/14 met。有额度阻塞意图 ⇒
 			// 不落 done，转自动暂停等人手工恢复。
 			if e.refuseDoneIfQuotaBlocked(t, "planner 判定达成") {
 				return
+			}
+			// 监督器打开时，模型宣布完成只是提议。闸门不过就不写 done，也不取消在跑的 worker。
+			if e.supervisorEnabled(t) {
+				log.Printf("[planner] task %s 提议完成: %s", t.ID, reason)
+				if e.noteSupervisorPlannerMet(ectx, t, reason) {
+					e.afterPlannerMetTerminal(t)
+					e.cancelExec(t.ID, agent.AbortGoalMet)
+				}
+				break
 			}
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
 			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
@@ -2119,6 +2132,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// 归为 stopped(而非 blocked)。
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
+			e.noteSupervisorPlanRound(ectx, t, "规划完成")
 			log.Printf("[planner] task %s 规划完成", t.ID)
 		}
 		e.touch(t.ID)
@@ -2526,6 +2540,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
+	e.noteSupervisorIntentSettled(t, intent)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
 	// 子任务级归因：意图落到终态时归因一次（计划 Task 4 Step 6）。
 	//
@@ -2635,6 +2650,10 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 	if !e.groupCapAllowsClaim(t) {
 		return nil
 	}
+	// 监督器打开且不在可执行阶段时不认领。关闭时恒为真。
+	if !e.supervisorAllowsClaim(t) {
+		return nil
+	}
 	// T5（方案 v10 §6 三期）：种类并发上限——settings 键 dispatch_kind_caps
 	// （JSON map kind→cap，默认空 = 不启用，行为与从前一致）。每次认领批读一次
 	// （认领频率低，不值得缓存）；计数与认领非同一事务 ⇒ 极端并发下可能瞬时超
@@ -2646,6 +2665,7 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 			continue
 		}
 		if e.claimIntent(t, in.ID, name) {
+			e.noteSupervisorIntentClaimed(t, in.ID)
 			return in
 		}
 	}
@@ -3048,6 +3068,15 @@ func (e *Engine) noteLLMQuotaExhausted(t *Task) {
 		// 已暂停/已终态：没有可暂停的东西。终态防御在这里兜底（quotaPausedOnce
 		// 也顺带挡住后续重复播报）。
 		return
+	}
+	// 开关打开时先记预算耗尽。优先暂停，不进入 DONE。关闭时这个调用直接返回。
+	if e.supervisorEnabled(t) {
+		if _, err := e.applySupervisor(context.Background(), t, SupEvent{Kind: SupEventBudgetExhausted, Detail: "模型额度耗尽"}); err != nil {
+			log.Printf("[supervisor] task %s 预算耗尽事件未迁移: %v", t.ID, err)
+		}
+		if e.isTaskTerminal(t) {
+			return
+		}
 	}
 	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
 		Summary: "【自动暂停】模型额度耗尽：任务已暂停等待人工处理——补充额度/切换 LLM 配置后手工恢复，" +

@@ -241,6 +241,12 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		}
 		status = "done"
 	}
+	// 监督器打开时，到点收尾不能绕过状态机直接记 done。
+	// 开关关闭时下面的 SetTaskStatusGuarded 与原来一致。
+	if e.supervisorEnabled(t) {
+		e.settleViaSupervisor(ctx, t, met)
+		return
+	}
 	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
 	if won {
 		// 完成闸可能把「终局 planner 宣称达成」的 done 改成 timeout。

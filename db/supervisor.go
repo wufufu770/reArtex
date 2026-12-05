@@ -158,6 +158,41 @@ VALUES ($1,$2,$3,$4,$5,$6)`, expID, from, next, eventKind, actor, reason); err !
 	return from, next, true, nil
 }
 
+// SupervisorClock 是一条已打开监督器、且还没到终态或暂停的任务时钟。
+type SupervisorClock struct {
+	TaskID  int64
+	State   string
+	Entered time.Time
+}
+
+// ListSupervisorClocks 列出需要检查 max_stay 的任务。
+// 没打开开关的任务不在结果里，扫描不会碰它们。
+func (d *DB) ListSupervisorClocks(ctx context.Context) ([]SupervisorClock, error) {
+	if err := d.EnsureSupervisorSchema(); err != nil {
+		return nil, err
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT t.id, e.supervisor_state, e.supervisor_entered_at
+  FROM tasks t
+  JOIN explorations e ON e.id = t.exploration_id
+ WHERE t.supervisor_enabled
+   AND t.deleted_at IS NULL
+   AND e.supervisor_state NOT IN ('DONE','FAILED','ABORTED','PAUSED')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SupervisorClock
+	for rows.Next() {
+		var row SupervisorClock
+		if err := rows.Scan(&row.TaskID, &row.State, &row.Entered); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 // TaskSupervisorEnabled 报告这个任务有没有打开监督器。
 // 读失败由调用方决定；本函数不把错误折成 false。
 func (d *DB) TaskSupervisorEnabled(ctx context.Context, taskID int64) (bool, error) {
