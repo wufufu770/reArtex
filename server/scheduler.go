@@ -164,6 +164,10 @@ func (sc *Scheduler) step() {
 	sc.sweepRSIWatchdogs()                                     // D-15-W3（0.15.167）：RSI 看门狗——3 次运行观察 + 守卫违规 0 容忍自动 revert Tier-1（10min 水位，见 rsi_watchdog.go）
 	sc.maybeCVEMatch()
 	sc.maybeMonitorPoll() // B-09F：Monitor 增量轮询（节流水位+轮次互斥，形态同 maybeCVEMatch；实现与状态全在 monitor_poller.go）
+	// 主动提醒（0.15.222 J-04）：每 tick 的确定性扫描（委派 blocked/逾期、发现
+	// 待复核超 SLA、项目闲置），24h 去重 + 既有通知管线投递；无 LLM、无常驻
+	// goroutine——实现与状态全在 personal_reminders.go。
+	sc.dispatchPersonalReminders()
 	// Amber curator 观察模式（0.15.40，批次 J2）：每小时水位闸内扫隔离区产
 	// 拟晋升清单——观察态不落写；amber 关闭时函数内直接返回（零开销）。
 	go sc.s.AmberCuratorObserve()

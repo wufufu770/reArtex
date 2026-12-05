@@ -8,7 +8,16 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { FolderKanbanIcon, ListChecksIcon, Loader2Icon, RefreshCwIcon, ShieldAlertIcon, TimerIcon } from "lucide-react";
+import {
+  BellRingIcon,
+  FolderKanbanIcon,
+  ListChecksIcon,
+  Loader2Icon,
+  RefreshCwIcon,
+  ShieldAlertIcon,
+  TimerIcon,
+} from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -29,6 +38,38 @@ type FindingStats = { total: number; pending: number };
 
 // 闲置阈值（天）：与 projects 页同一口径。
 const IDLE_WARN_DAYS = 7;
+
+// ReminderItem 是调度器主动提醒的未处理项（events 表 unhandled 行；
+// payload 是确定性模板 {title, body}——提醒文案不经模型）。
+type ReminderItem = {
+  id: number;
+  event_type: string;
+  created_at: string;
+  payload?: { title?: string; body?: string };
+};
+
+const REMINDER_LABELS: Record<string, string> = {
+  task_blocked: "任务阻塞/逾期",
+  finding_pending_review: "发现待复核",
+  project_idle: "项目闲置",
+  delegation_transition: "委派迁移",
+  delegation_created: "新委派",
+};
+
+function normalizeReminder(raw: unknown): ReminderItem | null {
+  const e = (raw ?? {}) as Partial<ReminderItem> & { payload?: unknown };
+  if (typeof e.id !== "number" || typeof e.event_type !== "string") return null;
+  const p = (e.payload ?? {}) as { title?: string; body?: string };
+  return {
+    id: e.id,
+    event_type: e.event_type,
+    created_at: typeof e.created_at === "string" ? e.created_at : "",
+    payload: {
+      title: typeof p.title === "string" ? p.title : undefined,
+      body: typeof p.body === "string" ? p.body : undefined,
+    },
+  };
+}
 
 function normalizeProject(raw: unknown): PersonalProjectRow | null {
   const p = (raw ?? {}) as Partial<PersonalProjectRow>;
@@ -81,6 +122,36 @@ export default function PersonalAgentPage() {
   const idle = active.filter((p) => p.stats.idle_days >= IDLE_WARN_DAYS);
   const blockedTotal = projects.reduce((sum, p) => sum + p.stats.blocked_tasks, 0);
 
+  // ── J-04（0.15.222）顶部提醒摘要：调度器主动提醒的未处理项（出事才响），
+  //    逐条确认（ack → handled=true，不再重复展示）。复用 events 面板，不做
+  //    独立提醒中心页（卡面口径）。
+  const [reminders, setReminders] = React.useState<ReminderItem[]>([]);
+
+  const loadReminders = React.useCallback(async () => {
+    try {
+      const r = await http<{ events: unknown[] }>("/personal/events?unhandled=1");
+      setReminders(r.events.map(normalizeReminder).filter((x): x is ReminderItem => x !== null));
+    } catch {
+      // 提醒摘要读失败不打断今日视图主面（主面有自己的错误呈现）。
+      setReminders([]);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadReminders();
+  }, [loadReminders]);
+
+  const ackReminder = async (id: number) => {
+    try {
+      await http(`/personal/events/${id}/ack`, { method: "POST" });
+      setReminders((rs) => rs.filter((x) => x.id !== id));
+    } catch (e) {
+      const msg =
+        e instanceof ApiError ? `确认失败（HTTP ${e.status}）：${e.message}` : `确认失败：${(e as Error).message}`;
+      toast.error(msg);
+    }
+  };
+
   return (
     <div className="p-4 md:p-6">
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
@@ -104,6 +175,39 @@ export default function PersonalAgentPage() {
             <Button size="sm" variant="outline" onClick={() => void load()}>
               重试
             </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* J-04 顶部提醒摘要：调度器主动提醒（出事才响），逐条确认后不再展示。 */}
+      {reminders.length > 0 && (
+        <Card className="mb-4 border-amber-500/40">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <BellRingIcon className="size-4 text-amber-600" />
+              提醒（{reminders.length} 条未处理）
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            {reminders.slice(0, 8).map((r) => (
+              <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <Badge variant="outline">{REMINDER_LABELS[r.event_type] ?? r.event_type}</Badge>
+                    <span className="truncate font-medium">{r.payload?.title || r.event_type}</span>
+                  </div>
+                  {r.payload?.body && <div className="text-muted-foreground text-xs">{r.payload.body}</div>}
+                </div>
+                <Button size="sm" variant="outline" onClick={() => void ackReminder(r.id)}>
+                  确认
+                </Button>
+              </div>
+            ))}
+            {reminders.length > 8 && (
+              <div className="text-muted-foreground text-xs">
+                还有 {reminders.length - 8} 条未展示——确认上面的项后会显示。
+              </div>
+            )}
           </CardContent>
         </Card>
       )}
