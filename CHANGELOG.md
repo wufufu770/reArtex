@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.127] - 2026-12-05
+
+### 新增（D-02A：Plan DAG 落 PostgreSQL，规划循环仍用内存待办）
+
+- 背景：D-02 要把 planner 的待办从内存换成库里的 Plan DAG。核对后，`Planner.todoFor` 仍是 `map[int64]*actool.TodoStore`，跨唤醒靠同一个 `*Planner` 活着；`third_party/norma/tool/todo.go` 的 `TodoWrite` 每次全量替换清单，没有版本号。worker、主 agent、chat 也各自持有一份会话级内存待办，退出即丢。整卡还要改 `Plan()` 的读写和意图结算后的检查点，会跨 db / agent / server，也会碰到「自由文本待办怎么对上 `exploration_nodes`」这道有损映射。本批只做库（D-02A）。没有任何运行路径去读这三张表，规划循环照旧。
+- `db/schema_plan_dag.sql`：`plan_nodes`、`plan_edges`、`plan_checkpoints`。`plan_nodes.node_id` 外键引用 `exploration_nodes(id)`，不复制意图行。启动期由 `EnsurePlanDagSchema` 应用，重复执行不报错。`db/schema.sql` 和 `db/schema_supervisor.sql` 都没改。
+- `db.Plans()`：`LoadPlan`、`UpsertNode`、`SetNodeStatus`、`ReadyNodes`、`AddEdge`、`WriteCheckpoint`、`LatestCheckpoint`、`RebuildAfterRestart`。`SetNodeStatus` 和已存在节点的 `UpsertNode` 都带期望版本，0 行返回 `ErrPlanVersionConflict`，不覆盖。`ReadyNodes` 只返回 pending、且 `depends_on` 指向的节点都已 completed 的步骤，按 priority DESC、id ASC。`depends_on` 的方向是 from 依赖 to。`derived_from` / `yields` 与 `db/constants.go` 同字，只记账，不挡住就绪。
+- 重启对齐：先读最新检查点，快照不当权威。探索节点已结算则把规划节点收成 completed / failed / skipped。仍是 `in_progress` 且没有未过期租约的，回到 pending。`lease_expires_at` 这列还不存在（D-05），所以现在的 `in_progress` 都算无租约。不增删意图行。
+- 【与卡面差异（如实说明）】① 没有改 `agent/planner.go`，也没有删 `TodoWrite` 的全量替换。那条路径在 `third_party/norma/tool/todo.go`，worker / chat / mainagent 共用。`planner.go` 里本来就没有无版本的全量写。② 卡面写照 `db/edge_run.go` 自管启动。本仓库现在的口径是 `Open` 里调用 `Ensure*Schema`，再在 `db/role.go` 的 `markRuntimeSchemasReady` 给受限角色免掉运行期 DDL。本批按这个口径接上。③ `PlanStore` 持有 `*DB`，用 `DB.Plans()` 现取，没有在 `Open` 里加字段。④ 没有计划头表。`LoadPlan` 的 version 是节点 version 的最大值，空计划是 0。这个汇总值不能拿来覆盖写。⑤ `UpsertNode` 在冲突时要求版本吻合，不是骨架注释里那种不看版本的 `ON CONFLICT DO UPDATE`。`MaxRetries` 为 0 时写成默认 2。⑥ 多了 `AddEdge`。骨架没有写边的函数，否则依赖测不了。⑦ `depends_on` 的方向骨架没写死。本批定成 from 依赖 to，和 `derived_from`「新的一方指向来源」同一方向。⑧ 骨架没有的约束：`kind` 只允许 step / milestone，边不许自环，`checkpoint_id` 外键删检查点时置空，另加 `idx_plan_edges_exp_from`。⑨ 检查点写入会把该探索下节点的 `checkpoint_id` 指到新行，不增加 version。⑩ 丢失测试没有 `kill -9` 一个正在跑的 planner。关连接池再打开，再 `RebuildAfterRestart`。三步串行链里第 1 步已完成，第 2 步从 `in_progress` 回到 pending，`ReadyNodes` 只有第 2 步，意图数不变。真正的规划轮恢复留到接线，那一步要先定下面的映射。
+- 验证：`gofmt` 干净；`go vet ./db/` 干净。`ARTEX_PG_DSN` 指向本机测试库后，`go test -race -count=1 ./db/ -run 'TestPlanDag' -timeout 10m` 通过（1.7s）：三表和索引在，清掉 memo 后再应用一次不报错；非法状态被 CHECK 拒绝；监督器默认仍是 PREPARING；跨探索写入被拒；旧版本不能覆盖；两个并发写同一节点一成一败，版本停在 2；三步链重开后意图数不变，就绪的是第 2 步；已结算的意图覆盖仍停在 `in_progress` 的计划行；未过期租约留下 `in_progress`。`go test -race -count=1 ./db/ -timeout 25m` 全包通过（13.6s）。未跑 `./agent/`、`./server/`（本批零改动）。`rsi_guard --staged --enforce --tier 2` 在提交前跑。
+- 留下：接线要先定待办和探索节点怎么对应，见本批报告里的三个方案。不开始 D-02B，也不开始 D-03。
+
 ## [0.15.126] - 2026-12-05
 
 ### 新增（D-01C：监督器接到现有循环，默认关闭）
