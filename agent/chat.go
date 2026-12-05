@@ -290,9 +290,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// 若装配路径漏剥，permission.Evaluate 在钩子之前确定性拒绝。singleLoop
 	// 变量同时供钩子层的单循环守卫复用（H-03 接线）。
 	singleLoop := c.singleLoopFn != nil && c.singleLoopFn(sessionID)
+	sessionMode := SessionMode("")
 	if singleLoop {
+		sessionMode = SessionModeSingleLoop
 		opts.DisallowedTools = append(opts.DisallowedTools, SingleLoopForbiddenToolNames()...)
 	}
+	var batchHooks harness.HookRunner
 	if c.guard != nil {
 		// SEC-01（A-03 第一批，0.15.95）：宿主注入了链包装器则先包一层——顺序
 		// 与 worker 一致（guard 短路在前、SoD 链在后，链看到的入参是 guard 可能
@@ -312,7 +315,25 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 			h = c.hookWrapper(h)
 		}
 		opts.Hooks = h
+		batchHooks = h
 	}
+	// H-11（0.15.208）：受控批量执行——batch_tools 常驻（LeanCore 第 8 席，见
+	// singleloop_core.go）。批量步完整复刻 harness 管道（schema 校验→权限评估→
+	// 单循环闸→会话钩子链→批级 loopguard→装饰实例 Call），无批量快车道；
+	// 「写/执行类单批至多 1 个+拒绝任意命令字符串」在 ExecuteBatch 批级 fail-closed。
+	// 工具面含 deferred 实例（agentcore 注册表同源），未解锁不解析。
+	batchEnv := BatchEnv{
+		Tools:          opts.Tools,
+		Deferred:       def.Deferred,
+		Unlock:         def.Unlock,
+		Mode:           sessionMode,
+		PermMode:       opts.PermissionMode,
+		Hooks:          batchHooks,
+		WorkingDir:     sessionWorkDir,
+		CanUseTool:     opts.CanUseTool,
+		MaxOutputChars: opts.MaxToolOutputChars,
+	}
+	opts.Tools = append(opts.Tools, NewBatchToolsTool(batchEnv))
 	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
 		opts.Transcript = c.tx
 		opts.SessionID = sessionID

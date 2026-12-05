@@ -30,12 +30,16 @@ import (
 )
 
 // LeanCoreTools 是单循环常驻工具清单（代码常量，写死；排序稳定供测试/日志）。
+// H-11（0.15.208）：batch_tools 入列第 8 席——原注释预留的 tool_search 席实际
+// 空置（H-09 最终用 norma 自带 SearchExtraTools，未新增常驻元工具），受控批量
+// 执行恰好兑现在预留容量内（8=cap，不破上限语义）。
 var LeanCoreTools = []string{
 	"Edit", "Glob", "Grep", "Read", "Skill", "Write",
 	"propose_task_escalation",
+	"batch_tools",
 }
 
-// LeanCoreMaxTools 是常驻上限硬约束（卡面 6–8；预留 tool_search 1 席）。
+// LeanCoreMaxTools 是常驻上限硬约束（卡面 6–8；已达满员，再增需改 cap+评审）。
 const LeanCoreMaxTools = 8
 
 // leanCoreSelfOnce 保证装配期告警一条只打一次（装配每 turn 都走，别刷屏）。

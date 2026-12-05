@@ -1,3 +1,10 @@
+## 0.15.208 — H-11 受控批量执行：batch_tools 常驻第 8 席+逐步管道复刻（0.15.208）
+
+- 新增 `agent/batchtools.go`：BatchStep/BatchResult/StepResult/BatchLimits（默认 MaxSteps=10/MaxWriteSteps=1）+ ExecuteBatch + batch_tools 常驻工具。**管道真相与落法**：权限评估（permission.Evaluate 消费 policyTool 的 CheckPermissions 决策位）与 PreToolUse 钩子链都在 norma harness 调用侧，装饰工具直接 .Call 会绕闸——批量步因此逐段复刻 harness execOne：schema 校验（RawInput 工具自解析跳过）→ 权限评估 → CheckSpawnAllowed（H-01）→ 会话 PreToolUse 钩子链（opts.Hooks 同一条：SoD/loopguard/idlestop，批量步进会话级计数）→ 批级 LoopGuard（H-03 阈值 3：同签名第 3 次拦后续重复步）→ 装饰实例 Call（guardPanic+SoD executor 在实例内构造性继承）→ PostToolUse。无批量快车道。
+- 受控边界（批级 fail-closed，执行任何一步前整批拒绝）：步数超上限；步骤结构非法（tool 必填/args 必须 JSON 对象/未知顶层字段拒绝）；args 顶层字符串 command 自由文本整批拒（卡面验收 3 逐字；结构化参数与非 command 键不扩大化）；写/执行类步骤（IsReadOnly=false）>1 整批拒、一步不执行。单步运行期失败记 error 继续（G-09 同语义）。deferred 工具实例在工具面内（agentcore 注册表同源），批量调用须已解锁（Unlock.Has 闸）。批量=一次工具调用轮次、批内无 LLM 调用——H-05 意图预算计量不受影响。
+- LeanCore 白名单第 8 席（`agent/singleloop_core.go`）：原「tool_search 预留席」实际空置（H-09 用 norma 自带 SearchExtraTools 未新增常驻元工具），batch_tools 兑现预留容量 8=cap 不破上限；钉死清单测试同步更新为满员断言。chat lane 接线（agent/chat.go guard 块后）：BatchEnv 与 run 同源（Tools/Deferred/Unlock/Mode/PermMode/Allowed/Disallowed/Hooks/WorkingDir/CanUseTool/MaxOutputChars）；单循环会话 batch_tools 保留（白名单内）而 spawn 类工具仍剥离。差异登记：仓内无交互式逐项审批队列，逐项审批=每步完整过确定性闸链（policy/pathguard/shortcircuit/SoD），写步逐项过闸不豁免。
+- 测试：batchtools_test 9 例（5 只读 1 失败 4 完成/双写整批拒不执行/权限收紧该步拒其余正常/command 自由文本整批拒+结构化放行/单循环 spawn 拒码/结构限制矩阵/管道顺序+批级 loopguard 第 3 拦/钩子拦截/deferred 解锁闸/schema 类型违规步级拒/工具本体形状+未知字段拒）；LeanCore/StripToLeanCore/selfloop/escalation 回归绿。
+
 ## 0.15.207 — fix(E-07b 存量 flaky)：firstQueryParamName 按 RawQuery 原始顺序取参（0.15.207）
 
 - H-2 批尾 8 包全量回归抓到 `TestFirstQueryParamName` 闪失败（`firstQueryParamName("https://h/a?id=1&x=2")` 得 `x` 期望 `id`）：旧实现 `for k := range u.Query()` 迭代 map（url.Values），Go map 遍历顺序随机化——多参数 URL 的「第一个参数」是随机的，约半数运行挂掉。E-07b（0.15.177）引入的存量 flaky，与本批（H-06..H-10）改动面无关，其后多轮批尾回归靠单参数用例与运气通过。

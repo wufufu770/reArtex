@@ -11,11 +11,16 @@ import (
 )
 
 func TestLeanCoreListPinned(t *testing.T) {
-	// 清单与本仓现实钉死（排序稳定）：7 个 ≤ 上限 8。新增常驻工具 = 改这里 +
-	// 评审（卡面纪律：防「常驻」膨胀回几十个）。
-	want := []string{"Edit", "Glob", "Grep", "Read", "Skill", "Write", "propose_task_escalation"}
+	// 清单与本仓现实钉死（排序稳定）：8 个 = 上限 8（满员）。新增常驻工具 =
+	// 改 cap + 清单 + 这里 + 评审（卡面纪律：防「常驻」膨胀回几十个）。
+	// H-11（0.15.208）：batch_tools 入列第 8 席（原 tool_search 预留席兑现——
+	// H-09 最终用 norma 自带 SearchExtraTools，未新增常驻元工具）。
+	want := []string{"Edit", "Glob", "Grep", "Read", "Skill", "Write", "propose_task_escalation", "batch_tools"}
 	if !reflect.DeepEqual(LeanCoreTools, want) {
 		t.Fatalf("常驻清单漂移：want %v got %v", want, LeanCoreTools)
+	}
+	if len(LeanCoreTools) != LeanCoreMaxTools {
+		t.Fatalf("常驻应恰好满员 %d/%d（预留容量已兑现，再增须改 cap）", len(LeanCoreTools), LeanCoreMaxTools)
 	}
 	if len(LeanCoreTools) > LeanCoreMaxTools {
 		t.Fatalf("常驻 %d 个 > 上限 %d", len(LeanCoreTools), LeanCoreMaxTools)
