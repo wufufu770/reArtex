@@ -248,6 +248,8 @@ func (s *Server) toolCveLookup() actool.CoreTool {
 				// not-found ≠ unavailable（B-03B 同源语义），显式区分。
 				return jsonResult(map[string]any{"status": "not_found", "cve_id": strings.ToUpper(id)})
 			}
+			// H-08（0.15.204）：CWE→Skill 静态路由（仅补空，上游已填不覆盖）。
+			attachRecordSkillRoutes(rec)
 			return jsonResult(map[string]any{"status": "ok", "record": rec})
 		})
 }
@@ -279,6 +281,8 @@ func (s *Server) toolCveSearch() actool.CoreTool {
 			if err != nil {
 				return cveResultFromErr(err)
 			}
+			// H-08（0.15.204）：CWE→Skill 静态路由（仅补空）。
+			attachRecordSliceSkillRoutes(recs)
 			return jsonResult(map[string]any{"status": "ok", "query": q, "records": recs})
 		})
 }
@@ -326,6 +330,10 @@ func (s *Server) toolCveMatchComponent() actool.CoreTool {
 			}
 			if cveID != "" {
 				items = filterMatchItems(items, cveID)
+			}
+			// H-08（0.15.204）：CWE→Skill 静态路由（嵌套记录，仅补空）。
+			for i := range items {
+				attachRecordSkillRoutes(items[i].Cve) // nil 安全
 			}
 			return jsonResult(map[string]any{"status": "ok", "items": items})
 		})

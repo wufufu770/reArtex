@@ -1,6 +1,7 @@
 ---
 name: finding-synthesis
 description: 多线索综合与定级：把散落的 facts/findings/traffic 证据拼成完整漏洞链并按平台口径定级。用户要求「综合研判/证据整合/定级复核」时加载。
+trigger_intent: 用户要求做综合研判、证据整合、定级复核、发现归一化；或需要把各专项审计的自由文本产出转成结构化 schema。
 ---
 
 # 多线索综合与定级
@@ -56,3 +57,28 @@ description: 多线索综合与定级：把散落的 facts/findings/traffic 证�
 - **综合不是脑补**：每个组合断言都要能回答「证据在哪个节点/哪条流量」；答不上来的组合就是猜想，记 inferred。
 - 降级原则优先：定级犹豫时写低一档并说明升级条件——错报 high 的代价大于漏报 low。
 - 不为凑链重复探测已有流量覆盖的请求（先查 traffic）。
+
+## 结构化输出 schema（归一化目标形态）
+
+本 skill 是归一化收口：把其余三个专项审计 skill（audit-taint / audit-auth-access / audit-config-hardening）的自由文本发现转成以下统一 schema，再走 `report_finding`：
+
+- `severity`：critical / high / medium / low（+info：见上文体例——info_disclosure 无凭据无链一律 info）；
+- `location`：`file:line` 或 `endpoint+param`（从各 skill 产出里抽取，保留原形态）；
+- `root_cause`：一句话根因（缺陷类别 + 成因）；
+- `impact`：可利用后果（组合后链的最坏可达效果）；
+- `evidence`：必须引用真实工具输出/流量（traffic_refs 按 proof/baseline 分角色绑定）；
+- `recommended_patch`：修复建议。
+
+## root_cause_key 生成（E-04 去重键）
+
+归一化时为每条发现生成去重键，供证据聚合与去重面使用。**现行实现公式**（`evidence/finding_dedup.go` 的 `hashRootCause`，与本页早期草案的 `cwe|sink|组件` 形态不同——以仓内实现为准）：
+
+```
+root_cause_key = "rc_" + hex(sha256( vulnclass + "|" + host + "|" + pathPattern ))[:16]
+```
+
+- `vulnclass`：漏洞类别（平台口径的类别名，如 sqli/ssrf/info_disclosure）；
+- `host`：从 evidence 首条 URL 抽取的主机名；无 URL → 空串（键退化，允许）；
+- `pathPattern`：路径词干模式（归一化后的路径模板，如 `/api/orders/{id}`）。
+
+生成纪律：同链多证据共用一个键；键不同的两条发现不合并；键只是去重提示，最终合并判断仍按证据面复核。

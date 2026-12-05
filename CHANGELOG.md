@@ -1,3 +1,10 @@
+## 0.15.204 — H-08 四个安全审计 Skill：结构化 schema+CWE 映射+路由（0.15.204）
+
+- 四个审计 Skill 正文补齐三件（卡面骨架的仓内落法）：①frontmatter 加 `trigger_intent`/`related_cwe` 两键（norma skill.go 只解析 8 键会静默忽略——为 H-09 速查表 artex 侧自解析留档，不改 Tier-0）；②正文新增「结构化输出 schema」段（severity/location/root_cause/impact/evidence/recommended_patch 六字段，evidence 必须引用真实工具输出）；③三个专项另加「CWE 映射与路由」段（audit-taint←CWE-20/78/79/89/918、audit-auth-access←CWE-287/306/639/862/863、audit-config-hardening←CWE-16/200/522/798）。
+- finding-synthesis 补「root_cause_key 生成」段——采用仓内现行公式 `rc_+hex(sha256(vulnclass|host|pathPattern))[:16]`（evidence/finding_dedup.go hashRootCause），卡面草案的 cwe|sink|组件 形态与 E-04 现状不同，差异登记以仓内为准；本 skill 不入 CWE 路由表（归一化收口非 CWE 触发，设计决定登记）。
+- 新增 `server/cve_skillroute.go`：静态 CWE→Skill 路由表（14 项）+归一化（cwe-89/89→CWE-89）+去重稳定排序+未知 CWE 空集（宁缺勿错）；cve_tools 三处结果附加（lookup 单条变参/search 值切片/match 嵌套记录）——填充 cveintel.Record 既有 related_skills 字段（此前从未被填），仅补空不覆盖上游值。
+- 名称差异登记：仓内四目录 audit-taint/audit-auth-access/audit-config-hardening/finding-synthesis 保留现名（卡面 code-audit-taint 等改名有 DB 可见性行迁移风险）；skills/ 实有 10 目录非卡面的 5。
+- 测试：cve_skillroute_test 4 例（映射矩阵/归一化去重排序/仅补空/四 SKILL.md frontmatter+段落存在性与 finding-synthesis 无 related_cwe 反向断言）。
 ## 0.15.203 — H-07 compact：并行上下文压缩——轮次块并行摘要+确定性合并（0.15.203）
 
 - 新增 `agent/compact.go`：ParallelSummarizer——norma compaction 的 Summarizer 替换层（压缩策略/阈值/尾部保留/续跑前导全不动，只把「一次全量 LLM 摘要」换成「轮次块切分(4 轮/块)→并行块摘要(并发 3/单块 30s 超时/退避重试 2 次)→确定性合并」）。

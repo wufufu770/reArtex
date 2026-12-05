@@ -1,6 +1,8 @@
 ---
 name: audit-taint
 description: 污点追踪专项审计：把不可信输入到危险汇（sink）的完整链路追出来并验证。用户要求「污点分析/数据流审计/注入面深挖」时加载。
+trigger_intent: 用户要求做污点追踪、数据流审计、注入检查；或 CVE 情报路由返回 CWE-20/78/79/89/918。
+related_cwe: [CWE-20, CWE-78, CWE-79, CWE-89, CWE-918]
 ---
 
 # 污点追踪专项审计（Web 语境）
@@ -47,3 +49,18 @@ description: 污点追踪专项审计：把不可信输入到危险汇（sink）
 - 每条链独立验证，禁止用「同类参数别处注入成功」推断本链成立。
 - 净化点分析要有证据（实际发绕过 payload 看 response），「代码看起来净化了」不算数。
 - 只在授权范围内追链；汇点副作用大的（删除/RCE 类）先降级验证（时延盲注/布尔盲注）再升级。
+
+## 结构化输出 schema
+
+本 skill 的产出按以下 finding schema 落笔（`report_finding` 的报告字段；finding-synthesis 归一化同口径）：
+
+- `severity`：critical / high / medium / low（平台定级口径见 finding-synthesis）；
+- `location`：`file:line`（代码类）或 `endpoint+param`（Web 类，如 `/api/upload filename`）；
+- `root_cause`：一句话根因（缺陷类别 + 成因，如「用户输入未净化拼接进 ORDER BY」）；
+- `impact`：可利用后果（最坏可达效果，不含猜测）；
+- `evidence`：必须引用真实工具输出/流量（traffic_refs 绑定），不许凭空写；
+- `recommended_patch`：修复建议（净化策略/参数化/白名单，落到具体位置）。
+
+## CWE 映射与路由
+
+本 skill 覆盖注入类弱点：CWE-20（输入校验缺失）、CWE-78（命令注入）、CWE-79（XSS）、CWE-89（SQLi）、CWE-918（SSRF）。CVE 情报工具（cve_lookup/cve_search/cve_match_component）返回这些 CWE 时会在 `related_skills` 元数据里路由到本 skill——看到路由标记再按需加载本页，不要凭猜测预载。

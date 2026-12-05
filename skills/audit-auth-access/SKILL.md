@@ -1,6 +1,8 @@
 ---
 name: audit-auth-access
 description: 认证与访问控制专项审查：RBAC、租户隔离、会话管理、令牌生命周期的系统性核查。用户要求「越权面/权限审查/认证绕过审计」时加载。
+trigger_intent: 用户要求做越权面审查、认证绕过、RBAC/租户隔离审计；或 CVE 情报路由返回 CWE-287/306/639/862/863。
+related_cwe: [CWE-287, CWE-306, CWE-639, CWE-862, CWE-863]
 ---
 
 # 认证与访问控制专项审查
@@ -51,3 +53,18 @@ description: 认证与访问控制专项审查：RBAC、租户隔离、会话管
 - **双账号是标配**：越权结论必须「A 号会话 + B 号对象」双坐实，单侧推测不报。
 - 只做**验证性读取/最小影响写**：证明越权即可，不批量拉数据、不改动他人对象（破坏性验证按平台红线走审批）。
 - 越权到敏感数据后停止深入，落 finding；继续横向扩面属于范围决策，交规划者。
+
+## 结构化输出 schema
+
+本 skill 的产出按以下 finding schema 落笔（`report_finding` 的报告字段；finding-synthesis 归一化同口径）：
+
+- `severity`：critical / high / medium / low（平台定级口径见 finding-synthesis）；
+- `location`：`endpoint+param`（API 类，如 `GET /api/orders/{id}`）或 `file:line`（代码类）；
+- `root_cause`：一句话根因（哪个敏感操作缺了哪层独立校验，如「对象归属未在服务端复核」）；
+- `impact`：可利用后果（越权可达的具体数据/操作，双账号坐实的那个）；
+- `evidence`：必须引用真实工具输出/流量（A/B 双账号对照的 traffic_refs 绑定），不许凭空写；
+- `recommended_patch`：修复建议（服务端归属/角色复核点，落到具体接口或代码位置）。
+
+## CWE 映射与路由
+
+本 skill 覆盖认证与授权类弱点：CWE-287（认证不当）、CWE-306（关键功能缺认证）、CWE-639（水平越权/IDOR）、CWE-862（缺授权）、CWE-863（授权错误）。CVE 情报工具返回这些 CWE 时会在 `related_skills` 元数据里路由到本 skill——看到路由标记再按需加载本页。
