@@ -479,6 +479,12 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureFindingLevelsSchema(); err != nil {
 			return fmt.Errorf("apply finding levels schema: %w", err)
 		}
+		// D-01B：explorations.supervisor_state / supervisor_entered_at、
+		// tasks.supervisor_enabled、supervisor_history。不在 db/schema.sql
+		// （RESERVED）。启动期补一次，受限运行角色不再执行这段 DDL。
+		if err := schemaDB.EnsureSupervisorSchema(); err != nil {
+			return fmt.Errorf("apply supervisor schema: %w", err)
+		}
 		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
 		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
 		// 有 DDL 权限的连接建好：受限运行角色建不了表。

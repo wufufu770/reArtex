@@ -5,6 +5,18 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.125] - 2026-12-05
+
+### 新增（D-01B：监督器状态与迁移历史落库）
+
+- 背景：D-01A（0.15.124）的状态机只活在内存里。本批把当前状态、进入时间和迁移历史落到 PostgreSQL。引擎仍不调用它。`tasks.supervisor_enabled` 默认 false，没有任何运行路径读取后去改规划循环。
+- `db/schema_supervisor.sql`：`explorations.supervisor_state`（默认 PREPARING，带 CHECK）、`explorations.supervisor_entered_at`、`tasks.supervisor_enabled`（默认 false）、`supervisor_history`。历史行的 `task_id` 按卡面引用 `explorations(id)`，不是 `tasks.id`。按任务查询时用 `tasks.exploration_id` 去连。
+- `db.MutateSupervisor` 在 `FOR UPDATE` 里读当前状态、裁决、写入。拒绝或空操作不写历史。关掉连接再打开，状态和历史还在。非法状态被 CHECK 拒绝。别的任务看不到这条历史。
+- `server.NewPGSupervisor` 把 D-01A 的 `Apply` / `Propose` 接到这张表。内存实现还在，单测继续用它。
+- 【与卡面差异（如实说明）】① 没有并进 D-02 的 `db/schema_plan_dag.sql`。那张卡还没做，不能把本卡的列寄放在还没建的文件里。`db/schema.sql` 仍是 RESERVED。② 多了 `supervisor_entered_at` 和 `tasks.supervisor_enabled`。卡面要能读出进入时间；开关默认关闭，避免一落库就改变正在跑的任务。③ 打开开关且状态仍是 PREPARING 时，把进入时间拨到现在，避免存量行用迁移时刻一打开就算超时。已经离开 PREPARING 的不拨。④ 历史表加了状态 CHECK，卡面骨架没有这条。⑤ 重开测的是关掉连接池再打开，不是杀掉进程。库是同一份，状态仍在。⑥ 引擎回调、超时扫描、审计、终态同步都不在本批。
+- 验证：`gofmt` 干净；`go vet ./db/ ./server/` 干净。`ARTEX_PG_DSN` 指向本机测试库后，`go test -race -count=1 ./db/ -run 'TestSupervisor' -timeout 10m` 通过（1.7s）：默认 PREPARING、开关默认关、拒绝不落库、历史的 `task_id` 是探索 id、非法状态被拒、重开后仍是 EXECUTING。`go test -race -count=1 ./server/ -run 'TestSupervisor' -timeout 10m` 通过：真实任务 PREPARING→PLANNING→EXECUTING，未过闸门的 goal_gate 不改状态，关掉 Manager 再打开仍是 EXECUTING，开关仍是 false。`go test -race -count=1 ./db/ -timeout 25m` 全包通过（21.9s）。`go test -race -count=1 ./server/ -timeout 25m` 全包 56.5s，唯一失败是既有 `TestMonitorPollerShutdownAndThrottle`（栈在 `monitor_poller.go`，不经过本批文件）。`rsi_guard --staged --enforce --tier 2` 在提交前跑。
+- 留下：D-01C 把事件接到现有循环，默认关闭。不开始 D-02。
+
 ## [0.15.124] - 2026-11-27
 
 ### 新增（D-01A：Autonomous Supervisor 确定性状态机）
