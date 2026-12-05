@@ -89,6 +89,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "personal", title: "Personal Agent", url: "/function/personal", icon: UserRound },
       { id: "personal-projects", title: "渗透项目", url: "/function/projects", icon: FolderKanban },
       { id: "personal-objectives", title: "项目目标", url: "/function/objectives", icon: ListChecks },
+      { id: "personal-delegations", title: "委派监控", url: "/function/delegations", icon: Waypoints },
       { id: "legacy", title: "传承图", url: "/legacy", icon: History },
       { id: "strategies", title: "策略库", url: "/strategies", icon: LibraryBig },
       { id: "sod", title: "职责分离", url: "/sod", icon: ShieldCheck },

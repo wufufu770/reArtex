@@ -1,0 +1,391 @@
+"use client";
+
+// J-03（0.15.221）委派与监控页：委派列表（状态筛选 + 阻塞高亮）+ 详情抽屉
+//（生命周期时间线 + 四路监控：engine 状态 / finding 进展 / 复测结论 / 事件）
+// + 人工干预（暂停/恢复/取消/标记异常——engine 动作走现有控制通道，委派状态
+// 由确定性迁移表把关）。数据由前端轮询，不搞常驻 LLM 轮询。
+
+import * as React from "react";
+
+import { GitBranchIcon, Loader2Icon, RefreshCwIcon } from "lucide-react";
+import { toast } from "sonner";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { ApiError, http } from "@/lib/api";
+import { cn } from "@/lib/utils";
+
+// ── 契约类型（与 server/personal_api.go / personal_delegation.go 对齐）────────
+
+type DelegationRow = {
+  id: number;
+  project_id: number | null;
+  task_id: number | null;
+  state: string;
+  created_at: string;
+  updated_at: string;
+  task: { id: number; name: string; status: string };
+};
+
+type TimelineRow = {
+  at: string;
+  kind: string;
+  state?: string;
+  from?: string;
+  to?: string;
+  reason?: string;
+};
+
+type FindingBrief = { id: number; summary: string; severity: string; status: string };
+type RetestBrief = { id: number; finding_id: number; status: string; verdict: string; summary: string };
+type EventBrief = { id: number; event_type: string; handled: boolean; created_at: string };
+
+type DelegationDetail = {
+  delegation: DelegationRow;
+  findings?: FindingBrief[];
+  retests?: RetestBrief[];
+  events?: EventBrief[];
+};
+
+const DELEG_STATE_META: Record<string, { label: string; className: string }> = {
+  created: { label: "已创建", className: "border-muted-foreground/40 bg-muted/30 text-muted-foreground" },
+  planned: { label: "已规划", className: "border-sky-500/50 bg-sky-500/10 text-sky-600" },
+  queued: { label: "排队中", className: "border-sky-500/50 bg-sky-500/10 text-sky-600" },
+  running: { label: "执行中", className: "border-emerald-500/50 bg-emerald-500/10 text-emerald-600" },
+  blocked: { label: "阻塞", className: "border-amber-500/50 bg-amber-500/10 text-amber-600" },
+  completed: { label: "已完成", className: "border-sky-500/50 bg-sky-500/10 text-sky-600" },
+  verified: { label: "复测通过", className: "border-emerald-500/50 bg-emerald-500/10 text-emerald-600" },
+  reported: { label: "已进报告", className: "border-emerald-500/50 bg-emerald-500/10 text-emerald-600" },
+  failed: { label: "异常", className: "border-destructive/50 bg-destructive/10 text-destructive" },
+};
+
+const STATE_FILTERS = ["", "running", "blocked", "completed", "failed", "reported"];
+
+function normalizeDelegation(raw: unknown): DelegationRow | null {
+  const g = (raw ?? {}) as Partial<DelegationRow>;
+  if (typeof g.id !== "number" || typeof g.state !== "string") return null;
+  const tk = (g.task ?? {}) as Partial<DelegationRow["task"]>;
+  return {
+    id: g.id,
+    project_id: typeof g.project_id === "number" ? g.project_id : null,
+    task_id: typeof g.task_id === "number" ? g.task_id : null,
+    state: g.state,
+    created_at: typeof g.created_at === "string" ? g.created_at : "",
+    updated_at: typeof g.updated_at === "string" ? g.updated_at : "",
+    task: {
+      id: typeof tk.id === "number" ? tk.id : 0,
+      name: typeof tk.name === "string" ? tk.name : "",
+      status: typeof tk.status === "string" ? tk.status : "",
+    },
+  };
+}
+
+export default function DelegationsPage() {
+  const [rows, setRows] = React.useState<DelegationRow[]>([]);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState("");
+  const [stateFilter, setStateFilter] = React.useState("");
+  const [detail, setDetail] = React.useState<DelegationDetail | null>(null);
+  const [timeline, setTimeline] = React.useState<TimelineRow[]>([]);
+  const [busy, setBusy] = React.useState(false);
+  const [flagReason, setFlagReason] = React.useState("");
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const r = await http<{ delegations: unknown[] }>("/personal/delegations");
+      setRows(r.delegations.map(normalizeDelegation).filter((g): g is DelegationRow => g !== null));
+    } catch (e) {
+      const msg =
+        e instanceof ApiError ? `加载失败（HTTP ${e.status}）：${e.message}` : `加载失败：${(e as Error).message}`;
+      setError(msg);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const openDetail = async (id: number) => {
+    setBusy(true);
+    try {
+      const [d, tl] = await Promise.all([
+        http<DelegationDetail>(`/personal/delegations/${id}`),
+        http<{ timeline: TimelineRow[] }>(`/personal/delegations/${id}/timeline`),
+      ]);
+      setDetail(d);
+      setTimeline(Array.isArray(tl.timeline) ? tl.timeline : []);
+      setFlagReason("");
+    } catch (e) {
+      const msg =
+        e instanceof ApiError
+          ? `详情加载失败（HTTP ${e.status}）：${e.message}`
+          : `详情加载失败：${(e as Error).message}`;
+      toast.error(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const act = async (id: number, action: string, body?: Record<string, unknown>) => {
+    setBusy(true);
+    try {
+      await http(`/personal/delegations/${id}/${action}`, {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      });
+      toast.success("已执行");
+      await Promise.all([load(), openDetail(id)]);
+    } catch (e) {
+      const msg =
+        e instanceof ApiError ? `执行失败（HTTP ${e.status}）：${e.message}` : `执行失败：${(e as Error).message}`;
+      toast.error(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const filtered = rows.filter((g) => !stateFilter || g.state === stateFilter);
+  const firstLoad = loading && !error && rows.length === 0;
+  const state = detail?.delegation.state ?? "";
+
+  return (
+    <div className="p-4 md:p-6">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="font-semibold text-xl">委派与监控</h1>
+          <p className="text-muted-foreground text-sm">
+            委派的完整生命周期：在哪个阶段、卡在哪里、最终结论是什么。状态迁移由确定性代码触发， completed ≠
+            verified（复测未通过到不了 verified）。
+          </p>
+        </div>
+        <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
+          {loading ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
+          刷新
+        </Button>
+      </div>
+
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        {STATE_FILTERS.map((v) => (
+          <Button
+            key={v || "all"}
+            size="sm"
+            variant={stateFilter === v ? "default" : "outline"}
+            onClick={() => setStateFilter(v)}
+          >
+            {v === "" ? "全部" : (DELEG_STATE_META[v]?.label ?? v)}
+          </Button>
+        ))}
+      </div>
+
+      {firstLoad && (
+        <Card>
+          <CardContent className="flex items-center justify-center gap-2 py-12 text-muted-foreground text-sm">
+            <Loader2Icon className="animate-spin" />
+            加载中…
+          </CardContent>
+        </Card>
+      )}
+
+      {error && (
+        <Card className="border-destructive/40">
+          <CardContent className="flex flex-col items-center gap-3 py-12 text-center">
+            <div className="text-destructive text-sm">{error}</div>
+            <Button size="sm" variant="outline" onClick={() => void load()}>
+              重试
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {!firstLoad && !error && filtered.length === 0 && (
+        <Card>
+          <CardContent className="flex flex-col items-center gap-2 py-12 text-muted-foreground text-sm">
+            <GitBranchIcon className="size-6" />
+            没有符合条件的委派
+          </CardContent>
+        </Card>
+      )}
+
+      <div className="flex flex-col gap-2">
+        {filtered.map((g) => {
+          const meta = DELEG_STATE_META[g.state] ?? DELEG_STATE_META.created;
+          const hot = g.state === "blocked" || g.state === "failed";
+          return (
+            <Card
+              key={g.id}
+              className={cn("cursor-pointer", hot && "border-amber-500/50")}
+              onClick={() => void openDetail(g.id)}
+            >
+              <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate font-medium">{g.task.name || `任务 ${g.task_id ?? "?"}`}</span>
+                    <Badge className={hot ? "border-amber-500/60 bg-amber-500/15 text-amber-700" : meta.className}>
+                      {meta.label}
+                    </Badge>
+                  </div>
+                  <div className="text-muted-foreground text-xs">
+                    委派 #{g.id} · 载体任务状态：{g.task.status || "已收尾"} · 更新于{" "}
+                    {g.updated_at.slice(0, 19).replace("T", " ")}
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void openDetail(g.id);
+                  }}
+                >
+                  详情
+                </Button>
+              </CardContent>
+            </Card>
+          );
+        })}
+      </div>
+
+      <Dialog open={detail !== null} onOpenChange={(open) => !open && setDetail(null)}>
+        <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>
+              委派 #{detail?.delegation.id} ·{" "}
+              {detail?.delegation.task.name || `任务 ${detail?.delegation.task_id ?? "?"}`}
+            </DialogTitle>
+            <DialogDescription>
+              生命周期时间线 + 四路监控。人工干预走现有 engine 控制通道；取消按任务取消路径收尾。
+            </DialogDescription>
+          </DialogHeader>
+
+          {detail && (
+            <div className="flex flex-col gap-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || state !== "running"}
+                  onClick={() => detail.delegation.id && void act(detail.delegation.id, "pause")}
+                >
+                  暂停
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || state !== "blocked"}
+                  onClick={() => detail.delegation.id && void act(detail.delegation.id, "resume")}
+                >
+                  恢复
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || state === "reported" || state === "failed"}
+                  onClick={() => detail.delegation.id && void act(detail.delegation.id, "cancel")}
+                >
+                  取消
+                </Button>
+                <div className="flex items-center gap-1">
+                  <Input
+                    className="h-8 w-48 text-sm"
+                    placeholder="标记异常原因（必填）"
+                    value={flagReason}
+                    onChange={(e) => setFlagReason(e.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    disabled={busy || !flagReason.trim() || state === "reported" || state === "failed"}
+                    onClick={() => {
+                      if (detail.delegation.id) void act(detail.delegation.id, "flag", { reason: flagReason.trim() });
+                    }}
+                  >
+                    标记异常
+                  </Button>
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1 font-medium text-sm">生命周期时间线</div>
+                <div className="flex flex-col gap-1 rounded-md border p-2">
+                  {timeline.length === 0 && <div className="text-muted-foreground text-xs">（无记录）</div>}
+                  {timeline.map((t) => (
+                    <div
+                      key={`${t.at}-${t.kind}-${t.from ?? ""}-${t.to ?? t.state ?? ""}`}
+                      className="flex flex-wrap items-center gap-2 text-xs"
+                    >
+                      <span className="text-muted-foreground">{t.at.slice(0, 19).replace("T", " ")}</span>
+                      {t.kind === "state" ? (
+                        <span>
+                          状态：<span className="font-medium">{DELEG_STATE_META[t.state ?? ""]?.label ?? t.state}</span>
+                        </span>
+                      ) : (
+                        <span>
+                          {DELEG_STATE_META[t.from ?? ""]?.label ?? t.from} →{" "}
+                          <span className="font-medium">{DELEG_STATE_META[t.to ?? ""]?.label ?? t.to}</span>
+                          {t.reason ? <span className="text-muted-foreground">（{t.reason}）</span> : null}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid gap-3 md:grid-cols-2">
+                <div>
+                  <div className="mb-1 font-medium text-sm">发现进展（{detail.findings?.length ?? 0}）</div>
+                  <div className="flex flex-col gap-1 rounded-md border p-2">
+                    {(detail.findings ?? []).length === 0 && (
+                      <div className="text-muted-foreground text-xs">（无发现——与发现页同源同数）</div>
+                    )}
+                    {(detail.findings ?? []).map((f) => (
+                      <div key={f.id} className="truncate text-xs" title={f.summary}>
+                        [{f.severity || "?"}] {f.summary}（{f.status}）
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div className="mb-1 font-medium text-sm">复测结论（{detail.retests?.length ?? 0}）</div>
+                  <div className="flex flex-col gap-1 rounded-md border p-2">
+                    {(detail.retests ?? []).length === 0 && (
+                      <div className="text-muted-foreground text-xs">（无复测——verified 需 reproduced=true 证据）</div>
+                    )}
+                    {(detail.retests ?? []).map((t) => (
+                      <div key={t.id} className="truncate text-xs" title={t.summary}>
+                        发现#{t.finding_id} {t.status}
+                        {t.verdict ? ` · ${t.verdict}` : ""}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1 font-medium text-sm">事件流（{detail.events?.length ?? 0}）</div>
+                <div className="flex flex-col gap-1 rounded-md border p-2">
+                  {(detail.events ?? []).length === 0 && (
+                    <div className="text-muted-foreground text-xs">（无事件）</div>
+                  )}
+                  {(detail.events ?? []).slice(0, 20).map((e) => (
+                    <div key={e.id} className="flex items-center gap-2 text-xs">
+                      <span className="text-muted-foreground">{e.created_at.slice(0, 19).replace("T", " ")}</span>
+                      <span>{e.event_type}</span>
+                      {!e.handled && <Badge variant="outline">未处理</Badge>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

@@ -9,6 +9,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -465,4 +466,91 @@ func (d *DB) MarkEventHandled(id int64) error {
 	}
 	_, err := d.Exec(`UPDATE events SET handled=true WHERE id=$1`, id)
 	return err
+}
+
+// DeletePersonalProject 删除项目（objectives 级联删、delegations.project_id 置空——
+// 委派是事实记录不随项目蒸发）。项目不存在返回错误。
+func (d *DB) DeletePersonalProject(id int64) error {
+	if err := d.ensurePersonalSchema(); err != nil {
+		return err
+	}
+	res, err := d.Exec(`DELETE FROM personal_projects WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("项目不存在")
+	}
+	return nil
+}
+
+// ListAllPreferences 列全部偏好行（GET /api/personal/preferences 全量读面）。
+func (d *DB) ListAllPreferences() ([]*Preference, error) {
+	if err := d.ensurePersonalSchema(); err != nil {
+		return nil, err
+	}
+	rows, err := d.Query(`SELECT scope, scope_ref, pref_key, pref_value, updated_at
+		FROM preferences WHERE owner_id=0 ORDER BY scope, scope_ref, pref_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Preference{}
+	for rows.Next() {
+		var p Preference
+		if err := rows.Scan(&p.Scope, &p.ScopeRef, &p.PrefKey, &p.PrefValue, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &p)
+	}
+	return out, rows.Err()
+}
+
+// PersonalEventQuery 是事件读面的可选过滤（零值 = 不过滤）。
+type PersonalEventQuery struct {
+	ProjectID     int64
+	TaskID        int64
+	UnhandledOnly bool
+	Limit         int // ≤0 或 >200 归一 50
+}
+
+// ListPersonalEvents 按过滤条件读事件流（委派时间线 / 事件页 / 提醒共用一个读面）。
+func (d *DB) ListPersonalEvents(q PersonalEventQuery) ([]*PersonalEvent, error) {
+	if err := d.ensurePersonalSchema(); err != nil {
+		return nil, err
+	}
+	where := []string{"true"}
+	args := []any{}
+	if q.ProjectID > 0 {
+		args = append(args, q.ProjectID)
+		where = append(where, fmt.Sprintf("project_id=$%d", len(args)))
+	}
+	if q.TaskID > 0 {
+		args = append(args, q.TaskID)
+		where = append(where, fmt.Sprintf("task_id=$%d", len(args)))
+	}
+	if q.UnhandledOnly {
+		where = append(where, "NOT handled")
+	}
+	limit := q.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	args = append(args, limit)
+	rows, err := d.Query(`SELECT id, event_type, project_id, task_id, payload, handled, created_at
+		FROM events WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY created_at DESC, id DESC LIMIT `+fmt.Sprintf("$%d", len(args)), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*PersonalEvent{}
+	for rows.Next() {
+		var e PersonalEvent
+		if err := rows.Scan(&e.ID, &e.EventType, &e.ProjectID, &e.TaskID, &e.Payload, &e.Handled, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &e)
+	}
+	return out, rows.Err()
 }

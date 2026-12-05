@@ -19,6 +19,7 @@ package server
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -29,15 +30,48 @@ import (
 )
 
 // registerPersonalRoutes 注册 Personal Agent 项目/目标路由（requireAuth 之内）。
+// 端点对账（J-02 注册 8 条 + J-03 增 23 条 = 31 条；卡面骨架清单 29 条，差额 =
+// objectives/{id}/evaluate（J-02 的 met dry-run，前端先判定后写库用）与
+// delegations/approve-scope（扩范围审批记录面，验收「无审批通过记录不建委派」）。
 func (s *Server) registerPersonalRoutes(mux *http.ServeMux) {
+	// Profile / Preferences（J-03）
+	mux.HandleFunc("GET /api/personal/profile", s.personalGetProfile)
+	mux.HandleFunc("PUT /api/personal/profile", s.personalPutProfile)
+	mux.HandleFunc("GET /api/personal/preferences", s.personalListPreferences)
+	mux.HandleFunc("PUT /api/personal/preferences", s.personalPutPreference)
+	// Projects（J-02 + J-03 DELETE）
 	mux.HandleFunc("GET /api/personal/projects", s.personalListProjects)
 	mux.HandleFunc("POST /api/personal/projects", s.personalCreateProject)
 	mux.HandleFunc("GET /api/personal/projects/{id}", s.personalGetProject)
 	mux.HandleFunc("PATCH /api/personal/projects/{id}", s.personalUpdateProject)
+	mux.HandleFunc("DELETE /api/personal/projects/{id}", s.personalDeleteProject)
+	// Objectives（J-02 + J-03 GET/{id} 与 /verify 别名）
 	mux.HandleFunc("GET /api/personal/objectives", s.personalListObjectives)
 	mux.HandleFunc("POST /api/personal/objectives", s.personalCreateObjective)
+	mux.HandleFunc("GET /api/personal/objectives/{id}", s.personalGetObjective)
 	mux.HandleFunc("PATCH /api/personal/objectives/{id}", s.personalUpdateObjective)
+	mux.HandleFunc("POST /api/personal/objectives/{id}/verify", s.personalEvaluateObjective) // goal_met 判定 dry-run，与 /evaluate 同一实现
 	mux.HandleFunc("POST /api/personal/objectives/{id}/evaluate", s.personalEvaluateObjective)
+	// Delegations（J-03：生命周期 + 人工干预 + 时间线 + 审批记录面）
+	mux.HandleFunc("GET /api/personal/delegations", s.personalListDelegations)
+	mux.HandleFunc("POST /api/personal/delegations", s.personalCreateDelegation)
+	mux.HandleFunc("POST /api/personal/delegations/approve-scope", s.personalApproveDelegationScope)
+	mux.HandleFunc("GET /api/personal/delegations/{id}", s.personalGetDelegation)
+	mux.HandleFunc("PATCH /api/personal/delegations/{id}", s.personalPatchDelegation)
+	mux.HandleFunc("POST /api/personal/delegations/{id}/pause", s.personalPauseDelegation)
+	mux.HandleFunc("POST /api/personal/delegations/{id}/resume", s.personalResumeDelegation)
+	mux.HandleFunc("POST /api/personal/delegations/{id}/cancel", s.personalCancelDelegation)
+	mux.HandleFunc("POST /api/personal/delegations/{id}/flag", s.personalFlagDelegation)
+	mux.HandleFunc("GET /api/personal/delegations/{id}/timeline", s.personalDelegationTimeline)
+	// Events / Reminders（J-03 读面；J-04 在此之上加主动推送）
+	mux.HandleFunc("GET /api/personal/events", s.personalListEvents)
+	mux.HandleFunc("POST /api/personal/events/{id}/ack", s.personalAckEvent)
+	mux.HandleFunc("GET /api/personal/reminders", s.personalListReminders)
+	// Summaries（J-03 确定性摘要；J-05 在此口径上扩进度总结）
+	mux.HandleFunc("GET /api/personal/summaries", s.personalListSummaries)
+	mux.HandleFunc("GET /api/personal/summaries/{task_id}", s.personalGetSummary)
+	// Token（转调 llm_usage 既有聚合，与 /api/tokens/usage 同口径，不另造数）
+	mux.HandleFunc("GET /api/personal/token/summary", s.personalTokenSummary)
 }
 
 // personalProjectStats 是项目列表/详情的聚合位（进行中任务数 / 阻塞数 / 闲置天数）。
@@ -523,4 +557,845 @@ func (s *Server) personalEvaluateObjective(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, 200, evaluateObjectiveMet(pg, obj.ProjectID))
+}
+
+// ── J-03（0.15.221）：Profile / Preferences / DELETE project ─────────────────
+
+// personalProfileKey 是 Owner 档案在 settings 表里的键（单用户系统：档案是
+// 一份 JSON，不走用户表）。
+const personalProfileKey = "personal_profile"
+
+// personalGetProfile 处理 GET /api/personal/profile（settings 里的档案 JSON；
+// 未设置返回 initialized=false 的默认壳，不报错）。
+func (s *Server) personalGetProfile(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	raw, ok, err := pg.GetSetting(personalProfileKey)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		writeJSON(w, 200, map[string]any{"initialized": false, "display_name": "", "notes": ""})
+		return
+	}
+	var profile map[string]any
+	if err := json.Unmarshal([]byte(raw), &profile); err != nil {
+		writeErr(w, 500, "档案 JSON 损坏: "+err.Error())
+		return
+	}
+	profile["initialized"] = true
+	writeJSON(w, 200, profile)
+}
+
+// personalPutProfile 处理 PUT /api/personal/profile（display_name/notes 文本字段；
+// 凭据形状值一律拒绝——档案不是凭据存储，与偏好同一口径）。
+func (s *Server) personalPutProfile(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		DisplayName string `json:"display_name"`
+		Notes       string `json:"notes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	req.Notes = strings.TrimSpace(req.Notes)
+	if len(req.DisplayName) > 200 || len(req.Notes) > 2000 {
+		writeErr(w, 400, "字段超长（display_name≤200 / notes≤2000）")
+		return
+	}
+	for key, val := range map[string]string{"display_name": req.DisplayName, "notes": req.Notes} {
+		if hit := credentialHit(val); hit != "" {
+			err := fmt.Errorf("档案字段 %s 命中凭据特征（%s），拒绝写入", key, hit)
+			_, _ = pg.AppendAuditEvent(db.AuditEvent{
+				Actor: "owner", ToolName: "personal_profile", Action: "credential_rejected",
+				Reason: err.Error(), Source: "personal",
+				Payload: mustJSONValue(map[string]any{"field": key}),
+			})
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	blob, err := json.Marshal(map[string]any{"display_name": req.DisplayName, "notes": req.Notes})
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := pg.SetSetting(personalProfileKey, string(blob)); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// personalListPreferences 处理 GET /api/personal/preferences（全量偏好行）。
+func (s *Server) personalListPreferences(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	prefs, err := pg.ListAllPreferences()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"preferences": prefs})
+}
+
+// personalPutPreference 处理 PUT /api/personal/preferences（单键写，走
+// PersonalMemory.SetPreference：白名单 + 凭据拦截 + scope_ref 纪律全在那一层）。
+func (s *Server) personalPutPreference(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		Scope     string `json:"scope"`
+		ScopeRef  int64  `json:"scope_ref"`
+		PrefKey   string `json:"pref_key"`
+		PrefValue string `json:"pref_value"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	mem := NewPersonalMemory(pg)
+	if err := mem.SetPreference(MemoryScope(req.Scope), req.ScopeRef, req.PrefKey, req.PrefValue); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// personalDeleteProject 处理 DELETE /api/personal/projects/{id}（objectives 级联删、
+// delegations.project_id 置空——委派是事实记录，不随项目蒸发）。
+func (s *Server) personalDeleteProject(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "project id 非法")
+		return
+	}
+	if err := pg.DeletePersonalProject(id); err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// personalGetObjective 处理 GET /api/personal/objectives/{id}。
+func (s *Server) personalGetObjective(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "objective id 非法")
+		return
+	}
+	obj, err := pg.GetObjective(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if obj == nil {
+		writeErr(w, 404, "目标不存在")
+		return
+	}
+	writeJSON(w, 200, obj)
+}
+
+// ── J-03：委派生命周期 ───────────────────────────────────────────────────────
+
+// delegationTaskBrief 是委派关联任务的只读快照（列表/详情共用）。
+type delegationTaskBrief struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
+// delegationTaskBrief 读委派任务的活行快照（任务删除后零值 + ok=false）。
+func delegationTaskSnapshot(pg *db.DB, taskID int64) (delegationTaskBrief, bool) {
+	var b delegationTaskBrief
+	if taskID <= 0 {
+		return b, false
+	}
+	err := pg.QueryRow(`SELECT id, COALESCE(name,''), status FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
+		taskID).Scan(&b.ID, &b.Name, &b.Status)
+	return b, err == nil
+}
+
+// personalDelegationRow 是委派列表/详情的输出行。
+type personalDelegationRow struct {
+	*db.Delegation
+	Task        delegationTaskBrief `json:"task"`
+	BlockReason string              `json:"block_reason,omitempty"`
+}
+
+// personalListDelegations 处理 GET /api/personal/delegations?project_id=&state=。
+func (s *Server) personalListDelegations(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	q := r.URL.Query()
+	projID, _ := strconv.ParseInt(strings.TrimSpace(q.Get("project_id")), 10, 64)
+	list, err := pg.ListDelegations(projID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	state := strings.TrimSpace(q.Get("state"))
+	rows := make([]personalDelegationRow, 0, len(list))
+	for _, g := range list {
+		if state != "" && g.State != state {
+			continue
+		}
+		row := personalDelegationRow{Delegation: g}
+		if g.TaskID != nil {
+			if b, ok := delegationTaskSnapshot(pg, *g.TaskID); ok {
+				row.Task = b
+			}
+		}
+		rows = append(rows, row)
+	}
+	writeJSON(w, 200, map[string]any{"delegations": rows})
+}
+
+// personalCreateDelegation 处理 POST /api/personal/delegations。
+// 校验链：项目存在 → 任务存在 → 同任务无存活委派（一对一）→ 扩范围审批门
+// （项目锚了 company 而任务 scope 里有锚外公司 = 扩大范围；无审批通过记录
+// （delegation_scope_approved 审计行）时不建委派，403）。
+func (s *Server) personalCreateDelegation(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		ProjectID int64           `json:"project_id"`
+		TaskID    int64           `json:"task_id"`
+		Payload   json.RawMessage `json:"payload"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	if req.ProjectID <= 0 || req.TaskID <= 0 {
+		writeErr(w, 400, "project_id 与 task_id 必填")
+		return
+	}
+	proj, err := pg.GetPersonalProject(req.ProjectID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if proj == nil {
+		writeErr(w, 404, "项目不存在")
+		return
+	}
+	if !delegationTaskExists(pg, req.TaskID) {
+		writeErr(w, 404, "任务不存在或已删除")
+		return
+	}
+	// 一任务一存活委派（failed/reported 之后的重新委派是新事实，允许）。
+	for _, g := range listAllDelegations(pg) {
+		if g.TaskID != nil && *g.TaskID == req.TaskID && g.State != "failed" && g.State != "reported" {
+			writeErr(w, 409, fmt.Sprintf("任务已有存活委派（id=%d state=%s）——先了结再重新委派", g.ID, g.State))
+			return
+		}
+	}
+	// 扩范围审批门：项目锚了公司而任务的公司 scope 超出锚 = 扩大范围。
+	if proj.CompanyID != nil {
+		expanded, extras, err := delegationScopeExpanded(pg, req.TaskID, *proj.CompanyID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if expanded {
+			// 审批记录读面：audit_events.payload 是 TEXT（审计链字节级可复算纪律，
+			// 不能 JSONB 落库），查询侧显式 cast。读失败按「无审批记录」处理
+			//（fail-closed——卡面验收口径：无审批通过记录时不建委派）。
+			var approved int
+			err := pg.QueryRow(`SELECT count(*) FROM audit_events
+				WHERE action='delegation_scope_approved' AND source='personal'
+				AND (payload::jsonb)->>'project_id'=$1 AND (payload::jsonb)->>'task_id'=$2`,
+				strconv.FormatInt(req.ProjectID, 10), strconv.FormatInt(req.TaskID, 10)).Scan(&approved)
+			if err != nil || approved == 0 {
+				writeErr(w, 403, fmt.Sprintf("委派扩大了项目授权范围（锚外公司: %v）——先经审批记录（POST /api/personal/delegations/approve-scope）再建委派", extras))
+				return
+			}
+		}
+	}
+	id, err := pg.CreateDelegation(&req.ProjectID, &req.TaskID, req.Payload)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if _, err := pg.RecordPersonalEvent("delegation_created", &req.ProjectID, &req.TaskID,
+		mustJSONValue(map[string]any{"delegation_id": id})); err != nil {
+		log.Printf("[personal] 委派创建事件落库失败: %v", err)
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+// listAllDelegationsFiltered 列委派（projID≤0 = 全部项目；错误按空表处理——
+// 列表是展示位，读失败时让上层以空集呈现但详情端点会 fail-closed）。
+func listAllDelegationsFiltered(pg *db.DB, projID int64) []*db.Delegation {
+	list, err := pg.ListDelegations(projID)
+	if err != nil {
+		log.Printf("[personal] 委派列表读取失败: %v", err)
+		return nil
+	}
+	return list
+}
+
+// listAllDelegations 是 ListDelegations(0) 的语义化别名（全部项目）。
+func listAllDelegations(pg *db.DB) []*db.Delegation {
+	return listAllDelegationsFiltered(pg, 0)
+}
+
+// delegationScopeExpanded 报告任务的公司 scope 是否超出项目锚（锚外公司列表）。
+// 任务没绑任何公司 = 无法比较 = 不算扩大（任务自身的授权面在任务创建路径把关）。
+func delegationScopeExpanded(pg *db.DB, taskID, anchorCompany int64) (bool, []int64, error) {
+	rows, err := pg.Query(`SELECT DISTINCT company_id FROM task_scope WHERE task_id=$1 AND kind='company'`, taskID)
+	if err != nil {
+		return false, nil, err
+	}
+	defer rows.Close()
+	extras := []int64{}
+	for rows.Next() {
+		var cid int64
+		if err := rows.Scan(&cid); err != nil {
+			return false, nil, err
+		}
+		if cid != anchorCompany {
+			extras = append(extras, cid)
+		}
+	}
+	return len(extras) > 0, extras, rows.Err()
+}
+
+// personalApproveDelegationScope 处理 POST /api/personal/delegations/approve-scope
+// （扩范围审批记录面：人工确认一次「任务 scope 超出项目锚」的事实，落审计链；
+// POST delegations 的审批门读的就是这条记录——无记录不放行）。
+func (s *Server) personalApproveDelegationScope(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		ProjectID int64  `json:"project_id"`
+		TaskID    int64  `json:"task_id"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	if req.ProjectID <= 0 || req.TaskID <= 0 {
+		writeErr(w, 400, "project_id 与 task_id 必填")
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		writeErr(w, 400, "reason 必填（扩范围审批必须可追溯）")
+		return
+	}
+	proj, err := pg.GetPersonalProject(req.ProjectID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if proj == nil {
+		writeErr(w, 404, "项目不存在")
+		return
+	}
+	if !delegationTaskExists(pg, req.TaskID) {
+		writeErr(w, 404, "任务不存在或已删除")
+		return
+	}
+	if _, err := pg.AppendAuditEvent(db.AuditEvent{
+		Actor:    "owner",
+		ToolName: "personal_delegation",
+		Action:   "delegation_scope_approved",
+		Reason:   strings.TrimSpace(req.Reason),
+		Source:   "personal",
+		Payload: mustJSONValue(map[string]any{
+			"project_id": strconv.FormatInt(req.ProjectID, 10),
+			"task_id":    strconv.FormatInt(req.TaskID, 10),
+		}),
+	}); err != nil {
+		writeErr(w, 500, "审批记录落链失败: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// personalGetDelegation 处理 GET /api/personal/delegations/{id}：先做 engine 镜像
+// （确定性读时同步），再聚合四路监控——engine 状态 / finding 进展 / 复测结论 / 事件。
+func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "delegation id 非法")
+		return
+	}
+	g, err := pg.GetDelegation(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if g == nil {
+		writeErr(w, 404, "委派不存在")
+		return
+	}
+	SyncDelegationFromTask(pg, g)
+	if g2, err := pg.GetDelegation(id); err == nil && g2 != nil {
+		g = g2 // 镜像后取新行
+	}
+	row := personalDelegationRow{Delegation: g}
+	if g.TaskID != nil {
+		if b, ok := delegationTaskSnapshot(pg, *g.TaskID); ok {
+			row.Task = b
+		}
+	}
+	out := map[string]any{"delegation": row}
+	if g.TaskID != nil {
+		taskID := *g.TaskID
+		// ② finding 进展。
+		type findingRow struct {
+			ID       int64  `json:"id"`
+			Summary  string `json:"summary"`
+			Severity string `json:"severity"`
+			Status   string `json:"status"`
+		}
+		frows := []findingRow{}
+		fk, err := pg.Query(`SELECT id, COALESCE(summary,''), COALESCE(severity,''), COALESCE(status,'')
+			FROM findings WHERE task_id=$1 ORDER BY id DESC LIMIT 20`, taskID)
+		if err == nil {
+			for fk.Next() {
+				var f findingRow
+				if err := fk.Scan(&f.ID, &f.Summary, &f.Severity, &f.Status); err == nil {
+					frows = append(frows, f)
+				}
+			}
+			fk.Close()
+		}
+		out["findings"] = frows
+		// ③ 复测结论（reproduced 三态口径，verified 门的同一数据源）。
+		type retestRow struct {
+			ID         int64   `json:"id"`
+			FindingID  int64   `json:"finding_id"`
+			Status     string  `json:"status"`
+			Verdict    string  `json:"verdict"`
+			Summary    string  `json:"summary"`
+			Reproduced *bool   `json:"reproduced"`
+			FinishedAt *string `json:"finished_at"`
+		}
+		rrows := []retestRow{}
+		rk, err := pg.Query(`SELECT fr.id, fr.finding_id, fr.status, COALESCE(fr.verdict,''), COALESCE(fr.summary,''),
+			fr.reproduced, fr.finished_at
+			FROM finding_retests fr JOIN findings f ON f.id=fr.finding_id
+			WHERE f.task_id=$1 ORDER BY fr.id DESC LIMIT 20`, taskID)
+		if err == nil {
+			for rk.Next() {
+				var t retestRow
+				var fin sql.NullTime
+				if err := rk.Scan(&t.ID, &t.FindingID, &t.Status, &t.Verdict, &t.Summary, &t.Reproduced, &fin); err == nil {
+					if fin.Valid {
+						s := fin.Time.UTC().Format(time.RFC3339)
+						t.FinishedAt = &s
+					}
+					rrows = append(rrows, t)
+				}
+			}
+			rk.Close()
+		}
+		out["retests"] = rrows
+		// ④ 事件流（委派时间线同源，含未处理位）。
+		events, err := pg.ListPersonalEvents(db.PersonalEventQuery{TaskID: taskID, Limit: 100})
+		if err == nil {
+			out["events"] = events
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+// personalPatchDelegation 处理 PATCH /api/personal/delegations/{id}
+// （{state, reason} → TransitionDelegation——迁移表外 400 且库中状态不变）。
+func (s *Server) personalPatchDelegation(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "delegation id 非法")
+		return
+	}
+	var req struct {
+		State  string `json:"state"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	if err := TransitionDelegation(pg, id, strings.TrimSpace(req.State), strings.TrimSpace(req.Reason)); err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		if DelegationStateValid(strings.TrimSpace(req.State)) {
+			// 状态合法但迁移被拒（不在迁移表/证据门未过）→ 409 语义。
+			writeErr(w, 409, err.Error())
+			return
+		}
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// delegationEngineAction 是 pause/resume/cancel 三个干预端点的公共骨架：
+// 找到委派 → 找到活任务 → engine 控制走现有通道（applyTaskControl / StopTask，
+// 不另造取消/暂停逻辑）→ 委派状态按迁移表走确定性一步。
+func (s *Server) delegationEngineAction(w http.ResponseWriter, r *http.Request, action string) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "delegation id 非法")
+		return
+	}
+	g, err := pg.GetDelegation(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if g == nil {
+		writeErr(w, 404, "委派不存在")
+		return
+	}
+	if g.TaskID == nil {
+		writeErr(w, 409, "委派没有关联任务，无 engine 动作可做")
+		return
+	}
+	t, live := s.m.Task(strconv.FormatInt(*g.TaskID, 10))
+	switch action {
+	case "pause":
+		if !live {
+			writeErr(w, 409, "任务不在运行缓存（未启动或已收尾），无需暂停")
+			return
+		}
+		if _, err := s.applyTaskControl(t, "pause"); err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+		if err := TransitionDelegation(pg, id, "blocked", "人工暂停（engine 暂停通道）"); err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+	case "resume":
+		if !live {
+			writeErr(w, 409, "任务不在运行缓存（未启动或已收尾），无需恢复")
+			return
+		}
+		if _, err := s.applyTaskControl(t, "resume"); err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+		if err := TransitionDelegation(pg, id, "running", "人工恢复（engine 恢复通道）"); err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+	case "cancel":
+		// 取消走现有任务取消路径（engine StopTask——与控制中心人工中止同一通道）。
+		if live && s.engine != nil {
+			s.engine.StopTask(t.ID)
+		}
+		reason := "人工取消"
+		if g.State == "failed" || g.State == "reported" {
+			writeErr(w, 409, "终态委派不可取消")
+			return
+		}
+		if err := TransitionDelegation(pg, id, "failed", reason); err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "action": action})
+}
+
+func (s *Server) personalPauseDelegation(w http.ResponseWriter, r *http.Request) {
+	s.delegationEngineAction(w, r, "pause")
+}
+
+func (s *Server) personalResumeDelegation(w http.ResponseWriter, r *http.Request) {
+	s.delegationEngineAction(w, r, "resume")
+}
+
+func (s *Server) personalCancelDelegation(w http.ResponseWriter, r *http.Request) {
+	s.delegationEngineAction(w, r, "cancel")
+}
+
+// personalFlagDelegation 处理 POST /api/personal/delegations/{id}/flag（标记异常：
+// 任意非终态 → failed，原因必填）。
+func (s *Server) personalFlagDelegation(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "delegation id 非法")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		writeErr(w, 400, "标记异常原因必填")
+		return
+	}
+	if err := TransitionDelegation(pg, id, "failed", strings.TrimSpace(req.Reason)); err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		writeErr(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// personalDelegationTimeline 处理 GET /api/personal/delegations/{id}/timeline
+// （创建 → 迁移事件 → 当前状态，全确定性事实）。
+func (s *Server) personalDelegationTimeline(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "delegation id 非法")
+		return
+	}
+	g, err := pg.GetDelegation(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if g == nil {
+		writeErr(w, 404, "委派不存在")
+		return
+	}
+	rows, err := DelegationTimeline(pg, g)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"timeline": rows})
+}
+
+// ── J-03：事件 / 提醒 / 摘要 / Token ────────────────────────────────────────
+
+// personalListEvents 处理 GET /api/personal/events?project_id=&task_id=&unhandled=。
+func (s *Server) personalListEvents(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	q := r.URL.Query()
+	query := db.PersonalEventQuery{
+		ProjectID:     parseQueryInt(q.Get("project_id")),
+		TaskID:        parseQueryInt(q.Get("task_id")),
+		UnhandledOnly: q.Get("unhandled") == "1" || q.Get("unhandled") == "true",
+	}
+	events, err := pg.ListPersonalEvents(query)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"events": events})
+}
+
+// parseQueryInt 是 query int 的宽容解析（空/非法 = 0 = 不过滤）。
+func parseQueryInt(raw string) int64 {
+	n, _ := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	return n
+}
+
+// personalAckEvent 处理 POST /api/personal/events/{id}/ack（未处理 → handled；
+// 不存在 404）。
+func (s *Server) personalAckEvent(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "event id 非法")
+		return
+	}
+	var exists int
+	if err := pg.QueryRow(`SELECT 1 FROM events WHERE id=$1`, id).Scan(&exists); err != nil {
+		writeErr(w, 404, "事件不存在")
+		return
+	}
+	if err := pg.MarkEventHandled(id); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// personalListReminders 处理 GET /api/personal/reminders：未处理事件的提醒视图
+// （确定性派生，J-04 在此之上加主动推送通道；不搞常驻 LLM 轮询）。
+func (s *Server) personalListReminders(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	events, err := pg.ListPersonalEvents(db.PersonalEventQuery{UnhandledOnly: true, Limit: 100})
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	type reminder struct {
+		EventID   int64           `json:"event_id"`
+		EventType string          `json:"event_type"`
+		ProjectID *int64          `json:"project_id"`
+		TaskID    *int64          `json:"task_id"`
+		Payload   json.RawMessage `json:"payload"`
+		Age       string          `json:"age"`
+	}
+	out := make([]reminder, 0, len(events))
+	for _, e := range events {
+		out = append(out, reminder{
+			EventID: e.ID, EventType: e.EventType, ProjectID: e.ProjectID, TaskID: e.TaskID,
+			Payload: e.Payload,
+			Age:     time.Since(e.CreatedAt).Truncate(time.Second).String(),
+		})
+	}
+	writeJSON(w, 200, map[string]any{"reminders": out})
+}
+
+// personalTaskSummaryRow 是进度摘要的一行（J-05 在此口径上扩总结面）。
+type personalTaskSummaryRow struct {
+	TaskID      int64   `json:"task_id"`
+	TaskName    string  `json:"task_name"`
+	TaskStatus  string  `json:"task_status"`
+	GoalsMet    int64   `json:"goals_met"`
+	GoalsTotal  int64   `json:"goals_total"`
+	Findings    int64   `json:"findings"`
+	Confirmed   int64   `json:"confirmed"`
+	RetestsPass int64   `json:"retests_pass"`
+	DelegState  *string `json:"delegation_state,omitempty"`
+}
+
+// personalSummaryRow 按 taskID 聚一行确定性摘要（goals/findings/复测同源同谓词）。
+func personalSummaryRow(pg *db.DB, taskID int64) (personalTaskSummaryRow, bool) {
+	row := personalTaskSummaryRow{TaskID: taskID}
+	err := pg.QueryRow(`SELECT COALESCE(name,''), status FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
+		taskID).Scan(&row.TaskName, &row.TaskStatus)
+	if err != nil {
+		return row, false
+	}
+	_ = pg.QueryRow(`
+SELECT COUNT(*) FILTER (WHERE n.kind='goal'),
+       COUNT(*) FILTER (WHERE n.kind='goal' AND n.state='met')
+FROM tasks t JOIN exploration_nodes n ON n.exploration_id=t.exploration_id
+WHERE t.id=$1`, taskID).Scan(&row.GoalsTotal, &row.GoalsMet)
+	_ = pg.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE status='confirmed')
+	FROM findings WHERE task_id=$1`, taskID).Scan(&row.Findings, &row.Confirmed)
+	_ = pg.QueryRow(`SELECT COUNT(*) FROM finding_retests fr JOIN findings f ON f.id=fr.finding_id
+	WHERE f.task_id=$1 AND fr.reproduced IS TRUE`, taskID).Scan(&row.RetestsPass)
+	return row, true
+}
+
+// personalListSummaries 处理 GET /api/personal/summaries?project_id=（按项目委派链
+// 出每任务摘要；不带 project_id 时出全部存活委派的任务）。
+func (s *Server) personalListSummaries(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	projID := parseQueryInt(r.URL.Query().Get("project_id"))
+	rows := []personalTaskSummaryRow{}
+	seen := map[int64]bool{}
+	for _, g := range listAllDelegationsFiltered(pg, projID) {
+		if g.TaskID == nil || seen[*g.TaskID] {
+			continue
+		}
+		seen[*g.TaskID] = true
+		if row, ok := personalSummaryRow(pg, *g.TaskID); ok {
+			st := g.State
+			row.DelegState = &st
+			rows = append(rows, row)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"summaries": rows})
+}
+
+// personalGetSummary 处理 GET /api/personal/summaries/{task_id}。
+func (s *Server) personalGetSummary(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, ok := pathInt(r, "task_id")
+	if !ok || taskID <= 0 {
+		writeErr(w, 400, "task id 非法")
+		return
+	}
+	row, ok := personalSummaryRow(pg, taskID)
+	if !ok {
+		writeErr(w, 404, "任务不存在或已删除")
+		return
+	}
+	writeJSON(w, 200, row)
+}
+
+// personalTokenSummary 处理 GET /api/personal/token/summary：转调 llm_usage 的既有
+// 聚合（UsageByProfile/UsageDaily——与 /api/tokens/usage 同口径，J-06 页面不另造数）。
+func (s *Server) personalTokenSummary(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	byProfile, err := pg.UsageByProfile()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	daily, err := pg.UsageDaily(30)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"by_profile": byProfile, "daily": daily})
 }
