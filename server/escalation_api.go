@@ -96,6 +96,13 @@ func (s *Server) taskEscalationDecide(w http.ResponseWriter, r *http.Request) {
 		if a.Goal == "" {
 			a.Goal = p.Goal
 		}
+		// H-12（0.15.209）：交接前强制 pre_promote 快照——「无快照不交接」
+		//（压缩与交接是不可逆操作，必须先有回退点）。存失败提议保持 pending，
+		// 人工看到原因后可再批/驳回；p.SessionID=0 表示无来源会话，放行。
+		if err := s.savePrePromoteSnapshot(p.SessionID); err != nil {
+			writeErr(w, 400, "交接前快照失败（提议保持待审）: "+err.Error())
+			return
+		}
 		t, err := s.spawnTaskCore(r.Context(), a)
 		if err != nil {
 			// 建任务失败 → 提议保持 pending（人工看到原因后可再批/驳回）。

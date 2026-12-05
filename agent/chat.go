@@ -343,7 +343,20 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// H-07（0.15.203）：noa 未启用时换上并行块摘要 Compactor——压缩策略仍是
 	// norma compaction（阈值/尾部保留/续跑前导不变），只把「一次全量摘要」换成
 	// 「轮次块并行摘要+确定性合并（三样 verbatim 保留）」。meter 回调预留 G-08。
-	enableParallelCompact(&opts, c.prov, nil)
+	// H-12（0.15.209）：压缩前强制 pre_compact 快照——快照存失败时
+	// snapshotCompactor 返回原 msgs 拒绝本轮压缩（「无快照不压缩」，卡面验收 1）；
+	// db 未接（memoryDB nil）时不挂回调，压缩语义与既有一致。
+	var preCompactSave func([]llm.Message) error
+	if c.memoryDB != nil && sessionID != "" {
+		unlockNames := def.Unlock.List()
+		preCompactSave = func(msgs []llm.Message) error {
+			_, err := SaveMessagesSnapshot(c.memoryDB, sessionID,
+				"pre-compact-"+time.Now().UTC().Format("20060102-150405"),
+				"pre_compact", "system", msgs, unlockNames)
+			return err
+		}
+	}
+	enableParallelCompactSnap(&opts, c.prov, nil, preCompactSave)
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close()
@@ -361,5 +374,27 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 			emit(r)
 		}
 	})
+	// H-12（0.15.209）：每轮结束 auto 快照（自动检查点；每会话至多保留 20 个，
+	// 超量删最旧）。db 未接静默跳过；快照失败只留痕不拦对话主路径。
+	c.saveAutoSnapshot(sessionID, s.Messages(), def.Unlock)
 	return text, err
+}
+
+// saveAutoSnapshot 写本轮自动快照（H-12）。快照只增不改；失败不影响对话。
+func (c *ChatAgent) saveAutoSnapshot(sessionID string, msgs []llm.Message, unlock *actool.UnlockSet) {
+	if c.memoryDB == nil || sessionID == "" || len(msgs) == 0 {
+		return
+	}
+	var names []string
+	if unlock != nil {
+		names = unlock.List()
+	}
+	id, err := SaveMessagesSnapshot(c.memoryDB, sessionID,
+		"auto-"+time.Now().UTC().Format("20060102-150405"),
+		"auto", "system", msgs, names)
+	if err != nil {
+		log.Printf("[snapshot] auto 快照失败（会话 %s）: %v", sessionID, err)
+		return
+	}
+	log.Printf("[snapshot] auto 快照 #%d（会话 %s，%d 条消息）", id, sessionID, len(msgs))
 }

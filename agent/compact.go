@@ -37,6 +37,7 @@ import (
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -296,10 +297,56 @@ func ParallelSummarizer(prov llm.Provider, meter func(CompactReport)) compaction
 // 成功时 opts.Compactor 已被 noa 占用、opts.Compaction 已清空——本函数不动）。
 // opts.Compaction 同时清空：agentcore 对 Compactor/Compaction 并存会告警。
 func enableParallelCompact(opts *agentcore.Options, prov llm.Provider, meter func(CompactReport)) {
+	enableParallelCompactSnap(opts, prov, meter, nil)
+}
+
+// enableParallelCompactSnap 是 enableParallelCompact 的 H-12（0.15.209）扩展：
+// savePreCompact 非 nil 时包一层 snapshotCompactor——压缩实际发生（输出比输入
+// 条数少）时先把压缩前原始 msgs 存 pre_compact 快照；**存失败即拒绝本轮压缩**
+//（返回原 msgs / 不压缩——「无快照不压缩」强制语义，卡面验收 1）。
+func enableParallelCompactSnap(opts *agentcore.Options, prov llm.Provider, meter func(CompactReport), savePreCompact func([]llm.Message) error) {
 	if opts == nil || opts.Compaction == nil || prov == nil || opts.Compactor != nil {
 		return
 	}
 	cfg := *opts.Compaction
-	opts.Compactor = compaction.New(cfg, ParallelSummarizer(prov, meter))
+	inner := compaction.New(cfg, ParallelSummarizer(prov, meter))
 	opts.Compaction = nil
+	if savePreCompact == nil {
+		opts.Compactor = inner
+		return
+	}
+	opts.Compactor = &snapshotCompactor{inner: inner, save: savePreCompact}
 }
+
+// snapshotCompactor 包装 norma Compactor：压缩实际发生时先存压缩前原始历史。
+// Pre 每请求都会被 harness 调用（harness/query.go:416）；「发生了压缩」的判定
+// 用输出条数 < 输入条数（norma 压缩只做裁剪/合并，条数只会变少）。inner 用
+// harness.Compactor 接口——测试可注入受控替身。
+type snapshotCompactor struct {
+	inner harness.Compactor
+	save  func([]llm.Message) error
+}
+
+func (w *snapshotCompactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens int) []llm.Message {
+	out := w.inner.Pre(ctx, msgs, lastInputTokens)
+	if w.save != nil && len(out) < len(msgs) {
+		if err := w.save(msgs); err != nil {
+			log.Printf("[snapshot] pre_compact 快照失败，拒绝本轮压缩（无快照不压缩）: %v", err)
+			return msgs
+		}
+	}
+	return out
+}
+
+func (w *snapshotCompactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Message, bool) {
+	out, ok := w.inner.Reactive(ctx, msgs)
+	if ok && w.save != nil {
+		if err := w.save(msgs); err != nil {
+			log.Printf("[snapshot] pre_compact 快照失败，拒绝本轮反应式压缩: %v", err)
+			return msgs, false
+		}
+	}
+	return out, ok
+}
+
+func (w *snapshotCompactor) IsOverflow(err error) bool { return w.inner.IsOverflow(err) }
