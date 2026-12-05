@@ -1100,6 +1100,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerDiagnosticsRoutes(mux)      // 0.15.43：脱敏诊断包（GET diagnostics/bundle）
 	s.registerExecutionProfileRoutes(mux) // 0.15.17：执行档位（GET/PATCH execution-profile）
 	s.registerVetoExportRoutes(mux)       // 0.15.32：Veto 导出（GET veto-export）
+	s.registerVetoRoutes(mux)             // 0.15.216：Veto 评估面（eval/runs/release-gate）
 	s.registerPeakSearchRoutes(mux)       // 0.15.38：尖峰探索（人工专属蒸馏面）
 	s.registerSelfEvolveRoutes(mux)       // 0.15.41：自进化（RSI）可见面（只读）
 

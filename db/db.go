@@ -434,6 +434,16 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureStrategySnapshotSchema(); err != nil {
 			return fmt.Errorf("apply strategy snapshot schema: %w", err)
 		}
+		// skills/kb 记账与草稿（I-03，0.15.213）+ Veto 评估台账（I-06，0.15.216）
+		// 的 DDL：与上面同一理由接进启动流程——受限运行角色建不了表，懒执行会在
+		// 生产运行期才报 permission denied（db.go v0.9.16 经验权重同款事故形态）。
+		// kb_ledger 外键引用 strategies ⇒ 排在 EnsureStrategySchema 之后。
+		if err := schemaDB.EnsureKBSchema(); err != nil {
+			return fmt.Errorf("apply kb schema: %w", err)
+		}
+		if err := schemaDB.EnsureVetoSchema(); err != nil {
+			return fmt.Errorf("apply veto schema: %w", err)
+		}
 		// 职责分离链的 DDL：裁决留痕、待对抗复核队列、工具熔断状态。
 		//
 		// 为什么必须在这里接：不接 ⇒ 库里没有这三张表 ⇒ 闸门写裁决时运行期才报

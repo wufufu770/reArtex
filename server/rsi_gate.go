@@ -144,7 +144,9 @@ const (
 	rsiGateSourceManual      = "manual"
 
 	rsiVetoDefaultURL = "http://127.0.0.1:8001"
-	rsiVetoDefaultTTL = 10 * time.Second
+	// 15s：I-06（0.15.216）卡面口径（与 Plan 1 的 Tier B adjudicator 同档）。
+	// 此前 0.15.165 落的 10s 随本卡一并上调对齐（两客户端同指一个 Veto 服务）。
+	rsiVetoDefaultTTL = 15 * time.Second
 	rsiVetoTokenEnv   = "ARTEX_VETO_TOKEN_FILE" // Bearer token secret 文件（绝不内联进代码/日志）
 	rsiVetoBaseURLEnv = "ARTEX_VETO_BASE_URL"
 )
