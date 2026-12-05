@@ -1,3 +1,9 @@
+## 0.15.226 — fix(J-回归追补)：healthcheck 测试夹具对跨测试遗留 llm 熔断状态免疫——共享派生库上的第二次批末回归实录（0.15.226）
+
+- 0.15.225 修复后的 8 包全量回归重跑（/tmp/j-batch-regression2.log）不再 panic，但 server 包仍挂一例：TestHealthProbesAllOK「探针 llm 应 ok，实际 fail：轮询链成员全部熔断（2/2）」。定性：server 包测试共用一个派生 PG 库，**先跑的测试把 llm_health 行打熔断**（llmpool 开机恢复机制 LoadLLMHealth→Restore，1/5/30min 退避梯子的第一档 1 分钟），health 用例开机即恢复热熔断窗口、probeLLM 只读进程内 Registry 判「全链熔断」→ fail。**产品行为本身是诚实的**（全链熔断确实是故障态，探针如实上报），是测试自身不密闭——probeLLM 不打真实调用，失败纯来自跨测试遗留状态。
+- 修复（server/healthcheck_test.go 一处，测试域）：newHealthTest 夹具在 boot 后 `s.llmHealth.ResetAll()`（llmpool v5.3 G-G 已有的「立即恢复」原语，只清进程内 map 不走 forget 回调）——让「四探针全过」用例只测探针自身逻辑，对任何先跑测试留下的熔断状态免疫。不改产品代码，不动 llmpool。
+- 复跑 TestHealthProbes 全部 4 例 PASS。教训登记：共享派生库上的「全过」类断言（探针全 ok/计数为零）必须对先行用例的持久化副作用（llm_health、health_status 等）做夹具级清场——与 J 批 CreateTask 不写 name、token_budgets 惰性 DDL 同族的测试密闭性课题。
+
 ## 0.15.225 — fix(J-01)：NewEngine(nil) 轻量构造的 ownerContext 惰性判空——批末回归抓到的装配期段错误（0.15.225）
 
 - J 批末 8 包全量回归（TestPauseCancelsWithNamedCause）实证：J-01 的 ownerContextProvider 在**装配期**就解引用 `e.m.pg`（`NewPersonalMemory(e.m.pg)` 写在闭包外）——`NewEngine(nil)` 的轻量构造路径（cancelcause 类测试用它拿一个无 Manager 的裸 Engine 验证取消语义）没有 Manager，装配即段错误，整个 server 测试进程被带走（panic 后同包后续测试未执行）。strategyContextProvider（G 阶段同位代码）的判空写在闭包内惰性做，本修复对齐同一纪律：`e==nil || e.m==nil || e.m.pg==nil` 全部移进闭包，mem 在判空后构造。

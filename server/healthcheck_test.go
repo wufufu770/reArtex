@@ -13,6 +13,10 @@ import (
 func newHealthTest(t *testing.T) (*Server, *db.DB) {
 	t.Helper()
 	s, pg := taskHallTestServer(t)
+	// 共享 PG 库上，先跑的测试可能把 llm_health 行打熔断（boot 时恢复 1/5/30min
+	// 冷却窗口，llm 探针会踩进窗口全链熔断）——夹具清掉进程内熔断状态，让
+	// 「四探针全过」用例只测探针自身逻辑，不背跨测试遗留状态（J 批回归实录）。
+	s.llmHealth.ResetAll()
 	if err := pg.EnsureHealthSchema(); err != nil {
 		t.Fatalf("health schema: %v", err)
 	}
