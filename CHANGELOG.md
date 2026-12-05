@@ -5,6 +5,17 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.195] - 2026-12-05
+
+### feat(G-10)：三通道 LLM 轮换——配置校验 + 通道级归因/命中率视图 + 熔断观测留痕（llmpool 本体零改动）
+
+- **现状核对**：轮换与熔断全部已在仓且在跑——llmpool 有序成员链 + 同 Rank rotateGroups 轮换、shouldFailover 失败分类（取消/超时/400 不切，401/429/5xx 切）、Registry 进程级共享 + llm_profile_health 持久化（[1m,5m,30m] 冷却阶梯、软阈值 3）、用量经 llmrec.Wrap 写 llm_usage（profile_name 归因）。G-10 按卡面「落配置与观测，不重写 llmpool」执行：llmpool/ 目录零改动。
+- **server/llm_channels.go（新建）**：ValidateLLMChannels——池成员校验（is_default|非 pool_exclude 同 PoolProfiles 入链口径；缺 API Key 报 issue、可用通道 <2 报「无法故障转移」）、单价校验（缺价 HasPrice=false、成本记 0、进 issues——prices_missing 语义）、熔断中窗口告警；ChannelHealth 通道摘要 = 健康（fails/trips/open_until，trips 供 G-08 消费）+ 窗口用量（calls/tokens/成本）+ 缓存命中率 SUM(cache_read)/SUM(input_tokens)（对标 Pojun 93% 实测口径——只承诺可度量可对比，不承诺数值）。GET /api/llm/channels?days=7 暴露 {channels, issues, soft_trip, cooldown_ms, ladder_default}。
+- **如实差异（卡面 vs 语义/结构，均已登记）**：①「都在健康表里有行」不作缺陷——健康表只在失败后才有行（Registry 语义：无行=干净态），把没失败过的通道报缺陷是误报；改为「有行且窗口仍开」→ 熔断中告警。②「冷却阶梯一致」是结构保证——阶梯是进程级单一来源（llmpool.backoff 共享 + llmretry 策略 override 作用于同一 Registry），逐通道不一致结构上不存在，接口如实报告生效值（0=内置默认）供人工核对。③「熔断/恢复记 activity」落 llm_records governance 行——activity.exploration_id NOT NULL（活动是探索图内事件），熔断是 profile 级事件没有探索归属；governance 通道有先例（OnFailover/OnHardTrip 已在此留痕）。
+- **db 增量**：LLMHealthRows()（全行含过期窗口——LoadLLMHealth 刻意只取未过期（重启恢复语义），观测要的是累计 trips/fails 全史）；UsageByProfileWindowed(days)（UsageByProfile 的窗口版，跳过冷归档合并——冷行无 ts；窗口列 ts >= now()-N days 用 fmt.Sprintf 拼接 int 防注入）。
+- **熔断观测接线（server/llmpool.go persist/forget 回调）**：persist 里 OpenUntil 非零 = 这次失败开闸（Trip 唯一开闸形态）→ breaker_trip 留痕（通道名/失败类别=last_error 原文/冷却截止/trips）；普通失败计数不逐条留痕（每次失败 persist 都进来，开闸才算事件）。forget 只在 Pass 清掉非干净状态时触发 → breaker_recover 留痕。留痕异步、失败不拦主链路（观测层不是职责层）。
+- 测试：TestChannelHealthViewMatchesDirectAggregation（视图 calls/tokens/cache_read 与 llm_usage 直接 SQL 聚合逐项相等、命中率=cache_read/input、有价成本>0、缺价通道 HasPrice=false 成本 0 进 issues、无用量通道全 0 有价、pool_exclude 不进视图）；TestValidateLLMChannelsIssues（无 key 通道报 issue）；TestBreakerTripRecoverObserved（真 Registry 接线：硬失败立即开闸→trip 留痕、Pass 恢复→recover 留痕，轮询等异步落库）；验收 1/2 的轮换/失败分类/冷却回归由 llmpool 包既有测试覆盖（go test ./llmpool/ 全绿，未新增「换池子」测试——卡面原话）。
+
 ## [0.15.194] - 2026-12-05
 
 ### feat(G-09)：worker 情境瘦身（全量态势改按需拉取 + meter）+ 未测资产聚类排序（planner Top-N）+ http_probe 批量存活检测

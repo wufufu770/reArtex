@@ -236,6 +236,40 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	return out, nil
 }
 
+// UsageByProfileWindowed is the G-10 channel-view query: UsageByProfile's
+// aggregation over a time window (ts >= now() - days days; days<=0 = all
+// history). Unlike UsageByProfile it skips the archived-ledger merge (cold
+// rows carry no ts) and the dashboard's global ordering — the channel view
+// needs recent-window numbers keyed by name, not all-time totals.
+func (d *DB) UsageByProfileWindowed(days int) ([]ProfileUsage, error) {
+	window := ""
+	if days > 0 {
+		window = fmt.Sprintf(" WHERE ts >= now() - (%d * interval '1 day')", days)
+	}
+	rows, err := d.Query(`
+SELECT COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
+       COUNT(DISTINCT task_id) AS tasks,
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage` + window + `
+GROUP BY profile_name
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ProfileUsage{}
+	for rows.Next() {
+		var p ProfileUsage
+		if err := rows.Scan(&p.ProfileName, &p.Calls, &p.Tasks,
+			&p.InputTokens, &p.OutputTokens, &p.CacheReadTokens, &p.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // ProfileDayUsage is one (profile, UTC calendar day) token bucket for the daily
 // chart. Unlike the activity-based chart, ts is the real call time, so this is
 // actual per-day consumption rather than tokens bucketed by task creation date.

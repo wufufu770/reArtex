@@ -34,10 +34,24 @@ func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
 			if err := pg.SaveLLMHealth(h); err != nil {
 				log.Printf("[llmpool] 熔断状态落库失败: %v", err)
 			}
+			// G-10 熔断观测：OpenUntil 非零 = 这次失败触发了熔断（Trip 里
+			// OpenUntil 只在开闸时设置）——记一条 trip 留痕（通道名/失败类别/
+			// 冷却截止）。普通失败计数（未开闸）不逐条留痕：每次失败 persist 都
+			// 会进来，只有开闸才算事件。
+			if !st.OpenUntil.IsZero() {
+				recordBreakerTrip(pg, id, st)
+			}
 		}()
 	}
 	forget := func(id int64) {
-		go func() { _ = pg.ClearLLMHealth(id) }()
+		go func() {
+			_ = pg.ClearLLMHealth(id)
+			// G-10 熔断观测：forget 只在 Pass 清掉一个【非干净】状态时触发
+			//（失败/熔断后重新成功）——记一条恢复留痕。配对 trip 行的 trips
+			// 数说明这次恢复前是否真开过闸（仅失败未开闸的恢复也可见，便于
+			// 对账「抖动」通道）。
+			recordBreakerRecover(pg, id)
+		}()
 	}
 	reg := llmpool.NewRegistry(persist, forget)
 	// Restore only windows that haven't expired (LoadLLMHealth filters), so a

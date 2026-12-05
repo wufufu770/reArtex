@@ -55,3 +55,26 @@ func (d *DB) ClearLLMHealth(profileID int64) error {
 	_, err := d.Exec(`DELETE FROM llm_profile_health WHERE profile_id=$1`, profileID)
 	return err
 }
+
+// LLMHealthRows returns every persisted breaker row INCLUDING expired windows.
+// LoadLLMHealth deliberately filters to still-open windows (restart restore
+// semantics: a finished cooldown means healthy again); observability needs the
+// opposite — trips/fails are cumulative state that G-08 (优化建议：频繁熔断通道)
+// and G-10 (通道校验/健康视图) consume across the channel's whole life.
+func (d *DB) LLMHealthRows() ([]LLMHealth, error) {
+	rows, err := d.Query(`SELECT profile_id,fails,trips,open_until,COALESCE(last_error,''),last_at
+FROM llm_profile_health ORDER BY profile_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LLMHealth
+	for rows.Next() {
+		var h LLMHealth
+		if err := rows.Scan(&h.ProfileID, &h.Fails, &h.Trips, &h.OpenUntil, &h.LastError, &h.LastAt); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
