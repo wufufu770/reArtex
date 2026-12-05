@@ -5,6 +5,22 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## 0.15.201 - H-05 每意图软 token 预算（执行层）
+
+- agent/budget.go：LoadIntentBudget 只读 G-06 token_budgets（per_task：任务级优先/全局兜底，EvaluateTokenBudget 同口径；无预算行 runner 不挂）+ IntentBudget 状态机（80% 提示一次——工具边界 block 注入；100% 冻结——新工具调用全拒 + Stop 注入最终综合指令；已冻结 Stop 放行自然收场）+ BudgetRunner（worker 链最外层：budget→loopguard→idlestop→guard，卡面顺序「先算 budget」）
+- 拦截判定只看 token 不看成本（结构性排除「缺价成本 0 永不拦截」漏洞——本文件不读价目表）
+- db：IntentUsageSince（窗口总量=input+output，缓存不重复加；llm_usage 无 intent_id——exploration_id+claimed_at 时间窗近似，并发 worker 互计/暂停前少计，登记）；IntentClaimedAt（租约起算，NULL 回退 created_at）
+- server/engine.go：结算改写——冻结收场的 done ⇒ exhausted（不是完成也不是 timeout，与 C-05 goal_met 闸门衔接；D1 延期不适用），activity budget:exhausted 带已用/预算/轮数
+- turn 维度差异登记：token_budgets 无 turn_limit 列，MaxTurns→exhausted 机器已有——H-05 只补 token 维
+- 测试：窗口口径/装载（无预算 nil+配置改动新意图即时生效旧意图不变）/80% 一次/100% 冻结+最终综合/终态改写/无预算透传（夹具无单价——冻结仍生效=验收 2）
+
+## 0.15.200 - H-04 idlestop：空转先缓冲 nudge、再次空转才冻结
+
+- agent/idlestop.go：IdleStop 状态机（进展四信号→仓内映射：新文件读/LS 路径去重、新发现=状态变更工具成功、非重复检索结果=loopguard 签名去重、写/改/建成功；失败调用不算进展不推进窗口）+ IdleStopRunner（PostToolUse 观察进展——「结果返回后才判定」铁律落点；PreToolUse 注入 nudge/冻结）
+- 窗口语义登记：本仓 harness Stop 钩子只在自然收场边界（非每轮），卡面「轮」映射为「连续 6 次零进展工具调用」窗口（源码常量）；首窗 nudge（grace）、次窗冻结（工具全拒+指路最终综合，模型产文字自然收场）
+- 与既有机器分工：loopguard 拦同签名重复、engine 空转回合 nudge 拦 thinking-only 轮、D1 软着陆在终态层——互补不重叠
+- 接线：worker 链 engine.go（loopguard→idlestop→guard）、chat 单循环分支同构
+
 ## 0.15.199 - H-03 loopguard 增量：软警告+振荡检测+volatile 剥离+Stop 优雅 halt
 
 - agent/loopguard.go：①第 2 次同签名调用软警告（LoopVerdict.Warn——norma 放行分支忽略 message 参数（Tier-0），警告降级为日志人可见，硬拦语义不变，差异登记）；②振荡检测（卡面骨架算法：周期 2 交替检出给环内另一签名 +1——A,B,A,B 在 t4 即拦，比纯同签名计数早一拍；0.15.34「刻意不做」的担心是换参数交替，不同签名不受影响，已有测试钉住）；③volatile 字段整键剥离（timestamp/request_id/requestId/nonce/trace_id/traceId——参数只差时间戳算同一签名）；④BlockedCount/HaltSummary——拦满 4 次 Stop 边界优雅 halt

@@ -302,7 +302,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 			// 每次 Chat = 一枚 LoopGuard，per-run 计数；链外层顺序与 worker 一致——
 			// loopguard 在 SoD 包装之内）。卡面「多 agent 的 Tasks 不受其约束」
 			// 不回退 worker 侧既有覆盖（0.15.34 起 worker 一直挂着——不删现有能力）。
-			h = NewLoopGuardRunner(h, NewLoopGuard())
+			// H-04（0.15.200）：loopguard 之内再挂空转停止（链序与 worker 一致：
+			// loopguard → idlestop → guard）。
+			h = NewLoopGuardRunner(NewIdleStopRunner(h, NewIdleStop()), NewLoopGuard())
 		}
 		if c.hookWrapper != nil {
 			h = c.hookWrapper(h)
