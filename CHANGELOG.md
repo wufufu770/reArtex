@@ -5,6 +5,13 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## 0.15.198 - H-02 单循环精益常驻核心（≤8 工具）
+
+- agent/singleloop_core.go：LeanCoreTools 常驻清单（Edit/Glob/Grep/Read/Skill/Write/propose_task_escalation，7 个）+ LeanCoreMaxTools=8 硬上限 + LeanCoreSelfCheck（测试断言+装配期日志双通道）+ StripToLeanCore（清单∩实际存在，输入序保持）+ LeanCoreCount（M-03 徽章计数源）
+- server/assembly.go：单循环锁定分支在 spawn 剥离后收敛到常驻面；ToolAugment（MCP/Skill/hostTools）在此前合入，收敛覆盖全量面；deferred 渐进披露通道不受影响
+- server/selfloop_test.go：钉子更新——锁定会话从「只剥 spawn_task」演进为「收敛到常驻清单」，补常驻幸存者断言（Read/propose_task_escalation 保留、list_tasks 剥离）
+- 卡面名单映射登记：search→Grep+Glob、edit_file→Edit/Write（pathguard 经 policyTool 全工具生效）、skill_lookup→Skill 元工具（已在）、tool_search→H-11 交付物（预留 1 席）、Amber→仓内无 agent 工具面（server/amber_client.go 默认关，差异登记）、git_status/git_diff→不存在（Bash 不在常驻面，登记）
+
 ## 0.15.197 - H-01 session_mode 单循环硬锁：语义收口 + 分发层兜底
 
 - agent/sessionmode.go：SessionMode/ErrSingleLoopSpawnForbidden/CheckSpawnAllowed/StripSpawnTools——剥离清单收口为代码常量（实名 spawn_task；卡面 create_task/dispatch_task/spawn_agent 本仓不存在，差异登记）

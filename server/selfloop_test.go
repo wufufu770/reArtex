@@ -103,7 +103,8 @@ func TestSingleLoopStripsSpawnTask(t *testing.T) {
 	resolve := func() []string {
 		tools := agent.ToolResolve(
 			agent.WithAgentKey(agent.WithRunInfo(context.Background(), agent.RunInfo{SessionID: convID}), "auto"),
-			"auto", []actool.CoreTool{namedTool{name: "spawn_task"}, namedTool{name: "list_tasks"}},
+			"auto", []actool.CoreTool{namedTool{name: "spawn_task"}, namedTool{name: "list_tasks"},
+				namedTool{name: "Read"}, namedTool{name: "propose_task_escalation"}},
 		)
 		names := make([]string, 0, len(tools))
 		for _, tl := range tools {
@@ -124,7 +125,8 @@ func TestSingleLoopStripsSpawnTask(t *testing.T) {
 	if !contains(resolve(), "spawn_task") {
 		t.Fatal("未锁会话应保留 spawn_task（前置失败——tools 表行未播种？）")
 	}
-	// 开锁：spawn_task 被确定性剥离，其余保留。
+	// 开锁：spawn_task 被剥离（H-01），且工具面收敛到精益常驻清单（H-02，
+	// 0.15.198）——list_tasks 等清单外工具一并消失，常驻清单内的工具保留。
 	if err := pg.SetConversationSingleLoop(conv.ID, true); err != nil {
 		t.Fatal(err)
 	}
@@ -133,8 +135,11 @@ func TestSingleLoopStripsSpawnTask(t *testing.T) {
 	if contains(names, "spawn_task") {
 		t.Errorf("锁住会话后 spawn_task 应被剥离: %v", names)
 	}
-	if !contains(names, "list_tasks") {
-		t.Errorf("锁只剥 spawn_task，其他工具应保留: %v", names)
+	if contains(names, "list_tasks") {
+		t.Errorf("H-02 精益常驻：list_tasks 不在常驻清单，锁定会话应剥离: %v", names)
+	}
+	if !contains(names, "Read") || !contains(names, "propose_task_escalation") {
+		t.Errorf("常驻清单内的工具应保留（Read/propose_task_escalation）: %v", names)
 	}
 }
 

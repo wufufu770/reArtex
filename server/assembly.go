@@ -565,8 +565,16 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// H-01（0.15.197）：剥离清单收口到 agent.StripSpawnTools（代码常量， Tier-0
 		// 分发器在宿主钩子之前就会把重放调用按 unknown tool 拒掉——语义见
 		// agent/sessionmode.go 文件头）。
+		// H-02（0.15.198）：锁定会话进一步收敛到精益常驻面（≤8 工具，其余走既有
+		// 渐进披露：Skill 解锁/deferred 发现）。spawn 剥离是 lean 的子集（spawn_task
+		// 不在常驻清单），先剥再收保持语义独立可测。ToolAugment（MCP/Skill/host）
+		// 已在本步骤前合入——收敛覆盖全量面。
 		if runInfo.SessionID != "" && runInfo.TaskID == 0 && singleLoopSessionLocked(pg, runInfo.SessionID) {
 			out = agent.StripSpawnTools(out, agent.SessionModeSingleLoop)
+			if err := agent.LeanCoreSelfCheck(); err != nil {
+				log.Printf("[singleloop] %v", err)
+			}
+			out = agent.StripToLeanCore(out, agent.SessionModeSingleLoop)
 		}
 		// shell hints: user-defined kind="shell" tools are not callable — they are
 		// environment declarations that tell the model which command-line tools are
