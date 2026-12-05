@@ -317,6 +317,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	}
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
 	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	// H-07（0.15.203）：noa 未启用时换上并行块摘要 Compactor——压缩策略仍是
+	// norma compaction（阈值/尾部保留/续跑前导不变），只把「一次全量摘要」换成
+	// 「轮次块并行摘要+确定性合并（三样 verbatim 保留）」。meter 回调预留 G-08。
+	enableParallelCompact(&opts, c.prov, nil)
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close()

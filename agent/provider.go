@@ -159,7 +159,9 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
-	cfg := &compaction.Config{ContextWindow: windowTokens}
+	// H-07（0.15.203）：75% 默认触发线（norma 语义：显式比例只能提前触发，
+	// 不能推后——内置默认约 83% 线被本值拉到 75%）。env 仍可再提前（min 语义）。
+	cfg := &compaction.Config{ContextWindow: windowTokens, AutoCompactRatio: compactTriggerRatio}
 	if v := strings.TrimSpace(os.Getenv("ARTEX_COMPACT_TRIGGER_RATIO")); v != "" {
 		if r, err := strconv.ParseFloat(v, 64); err == nil && r > 0 && r < 1 {
 			cfg.AutoCompactRatio = r

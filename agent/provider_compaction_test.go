@@ -19,15 +19,17 @@ func TestCompactionTriggerRatioEnv(t *testing.T) {
 		val  string
 		want float64
 	}{
-		{"unset keeps the SDK default", "", 0},
-		{"blank keeps the SDK default", "   ", 0},
+		// H-07（0.15.203）：unset/blank/非法值兜底从「SDK 默认 0」改为 75%
+		// 触发线（compactTriggerRatio）——env 语义不变：只能再提前，非法照旧忽略。
+		{"unset keeps the H-07 default 75%", "", compactTriggerRatio},
+		{"blank keeps the H-07 default 75%", "   ", compactTriggerRatio},
 		{"a valid ratio is applied", "0.6", 0.6},
 		{"surrounding spaces are tolerated", " 0.75 ", 0.75},
-		{"a ratio of 1 is out of range", "1", 0},
-		{"a ratio above 1 is out of range", "1.5", 0},
-		{"a ratio of 0 keeps the SDK default", "0", 0},
-		{"a negative ratio is out of range", "-0.5", 0},
-		{"garbage is ignored", "early", 0},
+		{"a ratio of 1 is out of range", "1", compactTriggerRatio},
+		{"a ratio above 1 is out of range", "1.5", compactTriggerRatio},
+		{"a ratio of 0 keeps the H-07 default", "0", compactTriggerRatio},
+		{"a negative ratio is out of range", "-0.5", compactTriggerRatio},
+		{"garbage is ignored", "early", compactTriggerRatio},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

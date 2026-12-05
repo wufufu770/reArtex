@@ -1,3 +1,11 @@
+## 0.15.203 — H-07 compact：并行上下文压缩——轮次块并行摘要+确定性合并（0.15.203）
+
+- 新增 `agent/compact.go`：ParallelSummarizer——norma compaction 的 Summarizer 替换层（压缩策略/阈值/尾部保留/续跑前导全不动，只把「一次全量 LLM 摘要」换成「轮次块切分(4 轮/块)→并行块摘要(并发 3/单块 30s 超时/退避重试 2 次)→确定性合并」）。
+- 三样 verbatim 保留（活跃发现/工具输出摘要/用户约束原文）：逐块 JSON 摘要产出三分量，合并在代码里确定性拼接不经 LLM 二次改写——verbatim 由合并层结构性保证；失败块（超时/重试耗尽/输出不可解析）落原文截断摘要（2000 字符帽），信息不丢只是不压缩。
+- 触发线 75%：compactionConfig 的 AutoCompactRatio 默认提到 0.75（norma 语义：显式比例只能提前不能推后；env ARTEX_COMPACT_TRIGGER_RATIO 语义不变可再提前——provider_compaction_test 期望值随之更新）；「最近 2 轮原文」映射 norma KeepRecent=8。
+- chat lane 接线：enableParallelCompact 在 enableNoa 之后——noa 占用时不覆盖、nil provider 保持原状；Compactor 挂上同时清空 Compaction（agentcore 并存告警规避，noa 同款）。worker/mainagent/planner lane 不动（卡面范围=legacy 会话）。
+- 与 cold_digest.Compactor（探索图冷热分层）分界登记：不合并、不互相调用。
+- 测试：compact_test 7 例（块切分轮边界/全覆盖不丢消息/verbatim 锚点逐字断言/超时原文兜底/退避重试恰 3 次/不可解析视同失败/默认 75%+env 提前/接线三态）。
 ## 0.15.202 — H-06 thinking_fallback：严格网关 400 拒收 reasoning 参数的自动剥离重试（0.15.202）
 
 - 新增 `server/thinking_fallback.go`：llm.Provider 包装层——400 且错误体点名 reasoning/thinking 字段（卡面「参数拒绝」判定，比 llmpool 现行「任何 400」窄）时剥离请求级 Thinking/ReasoningEffort 重试一次；重试仍败返回原始错误不循环；流式只在首事件前安全窗口重放（llmpool 同款 attempt 结构，range-over-func break 语义对齐）。
