@@ -310,6 +310,14 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 			_ = pg.FinishValidation(s.ctx, it.ID, false, "回写验证结论失败: "+err.Error())
 			return
 		}
+		// I-02（0.15.212）Playbook 沉淀：reproduced（→confirmed）且过 oracle 的
+		// critical/high finding 自动快照攻击链。best-effort：失败只记日志，
+		// 不影响验证闭环；资格判定（confirmed+severity+oracle pass）在门面内。
+		if verdict == "reproduced" {
+			if _, _, err := NewPlaybook(pg).SnapshotFromFinding(s.ctx, it.FindingID); err != nil {
+				log.Printf("[playbook] finding=%d 沉淀跳过: %v", it.FindingID, err)
+			}
+		}
 	}
 	_ = pg.FinishValidation(s.ctx, it.ID, true, "")
 }

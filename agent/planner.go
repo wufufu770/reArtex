@@ -57,6 +57,9 @@ type Planner struct {
 	// nil = 不注入。
 	strategyContext func(taskID int64) string
 	situationAppend func(taskID int64) string
+	// playbookContext 是「给 planner 注入历史攻击链先例（Playbook）」的回调
+	//（I-02，0.15.212，宿主侧装配；只读块，≤3 条）。nil = 不注入。
+	playbookContext func(taskID int64) string
 
 	// guardProvider 是「按任务号取 guard hook」的回调（0.15.13 宿主侧装配）。
 	// planner 的工具调用此前连 guard hook 都不过——基线预检/短路表/拦截规则/
@@ -182,6 +185,24 @@ func (p *Planner) SetConstraintInject(fn func() bool) { p.injectConstraints = fn
 // 渲染，注入路径拿不到策略正文。
 func (p *Planner) SetStrategyContextProvider(fn func(taskID int64) string) {
 	p.strategyContext = fn
+}
+
+// SetPlaybookContextProvider 装入「给 planner 注入 Playbook 历史先例」的回调
+//（I-02，宿主侧装配，与策略摘要同模式）。
+func (p *Planner) SetPlaybookContextProvider(fn func(taskID int64) string) {
+	p.playbookContext = fn
+}
+
+// playbookContextBlock 返回注入 planner 态势的 Playbook 先例块（空串 = 不注入）。
+func (p *Planner) playbookContextBlock(taskID int64) string {
+	if p.playbookContext == nil {
+		return ""
+	}
+	body := strings.TrimSpace(p.playbookContext(taskID))
+	if body == "" {
+		return ""
+	}
+	return "\n\n【历史攻击链先例（Playbook，只读参考；≤3 条）】：" + body
 }
 
 // situationAppendProvider 是「业务建模摘要段 + 偏锋判据段」的追加回调（合并施工
@@ -698,6 +719,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// 策略摘要：只注入摘要，不注入正文（反模式 8）。
 	situational += p.strategyContextBlock(taskID)
+	// I-02（0.15.212）Playbook 先例注入：只读块、≤3 条、带 playbook_id 引用；
+	// 与策略摘要同一宿主侧装配模式（不经工具门）。空串 = 不注入。
+	situational += p.playbookContextBlock(taskID)
 	// 业务建模摘要段 + 偏锋判据段（合并施工 G-19）：偏锋任务（edge_mode=true）
 	// 注入方法论判据段——planner 按判据选格点派意图、按判据判断「探索够了没有」；
 	// 业务建模有产出时注入摘要段。回调返回空串 = 不注入（两段在宿主侧拼好）。

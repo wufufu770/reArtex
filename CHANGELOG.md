@@ -1,3 +1,12 @@
+## 0.15.212 — feat(I-02)：Playbook 武器库——validator-PASS 快照沉淀+SimHash 簇+planner 先例注入（0.15.212）
+
+- db/asset_fingerprint.go（新建）：64 位 SimHash 原创实现（FNV-1a 逐位加权取符号，固定种子确定性）；ComputeAssetSimHash/SimHashHammingDistance/AssetFingerprintFeaturesFromAsset（特征=技术栈 token+类型/服务类型/类别+URL 路径词干+参数名+标题词）；阈值 3 为代码常量不进 settings（安全阈值红线）；UpsertAssetFingerprint/FindSameClusterAssets/AssetFingerprintByID（指纹懒算+upsert，enrich 实时钩子差异登记）。
+- db/playbook.go+schema_playbook.sql（新建）：playbooks（playbook_key UNIQUE、severity CHECK critical/high、chain_steps/applies_to JSONB、validate_mark、fingerprint、success_count、source_finding_id）+ playbook_asset_fingerprints（差异登记：另存 playbook 自身指纹，Top-3 先例按汉明距离直接匹配免二级 join）；UpsertPlaybook 同键 success_count+1 不重复建（xmax=0 区分新建）；ListPlaybooksByFingerprint 全表扫+Go 侧汉明排序取 Top-N。
+- server/playbook.go（新建）：SnapshotFromFinding 资格门（confirmed+severity critical/high+oracle verdict=pass，缺一即 ErrNotValidated——validate:<token>:pass 语义映射到 finding_oracle_runs）+ yields 边回溯攻击链 + playbook_key=SHA-256(vulnclass|归一化链摘要) + 不含真实目标地址；TopPrecedents 任务资产指纹同簇 Top-3；注入块带 playbook_id 引用与变体验证指引（走 propose_intent 归一化去重路径、单簇每轮 ≤3）。
+- 接线：finding_validation_queue aggregateValidation apply 路径 reproduced→confirmed 后自动沉淀（best-effort 失败只记日志）；engine.wireStrategyContext 同一守卫装 SetPlaybookContextProvider（planner playbookContextBlock 态势注入，空串不注入）。
+- 关键坑：SimHash 阈值 3 的成立特征量是「真实端点特征量（~40+ 共同 token）」——同栈端点单词差异距离 ≤3、全不相交端点距离远大于阈值；测试用固定特征集钉死两种形态。
+- 测试：db 3 例（确定性+空集 0/同簇 ≤3/远簇 >3；upsert 去重+success_count+1+validate_mark 刷新+severity·空链拒；指纹就近 Top-N 成功次数降序+远簇不进）全绿；server 2 例（资格门四象限：全资格沉淀+无 oracle 拒+medium 拒+pending 拒、注入块 ≤3+playbook_id+变体指引+远簇不进+无簇空块）全绿；agent 1 例（回调未装配不注入/装配渲染/空串不注入）全绿。
+
 ## 0.15.211 — feat(I-01)：Knowledge Engine 学习闭环——提取→模式分析→重放评估→Curator 晋级（0.15.211）
 
 - server/knowledge_engine.go（新建）：任务终态候选经验提取——confirmed finding 经 yields 边回溯产出意图 → NormalizeIntentSummary 归一化去重 → 同键冲突结论（不同 vulnclass）进 contradictions 表待人工裁决不自动合并 → quarantined 态 CreateStrategy（applies_to=任务资产签名扁平值、activation=非空组、steps=意图链、success_criteria=里程碑 finding:<vulnclass>）→ 逐 finding 记 strategy_evidence（role=created_by，content_digest=SHA-256）。重放评估 ReplayEvaluate 复用 Curator 冻结语料口径（db.ReplayScore，before==after 退化语义同 EvaluatePromotion——晋级不改内容）；不另造「重放分」。写目标白名单 strategies/strategy_evidence/legacy_nodes 代码常量，白名单外目标入口拒绝+审计事件（knowledge.write_reject 进哈希链）。
