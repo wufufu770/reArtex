@@ -124,6 +124,14 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
+		// I-03（0.15.213）KB 最小服务令牌面：/api/kb/* 额外接受 X-KB-Token
+		//（数据目录 0600 文件，不进进程 env）。令牌面只开查重检索与草稿提交，
+		// 审批/驳回/列表在 handler 内再用 kbHumanOnly 挡回服务令牌（仅人工 JWT）。
+		// worker/task 调用者 token 既不是 JWT 也不持 KB 令牌 ⇒ 这里 401。
+		if strings.HasPrefix(p, "/api/kb/") && s.kbTokenMatch(r) {
+			h.ServeHTTP(w, r)
+			return
+		}
 		tok := extractToken(r)
 		if tok == "" {
 			writeErr(w, 401, "未授权")

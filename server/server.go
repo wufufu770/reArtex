@@ -55,6 +55,12 @@ type Server struct {
 	dataDir  string // runtime data root (veto export dir etc.)
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 
+	// kbToken 是 KB 最小服务令牌面（I-03，0.15.213）：存数据目录文件
+	// dataDir/kb_token（0600），**不进进程环境变量**（XIB 票据 #41 教训：env 注入
+	// 链与 record 端点已删）。懒加载一次；文件不存在则生成随机 token 落盘。
+	kbToken     []byte
+	kbTokenOnce sync.Once
+
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
@@ -1493,7 +1499,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/strategy-proposals/{pid}/decide", s.strategyProposalDecide)
 	mux.HandleFunc("POST /api/strategies/{id}/pin", s.strategyPinSet)
 	mux.HandleFunc("POST /api/strategies/{id}/retire", s.strategyRetire)
+	mux.HandleFunc("POST /api/strategies/{id}/revive", s.strategyRevive) // I-03：人工复活（KB 失败计数清零重计）
 	mux.HandleFunc("GET /api/strategy-pin-queue", s.strategyPinQueue)
+	// I-03（0.15.213）skills/kb 实战打法库：查重检索与草稿提交持 X-KB-Token
+	//（数据目录 0600 文件，不进进程 env）或人工 JWT；列表/审批/驳回仅人工 JWT
+	//（审批通过只以 quarantined 态入 strategies，晋级仍归 Curator）。
+	mux.HandleFunc("GET /api/kb/search", s.kbSearch)
+	mux.HandleFunc("POST /api/kb/drafts", s.kbCreateDraft)
+	mux.HandleFunc("GET /api/kb/drafts", s.kbDraftList)
+	mux.HandleFunc("POST /api/kb/drafts/{id}/approve", s.kbDraftApprove)
+	mux.HandleFunc("POST /api/kb/drafts/{id}/reject", s.kbDraftReject)
 	mux.HandleFunc("POST /api/strategies/refresh-utility", s.strategyRefreshUtility)
 
 	// 策略库的三个只读观测面（关系边 / utility 物化视图 / curator 仲裁面）。

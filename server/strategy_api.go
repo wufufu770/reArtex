@@ -385,6 +385,40 @@ func (s *Server) strategyRetire(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "id": id, "state": db.StrategyRetired})
 }
 
+// strategyRevive 人工复活一条 retired 策略（I-03，0.15.213，墓园出口）。
+//
+// 复活只能由人工触发（连败自动退役的回旋门）：state retired -> active，KB 失败
+// 计数清零重计（miss_count 归零 + kb_ledger 的 miss 明细清理，连败数从明细推导，
+// 不清明细复活即被旧账立刻再次打死）；hit 明细与证据链保留。写路径与审计链在
+// db.ReviveKBStrategy。
+func (s *Server) strategyRevive(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "策略 id 无效")
+		return
+	}
+	var req struct {
+		Actor string `json:"actor"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(req.Actor) == "" {
+		writeErr(w, 400, "人工复活必须写明操作人（actor）")
+		return
+	}
+	if err := pg.ReviveKBStrategy(id, strings.TrimSpace(req.Actor)); err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "id": id, "state": db.StrategyActive})
+}
+
 // strategyPinQueue 唯一证人复审队列。
 //
 // ⚠️ **只读**：本 handler 一个字都不写 —— 自动解 pin 会砸掉漏洞报告的可复现性

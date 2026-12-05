@@ -317,6 +317,14 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 			if _, _, err := NewPlaybook(pg).SnapshotFromFinding(s.ctx, it.FindingID); err != nil {
 				log.Printf("[playbook] finding=%d 沉淀跳过: %v", it.FindingID, err)
 			}
+			// I-03（0.15.213）KB hit 记账：确认即兑现——沿 yields 边回溯产出意图，
+			// 意图挂了 strategy_id（propose_intent W12）就按引用记成功（确定性，
+			// 不调模型）。best-effort：失败只记日志。
+			taskNum := int64(0)
+			if f.TaskID != nil {
+				taskNum = *f.TaskID
+			}
+			kbHitForFinding(pg, taskNum, it.FindingID)
 		}
 	}
 	_ = pg.FinishValidation(s.ctx, it.ID, true, "")

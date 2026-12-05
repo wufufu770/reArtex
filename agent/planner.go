@@ -60,6 +60,10 @@ type Planner struct {
 	// playbookContext 是「给 planner 注入历史攻击链先例（Playbook）」的回调
 	//（I-02，0.15.212，宿主侧装配；只读块，≤3 条）。nil = 不注入。
 	playbookContext func(taskID int64) string
+	// kbContext 是「给 planner 注入历史打法（KB Top-3）」的回调（I-03，0.15.213，
+	// 宿主侧装配；只读块，≤3 条，每条带 strategy_id 引用，与策略摘要块去重）。
+	// nil = 不注入。
+	kbContext func(taskID int64) string
 
 	// guardProvider 是「按任务号取 guard hook」的回调（0.15.13 宿主侧装配）。
 	// planner 的工具调用此前连 guard hook 都不过——基线预检/短路表/拦截规则/
@@ -191,6 +195,24 @@ func (p *Planner) SetStrategyContextProvider(fn func(taskID int64) string) {
 //（I-02，宿主侧装配，与策略摘要同模式）。
 func (p *Planner) SetPlaybookContextProvider(fn func(taskID int64) string) {
 	p.playbookContext = fn
+}
+
+// SetKBContextProvider 装入「给 planner 注入历史打法（KB Top-3）」的回调
+//（I-03，宿主侧装配，与 Playbook 块同模式；块内每条带 strategy_id 引用）。
+func (p *Planner) SetKBContextProvider(fn func(taskID int64) string) {
+	p.kbContext = fn
+}
+
+// kbContextBlock 返回注入 planner 态势的历史打法块（空串 = 不注入）。
+func (p *Planner) kbContextBlock(taskID int64) string {
+	if p.kbContext == nil {
+		return ""
+	}
+	body := strings.TrimSpace(p.kbContext(taskID))
+	if body == "" {
+		return ""
+	}
+	return "\n\n【历史打法（KB，只读参考；≤3 条）】：" + body
 }
 
 // playbookContextBlock 返回注入 planner 态势的 Playbook 先例块（空串 = 不注入）。
@@ -722,6 +744,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// I-02（0.15.212）Playbook 先例注入：只读块、≤3 条、带 playbook_id 引用；
 	// 与策略摘要同一宿主侧装配模式（不经工具门）。空串 = 不注入。
 	situational += p.playbookContextBlock(taskID)
+	// I-03（0.15.213）历史打法注入：只读块、≤3 条、每条带 strategy_id 引用，
+	// 与策略摘要块按 id 去重（同一 strategy_id 一次注入只出现一次）。空串 = 不注入。
+	situational += p.kbContextBlock(taskID)
 	// 业务建模摘要段 + 偏锋判据段（合并施工 G-19）：偏锋任务（edge_mode=true）
 	// 注入方法论判据段——planner 按判据选格点派意图、按判据判断「探索够了没有」；
 	// 业务建模有产出时注入摘要段。回调返回空串 = 不注入（两段在宿主侧拼好）。

@@ -1576,6 +1576,12 @@ func (e *Engine) wireStrategyContext(pl *agent.Planner) {
 	if e.strategyProvider != nil {
 		pl.SetStrategyContextProvider(e.strategyProvider)
 	}
+	// I-02（0.15.212）Playbook 先例注入：与策略摘要同一守卫下装第四个回调——
+	// 只读块（≤3 条，带 playbook_id），每轮现取。空串 = 不注入。
+	pl.SetPlaybookContextProvider(e.playbookContextBlock)
+	// I-03（0.15.213）历史打法（KB Top-3）注入：同一守卫下装第五个回调——
+	// 只读块（≤3 条，每条带 strategy_id 引用，与策略摘要块按 id 去重）。
+	e.wireKBContext(pl)
 	// 业务建模摘要段 + 偏锋判据段（合并施工 G-19）：同一 LoadOrStore 守卫下
 	// 装第二个回调——两段共用一个注入口（situational 尾部），每轮现取。
 	pl.SetSituationAppendProvider(e.situationAppendProvider)
@@ -2911,6 +2917,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			// D-04-W3（0.15.135）：done 结算的结构化知识提取——交接结论确定性
 			// 截取成 candidate 行（best-effort，失败只记日志不阻塞结算）。
 			e.recordWorkerKnowledge(t, intent, state)
+			// I-03（0.15.213）：KB 确定性记账——挂策略引用的意图终态未兑现
+			//（无 finding）记 miss；连败 5 次自动退役（best-effort，fail-closed）。
+			e.recordKBOutcome(t, intent, state)
 			// D-09-W1（0.15.139）：意图派发熔断记账——done=成功清零；可重试类
 			// 失败计数，达阈值熔断打开（审计必落，绝不静默）。
 			e.recordIntentBreaker(t, intent.ID, state, reason, err)
