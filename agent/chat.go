@@ -42,6 +42,7 @@ type ChatAgent struct {
 	groupMailbox   GroupMailbox                                // 群内消息箱句柄；nil = 回退到包级 DefaultGroupMailbox
 	memoryDB       *db.DB                                      // 记忆层句柄（方案 v10 W5/W3）；nil = 本 runner 不注入记忆
 	hookWrapper    func(harness.HookRunner) harness.HookRunner // SEC-01：宿主注入的 SoD 链包装器；nil = 不包装
+	singleLoopFn   func(sessionID string) bool                 // H-01：单循环锁解析器（nil = 全部按未锁处理）
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
@@ -93,6 +94,17 @@ func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
 // NotGatedTools 只读直通，行为不变）。nil = 不包装（无链部署行为不变）。
 func (c *ChatAgent) SetHookWrapper(fn func(harness.HookRunner) harness.HookRunner) {
 	c.hookWrapper = fn
+}
+
+// SetSingleLoopResolver 注入单循环锁解析器（H-01，0.15.197）：chat 不能 import
+// server（反向依赖），由装配段把带 30s TTL 缓存的 ConversationSingleLoop 查询
+// 传进来。锁定的会话在 buildOptions 里得到两层兜底：① 工具面剥离已在装配层做
+// （server/assembly.go ToolResolve → agent.StripSpawnTools）；② 这里再把 spawn
+// 类工具名加进 Disallowed——万一未来装配路径漏剥，permission.Evaluate 在钩子
+// 之前确定性拒绝（不执行、不进 SoD/审批）。nil 解析器 = 全部按未锁处理（与
+// server 侧「读失败偏向不锁」的可用性纪律一致）。
+func (c *ChatAgent) SetSingleLoopResolver(fn func(sessionID string) bool) {
+	c.singleLoopFn = fn
 }
 
 // SetGroupMailbox wires the group mailbox reader used to collect unread group
@@ -271,6 +283,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// agent 级思考档位覆盖（方案 v9.2 批次 B）：会话成员各自的 thinking_effort
 	// 随每次请求生效（""=跟随 profile 默认）。
 	applyThinkingOverride(&opts, agentKey)
+	// H-01（0.15.197）单循环分发层兜底：锁定的会话把 spawn 类工具名放进
+	// Disallowed——工具面剥离在装配层已做（ToolResolve），这里是第二道闸：
+	// 若装配路径漏剥，permission.Evaluate 在钩子之前确定性拒绝。singleLoop
+	// 变量同时供钩子层的单循环守卫复用（H-03 接线）。
+	singleLoop := c.singleLoopFn != nil && c.singleLoopFn(sessionID)
+	if singleLoop {
+		opts.DisallowedTools = append(opts.DisallowedTools, SingleLoopForbiddenToolNames()...)
+	}
 	if c.guard != nil {
 		// SEC-01（A-03 第一批，0.15.95）：宿主注入了链包装器则先包一层——顺序
 		// 与 worker 一致（guard 短路在前、SoD 链在后，链看到的入参是 guard 可能

@@ -730,6 +730,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// SEC-01（A-03 第一批，0.15.95）：chat 工具调用挂 SoD 链（guard 外包装，与
 	// worker 同序）——无任务上下文的 gated 调用被链 fail-closed 拒绝并留审计。
 	s.chatAgent.SetHookWrapper(WrapHookRunner)
+	// H-01（0.15.197）：单循环锁解析器（30s TTL 缓存同源）——工具面剥离+Disallowed
+	// 双闸见 agent/chat.go。
+	s.chatAgent.SetSingleLoopResolver(func(sessionID string) bool { return singleLoopSessionLocked(s.m.pg, sessionID) })
 	s.chatAgent.SetGroupMailbox(s.m.pg) // W1：显式持信箱句柄（nil 时 chat 侧回退 DefaultGroupMailbox，同源同值）
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
@@ -1031,7 +1034,9 @@ func (s *Server) chatAgentForProfileModel(id int64, model string) *agent.ChatAge
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
 	ca.SetHookWrapper(WrapHookRunner) // SEC-01：与全局 chat runner 同款 SoD 链包装
-	ca.SetGroupMailbox(s.m.pg)        // W1：与全局 chat runner 同款显式信箱接线
+	// H-01（0.15.197）：单循环锁解析器（与全局 chat runner 同源同值）。
+	ca.SetSingleLoopResolver(func(sessionID string) bool { return singleLoopSessionLocked(s.m.pg, sessionID) })
+	ca.SetGroupMailbox(s.m.pg) // W1：与全局 chat runner 同款显式信箱接线
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(每 run 读)

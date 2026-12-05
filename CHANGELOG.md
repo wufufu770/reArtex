@@ -5,6 +5,14 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## 0.15.197 - H-01 session_mode 单循环硬锁：语义收口 + 分发层兜底
+
+- agent/sessionmode.go：SessionMode/ErrSingleLoopSpawnForbidden/CheckSpawnAllowed/StripSpawnTools——剥离清单收口为代码常量（实名 spawn_task；卡面 create_task/dispatch_task/spawn_agent 本仓不存在，差异登记）
+- server/assembly.go：0.15.44 #12 的内联剥离循环改调 agent.StripSpawnTools（行为逐字节一致）
+- agent/chat.go + server/server.go：ChatAgent.SetSingleLoopResolver——锁定会话把 spawn 类工具名注入 DisallowedTools（第二道闸：装配漏剥时 permission.Evaluate 在钩子前确定性拒绝）
+- 差异登记：重放/注入调用在 norma（Tier-0）分发器 Tools.Get 闸即被拒（"unknown tool"，先于宿主钩子），结构化错误码落 API+审计+测试断言面，模型可见文本是确定性 unknown-tool 拒绝——「不执行、无后台任务创建」语义不变
+- 测试：TestStripSpawnToolsSingleLoop/Passthrough、TestCheckSpawnAllowedCode、TestSingleLoopForbiddenToolNames（清单钉死）、TestDescribeForbiddenMentionsCode
+
 ## [0.15.196] - 2026-12-05
 
 ### fix(G-10 测试确定性)：通道视图夹具 map 迭代序随机导致全量回归偶发挂——改确定性结构体返回

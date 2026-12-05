@@ -562,15 +562,11 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// ⇒ 确定性剥 spawn_task——工具面上直接不可见 = 物理不可调用（比提示词
 		// 纪律强一档）。升级走 propose_task_escalation 提议（人工批准才建任务）。
 		// 只对 chat lane 生效（SessionID 非空且无任务身份——任务运行面本就无会话锁）。
+		// H-01（0.15.197）：剥离清单收口到 agent.StripSpawnTools（代码常量， Tier-0
+		// 分发器在宿主钩子之前就会把重放调用按 unknown tool 拒掉——语义见
+		// agent/sessionmode.go 文件头）。
 		if runInfo.SessionID != "" && runInfo.TaskID == 0 && singleLoopSessionLocked(pg, runInfo.SessionID) {
-			filtered := out[:0:0]
-			for _, t := range out {
-				if t.Name() == "spawn_task" {
-					continue
-				}
-				filtered = append(filtered, t)
-			}
-			out = filtered
+			out = agent.StripSpawnTools(out, agent.SessionModeSingleLoop)
 		}
 		// shell hints: user-defined kind="shell" tools are not callable — they are
 		// environment declarations that tell the model which command-line tools are
