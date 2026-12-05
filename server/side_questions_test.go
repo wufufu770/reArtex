@@ -16,6 +16,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -223,6 +224,36 @@ func waitSide(t *testing.T, d *db.DB, id, status string) *sidequestion.Exchange 
 	}
 	t.Fatalf("side %s did not reach %s", id, status)
 	return nil
+}
+
+// TestSideUsageAttributionToSidequestionWorker I-07（0.15.217）计量归因：旁路问答
+// 走真实 Recorder 路径落 llm_usage，worker='sidequestion'（不再按 exp<N>-btw 会话
+// 名解析成 btw 通道），模型/用量与 Respond 结果一致。
+func TestSideUsageAttributionToSidequestionWorker(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	rec := llmrec.Wrap(f.provider, f.m.pg, "fixture-model", "fixture-profile", "", "", nil)
+	f.s.cfgMu.Lock()
+	f.s.llmDirect = bindSideProvider(rec, f.s.llmCfg, 0, "fixture")
+	f.s.cfgMu.Unlock()
+	close(f.provider.release) // Stream 不再等外部放行，直接走完
+	p, path := f.conversation(t)
+	f.checkpoint(t, p)
+	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "usage attribution", "client_request_id": "meter"}, 202))
+	row := waitSide(t, f.m.pg, e.ID, "completed")
+	if row.Answer != "partial answer" || row.Usage.InputTokens != 19 {
+		t.Fatalf("completed answer: %+v", row)
+	}
+	var total, attributed int
+	if err := f.m.pg.QueryRow(`SELECT count(*), count(*) FILTER (WHERE worker='sidequestion')
+		FROM llm_usage WHERE model='fixture-model' AND status='ok'`).Scan(&total, &attributed); err != nil {
+		t.Fatal(err)
+	}
+	if total == 0 || total != attributed {
+		t.Fatalf("旁路用量应全量归因 sidequestion: total=%d attributed=%d", total, attributed)
+	}
+	t.Cleanup(func() {
+		_, _ = f.m.pg.Exec(`DELETE FROM llm_usage WHERE model='fixture-model'`)
+	})
 }
 
 func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {

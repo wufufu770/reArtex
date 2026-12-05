@@ -159,6 +159,34 @@ func TestBuildRequestCompactionToolPairingAndBudget(t *testing.T) {
 	}
 }
 
+// TestOutputBudgetClampedToCardRange（I-07/0.15.217）输出预算最终夹进 256–32768：
+// 环境旋钮与主快照携带的 max_tokens 都不得把旁路挤到无法作答（下限抬升只作用于
+// 旁路请求本身，不回写主任务参数）。
+func TestOutputBudgetClampedToCardRange(t *testing.T) {
+	cases := []struct {
+		name              string
+		configured        int
+		snapshotMaxTokens int
+		want              int
+	}{
+		{"默认", 0, 0, DefaultOutputTokens},
+		{"环境取下限", 256, 0, 256},
+		{"环境超上限", 40000, 0, 32768},
+		{"环境低于下限的防御", 100, 0, 256},
+		{"主快照收紧", DefaultOutputTokens, 4096, 4096},
+		{"主快照过小被抬回下限", DefaultOutputTokens, 128, 256},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := llm.CompletionRequest{MaxTokens: tc.snapshotMaxTokens}
+			if got := outputBudget(req, tc.configured); got != tc.want {
+				t.Fatalf("outputBudget(configured=%d, snapshotMax=%d)=%d, want %d",
+					tc.configured, tc.snapshotMaxTokens, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestServiceNoToolsAndUsageOnFailure(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		t.Run(map[bool]string{true: "stream", false: "atomic"}[streaming], func(t *testing.T) {
@@ -205,7 +233,12 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 			p := fakeProvider{stream: func(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 				return func(y func(llm.StreamEvent, error) bool) {
 					started <- struct{}{}
-					y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 7}}, nil)
+					// 遵守 range-func 契约：y 返回 false（下游已停止迭代，例如
+					// stopSide 先于首事件处理落地）必须立即终止生成器，再调 y 会
+					// panic（"continued iteration after function ... returned false"）。
+					if !y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 7}}, nil) {
+						return
+					}
 					<-ctx.Done()
 					y(llm.StreamEvent{}, ctx.Err())
 				}

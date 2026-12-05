@@ -469,6 +469,9 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	if parent.TaskID > 0 {
 		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(parent.TaskID, 10))
 	}
+	// 计量归因（I-07/0.15.217）：旁路用量进 llm_usage 时 worker 标 sidequestion，
+	// 不再按 exp<N>-btw 会话名解析成 btw 通道（CONTEXT_BUDGET.md 计量口径）。
+	ctx = llmrec.WithWorker(ctx, "sidequestion")
 	// Deletions can race between request insertion and registration. Observe the
 	// persisted lifecycle even while a provider is blocked without emitting text.
 	go func() {

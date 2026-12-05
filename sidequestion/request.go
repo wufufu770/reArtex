@@ -56,11 +56,13 @@ func outputBudget(req llm.CompletionRequest, configured int) int {
 	if configured <= 0 {
 		configured = DefaultOutputTokens
 	}
-	configured = min(configured, 32768)
 	if req.MaxTokens > 0 {
 		configured = min(configured, req.MaxTokens)
 	}
-	return configured
+	// 最终夹进 256–32768（ARTEX_BTW_MAX_OUTPUT_TOKENS 的合法区间）：主快照携带
+	// 的过小 MaxTokens 不得把旁路挤到无法作答；空间由 inputBudget 的历史压缩与
+	// ErrContextBudget 失败终态兜底，且不回写主任务参数。
+	return min(max(configured, 256), 32768)
 }
 
 func inputBudget(s Snapshot, output int) int {
