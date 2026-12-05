@@ -1,3 +1,10 @@
+## 0.15.215 — feat(I-05)：Amber 语义对齐——写失败可观测不阻塞+generalize Veto 输入位+doctrine 永不自动晋升（0.15.215）
+
+- 写语义折中（裁决落地，卡面 fail-closed vs 现 best-effort 静默的冲突取折中）：amber_enabled=true 时 amberWrite 全部失败路径（连接失败/HTTP 非 200/MCP error/敏感面拒绝）→ 调用方拿到 error（已有）+ **审计链事件**（新增：tool=amber_write action=write_failed，哈希链 Source=amber，payload 只含 scope/session/错误摘要不含正文）+ 主链路不阻塞（记忆写是旁路，既定结构不变）；amber_enabled=false 路径不进审计（零行为变化纪律）。
+- generalize 晋升条件对齐卡面口径（「≥2 独立任务佐证 **或 Veto recompute_verified**」）：amber_curator generalize 分支改为 active≥2 **或** amberVetoVerified——Veto 输入位=包级函数槽 amberVetoVerifiedFn（签名 (pg, scope)→bool），位空（I-06 veto_runs 未落地）恒 false、退化 active≥2 代理判定（显式占位不虚构 verified）；I-06 落地后在装配点set槽即可生效，不用再改 curator。观察 JSON 新增 veto_input 字段（slot_pending_i06 | wired）供观测。
+- L3 doctrine 永不自动晋升显式化：curator 规则新增分支 doctrine:* / reartex:doctrine:* → 一律 propose_review（教义的品位判断只能由人做；规则分支优先级高于 Veto 输入位）。
+- 测试：amber_semantics_test 2 例全绿（写失败可观测三态：服务不可用/敏感面拒绝/开关关零审计；doctrine 两前缀均只进人工+specialize 晋升+位空 generalize 进人工+位装上 generalize 直通而 doctrine 仍不自动晋升+veto_input 元数据两态）；既有 TestAmberWriteMCPChannel 回归绿（通道契约未动）。
+
 ## 0.15.214 — feat(I-04)：Peak Search 增量——检索链补路（域直取+可选 MCP）+重叠合并+审计留痕+零暴露断言（0.15.214）
 
 - peaksearch/retriever.go：补路径 3 域名直取器 DomainRetriever——host 必须在授权范围（AssetScope 注入的 host 后缀白名单；空范围=fail-closed 本路关闭；子域后缀匹配且拒绝 example.com.evil.io 反向绕过）；路径 2 可选 MCP 检索适配器 MCPRetriever——POST {"query"} 宽容解析 {"results":[{url,title,snippet|content}]}（非结构化响应整段成文；结果全空/非 200 报错走链降级）。是否装配由 server 侧按 mcp_servers 表（enabled+http/sse+检索类关键字 search/fetch/searx/brave/tavily/exa/firecrawl）决定——本机未注册 ⇒ 链=3 路（差异登记）。

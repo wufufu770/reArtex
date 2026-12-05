@@ -7,11 +7,14 @@ package server
 // 不落写**（不调 review 接口）。跑出观察数据、并由人工确认规则行为后切
 // enforce（调用 /api/memory/review approve——J3 期）。
 //
-// 晋升规则（观察态评估）：
+// 晋升规则（观察态评估；0.15.215 I-05 语义对齐）：
 //   - specialize:*（目标本地事实）→ 拟自动晋升（14 天 TTL 语义由 Amber 侧管理）；
-//   - generalize:*（跨目标泛化）→ 拟晋升条件 = 该 scope 下 active 记录 ≥2 或
-//     任务 SoD 账本零 deny（Veto verified 的 v1 简化代理判定——完整 Veto 回执
-//     关联在 J3 打通）；
+//   - generalize:*（跨目标泛化）→ 拟晋升条件 = 该 scope 下 active 记录 ≥2 **或
+//     Veto recompute_verified 通过**（卡面口径；Veto 输入位 amberVetoVerifiedFn
+//     由 I-06 的 veto_runs 回执在落地后装配——本批落「条件占位」，位空时维持
+//     active≥2 代理判定）；
+//   - doctrine:* / reartex:doctrine:*（L3 教义层）→ **永不自动晋升**，一律拟交
+//     人工（卡面显式化为 curator 规则分支）；
 //   - 冲突（同 scope 同 key 多条）→ 拟交人工，不自动 supersede。
 
 import (
@@ -23,10 +26,26 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // schedKeyAmberCurator 是 curator 观察模式的水位（unix 秒）。
 const schedKeyAmberCurator = "amber_curator_last_run"
+
+// amberVetoVerifiedFn 是 generalize 晋升的 Veto 输入位（I-05 落位，I-06 装配）：
+// 签名 (pg, scope) → recompute_verified 是否通过。nil = I-06 未落地，条件退化
+// 为 active≥2 代理判定（本批的显式占位）。I-06 落 veto_runs 表后在此装配读
+// 回执的实现（scope → 关联任务 → passed=true）。
+var amberVetoVerifiedFn func(pg *db.DB, scope string) bool
+
+// amberVetoVerified 读 Veto 输入位（位空恒 false——不虚构 verified）。
+func amberVetoVerified(pg *db.DB, scope string) bool {
+	if amberVetoVerifiedFn == nil {
+		return false
+	}
+	return amberVetoVerifiedFn(pg, scope)
+}
 
 // amberCuratorInterval 是观察模式的运行间隔（每小时，与策略 curator 同节奏）。
 const amberCuratorInterval = time.Hour
@@ -63,22 +82,31 @@ func (s *Server) AmberCuratorObserve() {
 		case stringHasPrefix(scope, "reartex:specialize:"):
 			promote = append(promote, itemID)
 		case stringHasPrefix(scope, "reartex:generalize"):
-			// v1 简化代理：同 scope 已有 active 记录数 ≥2 才拟晋升。
+			// 卡面口径（I-05 对齐）：active≥2 **或** Veto recompute_verified 通过。
+			// 位空（I-06 未落地）时退化为 active≥2 代理判定。
 			n := s.amberActiveCount(scope)
-			if n >= 2 {
+			if n >= 2 || amberVetoVerified(s.m.pg, scope) {
 				promote = append(promote, itemID)
 			} else {
 				review = append(review, itemID)
 			}
+		case stringHasPrefix(scope, "doctrine:") || stringHasPrefix(scope, "reartex:doctrine:"):
+			// L3 教义层永不自动晋升（卡面显式化）：教义的品位判断只能由人做。
+			review = append(review, itemID)
 		default:
 			review = append(review, itemID)
 		}
+	}
+	vetoInput := "slot_pending_i06"
+	if amberVetoVerifiedFn != nil {
+		vetoInput = "wired"
 	}
 	observation := map[string]any{
 		"observed_at":      time.Now().UTC().Format(time.RFC3339),
 		"quarantine_total": len(quarantine),
 		"propose_promote":  promote,
 		"propose_review":   review,
+		"veto_input":       vetoInput,
 		"mode":             "observe",
 	}
 	body, _ := json.Marshal(observation)

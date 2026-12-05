@@ -11,7 +11,9 @@ package server
 //   - 晋升走 curator（批次 J2，观察模式起步）或人工（Amber Web UI）；
 //   - worker 无晋升权限（权限矩阵硬保证——agent 通道无 review 权限）。
 //
-// 降级纪律：连接失败/超时 → best-effort 记日志，功能静默（不影响主链路）。
+// 降级纪律（0.15.215 I-05 语义对齐，裁决折中）：开关关 = 零行为变化；开关开时
+// 写失败 = **错误可观测**（记日志 + 审计链事件 + 调用方拿到 error）但**不阻塞
+// 主链路**（记忆写是任务执行旁路）。
 
 import (
 	"bytes"
@@ -24,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/sodpolicy"
 )
 
@@ -66,7 +69,9 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 		return "", fmt.Errorf("amber 未启用")
 	}
 	if hit := sodpolicy.SensitiveHit([]byte(body)); hit != "" {
-		return "", fmt.Errorf("记忆正文命中敏感面（%s），拒绝外带", hit)
+		err := fmt.Errorf("记忆正文命中敏感面（%s），拒绝外带", hit)
+		s.amberAuditWriteFailure(scope, session, err)
+		return "", err
 	}
 	rpc := map[string]any{
 		"jsonrpc": "2.0",
@@ -90,6 +95,7 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
+		s.amberAuditWriteFailure(scope, session, err)
 		return "", err
 	}
 	defer resp.Body.Close()
@@ -106,12 +112,39 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	if out.Err != nil {
-		return "", fmt.Errorf("amber write mcp 错误: %s", out.Err.Message)
+		err := fmt.Errorf("amber write mcp 错误: %s", out.Err.Message)
+		s.amberAuditWriteFailure(scope, session, err)
+		return "", err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("amber write HTTP %d", resp.StatusCode)
+		err := fmt.Errorf("amber write HTTP %d", resp.StatusCode)
+		s.amberAuditWriteFailure(scope, session, err)
+		return "", err
 	}
 	return out.Result.ItemID, nil
+}
+
+// amberAuditWriteFailure 写失败的可观测面（I-05 折中语义②之一）：审计链事件
+//（哈希链，payload 只含 scope/session/错误摘要——不含记忆正文）。best-effort：
+// 审计失败只记日志，不改变调用方拿到的 error。开关关的路径不经过这里
+//（零行为变化纪律）。
+func (s *Server) amberAuditWriteFailure(scope, session string, writeErr error) {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"scope": scope, "session": session, "error": writeErr.Error(),
+	})
+	if _, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
+		Actor:    "amber",
+		ToolName: "amber_write",
+		Action:   "write_failed",
+		Reason:   writeErr.Error(),
+		Payload:  payload,
+		Source:   "amber",
+	}); err != nil {
+		_ = err
+	}
 }
 
 // amberSearch 检索（read 面，owner 令牌走 REST——worker 令牌在 REST 面无读
