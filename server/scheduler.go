@@ -153,6 +153,9 @@ func (sc *Scheduler) step() {
 	// 放在 step() 最前面：step() 在「一个 trigger 都没有」时会提前返回，curator
 	// 不能被这个提前返回挡掉（否则没配 trigger 时策略永远不晋级）。
 	sc.dispatchStrategyCurator()
+	// D-01C：只扫打开了监督器的任务。没打开的不在查询结果里。
+	// 放在提前返回之前，否则没配触发器时超时不会被扫到。
+	sc.scanSupervisorTimeouts()
 	sc.sweepStaleReviews()
 	sc.maybeCVEMatch()
 	sc.maybeMonitorPoll() // B-09F：Monitor 增量轮询（节流水位+轮次互斥，形态同 maybeCVEMatch；实现与状态全在 monitor_poller.go）

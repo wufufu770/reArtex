@@ -5,6 +5,17 @@
 > 本文件记录 **reArtex**（ARTEX 的安全加固分支）的变更。reArtex 走自己的发布线，
 > 不自动同步上游 ARTEX 的变更。
 
+## [0.15.126] - 2026-12-05
+
+### 新增（D-01C：监督器接到现有循环，默认关闭）
+
+- 背景：D-01B（0.15.125）已经能把状态和历史落库，但引擎不会去写。本批把规划轮、认领、意图结算、模型宣布完成、无目标收尾、额度耗尽、用户暂停/恢复、调度器超时扫描和任务到点收尾接到监督器。`tasks.supervisor_enabled` 默认 false。关闭时不迁移、不改任务状态。
+- 打开之后：规划轮 `PREPARING→PLANNING`，认领 `PLANNING→EXECUTING`。`PREPARING` 时不认领。模型宣布完成只走 goal_met 闸门；还有未达成目标就拒绝，任务不是 done，监督器不是 DONE，并写审计（actor=operator，source=task-api，审计失败只记日志）。超时和到点收尾只去 PAUSED 或 FAILED，不去 DONE。`planner.go` / `mainagent.go` 仍然不调用 `SetTaskStatus`。
+- 关闭的任务多一次主键查询（规划轮、认领、恢复、到点、额度耗尽各看一次开关）。查询失败按关闭，不改原循环。
+- 【与卡面差异（如实说明）】① 默认关闭。卡面写生命周期只由状态机迁移。若一上来替换所有任务的收尾，会改掉现在的 done/timeout。开关打开才接管。② 没有改 `Plan()` / `Chat()` 的返回值。`server` 已经依赖 `(met, reason, error)`，`agent` 不能 import `server`。宣布完成仍是原来的 `met`，打开监督器后由闸门裁决，不再直接 `SetTaskStatus("done")`。主 agent 工具面没有 `goal_met`，`Chat` 现在不会提出迁移。③ 集成链是真实任务上调用引擎的规划轮和认领钩子，没有跑一轮真实 LLM。重开连接池后状态仍在，这在 D-01B 测过。④ 任务表没有 ABORTED，监督器中止落到任务 `failed`。⑤ 打开监督器时，任务到点不再写原来的 `timeout`/`done`，改走监督器超时。关闭时到点收尾与原来一致。⑥ 不向 legacy 会话发事件。监督器只接受任务。`session` / `conversation` / `single_loop` 不在范围内。⑦ 用户在 PREPARING 上点暂停，转移表不接受 PAUSED，引擎暂停标记仍然生效。⑧ `MaxStay` 的秒数仍是 D-01A 定的。
+- 验证：`gofmt` 干净；`go vet ./db/ ./server/` 干净。`ARTEX_PG_DSN` 指向本机测试库后，`go test -race -count=1 ./server/ -run 'TestSupervisor' -timeout 15m` 通过（2.7s）：关闭时认领照旧且状态停在 PREPARING；打开后 PREPARING 不能认领，一轮规划加一次认领得到 PREPARING→PLANNING→EXECUTING；未达成目标时宣布完成不是 done，审计里有拒绝记录；关闭的任务即使进入时间已超过 30 分钟也不会被扫成终态；打开的 PREPARING 超时进入 FAILED，任务状态是 failed。`go test -race -count=1 ./db/ -timeout 25m` 全包通过（22.1s）。`go test -race -count=1 ./server/ -timeout 25m` 全包 59.3s，失败是既有 `TestMonitorPollerShutdownAndThrottle`（`monitor_poller.go`）。同一次里 `TestMonitorFindingRejudgeOutcomes` 报了一次 `-race`（栈在 `task_llm.go` 的 `globalProvider` 和该测试自己写 `llmProv`，不经过本批文件）；单独再跑 `go test -race -count=1 ./server/ -run 'TestMonitorFindingRejudgeOutcomes$'` 通过（2.0s）。`rsi_guard --staged --enforce --tier 2` 在提交前跑。
+- D-01 到此为止：状态机、落库、默认关闭的接线都已落地。不开始 D-02。
+
 ## [0.15.125] - 2026-12-05
 
 ### 新增（D-01B：监督器状态与迁移历史落库）
