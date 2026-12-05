@@ -314,4 +314,6 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	taskGradeSchemaReady.Store(pool, struct{}{})
 	// C-04A：findings 的影响层级与证据等级（db/findings.go）——启动期已应用，运行期免 DDL。
 	findingLevelsSchemaReady.Store(pool, struct{}{})
+	// D-01B：监督器状态列与 supervisor_history（db/supervisor.go）——启动期已应用，运行期免 DDL。
+	supervisorSchemaReady.Store(pool, struct{}{})
 }
