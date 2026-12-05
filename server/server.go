@@ -1555,6 +1555,9 @@ func (s *Server) Handler() http.Handler {
 	// K-03（0.15.229）MCP 与插件中心：聚合读面+服务器路由别名+插件注册表
 	//（前端入口同源相对路径硬校验，加载门=启用+operator）。
 	s.mcpCenterRoutes(mux)
+	// K-04（0.15.230）工作链接浏览器：会话/任务/探索/发现/资产的只读聚合图
+	//（节点可见性复用 ScopeFragmentFor 范围三态，不新造授权）。
+	mux.HandleFunc("GET /api/worklink", s.worklinkHandler)
 	// 报告生成器（0.14.5）；模板 CRUD（0.15.182 F-07）。
 	s.registerReportGenRoutes(mux)
 	s.registerReportTemplateRoutes(mux)

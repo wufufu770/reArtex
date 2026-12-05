@@ -14,6 +14,7 @@ import {
   FolderOpen,
   FolderSync,
   GitCompareArrows,
+  GitFork,
   Globe,
   History,
   LayoutDashboard,
@@ -97,6 +98,8 @@ export const sidebarItems: NavGroup[] = [
       // J-06（0.15.224）Token Intelligence：用量/缓存/预算可视化（只读，无改预算入口）。
       { id: "token-intel", title: "Token 用量", url: "/function/token", icon: Coins },
       { id: "legacy", title: "传承图", url: "/legacy", icon: History },
+      // K-04（0.15.230）工作链接浏览器：会话/任务/探索/发现/资产的只读聚合图（G6）。
+      { id: "worklink", title: "工作链接", url: "/worklink", icon: GitFork },
       { id: "strategies", title: "策略库", url: "/strategies", icon: LibraryBig },
       { id: "sod", title: "职责分离", url: "/sod", icon: ShieldCheck },
       { id: "findings", title: "发现", url: "/function/findings", icon: Bug },
