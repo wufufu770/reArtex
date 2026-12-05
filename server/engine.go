@@ -2611,8 +2611,28 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// D-03-W2（0.15.143）：动作闸的档位快照——每次意图执行现读一次（无跨批缓存；
 	// 档位变更对下一次执行即时生效）。flag 关恒 L1（闸对一切裁决透传）。
 	gateProf := e.effectiveRunProfile(t)
+	// H-05（0.15.201）：每意图运行时软 token 预算——只读 G-06 token_budgets（任务
+	// 级优先、全局兜底）；拦截判定只看 token 不看成本（「缺价成本 0 永不拦截」
+	// 的漏洞被结构性排除）。窗口起点 = 意图租约起算 claimed_at（读失败回退意图
+	// created_at）；无预算行 ⇒ runner 空转（零开销）。
+	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	claimSince, claimErr := t.Store.IntentClaimedAt(intent.ID)
+	if claimErr != nil {
+		claimSince = intent.CreatedAt
+	}
+	budgetRunner := agent.NewBudgetRunner(nil, e.m.pg,
+		agent.LoadIntentBudget(e.m.pg, wTaskID), db.ParseExpID(t.ID), claimSince)
 	hooks := steerHooks{
-		inner: WrapHookRunner(agent.NewLoopGuardRunner(t.Guard.Hooks(), agent.NewLoopGuard())),
+		// H-04（0.15.200）+ H-05（0.15.201）：链序 budget → loopguard → idlestop →
+		// guard（卡面顺序「先算 budget，100% 即冻结，后续 loopguard/idle 不重复
+		// 触发」）——同签名重复归 loopguard（其拦截不进空转窗口），换参数零进展
+		// 的磨蹭归 idlestop；进展信号在 PostToolUse（结果返回后）统计，绝不在轮
+		// 中途判定。
+		inner: WrapHookRunner(agent.NewBudgetRunner(
+			agent.NewLoopGuardRunner(
+				agent.NewIdleStopRunner(t.Guard.Hooks(), agent.NewIdleStop()),
+				agent.NewLoopGuard()),
+			e.m.pg, budgetRunner.B, db.ParseExpID(t.ID), claimSince)),
 		gateTool: func(toolKey string, input []byte) (bool, string) {
 			// D-11-W2（0.15.148）：三级守卫分流闸——flag（tier_guard_enabled）关
 			// 恒透传（零行为变化）；A 级确定性直放（本闸是加法不是旁路，下游
@@ -2660,7 +2680,6 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		limit:  e.emptyTurnNudgeLimit(),
 		label:  label,
 	}
-	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
@@ -2820,6 +2839,19 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	case reason == harness.ReasonTimeout:
 		state = "exhausted"
 		log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
+	}
+	// H-05（0.15.201）：预算冻结收场 ⇒ exhausted（不是 done——预算耗尽 ≠ 目标
+	// 达成，与 C-05 goal_met 闸门衔接；不占 timeout 语义——那是墙钟的维度）。
+	// D1 延期不适用：冻结语义已含最终综合窗口（Stop 注入的收尾指令），再延期
+	// 等于绕过预算。摘要带已用 token/turn 与预算值（卡面要求）。
+	if state == "done" && budgetRunner.Frozen() {
+		b := budgetRunner.B
+		state = "exhausted"
+		log.Printf("[worker %s] intent %d token 预算冻结收场（%d/%d tokens，%d turns）→ exhausted",
+			name, intent.ID, b.UsedTokens, b.TokenLimit, b.UsedTurns)
+		e.emitActivity(t, db.Activity{Worker: "system", Kind: "meter", Summary: "budget:exhausted",
+			Detail: fmt.Sprintf("意图 #%d token 预算冻结收尾：已用 %d/%d tokens（%d turns）。最终综合已在收尾前产出，终态 exhausted（不是 done）。如需继续请调整 token_budgets 后重开。",
+				intent.ID, b.UsedTokens, b.TokenLimit, b.UsedTurns)})
 	}
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)

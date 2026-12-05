@@ -161,6 +161,28 @@ WHERE COALESCE(task_id,'') = '' AND COALESCE(exploration_id,0) = 0`).Scan(&n)
 	return n, nil
 }
 
+// IntentUsageSince 汇总一条意图时间窗内的 llm_usage（H-05 执行层读数，0.15.201）。
+// 口径与 TotalTokensForTask 一致：总量 = input + output（缓存已含在 input，不
+// 重复加）；turns = 记账行数 ≈ 模型调用轮数（带工具的轮 1 行）。
+//
+// 近似口径登记：llm_usage 无 intent_id 列（卡面「需核实」的核实结论），意图
+// 窗口 = exploration_id + 窗口起点之后——同任务并发 worker 的意图互相计入
+// 对方窗口（llm_usage.worker 记的是角色 "worker" 不是实例名，按 worker 过滤
+// 区分不开）；意图 pause→resume 后 claimed_at 刷新，暂停前用量不计入本轮
+// 窗口（少计，不误冻——软预算偏松比偏紧安全）。
+func (d *DB) IntentUsageSince(explorationID int64, since time.Time) (int64, int, error) {
+	var total int64
+	var turns int
+	err := d.QueryRow(`
+SELECT COALESCE(SUM(input_tokens),0) + COALESCE(SUM(output_tokens),0), COUNT(*)
+FROM llm_usage
+WHERE exploration_id = $1 AND ts >= $2`, explorationID, since).Scan(&total, &turns)
+	if err != nil {
+		return 0, 0, err
+	}
+	return total, turns, nil
+}
+
 // ProfileUsage aggregates the whole ledger's token spend for one LLM profile
 // (global, all tasks). Powers the dashboard's per-profile token card (new source).
 type ProfileUsage struct {

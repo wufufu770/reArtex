@@ -797,6 +797,18 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 	return n == 1, err
 }
 
+// IntentClaimedAt 读意图当前租约的起算点（H-05 意图预算窗口的起点，0.15.201）。
+// claimed_at 为 NULL（未认领）或行不存在时回退 created_at——认领前 created_at
+// 是唯一可靠的时间锚点。注意 claimed_at 在 pause→resume 重认领时会刷新（租约
+// 语义），暂停前的用量不计入新一轮窗口——软预算偏松比偏紧安全，差异已登记。
+func (s *ExplorationStore) IntentClaimedAt(nodeID int64) (time.Time, error) {
+	var t time.Time
+	err := s.db.QueryRow(
+		`SELECT COALESCE(claimed_at, created_at) FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'`,
+		nodeID, s.expID).Scan(&t)
+	return t, err
+}
+
 // IntentCleanup summarizes the blackboard records removed when a user cancels
 // one worker intent. Global assets and traffic are deliberately not part of this
 // operation; exploration anchors disappear only because their owning nodes do.

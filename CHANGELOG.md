@@ -19,7 +19,7 @@
 - agent/idlestop.go：IdleStop 状态机（进展四信号→仓内映射：新文件读/LS 路径去重、新发现=状态变更工具成功、非重复检索结果=loopguard 签名去重、写/改/建成功；失败调用不算进展不推进窗口）+ IdleStopRunner（PostToolUse 观察进展——「结果返回后才判定」铁律落点；PreToolUse 注入 nudge/冻结）
 - 窗口语义登记：本仓 harness Stop 钩子只在自然收场边界（非每轮），卡面「轮」映射为「连续 6 次零进展工具调用」窗口（源码常量）；首窗 nudge（grace）、次窗冻结（工具全拒+指路最终综合，模型产文字自然收场）
 - 与既有机器分工：loopguard 拦同签名重复、engine 空转回合 nudge 拦 thinking-only 轮、D1 软着陆在终态层——互补不重叠
-- 接线：worker 链 engine.go（loopguard→idlestop→guard）、chat 单循环分支同构
+- 接线：chat 单循环分支同构；worker 链接线随 0.15.201 的 engine.go 提交落地（budget→loopguard→idlestop→guard 同 hunk，拆开会编译不过）
 
 ## 0.15.199 - H-03 loopguard 增量：软警告+振荡检测+volatile 剥离+Stop 优雅 halt
 
