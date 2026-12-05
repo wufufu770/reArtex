@@ -64,6 +64,11 @@ type Planner struct {
 	// 宿主侧装配；只读块，≤3 条，每条带 strategy_id 引用，与策略摘要块去重）。
 	// nil = 不注入。
 	kbContext func(taskID int64) string
+	// ownerContext 是「给 planner 注入 Owner 偏好子集」的回调（J-01，0.15.219，
+	// 宿主侧装配；只读块，四级记忆按 chat > task-hall > project > owner 合并后
+	// 的与任务相关键值）。worker 不读 Owner 偏好——只有 planner 态势这一扇门。
+	// nil = 不注入。
+	ownerContext func(taskID int64) string
 
 	// guardProvider 是「按任务号取 guard hook」的回调（0.15.13 宿主侧装配）。
 	// planner 的工具调用此前连 guard hook 都不过——基线预检/短路表/拦截规则/
@@ -192,15 +197,33 @@ func (p *Planner) SetStrategyContextProvider(fn func(taskID int64) string) {
 }
 
 // SetPlaybookContextProvider 装入「给 planner 注入 Playbook 历史先例」的回调
-//（I-02，宿主侧装配，与策略摘要同模式）。
+// （I-02，宿主侧装配，与策略摘要同模式）。
 func (p *Planner) SetPlaybookContextProvider(fn func(taskID int64) string) {
 	p.playbookContext = fn
 }
 
 // SetKBContextProvider 装入「给 planner 注入历史打法（KB Top-3）」的回调
-//（I-03，宿主侧装配，与 Playbook 块同模式；块内每条带 strategy_id 引用）。
+// （I-03，宿主侧装配，与 Playbook 块同模式；块内每条带 strategy_id 引用）。
 func (p *Planner) SetKBContextProvider(fn func(taskID int64) string) {
 	p.kbContext = fn
+}
+
+// SetOwnerContextProvider 装入「给 planner 注入 Owner 偏好子集」的回调
+// （J-01，宿主侧装配，与 KB 块同模式）。nil = 不注入。
+func (p *Planner) SetOwnerContextProvider(fn func(taskID int64) string) {
+	p.ownerContext = fn
+}
+
+// ownerContextBlock 返回注入 planner 态势的 Owner 偏好块（空串 = 不注入）。
+func (p *Planner) ownerContextBlock(taskID int64) string {
+	if p.ownerContext == nil {
+		return ""
+	}
+	body := strings.TrimSpace(p.ownerContext(taskID))
+	if body == "" {
+		return ""
+	}
+	return "\n\n" + body
 }
 
 // kbContextBlock 返回注入 planner 态势的历史打法块（空串 = 不注入）。
@@ -747,6 +770,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// I-03（0.15.213）历史打法注入：只读块、≤3 条、每条带 strategy_id 引用，
 	// 与策略摘要块按 id 去重（同一 strategy_id 一次注入只出现一次）。空串 = 不注入。
 	situational += p.kbContextBlock(taskID)
+	// J-01（0.15.219）Owner 偏好注入：只读块、白名单键、四级合并后与任务相关
+	// 的键值（宿主侧装配，不经工具门——worker 不读 Owner 偏好）。空串 = 不注入。
+	situational += p.ownerContextBlock(taskID)
 	// 业务建模摘要段 + 偏锋判据段（合并施工 G-19）：偏锋任务（edge_mode=true）
 	// 注入方法论判据段——planner 按判据选格点派意图、按判据判断「探索够了没有」；
 	// 业务建模有产出时注入摘要段。回调返回空串 = 不注入（两段在宿主侧拼好）。

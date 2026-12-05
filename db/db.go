@@ -444,6 +444,10 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureVetoSchema(); err != nil {
 			return fmt.Errorf("apply veto schema: %w", err)
 		}
+		// 持久 Owner 上下文（J-01，0.15.219）五张表：同一启动期建表纪律。
+		if err := schemaDB.EnsurePersonalSchema(); err != nil {
+			return fmt.Errorf("apply personal schema: %w", err)
+		}
 		// 职责分离链的 DDL：裁决留痕、待对抗复核队列、工具熔断状态。
 		//
 		// 为什么必须在这里接：不接 ⇒ 库里没有这三张表 ⇒ 闸门写裁决时运行期才报

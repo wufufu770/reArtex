@@ -258,6 +258,9 @@ type Engine struct {
 	// 为什么存成字段而不是每次现造：provider 是无状态闭包，装一次即可；每次现造
 	// 会让 planner.strategyContext 每轮被改写一次。
 	strategyProvider func(taskID int64) string
+	// ownerProvider 是「给 planner 注入 Owner 偏好子集」的宿主侧回调（J-01，
+	// 0.15.219，与 strategyProvider 同一装配纪律：无状态闭包装一次全局共用）。
+	ownerProvider func(taskID int64) string
 	// strategyWired 记住「这个 planner 已经装过策略上下文回调」（planner 指针 -> struct{}）。
 	//
 	// 为什么记：planner.strategyContext 是普通字段，每写一次就是一次写；与超时
@@ -579,6 +582,8 @@ func NewEngine(m *Manager) *Engine {
 	// 策略上下文注入的宿主侧回调：装一次，之后每个 planner 都拿同一个 provider
 	// （组内同版本快照 ⇒ 同一份摘要）。
 	e.strategyProvider = e.strategyContextProvider()
+	// J-01（0.15.219）Owner 偏好注入：同一装配纪律（装一次全局共用）。
+	e.ownerProvider = e.ownerContextProvider()
 	return e
 }
 
@@ -1565,6 +1570,25 @@ func (e *Engine) strategyContextProvider() func(taskID int64) string {
 	}
 }
 
+// ownerContextProvider 是「给 planner 注入 Owner 偏好子集」的宿主侧回调
+// （J-01，0.15.219）：四级记忆按 chat > task-hall > project > owner 合并后的
+// 与任务相关键值（任务→委派→项目链路取项目级；空串=无相关记忆不注入）。
+// 读失败只瘦掉本块（态势增强层），不影响规划。
+func (e *Engine) ownerContextProvider() func(taskID int64) string {
+	mem := NewPersonalMemory(e.m.pg)
+	return func(taskID int64) string {
+		if mem == nil || taskID <= 0 {
+			return ""
+		}
+		block, err := mem.ResolveForTask(taskID)
+		if err != nil {
+			log.Printf("[personal] 任务 %d 的 Owner 偏好解析失败: %v", taskID, err)
+			return ""
+		}
+		return block
+	}
+}
+
 // wireStrategyContext 给 planner 装上策略摘要注入回调（宿主侧，只装一次）。
 func (e *Engine) wireStrategyContext(pl *agent.Planner) {
 	if e == nil || pl == nil {
@@ -1575,6 +1599,11 @@ func (e *Engine) wireStrategyContext(pl *agent.Planner) {
 	}
 	if e.strategyProvider != nil {
 		pl.SetStrategyContextProvider(e.strategyProvider)
+	}
+	// J-01（0.15.219）Owner 偏好注入：同一守卫下装第六个回调——只读块（白名单
+	// 键、四级合并、与任务相关）。nil provider = 不注入（记忆层未装配场景）。
+	if e.ownerProvider != nil {
+		pl.SetOwnerContextProvider(e.ownerProvider)
 	}
 	// I-02（0.15.212）Playbook 先例注入：与策略摘要同一守卫下装第四个回调——
 	// 只读块（≤3 条，带 playbook_id），每轮现取。空串 = 不注入。
