@@ -464,6 +464,28 @@ export const api = {
         level: string;
       }[];
     }>("/personal/token/budget"),
+  // K-07（0.15.233）模型判官五项按天（/metrics/adjudicator，llm_usage
+  // worker='adjudicator' 分账——与普通 worker/planner 互不混淆）。
+  adjudicatorMetrics: (days: number) =>
+    get<{
+      days: number;
+      total: {
+        day: string;
+        calls: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read: number;
+        cache_write: number;
+      };
+      daily: {
+        day: string;
+        calls: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read: number;
+        cache_write: number;
+      }[];
+    }>(`/metrics/adjudicator?days=${days}`),
   createTask: (input: {
     name?: string;
     categoryId?: number;

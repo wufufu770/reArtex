@@ -117,6 +117,28 @@ type Daily = {
   };
 };
 
+// K-07（0.15.233）模型判官五项按天（/metrics/adjudicator，worker='adjudicator'
+// 分账——与兜底判官 judge lane 是两本账，互不混淆）。
+type AdjudicatorMetrics = {
+  days: number;
+  total: {
+    day: string;
+    calls: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read: number;
+    cache_write: number;
+  };
+  daily: {
+    day: string;
+    calls: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read: number;
+    cache_write: number;
+  }[];
+};
+
 // 紧凑格式化 token 数（与 overview-tab 同公式）。
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
@@ -132,6 +154,7 @@ const ROLE_LABELS: Record<string, string> = {
   planner: "规划",
   worker: "执行",
   judge: "判官",
+  adjudicator: "模型判官",
   reminder: "提醒",
   system: "系统",
 };
@@ -157,10 +180,41 @@ function mergeDailyByDate(
   return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
+// K-07：模型判官近 N 天迷你柱图——纯 CSS 柱（卡面：不引入新图表库），柱数与
+// 接口 daily 数组一一对应（零填充，含 0 的天；0 值天用低透明度矮柱表示）。
+function AdjudicatorBars({ daily }: { daily: AdjudicatorMetrics["daily"] }) {
+  const max = Math.max(...daily.map((d) => d.input_tokens + d.output_tokens), 1);
+  return (
+    <div className="flex h-16 items-end gap-[2px]" role="img" aria-label={`模型判官近 ${daily.length} 天 token 柱图`}>
+      {daily.map((d) => {
+        const dayTotal = d.input_tokens + d.output_tokens;
+        const h = Math.max((dayTotal / max) * 100, dayTotal > 0 ? 6 : 1.5);
+        return (
+          <div
+            key={d.day}
+            className="min-w-0 flex-1"
+            title={`${d.day}：${d.calls} 次 · 输入 ${fmtTokens(d.input_tokens)} · 输出 ${fmtTokens(d.output_tokens)}`}
+          >
+            <div
+              className="w-full rounded-t-[1px]"
+              style={{
+                height: `${h}%`,
+                background: "var(--color-chart-3, #f59e0b)",
+                opacity: dayTotal > 0 ? 1 : 0.35,
+              }}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export default function TokenIntelPage() {
   const [summary, setSummary] = React.useState<Summary | null>(null);
   const [daily, setDaily] = React.useState<Daily | null>(null);
   const [budgets, setBudgets] = React.useState<BudgetRow[]>([]);
+  const [adjudicator, setAdjudicator] = React.useState<AdjudicatorMetrics | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
   // 归因表档位：model / role / task（卡面三档切换）。
@@ -170,10 +224,16 @@ export default function TokenIntelPage() {
     setLoading(true);
     setError("");
     try {
-      const [s, d, b] = await Promise.all([api.tokenIntelSummary(), api.tokenIntelDaily(30), api.tokenIntelBudget()]);
+      const [s, d, b, adj] = await Promise.all([
+        api.tokenIntelSummary(),
+        api.tokenIntelDaily(30),
+        api.tokenIntelBudget(),
+        api.adjudicatorMetrics(30),
+      ]);
       setSummary(s);
       setDaily(d);
       setBudgets(Array.isArray(b.budgets) ? b.budgets : []);
+      setAdjudicator(adj);
     } catch (e) {
       const msg =
         e instanceof ApiError ? `加载失败（HTTP ${e.status}）：${e.message}` : `加载失败：${(e as Error).message}`;
@@ -388,6 +448,50 @@ export default function TokenIntelPage() {
                       </ResponsiveContainer>
                     </div>
                   )}
+                </>
+              ) : (
+                <div className="text-muted-foreground">—</div>
+              )}
+            </CardContent>
+          </Card>
+          {/* K-07（0.15.233）模型判官卡：审批/裁决 lane（worker='adjudicator'）
+              五项按天——与上面 worker='judge' 的兜底判官是两本账。 */}
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-base">模型判官（五项累计）</CardTitle>
+              <CardDescription>
+                worker='adjudicator'（审批/裁决 lane，近 {adjudicator?.days ?? 30} 天零填充序列）
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2 text-sm">
+              {adjudicator ? (
+                <>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">调用次数</span>
+                    <span className="font-medium">{adjudicator.total.calls}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">输入 token</span>
+                    <span className="font-medium">{fmtTokens(adjudicator.total.input_tokens)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">输出 token</span>
+                    <span className="font-medium">{fmtTokens(adjudicator.total.output_tokens)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">缓存读</span>
+                    <span className="font-medium">{fmtTokens(adjudicator.total.cache_read)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">缓存写</span>
+                    <span className="font-medium">{fmtTokens(adjudicator.total.cache_write)}</span>
+                  </div>
+                  <div className="mt-1">
+                    <AdjudicatorBars daily={adjudicator.daily} />
+                    <div className="text-muted-foreground text-xs">
+                      {adjudicator.daily.length} 根柱与接口逐日一一对应（含 0 的天）
+                    </div>
+                  </div>
                 </>
               ) : (
                 <div className="text-muted-foreground">—</div>

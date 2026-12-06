@@ -8,6 +8,8 @@ package server
 //                                     blocked 数 / planner 扫描构成）
 // GET /api/metrics/prices          —— 读单价表
 // PUT /api/metrics/prices          —— 覆盖一个模型档的单价（经济配置，可运维编辑）
+// GET /api/metrics/adjudicator     —— 模型判官五项按天（K-07，0.15.233：llm_usage
+//                                     worker='adjudicator' 分账，零填充日序列）
 //
 // 前端暂无页面（F 线后续）；接口供脚本与 curl 使用，与 v3.1 §4「快照 JSON 齐全」对齐。
 
@@ -24,6 +26,34 @@ func (s *Server) registerMetricsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/metrics/run", s.metricsRun)
 	mux.HandleFunc("GET /api/metrics/prices", s.metricsPricesGet)
 	mux.HandleFunc("PUT /api/metrics/prices", s.metricsPricesPut)
+	mux.HandleFunc("GET /api/metrics/adjudicator", s.adjudicatorMetrics) // K-07：模型判官五项按天
+}
+
+// adjudicatorMetrics 处理 GET /api/metrics/adjudicator?days=30（K-07，0.15.233）：
+// 模型判官（审批/裁决 lane，llm_usage worker='adjudicator'）五项按天累计——
+// 调用次数/输入/输出/缓存读/缓存写，与普通 worker/planner 分账互不混淆。
+// days 夹取 1..90（卡面钉死上界）；序列零填充（含 0 的天），逐日求和与窗口内
+// 库内 SUM 一致（db.AdjudicatorDailyStats 窗口精确对齐保证）。
+func (s *Server) adjudicatorMetrics(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	days := clampInt(queryInt(r, "days", 30), 1, 90)
+	daily, err := pg.AdjudicatorDailyStats(days)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	total := db.AdjudicatorDay{Day: "total"}
+	for _, d := range daily {
+		total.Calls += d.Calls
+		total.InputTokens += d.InputTokens
+		total.OutputTokens += d.OutputTokens
+		total.CacheRead += d.CacheRead
+		total.CacheWrite += d.CacheWrite
+	}
+	writeJSON(w, 200, map[string]any{"days": days, "total": total, "daily": daily})
 }
 
 // metricsPrometheus 输出调度面过程计数器（Prometheus 文本格式）。
