@@ -365,6 +365,31 @@ func (f *notifyFixture) channelConfig(t *testing.T, id int64) map[string]any {
 	return cfg
 }
 
+// patchChannel 走既有渠道更新面（PATCH /api/notify/channels/{id}）整体替换
+// config，其余字段按渠道现状原样带回，供测试在用例中途调整渠道级 digest 参数。
+func (f *notifyFixture) patchChannel(t *testing.T, id int64, cfg map[string]any) {
+	t.Helper()
+	ch := f.channel(t, id)
+	payload := map[string]any{
+		"name":    ch.Name,
+		"kind":    ch.Kind,
+		"mode":    ch.Mode,
+		"enabled": ch.Enabled,
+		"config":  cfg,
+	}
+	if len(ch.Filter) > 0 {
+		var fl map[string]any
+		if err := json.Unmarshal(ch.Filter, &fl); err == nil {
+			payload["filter"] = fl
+		}
+	}
+	raw, _ := json.Marshal(payload)
+	r := f.request(http.MethodPatch, "/api/notify/channels/"+strconv.FormatInt(id, 10), string(raw))
+	if r.Code != 200 {
+		t.Fatalf("更新渠道失败 %d: %s", r.Code, r.Body)
+	}
+}
+
 func TestNotifyChannelAPICreateValidation(t *testing.T) {
 	f := newNotifyFixture(t)
 	cases := []struct {
@@ -939,7 +964,7 @@ func TestNotifyTakeTokensKeepsUnusedTokens(t *testing.T) {
 // 现有的端到端用例也看不出来（它们手动给 stepDigest 传一个够大的 limit，
 // 绕过了 step 里的额度计算），所以在这里直接断言决策本身。
 func TestDigestTickPlanDecouplesBatchSizeFromSendBudget(t *testing.T) {
-	tokens, claimLimit := digestTickPlan()
+	tokens, claimLimit := digestTickPlanFor(nil)
 	// 一批 = 一条消息 = 一次请求 = 一个令牌。令牌的单位是消息，不是漏洞。
 	if tokens != 1 {
 		t.Fatalf("汇总一批只发一条消息，应恰好消耗 1 个令牌，得到 %d", tokens)
@@ -970,5 +995,68 @@ func TestNotifyTickBudgetFitsWithinLease(t *testing.T) {
 			"（notifyMaxSendsPerChannelPerTick=%d × notifySendTimeout=%v）——"+
 			"改这三个常量中的任意一个都要同步检查另外两个",
 			worst, notifyLease, notifyMaxSendsPerChannelPerTick, notifySendTimeout)
+	}
+}
+
+// L-02（0.15.240）：渠道级汇总配置真链路——digest_min_items 凑批门槛与
+// digest_interval_minutes 周期接管都在 stepDigest 生产路径上生效。
+// 两道门各自单独隔离验证：验凑批门时年龄已达标（只可能卡条数），验周期门时
+// 条数已达标（只可能卡周期）——任何一道门失效都立刻可见，不被另一道遮蔽。
+func TestNotifyDigestChannelConfigGatesBatch(t *testing.T) {
+	f := newNotifyFixture(t)
+	hook := newFakeWebhook(t)
+	chID := f.createChannel(t, map[string]any{
+		"name":   "凑批汇总",
+		"kind":   notify.KindDingTalk,
+		"mode":   db.NotifyModeDigest,
+		"config": map[string]any{"webhook": hook.URL, "digest_min_items": 3, "digest_interval_minutes": 10},
+	})
+	ctx := context.Background()
+	f.record(t, "凑批一", "high")
+	f.record(t, "凑批二", "high")
+	if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	// 2 小时老 > 10 分钟窗口：年龄已达标；2 < 3 条数未达标——只可能卡凑批门。
+	if _, err := f.pg.Exec(`UPDATE notification_deliveries SET created_at = now() - interval '2 hours' WHERE channel_id=$1`, chID); err != nil {
+		t.Fatal(err)
+	}
+	f.n.stepDigest(ctx, f.channel(t, chID), 50, "")
+	if hook.count() != 0 {
+		t.Fatal("digest_min_items 凑批门槛失效：条数不够也发了")
+	}
+
+	// 渠道级周期接管：条数补足到 3（门槛已过），但周期调到 10080 分钟——
+	// 2 小时老远不及 7 天窗口，只可能卡周期门。若实现退化回全局周期
+	// （30 分钟默认），这批 2 小时老的早就该发了。
+	cfg := f.channelConfig(t, chID)
+	cfg["digest_interval_minutes"] = 10080
+	f.patchChannel(t, chID, cfg)
+	f.record(t, "凑批三", "high")
+	if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pg.Exec(`UPDATE notification_deliveries SET created_at = now() - interval '2 hours' WHERE channel_id=$1`, chID); err != nil {
+		t.Fatal(err)
+	}
+	f.n.stepDigest(ctx, f.channel(t, chID), 50, "")
+	if hook.count() != 0 {
+		t.Fatal("digest_interval_minutes 渠道级周期接管失效：走了全局 30 分钟周期")
+	}
+
+	// 把渠道周期改小（改 config 走既有更新面），凑批门槛仍为 3、条数已够 3
+	// ——现在两条门都过，三条合成一条消息。
+	cfg = f.channelConfig(t, chID)
+	cfg["digest_interval_minutes"] = 10
+	f.patchChannel(t, chID, cfg)
+	f.n.stepDigest(ctx, f.channel(t, chID), 50, "")
+	if got := hook.count(); got != 1 {
+		t.Fatalf("凑批门槛满足后应合成一条消息，实际 %d 条", got)
+	}
+	text := markdownText(t, hook.last(t))
+	for _, want := range []string{"凑批一", "凑批二", "凑批三"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("汇总消息缺少 %s:\n%s", want, text)
+		}
 	}
 }

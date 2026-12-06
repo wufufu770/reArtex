@@ -144,7 +144,7 @@ func (n *Notifier) step(ctx context.Context) {
 		// 投递已经消耗过重试次数。
 		now := time.Now()
 		if ch.Mode == db.NotifyModeDigest {
-			tokens, claimLimit := digestTickPlan()
+			tokens, claimLimit := digestTickPlanFor(ch)
 			if n.takeTokens(ch.ID, ch.RatePerMin, tokens, now) <= 0 {
 				continue
 			}
@@ -159,7 +159,8 @@ func (n *Notifier) step(ctx context.Context) {
 	}
 }
 
-// digestTickPlan 返回汇总渠道本轮的令牌消耗与批次大小上界。
+// digestTickPlanFor 返回汇总渠道本轮的令牌消耗与批次大小上界（L-02，0.15.240
+// 改为渠道参数化：digestTickPlan 旧名保留语义，渠道级汇总配置见 stepDigest）。
 //
 // 两个返回值是**两个不同的量纲**，这正是独立成函数的理由：
 //
@@ -176,7 +177,11 @@ func (n *Notifier) step(ctx context.Context) {
 // 这个症状在端到端测试里不容易发现（现有用例都手动传一个够大的 limit 给
 // stepDigest，绕过了 step 里的额度计算），所以把决策收在这里由
 // TestDigestTickPlanDecouplesBatchSizeFromSendBudget 直接钉住。
-func digestTickPlan() (tokens, claimLimit int) {
+//
+// 渠道级 digest_interval_minutes / digest_min_items（notify.DigestConfig）不走
+// 这里——周期与凑批门槛是「该不该发」的判定（DigestBatchReady），在 stepDigest
+// 里按渠道读；本轮的令牌与批次上界对所有 digest 渠道同值。
+func digestTickPlanFor(_ *db.NotificationChannel) (tokens, claimLimit int) {
 	return 1, db.MaxDigestBatchSize
 }
 
@@ -207,9 +212,18 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 }
 
 // stepDigest 在批次到期时把某渠道的待发投递聚合成一条消息发出。
+// L-02（0.15.240）：周期与凑批门槛按渠道读（notify.DigestConfig，配在渠道
+// Config JSON）——渠道配置了 digest_interval_minutes 用渠道值，否则回落全局
+// 设置（notify_digest_interval_min，默认 30 分钟）；digest_min_items 是「最少
+// 攒几条才发」的凑批门槛（默认 1 = 攒一条即发，与旧行为一致）。
 func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
-	window := n.digestInterval()
-	due, err := n.pg.DigestBatchDue(ctx, ch.ID, window)
+	digestCfg := notify.ParseDigestConfig(ch.Config)
+	window := time.Duration(digestCfg.IntervalMinutesOr(notifyDefaultDigestMinutes)) * time.Minute
+	if digestCfg.IntervalMinutes <= 0 {
+		// 渠道未配周期：回落全局设置（digestInterval 内含默认值兜底）。
+		window = n.digestInterval()
+	}
+	due, err := n.pg.DigestBatchReady(ctx, ch.ID, window, digestCfg.MinItemsOr(1))
 	if err != nil {
 		log.Printf("[notify] 判断汇总批次失败 channel=%d: %v", ch.ID, err)
 		return

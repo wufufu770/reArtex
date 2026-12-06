@@ -147,6 +147,18 @@ LIMIT $5`,
 // 而领取要拿走该渠道**全部**待发行（包括尚未满年龄的那些）——否则一个周期
 // 会被拆成多条消息，汇总就失去意义了。
 func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Duration) (bool, error) {
+	return d.DigestBatchReady(ctx, channelID, minAge, 1)
+}
+
+// DigestBatchReady 是 DigestBatchDue 的渠道级可配版（L-02，0.15.240）：除最老
+// 投递年龄达标外，还要求待发投递数攒够 minItems（digest_min_items，渠道级配置
+// 的「最少攒几条才发」门槛）。minItems<=0 按 1 处理。两个条件是与关系：任一
+// 不满足都继续等。minItems 永远等不到是配置者的显式取舍（宁可攒着不发，
+// 不凑一条零碎消息），不是缺陷。
+func (d *DB) DigestBatchReady(ctx context.Context, channelID int64, minAge time.Duration, minItems int) (bool, error) {
+	if minItems < 1 {
+		minItems = 1
+	}
 	var due bool
 	err := d.QueryRowContext(ctx, `SELECT EXISTS (
   SELECT 1 FROM notification_deliveries d
@@ -154,7 +166,8 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
   WHERE d.channel_id = $1 AND d.state IN ($2,$3) AND c.enabled
   GROUP BY d.channel_id
   HAVING min(d.created_at) <= now() - make_interval(secs => $4)
-)`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds())).Scan(&due)
+     AND count(*) >= $5
+)`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds()), minItems).Scan(&due)
 	return due, err
 }
 

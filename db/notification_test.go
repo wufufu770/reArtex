@@ -872,3 +872,65 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 		t.Fatalf("快照缺少渲染字段: %+v", snap)
 	}
 }
+
+// L-02（0.15.240）：渠道级凑批门槛——DigestBatchReady 的 minItems 门。
+// 年龄达标但条数没攒够时继续等；攒够才判到期。minItems<=0 按 1（旧行为）。
+func TestDigestBatchReadyMinItems(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
+	for i := 0; i < 2; i++ {
+		addTestEvent(t, d, notify.EventFindingCreated, int64(7100+i), notify.Snapshot{Severity: "high"})
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	// 两条都催老：年龄达标，但 minItems=3 还差一条。
+	if _, err := d.Exec(`UPDATE notification_deliveries SET created_at = now() - interval '40 minutes' WHERE channel_id=$1`, ch.ID); err != nil {
+		t.Fatal(err)
+	}
+	due, err := d.DigestBatchReady(ctx, ch.ID, 30*time.Minute, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if due {
+		t.Fatal("条数未攒够 minItems 不应判定到期（凑批门槛失效）")
+	}
+	// minItems=2 恰好达标。
+	due, err = d.DigestBatchReady(ctx, ch.ID, 30*time.Minute, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !due {
+		t.Fatal("条数攒够 minItems 且年龄达标应判定到期")
+	}
+	// minItems=0/负数按 1 处理（与旧 DigestBatchDue 等价）。
+	for _, m := range []int{0, -1} {
+		due, err = d.DigestBatchReady(ctx, ch.ID, 30*time.Minute, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !due {
+			t.Fatalf("minItems=%d 应回落为 1 并判定到期", m)
+		}
+	}
+	// 旧入口 DigestBatchDue 与 DigestBatchReady(…,1) 同义。
+	legacy, err := d.DigestBatchDue(ctx, ch.ID, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !legacy {
+		t.Fatal("DigestBatchDue 兼容语义破坏：年龄达标应到期")
+	}
+	// 年龄不达标时条数再够也不发。
+	if _, err := d.Exec(`UPDATE notification_deliveries SET created_at = now() WHERE channel_id=$1`, ch.ID); err != nil {
+		t.Fatal(err)
+	}
+	due, err = d.DigestBatchReady(ctx, ch.ID, 30*time.Minute, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if due {
+		t.Fatal("年龄不达标不应判定到期（与条数无关）")
+	}
+}

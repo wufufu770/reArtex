@@ -36,6 +36,18 @@ import { formatBacklog, StatTile } from "./_components/stat-tile";
 // 字段定义与解析在 _components/channel-fields.ts，控件与过滤摘要在
 // _components/channel-form.tsx，投递记录在 _components/delivery-list.tsx——
 // 拆开是因为它们各自能被单独读懂，而挤在一个文件里时这个页面接近 1100 行。
+// digestBadge 把渠道的推送模式徽章文案拼出来：汇总模式附渠道级配置摘要
+// （L-02：digest_interval_minutes/digest_min_items），未配置的部分不显示。
+function digestBadge(ch: NotificationChannel): string {
+  if (ch.mode !== "digest") return "实时";
+  let label = "汇总";
+  const iv = ch.config.digest_interval_minutes;
+  if (typeof iv === "number" && iv > 0) label += ` · ${iv} 分钟`;
+  const mi = ch.config.digest_min_items;
+  if (typeof mi === "number" && mi > 1) label += ` · ≥${mi} 条`;
+  return label;
+}
+
 export default function NotifyPage() {
   const [meta, setMeta] = React.useState<NotificationMeta | null>(null);
   const [channels, setChannels] = React.useState<NotificationChannel[]>([]);
@@ -207,6 +219,16 @@ export default function NotifyPage() {
         continue;
       }
       out[d.key] = String(raw ?? "").trim();
+    }
+    // 渠道级汇总配置（L-02）：digest 模式才随 config 提交；切回 realtime 时从
+    // config 里摘掉，不留惰值。留空/非法不写键 = 后端回落全局与默认。
+    delete out.digest_interval_minutes;
+    delete out.digest_min_items;
+    if (form.mode === "digest") {
+      const iv = Number(form.config.digest_interval_minutes);
+      const mi = Number(form.config.digest_min_items);
+      if (Number.isFinite(iv) && iv > 0) out.digest_interval_minutes = Math.floor(iv);
+      if (Number.isFinite(mi) && mi > 0) out.digest_min_items = Math.floor(mi);
     }
     return out;
   }
@@ -583,7 +605,7 @@ export default function NotifyPage() {
                 <CardContent className="grid gap-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge variant="outline">{KIND_LABEL[ch.kind] ?? ch.kind}</Badge>
-                    <Badge variant="outline">{ch.mode === "digest" ? "汇总" : "实时"}</Badge>
+                    <Badge variant="outline">{digestBadge(ch)}</Badge>
                     {!ch.enabled && <Badge variant="outline">已停用</Badge>}
                   </div>
                   <FilterSummary filter={ch.filter} />
@@ -694,6 +716,37 @@ export default function NotifyPage() {
                   留空用渠道默认值；0 表示不限流。超限不会丢消息，只会推迟发送。
                 </p>
               </div>
+
+              {form.mode === "digest" && (
+                <div className="grid gap-4 rounded-lg border bg-muted/30 p-3">
+                  <p className="text-muted-foreground text-xs">渠道级汇总配置（留空跟随全局设置，仅汇总模式生效）</p>
+                  <div className="grid gap-2">
+                    <Label htmlFor="n-digest-interval">汇总周期（分钟）</Label>
+                    <Input
+                      id="n-digest-interval"
+                      type="number"
+                      min={0}
+                      placeholder={`留空跟随全局（当前 ${digestMin || "默认"} 分钟）`}
+                      value={form.config.digest_interval_minutes == null ? "" : String(form.config.digest_interval_minutes)}
+                      onChange={(e) => setCfg("digest_interval_minutes", e.target.value === "" ? undefined : Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="grid gap-2">
+                    <Label htmlFor="n-digest-min-items">最少条数</Label>
+                    <Input
+                      id="n-digest-min-items"
+                      type="number"
+                      min={0}
+                      placeholder="默认 1（攒一条即发）"
+                      value={form.config.digest_min_items == null ? "" : String(form.config.digest_min_items)}
+                      onChange={(e) => setCfg("digest_min_items", e.target.value === "" ? undefined : Number(e.target.value))}
+                    />
+                    <p className="text-muted-foreground text-xs">
+                      待发投递攒够这个条数且周期到期才合成一条消息；凑不齐就继续等（配置者的显式取舍，不丢消息）。
+                    </p>
+                  </div>
+                </div>
+              )}
 
               <div className="border-t pt-4">
                 <p className="mb-3 text-sm font-medium">过滤规则（留空即不过滤）</p>
