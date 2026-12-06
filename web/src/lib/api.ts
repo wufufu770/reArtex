@@ -91,7 +91,9 @@ import type {
   MCPServer,
   MCPTool,
   MemoryEntry,
+  MiniappAuditResult,
   MiniprogramArtifact,
+  MiniprogramAudit,
   MiniprogramToken,
   MissingSkill,
   ModelTokenStat,
@@ -818,6 +820,18 @@ export const api = {
   loopMetrics: () => get<LoopMetrics>("/metrics/loop"),
   // 解包产物目录（artifacts/miniprogram/）。
   mpArtifacts: () => get<{ apps: MiniprogramArtifact[] }>("/miniprogram/artifacts"),
+  // K-11（0.15.237）小程序解包+八类静态审计。OSV 是唯一出网步（osv 显式
+  // 开启才走；失败在结果 osv_error 如实透出，不谎报「无漏洞」）。
+  mpUnpack: (appId: string, data: Blob) =>
+    http<{ app_id: string; files: string[] }>(`/miniprogram/unpack?app_id=${encodeURIComponent(appId)}`, {
+      method: "POST",
+      body: data,
+      headers: { "Content-Type": "application/octet-stream" },
+    }),
+  mpAudit: (app_id: string, osv: boolean) =>
+    post<{ id: number; result: MiniappAuditResult }>(`/miniprogram/audit`, { app_id, osv }),
+  mpAudits: (appId: string) =>
+    get<{ audits: MiniprogramAudit[] }>(`/miniprogram/audits?app_id=${encodeURIComponent(appId)}`),
   // 运行时地址（内嵌浏览器面板的数据面；部署配置，agent 不可改）。
   mpRuntime: () => get<{ url: string }>("/miniprogram/runtime"),
   mpRuntimeSet: (url: string) => put<{ ok: boolean }>("/miniprogram/runtime", { url }),

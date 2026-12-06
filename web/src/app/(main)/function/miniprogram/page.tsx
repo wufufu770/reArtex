@@ -1,6 +1,8 @@
 "use client";
 
 // 小程序渗透页（0.12.0 §四-B8）：token 池管理 + 解包产物浏览 + 任务入口。
+// K-11（0.15.237）新增「审计」tab：wxapkg 上传解包 + 八类静态审计
+// （密钥线索只落指纹；OSV 是唯一出网步，失败如实透出 osv_error 不谎报无漏洞）。
 // 链路说明（SKILL.md 为准）：包获取（人工口子）→ 解包还原 → 运行时 → 接口发现
 // → 越权矩阵（Burp 重放，任务路径）。本页是配置与产物面；执行在对话与任务里。
 
@@ -10,8 +12,18 @@ import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import type { MiniprogramArtifact, MiniprogramToken } from "@/lib/types";
+import type { MiniappAuditResult, MiniprogramArtifact, MiniprogramAudit, MiniprogramToken } from "@/lib/types";
+
+// renderCell 是审计结果单元格渲染（数组逗号连；字符串原样）。
+function renderCell(val: string[] | string): string {
+  if (Array.isArray(val)) {
+    return val.length === 0 ? "（无）" : val.join(" · ");
+  }
+  return val;
+}
 
 export default function MiniprogramPage() {
   const [taskId, setTaskId] = React.useState<string>("");
@@ -25,6 +37,15 @@ export default function MiniprogramPage() {
   const [runtimeDirty, setRuntimeDirty] = React.useState(false);
   const [keyConfigured, setKeyConfigured] = React.useState<boolean | null>(null);
 
+  // 审计 tab 状态（K-11）。
+  const [auditAppId, setAuditAppId] = React.useState("");
+  const [auditOSV, setAuditOSV] = React.useState(false);
+  const [auditBusy, setAuditBusy] = React.useState(false);
+  const [auditResult, setAuditResult] = React.useState<MiniappAuditResult | null>(null);
+  const [auditHistory, setAuditHistory] = React.useState<MiniprogramAudit[]>([]);
+  const [unpackFiles, setUnpackFiles] = React.useState<string[]>([]);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
+
   const load = React.useCallback(() => {
     const id = taskId.trim();
     api
@@ -33,11 +54,10 @@ export default function MiniprogramPage() {
       .catch(() => setKeyConfigured(null));
     if (!id) {
       setTokens([]);
-      return;
     }
     setLoading(true);
     Promise.all([
-      api.mpTokens(Number(id)).catch(() => ({ tokens: [] })),
+      id ? api.mpTokens(Number(id)).catch(() => ({ tokens: [] })) : Promise.resolve({ tokens: [] }),
       api.mpArtifacts().catch(() => ({ apps: [] })),
       api.mpRuntime().catch(() => ({ url: "" })),
     ])
@@ -96,6 +116,87 @@ export default function MiniprogramPage() {
     }
   };
 
+  // ---- 审计 tab（K-11）----
+  const unpack = async () => {
+    const f = fileInputRef.current?.files?.[0];
+    const appid = auditAppId.trim();
+    if (!f || !appid) {
+      toast.error("AppID 与 .wxapkg 文件均必填");
+      return;
+    }
+    setAuditBusy(true);
+    try {
+      const res = await api.mpUnpack(appid, f);
+      setUnpackFiles(res.files ?? []);
+      toast.success(`解包完成：${res.files?.length ?? 0} 个文件`);
+      load();
+    } catch (err) {
+      toast.error(`解包失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAuditBusy(false);
+    }
+  };
+
+  const runAudit = async () => {
+    const appid = auditAppId.trim();
+    if (!appid) {
+      toast.error("AppID 必填");
+      return;
+    }
+    setAuditBusy(true);
+    try {
+      const res = await api.mpAudit(appid, auditOSV);
+      setAuditResult(res.result);
+      toast.success(res.result.osv_error ? "审计完成（OSV 步失败已如实记录，见 osv_error）" : "审计完成");
+      loadHistory(appid);
+    } catch (err) {
+      toast.error(`审计失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAuditBusy(false);
+    }
+  };
+
+  const loadHistory = React.useCallback((appid: string) => {
+    if (!appid) return;
+    api
+      .mpAudits(appid)
+      .then((r) => setAuditHistory(r.audits ?? []))
+      .catch(() => setAuditHistory([]));
+  }, []);
+
+  // osvCellText 是 OSV 比对单元格文案（失败如实透出，不谎报无漏洞）。
+  const osvCellText = (() => {
+    if (!auditResult) return "";
+    if (auditResult.osv_error) return `失败：${auditResult.osv_error}`;
+    const hits = (auditResult.osv_vulns ?? []).length;
+    if (hits > 0) return `命中 ${hits} 条`;
+    const refs = (auditResult.osv_refs ?? []).length;
+    if (refs > 0) return `已查 ${refs} 项依赖，无命中`;
+    return "未送查（osv 未开启或无依赖清单）";
+  })();
+
+  const categoryRows: [string, string[] | string][] = auditResult
+    ? [
+        ["端点与域名", [...(auditResult.endpoints ?? []), ...(auditResult.domains ?? [])]],
+        [
+          "硬编码密钥（只落指纹）",
+          (auditResult.secret_hints ?? []).map((h) => `${h.file}:${h.line} [${h.kind}] 指纹 ${h.fingerprint}`),
+        ],
+        [
+          "云环境 / 函数 / 集合",
+          [
+            ...(auditResult.cloud_envs ?? []),
+            ...(auditResult.cloud_functions ?? []),
+            ...(auditResult.collections ?? []),
+          ],
+        ],
+        ["签名候选", auditResult.signature_candidates ?? []],
+        ["路由表", auditResult.routes ?? []],
+        ["sourceMap", auditResult.has_sourcemap ? "存在（已标注）" : "未发现"],
+        ["OSV 依赖比对", osvCellText],
+      ]
+    : [];
+
   return (
     <div className="flex h-full flex-col gap-4 p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -106,145 +207,255 @@ export default function MiniprogramPage() {
         </Button>
       </div>
 
-      {keyConfigured === false && (
-        <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
-          未配置主密钥（ARTEX_MASTER_KEY_FILE）：token 明文落过渡列，配置后新写入即加密。
-        </div>
-      )}
+      <Tabs defaultValue="overview" className="flex flex-1 flex-col gap-4">
+        <TabsList>
+          <TabsTrigger value="overview">概览</TabsTrigger>
+          <TabsTrigger value="audit">审计</TabsTrigger>
+        </TabsList>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          className="h-8 w-40 rounded-md border bg-background px-2 text-sm"
-          placeholder="任务 id（加载该任务的池）"
-          value={taskId}
-          onChange={(e) => setTaskId(e.target.value)}
-        />
-        <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setShowAdd((v) => !v)}>
-          {showAdd ? "收起" : "添加 token"}
-        </Button>
-      </div>
-
-      {showAdd && (
-        <div className="flex flex-wrap items-end gap-2 rounded-lg border p-3">
-          <label className="text-muted-foreground text-xs">
-            AppID
-            <input
-              className="ml-1 h-8 w-36 rounded-md border bg-background px-2 text-sm"
-              value={form.app_id}
-              onChange={(e) => setForm({ ...form, app_id: e.target.value })}
-              placeholder="wx1a2b3c4d"
-            />
-          </label>
-          <label className="text-muted-foreground text-xs">
-            角色标签
-            <input
-              className="ml-1 h-8 w-28 rounded-md border bg-background px-2 text-sm"
-              value={form.label}
-              onChange={(e) => setForm({ ...form, label: e.target.value })}
-              placeholder="admin / userA / anonymous"
-            />
-          </label>
-          <label className="text-muted-foreground text-xs">
-            凭据值（有主密钥时加密落库）
-            <input
-              className="ml-1 h-8 w-72 rounded-md border bg-background px-2 text-sm"
-              type="password"
-              value={form.value}
-              onChange={(e) => setForm({ ...form, value: e.target.value })}
-              placeholder="bearer token / session 凭据"
-            />
-          </label>
-          <Button size="sm" className="h-8 text-xs" onClick={addToken}>
-            保存
-          </Button>
-          <span className="text-[10px] text-muted-foreground">保存后仅显示指纹</span>
-        </div>
-      )}
-
-      {/* token 池 */}
-      <div className="rounded-lg border">
-        <div className="border-b px-3 py-2 font-medium text-sm">token 池{taskId ? `（任务 #${taskId}）` : ""}</div>
-        <div className="divide-y">
-          {!taskId && (
-            <div className="px-3 py-4 text-muted-foreground text-xs">输入任务 id 加载该任务的 token 池。</div>
-          )}
-          {taskId && tokens.length === 0 && !loading && (
-            <div className="px-3 py-4 text-muted-foreground text-xs">暂无 token</div>
-          )}
-          {tokens.map((t) => (
-            <div key={t.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
-              <Badge variant="outline" className="text-[10px]">
-                {t.label}
-              </Badge>
-              <span className="text-muted-foreground">app {t.app_id}</span>
-              <Badge variant="outline" className="text-[10px]">
-                指纹 {t.fingerprint}
-              </Badge>
-              <Badge variant="outline" className="text-[10px]">
-                {t.scope}
-              </Badge>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="ml-auto h-7 text-red-600 text-xs"
-                onClick={() => delToken(t.id)}
-              >
-                删除
-              </Button>
+        <TabsContent value="overview" className="flex flex-col gap-4">
+          {keyConfigured === false && (
+            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-600 text-xs dark:text-amber-400">
+              未配置主密钥（ARTEX_MASTER_KEY_FILE）：token 明文落过渡列，配置后新写入即加密。
             </div>
-          ))}
-        </div>
-      </div>
-
-      {/* 内嵌浏览器：运行时反代（同源 iframe）+ 地址配置 */}
-      <div className="rounded-lg border">
-        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
-          <span className="text-sm font-medium">内嵌浏览器（小程序运行时）</span>
-          {runtimeUrl && (
-            <Badge variant="secondary" className="text-[10px]">
-              {runtimeUrl}
-            </Badge>
           )}
-          <div className="ml-auto flex items-center gap-1">
+
+          <div className="flex flex-wrap items-center gap-2">
             <input
-              className="h-8 w-56 rounded-md border bg-background px-2 text-xs"
-              placeholder="运行时地址（如 http://127.0.0.1:3000）"
-              value={runtimeInput}
-              onChange={(e) => {
-                setRuntimeInput(e.target.value);
-                setRuntimeDirty(true);
-              }}
+              className="h-8 w-40 rounded-md border bg-background px-2 text-sm"
+              placeholder="任务 id（加载该任务的池）"
+              value={taskId}
+              onChange={(e) => setTaskId(e.target.value)}
             />
-            <Button size="sm" className="h-8 text-xs" disabled={!runtimeDirty} onClick={saveRuntime}>
-              保存
+            <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setShowAdd((v) => !v)}>
+              {showAdd ? "收起" : "添加 token"}
             </Button>
           </div>
-        </div>
-        {runtimeUrl ? (
-          <iframe
-            src="/mp-runtime/"
-            title="小程序运行时"
-            className="h-[60vh] w-full border-0"
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-          />
-        ) : (
-          <div className="px-3 py-6 text-center text-xs text-muted-foreground">未配置运行时地址</div>
-        )}
-      </div>
 
-      {/* 解包产物 */}
-      <div className="rounded-lg border">
-        <div className="border-b px-3 py-2 font-medium text-sm">解包产物（artifacts/miniprogram/）</div>
-        <div className="divide-y">
-          {artifacts.length === 0 && <div className="px-3 py-4 text-muted-foreground text-xs">暂无解包产物</div>}
-          {artifacts.map((a) => (
-            <div key={a.app_id} className="px-3 py-2 text-xs">
-              <div className="font-medium">{a.app_id}</div>
-              <div className="text-muted-foreground">{a.files.join(" · ") || "（空目录）"}</div>
+          {showAdd && (
+            <div className="flex flex-wrap items-end gap-2 rounded-lg border p-3">
+              <label className="text-muted-foreground text-xs">
+                AppID
+                <input
+                  className="ml-1 h-8 w-36 rounded-md border bg-background px-2 text-sm"
+                  value={form.app_id}
+                  onChange={(e) => setForm({ ...form, app_id: e.target.value })}
+                  placeholder="wx1a2b3c4d"
+                />
+              </label>
+              <label className="text-muted-foreground text-xs">
+                角色标签
+                <input
+                  className="ml-1 h-8 w-28 rounded-md border bg-background px-2 text-sm"
+                  value={form.label}
+                  onChange={(e) => setForm({ ...form, label: e.target.value })}
+                  placeholder="admin / userA / anonymous"
+                />
+              </label>
+              <label className="text-muted-foreground text-xs">
+                凭据值（有主密钥时加密落库）
+                <input
+                  className="ml-1 h-8 w-72 rounded-md border bg-background px-2 text-sm"
+                  type="password"
+                  value={form.value}
+                  onChange={(e) => setForm({ ...form, value: e.target.value })}
+                  placeholder="bearer token / session 凭据"
+                />
+              </label>
+              <Button size="sm" className="h-8 text-xs" onClick={addToken}>
+                保存
+              </Button>
+              <span className="text-[10px] text-muted-foreground">保存后仅显示指纹</span>
             </div>
-          ))}
-        </div>
-      </div>
+          )}
+
+          {/* token 池 */}
+          <div className="rounded-lg border">
+            <div className="border-b px-3 py-2 font-medium text-sm">token 池{taskId ? `（任务 #${taskId}）` : ""}</div>
+            <div className="divide-y">
+              {!taskId && (
+                <div className="px-3 py-4 text-muted-foreground text-xs">输入任务 id 加载该任务的 token 池。</div>
+              )}
+              {taskId && tokens.length === 0 && !loading && (
+                <div className="px-3 py-4 text-muted-foreground text-xs">暂无 token</div>
+              )}
+              {tokens.map((t) => (
+                <div key={t.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
+                  <Badge variant="outline" className="text-[10px]">
+                    {t.label}
+                  </Badge>
+                  <span className="text-muted-foreground">app {t.app_id}</span>
+                  <Badge variant="outline" className="text-[10px]">
+                    指纹 {t.fingerprint}
+                  </Badge>
+                  <Badge variant="outline" className="text-[10px]">
+                    {t.scope}
+                  </Badge>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="ml-auto h-7 text-red-600 text-xs"
+                    onClick={() => delToken(t.id)}
+                  >
+                    删除
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* 内嵌浏览器：运行时反代（同源 iframe）+ 地址配置 */}
+          <div className="rounded-lg border">
+            <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
+              <span className="font-medium text-sm">内嵌浏览器（小程序运行时）</span>
+              {runtimeUrl && (
+                <Badge variant="secondary" className="text-[10px]">
+                  {runtimeUrl}
+                </Badge>
+              )}
+              <div className="ml-auto flex items-center gap-1">
+                <input
+                  className="h-8 w-56 rounded-md border bg-background px-2 text-xs"
+                  placeholder="运行时地址（如 http://127.0.0.1:3000）"
+                  value={runtimeInput}
+                  onChange={(e) => {
+                    setRuntimeInput(e.target.value);
+                    setRuntimeDirty(true);
+                  }}
+                />
+                <Button size="sm" className="h-8 text-xs" disabled={!runtimeDirty} onClick={saveRuntime}>
+                  保存
+                </Button>
+              </div>
+            </div>
+            {runtimeUrl ? (
+              <iframe
+                src="/mp-runtime/"
+                title="小程序运行时"
+                className="h-[60vh] w-full border-0"
+                sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+              />
+            ) : (
+              <div className="px-3 py-6 text-center text-muted-foreground text-xs">未配置运行时地址</div>
+            )}
+          </div>
+
+          {/* 解包产物 */}
+          <div className="rounded-lg border">
+            <div className="border-b px-3 py-2 font-medium text-sm">解包产物（artifacts/miniprogram/）</div>
+            <div className="divide-y">
+              {artifacts.length === 0 && <div className="px-3 py-4 text-muted-foreground text-xs">暂无解包产物</div>}
+              {artifacts.map((a) => (
+                <div key={a.app_id} className="px-3 py-2 text-xs">
+                  <div className="font-medium">{a.app_id}</div>
+                  <div className="text-muted-foreground">{a.files.join(" · ") || "（空目录）"}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </TabsContent>
+
+        {/* K-11 审计 tab */}
+        <TabsContent value="audit" className="flex flex-col gap-4">
+          <div className="rounded-lg border p-3">
+            <div className="mb-2 font-medium text-sm">wxapkg 解包 + 八类静态审计</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                className="h-8 w-44 text-xs"
+                placeholder="AppID（如 wx1a2b3c4d）"
+                value={auditAppId}
+                onChange={(e) => setAuditAppId(e.target.value)}
+                data-testid="mp-audit-appid"
+              />
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".wxapkg"
+                className="h-8 text-xs"
+                data-testid="mp-audit-file"
+              />
+              <Button
+                size="sm"
+                className="h-8 text-xs"
+                disabled={auditBusy}
+                onClick={() => void unpack()}
+                data-testid="mp-unpack-btn"
+              >
+                解包
+              </Button>
+              <label className="flex items-center gap-1 text-muted-foreground text-xs">
+                <input
+                  type="checkbox"
+                  checked={auditOSV}
+                  onChange={(e) => setAuditOSV(e.target.checked)}
+                  data-testid="mp-audit-osv"
+                />
+                OSV 依赖比对（出网，走受控出口；失败如实记录）
+              </label>
+              <Button
+                size="sm"
+                className="h-8 text-xs"
+                disabled={auditBusy || !auditAppId.trim()}
+                onClick={() => void runAudit()}
+                data-testid="mp-audit-btn"
+              >
+                跑审计
+              </Button>
+            </div>
+            {unpackFiles.length > 0 && (
+              <div className="mt-2 text-muted-foreground text-xs">
+                已解包 {unpackFiles.length} 个文件：{unpackFiles.slice(0, 8).join(" · ")}
+                {unpackFiles.length > 8 ? " …" : ""}
+              </div>
+            )}
+          </div>
+
+          {auditResult && (
+            <div className="rounded-lg border" data-testid="mp-audit-result">
+              <div className="border-b px-3 py-2 font-medium text-sm">
+                审计结果 — {auditResult.app_id}
+                {auditResult.has_sourcemap && (
+                  <Badge variant="secondary" className="ml-2 text-[10px]">
+                    sourceMap 存在
+                  </Badge>
+                )}
+              </div>
+              <div className="divide-y">
+                {categoryRows.map(([label, val]) => (
+                  <div key={label} className="px-3 py-2 text-xs">
+                    <div className="font-medium">{label}</div>
+                    <div className="text-muted-foreground">{renderCell(val)}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {auditHistory.length > 0 && (
+            <div className="rounded-lg border">
+              <div className="border-b px-3 py-2 font-medium text-sm">审计历史（{auditAppId.trim() || "—"}）</div>
+              <div className="divide-y">
+                {auditHistory.map((a) => (
+                  <div key={a.id} className="flex items-center gap-2 px-3 py-2 text-xs">
+                    <Badge variant="outline" className="text-[10px]">
+                      #{a.id}
+                    </Badge>
+                    <span className="text-muted-foreground">{new Date(a.created_at).toLocaleString("zh-CN")}</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="ml-auto h-7 text-xs"
+                      onClick={() => setAuditResult(a.result)}
+                    >
+                      查看结果
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

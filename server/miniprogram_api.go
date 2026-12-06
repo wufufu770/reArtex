@@ -182,6 +182,11 @@ func (s *Server) mpRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/tasks/{id}/host-targets", s.taskHostTargetsHandler)
 	mux.HandleFunc("GET /api/miniprogram/runtime", s.mpRuntimeGetHandler)
 	mux.HandleFunc("PUT /api/miniprogram/runtime", s.mpRuntimeSetHandler)
+	// K-11（0.15.237）：wxapkg 解包 + 八类静态审计（边界与审计口径见
+	// miniprogram_audit_api.go 头注释）。
+	mux.HandleFunc("POST /api/miniprogram/unpack", s.mpUnpackHandler)
+	mux.HandleFunc("POST /api/miniprogram/audit", s.mpAuditHandler)
+	mux.HandleFunc("GET /api/miniprogram/audits", s.mpAuditsHandler)
 }
 
 // mpRuntimeGetHandler 处理 GET /api/miniprogram/runtime：当前运行时地址（空=未配置）。

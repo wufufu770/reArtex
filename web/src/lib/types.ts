@@ -1557,6 +1557,39 @@ export interface MiniprogramArtifact {
   files: string[];
 }
 
+// K-11（0.15.237）小程序静态审计八类结果（POST /api/miniprogram/audit）。
+// 密钥类只含指纹+位置（kind/fingerprint/file/line），无明文字段。
+export interface MiniappSecretHint {
+  file: string;
+  line: number;
+  kind: string;
+  fingerprint: string;
+}
+
+export interface MiniappAuditResult {
+  app_id: string;
+  endpoints: string[];
+  domains: string[];
+  secret_hints: MiniappSecretHint[];
+  cloud_envs: string[];
+  cloud_functions: string[];
+  collections: string[];
+  signature_candidates: string[];
+  routes: string[];
+  has_sourcemap: boolean;
+  osv_refs?: { ecosystem: string; name: string; version: string }[];
+  osv_vulns?: { id: string; aliases?: string[] }[];
+  osv_error?: string;
+}
+
+// 审计历史行（GET /api/miniprogram/audits）。
+export interface MiniprogramAudit {
+  id: number;
+  app_id: string;
+  result: MiniappAuditResult;
+  created_at: string;
+}
+
 // 记忆治理条目（GET /api/memory/entries；Go 默认序列化，字段名与 db.MemoryEntry 一致）。
 export interface MemoryEntry {
   ID: number;

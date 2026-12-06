@@ -525,6 +525,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureDevicesSchema(); err != nil {
 			return fmt.Errorf("apply devices schema: %w", err)
 		}
+		// K-11（0.15.237）：miniprogram_audits（小程序静态审计结果）。
+		// 幂等 DDL，见 db/schema_miniprogram_audits.sql。
+		if err := schemaDB.EnsureMiniprogramAuditSchema(); err != nil {
+			return fmt.Errorf("apply miniprogram audits schema: %w", err)
+		}
 		// C-04A：findings.impact_level / evidence_level（及自报值、降级原因）。
 		// 列不在 db/schema.sql（RESERVED）。findingSelectCols 已引用这些列，
 		// 漏接会让受限运行角色的第一次发现读报 42703。
