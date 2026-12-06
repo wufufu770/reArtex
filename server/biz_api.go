@@ -293,6 +293,8 @@ func (s *Server) edgeTasksHandler(w http.ResponseWriter, r *http.Request) {
 // bizRoutes 注册业务建模/偏锋探索的路由（在 requireAuth 之内）。
 func (s *Server) bizRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/business-graph", s.bizGraphHandler)
+	// L-05（0.15.243）：业务建模图一键导出 OpenAPI 3.0（yaml|json，实时生成不入库）。
+	mux.HandleFunc("GET /api/business-graph/export", s.bizOpenAPIExportHandler)
 	mux.HandleFunc("GET /api/business-graph/diffs", s.bizDiffsHandler)
 	mux.HandleFunc("POST /api/business-graph/diffs/{id}/decision", s.bizDiffDecisionHandler)
 	mux.HandleFunc("POST /api/business-graph/diffs/batch-decision", s.bizDiffBatchDecisionHandler)

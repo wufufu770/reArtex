@@ -713,6 +713,28 @@ export const api = {
     get<BizGraphData>(
       `/business-graph?company_id=${companyID}${taskID ? `&task_id=${taskID}` : ""}${layer ? `&layer=${layer}` : ""}`,
     ),
+  // L-05（0.15.243）业务建模图一键导出 OpenAPI 3.0（yaml 默认/json）。JWT 不能
+  // 挂在下载链接上——fetch+blob+anchor（与 mitmDownloadCA 同手法）；文件名
+  // reartex-openapi-<公司>-<日期>.<ext>。
+  bizOpenAPIExport: async (companyID: number, taskID: number | undefined, format: "yaml" | "json") => {
+    const token = getToken();
+    const q = new URLSearchParams({ company_id: String(companyID), format });
+    if (taskID) q.set("task_id", String(taskID));
+    const r = await fetch(`/api/business-graph/export?${q.toString()}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) throw new Error(`OpenAPI 导出失败: ${r.status}`);
+    const blob = await r.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    const date = new Date().toISOString().slice(0, 10);
+    a.download = `reartex-openapi-${companyID}-${date}.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objUrl);
+  },
   // 双层差异清单（0.14.4：wstg/stride 前缀筛选 + offset 分页 + suggest_close
   // 建议关差——派生意图产生了 confirmed 高危 finding）。
   bizDiffs: (params: {

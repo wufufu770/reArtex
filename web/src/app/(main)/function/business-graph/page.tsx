@@ -14,6 +14,7 @@ import * as React from "react";
 import Link from "next/link";
 
 import type { Graph as G6Graph, LayoutOptions } from "@antv/g6";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -507,6 +508,43 @@ export function BusinessGraphPage() {
         </Button>
         <Button variant="outline" size="sm" className="h-8 text-xs" onClick={load} disabled={loading}>
           {loading ? "加载中…" : "刷新"}
+        </Button>
+        {/* L-05（0.15.243）一键导出 OpenAPI 3.0：与图同一数据源（同 company 范围）实时生成。 */}
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8 text-xs"
+          disabled={!companyId}
+          title="导出 OpenAPI 3.0 YAML（可导入 Postman/代码生成器）"
+          onClick={() => {
+            api
+              .bizOpenAPIExport(companyId, undefined, "yaml")
+              .then(() => toast.success("OpenAPI YAML 已下载"))
+              .catch((e) => {
+                toast.error((e as Error).message);
+                reportClientError(`biz-openapi-export-yaml: ${(e as Error).message}`, (e as Error).stack);
+              });
+          }}
+        >
+          导出 YAML
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8 text-xs"
+          disabled={!companyId}
+          title="导出 OpenAPI 3.0 JSON"
+          onClick={() => {
+            api
+              .bizOpenAPIExport(companyId, undefined, "json")
+              .then(() => toast.success("OpenAPI JSON 已下载"))
+              .catch((e) => {
+                toast.error((e as Error).message);
+                reportClientError(`biz-openapi-export-json: ${(e as Error).message}`, (e as Error).stack);
+              });
+          }}
+        >
+          导出 JSON
         </Button>
         <div className="ml-auto flex items-center gap-2 text-muted-foreground text-xs">
           <span>
