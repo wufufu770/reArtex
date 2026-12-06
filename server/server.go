@@ -1341,6 +1341,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
 	mux.HandleFunc("GET /api/traffic/storage", s.trafficStorageHandler)   // K-08：索引库回收状态（只读 PRAGMA+文件字节数）
 	mux.HandleFunc("POST /api/traffic/compact", s.trafficCompactHandler) // K-08：人工压实（老库一次性转增量回收）
+	// L-04（0.15.242）MITM 中心：按项目代理生命周期 + 实时流量 + CA 指引。
+	mux.HandleFunc("POST /api/mitm/projects/{id}/start", s.mitmStartHandler)
+	mux.HandleFunc("POST /api/mitm/projects/{id}/stop", s.mitmStopHandler)
+	mux.HandleFunc("GET /api/mitm/projects/{id}", s.mitmStatusHandler)
+	mux.HandleFunc("GET /api/mitm/projects/{id}/flows", s.mitmFlowsHandler)
+	mux.HandleFunc("GET /api/mitm/projects/{id}/flows/stream", s.mitmFlowsStream)
+	mux.HandleFunc("GET /api/mitm/projects/{id}/flow", s.mitmFlowDetailHandler)
+	mux.HandleFunc("GET /api/mitm/projects/{id}/blob", s.mitmFlowBlobHandler)
+	mux.HandleFunc("GET /api/mitm/projects/{id}/ca.pem", s.mitmCACertHandler)
+	// L-04（0.15.242）WebFuzz 发包工作台：受控出口重放 + PNG 证据 + 历史。
+	mux.HandleFunc("POST /api/webfuzz/replay", s.webfuzzReplayHandler)
+	mux.HandleFunc("GET /api/webfuzz/replays", s.webfuzzReplaysHandler)
+	mux.HandleFunc("POST /api/webfuzz/replays/{id}/capture", s.webfuzzCaptureHandler)
+	mux.HandleFunc("GET /api/webfuzz/replays/{id}/capture.png", s.webfuzzCaptureImageHandler)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)

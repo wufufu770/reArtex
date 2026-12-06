@@ -306,6 +306,23 @@ func (t *Traffic) egressScope() EgressScope {
 	return holder.scope
 }
 
+// scopeChannelAllowed 判定 host 是否落在动态范围通道内（L-04，0.15.242）。
+// 返回通道名供留痕。通道未注入、host 判不出、范围现查失败或为空 → 一律不放行。
+func (t *Traffic) scopeChannelAllowed(host string) (string, bool) {
+	holder := t.scopeChannel.Load()
+	if holder == nil || host == "" {
+		return "", false
+	}
+	hosts, err := holder.hosts()
+	if err != nil || len(hosts) == 0 {
+		return "", false
+	}
+	if !hostAllowed(hosts, host) {
+		return "", false
+	}
+	return holder.name, true
+}
+
 // ---------- T6（方案 v10 §6 三期）：CONNECT 端口白名单 ----------
 
 // egressPortsHolder 装追加端口来源。指针容器为了能原子替换。
@@ -432,6 +449,17 @@ func (t *Traffic) egressDecide(ctx context.Context, req *http.Request, taskID in
 			// 留痕管线：通道名随请求带进录制管线（Requestheaders 摘下并记
 			// decision=channel）；写的就是闸门刚判过的这个请求对象。
 			req.Header.Set(platformChannelDecidedHeader, ch.Name)
+			return d
+		}
+		// L-04（0.15.242）动态范围通道：只由 MITM 项目代理注入（SetScopeChannel）。
+		// 操作者浏览器的人工流量没有任务身份，但目标落在项目 scope 内就放行——
+		// 与平台通道同一条 decision=channel 留痕口径；通道未注入、范围查不出来或
+		// 查出来为空都照旧拒绝（fail-closed）。全局代理不装这条通道 ⇒ A-01 基线
+		// 未归属默认拒绝原样保持。
+		if name, ok := t.scopeChannelAllowed(d.Host); ok {
+			d.Allowed = true
+			d.Reason = "项目范围通道放行：" + name + "（未归属但目标在项目 scope 内，仍留痕）"
+			req.Header.Set(platformChannelDecidedHeader, name)
 			return d
 		}
 		d.Reason = "未携带任务身份，拒绝出网（fail-closed；无任务平台通道须在启动期白名单登记）"

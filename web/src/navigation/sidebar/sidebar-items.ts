@@ -6,6 +6,7 @@ import {
   Bot,
   Brain,
   Bug,
+  Cable,
   ClipboardList,
   Coins,
   Compass,
@@ -105,6 +106,8 @@ export const sidebarItems: NavGroup[] = [
       { id: "sod", title: "职责分离", url: "/sod", icon: ShieldCheck },
       { id: "findings", title: "发现", url: "/function/findings", icon: Bug },
       { id: "traffic", title: "流量", url: "/function/traffic", icon: Activity },
+      // L-04（0.15.242）MITM 中心：按项目代理启停/CA 指引/实时流量；工作台在 /mitm/webfuzz。
+      { id: "mitm", title: "MITM 中心", url: "/mitm", icon: Cable },
       { id: "commands", title: "工具执行", url: "/function/commands", icon: Terminal },
       { id: "llm-records", title: "LLM 录制", url: "/function/llm-records", icon: Radio },
       { id: "assets", title: "资产", url: "/function/assets", icon: Network },

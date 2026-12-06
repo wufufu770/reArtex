@@ -96,6 +96,8 @@ import type {
   MiniprogramAudit,
   MiniprogramToken,
   MissingSkill,
+  MitmFlowsPage,
+  MitmStatus,
   ModelTokenStat,
   NotificationChannel,
   NotificationDelivery,
@@ -103,6 +105,7 @@ import type {
   NotificationMeta,
   NotifyTeamRoute,
   NotifyTeamsOverview,
+  ReplayFlow,
   ReportCandidate,
   ReportFull,
   ReportMeta,
@@ -170,6 +173,7 @@ import type {
   UpdateCheck,
   UsageStats,
   VetoExport,
+  WebfuzzReplayResult,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -1483,10 +1487,62 @@ export const api = {
   notifyTeams: () => get<NotifyTeamsOverview>(`/notify/teams`),
   notifyCreateTeam: (name: string, note: string) => post<{ id: number }>(`/notify/teams`, { name, note }),
   notifyDeleteTeam: (id: number) => del<{ ok: boolean }>(`/notify/teams/${id}`),
-  notifyPutTeamRoutes: (
-    id: number,
-    routes: { event_kind: string; channel_id: number; enabled: boolean }[],
-  ) => put<{ routes: NotifyTeamRoute[] }>(`/notify/teams/${id}/routes`, { routes }),
+  notifyPutTeamRoutes: (id: number, routes: { event_kind: string; channel_id: number; enabled: boolean }[]) =>
+    put<{ routes: NotifyTeamRoute[] }>(`/notify/teams/${id}/routes`, { routes }),
+
+  // ---- MITM 中心 + WebFuzz 发包工作台（L-04，0.15.242）----
+  // 项目精简列表（本页与工作台的项目选择器用；聚合字段不取）。
+  personalProjects: () =>
+    get<{ projects: { id: number; name: string; status: string }[] }>("/personal/projects").then((r) =>
+      arr(r.projects),
+    ),
+  mitmStatus: (projectId: number) => get<MitmStatus>(`/mitm/projects/${projectId}`),
+  mitmStart: (projectId: number) => post<MitmStatus>(`/mitm/projects/${projectId}/start`),
+  mitmStop: (projectId: number) => post<{ project_id: number; running: boolean }>(`/mitm/projects/${projectId}/stop`),
+  mitmFlows: (projectId: number, host = "", page = 0, size = 20) => {
+    const p = new URLSearchParams({ page: String(page), size: String(size) });
+    if (host.trim()) p.set("host", host.trim());
+    return get<MitmFlowsPage>(`/mitm/projects/${projectId}/flows?${p.toString()}`).then((r) => ({
+      ...r,
+      items: arr(r.items),
+    }));
+  },
+  mitmFlowDetail: (projectId: number, id: string) =>
+    get<{ req: string; resp: string }>(`/mitm/projects/${projectId}/flow?id=${encodeURIComponent(id)}`),
+  // CA 证书下载（只有公钥；私钥没有对应端点）：fetch+blob 触发浏览器保存。
+  mitmDownloadCA: async (projectId: number) => {
+    const token = getToken();
+    const r = await fetch(`/api/mitm/projects/${projectId}/ca.pem`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) throw new Error(`CA 证书下载失败: ${r.status}`);
+    const blob = await r.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = "mitmproxy-ca-cert.pem";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objUrl);
+  },
+  webfuzzReplay: (projectId: number, request: string, flowId = "") =>
+    post<WebfuzzReplayResult>("/webfuzz/replay", { project_id: projectId, flow_id: flowId, request }),
+  webfuzzReplays: (projectId: number) =>
+    get<{ items: ReplayFlow[] }>(`/webfuzz/replays?project_id=${projectId}`).then((r) => ({
+      items: arr(r.items),
+    })),
+  webfuzzCapture: (replayId: number) =>
+    post<{ capture_png: string; url: string }>(`/webfuzz/replays/${replayId}/capture`),
+  // 证据图下载：PNG 端点要 JWT，img src 带不了头 → fetch+objectURL。
+  webfuzzCaptureImage: async (replayId: number): Promise<string> => {
+    const token = getToken();
+    const r = await fetch(`/api/webfuzz/replays/${replayId}/capture.png`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) throw new Error(`证据图读取失败: ${r.status}`);
+    return URL.createObjectURL(await r.blob());
+  },
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
     const token = getToken();

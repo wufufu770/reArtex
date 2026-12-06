@@ -227,6 +227,13 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// flowObserver 是录制观察者（L-04，0.15.242）：每成功落一条流量回调一次，
+	// 供 MITM 项目代理做实时推送。未注入 = nil，零开销、行为不变。
+	flowObserver atomic.Pointer[flowObserverHolder]
+	// scopeChannel 是动态项目范围通道（L-04，0.15.242）：只由 MITM 项目代理的
+	// 宿主接线注入，放行「未归属但落在项目 scope 内」的浏览器流量。全局代理不
+	// 装 ⇒ A-01 未归属拒绝基线原样保持（见 egress.go egressDecide）。
+	scopeChannel atomic.Pointer[scopeChannelHolder]
 	// egress 是出网目的地判定（写侧）。未注入时，带任务身份的请求一律拒绝 ——
 	// 判不出范围就没有授权边界，那种情况下「放行」就是越权。
 	egress atomic.Pointer[egressScopeHolder]
@@ -783,6 +790,14 @@ VALUES(?,?,?,?,?,?,?)`,
 
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		return
+	}
+	// 观察者在提交成功之后叫：只报真落了库的流量，通知与事实一致。在录制写锁内
+	// 执行——回调方契约见 SetFlowObserver（纯内存快路径，非阻塞投递）。
+	if h := t.flowObserver.Load(); h != nil {
+		h.fn(ExchangeMeta{ID: id, TS: now.Unix(), Host: host, Method: method,
+			URLTemplate: tmpl, URL: url, Status: f.Response.StatusCode,
+			ContentType: ct, RespLen: len(f.Response.Body)})
 	}
 }
 
@@ -2333,6 +2348,52 @@ func normalizeSearchHost(raw string) (host, port string, err error) {
 // SetScopeGate 注入流量的范围门。门缺失时读取按拒绝处理（fail-closed）。
 func (t *Traffic) SetScopeGate(gate ScopeGate) {
 	t.scope.Store(&scopeGateHolder{gate: gate})
+}
+
+// flowObserverHolder 装录制观察者。指针容器为了原子替换（同 scope）。
+type flowObserverHolder struct{ fn func(ExchangeMeta) }
+
+// scopeChannelHolder 装动态范围通道：通道名 + 每次判定现查的 host 允许集。
+type scopeChannelHolder struct {
+	name  string
+	hosts func() ([]string, error)
+}
+
+// SetFlowObserver 注入录制观察者（L-04 MITM 项目代理，0.15.242）：每成功落一条
+// 流量回调一次，参数是刚写入索引的元数据。回调在录制写锁内执行，必须是纯内存
+// 快路径（实时推送自己用非阻塞队列，慢订阅不得反压录制）；回调抛 panic 不被
+// 捕获——观察者是宿主自己接的线，写错了应该在宿主测试里炸出来。未注入 = 行为
+// 与注入前完全一致。
+func (t *Traffic) SetFlowObserver(fn func(ExchangeMeta)) {
+	if fn == nil {
+		t.flowObserver.Store(nil)
+		return
+	}
+	t.flowObserver.Store(&flowObserverHolder{fn: fn})
+}
+
+// SetScopeChannel 给本实例装一条动态范围通道（L-04 MITM 项目代理，0.15.242）：
+// 未归属请求（操作者浏览器的人工渗透流量）允许打到 hosts() 现查出的项目范围
+// host，放行走平台通道同一条 decision=channel 留痕口径（egressDecide）。
+// hosts() 出错或返回空 ⇒ 该次未归属判定全拒（fail-closed：范围判定坏掉只会
+// 更严）。全局代理不装 ⇒ A-01「未归属默认拒绝」基线原样保持。
+func (t *Traffic) SetScopeChannel(name string, hosts func() ([]string, error)) {
+	if name == "" || hosts == nil {
+		t.scopeChannel.Store(nil)
+		return
+	}
+	t.scopeChannel.Store(&scopeChannelHolder{name: name, hosts: hosts})
+}
+
+// StopProxy 关闭代理监听（L-04 MITM 项目代理，0.15.242）：进程不退、录制索引
+// 与已落流量原样保留，只是不再接受新连接——项目代理「停止」语义。底层是
+// http.Server.Close（监听器+活动连接一起收），Start 的 goroutine 随之返回。
+// 未启动过代理的实例是空操作。
+func (t *Traffic) StopProxy() error {
+	if t == nil || t.proxy == nil {
+		return nil
+	}
+	return t.proxy.Close()
 }
 
 // errTrafficScopeUnavailable 是「范围门没装」时的拒绝文案。

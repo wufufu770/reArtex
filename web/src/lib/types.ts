@@ -2990,3 +2990,61 @@ export interface ControlCenterExceptionResolveReceipt {
   resolution: string;
   audit_recorded: boolean;
 }
+
+// ── L-04（0.15.242）：MITM 中心 + WebFuzz 发包工作台 ─────────────────────────
+
+export interface MitmTaskToken {
+  task_id: number;
+  token: string;
+}
+
+export interface MitmStatus {
+  project_id: number;
+  proxy_addr?: string;
+  ca_url?: string;
+  running: boolean;
+  started_at?: number;
+  tasks?: MitmTaskToken[];
+}
+
+export interface MitmFlow {
+  id: string;
+  ts: number;
+  host: string;
+  method: string;
+  url_template: string;
+  url: string;
+  status: number;
+  content_type: string;
+  resp_len: number;
+  path: string;
+}
+
+export interface MitmFlowsPage {
+  items: MitmFlow[];
+  page: number;
+  size: number;
+  proxy_addr: string;
+  running: boolean;
+}
+
+export interface ReplayFlow {
+  id: number;
+  project_id: number;
+  flow_id: string;
+  request: string;
+  status_code: number;
+  response_head: string;
+  resp_len: number;
+  capture_png: string;
+  created_at: string;
+}
+
+export interface WebfuzzReplayResult {
+  id: number;
+  flow_id?: string;
+  status_code: number;
+  resp_len: number;
+  capture_png?: string;
+  error?: string;
+}

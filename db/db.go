@@ -476,6 +476,10 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureNotifyTeamsSchema(); err != nil {
 			return fmt.Errorf("apply notify teams schema: %w", err)
 		}
+		// L-04（0.15.242）：replay_flows WebFuzz 重放历史。幂等，启动期补一次即可。
+		if err := schemaDB.EnsureReplayFlowsSchema(); err != nil {
+			return fmt.Errorf("apply replay flows schema: %w", err)
+		}
 		// A-13（0.15.82）：凭据熔断状态表（profile+host 维度，冷却窗跨重启）。
 		if err := schemaDB.EnsureCredBreakerSchema(); err != nil {
 			return fmt.Errorf("apply cred breaker schema: %w", err)

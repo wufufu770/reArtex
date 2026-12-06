@@ -265,6 +265,11 @@ type Manager struct {
 	// 注入（激活 profile 的一次性 Complete）；nil = 无模型形态，模板兜底。签名见
 	// server/task_summary.go 的 HeadlineGen。
 	TaskHeadlineGen HeadlineGen
+
+	// mitmRuns 是按项目的 MITM 代理注册表（L-04，0.15.242）：projectID → 运行中
+	// 实例。同项目不并存；生命周期（启动/停止/收尾）都在 server/mitm_api.go。
+	mitmMu   sync.Mutex
+	mitmRuns map[int64]*mitmRun
 }
 
 // Settings keys the UI toggles at runtime.
@@ -472,7 +477,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[audit] 审计链已启用 HMAC-SHA256（密钥来源：%s；存量链已验证并写创世锚点）", config.MasterKeyFileEnv)
 		}
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{},
+		interceptor: intercept.New(pg), mitmRuns: map[int64]*mitmRun{}}
 	wireToolDenialRecorder(m.interceptor)
 	// D-08-W2（0.15.138）：攻击链续跳派发器装配 + validate_finding confirmed 的
 	// db 回调注入（一处覆盖三条 agent lane 的 verifier 工具）。人工分诊触发点
@@ -945,6 +951,9 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// L-04（0.15.242）：先停所有项目 MITM 代理——它们的录制索引还开着，必须
+	// 在 pg.Close 之前收掉（与全局 traffic 同一收尾顺序）。
+	m.closeMitmRuns()
 	if m.traffic != nil {
 		m.traffic.Close()
 	}

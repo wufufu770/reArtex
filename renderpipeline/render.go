@@ -58,6 +58,13 @@ const viewportWidth = 960
 
 // Render 拼页面并调用 playwright 截图。
 func (p *PlaywrightRenderer) Render(ctx context.Context, in Input) ([]byte, error) {
+	return p.RenderHTML(ctx, buildAnnotatedHTML(in))
+}
+
+// RenderHTML 把一份完整 HTML 渲染成 PNG（L-04 WebFuzz 重放证据，0.15.242）。
+// 与 Render 共同一条 playwright 截图路径；调用方自己拼页（全量转义由拼页方
+// 负责——证据原文绝不能当标记渲染）。同一探测与超时口径。
+func (p *PlaywrightRenderer) RenderHTML(ctx context.Context, page []byte) ([]byte, error) {
 	if err := p.probe(ctx); err != nil {
 		return nil, err
 	}
@@ -66,8 +73,8 @@ func (p *PlaywrightRenderer) Render(ctx context.Context, in Input) ([]byte, erro
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	page := filepath.Join(dir, "page.html")
-	if err := os.WriteFile(page, []byte(buildAnnotatedHTML(in)), 0o600); err != nil {
+	pagePath := filepath.Join(dir, "page.html")
+	if err := os.WriteFile(pagePath, page, 0o600); err != nil {
 		return nil, err
 	}
 	shot := filepath.Join(dir, "shot.png")
@@ -83,7 +90,7 @@ func (p *PlaywrightRenderer) Render(ctx context.Context, in Input) ([]byte, erro
 	}
 	cmd := exec.CommandContext(cctx, npx, "playwright", "screenshot",
 		"--viewport-size", fmt.Sprintf("%d,400", viewportWidth),
-		"--full-page", "file://"+page, shot)
+		"--full-page", "file://"+pagePath, shot)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if cctx.Err() == context.DeadlineExceeded {
