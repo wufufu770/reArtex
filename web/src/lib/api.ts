@@ -101,6 +101,8 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  NotifyTeamRoute,
+  NotifyTeamsOverview,
   ReportCandidate,
   ReportFull,
   ReportMeta,
@@ -1477,6 +1479,14 @@ export const api = {
     ).then((r) => ({ ...r, deliveries: arr(r.deliveries) }));
   },
   notifyRetryDelivery: (id: number) => post<{ ok: boolean }>(`/notify/deliveries/${id}/retry`),
+  // L-03 团队路由矩阵：群组与「事件类型 × 渠道」路由。
+  notifyTeams: () => get<NotifyTeamsOverview>(`/notify/teams`),
+  notifyCreateTeam: (name: string, note: string) => post<{ id: number }>(`/notify/teams`, { name, note }),
+  notifyDeleteTeam: (id: number) => del<{ ok: boolean }>(`/notify/teams/${id}`),
+  notifyPutTeamRoutes: (
+    id: number,
+    routes: { event_kind: string; channel_id: number; enabled: boolean }[],
+  ) => put<{ routes: NotifyTeamRoute[] }>(`/notify/teams/${id}/routes`, { routes }),
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
     const token = getToken();

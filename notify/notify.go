@@ -25,7 +25,72 @@ const (
 const (
 	EventFindingCreated       = "finding_created"
 	EventFindingStatusChanged = "finding_status_changed"
+	// 个人主动提醒（J-04，server/personal_reminders.go 直写字面量——此处收编为
+	// 常量做唯一词表，值与既有字面量逐一相等，生产写入点不改）。
+	EventTaskBlocked          = "task_blocked"
+	EventFindingPendingReview = "finding_pending_review"
+	EventProjectIdle          = "project_idle"
+	// 群组预算（G-06，server/quota_gate.go 直写字面量，同上收编）。
+	EventTaskBudgetThreshold = "task_budget_threshold"
+	EventTaskBudgetExhausted = "task_budget_exhausted"
+	// SoD 降级档（server/sod_chain.go 在 Tier-0 锁内、只能直写字面量——此处
+	// 镜像同值常量并注明同源；锁内文案若变更需同步这里）。
+	EventSodDegradeEntered = "sod_degrade_entered"
+	EventSodDegradeExited  = "sod_degrade_exited"
 )
+
+// EventKinds 是通知事件的类型词表——与生产写入点一一对应（notification_events.kind
+// 实际会出现的值）。L-03 团队路由以它为校验与展示的唯一口径；路由表 event_kind
+// 不加 CHECK，新增事件类型时扩这个词表即可，无需迁移。审批类（approval_pending）
+// 与任务完成类事件**尚无生产写入点**（审批挂起走 intercept_pending 表，不经通知
+// 事件管线），不进词表——空挂的枚举只会诱导配置一条永远不发的路由。
+var EventKinds = []string{
+	EventFindingCreated,
+	EventFindingStatusChanged,
+	EventTaskBlocked,
+	EventFindingPendingReview,
+	EventProjectIdle,
+	EventTaskBudgetThreshold,
+	EventTaskBudgetExhausted,
+	EventSodDegradeEntered,
+	EventSodDegradeExited,
+}
+
+// ValidEventKind 报告 kind 是否在词表内。词表外的 kind 一律视为未知事件。
+func ValidEventKind(kind string) bool {
+	for _, k := range EventKinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// EventKindLabel 返回事件类型的中文展示名（路由矩阵行标题）。未知值原样回显。
+func EventKindLabel(kind string) string {
+	switch kind {
+	case EventFindingCreated:
+		return "漏洞新增"
+	case EventFindingStatusChanged:
+		return "状态变更"
+	case EventTaskBlocked:
+		return "任务阻塞提醒"
+	case EventFindingPendingReview:
+		return "发现待复核提醒"
+	case EventProjectIdle:
+		return "项目闲置提醒"
+	case EventTaskBudgetThreshold:
+		return "群组预算预警"
+	case EventTaskBudgetExhausted:
+		return "群组预算耗尽"
+	case EventSodDegradeEntered:
+		return "SoD 降级进入"
+	case EventSodDegradeExited:
+		return "SoD 降级退出"
+	default:
+		return kind
+	}
+}
 
 // InitKind 是 config 里为空的 kind 的兜底值。
 const InitKind = KindDingTalk

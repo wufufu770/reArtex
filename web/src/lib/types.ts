@@ -1200,7 +1200,7 @@ export interface NotificationMeta {
 export interface NotificationDelivery {
   id: number;
   finding_id: string;
-  event_kind: string; // finding_created | finding_status_changed
+  event_kind: string; // finding_created | finding_status_changed | ...（notify.EventKinds 词表）
   channel_id: number;
   channel_name: string;
   channel_kind: string;
@@ -1213,6 +1213,30 @@ export interface NotificationDelivery {
   next_attempt_at: string;
   title: string;
   severity: string;
+}
+
+// NotifyTeamRoute 是群组的一条路由（L-03）：某事件类型发到某渠道。
+export interface NotifyTeamRoute {
+  id: number;
+  team_id: number;
+  event_kind: string;
+  channel_id: number;
+  enabled: boolean;
+}
+
+// NotifyTeam 是一个通知群组；routes 随 GET /api/notify/teams 一并返回。
+export interface NotifyTeam {
+  id: number;
+  name: string;
+  note: string;
+  routes: NotifyTeamRoute[];
+}
+
+// NotifyTeamsOverview 是团队 tab 的整页数据（词表+渠道+群组，一次拿全）。
+export interface NotifyTeamsOverview {
+  teams: NotifyTeam[];
+  kinds: { value: string; label: string }[];
+  channels: { id: number; name: string; kind: string; enabled: boolean }[];
 }
 
 // ---- LLM config ----

@@ -306,6 +306,9 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// L-01（0.15.239）：intercept_pending.decision_kind 三档口径列（db/intercept_kind.go）
 	// ——启动期已应用，运行期免 DDL。
 	interceptKindSchemaReady.Store(pool, struct{}{})
+	// L-03（0.15.241）：notify_teams + notify_team_routes 团队路由矩阵
+	// （db/notify_teams.go）——启动期已应用，运行期免 DDL。
+	notifyTeamsSchemaReady.Store(pool, struct{}{})
 	// A-13（0.15.82）：凭据熔断状态表（db/credbreaker.go）——启动期已应用，运行期免 DDL。
 	credBreakerSchemaReady.Store(pool, struct{}{})
 	// C-01A（0.15.96）：tasks.difficulty / difficulty_reason（db/tasks.go）——

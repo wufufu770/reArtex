@@ -272,6 +272,13 @@ func (d *DB) AddNotificationEvent(ctx context.Context, kind string, findingID in
 //
 // 未命中任何渠道的事件同样会被标记 fanned_out ——否则它会永远留在待分派集合里，
 // 每个 tick 被重扫一遍。
+//
+// L-03（0.15.241）团队路由门：只要库里存在任一群组（notify_teams 非空），分发
+// 口径即切换为「路由是唯一真相源」——事件只投给启用的路由指向的渠道（渠道过滤
+// 条件仍然生效）；某事件类型没有启用路由 = 不投递，**不回退广播**；词表外的
+// kind（未知事件）不投递并留一条告警日志。零群组的部署（未采用该功能）保持
+// 既有「全部启用渠道×过滤匹配」口径一字不变——这是兼容闸：群组是显式配置行为，
+// 不建群组就不改变现有投递；建了群组就等于宣告「以后谁收什么由矩阵说了算」。
 func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, deliveryCount int, err error) {
 	if limit <= 0 {
 		limit = 200
@@ -324,8 +331,57 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		channelID int64
 	}
 	var toInsert []pending
+
+	// 团队路由门（L-03）：存在群组时按启用路由分发。路由表整轮读一次——
+	// 事件批量里同 kind 复用同一份渠道集合，不逐事件打库。
+	teamsExist, err := d.HasNotifyTeams(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	routedByKind := map[string]map[int64]struct{}{}
+	if teamsExist {
+		routes, err := d.ListNotifyTeamRoutesAll(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, rt := range routes {
+			if !rt.Enabled {
+				continue
+			}
+			set, ok := routedByKind[rt.EventKind]
+			if !ok {
+				set = map[int64]struct{}{}
+				routedByKind[rt.EventKind] = set
+			}
+			set[rt.ChannelID] = struct{}{}
+		}
+	}
 	for i, snap := range parsedSnaps {
+		var routed map[int64]struct{}
+		if teamsExist {
+			if !notify.ValidEventKind(snap.Kind) {
+				// 未知事件类型（词表外）：fail-closed 不投递，留告警——
+				// 卡面验收③；不标记异常也不中断整轮分派。
+				log.Printf("[notify] 未知事件类型不投递 kind=%q event=%d（检查词表 notify.EventKinds）",
+					snap.Kind, events[i].ID)
+				continue
+			}
+			routed = routedByKind[snap.Kind]
+			if len(routed) == 0 {
+				// 该事件类型没有任何启用路由：不发也不告警（静默是矩阵的
+				// 显式配置语义，不是故障）。
+				continue
+			}
+		}
 		for _, ch := range channels {
+			if teamsExist {
+				if _, ok := routed[ch.ID]; !ok {
+					continue
+				}
+			}
 			if !notify.Match(notify.ParseFilter(ch.Filter), snap) {
 				continue
 			}

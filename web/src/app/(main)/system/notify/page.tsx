@@ -31,6 +31,7 @@ import {
 import { ConfigField, FilterSummary } from "./_components/channel-form";
 import { DeliveryList } from "./_components/delivery-list";
 import { formatBacklog, StatTile } from "./_components/stat-tile";
+import { TeamMatrix } from "./_components/team-matrix";
 
 // 本页只负责编排：加载数据、维护表单状态、调用接口。
 // 字段定义与解析在 _components/channel-fields.ts，控件与过滤摘要在
@@ -51,7 +52,7 @@ function digestBadge(ch: NotificationChannel): string {
 export default function NotifyPage() {
   const [meta, setMeta] = React.useState<NotificationMeta | null>(null);
   const [channels, setChannels] = React.useState<NotificationChannel[]>([]);
-  const [tab, setTab] = React.useState<"channels" | "deliveries">("channels");
+  const [tab, setTab] = React.useState<"channels" | "teams" | "deliveries">("channels");
 
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<NotificationChannel | null>(null);
@@ -534,9 +535,10 @@ export default function NotifyPage() {
         </CardContent>
       </Card>
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as "channels" | "deliveries")} className="flex flex-col gap-4">
+      <Tabs value={tab} onValueChange={(v) => setTab(v as "channels" | "teams" | "deliveries")} className="flex flex-col gap-4">
         <TabsList>
           <TabsTrigger value="channels">渠道</TabsTrigger>
+          <TabsTrigger value="teams">团队</TabsTrigger>
           <TabsTrigger value="deliveries">投递记录</TabsTrigger>
         </TabsList>
 
@@ -613,6 +615,10 @@ export default function NotifyPage() {
               </Card>
             ))}
           </div>
+        </TabsContent>
+
+        <TabsContent value="teams">
+          <TeamMatrix />
         </TabsContent>
 
         <TabsContent value="deliveries">

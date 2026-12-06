@@ -471,6 +471,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureInterceptKindSchema(); err != nil {
 			return fmt.Errorf("apply intercept decision kind schema: %w", err)
 		}
+		// L-03（0.15.241）：notify_teams + notify_team_routes 团队路由矩阵。
+		// 幂等，启动期补一次即可。
+		if err := schemaDB.EnsureNotifyTeamsSchema(); err != nil {
+			return fmt.Errorf("apply notify teams schema: %w", err)
+		}
 		// A-13（0.15.82）：凭据熔断状态表（profile+host 维度，冷却窗跨重启）。
 		if err := schemaDB.EnsureCredBreakerSchema(); err != nil {
 			return fmt.Errorf("apply cred breaker schema: %w", err)

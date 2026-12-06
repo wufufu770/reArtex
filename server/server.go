@@ -1375,6 +1375,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/notify/channels/{id}/test", s.notifyTestChannel)
 	mux.HandleFunc("GET /api/notify/deliveries", s.notifyListDeliveries)
 	mux.HandleFunc("POST /api/notify/deliveries/{id}/retry", s.notifyRetryDelivery)
+	// L-03（0.15.241）团队路由矩阵：群组 CRUD + 每群组整组路由替换。
+	mux.HandleFunc("GET /api/notify/teams", s.notifyTeamsOverview)
+	mux.HandleFunc("POST /api/notify/teams", s.notifyCreateTeam)
+	mux.HandleFunc("DELETE /api/notify/teams/{id}", s.notifyDeleteTeam)
+	mux.HandleFunc("PUT /api/notify/teams/{id}/routes", s.notifyPutTeamRoutes)
 	mux.HandleFunc("POST /api/settings/web-search/test", s.testWebSearch)
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/chat/mentions", s.searchChatMentions)
