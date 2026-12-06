@@ -1323,6 +1323,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/role-models", s.roleModelsListHandler)         // K-09：六角色绑定视图（含回退与调用点状态）
 	mux.HandleFunc("PUT /api/llm/role-models/{role}", s.roleModelsSetHandler)   // K-09：绑定/改绑（非法角色与不存在 profile 400）
 	mux.HandleFunc("DELETE /api/llm/role-models/{role}", s.roleModelsDeleteHandler) // K-09：解绑→回退默认
+	// K-10：设备测试（登记/能力调用/抓包会话）。闸门顺序与审计口径见 devices_api.go 头注释。
+	mux.HandleFunc("GET /api/devices", s.devicesListHandler)
+	mux.HandleFunc("POST /api/devices", s.devicesRegisterHandler)
+	mux.HandleFunc("DELETE /api/devices/{id}", s.devicesDeleteHandler)
+	mux.HandleFunc("POST /api/devices/{id}/call", s.devicesCallHandler)
+	mux.HandleFunc("GET /api/devices/{id}/captures", s.devicesCapturesHandler)
 
 	mux.HandleFunc("GET /api/audit", s.getAudit)
 	mux.HandleFunc("POST /api/gc", s.gc)

@@ -134,6 +134,8 @@ export const sidebarItems: NavGroup[] = [
       { id: "mcp-center", title: "MCP 插件中心", url: "/mcp", icon: Blocks },
       { id: "skills", title: "Skill", url: "/system/skills", icon: Sparkles },
       { id: "tools", title: "工具", url: "/system/tools", icon: Wrench },
+      // K-10（0.15.236）设备测试：Android/iOS 登记+能力调用（未 root/未越狱置灰不可调用）。
+      { id: "devices", title: "设备测试", url: "/system/devices", icon: Smartphone },
       { id: "notify", title: "通知推送", url: "/system/notify", icon: BellRing },
       { id: "memory", title: "记忆治理", url: "/system/memory", icon: Brain },
       { id: "self-evolve", title: "自进化 RSI", url: "/system/self-evolve", icon: RefreshCcw },

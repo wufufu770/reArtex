@@ -994,6 +994,30 @@ export interface RoleModelView {
   note: string;
 }
 
+// K-10（0.15.236）设备测试面。rooted = operator 申报的 root/越狱状态——
+// false 时能力调用一律 403 明确拒绝（不降级偷跑），页面上设备行置灰。
+// scope：逗号分隔，「/」开头条目为路径前缀白名单，其余为包名/bundle id。
+export interface DeviceRow {
+  id: string;
+  platform: string; // android | ios
+  rooted: boolean;
+  online: boolean;
+  scope: string;
+  os_version: string;
+  registered_by: string;
+  registered_at: string;
+}
+
+export interface DeviceCapture {
+  id: string;
+  device_id: string;
+  task_id?: number;
+  status: string; // running | stopped | failed
+  pcap_path: string;
+  started_at: string;
+  stopped_at?: string;
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;

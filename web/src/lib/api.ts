@@ -46,6 +46,8 @@ import type {
   CoverageGraphData,
   DeleteTaskOptions,
   DeleteTaskResult,
+  DeviceCapture,
+  DeviceRow,
   Edge,
   EdgeCoverage,
   EdgeMethodology,
@@ -1385,6 +1387,17 @@ export const api = {
       profile_name,
     }),
   deleteRoleModel: (role: string) => del<{ role: string; fallback: boolean }>(`/llm/role-models/${role}`),
+  // K-10（0.15.236）设备测试：登记/列表/撤登记/能力调用（device_test 面，
+  // 每次调用带 device_id + task_id 并入审计）/抓包会话列表。
+  devices: () => get<DeviceRow[]>(`/devices`),
+  registerDevice: (body: { id: string; platform: string; rooted: boolean; scope: string; os_version: string }) =>
+    post<DeviceRow>(`/devices`, body),
+  deleteDevice: (id: string) => del<{ deleted: string }>(`/devices/${encodeURIComponent(id)}`),
+  deviceCall: (
+    id: string,
+    body: { task_id?: number; capability: string; command?: string; path?: string; bundle?: string },
+  ) => post<Record<string, unknown>>(`/devices/${encodeURIComponent(id)}/call`, body),
+  deviceCaptures: (id: string) => get<DeviceCapture[]>(`/devices/${encodeURIComponent(id)}/captures`),
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
