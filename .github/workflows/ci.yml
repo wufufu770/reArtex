@@ -166,6 +166,35 @@ jobs:
       - name: 扫描敏感信息（整棵树 + 全部历史）
         run: bash scripts/scan-sensitive.sh all
 
+  # M-01（0.15.244）：README 版本号与 VERSION 一致性门。verify-binary-version.sh
+  # 管「镜像里的二进制=本次构建」，本门管「README 文案=仓库当前版本」——新用户
+  # 照着 README 装到的必须就是当前版，而不是上一版留下的旧号。逻辑放在仓库里
+  # （scripts/verify-readme-version.sh），本地随手可跑同一份，CI 只是再验一次。
+  # 探针口径与「镜像二进制版本校验」步同款：版本对要放行，不一致、锚丢失、
+  # 校验没做成（文件缺失/VERSION 为空）都要拒绝。
+  readme-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: README 版本一致性校验
+        run: |
+          sh scripts/verify-readme-version.sh
+          probe=$(mktemp -d)
+          trap 'rm -rf "$probe"' EXIT
+          printf '# t\n> **当前版本：`v0.0.0`**\n' > "$probe/README.md"
+          printf '%s\n' "$(cat VERSION)" > "$probe/VERSION"
+          sed -i 's/^0\./9./' "$probe/VERSION"
+          if sh scripts/verify-readme-version.sh "$probe/README.md" "$probe/VERSION"; then
+            echo "版本不一致竟被放行"; exit 1
+          fi
+          printf '# t\nno anchor here\n' > "$probe/README.md"
+          if sh scripts/verify-readme-version.sh "$probe/README.md" "$probe/VERSION"; then
+            echo "版本锚丢失竟被放行"; exit 1
+          fi
+          if sh scripts/verify-readme-version.sh "$probe/缺文件.md" "$probe/VERSION"; then
+            echo "读不到文件竟被放行"; exit 1
+          fi
+
   # A-16（0.15.92）：Tier-0 不可变安全边界的 CI 门——每次提交（人工或自动化）都校验，
   # 触碰 Tier-0 清单即失败。例外流程：--allow-tier0 <理由>（理由必须已记入区间提交
   # 信息，guard 会校验）+ PR 描述写明原因 + tier0-exception 标签 + 第二人复核 +
