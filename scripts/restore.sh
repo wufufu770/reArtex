@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# 恢复脚本（M-02，0.15.245）：scripts/backup.sh 三步备份的逆操作。
+#
+#   ./scripts/restore.sh <备份目录>
+#
+# 与 backup.sh 对称的四步：
+#   [1/4] 预检：备份三件齐不齐（db.sql.gz 必须；data.tar.gz / audit-head.txt
+#         缺失要显式确认——校验没做成不算恢复成功）；
+#   [2/4] 审计链头预读：备份时刻的链尾 seq+digest 先取出来（这一步**只读备份**，
+#         放在一切破坏性动作之前）；
+#   [3/4] 整库替换：DROP/CREATE 目标库 + 导入 db.sql.gz + 解包工作目录
+#         （破坏性动作，必须显式确认——交互输入库名，或非交互走 RESTORE_CONFIRM）；
+#   [4/4] 审计链头核对：恢复后库内链尾必须与备份的 audit-head.txt **逐字一致**
+#         ——备份是这个状态做的快照，恢复出来却对不上 = 数据没还原全，告警停下，
+#         不进入冒烟。注意这只是「跨介质文本核对」（免密钥）；逐行 HMAC 验链要
+#         密钥（主密钥派生，DeriveAuditKey），恢复起服务后走 GET /api/audit/chain。
+#
+# 连接方式与 backup.sh 同构：默认 docker exec 容器内客户端（PG_CONTAINER，
+# 默认 artex-pg）；容器不在时回落本机 psql（标准 PGHOST/PGPORT/PGUSER/PGPASSWORD，
+# 本机验证与裸机部署两用——两种形态不写两套逻辑）。
+#
+# 冒烟：SMOKE_BINARY=<二进制> 时恢复完自动跑 scripts/e2e_smoke.sh；没给则打印
+# 要跑的命令让操作者自己执行——恢复验证不能静默跳过。
+#
+# 演练：把本脚本对一份真实备份（或按 backup.sh 格式构造的样本）跑到完成的
+# 全过程记进 docs/OPS-RUNBOOK.md「演练记录」。每月一次，恢复过才算备份过。
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+BACKUP_DIR="${1:?用法: restore.sh <备份目录>}"
+[ -d "$BACKUP_DIR" ] || { echo "✗ 备份目录不存在：$BACKUP_DIR"; exit 2; }
+
+# PG_CONTAINER 语义：**未设置**时默认 artex-pg（与 backup.sh 同构）；**显式设空**
+# = 强制本机 psql（裸机部署/演练用）。用的是不带冒号的 ${..-..}——带冒号的
+# ${..:-..} 会把显式空串当未设置处理，本机演练会被静默劫持到 docker 容器里
+# （M-02 演练实录：硬撞上容器里的 PG16，transaction_timeout 直接不认识）。
+PG_CONTAINER="${PG_CONTAINER-artex-pg}"
+PG_USER="${PG_USER:-artex}"
+PG_DB="${PG_DB:-artex}"
+RESTORE_DB="${RESTORE_DB:-$PG_DB}"
+DATA_DIR="${DATA_DIR:-./data}"
+
+DB_GZ="$BACKUP_DIR/db.sql.gz"
+DATA_TGZ="$BACKUP_DIR/data.tar.gz"
+HEAD_TXT="$BACKUP_DIR/audit-head.txt"
+
+# ── psql 通道：容器优先，回落本机。$1=目标库，其余为附加参数（SQL 走 stdin）。
+psql_in() {
+  local db="$1"; shift
+  if [ -n "$PG_CONTAINER" ] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$PG_CONTAINER"; then
+    docker exec -i "$PG_CONTAINER" psql -U "$PG_USER" -d "$db" -v ON_ERROR_STOP=1 "$@"
+  else
+    local args=(-U "$PG_USER" -d "$db" -v ON_ERROR_STOP=1 "$@")
+    [ -n "${PGHOST:-}" ] && args+=(-h "$PGHOST")
+    [ -n "${PGPORT:-}" ] && args+=(-p "$PGPORT")
+    psql "${args[@]}"
+  fi
+}
+
+db_tail_query() { # 库内链尾 "seq digest"（空链输出空串），与 backup.sh 同一条查询
+  psql_in "$RESTORE_DB" -tAc \
+    "SELECT seq || ' ' || digest FROM audit_events ORDER BY seq DESC LIMIT 1" 2>/dev/null || true
+}
+
+echo "── [1/4] 预检"
+[ -r "$DB_GZ" ] || { echo "✗ 缺 $DB_GZ——没有数据可恢复，停止"; exit 2; }
+if [ ! -r "$DATA_TGZ" ]; then
+  echo "⚠ 缺 $DATA_TGZ（备份时工作目录就不存在或未打包）——继续则不恢复工作目录"
+  HAVE_DATA=0
+else
+  HAVE_DATA=1
+fi
+[ -r "$HEAD_TXT" ] || { echo "✗ 缺 $HEAD_TXT——审计链头没备份过，跨介质校验做不成，停止（校验没做成≠恢复成功）"; exit 2; }
+
+echo "── [2/4] 审计链头预读（破坏性动作之前，只读备份）"
+# 归一化：折叠空白串为单个空格（不删除——seq 与 digest 之间的分隔空格若删掉，
+# 「7 abc」和「79 bc」会比较相等，链头核对就被打穿了）。
+norm_head() { awk 'NF{$1=$1;print}' "$1"; }
+EXPECT_HEAD="$(norm_head "$HEAD_TXT")"
+echo "   备份链头：${EXPECT_HEAD:-（空）}"
+
+echo "── [3/4] 整库替换 + 导入（目标库：$RESTORE_DB）"
+# 破坏性确认：交互 tty 逐字输入库名；非交互（演练/自动化）用 RESTORE_CONFIRM 环境变量。
+if [ -t 0 ]; then
+  printf '   恢复会 DROP 并重建 %s、覆盖 %s —— 输入目标库名确认：' "$RESTORE_DB" "$DATA_DIR"
+  read -r answer
+else
+  answer="${RESTORE_CONFIRM:-}"
+fi
+if [ "$answer" != "$RESTORE_DB" ]; then
+  echo "✗ 确认不符（输入了「${answer:-空}」，目标库是 $RESTORE_DB）——未做任何改动"
+  exit 1
+fi
+
+psql_in postgres <<SQL
+DROP DATABASE IF EXISTS "$RESTORE_DB" WITH (FORCE);
+CREATE DATABASE "$RESTORE_DB";
+SQL
+echo "   库已重建，导入 db.sql.gz …"
+# -q 压掉例行回显；ON_ERROR_STOP 让任何导入错误以非零退出、配合 set -euo pipefail
+# 直接中止——恢复中途失败绝不能伪装成功（后面的链头核对也兜底，但这里就停最干净）。
+gunzip -c "$DB_GZ" | psql_in "$RESTORE_DB" -q -tA
+
+if [ "$HAVE_DATA" = "1" ]; then
+  echo "   解包工作目录 → $DATA_DIR"
+  tar -xzf "$DATA_TGZ"
+fi
+
+echo "── [4/4] 审计链头核对"
+ACTUAL_HEAD="$(db_tail_query | awk 'NF{$1=$1;print}')"
+if [ "$EXPECT_HEAD" != "$ACTUAL_HEAD" ]; then
+  echo "⛔ 审计链头不一致——数据没有还原到备份时刻的状态，停止："
+  echo "   备份：${EXPECT_HEAD:-（空）}"
+  echo "   库内：${ACTUAL_HEAD:-（空）}"
+  echo "   处置：别删这份恢复产物，保留现场排查（导入报错？备份不完整？库不对？）；"
+  echo "   排查结论与处置记进 docs/OPS-RUNBOOK.md「演练记录」或事件记录。"
+  exit 1
+fi
+echo "   一致：$ACTUAL_HEAD"
+
+if [ -n "${SMOKE_BINARY:-}" ]; then
+  echo "── 冒烟：scripts/e2e_smoke.sh（恢复验证的最后一环）"
+  ./scripts/e2e_smoke.sh "$SMOKE_BINARY" "${SMOKE_PORT:-8791}"
+else
+  echo "── 未给 SMOKE_BINARY，冒烟请手动跑（不跑不算恢复完成）："
+  echo "   SMOKE 时需要服务起得来：ARTEX_PG_DSN 指到恢复后的库 + 二进制路径。"
+  echo "   ./scripts/e2e_smoke.sh <二进制路径> [端口]"
+fi
+
+echo "✅ 恢复完成：$BACKUP_DIR → $RESTORE_DB（链头一致）"
