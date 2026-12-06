@@ -1330,6 +1330,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/traffic/all", s.deleteAllTraffic)
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
+	mux.HandleFunc("GET /api/traffic/storage", s.trafficStorageHandler)   // K-08：索引库回收状态（只读 PRAGMA+文件字节数）
+	mux.HandleFunc("POST /api/traffic/compact", s.trafficCompactHandler) // K-08：人工压实（老库一次性转增量回收）
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)

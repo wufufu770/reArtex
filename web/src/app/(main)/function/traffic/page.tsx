@@ -7,6 +7,7 @@ import {
   ArrowUpNarrowWideIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DatabaseBackupIcon,
   EraserIcon,
   FilterXIcon,
   ListChecksIcon,
@@ -43,7 +44,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
+import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp, TrafficStorageStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function fmtTime(ts: string) {
@@ -72,6 +73,17 @@ function statusTone(status: number) {
   if (status >= 300) return "text-blue-500";
   if (status >= 200) return "text-emerald-500";
   return "text-muted-foreground";
+}
+
+// Last background reclaim timestamp arrives as unix nanoseconds.
+function fmtNano(ns: number) {
+  return new Date(ns / 1e6).toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 function MethodBadge({ method }: { method: string }) {
@@ -149,6 +161,10 @@ export default function TrafficPage() {
   const [deleteMode, setDeleteMode] = React.useState<"filter" | "selected" | "all" | null>(null); // null = dialog closed
   const [deleting, setDeleting] = React.useState(false);
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
+
+  // K-08 索引库回收状态（流量停用或接口不可达时为 null，整条状态栏随之隐藏）。
+  const [storage, setStorage] = React.useState<TrafficStorageStatus | null>(null);
+  const [compacting, setCompacting] = React.useState(false);
 
   // Debounce both filters so we don't refetch on every keystroke.
   React.useEffect(() => {
@@ -236,6 +252,39 @@ export default function TrafficPage() {
       clearInterval(t);
     };
   }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+
+  // 索引库回收状态：随手动刷新（reloadTick）与压实后的结果更新；不进 5 秒轮询
+  // ——它是库级 PRAGMA+文件 stat，删除后的后台回收计数晚几秒出现没有观察价值。
+  React.useEffect(() => {
+    let alive = true;
+    api
+      .trafficStorage()
+      .then((s) => {
+        if (alive) setStorage(s);
+      })
+      .catch(() => {
+        if (alive) setStorage(null); // traffic 停用 → 404 → 状态栏隐藏
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 人工压实（K-08）：重写索引文件把空闲页还给文件系统，老库借此转为增量回收。
+  // 不删任何业务数据，只是压实期间录制排队等待——不需要确认弹窗。
+  const compactStorage = () => {
+    setCompacting(true);
+    api
+      .trafficCompact()
+      .then((r) => {
+        setStorage(r.after);
+        const freed = r.before.index_file_bytes - r.after.index_file_bytes;
+        toast.success(freed > 0 ? `压实完成，释放 ${fmtBytes(freed)} 存储` : "压实完成，索引已处于最佳状态");
+        setReloadTick((t) => t + 1);
+      })
+      .catch((e) => toast.error(`压实失败：${(e as Error).message}`))
+      .finally(() => setCompacting(false));
+  };
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
@@ -341,13 +390,13 @@ export default function TrafficPage() {
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">流量</h1>
+          <h1 className="font-semibold text-xl tracking-tight">流量</h1>
           <p className="text-muted-foreground text-sm">全局录制代理 · 所有 HTTP 往来</p>
         </div>
         <div className="flex items-center gap-4 text-sm">
           <span
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium",
+              "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-medium text-xs",
               traffic?.enabled
                 ? "border-emerald-500/20 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                 : "border-transparent bg-muted text-muted-foreground",
@@ -356,12 +405,52 @@ export default function TrafficPage() {
             <RadioTowerIcon className="size-3.5" />
             {traffic?.enabled ? "录制中" : "已停用"}
           </span>
-          {traffic?.proxy && <span className="font-mono text-xs text-muted-foreground">{traffic.proxy}</span>}
-          <span className="text-xs text-muted-foreground">
+          {traffic?.proxy && <span className="font-mono text-muted-foreground text-xs">{traffic.proxy}</span>}
+          <span className="text-muted-foreground text-xs">
             共 <span className="tabular-nums">{traffic?.count ?? 0}</span> 条
           </span>
         </div>
       </div>
+
+      {/* K-08 索引库空间回收状态栏：占用/待回收页/回收模式/上次后台回收 + 人工压实。
+          traffic 停用（storage=null）时整条隐藏。 */}
+      {storage && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border bg-muted/30 px-2 py-1.5 text-muted-foreground text-xs">
+          <span className="inline-flex items-center gap-1.5 pl-1 font-medium">
+            <DatabaseBackupIcon className="size-3.5" />
+            索引库
+          </span>
+          <span>
+            占用 <span className="font-mono text-foreground tabular-nums">{fmtBytes(storage.index_file_bytes)}</span>
+          </span>
+          <span>
+            待回收页 <span className="font-mono text-foreground tabular-nums">{storage.freelist_pages}</span>
+          </span>
+          {storage.incremental_vacuum ? (
+            <span className="text-emerald-600 dark:text-emerald-400">删除自动回收空间</span>
+          ) : (
+            <span className="text-amber-600 dark:text-amber-400">
+              旧库未启用增量回收——删除不会缩小文件，建议压实转换
+            </span>
+          )}
+          {storage.last_reclaim_at && storage.last_reclaim_at > 0 && (
+            <span>
+              上次后台回收 {fmtNano(storage.last_reclaim_at)}（释放 {storage.last_reclaimed_pages} 页）
+            </span>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            className="ml-auto h-6 px-2 text-xs"
+            disabled={compacting}
+            title="重写索引文件，把空闲页还给文件系统；不删任何流量，压实期间录制短暂排队"
+            onClick={compactStorage}
+          >
+            {compacting ? <Loader2Icon className="size-3 animate-spin" /> : <DatabaseBackupIcon className="size-3.5" />}
+            {compacting ? "压实中…" : "压实存储"}
+          </Button>
+        </div>
+      )}
 
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2">
@@ -373,12 +462,12 @@ export default function TrafficPage() {
             </Button>
           </PopoverTrigger>
           <PopoverContent
-            className="w-[calc(100vw-2rem)] p-0 data-open:animate-none data-closed:animate-none sm:w-80"
+            className="w-[calc(100vw-2rem)] p-0 data-closed:animate-none data-open:animate-none sm:w-80"
             align="start"
             collisionPadding={16}
           >
             <div className="flex items-center justify-between border-b px-3 py-2">
-              <span className="text-xs font-medium text-muted-foreground">按目标批量删除</span>
+              <span className="font-medium text-muted-foreground text-xs">按目标批量删除</span>
               <div className="flex items-center gap-1">
                 {hosts.length > 0 && (
                   <Tooltip>
@@ -413,7 +502,7 @@ export default function TrafficPage() {
             </div>
             <div className="max-h-64 overflow-y-auto">
               {hosts.length === 0 ? (
-                <div className="px-3 py-6 text-center text-xs text-muted-foreground">暂无流量记录</div>
+                <div className="px-3 py-6 text-center text-muted-foreground text-xs">暂无流量记录</div>
               ) : (
                 sortedHosts.map((h, index) => (
                   <label
@@ -431,7 +520,7 @@ export default function TrafficPage() {
                       }
                     />
                     <span className="truncate font-mono">{h.host}</span>
-                    <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">{h.count}</span>
+                    <span className="ml-auto shrink-0 text-muted-foreground tabular-nums">{h.count}</span>
                   </label>
                 ))
               )}
@@ -514,7 +603,7 @@ export default function TrafficPage() {
           </SelectContent>
         </Select>
 
-        <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
+        <div className="ml-auto flex items-center gap-2 text-muted-foreground text-xs">
           <span className="tabular-nums">
             {rangeStart}–{rangeEnd} / {total}
           </span>
@@ -544,7 +633,7 @@ export default function TrafficPage() {
 
       {/* Advanced filters (issue #177): narrow 660k+ exchanges down to the one packet. */}
       <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-2 py-1.5">
-        <span className="pl-1 text-xs font-medium text-muted-foreground">高级筛选</span>
+        <span className="pl-1 font-medium text-muted-foreground text-xs">高级筛选</span>
         <div className="relative w-56">
           <Input
             placeholder="响应内容（正文关键词，≥3字）"
@@ -574,7 +663,7 @@ export default function TrafficPage() {
             ))}
           </SelectContent>
         </Select>
-        <div className="flex items-center gap-1 text-xs text-muted-foreground">
+        <div className="flex items-center gap-1 text-muted-foreground text-xs">
           <span>响应长度</span>
           <Input
             type="number"
@@ -603,7 +692,7 @@ export default function TrafficPage() {
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm text-muted-foreground">已选 {selectedFlows.size} 条流量</span>
+        <span className="text-muted-foreground text-sm">已选 {selectedFlows.size} 条流量</span>
         <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
           关联到漏洞
         </Button>
@@ -689,7 +778,7 @@ export default function TrafficPage() {
                         }
                       />
                     </TableCell>
-                    <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(e.ts)}</TableCell>
+                    <TableCell className="text-muted-foreground text-xs tabular-nums">{fmtTime(e.ts)}</TableCell>
                     <TableCell className="font-mono text-xs">{e.host}</TableCell>
                     <TableCell>
                       <MethodBadge method={e.method} />
@@ -698,17 +787,17 @@ export default function TrafficPage() {
                       <span className="block truncate font-mono text-xs">{e.url}</span>
                     </TableCell>
                     <TableCell>
-                      <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(e.status))}>
+                      <span className={cn("font-mono font-semibold text-xs tabular-nums", statusTone(e.status))}>
                         {e.status}
                       </span>
                     </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{e.content_type}</TableCell>
+                    <TableCell className="text-muted-foreground text-xs">{e.content_type}</TableCell>
                     <TableCell className="text-right text-xs tabular-nums">{fmtBytes(e.resp_len)}</TableCell>
                   </TableRow>
                 ))}
                 {exchanges.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
+                    <TableCell colSpan={8} className="py-12 text-center text-muted-foreground text-sm">
                       {traffic === null ? "加载中…" : "没有匹配的流量。"}
                     </TableCell>
                   </TableRow>
@@ -736,7 +825,7 @@ export default function TrafficPage() {
                   <Badge variant="secondary" className={cn("font-mono tabular-nums", statusTone(selected.status))}>
                     {selected.status}
                   </Badge>
-                  <span className="ml-auto text-xs text-muted-foreground tabular-nums">{fmtTime(selected.ts)}</span>
+                  <span className="ml-auto text-muted-foreground text-xs tabular-nums">{fmtTime(selected.ts)}</span>
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
@@ -748,7 +837,7 @@ export default function TrafficPage() {
                 </TabsList>
                 <TabsContent value="request" className="min-h-0 overflow-auto">
                   {detailLoading ? (
-                    <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
+                    <div className="flex items-center gap-2 p-5 text-muted-foreground text-xs">
                       <Loader2Icon className="size-3.5 animate-spin" />
                       加载报文…
                     </div>
@@ -758,7 +847,7 @@ export default function TrafficPage() {
                 </TabsContent>
                 <TabsContent value="response" className="min-h-0 overflow-auto">
                   {detailLoading ? (
-                    <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
+                    <div className="flex items-center gap-2 p-5 text-muted-foreground text-xs">
                       <Loader2Icon className="size-3.5 animate-spin" />
                       加载报文…
                     </div>

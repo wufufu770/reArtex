@@ -965,6 +965,18 @@ export interface TrafficHost {
   count: number;
 }
 
+// K-08（0.15.234）流量索引库空间回收状态（GET /api/traffic/storage）。
+// auto_vacuum: 0=none 1=full 2=incremental；incremental_vacuum 为 false 的库
+// 删除流量不会缩小 index.sqlite，需要一次人工压实转换。
+export interface TrafficStorageStatus {
+  auto_vacuum: number;
+  incremental_vacuum: boolean;
+  freelist_pages: number;
+  index_file_bytes: number;
+  last_reclaim_at?: number; // unix nanos；缺省 = 尚未回收过
+  last_reclaimed_pages: number;
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;

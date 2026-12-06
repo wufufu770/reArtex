@@ -159,6 +159,7 @@ import type {
   TrafficEvidenceRole,
   TrafficHost,
   TrafficResp,
+  TrafficStorageStatus,
   UpdateCheck,
   UsageStats,
   VetoExport,
@@ -1372,6 +1373,10 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  // K-08（0.15.234）索引库空间回收面：状态只读（auto_vacuum/freelist/文件字节数/
+  // 上次后台回收计数），人工压实（老库一次性转增量回收）返回前后对照。
+  trafficStorage: () => get<TrafficStorageStatus>(`/traffic/storage`),
+  trafficCompact: () => post<{ before: TrafficStorageStatus; after: TrafficStorageStatus }>(`/traffic/compact`),
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),

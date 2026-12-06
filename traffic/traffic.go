@@ -208,6 +208,11 @@ type Traffic struct {
 	// reclaiming keeps a single background reclamation in flight. Concurrent ones
 	// would only contend for wmu, never finish sooner.
 	reclaiming atomic.Bool
+	// lastReclaimAt / lastReclaimedPages 是 K-08（0.15.234）的可观测计数：上次
+	// 后台回收把多少空闲页还回文件系统、何时完成。原子读写，ReclaimStatus()
+	// 不持锁读取。
+	lastReclaimAt      atomic.Int64 // unix nanos；0 = 尚未回收过
+	lastReclaimedPages atomic.Int64
 	// closed is shut by Close so a reclamation abandons its remaining budget
 	// instead of holding shutdown open for minutes. Nil on the zero value, which
 	// stopping() treats as "not closing".
@@ -1958,6 +1963,53 @@ func (t *Traffic) indexBytes() int64 {
 	return total
 }
 
+// ReclaimStatus 是流量索引库的空间回收状态（K-08，0.15.234）：删除后释放的页
+// 是否还回了文件（auto_vacuum/incremental_vacuum）、还剩多少待回收
+// （freelist_pages）、文件现在多大、上次后台回收干了多少活。只读查询——
+// PRAGMA 读取不持写锁，与录制/回收并发安全（freelist/auto_vacuum 是库级属性，
+// 从连接池任一连接读都一致）。
+type ReclaimStatus struct {
+	AutoVacuum         int   `json:"auto_vacuum"` // 0=none 1=full 2=incremental
+	IncrementalVacuum  bool  `json:"incremental_vacuum"`
+	FreelistPages      int   `json:"freelist_pages"`
+	IndexFileBytes     int64 `json:"index_file_bytes"`          // db+wal+shm 总占用（indexBytes 同口径）
+	LastReclaimAt      int64 `json:"last_reclaim_at,omitempty"` // unix nanos；0 = 尚未回收过
+	LastReclaimedPages int   `json:"last_reclaimed_pages"`
+}
+
+// ReclaimStatus 汇总索引库回收状态（K-08 可观测性缺口）。
+func (t *Traffic) ReclaimStatus() (ReclaimStatus, error) {
+	st := ReclaimStatus{
+		IncrementalVacuum:  t.incrementalVacuum,
+		IndexFileBytes:     t.indexBytes(),
+		LastReclaimAt:      t.lastReclaimAt.Load(),
+		LastReclaimedPages: int(t.lastReclaimedPages.Load()),
+	}
+	var mode, free int
+	if err := t.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		return st, err
+	}
+	st.AutoVacuum = mode
+	st.IncrementalVacuum = mode == autoVacuumIncremental
+	if err := t.db.QueryRow(`PRAGMA freelist_count`).Scan(&free); err != nil {
+		return st, err
+	}
+	st.FreelistPages = free
+	return st, nil
+}
+
+// CompactIndex 是人工压实入口（K-08 缺口二）：老库（建库时 auto_vacuum=0）的
+// 一次性转换路径——此前只有 DeleteAll 清空后才会走到 compactIndex，存量旧库
+// 只要不清空就永远无法启用增量回收。复用 compactIndex()（FTS optimize +
+// auto_vacuum=incremental + VACUUM + WAL 截断）；wmu 写锁与 record()/reclaim()
+// 互斥——压实期间新录制排队等待（不丢数据），互斥本身也保证不会有第二个压实
+// 并发执行。
+func (t *Traffic) CompactIndex() error {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	return t.compactIndex()
+}
+
 // reclaim hands space freed by a deletion back to the filesystem. Deleting rows
 // only makes them invisible: SQLite chains their pages onto a freelist, and
 // deleting from the contentless_delete full-text index writes tombstones rather
@@ -1994,11 +2046,17 @@ func (t *Traffic) reclaim() {
 		merges := reclaimMergeSteps
 		for step := 0; ; step++ {
 			t.wmu.Lock()
-			progressed, err := t.reclaimChunk(ctx, conn, &merges)
+			progressed, freed, err := t.reclaimChunk(ctx, conn, &merges)
 			t.wmu.Unlock()
 			if err != nil {
 				log.Printf("[traffic] 回收索引空间失败：%v", err)
 				return
+			}
+			// K-08 可观测性：本步把多少空闲页还给了文件系统——ReclaimStatus
+			// 读的就是这两个计数（原子写，读取方不持锁）。
+			if freed > 0 {
+				t.lastReclaimedPages.Add(int64(freed))
+				t.lastReclaimAt.Store(time.Now().UnixNano())
 			}
 			if !progressed {
 				break
@@ -2027,14 +2085,16 @@ func (t *Traffic) reclaim() {
 }
 
 // reclaimChunk does one bounded step and reports whether it made progress, which
-// is what the caller loops on. merges carries the remaining full-text merge
-// budget and is spent down here. Callers must hold wmu.
-func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int) (bool, error) {
+// is what the caller loops on, plus how many freelist pages the step handed back
+// to the filesystem (the K-08 observability counters). merges carries the
+// remaining full-text merge budget and is spent down here. Callers must hold wmu.
+func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int) (bool, int, error) {
 	progressed := false
+	freed := 0
 	if t.fts && *merges > 0 {
 		// A negative rank is fts5's page budget for one incremental merge.
 		if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts, rank) VALUES('merge', ?)`, -reclaimMergePages); err != nil {
-			return false, fmt.Errorf("合并全文索引: %w", err)
+			return false, 0, fmt.Errorf("合并全文索引: %w", err)
 		}
 		*merges--
 		progressed = true
@@ -2043,26 +2103,29 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 		// incremental_vacuum is a silent no-op on a database created with
 		// auto_vacuum=0; only a full compaction can convert one. Merging the
 		// full-text index above still pays off, so stop here rather than earlier.
-		return progressed, nil
+		return progressed, 0, nil
 	}
 	var before, after int
 	if err := conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&before); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if before == 0 {
-		return progressed, nil
+		return progressed, 0, nil
 	}
 	// The budget is a constant and PRAGMA arguments cannot be bound as parameters.
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, reclaimChunkPages)); err != nil {
-		return false, fmt.Errorf("回收索引空闲页: %w", err)
+		return false, 0, fmt.Errorf("回收索引空闲页: %w", err)
 	}
 	if err := conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&after); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	// Progress, not an empty freelist, is the right stopping condition:
 	// incremental_vacuum can only release pages it manages to move to the end of
 	// the file, so a residual freelist it cannot shrink is a normal outcome.
-	return progressed || after < before, nil
+	if after < before {
+		freed = before - after
+	}
+	return progressed || after < before, freed, nil
 }
 
 // gcBlobs removes blobs that no remaining exchange references. Live references
