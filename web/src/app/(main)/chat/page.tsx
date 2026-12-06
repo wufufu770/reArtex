@@ -28,6 +28,8 @@ import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/
 import { JumpToBottom } from "@/components/jump-to-bottom";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { CreateSessionDialog } from "@/components/session/create-session-dialog";
+import { FindingsDrawer } from "@/components/session/findings-drawer";
+import { PromoteToTaskCard } from "@/components/session/promote-to-task-card";
 import {
   bindLegacyConversations,
   DEFAULT_SESSION_LIST_QUERY,
@@ -42,6 +44,8 @@ import {
 import { SessionList, SessionSectionHeader } from "@/components/session/session-list";
 import { SessionToolbar } from "@/components/session/session-toolbar";
 import { SessionView } from "@/components/session/session-view";
+import { SingleLoopBadge } from "@/components/session/single-loop-badge";
+import { SkillsMcpTray } from "@/components/session/skills-mcp-tray";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { Transcript } from "@/components/transcript";
@@ -543,6 +547,8 @@ function ChatView({
   onConvUpdated: () => void;
 }) {
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
+  // M-03：右上角 findings 抽屉开关（Legacy 会话与任务无绑定字段，抽屉内自选任务）。
+  const [findingsOpen, setFindingsOpen] = React.useState(false);
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [running, setRunning] = React.useState(false);
   const [input, setInput] = React.useState(initial?.input ?? "");
@@ -839,8 +845,18 @@ function ChatView({
           <span className="min-w-0 truncate text-muted-foreground text-xs">{agent.description}</span>
         )}
         {running && <LiveBadge />}
+        {conv.single_loop === "on" && (
+          <SingleLoopBadge
+            toolCount={agent?.tool_count ?? null}
+            skillCount={agent?.skill_count ?? null}
+            contextPct={null}
+          />
+        )}
         <SideQuestionButton side={side} />
         <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-muted-foreground text-xs max-sm:w-full max-sm:flex-wrap">
+          <Button variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={() => setFindingsOpen(true)}>
+            Findings
+          </Button>
           {tokenTotal.turns > 0 && (
             <span title="agent 循环轮次（模型调用次数）" className="tabular-nums">
               {tokenTotal.turns} 轮
@@ -853,6 +869,9 @@ function ChatView({
           )}
         </div>
       </div>
+
+      {/* M-03：Skills/MCP 可折叠托盘（明细来自 agent visibility，展开才拉取） */}
+      <SkillsMcpTray agentKey={conv.agent_key} />
 
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
@@ -883,6 +902,19 @@ function ChatView({
         <JumpToBottom viewportOf={viewport} />
       </div>
 
+      {/* M-03：单循环会话尾部的升级卡片——人点击才把载荷带给 Tasks 创建页，
+          本组件内无任何创建调用；非单循环会话与运行中会话不渲染。 */}
+      {conv.single_loop === "on" && !running && (
+        <PromoteToTaskCard
+          payload={{
+            name: conv.title,
+            description: `来源：Legacy 会话 #${conv.id}（${agent?.name ?? conv.agent_key}）`,
+            goal: "",
+            conversation_id: conv.id,
+          }}
+        />
+      )}
+
       <Composer
         value={input}
         onChange={setInput}
@@ -905,6 +937,7 @@ function ChatView({
         disabled={running || sending}
         rightSlot={<TodoPopover seq={latestTodoSeq} fetchDetail={fetchDetail} />}
       />
+      <FindingsDrawer open={findingsOpen} onClose={() => setFindingsOpen(false)} />
     </SideQuestionWorkspace>
   );
 }
