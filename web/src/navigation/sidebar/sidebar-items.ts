@@ -27,6 +27,7 @@ import {
   Radar,
   Radio,
   RefreshCcw,
+  ScanSearch,
   ScrollText,
   Settings2,
   ShieldAlert,
@@ -107,6 +108,8 @@ export const sidebarItems: NavGroup[] = [
       { id: "commands", title: "工具执行", url: "/function/commands", icon: Terminal },
       { id: "llm-records", title: "LLM 录制", url: "/function/llm-records", icon: Radio },
       { id: "assets", title: "资产", url: "/function/assets", icon: Network },
+      // K-05（0.15.231）离线身份扫描：指纹比对资产库 + 流量录制覆盖率 + 人工复核（不出网）。
+      { id: "idscan", title: "离线身份扫描", url: "/idscan", icon: ScanSearch },
       { id: "business-graph", title: "业务建模", url: "/function/business-graph", icon: Waypoints },
       { id: "biz-diffs", title: "差异面板", url: "/function/business-graph/diffs", icon: GitCompareArrows },
       { id: "edge-exploration", title: "偏锋探索", url: "/function/pianfeng", icon: Compass },

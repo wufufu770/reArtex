@@ -1558,6 +1558,9 @@ func (s *Server) Handler() http.Handler {
 	// K-04（0.15.230）工作链接浏览器：会话/任务/探索/发现/资产的只读聚合图
 	//（节点可见性复用 ScopeFragmentFor 范围三态，不新造授权）。
 	mux.HandleFunc("GET /api/worklink", s.worklinkHandler)
+	// K-05（0.15.231）idscan 离线身份扫描：指纹库增改删 + 离线扫描 + 候选列表 +
+	// 人工复核（复核不产生 finding；写操作落审计）。
+	s.idscanRoutes(mux)
 	// 报告生成器（0.14.5）；模板 CRUD（0.15.182 F-07）。
 	s.registerReportGenRoutes(mux)
 	s.registerReportTemplateRoutes(mux)

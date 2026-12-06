@@ -507,6 +507,14 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureMCPPluginsSchema(); err != nil {
 			return fmt.Errorf("apply mcp plugins schema: %w", err)
 		}
+		// K-05（0.15.231）：idscan 两表（离线身份扫描的指纹库与候选表）+ 内置指纹
+		// 首插（首插优先，幂等）。见 db/schema_idscan.sql。
+		if err := schemaDB.EnsureIDScanSchema(); err != nil {
+			return fmt.Errorf("apply idscan schema: %w", err)
+		}
+		if _, err := schemaDB.SeedIDScanSignatures(); err != nil {
+			return fmt.Errorf("seed idscan signatures: %w", err)
+		}
 		// C-04A：findings.impact_level / evidence_level（及自报值、降级原因）。
 		// 列不在 db/schema.sql（RESERVED）。findingSelectCols 已引用这些列，
 		// 漏接会让受限运行角色的第一次发现读报 42703。
