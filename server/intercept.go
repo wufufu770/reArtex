@@ -351,7 +351,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
-	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source")}
+	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source"), DecisionKind: q.Get("decision_kind")}
 	switch filter.Status {
 	case "", "pending", "allowed", "denied", "timeout":
 	default:
@@ -361,6 +361,11 @@ func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
 	case "", "model", "rule", "shortcircuit", "unknown":
 	default:
 		return filter, fmt.Errorf("decision_source 必须是 model、rule、shortcircuit 或 unknown")
+	}
+	// 三档口径筛选（L-01）：与 decision_source 细分过滤可叠加（如
+	// decision_kind=ai&decision_source=model）。
+	if filter.DecisionKind != "" && !db.ValidDecisionKind(filter.DecisionKind) {
+		return filter, fmt.Errorf("decision_kind 必须是 human、auto 或 ai")
 	}
 	return filter, nil
 }

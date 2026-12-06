@@ -466,6 +466,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureInterceptToolScopeSchema(); err != nil {
 			return fmt.Errorf("apply intercept tool scope schema: %w", err)
 		}
+		// L-01（0.15.239）：intercept_pending.decision_kind 三档口径（人工/自动/AI）
+		// 列+历史行回填+检索索引。幂等，启动期补一次即可。
+		if err := schemaDB.EnsureInterceptKindSchema(); err != nil {
+			return fmt.Errorf("apply intercept decision kind schema: %w", err)
+		}
 		// A-13（0.15.82）：凭据熔断状态表（profile+host 维度，冷却窗跨重启）。
 		if err := schemaDB.EnsureCredBreakerSchema(); err != nil {
 			return fmt.Errorf("apply cred breaker schema: %w", err)

@@ -1833,6 +1833,9 @@ export interface AssetInterceptRule {
 
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "shortcircuit" | "unknown" | "";
+  // L-01 三档口径：human 人工审批 / auto 自动执行 / ai 模型裁决；
+  // pending 行与无法归属的历史行为空串（后端不猜档位）。
+  decision_kind?: "human" | "auto" | "ai" | "";
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1877,6 +1880,7 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "shortcircuit" | "unknown";
+  decision_kind?: Exclude<InterceptPending["decision_kind"], "" | undefined>;
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.

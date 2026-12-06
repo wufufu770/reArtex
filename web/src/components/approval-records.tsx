@@ -128,6 +128,30 @@ function SourceBadge({ row }: { row: InterceptApprovalRow }) {
   return <span className="truncate">{row.rule_name || "规则未记录或已删除"}</span>;
 }
 
+// 三档口径徽章（L-01）：人工审批 / 自动执行 / AI 审批。pending 行与无法归属的
+// 历史行为空（后端不猜档位），如实显示「未分档」。
+const kindLabels: Record<string, string> = { human: "人工审批", auto: "自动执行", ai: "AI 审批" };
+
+function KindBadge({ row }: { row: InterceptApprovalRow }) {
+  const kind = row.decision_kind;
+  if (!kind) {
+    return (
+      <Badge variant="outline" className="text-muted-foreground">
+        未分档
+      </Badge>
+    );
+  }
+  let variant: "default" | "secondary" | "outline" = "outline";
+  if (kind === "human") variant = "default";
+  if (kind === "auto") variant = "secondary";
+  return (
+    <Badge variant={variant}>
+      {kind === "ai" ? <BotIcon /> : null}
+      {kindLabels[kind] ?? kind}
+    </Badge>
+  );
+}
+
 function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
   const reason = row.reason?.replace(/^\[模型\]\s*/, "");
   return (
@@ -406,6 +430,7 @@ export function ApprovalDetail({
           </h3>
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={current.status} />
+            <KindBadge row={current} />
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
@@ -414,6 +439,14 @@ export function ApprovalDetail({
           {audit?.decision_reason ? <p className="text-sm">{audit.decision_reason}</p> : null}
           {audit?.effective_action ? <p className="text-sm">最终动作：{actionLabels[audit.effective_action]}</p> : null}
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
+            <dt className="text-muted-foreground">档位</dt>
+            <dd className="break-words">
+              {current.decision_kind
+                ? `${kindLabels[current.decision_kind] ?? current.decision_kind}（细分来源：${current.decision_source || "未记录"}）`
+                : current.status === "pending"
+                  ? "未决策（待人工审批）"
+                  : "未分档（历史记录无法归属）"}
+            </dd>
             <dt className="text-muted-foreground">来源</dt>
             <dd className="break-words">
               <ApprovalOrigin row={current} detail />
@@ -566,10 +599,10 @@ function subscribeColumns(onChange: () => void) {
 }
 function visibleColumnCount() {
   const matches = approvalBreakpoints.map((query) => window.matchMedia(query).matches);
-  return 3 + Number(matches[0]) + Number(matches[1]) + 2 * Number(matches[2]) + 2 * Number(matches[3]);
+  return 3 + Number(matches[0]) + 2 * Number(matches[1]) + 2 * Number(matches[2]) + 2 * Number(matches[3]);
 }
 function serverColumnCount() {
-  return 9;
+  return 10;
 }
 
 function ApprovalTable({
@@ -609,6 +642,7 @@ function ApprovalTable({
           <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
           <TableHead className="hidden xl:table-cell">参数</TableHead>
           <TableHead className="w-24">状态</TableHead>
+          <TableHead className="hidden w-24 md:table-cell">档位</TableHead>
           <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
           <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
         </TableRow>
@@ -662,6 +696,9 @@ function ApprovalTable({
                 <TableCell>
                   <StatusBadge status={row.status} />
                 </TableCell>
+                <TableCell className="hidden md:table-cell">
+                  <KindBadge row={row} />
+                </TableCell>
                 <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
                   {fmtTime(row.created_at)}
                 </TableCell>
@@ -702,7 +739,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const request = React.useRef(0);
   const decisionLock = React.useRef(false);
   const filterID = React.useId();
-  const filtered = Boolean(filter.status || filter.decision_source);
+  const filtered = Boolean(filter.status || filter.decision_source || filter.decision_kind);
 
   // A task can stay mounted while the user switches between task details.
   // Reset the cursor so the new scope always starts at its newest records.
@@ -884,6 +921,30 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
                 <SelectItem value="rule">规则判定</SelectItem>
                 <SelectItem value="shortcircuit">代码常量短路表</SelectItem>
                 <SelectItem value="unknown">来源未知</SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </Field>
+        <Field className="w-full sm:w-40">
+          <FieldLabel htmlFor={`${filterID}-kind`}>审批档位</FieldLabel>
+          <Select
+            value={filter.decision_kind ?? "all"}
+            onValueChange={(value) =>
+              changeFilter({
+                ...filter,
+                decision_kind: value === "all" ? undefined : (value as InterceptApprovalFilter["decision_kind"]),
+              })
+            }
+          >
+            <SelectTrigger id={`${filterID}-kind`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="all">全部档位</SelectItem>
+                <SelectItem value="human">人工审批</SelectItem>
+                <SelectItem value="auto">自动执行</SelectItem>
+                <SelectItem value="ai">AI 审批</SelectItem>
               </SelectGroup>
             </SelectContent>
           </Select>
