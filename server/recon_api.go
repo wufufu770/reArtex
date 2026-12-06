@@ -37,7 +37,7 @@ func (s *Server) auditRecon(action string, payload map[string]any) {
 		return
 	}
 	if _, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
-		Actor: "owner", ToolName: "recon", Action: action,
+		Actor: "operator", ToolName: "recon", Action: action,
 		Reason: "测绘源管理（operator 配置面）", Source: "recon",
 		Payload: mustJSONValue(payload),
 	}); err != nil {

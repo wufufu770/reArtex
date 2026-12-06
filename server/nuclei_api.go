@@ -1,6 +1,6 @@
 package server
 
-// K-01（0.15.226）Nuclei POC 库 HTTP 面与 agent 只读工具。
+// K-01（0.15.227）Nuclei POC 库 HTTP 面与 agent 只读工具。
 //
 // 纪律（卡面口径）：
 //   - 检索只读、不走审批（GET 全部纯读）；模板执行类调用必须挂 Tier 2/3 审批
@@ -302,7 +302,7 @@ func (s *Server) auditNuclei(action string, payload map[string]any) {
 		return
 	}
 	if _, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
-		Actor: "owner", ToolName: "nuclei", Action: action,
+		Actor: "operator", ToolName: "nuclei", Action: action,
 		Reason: "Nuclei 订阅源管理（operator 配置面）", Source: "nuclei",
 		Payload: mustJSONValue(payload),
 	}); err != nil {

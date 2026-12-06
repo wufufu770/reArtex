@@ -1,3 +1,8 @@
+## 0.15.238 — fix(K-批末追补)：审计 Actor 还原——K-01/K-02 配置面审计事件 Actor "owner"→"operator"（与全仓 operator 配置面口径对齐；纯审计元数据修正，顺修 nuclei_api.go 头注释版本笔误）（0.15.238）
+
+- 现状核对：K 批收尾盘点发现 K-01（ed164db）/K-02（e9d0d0a）两处配置面审计事件 Actor 写成 "owner"——server/nuclei_api.go auditNuclei 与 server/recon_api.go auditRecon；与全仓 operator 配置面口径不一致（K-03..K-11 各新配置面/调用面均为 Actor=operator）。全仓 grep 复核：剩余 `Actor: "owner"` 仅 server/task_summary.go 与 server/personal_api.go 各一处——均为 J 批之前既有行为，与本批无关，不动。
+- 改动：两处 Actor 字段单行替换（2 文件 +2/−2），无行为/权限/路由语义变化，仅审计元数据归位；顺修 nuclei_api.go 头注释版本笔误 0.15.226→0.15.227（K-01 实际落版以 CHANGELOG/commit 信息为准）。
+- 测试：go build ./server/ 绿；8 包全量回归 `go test ./agent/ ./db/ ./server/ ./evidence/ ./annotate/ ./renderstore/ ./renderpipeline/ ./attachment/ -count=1`（ARTEX_PG_DSN 指向 /tmp/cpg 派生库）**全绿 EXIT=0**（agent 96.5s / db 182.0s / server 582.4s / evidence 13.4s / annotate 0.03s / renderstore 0.04s / renderpipeline 32.1s / attachment 6.7s），完整日志 /tmp/k-batch-regression.log（追补改动在回归运行时已在工作树内——回归即其验证）。既有审计断言按 source+payload 检索不锁 Actor 字面值，回归通过即 Actor 归位无行为影响的证明。
 ## 0.15.237 — feat(K-11)：微信小程序渗透——wxapkg 安全解包（防炸弹+路径逃逸双闸）+miniapp_audit 八类静态审计（密钥只落指纹 A-13 口径+OSV 唯一出网步失败如实透出）+miniprogram_audits 表+小程序页审计 tab（0.15.237）
 
 - 现状核对：token 层已有（server/miniprogram_api.go mpTokens/mpArtifacts/mpEncryption+db/miniprogram_tokens.go 加密存取——卡面判断属实），解包与审计两段全无（无 miniprogram/ 包、无 agent/miniapp_audit.go、无 miniprogram_audits 表）；前端小程序页是平铺无 tab。OSV 面已有 agent/osv_client.go（B-08 口径：QueryBatch/npm 滤除/精确版本才送查/响应上限/退避重试）——直接复用，不重做。
