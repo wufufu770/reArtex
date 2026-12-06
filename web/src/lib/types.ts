@@ -977,6 +977,23 @@ export interface TrafficStorageStatus {
   last_reclaimed_pages: number;
 }
 
+// K-09（0.15.235）六角色模型分配视图（GET /api/llm/role-models）。
+// fallback=true = 未绑定（回退默认主模型）；call_point 如实标注调用点接线状态：
+// wired（monitor 已接线）/ agent-surface（main/command 走既有 agent 绑定面）/
+// pending-tier0（gate/review 调用点在 Tier-0 锁定文件）/ pending-call-point
+// （supervise 监督器是确定性状态机，无模型调用点）。
+export interface RoleModelView {
+  role: string;
+  vendor: string;
+  model: string;
+  profile_name: string;
+  updated_by?: string;
+  updated_at?: string;
+  fallback: boolean;
+  call_point: string;
+  note: string;
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;

@@ -102,6 +102,7 @@ import type {
   ReportMeta,
   ReportTemplate,
   RerateCandidate,
+  RoleModelView,
   SelfEvolveStatus,
   SessionTokenUsage,
   Settings,
@@ -1377,6 +1378,13 @@ export const api = {
   // 上次后台回收计数），人工压实（老库一次性转增量回收）返回前后对照。
   trafficStorage: () => get<TrafficStorageStatus>(`/traffic/storage`),
   trafficCompact: () => post<{ before: TrafficStorageStatus; after: TrafficStorageStatus }>(`/traffic/compact`),
+  // K-09（0.15.235）六角色模型分配：视图（含回退与调用点状态）、绑定、解绑（回退默认）。
+  roleModels: () => get<{ roles: RoleModelView[] }>(`/llm/role-models`),
+  setRoleModel: (role: string, profile_name: string) =>
+    put<{ role: string; profile_name: string; call_point: string; note: string }>(`/llm/role-models/${role}`, {
+      profile_name,
+    }),
+  deleteRoleModel: (role: string) => del<{ role: string; fallback: boolean }>(`/llm/role-models/${role}`),
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),

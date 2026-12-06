@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { RoleModelsCard } from "@/app/(main)/system/llm/role-models-card";
 import { RolePolicyCard } from "@/app/(main)/system/llm/role-policy-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -1478,6 +1479,10 @@ export default function LLMPage() {
 
         <TabsContent value="roles" className="mt-4">
           <RolePolicyCard profiles={profiles} onSaved={() => void load()} />
+          {/* K-09 六角色模型分配：绑定持久化+回退标注+调用点状态如实展示 */}
+          <div className="mt-4">
+            <RoleModelsCard profiles={profiles} onChanged={() => void load()} />
+          </div>
         </TabsContent>
         <TabsContent value="retry" className="mt-4">
           <RetryPolicyPanel />

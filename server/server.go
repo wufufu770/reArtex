@@ -1320,6 +1320,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tokens/daily", s.tokenDailyStats)
 	mux.HandleFunc("GET /api/tokens/conversations", s.conversationTokens)
 	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats) // 全局 llm_usage 聚合（仪表盘新版视图）
+	mux.HandleFunc("GET /api/llm/role-models", s.roleModelsListHandler)         // K-09：六角色绑定视图（含回退与调用点状态）
+	mux.HandleFunc("PUT /api/llm/role-models/{role}", s.roleModelsSetHandler)   // K-09：绑定/改绑（非法角色与不存在 profile 400）
+	mux.HandleFunc("DELETE /api/llm/role-models/{role}", s.roleModelsDeleteHandler) // K-09：解绑→回退默认
 
 	mux.HandleFunc("GET /api/audit", s.getAudit)
 	mux.HandleFunc("POST /api/gc", s.gc)

@@ -83,10 +83,15 @@ func NewMonitorJudge(caller MonitorLLMCaller) *MonitorJudge {
 	return &MonitorJudge{Caller: caller, Timeout: monitorJudgeTimeout}
 }
 
-// MonitorJudgeFromServer 是生产装配面：用现有 LLM pool（globalProvider——
-// 已挂 Pool 故障转移链）构造判定器；LLM 未配置时返回 nil（调用方落
-// pending_review，绝不半装配硬判）。
+// MonitorJudgeFromServer 是生产装配面：监测角色的显式绑定（role_models，K-09）
+// 优先——每次构造现查，改绑下一次判定即生效；未绑定/绑定不可用时回退全局默认
+// （globalProvider——已挂 Pool 故障转移链，既有行为一字不变）。两条路都走
+// providerForProfile/globalProvider 的唯一构建源，故障转移纪律不因绑定分叉。
+// LLM 未配置时返回 nil（调用方落 pending_review，绝不半装配硬判）。
 func (s *Server) MonitorJudgeFromServer() *MonitorJudge {
+	if prov, _, ok := s.roleBoundProvider(db.RoleMonitor); ok && prov != nil {
+		return NewMonitorJudge(prov)
+	}
 	prov, _, ok := s.globalProvider()
 	if !ok || prov == nil {
 		return nil
