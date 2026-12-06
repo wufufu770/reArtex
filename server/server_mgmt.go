@@ -1882,6 +1882,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		APIKey      string `json:"api_key"`
 		Streaming   *bool  `json:"streaming"`
 		PoolExclude *bool  `json:"pool_exclude"`
+		// RequireCipher：K-06（0.15.232）配置向导的保存带 true——要求 key 以密文
+		// 落库。既有客户端不带该字段，行为不变。
+		RequireCipher bool `json:"require_cipher"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1891,6 +1894,12 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// 写入——降级必须显式选择，不能是默认。
 	if strings.TrimSpace(body.APIKey) != "" && requireMasterKeyBlocked(s) {
 		writeErr(w, 409, "已开启凭据强制加密模式（require_master_key）：未配置主密钥（ARTEX_MASTER_KEY_FILE），请先配置主密钥再写入 api_key")
+		return
+	}
+	// K-06：向导保存 require_cipher=true 时，没配主密钥就拒绝——而不是悄悄明文落库
+	// （卡面：「新建配置的 key 在库里是密文」）。原有表单不带该字段，沿用既有行为。
+	if body.RequireCipher && strings.TrimSpace(body.APIKey) != "" && !llmCipherAvailable() {
+		writeErr(w, 409, "未配置主密钥（ARTEX_MASTER_KEY_FILE）：无法以密文保存 API Key。请先配置主密钥再保存。")
 		return
 	}
 	p := body.LLMProfile

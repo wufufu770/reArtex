@@ -1202,6 +1202,40 @@ export interface LLMProfile {
   retry?: LLMRetryOverride;
 }
 
+// ---- LLM 厂商预设注册表（K-06，0.15.232）----
+// 内置厂商预设：选厂商 → base_url/模型/认证头形态自动填。全部数据带官方文档出处。
+export interface LLMVendorPreset {
+  vendor: string;
+  vendor_zh: string;
+  base_url: string;
+  auth_header: string;
+  format: string;
+  models: string[];
+  default_model: string;
+  // 0 = 未知（页面显示「未知」，不编造数字）。
+  context_window: number;
+  reasoning_models: string[];
+  source: string;
+}
+
+// 模型元数据推断结果（窗口三段来路 + 推理三段来路；推不出 = unknown）。
+export interface LLMModelMeta {
+  model: string;
+  context_window: number; // 0 = unknown
+  context_window_source?: string; // model_name | model_doc | vendor
+  supports_reasoning: boolean;
+  reasoning_unknown: boolean;
+  reasoning_source?: string; // model_name | vendor_doc | thinking_registry
+}
+
+// /check 连通分诊结果。HTTP 恒 200：结论在 status 里，分类不出的归 error，不谎报 ok。
+export interface LLMCheckResult {
+  status: "ok" | "dns" | "auth" | "model" | "quota" | "error";
+  latency_ms: number;
+  detail: string; // 不含凭据明文
+  model_meta?: LLMModelMeta;
+}
+
 // ---- LLM 重试策略 ----
 // 一层重试的两个旋钮。两者都是「0 = 未配置」：
 //   attempts    0=用默认次数 | -1=关闭该层重试 | >0=重试次数

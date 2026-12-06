@@ -75,6 +75,8 @@ import type {
   JudgeConfig,
   JudgeUsage,
   LegacyNode,
+  LLMCheckResult,
+  LLMModelMeta,
   LLMPoolStatus,
   LLMProfile,
   LLMRecordDetail,
@@ -82,6 +84,7 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
+  LLMVendorPreset,
   LoopMetrics,
   MCPServer,
   MCPTool,
@@ -1865,6 +1868,7 @@ export const api = {
     max_tokens_field?: string; // ""=max_tokens(默认) | "max_completion_tokens"（仅 openai 格式）
     session_header_key?: string; // 非空=每次请求带该 HTTP 头，头值=当前会话 session id；""=不发送
     retry?: LLMRetryOverride; // 本配置的重试覆盖；各项留 0 = 跟随全局重试策略
+    require_cipher?: boolean; // K-06 向导保存带 true：无主密钥时后端拒绝明文落库（409）
   }) => post<{ id: number }>("/llm/profiles", p),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
   activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
@@ -1887,6 +1891,21 @@ export const api = {
       proxy,
       profile_id,
     }),
+  // K-06（0.15.232）厂商预设注册表：向导第 1 步的厂商下拉与自动填充数据源。
+  llmPresets: () => get<{ presets: LLMVendorPreset[]; count: number }>("/llm/presets"),
+  // 模型元数据推断：窗口（0=未知，页面显示「未知」）与推理支持（unknown 不下结论）。
+  llmModelMeta: (vendor: string, model: string) =>
+    get<LLMModelMeta>(`/llm/model-meta?vendor=${encodeURIComponent(vendor)}&model=${encodeURIComponent(model)}`),
+  // /check 连通分诊：真实探测一次，回 ok|dns|auth|model|quota|error。只用本次带来的
+  // key（不回落已存配置），detail 不含凭据明文。向导第 3 步 ok 才允许保存。
+  llmCheck: (p: {
+    vendor?: string;
+    model?: string;
+    base_url?: string;
+    format?: string;
+    api_key: string;
+    proxy?: string;
+  }) => post<LLMCheckResult>("/llm/check", p),
 
   // ---- agents ----
   agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),

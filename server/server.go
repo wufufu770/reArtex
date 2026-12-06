@@ -1261,6 +1261,9 @@ func (s *Server) Handler() http.Handler {
 	// 思考档位能力发现（方案 v9.2 批次 A）：注册表查询 + 逐档探测验证。
 	mux.HandleFunc("GET /api/llm/thinking-levels", s.pgThinkingLevels)
 	mux.HandleFunc("POST /api/llm/thinking-probe", s.pgThinkingProbe)
+	// K-06（0.15.232）LLM 厂商预设注册表：预设列表 + 模型元数据 + /check 连通分诊
+	//（配置向导用；探测复用 TestConnection，只用请求带来的 key，不回落已存 key）。
+	s.registerLLMPresetRoutes(mux)
 
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)

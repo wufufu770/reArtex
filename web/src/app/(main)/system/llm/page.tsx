@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -14,6 +16,7 @@ import {
   StarIcon,
   Trash2Icon,
   TriangleAlertIcon,
+  WandSparklesIcon,
   XIcon,
   ZapIcon,
 } from "lucide-react";
@@ -1325,6 +1328,12 @@ export default function LLMPage() {
           </Button>
           <Button size="sm" variant="outline" onClick={() => openEditor(null)}>
             <PlusIcon /> 新建
+          </Button>
+          {/* K-06 配置向导：选厂商 → 填凭据 → /check 通过才可保存（独立页，见 /llm/new） */}
+          <Button size="sm" variant="outline" asChild>
+            <Link href="/llm/new">
+              <WandSparklesIcon /> 配置向导
+            </Link>
           </Button>
         </div>
       </div>
