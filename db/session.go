@@ -1153,6 +1153,27 @@ func (d *DB) BindSessionTask(sessionID, taskID int64) (bool, error) {
 	return current != nil && *current == taskID, nil
 }
 
+// SessionTaskID 读会话的主绑定任务（sessions.task_id；「首个为准」语义见
+// BindSessionTask）。无绑定/会话不存在返回 (0, false, nil)——调用方按「当前
+// 无任务」处理；只有基础设施故障走 error。
+func (d *DB) SessionTaskID(sessionID int64) (int64, bool, error) {
+	if err := d.ensureSessionSchema(); err != nil {
+		return 0, false, err
+	}
+	var current *int64
+	err := d.QueryRow(`SELECT task_id FROM sessions WHERE id=$1`, sessionID).Scan(&current)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("读会话失败: %w", err)
+	}
+	if current == nil {
+		return 0, false, nil
+	}
+	return *current, true, nil
+}
+
 // SessionByTask 查绑定到某任务的会话（总控/群聊的进展播报路由）。
 // 一个任务至多被一个会话持有主绑定（首个为准）⇒ 取 task_id 命中的第一条；
 // 没有绑定 ⇒ nil。

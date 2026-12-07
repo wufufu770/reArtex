@@ -81,8 +81,8 @@ type AutoClassifier struct {
 	model ClassifierModel
 }
 
-// NewAutoClassifier 构造分类器；model 为 nil 时调用 Classify 会在 scope 门
-// 通过后走规则回退（模型不可用形态之一），scope 门本身不依赖模型。
+// NewAutoClassifier 构造分类器；model 为 nil 时 Classify 按「模型不可用」
+// 走规则回退（scope 门仍先行——nil 分类器也不会猜 scope）。
 func NewAutoClassifier(model ClassifierModel) *AutoClassifier {
 	return &AutoClassifier{model: model}
 }
@@ -95,6 +95,12 @@ func (c *AutoClassifier) Classify(ctx context.Context, signals TaskAutoFeatures)
 		// 第 5 步唯一例外：scope 是唯一不可 AUTO 猜测的关键前置；
 		// 在碰模型之前先拦截（nil model 也能安全返回该错误）。
 		return db.AutoDecision{}, ErrScopeNotKnown
+	}
+	if c.model == nil {
+		// nil model = 模型未接线/不可用形态之一，按第 5 步规则回退。
+		// 施工实抓登记（AUTO-13 接线时实证）：AUTO-08 首版注释声称 nil
+		// 安全，实际 scope 门之后直接调 nil 接口会 panic——补此腿。
+		return conservativeFallback(signals), nil
 	}
 	var proposal ClassificationProposal
 	err := c.model.ClassifyJSON(ctx, classificationPrompt, signals, &proposal)

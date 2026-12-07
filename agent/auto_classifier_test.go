@@ -181,6 +181,7 @@ func TestAutoClassifierFallback(t *testing.T) {
 		name  string
 		model ClassifierModel
 	}{
+		{"模型未接线(nil)", nil},
 		{"模型报错", &fakeClassifierModel{err: errors.New("llm unavailable")}},
 		{"模型超时", &fakeClassifierModel{delay: 200 * time.Millisecond}},
 		{"难度带外", &fakeClassifierModel{proposal: ClassificationProposal{Difficulty: "exhaustive", ExecutionDepth: "deep", DifficultyReason: "r", DepthReason: "d", Confidence: 0.9}}},
