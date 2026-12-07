@@ -327,6 +327,32 @@ func (d *DB) ListDeleteApprovals(ctx context.Context, status string) ([]*DeleteA
 	return out, rows.Err()
 }
 
+// DeleteApprovalByID 读单条审批（AUTO-26 的 DELETE_DENIED 通知面用：deny 后
+// 取 task/tool/目标构造会话镜像播报；不存在返回 nil, nil——ExceptionByID 同款）。
+func (d *DB) DeleteApprovalByID(ctx context.Context, id string) (*DeleteApproval, error) {
+	if err := d.ensureDeleteApprovalsSchema(); err != nil {
+		return nil, err
+	}
+	row := &DeleteApproval{}
+	var targetRefs, payload []byte
+	err := d.QueryRowContext(ctx, `SELECT id, task_id, session_id, tool_name, target_refs, action_payload,
+	             action_digest, reason, status, requested_at, expires_at,
+	             approved_by, approved_at, consumed_at, result_summary
+	        FROM delete_approvals WHERE id=$1`, id).
+		Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
+			&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
+			&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读删除审批: %w", err)
+	}
+	row.TargetRefs = scanStringSlice(targetRefs)
+	row.ActionPayload = payload
+	return row, nil
+}
+
 // ensureDeleteApprovalsSchema 是访问层的幂等入口。
 func (d *DB) ensureDeleteApprovalsSchema() error { return d.EnsureDeleteApprovalsSchema() }
 

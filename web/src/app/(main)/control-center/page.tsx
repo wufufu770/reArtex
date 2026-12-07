@@ -6,6 +6,7 @@ import Link from "next/link";
 
 import { ArrowUpRightIcon, RadioIcon } from "lucide-react";
 
+import { DeleteApprovalPanel } from "@/components/delete-approval/DeleteApprovalCard";
 import { Badge } from "@/components/ui/badge";
 import { api, sseUrl } from "@/lib/api";
 import type { ControlCenterDAGNode, ControlCenterExceptionItem, ControlCenterSummary, Task } from "@/lib/types";
@@ -249,6 +250,10 @@ export default function ControlCenterPage() {
           onStatusFilterChange={setDagStatus}
           onLoadMore={() => void handleLoadMoreDAG()}
         />
+        {/* AUTO-26：删除审批一次一议面板（pending 台账自轮询；不并入 summary 轮询） */}
+        <div className="md:col-span-2 lg:col-span-3">
+          <DeleteApprovalPanel />
+        </div>
       </div>
     </div>
   );

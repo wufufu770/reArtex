@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,5 +169,64 @@ func TestDeleteApprovalsAPI(t *testing.T) {
 	}
 	if code, _ = delApprovalDo(t, h, tok, "POST", "/api/delete-approvals/"+row2.ID+"/deny", map[string]any{"reason": "再来一次"}); code != 409 {
 		t.Fatalf("重复 deny 应 409: %d", code)
+	}
+}
+
+// TestDeleteApprovalDenyNotifiesSession 钉住 AUTO-26 的 DELETE_DENIED 通知面：
+// 用户拒绝后 agent 收到 DELETE_DENIED（经任务会话镜像播报——worker 每轮读会话
+// 历史即收到），继续其他非删除工作并在报告中标注删除未执行。任务不在册时
+// best-effort 静默跳过（主 API 测试的 row2 已覆盖该路径不炸）。
+func TestDeleteApprovalDenyNotifiesSession(t *testing.T) {
+	delApprovalResetSoDSlot(t)
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	td := t.TempDir()
+	s := New(testServerCtx(t), m, td, td, td)
+	tok, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+	task, err := m.CreateTask("AUTO-26 通知面任务", "拒绝后 agent 收到 DELETE_DENIED", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("建任务: %v", err)
+	}
+	dbTaskID, perr := strconv.ParseInt(task.ID, 10, 64)
+	if perr != nil {
+		t.Fatalf("任务 id 应是十进制串: %v", perr)
+	}
+	t.Cleanup(func() {
+		_, _ = m.pg.Exec(`DELETE FROM delete_approvals WHERE task_id=$1`, dbTaskID)
+		_, _ = m.pg.Exec(`DELETE FROM tasks WHERE id=$1`, dbTaskID)
+	})
+	row, err := m.pg.CreateDeleteApproval(context.Background(), db.DeleteApprovalRequest{
+		TaskID:     dbTaskID,
+		SessionID:  "sess-notify-1",
+		ToolName:   "shell",
+		TargetRefs: []string{"/tmp/stale-1", "/tmp/stale-2"},
+		Payload:    json.RawMessage(`{"command":"rm -rf /tmp/stale-1 /tmp/stale-2"}`),
+		Digest:     fmt.Sprintf("digest-%d", time.Now().UnixNano()),
+	})
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+
+	if code, body := delApprovalDo(t, s.Handler(), tok, "POST", "/api/delete-approvals/"+row.ID+"/deny", map[string]any{"reason": "目标过期"}); code != 200 {
+		t.Fatalf("deny 应 200: %d %v", code, body)
+	}
+	// 会话镜像出现 DELETE_DENIED 播报：含工具+目标清单+理由+未执行指引。
+	var summary string
+	if err := m.pg.QueryRow(
+		`SELECT summary FROM activity WHERE exploration_id=$1 AND summary LIKE '%DELETE_DENIED%' ORDER BY id DESC LIMIT 1`,
+		task.ExpID,
+	).Scan(&summary); err != nil {
+		t.Fatalf("deny 后会话镜像应有 DELETE_DENIED 播报: %v", err)
+	}
+	for _, want := range []string{"shell", "/tmp/stale-1, /tmp/stale-2", "目标过期", "删除未执行"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("DELETE_DENIED 播报应含 %q: %q", want, summary)
+		}
 	}
 }

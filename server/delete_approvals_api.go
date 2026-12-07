@@ -18,10 +18,13 @@ package server
 // digest 生效：批准不产生任何 allowlist，执行仍需宿主回放核销一次性凭证。
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -128,7 +131,33 @@ func (s *Server) deleteApprovalDenyHandler(w http.ResponseWriter, r *http.Reques
 	}); err != nil {
 		log.Printf("[delete-approval] 审计写失败（不回滚裁决）: %v", err)
 	}
+	// AUTO-26（卡面 7.6）：用户拒绝后 agent 收到 DELETE_DENIED——经任务会话镜像
+	// 播报（worker 每轮读会话历史即收到），继续其他非删除工作并在报告中标注
+	// 删除未执行。best-effort：任务不在册/播报失败只记日志，不影响裁决落账。
+	s.notifyDeleteDenied(pg, id, strings.TrimSpace(req.Reason))
 	writeJSON(w, 200, map[string]any{"approval_id": id, "status": "denied"})
+}
+
+// notifyDeleteDenied 把 DELETE_DENIED 播报到审批所属任务的会话镜像（AUTO-26）。
+func (s *Server) notifyDeleteDenied(pg *db.DB, id, reason string) {
+	row, err := pg.DeleteApprovalByID(context.Background(), id)
+	if err != nil {
+		log.Printf("[delete-approval] DELETE_DENIED 通知读审批失败（#%s）: %v", id, err)
+		return
+	}
+	if row == nil {
+		return
+	}
+	t, ok := s.m.Task(strconv.FormatInt(row.TaskID, 10))
+	if !ok || t == nil {
+		return // 任务不在册（已删除）：会话镜像无从播报，审计链已留痕
+	}
+	targets := strings.Join(row.TargetRefs, ", ")
+	if targets == "" {
+		targets = row.ToolName
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: fmt.Sprintf("DELETE_DENIED：删除审批 #%s（%s → %s）被操作者拒绝（理由：%s）。删除未执行；请继续其他非删除工作，并在报告中标注该删除未执行。同一删除如再次申请将重新进入审批（一次一议），请勿盲目重试。", id, row.ToolName, targets, reason)})
 }
 
 // deleteApprovalErrStatus 业务失败（凭证无效/不在待审态）→ 409；其余 → 500。

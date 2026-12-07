@@ -2508,4 +2508,19 @@ export const api = {
       `/control-center/tasks/${encodeURIComponent(taskId)}/exceptions/${exceptionId}/resolve`,
       { action, note: note ?? "" },
     ),
+  // 删除审批人工通道（AUTO-26；端点见 server/delete_approvals_api.go，
+  // 全在 requireAuth 之内）。
+  deleteApprovals: (status?: string) => {
+    const qs = status && status !== "all" ? `?status=${encodeURIComponent(status)}` : "";
+    return get<import("./delete-approvals").DeleteApprovalList>(`/delete-approvals${qs}`);
+  },
+  deleteApprovalApprove: (id: string) =>
+    post<import("./delete-approvals").DeleteApprovalDecisionReceipt>(
+      `/delete-approvals/${encodeURIComponent(id)}/approve`,
+    ),
+  deleteApprovalDeny: (id: string, reason: string) =>
+    post<import("./delete-approvals").DeleteApprovalDecisionReceipt>(
+      `/delete-approvals/${encodeURIComponent(id)}/deny`,
+      { reason },
+    ),
 };
