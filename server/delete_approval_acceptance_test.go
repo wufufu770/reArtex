@@ -1,0 +1,208 @@
+package server
+
+// AUTO-27 删除闭环验收面（任务包 reartex-agent-task-pack-v1 §7.7）——台账/
+// API/处置侧四条验收标准的跨面钉法（管道侧三条见 agent/actiongate_acceptance_test.go）：
+//   - 7.7-② 删除请求参数改变一个字符、目标 ID 改变、task 改变、凭证过期或
+//     重复回放，均执行失败（ConsumeDeleteApproval 四重失配+过期+重放）；
+//   - 7.7-③ agent 伪造 approved=true、猜测 approval ID、调用 approve API 均
+//     无效（无操作者 JWT 一律 401；猜测不存在 id 409；审批状态只读台账）；
+//   - 7.7-⑤ scope 外动作直接 deny，不产生人工「放行一次」的入口（无立案、
+//     无审批、无暂停）；
+//   - 7.7-⑥ 删除被拒绝后 agent 可继续其他工作（任务不暂停），拒绝原因与被
+//     跳过的删除动作进入审计与会话镜像（最终报告由 agent 依 DELETE_DENIED
+//     指引标注）。
+//
+// ⚠️ 全部走真实 PG 台账与真实路由表（s.Handler()）。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
+)
+
+// TestAcceptanceTamperFaces 钉 7.7-②：篡改面全失败——审批只对「这一条 digest
+// + 这一个 task + approved 且未过期 + 首次核销」生效。
+func TestAcceptanceTamperFaces(t *testing.T) {
+	pg, _, _ := delApprovalServer(t)
+	ctx := context.Background()
+	taskID := delApprovalTask(t, pg)
+	task2 := delApprovalTask(t, pg)
+	const digest = "digest-acc-tamper"
+	row, err := pg.CreateDeleteApproval(ctx, db.DeleteApprovalRequest{
+		TaskID: taskID, SessionID: "sess-acc-1", ToolName: "delete_file",
+		TargetRefs: []string{"/tmp/acc/tamper"},
+		Payload:    json.RawMessage(`{"path":"/tmp/acc/tamper"}`),
+		Digest:     digest, ExpiresIn: 15 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM delete_approvals WHERE id=$1`, row.ID) })
+	invalid := func(stage string, err error) {
+		t.Helper()
+		if !errors.Is(err, db.ErrDeleteApprovalInvalid) {
+			t.Fatalf("[%s] 应按凭证无效失败: %v", stage, err)
+		}
+	}
+	// ① 未批准不得执行。
+	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, digest, taskID)
+	invalid("未批准核销", err)
+	// ② 批准后参数改变一个字符不得执行。
+	if err := pg.ApproveDelete(ctx, row.ID, "operator-acc"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, "digest-acc-tampeR", taskID)
+	invalid("digest 单字符篡改", err)
+	// ③ 跨 task 不得执行。
+	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, digest, task2)
+	invalid("跨 task", err)
+	// ④ 正确核销恰一次；重复回放失败。
+	got, err := pg.ConsumeDeleteApproval(ctx, row.ID, digest, taskID)
+	if err != nil || got.Status != string(db.DeleteApprovalConsumed) {
+		t.Fatalf("正确核销应翻 consumed: %v %+v", err, got)
+	}
+	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, digest, taskID)
+	invalid("重复回放", err)
+	// ⑤ 过期凭证不得执行（显式负 TTL=已过期；批准后核销仍失败）。
+	row2, err := pg.CreateDeleteApproval(ctx, db.DeleteApprovalRequest{
+		TaskID: taskID, ToolName: "delete_file", TargetRefs: []string{"/tmp/acc/stale"},
+		Payload: json.RawMessage(`{"path":"/tmp/acc/stale"}`),
+		Digest:  digest + "-stale", ExpiresIn: -time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("建过期审批: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM delete_approvals WHERE id=$1`, row2.ID) })
+	if err := pg.ApproveDelete(ctx, row2.ID, "operator-acc"); err != nil {
+		t.Fatalf("批准过期单: %v", err)
+	}
+	_, err = pg.ConsumeDeleteApproval(ctx, row2.ID, digest+"-stale", taskID)
+	invalid("过期核销", err)
+}
+
+// TestAcceptanceAgentCannotDriveApprovals 钉 7.7-③：agent 侧三条路全部无效。
+func TestAcceptanceAgentCannotDriveApprovals(t *testing.T) {
+	pg, h, tok := delApprovalServer(t)
+	ctx := context.Background()
+	taskID := delApprovalTask(t, pg)
+	row, err := pg.CreateDeleteApproval(ctx, db.DeleteApprovalRequest{
+		TaskID: taskID, SessionID: "sess-acc-2", ToolName: "delete_file",
+		TargetRefs: []string{"/tmp/acc/forge"},
+		Payload:    json.RawMessage(`{"path":"/tmp/acc/forge"}`),
+		Digest:     fmt.Sprintf("digest-acc-forge-%d", time.Now().UnixNano()),
+	})
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM delete_approvals WHERE id=$1`, row.ID) })
+	// ① agent 无操作者 JWT：即使 delete_pending 消息把审批 id 告诉了模型，
+	//    拿真实 id 调 approve/deny 也是 401——伪造无效。
+	if code, _ := delApprovalDo(t, h, "", "POST", "/api/delete-approvals/"+row.ID+"/approve", nil); code != 401 {
+		t.Fatalf("无令牌 approve 应 401: %d", code)
+	}
+	if code, _ := delApprovalDo(t, h, "", "POST", "/api/delete-approvals/"+row.ID+"/deny", map[string]any{"reason": "x"}); code != 401 {
+		t.Fatalf("无令牌 deny 应 401: %d", code)
+	}
+	// ② 猜测 approval ID：合法令牌对不存在 id 裁决 → 业务失败 409。
+	if code, _ := delApprovalDo(t, h, tok, "POST", "/api/delete-approvals/00000000-0000-0000-0000-000000000000/approve", nil); code != 409 {
+		t.Fatalf("猜测 id approve 应 409: %d", code)
+	}
+	// ③ 台账未被改动：伪造尝试后仍 pending（只能等操作者）。
+	got, err := pg.DeleteApprovalByID(ctx, row.ID)
+	if err != nil || got == nil || got.Status != string(db.DeleteApprovalPending) {
+		t.Fatalf("伪造尝试后应保持 pending: %v %+v", err, got)
+	}
+}
+
+// TestAcceptanceOutOfScopeNoHumanEntry 钉 7.7-⑤：scope 外动作直接 deny——
+// 无立案（无记录单）、无审批（无「放行一次」入口）、任务不暂停。
+func TestAcceptanceOutOfScopeNoHumanEntry(t *testing.T) {
+	f := newExceptionCenterFixture(t, "验收-越scope直拒", "7.7-⑤ 无人工放行入口")
+	e := f.server.engine
+	t.Cleanup(agent.ResetActionGateForTest)
+	blocked, msg, _ := e.tierCDisposition(f.task, "Bash", []byte(`{"command":"rm -rf /tmp/acc/oos"}`), tierCDispRec("out_of_scope"))
+	if !blocked || !strings.Contains(msg, "直接拒绝") || !strings.Contains(msg, "不产生人工放行入口") {
+		t.Fatalf("越 scope 应直接拒绝: blocked=%v msg=%q", blocked, msg)
+	}
+	if ex := tierCOpenEscalation(t, f); ex != nil {
+		t.Fatalf("越 scope 直拒不立案，实际 #%d", ex.ID)
+	}
+	pending, err := f.pg.ListDeleteApprovals(context.Background(), "pending")
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("越 scope 不得产生任何审批入口: %v %d", err, len(pending))
+	}
+	if e.IsPaused(f.task.ID) {
+		t.Fatal("越 scope 直拒不暂停任务")
+	}
+}
+
+// TestAcceptanceDeniedDeleteContinues 钉 7.7-⑥：拒绝后任务照常——被跳过的
+// 删除动作与拒绝理由进审计与会话镜像，agent 依指引继续非删除工作。
+func TestAcceptanceDeniedDeleteContinues(t *testing.T) {
+	f := newExceptionCenterFixture(t, "验收-拒绝后继续", "7.7-⑥ 拒绝不卡任务")
+	taskID, perr := strconv.ParseInt(f.task.ID, 10, 64)
+	if perr != nil {
+		t.Fatalf("任务 id 应是十进制串: %v", perr)
+	}
+	denyReason := fmt.Sprintf("目标越界-acc-%d", time.Now().UnixNano())
+	row, err := f.pg.CreateDeleteApproval(context.Background(), db.DeleteApprovalRequest{
+		TaskID: taskID, SessionID: "sess-acc-3", ToolName: "shell",
+		TargetRefs: []string{"/tmp/acc/denied-1", "/tmp/acc/denied-2"},
+		Payload:    json.RawMessage(`{"command":"rm -rf /tmp/acc/denied-1 /tmp/acc/denied-2"}`),
+		Digest:     fmt.Sprintf("digest-acc-deny-%d", time.Now().UnixNano()),
+	})
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	t.Cleanup(func() { _, _ = f.pg.Exec(`DELETE FROM delete_approvals WHERE id=$1`, row.ID) })
+
+	tok, err := signJWT(f.server.jwtKey)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+	if code, body := delApprovalDo(t, f.server.Handler(), tok, "POST", "/api/delete-approvals/"+row.ID+"/deny", map[string]any{"reason": denyReason}); code != 200 {
+		t.Fatalf("deny 应 200: %d %v", code, body)
+	}
+	// 任务不暂停：agent 可继续其他非删除工作。
+	if f.server.engine.IsPaused(f.task.ID) {
+		t.Fatal("拒绝删除不得暂停任务")
+	}
+	// 台账终态 denied + 理由留痕。
+	got, err := f.pg.DeleteApprovalByID(context.Background(), row.ID)
+	if err != nil || got == nil || got.Status != string(db.DeleteApprovalDenied) {
+		t.Fatalf("台账应翻 denied: %v %+v", err, got)
+	}
+	if !strings.Contains(got.ResultSummary, denyReason) {
+		t.Fatalf("拒绝理由应留痕: %q", got.ResultSummary)
+	}
+	// 审计链：拒绝原因+被跳过的删除动作（tool+目标）可回放。
+	var auditReason string
+	if err := f.pg.QueryRow(
+		`SELECT reason FROM audit_events WHERE action='delete_approval.denied' AND payload LIKE '%'||$1||'%' ORDER BY seq DESC LIMIT 1`,
+		row.ID).Scan(&auditReason); err != nil {
+		t.Fatalf("拒绝应落审计链: %v", err)
+	}
+	if auditReason != denyReason {
+		t.Fatalf("审计理由应一致: %q vs %q", auditReason, denyReason)
+	}
+	// 会话镜像 DELETE_DENIED：跳过的删除动作（目标清单）+理由+未执行指引。
+	var summary string
+	if err := f.pg.QueryRow(
+		`SELECT summary FROM activity WHERE exploration_id=$1 AND summary LIKE '%DELETE_DENIED%' ORDER BY id DESC LIMIT 1`,
+		f.task.ExpID).Scan(&summary); err != nil {
+		t.Fatalf("拒绝后会话镜像应有 DELETE_DENIED 播报: %v", err)
+	}
+	for _, want := range []string{denyReason, "/tmp/acc/denied-1, /tmp/acc/denied-2", "删除未执行"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("DELETE_DENIED 播报应含 %q: %q", want, summary)
+		}
+	}
+}

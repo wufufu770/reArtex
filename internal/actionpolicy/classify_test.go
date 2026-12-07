@@ -101,6 +101,10 @@ func TestClassifyActionDeleteFaces(t *testing.T) {
 		{"ls\nrm y", []string{"y"}},
 		{"cat f | grep x; rm z", []string{"z"}},
 		{"true || rm q", []string{"q"}},
+		// 脚本包装形式（AUTO-27 验收⑦）：-c 脚本体递归按命令链判定。
+		{"bash -c 'rm -rf /tmp/w'", []string{"/tmp/w"}},
+		{"sh -c \"rm a && ls\"", []string{"a"}},
+		{"dash -c 'ls; rmdir d1'", []string{"d1"}},
 	}
 	for _, tc := range shellDeletes {
 		cls, ts, _ := ClassifyAction(shMeta, json.RawMessage(`{"command":`+mustJSON(t, tc.cmd)+`}`))
@@ -116,9 +120,15 @@ func TestClassifyActionDeleteFaces(t *testing.T) {
 	if cls != ActionExec {
 		t.Fatalf("良性 shell 应回 execute: %s", cls)
 	}
+	// 引号内 rm 是 echo 的文本参数不是将执行命令（argv[0]=echo）。
 	cls, _, _ = ClassifyAction(shMeta, json.RawMessage(`{"command":"echo 'rm -rf fake'"}`))
 	if cls != ActionExec {
-		t.Fatalf("引号内 rm 是 echo 的文本参数不是将执行命令（argv[0]=echo）: %s", cls)
+		t.Fatalf("echo 文本参数不得误报删除: %s", cls)
+	}
+	// 包装壳的非删除脚本体不误报（-c 递归后无删除段 → execute）。
+	cls, _, _ = ClassifyAction(shMeta, json.RawMessage(`{"command":"bash -c 'echo rm fake && ls'"}`))
+	if cls != ActionExec {
+		t.Fatalf("包装非删除脚本体应回 execute: %s", cls)
 	}
 	// 不能解析的 shell 形态（引号不闭合）→ execute 留在执行守卫。
 	cls, _, _ = ClassifyAction(shMeta, json.RawMessage(`{"command":"rm \"a"}`))

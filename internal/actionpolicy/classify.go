@@ -230,6 +230,23 @@ func classifyArgv(argv []string) ([]string, bool) {
 		return argvTargets(argv[1:]), true
 	}
 	switch head {
+	case "bash", "sh", "zsh", "dash", "ksh":
+		// 脚本包装形态（bash -c 'rm -rf x'，AUTO-27 验收⑦ 脚本包装形式）：
+		// -c 之后的脚本体按命令链递归判定。只认独立的 -c 旗标；合并旗标
+		// （-lc 等）或无脚本体时按非删除回落（留执行守卫，不宽松放行）。
+		for i := 1; i < len(argv); i++ {
+			if argv[i] != "-c" {
+				continue
+			}
+			if i+1 >= len(argv) {
+				return nil, false
+			}
+			if cls, ts := classifyShell(strings.Join(argv[i+1:], " ")); cls == ActionDelete {
+				return ts, true
+			}
+			return nil, false
+		}
+		return nil, false
 	case "git":
 		// git branch -D/-d <name...>
 		if len(argv) >= 3 && argv[1] == "branch" {
