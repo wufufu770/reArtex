@@ -1,3 +1,7 @@
+## 0.17.6 — feat(AUTO-01)：AUTO 执行契约三字段——新增 db/auto_contract.go 钉住 difficulty/execution_depth/execution_topology 正交契约（各自决定什么/不决定什么写入注释：难度不决定派生与覆盖、深度≠难度、拓扑不改 scope/权限/删除规则=派生永不放大授权）+深度四值 quick/standard/deep/comprehensive 与拓扑三值 auto/single/delegated 常量+严格白名单校验器（大小写敏感不 TrimSpace，与既有 ValidTaskDifficulty 同口径；空串拒绝=将来列 NOT NULL 无未设置态）+枚举冲突裁决登记（TI-07 AutoDecision 草图 exhaustive vs AUTO-02 卡面权威 comprehensive——按包内优先级规则取后者，exhaustive 明确拒绝）+execution_mode 资源档位口径现状核对（C-02B 已满足该口径，本卡不改）（0.17.6）
+
+- 测试：db/auto_contract_test.go 3 例（深度/拓扑白名单精确集合+三字段正交性交叉钉：拓扑值 auto 不是资源模式值、深度值不是难度值、难度值不是深度值）；**变异实证**：校验器注入 exhaustive 容忍→白名单测试红「非法深度被接受」→还原→绿→MUTATION 残差 grep=0；go build ./... =0、gofmt 干净。现状盘点（AUTO-01 卡面口径）：difficulty（C-01）/execution_mode（C-02B）已落库，execution_depth/execution_topology 全仓零命中——本卡契约先行，列落地属 AUTO-05、HTTP 400 映射属 AUTO-06、前端落点属 AUTO-07/26。
+- 对齐检查：本卡为 db 层契约（行为面，无独立 UI），前端入口随 AUTO-07/26 交付。
 ## 0.17.5 — docs(纪律)：开发纪律新增 §6 任务包推进纪律——后续开发推进按任务包 reartex-agent-task-pack-v1（v1.0，211 卡）内任务卡 md 执行：推进顺序 AUTO（03-auto-single-agent，44 卡）→ CRSI（04-crsi，32 卡）→ 118 收尾剩余卡，五卡一批每卡独立提交；每卡口径=先完整读卡→盘点现状拟改文件（超 5 文件跨子系统先拆）→按卡面验收标准逐条实现与测试不虚报→独立 commit（版本步进+README 锚点锁步+CHANGELOG+rsi_guard 全过）；包内冲突按 v2.1 优先级规则裁决、与本文件安全/推送条冲突时本文件优先；未经许可禁止推送 GitHub 沿用 §4（0.17.5）
 
 - 背景（作者 2026-12-07 指令）：任务包 zip 本地解压为五目录（00-control / 01-task-intelligence / 02-original-118 / 03-auto-single-agent / 04-crsi + SOURCE 总方案）；00-control 与 01-task-intelligence 定位为设计上下文先读后做。纪律条目自身遵守「闸门不能拦自己」（第③次实证后的推广）：包的本地解压路径含家目录绝对路径形状（/home/<用户名>/…，敏感面通用规则必拦），条目内一律以包名+包内相对目录名指称，不落绝对路径。
