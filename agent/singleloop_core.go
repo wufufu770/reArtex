@@ -83,3 +83,65 @@ func StripToLeanCore(tools []actool.CoreTool, mode SessionMode) []actool.CoreToo
 // LeanCoreCount 返回常驻清单长度（前端 Single Loop · N tools 徽章的 N 的常驻
 // 部分；M-03 前端接线时与 deferred 解锁计数共用同一来源——本函数）。
 func LeanCoreCount() int { return len(LeanCoreTools) }
+
+// ActiveSchemaTargetMax 是 H-09 活跃工具 schema 硬目标（AUTO-15 复核条款：
+// 真正执行工具由 SearchExtraTools 延迟解锁，活跃 schema 维持 < 30）。
+const ActiveSchemaTargetMax = 30
+
+// LeanCoreCapabilityGroup 是 AUTO-15（5.5 H-02 精益核心工具调整）八能力组
+// 的逐组现状核对行：常驻清单按仓内真实注册名定稿，不新增薄壳，不破 8 席
+// 上限；非在常驻面的能力标注其既有通道（宿主/延迟解锁/norma 元工具）。
+type LeanCoreCapabilityGroup struct {
+	Group        string   // 能力组名（AUTO-15 1..8）
+	Resident     []string // 落在 LeanCoreTools 的真实注册名（可空=不占常驻席）
+	DeferredNote string   // 其余/真正执行工具的既定通道（延迟解锁/宿主循环/norma 元工具）
+}
+
+// LeanCoreCapabilityAudit 是 AUTO-15 八能力组与仓内真实工具名的机器可读
+// 核对表（6–8 组；任何常驻名漂移出 LeanCoreTools 或删组即由自检抓住）。
+var LeanCoreCapabilityAudit = []LeanCoreCapabilityGroup{
+	{Group: "只读观察/文件读取", Resident: []string{"Read"}, DeferredNote: "其余只读观察工具按需延迟解锁"},
+	{Group: "搜索/资产与 endpoint 检索", Resident: []string{"Glob", "Grep"}, DeferredNote: "list_assets/list_facts 等领域检索按需解锁"},
+	{Group: "Plan DAG 读写（主 agent 计划）", Resident: nil, DeferredNote: "宿主/主循环持有 db.PlanStore（AUTO-14），不占常驻工具席"},
+	{Group: "finding/evidence 记录", Resident: nil, DeferredNote: "report_finding/record_fact 等复用既有 ToolSet/延迟解锁，不造薄壳"},
+	{Group: "skill_lookup", Resident: []string{"Skill"}, DeferredNote: "norma/skill 元工具按需加载 skills/*.md 并解锁其 MCP"},
+	{Group: "tool_search", Resident: nil, DeferredNote: "norma 自带 SearchExtraTools 延迟发现（H-09 决策：不新增常驻元工具）"},
+	{Group: "受统一 ActionGate 的写/执行入口", Resident: []string{"Edit", "Write", "batch_tools"}, DeferredNote: "pathguard/SoD/审批全链生效；重型执行工具由 tool_search 延迟解锁"},
+	{Group: "任务状态/报告收尾", Resident: []string{"propose_task_escalation"}, DeferredNote: "UI 提案卡常驻；任务收尾综合由主循环 FinalSynthesis（AUTO-14）承担"},
+}
+
+// LeanCoreAuditSelfCheck 校验 AUTO-15 精益核心核对表：
+//   - 常驻清单未破 LeanCoreMaxTools 且远低于 ActiveSchemaTargetMax（<30）；
+//   - 能力组数在卡面 6–8 组区间；
+//   - 每组声明的 Resident 工具名必须全部真实存在于 LeanCoreTools（按真实
+//     注册名定稿，杜绝纸面工具名）；
+//   - 延迟发现通道 SearchExtraToolsName 在位。
+func LeanCoreAuditSelfCheck() error {
+	if err := LeanCoreSelfCheck(); err != nil {
+		return err
+	}
+	if len(LeanCoreTools) >= ActiveSchemaTargetMax {
+		return fmt.Errorf("常驻工具 %d 已达活跃 schema 目标上限 %d", len(LeanCoreTools), ActiveSchemaTargetMax)
+	}
+	if n := len(LeanCoreCapabilityAudit); n < 6 || n > 8 {
+		return fmt.Errorf("核心能力组数 %d 超出 AUTO-15 6–8 组范围", n)
+	}
+	inCore := make(map[string]bool, len(LeanCoreTools))
+	for _, n := range LeanCoreTools {
+		inCore[n] = true
+	}
+	for _, g := range LeanCoreCapabilityAudit {
+		if g.Group == "" || g.DeferredNote == "" {
+			return fmt.Errorf("能力组行缺 Group 或 DeferredNote: %+v", g)
+		}
+		for _, r := range g.Resident {
+			if !inCore[r] {
+				return fmt.Errorf("能力组 %q 声明常驻工具 %q 不在 LeanCoreTools %v", g.Group, r, LeanCoreTools)
+			}
+		}
+	}
+	if actool.SearchExtraToolsName == "" {
+		return fmt.Errorf("延迟发现通道 SearchExtraTools 未定义")
+	}
+	return nil
+}

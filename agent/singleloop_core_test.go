@@ -78,3 +78,37 @@ func TestStripToLeanCoreKeepsAbsentTools(t *testing.T) {
 		t.Fatalf("应只保留存在的常驻工具，得到 %v", namesOf(got))
 	}
 }
+
+// TestLeanCoreCapabilityAudit 钉住 AUTO-15（5.5 H-02 精益核心复核）：
+// 八能力组与真实注册名一致、全量覆盖 LeanCoreTools 每一席（无孤儿常驻
+// 工具）、活跃 schema 目标 <30、漂移/伪造工具名会被自检抓住。
+func TestLeanCoreCapabilityAudit(t *testing.T) {
+	if err := LeanCoreAuditSelfCheck(); err != nil {
+		t.Fatalf("AUTO-15 精益核心核对自检应通过: %v", err)
+	}
+	if ActiveSchemaTargetMax != 30 {
+		t.Fatalf("H-09 活跃 schema 目标应为 30, got %d", ActiveSchemaTargetMax)
+	}
+	// 反向覆盖：LeanCoreTools 里每一席都必须被至少一个能力组认领（无未归组
+	// 的孤儿常驻工具）。
+	claimed := map[string]bool{}
+	for _, g := range LeanCoreCapabilityAudit {
+		for _, r := range g.Resident {
+			claimed[r] = true
+		}
+	}
+	for _, tool := range LeanCoreTools {
+		if !claimed[tool] {
+			t.Fatalf("常驻工具 %q 未归入任何 AUTO-15 能力组", tool)
+		}
+	}
+	// 负面：注入不存在于 LeanCoreTools 的纸面工具名 → 自检必须报错。
+	orig := LeanCoreCapabilityAudit
+	defer func() { LeanCoreCapabilityAudit = orig }()
+	bad := append([]LeanCoreCapabilityGroup{}, orig...)
+	bad[0] = LeanCoreCapabilityGroup{Group: bad[0].Group, Resident: []string{"fake_paper_tool"}, DeferredNote: bad[0].DeferredNote}
+	LeanCoreCapabilityAudit = bad
+	if err := LeanCoreAuditSelfCheck(); err == nil {
+		t.Fatal("纸面工具名不在 LeanCoreTools 中，自检应报错")
+	}
+}
