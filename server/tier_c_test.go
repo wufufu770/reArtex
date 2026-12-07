@@ -57,49 +57,53 @@ func tierCAuditCount(t *testing.T, f *exceptionCenterFixture, action string, esc
 	return n
 }
 
-// ── 路径①：升级→暂停→立案+审计（含 open 去重）───────────────────────────────
+// ── 路径①：拒绝→立案记录→审计（AUTO-30：记录不停世界，含 open 去重）──────────
 
-func TestTierCEscalatePausesAndAudits(t *testing.T) {
-	f := newExceptionCenterFixture(t, "升级立案", "Tier C 升级流")
+func TestTierCEscalateRecordsAndContinues(t *testing.T) {
+	f := newExceptionCenterFixture(t, "记录立案", "Tier C 记录流")
 	e := f.server.engine
 
 	blocked, msg := e.tierCEscalate(f.task, "Bash", tierCTestRec(f.task.ID))
 	if !blocked {
 		t.Fatal("Tier C 动作必须拒绝")
 	}
-	if !strings.Contains(msg, "平台管控") || !strings.Contains(msg, "升级单 #") {
-		t.Fatalf("拒绝回执应保留平台管控框架并引用升级单，实际 %q", msg)
+	if !strings.Contains(msg, "平台管控") || !strings.Contains(msg, "记录 #") {
+		t.Fatalf("拒绝回执应保留平台管控框架并引用记录编号，实际 %q", msg)
+	}
+	if !strings.Contains(msg, "换一条安全路径") {
+		t.Fatalf("AUTO-30 回执应引导换安全路径（任务继续），实际 %q", msg)
 	}
 	ex := tierCOpenEscalation(t, f)
 	if ex == nil {
-		t.Fatal("升级单应已立案（cannot_judge_safely）")
+		t.Fatal("记录单应已立案（cannot_judge_safely）")
 	}
 	if ex.Status != db.ExceptionStatusOpen || ex.RaisedBy != "system" {
-		t.Fatalf("升级单应为 system 来源的 open 卡: %+v", ex)
+		t.Fatalf("记录单应为 system 来源的 open 卡: %+v", ex)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(ex.Payload, &payload); err != nil {
-		t.Fatalf("升级单 payload 应是合法 JSON: %v", err)
+		t.Fatalf("记录单 payload 应是合法 JSON: %v", err)
 	}
 	if payload["tool_key"] != "Bash" || payload["task_id"] != f.task.ID {
-		t.Fatalf("升级单 payload 应绑定 task/tool: %v", payload)
+		t.Fatalf("记录单 payload 应绑定 task/tool: %v", payload)
 	}
-	if !e.IsPaused(f.task.ID) {
-		t.Fatal("升级应 Engine.Pause 冻结现场（等待人工裁决）")
+	// AUTO-30：记录不是停世界——任务绝不因立案被暂停（继续其他分支）。
+	if e.IsPaused(f.task.ID) {
+		t.Fatal("记录流不得暂停任务（AUTO-30：其余任务继续）")
 	}
 	if tierCAuditCount(t, f, "tier_c.escalated", ex.ID) != 1 {
-		t.Fatal("升级立案应审计恰好一条（tier_c.escalated，payload 带 exception_id）")
+		t.Fatal("立案应审计恰好一条（tier_c.escalated，payload 带 exception_id）")
 	}
-	// 会话播报（Web UI 广播面）：活动流里能找到升级单引用。
+	// 会话播报（Web UI 广播面）：活动流里能找到记录单引用与自动恢复标记。
 	var acts int
 	if err := f.pg.QueryRow(
 		`SELECT count(*) FROM activity WHERE exploration_id=$1 AND summary LIKE $2`,
-		f.task.ExpID, "%升级单 #"+strconv.FormatInt(ex.ID, 10)+"%",
+		f.task.ExpID, "%【自动恢复】%记录 #"+strconv.FormatInt(ex.ID, 10)+"%",
 	).Scan(&acts); err != nil {
 		t.Fatalf("活动流查询: %v", err)
 	}
 	if acts == 0 {
-		t.Fatal("升级应播报到任务活动流（升级单引用可见）")
+		t.Fatal("记录应播报到任务活动流（记录单引用可见）")
 	}
 
 	// 去重：在办单未裁决时再次触发 Tier C → 照拒但不堆卡（同一单被引用）。
@@ -109,10 +113,10 @@ func TestTierCEscalatePausesAndAudits(t *testing.T) {
 	}
 	ex2 := tierCOpenEscalation(t, f)
 	if ex2 == nil || ex2.ID != ex.ID {
-		t.Fatalf("在办升级单不得重复立案: %d vs %d", ex2.ID, ex.ID)
+		t.Fatalf("在办记录单不得重复立案: %d vs %d", ex2.ID, ex.ID)
 	}
-	if !strings.Contains(msg2, "升级单 #"+strconv.FormatInt(ex.ID, 10)) {
-		t.Fatalf("去重拒绝回执应引用同一升级单，实际 %q", msg2)
+	if !strings.Contains(msg2, "记录 #"+strconv.FormatInt(ex.ID, 10)) {
+		t.Fatalf("去重拒绝回执应引用同一记录单，实际 %q", msg2)
 	}
 }
 
@@ -127,9 +131,9 @@ func TestTierCApproveResumesWithGrant(t *testing.T) {
 	if err := e.RespondTierCEscalation(ex.ID, true, "alice"); err != nil {
 		t.Fatalf("批准响应: %v", err)
 	}
-	// 任务恢复。
+	// AUTO-30：记录流从不停世界——批准只是下发授权，任务照常（未暂停过）。
 	if e.IsPaused(f.task.ID) {
-		t.Fatal("批准后任务应恢复（Engine.Resume）")
+		t.Fatal("记录流不得暂停任务（批准只下发一次性授权）")
 	}
 	// 升级单落终态：approve: 前缀 + resolved_by 三件套。
 	got, err := f.pg.ExceptionByID(ex.ID)
@@ -169,8 +173,9 @@ func TestTierCDenyKeepsPaused(t *testing.T) {
 	if err := e.RespondTierCEscalation(ex.ID, false, "bob"); err != nil {
 		t.Fatalf("拒绝响应: %v", err)
 	}
-	if !e.IsPaused(f.task.ID) {
-		t.Fatal("拒绝后任务必须保持暂停（fail-closed：拒绝不是放行）")
+	// AUTO-30：任务照常运行（记录流不停世界）；拒绝复核只是落终态+不下发授权。
+	if e.IsPaused(f.task.ID) {
+		t.Fatal("拒绝复核不得暂停任务（任务照常运行）")
 	}
 	got, _ := f.pg.ExceptionByID(ex.ID)
 	if got.Status != db.ExceptionStatusResolved || !strings.HasPrefix(got.Resolution, "deny:") {
@@ -182,10 +187,10 @@ func TestTierCDenyKeepsPaused(t *testing.T) {
 	}
 }
 
-// ── 路径④：超时 deny（D-12-W2 既有 sweep 扫描，不是放行）────────────────────
+// ── 路径④：超时自动恢复（AUTO-30 sweep：deny_continue——动作维持拒绝不是放行）──
 
 func TestTierCTimeoutDenies(t *testing.T) {
-	f := newExceptionCenterFixture(t, "超时 deny", "升级超时按 reject_action 自动处置")
+	f := newExceptionCenterFixture(t, "超时自动恢复", "记录超时按 deny_continue 自动处置")
 	e := f.server.engine
 	e.tierCEscalate(f.task, "Bash", tierCTestRec(f.task.ID))
 	ex := tierCOpenEscalation(t, f)
@@ -196,16 +201,17 @@ func TestTierCTimeoutDenies(t *testing.T) {
 	}
 	got, _ := f.pg.ExceptionByID(ex.ID)
 	if got.Status != db.ExceptionStatusResolved ||
-		!strings.Contains(got.Resolution, "auto-default:reject_action") {
-		t.Fatalf("超时应按 auto-default:reject_action 处置（deny 语义）: %+v", got)
+		!strings.Contains(got.Resolution, "auto-recovery:deny_continue") {
+		t.Fatalf("超时应按 auto-recovery:deny_continue 自动恢复（deny 语义）: %+v", got)
 	}
-	// 任务转 DB 暂停等人（sweep 的暂停控制链）——绝不是恢复运行。
+	// 任务不被暂停（AUTO-30：动作维持拒绝、任务继续其他分支）——绝不是放行，
+	// 动作本身仍被守卫面拒绝。
 	live, ok := f.server.m.Task(f.task.ID)
-	if !ok || !live.lifecycleSnapshot().Paused {
-		t.Fatal("超时 deny 后任务应 DB 暂停（不是放行）")
+	if !ok || live.lifecycleSnapshot().Paused {
+		t.Fatal("超时自动恢复不得暂停任务（deny_continue=继续其他分支）")
 	}
 	if n := tierCAuditCount(t, f, "exception.resolved", ex.ID); n != 1 {
-		t.Fatalf("超时处置应审计恰好一条，实际 %d", n)
+		t.Fatalf("自动恢复处置应审计恰好一条，实际 %d", n)
 	}
 }
 
@@ -233,7 +239,7 @@ func TestTierCDoubleRespondSingleEffect(t *testing.T) {
 		t.Fatalf("双响应只能产生一条生效审计，实际 %d", n)
 	}
 	if e.IsPaused(f.task.ID) {
-		t.Fatal("批准路径的恢复不应被第二响应回滚")
+		t.Fatal("记录流不得暂停任务（批准只下发授权，不受第二响应影响）")
 	}
 
 	// 非升级单（其他 kind）不得走升级响应通道。
@@ -272,7 +278,7 @@ func tierCDispRec(category string) TierGuardAudit {
 //	DeleteApproval——含 adjudication 类别（无法安全判定 ≠ 不能识别删除）与
 //	元数据声明的专用删除工具；闸未装配时 fail-closed 拒绝；
 //
-// ③ 其余（unlisted 等）保留既有升级流（立案+暂停）。
+// ③ 其余（unlisted 等）保留既有记录流（立案记录，AUTO-30 起不停世界）。
 func TestTierCDispositionRouting(t *testing.T) {
 	f := newExceptionCenterFixture(t, "C处置分流", "AUTO-29 三路处置")
 	e := f.server.engine
@@ -335,18 +341,18 @@ func TestTierCDispositionRouting(t *testing.T) {
 	// echo 文本参数不构成删除（argv[0]=echo）→ 不走删除路由（unlisted → ③升级）。
 	blocked, msg, _ = e.tierCDisposition(f.task, "Bash", []byte(`{"command":"echo 'rm -rf /tmp/fake'"}`), tierCDispRec("unlisted"))
 
-	// ── ③ unlisted 非删除：既有升级流（立案+暂停）原样 ────────────────────────
+	// ── ③ unlisted 非删除：记录流（立案记录，AUTO-30 起不停世界）──────────────
 	if !blocked {
-		t.Fatal("unlisted 非删除应走升级流（blocked=true）")
+		t.Fatal("unlisted 非删除应走记录流（blocked=true）")
 	}
 	ex := tierCOpenEscalation(t, f)
 	if ex == nil {
-		t.Fatal("无法安全判定的动作应立案升级单（cannot_judge_safely）")
+		t.Fatal("无法安全判定的动作应立案记录单（cannot_judge_safely）")
 	}
-	if !e.IsPaused(f.task.ID) {
-		t.Fatal("升级流应暂停任务等待人工裁决（既有语义零改动）")
+	if e.IsPaused(f.task.ID) {
+		t.Fatal("记录流不得暂停任务（AUTO-30：其余任务继续）")
 	}
-	if !strings.Contains(msg, "升级单 #") {
-		t.Fatalf("升级回执应引用升级单，实际 %q", msg)
+	if !strings.Contains(msg, "记录 #") {
+		t.Fatalf("记录回执应引用记录单，实际 %q", msg)
 	}
 }

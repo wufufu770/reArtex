@@ -16,12 +16,17 @@ package server
 //     llm_usage 聚合近似（settings 键 task_budget_tokens，H-05 判定源落地
 //     前的近似口径）。evidence_conflict（E-03/E-05）信号未就绪——降级不接，
 //     只保留默认处置与动作表（卡面停止条件的降级路径）。
-//   - 【超时默认处置逐类 fail-closed】：open 超 30 分钟未处理 → 按
-//     DefaultDisposition 执行，resolution 标 auto-default，走审计链，绝不
-//     静默消失；pending_review（llm-proposal）永不自动处置——复核是 Supervisor
+//   - 【超时自动恢复逐类确定】：open 超 30 分钟未处理 → 按 AutoRecoveryFor
+//     六类处置表自动处置（AUTO-30：五类系统异常自动恢复继续跑、不再默认停
+//     世界等人；delete_action 唯一人工类永不自动处置——终态在 delete_approvals
+//     专账），resolution 标 auto-recovery，走审计链，绝不静默消失；
+//     pending_review（llm-proposal）永不自动处置——复核是 Supervisor
 //     的权（D-01-W2），模型提议不能被自动采纳也不能被自动驳回成放行。
-//   - 【默认处置绝不放行】：自动路径只会暂停（停世界等人）或按 C-05 闸门收尾
-//     结算（终态 timeout，绝不写 done）；不存在任何「自动继续跑」的分支。
+//   - 【自动路径绝不洗白终态】：自动恢复只会拒绝动作/记录标记（任务继续）
+//     或按 C-05 闸门收尾结算（终态 timeout/partial 语义，绝不写 done——
+//     靠自动裁决「达成」来落 done 就是洗白）；异常表保留为系统异常与自动
+//     恢复记录，UI 不再把普通异常做成人工审批队列（AUTO-30 卡面明文）；
+//     删除请求单独放 delete_approvals，不混淆异常与审批。
 //
 // 单例形态与 tier_guard 同款：进程级一个 Center（sync.Once 捕获首个装配好 PG
 // 的 Server）。测试直接构造 ExceptionCenter 结构体注入依赖，不走单例。
@@ -56,16 +61,77 @@ const (
 	TaskBudgetTokensSettingKey = "task_budget_tokens"
 )
 
-// DefaultDisposition 是每类异常超时未处理的默认处置（原方案钉死的映射，
-// 全部是 fail-closed 的一侧）。reject_action 在 sweep 语境下没有「本次动作」
-// 可拒 ⇒ 执行为同一条暂停控制链（停世界等人工），是「拒绝动作」的 fail-closed
-// 超集——语义差异在 resolution 文本里可回放。
-var DefaultDisposition = map[string]string{
-	db.ExceptionEnvFailure:        "pause_task",
-	db.ExceptionEvidenceConflict:  "reject_action",
-	db.ExceptionBudgetExhausted:   "settle_task",
-	db.ExceptionGoalChanged:       "reject_action",
-	db.ExceptionCannotJudgeSafely: "reject_action",
+// ============================================================================
+// AutoRecovery Center（AUTO-30，0.17.33：D-12 改为 AutoRecovery Center）
+//
+// 旧 DefaultDisposition 五类映射（pause_task/reject_action/settle_task）已被
+// 本表取代并移除：原「超时停世界等人」的默认处置升级为六类自动恢复——五类
+// 系统异常自动处置继续跑，delete_action 唯一人工类转 delete_approvals 专账。
+// 控制中心 API 的 default_disposition 字段同步改源（AutoRecoveryFor.Action）。
+// ============================================================================
+
+// AutoRecoveryPolicy 是六类异常的自动恢复处置表的一行（卡面表格逐行钉死）。
+// 原五类异常不再默认需要人处理：自动处置 + 确定性结束态；delete_action 是
+// 唯一人工类——处置在 delete_approvals 专账（用户确认/拒绝/超时），异常通道
+// 只留记录，不混淆异常与审批（卡面明文）。
+type AutoRecoveryPolicy struct {
+	// Human 标记唯一人工类（delete_action）：sweep 永不自动处置，终态在专账。
+	Human bool
+	// Redirect 是人工类的处置载体（"delete_approvals"）；自动类为空。
+	Redirect string
+	// Action 是自动处置动作标识（resolution 与 API 的 default_disposition 载体）：
+	//   blocked_marker / resolve_unresolved / settle_partial / replan_record /
+	// deny_continue；人工类为空。
+	Action string
+	// EndState 是卡面列③「何时结束」的确定性结束态：
+	//   blocked / unresolved / partial / replanned / continue / approval_terminal。
+	EndState string
+	// Summary 是处置播报与 resolution 的确定性一句话。
+	Summary string
+}
+
+// AutoRecoveryFor 返回一类异常的自动恢复处置策略（纯函数真值表）。第二返回值
+// false = 白名单外（表缺行＝不自动处置——宁可多记录，也不执行未定义的动作）。
+//
+//	env_failure        → 有限重试（探针去抖阈值即重试上限的既有实现）后标记
+//	                     blocked 并继续其他分支（不整任务暂停）；
+//	evidence_conflict  → 自动重放验证/降级面未装配（W2 降级不接）——标记
+//	                     unresolved，绝不伪造 confirmed；
+//	budget_exhausted   → 冻结新工具调用 + 收尾结算 partial report（C-05 闸门
+//	                     终态 timeout——终态不冒充 goal_met，既有语义）；
+//	goal_changed       → 同 scope 内目标描述变化：planner 下轮按新目标自然
+//	                     重规划（记录级）；scope 扩张由动作级判定面直接拒绝
+//	                     （AUTO-29 越界直拒同源）——不创建人工「扩大 scope」
+//	                     快捷按钮（卡面明文）；
+//	cannot_judge_safely → 动作维持拒绝（守卫面已拒），任务继续其他分支；
+//	                     无安全路径的 blocked/partial 标记随执行面落地（差异
+//	                     登记，AUTO-43 Phase 验收）；
+//	delete_action      → 唯一人工类：建 DeleteApproval 挂起该次删除，用户确认
+//	                     /拒绝/超时（专账 ExpireDeleteApprovals）——异常侧
+//	                     永不自动处置。
+func AutoRecoveryFor(kind string) (AutoRecoveryPolicy, bool) {
+	switch kind {
+	case db.ExceptionEnvFailure:
+		return AutoRecoveryPolicy{Action: "blocked_marker", EndState: "blocked",
+			Summary: "环境路径有限重试已到上限：标记 blocked，任务继续其他分支"}, true
+	case db.ExceptionEvidenceConflict:
+		return AutoRecoveryPolicy{Action: "resolve_unresolved", EndState: "unresolved",
+			Summary: "证据冲突自动处置：标记 unresolved（验证重放/降级面未装配，记录级处置）——绝不伪造 confirmed"}, true
+	case db.ExceptionBudgetExhausted:
+		return AutoRecoveryPolicy{Action: "settle_partial", EndState: "partial",
+			Summary: "预算耗尽：冻结新工具调用并收尾结算（partial report 语义，终态不冒充 goal_met）"}, true
+	case db.ExceptionGoalChanged:
+		return AutoRecoveryPolicy{Action: "replan_record", EndState: "replanned",
+			Summary: "目标变更已记录：planner 按新目标自然重规划（同 scope 描述性变化）；scope 扩张由动作级判定面直接拒绝，不设人工放行快捷按钮"}, true
+	case db.ExceptionCannotJudgeSafely:
+		return AutoRecoveryPolicy{Action: "deny_continue", EndState: "continue",
+			Summary: "无法安全判定的动作维持拒绝：任务继续其他分支（不再默认停世界等人）；无安全路径时标记 blocked/partial"}, true
+	case db.ExceptionDeleteAction:
+		return AutoRecoveryPolicy{Human: true, Redirect: "delete_approvals",
+			EndState: "approval_terminal",
+			Summary:  "删除动作转 DeleteApproval 专账一次性人工确认（确认/拒绝/超时）；异常通道只留记录，不混淆异常与审批"}, true
+	}
+	return AutoRecoveryPolicy{}, false
 }
 
 // ExceptionAction 是一类异常卡片上的一个处理动作（D-12-W3 前端按钮的分层依据）。
@@ -305,10 +371,11 @@ func (c *ExceptionCenter) CheckBudgets() {
 // ── 超时默认处置（SweepTimeouts）────────────────────────────────────────────
 
 // SweepTimeouts 由 scheduler.step 周期调（内部 60s 水位节流）：
-// ① open 超 ExceptionTimeout 未处理的异常按 DefaultDisposition 自动处置，
+// ① open 超 ExceptionTimeout 未处理的异常按 AutoRecoveryFor 六类表自动恢复
 //
-//	resolution 标 auto-default 并落审计；pending_review 永不自动处置
-//	（复核是 Supervisor 的权，D-01-W2）。
+//	处置（AUTO-30：五类自动继续、delete_action 跳过留记录），resolution 标
+//	auto-recovery 并落审计；pending_review 永不自动处置（复核是 Supervisor
+//	的权，D-01-W2）。
 //
 // ② 顺带跑近似预算触发（同一水位，省一轮任务枚举）。
 func (c *ExceptionCenter) SweepTimeouts(ctx context.Context) error {
@@ -330,7 +397,13 @@ func (c *ExceptionCenter) SweepTimeouts(ctx context.Context) error {
 	return nil
 }
 
-// disposeStale 执行超时默认处置。逐条独立失败（错误只记日志，不中断 sweep）。
+// disposeStale 执行超时自动恢复处置（AUTO-30 口径）。逐条独立失败（错误只记
+// 日志，不中断 sweep）：
+//   - 五类系统异常 → 按 AutoRecoveryFor 自动处置（resolution 标 auto-recovery，
+//     播报走活动流）——不再默认停世界等人；
+//   - delete_action（唯一人工类）→ 永不自动处置（跳过）：终态在 delete_approvals
+//     专账（用户确认/拒绝/超时），异常侧只留记录；
+//   - 表缺行（白名单外）→ 跳过（宁可多记录，也不执行未定义的动作）。
 func (c *ExceptionCenter) disposeStale(ctx context.Context) {
 	for _, t := range c.runningTasks() {
 		if ctx.Err() != nil {
@@ -348,38 +421,59 @@ func (c *ExceptionCenter) disposeStale(ctx context.Context) {
 			if c.now().Sub(e.CreatedAt) < c.ExceptionTimeout {
 				continue
 			}
-			disp := DefaultDisposition[e.Kind]
-			if disp == "" {
-				// 表缺行＝不自动处置（宁可多等人，也不执行未定义的动作）。
+			pol, ok := AutoRecoveryFor(e.Kind)
+			if !ok {
+				// 表缺行＝不自动处置（宁可多记录，也不执行未定义的动作）。
 				continue
 			}
-			outcome := c.executeDisposition(t, e.Kind, disp)
-			resolution := fmt.Sprintf("auto-default:%s（%s 超 %s 未处理；%s）",
-				disp, e.Kind, c.ExceptionTimeout, outcome)
+			if pol.Human {
+				// 唯一人工类：异常侧永不自动处置——删除的终态在专账
+				// （用户确认/拒绝/超时），不混淆异常与审批（卡面明文）。
+				continue
+			}
+			outcome := c.executeAutoRecovery(t, e.Kind, pol)
+			resolution := fmt.Sprintf("auto-recovery:%s（%s 超 %s 未处理；%s）",
+				pol.Action, e.Kind, c.ExceptionTimeout, outcome)
 			if err := c.PG.ResolveException(e.ID, resolution, ExceptionCenterActor); err != nil {
-				log.Printf("[exception] task %s 异常 #%d 自动处置落账失败（下轮重试）: %v", t.ID, e.ID, err)
+				log.Printf("[exception] task %s 异常 #%d 自动恢复落账失败（下轮重试）: %v", t.ID, e.ID, err)
 				continue
 			}
-			log.Printf("[exception] task %s 异常 #%d(%s) 超时默认处置 %s：%s", t.ID, e.ID, e.Kind, disp, outcome)
+			log.Printf("[exception] task %s 异常 #%d(%s) 自动恢复处置 %s（结束态 %s）：%s",
+				t.ID, e.ID, e.Kind, pol.Action, pol.EndState, outcome)
 		}
 	}
 }
 
-// executeDisposition 执行一个默认处置，返回可回放的 outcome 文本。
-// 只调既有方法：暂停走人工暂停同一条控制链；收尾走 C-05 闸门（终态 timeout）。
-func (c *ExceptionCenter) executeDisposition(t *Task, kind, disp string) string {
-	switch disp {
-	case "pause_task", "reject_action":
-		if err := c.pauseViaControlChain(t); err != nil {
-			// 已暂停/已终态/删除中都是良性竞争——处置记录照落（可回放）。
-			return fmt.Sprintf("暂停未再执行（%v）", err)
-		}
-		return "已按人工暂停同一条控制链暂停，等待人工处理"
-	case "settle_task":
+// executeAutoRecovery 执行一个自动恢复处置，返回可回放的 outcome 文本。
+// 预算类走既有收尾结算（C-05 闸门终态 timeout，绝不写 done）；其余类不再
+// 停世界——动作维持拒绝 + 记录 + 活动流播报，任务继续其他分支。
+func (c *ExceptionCenter) executeAutoRecovery(t *Task, kind string, pol AutoRecoveryPolicy) string {
+	if pol.Action == "settle_partial" {
 		return c.settleOnBudgetTimeout(t)
-	default:
-		return fmt.Sprintf("未定义的处置 %q 未执行（fail-closed 于「不动」）", disp)
 	}
+	c.broadcastRecovery(t, kind, pol)
+	switch pol.Action {
+	case "blocked_marker":
+		return "已标记 blocked（该环境路径），任务继续其他分支（未暂停）"
+	case "resolve_unresolved":
+		return "已标记 unresolved（验证重放/降级执行面未装配——记录级处置；绝不伪造 confirmed）"
+	case "deny_continue":
+		return "动作维持拒绝（守卫面已拒）；任务继续其他分支（未暂停）"
+	case "replan_record":
+		return "已记录目标变更（planner 下轮按新目标重规划；scope 扩张由动作级判定面直接拒绝）"
+	default:
+		return fmt.Sprintf("未定义的自动处置 %q 未执行（fail-closed 于「不动」）", pol.Action)
+	}
+}
+
+// broadcastRecovery 把自动恢复播报到任务活动流（Web UI 可见——异常不再是
+// 人工审批队列，但恢复过程必须可见可回放）。
+func (c *ExceptionCenter) broadcastRecovery(t *Task, kind string, pol AutoRecoveryPolicy) {
+	if c.S == nil || c.S.engine == nil {
+		return
+	}
+	c.S.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: fmt.Sprintf("【自动恢复】%s：%s（结束态 %s）", kind, pol.Summary, pol.EndState)})
 }
 
 // pauseViaControlChain 走人工暂停同一条控制链（autoPauseTaskOnLLMQuota 同款）：

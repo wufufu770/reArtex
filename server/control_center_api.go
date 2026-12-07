@@ -651,6 +651,16 @@ func (s *Server) controlCenterTaskExceptions(w http.ResponseWriter, r *http.Requ
 		if len(payload) == 0 {
 			payload = json.RawMessage(`{}`)
 		}
+		// AUTO-30：default_disposition 改源 AutoRecoveryFor 六类自动恢复表
+		//（人工类显示 human:delete_approvals——处置在专账，异常侧不审批）。
+		disp := ""
+		if pol, ok := AutoRecoveryFor(ex.Kind); ok {
+			if pol.Human {
+				disp = "human:" + pol.Redirect
+			} else {
+				disp = pol.Action
+			}
+		}
 		items = append(items, ccExceptionItemDTO{
 			ID:                 ex.ID,
 			TaskID:             ex.TaskID,
@@ -659,7 +669,7 @@ func (s *Server) controlCenterTaskExceptions(w http.ResponseWriter, r *http.Requ
 			RaisedBy:           ex.RaisedBy,
 			Payload:            payload,
 			CreatedAt:          ex.CreatedAt,
-			DefaultDisposition: DefaultDisposition[ex.Kind],
+			DefaultDisposition: disp,
 			Actions:            actDTOs,
 		})
 	}

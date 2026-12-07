@@ -255,13 +255,13 @@ func TestExceptionCenterEscalateTrigger(t *testing.T) {
 	}
 }
 
-// ── 超时默认处置：暂停类（env_failure / goal_changed / cannot_judge / evidence）─
+// ── 超时自动恢复（AUTO-30）：五类系统异常不再停世界，逐类确定性处置 ──────────
 
-func TestExceptionCenterSweepTimeoutPauseDefaults(t *testing.T) {
-	f := newExceptionCenterFixture(t, "超时暂停处置", "fail-closed 停世界等人")
+func TestExceptionCenterSweepAutoRecoveryContinues(t *testing.T) {
+	f := newExceptionCenterFixture(t, "超时自动恢复", "五类自动处置继续跑")
 	c := f.newTestCenter()
 
-	// 四个暂停类各立一案（evidence_conflict 触发源未接，但默认处置语义已定义）。
+	// 四个自动类各立一案（evidence_conflict 触发源未接，但处置语义已定义）。
 	ids := map[string]int64{}
 	for _, kind := range []string{db.ExceptionEnvFailure, db.ExceptionGoalChanged,
 		db.ExceptionCannotJudgeSafely, db.ExceptionEvidenceConflict} {
@@ -276,11 +276,17 @@ func TestExceptionCenterSweepTimeoutPauseDefaults(t *testing.T) {
 	if err := c.SweepTimeouts(context.Background()); err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	// 任务已被暂停（人工暂停同一条控制链：engine paused + paused 落库）。
-	if !f.server.engine.IsPaused(f.task.ID) {
-		t.Fatal("超时默认处置应暂停任务（fail-closed 停世界）")
+	// AUTO-30：任务绝不被自动恢复暂停（卡面：其余任务继续，不再停世界等人）。
+	if f.server.engine.IsPaused(f.task.ID) {
+		t.Fatal("自动恢复不得暂停任务（不再默认停世界等人）")
 	}
-	// 四张卡全部 resolved 且 resolution 标 auto-default。
+	// 四张卡全部 resolved 且 resolution 标 auto-recovery:<action>（逐类动作钉死）。
+	wantAction := map[string]string{
+		db.ExceptionEnvFailure:        "auto-recovery:blocked_marker",
+		db.ExceptionGoalChanged:       "auto-recovery:replan_record",
+		db.ExceptionCannotJudgeSafely: "auto-recovery:deny_continue",
+		db.ExceptionEvidenceConflict:  "auto-recovery:resolve_unresolved",
+	}
 	for kind, id := range ids {
 		e, err := f.pg.ExceptionByID(id)
 		if err != nil || e == nil {
@@ -289,8 +295,8 @@ func TestExceptionCenterSweepTimeoutPauseDefaults(t *testing.T) {
 		if e.Status != db.ExceptionStatusResolved {
 			t.Fatalf("%s 超时后应 resolved，实际 %q", kind, e.Status)
 		}
-		if !strings.Contains(e.Resolution, "auto-default") {
-			t.Fatalf("%s resolution 应标 auto-default，实际 %q", kind, e.Resolution)
+		if !strings.Contains(e.Resolution, wantAction[kind]) {
+			t.Fatalf("%s resolution 应标 %s，实际 %q", kind, wantAction[kind], e.Resolution)
 		}
 		if e.ResolvedBy != ExceptionCenterActor || !e.ResolvedAt.Valid {
 			t.Fatalf("%s 处置三件套应落全（resolved_by=exception-center）: %+v", kind, e)
@@ -299,6 +305,78 @@ func TestExceptionCenterSweepTimeoutPauseDefaults(t *testing.T) {
 	// 新卡未动。
 	if e, _ := f.pg.ExceptionByID(freshID); e.Status != db.ExceptionStatusOpen {
 		t.Fatalf("窗口内的新卡不得被 sweep 处置，实际 %q", e.Status)
+	}
+	// 播报面：四类各有一条【自动恢复】活动（恢复过程可见可回放）。
+	var acts int
+	if err := f.pg.QueryRow(
+		`SELECT count(*) FROM activity WHERE exploration_id=$1 AND summary LIKE '%【自动恢复】%'`,
+		f.task.ExpID,
+	).Scan(&acts); err != nil {
+		t.Fatalf("活动流查询: %v", err)
+	}
+	if acts < 4 {
+		t.Fatalf("四类自动恢复应各播报一条（≥4），实际 %d", acts)
+	}
+}
+
+// ── AUTO-30 六类处置表（纯函数真值表）：唯一人工类 + 结束态逐行钉死 ──────────
+
+func TestAutoRecoveryTable(t *testing.T) {
+	// delete_action 是唯一人工类：Redirect 指向专账，异常侧永不自动处置。
+	pol, ok := AutoRecoveryFor(db.ExceptionDeleteAction)
+	if !ok || !pol.Human || pol.Redirect != "delete_approvals" || pol.Action != "" {
+		t.Fatalf("delete_action 应是唯一人工类且转 delete_approvals: %+v ok=%v", pol, ok)
+	}
+	if pol.EndState != "approval_terminal" {
+		t.Fatalf("delete_action 结束态应为 approval_terminal（确认/拒绝/超时）: %s", pol.EndState)
+	}
+	// 五类自动表逐行钉死 Action 与 EndState（卡面表格列②③）。
+	want := map[string][2]string{
+		db.ExceptionEnvFailure:        {"blocked_marker", "blocked"},
+		db.ExceptionEvidenceConflict:  {"resolve_unresolved", "unresolved"},
+		db.ExceptionBudgetExhausted:   {"settle_partial", "partial"},
+		db.ExceptionGoalChanged:       {"replan_record", "replanned"},
+		db.ExceptionCannotJudgeSafely: {"deny_continue", "continue"},
+	}
+	for kind, pair := range want {
+		p, ok := AutoRecoveryFor(kind)
+		if !ok || p.Human {
+			t.Fatalf("%s 应是自动类（非人工）: %+v ok=%v", kind, p, ok)
+		}
+		if p.Action != pair[0] || p.EndState != pair[1] {
+			t.Fatalf("%s 处置应为 %s/%s，实际 %s/%s", kind, pair[0], pair[1], p.Action, p.EndState)
+		}
+		if p.Summary == "" {
+			t.Fatalf("%s 播报文本不应为空", kind)
+		}
+	}
+	// 白名单外：表缺行＝不自动处置。
+	if _, ok := AutoRecoveryFor("bogus_kind"); ok {
+		t.Fatal("白名单外 kind 不应有处置策略")
+	}
+}
+
+// ── delete_action（唯一人工类）：sweep 永不自动处置，终态在专账 ────────────────
+
+func TestExceptionCenterSweepSkipsDeleteAction(t *testing.T) {
+	f := newExceptionCenterFixture(t, "删除类保护", "异常与审批不混淆")
+	c := f.newTestCenter()
+
+	id := f.raise(t, db.ExceptionDeleteAction)
+	f.backdate(t, id)
+	if err := c.SweepTimeouts(context.Background()); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	e, _ := f.pg.ExceptionByID(id)
+	if e == nil || e.Status != db.ExceptionStatusOpen {
+		t.Fatalf("delete_action 永不自动处置（应保持 open，终态在 delete_approvals 专账），实际 %+v", e)
+	}
+	if f.server.engine.IsPaused(f.task.ID) {
+		t.Fatal("delete_action 不得触发任何异常侧动作（挂起该次删除由管道闸与专账承担）")
+	}
+	// 白名单：第六类可立案（Raise 白名单与 CHECK 同源拓宽）。
+	if !db.ValidExceptionKind(db.ExceptionDeleteAction) {
+		t.Fatal("delete_action 应在六类白名单内")
 	}
 }
 
@@ -341,13 +419,13 @@ func TestExceptionCenterSweepBudgetSettle(t *testing.T) {
 	if got := f.server.m.TaskStatus(f.task.ID); got != "timeout" {
 		t.Fatalf("budget 超时收尾终态应为 timeout，实际 %q", got)
 	}
-	// 异常已处置 + auto-default 标记 + 审计一条（按 payload 的 exception_id 过滤）。
+	// 异常已处置 + auto-recovery:settle_partial 标记 + 审计一条（按 payload 的 exception_id 过滤）。
 	e, err := f.pg.ExceptionByID(id)
 	if err != nil || e == nil {
 		t.Fatalf("读回异常: %+v err=%v", e, err)
 	}
-	if e.Status != db.ExceptionStatusResolved || !strings.Contains(e.Resolution, "auto-default:settle_task") {
-		t.Fatalf("处置应 resolved 且标 auto-default:settle_task: %+v", e)
+	if e.Status != db.ExceptionStatusResolved || !strings.Contains(e.Resolution, "auto-recovery:settle_partial") {
+		t.Fatalf("处置应 resolved 且标 auto-recovery:settle_partial: %+v", e)
 	}
 	var n int
 	if err := f.pg.QueryRow(

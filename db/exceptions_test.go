@@ -34,12 +34,13 @@ func newExceptionsTest(t *testing.T) (*DB, int64) {
 	return d, expID
 }
 
-// 卡面组①：五类白名单逐一立案，初始 open，payload 原样往返。
-func TestExceptionsRaiseAllFiveKinds(t *testing.T) {
+// 卡面组①：六类白名单逐一立案（AUTO-30 拓第六类 delete_action），初始 open，
+// payload 原样往返。
+func TestExceptionsRaiseAllKinds(t *testing.T) {
 	d, expID := newExceptionsTest(t)
 	kinds := []string{
 		ExceptionEnvFailure, ExceptionEvidenceConflict, ExceptionBudgetExhausted,
-		ExceptionGoalChanged, ExceptionCannotJudgeSafely,
+		ExceptionGoalChanged, ExceptionCannotJudgeSafely, ExceptionDeleteAction,
 	}
 	for i, kind := range kinds {
 		payload, _ := json.Marshal(map[string]any{"note": kind, "seq": i})

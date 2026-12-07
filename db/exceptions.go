@@ -4,11 +4,11 @@ package db
 //
 // 分工与纪律：
 //   - 本文件只做【登记与状态机】（Raise/Resolve/OpenByTask），不做处置语义
-//     （五类默认处置、超时自动处置、触发点接线都在 D-12-W2 的
+//     （六类自动恢复处置、超时自动处置、触发点接线都在 AUTO-30 改造后的
 //     server/exception_center.go）——表层与处置层分离，处置动作一律走既有
 //     方法（Pause/SetTaskStatusGuarded 等），本文件不重新发明权限。
-//   - 【五类之外不立案】：Raise 白名单是第一道（返回显式错误，不静默），
-//     schema CHECK 是数据库兜底。「第六类」不是一个值，是「白名单外的一切」。
+//   - 【白名单之外不立案】：Raise 白名单是第一道（返回显式错误，不静默），
+//     schema CHECK 是数据库兜底。「第七类」不是一个值，是「白名单外的一切」。
 //   - 【llm-proposal 不得直接 open】：raised_by=llm-proposal 的立案初始
 //     status=pending_review，等 Supervisor 复核（D-01-W2 接线后才置 open）
 //     ——防模型用立案通道制造人工打扰（卡面安全要求）。
@@ -33,23 +33,33 @@ var (
 	exceptionsSchemaReady sync.Map
 )
 
-// 五类异常常量（卡面实现要求①）。语义边界：
+// 六类异常常量（D-12-W1 五类 + AUTO-30 第六类）。语义边界：
 //
-//	env_failure        —— 执行环境失败（工具/网络/依赖环境不可用，换目标/换
-//	                        模型/暂停可处置）；
-//	evidence_conflict  —— 证据相互冲突（同一结论的两条证据矛盾——E-03/E-05
-//	                        落地前的信号源降级见 D-12-W2 卡面）；
-//	budget_exhausted   —— 预算耗尽（llm_usage 聚合近似口径，D-13 接判定源）；
-//	goal_changed       —— 任务目标被人工修改（NotifyGoalEdited 区触发）；
+//	env_failure        —— 执行环境失败（工具/网络/依赖环境不可用；AUTO-30：
+//	                        自动恢复——有限重试后标记 blocked，任务继续其他分支）；
+//	evidence_conflict  —— 证据相互冲突（AUTO-30：自动恢复——标记 unresolved，
+//	                        绝不伪造 confirmed）；
+//	budget_exhausted   —— 预算耗尽（AUTO-30：冻结新调用 + 收尾 partial，
+//	                        终态不冒充 goal_met）；
+//	goal_changed       —— 任务目标被人工修改（NotifyGoalEdited 区触发；
+//	                        AUTO-30：同 scope 描述性变化自动重规划记录，scope
+//	                        扩张由动作级判定面直接拒绝——无人工放行快捷按钮）；
 //	cannot_judge_safely —— 无法安全判断（含 D-11-W3 adjudicator 的 escalate
 //	                        升级——D-11-W4 的升级载体复用本类，exception id
-//	                        即 escalation_id）。
+//	                        即 escalation_id；AUTO-30：动作维持拒绝，任务继续
+//	                        其他分支，不再默认停世界等人）；
+//	delete_action      —— AUTO-30（0.17.33）新增、唯一人工类：删除动作的处置
+//	                        不在异常队列——转 delete_approvals 专账一次性人工
+//	                        确认（用户确认/拒绝/超时），异常通道只留记录，
+//	                        不混淆异常与审批（卡面明文）。
 const (
 	ExceptionEnvFailure        = "env_failure"
 	ExceptionEvidenceConflict  = "evidence_conflict"
 	ExceptionBudgetExhausted   = "budget_exhausted"
 	ExceptionGoalChanged       = "goal_changed"
 	ExceptionCannotJudgeSafely = "cannot_judge_safely"
+	// ExceptionDeleteAction 是第六类、唯一人工类（AUTO-30）。
+	ExceptionDeleteAction = "delete_action"
 )
 
 // RaiseBy 是立案来源的约定值。llm-proposal 是保留字面量：模型提议的立案走
@@ -71,11 +81,11 @@ const (
 	ExceptionStatusDismissed = "dismissed"
 )
 
-// ValidExceptionKind 报告 kind 是否在五类白名单内（第六类=白名单外的一切）。
+// ValidExceptionKind 报告 kind 是否在六类白名单内（第七类=白名单外的一切）。
 func ValidExceptionKind(kind string) bool {
 	switch kind {
 	case ExceptionEnvFailure, ExceptionEvidenceConflict, ExceptionBudgetExhausted,
-		ExceptionGoalChanged, ExceptionCannotJudgeSafely:
+		ExceptionGoalChanged, ExceptionCannotJudgeSafely, ExceptionDeleteAction:
 		return true
 	}
 	return false
@@ -118,9 +128,9 @@ func (d *DB) RaiseException(taskID int64, kind string, payload json.RawMessage, 
 		return 0, fmt.Errorf("数据库未装配")
 	}
 	if !ValidExceptionKind(kind) {
-		// 第六类拒绝立案：不静默改写、不落库、不降级成日志——立案通道的
-		// 语义就是「五类之外不立案」（卡面安全要求）。
-		return 0, fmt.Errorf("异常类型 %q 不在五类白名单内，拒绝立案（env_failure/evidence_conflict/budget_exhausted/goal_changed/cannot_judge_safely）", kind)
+		// 白名单外拒绝立案：不静默改写、不落库、不降级成日志——立案通道的
+		// 语义就是「白名单之外不立案」（卡面安全要求）。
+		return 0, fmt.Errorf("异常类型 %q 不在六类白名单内，拒绝立案（env_failure/evidence_conflict/budget_exhausted/goal_changed/cannot_judge_safely/delete_action）", kind)
 	}
 	if taskID <= 0 {
 		return 0, fmt.Errorf("task_id 非法（%d）", taskID)
