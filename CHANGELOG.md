@@ -1,3 +1,6 @@
+## 0.15.247 — docs(M-01 闭环)：许可证口径决策记录——作者拍板**沿用原本的许可证**（LICENSE 保持 AGPL-3.0 纯文本、README 安全使用边界/许可证两节一字不动，方案一/方案二文本改动均不采纳）+docs/许可证口径方案对比.md 头部状态改「已决策」+新增 §六 决策记录（执行清单逐项裁决：仅记决策日期与版本锚核验两项执行，README/LICENSE 文本全部不动）；口径零变更，决策事实留痕（0.15.247）
+
+- M-01 卡就此完全闭环无遗留；§四「推荐方案二」保留为当时分析意见不构成既成口径。02-original-118 三卡全部闭环，无悬置人工决策项中本项移除（其余 ★ 项见派发顺序.md 累积清单）。
 ## 0.15.246 — feat(M-03)：单循环前端手术式更新——Legacy 会话页四件套（SingleLoopBadge 徽章「Single Loop · N tools · M skills · X% context」缺失项显示 — 不编造数字+SkillsMcpTray 可折叠托盘 agent 元数据懒加载+FindingsDrawer 结构化抽屉 severity 着色/任务选择过滤/跨任务隔离+PromoteToTaskCard 升级卡只交载荷不创建）+Tasks 页 ?handoff= 预填交接（只预填新建抽屉，创建逻辑零变化，不点确认不建任务）（0.15.246）
 
 - 现状核对（卡面与仓库逐条对齐，差异如实登记）：①单循环后端面 0.15.44 #12 已齐——conversations.single_loop 字段、列表下拉「单循环硬锁（禁直接建任务）」、spawn_task 已从会话工具面剥离、agent 建任务只走 propose_task_escalation 提议卡，本卡不动这些既有面；②四个组件此前全无（components/session/ 下 grep 零命中）；③**Finding 模型没有卡面骨架假设的 file:line 与 recommended_patch 字段**（web/src/lib/types.ts 实读）——抽屉如实展示已有结构化对应物（severity/summary/assets 标签/证据摘录），不编造字段（与徽章「缺失显示 —」同一纪律）；④徽章状态源 H-01 的 session_mode 后端字段未落地——以既有 conv.single_loop 为准并在注释钉住「只表示本会话按单循环展示，硬锁属后端既成事实，上下文百分比待后端字段」；⑤0.15.44 会话视图已把旧对话迁移进会话分区（bindLegacyConversations 标题回填绑定）——验收路径是「群聊」分区点选会话→切「旧对话记录」标签挂 ChatView，四件套全部在 ChatView 内生效。
