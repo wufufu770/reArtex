@@ -23,3 +23,16 @@ CREATE TABLE IF NOT EXISTS run_profiles (
     version        INT         NOT NULL DEFAULT 1,  -- 乐观锁（人工变更通道）
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now());
+
+-- AUTO-28（0.17.31）mode 落列：运行档位来源两值。落列先标 'manual'——存量
+-- 档位行是人工选择的产物，升级后不得被自动改写（卡面「旧任务保留已有
+-- profile，不自动更改历史语义」）；列默认随即翻成 'auto'，新行默认走 AUTO
+-- 解析（验证过的策略包下解析成 L3 bounded）。全程只动列与默认，不 UPDATE
+-- 任何既有行。CHECK 约束与列分开（C-01 同款：ADD COLUMN IF NOT EXISTS 列
+-- 已在时整句跳过约束不会补上），先 DROP 再 ADD 幂等。
+ALTER TABLE run_profiles ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE run_profiles ALTER COLUMN mode SET DEFAULT 'auto';
+
+ALTER TABLE run_profiles DROP CONSTRAINT IF EXISTS ck_run_profiles_mode;
+ALTER TABLE run_profiles ADD CONSTRAINT ck_run_profiles_mode
+    CHECK (mode IN ('auto', 'manual'));

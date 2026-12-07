@@ -55,6 +55,28 @@ const (
 	GateDeny     = "deny"     // 直接拒绝（不产生审批卡片）
 )
 
+// GateDeleteApproval 是 AUTO-28 bounded 裁决新增的第四值：删除动作不自动
+// 执行也不直接拒绝——转第 7 节 DeleteApproval（AUTO-25 台账）一次性人工
+// 确认。既有三值语义不变（旧调用方零影响）。
+const GateDeleteApproval = "delete_approval"
+
+// 运行档位来源两值（AUTO-28 落列）：auto=AUTO 解析（验证过的策略包下解析
+// 成 L3 bounded；策略包缺失/无效时拒绝自主执行落 L1）；manual=用户锁定，
+// AUTO 解析不得改写（与 difficulty_mode/execution_depth_mode 同构）。
+const (
+	RunProfileModeAuto   = "auto"
+	RunProfileModeManual = "manual"
+)
+
+// ValidRunProfileMode 报告 s 是否运行档位来源两值（空串不合法）。
+func ValidRunProfileMode(s string) bool {
+	switch s {
+	case RunProfileModeAuto, RunProfileModeManual:
+		return true
+	}
+	return false
+}
+
 // ErrRunProfileVersionConflict 是 Upsert 的乐观锁冲突。
 var ErrRunProfileVersionConflict = errors.New("run profile: version 冲突（已被并发修改，请刷新后重试）")
 
@@ -63,6 +85,7 @@ type RunProfile struct {
 	ID             int64  `json:"id"`
 	TaskID         int64  `json:"task_id"`
 	Level          string `json:"level"`
+	Mode           string `json:"mode"`            // AUTO-28：auto=AUTO 解析 / manual=用户锁定
 	BudgetTokens   int64  `json:"budget_tokens"`   // D-13 消费；0=未设
 	MaxConcurrency int    `json:"max_concurrency"` // D-13 消费；0=未设
 	CreatedBy      string `json:"created_by"`
@@ -111,10 +134,10 @@ func (d *DB) GetRunProfile(taskID int64) (*RunProfile, error) {
 		return nil, fmt.Errorf("run profile: db 为空")
 	}
 	p := &RunProfile{}
-	err := d.QueryRow(`SELECT id, task_id, level, budget_tokens, max_concurrency,
+	err := d.QueryRow(`SELECT id, task_id, level, COALESCE(mode,'manual'), budget_tokens, max_concurrency,
 COALESCE(created_by,''), COALESCE(updated_by,''), version
 FROM run_profiles WHERE task_id=$1`, taskID).
-		Scan(&p.ID, &p.TaskID, &p.Level, &p.BudgetTokens, &p.MaxConcurrency,
+		Scan(&p.ID, &p.TaskID, &p.Level, &p.Mode, &p.BudgetTokens, &p.MaxConcurrency,
 			&p.CreatedBy, &p.UpdatedBy, &p.Version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -127,6 +150,8 @@ FROM run_profiles WHERE task_id=$1`, taskID).
 
 // GetOrDefaultRunProfile 读档，无记录 → L1 默认行（最严档 fail-closed——不是
 // 放行）。version=0 表示「默认档，尚未落库」（Upsert 时按 INSERT 处理）。
+// Mode 默认 auto（AUTO-28：新任务不再要求人工选档；无记录=未落库的默认态，
+// 解析面 ResolveRunProfileLevel 按策略包验证结果解析）。
 func (d *DB) GetOrDefaultRunProfile(taskID int64) (*RunProfile, error) {
 	p, err := d.GetRunProfile(taskID)
 	if err != nil {
@@ -135,13 +160,15 @@ func (d *DB) GetOrDefaultRunProfile(taskID int64) (*RunProfile, error) {
 	if p != nil {
 		return p, nil
 	}
-	return &RunProfile{TaskID: taskID, Level: RunProfileL1, Version: 0}, nil
+	return &RunProfile{TaskID: taskID, Level: RunProfileL1, Mode: RunProfileModeAuto, Version: 0}, nil
 }
 
 // UpsertRunProfile 人工变更通道：无记录 INSERT（version=1）；有记录按乐观锁
 // UPDATE（expectedVersion 不符 → ErrRunProfileVersionConflict）。每次变更
 // version+1、updated_at=now。operator 是人工身份（审计与 updated_by 同源）。
 // 非法 level 在 CHECK 层拒绝，这里先白名单（调用方 API 也校验，双层）。
+// AUTO-28：人工写档即锁定——mode 恒落 manual（显式选档=用户锁定，AUTO-03
+// 第 6 步同款纪律；auto 解析面不得改写 manual 行）。
 func (d *DB) UpsertRunProfile(p *RunProfile, expectedVersion int, operator string) error {
 	if d == nil || p == nil {
 		return fmt.Errorf("run profile: db/行 为空")
@@ -155,7 +182,7 @@ func (d *DB) UpsertRunProfile(p *RunProfile, expectedVersion int, operator strin
 		return fmt.Errorf("run profile: 缺少操作者身份（人工通道专用）")
 	}
 	// 先试 UPDATE（乐观锁）。
-	res, err := d.Exec(`UPDATE run_profiles SET level=$1, budget_tokens=$2, max_concurrency=$3,
+	res, err := d.Exec(`UPDATE run_profiles SET level=$1, mode='manual', budget_tokens=$2, max_concurrency=$3,
 updated_by=$4, version=version+1, updated_at=now()
 WHERE task_id=$5 AND version=$6`,
 		p.Level, p.BudgetTokens, p.MaxConcurrency, operator, p.TaskID, expectedVersion)
@@ -169,8 +196,8 @@ WHERE task_id=$5 AND version=$6`,
 	if expectedVersion == 0 {
 		var id int64
 		err := d.QueryRow(`INSERT INTO run_profiles
-(task_id, level, budget_tokens, max_concurrency, created_by, updated_by)
-VALUES ($1,$2,$3,$4,$5,$5)
+(task_id, level, mode, budget_tokens, max_concurrency, created_by, updated_by)
+VALUES ($1,$2,'manual',$3,$4,$5,$5)
 ON CONFLICT (task_id) DO NOTHING
 RETURNING id`, p.TaskID, p.Level, p.BudgetTokens, p.MaxConcurrency, operator).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -183,4 +210,54 @@ RETURNING id`, p.TaskID, p.Level, p.BudgetTokens, p.MaxConcurrency, operator).Sc
 		return nil
 	}
 	return ErrRunProfileVersionConflict
+}
+
+// ---------- AUTO-28（0.17.31）：mode 解析面与 bounded 裁决 ----------
+
+// ResolveRunProfileLevel 按 mode 与策略包验证结果解析运行档位（纯函数）：
+//   - manual：current 原样返回——用户锁定不被 AUTO 解析改写（旧任务保留已有
+//     profile，不自动更改历史语义；AUTO-03 第 6 步同款）；
+//   - auto：策略包验证通过 → L3（bounded 自主档）；未通过（策略包缺失/哈希
+//     无效/SoD 或 ActionGate 未安装）→ 拒绝启动自主执行，落 L1 最严档——
+//     绝不把「旧审批关闭」当作 fallback，也绝不静默给 L3；
+//   - 非法 mode → error（fail-closed）。
+func ResolveRunProfileLevel(mode, current string, policyVerified bool) (string, error) {
+	switch mode {
+	case RunProfileModeManual:
+		return current, nil
+	case RunProfileModeAuto:
+		if policyVerified {
+			return RunProfileL3, nil
+		}
+		return RunProfileL1, nil
+	default:
+		return "", fmt.Errorf("run profile: 非法 mode %q（只能是 auto/manual）", mode)
+	}
+}
+
+// GateAction 是 bounded 档（mode=auto 解析出的 L3）的动作裁决真值表（卡面
+// §8.1 原文钉住——bounded 定义由代码保证）：
+//
+//	策略包未验证 → deny（自主执行的前提不存在）；
+//	scope 不允许 → deny（越界直接拒绝，不产生人工「放行一次」入口）；
+//	删除动作     → GateDeleteApproval（唯一人工确认类，转 DeleteApproval）；
+//	其余         → allow（scope 内非删除动作自动执行）。
+//
+// 与既有 Gate(tier, inPolicy) 的分工：Gate 消费 Tier 结论服务 L1/L2/L3 全档
+// （人工监督档语义不变）；GateAction 只服务 bounded 档的确定性四步流，删除
+// 识别结论由 internal/actionpolicy 语义识别（AUTO-22）产出。nil 档位 deny。
+func (p *RunProfile) GateAction(class string, policyVerified, scopeAllows bool) string {
+	if p == nil {
+		return GateDeny
+	}
+	if !policyVerified {
+		return GateDeny
+	}
+	if !scopeAllows {
+		return GateDeny
+	}
+	if class == "delete" {
+		return GateDeleteApproval
+	}
+	return GateAllow
 }

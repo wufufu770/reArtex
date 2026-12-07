@@ -3244,9 +3244,32 @@ func (e *Engine) runProfileL2L3Enabled() bool {
 	return strings.TrimSpace(v) == "true"
 }
 
+// RunProfilePolicyVerifiedSettingKey 是策略包验证结果开关（settings 键，
+// AUTO-28）：true=当前策略包已验证（签名/SHA256 校验通过、SoD/ActionGate
+// 已装配）。保守默认：键缺失/非法值 = 未验证 = mode=auto 拒绝自主执行落
+// L1（fail-closed——绝不静默给 L3）。真实判定源（guard.PolicyPack.Verify
+// + SoD/ActionGate 装配探测）随 AUTO-29 D-11 落地后切换，本卡先落开关与
+// 解析接线。
+const RunProfilePolicyVerifiedSettingKey = "run_profile_policy_verified"
+
+// runProfilePolicyVerified 读策略包验证开关（保守默认 false）。
+func (e *Engine) runProfilePolicyVerified() bool {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return false
+	}
+	v, ok, err := e.m.pg.GetSetting(RunProfilePolicyVerifiedSettingKey)
+	if err != nil || !ok {
+		return false
+	}
+	return strings.TrimSpace(v) == "true"
+}
+
 // effectiveRunProfile 读档 helper（卡面①）。flag 关 → 静态 L1 行（不查档位表：
 // L2/L3 行为未启用时档位行不参与裁决，热路径省一次查询）；flag 开 → 每任务现读
-// GetOrDefault（无记录 = L1 默认档，最严而非放行）。
+// GetOrDefault（无记录 = L1 默认档，最严而非放行）。AUTO-28：mode=auto 的行
+// 按 ResolveRunProfileLevel 现场解析（策略包验证过→L3 bounded；未验证→拒绝
+// 自主执行落 L1），解析是内存态派生不回写库（派生不是默认态）；mode=manual
+// 行原样（用户锁定不被改写，旧任务保留已有 profile）。
 func (e *Engine) effectiveRunProfile(t *Task) *db.RunProfile {
 	l1 := &db.RunProfile{Level: db.RunProfileL1}
 	if e == nil || e.m == nil || e.m.pg == nil || t == nil || !e.runProfileL2L3Enabled() {
@@ -3260,6 +3283,14 @@ func (e *Engine) effectiveRunProfile(t *Task) *db.RunProfile {
 	if err != nil || p == nil {
 		log.Printf("[run-profile] task %s 读档失败（按 L1 裁决）: %v", t.ID, err)
 		return l1
+	}
+	if p.Mode == db.RunProfileModeAuto {
+		resolved, rerr := db.ResolveRunProfileLevel(p.Mode, p.Level, e.runProfilePolicyVerified())
+		if rerr != nil {
+			log.Printf("[run-profile] task %s mode 解析失败（按原档裁决）: %v", t.ID, rerr)
+			return p
+		}
+		p.Level = resolved
 	}
 	return p
 }

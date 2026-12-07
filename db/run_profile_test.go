@@ -2,6 +2,7 @@ package db
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -150,5 +151,108 @@ func TestRunProfileUpsertVersionConflict(t *testing.T) {
 	}
 	if err := d.UpsertRunProfile(&RunProfile{TaskID: pt.ID, Level: RunProfileL1}, got.Version, ""); err == nil {
 		t.Error("缺操作者应报错（人工通道专用）")
+	}
+}
+
+// ---------- AUTO-28（0.17.31）：mode 解析面与 bounded 裁决 ----------
+
+// TestRunProfileModeResolution 钉住卡面 §8.1：mode=auto 在验证过的策略包下
+// 解析成 L3；策略包缺失/无效拒绝自主执行落 L1（绝不静默给 L3、不把旧审批
+// 关闭当 fallback）；manual 原样（旧任务保留已有 profile）；非法 mode 报错。
+func TestRunProfileModeResolution(t *testing.T) {
+	// auto + 验证通过 → L3 bounded。
+	if got, err := ResolveRunProfileLevel(RunProfileModeAuto, RunProfileL1, true); err != nil || got != RunProfileL3 {
+		t.Fatalf("auto+验证应解析 L3: got %s err %v", got, err)
+	}
+	// auto + 未验证 → L1（拒绝自主执行，fail-closed）。
+	if got, err := ResolveRunProfileLevel(RunProfileModeAuto, RunProfileL1, false); err != nil || got != RunProfileL1 {
+		t.Fatalf("auto+未验证应拒绝自主落 L1: got %s err %v", got, err)
+	}
+	// manual → current 原样（不被解析改写；current 即为 L3 也不动）。
+	if got, err := ResolveRunProfileLevel(RunProfileModeManual, RunProfileL2, true); err != nil || got != RunProfileL2 {
+		t.Fatalf("manual 应保留已锁档位: got %s err %v", got, err)
+	}
+	if got, err := ResolveRunProfileLevel(RunProfileModeManual, RunProfileL3, false); err != nil || got != RunProfileL3 {
+		t.Fatalf("manual L3 不因未验证被降档（历史语义保留）: got %s err %v", got, err)
+	}
+	// 非法 mode → error。
+	if _, err := ResolveRunProfileLevel("", RunProfileL1, true); err == nil {
+		t.Fatal("空 mode 应报错")
+	}
+	if _, err := ResolveRunProfileLevel("bogus", RunProfileL1, true); err == nil {
+		t.Fatal("带外 mode 应报错")
+	}
+}
+
+// TestRunProfileGateActionBounded 钉住卡面 bounded 真值表（定义由代码保证）：
+// 未验证 deny / 越界 deny / 删除 delete_approval / 其余 allow；nil 档位 deny。
+func TestRunProfileGateActionBounded(t *testing.T) {
+	p := &RunProfile{Level: RunProfileL3, Mode: RunProfileModeAuto}
+	// 策略包未验证 → deny（自主前提不存在）。
+	if got := p.GateAction("write", false, true); got != GateDeny {
+		t.Fatalf("未验证应 deny: %s", got)
+	}
+	// 越界 → deny（不产生人工「放行一次」入口）。
+	if got := p.GateAction("write", true, false); got != GateDeny {
+		t.Fatalf("越界应 deny: %s", got)
+	}
+	// 删除 → delete_approval（唯一人工确认类）。
+	if got := p.GateAction("delete", true, true); got != GateDeleteApproval {
+		t.Fatalf("删除应转审批: %s", got)
+	}
+	// scope 内非删除 → allow。
+	for _, cls := range []string{"read", "write", "execute"} {
+		if got := p.GateAction(cls, true, true); got != GateAllow {
+			t.Fatalf("非删除 %s 应 allow: %s", cls, got)
+		}
+	}
+	// nil 档位 → deny。
+	var nilP *RunProfile
+	if got := nilP.GateAction("read", true, true); got != GateDeny {
+		t.Fatalf("nil 档位应 deny: %s", got)
+	}
+}
+
+// TestRunProfileModeColumn 钉住 DDL 落列与读写面（真实库）：列默认 auto、
+// Upsert 落 manual、GetOrDefault 默认行 auto。
+func TestRunProfileModeColumn(t *testing.T) {
+	d := newRunProfileTestDB(t)
+	// ① 列默认值 = auto（information_schema 钉死 DDL 漂移即红）。
+	var colDefault string
+	if err := d.QueryRow(`SELECT column_default FROM information_schema.columns
+WHERE table_name='run_profiles' AND column_name='mode'`).Scan(&colDefault); err != nil {
+		t.Fatalf("mode 列应存在: %v", err)
+	}
+	if !strings.Contains(colDefault, "auto") {
+		t.Fatalf("mode 列默认应为 auto: %s", colDefault)
+	}
+	// ② Upsert（人工通道）落 manual。
+	pt, err := d.CreateTask("mode 落列任务", "验证 mode 读写", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("建任务: %v", err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(pt.ID) })
+	if err := d.UpsertRunProfile(&RunProfile{TaskID: pt.ID, Level: RunProfileL2}, 0, "op-1"); err != nil {
+		t.Fatalf("首建: %v", err)
+	}
+	row, err := d.GetRunProfile(pt.ID)
+	if err != nil || row == nil {
+		t.Fatalf("读档: %v %+v", err, row)
+	}
+	if row.Mode != RunProfileModeManual {
+		t.Fatalf("人工写档应落 manual: %s", row.Mode)
+	}
+	// ③ GetOrDefault 无记录默认行 Mode=auto（新任务不要求人工选档）。
+	pt2, err := d.CreateTask("mode 默认任务", "验证默认行", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("建任务2: %v", err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(pt2.ID) })
+	def, err := d.GetOrDefaultRunProfile(pt2.ID)
+	if err != nil {
+		t.Fatalf("GetOrDefault: %v", err)
+	}
+	if def.Mode != RunProfileModeAuto || def.Level != RunProfileL1 {
+		t.Fatalf("默认行应 auto+L1: %+v", def)
 	}
 }
