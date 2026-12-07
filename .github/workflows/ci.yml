@@ -49,6 +49,11 @@ jobs:
       # 的根因）；入库后该步骤多余且有害，已移除。
       - run: go build ./...
       - run: go vet ./...
+      # F-09 附件页图转换依赖 pdftoppm（poppler-utils）：ubuntu runner 默认没有，
+      # TestFindingAttachmentsAPI 断言转换真跑成功——装上才与开发机/镜像口径一致
+      # （Dockerfile 同样预装，见仓库根 Dockerfile apt 清单）。
+      - name: 安装附件转换依赖（poppler-utils）
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       # 镜像构建链路的回归：构建期校验必须能区分「这次编的」与「上次留下的」。
       #
       # 校验逻辑放在仓库里（verify-binary-version.sh），Dockerfile 与本步共用同一份，

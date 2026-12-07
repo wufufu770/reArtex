@@ -22,9 +22,11 @@ ARG TARGETARCH
 ARG PLAYWRIGHT_DOWNLOAD_HOST=""
 ENV PLAYWRIGHT_DOWNLOAD_HOST=${PLAYWRIGHT_DOWNLOAD_HOST}
 # 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
+# poppler-utils：F-09 附件 PDF→页图转换的后端（pdftoppm），不装则附件转换
+# 在镜像里永远 fail-visible（「pdftoppm 未安装」）——功能缺口非可选优化。
 # Node 从 NodeSource 装 20.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip \
+      ca-certificates ripgrep curl wget vim git jq unzip poppler-utils \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
