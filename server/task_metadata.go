@@ -265,6 +265,14 @@ func taskLevelView(dto TaskDTO, goal, description string, row *db.Task) map[stri
 	out["resolved_topology"] = resolved
 	out["auto_confidence"] = confidence
 	out["auto_fallback"] = fallback
+	// AUTO-41（Phase 2 完成条件「每个任务都带自动分类理由」）：auto_reason
+	// 随详情视图回显（row.AutoReason 是 jsonb 原文——{"rationale":…}；行
+	// 缺失时给空对象形状，展示兜底不写库）。
+	if row != nil && len(row.AutoReason) > 0 {
+		out["auto_reason"] = json.RawMessage(row.AutoReason)
+	} else {
+		out["auto_reason"] = json.RawMessage("{}")
+	}
 	return out
 }
 
