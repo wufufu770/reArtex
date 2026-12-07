@@ -137,8 +137,9 @@ func (i *TaskIntake) EnsureTask(ctx context.Context, sessionID int64, req UserTa
 	// ⑤ 创建后自动判难度/深度/拓扑并落库（AUTO-03 六步的分类器实现；模型
 	// 未接线自动走规则回退面）。失败只记日志：任务按默认档继续；scope 已
 	// 过门，Classify 的 ErrScopeNotKnown 在这里不可能出现（Features.ScopeKnown
-	// 已置位）。
-	if id > 0 {
+	// 已置位）。AUTO-37（12.2）：ARTEX_AUTO_EXECUTION_ENABLED=false 整步跳过
+	//（任务按创建默认档继续——12.3 回滚旋钮之一）。
+	if id > 0 && db.AutoExecutionEnabled() {
 		dec, err := i.classifierOrRules().Classify(ctx, req.Features)
 		if err != nil {
 			log.Printf("[task-intake] task %d 判定异常（按默认档继续）: %v", id, err)

@@ -129,14 +129,22 @@ func delegateGateCap(gate SpawnGate) int {
 // H-10 的 ShouldSpawn（同一套度量、同一套阈值、同一套理由文本——不复制第
 // 二份规则面），把结果收成 SpawnDecision。拓扑/难度不是输入：派生只由三个
 // 客观信号决定（AUTO-16：hard/expert 不自动等于 delegated）。
+// AUTO-37（12.2）：ARTEX_AUTO_TOPOLOGY_ENABLED=false ⇒ 三门派生整体禁用，
+// 全部落 single（12.3 回滚旋钮）；ARTEX_MAX_SPECIALISTS 只能下调派生配额。
 func ShouldDelegate(s SpawnSignals) SpawnDecision {
+	if !db.AutoTopologyEnabled() {
+		return SpawnDecision{Spawn: false, MaxAgents: 0,
+			Reason: "AUTO 拓扑开关关闭（ARTEX_AUTO_TOPOLOGY_ENABLED=false）"}
+	}
 	spawn, gate, reason := ShouldSpawn(s)
 	if !spawn {
 		return SpawnDecision{Spawn: false, MaxAgents: 0, Reason: reason}
 	}
 	quota := delegateGateCap(gate)
-	if quota > db.AutoMaxSpecialists {
-		quota = db.AutoMaxSpecialists // 契约硬上限兜底（正常映射到不了这条线）
+	// 契约硬上限兜底 + env 下调（MaxSpecialistsCap 已钳 [1, AutoMaxSpecialists]，
+	// 未设置=契约值——正常映射到不了契约这条线）。
+	if limit := db.MaxSpecialistsCap(); quota > limit {
+		quota = limit
 	}
 	return SpawnDecision{Spawn: true, Gate: gate, MaxAgents: quota, Reason: reason}
 }

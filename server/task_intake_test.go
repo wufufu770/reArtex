@@ -139,3 +139,64 @@ func TestTaskIntakeNotATool(t *testing.T) {
 		}
 	}
 }
+
+// TestTaskIntakeAutoExecutionFlagOff AUTO-37（12.2）：ARTEX_AUTO_EXECUTION_ENABLED=
+// false ⇒ intake ⑤ 整步跳过——任务照常创建/绑定（create/bind 不受开关牵连），
+// 但不做 AUTO 判定（Decided=false、无 auto_fallback/auto_decided_at 痕）；
+// 开关回默认（空串=未设置语义）后判定照常落库（对照腿）。
+func TestTaskIntakeAutoExecutionFlagOff(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+	td := t.TempDir()
+	s := New(testServerCtx(t), m, td, td, td)
+	intake := NewTaskIntake(s, nil) // nil 分类器=模型未接线形态
+	pg := m.pg
+
+	companyID, _, err := pg.Companies().UpsertCompany("intake-flag-co", "")
+	if err != nil {
+		t.Fatalf("建公司失败: %v", err)
+	}
+	req := UserTaskRequest{Description: "intake ⑤ 开关腿", Goal: "验证开关跳过判定",
+		CompanyIDs: []int64{companyID}}
+
+	// 开关关闭：创建+绑定照常，判定不落。
+	t.Setenv("ARTEX_AUTO_EXECUTION_ENABLED", "false")
+	sessID, err := pg.CreateSession(&db.Session{Name: "intake-flag-off", Kind: db.SessionKindChat})
+	if err != nil {
+		t.Fatalf("建会话失败: %v", err)
+	}
+	res, err := intake.EnsureTask(context.Background(), sessID, req)
+	if err != nil {
+		t.Fatalf("关开关创建腿 error: %v", err)
+	}
+	if res.Reused || !res.Bound {
+		t.Fatalf("创建+绑定不应受开关牵连: %+v", res)
+	}
+	if res.Decided || res.Fallback {
+		t.Fatalf("开关关闭仍做了 AUTO 判定: %+v", res)
+	}
+	row := s.taskRowOf(res.Task.ID)
+	if row == nil {
+		t.Fatal("任务行缺失")
+	}
+	if row.AutoFallback || row.AutoDecidedAt != nil {
+		t.Fatalf("判定痕应全空: fallback=%v at=%v", row.AutoFallback, row.AutoDecidedAt)
+	}
+
+	// 对照：开关回默认 → 同形态请求判定照常（新会话，避开复用腿）。
+	t.Setenv("ARTEX_AUTO_EXECUTION_ENABLED", "")
+	sess2, err := pg.CreateSession(&db.Session{Name: "intake-flag-on", Kind: db.SessionKindChat})
+	if err != nil {
+		t.Fatalf("建对照会话失败: %v", err)
+	}
+	res2, err := intake.EnsureTask(context.Background(), sess2, req)
+	if err != nil {
+		t.Fatalf("对照腿 error: %v", err)
+	}
+	if res2.Reused || !res2.Decided || !res2.Fallback {
+		t.Fatalf("回默认后判定应照常: %+v", res2)
+	}
+}
