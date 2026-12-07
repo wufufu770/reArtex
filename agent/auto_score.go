@@ -93,17 +93,7 @@ func difficultyUpOne(d string) string {
 // 钉住）。两个意图同设（自相矛盾）时取保守档 quick——意图不得扩大授权
 // scope，往窄走永远安全。
 func autoScoreDepth(f TaskAutoFeatures, rationale *string) string {
-	depth := db.TaskExecutionDepthStandard // 无命中=默认 standard
-	switch {
-	case f.MultiStageChain:
-		depth = db.TaskExecutionDepthDeep
-	case f.ComplexAuthRoles:
-		depth = db.TaskExecutionDepthDeep
-	case f.SinglePublicPage:
-		depth = db.TaskExecutionDepthQuick
-	case f.StandardWebAPI:
-		depth = db.TaskExecutionDepthStandard
-	}
+	depth := autoScoreSignalDepth(f)
 	if f.UserWantsQuick {
 		depth = db.TaskExecutionDepthQuick
 		*rationale += "；用户显式快速/摸底意图→quick（难度不动）"
@@ -117,6 +107,24 @@ func autoScoreDepth(f TaskAutoFeatures, rationale *string) string {
 		*rationale += "；快/全意图同设自相矛盾，取保守档 quick（不扩 scope）"
 	}
 	return depth
+}
+
+// autoScoreSignalDepth 只按检测信号收深度档，不含用户意图（AUTO-09 底线
+// 语义专用）：底线 = 检测信号要求的最小档，用户意图不混淆进底线——意图
+// 在分类器里于底线钳制之后最后生效（AUTO-03 第 4 步：显式意图优先）。
+// 档位映射与 autoScoreDepth 的信号段逐字一致（唯一事实源拆分，不改行为）。
+func autoScoreSignalDepth(f TaskAutoFeatures) string {
+	switch {
+	case f.MultiStageChain:
+		return db.TaskExecutionDepthDeep
+	case f.ComplexAuthRoles:
+		return db.TaskExecutionDepthDeep
+	case f.SinglePublicPage:
+		return db.TaskExecutionDepthQuick
+	case f.StandardWebAPI:
+		return db.TaskExecutionDepthStandard
+	}
+	return db.TaskExecutionDepthStandard // 无命中=默认 standard
 }
 
 // AutoScoreSuggestion 按第一版可解释规则产出判定建议。输出恒过
