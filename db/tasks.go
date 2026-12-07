@@ -76,6 +76,28 @@ type Task struct {
 	GradeSummary string `json:"grade_summary"`
 	// GradeScore 未评时为 nil（列是 NULL）。已评时是公式分，可以是 0，所以不能用 0 当未评。
 	GradeScore *float64 `json:"grade_score,omitempty"`
+	// —— AUTO 执行档九列（AUTO-05；契约见 auto_contract.go / auto_decision.go）——
+	// DifficultyMode 是难度判定来源：auto=AUTO 判定可写；manual=用户锁定，
+	// 判定不得改写（ApplyTaskAutoDecision 的 CASE 保护 + UpdateTask 显式
+	// 改难度即翻 manual）。
+	DifficultyMode string `json:"difficulty_mode"`
+	// ExecutionDepth 执行深度四值（AUTO-01 白名单；业务定义 AUTO-02）。
+	ExecutionDepth string `json:"execution_depth"`
+	// ExecutionDepthMode 同 DifficultyMode 语义，作用于深度。
+	ExecutionDepthMode string `json:"execution_depth_mode"`
+	// ExecutionTopology 执行拓扑三值（auto/single/delegated）。
+	ExecutionTopology string `json:"execution_topology"`
+	// ResolvedTopology 运行期解析结果：single/delegated（auto 由拓扑路由解析）。
+	ResolvedTopology string `json:"resolved_topology"`
+	// AutoConfidence 最近判定置信 [0,1]；未判定/回退为 0。
+	AutoConfidence float64 `json:"auto_confidence"`
+	// AutoReason 判定理由 JSON（含 rationale；初始 {}）。JSONB 回读，
+	// 比较用语义不用字节。
+	AutoReason json.RawMessage `json:"auto_reason,omitempty"`
+	// AutoDecidedAt 最近判定时刻；未判定 NULL。
+	AutoDecidedAt *time.Time `json:"auto_decided_at,omitempty"`
+	// AutoFallback 最近判定是否规则回退产物（AUTO-03 第 5 步）。
+	AutoFallback bool `json:"auto_fallback"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -394,6 +416,10 @@ type TaskCreateOptions struct {
 	// fast/balanced/super_heavy。写入前 TrimSpace。纯空白折成空串，
 	// 不是改成某一档。非法值拒绝，不静默改成 balanced。
 	ExecutionMode string
+	// ExecutionDepth 是执行深度（AUTO-05 创建面）。nil = 默认 standard 且
+	// execution_depth_mode=auto（等 AUTO 判定）；非 nil 必须过四值白名单
+	// 且 execution_depth_mode=manual（显式选档=用户锁定，AUTO-03 第 6 步）。
+	ExecutionDepth *string
 }
 
 // SetToolTableFallback 注册「工具表不可读但仍有上一份可用快照」的判定。
@@ -451,6 +477,22 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	if err != nil {
 		return nil, err
 	}
+	// AUTO 执行档创建面（AUTO-05）：显式选深度=用户锁定（manual）；不传=
+	// standard 起步且 mode=auto，等 AUTO 判定来写。难度模式同理由 opts.Difficulty
+	// 是否显式推导：显式给难度=manual 锁定，不传=auto（判定可写）。
+	difficultyMode := TaskAutoModeAuto
+	if opts.Difficulty != nil {
+		difficultyMode = TaskAutoModeManual
+	}
+	depthMode := TaskAutoModeAuto
+	executionDepth := TaskExecutionDepthStandard
+	if opts.ExecutionDepth != nil {
+		executionDepth = strings.TrimSpace(*opts.ExecutionDepth)
+		if !ValidTaskExecutionDepth(executionDepth) {
+			return nil, fmt.Errorf("%w: %q", ErrTaskExecutionDepthInvalid, executionDepth)
+		}
+		depthMode = TaskAutoModeManual
+	}
 	// 工具表不可读且无快照 → 拒绝创建新 run。
 	//
 	// 降级放行只是「少给几个工具」，但冷启动那一次恰恰是无人值守的时刻：
@@ -469,6 +511,12 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	if err := d.EnsureTaskGradeSchema(); err != nil {
 		return nil, err
 	}
+	if err := d.EnsureAutoExecutionSchema(); err != nil {
+		return nil, err
+	}
+	// AUTO-05：tasks 的 AUTO 执行档九列。列不在 db/schema.sql（RESERVED），
+	// taskCols 已引用——漏接启动期会让首个任务读在受限角色下报 42703
+	//（上面 EnsureAutoExecutionSchema 兑现）。
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -525,12 +573,17 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		CoverageEnabled: coverageEnabled,
 		Difficulty:      difficulty, DifficultyReason: difficultyReason,
-		ExecutionMode: executionMode,
+		DifficultyMode: difficultyMode,
+		ExecutionMode:  executionMode,
+		ExecutionDepth: executionDepth, ExecutionDepthMode: depthMode,
+		// 拓扑创建面固定 auto/single（判定与解析是后续流程的事，AUTO-08/20）。
+		ExecutionTopology: TaskExecutionTopologyAuto,
+		ResolvedTopology:  TaskResolvedTopologySingle,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, difficulty, difficulty_reason, execution_mode)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, difficulty, difficultyReason, executionMode).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, difficulty, difficulty_reason, execution_mode, difficulty_mode, execution_depth, execution_depth_mode, execution_topology, resolved_topology)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, difficulty, difficultyReason, executionMode, difficultyMode, executionDepth, depthMode, t.ExecutionTopology, t.ResolvedTopology).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -646,12 +699,14 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(scope_configured,true), first_run_at, deadline_at, COALESCE(difficulty,'medium'), COALESCE(difficulty_reason,''), COALESCE(execution_mode,''), COALESCE(grade,''), COALESCE(grade_summary,''), grade_score`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(scope_configured,true), first_run_at, deadline_at, COALESCE(difficulty,'medium'), COALESCE(difficulty_reason,''), COALESCE(execution_mode,''), COALESCE(grade,''), COALESCE(grade_summary,''), grade_score,
+COALESCE(difficulty_mode,'auto'), COALESCE(execution_depth,'standard'), COALESCE(execution_depth_mode,'auto'), COALESCE(execution_topology,'auto'), COALESCE(resolved_topology,'single'), COALESCE(auto_confidence,0), COALESCE(auto_reason,'{}'::jsonb), auto_decided_at, COALESCE(auto_fallback,false)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
 	var score sql.NullFloat64
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.ScopeConfigured, &t.FirstRunAt, &t.DeadlineAt, &t.Difficulty, &t.DifficultyReason, &t.ExecutionMode, &t.Grade, &t.GradeSummary, &score); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.ScopeConfigured, &t.FirstRunAt, &t.DeadlineAt, &t.Difficulty, &t.DifficultyReason, &t.ExecutionMode, &t.Grade, &t.GradeSummary, &score,
+		&t.DifficultyMode, &t.ExecutionDepth, &t.ExecutionDepthMode, &t.ExecutionTopology, &t.ResolvedTopology, &t.AutoConfidence, &t.AutoReason, &t.AutoDecidedAt, &t.AutoFallback); err != nil {
 		return nil, err
 	}
 	if score.Valid {
@@ -722,6 +777,9 @@ func (d *DB) ListTaskBoard(difficulty, grade string) (map[int64]TaskBoardFact, e
 	if err := d.EnsureTaskGradeSchema(); err != nil {
 		return nil, err
 	}
+	if err := d.EnsureAutoExecutionSchema(); err != nil {
+		return nil, err
+	}
 	q := `SELECT id, difficulty, COALESCE(difficulty_reason,''), COALESCE(execution_mode,''), grade, grade_summary, grade_score
 FROM tasks WHERE deleted_at IS NULL`
 	args := []any{}
@@ -772,6 +830,9 @@ func (d *DB) ListTasks() ([]*Task, error) {
 	if err := d.EnsureTaskGradeSchema(); err != nil {
 		return nil, err
 	}
+	if err := d.EnsureAutoExecutionSchema(); err != nil {
+		return nil, err
+	}
 	// id 是 BIGSERIAL，同一时刻创建的任务也有稳定且唯一的顺序。
 	rows, err := d.Query(`SELECT ` + taskCols + ` FROM tasks WHERE deleted_at IS NULL
 ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, id DESC`)
@@ -800,12 +861,16 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, id DESC`)
 // TaskPatch updates task list metadata without changing execution state.
 // 难度字段同样是元数据：nil = 不改。改难度只更新 tasks 行，不碰已有意图。
 // ExecutionMode 同理：nil = 不改；指向空串 = 改回跟随难度。
+// ExecutionDepth（AUTO-05）：nil = 不改；非 nil 过四值白名单拒绝非法值，
+// 且显式选档即用户锁定——execution_depth_mode 翻 manual（AUTO-03 第 6 步）。
+// 改难度同理翻 difficulty_mode=manual。
 type TaskPatch struct {
 	Name             *string
 	Pinned           *bool
 	Difficulty       *string
 	DifficultyReason *string
 	ExecutionMode    *string
+	ExecutionDepth   *string
 }
 
 // UpdateTask applies a partial task name/pin/difficulty mutation and returns the updated row.
@@ -819,6 +884,12 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 		return nil, err
 	}
 	if err := d.EnsureTaskGradeSchema(); err != nil {
+		return nil, err
+	}
+	if err := d.EnsureAutoExecutionSchema(); err != nil {
+		return nil, err
+	}
+	if err := d.EnsureAutoExecutionSchema(); err != nil {
 		return nil, err
 	}
 	var difficulty string
@@ -840,6 +911,13 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 			return nil, err
 		}
 	}
+	var executionDepth string
+	if patch.ExecutionDepth != nil {
+		executionDepth = strings.TrimSpace(*patch.ExecutionDepth)
+		if !ValidTaskExecutionDepth(executionDepth) {
+			return nil, fmt.Errorf("%w: %q", ErrTaskExecutionDepthInvalid, executionDepth)
+		}
+	}
 	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
 	name = CASE WHEN $2::boolean THEN $3 ELSE name END,
 	pinned_at = CASE
@@ -849,9 +927,13 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 	END,
 	difficulty = CASE WHEN $5::boolean THEN $6 ELSE difficulty END,
 	difficulty_reason = CASE WHEN $7::boolean THEN $8 ELSE difficulty_reason END,
-	execution_mode = CASE WHEN $9::boolean THEN $10 ELSE execution_mode END
+	execution_mode = CASE WHEN $9::boolean THEN $10 ELSE execution_mode END,
+	execution_depth = CASE WHEN $11::boolean THEN $12 ELSE execution_depth END,
+	-- 显式人工改档 = 用户锁定（AUTO-03 第 6 步：锁定值 AUTO 判定不得改写）。
+	difficulty_mode = CASE WHEN $5::boolean THEN 'manual' ELSE difficulty_mode END,
+	execution_depth_mode = CASE WHEN $11::boolean THEN 'manual' ELSE execution_depth_mode END
 WHERE id=$1 AND deleted_at IS NULL
-RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Difficulty != nil, difficulty, patch.DifficultyReason != nil, reason, patch.ExecutionMode != nil, executionMode))
+RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Difficulty != nil, difficulty, patch.DifficultyReason != nil, reason, patch.ExecutionMode != nil, executionMode, patch.ExecutionDepth != nil, executionDepth))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -870,6 +952,9 @@ func (d *DB) GetTask(id int64) (*Task, error) {
 		return nil, err
 	}
 	if err := d.EnsureTaskGradeSchema(); err != nil {
+		return nil, err
+	}
+	if err := d.EnsureAutoExecutionSchema(); err != nil {
 		return nil, err
 	}
 	t, err := scanTask(d.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id))

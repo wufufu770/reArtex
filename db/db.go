@@ -501,6 +501,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureTaskGradeSchema(); err != nil {
 			return fmt.Errorf("apply task grade schema: %w", err)
 		}
+		// AUTO-05（0.17.10）：tasks 的 AUTO 执行档九列。同款理由：taskCols
+		// 已引用，漏接启动期会让首个任务读在受限角色下报 42703。
+		if err := schemaDB.EnsureAutoExecutionSchema(); err != nil {
+			return fmt.Errorf("apply auto execution schema: %w", err)
+		}
 		// J-05（0.15.223）：task_summaries（任务进度/结果总结，终态收口一次生成）。
 		// 幂等 DDL，见 db/schema_task_summary.sql。
 		if err := schemaDB.EnsureTaskSummarySchema(); err != nil {
