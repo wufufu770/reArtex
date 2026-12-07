@@ -111,8 +111,8 @@ func (s *Server) regradeTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditTaskGrade(taskID, before, after)
-	level, reason, mode, grade, summary, score := s.taskDifficultyOf(taskID)
-	writeJSON(w, http.StatusOK, taskLevelView(taskDTO(t, s.resolvedTaskStatus(t)), t.Goal, t.Description, level, reason, mode, grade, summary, score))
+	// AUTO-06：视图行统一走已读回的 after 行（评级刚写入，避免二次读漂移）。
+	writeJSON(w, http.StatusOK, taskLevelView(taskDTO(t, s.resolvedTaskStatus(t)), t.Goal, t.Description, after))
 }
 
 // auditTaskGrade 记录一次显式重新评级。自动终态结算不走这里。

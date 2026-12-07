@@ -1788,7 +1788,22 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		if !have {
 			level, reason, mode, taskGrade, summary, score = s.taskDifficultyOf(t.ID)
 		}
-		view := taskLevelView(dto, t.Goal, t.Description, level, reason, mode, taskGrade, summary, score)
+		// AUTO-06：列表视图的判定档随批读 fact 带出（合成行只装 DB 真值，
+		// 不编造；!have 兜底走 zero row=默认档形状，与 taskLevelView 兜底同口径）。
+		boardRow := &db.Task{
+			Difficulty: level, DifficultyReason: reason, ExecutionMode: mode,
+			Grade: taskGrade, GradeSummary: summary, GradeScore: score,
+		}
+		if have {
+			boardRow.DifficultyMode = fact.DifficultyMode
+			boardRow.ExecutionDepth = fact.ExecutionDepth
+			boardRow.ExecutionDepthMode = fact.ExecutionDepthMode
+			boardRow.ExecutionTopology = fact.ExecutionTopology
+			boardRow.ResolvedTopology = fact.ResolvedTopology
+			boardRow.AutoConfidence = fact.AutoConfidence
+			boardRow.AutoFallback = fact.AutoFallback
+		}
+		view := taskLevelView(dto, t.Goal, t.Description, boardRow)
 		view["max_impact_level"] = impacts[id]
 		dtos = append(dtos, view)
 	}
@@ -2231,6 +2246,15 @@ type createTaskReq struct {
 	// 省略或空白 = 落库空串（跟随难度），不把默认模式写进列。
 	// 不是本结构体的 Mode（0.15.17 执行档，请求级推理强度）。
 	TaskExecutionMode string `json:"task_execution_mode,omitempty"`
+	// ExecutionDepth 是执行深度（AUTO-06 创建面）：quick/standard/deep/
+	// comprehensive。省略 = standard 起步且 mode=auto（等 AUTO 判定）；
+	// 显式选档 = 用户锁定（execution_depth_mode=manual）。非法值 400。
+	// 卡面请求示例里的 difficulty_mode/execution_depth_mode 字段不单列收参：
+	// 模式由「是否显式给值」确定性推导（AUTO-03 第 6 步），避免值与模式矛盾。
+	ExecutionDepth string `json:"execution_depth,omitempty"`
+	// ExecutionTopology 是执行拓扑（AUTO-06 创建面）：auto/single/delegated。
+	// 省略 = auto（解析属拓扑路由）；显式 single/delegated 锁定 resolved 同值。
+	ExecutionTopology string `json:"execution_topology,omitempty"`
 	// 任务授权面（EngagementPolicy，0.15.26）：authorized_active(默认=现状)/
 	// passive_recon(出网动作先确认)/strict_manual(除平台内安全读写外先确认)。
 	// 省略 = 默认档。非法值 400（授权面是安全面，坏值不静默回落）。
@@ -2296,15 +2320,25 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	var taskDepth *string
+	if v := strings.TrimSpace(req.ExecutionDepth); v != "" {
+		taskDepth = &v
+	}
+	var taskTopology *string
+	if v := strings.TrimSpace(req.ExecutionTopology); v != "" {
+		taskTopology = &v
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled:  req.CoverageEnabled,
-		InterceptRules:   interceptRules,
-		Difficulty:       taskLevel,
-		DifficultyReason: strings.TrimSpace(req.DifficultyReason),
-		ExecutionMode:    taskMode,
+		CoverageEnabled:   req.CoverageEnabled,
+		InterceptRules:    interceptRules,
+		Difficulty:        taskLevel,
+		DifficultyReason:  strings.TrimSpace(req.DifficultyReason),
+		ExecutionMode:     taskMode,
+		ExecutionDepth:    taskDepth,
+		ExecutionTopology: taskTopology,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -2321,6 +2355,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, db.ErrTaskExecutionModeInvalid) {
 			writeErr(w, 400, "task_execution_mode 必须是 fast、balanced、super_heavy 之一；留空表示跟随难度")
+			return
+		}
+		if errors.Is(err, db.ErrTaskExecutionDepthInvalid) || errors.Is(err, db.ErrTaskExecutionTopologyInvalid) {
+			writeErr(w, 400, err.Error())
 			return
 		}
 		writeErr(w, 500, err.Error())
@@ -2350,16 +2388,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
-	storedLevel, storedReason, storedMode := db.TaskDifficultyMedium, strings.TrimSpace(req.DifficultyReason), taskMode
-	var grade, gradeSummary string
-	var gradeScore *float64
+	var createdRow *db.Task
 	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && s.m != nil && s.m.pg != nil {
 		if row, err := s.m.pg.GetTask(id); err == nil && row != nil {
-			storedLevel, storedReason, storedMode = row.Difficulty, row.DifficultyReason, row.ExecutionMode
-			grade, gradeSummary, gradeScore = row.Grade, row.GradeSummary, row.GradeScore
+			createdRow = row
 		}
 	}
-	writeJSON(w, 201, taskLevelView(taskDTO(t, s.resolvedTaskStatus(t)), t.Goal, t.Description, storedLevel, storedReason, storedMode, grade, gradeSummary, gradeScore))
+	writeJSON(w, 201, taskLevelView(taskDTO(t, s.resolvedTaskStatus(t)), t.Goal, t.Description, createdRow))
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -2624,8 +2659,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
 	// C-02C2：详情刷新后仍要看到资源模式。只附加与创建/PATCH 相同的只读键，不改写入规则。
-	level, reason, mode, grade, summary, score := s.taskDifficultyOf(t.ID)
-	body := taskLevelView(dto, t.Goal, t.Description, level, reason, mode, grade, summary, score)
+	body := taskLevelView(dto, t.Goal, t.Description, s.taskRowOf(t.ID))
 	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 && s.m.pg != nil {
 		if n, err := s.m.pg.MaxImpactLevel(id); err == nil {
 			body["max_impact_level"] = n

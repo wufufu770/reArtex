@@ -420,6 +420,10 @@ type TaskCreateOptions struct {
 	// execution_depth_mode=auto（等 AUTO 判定）；非 nil 必须过四值白名单
 	// 且 execution_depth_mode=manual（显式选档=用户锁定，AUTO-03 第 6 步）。
 	ExecutionDepth *string
+	// ExecutionTopology 是执行拓扑（AUTO-06 创建面）。nil = auto/single 起步
+	// （判定与解析是后续流程的事）；显式 single/delegated=锁定（resolved 同值
+	// 落库）；auto 等价 nil。非法值拒绝。
+	ExecutionTopology *string
 }
 
 // SetToolTableFallback 注册「工具表不可读但仍有上一份可用快照」的判定。
@@ -492,6 +496,17 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 			return nil, fmt.Errorf("%w: %q", ErrTaskExecutionDepthInvalid, executionDepth)
 		}
 		depthMode = TaskAutoModeManual
+	}
+	executionTopology := TaskExecutionTopologyAuto
+	resolvedTopology := TaskResolvedTopologySingle
+	if opts.ExecutionTopology != nil {
+		executionTopology = strings.TrimSpace(*opts.ExecutionTopology)
+		if !ValidTaskExecutionTopology(executionTopology) {
+			return nil, fmt.Errorf("%w: %q", ErrTaskExecutionTopologyInvalid, executionTopology)
+		}
+		if executionTopology == TaskExecutionTopologyDelegated {
+			resolvedTopology = TaskResolvedTopologyDelegated
+		}
 	}
 	// 工具表不可读且无快照 → 拒绝创建新 run。
 	//
@@ -576,9 +591,10 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		DifficultyMode: difficultyMode,
 		ExecutionMode:  executionMode,
 		ExecutionDepth: executionDepth, ExecutionDepthMode: depthMode,
-		// 拓扑创建面固定 auto/single（判定与解析是后续流程的事，AUTO-08/20）。
-		ExecutionTopology: TaskExecutionTopologyAuto,
-		ResolvedTopology:  TaskResolvedTopologySingle,
+		// 拓扑创建面：默认 auto/single（判定与解析是后续流程的事，AUTO-08/20）；
+		// 显式 delegated 锁定 resolved 同值（AUTO-06）。
+		ExecutionTopology: executionTopology,
+		ResolvedTopology:  resolvedTopology,
 	}
 	if err := tx.QueryRow(`
 INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, difficulty, difficulty_reason, execution_mode, difficulty_mode, execution_depth, execution_depth_mode, execution_topology, resolved_topology)
@@ -747,13 +763,21 @@ func (d *DB) SetTaskScopeConfigured(taskID int64, configured bool) error {
 
 // TaskBoardFact 是列表筛选用的已落库字段。不含运行中的状态。
 // 难度是 tasks.difficulty（easy/medium/hard/expert），不是执行档。
+// AUTO 档位七标量（AUTO-06）随批读带出——列表展示判定档不另行编造默认值。
 type TaskBoardFact struct {
-	Difficulty       string
-	DifficultyReason string
-	ExecutionMode    string
-	Grade            string
-	GradeSummary     string
-	GradeScore       *float64
+	Difficulty         string
+	DifficultyReason   string
+	ExecutionMode      string
+	Grade              string
+	GradeSummary       string
+	GradeScore         *float64
+	DifficultyMode     string
+	ExecutionDepth     string
+	ExecutionDepthMode string
+	ExecutionTopology  string
+	ResolvedTopology   string
+	AutoConfidence     float64
+	AutoFallback       bool
 }
 
 // ListTaskBoard 返回未删除任务的难度和评级。
@@ -780,7 +804,8 @@ func (d *DB) ListTaskBoard(difficulty, grade string) (map[int64]TaskBoardFact, e
 	if err := d.EnsureAutoExecutionSchema(); err != nil {
 		return nil, err
 	}
-	q := `SELECT id, difficulty, COALESCE(difficulty_reason,''), COALESCE(execution_mode,''), grade, grade_summary, grade_score
+	q := `SELECT id, difficulty, COALESCE(difficulty_reason,''), COALESCE(execution_mode,''), grade, grade_summary, grade_score,
+COALESCE(difficulty_mode,'auto'), COALESCE(execution_depth,'standard'), COALESCE(execution_depth_mode,'auto'), COALESCE(execution_topology,'auto'), COALESCE(resolved_topology,'single'), COALESCE(auto_confidence,0), COALESCE(auto_fallback,false)
 FROM tasks WHERE deleted_at IS NULL`
 	args := []any{}
 	if difficulty != "" {
@@ -804,7 +829,8 @@ FROM tasks WHERE deleted_at IS NULL`
 		var id int64
 		var fact TaskBoardFact
 		var score sql.NullFloat64
-		if err := rows.Scan(&id, &fact.Difficulty, &fact.DifficultyReason, &fact.ExecutionMode, &fact.Grade, &fact.GradeSummary, &score); err != nil {
+		if err := rows.Scan(&id, &fact.Difficulty, &fact.DifficultyReason, &fact.ExecutionMode, &fact.Grade, &fact.GradeSummary, &score,
+			&fact.DifficultyMode, &fact.ExecutionDepth, &fact.ExecutionDepthMode, &fact.ExecutionTopology, &fact.ResolvedTopology, &fact.AutoConfidence, &fact.AutoFallback); err != nil {
 			return nil, err
 		}
 		if score.Valid {
@@ -864,13 +890,17 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, id DESC`)
 // ExecutionDepth（AUTO-05）：nil = 不改；非 nil 过四值白名单拒绝非法值，
 // 且显式选档即用户锁定——execution_depth_mode 翻 manual（AUTO-03 第 6 步）。
 // 改难度同理翻 difficulty_mode=manual。
+// ExecutionTopology（AUTO-06 API 面）：nil = 不改；非 nil 过三值白名单。
+// 显式 single/delegated = 用户锁定解析结果（resolved_topology 跟随同值）；
+// auto = 交回判定/路由解析（resolved 维持原值，下次判定可改写）。
 type TaskPatch struct {
-	Name             *string
-	Pinned           *bool
-	Difficulty       *string
-	DifficultyReason *string
-	ExecutionMode    *string
-	ExecutionDepth   *string
+	Name              *string
+	Pinned            *bool
+	Difficulty        *string
+	DifficultyReason  *string
+	ExecutionMode     *string
+	ExecutionDepth    *string
+	ExecutionTopology *string
 }
 
 // UpdateTask applies a partial task name/pin/difficulty mutation and returns the updated row.
@@ -918,6 +948,13 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 			return nil, fmt.Errorf("%w: %q", ErrTaskExecutionDepthInvalid, executionDepth)
 		}
 	}
+	var executionTopology string
+	if patch.ExecutionTopology != nil {
+		executionTopology = strings.TrimSpace(*patch.ExecutionTopology)
+		if !ValidTaskExecutionTopology(executionTopology) {
+			return nil, fmt.Errorf("%w: %q", ErrTaskExecutionTopologyInvalid, executionTopology)
+		}
+	}
 	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
 	name = CASE WHEN $2::boolean THEN $3 ELSE name END,
 	pinned_at = CASE
@@ -931,9 +968,16 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 	execution_depth = CASE WHEN $11::boolean THEN $12 ELSE execution_depth END,
 	-- 显式人工改档 = 用户锁定（AUTO-03 第 6 步：锁定值 AUTO 判定不得改写）。
 	difficulty_mode = CASE WHEN $5::boolean THEN 'manual' ELSE difficulty_mode END,
-	execution_depth_mode = CASE WHEN $11::boolean THEN 'manual' ELSE execution_depth_mode END
+	execution_depth_mode = CASE WHEN $11::boolean THEN 'manual' ELSE execution_depth_mode END,
+	-- 拓扑显式 single/delegated = 锁定解析结果（resolved 跟随同值）；auto =
+	-- 交回判定/路由解析，resolved 维持原值下次判定可改写。
+	execution_topology = CASE WHEN $13::boolean THEN $14 ELSE execution_topology END,
+	resolved_topology = CASE
+		WHEN $13::boolean AND $14=$15 THEN $15
+		WHEN $13::boolean AND $14=$16 THEN $16
+		ELSE resolved_topology END
 WHERE id=$1 AND deleted_at IS NULL
-RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Difficulty != nil, difficulty, patch.DifficultyReason != nil, reason, patch.ExecutionMode != nil, executionMode, patch.ExecutionDepth != nil, executionDepth))
+RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Difficulty != nil, difficulty, patch.DifficultyReason != nil, reason, patch.ExecutionMode != nil, executionMode, patch.ExecutionDepth != nil, executionDepth, patch.ExecutionTopology != nil, executionTopology, TaskResolvedTopologySingle, TaskResolvedTopologyDelegated))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
