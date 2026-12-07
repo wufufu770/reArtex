@@ -71,14 +71,29 @@ func ActionGateContractSelfCheck() error {
 }
 
 // batchPerStepGateProbe 是逐步过闸的探测工具：记录 CheckPermissions 调用数。
+// 自足实现 CoreTool（本文件是生产代码，不得依赖 *_test.go 里的测试类型——
+// go build 不含测试文件，依赖了就是生产构建红）。
 type batchPerStepGateProbe struct {
-	fakeTool
+	name  string
 	calls *int
 }
 
+func (p batchPerStepGateProbe) Name() string { return p.name }
+func (p batchPerStepGateProbe) Description() string {
+	return "AUTO-21 批量逐步过闸行为探测工具"
+}
+func (p batchPerStepGateProbe) Prompt() string { return "" }
+func (p batchPerStepGateProbe) InputSchema() map[string]any {
+	return map[string]any{"type": "object", "properties": map[string]any{}}
+}
+func (p batchPerStepGateProbe) IsReadOnly(json.RawMessage) bool        { return true }
+func (p batchPerStepGateProbe) IsConcurrencySafe(json.RawMessage) bool { return true }
 func (p batchPerStepGateProbe) CheckPermissions(ctx context.Context, input json.RawMessage, pc acperm.Context) acperm.Decision {
 	*p.calls++
-	return p.fakeTool.CheckPermissions(ctx, input, pc)
+	return acperm.Allowed()
+}
+func (p batchPerStepGateProbe) Call(_ context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+	return actool.Result{}, nil
 }
 
 // batchPerStepCheckPinned 行为探测「批量逐步过闸」结构事实：真实跑一次双步
@@ -86,7 +101,7 @@ func (p batchPerStepGateProbe) CheckPermissions(ctx context.Context, input json.
 // 批级一张票（一步评估整批放行），探测计数跌到 1 → 契约红。
 func batchPerStepCheckPinned() bool {
 	calls := 0
-	probe := batchPerStepGateProbe{fakeTool: fakeTool{name: "gate-contract-probe"}, calls: &calls}
+	probe := batchPerStepGateProbe{name: "gate-contract-probe", calls: &calls}
 	env := BatchEnv{Tools: []actool.CoreTool{probe}, PermMode: acperm.ModeBypass}
 	res, err := ExecuteBatch(context.Background(), env, []BatchStep{
 		{Tool: "gate-contract-probe", Args: json.RawMessage(`{}`)},

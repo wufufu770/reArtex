@@ -506,6 +506,12 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureAutoExecutionSchema(); err != nil {
 			return fmt.Errorf("apply auto execution schema: %w", err)
 		}
+		// AUTO-25（0.17.29）：delete_approvals 删除审批台账（ActionGate 删除
+		// 闸的存储面）。同款理由：库里没表这件事要在启动期暴露，而不是等删除
+		// 闸在运行期报「关系不存在」。幂等 DDL，见 db/schema_delete_approvals.sql。
+		if err := schemaDB.EnsureDeleteApprovalsSchema(); err != nil {
+			return fmt.Errorf("apply delete approvals schema: %w", err)
+		}
 		// J-05（0.15.223）：task_summaries（任务进度/结果总结，终态收口一次生成）。
 		// 幂等 DDL，见 db/schema_task_summary.sql。
 		if err := schemaDB.EnsureTaskSummarySchema(); err != nil {
