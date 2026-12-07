@@ -37,6 +37,18 @@ type TaskAutoFeatures struct {
 	// ParallelBranches：相互独立、无共享写依赖的测试分支数。
 	// ≥2 才是拓扑派生信号。
 	ParallelBranches int
+	// ScopeKnown：授权 scope 是否已配置（AUTO-08 分类器第 5 步前置门）。
+	// 零值 false=未配置——scope 是唯一不可 AUTO 猜测的关键前置，缺失时
+	// 分类器停止并返回错误，绝不猜测（fail-visible，不回退）。
+	ScopeKnown bool
+	// UserDepthHint：用户显式给出的执行深度值（宿主层从用户输入解析的
+	// 具体档位值；空=无显式指定）。分类器在底线钳制后最后生效（AUTO-03
+	// 第 4 步），非法值忽略不致命。
+	UserDepthHint string
+	// UserDifficultyLock：用户显式锁定的难度值（空=无）。分类器不据它做
+	// 任何决策——锁定由宿主层 + db 层 manual 档处理（AUTO-03 第 6 步），
+	// 该字段只随信号面透传给模型与留痕，防止模型建议与用户锁定静默漂移。
+	UserDifficultyLock string
 }
 
 // AutoScoreConfidence 是规则建议的固定置信（第一版；模型建议的置信由
