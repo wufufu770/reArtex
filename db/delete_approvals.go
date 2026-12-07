@@ -67,6 +67,16 @@ const (
 // 审批不是永久 allowlist，过期未裁即作废）。
 const DeleteApprovalDefaultTTL = 15 * time.Minute
 
+// A-08 审批防疲劳（AUTO-31，卡面 8.4-④）双参：同任务在
+// DeleteApprovalBurstWindow 窗口内在途（pending）删除审批达到
+// DeleteApprovalBurstLimit 张时拒绝建新单（闸侧 fail-closed 拒绝该次删除
+// 申请）；同一 task+digest 的在途单合并复用。防疲劳只对 delete approvals 做
+// ——普通非删除动作没有审批 pending 行（管道闸零审批面），本就不产生打扰。
+const (
+	DeleteApprovalBurstWindow = 10 * time.Minute
+	DeleteApprovalBurstLimit  = 5
+)
+
 // ErrDeleteApprovalInvalid 标记业务性失败（不存在/状态不符/digest 失配/
 // 过期/跨任务）：闸门侧适配层把它映射为凭证无效（ok=false），基础设施错误
 // 才透传为 err。
@@ -140,6 +150,20 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	if ttl == 0 {
 		ttl = DeleteApprovalDefaultTTL // 零值兜底；负值=显式已过期（过期流测试用）
 	}
+	// A-08 防疲劳（AUTO-31）：先合并（同 task+digest 在途 pending 复用同一单
+	// ——一个在途 digest 恰一张单，一次一议不变；已裁决行不合并，拒绝后重新
+	// 申请照常新开），再限速（窗口内待审超限拒绝建单）。
+	if existing, err := d.pendingDeleteApprovalByDigest(ctx, req.TaskID, req.Digest); err != nil {
+		return nil, fmt.Errorf("查在途同 digest 审批: %w", err)
+	} else if existing != nil {
+		return existing, nil
+	}
+	if n, err := d.countPendingDeleteApprovalsSince(ctx, req.TaskID, time.Now().Add(-DeleteApprovalBurstWindow)); err != nil {
+		return nil, fmt.Errorf("查审批防疲劳窗口: %w", err)
+	} else if n >= DeleteApprovalBurstLimit {
+		return nil, fmt.Errorf("删除审批防疲劳：任务 %d 在 %s 窗口内待审删除已达 %d 张，拒绝新单（请等待既有审批裁决或换非删除路径）",
+			req.TaskID, DeleteApprovalBurstWindow, n)
+	}
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return nil, fmt.Errorf("生成审批 id: %w", err)
@@ -171,6 +195,42 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 		return nil, fmt.Errorf("写入删除审批: %w", err)
 	}
 	return row, nil
+}
+
+// pendingDeleteApprovalByDigest 读同 task+digest 的在途 pending 单（防疲劳合并
+// 用；不存在返回 nil, nil）。
+func (d *DB) pendingDeleteApprovalByDigest(ctx context.Context, taskID int64, digest string) (*DeleteApproval, error) {
+	row := &DeleteApproval{}
+	var targetRefs, payload []byte
+	err := d.QueryRowContext(ctx, `SELECT id, task_id, session_id, tool_name, target_refs, action_payload,
+		       action_digest, reason, status, requested_at, expires_at,
+		       approved_by, approved_at, consumed_at, result_summary
+		  FROM delete_approvals WHERE task_id=$1 AND action_digest=$2 AND status='pending'
+		  ORDER BY requested_at DESC LIMIT 1`, taskID, digest).
+		Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
+			&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
+			&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	row.TargetRefs = scanStringSlice(targetRefs)
+	row.ActionPayload = payload
+	return row, nil
+}
+
+// countPendingDeleteApprovalsSince 统计任务自 since 起的在途 pending 单数
+// （防疲劳限速窗口计数）。
+func (d *DB) countPendingDeleteApprovalsSince(ctx context.Context, taskID int64, since time.Time) (int, error) {
+	var n int
+	if err := d.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM delete_approvals WHERE task_id=$1 AND status='pending' AND requested_at >= $2`,
+		taskID, since).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // ApproveDelete 把一条 pending 审批裁决为 approved（人工通道留痕）。

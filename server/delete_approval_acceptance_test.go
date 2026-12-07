@@ -122,6 +122,54 @@ func TestAcceptanceAgentCannotDriveApprovals(t *testing.T) {
 	}
 }
 
+// TestAcceptanceNoDoubleApprovalForPendingDelete 钉 8.4-②防双审批（AUTO-31）：
+// 删除动作的挂起面只有 DeleteApproval 台账——即使存在一条对删除工具的旧
+// intercept ask 规则，pending 删除不产生任何 intercept ask 行（管道闸拒绝后
+// 无执行、无 PreToolUse hook、无 HandleAsk——结构短路，拦截规则命中也到不了
+// ask 通路）。
+func TestAcceptanceNoDoubleApprovalForPendingDelete(t *testing.T) {
+	f := newExceptionCenterFixture(t, "验收-防双审批", "删除挂起不重复开审批")
+	taskID, perr := strconv.ParseInt(f.task.ID, 10, 64)
+	if perr != nil {
+		t.Fatalf("任务 id 应是十进制串: %v", perr)
+	}
+	// ① 操作者的旧 ask 规则仍然在场：匹配 delete_file。
+	if _, err := f.pg.CreateInterceptRule("acc-ask-delete", "tool_name", "string", "delete_file",
+		"ask", "旧审批规则（模拟）", 10, true, true, 60, "deny", nil); err != nil {
+		t.Fatalf("建拦截规则: %v", err)
+	}
+	if dec, matched := f.server.m.interceptor.Match("delete_file", []byte(`{"path":"/tmp/acc/no-double"}`)); !matched || dec.Action != "ask" {
+		t.Fatalf("前置确认：ask 规则应命中 delete_file: matched=%v dec=%+v", matched, dec)
+	}
+	// ② 删除请求照常转 DeleteApproval pending（装真实台账闸）。
+	agent.InstallActionGate(agent.ActionGateDeps{Store: agent.DBDeleteApprovalStore{D: f.pg},
+		TaskOf: func(context.Context) (int64, string) { return taskID, "sess-acc-4" }})
+	t.Cleanup(agent.ResetActionGateForTest)
+	row, err := f.pg.CreateDeleteApproval(context.Background(), db.DeleteApprovalRequest{
+		TaskID: taskID, SessionID: "sess-acc-4", ToolName: "delete_file",
+		TargetRefs: []string{"/tmp/acc/no-double"},
+		Payload:    json.RawMessage(`{"path":"/tmp/acc/no-double"}`),
+		Digest:     fmt.Sprintf("digest-acc-nodouble-%d", time.Now().UnixNano()),
+	})
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	t.Cleanup(func() { _, _ = f.pg.Exec(`DELETE FROM delete_approvals WHERE id=$1`, row.ID) })
+	// ③ 硬断言：intercept ask 面零行——删除挂起只存在于 DeleteApproval 台账。
+	asks, err := f.pg.ListPendingIntercepts()
+	if err != nil {
+		t.Fatalf("读 pending 拦截: %v", err)
+	}
+	if len(asks) != 0 {
+		t.Fatalf("pending 删除不得产生任何 intercept ask 行（防双审批）: %d", len(asks))
+	}
+	// ④ 台账恰好一张：唯一人工裁决面。
+	pending, err := f.pg.ListDeleteApprovals(context.Background(), "pending")
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("删除挂起应恰一张台账单: %v %d", err, len(pending))
+	}
+}
+
 // TestAcceptanceOutOfScopeNoHumanEntry 钉 7.7-⑤：scope 外动作直接 deny——
 // 无立案（无记录单）、无审批（无「放行一次」入口）、任务不暂停。
 func TestAcceptanceOutOfScopeNoHumanEntry(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -218,5 +219,65 @@ func TestValidDeleteApprovalStatus(t *testing.T) {
 		if ValidDeleteApprovalStatus(s) {
 			t.Fatalf("状态 %q 应不合法", s)
 		}
+	}
+}
+
+// TestDeleteApprovalMergeAndBurst 钉 A-08 审批防疲劳（AUTO-31，卡面 8.4-④）：
+// 合并与限速只对 delete approvals 做——同 task+digest 在途 pending 合并复用
+// （一个在途 digest 恰一张单，一次一议不变）；窗口内待审超限拒绝建单（闸侧
+// fail-closed 拒绝该次删除申请）；已裁决行不合并（拒绝后重新申请照常新开）。
+func TestDeleteApprovalMergeAndBurst(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	mk := func(path string) DeleteApprovalRequest {
+		return deleteApprovalReq(taskID, `{"path":"`+path+`"}`)
+	}
+	// ① 合并：同 digest 两次建单复用同一 pending 行（防刷屏）。
+	p1, err := d.CreateDeleteApproval(ctx, mk("/tmp/m1"))
+	if err != nil {
+		t.Fatalf("建单1: %v", err)
+	}
+	p1b, err := d.CreateDeleteApproval(ctx, mk("/tmp/m1"))
+	if err != nil {
+		t.Fatalf("重发同 digest: %v", err)
+	}
+	if p1b.ID != p1.ID {
+		t.Fatalf("同 task+digest 在途单应合并复用: %s vs %s", p1.ID, p1b.ID)
+	}
+	// ② 已裁决不合并：批准后同 digest 新建 → 新单。
+	if err := d.ApproveDelete(ctx, p1.ID, "operator-m"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	p2, err := d.CreateDeleteApproval(ctx, mk("/tmp/m1"))
+	if err != nil {
+		t.Fatalf("裁决后重发应新开单: %v", err)
+	}
+	if p2.ID == p1.ID {
+		t.Fatal("已裁决行不得被合并复用")
+	}
+	// ③ 限速：窗口内待审达上限（DeleteApprovalBurstLimit=5）→ 第 6 张拒。
+	//    当前在途 p2（1 张），补到 5 张后拒绝下一张。
+	made := []*DeleteApproval{p2}
+	for i := 2; i <= DeleteApprovalBurstLimit; i++ {
+		row, err := d.CreateDeleteApproval(ctx, mk(fmt.Sprintf("/tmp/b%d", i)))
+		if err != nil {
+			t.Fatalf("建单%d: %v", i, err)
+		}
+		made = append(made, row)
+	}
+	if _, err := d.CreateDeleteApproval(ctx, mk("/tmp/over")); err == nil {
+		t.Fatal("窗口内待审超限应拒绝建单")
+	} else if !strings.Contains(err.Error(), "防疲劳") {
+		t.Fatalf("拒绝应载明防疲劳: %v", err)
+	}
+	// ④ 清场后恢复：在途单全部裁决后可再建单。
+	for _, row := range made {
+		if err := d.DenyDelete(ctx, row.ID, "operator-m", "清场"); err != nil {
+			t.Fatalf("清场 #%s: %v", row.ID, err)
+		}
+	}
+	if _, err := d.CreateDeleteApproval(ctx, mk("/tmp/after")); err != nil {
+		t.Fatalf("清场后应恢复建单: %v", err)
 	}
 }

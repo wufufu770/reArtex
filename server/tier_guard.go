@@ -166,6 +166,24 @@ func (g *TierGuard) Decide(taskID, toolKey string, input []byte) (blocked bool, 
 	pt := guard.TierFor(int(v.Tier), string(v.Category))
 	rec.Tier = pt.String()
 
+	// AUTO-31（卡面 8.4-②）：删除 metadata 命中 ⇒ 本闸不给 allow 也不给
+	// 「A 级直放」——删除统一由管道 ActionGate 拦成 delete_pending（批准只走
+	// DeleteApproval）。识别面单一规则源（ap.ClassifyAction +
+	// agent.ActionMetaForName 同一注册表）；识别失败按原层级走（fail-closed
+	// 面不变）。装闸 → passthrough（本闸放行≠执行放行）；未装闸 → fail-closed
+	// 拒绝，绝不把删除放给无闸管道。Tier C 的同口径处置腿保留（识别失败的
+	// 兜底面）。
+	if cls, _, cerr := ap.ClassifyAction(agent.ActionMetaForName(toolKey), input); cerr == nil && cls == ap.ActionDelete {
+		if !agent.ActionGateInstalled() {
+			rec.Decision = "deny"
+			rec.Reason = "删除语义命中但 ActionGate 未装配：fail-closed 拒绝（绝不放给无闸管道；批准只走 DeleteApproval）"
+			return true, tierGuardBlockMessage(rec.Reason), rec
+		}
+		rec.Decision = "passthrough"
+		rec.Reason = "删除语义命中：放行进安全管道由 ActionGate 拦成 delete_pending（批准只走 DeleteApproval 专账，防双审批——拦截规则/升级流不再另开 ask）"
+		return false, "", rec
+	}
+
 	switch pt {
 	case guard.TierA:
 		// A 级确定性规则：破坏性/敏感路径特征命中 ⇒ 不直放（拒绝）。匹配面 =

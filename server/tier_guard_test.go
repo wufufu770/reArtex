@@ -6,12 +6,29 @@ package server
 // 沿用 runProfile 同款已验证模式）。
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/guard"
+	ap "github.com/Autumn-27/artex/internal/actionpolicy"
 )
+
+// delGateFakeStore 是闸面测试桩（AUTO-31 专用，本文件私有）。
+type delGateFakeStore struct {
+	createN int
+}
+
+func (s *delGateFakeStore) CreatePending(ctx context.Context, a ap.ActionEnvelope, targets []string, digest string) (string, error) {
+	s.createN++
+	return "ap-tier-fake-1", nil
+}
+
+func (s *delGateFakeStore) ConsumeApproval(ctx context.Context, approvalID, digest string, taskID int64) (bool, error) {
+	return true, nil
+}
 
 // testTierGuardPack 构造一个可直接注入判定核的策略包（NewTierGuard 不重验哈希
 // ——哈希校验属装载面 LoadPolicyPack，guard 包已测；这里只测分流核）。
@@ -70,6 +87,52 @@ func TestTierGuardReadOnlyDirectPass(t *testing.T) {
 	}
 	if rec.Tier != "A" || rec.Category != "proposal" {
 		t.Fatalf("proposal 应落 A，实际 %s/%s", rec.Tier, rec.Category)
+	}
+}
+
+// TestTierGuardDeleteMetadataRoutesToGate 钉 AUTO-31（卡面 8.4-②）：删除
+// metadata 命中 ⇒ 本闸不给 allow/A 级直放——装闸 passthrough 进管道
+// （ActionGate 拦成 delete_pending），未装闸 fail-closed 拒绝；非删除不受影响
+// （Tier1 只读照旧 A 级直放）。
+func TestTierGuardDeleteMetadataRoutesToGate(t *testing.T) {
+	g := newEnabledGuard(t)
+	// 给 Tier1 只读工具名注册删除元数据（识别面覆盖层级面：删除语义优先）。
+	agent.RegisterActionMeta(ap.ToolMeta{Name: "list_assets", Effect: ap.EffectDelete})
+	t.Cleanup(func() {
+		agent.ResetActionGateForTest()
+		agent.RegisterActionMeta(ap.ToolMeta{Name: "list_assets"}) // 覆盖回非删除
+	})
+	// ① 未装闸 → fail-closed 拒绝（即便是 Tier1 只读工具名）。
+	blocked, msg, rec := g.Decide("42", "list_assets", []byte(`{}`))
+	if !blocked || rec.Decision != "deny" || !strings.Contains(msg, "ActionGate 未装配") {
+		t.Fatalf("未装闸删除应 fail-closed 拒绝: blocked=%v msg=%q rec=%+v", blocked, msg, rec)
+	}
+	// ② 装闸 → passthrough（本闸放行≠执行放行；批准只走 DeleteApproval）。
+	agent.InstallActionGate(agent.ActionGateDeps{Store: &delGateFakeStore{},
+		TaskOf: func(context.Context) (int64, string) { return 42, "sess-tg" }})
+	t.Cleanup(agent.ResetActionGateForTest)
+	blocked, msg, rec = g.Decide("42", "list_assets", []byte(`{}`))
+	if blocked || msg != "" || rec.Decision != "passthrough" {
+		t.Fatalf("装闸删除应 passthrough: blocked=%v msg=%q rec=%+v", blocked, msg, rec)
+	}
+	if !strings.Contains(rec.Reason, "DeleteApproval") {
+		t.Fatalf("passthrough 留痕应载明 DeleteApproval: %q", rec.Reason)
+	}
+	// ③ shell 删除语义（execute 兜底+argv 解析）同样被预空——Bash rm 不再落
+	//    Tier B/C 层级面。
+	blocked, msg, rec = g.Decide("42", "Bash", []byte(`{"command":"rm -rf /tmp/tg"}`))
+	if blocked || rec.Decision != "passthrough" {
+		t.Fatalf("shell 删除应 passthrough: blocked=%v msg=%q rec=%+v", blocked, msg, rec)
+	}
+	// ④ 非删除回归：只读工具不受影响，照旧 A 级直放。
+	blocked, _, rec = g.Decide("42", "list_findings", nil)
+	if blocked || rec.Tier != "A" || rec.Decision != "allow" {
+		t.Fatalf("非删除只读应照旧 A 级直放: %+v", rec)
+	}
+	// ⑤ 识别失败回落原层级面（删不了就按原守卫走，fail-closed 面不变）。
+	blocked, _, rec = g.Decide("42", "report_finding", []byte(`{"summary":"弱口令确认"}`))
+	if blocked || rec.Tier != "A" || rec.Decision != "allow" {
+		t.Fatalf("识别失败应回落原层级判定: %+v", rec)
 	}
 }
 
