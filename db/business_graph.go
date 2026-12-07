@@ -911,6 +911,7 @@ FROM biz_nodes WHERE task_id=$1 AND superseded_by IS NULL`, taskID).Scan(&design
 // ---------- scan / 小工具 ----------
 
 func scanBizNodes(rows *sql.Rows) ([]*BizNode, error) {
+	defer rows.Close() // Scan 出错提前返回时连接只能等 GC 终结器
 	var out []*BizNode
 	for rows.Next() {
 		n := &BizNode{}

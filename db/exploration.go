@@ -1148,6 +1148,7 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 }
 
 func scanNodes(rows *sql.Rows) ([]*Node, error) {
+	defer rows.Close() // Scan 出错提前返回时连接只能等 GC 终结器
 	var out []*Node
 	for rows.Next() {
 		n, err := scanNode(rows)
@@ -2700,6 +2701,7 @@ func (s *ExplorationStore) ActivityDetail(id int64) (string, error) {
 // (ActivityTrace / ActivityTraceSearch). Detail is never selected here — it is
 // pulled separately, on demand, via ActivityByIDs.
 func scanTrace(rows *sql.Rows) ([]Activity, error) {
+	defer rows.Close() // Scan 出错提前返回时连接只能等 GC 终结器
 	out := []Activity{}
 	for rows.Next() {
 		var a Activity

@@ -154,3 +154,44 @@ func TestHealthProbeThrottle(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeDBDoesNotLeakConnections：探针读侧必须自还连接（0.15.248）。
+// 旧实现 `if _, err := pg.Query(SELECT 1)` 把 *sql.Rows 整个丢弃——不迭代永不
+// EOF，连接只能等 GC 终结器回收。探针 60s 一拍、每拍漏一条：封顶池按
+// maxOpen 条数耗干（实测 32 条封顶 32 分钟挂死全服务，pg_stat_activity 全
+// idle 但池视角全 checkout）。本测试用 cap=2 专属池连打 8 拍——泄漏实现在
+// 第 3 拍就再也拿不到连接，看门狗 5s 内判红，不拖死测试套件。
+func TestProbeDBDoesNotLeakConnections(t *testing.T) {
+	s, _ := newHealthTest(t)
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v)", err)
+	}
+	capped, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = capped.Close() })
+	capped.SetMaxOpenConns(2)
+	capped.SetMaxIdleConns(2)
+
+	sc := &Scheduler{s: s, pg: capped, now: func() time.Time { return time.Now() }}
+	for i := 0; i < 8; i++ {
+		done := make(chan healthProbeResult, 1)
+		go func() {
+			ok, detail, ms := sc.probeDB()
+			done <- healthProbeResult{Probe: "db", OK: ok, Detail: detail, LatencyMs: ms}
+		}()
+		select {
+		case r := <-done:
+			if !r.OK {
+				t.Fatalf("probeDB 第 %d 拍应 ok：%s", i+1, r.Detail)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("probeDB 第 %d 拍 5s 未返回——连接被探针吃掉（连接泄漏）", i+1)
+		}
+	}
+	if inUse := capped.Stats().InUse; inUse != 0 {
+		t.Fatalf("探针跑完池里仍挂着 %d 条连接（应全数归还）", inUse)
+	}
+}

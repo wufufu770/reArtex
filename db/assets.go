@@ -1496,6 +1496,7 @@ func (s *AssetStore) CountsByType() (map[string]int, error) {
 }
 
 func scanTypeCounts(rows *sql.Rows) (map[string]int, error) {
+	defer rows.Close() // Scan 出错提前返回时连接只能等 GC 终结器
 	out := map[string]int{}
 	for rows.Next() {
 		var typ string
@@ -1510,6 +1511,7 @@ func scanTypeCounts(rows *sql.Rows) (map[string]int, error) {
 
 // scanAssets scans the wide SELECT that covers all type columns.
 func scanAssets(rows *sql.Rows) ([]*Asset, error) {
+	defer rows.Close() // Scan 出错提前返回时连接只能等 GC 终结器
 	var out []*Asset
 	for rows.Next() {
 		a := &Asset{}

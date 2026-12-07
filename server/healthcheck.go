@@ -92,9 +92,16 @@ func (sc *Scheduler) runProbe(name string, fn func() (bool, string, int64)) (r h
 
 // probeDB：SELECT 1 读延时 + 一次轻量写延时（调度状态 KV 的 UPSERT——真实写，
 // 不是假写）。读写任一失败 = fail。
+//
+// 读侧必须走 QueryRow().Scan（Scan 自动关行）；曾经 `if _, err := pg.Query(...)`
+// 把 *sql.Rows 整个丢弃——不迭代永不 EOF，连接只能等 GC 终结器回收。探针每 60s
+// 一拍、每拍漏一条，封顶池（db.go SetMaxOpenConns）32 分钟耗干：pg_stat_activity
+// 全连接 idle 但池视角全 checkout、新请求在 connRequest 无限排队（M-03 验证期
+// 两次实测挂起，goroutine dump 全员 database/sql.(*DB).conn select）。
 func (sc *Scheduler) probeDB() (ok bool, detail string, ms int64) {
 	start := time.Now()
-	if _, err := sc.pg.Query(`SELECT 1`); err != nil {
+	var one int
+	if err := sc.pg.QueryRow(`SELECT 1`).Scan(&one); err != nil {
 		return false, fmt.Sprintf("SELECT 1 失败: %v", err), time.Since(start).Milliseconds()
 	}
 	readMs := time.Since(start).Milliseconds()

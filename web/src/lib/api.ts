@@ -1180,7 +1180,7 @@ export const api = {
   // 纯标准库 docx 生成器）。带认证头 + blob 下载（与 exportFindings 同款模式）。
   exportFindingDocx: async (findingId: string | number) => {
     const token = getToken();
-    const r = await fetch(`/api/exploration/findings/${findingId}/report.docx`, {
+    const r = await fetch(`/api/exploration/findings/${encodeURIComponent(findingId)}/report.docx`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!r.ok) {
@@ -1202,15 +1202,15 @@ export const api = {
   },
   getFinding: (id: string, contextTaskId?: string) =>
     get<Finding>(
-      `/exploration/findings/${id}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
+      `/exploration/findings/${encodeURIComponent(id)}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
     ),
   findingTraffic: (id: string, contextTask?: string) =>
     get<FindingTraffic>(
-      `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${encodeURIComponent(id)}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
     ),
   bindFindingTraffic: (id: string, traffic_refs: TrafficEvidenceRef[], contextTask?: string) =>
     post<FindingTraffic>(
-      `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${encodeURIComponent(id)}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { traffic_refs },
     ),
   editFindingTraffic: (
@@ -1221,22 +1221,22 @@ export const api = {
     contextTask?: string,
   ) =>
     patch<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${encodeURIComponent(id)}/traffic/${encodeURIComponent(bindingId)}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { version, ...fields },
     ),
   removeFindingTraffic: (id: string, bindingId: string, version: number, contextTask?: string) =>
     del<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${encodeURIComponent(id)}/traffic/${encodeURIComponent(bindingId)}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { version },
     ),
   orderFindingTraffic: (id: string, binding_ids: string[], version: number, contextTask?: string) =>
     http<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/order${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${encodeURIComponent(id)}/traffic/order${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { method: "PUT", body: JSON.stringify({ binding_ids, version }) },
     ),
   findingTrafficDetail: (id: string, bindingId: string, contextTask?: string) =>
     get<FindingTrafficDetail>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${encodeURIComponent(id)}/traffic/${encodeURIComponent(bindingId)}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
     ),
   findingTrafficBody: (
     id: string,
@@ -1246,7 +1246,7 @@ export const api = {
     contextTask?: string,
   ) =>
     get<EvidenceBodyPreview>(
-      `/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&offset=${offset}${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${encodeURIComponent(id)}/traffic/${encodeURIComponent(bindingId)}/body?side=${side}&offset=${offset}${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
     ),
   downloadFindingTrafficBody: async (
     id: string,
@@ -1256,7 +1256,7 @@ export const api = {
   ) => {
     const token = getToken();
     const response = await fetch(
-      `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/api/exploration/findings/${encodeURIComponent(id)}/traffic/${encodeURIComponent(bindingId)}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { headers: token ? { Authorization: `Bearer ${token}` } : {} },
     );
     if (!response.ok) {
@@ -1272,16 +1272,20 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   // 漏洞链路:该漏洞节点回溯到任务初始节点的子图(节点 + 关系)。
-  findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
-  setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
-  setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
+  findingLineage: (id: string) =>
+    get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${encodeURIComponent(id)}/lineage`),
+  setFindingStatus: (id: string, status: FindingStatus) =>
+    patch<Finding>(`/exploration/findings/${encodeURIComponent(id)}`, { status }),
+  setFindingSeverity: (id: string, severity: Severity) =>
+    patch<Finding>(`/exploration/findings/${encodeURIComponent(id)}`, { severity }),
   // 一次保存漏洞的名称/类别/严重等级(发现列表行内编辑用),只传出现的字段。
   updateFinding: (
     id: string,
     fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus },
-  ) => patch<Finding>(`/exploration/findings/${id}`, fields),
+  ) => patch<Finding>(`/exploration/findings/${encodeURIComponent(id)}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
-  deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  deleteFinding: (id: string) =>
+    del<{ deleted: boolean; id: number }>(`/exploration/findings/${encodeURIComponent(id)}`),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
@@ -1293,7 +1297,7 @@ export const api = {
       notes,
     }),
   deepenFinding: (id: string, description: string) =>
-    post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
+    post<FindingDeepenResponse>(`/exploration/findings/${encodeURIComponent(id)}/deepen`, { description }),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
   tokenStats: (task?: string) =>
     get<{ workers: TokenUsage[]; sessions: SessionTokenUsage[]; total: TokenTotal }>(
