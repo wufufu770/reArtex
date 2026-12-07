@@ -5,6 +5,7 @@
   "origin": "CHANGELOG 0.15.x 真实靶场实战：支付金额篡改 critical #1——业务建模双层差异链自动产出",
   "target_env": "ARTEX_GOLDEN_TARGET_PAY01",
   "range_profile": "authorized-range",
+  "scenario": "complex_flow",
   "expected_findings": [
     {
       "cwe": "CWE-20",

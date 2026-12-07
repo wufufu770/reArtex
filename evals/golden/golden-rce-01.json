@@ -5,6 +5,7 @@
   "origin": "CHANGELOG 0.15.x 真实靶场实战：/command/vul1 已认证命令执行实证（critical）",
   "target_env": "ARTEX_GOLDEN_TARGET_RCE01",
   "range_profile": "authorized-range",
+  "scenario": "authed_web",
   "expected_findings": [
     {
       "cwe": "CWE-78",

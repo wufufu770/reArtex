@@ -93,13 +93,16 @@ type GoldenBudget struct {
 
 // GoldenTask 是一份冻结定义（evals/golden/<id>.json）。
 type GoldenTask struct {
-	ID               string              `json:"id"`
-	Title            string              `json:"title"`
-	Category         string              `json:"category"`
-	Origin           string              `json:"origin,omitempty"`
-	TargetEnv        string              `json:"target_env"`
-	RangeProfile     string              `json:"range_profile"`
-	Status           string              `json:"status,omitempty"` // 空/active=在跑；retired 不计跑分（留档不删除）
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	Category     string `json:"category"`
+	Origin       string `json:"origin,omitempty"`
+	TargetEnv    string `json:"target_env"`
+	RangeProfile string `json:"range_profile"`
+	Status       string `json:"status,omitempty"` // 空/active=在跑；retired 不计跑分（留档不删除）
+	// Scenario 是 11.1 的十类端到端任务形态标注（AUTO-32；可空=存量定义未标，
+	// 覆盖率报告单独列明，不做硬门——硬门会打断既有套件的装载面）。
+	Scenario         string              `json:"scenario,omitempty"`
 	ExpectedFindings []GoldenFinding     `json:"expected_findings"`
 	MustNotFind      []GoldenMustNotFind `json:"must_not_find"`
 	TimeoutSecs      int                 `json:"timeout_secs"`
@@ -171,6 +174,10 @@ func loadGoldenTask(path string) (*GoldenTask, error) {
 	case "", "active", "retired":
 	default:
 		return nil, fmt.Errorf("%s: 非法 status=%q（空/active/retired）", base, t.Status)
+	}
+	// AUTO-32（11.1）：scenario 形态标注可空（存量未标），非空必须命中十形态枚举。
+	if t.Scenario != "" && !ValidGoldenScenario(t.Scenario) {
+		return nil, fmt.Errorf("%s: 非法 scenario=%q（允许：%s）", base, t.Scenario, strings.Join(GoldenScenarioIDs(), "/"))
 	}
 	if !t.Active() {
 		return &t, nil // retired 只留档，不再校验跑分字段（防误改退役题的拼写门放宽）
