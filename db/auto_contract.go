@@ -71,3 +71,29 @@ func ValidTaskExecutionTopology(s string) bool {
 	}
 	return false
 }
+
+// AUTO 默认值契约（任务包 §6.1 / 卡 AUTO-16）。
+//
+//   - 新任务默认请求拓扑 = auto（AUTO-05 落列 DEFAULT 'auto' + 创建面省略
+//     即 auto 的 API 语义已兑现，测试按列默认值钉死）。
+//   - AUTO 的默认解析结果 = single，agent_count = 1——派生不是默认态，只有
+//     客观触发条件（H-10 三门，AUTO-17）满足才启动 1–2 个 specialist；
+//     不建设「每种漏洞类型一个 agent」的固定 agent 群。
+//   - easy/medium 优先单 agent；hard/expert 也不自动等于 delegated——难度
+//     在解析面根本不是输入（AUTO-01 正交性条款的解析侧构造性满足：三门
+//     只看上下文压力/独立分支/独立验证三个客观信号）。
+//
+// 上限是契约不是配置：specialist ≤ 2、总 agent 数（1 主 + 2 临时）≤ 3。
+// 放宽属于语义变更，须改这里 + 评审，运行面不得自行放大。
+const (
+	// AutoDefaultRequestedTopology 新任务默认请求拓扑（= auto，交判定）。
+	AutoDefaultRequestedTopology = TaskExecutionTopologyAuto
+	// AutoDefaultResolvedTopology AUTO 判定的默认解析结果（= single）。
+	AutoDefaultResolvedTopology = TaskExecutionTopologySingle
+	// AutoDefaultAgentCount 默认 agent 数（= 1，仅主 agent）。
+	AutoDefaultAgentCount = 1
+	// AutoMaxSpecialists specialist 硬上限（AUTO-18：默认最多两个）。
+	AutoMaxSpecialists = 2
+	// AutoMaxTotalAgents 总 agent 数硬上限（1 主 + 2 临时 specialist）。
+	AutoMaxTotalAgents = 3
+)
