@@ -937,6 +937,11 @@ ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_transport_check
     CHECK (transport IN ('stdio','http','sse'));
 -- 旧库补列(schema.sql 每次启动都会 Exec)。
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS insecure BOOLEAN NOT NULL DEFAULT false;
+-- env_file：凭据明文迁移口（★人工决策项「mcp_servers.env 明文迁移」落地）。非空时
+-- 连接期整个环境/请求头以该 JSON 文件为准（DB 只存路径不存明文，ARTEX_PG_DSN_FILE
+-- 同款纪律）；env 列保留为兼容回落（旧部署零行为变化）。见 server/mcpdiscover.go
+-- resolveMCPEnv。
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS env_file TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

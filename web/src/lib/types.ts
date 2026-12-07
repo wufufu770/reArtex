@@ -1720,6 +1720,7 @@ export interface MCPServer {
   command?: string;
   args: string[];
   env: Record<string, string>;
+  env_file?: string; // 凭据 JSON 文件路径：非空时连接期整个 env 以文件为准（DB 不落明文）
   url?: string;
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)

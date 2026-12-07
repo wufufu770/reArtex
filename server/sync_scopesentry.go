@@ -57,7 +57,11 @@ func (s *Server) scopeSentryClient(ctx context.Context) (*mcphttp.Client, error)
 	if m.URL == "" {
 		return nil, fmt.Errorf("数据源 %s 未配置 URL，请先配置", scopeSentryMCPName)
 	}
-	return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.WithCredProfile(m.ID))
+	env, err := resolveMCPEnv(m)
+	if err != nil {
+		return nil, err
+	}
+	return mcphttp.New(ctx, m.Name, m.URL, env, m.Insecure, mcphttp.WithCredProfile(m.ID))
 }
 
 // envHasValue reports whether the env/header map has any non-empty value
@@ -69,6 +73,12 @@ func envHasValue(raw json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+// mcpEnvConfigured 报告一个 MCP 行是否配置了凭据面：env 列有非空值，或走了
+// env_file（0.17.4 迁移口径——文件模式下行配置即算「已配置」，内容连接期校验）。
+func mcpEnvConfigured(m *db.MCPServer) bool {
+	return envHasValue(m.Env) || m.EnvFile != ""
 }
 
 // ---------- GET /api/sync/scopesentry/status ----------
@@ -93,7 +103,7 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, resp)
 		return
 	}
-	configured := m.URL != "" && envHasValue(m.Env)
+	configured := m.URL != "" && mcpEnvConfigured(m)
 	resp["configured"] = configured
 	resp["enabled"] = m.Enabled
 	resp["url"] = m.URL
@@ -104,11 +114,13 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 	if configured && m.Enabled {
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
-		if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.WithCredProfile(m.ID)); cerr == nil {
-			if _, terr := cl.Tools(ctx); terr == nil {
-				resp["reachable"] = true
+		if env, rerr := resolveMCPEnv(m); rerr == nil {
+			if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, env, m.Insecure, mcphttp.WithCredProfile(m.ID)); cerr == nil {
+				if _, terr := cl.Tools(ctx); terr == nil {
+					resp["reachable"] = true
+				}
+				_ = cl.Close()
 			}
-			_ = cl.Close()
 		}
 	}
 	writeJSON(w, 200, resp)
@@ -146,7 +158,7 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		m.Env = env
 	}
 	// Enable only once it can actually be used.
-	m.Enabled = m.URL != "" && envHasValue(m.Env)
+	m.Enabled = m.URL != "" && mcpEnvConfigured(m)
 
 	id, err := pg.SaveMCP(m)
 	if err != nil {

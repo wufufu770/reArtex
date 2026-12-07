@@ -922,6 +922,16 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		m.Command = resolved
 	}
+	// env_file（0.17.4 迁移口径）保存期校验：此刻必须可读且为合法 JSON 对象——
+	// 校验没做成≠保存成功（与 restore.sh 同哲学；连接期 resolveMCPEnv 还会再验，
+	// 这里早失败早暴露路径/格式错，不带病落库）。
+	m.EnvFile = strings.TrimSpace(m.EnvFile)
+	if m.EnvFile != "" {
+		if _, err := resolveMCPEnv(&db.MCPServer{EnvFile: m.EnvFile}); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	isNew := m.ID == 0
 	id, err := pg.SaveMCP(&m)
 	if err != nil {

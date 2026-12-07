@@ -192,6 +192,58 @@ func TestConfigStores(t *testing.T) {
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (indexOf(s, sub) >= 0)
 }
+
+// TestMCPSaveEnvFileRoundtrip：env_file 列（0.17.4 迁移口径）落库/读回/清空往返。
+// env_file 非空时 DB 只存路径——「不落明文」的语义由 server 侧 resolveMCPEnv 在
+// 连接期兑现；这里钉住存取层契约（空串经 NULLIF 归一为库内空值语义）。
+func TestMCPSaveEnvFileRoundtrip(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	d.Exec(`DELETE FROM mcp_servers WHERE name = 't-envfile'`)
+	id, err := d.SaveMCP(&MCPServer{Name: "t-envfile", Transport: "http", URL: "https://mcp.example.com",
+		Env: json.RawMessage(`{}`), EnvFile: "/etc/artex-secrets/t-envfile.json", Enabled: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteMCP(id)
+	var got *MCPServer
+	all, err := d.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range all {
+		if m.ID == id {
+			got = m
+		}
+	}
+	if got == nil || got.EnvFile != "/etc/artex-secrets/t-envfile.json" {
+		t.Fatalf("env_file 往返: %+v", got)
+	}
+	// 更新路径 + 清空路径 → 读回空（NULLIF '' 归一）
+	got.EnvFile = "/tmp/rotated.json"
+	if _, err := d.SaveMCP(got); err != nil {
+		t.Fatal(err)
+	}
+	all2, _ := d.ListMCP()
+	for _, m := range all2 {
+		if m.ID == id && m.EnvFile != "/tmp/rotated.json" {
+			t.Fatalf("路径更新往返: %s", m.EnvFile)
+		}
+	}
+	got.EnvFile = ""
+	if _, err := d.SaveMCP(got); err != nil {
+		t.Fatal(err)
+	}
+	all3, _ := d.ListMCP()
+	for _, m := range all3 {
+		if m.ID == id && m.EnvFile != "" {
+			t.Fatalf("清空后应读回空: %s", m.EnvFile)
+		}
+	}
+}
 func indexOf(s, sub string) int {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

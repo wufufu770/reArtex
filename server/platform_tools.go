@@ -263,6 +263,7 @@ type mcpToolInput struct {
 	Command   string          `json:"command"`
 	Args      json.RawMessage `json:"args"`
 	Env       json.RawMessage `json:"env"`
+	EnvFile   string          `json:"env_file"` // 凭据文件路径：非空时连接期整个 env 以该 JSON 文件为准（DB 不落明文）
 	URL       string          `json:"url"`
 	Enabled   *bool           `json:"enabled"`
 	Insecure  *bool           `json:"insecure"`
@@ -274,7 +275,8 @@ func mcpSchema(withID bool) map[string]any {
 		"transport": strParam("stdio | http / sse"),
 		"command":   strParam("stdio 的启动命令(如 npx)"),
 		"args":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "命令参数数组"},
-		"env":       map[string]any{"type": "object", "description": "环境变量 {KEY:VALUE}"},
+		"env":       map[string]any{"type": "object", "description": "环境变量 {KEY:VALUE}；env_file 非空时整个不用"},
+		"env_file":  strParam("凭据 JSON 文件路径（非空时整个 env 以文件为准，DB 不落明文）"),
 		"url":       strParam("http/sse 的 URL"),
 		"enabled":   map[string]any{"type": "boolean", "description": "是否启用(默认 true)"},
 		"insecure":  map[string]any{"type": "boolean", "description": "http: 跳过 TLS 证书校验(自签证书时置 true, 默认 false)"},
@@ -298,7 +300,7 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 	}
 	return &db.MCPServer{
 		ID: a.ID, Name: a.Name, Transport: a.Transport, Command: a.Command,
-		Args: a.Args, Env: a.Env, URL: a.URL, Enabled: enabled, Insecure: insecure,
+		Args: a.Args, Env: a.Env, EnvFile: a.EnvFile, URL: a.URL, Enabled: enabled, Insecure: insecure,
 	}
 }
 

@@ -26,6 +26,7 @@ type FormState = {
   args: string;
   url: string;
   env: string;
+  envFile: string;
   insecure: boolean;
 };
 const emptyForm: FormState = {
@@ -35,6 +36,7 @@ const emptyForm: FormState = {
   args: "",
   url: "",
   env: "",
+  envFile: "",
   insecure: false,
 };
 
@@ -120,6 +122,7 @@ export default function MCPPage() {
       args: (s.args ?? []).join(" "),
       url: s.url ?? "",
       env: envToText(s.env),
+      envFile: s.env_file ?? "",
       insecure: s.insecure ?? false,
     });
     setTab("config");
@@ -153,6 +156,7 @@ export default function MCPPage() {
     }
     setSaving(true);
     try {
+      const envFile = form.envFile.trim();
       const base =
         form.transport !== "stdio"
           ? {
@@ -160,14 +164,16 @@ export default function MCPPage() {
               url: form.url.trim(),
               command: "",
               args: [] as string[],
-              env: parseEnv(form.env), // 远程模式下 env 即请求头
+              env: envFile ? {} : parseEnv(form.env), // env_file 非空时 env 列整个不用（后端以文件为准）
+              env_file: envFile,
               insecure: form.insecure,
             }
           : {
               transport: "stdio" as const,
               command: form.command.trim(),
               args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
-              env: parseEnv(form.env),
+              env: envFile ? {} : parseEnv(form.env),
+              env_file: envFile,
               insecure: false,
             };
       await api.saveMcpServer({
@@ -322,6 +328,20 @@ export default function MCPPage() {
             value={form.env}
             onChange={(e) => setF({ env: e.target.value })}
           />
+        </div>
+        <div className="grid gap-2">
+          <Label htmlFor="m-env-file">凭据文件路径（推荐）</Label>
+          <Input
+            id="m-env-file"
+            className="font-mono"
+            placeholder="/etc/artex-secrets/mcp-foo-env.json"
+            value={form.envFile}
+            onChange={(e) => setF({ envFile: e.target.value })}
+          />
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            填了它，上面的{form.transport !== "stdio" ? "请求头" : "环境变量"}整个不用：连接时以该 JSON
+            文件（对象，键值均字符串）为准，数据库只存路径不落明文。文件须已存在且合法。
+          </p>
         </div>
       </div>
     );

@@ -803,16 +803,26 @@ func (m *Manager) syncBrowserMCPProxy() {
 	cert := m.ProxyCACert() // "" when capture off
 
 	args := stripProxyArgs(decodeStrSlice(srv.Args))
-	env := decodeStrMap(srv.Env)
-	delete(env, "NODE_EXTRA_CA_CERTS")
 	if proxy != "" {
 		args = append(args, "--proxy-server", proxy)
-		if cert != "" {
-			env["NODE_EXTRA_CA_CERTS"] = cert
-		}
 	}
 	srv.Args = encodeJSON(args)
-	srv.Env = encodeJSON(env)
+	// env_file 模式（0.17.4 迁移口径）下本函数的 env 列回写不生效——连接期整个
+	// env 以文件为准，写进 env 列的 NODE_EXTRA_CA_CERTS 会被文件覆盖。此处不静默
+	// 乱写：args 照常同步（--proxy-server 与 env 无关），env 面跳过并留痕，提示
+	// 把 NODE_EXTRA_CA_CERTS 并入 env_file（fail-visible，不伪装成同步成功）。
+	if srv.EnvFile != "" {
+		if cert != "" {
+			log.Printf("[mcp] browser MCP 的 env 走 env_file(%s)：捕获代理 CA 无法写 env 列——请把 NODE_EXTRA_CA_CERTS 指向 %s 并入该文件，否则浏览器不信任捕获代理证书", srv.EnvFile, cert)
+		}
+	} else {
+		env := decodeStrMap(srv.Env)
+		delete(env, "NODE_EXTRA_CA_CERTS")
+		if proxy != "" && cert != "" {
+			env["NODE_EXTRA_CA_CERTS"] = cert
+		}
+		srv.Env = encodeJSON(env)
+	}
 	if _, err := m.pg.SaveMCP(srv); err != nil {
 		log.Printf("[mcp] browser 代理同步失败: %v", err)
 		return

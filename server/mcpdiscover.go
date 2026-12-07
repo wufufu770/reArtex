@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -221,26 +223,52 @@ func mcpClearFailCache() {
 	})
 }
 
+// resolveMCPEnv 解析一个 MCP 行的进程环境/http 请求头来源（★人工决策项
+// 「mcp_servers.env 明文迁移」，0.17.4）。env_file 非空 ⇒ 整表以文件为准：
+// DB 只存路径不落凭据明文（ARTEX_PG_DSN_FILE 同款纪律），env 列整个不用——
+// 不做按键合并（两处来源并存时「哪个键赢了」永远说不清）。读不到/不是 JSON
+// 对象 = 明确报错（fail-visible：把「配置了文件但文件坏了」伪装成「没配凭据」
+// 去连，只会把排障引向更深处）。env_file 空 = 既有 env 列行为零变化（旧部署
+// 兼容回落，迁移由运维按 DEPLOY 口径把明文挪进文件）。
+func resolveMCPEnv(m *db.MCPServer) (map[string]string, error) {
+	if m.EnvFile == "" {
+		return jsonStrMap(m.Env), nil
+	}
+	b, err := os.ReadFile(m.EnvFile)
+	if err != nil {
+		return nil, fmt.Errorf("env_file %q 读取失败: %w", m.EnvFile, err)
+	}
+	var fileEnv map[string]string
+	if err := json.Unmarshal(b, &fileEnv); err != nil {
+		return nil, fmt.Errorf("env_file %q 不是合法 JSON 对象（键值均字符串）: %v", m.EnvFile, err)
+	}
+	return fileEnv, nil
+}
+
 // connectMCP dials one MCP server per its transport. Callers must Close the client.
 func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
+	env, err := resolveMCPEnv(m)
+	if err != nil {
+		return nil, err
+	}
 	switch m.Transport {
 	case "stdio":
 		resolved, err := validateStdioCommand(m.Command)
 		if err != nil {
 			return nil, err
 		}
-		return mcp.NewStdioClient(ctx, m.Name, resolved, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+		return mcp.NewStdioClient(ctx, m.Name, resolved, env, jsonStrSlice(m.Args)...)
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
 		}
 		// env map doubles as HTTP headers (e.g. Authorization).
-		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.WithCredProfile(m.ID))
+		return mcphttp.New(ctx, m.Name, m.URL, env, m.Insecure, mcphttp.WithCredProfile(m.ID))
 	case "sse":
 		if m.URL == "" {
 			return nil, fmt.Errorf("sse 传输缺少 URL")
 		}
-		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.WithCredProfile(m.ID))
+		return mcphttp.NewSSE(ctx, m.Name, m.URL, env, m.Insecure, mcphttp.WithCredProfile(m.ID))
 	default:
 		return nil, fmt.Errorf("未知传输方式 %q", m.Transport)
 	}
