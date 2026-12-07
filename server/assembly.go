@@ -79,6 +79,13 @@ func wireToolDenialRecorder(ic *intercept.Interceptor) {
 // —— 给绕过 handler 的直写 DB（测试、种子代码）兜底。MCP 连接跨 run 复用不关闭，
 // 由失效/重建替换时与进程退出统一收。
 func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
+	// AUTO-24（0.17.30）：删除闸装配——ActionGate 装进工具安全管道（Stage-1，
+	// 删除动作宿主拦截+宿主回放一次性核销）。台账走 db 面适配器；任务身份
+	// 解析（TaskOf）随后续卡接线，缺任务上下文的删除请求在台账处 fail-closed
+	//（不静默放行）。幂等：wireAgentAugment 每次装配覆盖安装。
+	if pg != nil {
+		agent.InstallActionGate(agent.ActionGateDeps{Store: agent.DBDeleteApprovalStore{D: pg}})
+	}
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		value, release, err := agent.GetOrBuildAssembly(agentKey,
 			func(v any) bool {

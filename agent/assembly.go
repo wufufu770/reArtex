@@ -105,6 +105,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// 裁决 ⇒ 执行器验凭证」这条链没有旁路。受管与否在**运行期**由 ctx 判定
 	// （internal/sod.ManagedScopeOf），不在装配期 ⇒ 非 worker 路径（planner /
 	// mainagent / chat）不会去索要一把没人铸的凭证。
+	// AUTO-24（0.17.30）：装配期绑定 actionpolicy.ToolMeta（AUTO-22 元数据
+	// 注册表）——闸门语义识别的元数据面与工具装配同源（同一收口，注册即
+	// 覆盖，幂等）。
+	bindActionMetas(out)
 	for i, t := range out {
 		// ⚠️ 凭证表传 nil：执行器因此在【调用时】现读进程级单例，而不是在装配时
 		// 把它快照下来。
