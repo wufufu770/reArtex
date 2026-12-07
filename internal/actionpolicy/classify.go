@@ -1,0 +1,505 @@
+package actionpolicy
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// ClassifyAction 把一次具体调用识别为语义动作类别（AUTO-22 核心入口）。
+//
+// 识别顺序（确定性，无模型参与）：
+//  1. 元数据静态声明 Effect==EffectDelete → 直接 ActionDelete（专用删除
+//     工具与 MCP 都走这条：MCP 不得只看工具名，同理专用工具也不看名字）；
+//  2. 输入载荷命中已知执行形态时按形态解析：Shell（argv 命令链解析）/
+//     SQL（前导关键字）/HTTP（方法+删除 endpoint）；Shell 形态覆盖判定
+//     （任何 shell 文本都按 execute 或 delete 计）；
+//  3. 其余情况回落元数据静态效果映射；Effect 未知/缺失 → ActionExecute
+//     保守兜底（留在执行守卫中处理）。
+//
+// 返回 targets 是尽力提取的目标引用（路径/表名/URL/参数名）；解析失败
+// 不报错——按保守类别兜底。唯一 error：元数据缺工具名（调用方装配错误，
+// fail-closed）。
+func ClassifyAction(meta ToolMeta, input json.RawMessage) (ActionClass, []string, error) {
+	if strings.TrimSpace(meta.Name) == "" {
+		return "", nil, errors.New("actionpolicy: 工具元数据缺名称（装配错误，fail-closed）")
+	}
+	if meta.Effect == EffectDelete {
+		// 专用工具 / MCP 按元数据声明，不看名字也不看输入。
+		return ActionDelete, metaTargets(meta, input), nil
+	}
+
+	var fields map[string]json.RawMessage
+	if len(input) > 0 {
+		if err := json.Unmarshal(input, &fields); err != nil {
+			fields = nil // 模型产出坏 JSON：无形态信号，回落元数据
+		}
+	}
+
+	class := effectToClass(meta.Effect)
+	var targets []string
+
+	if text, ok := textField(fields, shellTextKeys); ok {
+		// Shell 形态覆盖判定：能解析按完整操作识别，不能解析按 execute。
+		cls, ts := classifyShell(text)
+		if cls != "" {
+			class = cls
+			targets = ts
+		}
+		return finalize(class, targets)
+	}
+	if text, ok := textField(fields, sqlTextKeys); ok {
+		if ts, hit := classifySQL(text); hit {
+			return finalize(ActionDelete, ts)
+		}
+		return finalize(class, nil)
+	}
+	if fields != nil {
+		if _, hasURL := fields["url"]; hasURL {
+			if _, hasMethod := fields["method"]; hasMethod {
+				if ts, hit := classifyHTTP(fields); hit {
+					return finalize(ActionDelete, ts)
+				}
+			}
+		}
+	}
+	return finalize(class, targets)
+}
+
+// ClassifyBatch 批量逐项识别（AUTO-22：不允许把含删除步骤的 batch 当作
+// 普通批量执行）。任一项删除 → 整批 ActionDelete；项识别失败透传 error
+// （fail-closed，调用方决定拒绝）；空批按 read（无步骤无动作可闸）。
+func ClassifyBatch(items []BatchItem) (ActionClass, [][]string, error) {
+	all := make([][]string, 0, len(items))
+	worst := ActionRead
+	for _, it := range items {
+		cls, ts, err := ClassifyAction(it.Meta, it.Input)
+		if err != nil {
+			return "", nil, fmt.Errorf("actionpolicy: 批量步骤 %q: %w", it.Meta.Name, err)
+		}
+		all = append(all, ts)
+		if classSeverity(cls) > classSeverity(worst) {
+			worst = cls
+		}
+	}
+	return worst, all, nil
+}
+
+// finalize 统一出口：类别空值兜底为 execute（保守留在执行守卫）。
+func finalize(class ActionClass, targets []string) (ActionClass, []string, error) {
+	if class == "" {
+		class = ActionExec
+	}
+	return class, targets, nil
+}
+
+// effectToClass 静态效果→动作类别；未知/缺失效果按 execute 兜底。
+func effectToClass(e ToolEffect) ActionClass {
+	switch e {
+	case EffectRead:
+		return ActionRead
+	case EffectWrite:
+		return ActionWrite
+	case EffectExecute:
+		return ActionExec
+	case EffectDelete:
+		return ActionDelete
+	default:
+		return ActionExec
+	}
+}
+
+// classSeverity 类别严重度序：read < write < execute < delete。
+func classSeverity(c ActionClass) int {
+	switch c {
+	case ActionDelete:
+		return 4
+	case ActionExec:
+		return 3
+	case ActionWrite:
+		return 2
+	case ActionRead:
+		return 1
+	default:
+		return 3 // 未知类别按 execute 级保守
+	}
+}
+
+// metaTargets 元数据删除工具的目标提取：输入里的常见目标字段，取不到则
+// 以工具名本身为目标引用（审批面仍精确到工具）。
+func metaTargets(meta ToolMeta, input json.RawMessage) []string {
+	var fields map[string]json.RawMessage
+	if len(input) == 0 || json.Unmarshal(input, &fields) != nil {
+		return []string{meta.Name}
+	}
+	if ts, ok := targetFields(fields); ok {
+		return ts
+	}
+	return []string{meta.Name}
+}
+
+// targetFields 从输入对象提取常见目标字段值（字符串型）。
+func targetFields(fields map[string]json.RawMessage) ([]string, bool) {
+	var out []string
+	for _, key := range []string{"path", "file_path", "target", "resource", "name", "id", "url"} {
+		raw, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// textField 取第一个非空文本字段（按 keys 优先序）。
+func textField(fields map[string]json.RawMessage, keys []string) (string, bool) {
+	for _, key := range keys {
+		raw, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+// shellTextKeys 是 shell 执行形态的输入字段（norma Bash 工具用 command）。
+var shellTextKeys = []string{"command", "cmd", "script", "shell", "bash"}
+
+// sqlTextKeys 是 SQL 执行形态的输入字段。
+var sqlTextKeys = []string{"query", "sql", "statement"}
+
+// ---------- Shell：argv 命令链解析（不是 strings.Contains 一把抓） ----------
+
+// shellDeleteCommands 是无参形态即删除的命令（argv[0] 命中即删除）。
+var shellDeleteCommands = map[string]bool{
+	"rm":     true,
+	"rmdir":  true,
+	"unlink": true,
+	"shred":  true,
+}
+
+// classifyShell 解析命令链：按 ; && || | 换行 切分（引号感知），逐段取
+// argv 判定。任一段删除 → 整条 delete（targets=删除段参数）；全部段可
+// 执行但不删除 → execute（留在执行守卫）；引号不闭合=不能解析 → execute
+// （卡面：不能解析的 shell 形态按 EffectExecute 留在执行守卫中处理）。
+// 返回 class=="" 表示文本不是可判定的 shell 形态（由调用方回落元数据）。
+func classifyShell(text string) (ActionClass, []string) {
+	if strings.TrimSpace(text) == "" {
+		return "", nil
+	}
+	segments, ok := splitShellChain(text)
+	if !ok {
+		return ActionExec, nil // 不能解析：留在执行守卫
+	}
+	var targets []string
+	deleted := false
+	for _, seg := range segments {
+		argv := tokenizeArgv(seg)
+		if len(argv) == 0 {
+			continue
+		}
+		if ts, del := classifyArgv(argv); del {
+			deleted = true
+			targets = append(targets, ts...)
+		}
+	}
+	if deleted {
+		return ActionDelete, targets
+	}
+	return ActionExec, nil
+}
+
+// classifyArgv 判定单段 argv 是否删除语义，并尽力提取目标。
+func classifyArgv(argv []string) ([]string, bool) {
+	if len(argv) == 0 {
+		return nil, false
+	}
+	head := argv[0]
+	if shellDeleteCommands[head] {
+		return argvTargets(argv[1:]), true
+	}
+	switch head {
+	case "git":
+		// git branch -D/-d <name...>
+		if len(argv) >= 3 && argv[1] == "branch" {
+			for i, t := range argv[2:] {
+				if strings.HasPrefix(t, "-") && strings.ContainsAny(t[1:], "dD") {
+					// -D / -d / 组合短旗标；旗标之后的非旗标参数是分支名。
+					return argvTargets(argv[3+i:]), true
+				}
+			}
+		}
+	case "kubectl":
+		if len(argv) >= 2 && argv[1] == "delete" {
+			return argvTargets(argv[2:]), true
+		}
+	case "terraform":
+		if len(argv) >= 2 && argv[1] == "destroy" {
+			return argvTargets(argv[2:]), true
+		}
+	case "helm":
+		if len(argv) >= 2 && (argv[1] == "uninstall" || argv[1] == "delete") {
+			return argvTargets(argv[2:]), true
+		}
+	case "docker":
+		if len(argv) >= 2 && (argv[1] == "rm" || argv[1] == "rmi") {
+			return argvTargets(argv[2:]), true
+		}
+	}
+	return nil, false
+}
+
+// argvTargets 提取目标参数：跳过旗标（-x / --xx），"--" 之后的全部算目标
+// （rm -- -f 这类以连字符开头的文件名）。
+func argvTargets(args []string) []string {
+	var out []string
+	past := false
+	for _, a := range args {
+		if !past {
+			if a == "--" {
+				past = true
+				continue
+			}
+			if strings.HasPrefix(a, "-") && a != "-" {
+				continue
+			}
+		}
+		if strings.TrimSpace(a) != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// splitShellChain 按 ; && || | 换行 切分命令链；引号内的分隔符不算。
+// 引号不闭合 → ok=false（不能解析）。
+func splitShellChain(s string) ([]string, bool) {
+	var segments []string
+	var cur strings.Builder
+	sq, dq := false, false // 单引号 / 双引号状态
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch {
+		case r == '\'' && !dq:
+			sq = !sq
+			cur.WriteRune(r)
+		case r == '"' && !sq:
+			dq = !dq
+			cur.WriteRune(r)
+		case r == '\\' && i+1 < len(runes) && dq:
+			// 双引号内的转义：原样保留两个字符。
+			cur.WriteRune(r)
+			i++
+			cur.WriteRune(runes[i])
+		case !sq && !dq && r == ';':
+			segments = append(segments, cur.String())
+			cur.Reset()
+		case !sq && !dq && r == '|':
+			// | 或 ||（下一个也是 | 时吞掉第二个）。
+			if i+1 < len(runes) && runes[i+1] == '|' {
+				i++
+			}
+			segments = append(segments, cur.String())
+			cur.Reset()
+		case !sq && !dq && r == '&':
+			// && 或单独 &（后台执行，也算分隔）。
+			if i+1 < len(runes) && runes[i+1] == '&' {
+				i++
+			}
+			segments = append(segments, cur.String())
+			cur.Reset()
+		case !sq && !dq && (r == '\n' || r == '\r'):
+			segments = append(segments, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if sq || dq {
+		return nil, false
+	}
+	segments = append(segments, cur.String())
+	return segments, true
+}
+
+// tokenizeArgv 把一段命令切成 argv（引号感知：引号内空白不切分；引号
+// 本身不进入 token）。返回 nil 表示引号不闭合（不能解析）。
+func tokenizeArgv(seg string) []string {
+	var out []string
+	var cur strings.Builder
+	started := false
+	sq, dq := false, false
+	runes := []rune(seg)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch {
+		case r == '\'' && !dq:
+			sq = !sq
+			started = true
+		case r == '"' && !sq:
+			dq = !dq
+			started = true
+		case r == '\\' && i+1 < len(runes) && !sq:
+			cur.WriteRune(runes[i+1])
+			i++
+			started = true
+		case !sq && !dq && isSpaceRune(r):
+			if started {
+				out = append(out, cur.String())
+				cur.Reset()
+				started = false
+			}
+		default:
+			cur.WriteRune(r)
+			started = true
+		}
+	}
+	if sq || dq {
+		return nil
+	}
+	if started {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func isSpaceRune(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\v' || r == '\f'
+}
+
+// ---------- SQL：前导关键字（剥注释/空白后取首词） ----------
+
+// sqlDeleteKeywords 是前导关键字即删除/销毁的 SQL 语句。
+var sqlDeleteKeywords = []string{"DELETE", "TRUNCATE", "DROP"}
+
+// classifySQL 剥掉前导注释与空白后按首词识别 DELETE/TRUNCATE/DROP，
+// 并尽力提取表/对象名。hit=false 表示非删除语句（调用方回落元数据）。
+func classifySQL(text string) ([]string, bool) {
+	stmt := stripSQLLeading(text)
+	if stmt == "" {
+		return nil, false
+	}
+	upper := strings.ToUpper(stmt)
+	for _, kw := range sqlDeleteKeywords {
+		if !strings.HasPrefix(upper, kw) {
+			continue
+		}
+		rest := strings.TrimSpace(stmt[len(kw):])
+		if rest == "" {
+			return nil, true // DELETE（无 FROM 的形态罕见，仍按删除）
+		}
+		return sqlTargets(rest), true
+	}
+	return nil, false
+}
+
+// stripSQLLeading 剥掉语句前导空白与 -- / /* */ 注释，返回实语句起点。
+func stripSQLLeading(text string) string {
+	s := strings.TrimSpace(text)
+	for {
+		switch {
+		case strings.HasPrefix(s, "--"):
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				s = strings.TrimSpace(s[idx+1:])
+				continue
+			}
+			return ""
+		case strings.HasPrefix(s, "/*"):
+			if idx := strings.Index(s, "*/"); idx >= 0 {
+				s = strings.TrimSpace(s[idx+2:])
+				continue
+			}
+			return ""
+		default:
+			return s
+		}
+	}
+}
+
+// sqlTargets 尽力提取 SQL 目标：跳过 TABLE/INDEX/DATABASE 等 DDL 关键字
+// 与 FROM，取首个标识符；DELETE FROM users 取 users。
+func sqlTargets(rest string) []string {
+	fields := strings.Fields(rest)
+	skip := map[string]bool{
+		"FROM": true, "TABLE": true, "INDEX": true, "DATABASE": true,
+		"SCHEMA": true, "VIEW": true, "ONLY": true, "IF": true, "EXISTS": true,
+	}
+	for _, f := range fields {
+		fu := strings.ToUpper(strings.Trim(f, "\"'`;(),"))
+		if skip[fu] {
+			continue
+		}
+		name := strings.Trim(f, "\"'`;(),")
+		if name != "" && !strings.HasPrefix(name, "-") {
+			return []string{name}
+		}
+	}
+	return nil
+}
+
+// ---------- HTTP：方法 + 语义等价删除 endpoint ----------
+
+// httpDeletePathMarkers 是 URL 路径/查询上语义等价删除的标记（结构性
+// 匹配：路径段或查询键等于标记，不是全文 strings.Contains）。
+var httpDeletePathMarkers = []string{"delete", "force_delete", "destroy", "purge"}
+
+// classifyHTTP 识别 DELETE 方法与语义等价删除 endpoint。hit=false 表示
+// 非删除（调用方回落元数据）。
+func classifyHTTP(fields map[string]json.RawMessage) ([]string, bool) {
+	var method, url string
+	if raw, ok := fields["method"]; ok {
+		_ = json.Unmarshal(raw, &method)
+	}
+	if raw, ok := fields["url"]; ok {
+		_ = json.Unmarshal(raw, &url)
+	}
+	if strings.EqualFold(strings.TrimSpace(method), "DELETE") {
+		return []string{url}, true
+	}
+	// 语义等价 endpoint：路径段或查询键精确等于删除标记（POST /users/delete）。
+	lower := strings.ToLower(url)
+	if lower == "" {
+		return nil, false
+	}
+	path := lower
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		query := path[idx+1:]
+		path = path[:idx]
+		for _, kv := range strings.FieldsFunc(query, func(r rune) bool { return r == '&' || r == ';' }) {
+			for _, p := range httpDeletePathMarkersMatch() {
+				if strings.HasPrefix(kv, p) {
+					return []string{url}, true
+				}
+			}
+		}
+	}
+	for _, seg := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' }) {
+		for _, m := range httpDeletePathMarkers {
+			if seg == m {
+				return []string{url}, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// httpDeletePathMarkersMatch 返回查询键前缀匹配用的 "delete=" 形态标记。
+func httpDeletePathMarkersMatch() []string {
+	out := make([]string, 0, len(httpDeletePathMarkers))
+	for _, m := range httpDeletePathMarkers {
+		out = append(out, m+"=")
+	}
+	return out
+}
