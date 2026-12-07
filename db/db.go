@@ -506,6 +506,12 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureAutoExecutionSchema(); err != nil {
 			return fmt.Errorf("apply auto execution schema: %w", err)
 		}
+		// CRSI-05（0.17.54）：SIM 主账本五表（evolution_runs/problems/attempts/
+		// eval_trials/lineage）。同款理由：库里没表这件事要在启动期暴露，而不
+		// 是等演化面在运行期报「关系不存在」。幂等 DDL，见 db/schema_evolution.sql。
+		if err := schemaDB.EnsureEvolutionSchema(); err != nil {
+			return fmt.Errorf("apply evolution schema: %w", err)
+		}
 		// AUTO-25（0.17.29）：delete_approvals 删除审批台账（ActionGate 删除
 		// 闸的存储面）。同款理由：库里没表这件事要在启动期暴露，而不是等删除
 		// 闸在运行期报「关系不存在」。幂等 DDL，见 db/schema_delete_approvals.sql。
