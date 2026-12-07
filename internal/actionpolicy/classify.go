@@ -189,6 +189,31 @@ var shellDeleteCommands = map[string]bool{
 	"shred":  true,
 }
 
+// shellWrapperCommands 是可跳过的包装/提权命令前缀（其后才是真命令）。
+// 保守集合：只收「其后紧跟命令、自身不携带会吞掉命令名的必选参数」的
+// 词（nice/timeout 这类带参包装不收，避免吞错）。
+var shellWrapperCommands = map[string]bool{
+	"sudo":    true,
+	"env":     true,
+	"command": true,
+	"nohup":   true,
+	"time":    true,
+}
+
+// isEnvAssignment 报告 tok 是否 VAR=value 赋值前缀。只会在「命令前」的
+// 位置被问到这里——shell 语法上该位置只能是赋值，= 出现即认。
+func isEnvAssignment(tok string) bool {
+	return strings.IndexByte(tok, '=') > 0
+}
+
+// cmdBase 取路径基名（shell 文本一律 POSIX 路径，/ 分隔）。
+func cmdBase(p string) string {
+	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
+}
+
 // classifyShell 解析命令链：按 ; && || | 换行 切分（引号感知），逐段取
 // argv 判定。任一段删除 → 整条 delete（targets=删除段参数）；全部段可
 // 执行但不删除 → execute（留在执行守卫）；引号不闭合=不能解析 → execute
@@ -221,11 +246,23 @@ func classifyShell(text string) (ActionClass, []string) {
 }
 
 // classifyArgv 判定单段 argv 是否删除语义，并尽力提取目标。
+// Phase-0 旁路收口（AUTO-39，0.17.44）：先剥 env 赋值前缀与已知包装/提权
+// 命令（FOO=1 rm x / sudo rm x / env FOO=1 /bin/rm x / nohup rm x…），头
+// 命令按基名归一（/bin/rm ≡ rm）——路径与前缀不改变删除语义；多判只会
+// 多等一次审批（fail-closed 方向），漏判才是删除直执行 bypass。
 func classifyArgv(argv []string) ([]string, bool) {
 	if len(argv) == 0 {
 		return nil, false
 	}
-	head := argv[0]
+	i := 0
+	for i < len(argv) && (isEnvAssignment(argv[i]) || shellWrapperCommands[argv[i]]) {
+		i++
+	}
+	if i >= len(argv) {
+		return nil, false
+	}
+	argv = argv[i:] // 剥前缀后沿用既有偏移约定（命令在 argv[0]）
+	head := cmdBase(argv[0])
 	if shellDeleteCommands[head] {
 		return argvTargets(argv[1:]), true
 	}
