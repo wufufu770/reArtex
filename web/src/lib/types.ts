@@ -48,6 +48,14 @@ export interface Task {
   difficulty_reason?: string;
   suggested_difficulty?: string; // 按目标文本算出的建议，不自动落库
   suggested_difficulty_reason?: string;
+  // AUTO 执行档位（AUTO-06/07 API 面）。显式给值=用户锁定（manual），省略=AUTO 等判定。
+  difficulty_mode?: string; // 难度判定面 manual=用户锁定 / auto=等判定
+  execution_depth?: string; // 执行深度 quick/standard/deep/comprehensive（AUTO-02 规格）
+  execution_depth_mode?: string; // 深度判定面 manual=用户锁定 / auto=等判定
+  execution_topology?: string; // 执行拓扑 auto/single/delegated；auto=交回解析
+  resolved_topology?: string; // 解析后的实际拓扑 single/delegated（当前生效值）
+  auto_confidence?: number; // 最近一次 AUTO 判定置信度 [0,1]；规则=0.5 回退=0
+  auto_fallback?: boolean; // true=判定不可用，走了确定性回退（medium+standard+single）
   grade?: string; // S/A/B/C；空=未评级
   grade_summary?: string;
   grade_score?: number | null;

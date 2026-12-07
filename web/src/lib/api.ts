@@ -516,6 +516,8 @@ export const api = {
     mode?: string;
     taskExecutionMode?: string; // 资源模式覆盖；空=跟随难度。不是上面的 mode
     engagementProfile?: string; // 任务授权面（0.15.26）：默认 authorized_active
+    executionDepth?: string; // AUTO 执行深度（AUTO-06）；空=省略=AUTO 判定，给值=用户锁定
+    executionTopology?: string; // AUTO 执行拓扑；空=省略=AUTO 解析，给值=用户锁定
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -534,6 +536,10 @@ export const api = {
       mode: input.mode ?? "",
       task_execution_mode: input.taskExecutionMode ?? "",
       engagement_profile: input.engagementProfile ?? "", // 省略=authorized_active
+      // AUTO 档位（AUTO-06 契约）：省略字段=交 AUTO 判定；空串不发，
+      // 发 "" 会被后端按非法值 400，绝不能把「交判定」写显式值。
+      ...(input.executionDepth ? { execution_depth: input.executionDepth } : {}),
+      ...(input.executionTopology ? { execution_topology: input.executionTopology } : {}),
     }),
   patchTaskExecutionMode: (id: string, mode: string) => patch<Task>(`/tasks/${id}`, { task_execution_mode: mode }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),

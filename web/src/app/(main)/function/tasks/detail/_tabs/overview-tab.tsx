@@ -657,10 +657,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardTitle className="text-base">难度与评级</CardTitle>
           <CardDescription>已存难度用来筛选。系统建议按目标文本计算，不会自动改掉已存难度。</CardDescription>
         </CardHeader>
-        <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <div className="flex flex-col gap-1.5">
             <div className="font-medium text-muted-foreground text-xs">难度</div>
             <DifficultyBadge d={task?.task_difficulty} title={task?.difficulty_reason} />
+            {/* AUTO 判定面（AUTO-07）：manual=用户锁定（不被自动改写），auto=等判定。 */}
+            {task?.difficulty_mode ? (
+              <p className="text-muted-foreground text-xs">
+                判定面：{task.difficulty_mode === "manual" ? "手动锁定" : "AUTO 判定"}
+                {task.auto_fallback ? "（规则回退）" : ""}
+              </p>
+            ) : null}
             {task?.difficulty_reason?.trim() ? (
               <p className="break-words text-muted-foreground text-xs">{task.difficulty_reason.trim()}</p>
             ) : null}
@@ -669,6 +676,27 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 系统建议：{task.suggested_difficulty}
                 {task.suggested_difficulty_reason?.trim() ? `（${task.suggested_difficulty_reason.trim()}）` : ""}
                 {suggestionDiffers ? "" : "，与已存难度一致"}
+              </p>
+            ) : null}
+          </div>
+          {/* 执行深度与拓扑（AUTO-07）：创建后当前版本只读展示；深度/拓扑显式锁定
+              在创建表单「AUTO 执行档位」里做，详情改档入口随 AUTO-26。 */}
+          <div className="flex flex-col gap-1.5">
+            <div className="font-medium text-muted-foreground text-xs">执行深度与拓扑</div>
+            <p className="break-words text-sm">
+              深度：{task?.execution_depth ? task.execution_depth : "—"}
+              {task?.execution_depth_mode === "manual" ? "（手动锁定）" : ""}
+            </p>
+            <p className="break-words text-sm">
+              拓扑：{task?.execution_topology ? task.execution_topology : "—"}
+              {task?.resolved_topology && task.resolved_topology !== task.execution_topology
+                ? `（生效：${task.resolved_topology}）`
+                : ""}
+            </p>
+            {typeof task?.auto_confidence === "number" ? (
+              <p className="text-muted-foreground text-xs">
+                判定置信：{task.auto_confidence.toFixed(2)}
+                {task?.auto_fallback ? " · 规则回退" : ""}
               </p>
             ) : null}
           </div>

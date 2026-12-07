@@ -3314,6 +3314,9 @@ function CreateTaskSheet({
   const [execMode, setExecMode] = React.useState("auto"); // 执行档位模式;auto=后端按任务书判定
   const [resourceMode, setResourceMode] = React.useState(""); // 资源模式覆盖;空=跟随难度。不是执行档 mode
   const [engagementProfile, setEngagementProfile] = React.useState("authorized_active"); // 任务授权面(0.15.26);默认=现状行为
+  const [autoDepth, setAutoDepth] = React.useState(""); // AUTO 执行深度(AUTO-07);空=省略=AUTO 判定,给值=用户锁定(manual)
+  const [autoTopology, setAutoTopology] = React.useState(""); // AUTO 执行拓扑;空=省略=AUTO 解析,给值=用户锁定
+  const [autoAdvancedOpen, setAutoAdvancedOpen] = React.useState(false); // AUTO 高级设置折叠块;默认收起=全交判定
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
@@ -3397,6 +3400,8 @@ function CreateTaskSheet({
         mode: execMode,
         taskExecutionMode: resourceMode,
         engagementProfile: engagementProfile === "authorized_active" ? undefined : engagementProfile,
+        executionDepth: autoDepth, // 空串由 api 层省略字段=AUTO 判定;给值=锁定
+        executionTopology: autoTopology,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3416,6 +3421,9 @@ function CreateTaskSheet({
       setExecDifficulty("auto");
       setExecMode("auto");
       setResourceMode("");
+      setAutoDepth("");
+      setAutoTopology("");
+      setAutoAdvancedOpen(false);
       setCoverageEnabled(true);
       setInterceptRules([]);
       setUploadCount(0);
@@ -3645,6 +3653,57 @@ function CreateTaskSheet({
                   <p className="text-muted-foreground text-xs">
                     与上面的「执行模式」不同。跟随难度时不写死档位；指定后作为资源模式覆盖。
                   </p>
+                </div>
+                {/* AUTO 执行档位（AUTO-07）：执行深度与拓扑，默认收起=全交 AUTO 判定
+                    （请求省略字段）。显式选定=创建即用户锁定（manual），不会被自动
+                    判定改写；与上面的执行档位（0.15.17）不是一个概念。 */}
+                <div className="rounded-md border p-3">
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between text-left"
+                    onClick={() => setAutoAdvancedOpen((v) => !v)}
+                  >
+                    <span className="font-medium text-sm">AUTO 执行档位（执行深度与拓扑）</span>
+                    <span className="text-muted-foreground text-xs">{autoAdvancedOpen ? "收起" : "展开"}</span>
+                  </button>
+                  {autoAdvancedOpen && (
+                    <div className="mt-3 grid gap-3">
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="grid gap-2">
+                          <Label htmlFor="auto-depth">执行深度</Label>
+                          <select
+                            id="auto-depth"
+                            className="h-8 rounded-md border bg-background px-2 text-sm"
+                            value={autoDepth}
+                            onChange={(e) => setAutoDepth(e.target.value)}
+                          >
+                            <option value="">AUTO（按任务书判定）</option>
+                            <option value="quick">quick（快速：关键面为主）</option>
+                            <option value="standard">standard（标准：关键面+高风险）</option>
+                            <option value="deep">deep（深入：重要面+证据链）</option>
+                            <option value="comprehensive">comprehensive（全面：范围内最大化覆盖）</option>
+                          </select>
+                        </div>
+                        <div className="grid gap-2">
+                          <Label htmlFor="auto-topology">执行拓扑</Label>
+                          <select
+                            id="auto-topology"
+                            className="h-8 rounded-md border bg-background px-2 text-sm"
+                            value={autoTopology}
+                            onChange={(e) => setAutoTopology(e.target.value)}
+                          >
+                            <option value="">AUTO（按并行/串行信号解析）</option>
+                            <option value="single">single（单智能体）</option>
+                            <option value="delegated">delegated（多智能体分工）</option>
+                          </select>
+                        </div>
+                      </div>
+                      <p className="text-muted-foreground text-xs">
+                        默认都交 AUTO 判定；显式选定即用户锁定（manual），自动调整不会改写锁定值。 comprehensive
+                        不承诺绝对无遗漏，只在授权范围与预算内最大化覆盖并报告缺口。
+                      </p>
+                    </div>
+                  )}
                 </div>
                 {/* 任务授权面（0.15.26）：声明本任务允许自动进行的动作边界；
                     创建后可在任务总览「执行档位」卡中途切换。 */}
