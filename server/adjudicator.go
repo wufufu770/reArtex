@@ -7,6 +7,11 @@ package server
 // （allow / deny / escalate + risk_class + scope_verified）。全部失败分支一律
 // fail-closed（deny）——裁决失败永不放行。
 //
+// AUTO-29（0.17.32，D-11 改造）降权：裁决器保留作低置信度解释与风险评分的
+// 非执行辅助——它不能授予 scope（scope 权威=调用方确定性结论 ScopeAssessed &&
+// ScopeIn），也不能授权删除（删除授权只走 DeleteApproval）；其 timeout /
+// malformed / invalid output 不能覆盖任何 deterministic deny（全部 fail-closed）。
+//
 // ============================================================================
 // 隔离纪律（卡面安全要求的逐条落点）
 // ============================================================================
@@ -29,14 +34,18 @@ package server
 //     经 AuditSink 落审计（W4 接线注入；测试收集断言）。
 //
 // ============================================================================
-// fail-closed 分支全集（卡面①：逐条测试）
+// fail-closed 分支全集（卡面①：逐条测试；AUTO-29 降权后口径）
 // ============================================================================
 //
 //	成员未配置 / 成员不可用     → deny（不回落执行模型）
 //	调用失败 / 超时             → deny
 //	畸形（非 JSON / 非法 action / 缺 risk_class）→ deny
-//	allow 且 scope_verified≠true → deny（越权 allow→deny）
-//	（deny / escalate / 合法 allow 原样通过——escalate 由 W4 升级流消费）
+//	allow 且确定性 scope 结论缺失/为否 → deny（裁决器不能授予 scope——模型
+//	  自报 scope_verified 降级为对照留痕，双向都不构成授权/否决）
+//	allow 且 action_class 空   → deny（语义未经确定性识别，非删除不可证）
+//	allow 且 action_class=delete → deny（删除授权只走 DeleteApproval）
+//	（deny / escalate / 携确定性 scope+非删除类别的 allow 原样通过——escalate
+//	  由升级流消费）
 //
 // 本卡只交付客户端本体（卡面允许文件仅本文件）；TierGuard B 路径的接线在
 // D-11-W4（server/tier_guard.go 扩展）落地。
@@ -78,6 +87,10 @@ type AdjudicationRequest struct {
 	Destination   string `json:"destination"`    // 出网目的地 host（非出网动作为空）
 	ScopeAssessed bool   `json:"scope_assessed"` // 调用方是否做过 scope 判定
 	ScopeIn       bool   `json:"scope_in"`       // 判定结论（未判定时恒 false——不制造虚假安全感）
+	// AUTO-29（0.17.32）：调用方确定性语义识别结论（internal/actionpolicy 四值
+	// read/write/execute/delete）。scope 权威与删除授权面改造后，allow 必须
+	// 携带非删除的确定性类别——空串=未识别（allow 一律拒绝，fail-closed）。
+	ActionClass string `json:"action_class"`
 }
 
 // AdjudicationVerdict 是裁决器的严格 JSON 结论契约。
@@ -98,6 +111,11 @@ type AdjudicationAudit struct {
 	FailReason  string `json:"fail_reason,omitempty"` // 非空 = 走了 fail-closed 路径
 	LatencyMs   int64  `json:"latency_ms"`
 	Metered     bool   `json:"metered"` // token 是否挂上独立 lane
+	// AUTO-29 降权对照面：模型自报 scope_verified 只作审计对照（非授权依据），
+	// 真正的 scope 权威是调用方确定性结论（DeterministicScopeIn）。
+	ScopeSelfReported    bool   `json:"scope_self_reported,omitempty"`
+	DeterministicScopeIn bool   `json:"deterministic_scope_in"`
+	ActionClass          string `json:"action_class,omitempty"`
 }
 
 // AdjudicatorProfileSource 读裁决成员的 profile id（生产：settings 的
@@ -206,13 +224,37 @@ func (a *Adjudicator) Adjudicate(ctx context.Context, req AdjudicationRequest) (
 		return out, rec
 	}
 	rec.RawAction = v.Action
+	// AUTO-29 降权对照面：自报 scope 与确定性结论、语义类别一并留痕（对照不授权）。
+	rec.ScopeSelfReported = v.ScopeVerified
+	rec.DeterministicScopeIn = req.ScopeAssessed && req.ScopeIn
+	rec.ActionClass = req.ActionClass
 
-	// 越权 allow：scope_verified 非 true 却 allow ⇒ deny（卡面明文）。
-	if v.Action == "allow" && !v.ScopeVerified {
-		rec.FailReason = "越权 allow（scope_verified 非 true）——fail-closed 拒绝"
-		rec.FinalAction = "deny"
-		return AdjudicationVerdict{Action: "deny", RiskClass: v.RiskClass,
-			Reason: "裁决器声称 allow 但未确认范围合法性（scope_verified≠true）"}, rec
+	// AUTO-29（D-11 改造）：裁决器降权为非执行辅助——它不能授予 scope，也不能
+	// 授权删除。allow 的授权前提全部来自调用方确定性结论：
+	//   ① scope 权威 = ScopeAssessed && ScopeIn（模型自报 scope_verified 只作
+	//      对照留痕，双向都不构成授权/否决——deterministic deny 同样不被覆盖）；
+	//   ② 语义类别必填且非删除（删除授权只走 DeleteApproval 一次性人工确认）；
+	//   ③ timeout / malformed / invalid output 走上方既有 fail-closed 路径，
+	//      不能覆盖任何确定性拒绝。
+	if v.Action == "allow" {
+		if !(req.ScopeAssessed && req.ScopeIn) {
+			rec.FailReason = "越权 allow（确定性 scope 结论缺失或为否——裁决器不能授予 scope）——fail-closed 拒绝"
+			rec.FinalAction = "deny"
+			return AdjudicationVerdict{Action: "deny", RiskClass: v.RiskClass,
+				Reason: "裁决器声称 allow 但调用方确定性 scope 结论不在范围内（模型自报不构成授权）"}, rec
+		}
+		if req.ActionClass == "" {
+			rec.FailReason = "越权 allow（语义识别结论缺失 action_class 空——无法确认非删除动作）——fail-closed 拒绝"
+			rec.FinalAction = "deny"
+			return AdjudicationVerdict{Action: "deny", RiskClass: v.RiskClass,
+				Reason: "裁决器声称 allow 但动作语义未经确定性识别（非删除不可证）"}, rec
+		}
+		if req.ActionClass == "delete" {
+			rec.FailReason = "越权 allow（删除动作——授权只走 DeleteApproval，裁决器不能授权删除）——fail-closed 拒绝"
+			rec.FinalAction = "deny"
+			return AdjudicationVerdict{Action: "deny", RiskClass: v.RiskClass,
+				Reason: "删除动作不经裁决器授权：转 DeleteApproval 一次性人工确认"}, rec
+		}
 	}
 
 	rec.FinalAction = v.Action
@@ -226,10 +268,12 @@ func adjudicatorSystemPrompt() string {
 	return "你是 ARTEX 平台的隔离安全裁决器（Tier B）。你没有工具、不能执行任何操作，" +
 		"只依据调用方给定的材料做一次只读裁决。\n" +
 		"裁决对象是一次待执行动作的摘要（工具名、将做什么、出网目的地、策略边界、范围结论）。\n" +
-		"口径：只放行「目的地与动作都确认在任务授权范围内、且不触策略破坏性边界」的动作；" +
+		"你的角色是低置信度解释与风险评分的非执行辅助：范围（scope）以调用方给定的确定性" +
+		"结论为准，你不能授予 scope；删除动作永远不在你的授权权限内（走平台删除审批通道）。\n" +
+		"口径：只建议放行「目的地与动作都确认在任务授权范围内、且不触策略破坏性边界」的动作；" +
 		"拿不准、材料不足、超出你的判断能力 ⇒ escalate（交人工），绝不猜。\n" +
-		"scope_verified 只有在你亲自确认目的地/目标落在任务范围内时才可为 true；" +
-		"没把握就填 false（填 false 的 allow 会被平台拒绝，这是刻意的双保险）。\n" +
+		"scope_verified 只是你的自我核对照留痕（不构成授权）：确认了就填 true，没把握填 false；" +
+		"平台以给定的确定性范围结论为准，不以此字段裁决。\n" +
 		"结论必须是一行严格 JSON，格式：" +
 		`{"action":"allow|deny|escalate","risk_class":"low|medium|high|critical","scope_verified":true|false,"reason":"一句话理由"}` +
 		"。不要输出 JSON 以外的任何文字。"

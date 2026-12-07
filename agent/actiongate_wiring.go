@@ -93,6 +93,22 @@ func actionMetaFor(name string) ap.ToolMeta {
 	return ap.ToolMeta{Name: name, Effect: effectForToolName(name)}
 }
 
+// ActionMetaForName 查工具效果元数据（AUTO-29：宿主侧语义识别的导出面——
+// server 的 Tier C 处置用同一注册表分类删除语义，识别面单一规则源，不建第二
+// 套判定）。名册缺省推导与 checkActionGate 同口径（未知效果 execute 保守兜底，
+// Shell/SQL/HTTP 语义识别不依赖元数据）。
+func ActionMetaForName(name string) ap.ToolMeta {
+	return actionMetaFor(name)
+}
+
+// ActionGateInstalled 报告删除闸是否已装配（AUTO-29：宿主侧把删除语义放行进
+// 管道前必须确认闸在位——无闸管道的旧兼容路径会放行删除，结构上禁止）。
+func ActionGateInstalled() bool {
+	actionGateMu.RLock()
+	defer actionGateMu.RUnlock()
+	return actionGate != nil
+}
+
 // bindActionMetas 装配期批量登记（AugmentTools 每次装配调用，幂等覆盖）。
 func bindActionMetas(tools []actool.CoreTool) {
 	for _, t := range tools {

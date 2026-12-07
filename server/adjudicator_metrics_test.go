@@ -194,6 +194,7 @@ func TestAdjudicatorClientLaneMetering(t *testing.T) {
 
 	v, rec := adj.Adjudicate(context.Background(), AdjudicationRequest{
 		TaskID: "k07", ToolKey: "nuclei_scan", ActionSummary: "k07 测试裁决",
+		ScopeAssessed: true, ScopeIn: true, ActionClass: "execute", // AUTO-29 授权前提（计量语义无关，但 allow 需确定性前提在位）
 	})
 	if v.Action != "allow" || !v.ScopeVerified {
 		t.Fatalf("裁决结论错: %+v（fail_reason=%q）", v, rec.FailReason)

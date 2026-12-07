@@ -16,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	ap "github.com/Autumn-27/artex/internal/actionpolicy"
 )
 
 // tierCTestRec 构造一次 Tier C 分流的留痕记录（Decide 的 C 分支产物形态）。
@@ -246,5 +248,105 @@ func TestTierCDoubleRespondSingleEffect(t *testing.T) {
 	}
 	if err := e.RespondTierCEscalation(ex.ID, true, ""); err == nil {
 		t.Fatal("空 responder 必须报错（响应必须留人）")
+	}
+}
+
+// ============================================================================
+// AUTO-29（0.17.32）：Tier C 语义处置——不再为高 Tier 一律创建人工审批
+// ============================================================================
+
+// tierCDispRec 构造一次 C 分流的底稿留痕（处置面在此基础上定稿）。
+func tierCDispRec(category string) TierGuardAudit {
+	return TierGuardAudit{TS: time.Now().Unix(), ToolKey: "Bash",
+		VerdictTier: "3", Category: category, Tier: "C", Decision: "deny",
+		Reason: "Tier C 需人工升级裁决，动作按 fail-closed 拒绝（底稿）"}
+}
+
+// TestTierCDispositionRouting 钉住三路分流（卡面 8.2 D-11 改造）：
+// ① 越 scope / 未授权目标直接拒绝（不立案不暂停不产生人工放行入口），且 scope
+//
+//	优先于删除路由（越 scope 的删除同样直拒——审批只在有效 scope 内有意义）；
+//
+// ② 删除语义放行进管道（blocked=false + passthrough 留痕），由 ActionGate 转
+//
+//	DeleteApproval——含 adjudication 类别（无法安全判定 ≠ 不能识别删除）与
+//	元数据声明的专用删除工具；闸未装配时 fail-closed 拒绝；
+//
+// ③ 其余（unlisted 等）保留既有升级流（立案+暂停）。
+func TestTierCDispositionRouting(t *testing.T) {
+	f := newExceptionCenterFixture(t, "C处置分流", "AUTO-29 三路处置")
+	e := f.server.engine
+	t.Cleanup(agent.ResetActionGateForTest)
+
+	// ── ① 越 scope：直接拒绝，无立案、无暂停 ─────────────────────────────────
+	blocked, msg, rec := e.tierCDisposition(f.task, "report_finding", []byte(`{"summary":"x","asset_id":5}`), tierCDispRec("out_of_scope"))
+	if !blocked || !strings.Contains(msg, "直接拒绝") || !strings.Contains(msg, "不产生人工放行入口") {
+		t.Fatalf("越 scope 应直接拒绝且不弹人工放行卡片: blocked=%v msg=%q", blocked, msg)
+	}
+	if rec.Decision != "deny" {
+		t.Fatalf("越 scope 处置留痕应保持 deny，实际 %+v", rec)
+	}
+	// scope_expansion 同路。
+	if blocked2, msg2, _ := e.tierCDisposition(f.task, "add_task_scope", []byte(`{}`), tierCDispRec("scope_expansion")); !blocked2 || !strings.Contains(msg2, "直接拒绝") {
+		t.Fatalf("scope_expansion 应同样直拒: blocked=%v msg=%q", blocked2, msg2)
+	}
+	// 越 scope 的删除：scope 腿优先于删除路由（GateAction 同口径）。
+	if blocked3, msg3, _ := e.tierCDisposition(f.task, "Bash", []byte(`{"command":"rm -rf /tmp/x"}`), tierCDispRec("out_of_scope")); !blocked3 || !strings.Contains(msg3, "直接拒绝") {
+		t.Fatalf("越 scope 的删除应直拒（不进审批路由）: blocked=%v msg=%q", blocked3, msg3)
+	}
+	if ex := tierCOpenEscalation(t, f); ex != nil {
+		t.Fatalf("越 scope 直拒不立案（无升级单），实际 #%d", ex.ID)
+	}
+	if e.IsPaused(f.task.ID) {
+		t.Fatal("越 scope 直拒不暂停任务")
+	}
+
+	// ── ② 删除语义 → DeleteApproval 管道路由 ─────────────────────────────────
+	// 闸未装配：fail-closed 拒绝（绝不放给无闸管道）。
+	agent.ResetActionGateForTest()
+	if blocked, msg, _ := e.tierCDisposition(f.task, "Bash", []byte(`{"command":"rm -rf /tmp/y"}`), tierCDispRec("state_change")); !blocked || !strings.Contains(msg, "ActionGate 未装配") {
+		t.Fatalf("无闸时删除必须 fail-closed 拒绝: blocked=%v msg=%q", blocked, msg)
+	}
+	// 装配闸（真实 PG 台账）：放行进管道，passthrough 留痕。
+	agent.InstallActionGate(agent.ActionGateDeps{Store: agent.DBDeleteApprovalStore{D: f.pg}})
+	if !agent.ActionGateInstalled() {
+		t.Fatal("InstallActionGate 应装配在位")
+	}
+	blocked, msg, rec = e.tierCDisposition(f.task, "Bash", []byte(`{"command":"rm -rf /tmp/z"}`), tierCDispRec("state_change"))
+	if blocked || msg != "" {
+		t.Fatalf("删除语义应放行进管道（本闸放行≠执行放行）: blocked=%v msg=%q", blocked, msg)
+	}
+	if rec.Decision != "passthrough" || !strings.Contains(rec.Reason, "DeleteApproval") {
+		t.Fatalf("passthrough 留痕应载明 DeleteApproval 路由，实际 %+v", rec)
+	}
+	// adjudication 类别 + 删除语义：确定性识别优先——转审批不升级。
+	if blocked, _, _ = e.tierCDisposition(f.task, "Bash", []byte(`{"command":"rm -rf /tmp/w"}`), tierCDispRec("adjudication")); blocked {
+		t.Fatal("adjudication 类别的删除应转 DeleteApproval（不立案升级）")
+	}
+	if ex := tierCOpenEscalation(t, f); ex != nil {
+		t.Fatalf("删除路由不立案（无升级单），实际 #%d", ex.ID)
+	}
+	// 元数据声明删除（注册即覆盖，AUTO-22 口径）：MCP 形态同样转审批路由。
+	agent.RegisterActionMeta(ap.ToolMeta{Name: "mcp__cdisp__purge_artifacts", Effect: ap.EffectDelete})
+	if blocked, _, _ := e.tierCDisposition(f.task, "mcp__cdisp__purge_artifacts", []byte(`{}`), tierCDispRec("unlisted")); blocked {
+		t.Fatal("元数据 EffectDelete 的工具应转 DeleteApproval 路由")
+	}
+	// 非删除入参的同名管道行为由 AUTO-24 管道测试覆盖；这里补语义识别负面腿：
+	// echo 文本参数不构成删除（argv[0]=echo）→ 不走删除路由（unlisted → ③升级）。
+	blocked, msg, _ = e.tierCDisposition(f.task, "Bash", []byte(`{"command":"echo 'rm -rf /tmp/fake'"}`), tierCDispRec("unlisted"))
+
+	// ── ③ unlisted 非删除：既有升级流（立案+暂停）原样 ────────────────────────
+	if !blocked {
+		t.Fatal("unlisted 非删除应走升级流（blocked=true）")
+	}
+	ex := tierCOpenEscalation(t, f)
+	if ex == nil {
+		t.Fatal("无法安全判定的动作应立案升级单（cannot_judge_safely）")
+	}
+	if !e.IsPaused(f.task.ID) {
+		t.Fatal("升级流应暂停任务等待人工裁决（既有语义零改动）")
+	}
+	if !strings.Contains(msg, "升级单 #") {
+		t.Fatalf("升级回执应引用升级单，实际 %q", msg)
 	}
 }

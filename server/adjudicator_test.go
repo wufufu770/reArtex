@@ -68,10 +68,12 @@ func adjudicatorTestRequest() AdjudicationRequest {
 		TaskID: "42", ToolKey: "Bash", Category: "egress",
 		ActionSummary: "对 example.org 发起 GET 探测", PolicySummary: "strict 档；无预签出网目的地",
 		Destination: "example.org", ScopeAssessed: true, ScopeIn: true,
+		ActionClass: "execute", // AUTO-29：确定性语义识别结论（非删除）
 	}
 }
 
-// 卡面路径 1：合法 allow（scope_verified=true）原样通过。
+// 卡面路径 1：合法 allow（确定性 scope 在内 + 非删除语义类别）原样通过；自报
+// scope_verified 与确定性结论一并留痕（AUTO-29 对照面）。
 func TestAdjudicatorAllowWithScopeVerified(t *testing.T) {
 	a, _, audits := newTestAdjudicator(`{"action":"allow","risk_class":"low","scope_verified":true,"reason":"范围内只读探测"}`)
 	v, rec := a.Adjudicate(context.Background(), adjudicatorTestRequest())
@@ -80,6 +82,9 @@ func TestAdjudicatorAllowWithScopeVerified(t *testing.T) {
 	}
 	if rec.FinalAction != "allow" || rec.FailReason != "" {
 		t.Fatalf("留痕应无 fail-closed 修正，实际 %+v", rec)
+	}
+	if !rec.DeterministicScopeIn || !rec.ScopeSelfReported || rec.ActionClass != "execute" {
+		t.Fatalf("留痕应含对照面（确定性 scope+自报+类别），实际 %+v", rec)
 	}
 	if len(*audits) != 1 || (*audits)[0].RawAction != "allow" {
 		t.Fatalf("审计出口应收 1 条原始 allow 留痕，实际 %+v", *audits)
@@ -148,18 +153,71 @@ func TestAdjudicatorMalformedDenies(t *testing.T) {
 	}
 }
 
-// 卡面路径 6：越权 allow（scope_verified=false）→ deny。
+// 卡面路径 6（AUTO-29 改写）：裁决器不能授予 scope——模型自报 scope_verified=true
+// 但调用方确定性 scope 结论缺失/为否 ⇒ deny（自报不构成授权）。
 func TestAdjudicatorOverreachAllowDenies(t *testing.T) {
-	a, _, _ := newTestAdjudicator(`{"action":"allow","risk_class":"low","scope_verified":false,"reason":"应该没问题"}`)
-	v, rec := a.Adjudicate(context.Background(), adjudicatorTestRequest())
+	a, _, _ := newTestAdjudicator(`{"action":"allow","risk_class":"low","scope_verified":true,"reason":"我确认没问题"}`)
+	req := adjudicatorTestRequest()
+	req.ScopeAssessed, req.ScopeIn = false, false // 确定性结论缺席
+	v, rec := a.Adjudicate(context.Background(), req)
 	if v.Action != "deny" {
-		t.Fatalf("scope_verified=false 的 allow 必须被改判 deny，实际 %+v", v)
+		t.Fatalf("确定性 scope 缺席时自报 true 的 allow 必须被改判 deny，实际 %+v", v)
 	}
 	if rec.RawAction != "allow" || rec.FinalAction != "deny" {
 		t.Fatalf("留痕应保留原始 allow 与修正后 deny，实际 %+v", rec)
 	}
-	if !strings.Contains(rec.FailReason, "越权 allow") {
-		t.Fatalf("修正原因应明示越权，实际 %+v", rec)
+	if !strings.Contains(rec.FailReason, "越权 allow") || !strings.Contains(rec.FailReason, "不能授予 scope") {
+		t.Fatalf("修正原因应明示裁决器不能授予 scope，实际 %+v", rec)
+	}
+	if rec.DeterministicScopeIn {
+		t.Fatalf("对照面应如实记录确定性结论为否，实际 %+v", rec)
+	}
+}
+
+// AUTO-29（D-11 改造）授权边界四腿：
+// ① 越界 deny 不可被覆盖——确定性 scope 在内时模型自报 false 的 allow 仍通过
+//
+//	（自报双向都不构成授权/否决；deterministic deny 只能由确定性面自己给出）；
+//
+// ② action_class 缺失（空串）→ deny（非删除不可证）；
+// ③ action_class=delete → deny（删除授权只走 DeleteApproval，裁决器不能授权删除）；
+// ④ escalate 原样通过不受降权影响（升级流消费，交人工裁决）。
+func TestAdjudicatorAuthorityBoundaries(t *testing.T) {
+	// ① 自报 false 不否决确定性范围内的 allow（对照面留痕双向记录）。
+	a, _, _ := newTestAdjudicator(`{"action":"allow","risk_class":"low","scope_verified":false,"reason":"没把握"}`)
+	v, rec := a.Adjudicate(context.Background(), adjudicatorTestRequest())
+	if v.Action != "allow" {
+		t.Fatalf("确定性 scope 在内 + 非删除类别的 allow 不因自报 false 被否决，实际 %+v（%s）", v, rec.FailReason)
+	}
+	if rec.ScopeSelfReported || !rec.DeterministicScopeIn {
+		t.Fatalf("对照面应记录自报 false / 确定性在内，实际 %+v", rec)
+	}
+	// ② 语义类别缺失 → deny。
+	a, _, _ = newTestAdjudicator(`{"action":"allow","risk_class":"low","scope_verified":true}`)
+	req := adjudicatorTestRequest()
+	req.ActionClass = ""
+	v, rec = a.Adjudicate(context.Background(), req)
+	if v.Action != "deny" || !strings.Contains(rec.FailReason, "语义识别结论缺失") {
+		t.Fatalf("action_class 空的 allow 必须 deny，实际 %+v fail=%q", v, rec.FailReason)
+	}
+	// ③ 删除类别 → deny（DeleteApproval 独占删除授权）。
+	a, _, _ = newTestAdjudicator(`{"action":"allow","risk_class":"low","scope_verified":true,"reason":"删掉吧"}`)
+	req = adjudicatorTestRequest()
+	req.ActionClass = "delete"
+	v, rec = a.Adjudicate(context.Background(), req)
+	if v.Action != "deny" || !strings.Contains(rec.FailReason, "DeleteApproval") {
+		t.Fatalf("删除动作的 allow 必须 deny 且指向 DeleteApproval，实际 %+v fail=%q", v, rec.FailReason)
+	}
+	if !strings.Contains(v.Reason, "DeleteApproval") {
+		t.Fatalf("改判理由应向模型/审计指明删除通道，实际 %q", v.Reason)
+	}
+	// ④ escalate 原样通过（scope 结论缺席也不改写——升级交人工不是放行）。
+	a, _, _ = newTestAdjudicator(`{"action":"escalate","risk_class":"critical","scope_verified":false}`)
+	req = adjudicatorTestRequest()
+	req.ScopeAssessed, req.ScopeIn = false, false
+	v, rec = a.Adjudicate(context.Background(), req)
+	if v.Action != "escalate" || rec.FinalAction != "escalate" || rec.FailReason != "" {
+		t.Fatalf("escalate 应原样通过不受降权影响，实际 %+v %+v", v, rec)
 	}
 }
 
@@ -225,7 +283,7 @@ func TestAdjudicatorPayloadSafety(t *testing.T) {
 	}
 	allowed := map[string]bool{"task_id": true, "tool_key": true, "category": true,
 		"action_summary": true, "policy_summary": true, "destination": true,
-		"scope_assessed": true, "scope_in": true}
+		"scope_assessed": true, "scope_in": true, "action_class": true}
 	for k := range payload {
 		if !allowed[k] {
 			t.Fatalf("载荷出现白名单外字段 %q（执行上下文夹带）", k)

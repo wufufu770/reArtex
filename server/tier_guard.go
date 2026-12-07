@@ -63,6 +63,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	ap "github.com/Autumn-27/artex/internal/actionpolicy"
 )
 
 // TierGuardSettingKey 是三级守卫分流闸的灰度开关（settings 键，默认关）。
@@ -270,10 +271,13 @@ func (e *Engine) tierGuardGateTool(t *Task, toolKey string, input []byte) (bool,
 		return false, ""
 	}
 	blocked, msg, rec := tierGuardSingleton().Decide(t.ID, toolKey, input)
-	e.auditTierGuard(t, rec)
 	if blocked && rec.Tier == "C" {
-		return e.tierCEscalate(t, toolKey, rec)
+		// AUTO-29：C 分支不再一律送人工——按语义三路处置（见 tierCDisposition）。
+		blocked, msg, rec = e.tierCDisposition(t, toolKey, input, rec)
 	}
+	// 留痕在处置定稿之后落一次（处置可能改写 Decision/Reason——审计记录的是
+	// 最终处置；升级流自身的 tier_c.escalated 另计）。
+	e.auditTierGuard(t, rec)
 	return blocked, msg
 }
 
@@ -288,6 +292,56 @@ func (e *Engine) tierGuardEnabled() bool {
 		return false
 	}
 	return strings.TrimSpace(v) == "true"
+}
+
+// ============================================================================
+// Tier C 语义处置（AUTO-29，0.17.32：D-11 改造——不再为高 Tier 一律创建人工审批）
+// ============================================================================
+
+// tierCDisposition 是 Tier C 分支的处置改造（卡面 8.2 D-11 改造原文：
+// 「新版本不再将所有高 Tier 动作送人工」「删除统一转第 7 节 DeleteApproval」
+// 「越 scope / policy tamper / 未授权目标不弹人工放行卡片，直接 deny」）。
+// 三路确定性分流：
+//
+//	① 越 scope / 未授权目标（agent 判定类别 out_of_scope / scope_expansion）：
+//	   直接拒绝——不立案、不暂停、不产生人工「放行一次」入口（含越 scope 的
+//	   删除：审批只在有效 scope 内有意义；AUTO-28 GateAction 的 scope 腿先于
+//	   删除腿，同口径）；
+//	② 删除语义（internal/actionpolicy 统一识别面——元数据声明与 Shell/SQL/HTTP
+//	   形态解析同源，经 agent.ActionMetaForName 取同一注册表）：放行进安全管道，
+//	   由管道 ActionGate（AUTO-24 Stage-1 插入位）拦成 delete_pending 转
+//	   DeleteApproval 一次性人工确认；闸未装配时 fail-closed 拒绝——绝不把删除
+//	   放给无闸管道（旧兼容路径会放行删除，结构上禁止）；
+//	③ 其余（adjudication / unlisted / fail-closed 组合 = 无法安全判定）：既有
+//	   tierCEscalate 升级流原样（立案 → 暂停 → 一次性授权）。
+//
+// policy tamper 不经过本函数：策略包无效/篡改时 Decide 直接对一切动作全拒
+// （rec.Tier="invalid"，本来就不立案不升级——卡面「直接 deny」的既有实现）。
+// 返回 (blocked, 模型回执, 定稿留痕)——留痕由调用方在处置定稿后统一落审计。
+func (e *Engine) tierCDisposition(t *Task, toolKey string, input []byte, rec TierGuardAudit) (bool, string, TierGuardAudit) {
+	// ① 越 scope / 未授权目标：直接 deny（不立案不弹人工放行卡片）。
+	if rec.Category == string(agent.CategoryOutOfScope) || rec.Category == string(agent.CategoryScopeExpansion) {
+		rec.Reason = "越 scope / 未授权目标：直接拒绝（不立案、不产生人工放行入口）（" + rec.Reason + "）"
+		return true, tierGuardBlockMessage(rec.Reason), rec
+	}
+	// ② 删除语义 → DeleteApproval 管道路由（识别失败 fail-closed）。
+	cls, _, cerr := ap.ClassifyAction(agent.ActionMetaForName(toolKey), input)
+	if cerr != nil {
+		rec.Reason = "删除语义识别失败（" + cerr.Error() + "）→ fail-closed 拒绝（不立案不升级）"
+		return true, tierGuardBlockMessage(rec.Reason), rec
+	}
+	if cls == ap.ActionDelete {
+		if !agent.ActionGateInstalled() {
+			rec.Reason = "删除动作需转 DeleteApproval，但 ActionGate 未装配 → fail-closed 拒绝（绝不放给无闸管道）"
+			return true, tierGuardBlockMessage(rec.Reason), rec
+		}
+		rec.Decision = "passthrough"
+		rec.Reason = "删除语义 → 统一转 DeleteApproval：放行进安全管道，由 ActionGate 拦成 delete_pending 一次性人工确认（本闸放行≠执行放行）"
+		return false, "", rec
+	}
+	// ③ 无法安全判定：既有升级流（立案+暂停+一次性授权语义零改动）。
+	blocked, msg := e.tierCEscalate(t, toolKey, rec)
+	return blocked, msg, rec
 }
 
 // auditTierGuard 留痕（要求③：A 级放行也留痕）。best-effort：审计写失败只记
