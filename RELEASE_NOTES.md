@@ -1,56 +1,61 @@
-**reArtex** —— 自 v0.15.44 以来的累积发布（0.15.45 → 0.15.95，共 51 个版本）：平台安全硬化 A 批次（Tier-0 边界锁死 / 出网默认拒绝 / 审计链锚定）+ CVE 情报面全家（独立 MCP sidecar 三源同步 / 三态版本区间判定 / CVE-Feed / PoC 情报）+ npm 依赖审计 + 仓库安全监测 Monitor + LLM 轮询与生命周期修缮。
+**reArtex** —— 自 v0.15.95 以来的累积发布（0.15.96 → 0.17.3）：任务执行地基（Supervisor 租约/意图生命周期/异常中心）、发现质量门与自动验证、报告导出、LLM 用量治理、单循环守卫、知识引擎与 Veto 评估、Owner 上下文、工具与集成、通知/审批/MITM，以及连接池挂死根因修复。
 
-> 维护纪律：本文件描述「下一个 tag」要发布的内容（自 v0.15.44 起的全跨度累积）。
-> 标题**不钉版本号**——release 页的 tag 自带版本显示，钉版本就是 v0.15.44 描述
-> 陈旧那次的根源（本文件在 0.15.12~0.15.44 期间未更新，tag 一打就原样发布了
-> v0.15.11 的文案）。每次发版有新内容时同步更新本文件。
+> 维护纪律：本文件描述「下一个 tag」要发布的内容（自 v0.15.95 起的全跨度累积）。
+> 标题**不钉版本号**——release 页的 tag 自带版本显示，钉版本就是旧描述
+> 陈旧那次的根源。每次发版有新内容时同步更新本文件。
 
-## 平台安全硬化（A 批次 16 卡）
+## 任务执行地基（D 阶段）
 
-- **Tier-0 不可变安全边界锁死**（0.15.92，门禁参数修正 0.15.93）：guard/netguard/pathguard/SoD 审计等安全核心进不可变清单，rsi_guard Tier-0 硬锁强制化；例外走显式理由 + 提交信息 + SECURITY-HARDENING.md 登记。
-- **审计链防篡改**（0.15.89）：audit_events HMAC-SHA256 密钥哈希链 + 外部锚点——挡「改一条」，异常可验证。
-- **未归属出网翻默认拒绝**（0.15.86/0.15.88）：planner/worker 联网收口到执行层强制（webAccessFor 门：代理地址与任务身份缺一不可，缺失即禁用/拒绝启动，不给「看似在跑、实际无网」）；netguard 拒绝进审计链 + Docker 形态 netns 内强制层（A-01C）；web_search 装配门四路同口径（A-15B）。
-- **skill 信任绑定**（0.15.90/0.15.91）：目录树哈希绑定 + 判定翻转；operator 授信端点 + 启动对账 + 批量创建速率告警。
-- **统一受管执行判据**（0.15.95 SEC-01 / A-03B）：判据从 Intent 单源改为三路 SoD 接线，决策账本/审批记录/UI 三面一致。
-- **凭据熔断器全家**（0.15.82/0.15.83）：internal/credbreaker（键=profile，连续失败开路）+ mcphttp/ScopeSentry 接线 + 审计恢复事件 + 前端横幅。
-- 路径与执行面硬化：pathguard 统一真实路径解析（A-11，0.15.80）；执行器黑名单改真实路径比对（A-07，0.15.81）；MCP stdio 校验对象升级为已打开执行对象身份，TOCTOU 关闭（A-07B fd-exec）；config.json 明文 DSN 纳入密钥清单 + verify-secret-env / migrate-dsn-to-file 工具（A-09，0.15.79）；SoD 降级开关移出热改面 + 装配缺失翻默认拒绝（A-06，0.15.85）。
+- Supervisor 落库不丢（D-01）：十状态机事件消费，默认关。Plan DAG 读写层 + 意图生命周期镜像 + planner DAG 视图 + 双侧检查点（D-02）；租约事件与回收（D-05）；异常中心（D-12）：探针连续失败/预算耗尽等确定性触发源立案；任务级 token 预算归因（D-13/G-06 协同）；判官（adjudicator）lane 计量真链路（D-11-W3）；预签名策略包分流唯一入口（D-11-W1）。
 
-## CVE 情报面（B-01~B-04、B-06、B-07）
+## 发现质量与自动验证（E 阶段）
 
-- **独立 CVE sidecar 升级**：sync-once CLI 一次性三源同步（B-01A）；MCP 无状态 Streamable HTTP 传输（`POST /mcp`，B-01B）；REST 路径与成功响应形状零变化核查（B-01C）；compose 独立服务零端口发布 + start.sh 可选拉起（B-01F）。
-- **三源同步驱动器**：NVD 全量分页游标续跑（B-02C）；GHSA 多生态 Link 头游标（B-02D）；KEV 快通道日粒度判定线（B-02E）；上游 HTTP 有界重试 + Retry-After（B-02B）；同步错误持久化 + stale 判定（B-02A）；按源互斥/跨源并行调度器（B-02F）。
-- **冻结契约与只读面**：`cve_intel.v1` JSON Schema 契约 + IntelV1 DTO（B-03A）；lookup not-found 语义 / search 参数校验 + published_after（B-03B/C）；cve_sync_status 缺源显式 unknown（B-03E）；CWE→真实审计技能显式白名单映射（B-03F）；单体四只读工具经 cveintel 客户端接入统一管道（B-03G/B-01D）。
-- **CVE→资产匹配链**：技术栈 token 规范化（B-04A）→ 粗筛候选（B-04B）→ 反向精判（B-04C，B-05 纯求值注入）→ 未终态任务归属（B-04D）→ CVE-hint 幂等台账 + 发出器（B-04E/F）→ 新 CVE 批次触发双水位调度（B-04G）。
-- **PoC 情报**：poc_links 聚合存储（复合主键去重 + https://github.com 形态闸，B-06A）；GitHub PoC 元数据搜索双路径客户端（B-06B）；日常≤每日一次 + 每 CVE 小时预算节流（B-06C）；cve_lookup 输出可选 poc_links（B-06D）。
-- **CVE Feed 只读面**：`GET /api/cve/feed`（days 白名单 + KEV/CVSS 筛选，B-07A）；显式挂 hint dispatch（幂等台账 + 走既有安全链，B-07B）；web 只读页面 `/function/cve-feed` 五态渲染（B-07C）+ 行内挂 hint 操作（B-07D）。
+- finding_gate 确定性质量门升级：机器可读拒绝码 + 硬编码类利用证据门（E-01）；程序化验证 oracle——RCE/XSS/SSRF 唯一 token 机械断言 + `finding_oracle_runs` 台账（E-02）；自动验证队列——过门 finding 自动进队、租约/退避/死信 + 两路共识回写（E-05）；对抗性自检矩阵——换身份/换参数序/换客户端重验，假漏洞现形（E-07）；去重的人工合并原语（E-04）；写回守卫审计闭环（E-06）；教义装配生成 fail-closed（E-08）。
 
-## 版本区间三态判定（B-05）
+## 报告与导出（F 阶段）
 
-- **三态判定器**：affected / not_affected / maybe 纯函数比较器——任何无法确定的结果保留 maybe；OSV events 与 CVE 配置区间统一适配（B-08C 零复制透传）。平台纪律逐字：**CVE/OSV/Monitor/PoC 结果只是情报或 hint，绝不直接形成 finding、授权利用或扩大任务范围**。
+- pro DOCX 版式：封面/TOC 域/页眉脚/表格/严重度着色（F-03）；报告合并 `/api/reports/combine` + 导出 manifest SHA-256（F-04）；诊断包二次扫描门（残留整包作废）+ 限流（F-06）；报告搜索/归档/模板 CRUD（F-07）；证据标注图管线（annotate/renderstore/renderpipeline，playwright 无头真渲染）（F-08）；finding 附件转换流水线（PDF→页图真转换，Office 运行时探测）（F-09）。
 
-## npm 依赖审计（B-08）
+## LLM 用量与缓存（G 阶段）
 
-- 依赖发现与锁文件优先（workspaces 递归，零网络纯发现，B-08A）；OSV QueryBatch 有界批次客户端 + 三态重试 + 非 npm 生态防御（B-08B）；区间适配三态结果（B-08C）；命中任务时间线事件持久化与去重（B-08D）；上传完成=源码就绪异步审计一次 + 手动重跑入口（B-08E）。
+- 用量度量单源化 + 缓存命中率派生度量（G-01）；prompt 稳定/动态分离（G-02）；工具 schema 指纹缓存（G-03）；知识检索缓存（G-04）；确定性结果缓存白名单制 + 敏感结果不缓存（G-05）；token/成本三维归因 + 预算告警作业（G-06）；自适应路由表 fail-closed（G-07）；优化顾问只建议不执行（G-08）；worker 情境瘦身 + 资产聚类 + 批量存活探测（G-09）；三通道轮换配置校验 + 熔断/恢复留痕（G-10）。
 
-## 仓库安全监测 Monitor（B-09）
+## 单循环守卫（H 阶段）
 
-- 两张表增量迁移 monitor_repos / monitor_findings（幂等 DDL + fail-closed 校验，B-09B）；仓库配置 CRUD API（requireAuth 内 + SSRF 主机策略 + auth_ref 只收引用，B-09C）；GitHub/GHE commits 只读拉取客户端（增量分页 + 请求时 DNS/拨号双闸，B-09D）；LLM 安全更新二分类（复用现有 LLM pool，不可判 → pending_review fail-closed，B-09E）；增量轮询与游标（15min 节流 + 逐提交游标安全边界，绝不静默跳过，B-09F）；人工处置 API（复现只建未启动任务绝不自动执行 / 重判失败继续 pending_review / 忽略理由必填入审计链，B-09G）；前端页面（四态绝不互相冒充 + pending_review 明确突出，B-09H）。
+- 单循环硬锁结构化收口：spawn_task 装配期物理剥离（H-01）；精益常驻工具面 8 件上限（H-02）；loopguard 软警告 + 振荡检测 + volatile 剥离（H-03）；idlestop 无进展停轮（H-04）；意图级预算终态结算（H-05）；thinking 参数 400 事后纠错双路径（H-06）；并行块压缩摘要（H-07）；四审计 skill 结构化 schema + CWE 映射 + 静态路由（H-08）；技能速查表 + 分组披露（H-09）；派生三门 advisory（H-10）；批量执行器批级闸链（H-11）；上下文快照（auto/pre_compact/pre_promote，脱敏后落库，压缩前存失败即拒压缩）（H-12）。
 
-## LLM 配置修缮
+## 知识引擎与 Veto 评估（I 阶段）
 
-- 轮询手动配置：`POST /api/llm/pool/members` 有序名单重写 + 轮询抽屉直接编辑，激活恒为链首；生命周期四处缺陷修复：删除激活配置即全栈 teardown + 会话取消留痕 + 轮询池显式 opt-in + 启动期一次性迁移。
+- 知识引擎/Playbook/skills-kb/Peak Search（I-01..I-04）；Amber 记忆观察态接线（I-05）；Veto 评估客户端全 fail-closed + `veto_runs` 台账 + 跨语言 HMAC 签名向量钉死（I-06）；sidequestion 对齐（I-07）；黄金基线 13 题冻结定义 + 套件指纹 + pass^3 跑分器 + 发布门（CI 侧 `cmd/veto-gate` 验签 + 台账门双读面，fail-closed）（I-08）。
+
+## Owner 上下文与项目追踪（J 阶段）
+
+- 五表个人记忆 + 四级作用域合并 + 凭据形状拦截（J-01）；Personal Agent 三页面（J-02）；委派状态机 + 复测证据门 + 扩范围审批门 + 四路监控（J-03）；确定性提醒扫描 + 24h 去重（J-04）；任务终态总结（确定性进度/结果 + LLM headline 数字校验回退模板 + 人工编辑 DB 层保护）（J-05）；Token 用量页（总览/趋势/归因/预算/缓存分层诚实呈现）（J-06）。
+
+## 工具与集成（K 阶段）
+
+- Nuclei POC 库三表 + 三步同步 + cron 匹配器两处真 bug 修正（K-01）；测绘源凭据层 + 挂载门即验证门 + 查询消毒（K-02）；MCP 插件中心同源前端入口闸 + 真 stdio 端到端（K-03）；worklink 只读聚合（只读实证）（K-04）；idscan 离线身份扫描（断网不变性）（K-05）；32 家 LLM 厂商预设 + /check 连通分诊 8 类不回落 + 密文保存闸（K-06）；判官计量日聚合 + 基线差额（K-07）；流量库回收可观测 + 老库压实 + 回收不阻塞录制实证（K-08）；角色模型分配（六角色词表闸 + monitor 真接线 + 接线点状态诚实标注）（K-09）；设备测试纯桥接（命令白名单 + scope 三层闸 + 全包零网络零自启）（K-10）；小程序 wxapkg 解包防炸弹四件套 + 八类静态审计（硬编码密钥只落指纹永不落明文）（K-11）。
+
+## 通知/审批/MITM（L 阶段）
+
+- 审批三档可区分可检索（L-01）；发现推送 IM 渠道级汇总双门（L-02）；团队通知路由矩阵（群组×事件×渠道 fan-out + 兼容闸）（L-03）；MITM 中心 + WebFuzz 发包工作台（逐项目专属代理 + 项目范围出网通道 + 受控出口重放）（L-04）；业务建模图一键导出 OpenAPI 3.0（范围隔离 + 守恒式三桶计数机器可查）（L-05）。
+
+## 已知问题修复（0.15.248）
+
+- 连接池挂死根因修复：健康探针读侧丢弃 `*sql.Rows` 不迭代永不 EOF——60s 一拍每拍漏一条连接，封顶池 32 分钟耗干（pg_stat_activity 全 idle 但池视角全 checkout）。改 `QueryRow().Scan` + db 层 5 个 scan helper 补 `defer rows.Close()`；cap=2 专属池回归用例 + 变异实证（注入旧实现即红）。
+- 前端 finding 族 16 处 URL 路径段补 `encodeURIComponent`（数字 id 恒等零行为变化）；Mimosa 深扫 4 条疑似复核收口（2 条真缺口已修，2 条 sort 疑似裁定为模式误报留痕）。
 
 ## 交付质量（验证口径）
 
-- gofmt / go vet / go build 全绿；server / db / agent 三包串行全量回归 ok（795.7s / 427.6s / 113.0s）。
-- web：tsc --noEmit、biome lint/format、next build 三绿；e2e 冒烟既有面零回归。
-- 敏感信息闸 `scan-sensitive.sh all` 全历史干净（3 枚内容钉定良性 blob 豁免入档 `scripts/scan-exemptions.list`，阳性对照实测仍抓红）。
-- Mimosa 深度安全扫描入档（seal sha256:38f1f35d…；B-09 monitor 面 0 发现）。
+- gofmt（触碰面）/ `go vet ./...` 全仓零发现 / `go build` 全绿；race 检测 db 全包 + server 并发子集 0 DATA RACE；tx 内 rows 泄漏审计 0 疑点。
+- 批末全量回归逐批留存：8 包（agent/db/server/evidence/annotate/renderstore/renderpipeline/attachment）全绿，server 包 537s→710.8s（`-timeout 25m`）；发布前回归 8 包 exit 0 + server 710.8s 零 FAIL。
+- web：tsc --noEmit、biome、next build 三绿；真栈 UI 实测（headless Chromium CDP 全真栈）多批留存（K 批四卡 12~15 断言、M-03 22 断言×2）。
+- 变异检查（注入→红→还原→残差 0）逐批留存：L 批 3 条、K 批 16 条、M-03 3 条、0.15.248 连接泄漏 1 条。
+- 敏感信息闸 `scan-sensitive.sh all` 全树+全历史（发布前复跑）；提交消息敏感串扫描干净；测试残留（任务事实数据/测试 sqlite）不入库。
 
 ## 兼容与升级
 
-- 数据库迁移全自动（`monitor_repos`、`monitor_findings`、`cve_hints`、`poc_links`、`cve_hints` 发表时间列、`sync_state` 等幂等迁移），无手工步骤。
-- reartex-cve-mcp 保留既有 REST 路径与 stdio 传输；新增 Streamable HTTP `POST /mcp`（B-01B）与 sync-once 子命令（B-01A）；`/api/cve/*` 路径与成功响应形状零变化（B-01C）。
-- 默认值翻转需部署侧注意（A 批次硬化语义）：未归属出网默认拒绝（配好出网代理与平台通道白名单即与原行为一致）、SoD 装配缺失/账本不可读翻默认拒绝（0.15.85/0.15.86）；LLM 轮询链新建配置缺省不进链，需在轮询抽屉显式加入。
-- CVE / OSV / Monitor / PoC 各面只落情报表，绝不写漏洞 findings、绝不自动建任务/扩 scope（复现操作只经现有人工建任务入口创建未启动任务）。
-- 外部凭据只存环境变量或引用（auth_ref），永不入库、不落日志。
+- 数据库迁移全自动（各阶段幂等 `schema_*.sql` + Ensure*Schema），无手工步骤。
+- 黄金集发布门（release.yml golden-gate）自 0.15.218 起 fail-closed：`ARTEX_GOLDEN_RECORD` / `ARTEX_VETO_TRUST_KEY` 两个 secrets 需操作侧完成一次当月黄金跑分后配置（record 与定义集指纹绑定，改题即失效；仅当月有效）。
+- 沿承既有安全口径：CVE/OSV/Monitor/PoC/知识各面只落情报表，绝不直接形成 finding、绝不自动建任务/扩 scope；外部凭据只存环境变量或引用（auth_ref），永不入库、不落日志；未归属出网默认拒绝、SoD 装配缺失翻默认拒绝等硬化语义不变。
+- K-10 设备测试命令串为标准公开语法最小实现，未经真机标定（无真机环境，fail-closed 闸门先行）；K-11 wxapkg 按公开文档口径，真实微信版本兼容广测待真实样本。
