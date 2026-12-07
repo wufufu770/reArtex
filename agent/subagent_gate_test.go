@@ -8,6 +8,8 @@ package agent
 import (
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestShouldSpawnContextBlowupGate(t *testing.T) {
@@ -94,5 +96,58 @@ func TestVerdictSummaryFormat(t *testing.T) {
 	s2 := VerdictSummary(false, "", "三门均不成立", SpawnSignals{BranchCount: 1})
 	if !strings.Contains(s2, "subagent_gate[none] 不派生") || !strings.Contains(s2, "branches=1") {
 		t.Fatalf("不派生留痕形态不对:\n%s", s2)
+	}
+}
+
+// TestShouldDelegate 钉住 AUTO-17 全任务通用三门：SpawnDecision 结构化决策
+// + 每门 specialist 配额（上下文压力 1/独立并行 2/独立验证 1）+ 总上限
+// AutoMaxSpecialists=2 + 不派生 MaxAgents=0。ShouldSpawn 与 ShouldDelegate
+// 同源（同一信号同一结论），难度不是输入（零值难度信号不影响判定面）。
+func TestShouldDelegate(t *testing.T) {
+	// 门 ① 上下文压力：配额 1（隔离/收尾型）。
+	d := ShouldDelegate(SpawnSignals{ContextRatio: 0.80, ContextAfterCompact: 0.80})
+	if !d.Spawn || d.Gate != GateContextBlowup || d.MaxAgents != 1 {
+		t.Fatalf("上下文压力门应派生 1 个: %+v", d)
+	}
+	// 门 ② 独立并行分支：配额 2（并行型，硬上限内）。
+	d = ShouldDelegate(SpawnSignals{BranchCount: 3})
+	if !d.Spawn || d.Gate != GateParallelBranches || d.MaxAgents != 2 {
+		t.Fatalf("并行分支门应派生 2 个: %+v", d)
+	}
+	// 门 ③ 独立验证：配额 1。
+	d = ShouldDelegate(SpawnSignals{NeedsIsolatedVerify: true})
+	if !d.Spawn || d.Gate != GateIndependentVerify || d.MaxAgents != 1 {
+		t.Fatalf("独立验证门应派生 1 个: %+v", d)
+	}
+	// 三门均不成立：Spawn=false/MaxAgents=0，理由留痕。
+	d = ShouldDelegate(SpawnSignals{BranchCount: 1, ContextRatio: 0.5, ContextAfterCompact: 0.5})
+	if d.Spawn || d.MaxAgents != 0 || d.Gate != "" || d.Reason == "" {
+		t.Fatalf("三门不成立应不派生: %+v", d)
+	}
+	// 共享写依赖压过并行门（或关系门内仍要过独立性度量）。
+	d = ShouldDelegate(SpawnSignals{BranchCount: 4, BranchesShareWrites: true})
+	if d.Spawn {
+		t.Fatalf("共享写依赖不应派生: %+v", d)
+	}
+	// 每个 Spawn 决策的配额都不得突破契约硬上限。
+	for _, sig := range []SpawnSignals{
+		{ContextRatio: 0.9, ContextAfterCompact: 0.9},
+		{BranchCount: 9},
+		{NeedsIsolatedVerify: true},
+	} {
+		if got := ShouldDelegate(sig); got.Spawn && got.MaxAgents > db.AutoMaxSpecialists {
+			t.Fatalf("配额突破契约上限 %d: %+v", db.AutoMaxSpecialists, got)
+		}
+	}
+	// 与 ShouldSpawn 同源：同一信号下判定结论一致（不复制第二份规则面）。
+	for _, sig := range []SpawnSignals{
+		{ContextRatio: 0.9, ContextAfterCompact: 0.4},
+		{BranchCount: 2},
+		{},
+	} {
+		spawn, _, _ := ShouldSpawn(sig)
+		if ShouldDelegate(sig).Spawn != spawn {
+			t.Fatalf("ShouldDelegate 与 ShouldSpawn 结论漂移: %+v", sig)
+		}
 	}
 }

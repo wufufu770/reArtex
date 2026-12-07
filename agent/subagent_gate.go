@@ -1,17 +1,27 @@
 package agent
 
-// subagent_gate（H-10，0.15.206）—— 三门子 agent 规则：可度量、或关系。
+// subagent_gate（H-10，0.15.206；AUTO-17 §6.2 改造成全任务通用）—— 三门
+// 子 agent 规则：可度量、或关系。
 //
 // 卡面原话：三门是「或」关系，任一成立即可派生，但每门都要有度量、不凭感觉；
 // 其余情况一律单循环。人点 Promote to Task 是人工决策，不走本函数（人工决策
 // 高于确定性门）。
+//
+// AUTO-17 改造（全任务通用）：新增 SpawnDecision 结构 + ShouldDelegate 入口
+// （每门 specialist 配额：上下文压力 1/独立并行 2/独立验证 1，总上限
+// db.AutoMaxSpecialists=2，不含主 agent）；三门语义与 H-10 完全同源
+// （ShouldSpawn 是唯一事实源，不复制第二份规则面）。卡面门名
+// context_pressure/independent_parallel/isolated_verification 与仓内既有
+// 常量 context_blowup/parallel_branches/independent_verify 语义一一对应，
+// 按不删现有能力/不破已发布审计留痕保留仓内命名（差异登记）。
 //
 // 本仓落点（与卡面的映射，裁决修正登记）：
 //   - 单循环向外的派生通道已被 H-01 结构性收口（spawn_task 物理剥离+分发器拒）
 //     ——「三门不成立 ⇒ 不派生」在单循环侧是结构性真，不需要运行时判定；
 //   - propose_task_escalation（人工升级提议）：ShouldSpawn 的裁决作为【 advisory
 //     依据】随提议留痕（govRecord + payload），给人工的 Promote 决策参考——
-//     人工路径永不被门阻断（卡面明示）；
+//     人工路径永不被门阻断（卡面明示）；AUTO-20 拓扑路由（delegated/auto
+//     解析）是第二个消费方；
 //   - Tasks/Group Chat 内部的派发（claimNext/add_intent 主路线/member 提议）：
 //     卡面第 4 点明令不动——member 的 propose_intent 只是「进 frontier 待规划者
 //     裁决」的提议，不是派生决策本身，故不作为门的调用点（本文件头部即裁决
@@ -24,7 +34,11 @@ package agent
 // 共享写依赖以「分支写入目标集合无交集」的静态判定为准（卡面：D-02 DAG 落库前
 // 的临时口径；锚点资产无交集 ⇒ 独立）。
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/Autumn-27/artex/db"
+)
 
 // SpawnGate 是三门之一（或关系，任一成立即可派生）。
 type SpawnGate string
@@ -87,4 +101,42 @@ func gateLabel(gate SpawnGate, spawn bool) string {
 		return "none"
 	}
 	return string(gate)
+}
+
+// SpawnDecision 是派生决策的结构化形态（AUTO-17，§6.2 三门改成全任务通用）
+// ——三门语义与 H-10 完全同源（ShouldSpawn 是唯一事实源），只把布尔三元组
+// 收成决策结构并补上每门的 specialist 配额。
+type SpawnDecision struct {
+	Spawn     bool      // 是否允许派生
+	Gate      SpawnGate // 命中的门（不派生为空）
+	MaxAgents int       // 本门允许的 specialist 数（不派生为 0；总上限 AutoMaxSpecialists）
+	Reason    string    // 判定理由（留痕面）
+}
+
+// delegateGateCap 是每门的 specialist 配额（AUTO-16 契约上限内）：上下文
+// 压力/独立验证各 1 个（隔离/收尾型），独立并行分支 2 个（并行型）。
+func delegateGateCap(gate SpawnGate) int {
+	switch gate {
+	case GateParallelBranches:
+		return 2
+	case GateContextBlowup, GateIndependentVerify:
+		return 1
+	}
+	return 0
+}
+
+// ShouldDelegate 是全任务通用的三门派生判定（AUTO-17 入口）：内部直接复用
+// H-10 的 ShouldSpawn（同一套度量、同一套阈值、同一套理由文本——不复制第
+// 二份规则面），把结果收成 SpawnDecision。拓扑/难度不是输入：派生只由三个
+// 客观信号决定（AUTO-16：hard/expert 不自动等于 delegated）。
+func ShouldDelegate(s SpawnSignals) SpawnDecision {
+	spawn, gate, reason := ShouldSpawn(s)
+	if !spawn {
+		return SpawnDecision{Spawn: false, MaxAgents: 0, Reason: reason}
+	}
+	quota := delegateGateCap(gate)
+	if quota > db.AutoMaxSpecialists {
+		quota = db.AutoMaxSpecialists // 契约硬上限兜底（正常映射到不了这条线）
+	}
+	return SpawnDecision{Spawn: true, Gate: gate, MaxAgents: quota, Reason: reason}
 }
