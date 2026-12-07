@@ -37,15 +37,17 @@ const (
 // ── 响应 DTO ──────────────────────────────────────────────────────────────────
 
 type ccSummaryResponse struct {
-	TaskID      string            `json:"task_id"`
-	ExpID       int64             `json:"exp_id"`
-	GeneratedAt time.Time         `json:"generated_at"`
-	Supervisor  *ccSupervisorDTO  `json:"supervisor"`
-	DAG         *ccDAGCountsDTO   `json:"dag"`
-	WorkerPool  *ccWorkerPoolDTO  `json:"worker_pool"`
-	Budget      *ccBudgetDTO      `json:"budget"`
-	Exceptions  *ccExceptionsDTO  `json:"exceptions"`
-	Errors      map[string]string `json:"errors,omitempty"`
+	TaskID        string              `json:"task_id"`
+	ExpID         int64               `json:"exp_id"`
+	GeneratedAt   time.Time           `json:"generated_at"`
+	Supervisor    *ccSupervisorDTO    `json:"supervisor"`
+	DAG           *ccDAGCountsDTO     `json:"dag"`
+	WorkerPool    *ccWorkerPoolDTO    `json:"worker_pool"`
+	Budget        *ccBudgetDTO        `json:"budget"`
+	Exceptions    *ccExceptionsDTO    `json:"exceptions"`
+	AutoProfile   *ccAutoProfileDTO   `json:"auto_profile"`
+	DeletePending *ccDeletePendingDTO `json:"delete_pending"`
+	Errors        map[string]string   `json:"errors,omitempty"`
 }
 
 type ccSupervisorTransitionDTO struct {
@@ -99,6 +101,24 @@ type ccExceptionsDTO struct {
 	PendingReviewCount int `json:"pending_review_count"`
 }
 
+// ccAutoProfileDTO 是任务 AUTO 判定档的控制台面（AUTO-44 卡面第 2 条：
+// 「控制台增加 AUTO 决策、深度、拓扑」——字段与详情视图 taskLevelView 同源，
+// 现读 tasks 行，不做展示兜底）。
+type ccAutoProfileDTO struct {
+	DifficultyMode     string  `json:"difficulty_mode"`
+	ExecutionDepth     string  `json:"execution_depth"`
+	ExecutionDepthMode string  `json:"execution_depth_mode"`
+	ResolvedTopology   string  `json:"resolved_topology"`
+	AutoFallback       bool    `json:"auto_fallback"`
+	AutoConfidence     float64 `json:"auto_confidence"`
+}
+
+// ccDeletePendingDTO 是删除待确认的控制台面（AUTO-44 卡面第 2 条：人工
+// 审批仅在删除时出现——pending 计数按 task 维度现读 delete_approvals）。
+type ccDeletePendingDTO struct {
+	PendingCount int `json:"pending_count"`
+}
+
 type ccDAGNodeDTO struct {
 	ID           int64           `json:"id"`
 	NodeID       int64           `json:"node_id"`
@@ -127,21 +147,79 @@ type ccDAGPageResponse struct {
 // ── 可替换的数据源函数表（生产走真实 PG/Supervisor，单测可注入单分区故障）─────
 
 type ccDataSource struct {
-	readSupervisor func(ctx context.Context, t *Task) (*ccSupervisorDTO, error)
-	readDAGCounts  func(ctx context.Context, t *Task) (*ccDAGCountsDTO, error)
-	readWorkerPool func(ctx context.Context, t *Task) (*ccWorkerPoolDTO, error)
-	readBudget     func(ctx context.Context, t *Task) (*ccBudgetDTO, error)
-	readExceptions func(ctx context.Context, t *Task) (*ccExceptionsDTO, error)
+	readSupervisor  func(ctx context.Context, t *Task) (*ccSupervisorDTO, error)
+	readDAGCounts   func(ctx context.Context, t *Task) (*ccDAGCountsDTO, error)
+	readWorkerPool  func(ctx context.Context, t *Task) (*ccWorkerPoolDTO, error)
+	readBudget      func(ctx context.Context, t *Task) (*ccBudgetDTO, error)
+	readExceptions  func(ctx context.Context, t *Task) (*ccExceptionsDTO, error)
+	readAutoProfile func(ctx context.Context, t *Task) (*ccAutoProfileDTO, error)
+	readDeletePend  func(ctx context.Context, t *Task) (*ccDeletePendingDTO, error)
 }
 
 func (s *Server) defaultCCDataSource() ccDataSource {
 	return ccDataSource{
-		readSupervisor: s.ccReadSupervisor,
-		readDAGCounts:  s.ccReadDAGCounts,
-		readWorkerPool: s.ccReadWorkerPool,
-		readBudget:     s.ccReadBudget,
-		readExceptions: s.ccReadExceptions,
+		readSupervisor:  s.ccReadSupervisor,
+		readDAGCounts:   s.ccReadDAGCounts,
+		readWorkerPool:  s.ccReadWorkerPool,
+		readBudget:      s.ccReadBudget,
+		readExceptions:  s.ccReadExceptions,
+		readAutoProfile: s.ccReadAutoProfile,
+		readDeletePend:  s.ccReadDeletePending,
 	}
+}
+
+// ccReadAutoProfile 现读任务行的 AUTO 判定档（AUTO-06 落库面 → 控制台面；
+// 行不存在按分区错误处理，不猜默认档——与 taskRowOf 同纪律）。
+func (s *Server) ccReadAutoProfile(_ context.Context, t *Task) (*ccAutoProfileDTO, error) {
+	if s.m == nil || s.m.pg == nil {
+		return nil, fmt.Errorf("数据库未就绪")
+	}
+	id, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, fmt.Errorf("任务 id 非法: %s", t.ID)
+	}
+	row, err := s.m.pg.GetTask(id)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("任务行不存在: %s", t.ID)
+	}
+	return &ccAutoProfileDTO{
+		DifficultyMode:     row.DifficultyMode,
+		ExecutionDepth:     row.ExecutionDepth,
+		ExecutionDepthMode: row.ExecutionDepthMode,
+		ResolvedTopology:   row.ResolvedTopology,
+		AutoFallback:       row.AutoFallback,
+		AutoConfidence:     row.AutoConfidence,
+	}, nil
+}
+
+// ccReadDeletePending 现读任务维度的 pending 删除审批计数（只数 pending——
+// approved/consumed/expired/rejected 不占「待确认」）。
+func (s *Server) ccReadDeletePending(_ context.Context, t *Task) (*ccDeletePendingDTO, error) {
+	if s.m == nil || s.m.pg == nil {
+		return nil, fmt.Errorf("数据库未就绪")
+	}
+	id, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, fmt.Errorf("任务 id 非法: %s", t.ID)
+	}
+	rows, err := s.m.pg.Query(
+		`SELECT COUNT(*) FROM delete_approvals WHERE task_id=$1 AND status=$2`,
+		id, db.DeleteApprovalPending,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := &ccDeletePendingDTO{}
+	if rows.Next() {
+		if err := rows.Scan(&out.PendingCount); err != nil {
+			return nil, err
+		}
+	}
+	return out, rows.Err()
 }
 
 // ── HTTP 处理器 ───────────────────────────────────────────────────────────────
@@ -194,6 +272,18 @@ func (s *Server) buildControlCenterSummary(ctx context.Context, t *Task, ds ccDa
 		errs["exceptions"] = err.Error()
 	} else {
 		resp.Exceptions = v
+	}
+	// AUTO-44（卡面第 2 条）：AUTO 判定档与删除待确认进控制台摘要——
+	// 与其余分区同款：单分区失败进 Errors 不拖垮整摘要。
+	if v, err := ds.readAutoProfile(ctx, t); err != nil {
+		errs["auto_profile"] = err.Error()
+	} else {
+		resp.AutoProfile = v
+	}
+	if v, err := ds.readDeletePend(ctx, t); err != nil {
+		errs["delete_pending"] = err.Error()
+	} else {
+		resp.DeletePending = v
 	}
 	if len(errs) > 0 {
 		resp.Errors = errs
