@@ -105,7 +105,11 @@ func (p *PlaywrightRenderer) RenderHTML(ctx context.Context, page []byte) ([]byt
 	return png, nil
 }
 
-// probe 一次性确认 playwright 可用（版本查询失败 = 环境缺渲染器）。
+// probe 一次性确认 playwright 可用。只查 --version 会误判：npx 能现场解析
+// playwright CLI 的机器（CI runner 实证，v0.17.3 首推 go-test 红）版本查询
+// 照样成功，真渲染才炸「Executable doesn't exist」——可用性 = 能真出图，所以
+// 探测本身就是一次最小真实渲染（F-08「缺环境跳过不红」语义的落实）。版本查询
+// 保留在前：完全没装 node/playwright 的环境快速失败并给出安装指引。
 func (p *PlaywrightRenderer) probe(ctx context.Context) error {
 	npx := p.Npx
 	if npx == "" {
@@ -115,8 +119,26 @@ func (p *PlaywrightRenderer) probe(ctx context.Context) error {
 	defer cancel()
 	out, err := exec.CommandContext(pctx, npx, "playwright", "--version").CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("%w: %v: %s（需要 node + playwright，见 Dockerfile）",
+		return fmt.Errorf("%w: %v: %s（需要 node + playwright + chromium，见 Dockerfile）",
 			ErrRendererUnavailable, err, clip(out))
+	}
+	dir, derr := os.MkdirTemp("", "artex-probe-")
+	if derr != nil {
+		return derr
+	}
+	defer os.RemoveAll(dir)
+	pagePath := filepath.Join(dir, "probe.html")
+	if werr := os.WriteFile(pagePath, []byte("<!doctype html><title>probe</title>ok"), 0o600); werr != nil {
+		return werr
+	}
+	shot := filepath.Join(dir, "probe.png")
+	sctx, scancel := context.WithTimeout(ctx, 20*time.Second)
+	defer scancel()
+	cmd := exec.CommandContext(sctx, npx, "playwright", "screenshot",
+		"--viewport-size", "320,80", "file://"+pagePath, shot)
+	if sout, serr := cmd.CombinedOutput(); serr != nil {
+		return fmt.Errorf("%w: playwright CLI 在但浏览器不可用（需 npx playwright install chromium）: %v: %s",
+			ErrRendererUnavailable, serr, clip(sout))
 	}
 	return nil
 }

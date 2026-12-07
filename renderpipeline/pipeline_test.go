@@ -2,6 +2,9 @@ package renderpipeline
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -184,5 +187,33 @@ func TestRealPlaywrightRender(t *testing.T) {
 	}
 	if _, _, err := renderstore.PNGDimensions(png); err != nil {
 		t.Fatalf("产物不是合法 PNG: %v", err)
+	}
+}
+
+// TestProbeRequiresRealBrowser：probe 必须以「能真出图」为可用判据（v0.17.3
+// 首推 CI 实证：GitHub runner 上 npx 能现场解析 playwright CLI，--version
+// 查询成功但浏览器二进制未装，只查版本的 probe 误判可用→真实渲染测试红了
+// release 门）。假 npx 夹具：版本应答成功、截图必败——probe 必须判不可用且
+// 归类 ErrRendererUnavailable。
+func TestProbeRequiresRealBrowser(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "fake-npx")
+	// 夹具报错文本刻意不带绝对路径形状（runner 真机报错含其家目录路径，
+	// 原样回写会被敏感面扫描器的 /home/<user>/ 通用规则拦下——闸门不能拦
+	// 自己；断言只认错误归类，不依赖文本内容）。
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"playwright\" ] && [ \"$2\" = \"--version\" ]; then echo \"Version 1.0.0-fake\"; exit 0; fi\n" +
+		"echo \"Executable doesn't exist (browser binary not installed)\" >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("写假 npx 夹具: %v", err)
+	}
+	p := &PlaywrightRenderer{Npx: fake}
+	err := p.probe(context.Background())
+	if err == nil {
+		t.Fatal("版本应答成功但截图必败的 npx 应判不可用，实际 probe 放行")
+	}
+	if !errors.Is(err, ErrRendererUnavailable) {
+		t.Fatalf("应归类 ErrRendererUnavailable（环境事实），实际: %v", err)
 	}
 }
