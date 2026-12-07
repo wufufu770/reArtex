@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
 )
 
@@ -295,10 +296,14 @@ func (s *AutoScaler) EvaluateTurn(current TaskExecutionProfile, sig TurnSignals)
 // 「maxTurns=0 不限」的现行行为。
 
 // 复测范围。oracle 未落地（E-02）时 RequireOracle 只是标注，不代替复测。
+// AUTO-10 增补两值：deep→important_and_chain、comprehensive→all_applicable
+// （复测范围改由执行深度决定）；既有三值原样保留，旧调用点不受影响。
 const (
-	RetestScopeKeyOnly  = "key_only"
-	RetestScopeHighPlus = "high_plus"
-	RetestScopeAll      = "all"
+	RetestScopeKeyOnly           = "key_only"
+	RetestScopeHighPlus          = "high_plus"
+	RetestScopeAll               = "all"
+	RetestScopeImportantAndChain = "important_and_chain"
+	RetestScopeAllApplicable     = "all_applicable"
 )
 
 // ExecutionProfile 是一张确定性资源画像。
@@ -307,6 +312,11 @@ type ExecutionProfile struct {
 	Mode              ExecutionMode
 	WorkerConcurrency int
 	TokenBudget       int64
+	// TokenBudgetFactor 是 AUTO 执行深度的预算乘子（AUTO-10：quick 0.7 /
+	// standard 1.0 / deep 1.5 / comprehensive 2.0；基准 1.0）。与 TokenBudget
+	// 相对档并存：tier 是模式/难度维度的相对档（绝对数留 G-06/H-05），
+	// factor 是深度维度的乘子，两者相乘才是最终预算语义。
+	TokenBudgetFactor float64
 	PlannerRounds     int
 	RetestScope       string
 	RequireOracle     bool
@@ -365,6 +375,7 @@ func resourceProfileFor(mode ExecutionMode) ExecutionProfile {
 			Mode:              ModeFast,
 			WorkerConcurrency: 2,
 			TokenBudget:       1,
+			TokenBudgetFactor: 1.0, // 基准乘子；AUTO-10 深度叠加时才变
 			PlannerRounds:     3,
 			RetestScope:       RetestScopeKeyOnly,
 			RequireOracle:     false,
@@ -374,6 +385,7 @@ func resourceProfileFor(mode ExecutionMode) ExecutionProfile {
 			Mode:              ModeBalanced,
 			WorkerConcurrency: 3,
 			TokenBudget:       2,
+			TokenBudgetFactor: 1.0,
 			PlannerRounds:     6,
 			RetestScope:       RetestScopeHighPlus,
 			RequireOracle:     false,
@@ -383,6 +395,7 @@ func resourceProfileFor(mode ExecutionMode) ExecutionProfile {
 			Mode:              ModeSuperHeavy,
 			WorkerConcurrency: 5,
 			TokenBudget:       3,
+			TokenBudgetFactor: 1.0,
 			PlannerRounds:     10,
 			RetestScope:       RetestScopeAll,
 			RequireOracle:     true,
@@ -392,11 +405,68 @@ func resourceProfileFor(mode ExecutionMode) ExecutionProfile {
 			Mode:              ModeBalanced,
 			WorkerConcurrency: 3,
 			TokenBudget:       2,
+			TokenBudgetFactor: 1.0,
 			PlannerRounds:     6,
 			RetestScope:       RetestScopeHighPlus,
 			RequireOracle:     false,
 		}
 	}
+}
+
+// ---------- AUTO-10 资源解析：难度×模式×深度×拓扑 ----------
+//
+// （任务包 reartex-agent-task-pack-v1 §4.3 / 卡 AUTO-10。卡面允许「新建
+// agent/execution_profile.go 或扩展原 C-02」——本仓 C-02A 已在本文件，扩
+// 展即本节：C-02A 画像上叠加执行深度与拓扑两个 AUTO 维度，既有
+// ResolveProfile 原样保留。）
+//
+// 卡面差异登记（如实，不脑补）：
+//   - 骨架 TokenBudgetFactor 与本仓 TokenBudget 相对档（1/2/3，绝对数留
+//     G-06/H-05 统一）并存：factor 是深度维度的乘子（本卡新增），tier 保
+//     持模式/难度维度语义不动。
+//   - 复测范围从「模式/难度决定」扩为「深度决定」：deep/comprehensive 引
+//     入 important_and_chain/all_applicable 两值；既有 key_only/high_plus/
+//     all 原样保留，RetestSuggested 同步认得新值。
+//   - 卡面「删除 D-13 重复的 Simple/Medium/Hard 难度体系」不执行：本仓
+//     0.15.17 执行档（本文件上半部）是已发布的请求级推理强度档，与 C-01
+//     任务难度/AUTO 执行深度正交（两表边界见上节注释），按执行约束
+//     「不得删除现有能力」保留。
+//   - 空/非法深度不改画像（骨架 switch 无 default 同形态）：带外值已被
+//     创建/PATCH 面 400 拒在上游，纯函数不做二次校验；空深度=存量任务
+//     无 AUTO 值的旧任务兼容路径，画像与 C-02A 完全一致。
+//   - 运行时调档只改并发/预算/轮数/复测策略（AutoScaler 面），不改任务
+//     scope、不自动提升删除权限——本函数是纯函数，无 scope/权限触点。
+//
+// ResolveAutoProfile 在 C-02A 画像上叠加 AUTO 维度（纯函数：不读库、不写
+// profileRegistry、不调 LLM）：
+//   - 深度只扩充工作量与验证范围（factor×0.7/1.0/1.5/2.0 + 复测范围），
+//     不直接增加 agent 数量——拓扑才决定并发形态。
+//   - expert 一律 RequireOracle（模式降档也保留：难度维度的验证要求）。
+//   - single 拓扑强制 WorkerConcurrency=1；资源并发不是 agent 数量
+//     （delegated 拓扑也不在这里放大并发，留派发层按需调度）。
+func ResolveAutoProfile(difficulty, executionMode, depth, topology string) ExecutionProfile {
+	p := ResolveProfile(difficulty, executionMode)
+	switch strings.TrimSpace(depth) {
+	case db.TaskExecutionDepthQuick:
+		p.TokenBudgetFactor *= 0.7
+		p.RetestScope = RetestScopeKeyOnly
+	case db.TaskExecutionDepthStandard:
+		p.TokenBudgetFactor *= 1.0
+		p.RetestScope = RetestScopeHighPlus
+	case db.TaskExecutionDepthDeep:
+		p.TokenBudgetFactor *= 1.5
+		p.RetestScope = RetestScopeImportantAndChain
+	case db.TaskExecutionDepthComprehensive:
+		p.TokenBudgetFactor *= 2.0
+		p.RetestScope = RetestScopeAllApplicable
+	}
+	if strings.TrimSpace(difficulty) == db.TaskDifficultyExpert {
+		p.RequireOracle = true
+	}
+	if strings.TrimSpace(topology) == db.TaskExecutionTopologySingle {
+		p.WorkerConcurrency = 1
+	}
+	return p
 }
 
 // ScaledPlannerTurns 把 agent 管理配置里的 MaxTurns 按资源画像的相对轮次缩放。
@@ -418,16 +488,19 @@ func ScaledPlannerTurns(configured, plannerRounds int) int {
 }
 
 // RetestSuggested 按复测范围判断这个严重度算不算「建议复测」。
-// key_only 只建议 critical；high_plus 建议 high 与 critical；all 建议四档。
-// 这只是建议标记，不自动派发，也不因为 RequireOracle 拒绝人工复测。
+// key_only 只建议 critical；high_plus/important_and_chain 建议 high 与
+// critical；all/all_applicable 建议四档。这只是建议标记，不自动派发，
+// 也不因为 RequireOracle 拒绝人工复测。
 func RetestSuggested(scope, severity string) bool {
 	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case "critical":
-		return scope == RetestScopeKeyOnly || scope == RetestScopeHighPlus || scope == RetestScopeAll
+		return scope == RetestScopeKeyOnly || scope == RetestScopeHighPlus || scope == RetestScopeAll ||
+			scope == RetestScopeImportantAndChain || scope == RetestScopeAllApplicable
 	case "high":
-		return scope == RetestScopeHighPlus || scope == RetestScopeAll
+		return scope == RetestScopeHighPlus || scope == RetestScopeAll ||
+			scope == RetestScopeImportantAndChain || scope == RetestScopeAllApplicable
 	case "medium", "low":
-		return scope == RetestScopeAll
+		return scope == RetestScopeAll || scope == RetestScopeAllApplicable
 	default:
 		return false
 	}
