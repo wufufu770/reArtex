@@ -188,6 +188,12 @@ func NewVetoClientFromEnv(pg *db.DB) *VetoClient {
 }
 
 // VetoResult 是卡面骨架的评估结论（附加 Decision/Reason/N01/N10 作诊断面）。
+//
+// 卡 CRSI-17（6.2 I-06 保留 Veto 但重新定位）调整③：增加 run/model/harness/
+// suite/contract 标识——「不能只保存 Passed 与布尔 evaluator map」，证据必须
+// 可追溯到具体演化 run、策略模型、harness、评测套件与合同版本。全部 omitempty
+// =对既有 JSON 消费者与 HMAC 规范面零破坏（加法兼容；角色语义见调整①⑤：
+// Veto 只返回评测证据不发布 harness；失败只阻止 candidate 晋升）。
 type VetoResult struct {
 	Passed            bool
 	Evaluators        map[string]bool
@@ -200,6 +206,12 @@ type VetoResult struct {
 	Reason            string
 	N01               int // paired_exact 配对计数（limitations 解析；-1=未解析到）
 	N10               int
+
+	RunID           string `json:"run_id,omitempty"`           // 演化 run（CRSI-16 七值生命周期）
+	PolicyModel     string `json:"policy_model,omitempty"`     // 评测时策略模型
+	HarnessSHA      string `json:"harness_sha,omitempty"`      // 被评 harness SHA
+	SuiteID         string `json:"suite_id,omitempty"`         // 评测套件
+	ContractVersion string `json:"contract_version,omitempty"` // tool contract 版本
 }
 
 // VetoCompareInput 是一次成对评估的输入。Suite + 双侧 Responses 提供 ⇒ Veto
