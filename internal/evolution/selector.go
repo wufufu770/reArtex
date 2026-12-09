@@ -59,6 +59,9 @@ type CandidateEval struct {
 	// HoldoutDelta 是 holdout 层相对 incumbent 的分差（负=损伤；卡 CRSI-30
 	// 验收「仅提升 evolve set 却损伤 holdout 的候选被拒」闸因子）。
 	HoldoutDelta float64
+	// OldCapabilityRetention 是旧任务能力保持率 0..1（卡 CRSI-32 Phase-5 验收
+	// 「旧任务能力保持率纳入选择条件」闸因子）。
+	OldCapabilityRetention float64
 }
 
 // SelectorInput 是一轮选择输入。
@@ -71,6 +74,9 @@ type SelectorInput struct {
 	// ComplexityLimit 是 complexity pruner 上界（>0 生效；超界候选剪除——
 	// 卡 CRSI-30 Phase-3⑤「complexity pruner」）。
 	ComplexityLimit int
+	// MinRetention 是旧任务能力保持率下界（>0 生效；跌破即拒——卡 CRSI-32
+	// Phase-5 验收「旧任务能力保持率纳入选择条件」）。
+	MinRetention float64
 }
 
 // Selection 是选择结论（卡面代码块逐字：Accepted/Reason/Frontier——保留的
@@ -164,6 +170,15 @@ func RejectOverComplexity(c CandidateEval, limit int) error {
 	return nil
 }
 
+// RejectRetentionLoss 卡 CRSI-32 Phase-5 验收闸：「旧任务能力保持率纳入选择
+// 条件」——保持率跌破下界即拒（迁移/演进不得以旧任务能力换新域分数）。
+func RejectRetentionLoss(c CandidateEval, minRetention float64) error {
+	if minRetention > 0 && c.OldCapabilityRetention < minRetention {
+		return fmt.Errorf("候选 %s 旧任务能力保持率 %.4f 低于下界 %.4f（保持率是选择条件）", c.SHA, c.OldCapabilityRetention, minRetention)
+	}
+	return nil
+}
+
 func SelectCandidates(in SelectorInput) Selection {
 	sel := Selection{Frontier: []string{}}
 	if strings.TrimSpace(in.IncumbentSHA) == "" {
@@ -192,6 +207,9 @@ func SelectCandidates(in SelectorInput) Selection {
 		}
 		if err := RejectOverComplexity(c, in.ComplexityLimit); err != nil {
 			continue // complexity pruner（CRSI-30 Phase-3⑤）
+		}
+		if err := RejectRetentionLoss(c, in.MinRetention); err != nil {
+			continue // 旧任务能力保持率入选择条件（CRSI-32 Phase-5 验收）
 		}
 		survivors = append(survivors, c)
 	}
