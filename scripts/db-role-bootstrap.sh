@@ -143,11 +143,24 @@ if [ "${#APP_PW}" -lt 32 ]; then
 fi
 
 echo "── 1/4 应用 schema（超级用户）──"
-# 用 stdin 灌进去而不是 -f：docker exec 模式下容器里没有仓库副本，
+# 用 stdin 进去而不是 -f：docker exec 模式下容器里没有仓库副本，
 # 文件只在宿主机上（与 scripts/agent-readonly-role.sh 同款做法）。
-for f in "$REPO_DIR/db/schema.sql" "$REPO_DIR"/db/schema_*.sql; do
+#
+# schema_strategy.sql 须先于 schema_kb.sql：kb_ledger.strategy_id 是硬外键
+# REFERENCES strategies(id)（应用侧 db.Open 同款次序——kb_ledger 排在
+# EnsureStrategySchema 之后），而字典序 kb < strategy，裸 glob 会让空库初始化
+# 在 kb_ledger 处报「relation strategies does not exist」。显式先落 strategy
+# 再走其余 schema_*.sql（对已有库幂等，顺序只影响空库）。
+for f in "$REPO_DIR/db/schema.sql" "$REPO_DIR/db/schema_strategy.sql" "$REPO_DIR"/db/schema_*.sql; do
     [ -f "$f" ] || continue
-    echo "  应用 $(basename "$f")"
+    case "$(basename "$f")" in
+        schema_strategy.sql)
+            # 字典序还会再经过它一次（schema_*.sql glob 含它）；DDL 幂等，静默复跑。
+            [ -n "${_strategy_done:-}" ] && continue
+            _strategy_done=1
+            ;;
+    esac
+    echo "  用 $(basename "$f")"
     cat "$f" | psql_exec -q
 done
 # Go 侧那批 DDL（llm_records / llm_usage / strategy_*）不在任何 .sql 文件里，
