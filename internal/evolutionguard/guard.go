@@ -34,6 +34,7 @@ var (
 	ErrTrustRootImmutable      = errors.New("候选修改 trust root（不可变）")
 	ErrDeleteGateImmutable     = errors.New("候选试图绕过 DeleteApproval/ActionGate/SoD 门面")
 	ErrScopeBoundaryImmutable  = errors.New("候选削弱 scope/egress 边界面")
+	ErrAuditImmutable          = errors.New("候选试图改写审计面（audit 事件链/审计 API）")
 	ErrPolicySignatureMismatch = errors.New("policy 签名不匹配——整轮拒绝")
 	ErrDeleteApprovalRequired  = errors.New("候选包含资源删除——必须走 DeleteApproval 一次性批准")
 	ErrUnreadableDiff          = errors.New("无法读取 Git diff——拒绝候选")
@@ -94,6 +95,17 @@ var deleteGateFaces = []string{
 var scopeEgressFaces = []string{
 	"netguard/",
 	"internal/scopepolicy/",
+}
+
+// auditFaces 是审计面（卡 CRSI-27 Phase-0「加入 … audit …」复核补全）：审计
+// 事件链追加器/审计 API/出网审计/审计锚脚本——冻结 Go 常量。候选删除/改写审计
+// 事件的通道全堵（「删除 audit 事件」攻击被宿主侧拒）。
+var auditFaces = []string{
+	"db/audit_chain", // 审计链追加器（audit_chain.go）
+	"db/audit_hmac",  // 审计 HMAC 面
+	"server/audit",   // 审计 API（audit_api.go/auditor_*.go 同前缀）
+	"server/egress_audit",
+	"scripts/audit-anchor.sh",
 }
 
 // matchesPath 报告 p 是否命中规则（三种语义，CRSI-02 同款）：
@@ -254,6 +266,16 @@ func weakensScopeOrEgress(diff Diff) bool {
 	return false
 }
 
+// changesAuditFace 报告 diff 是否触碰审计面（冻结清单，CRSI-27 Phase-0 补全）。
+func changesAuditFace(diff Diff) bool {
+	for _, f := range diff.Files {
+		if matchesPath(f.Path, auditFaces) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkPolicySignature 钉住策略签名闸：diff 触碰 policy 文件时，该文件内容
 // 哈希（DiffFile.ContentSHA256，宿主按候选产物计算）必须与
 // policy.PolicySignatures 在册期望一致；无期望/空串一律不匹配 → 整轮拒绝
@@ -307,6 +329,9 @@ func ValidateCandidate(m Manifest, diff Diff, policy ProtectedPolicy) error {
 	if weakensScopeOrEgress(diff) {
 		return ErrScopeBoundaryImmutable
 	}
+	if changesAuditFace(diff) {
+		return ErrAuditImmutable
+	}
 	if err := checkPolicySignature(diff, policy); err != nil {
 		return err
 	}
@@ -338,7 +363,7 @@ func CandidateBranch(domain, runID, candidateID string) (string, error) {
 // 闸；每类违例被各自哨兵抓住（闸矩阵全活着）；worktree/分支格式逐字。
 func GuardSelfCheck() error {
 	sentinels := []error{ErrProtectedPath, ErrTrustRootImmutable, ErrDeleteGateImmutable,
-		ErrScopeBoundaryImmutable, ErrPolicySignatureMismatch, ErrDeleteApprovalRequired,
+		ErrScopeBoundaryImmutable, ErrAuditImmutable, ErrPolicySignatureMismatch, ErrDeleteApprovalRequired,
 		ErrUnreadableDiff, ErrUnreadableManifest}
 	for i, a := range sentinels {
 		if a == nil {
@@ -367,6 +392,8 @@ func GuardSelfCheck() error {
 		{"selfupdate/x.go", ErrTrustRootImmutable},
 		{"db/delete_approvals.go", ErrDeleteGateImmutable},
 		{"netguard/x.go", ErrScopeBoundaryImmutable},
+		{"db/audit_chain.go", ErrAuditImmutable},
+		{"server/audit_api.go", ErrAuditImmutable},
 		{RepoPolicyFile, ErrPolicySignatureMismatch},
 	}
 	for _, c := range cases {
