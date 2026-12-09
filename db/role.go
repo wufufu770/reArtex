@@ -266,6 +266,7 @@ func coreSchemaPresent(ctx context.Context, conn *sql.Conn) (bool, error) {
 //
 // ⚠️ 这份清单与各单元的 memo 变量一一对应。新增 Ensure*Schema 的单元要同步加进来，
 // 否则该层会在运行期尝试 DDL 并被权限拒绝（表现是「第一次访问那个功能报权限错」）。
+// 一一对应这条由 db/schema_ready_test.go 机器核对钉住（漏登记/漏接线即红）。
 func markRuntimeSchemasReady(pool *sql.DB) {
 	if pool == nil {
 		return
@@ -323,4 +324,57 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	taskGradeSchemaReady.Store(pool, struct{}{})
 	// C-04A：findings 的影响层级与证据等级（db/findings.go）——启动期已应用，运行期免 DDL。
 	findingLevelsSchemaReady.Store(pool, struct{}{})
+	// ── 0.17.83 一次性补齐剩余各层（名单与 memo 变量一一对应）────────────
+	// 0.17.82 部署实测：rsiMerges / nuclei / findingValidationQueue 三个漏登记
+	// 的 memo 让后台循环（RSI 触发器 / nuclei 订阅源扫描 / 验证队列）每轮都拿
+	// 42501（permission denied for schema public）——受限角色对**已存在**的表跑
+	// CREATE TABLE IF NOT EXISTS 也先验 CREATE 权限。同类漏登记共 46 个（含已
+	// 接启动期但没登记的 29 个），一次补齐；各层 DDL 均在启动期由迁移连接应用过
+	//（db.go 懒执行层补接段），这里只负责把运行期池的「已就位」标记打全。
+	autoExecutionSchemaReady.Store(pool, struct{}{})      // db/auto_execution.go
+	bizSchemaReady.Store(pool, struct{}{})                // db/business_graph.go
+	chainHopsSchemaReady.Store(pool, struct{}{})          // db/chain_hops.go
+	contextSnapshotSchemaReady.Store(pool, struct{}{})    // db/context_snapshot.go
+	cveMatchSchemaReady.Store(pool, struct{}{})           // db/cve_match.go
+	deleteApprovalsSchemaReady.Store(pool, struct{}{})    // db/delete_approvals.go
+	devicesSchemaReady.Store(pool, struct{}{})            // db/devices.go
+	edgeSchemaReady.Store(pool, struct{}{})               // db/edge_run.go
+	edge2SchemaReady.Store(pool, struct{}{})              // db/edge_methodology.go
+	evolutionSchemaReady.Store(pool, struct{}{})          // db/evolution.go
+	exceptionsSchemaReady.Store(pool, struct{}{})         // db/exceptions.go
+	findingAdversarialReady.Store(pool, struct{}{})       // db/finding_adversarial.go
+	findingAttachmentsSchemaReady.Store(pool, struct{}{}) // db/finding_attachments.go
+	findingDedupSchemaReady.Store(pool, struct{}{})       // db/finding_dedup.go
+	findingOracleSchemaReady.Store(pool, struct{}{})      // db/finding_oracle.go
+	findingValidationQueueReady.Store(pool, struct{}{})   // db/finding_validation_queue.go
+	gapSchemaReady.Store(pool, struct{}{})                // db/gap.go
+	graphSnapshotSchemaReady.Store(pool, struct{}{})      // db/graph_snapshot.go
+	healthSchemaReady.Store(pool, struct{}{})             // db/health_status.go
+	idscanSchemaReady.Store(pool, struct{}{})             // db/idscan.go
+	intent2SchemaReady.Store(pool, struct{}{})            // db/intent_conflicts.go
+	kbSchemaReady.Store(pool, struct{}{})                 // db/kb_ledger.go
+	knowledgeCacheSchemaReady.Store(pool, struct{}{})     // db/knowledge_cache.go
+	mcpPluginsSchemaReady.Store(pool, struct{}{})         // db/mcp_plugins.go
+	miniprogramSchemaReady.Store(pool, struct{}{})        // db/miniprogram_tokens.go
+	miniprogramAuditSchemaReady.Store(pool, struct{}{})   // db/miniprogram_audits.go
+	monitorSchemaReady.Store(pool, struct{}{})            // db/monitor.go
+	nucleiSchemaReady.Store(pool, struct{}{})             // db/nuclei.go
+	osvEventsSchemaReady.Store(pool, struct{}{})          // db/osv_events.go
+	personalSchemaReady.Store(pool, struct{}{})           // db/personal.go
+	planDagSchemaReady.Store(pool, struct{}{})            // db/plan_dag.go
+	playbookSchemaReady.Store(pool, struct{}{})           // db/playbook.go
+	reconSchemaReady.Store(pool, struct{}{})              // db/recon_sources.go
+	renderImagesSchemaReady.Store(pool, struct{}{})       // db/render_images.go
+	reportTemplatesSchemaReady.Store(pool, struct{}{})    // db/report_templates.go
+	roleModelsSchemaReady.Store(pool, struct{}{})         // db/role_models.go
+	rsiMergesSchemaReady.Store(pool, struct{}{})          // db/rsi_merges.go
+	runProfileSchemaReady.Store(pool, struct{}{})         // db/run_profile.go
+	selfLoopSchemaReady.Store(pool, struct{}{})           // db/escalation.go
+	taskSummarySchemaReady.Store(pool, struct{}{})        // db/task_summary.go
+	thinkingFlagSchemaReady.Store(pool, struct{}{})       // db/thinking_flag.go
+	tokenAdvisorSchemaReady.Store(pool, struct{}{})       // db/token_advisor.go
+	tokenBudgetSchemaReady.Store(pool, struct{}{})        // db/token_budget.go
+	vetoSchemaReady.Store(pool, struct{}{})               // db/veto_runs.go
+	workerCapabilitiesSchemaReady.Store(pool, struct{}{}) // db/worker_capabilities.go
+	workerKnowledgeSchemaReady.Store(pool, struct{}{})    // db/worker_knowledge.go
 }

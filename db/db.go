@@ -703,6 +703,101 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureEdge2Schema(); err != nil {
 			return fmt.Errorf("apply edge-methodology schema: %w", err)
 		}
+		// ── 懒执行层补接启动期（0.17.83）────────────────────────────────
+		// 以下各层的 Ensure* 原是「首次消费方才建表」的懒执行范式。受限运行角色
+		// （artex_app，无 CREATE）下运行期懒执行 DDL 会被 permission denied for
+		// schema public（SQLSTATE 42501）拒掉——PostgreSQL 对**已存在**的表跑
+		// CREATE TABLE IF NOT EXISTS 也先验 schema 的 CREATE 权限，表在不在都
+		// 过不去（部署日志 [rsi] / [nuclei] / [validation-queue] 三处循环即此）。
+		// v0.9.16 事故同款结论：启动期用迁移连接建好，运行期懒执行由
+		// markRuntimeSchemasReady 变空操作。db/schema_ready_test.go 按函数名
+		// 逐个核对这份接线，漏接即红。
+		//
+		// 群组与策略提案：EnsureQuotaSchema / EnsureStrategySnapshotSchema 内部
+		// 会先带它们（表间外键次序），这里点名调用只为接线一一对应（幂等空跑）。
+		if err := schemaDB.EnsureChatGroupSchema(); err != nil {
+			return fmt.Errorf("apply chat-group schema: %w", err)
+		}
+		if err := schemaDB.EnsureStrategyProposalSchema(); err != nil {
+			return fmt.Errorf("apply strategy-proposal schema: %w", err)
+		}
+		// 会话共享/摘要（db/schema_session_share.sql / schema_session_digest.sql）：
+		// 外键指向 sessions（EnsureSessionSchema 已在上面建好）。
+		if err := schemaDB.EnsureSessionShareSchema(); err != nil {
+			return fmt.Errorf("apply session-share schema: %w", err)
+		}
+		if err := schemaDB.EnsureSessionDigestSchema(); err != nil {
+			return fmt.Errorf("apply session-digest schema: %w", err)
+		}
+		// 记忆向量检索（db/schema_memory_retrieval.sql）：外键指向 memory_index
+		//（EnsureMemorySchema 已建）；pgvector 缺席时其 DO 块自动跳过。
+		if err := schemaDB.EnsureMemoryRetrievalSchema(); err != nil {
+			return fmt.Errorf("apply memory-retrieval schema: %w", err)
+		}
+		// 上下文快照 / CVE 匹配 / 监控源 / 剧本 / 渲染图 / 报告模板：外键都在
+		// 核心 schema 或本组内（monitor→monitor_repos 同文件）。
+		if err := schemaDB.EnsureContextSnapshotSchema(); err != nil {
+			return fmt.Errorf("apply context-snapshot schema: %w", err)
+		}
+		if err := schemaDB.EnsureCVEMatchSchema(); err != nil {
+			return fmt.Errorf("apply cve-match schema: %w", err)
+		}
+		if err := schemaDB.EnsureMonitorSchema(); err != nil {
+			return fmt.Errorf("apply monitor schema: %w", err)
+		}
+		if err := schemaDB.EnsurePlaybookSchema(); err != nil {
+			return fmt.Errorf("apply playbook schema: %w", err)
+		}
+		if err := schemaDB.EnsureRenderImagesSchema(); err != nil {
+			return fmt.Errorf("apply render-images schema: %w", err)
+		}
+		if err := schemaDB.EnsureReportTemplatesSchema(); err != nil {
+			return fmt.Errorf("apply report-templates schema: %w", err)
+		}
+		// finding 周边五件（adversarial / attachments / dedup / oracle / 验证队列）：
+		// 外键全部指向 findings / tasks（核心 schema 已建）。
+		if err := schemaDB.EnsureFindingAdversarialSchema(); err != nil {
+			return fmt.Errorf("apply finding-adversarial schema: %w", err)
+		}
+		if err := schemaDB.EnsureFindingAttachmentsSchema(); err != nil {
+			return fmt.Errorf("apply finding-attachments schema: %w", err)
+		}
+		if err := schemaDB.EnsureFindingDedupSchema(); err != nil {
+			return fmt.Errorf("apply finding-dedup schema: %w", err)
+		}
+		if err := schemaDB.EnsureFindingOracleSchema(); err != nil {
+			return fmt.Errorf("apply finding-oracle schema: %w", err)
+		}
+		if err := schemaDB.EnsureFindingValidationQueueSchema(); err != nil {
+			return fmt.Errorf("apply finding-validation-queue schema: %w", err)
+		}
+		// RSI 合并台账（db/schema_rsi.sql）：D-15-W1 卡面「启动期不接线」是当卡
+		// 的单文件 diff 约束（不动 db.go），不是部署语义约束；受限角色部署下首次
+		// 消费方懒执行同样 42501（日志 [rsi] schema 应用失败（下一窗口重试））
+		// ⇒ 按 v0.9.16 同款补接。EnsureRSIMergesSchema 的消费方懒调用面保留
+		//（幂等空跑，首次消费方语义不变）。
+		if err := schemaDB.EnsureRSIMergesSchema(); err != nil {
+			return fmt.Errorf("apply rsi-merges schema: %w", err)
+		}
+		// Go 侧 DDL 五层（knowledge_cache / osv_events / thinking_flag /
+		// token_advisor / token_budget）：DDL 写在 Go 常量里、不在任何 .sql 文件
+		// ⇒ scripts/db-role-bootstrap.sh 补不了（该脚本注释同款结论），只此启动期
+		// 一条接线；tx 走 coordinateWithSchemaMigration，启动锁内自动放行。
+		if err := schemaDB.EnsureKnowledgeCacheSchema(); err != nil {
+			return fmt.Errorf("apply knowledge-cache schema: %w", err)
+		}
+		if err := schemaDB.EnsureOSVEventsSchema(); err != nil {
+			return fmt.Errorf("apply osv-events schema: %w", err)
+		}
+		if err := schemaDB.EnsureThinkingFlagSchema(); err != nil {
+			return fmt.Errorf("apply thinking-flag schema: %w", err)
+		}
+		if err := schemaDB.EnsureTokenAdvisorSchema(); err != nil {
+			return fmt.Errorf("apply token-advisor schema: %w", err)
+		}
+		if err := schemaDB.EnsureTokenBudgetSchema(); err != nil {
+			return fmt.Errorf("apply token-budget schema: %w", err)
+		}
 		// 把受限运行角色的权限收敛到最小集（幂等）。表集随 schema 演进，
 		// 所以每次启动都重授一次：新增的表自动进授权范围，不用重跑脚本。
 		if adminDSN != "" {

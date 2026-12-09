@@ -207,6 +207,13 @@ func TestRSIWatchdogSweepGuardViolationRollsBack(t *testing.T) {
 	}
 
 	sc := &Scheduler{s: f.server, pg: f.server.m.pg, now: time.Now}
+	// 复位后立即手动 sweep：fixture 的后台调度器每 5s tick 一次 step()，其中的
+	// sweepRSIWatchdogs 与本调用共享包级 10min 水位——后台 tick 若落在「merged
+	// 已插、deny 未插」的窗口里会先消费水位（此时无守卫违规=不回滚），手动调用
+	// 就会 not-due 空跑（启动期 DDL 时序漂移即可触发的竞态）。复位放在 deny 插入
+	// 之后：此后即便被后台 tick 抢跑，它看到的也是完整现场（deny 在）→ 回滚照样
+	// 发生，断言不受交错影响。
+	resetRSIWatchdogWatermark()
 	sc.sweepRSIWatchdogs()
 
 	var status, reason string
@@ -265,6 +272,8 @@ func TestRSIWatchdogSweepHealthyKeepsMerged(t *testing.T) {
 	rsiWatchdogFixture(t, f, evoID, sha, 3, 2, 2) // 通过率 1.0 ≥ 0.6
 
 	sc := &Scheduler{s: f.server, pg: f.server.m.pg, now: time.Now}
+	// 同上：复位水位再手动 sweep，避开后台 tick 抢跑消费水位的竞态。
+	resetRSIWatchdogWatermark()
 	sc.sweepRSIWatchdogs()
 
 	var status string
