@@ -41,6 +41,7 @@ func TestCandidateManifestGates(t *testing.T) {
 		Category:         "efficiency",
 		PrimaryComponent: string(ComponentPrompt),
 		SymptomSignature: map[string]string{"kind": "tool_error", "phase": "finish"},
+		EvidenceRefs:     []string{"task:49", "tool_activity:ta-1"},
 	}
 	if err := ValidCandidateManifest(diag, 1); err != nil {
 		t.Fatalf("新诊断 manifest 应过闸: %v", err)
@@ -68,6 +69,14 @@ func TestCandidateManifestGates(t *testing.T) {
 	oobDiag := neither
 	oobDiag.NewProblem = &ProblemDiagnosis{Title: "t", RootCause: "r", Category: "c", PrimaryComponent: "harness_kernel"}
 	expectErr("新诊断主组件越开放范围", oobDiag, 1)
+
+	noEvidence := neither
+	noEvidence.NewProblem = &ProblemDiagnosis{Title: "t", RootCause: "r", Category: "c", PrimaryComponent: string(ComponentPrompt)}
+	expectErr("新诊断缺证据支持（没有证据支持的候选不进入评测）", noEvidence, 1)
+
+	badEvidence := neither
+	badEvidence.NewProblem = &ProblemDiagnosis{Title: "t", RootCause: "r", Category: "c", PrimaryComponent: string(ComponentPrompt), EvidenceRefs: []string{"trace:x"}}
+	expectErr("新诊断证据引用不可溯", badEvidence, 1)
 
 	noRationale := manifestFixture()
 	noRationale.Rationale = "  "

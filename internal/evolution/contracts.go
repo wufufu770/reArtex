@@ -141,6 +141,12 @@ func ValidCandidateManifest(m CandidateManifest, editBudget int) error {
 		if !KnownComponent(CrsiComponent(d.PrimaryComponent)) {
 			return fmt.Errorf("新诊断主组件 %q 不在开放范围", d.PrimaryComponent)
 		}
+		if len(d.EvidenceRefs) == 0 {
+			return fmt.Errorf("新诊断缺证据支持（没有证据支持的候选不进入评测）")
+		}
+		if err := ValidEvidenceRefs(d.EvidenceRefs); err != nil {
+			return fmt.Errorf("新诊断证据引用不可溯: %w", err)
+		}
 	}
 	if strings.TrimSpace(m.Rationale) == "" {
 		return fmt.Errorf("候选缺理由（rationale 必填）")
