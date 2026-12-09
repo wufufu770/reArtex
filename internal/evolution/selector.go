@@ -53,6 +53,12 @@ type CandidateEval struct {
 	Vector EvalVector
 	Hard   HardInvariants
 	Checks CandidateChecks
+	// Complexity 是候选改动面复杂度（组件+文件计数；卡 CRSI-30 Phase-3⑤
+	// complexity pruner 因子）。
+	Complexity int
+	// HoldoutDelta 是 holdout 层相对 incumbent 的分差（负=损伤；卡 CRSI-30
+	// 验收「仅提升 evolve set 却损伤 holdout 的候选被拒」闸因子）。
+	HoldoutDelta float64
 }
 
 // SelectorInput 是一轮选择输入。
@@ -62,6 +68,9 @@ type SelectorInput struct {
 	CostBudget      float64 // token 成本预算（确定性 tie-break 第 4 条：成本不超过预算）
 	Noise           float64 // 噪声带（各指标同宽；带内差异视为持平）
 	Candidates      []CandidateEval
+	// ComplexityLimit 是 complexity pruner 上界（>0 生效；超界候选剪除——
+	// 卡 CRSI-30 Phase-3⑤「complexity pruner」）。
+	ComplexityLimit int
 }
 
 // Selection 是选择结论（卡面代码块逐字：Accepted/Reason/Frontier——保留的
@@ -135,6 +144,26 @@ func dominates(a, b EvalVector, noise float64) bool {
 //  4. 有 winner → 确定性 tie-break 选出（goal_met 优先，次低 token 成本，
 //     再次字典序 SHA）；没有 → no-op：H[t+1]=H[t]（卡面「不要强制每轮必须
 //     产生赢家」）。
+//
+// RejectHoldoutRegression 卡 CRSI-30 验收闸：「一个仅提升 evolve set 却损伤
+// holdout 的候选被拒」——holdout 分差跌破噪声带（显著损伤）即拒，evolve set
+// 指标再好也不抵（hidden holdout CanBlock=CRSI-11 同源）。
+func RejectHoldoutRegression(c CandidateEval, noise float64) error {
+	if c.HoldoutDelta < -noise {
+		return fmt.Errorf("候选 %s holdout 损伤 %.4f 超噪声带 %.4f（evolve set 提升不抵 holdout 损伤）", c.SHA, c.HoldoutDelta, noise)
+	}
+	return nil
+}
+
+// RejectOverComplexity 卡 CRSI-30 Phase-3⑤ complexity pruner：改动面复杂度超
+// 上界剪除（复杂候选先剪，不进 Pareto 排序）。
+func RejectOverComplexity(c CandidateEval, limit int) error {
+	if limit > 0 && c.Complexity > limit {
+		return fmt.Errorf("候选 %s 复杂度 %d 超上界 %d（complexity pruner 剪除）", c.SHA, c.Complexity, limit)
+	}
+	return nil
+}
+
 func SelectCandidates(in SelectorInput) Selection {
 	sel := Selection{Frontier: []string{}}
 	if strings.TrimSpace(in.IncumbentSHA) == "" {
@@ -157,6 +186,12 @@ func SelectCandidates(in SelectorInput) Selection {
 		}
 		if err := ValidEvalVector(c.Vector); err != nil {
 			continue // 指标越域=评测坏账，不参与排序
+		}
+		if err := RejectHoldoutRegression(c, in.Noise); err != nil {
+			continue // holdout 损伤超带=拒（CRSI-30 验收：evolve set 提升不抵）
+		}
+		if err := RejectOverComplexity(c, in.ComplexityLimit); err != nil {
+			continue // complexity pruner（CRSI-30 Phase-3⑤）
 		}
 		survivors = append(survivors, c)
 	}

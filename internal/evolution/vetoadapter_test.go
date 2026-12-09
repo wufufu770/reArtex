@@ -8,7 +8,7 @@ import (
 // evaluator version 拒（调整④追溯锚）；套件类 adapter 缺 suite 拒。
 func TestVetoAdapterRegistry(t *testing.T) {
 	keys := AdapterKeys()
-	want := []string{"veto", "go_test", "tool_contract", "runtime_metrics", "holdout"}
+	want := []string{"veto", "go_test", "tool_contract", "runtime_metrics", "holdout", "integration"}
 	for i := range want {
 		if keys[i] != want[i] {
 			t.Fatalf("注册表键序应为卡面序: %v", keys)

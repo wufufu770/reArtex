@@ -23,18 +23,20 @@ import (
 //   ⑤ Veto 失败只阻止 candidate 晋升；不阻止正常任务执行，不触发安全降级
 //      （VetoFailureScope 机器面）。
 
-// AdapterKey 五个 evaluator adapter 键（卡面逐字顺序）。
+// AdapterKey evaluator adapter 键（CRSI-17 五键卡面逐字顺序 + CRSI-30 Phase-3⑥
+// 补 integration evaluator）。
 const (
 	AdapterVeto           = "veto"
 	AdapterGoTest         = "go_test"
 	AdapterToolContract   = "tool_contract"
 	AdapterRuntimeMetrics = "runtime_metrics"
 	AdapterHoldout        = "holdout"
+	AdapterIntegration    = "integration"
 )
 
-// AdapterKeys 卡面顺序五键（注册表权威序）。
+// AdapterKeys 注册表权威序：CRSI-17 五键在前，CRSI-30 integration 补位末尾。
 func AdapterKeys() []string {
-	return []string{AdapterVeto, AdapterGoTest, AdapterToolContract, AdapterRuntimeMetrics, AdapterHoldout}
+	return []string{AdapterVeto, AdapterGoTest, AdapterToolContract, AdapterRuntimeMetrics, AdapterHoldout, AdapterIntegration}
 }
 
 // AdapterInRegistry 报告 adapter 键在册。
@@ -197,6 +199,34 @@ func (e GoTestEvaluator) Evaluate() (EvaluatorReport, error) {
 	return r, ValidEvaluatorReport(r)
 }
 
+// IntegrationEvaluator 适配集成测试证据（卡 CRSI-30 Phase-3⑥「接入
+// tool-contract、integration、unit、runtime evaluator」补位——跨组件集成套件
+// 全过才绿；套件计数入 evidence）。
+type IntegrationEvaluator struct {
+	SuitesPassed     int
+	SuitesFailed     int
+	RunKey           string
+	HarnessSHA       string
+	EvaluatorVersion string
+}
+
+func (e IntegrationEvaluator) Key() string { return AdapterIntegration }
+
+func (e IntegrationEvaluator) Evaluate() (EvaluatorReport, error) {
+	r := EvaluatorReport{
+		AdapterKey:       e.Key(),
+		Passed:           e.SuitesFailed == 0 && e.SuitesPassed > 0,
+		EvaluatorVersion: e.EvaluatorVersion,
+		RunKey:           e.RunKey,
+		HarnessSHA:       e.HarnessSHA,
+		Evidence: map[string]string{
+			"suites_passed": fmt.Sprintf("%d", e.SuitesPassed),
+			"suites_failed": fmt.Sprintf("%d", e.SuitesFailed),
+		},
+	}
+	return r, ValidEvaluatorReport(r)
+}
+
 // ToolContractEvaluator 适配 MCP tool contract 兼容性证据。
 type ToolContractEvaluator struct {
 	ContractVersion  string
@@ -297,7 +327,7 @@ func VetoAdapterSelfCheck() error {
 		return fmt.Errorf("调整④失效：recompute_verified 不是唯一 promote flag")
 	}
 	keys := AdapterKeys()
-	want := []string{AdapterVeto, AdapterGoTest, AdapterToolContract, AdapterRuntimeMetrics, AdapterHoldout}
+	want := []string{AdapterVeto, AdapterGoTest, AdapterToolContract, AdapterRuntimeMetrics, AdapterHoldout, AdapterIntegration}
 	for i := range want {
 		if keys[i] != want[i] {
 			return fmt.Errorf("注册表键序漂移: %v", keys)
