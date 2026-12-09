@@ -79,20 +79,22 @@ func TestAttemptHistoryViews(t *testing.T) {
 	}
 }
 
-// TestContextFingerprintStability 钉住上下文指纹：同输入同指纹；四维任一变
-// 化指纹变；空指纹不算同环境（transfer 对照依据）。
+// TestContextFingerprintStability 钉住上下文指纹：同输入同指纹；五维任一变
+// 化指纹变（含 AUTO task profile 维，CRSI-28 Phase-1⑥）；空指纹不算同环境
+// （transfer 对照依据）。
 func TestContextFingerprintStability(t *testing.T) {
-	base := ContextFingerprint("glm:m1", "web", "ts-3", "h0")
-	if ContextFingerprint("glm:m1", "web", "ts-3", "h0") != base {
+	base := ContextFingerprint("glm:m1", "web", "ts-3", "h0", "depth=standard/topo=single")
+	if ContextFingerprint("glm:m1", "web", "ts-3", "h0", "depth=standard/topo=single") != base {
 		t.Fatalf("指纹应确定性可重算")
 	}
-	for _, v := range []struct{ m, t, s, h string }{
-		{"glm:m2", "web", "ts-3", "h0"},
-		{"glm:m1", "api", "ts-3", "h0"},
-		{"glm:m1", "web", "ts-4", "h0"},
-		{"glm:m1", "web", "ts-3", "h1"},
+	for _, v := range []struct{ m, t, s, h, p string }{
+		{"glm:m2", "web", "ts-3", "h0", "depth=standard/topo=single"},
+		{"glm:m1", "api", "ts-3", "h0", "depth=standard/topo=single"},
+		{"glm:m1", "web", "ts-4", "h0", "depth=standard/topo=single"},
+		{"glm:m1", "web", "ts-3", "h1", "depth=standard/topo=single"},
+		{"glm:m1", "web", "ts-3", "h0", "depth=deep/topo=multi"},
 	} {
-		if ContextFingerprint(v.m, v.t, v.s, v.h) == base {
+		if ContextFingerprint(v.m, v.t, v.s, v.h, v.p) == base {
 			t.Fatalf("维度变化应换指纹: %+v", v)
 		}
 	}
