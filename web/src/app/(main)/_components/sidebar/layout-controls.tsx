@@ -1,6 +1,6 @@
 "use client";
 
-import { Settings } from "lucide-react";
+import { GripVertical, Settings } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -18,6 +18,7 @@ import {
 } from "@/lib/preferences/layout-utils";
 import { PREFERENCE_DEFAULTS } from "@/lib/preferences/preferences-config";
 import { persistPreference } from "@/lib/preferences/preferences-storage";
+import { resetSidebarOrder } from "@/lib/sidebar-order";
 import { THEME_PRESET_OPTIONS, type ThemeMode, type ThemePreset } from "@/lib/preferences/theme";
 import { applyThemePreset } from "@/lib/preferences/theme-utils";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
@@ -94,6 +95,7 @@ export function LayoutControls() {
     onSidebarStyleChange(PREFERENCE_DEFAULTS.sidebar_variant);
     onSidebarCollapseModeChange(PREFERENCE_DEFAULTS.sidebar_collapsible);
     onFontChange(PREFERENCE_DEFAULTS.font);
+    resetSidebarOrder();
   };
 
   return (
@@ -253,6 +255,17 @@ export function LayoutControls() {
                 </ToggleGroupItem>
               </ToggleGroup>
             </div>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="w-full text-xs"
+              onClick={() => resetSidebarOrder()}
+            >
+              <GripVertical />
+              恢复默认排序
+            </Button>
 
             <Button type="button" size="sm" variant="outline" className="w-full text-xs" onClick={handleRestore}>
               Restore Defaults

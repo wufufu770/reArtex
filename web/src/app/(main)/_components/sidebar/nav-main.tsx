@@ -2,10 +2,25 @@
 
 import * as React from "react";
 
+import {
+  closestCorners,
+  DndContext,
+  type DragEndEvent,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  useDroppable,
+} from "@dnd-kit/core";
+import { CSS } from "@dnd-kit/utilities";
+import {
+  SortableContext,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, GripVertical } from "lucide-react";
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
@@ -29,6 +44,14 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { api } from "@/lib/api";
+import {
+  applySidebarOrder,
+  loadSidebarOrder,
+  moveSidebarItem,
+  saveSidebarOrder,
+  SIDEBAR_ORDER_RESET_EVENT,
+  type SidebarOrderMap,
+} from "@/lib/sidebar-order";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -133,32 +156,107 @@ export function NavMain({ items }: NavMainProps) {
     return item.subItems.some((sub) => path.startsWith(sub.url));
   };
 
+  // 自定义排序（0.17.87）：拖拽调整上下顺序（组内/跨组），顺序存 localStorage；
+  // 「恢复默认排序」清存储后经 SIDEBAR_ORDER_RESET_EVENT 立即回默认序。
+  const [order, setOrder] = React.useState<SidebarOrderMap>({});
+  React.useEffect(() => {
+    setOrder(loadSidebarOrder());
+    const onReset = () => setOrder(loadSidebarOrder());
+    window.addEventListener(SIDEBAR_ORDER_RESET_EVENT, onReset);
+    return () => window.removeEventListener(SIDEBAR_ORDER_RESET_EVENT, onReset);
+  }, []);
+  const merged = React.useMemo(() => applySidebarOrder(items, order), [items, order]);
+  const { state, isMobile } = useSidebar();
+  const dragDisabled = state === "collapsed" && !isMobile;
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
+  const onDragEnd = React.useCallback(
+    (event: DragEndEvent) => {
+      const { active, over } = event;
+      if (!over || active.id === over.id) return;
+      const next = moveSidebarItem(merged, String(active.id), String(over.id));
+      saveSidebarOrder(next);
+      setOrder(next);
+    },
+    [merged],
+  );
+
   return (
-    <>
-      {items.map((group) => (
-        <SidebarGroup key={group.id}>
-          {group.label && (
-            <SidebarGroupLabel className="group-data-[collapsible=icon]:pointer-events-none">
-              {group.label}
-            </SidebarGroupLabel>
-          )}
-          <SidebarGroupContent>
-            <SidebarMenu>
-              {group.items.map((item) => (
-                <NavItem
-                  key={item.id}
-                  item={item}
-                  isItemActive={isItemActive}
-                  isSubItemActive={isSubItemActive}
-                  isSubmenuOpen={isSubmenuOpen}
-                  onNavigate={setActiveEntryId}
-                />
-              ))}
-            </SidebarMenu>
-          </SidebarGroupContent>
-        </SidebarGroup>
+    <DndContext sensors={sensors} collisionDetection={closestCorners} onDragEnd={onDragEnd}>
+      {merged.map((group) => (
+        <SortableContext
+          key={group.id}
+          items={group.items.map((item) => item.id)}
+          strategy={verticalListSortingStrategy}
+        >
+          <GroupDropZone groupId={group.id}>
+            <SidebarGroup>
+              {group.label && (
+                <SidebarGroupLabel className="group-data-[collapsible=icon]:pointer-events-none">
+                  {group.label}
+                </SidebarGroupLabel>
+              )}
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {group.items.map((item) => (
+                    <SortableRow key={item.id} id={item.id} disabled={dragDisabled}>
+                      <NavItem
+                        item={item}
+                        isItemActive={isItemActive}
+                        isSubItemActive={isSubItemActive}
+                        isSubmenuOpen={isSubmenuOpen}
+                        onNavigate={setActiveEntryId}
+                      />
+                    </SortableRow>
+                  ))}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          </GroupDropZone>
+        </SortableContext>
       ))}
-    </>
+    </DndContext>
+  );
+}
+
+// GroupDropZone 让空组也能接住跨组拖拽（组容器是 droppable 目标）。
+function GroupDropZone({ groupId, children }: { groupId: number; children: React.ReactNode }) {
+  const { setNodeRef } = useDroppable({ id: `grp:${groupId}` });
+  return <div ref={setNodeRef}>{children}</div>;
+}
+
+// SortableRow 是一条可拖拽的导航行：拖拽只走手柄（行内点击照常跳转）。
+function SortableRow({
+  id,
+  disabled,
+  children,
+}: {
+  id: string;
+  disabled: boolean;
+  children: React.ReactNode;
+}) {
+  const { setNodeRef, transform, transition, listeners, attributes, isDragging } = useSortable({
+    id,
+    disabled,
+  });
+  return (
+    <div
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className={cn("group/row relative", isDragging && "z-50 opacity-70")}
+    >
+      {children}
+      {!disabled && (
+        <button
+          type="button"
+          {...listeners}
+          {...attributes}
+          className="absolute top-1/2 right-5 z-10 -translate-y-1/2 cursor-grab touch-none rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/row:opacity-100 active:cursor-grabbing"
+          aria-label="拖动调整顺序"
+        >
+          <GripVertical className="size-3" />
+        </button>
+      )}
+    </div>
   );
 }
 
