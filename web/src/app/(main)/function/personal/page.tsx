@@ -25,6 +25,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ApiError, http } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+import { PersonalNav } from "./_components/personal-nav";
+
 type PersonalProjectRow = {
   id: number;
   name: string;
@@ -154,6 +156,9 @@ export default function PersonalAgentPage() {
 
   return (
     <div className="p-4 md:p-6">
+      <div className="mb-4">
+        <PersonalNav current="today" />
+      </div>
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl">Personal Agent</h1>

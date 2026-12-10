@@ -50,6 +50,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { ApiError, http } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+import { IntelNav } from "../cve-feed/_components/intel-nav";
+
 // ── 契约类型（与 server/monitor_repos.go / server/monitor_findings.go 对齐）──
 
 type MonitorRepoView = {
@@ -364,6 +366,9 @@ export default function MonitorPage() {
 
   return (
     <div className="p-4 md:p-6">
+      <div className="mb-4">
+        <IntelNav current="monitor" />
+      </div>
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl">仓库监测</h1>

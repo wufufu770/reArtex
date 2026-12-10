@@ -19,6 +19,8 @@ import { ApiError, api, http } from "@/lib/api";
 import { reportClientError } from "@/lib/client-error-reporter";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
+import { GraphNav } from "./_components/graph-nav";
+
 type WorklinkNode = { id: string; kind: string; label: string; extra?: Record<string, unknown> };
 type WorklinkEdge = { from: string; to: string; rel: string };
 type WorklinkGraph = {
@@ -580,6 +582,9 @@ export default function WorklinkPage() {
 
   return (
     <div className="flex flex-col gap-3 p-4 md:p-6">
+      <div className="mb-4">
+        <GraphNav current="worklink" />
+      </div>
       <header>
         <h1 className="font-semibold text-xl">工作链接</h1>
         <p className="text-muted-foreground text-sm">

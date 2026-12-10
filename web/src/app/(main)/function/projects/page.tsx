@@ -27,6 +27,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { ApiError, http } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+import { PersonalNav } from "../personal/_components/personal-nav";
+
 // ── 契约类型（与 server/personal_api.go 对齐）────────────────────────────────
 
 type PersonalProjectStats = {
@@ -168,6 +170,9 @@ export default function ProjectsPage() {
 
   return (
     <div className="p-4 md:p-6">
+      <div className="mb-4">
+        <PersonalNav current="projects" />
+      </div>
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl">渗透测试项目</h1>

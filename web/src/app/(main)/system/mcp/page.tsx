@@ -18,6 +18,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { Agent, MCPServer, MCPTool } from "@/lib/types";
 
+import { McpNav } from "./_components/mcp-nav";
+
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
   name: string;
@@ -378,6 +380,9 @@ export default function MCPPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
+      <div className="mb-4">
+        <McpNav current="servers" />
+      </div>
       <div>
         <h1 className="text-xl font-semibold tracking-tight">MCP</h1>
         <p className="text-muted-foreground text-sm">外部 MCP 工具服务器 · 按 Agent 授权可见</p>

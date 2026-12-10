@@ -192,7 +192,8 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen, onNavigat
 }
 
 // InterceptPendingBadge polls /api/intercept/pending every 5 s and shows a red
-// count badge when there are unresolved approval requests.
+// count badge when there are unresolved approval requests.（0.17.86 起挂在
+// 「拦截中心」合并入口上——原「审批记录」独立入口已并入。）
 function InterceptPendingBadge() {
   const [count, setCount] = React.useState(0);
   React.useEffect(() => {
@@ -235,7 +236,7 @@ function NavLinkItem({ item, isActive, showIconFallback, onNavigate }: NavLinkIt
           <span>{item.title}</span>
         </Link>
       </SidebarMenuButton>
-      {item.id === "approvals" ? <InterceptPendingBadge /> : <NavItemBadge badge={item.badge} />}
+      {item.id === "intercept" ? <InterceptPendingBadge /> : <NavItemBadge badge={item.badge} />}
     </SidebarMenuItem>
   );
 }

@@ -18,6 +18,8 @@ import { Input } from "@/components/ui/input";
 import { ApiError, http } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+import { PersonalNav } from "../personal/_components/personal-nav";
+
 // ── 契约类型（与 server/personal_api.go / personal_delegation.go 对齐）────────
 
 type DelegationRow = {
@@ -170,6 +172,9 @@ export default function DelegationsPage() {
 
   return (
     <div className="p-4 md:p-6">
+      <div className="mb-4">
+        <PersonalNav current="delegations" />
+      </div>
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl">委派与监控</h1>

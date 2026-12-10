@@ -39,6 +39,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { LegacyNode } from "@/lib/types";
 
+import { GraphNav } from "../worklink/_components/graph-nav";
+
 const KIND_LABELS: Record<string, string> = {
   experience: "经验",
   pitfall: "弯路",
@@ -217,6 +219,9 @@ export default function LegacyPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
+      <div className="mb-4">
+        <GraphNav current="legacy" />
+      </div>
       <div className="flex items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl tracking-tight">传承图</h1>

@@ -26,6 +26,8 @@ import { statusMeta } from "@/lib/status";
 import type { BizGraphNode, BizLayerDiff, Company } from "@/lib/types";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
+import { BizNav } from "./_components/biz-nav";
+
 // ---------- 图元定义（节点类型 → lucide path 白描边 data URI，照 coverage-graph-tab 手法）----------
 
 type BizNodeType = BizGraphNode["node_type"];
@@ -431,6 +433,9 @@ export function BusinessGraphPage() {
 
   return (
     <div className="flex h-full flex-col gap-3 p-4">
+      <div className="mb-4">
+        <BizNav current="graph" />
+      </div>
       {/* 0.15.1 拆分：偏锋探索已独立为 /function/pianfeng 页（sidebar 直达），
           本页回归纯业务建模。 */}
       <div className="flex flex-wrap items-center gap-2">

@@ -47,6 +47,8 @@ import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp, TrafficStorageStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { TrafficNav } from "./_components/traffic-nav";
+
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("zh-CN", {
     month: "2-digit",
@@ -388,6 +390,9 @@ export default function TrafficPage() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
+      <div className="mb-4">
+        <TrafficNav current="traffic" />
+      </div>
       <div className="flex items-center justify-between gap-4">
         <div>
           <h1 className="font-semibold text-xl tracking-tight">流量</h1>

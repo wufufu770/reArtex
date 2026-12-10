@@ -24,6 +24,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { ApiError, http } from "@/lib/api";
 
+import { McpNav } from "../system/mcp/_components/mcp-nav";
+
 type CenterServer = {
   id: number;
   name: string;
@@ -225,6 +227,9 @@ export default function MCPCenterPage() {
 
   return (
     <div className="space-y-6 p-4 md:p-6">
+      <div className="mb-4">
+        <McpNav current="plugins" />
+      </div>
       <header>
         <h1 className="font-semibold text-xl">MCP 与插件中心</h1>
         <p className="text-muted-foreground text-sm">

@@ -16,6 +16,8 @@ import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import type { BizDiffRow, Company } from "@/lib/types";
 
+import { BizNav } from "../_components/biz-nav";
+
 const DIFF_TYPE_LABEL: Record<BizDiffRow["diff_type"], string> = {
   missing_validation: "缺失校验",
   extra_permission: "额外权限",
@@ -144,6 +146,9 @@ export default function BizDiffsPage() {
 
   return (
     <div className="flex h-full flex-col gap-3 p-4">
+      <div className="mb-4">
+        <BizNav current="diffs" />
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <select
           className="h-8 rounded-md border bg-background px-2 text-sm"

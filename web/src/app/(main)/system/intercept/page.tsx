@@ -31,6 +31,8 @@ import type {
   Tool,
 } from "@/lib/types";
 
+import { InterceptNav } from "./_components/intercept-nav";
+
 // fmtTokens 把 token 数压成紧凑写法(1.2k / 3.4M),用于审批用量统计。
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -638,6 +640,9 @@ export default function InterceptPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-5 p-6">
+      <div className="mb-4">
+        <InterceptNav current="rules" />
+      </div>
       {/* F2 信任规则：allow 通路上的具名视图（先预览再保存） */}
       <TrustRulesCard tools={allTools} />
       {/* v4.1 拦截种类与裁决策略：合并闸三态 + 种类表（种类表管「该拦什么」，与具名规则同层并列） */}

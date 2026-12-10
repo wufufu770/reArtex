@@ -18,6 +18,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { ReplayFlow } from "@/lib/types";
 
+import { TrafficNav } from "../../function/traffic/_components/traffic-nav";
+
 function statusTone(code: number): "default" | "destructive" | "secondary" | "outline" {
   if (code >= 500) return "destructive";
   if (code >= 400) return "secondary";
@@ -123,6 +125,9 @@ export default function WebfuzzPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
+      <div className="mb-4">
+        <TrafficNav current="webfuzz" />
+      </div>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="font-semibold text-xl tracking-tight">WebFuzz 发包工作台</h1>

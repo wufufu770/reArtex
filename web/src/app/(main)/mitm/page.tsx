@@ -18,6 +18,8 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { api, sseUrl } from "@/lib/api";
 import type { MitmFlow, MitmStatus } from "@/lib/types";
 
+import { TrafficNav } from "../function/traffic/_components/traffic-nav";
+
 type ProjectRow = { id: number; name: string; status: string };
 
 function fmtTime(unix?: number): string {
@@ -126,6 +128,9 @@ export default function MitmPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
+      <div className="mb-4">
+        <TrafficNav current="mitm" />
+      </div>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="font-semibold text-xl tracking-tight">MITM 中心</h1>
