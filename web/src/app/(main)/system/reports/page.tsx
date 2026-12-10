@@ -281,10 +281,11 @@ export default function ReportsPage() {
       );
     }
     const allSelected = reports.length > 0 && reports.every((r) => selected.includes(r.id));
+    // 列表限高滚动：页面不被拉长（0.17.88）
     return (
-      <div className="overflow-hidden rounded-md border">
+      <div className="max-h-[36rem] overflow-y-auto rounded-md border">
         <Table>
-          <TableHeader>
+          <TableHeader className="sticky top-0 z-10 bg-card">
             <TableRow>
               <TableHead className="w-8">
                 <Checkbox
@@ -392,8 +393,9 @@ export default function ReportsPage() {
             ))}
           </TableBody>
         </Table>
-      </div>
-    );
+      );
+    </div>
+    )
   }
 
   return (

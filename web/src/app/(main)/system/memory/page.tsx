@@ -77,7 +77,9 @@ export default function MemoryPage() {
   };
 
   return (
-    <div className="flex flex-col gap-4 p-4 md:p-6">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，列表区内滚；外层 wrapper 已有
+       padding，页面级 p-* 系重复双内缩，随本收口一并去掉（同 assets 模式）。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="text-lg font-semibold">记忆治理</h1>
         <Badge variant="outline">{total} 条</Badge>
@@ -127,7 +129,8 @@ export default function MemoryPage() {
         </CardContent>
       </Card>
 
-      <div className="flex flex-col gap-2">
+      {/* 列表区视口内滚动（0.17.88） */}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
         {entries.length === 0 && !loading && (
           <div className="text-muted-foreground px-1 py-8 text-sm">暂无记忆条目</div>
         )}

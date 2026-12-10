@@ -209,7 +209,8 @@ export default function AgentsPage() {
   const editing = agents.find((a) => a.key === editKey) ?? null;
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，卡片区内滚（同 assets 模式）。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4 md:gap-6">
       <div className="flex items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Agent</h1>
@@ -223,12 +224,12 @@ export default function AgentsPage() {
         />
       </div>
 
-      <Card>
+      <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <CardHeader>
           <CardTitle>Agent 清单</CardTitle>
           <CardDescription>共 {agents.length} 个</CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="min-h-0 flex-1 overflow-y-auto pr-1">
           {agents.length === 0 ? (
             <p className="text-muted-foreground py-6 text-center text-sm">（暂无 Agent）</p>
           ) : (

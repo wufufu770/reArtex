@@ -120,7 +120,9 @@ export default function ReconSourcesPage() {
   };
 
   return (
-    <div className="space-y-6 p-4 md:p-6">
+    /* 视口绑定（0.17.88）：源卡列表区内滚（同 assets 模式）；外层 wrapper 已有
+       padding，页面级 p-* 系重复双内缩，随本收口一并去掉。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-6">
       <header>
         <h1 className="font-semibold text-xl">测绘源</h1>
         <p className="text-muted-foreground text-sm">
@@ -135,77 +137,82 @@ export default function ReconSourcesPage() {
           <Loader2Icon className="size-4 animate-spin" /> 加载中…
         </div>
       )}
-      {!loading &&
-        sources.map((s) => {
-          const meta = SOURCE_META[s.name] ?? { label: s.name, credHint: "", queryHint: "" };
-          const verified = s.verified_at != null && s.verified_at !== "";
-          return (
-            <Card key={s.name}>
-              <CardContent className="space-y-3 pt-4">
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                  <span className="font-semibold text-base">{meta.label}</span>
-                  {verified ? (
-                    <Badge variant="outline" className="border-emerald-500/50 bg-emerald-500/10 text-emerald-600">
-                      <ShieldCheckIcon className="mr-1 size-3" />
-                      已验证
+      {/* 源卡列表视口内滚动（0.17.88） */}
+      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto pr-1">
+        {!loading &&
+          sources.map((s) => {
+            const meta = SOURCE_META[s.name] ?? { label: s.name, credHint: "", queryHint: "" };
+            const verified = s.verified_at != null && s.verified_at !== "";
+            return (
+              <Card key={s.name}>
+                <CardContent className="space-y-3 pt-4">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <span className="font-semibold text-base">{meta.label}</span>
+                    {verified ? (
+                      <Badge variant="outline" className="border-emerald-500/50 bg-emerald-500/10 text-emerald-600">
+                        <ShieldCheckIcon className="mr-1 size-3" />
+                        已验证
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="border-muted-foreground/40 bg-muted/30 text-muted-foreground">
+                        <ShieldXIcon className="mr-1 size-3" />
+                        未验证
+                      </Badge>
+                    )}
+                    <Badge variant="outline" className="text-[11px]">
+                      {s.has_credential ? "凭据已配置（掩码）" : "未配置凭据"}
                     </Badge>
-                  ) : (
-                    <Badge variant="outline" className="border-muted-foreground/40 bg-muted/30 text-muted-foreground">
-                      <ShieldXIcon className="mr-1 size-3" />
-                      未验证
-                    </Badge>
-                  )}
-                  <Badge variant="outline" className="text-[11px]">
-                    {s.has_credential ? "凭据已配置（掩码）" : "未配置凭据"}
-                  </Badge>
-                  <span className="text-muted-foreground text-xs">{meta.credHint}</span>
-                  <div className="ml-auto flex items-center gap-2">
-                    <span className="text-muted-foreground text-xs">{s.enabled ? "已启用" : "已停用"}</span>
-                    <Switch
-                      checked={s.enabled}
-                      onCheckedChange={() => void toggle(s)}
-                      aria-label={`${meta.label} 启停`}
-                    />
+                    <span className="text-muted-foreground text-xs">{meta.credHint}</span>
+                    <div className="ml-auto flex items-center gap-2">
+                      <span className="text-muted-foreground text-xs">{s.enabled ? "已启用" : "已停用"}</span>
+                      <Switch
+                        checked={s.enabled}
+                        onCheckedChange={() => void toggle(s)}
+                        aria-label={`${meta.label} 启停`}
+                      />
+                    </div>
                   </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Input
-                    type="password"
-                    value={creds[s.name] ?? ""}
-                    onChange={(e) => setCreds({ ...creds, [s.name]: e.target.value })}
-                    placeholder={s.has_credential ? "已配置——输入新值即覆盖并清验证态" : meta.credHint}
-                    className="w-80 font-mono text-xs"
-                    autoComplete="off"
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={saving === s.name}
-                    onClick={() => void saveCredential(s.name)}
-                  >
-                    {saving === s.name && <Loader2Icon className="mr-1 size-3 animate-spin" />}
-                    保存凭据
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={verifying === s.name || !s.has_credential}
-                    onClick={() => void verify(s.name)}
-                  >
-                    {verifying === s.name && <Loader2Icon className="mr-1 size-3 animate-spin" />}
-                    验证
-                  </Button>
-                </div>
-                {s.verify_error != null && s.verify_error !== "" && (
-                  <p className="font-mono text-destructive text-xs">{s.verify_error}</p>
-                )}
-                {verified && s.verified_at != null && (
-                  <p className="text-muted-foreground text-xs">验证时间：{new Date(s.verified_at).toLocaleString()}</p>
-                )}
-                <p className="text-muted-foreground text-xs">查询语法提示：{meta.queryHint}</p>
-              </CardContent>
-            </Card>
-          );
-        })}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      type="password"
+                      value={creds[s.name] ?? ""}
+                      onChange={(e) => setCreds({ ...creds, [s.name]: e.target.value })}
+                      placeholder={s.has_credential ? "已配置——输入新值即覆盖并清验证态" : meta.credHint}
+                      className="w-80 font-mono text-xs"
+                      autoComplete="off"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={saving === s.name}
+                      onClick={() => void saveCredential(s.name)}
+                    >
+                      {saving === s.name && <Loader2Icon className="mr-1 size-3 animate-spin" />}
+                      保存凭据
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={verifying === s.name || !s.has_credential}
+                      onClick={() => void verify(s.name)}
+                    >
+                      {verifying === s.name && <Loader2Icon className="mr-1 size-3 animate-spin" />}
+                      验证
+                    </Button>
+                  </div>
+                  {s.verify_error != null && s.verify_error !== "" && (
+                    <p className="font-mono text-destructive text-xs">{s.verify_error}</p>
+                  )}
+                  {verified && s.verified_at != null && (
+                    <p className="text-muted-foreground text-xs">
+                      验证时间：{new Date(s.verified_at).toLocaleString()}
+                    </p>
+                  )}
+                  <p className="text-muted-foreground text-xs">查询语法提示：{meta.queryHint}</p>
+                </CardContent>
+              </Card>
+            );
+          })}
+      </div>
     </div>
   );
 }

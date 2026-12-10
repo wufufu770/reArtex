@@ -174,9 +174,10 @@ function FilteredFindingsTable(props: {
   const { visibleFindings, totalCount, submitting, onReproduce, onRejudge, onIgnore } = props;
   return (
     <div>
-      <div className="overflow-x-auto">
+      {/* 列表限高滚动：页面不被拉长（0.17.88），脚注在容器外不动 */}
+      <div className="max-h-[36rem] overflow-auto">
         <Table>
-          <TableHeader>
+          <TableHeader className="sticky top-0 z-10 bg-card">
             <TableRow>
               <TableHead>仓库 / 分支</TableHead>
               <TableHead>提交</TableHead>
@@ -420,9 +421,9 @@ export default function MonitorPage() {
                   </div>
                 </div>
               ) : (
-                <div className="overflow-x-auto">
+                <div className="max-h-[36rem] overflow-auto">
                   <Table>
-                    <TableHeader>
+                    <TableHeader className="sticky top-0 z-10 bg-card">
                       <TableRow>
                         <TableHead>仓库</TableHead>
                         <TableHead>分支</TableHead>

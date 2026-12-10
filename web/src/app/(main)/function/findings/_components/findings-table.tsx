@@ -147,7 +147,8 @@ export function FindingsTable({
   return (
     /* 固定列宽保证展开内容不撑开表格；窄屏只在表格内部横向滚动。 */
     <Table className="min-w-[60rem] table-fixed">
-      <TableHeader>
+      {/* sticky 表头（0.17.88）：列表区滚动时表头保持可见（同 assets 模式）。 */}
+      <TableHeader className="sticky top-0 z-10 bg-card">
         <TableRow>
           <TableHead className="w-8">
             <Checkbox

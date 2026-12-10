@@ -169,11 +169,13 @@ export default function ProjectsPage() {
   const firstLoad = loading && !error && projects.length === 0;
 
   return (
-    <div className="p-4 md:p-6">
-      <div className="mb-4">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，项目网格区内滚；外层 wrapper
+       已有 padding，页面级 p-* 系重复双内缩，随本收口一并去掉（同 assets 模式）。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
+      <div>
         <PersonalNav current="projects" />
       </div>
-      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl">渗透测试项目</h1>
           <p className="text-muted-foreground text-sm">
@@ -192,7 +194,7 @@ export default function ProjectsPage() {
         </div>
       </div>
 
-      <div className="mb-4 flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {STATUS_FILTERS.map((f) => (
           <Button
             key={f.value}
@@ -242,7 +244,8 @@ export default function ProjectsPage() {
         </Card>
       )}
 
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+      {/* 项目网格视口内滚动（0.17.88） */}
+      <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto pr-1 md:grid-cols-2 xl:grid-cols-3">
         {sorted.map((p) => {
           const meta = STATUS_META[p.status] ?? STATUS_META.active;
           const idle = p.stats.idle_days >= IDLE_WARN_DAYS && (p.status === "active" || p.status === "paused");

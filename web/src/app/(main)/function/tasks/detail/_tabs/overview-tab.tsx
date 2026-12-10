@@ -805,7 +805,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           {/* 目标列表 */}
           {goals.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
+            /* 列表限高滚动：页面不被拉长（0.17.88） */
+            <div className="flex max-h-[36rem] flex-col gap-1.5 overflow-y-auto pr-1">
               {goals.map((g) =>
                 editingGoalId === g.id ? (
                   <div key={g.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
@@ -931,7 +932,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           {/* 约束列表 */}
           {constraints.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
+            /* 列表限高滚动：页面不被拉长（0.17.88） */
+            <div className="flex max-h-[36rem] flex-col gap-1.5 overflow-y-auto pr-1">
               {constraints.map((c) =>
                 editingConId === c.id ? (
                   <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
@@ -1177,7 +1179,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           {/* 范围列表 */}
           {scope.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
+            /* 列表限高滚动：页面不被拉长（0.17.88） */
+            <div className="flex max-h-[36rem] flex-col gap-1.5 overflow-y-auto pr-1">
               {scope.map((row) => (
                 <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
                   <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs">
@@ -1526,7 +1529,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
         </div>
         {/* 规则列表 */}
         {rules.length > 0 ? (
-          <div className="flex flex-col gap-1.5">
+          /* 列表限高滚动：页面不被拉长（0.17.88） */
+          <div className="flex max-h-[36rem] flex-col gap-1.5 overflow-y-auto pr-1">
             {rules.map((r) =>
               editId === r.id ? (
                 <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">

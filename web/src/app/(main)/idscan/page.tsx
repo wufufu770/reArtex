@@ -297,7 +297,9 @@ export default function IDScanPage() {
   const pending = counts.pending;
 
   return (
-    <div className="space-y-6 p-4 md:p-6">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，两列表卡各占剩余高度内滚；
+       外层 wrapper 已有 padding，页面级 p-* 系重复双内缩，随本收口一并去掉。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-6">
       <header>
         <h1 className="font-semibold text-xl">离线身份扫描</h1>
         <p className="text-muted-foreground text-sm">
@@ -345,8 +347,8 @@ export default function IDScanPage() {
             </CardContent>
           </Card>
 
-          <Card>
-            <CardContent className="pt-4">
+          <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <CardContent className="flex min-h-0 flex-1 flex-col pt-4">
               <div className="mb-3 flex flex-wrap items-center gap-3">
                 <h2 className="font-semibold text-base">候选（{candidates.length}）</h2>
                 <select
@@ -375,7 +377,8 @@ export default function IDScanPage() {
                   当前筛选下没有候选——点「开始扫描」用现有指纹比对资产库。
                 </p>
               )}
-              <div className="space-y-2">
+              {/* 列表区视口内滚动（0.17.88） */}
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
                 {candidates.map((c) => (
                   <div key={c.id} className="rounded-md border px-3 py-2 text-sm">
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -421,8 +424,8 @@ export default function IDScanPage() {
             </CardContent>
           </Card>
 
-          <Card>
-            <CardContent className="pt-4">
+          <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <CardContent className="flex min-h-0 flex-1 flex-col pt-4">
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="font-semibold text-base">指纹库（{signatures.length}）</h2>
                 <Button size="sm" variant="outline" onClick={openNew}>
@@ -430,7 +433,8 @@ export default function IDScanPage() {
                   新增指纹
                 </Button>
               </div>
-              <div className="space-y-2">
+              {/* 列表区视口内滚动（0.17.88） */}
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
                 {signatures.map((s) => {
                   const url = sourceURL(s.source);
                   return (

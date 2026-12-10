@@ -535,7 +535,11 @@ export default function NotifyPage() {
         </CardContent>
       </Card>
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as "channels" | "teams" | "deliveries")} className="flex flex-col gap-4">
+      <Tabs
+        value={tab}
+        onValueChange={(v) => setTab(v as "channels" | "teams" | "deliveries")}
+        className="flex flex-col gap-4"
+      >
         <TabsList>
           <TabsTrigger value="channels">渠道</TabsTrigger>
           <TabsTrigger value="teams">团队</TabsTrigger>
@@ -543,77 +547,80 @@ export default function NotifyPage() {
         </TabsList>
 
         <TabsContent value="channels">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <button
-              type="button"
-              onClick={openAdd}
-              className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[130px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
-            >
-              <PlusIcon className="size-6" />
-              <span className="text-sm">添加渠道</span>
-            </button>
-
-            {channels.map((ch) => (
-              <Card
-                key={ch.id}
-                onClick={() => openEdit(ch)}
-                className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
+          {/* 渠道网格限高滚动：页面不被拉长（0.17.88） */}
+          <div className="max-h-[36rem] overflow-y-auto pr-1">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <button
+                type="button"
+                onClick={openAdd}
+                className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[130px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
               >
-                <CardHeader>
-                  <div className="flex items-center gap-2">
-                    <BellIcon className="text-muted-foreground size-4 shrink-0" />
-                    <CardTitle className="truncate text-base">{ch.name}</CardTitle>
-                    {/* 卡片整体可点（进入编辑），所以这两个控件必须各自吞掉冒泡，
+                <PlusIcon className="size-6" />
+                <span className="text-sm">添加渠道</span>
+              </button>
+
+              {channels.map((ch) => (
+                <Card
+                  key={ch.id}
+                  onClick={() => openEdit(ch)}
+                  className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
+                >
+                  <CardHeader>
+                    <div className="flex items-center gap-2">
+                      <BellIcon className="text-muted-foreground size-4 shrink-0" />
+                      <CardTitle className="truncate text-base">{ch.name}</CardTitle>
+                      {/* 卡片整体可点（进入编辑），所以这两个控件必须各自吞掉冒泡，
                         否则开关/删除会顺带触发编辑。把 stopPropagation 挂在控件自己
                         身上，而不是套一层 div：套 div 会造出一个「看起来可交互但没有
                         角色」的静态元素，既触发 a11y 告警，语义上也说不通。 */}
-                    <div className="ml-auto flex items-center gap-2">
-                      {/* 快捷测试：免进编辑弹窗，卡片上直接发一条测试消息 */}
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        aria-label="发送测试消息"
-                        title="发送测试消息"
-                        disabled={testing}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void quickTest(ch);
-                        }}
-                      >
-                        <SendIcon className="text-muted-foreground" />
-                      </Button>
-                      <Switch
-                        checked={ch.enabled}
-                        onCheckedChange={() => toggleEnabled(ch)}
-                        onClick={(e) => e.stopPropagation()}
-                        aria-label="启用"
-                      />
-                      <Button
-                        size="icon"
-                        variant="outline"
-                        aria-label="删除"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          // void 显式丢弃 Promise：removeChannel 自己 catch 并 toast，
-                          // 这里不需要 await（onClick 不是 async）。
-                          void removeChannel(ch);
-                        }}
-                      >
-                        <Trash2Icon className="text-destructive" />
-                      </Button>
+                      <div className="ml-auto flex items-center gap-2">
+                        {/* 快捷测试：免进编辑弹窗，卡片上直接发一条测试消息 */}
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          aria-label="发送测试消息"
+                          title="发送测试消息"
+                          disabled={testing}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void quickTest(ch);
+                          }}
+                        >
+                          <SendIcon className="text-muted-foreground" />
+                        </Button>
+                        <Switch
+                          checked={ch.enabled}
+                          onCheckedChange={() => toggleEnabled(ch)}
+                          onClick={(e) => e.stopPropagation()}
+                          aria-label="启用"
+                        />
+                        <Button
+                          size="icon"
+                          variant="outline"
+                          aria-label="删除"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            // void 显式丢弃 Promise：removeChannel 自己 catch 并 toast，
+                            // 这里不需要 await（onClick 不是 async）。
+                            void removeChannel(ch);
+                          }}
+                        >
+                          <Trash2Icon className="text-destructive" />
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                </CardHeader>
-                <CardContent className="grid gap-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="outline">{KIND_LABEL[ch.kind] ?? ch.kind}</Badge>
-                    <Badge variant="outline">{digestBadge(ch)}</Badge>
-                    {!ch.enabled && <Badge variant="outline">已停用</Badge>}
-                  </div>
-                  <FilterSummary filter={ch.filter} />
-                </CardContent>
-              </Card>
-            ))}
+                  </CardHeader>
+                  <CardContent className="grid gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="outline">{KIND_LABEL[ch.kind] ?? ch.kind}</Badge>
+                      <Badge variant="outline">{digestBadge(ch)}</Badge>
+                      {!ch.enabled && <Badge variant="outline">已停用</Badge>}
+                    </div>
+                    <FilterSummary filter={ch.filter} />
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
           </div>
         </TabsContent>
 
@@ -733,8 +740,12 @@ export default function NotifyPage() {
                       type="number"
                       min={0}
                       placeholder={`留空跟随全局（当前 ${digestMin || "默认"} 分钟）`}
-                      value={form.config.digest_interval_minutes == null ? "" : String(form.config.digest_interval_minutes)}
-                      onChange={(e) => setCfg("digest_interval_minutes", e.target.value === "" ? undefined : Number(e.target.value))}
+                      value={
+                        form.config.digest_interval_minutes == null ? "" : String(form.config.digest_interval_minutes)
+                      }
+                      onChange={(e) =>
+                        setCfg("digest_interval_minutes", e.target.value === "" ? undefined : Number(e.target.value))
+                      }
                     />
                   </div>
                   <div className="grid gap-2">
@@ -745,7 +756,9 @@ export default function NotifyPage() {
                       min={0}
                       placeholder="默认 1（攒一条即发）"
                       value={form.config.digest_min_items == null ? "" : String(form.config.digest_min_items)}
-                      onChange={(e) => setCfg("digest_min_items", e.target.value === "" ? undefined : Number(e.target.value))}
+                      onChange={(e) =>
+                        setCfg("digest_min_items", e.target.value === "" ? undefined : Number(e.target.value))
+                      }
                     />
                     <p className="text-muted-foreground text-xs">
                       待发投递攒够这个条数且周期到期才合成一条消息；凑不齐就继续等（配置者的显式取舍，不丢消息）。

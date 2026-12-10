@@ -218,11 +218,13 @@ export default function ObjectivesPage() {
   const firstLoad = loading && !error && objectives.length === 0 && projectID !== 0;
 
   return (
-    <div className="p-4 md:p-6">
-      <div className="mb-4">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，目标列表区内滚；外层 wrapper
+       已有 padding，页面级 p-* 系重复双内缩，随本收口一并去掉（同 assets 模式）。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
+      <div>
         <PersonalNav current="objectives" />
       </div>
-      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl">渗透测试目标</h1>
           <p className="text-muted-foreground text-sm">
@@ -247,7 +249,7 @@ export default function ObjectivesPage() {
         </div>
       </div>
 
-      <div className="mb-4 flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <span className="text-muted-foreground text-xs">项目</span>
         <select
           aria-label="选择渗透测试项目"
@@ -305,7 +307,8 @@ export default function ObjectivesPage() {
         </Card>
       )}
 
-      <div className="flex flex-col gap-3">
+      {/* 目标列表视口内滚动（0.17.88） */}
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
         {filtered.map((o) => {
           const meta = OBJ_STATUS_META[o.status] ?? OBJ_STATUS_META.open;
           return (

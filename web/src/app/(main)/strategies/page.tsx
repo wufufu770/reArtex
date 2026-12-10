@@ -154,7 +154,7 @@ function StrategyTable({
   }
   return (
     <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
-      <TableHeader className="[&_tr]:border-t">
+      <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-t">
         <TableRow>
           <TableHead>策略</TableHead>
           <TableHead>状态</TableHead>
@@ -311,7 +311,8 @@ export default function StrategiesPage() {
   const pinnedCount = rows.filter((s) => s.pinned).length;
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，表区内滚（同 assets 模式）。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4 md:gap-6">
       <div className="flex items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl tracking-tight">策略库</h1>
@@ -360,7 +361,7 @@ export default function StrategiesPage() {
         </Card>
       </div>
 
-      <Card>
+      <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <CardHeader>
           <CardTitle>策略列表</CardTitle>
           <CardDescription>
@@ -368,7 +369,7 @@ export default function StrategiesPage() {
             点击进入可看正文、证据链与裁决
           </CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3">
+        <CardContent className="flex min-h-0 flex-1 flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-full sm:max-w-xs">
               <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -393,7 +394,10 @@ export default function StrategiesPage() {
               </SelectContent>
             </Select>
           </div>
-          <StrategyTable rows={visible} loaded={loaded} onEdit={openEdit} />
+          {/* 表区视口内滚动（0.17.88） */}
+          <div className="min-h-0 flex-1 overflow-auto">
+            <StrategyTable rows={visible} loaded={loaded} onEdit={openEdit} />
+          </div>
         </CardContent>
       </Card>
 

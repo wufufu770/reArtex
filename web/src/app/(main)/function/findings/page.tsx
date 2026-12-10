@@ -838,15 +838,16 @@ export default function FindingsPage() {
     );
 
   const flatListCard = (
-    <Card className="gap-0 py-0">
-      <CardContent className="px-0">
+    /* 视口绑定（0.17.88）：列表区卡内滚动，分页钉在滚动区下方不随之滚走。 */
+    <Card className="flex min-h-0 flex-1 flex-col gap-0 overflow-hidden py-0">
+      <CardContent className="flex min-h-0 flex-1 flex-col px-0">
         {flat.loading && !flat.loaded ? (
           <div className="flex min-h-36 items-center justify-center">
             <Spinner />
           </div>
         ) : (
           <>
-            {flatListBody}
+            <div className="min-h-0 flex-1 overflow-auto">{flatListBody}</div>
             <TablePagination
               page={flatPage}
               pageSize={flatPageSize}
@@ -865,7 +866,8 @@ export default function FindingsPage() {
   );
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，各视图列表区内滚（同 assets 模式）。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl tracking-tight">发现</h1>
@@ -900,7 +902,7 @@ export default function FindingsPage() {
           </TabsList>
         </Tabs>
       </div>
-      <div className="flex flex-1 flex-col gap-4 md:gap-6">
+      <div className="flex min-h-0 flex-1 flex-col gap-4 md:gap-6">
         <FindingStatsCards stats={stats} />
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1014,7 +1016,7 @@ export default function FindingsPage() {
         {view === "flat" && flatListCard}
 
         {view === "asset" && (
-          <div className="grid min-h-0 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
+          <div className="grid min-h-0 flex-1 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
             <Card className="gap-0 py-3 lg:sticky lg:top-4">
               <CardContent className="flex flex-col px-3">
                 {assetTree.loading && !assetTree.loaded ? (
@@ -1035,7 +1037,7 @@ export default function FindingsPage() {
                 )}
               </CardContent>
             </Card>
-            <div className="flex min-w-0 flex-col gap-2">
+            <div className="flex min-h-0 min-w-0 flex-col gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1 text-muted-foreground text-sm">
                 <button
                   type="button"
@@ -1068,103 +1070,109 @@ export default function FindingsPage() {
         )}
 
         {view === "grouped" && (
-          <div className="flex flex-col gap-3">
-            {groups.map((group) => {
-              const key = findingGroupKey(group);
-              const groupOpen = expandedGroups.has(key);
-              const state = groupFindings[key] ?? {
-                items: [],
-                total: group.count,
-                page: 1,
-                pageSize: 10,
-                loaded: false,
-                loading: false,
-              };
-              return (
-                <Card key={key} className="gap-0 py-0">
-                  <CardHeader className="px-4 py-3">
-                    <div className="flex min-w-0 flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                        aria-expanded={groupOpen}
-                        onClick={() => toggleGroup(key)}
-                      >
-                        <ChevronRightIcon
-                          className={cn(
-                            "size-4 shrink-0 text-muted-foreground transition-transform",
-                            groupOpen && "rotate-90",
-                          )}
-                        />
-                        <div className="flex min-w-0 flex-col gap-1">
-                          <CardTitle className="truncate text-sm">
-                            {group.task_id === null
-                              ? "未关联 / 任务已删除"
-                              : group.task_name
-                                ? `${group.task_name}（任务 #${group.task_id}）`
-                                : `任务 #${group.task_id}`}
-                          </CardTitle>
-                          <CardDescription className="truncate" title={group.task_description}>
-                            {group.task_description || "来源任务不可用"}
-                          </CardDescription>
-                        </div>
-                      </button>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {group.task_status && <StatusBadge domain="task" value={group.task_status} dot />}
-                        {SEVERITIES.map((level) => {
-                          const count = group[level];
-                          if (count === 0) return null;
-                          return (
-                            <span key={level} className="inline-flex items-center gap-1">
-                              <StatusBadge domain="severity" value={level} dot />
-                              <span className="text-muted-foreground text-xs tabular-nums">{count}</span>
-                            </span>
-                          );
-                        })}
-                        <span className="text-muted-foreground text-xs tabular-nums">
-                          {fmtTime(group.last_found_at)}
-                        </span>
-                        {group.task_id !== null && (
-                          <Button size="icon-sm" variant="ghost" asChild>
-                            <Link
-                              href={`/function/tasks/detail?id=${group.task_id}`}
-                              aria-label={`查看任务 #${group.task_id}`}
-                            >
-                              <ArrowUpRightIcon />
-                            </Link>
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  </CardHeader>
-                  {groupOpen && (
-                    <CardContent className="px-0">
-                      {state.loading && !state.loaded ? (
-                        <div className="flex min-h-36 items-center justify-center">
-                          <Spinner />
-                        </div>
-                      ) : (
-                        <>
-                          <FindingsTable items={state.items} selectAllLabel="选择本组当前页全部" {...rowProps} />
-                          <TablePagination
-                            page={state.page}
-                            pageSize={state.pageSize}
-                            total={state.total}
-                            onPageChange={(nextPage) => void loadGroup(key, nextPage, state.pageSize)}
-                            onPageSizeChange={(nextSize) => void loadGroup(key, 1, nextSize)}
+          /* 分组视图（0.17.88）：组列表整体视口内滚动，组内分页随内容流、
+             外层分页钉在下方，两层分页都保持可达。 */
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+              {groups.map((group) => {
+                const key = findingGroupKey(group);
+                const groupOpen = expandedGroups.has(key);
+                const state = groupFindings[key] ?? {
+                  items: [],
+                  total: group.count,
+                  page: 1,
+                  pageSize: 10,
+                  loaded: false,
+                  loading: false,
+                };
+                return (
+                  <Card key={key} className="gap-0 py-0">
+                    <CardHeader className="px-4 py-3">
+                      <div className="flex min-w-0 flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                          aria-expanded={groupOpen}
+                          onClick={() => toggleGroup(key)}
+                        >
+                          <ChevronRightIcon
+                            className={cn(
+                              "size-4 shrink-0 text-muted-foreground transition-transform",
+                              groupOpen && "rotate-90",
+                            )}
                           />
-                        </>
-                      )}
-                    </CardContent>
-                  )}
+                          <div className="flex min-w-0 flex-col gap-1">
+                            <CardTitle className="truncate text-sm">
+                              {group.task_id === null
+                                ? "未关联 / 任务已删除"
+                                : group.task_name
+                                  ? `${group.task_name}（任务 #${group.task_id}）`
+                                  : `任务 #${group.task_id}`}
+                            </CardTitle>
+                            <CardDescription className="truncate" title={group.task_description}>
+                              {group.task_description || "来源任务不可用"}
+                            </CardDescription>
+                          </div>
+                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {group.task_status && <StatusBadge domain="task" value={group.task_status} dot />}
+                          {SEVERITIES.map((level) => {
+                            const count = group[level];
+                            if (count === 0) return null;
+                            return (
+                              <span key={level} className="inline-flex items-center gap-1">
+                                <StatusBadge domain="severity" value={level} dot />
+                                <span className="text-muted-foreground text-xs tabular-nums">{count}</span>
+                              </span>
+                            );
+                          })}
+                          <span className="text-muted-foreground text-xs tabular-nums">
+                            {fmtTime(group.last_found_at)}
+                          </span>
+                          {group.task_id !== null && (
+                            <Button size="icon-sm" variant="ghost" asChild>
+                              <Link
+                                href={`/function/tasks/detail?id=${group.task_id}`}
+                                aria-label={`查看任务 #${group.task_id}`}
+                              >
+                                <ArrowUpRightIcon />
+                              </Link>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    </CardHeader>
+                    {groupOpen && (
+                      <CardContent className="px-0">
+                        {state.loading && !state.loaded ? (
+                          <div className="flex min-h-36 items-center justify-center">
+                            <Spinner />
+                          </div>
+                        ) : (
+                          <>
+                            <FindingsTable items={state.items} selectAllLabel="选择本组当前页全部" {...rowProps} />
+                            <TablePagination
+                              page={state.page}
+                              pageSize={state.pageSize}
+                              total={state.total}
+                              onPageChange={(nextPage) => void loadGroup(key, nextPage, state.pageSize)}
+                              onPageSizeChange={(nextSize) => void loadGroup(key, 1, nextSize)}
+                            />
+                          </>
+                        )}
+                      </CardContent>
+                    )}
+                  </Card>
+                );
+              })}
+              {groups.length === 0 && (
+                <Card>
+                  <CardContent className="py-12 text-center text-muted-foreground text-sm">
+                    没有匹配的发现。
+                  </CardContent>
                 </Card>
-              );
-            })}
-            {groups.length === 0 && (
-              <Card>
-                <CardContent className="py-12 text-center text-muted-foreground text-sm">没有匹配的发现。</CardContent>
-              </Card>
-            )}
+              )}
+            </div>
             <TablePagination
               page={page}
               pageSize={pageSize}

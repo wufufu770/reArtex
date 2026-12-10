@@ -35,16 +35,18 @@ const ASSET_TYPES: { key: string; label: string }[] = [
 
 export default function AssetSyncPage() {
   return (
-    <div className="p-4 md:p-6">
-      <div className="mb-4">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，表区内滚、分页留在滚动区外；
+       外层 wrapper 已有 padding，页面级 p-* 系重复双内缩，随本收口一并去掉。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
+      <div>
         <h1 className="font-semibold text-xl">资产同步</h1>
         <p className="text-muted-foreground text-sm">从外部数据源同步资产入库</p>
       </div>
-      <Tabs defaultValue="scopesentry">
+      <Tabs defaultValue="scopesentry" className="flex min-h-0 flex-1 flex-col">
         <TabsList>
           <TabsTrigger value="scopesentry">ScopeSentry</TabsTrigger>
         </TabsList>
-        <TabsContent value="scopesentry" className="mt-4">
+        <TabsContent value="scopesentry" className="mt-4 flex min-h-0 flex-1 flex-col">
           <ScopeSentryPanel />
         </TabsContent>
       </Tabs>
@@ -72,7 +74,7 @@ function ScopeSentryPanel() {
   const ready = !!status && status.exists && status.configured && status.enabled;
 
   return (
-    <div className="space-y-4">
+    <div className="flex min-h-0 flex-1 flex-col gap-4">
       <DataSourceCard status={status} loading={loadingStatus} onChanged={loadStatus} />
       {ready ? (
         <SyncWorkbench />
@@ -335,11 +337,11 @@ function SyncWorkbench() {
   };
 
   return (
-    <Card>
+    <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <CardHeader>
         <CardTitle className="text-base">选择数据同步</CardTitle>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="flex min-h-0 flex-1 flex-col gap-4">
         {/* 维度切换 */}
         <Tabs
           value={dimension}
@@ -405,10 +407,10 @@ function SyncWorkbench() {
         {/* 结果摘要：紧贴同步按钮下方，同步完不用翻到页面底部看结果 */}
         {result && <SyncResult result={result} />}
 
-        {/* 列表 */}
-        <div className="rounded-md border">
+        {/* 列表：表区视口内滚动（0.17.88），分页留在下方不动 */}
+        <div className="min-h-0 flex-1 overflow-auto rounded-md border">
           <Table>
-            <TableHeader>
+            <TableHeader className="sticky top-0 z-10 bg-card">
               <TableRow>
                 <TableHead className="w-10">
                   <Checkbox checked={rows.length > 0 && selected.size === rows.length} onCheckedChange={toggleAll} />

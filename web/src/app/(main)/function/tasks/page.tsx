@@ -887,7 +887,8 @@ export default function TasksPage() {
   );
 
   return (
-    <>
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，表区内滚、分页钉底（同 assets 模式）。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
       {/* 升级提议卡组（0.15.44 #12）：agent 只提议不执行——人工批准才建任务。
           pending 为空时整块不渲染（零打扰）。 */}
       {escalations.length > 0 && (
@@ -949,14 +950,14 @@ export default function TasksPage() {
       )}
       {/* 出网治理状态：放在任务列表之前，两个 tab 下都可见——它是平台级事实，
           不是某个任务的属性。 */}
-      <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-h-0 flex-1 flex-col gap-4">
         <TabsList className="mx-4 lg:mx-6">
           <TabsTrigger value="current">当前任务</TabsTrigger>
           <TabsTrigger value="archived">已归档</TabsTrigger>
         </TabsList>
-        <TabsContent value="current">
-          <Card>
-            <CardContent className="flex flex-col gap-4 px-0 pt-6">
+        <TabsContent value="current" className="mt-0 flex min-h-0 flex-1 flex-col">
+          <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <CardContent className="flex min-h-0 flex-1 flex-col gap-4 px-0 pt-6">
               <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
                 <div className="relative w-full sm:max-w-xs">
                   <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -1114,93 +1115,96 @@ export default function TasksPage() {
                 />
               </div>
 
-              {tasks.length === 0 ? (
-                <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
-                  {difficultyFilter !== "all" || gradeFilter !== "all"
-                    ? "没有匹配的任务。"
-                    : "暂无任务，点击右上角「新建任务」开始。"}
-                </div>
-              ) : filtered.length === 0 ? (
-                <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
-                  没有匹配的任务。
-                </div>
-              ) : (
-                <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
-                  <TableHeader className="[&_tr]:border-t">
-                    <TableRow>
-                      <TableHead className="w-10">
-                        <Checkbox
-                          checked={headerChecked}
-                          onCheckedChange={(checked) => toggleSelectedPage(checked === true)}
-                          aria-label="选择本页全部任务"
+              {/* 表区视口内滚动（0.17.88），分页留在下方不动 */}
+              <div className="min-h-0 flex-1 overflow-auto">
+                {tasks.length === 0 ? (
+                  <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
+                    {difficultyFilter !== "all" || gradeFilter !== "all"
+                      ? "没有匹配的任务。"
+                      : "暂无任务，点击右上角「新建任务」开始。"}
+                  </div>
+                ) : filtered.length === 0 ? (
+                  <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
+                    没有匹配的任务。
+                  </div>
+                ) : (
+                  <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
+                    <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-t">
+                      <TableRow>
+                        <TableHead className="w-10">
+                          <Checkbox
+                            checked={headerChecked}
+                            onCheckedChange={(checked) => toggleSelectedPage(checked === true)}
+                            aria-label="选择本页全部任务"
+                          />
+                        </TableHead>
+                        <SortableTaskHead
+                          field="id"
+                          label="ID"
+                          activeField={sortField}
+                          direction={sortDirection}
+                          className="font-mono"
+                          onSort={sortTasksBy}
                         />
-                      </TableHead>
-                      <SortableTaskHead
-                        field="id"
-                        label="ID"
-                        activeField={sortField}
-                        direction={sortDirection}
-                        className="font-mono"
-                        onSort={sortTasksBy}
-                      />
-                      <TableHead>名称</TableHead>
-                      <TableHead>描述</TableHead>
-                      <TableHead>目标</TableHead>
-                      <SortableTaskHead
-                        field="status"
-                        label="状态"
-                        activeField={sortField}
-                        direction={sortDirection}
-                        onSort={sortTasksBy}
-                      />
-                      <TableHead>难度 / 评级 / 影响</TableHead>
-                      <TableHead className="text-center">目标进度</TableHead>
-                      <TableHead className="text-center" title="严重 / 高 / 中 / 低">
-                        漏洞 <span className="font-normal text-muted-foreground">严/高/中/低</span>
-                      </TableHead>
-                      <TableHead className="text-center">运行中 Worker</TableHead>
-                      <SortableTaskHead
-                        field="created"
-                        label="创建时间"
-                        activeField={sortField}
-                        direction={sortDirection}
-                        align="right"
-                        onSort={sortTasksBy}
-                      />
-                      <SortableTaskHead
-                        field="duration"
-                        label="运行时长"
-                        activeField={sortField}
-                        direction={sortDirection}
-                        align="right"
-                        onSort={sortTasksBy}
-                      />
-                      <TableHead className="text-right">Token</TableHead>
-                      <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
-                        操作
-                      </TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {paginated.map((task) => (
-                      <TaskRow
-                        key={task.id}
-                        task={task}
-                        // running 任务才吃 nowSec;其余行传 0 —— props 不变,memo 就能拦下每秒 tick
-                        // 带来的整表重渲染,只让在跑的那几行走时长。
-                        nowSec={task.status === "running" ? nowSec : 0}
-                        onDelete={deleteTask}
-                        onControl={controlTask}
-                        onRename={renameTask}
-                        onTogglePinned={toggleTaskPinned}
-                        onArchive={queueTaskArchive}
-                        selected={selectedIds.has(task.id)}
-                        onSelectedChange={toggleSelected}
-                      />
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
+                        <TableHead>名称</TableHead>
+                        <TableHead>描述</TableHead>
+                        <TableHead>目标</TableHead>
+                        <SortableTaskHead
+                          field="status"
+                          label="状态"
+                          activeField={sortField}
+                          direction={sortDirection}
+                          onSort={sortTasksBy}
+                        />
+                        <TableHead>难度 / 评级 / 影响</TableHead>
+                        <TableHead className="text-center">目标进度</TableHead>
+                        <TableHead className="text-center" title="严重 / 高 / 中 / 低">
+                          漏洞 <span className="font-normal text-muted-foreground">严/高/中/低</span>
+                        </TableHead>
+                        <TableHead className="text-center">运行中 Worker</TableHead>
+                        <SortableTaskHead
+                          field="created"
+                          label="创建时间"
+                          activeField={sortField}
+                          direction={sortDirection}
+                          align="right"
+                          onSort={sortTasksBy}
+                        />
+                        <SortableTaskHead
+                          field="duration"
+                          label="运行时长"
+                          activeField={sortField}
+                          direction={sortDirection}
+                          align="right"
+                          onSort={sortTasksBy}
+                        />
+                        <TableHead className="text-right">Token</TableHead>
+                        <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+                          操作
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {paginated.map((task) => (
+                        <TaskRow
+                          key={task.id}
+                          task={task}
+                          // running 任务才吃 nowSec;其余行传 0 —— props 不变,memo 就能拦下每秒 tick
+                          // 带来的整表重渲染,只让在跑的那几行走时长。
+                          nowSec={task.status === "running" ? nowSec : 0}
+                          onDelete={deleteTask}
+                          onControl={controlTask}
+                          onRename={renameTask}
+                          onTogglePinned={toggleTaskPinned}
+                          onArchive={queueTaskArchive}
+                          selected={selectedIds.has(task.id)}
+                          onSelectedChange={toggleSelected}
+                        />
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+              </div>
               <TablePagination
                 page={page}
                 pageSize={pageSize}
@@ -1214,11 +1218,11 @@ export default function TasksPage() {
             </CardContent>
           </Card>
         </TabsContent>
-        <TabsContent value="archived">
+        <TabsContent value="archived" className="mt-0 flex min-h-0 flex-1 flex-col">
           <TaskArchivesPanel onChanged={load} />
         </TabsContent>
       </Tabs>
-    </>
+    </div>
   );
 }
 
@@ -2007,8 +2011,9 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   }
 
   return (
-    <Card>
-      <CardContent className="flex flex-col gap-4 px-0 pt-6">
+    /* 视口绑定（0.17.88）：表区内滚、分页钉底（同 assets 模式）。 */
+    <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <CardContent className="flex min-h-0 flex-1 flex-col gap-4 px-0 pt-6">
         <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
           <div className="relative w-full sm:max-w-xs">
             <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -2073,149 +2078,154 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
             </>
           )}
         </div>
-        {loading ? (
-          <div className="flex justify-center py-20">
-            <Spinner />
-          </div>
-        ) : archives.length === 0 ? (
-          <Empty className="mx-4 border border-dashed lg:mx-6">
-            <EmptyHeader>
-              <EmptyTitle>暂无任务归档</EmptyTitle>
-              <EmptyDescription>暂停或终态任务可从当前任务列表归档。</EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        ) : (
-          <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
-            <TableHeader className="[&_tr]:border-t">
-              <TableRow>
-                <TableHead className="w-10">
-                  <Checkbox
-                    checked={selectedAll || (selectedSome ? "indeterminate" : false)}
-                    onCheckedChange={(checked) =>
-                      setSelected(checked === true ? new Set(selectable.map((archive) => archive.id)) : new Set())
-                    }
-                    aria-label="选择当前页归档"
-                  />
-                </TableHead>
-                <TableHead>任务</TableHead>
-                <TableHead>原状态</TableHead>
-                <TableHead>分类</TableHead>
-                <TableHead>归档时间</TableHead>
-                <TableHead>压缩大小</TableHead>
-                <TableHead>数据量</TableHead>
-                <TableHead className="min-w-44">处理状态</TableHead>
-                <TableHead className="text-right">操作</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {archives.map((archive) => {
-                const processing = ARCHIVE_PROCESSING_STATES.has(archive.state);
-                const canRestore = archive.state === "ready" || archive.state === "restore_failed";
-                const canDelete = archive.state === "ready" || archive.state === "delete_failed";
-                return (
-                  <TableRow key={archive.id} data-state={selected.has(archive.id) ? "selected" : undefined}>
-                    <TableCell>
-                      <Checkbox
-                        checked={selected.has(archive.id)}
-                        disabled={processing}
-                        onCheckedChange={(checked) =>
-                          setSelected((current) => {
-                            const next = new Set(current);
-                            if (checked === true) next.add(archive.id);
-                            else next.delete(archive.id);
-                            return next;
-                          })
-                        }
-                        aria-label={`选择任务归档 #${archive.task_id}`}
-                      />
-                    </TableCell>
-                    <TableCell className="max-w-sm">
-                      <div className="flex min-w-0 flex-col gap-0.5">
-                        <span className="truncate font-medium">
-                          {archive.task_name || archive.task_description || `任务 #${archive.task_id}`}
-                        </span>
-                        <span className="truncate text-muted-foreground text-xs">
-                          #{archive.task_id} · {archive.task_description}
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <StatusBadge domain="task" value={archive.original_status} dot />
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">{archive.category_name || "未分类"}</TableCell>
-                    <TableCell className="whitespace-nowrap text-muted-foreground text-xs">
-                      {archiveDate(archive.archived_at || archive.requested_at)}
-                    </TableCell>
-                    <TableCell
-                      className="whitespace-nowrap text-xs"
-                      title={`压缩前 ${formatArchiveBytes(archive.original_size)}`}
-                    >
-                      {archiveCompressionLabel(archive)}
-                    </TableCell>
-                    <TableCell className="text-xs tabular-nums">{archiveDataTotal(archive).toLocaleString()}</TableCell>
-                    <TableCell>
-                      <div className="flex min-w-0 flex-col gap-1.5">
-                        <ArchiveStateBadge state={archive.state} />
-                        {processing && <Progress value={archive.progress} />}
-                        {archive.error && (
-                          <p className="text-destructive text-xs [overflow-wrap:anywhere]">{archive.error}</p>
-                        )}
-                        {[...new Set(archive.warnings ?? [])].map((warning) => (
-                          <p
-                            key={warning}
-                            className="text-amber-700 text-xs [overflow-wrap:anywhere] dark:text-amber-400"
-                          >
-                            {warning}
-                          </p>
-                        ))}
-                        <span className="text-muted-foreground text-xs">
-                          {archive.phase} · {archive.progress}%
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <div className="flex justify-end gap-0.5">
-                        {ARCHIVE_FAILED_STATES.has(archive.state) && (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            onClick={() => void retry(archive)}
-                            aria-label="重试归档操作"
-                            title="重试"
-                          >
-                            <Undo2Icon />
-                          </Button>
-                        )}
-                        {canRestore && (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            onClick={() => void restoreMany([archive])}
-                            aria-label="还原任务"
-                            title="还原任务"
-                          >
-                            <Undo2Icon />
-                          </Button>
-                        )}
-                        {canDelete && (
-                          <ArchiveDeleteDialog
-                            archives={[archive]}
-                            onConfirm={() => deleteMany([archive])}
-                            trigger={
-                              <Button size="icon" variant="ghost" aria-label="永久删除归档" title="永久删除">
-                                <Trash2Icon />
-                              </Button>
-                            }
-                          />
-                        )}
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        )}
+        {/* 表区视口内滚动（0.17.88），分页留在下方不动 */}
+        <div className="min-h-0 flex-1 overflow-auto">
+          {loading ? (
+            <div className="flex justify-center py-20">
+              <Spinner />
+            </div>
+          ) : archives.length === 0 ? (
+            <Empty className="mx-4 border border-dashed lg:mx-6">
+              <EmptyHeader>
+                <EmptyTitle>暂无任务归档</EmptyTitle>
+                <EmptyDescription>暂停或终态任务可从当前任务列表归档。</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          ) : (
+            <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
+              <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-t">
+                <TableRow>
+                  <TableHead className="w-10">
+                    <Checkbox
+                      checked={selectedAll || (selectedSome ? "indeterminate" : false)}
+                      onCheckedChange={(checked) =>
+                        setSelected(checked === true ? new Set(selectable.map((archive) => archive.id)) : new Set())
+                      }
+                      aria-label="选择当前页归档"
+                    />
+                  </TableHead>
+                  <TableHead>任务</TableHead>
+                  <TableHead>原状态</TableHead>
+                  <TableHead>分类</TableHead>
+                  <TableHead>归档时间</TableHead>
+                  <TableHead>压缩大小</TableHead>
+                  <TableHead>数据量</TableHead>
+                  <TableHead className="min-w-44">处理状态</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {archives.map((archive) => {
+                  const processing = ARCHIVE_PROCESSING_STATES.has(archive.state);
+                  const canRestore = archive.state === "ready" || archive.state === "restore_failed";
+                  const canDelete = archive.state === "ready" || archive.state === "delete_failed";
+                  return (
+                    <TableRow key={archive.id} data-state={selected.has(archive.id) ? "selected" : undefined}>
+                      <TableCell>
+                        <Checkbox
+                          checked={selected.has(archive.id)}
+                          disabled={processing}
+                          onCheckedChange={(checked) =>
+                            setSelected((current) => {
+                              const next = new Set(current);
+                              if (checked === true) next.add(archive.id);
+                              else next.delete(archive.id);
+                              return next;
+                            })
+                          }
+                          aria-label={`选择任务归档 #${archive.task_id}`}
+                        />
+                      </TableCell>
+                      <TableCell className="max-w-sm">
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <span className="truncate font-medium">
+                            {archive.task_name || archive.task_description || `任务 #${archive.task_id}`}
+                          </span>
+                          <span className="truncate text-muted-foreground text-xs">
+                            #{archive.task_id} · {archive.task_description}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <StatusBadge domain="task" value={archive.original_status} dot />
+                      </TableCell>
+                      <TableCell className="text-muted-foreground">{archive.category_name || "未分类"}</TableCell>
+                      <TableCell className="whitespace-nowrap text-muted-foreground text-xs">
+                        {archiveDate(archive.archived_at || archive.requested_at)}
+                      </TableCell>
+                      <TableCell
+                        className="whitespace-nowrap text-xs"
+                        title={`压缩前 ${formatArchiveBytes(archive.original_size)}`}
+                      >
+                        {archiveCompressionLabel(archive)}
+                      </TableCell>
+                      <TableCell className="text-xs tabular-nums">
+                        {archiveDataTotal(archive).toLocaleString()}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex min-w-0 flex-col gap-1.5">
+                          <ArchiveStateBadge state={archive.state} />
+                          {processing && <Progress value={archive.progress} />}
+                          {archive.error && (
+                            <p className="text-destructive text-xs [overflow-wrap:anywhere]">{archive.error}</p>
+                          )}
+                          {[...new Set(archive.warnings ?? [])].map((warning) => (
+                            <p
+                              key={warning}
+                              className="text-amber-700 text-xs [overflow-wrap:anywhere] dark:text-amber-400"
+                            >
+                              {warning}
+                            </p>
+                          ))}
+                          <span className="text-muted-foreground text-xs">
+                            {archive.phase} · {archive.progress}%
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex justify-end gap-0.5">
+                          {ARCHIVE_FAILED_STATES.has(archive.state) && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              onClick={() => void retry(archive)}
+                              aria-label="重试归档操作"
+                              title="重试"
+                            >
+                              <Undo2Icon />
+                            </Button>
+                          )}
+                          {canRestore && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              onClick={() => void restoreMany([archive])}
+                              aria-label="还原任务"
+                              title="还原任务"
+                            >
+                              <Undo2Icon />
+                            </Button>
+                          )}
+                          {canDelete && (
+                            <ArchiveDeleteDialog
+                              archives={[archive]}
+                              onConfirm={() => deleteMany([archive])}
+                              trigger={
+                                <Button size="icon" variant="ghost" aria-label="永久删除归档" title="永久删除">
+                                  <Trash2Icon />
+                                </Button>
+                              }
+                            />
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </div>
         <TablePagination
           page={page}
           pageSize={pageSize}

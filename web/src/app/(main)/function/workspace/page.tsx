@@ -150,7 +150,8 @@ export default function WorkspacePage() {
   };
 
   return (
-    <div className="flex flex-col gap-4">
+    /* 视口绑定（0.17.88）：页面不再被长列表拉长，文件表区内滚（同 assets 模式）。 */
+    <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
       {/* 头部：面包屑 + 操作 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-1 text-sm">
@@ -185,10 +186,10 @@ export default function WorkspacePage() {
         </div>
       </div>
 
-      <Card>
-        <CardContent className="p-0">
+      <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <CardContent className="min-h-0 flex-1 overflow-auto p-0">
           <Table>
-            <TableHeader>
+            <TableHeader className="sticky top-0 z-10 bg-card">
               <TableRow>
                 <TableHead>名称</TableHead>
                 <TableHead className="w-28 text-right">大小</TableHead>
