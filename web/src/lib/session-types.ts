@@ -137,6 +137,8 @@ export interface SessionCreateInput {
   // 只对 kind='master' 有意义：非空 ⇒ 后端按这个目标建任务并绑定会话，
   // 规划/认领/执行进展直接播报进会话流。
   goal?: string;
+  // 绑定已有任务（上下文绑定面，0.17.84）：不给=不绑；与 goal 新建任务互斥。
+  task_id?: number | null;
   // 建会话时顺手关联的工件。
   attachments?: { attachment_type: SessionAttachmentType; identity_key: string }[];
 }
@@ -146,6 +148,10 @@ export interface SessionPatchInput {
   name?: string;
   // 置顶 / 取消置顶。
   pinned?: boolean;
+  // 绑定任务（未绑时生效；已绑别的任务 409——先解绑再换绑）。
+  bind_task?: number;
+  // 解除绑定（显式 true 才动）。
+  unbind_task?: boolean;
   // 关联增删。
   add_attachments?: { attachment_type: SessionAttachmentType; identity_key: string }[];
   remove_attachments?: { attachment_type: SessionAttachmentType; identity_key: string }[];

@@ -131,7 +131,10 @@ func (c *ChatAgent) collectSessionSharedContext(ctx context.Context, agentKey st
 		return ""
 	}
 	ri := RunInfoFrom(ctx)
-	convID, err := strconv.ParseInt(strings.TrimSpace(ri.SessionID), 10, 64)
+	// 会话键是 convBusyKey 的「conv-<id>」形状（server/conversations.go；memory.go /
+	// side_questions.go 同款剥前缀）⇒ 这里也得剥，否则 ParseInt("conv-1") 恒失败，
+	// 共享上下文永远注入不进去（0.17.84 修复：解析 bug 让 grants 整面失效）。
+	convID, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(ri.SessionID), "conv-"), 10, 64)
 	if err != nil || convID <= 0 {
 		// 没有会话身份（任务型运行）⇒ 没有跨会话共享可言。
 		return ""

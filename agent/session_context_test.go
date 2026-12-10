@@ -10,6 +10,7 @@ package agent
 //   - 同样的输入永远得到同样的输出（确定性）。
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -106,5 +107,44 @@ func TestRenderSessionSharedContextDeterministic(t *testing.T) {
 	b := RenderSessionSharedContext(sharedContextFixture())
 	if a != b {
 		t.Fatal("同样的输入必须渲染出同样的文本")
+	}
+}
+
+// fakeSessionContextProvider 记录被查询的对话 id（回归面用）。
+type fakeSessionContextProvider struct {
+	got []int64
+}
+
+func (f *fakeSessionContextProvider) SharedContextForConversation(conversationID int64) (*db.SessionSharedContext, error) {
+	f.got = append(f.got, conversationID)
+	return nil, nil
+}
+
+// TestCollectSessionSharedContextResolvesConvPrefix 钉 0.17.84 修复：会话键是
+// convBusyKey 的「conv-<id>」形状（server/conversations.go；memory.go/side_questions.go
+// 同款剥前缀）——collectSessionSharedContext 此前不剥前缀，ParseInt("conv-5") 恒失败
+// ⇒ 即便有 grant，共享上下文也永远注入不进去（整面失效）。
+func TestCollectSessionSharedContextResolvesConvPrefix(t *testing.T) {
+	fake := &fakeSessionContextProvider{}
+	old := DefaultSessionContextProvider
+	DefaultSessionContextProvider = fake
+	t.Cleanup(func() { DefaultSessionContextProvider = old })
+
+	c := &ChatAgent{}
+	_ = c.collectSessionSharedContext(WithRunInfo(context.Background(), RunInfo{SessionID: "conv-5"}), "pentest")
+	if len(fake.got) != 1 || fake.got[0] != 5 {
+		t.Fatalf("conv- 前缀解析不对: got=%v（应查对话 5）", fake.got)
+	}
+	// 裸数字键（旧形状）兼容。
+	fake.got = nil
+	_ = c.collectSessionSharedContext(WithRunInfo(context.Background(), RunInfo{SessionID: "7"}), "pentest")
+	if len(fake.got) != 1 || fake.got[0] != 7 {
+		t.Fatalf("裸数字键解析不对: got=%v", fake.got)
+	}
+	// 任务型运行（无会话身份）不查共享。
+	fake.got = nil
+	_ = c.collectSessionSharedContext(WithRunInfo(context.Background(), RunInfo{}), "pentest")
+	if len(fake.got) != 0 {
+		t.Fatalf("无会话身份不应查共享: got=%v", fake.got)
 	}
 }

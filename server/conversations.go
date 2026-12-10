@@ -568,6 +568,11 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	if c != nil && agent.RunInfoFrom(ctx).TaskID == 0 {
 		if taskID, expID, ok := s.hallTaskForConversation(c.ID); ok {
 			ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: taskID, ExplorationID: expID})
+		} else if taskID, expID, ok := s.sessionBoundTaskForConversation(c.ID); ok {
+			// 上下文绑定（0.17.84）：大厅路径不中时回落会话绑定（sessions.task_id）。
+			// 此前只有任务大厅群成员能拿到任务身份 ⇒ 总控会话绑了任务的 @唤醒 turn 依然
+			// TaskID=0 ⇒ finding/SoD/策略/记忆/联网工具全部 fail-closed（「缺少任务上下文」）。
+			ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: taskID, ExplorationID: expID})
 		}
 	}
 	defer func() {

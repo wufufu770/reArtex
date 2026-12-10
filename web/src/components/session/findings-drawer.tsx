@@ -7,8 +7,9 @@ import { api } from "@/lib/api";
 import type { Finding, Task } from "@/lib/types";
 
 // FindingsDrawer —— 会话右上角抽屉（M-03）：展示 findings（severity 着色、
-// 资产、摘要、证据摘录）。Legacy 会话（Conversation）与任务没有绑定字段，抽屉
-// 内置任务选择器（api.tasks() 现拉）——选定任务后 api.findingsPage 按 task 过滤。
+// 资产、摘要、证据摘录）。上下文绑定（0.17.84）：会话绑了任务（boundTaskId）时
+// 抽屉默认跟随绑定任务出数据，不必每次手动选；无绑定会话保留手动任务选择器
+// （api.tasks() 现拉）兜底——选定任务后 api.findingsPage 按 task 过滤。
 // 卡面骨架假设的 file:line 与 recommended_patch 在平台 finding 模型里不存在
 // （Finding 类型无此字段）：有结构化对应物的是 assets 的 label，如实展示；
 // 证据摘录展示 evidence 原文截断。不编造字段（与徽章「缺失显示 —」同一纪律）。
@@ -22,9 +23,19 @@ const SEVERITY_CLASS: Record<string, string> = {
   info: "text-muted-foreground",
 };
 
-export function FindingsDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function FindingsDrawer({
+  open,
+  onClose,
+  boundTaskId,
+}: {
+  open: boolean;
+  onClose: () => void;
+  // 会话绑定的任务（sessions.task_id）：给了就默认跟随它看发现；手动另选后不再自动跟随。
+  boundTaskId?: number | null;
+}) {
   const [tasks, setTasks] = React.useState<Task[] | null>(null);
   const [taskId, setTaskId] = React.useState<string>("");
+  const [manual, setManual] = React.useState(false);
   const [items, setItems] = React.useState<Finding[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -36,6 +47,14 @@ export function FindingsDrawer({ open, onClose }: { open: boolean; onClose: () =
       .then((r) => setTasks(r.tasks))
       .catch((e) => setError((e as Error).message));
   }, [open]);
+
+  // 跟随绑定：用户没手动选过任务时，抽屉默认出绑定任务的发现。
+  React.useEffect(() => {
+    if (!open || manual) return;
+    if (boundTaskId != null && boundTaskId > 0) {
+      setTaskId(String(boundTaskId));
+    }
+  }, [open, manual, boundTaskId]);
 
   React.useEffect(() => {
     if (!open || !taskId) {
@@ -67,11 +86,18 @@ export function FindingsDrawer({ open, onClose }: { open: boolean; onClose: () =
       </div>
 
       <label className="mb-3 block space-y-1">
-        <span className="text-muted-foreground text-xs">选择任务查看其发现</span>
+        <span className="text-muted-foreground text-xs">
+          {!manual && boundTaskId != null && taskId === String(boundTaskId)
+            ? `跟随会话绑定的任务 #${boundTaskId}（可另选）`
+            : "选择任务查看其发现"}
+        </span>
         <select
           className="w-full rounded-md border bg-transparent px-2 py-1.5 text-sm"
           value={taskId}
-          onChange={(e) => setTaskId(e.target.value)}
+          onChange={(e) => {
+            setManual(true);
+            setTaskId(e.target.value);
+          }}
         >
           <option value="">— 选择任务 —</option>
           {(tasks ?? []).map((t) => (

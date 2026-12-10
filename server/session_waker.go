@@ -173,11 +173,12 @@ func (s *Server) wakeSessionAgents(sessionID int64, wake []string, msg *db.Sessi
 // turn 结束后（finishSessionWakeTurn）：镜像回复、presence 回 listening、
 // 触发暂存消息的后续唤醒。
 func (s *Server) startSessionWakeTurn(sessionID int64, agentKey string, msg db.SessionMessage, depth int, chainID, quote string, host bool) {
-	prompt := sessionWakePrompt(agentKey, msg, quote)
+	taskCtx := s.sessionWakeTaskContext(sessionID)
+	prompt := sessionWakePrompt(agentKey, msg, quote, taskCtx)
 	if host {
 		// 主持补位（B1）：运行时注入当前在席名册 —— 转交只能 @ 在席成员，
 		// 需要的人不在席就走 spawn_task 兜底，而不是照着示范凭空编 key。
-		prompt = sessionWakeHostPrompt(agentKey, msg, s.sessionRosterLabels(sessionID))
+		prompt = sessionWakeHostPrompt(agentKey, msg, s.sessionRosterLabels(sessionID), taskCtx)
 	}
 	s.launchSessionWakeTurn(sessionID, agentKey, prompt, depth, &msg, chainID)
 }
@@ -529,8 +530,15 @@ func (s *Server) queuePendingWake(busyKey string, msg db.SessionMessage, depth i
 // 说清「谁、在哪、说了什么、回复会自动进群」，让模型把 turn 用在正事上。
 // quoted 是被引用消息的内联原文（B3；空串 = 没有引用）—— 转交说明常常只是指针
 // （「内容与 #N 相同、已转交」），原文不内联，接单方拿到的是空指针。
-func sessionWakePrompt(agentKey string, msg db.SessionMessage, quoted string) string {
+func sessionWakePrompt(agentKey string, msg db.SessionMessage, quoted, taskCtx string) string {
 	var b strings.Builder
+	if taskCtx != "" {
+		// 上下文绑定（0.17.84）：会话绑了任务就把任务背景带给唤醒 turn——此前
+		// 唤醒提示词只有消息正文，模型「不知道自己在为哪个任务干活」。
+		b.WriteString("【任务背景】本会话已绑定任务，一切处理围绕该任务：\n")
+		b.WriteString(taskCtx)
+		b.WriteString("\n\n")
+	}
 	b.WriteString("【群聊唤醒】会话里有一条指名给你的消息（@")
 	b.WriteString(agentKey)
 	b.WriteString(" / 显式指定收件人）。\n来自：")
@@ -560,8 +568,13 @@ func sessionWakePrompt(agentKey string, msg db.SessionMessage, quoted string) st
 // 不在席时禁止凭空 @，直接用 spawn_task 建任务兜底并播报任务编号 —— auto 由此
 // 从「转交员」升格为「转交员 + 兜底承办员」，与任务大厅里 auto 的「分发者 +
 // 兜底执行」双重身份（server/manager.go 的建任务口径）对齐。
-func sessionWakeHostPrompt(agentKey string, msg db.SessionMessage, roster string) string {
+func sessionWakeHostPrompt(agentKey string, msg db.SessionMessage, roster, taskCtx string) string {
 	var b strings.Builder
+	if taskCtx != "" {
+		b.WriteString("【任务背景】本会话已绑定任务，一切处理围绕该任务：\n")
+		b.WriteString(taskCtx)
+		b.WriteString("\n\n")
+	}
 	b.WriteString("【群聊主持】群里来了一条没有点名任何人的消息。你是本群的分发者（主持人），由你先接话：\n")
 	if roster != "" {
 		b.WriteString("- 本群在席成员：")
@@ -578,6 +591,35 @@ func sessionWakeHostPrompt(agentKey string, msg db.SessionMessage, roster string
 	b.WriteString(" 正文：\n")
 	b.WriteString(msg.Body)
 	b.WriteString("\n\n你的最终回复会自动发回群聊（无需任何发消息工具）。")
+	return b.String()
+}
+
+// sessionWakeTaskContext 取会话绑定任务的目标摘要（上下文绑定面，0.17.84）：
+// 唤醒 turn 的提示词带上「任务背景」，模型不再不知道自己在为哪个任务干活。
+// 无绑定/取不到返回空串 —— 提示词退化为不带任务背景的版本（绑定是增益不是前置）。
+func (s *Server) sessionWakeTaskContext(sessionID int64) string {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return ""
+	}
+	taskID, ok, err := s.m.pg.SessionTaskID(sessionID)
+	if err != nil || !ok || taskID <= 0 {
+		return ""
+	}
+	meta, err := s.m.pg.GetTaskMeta(strconv.FormatInt(taskID, 10))
+	if err != nil || meta == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("- 任务 #")
+	b.WriteString(strconv.FormatInt(taskID, 10))
+	b.WriteString("（")
+	b.WriteString(strings.TrimSpace(meta.Name))
+	b.WriteString("）目标：")
+	b.WriteString(strings.TrimSpace(meta.Goal))
+	if d := strings.TrimSpace(meta.Description); d != "" {
+		b.WriteString("\n- 任务说明：")
+		b.WriteString(d)
+	}
 	return b.String()
 }
 

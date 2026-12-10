@@ -207,6 +207,28 @@ export function SessionView({
     }
   }
 
+  // 上下文绑定（0.17.84）：绑定/解绑已有任务（sessions.task_id）——agent 的工具/
+  // 记忆/联网按该任务身份放行，findings 抽屉跟随它。
+  async function bindTask(taskId: number) {
+    try {
+      await api.updateSession(session.id, { bind_task: taskId });
+      toast.success(`已绑定任务 #${taskId}：agent 处理时自动带上该任务上下文`);
+      onSessionChanged();
+    } catch (error) {
+      toast.error(`绑定失败：${(error as Error).message}`);
+    }
+  }
+
+  async function unbindTask() {
+    try {
+      await api.updateSession(session.id, { unbind_task: true });
+      toast.success("已解除任务绑定");
+      onSessionChanged();
+    } catch (error) {
+      toast.error(`解绑失败：${(error as Error).message}`);
+    }
+  }
+
   async function removeSession() {
     try {
       await api.deleteSession(session.id);
@@ -330,6 +352,8 @@ export function SessionView({
         candidates={candidates}
         onRename={(name) => void rename(name)}
         onTogglePin={() => void togglePin()}
+        onBindTask={(taskId) => void bindTask(taskId)}
+        onUnbindTask={() => void unbindTask()}
         onDelete={() => void removeSession()}
         onAddMember={(agentKey) => void addMember(agentKey)}
         onRemoveMember={(agentKey) => void removeMember(agentKey)}
@@ -410,7 +434,14 @@ export function SessionView({
             <SheetDescription>会话关联的工件、参与 agent 的状态与配额。</SheetDescription>
           </SheetHeader>
           <div className="min-h-0 flex-1 overflow-y-auto">
-            <SessionSidePanel session={sessionForPanel} members={members} agentByKey={agentByKey} quota={quota} />
+            <SessionSidePanel
+              session={sessionForPanel}
+              members={members}
+              agentByKey={agentByKey}
+              quota={quota}
+              onBindTask={(taskId) => void bindTask(taskId)}
+              onUnbindTask={() => void unbindTask()}
+            />
           </div>
         </SheetContent>
       </Sheet>

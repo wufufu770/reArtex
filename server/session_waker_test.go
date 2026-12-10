@@ -26,7 +26,7 @@ import (
 func TestSessionWakePromptShape(t *testing.T) {
 	msg := db.SessionMessage{ID: 42, FromAgent: "", Kind: db.SessionMessageKindNote,
 		Body: "192.168.1.1 做一次渗透测试"}
-	prompt := sessionWakePrompt("pentest", msg, "")
+	prompt := sessionWakePrompt("pentest", msg, "", "")
 	for _, want := range []string{"@pentest", "来自：人", "消息 #42", msg.Body} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("唤醒提示缺 %q：\n%s", want, prompt)
@@ -34,26 +34,36 @@ func TestSessionWakePromptShape(t *testing.T) {
 	}
 	// agent 发来的定向消息：发件人标签是它的 key。
 	msg.FromAgent = "auto"
-	if got := sessionWakePrompt("pentest", msg, ""); !strings.Contains(got, "来自：auto") {
+	if got := sessionWakePrompt("pentest", msg, "", ""); !strings.Contains(got, "来自：auto") {
 		t.Fatalf("agent 发件人标签不对：\n%s", got)
 	}
 	// 引用内联（B3）：转交说明带引用原文时，原文必须出现在 wake 输入里；
 	// 没有引用时不得出现空的引用段。
-	quoted := sessionWakePrompt("pentest", msg, "消息 #197（来自 人）：\n对 10.0.0.1 做全端口扫描")
+	quoted := sessionWakePrompt("pentest", msg, "消息 #197（来自 人）：\n对 10.0.0.1 做全端口扫描", "")
 	for _, want := range []string{"被引用消息的原文", "10.0.0.1", "消息 #197"} {
 		if !strings.Contains(quoted, want) {
 			t.Fatalf("带引用的唤醒提示缺 %q：\n%s", want, quoted)
 		}
 	}
-	if strings.Contains(sessionWakePrompt("pentest", msg, ""), "被引用消息的原文") {
+	if strings.Contains(sessionWakePrompt("pentest", msg, "", ""), "被引用消息的原文") {
 		t.Fatalf("没有引用时不应出现引用段")
+	}
+	// 上下文绑定（0.17.84）：会话绑了任务 ⇒ 任务背景段必须在场；没绑 ⇒ 不出现。
+	withTask := sessionWakePrompt("pentest", msg, "", "- 任务 #7（扫描）目标：全端口探测")
+	for _, want := range []string{"【任务背景】", "任务 #7", "全端口探测"} {
+		if !strings.Contains(withTask, want) {
+			t.Fatalf("带任务背景的唤醒提示缺 %q：\n%s", want, withTask)
+		}
+	}
+	if strings.Contains(prompt, "【任务背景】") {
+		t.Fatalf("没有任务绑定时不应出现任务背景段")
 	}
 }
 
 func TestSessionWakeHostPromptShape(t *testing.T) {
 	msg := db.SessionMessage{ID: 7, FromAgent: "", Kind: db.SessionMessageKindNote,
 		Body: "大家看看 192.168.1.1"}
-	prompt := sessionWakeHostPrompt("auto", msg, "auto（分发者）、pentest（成员）")
+	prompt := sessionWakeHostPrompt("auto", msg, "auto（分发者）、pentest（成员）", "")
 	for _, want := range []string{"【群聊主持】", "在席成员", "auto（分发者）", "pentest（成员）",
 		"只能 @ 在席成员", "spawn_task", "凭空", "任务编号", "来自：人", "消息 #7", msg.Body} {
 		if !strings.Contains(prompt, want) {
@@ -70,9 +80,14 @@ func TestSessionWakeHostPromptShape(t *testing.T) {
 		t.Fatalf("主持提示不应复用定向唤醒的口吻")
 	}
 	// 名册读不到 ⇒ 退化成不带名册的版本，转交/兜底规则段仍然成立。
-	bare := sessionWakeHostPrompt("auto", msg, "")
+	bare := sessionWakeHostPrompt("auto", msg, "", "")
 	if !strings.Contains(bare, "spawn_task") || strings.Contains(bare, "在席成员：") {
 		t.Fatalf("无名册的主持提示退化不对：\n%s", bare)
+	}
+	// 上下文绑定（0.17.84）：主持补位同样带任务背景。
+	withTask := sessionWakeHostPrompt("auto", msg, "", "- 任务 #7（扫描）目标：全端口探测")
+	if !strings.Contains(withTask, "【任务背景】") || !strings.Contains(withTask, "任务 #7") {
+		t.Fatalf("主持提示缺任务背景段：\n%s", withTask)
 	}
 }
 

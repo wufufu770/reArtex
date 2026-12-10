@@ -443,10 +443,12 @@ func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, view)
 }
 
-// patchSession 改会话（改名 / 改生成标题 / 钉住 / 关联增删）。
+// patchSession 改会话（改名 / 改生成标题 / 钉住 / 关联增删 / 任务绑定）。
 //
 // 请求体里没给的字段一律不动（指针为 nil = 不改）。pinned 显式给 false = 取消
 // 钉住（不传 = 不动）⇒ 这里必须用 *bool 而不是 bool。
+// 任务绑定（上下文绑定面，0.17.84）：bind_task 绑定（未绑时生效；已绑别的任务不
+// 覆盖=首个为准 ⇒ 409，先 unbind_task 解绑再换绑）；unbind_task 显式 true 解绑。
 func (s *Server) patchSession(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -461,11 +463,30 @@ func (s *Server) patchSession(w http.ResponseWriter, r *http.Request) {
 		Name              *string                    `json:"name"`
 		Title             *string                    `json:"title"`
 		Pinned            *bool                      `json:"pinned"`
+		BindTask          *int64                     `json:"bind_task"`
+		UnbindTask        *bool                      `json:"unbind_task"`
 		AddAttachments    []db.SessionAttachmentSpec `json:"add_attachments"`
 		RemoveAttachments []db.SessionAttachmentSpec `json:"remove_attachments"`
 	}
 	if !decodeSessionRequest(w, r, &req) {
 		return
+	}
+	if req.UnbindTask != nil && *req.UnbindTask {
+		if err := pg.UnbindSessionTask(id); err != nil {
+			writeErr(w, 400, "解绑任务失败: "+err.Error())
+			return
+		}
+	}
+	if req.BindTask != nil && *req.BindTask > 0 {
+		bound, err := pg.BindSessionTask(id, *req.BindTask)
+		if err != nil {
+			writeErr(w, 400, "绑定任务失败: "+err.Error())
+			return
+		}
+		if !bound {
+			writeErr(w, 409, "会话已绑定别的任务（首个为准）：先解绑再换绑")
+			return
+		}
 	}
 	updated, err := pg.UpdateSession(id, db.SessionPatch{
 		Name:              req.Name,

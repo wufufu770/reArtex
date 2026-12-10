@@ -10,9 +10,13 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
+  TargetIcon,
   Trash2Icon,
+  UnlinkIcon,
   UserMinusIcon,
 } from "lucide-react";
+
+import Link from "next/link";
 
 import {
   AlertDialog,
@@ -26,6 +30,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -35,8 +40,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { api } from "@/lib/api";
 import type { Session, SessionMember } from "@/lib/session-types";
-import type { Agent } from "@/lib/types";
+import type { Agent, Task } from "@/lib/types";
 import { cn, getInitials } from "@/lib/utils";
 
 import { memberDisplayName, presenceMeta, sessionDisplayName, sessionNameSourceLabel } from "./session-format";
@@ -50,6 +56,9 @@ export interface SessionHeaderProps {
   candidates: Agent[];
   onRename: (name: string) => void;
   onTogglePin: () => void;
+  // 上下文绑定（0.17.84）：绑定/解绑已有任务（sessions.task_id）。
+  onBindTask: (taskId: number) => void;
+  onUnbindTask: () => void;
   onDelete: () => void;
   onAddMember: (agentKey: string) => void;
   onRemoveMember: (agentKey: string) => void;
@@ -75,6 +84,8 @@ export function SessionHeader({
   candidates,
   onRename,
   onTogglePin,
+  onBindTask,
+  onUnbindTask,
   onDelete,
   onAddMember,
   onRemoveMember,
@@ -86,8 +97,19 @@ export function SessionHeader({
   const [editing, setEditing] = React.useState(false);
   const [draft, setDraft] = React.useState(session.name);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
+  // 绑定任务的候选列表（选择弹层打开时现拉）。
+  const [pickOpen, setPickOpen] = React.useState(false);
+  const [bindTasks, setBindTasks] = React.useState<Task[]>([]);
   const inputRef = React.useRef<HTMLInputElement>(null);
   const pinned = Boolean(session.pinned_at);
+
+  React.useEffect(() => {
+    if (!pickOpen) return;
+    api
+      .tasks()
+      .then((r) => setBindTasks(r.tasks))
+      .catch(() => setBindTasks([]));
+  }, [pickOpen]);
 
   React.useEffect(() => {
     if (!editing) return;
@@ -140,6 +162,17 @@ export function SessionHeader({
             {sessionNameSourceLabel(session)}
           </Badge>
         )}
+        {/* 上下文绑定（0.17.84）：绑定任务可见（点击进任务详情）。 */}
+        {session.task_id != null && (
+          <Link
+            href={`/function/tasks/detail?id=${session.task_id}`}
+            className="flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0 font-medium text-[10px] text-primary hover:bg-accent"
+            title="会话已绑定任务（点击打开任务详情）"
+          >
+            <TargetIcon className="size-3" />
+            任务 #{session.task_id}
+          </Link>
+        )}
         <div className="ml-auto flex min-w-0 items-center gap-1.5">
           {tabs}
           {aside}
@@ -159,6 +192,16 @@ export function SessionHeader({
                   {pinned ? <PinOffIcon /> : <PinIcon />}
                   {pinned ? "取消置顶" : "置顶"}
                 </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setPickOpen(true)}>
+                  <TargetIcon />
+                  {session.task_id != null ? "换绑任务…" : "绑定任务…"}
+                </DropdownMenuItem>
+                {session.task_id != null && (
+                  <DropdownMenuItem onSelect={onUnbindTask}>
+                    <UnlinkIcon />
+                    解除绑定（任务 #{session.task_id}）
+                  </DropdownMenuItem>
+                )}
               </DropdownMenuGroup>
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
@@ -258,6 +301,41 @@ export function SessionHeader({
           </span>
         )}
       </div>
+
+      {/* 绑定任务的选择弹层（菜单外独立一层，避免 Popover 嵌 DropdownMenu 焦点打架）。 */}
+      <Dialog open={pickOpen} onOpenChange={setPickOpen}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>{session.task_id != null ? "换绑任务" : "绑定任务"}</DialogTitle>
+            <DialogDescription>
+              选一个已有任务绑定到本会话：agent 处理时自动带上该任务上下文（工具/漏洞/联网按任务身份放行）。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid max-h-72 gap-1 overflow-y-auto">
+            {bindTasks.length === 0 && <p className="py-2 text-muted-foreground text-sm">暂无可绑定的任务</p>}
+            {bindTasks.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                disabled={busy || Number(t.id) === session.task_id}
+                onClick={() => {
+                  setPickOpen(false);
+                  onBindTask(Number(t.id));
+                }}
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-accent disabled:opacity-50"
+              >
+                <TargetIcon className="size-3.5 shrink-0 text-primary" />
+                <span className="min-w-0 flex-1 truncate">
+                  #{t.id} {(t.name || t.description || `任务 ${t.id}`).slice(0, 60)}
+                </span>
+                {Number(t.id) === session.task_id && (
+                  <span className="shrink-0 text-[11px] text-muted-foreground">当前</span>
+                )}
+              </button>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>

@@ -534,6 +534,7 @@ function ChatView({
   agents,
   profiles,
   initial,
+  boundTaskId,
   onTitleMaybeChanged,
   onConvUpdated,
 }: {
@@ -543,11 +544,13 @@ function ChatView({
   // pending text + already-uploaded attachments handed off from a draft that
   // created this conversation via the paperclip (consumed once, on mount).
   initial?: { input?: string; attachments?: ChatAttachment[] };
+  // 会话绑定的任务（上下文绑定面，0.17.84）：findings 抽屉默认跟随它。
+  boundTaskId?: number | null;
   onTitleMaybeChanged: () => void;
   onConvUpdated: () => void;
 }) {
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
-  // M-03：右上角 findings 抽屉开关（Legacy 会话与任务无绑定字段，抽屉内自选任务）。
+  // M-03：右上角 findings 抽屉开关（0.17.84 起默认跟随会话绑定任务，无绑定再手动选）。
   const [findingsOpen, setFindingsOpen] = React.useState(false);
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [running, setRunning] = React.useState(false);
@@ -937,7 +940,7 @@ function ChatView({
         disabled={running || sending}
         rightSlot={<TodoPopover seq={latestTodoSeq} fetchDetail={fetchDetail} />}
       />
-      <FindingsDrawer open={findingsOpen} onClose={() => setFindingsOpen(false)} />
+      <FindingsDrawer open={findingsOpen} onClose={() => setFindingsOpen(false)} boundTaskId={boundTaskId} />
     </SideQuestionWorkspace>
   );
 }
@@ -1436,6 +1439,15 @@ export default function ChatPage() {
     return convs.find((conversation) => conversation.id === convId) ?? null;
   }, [selectedSession, bindings, convs]);
 
+  // 上下文绑定（0.17.84）：独立旧对话反查它所属会话的绑定任务（findings 抽屉跟随）。
+  const convBoundTaskId = React.useMemo(() => {
+    if (!selectedConv) return null;
+    for (const s of sessions) {
+      if (bindings.get(s.id) === selectedConv.id && s.task_id != null) return s.task_id;
+    }
+    return null;
+  }, [sessions, bindings, selectedConv]);
+
   const del = React.useCallback(
     async (id: number) => {
       try {
@@ -1575,6 +1587,7 @@ export default function ChatPage() {
       conv={boundConv}
       agents={agents}
       profiles={profiles}
+      boundTaskId={selectedSession?.task_id ?? null}
       onTitleMaybeChanged={reloadConvs}
       onConvUpdated={reloadConvs}
     />
@@ -1604,6 +1617,7 @@ export default function ChatPage() {
         agents={agents}
         profiles={profiles}
         initial={pendingByConv[selectedConv.id]}
+        boundTaskId={convBoundTaskId}
         onTitleMaybeChanged={reloadConvs}
         onConvUpdated={reloadConvs}
       />

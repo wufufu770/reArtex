@@ -1174,6 +1174,34 @@ func (d *DB) SessionTaskID(sessionID int64) (int64, bool, error) {
 	return *current, true, nil
 }
 
+// UnbindSessionTask 解除会话与任务的绑定（sessions.task_id 置空）。解绑后可再
+// BindSessionTask 绑到别的任务（「首个为准」只管绑定期间不换马，见 BindSessionTask）。
+// 幂等：本就未绑定视为成功；会话不存在才报错。
+func (d *DB) UnbindSessionTask(sessionID int64) error {
+	if err := d.ensureSessionSchema(); err != nil {
+		return err
+	}
+	if sessionID <= 0 {
+		return errors.New("解绑参数不合法（session id 必须为正）")
+	}
+	res, err := d.Exec(`UPDATE sessions SET task_id = NULL WHERE id=$1 AND task_id IS NOT NULL`, sessionID)
+	if err != nil {
+		return fmt.Errorf("解绑任务失败: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var one int
+	err = d.QueryRow(`SELECT 1 FROM sessions WHERE id=$1`, sessionID).Scan(&one)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("会话 %d 不存在", sessionID)
+		}
+		return fmt.Errorf("读会话失败: %w", err)
+	}
+	return nil // 本就未绑定：幂等成功
+}
+
 // SessionByTask 查绑定到某任务的会话（总控/群聊的进展播报路由）。
 // 一个任务至多被一个会话持有主绑定（首个为准）⇒ 取 task_id 命中的第一条；
 // 没有绑定 ⇒ nil。

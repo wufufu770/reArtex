@@ -690,3 +690,21 @@ WHERE m.conversation_id = $1
 ORDER BY m.group_id DESC LIMIT 1`, convID).Scan(&taskID, &expID)
 	return taskID, expID, err == nil && taskID > 0
 }
+
+// sessionBoundTaskForConversation 反查会话绑定的任务（上下文绑定面，0.17.84）：
+// conv → conversations.session_id → sessions.task_id。任务大厅路径（hallTaskFor-
+// Conversation）不中时的第二级回落——总控/群聊会话绑了任务但唤醒 turn 拿不到
+// 任务身份（「缺少任务上下文」报错链）即此缺口。查不到（纯独立聊天/未绑定）⇒ ok=false。
+func (s *Server) sessionBoundTaskForConversation(convID int64) (taskID, expID int64, ok bool) {
+	if s.m == nil || s.m.pg == nil {
+		return 0, 0, false
+	}
+	err := s.m.pg.QueryRow(`
+SELECT s.task_id, t.exploration_id
+FROM conversations c
+JOIN sessions s ON s.id = c.session_id
+JOIN tasks t ON t.id = s.task_id AND t.deleted_at IS NULL
+WHERE c.id = $1 AND s.task_id IS NOT NULL
+LIMIT 1`, convID).Scan(&taskID, &expID)
+	return taskID, expID, err == nil && taskID > 0
+}

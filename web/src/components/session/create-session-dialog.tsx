@@ -23,7 +23,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { Session } from "@/lib/session-types";
-import type { Agent } from "@/lib/types";
+import type { Agent, Task } from "@/lib/types";
 
 type FormKind = "chat" | "master" | "legacy";
 
@@ -63,6 +63,9 @@ export function CreateSessionDialog({
   const [goal, setGoal] = React.useState("");
   const [sessionName, setSessionName] = React.useState("");
   const [legacyAgent, setLegacyAgent] = React.useState("auto");
+  // 上下文绑定（0.17.84）：可选绑定已有任务（后端 createSession 早已支持 task_id）。
+  const [bindTaskId, setBindTaskId] = React.useState("");
+  const [tasks, setTasks] = React.useState<Task[]>([]);
   const [submitting, setSubmitting] = React.useState(false);
 
   // 打开时回到默认形态（群聊），成员保留上次选择 —— 重开一次不必重新勾。
@@ -71,6 +74,11 @@ export function CreateSessionDialog({
       setForm("chat");
       setGoal("");
       setSessionName("");
+      setBindTaskId("");
+      api
+        .tasks()
+        .then((r) => setTasks(r.tasks))
+        .catch(() => setTasks([]));
     }
   }, [open]);
 
@@ -91,8 +99,9 @@ export function CreateSessionDialog({
     }
     const members = selected.length > 0 ? selected : ["auto"];
     const trimmedGoal = goal.trim();
-    if (form === "master" && trimmedGoal === "") {
-      toast.error("总控会话需要填任务目标（也可以留空创建，之后在群里 @auto 说目标）");
+    const boundTask = bindTaskId !== "" ? Number(bindTaskId) : null;
+    if (form === "master" && trimmedGoal === "" && boundTask == null) {
+      toast.error("总控会话需要填任务目标或绑定已有任务（也可以留空创建，之后在群里 @auto 说目标）");
       return;
     }
     setSubmitting(true);
@@ -103,11 +112,15 @@ export function CreateSessionDialog({
         dispatcher: members.includes("auto") ? "auto" : members[0],
         // 可选显式名（A4）：不填走三轨命名的自动档（首条人话生成标题）。
         ...(sessionName.trim() !== "" ? { name: sessionName.trim() } : {}),
-        ...(form === "master" && trimmedGoal !== "" ? { goal: trimmedGoal } : {}),
+        // 绑定已有任务与 goal 新建任务互斥：绑了旧任务就不起新任务。
+        ...(form === "master" && boundTask == null && trimmedGoal !== "" ? { goal: trimmedGoal } : {}),
+        ...(boundTask != null ? { task_id: boundTask } : {}),
       });
       onCreated(created);
       onOpenChange(false);
-      if (form === "master") {
+      if (boundTask != null) {
+        toast.success(`会话已绑定任务 #${boundTask}：agent 处理时自动带上该任务上下文`);
+      } else if (form === "master") {
         toast.success(
           created.task_id ? `总控已创建：任务 #${created.task_id} 编排中，进展将播报进本会话` : "总控已创建",
         );
@@ -183,6 +196,32 @@ export function CreateSessionDialog({
                 </span>
               ))}
             </div>
+            {/* 上下文绑定（0.17.84）：绑定已有任务 ⇒ agent 的工具/记忆/联网按该任务
+                的身份放行（sessions.task_id），findings 抽屉也跟随它。 */}
+            <div className="grid gap-1.5">
+              <label className="font-medium text-sm" htmlFor="bind-task">
+                绑定已有任务（可选）
+              </label>
+              <select
+                id="bind-task"
+                value={bindTaskId}
+                onChange={(e) => {
+                  setBindTaskId(e.target.value);
+                  if (e.target.value !== "") setGoal("");
+                }}
+                className="rounded-md border bg-background px-2 py-1.5 text-sm"
+              >
+                <option value="">— 不绑定（纯对话）—</option>
+                {tasks.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    #{t.id} {(t.name || t.description || `任务 ${t.id}`).slice(0, 60)}
+                  </option>
+                ))}
+              </select>
+              <span className="text-muted-foreground text-xs">
+                绑定后 @ 唤醒的 agent 自动带上任务上下文（工具/漏洞/联网按任务身份放行）
+              </span>
+            </div>
           </div>
         ) : (
           <div className="grid gap-2">
@@ -204,12 +243,18 @@ export function CreateSessionDialog({
         {form === "master" && (
           <div className="grid gap-2">
             <div className="font-medium text-sm">任务目标</div>
-            <Textarea
-              value={goal}
-              onChange={(e) => setGoal(e.target.value)}
-              placeholder="例：对 192.168.132.77 做端口探测，只针对这个 IP"
-              rows={3}
-            />
+            {bindTaskId !== "" ? (
+              <div className="rounded-md border border-dashed p-2 text-muted-foreground text-xs">
+                已绑定已有任务 #{bindTaskId}——目标由该任务决定，不需要再填（要按新目标起新任务就改回「不绑定」）。
+              </div>
+            ) : (
+              <Textarea
+                value={goal}
+                onChange={(e) => setGoal(e.target.value)}
+                placeholder="例：对 192.168.132.77 做端口探测，只针对这个 IP"
+                rows={3}
+              />
+            )}
           </div>
         )}
 
