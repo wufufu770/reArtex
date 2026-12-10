@@ -16,7 +16,7 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import type { Session, SessionMember, SessionMessage } from "@/lib/session-types";
-import type { Agent, ChatAttachment, TaskHallQuota } from "@/lib/types";
+import type { Agent, ChatAttachment } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { SessionComposer } from "./session-composer";
@@ -68,7 +68,7 @@ export function SessionView({
   const [messages, setMessages] = React.useState<SessionMessage[]>([]);
   const [members, setMembers] = React.useState<SessionMember[]>(session.members ?? []);
   const [attachments, setAttachments] = React.useState(session.attachments ?? []);
-  const [quota, setQuota] = React.useState<TaskHallQuota | null>(null);
+  // （0.17.85）任务大厅前端面已删：大厅额度（taskHallQuota）随大厅语义移除。
   const [running, setRunning] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [panelOpen, setPanelOpen] = React.useState(false);
@@ -169,26 +169,6 @@ export function SessionView({
   }, [session.id]);
 
   // 任务大厅型会话顺带读额度（没配额度时后端回 404 ⇒ 客户端兜成 null）。
-  React.useEffect(() => {
-    const groupId = session.group_id;
-    if (!groupId) {
-      setQuota(null);
-      return;
-    }
-    let live = true;
-    api
-      .taskHallQuota(groupId)
-      .then((value) => {
-        if (live) setQuota(value);
-      })
-      .catch(() => {
-        if (live) setQuota(null);
-      });
-    return () => {
-      live = false;
-    };
-  }, [session.group_id]);
-
   async function rename(name: string) {
     try {
       await api.updateSession(session.id, { name });
@@ -438,7 +418,6 @@ export function SessionView({
               session={sessionForPanel}
               members={members}
               agentByKey={agentByKey}
-              quota={quota}
               onBindTask={(taskId) => void bindTask(taskId)}
               onUnbindTask={() => void unbindTask()}
             />

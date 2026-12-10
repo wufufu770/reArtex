@@ -2,9 +2,7 @@
 
 import * as React from "react";
 
-import Link from "next/link";
-
-import { ArrowUpRightIcon, RadioIcon } from "lucide-react";
+import { RadioIcon } from "lucide-react";
 
 import { DeleteApprovalPanel } from "@/components/delete-approval/DeleteApprovalCard";
 import { Badge } from "@/components/ui/badge";
@@ -208,13 +206,6 @@ export default function ControlCenterPage() {
               ))
             )}
           </select>
-          <Link
-            href="/task-hall"
-            className="inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs text-muted-foreground hover:text-foreground"
-          >
-            任务大厅
-            <ArrowUpRightIcon className="h-3.5 w-3.5" />
-          </Link>
         </div>
       </div>
 

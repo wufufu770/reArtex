@@ -8,7 +8,6 @@ import {
   Bug,
   Cable,
   ClipboardList,
-  Coins,
   Compass,
   FileText,
   FolderKanban,
@@ -39,7 +38,6 @@ import {
   Telescope,
   Terminal,
   UserRound,
-  Users,
   Waypoints,
   Wrench,
 } from "lucide-react";
@@ -90,15 +88,12 @@ export const sidebarItems: NavGroup[] = [
       { id: "dashboard", title: "仪表盘", url: "/dashboard", icon: LayoutDashboard },
       { id: "chat", title: "对话", url: "/chat", icon: MessageSquare },
       { id: "tasks", title: "任务", url: "/function/tasks", icon: Target },
-      { id: "task-hall", title: "任务大厅", url: "/task-hall", icon: Users },
       // J-02（0.15.220）Personal Agent 三面：Owner 今日视图 / 项目 / 目标。
       // 只承载渗透测试项目，不出现通用任务、日程、邮件入口。
       { id: "personal", title: "Personal Agent", url: "/function/personal", icon: UserRound },
       { id: "personal-projects", title: "渗透项目", url: "/function/projects", icon: FolderKanban },
       { id: "personal-objectives", title: "项目目标", url: "/function/objectives", icon: ListChecks },
       { id: "personal-delegations", title: "委派监控", url: "/function/delegations", icon: Waypoints },
-      // J-06（0.15.224）Token Intelligence：用量/缓存/预算可视化（只读，无改预算入口）。
-      { id: "token-intel", title: "Token 用量", url: "/function/token", icon: Coins },
       { id: "legacy", title: "传承图", url: "/legacy", icon: History },
       // K-04（0.15.230）工作链接浏览器：会话/任务/探索/发现/资产的只读聚合图（G6）。
       { id: "worklink", title: "工作链接", url: "/worklink", icon: GitFork },

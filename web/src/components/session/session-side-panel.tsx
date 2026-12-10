@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { api } from "@/lib/api";
 import type { Session, SessionMember } from "@/lib/session-types";
-import type { Agent, Task, TaskHallQuota } from "@/lib/types";
+import type { Agent, Task } from "@/lib/types";
 
 import { attachmentTypeLabel, memberDisplayName, presenceMeta } from "./session-format";
 import { PresenceDot } from "./session-roster";
@@ -20,25 +20,17 @@ const ROLE_LABELS: Record<string, string> = {
   observer: "观察者",
 };
 
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
-
-// SessionSidePanel 是会话页右侧抽屉的内容：任务绑定 + 关联的工件 + 参与 agent 的状态与配额。
+// SessionSidePanel 是会话页右侧抽屉的内容：任务绑定 + 关联的工件 + 参与 agent 的状态。
 export function SessionSidePanel({
   session,
   members,
   agentByKey,
-  quota,
   onBindTask,
   onUnbindTask,
 }: {
   session: Session;
   members: SessionMember[];
   agentByKey: Map<string, Agent>;
-  quota: TaskHallQuota | null;
   // 上下文绑定（0.17.84）：空态的「绑定任务」入口（绑定/解绑走会话 PATCH）。
   onBindTask: (taskId: number) => void;
   onUnbindTask: () => void;
@@ -163,20 +155,6 @@ export function SessionSidePanel({
           </ul>
         )}
       </section>
-
-      {quota && (
-        <>
-          <Separator />
-          <section className="flex flex-col gap-1.5">
-            <h3 className="font-medium text-xs">额度</h3>
-            <p className="text-[11px] text-muted-foreground tabular-nums">
-              预算 {fmtTokens(quota.budget_tokens)} · 已结算 {fmtTokens(quota.consumed_tokens)} · 剩余{" "}
-              {fmtTokens(quota.remaining_tokens)}
-            </p>
-            <p className="text-[11px] text-muted-foreground">状态：{quota.state}</p>
-          </section>
-        </>
-      )}
     </div>
   );
 }

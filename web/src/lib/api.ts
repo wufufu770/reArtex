@@ -151,10 +151,6 @@ import type {
   TaskEscalationProposal,
   TaskGoal,
   TaskGovernance,
-  TaskHallGroupDetail,
-  TaskHallMessage,
-  TaskHallQuota,
-  TaskHallRow,
   TaskLLMResolutions,
   TaskNode,
   TaskScopeRow,
@@ -185,9 +181,8 @@ function getToken(): string | null {
 
 // ApiError 带 HTTP 状态码。
 //
-// 为什么需要它：有的后端用 404 表达「这个东西存在但没配置」（例：群组没配额度
-// 时 GET /task-hall/groups/{id}/quota 回 404），而不是「读不到」。没有状态码时
-// 只能靠错误文案猜，猜错就把「没配」报成「挂了」。
+// 为什么需要它：有的后端用 404 表达「这个东西存在但没配置」，而不是「读不到」。
+// 没有状态码时只能靠错误文案猜，猜错就把「没配」报成「挂了」。
 export class ApiError extends Error {
   readonly status: number;
 
@@ -378,127 +373,6 @@ export const api = {
       edited_by: string;
     }>(`/tasks/${encodeURIComponent(id)}/summary`),
   editTaskSummary: (id: string, headline: string) => patch(`/tasks/${encodeURIComponent(id)}/summary`, { headline }),
-  // J-06（0.15.224）Token Intelligence 三条只读聚合（/personal/token/*）。
-  tokenIntelSummary: () =>
-    get<{
-      total: {
-        tokens: number;
-        input: number;
-        output: number;
-        cache_read: number;
-        cache_write: number;
-        cost: number;
-        currency: string;
-        cache_hit_rate: number;
-        prices_missing: string[] | null;
-      };
-      top_by_model: {
-        rows: {
-          key: string;
-          label: string;
-          calls: number;
-          input_tokens: number;
-          output_tokens: number;
-          cache_read_tokens: number;
-          cache_write_tokens: number;
-          cost: number;
-        }[];
-        prices_missing: string[] | null;
-      };
-      top_by_task: {
-        rows: {
-          key: string;
-          label: string;
-          calls: number;
-          input_tokens: number;
-          output_tokens: number;
-          cache_read_tokens: number;
-          cache_write_tokens: number;
-          cost: number;
-        }[];
-        prices_missing: string[] | null;
-      };
-      by_role: {
-        worker: string;
-        calls: number;
-        input_tokens: number;
-        output_tokens: number;
-        cache_read: number;
-        cache_write: number;
-        ok: number;
-        fails: number;
-        cost: number;
-        models: string[] | null;
-      }[];
-      by_profile: {
-        profile_name: string;
-        calls: number;
-        tasks: number;
-        input_tokens: number;
-        output_tokens: number;
-        cache_read_tokens: number;
-        cache_write_tokens: number;
-      }[];
-      knowledge_cache: { entries: number; hits: number };
-    }>("/personal/token/summary"),
-  tokenIntelDaily: (days: number) =>
-    get<{
-      days: number;
-      daily: {
-        profile_name: string;
-        date: string;
-        input_tokens: number;
-        output_tokens: number;
-        cache_read_tokens: number;
-      }[];
-      judge: {
-        calls: number;
-        input_tokens: number;
-        output_tokens: number;
-        cache_read_tokens: number;
-        cache_write_tokens: number;
-        daily: { date: string; calls: number; input_tokens: number; output_tokens: number }[];
-      };
-    }>(`/personal/token/daily?days=${days}`),
-  tokenIntelBudget: () =>
-    get<{
-      budgets: {
-        id: number;
-        scope: string;
-        task_id: string;
-        task_label: string;
-        period: string;
-        token_limit: number | null;
-        cost_limit_cny: number | null;
-        tokens_used: number;
-        cost_used_cny: number;
-        token_ratio: number;
-        cost_ratio: number;
-        level: string;
-      }[];
-    }>("/personal/token/budget"),
-  // K-07（0.15.233）模型判官五项按天（/metrics/adjudicator，llm_usage
-  // worker='adjudicator' 分账——与普通 worker/planner 互不混淆）。
-  adjudicatorMetrics: (days: number) =>
-    get<{
-      days: number;
-      total: {
-        day: string;
-        calls: number;
-        input_tokens: number;
-        output_tokens: number;
-        cache_read: number;
-        cache_write: number;
-      };
-      daily: {
-        day: string;
-        calls: number;
-        input_tokens: number;
-        output_tokens: number;
-        cache_read: number;
-        cache_write: number;
-      }[];
-    }>(`/metrics/adjudicator?days=${days}`),
   createTask: (input: {
     name?: string;
     categoryId?: number;
@@ -835,9 +709,6 @@ export const api = {
       task_id: taskId,
       apply,
     }),
-  // 大厅群状态控制（状态机=代码常量；变更必须带理由）。
-  taskHallGroupStatus: (id: number | string, status: string, reason: string) =>
-    put<{ ok: boolean }>(`/task-hall/groups/${id}/status`, { status, reason }),
   // 全任务 token 总量（W9，按探索聚合）与调度循环指标（M3）。
   llmTotals: () =>
     get<{
@@ -1687,59 +1558,6 @@ export const api = {
     get<{ pass: boolean; missing_gates: string[]; note: string }>(`/legacy/nodes/${id}/gates`),
   // 删除一条经验（draft/retired；accepted 后端 409）。操作者身份走 query（后端审计留人）。
   deleteLegacyNode: (id: number) => del<{ ok: boolean }>(`/legacy/nodes/${id}?operator=${encodeURIComponent("sir")}`),
-  // ---- 任务大厅（群聊）----
-  // 发布任务（POST /api/task-hall/tasks）：一次调用建任务 + 声明范围 + 建大厅 +
-  // 可选开额度，返回 task_id 与 group_id。一个任务至多一个大厅（重复发布 409）。
-  publishTaskHallTask: (input: {
-    name?: string;
-    description?: string;
-    goal: string;
-    asset_ids?: number[];
-    members?: string[];
-    concurrency_limit?: number;
-    budget_tokens?: number;
-    category_id?: number; // 任务类别(task_categories.id)；缺省=未分类。资产收集类 ⇒ worker 追加收集纪律
-    timeout_seconds?: number; // 任务墙钟(秒)；0=不限时，缺省由后端取 7200
-  }) => post<{ task_id: number; group_id: number }>("/task-hall/tasks", input),
-  // 大厅列表。/task-hall/tasks 带出成员与额度上限，/task-hall/groups 只有群本体，
-  // 两个接口列的是同一批群（都读 chat_groups），这里用带成员的那个。
-  taskHallTasks: () =>
-    get<{ tasks: TaskHallRow[] | null }>("/task-hall/tasks").then((r) =>
-      arr(r.tasks).map((row) => ({ ...row, members: arr(row.members) })),
-    ),
-  taskHallGroup: (id: number) => get<TaskHallGroupDetail>(`/task-hall/groups/${id}`),
-  // 建群：一个 task 至多一个大厅，重复建会被后端判 409。
-  createTaskHallGroup: (input: { task_id: number; name: string; members: string[]; concurrency_limit: number }) =>
-    post<TaskHallGroupDetail>("/task-hall/groups", input),
-  taskHallMessages: (id: number) =>
-    get<{ messages: TaskHallMessage[] | null }>(`/task-hall/groups/${id}/messages`).then((r) => arr(r.messages)),
-  // 人往群里插话。from_agent 由后端写死成 "human"；被准入规则拦下的消息照样返回，
-  // 状态与拦截原因在响应里（status / blocked_reason）。
-  postTaskHallMessage: (id: number, input: { to_agent?: string; body: string; kind?: string; intent_id?: number }) =>
-    post<TaskHallMessage>(`/task-hall/groups/${id}/messages`, input),
-  // 群内工具禁列表：出现的 key 就是被禁用的（表里没有 enabled 列 ⇒ 只能收紧）。
-  disableTaskHallTool: (id: number, toolKey: string) =>
-    post<{ ok: boolean; disabled_tools: Record<string, boolean> }>(`/task-hall/groups/${id}/disabled-tools`, {
-      tool_key: toolKey,
-    }),
-  enableTaskHallTool: (id: number, toolKey: string) =>
-    del<{ ok: boolean; disabled_tools: Record<string, boolean> }>(
-      `/task-hall/groups/${id}/disabled-tools/${encodeURIComponent(toolKey)}`,
-    ),
-  // 额度读数。群组没配预算时后端回 404 —— 那是「未配置」这个状态，不是故障，
-  // 所以这里兜成 null，不把「没配」报成「读失败」。
-  taskHallQuota: async (id: number): Promise<TaskHallQuota | null> => {
-    try {
-      return await get<TaskHallQuota>(`/task-hall/groups/${id}/quota`);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) return null;
-      throw e;
-    }
-  },
-  // 改额度/状态。理由必填：额度与状态都是授权决定，没有理由事后追不回来。
-  setTaskHallQuota: (id: number, input: { budget_tokens?: number; state?: string; reason: string }) =>
-    put<{ quota: TaskHallQuota; audited: boolean }>(`/task-hall/groups/${id}/quota`, input),
-
   // ---- 策略库（L4）----
   // 策略列表。state 白名单："" | quarantined | active | retired | tombstone；
   // 越界后端回 400（"state 只能是 …"），所以这里只透传页面选出来的值。
