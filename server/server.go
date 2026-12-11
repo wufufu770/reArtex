@@ -237,8 +237,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.vetoServer = s
 	// P5 传承图：任务终局蒸馏（server/legacy.go）。
 	s.engine.LegacyDistiller = s.DistillLegacyExperience
-	// B6：工具连续拒绝的升级观察者（意图转 blocked + 会话播报）。
-	s.engine.DenialWatcher = s.onToolDenial
+	// B6：工具连续拒绝的升级观察者（意图转 blocked + 会话播报）。回调携带被拒
+	// 调用所属的意图 id ⇒ 升级只阻断那一条意图（不再全量阻断同任务的 running 意图）。
+	s.engine.DenialWatcher = func(taskID, toolName, denialMessage string, intentID int64) {
+		s.onToolDenial(taskID, toolName, denialMessage, intentID)
+	}
 	// F4：空缺驱动唤醒的宿主落点（server/gapwake.go）——F2 矛盾检测经此开空缺
 	// + 定向唤醒（authorization 类只入账不唤醒）。
 	s.engine.GapOpener = s.openGap

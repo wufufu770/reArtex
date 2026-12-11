@@ -1,11 +1,23 @@
 package server
 
-// 连续拒绝升级路径（方案 v3 缺陷 B6）：同一 (task, tool, reason_code) 连续被拒
-// ≥3 次 ⇒ 在跑的意图转 blocked（带拒绝摘要）+ 绑定会话播报「需人工处理」。
+// 连续拒绝升级路径（方案 v3 缺陷 B6）：同一 (task, tool, reason_code, intent)
+// 连续被拒 ≥3 次 ⇒ 【撞墙的那一条意图】转 blocked（带拒绝摘要）+ 绑定会话播报
+// 「需人工处理」。
 //
 // 为什么要有它：被拦后 worker 看到的只是一条错误字符串，它会换措辞重试——
 // 同一堵墙撞 N 次毫无产出（远程实测任务 15 卡死 10+ 分钟）。升级到 blocked 后
 // 意图停在等人处理的形态（可经 rerun-blocked 重跑），且群里有播报。
+//
+// 计数键带意图维度（2026-12 修）：旧口径的键是 (task, tool, reason_code)，不含
+// 意图 ⇒ 同任务里任意一条意图撞同一堵墙都共用一个计数器，升级时又把该任务
+// 【所有 running 意图】一起转 blocked（实测任务 #3：一次 Bash 三连拒把 #13/
+// #14/#15 三条无关意图转 blocked，它们的租约心跳因 state≠'running' 续租失败，
+// 被 workCancel("lease lost") 腰斩）。现在：按意图分桶计数、升级只阻断撞墙的
+// 那一条意图；意图 id 未知（0）时【只发升级播报、不阻断任何意图】，绝不
+// 退化成全量阻断。
+//
+// 环境类失败（normalizer_malformed / normalizer_unavailable 等规整抖动）不计入
+// 连续拒绝计数——它们不是对 worker 行为的实质性拒绝（见 environmentalDenialCodes）。
 //
 // out_of_scope 首拒附带 add_company_scope 建议（提示里带上，worker 学得会走
 // 扩权请求而不是硬撞）。
@@ -27,8 +39,20 @@ import (
 // denialEscalationThreshold 是触发升级的连续同类拒绝次数。
 const denialEscalationThreshold = 3
 
-// denialKey 是计数键：task \x00 tool \x00 reason_code。
-type denialKey struct{ task, tool, reason string }
+// denialKey 是计数键：task \x00 tool \x00 reason_code \x00 intent_id。
+// intent 维度：不同意图撞同一堵墙互不牵连（不同意图各自计数、各自升级）。
+type denialKey struct {
+	task, tool, reason string
+	intent             int64
+}
+
+// intentOf 取可选意图 id（省略 ⇒ 0 = 意图未知）。
+func intentOf(ids []int64) int64 {
+	if len(ids) == 0 {
+		return 0
+	}
+	return ids[0]
+}
 
 // reasonCodeFromDenialMessage 从拒绝消息里抠 reason_code：
 // "[SoD] 拒绝执行：reason_code=out_of_scope；..." → out_of_scope；
@@ -47,7 +71,8 @@ func reasonCodeFromDenialMessage(msg string) string {
 // 实质性拒绝，不计入 B6 连续拒绝计数（否则目标站抖两下就把正要出成果的
 // 意图升到 blocked）。
 var environmentalDenialCodes = map[string]bool{
-	"normalizer_unavailable": true, "scope_check_unavailable": true,
+	"normalizer_unavailable": true, "normalizer_malformed": true,
+	"scope_check_unavailable": true,
 	"tool_health_unavailable": true, "quota_check_unavailable": true,
 	"auditor_unavailable": true, "execution_token_invalid": true,
 }
@@ -63,28 +88,32 @@ func newDenialEscalation() *denialEscalation {
 }
 
 // recordDenial 记一次拒绝；达到阈值返回 true（调用方执行升级动作）。
-func (d *denialEscalation) recordDenial(taskID, toolName, reasonCode string) bool {
+// intentID 可选：被拒调用所属的意图 id（省略 ⇒ 0 = 未知）——计数按意图分桶。
+func (d *denialEscalation) recordDenial(taskID, toolName, reasonCode string, intentID ...int64) bool {
 	if taskID == "" {
 		return false
 	}
-	k := denialKey{taskID, toolName, reasonCode}
+	k := denialKey{taskID, toolName, reasonCode, intentOf(intentID)}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.count[k]++
 	return d.count[k] >= denialEscalationThreshold
 }
 
-// resetTool 清掉该 (task, tool) 的计数（同工具的其它 reason_code 保留——
-// 换了原因码本来就是新的一类）。
-func (d *denialEscalation) resetTool(taskID, toolName, reasonCode string) {
+// resetTool 清掉该 (task, tool, reason_code, intent) 的计数（同工具的其它
+// reason_code、其它意图的计数保留——换了原因码或换了意图本来就是新的一类）。
+func (d *denialEscalation) resetTool(taskID, toolName, reasonCode string, intentID ...int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	delete(d.count, denialKey{taskID, toolName, reasonCode})
+	delete(d.count, denialKey{taskID, toolName, reasonCode, intentOf(intentID)})
 }
 
 // onToolDenial 是 B6 的观察点：工具调用被拒（拦截规则 / SoD 链）时由引擎回灌
-// 处调用。达到阈值 ⇒ 在跑意图转 blocked + 会话播报。
-func (s *Server) onToolDenial(taskID, toolName, denialMessage string) {
+// 处调用。intentID 可选：被拒调用所属的意图 id（省略或 0 = 意图未知）。
+// 达到阈值 ⇒ 该意图转 blocked + 会话播报；意图未知 ⇒ 只发升级播报，不阻断
+// 任何意图（绝不退化成全量阻断）。
+func (s *Server) onToolDenial(taskID, toolName, denialMessage string, intentID ...int64) {
+	iid := intentOf(intentID)
 	reasonCode := reasonCodeFromDenialMessage(denialMessage)
 	if environmentalDenialCodes[reasonCode] {
 		return // D3 环境类失败：不计数（实质拒绝才升 blocked）
@@ -98,10 +127,10 @@ func (s *Server) onToolDenial(taskID, toolName, denialMessage string) {
 			s.openGap(numeric, db.GapAuthorization, trunc(denialMessage, 300))
 		}
 	}
-	if !s.denials.recordDenial(taskID, toolName, reasonCode) {
+	if !s.denials.recordDenial(taskID, toolName, reasonCode, iid) {
 		return
 	}
-	s.denials.resetTool(taskID, toolName, reasonCode)
+	s.denials.resetTool(taskID, toolName, reasonCode, iid)
 	numeric, _ := strconv.ParseInt(taskID, 10, 64)
 	if numeric <= 0 || s.m == nil {
 		return
@@ -126,15 +155,16 @@ func (s *Server) onToolDenial(taskID, toolName, denialMessage string) {
 	// 事件 1：升级本身。
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
 		Summary: summary + suffixHint(hint)})
-	// 事件 2..N：每个转 blocked 的意图各一条。
+	// 事件 2..N：被阻断的意图各一条——【只有撞墙的那一条意图】。
+	// 旧口径在这里遍历 RunningIntentIDs() 把本任务所有在跑意图一起转 blocked，
+	// 一次三连拒就能腰斩同任务的无关意图（它们随后租约续租失败被 workCancel
+	// 腰斩）。现在只阻断 iid：意图 id 未知（0）时一条都不阻断，只留升级播报。
 	var blockedIDs []int64
-	if ids, err := t.Store.RunningIntentIDs(); err == nil {
-		for _, id := range ids {
-			if _, err := t.Store.SetIntentBlockedWithReason(id, blockedReason); err == nil {
-				blockedIDs = append(blockedIDs, id)
-				s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
-					Summary: fmt.Sprintf("意图 #%d 已转 blocked：%s 连续拒绝（reason_code=%s）", id, toolName, reasonCode)})
-			}
+	if iid > 0 {
+		if _, err := t.Store.SetIntentBlockedWithReason(iid, blockedReason); err == nil {
+			blockedIDs = append(blockedIDs, iid)
+			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+				Summary: fmt.Sprintf("意图 #%d 已转 blocked：%s 连续拒绝（reason_code=%s）", iid, toolName, reasonCode)})
 		}
 	}
 	// F4 空缺源①（方案 v10 §16）：B6 升级（意图转 blocked）= 一条动作空缺——

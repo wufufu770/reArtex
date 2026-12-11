@@ -174,9 +174,10 @@ type Engine struct {
 	// 判据是意图清零——清零播报一次；软截止状态翻转时清除，下一轮可再播报。
 	drainDoneNotified sync.Map
 	// DenialWatcher 是 B6 升级路径的观察者（server/denial_escalation.go）：
-	// 工具调用被拒（「Blocked by hook」）时回调 (taskID, toolName, denialMessage)。
-	// nil = 不观察。宿主（NewServer）装配。
-	DenialWatcher func(taskID, toolName, denialMessage string)
+	// 工具调用被拒（「Blocked by hook」）时回调 (taskID, toolName, denialMessage,
+	// intentID)。intentID = 被拒调用所属的意图 id（0 = 未知）——宿主据此只阻断
+	// 那一条意图，不牵连同任务的其它在跑意图。nil = 不观察。宿主（NewServer）装配。
+	DenialWatcher func(taskID, toolName, denialMessage string, intentID int64)
 	// GapOpener 是 F4 空缺驱动唤醒的宿主落点（server/gapwake.go）：F2 矛盾检测
 	// 记 evidence/path 类空缺时回调宿主（宿主做去重入库 + authorization 以外的
 	// 定向唤醒）。nil = 只播报不开空缺（测试形态）。宿主（NewServer）装配。
@@ -1865,17 +1866,25 @@ func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
 	}
 	e.bc.Publish(t.ID, r)
 	// B6 升级路径观察点：工具调用被拒（拦截规则/SoD 链的「Blocked by hook」）
-	// 都从这里经过——同一 (task, tool, reason_code) 连续 ≥3 次 ⇒ 意图转 blocked
-	// + 会话播报，止损撞墙循环。异步、吞 panic（best-effort 观察者）。
+	// 都从这里经过——同一 (task, tool, reason_code, intent) 连续 ≥3 次 ⇒ 该意图
+	// 转 blocked + 会话播报，止损撞墙循环。异步、吞 panic（best-effort 观察者）。
 	if r.Kind == "tool_result" && r.IsError && strings.Contains(r.Summary, "Blocked by hook") && e.DenialWatcher != nil {
 		watcher := e.DenialWatcher
+		// 被拒调用所属的意图 id：worker 写 tool_result 时带上了 NodeID（agent/worker.go
+		// 的 emitWrap 统一填意图 id）⇒ 升级路径能只阻断撞墙的那一条意图，不牵连
+		// 同任务的其它在跑意图。NodeID 为空（planner/mainagent 等无意图的泳道）
+		// ⇒ 0 = 意图未知，宿主只发升级播报、不阻断任何意图。
+		var intentID int64
+		if r.NodeID != nil {
+			intentID = *r.NodeID
+		}
 		go func() {
 			defer func() {
 				if rec := recover(); rec != nil {
 					log.Printf("[escalation] panic（task %s）: %v", t.ID, rec)
 				}
 			}()
-			watcher(t.ID, r.Tool, r.Summary)
+			watcher(t.ID, r.Tool, r.Summary, intentID)
 		}()
 	}
 	if e.ActivityMirror != nil {
