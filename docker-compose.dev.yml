@@ -17,7 +17,11 @@ services:
       ARTEX_LLM_PROVIDER: "${ARTEX_LLM_PROVIDER:-}"
       ARTEX_LLM_MODEL: "${ARTEX_LLM_MODEL:-}"
       ARTEX_LLM_BASE_URL: "${ARTEX_LLM_BASE_URL:-}"
-      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      # LLM 凭据不在这两个开发覆盖里用 env 注入：基础 compose 已改成 secret 文件
+      # （ANTHROPIC_API_KEY_FILE / OPENAI_API_KEY_FILE），并且默认开了
+      # ARTEX_REQUIRE_ENV_SCRUB=1 —— 再用 env 注入会让实例启动即拒绝（明文 key
+      # 会留在内核保存的 exec 期环境块里，同 UID 的 agent 子进程读得到）。
+      # 先跑 ./init-llm-key-secret.sh 生成 secrets/anthropic_api_key（空文件亦可）。
     # 仅开发实例：保留 CAP_SYS_ADMIN，以便 Phase 0 Task 4 的 Layer 2a
     # （mount namespace 隔离 / unshare -m）可执行。
     # **仅开发实例有此项**；现役 compose 一律不加（见隔离方案 §1 红线 R7）。

@@ -4,7 +4,7 @@
 
 reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单体后端、内嵌 Next.js 静态前端和 PostgreSQL，Agent 能力由 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、业务逻辑验证、流量留证和可审计的操作控制构建完整工作流。
 
-> **当前版本：`v0.17.98`**  
+> **当前版本：`v0.17.99`**  
 > 当前版本号以仓库根目录 `VERSION` 文件及 GitHub Release 为准。  
 > **项目仍在快速演进中。** README 中的“当前能力”对应仓库已发布实现；“后续演进方向”是架构路线，不代表已经合并到当前版本。
 
@@ -53,7 +53,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 
 ## 当前能力
 
-以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.17.98` 发布说明。
+以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.17.99` 发布说明。
 
 ### 1. 任务编排与 Agent 执行
 
@@ -64,7 +64,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 - **任务继承**：新任务可以关联多个来源任务，并只读继承直接来源任务的目标、事实、漏洞、已完成意图、资产范围和上下文；新任务仍保持独立的执行队列、工作目录和对话历史。
 - **LLM 用量记录**：按任务、会话、模型和配置统计输入、输出及缓存 Token，并记录运行轮次、耗时、终止原因等执行信息。
 
-> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.17.98` 已交付能力。
+> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.17.99` 已交付能力。
 
 ### 2. 双图数据模型：探索图与资产图
 
@@ -239,7 +239,7 @@ cp .env.example .env
 ```dotenv
 # 版本建议跟仓库根目录 VERSION 文件一致（发版时由 CI 的 scripts/verify-readme-version.sh 校验）；
 # 或见 Releases 页最新 tag。建议固定版本，不要用可变的 latest——出问题没法确定跑的是哪一版。
-ARTEX_TAG=v0.17.98
+ARTEX_TAG=v0.17.99
 
 POSTGRES_USER=artex
 POSTGRES_PASSWORD=请替换为强随机密码
@@ -255,6 +255,20 @@ ARTEX_LLM_PROXY=
 ```
 
 想跟随最新镜像时可以将 `ARTEX_TAG` 设置为 `latest`；正式或长期环境建议固定到明确版本。
+
+#### 1.1 生成容器启动所需的 secret 文件
+
+```bash
+./init-llm-key-secret.sh   # LLM API Key → secrets/anthropic_api_key、secrets/openai_api_key（可为空文件）
+```
+
+- **LLM 凭据走 secret 文件，不走环境变量**：进程环境块是内核保存的 exec 期副本，
+  `os.Unsetenv` 抹不掉它，同 UID 的 agent 子进程一条 `cat /proc/*/environ` 就能读走。
+  基础 compose 因此默认开启 `ARTEX_REQUIRE_ENV_SCRUB=1`——环境块里再出现非空平台
+  秘密就拒绝启动。确需用环境变量传参的部署可在 override 里显式设 `0`。
+  两个文件都留空是合法形态：之后在 Web UI 里配 LLM 即可。
+- secret 文件必须**只读挂载**（compose `secrets:` 即如此）：应用读入后会尝试抹掉
+  磁盘副本，挂成可写 bind mount 会被真的删掉，第二次启动就只剩「读取失败」日志。
 
 #### 2. 启动 PostgreSQL
 
@@ -458,8 +472,11 @@ LLM 配置既可以由环境变量提供初始值，也可以在 Web UI 的 **LL
 | `ARTEX_CONFIG`       | 指定配置文件路径                        |
 | `ARTEX_PG_DSN`       | PostgreSQL 连接串，优先于 `config.json` |
 | `ARTEX_SKILL_DIR`    | Skills 根目录                           |
-| `ANTHROPIC_API_KEY`  | Anthropic API Key                       |
-| `OPENAI_API_KEY`     | OpenAI API Key                          |
+| `ANTHROPIC_API_KEY`  | Anthropic API Key（明文环境变量；容器部署请改用下一行） |
+| `OPENAI_API_KEY`     | OpenAI API Key（同上）                  |
+| `ANTHROPIC_API_KEY_FILE` | Anthropic API Key 文件路径，优先于环境变量；读入即尝试抹除磁盘副本 |
+| `OPENAI_API_KEY_FILE`    | OpenAI API Key 文件路径，同上           |
+| `ARTEX_REQUIRE_ENV_SCRUB` | 设为 `1` 时，进程环境块里仍有非空平台秘密则拒绝启动（基础 compose 默认开启） |
 | `ARTEX_LLM_PROVIDER` | 默认 LLM Provider                       |
 | `ARTEX_LLM_MODEL`    | 默认模型名称                            |
 | `ARTEX_LLM_BASE_URL` | 自定义 LLM API Base URL                 |
@@ -596,7 +613,7 @@ reArtex/
 
 ## 后续演进方向
 
-以下是项目架构路线，不应与 `v0.17.98` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
+以下是项目架构路线，不应与 `v0.17.99` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
 
 ### AUTO + Single-Agent
 

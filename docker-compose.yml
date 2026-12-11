@@ -36,8 +36,15 @@ services:
       # llm_usage / strategy_* / task_strategy_snapshot*），应用读完即抹掉磁盘副本。
       # 运行期的一切业务读写都走受限角色 artex_app。
       ARTEX_PG_ADMIN_DSN_FILE: /run/secrets/pg_dsn_admin
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # LLM 凭据走 secret 文件，不进容器配置面也不进进程环境块（见 init-llm-key-secret.sh）。
+      # 环境块是内核保存的 exec 期副本，os.Unsetenv 抹不掉：用 env 注入等于让镜像
+      # 自带的 verify-secret-env.sh 与 config.CheckSecretEnv 必然判泄露。
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+      OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
+      # 上面三条 *_FILE 到位后，进程环境块里本就不该再有非空平台秘密 —— 把自检
+      # 从「只告警」升成「拒绝启动」，防止日后有人把密钥改回 env 注入而无人察觉。
+      # 确需用 env 传参的部署可在 override 里显式设 0（此时启动日志会持续告警）。
+      ARTEX_REQUIRE_ENV_SCRUB: ${ARTEX_REQUIRE_ENV_SCRUB:-1}
       ARTEX_LLM_PROVIDER: ${ARTEX_LLM_PROVIDER:-}
       ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
       ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
@@ -49,6 +56,8 @@ services:
     secrets:
       - pg_dsn
       - pg_dsn_admin
+      - anthropic_api_key
+      - openai_api_key
     ports:
       - "8787:8787"
       - "127.0.0.1:8788:8788"
@@ -109,3 +118,9 @@ secrets:
   # 只在启动期用来补 Go 侧那批 DDL；运行期一律用受限角色。
   pg_dsn_admin:
     file: ${PG_ADMIN_DSN_SECRET_FILE:-./secrets/pg_dsn_admin}
+  # LLM API Key（可以是空文件 = 未配置 env 来源，之后在 Web UI 配）：
+  # 由 init-llm-key-secret.sh 从 .env 生成（0600）。
+  anthropic_api_key:
+    file: ${ANTHROPIC_KEY_SECRET_FILE:-./secrets/anthropic_api_key}
+  openai_api_key:
+    file: ${OPENAI_KEY_SECRET_FILE:-./secrets/openai_api_key}

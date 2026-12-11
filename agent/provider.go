@@ -179,6 +179,7 @@ func compactionConfig(windowTokens int) *compaction.Config {
 //	ARTEX_LLM_BASE_URL = endpoint        (optional)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
+//	ANTHROPIC_API_KEY_FILE / OPENAI_API_KEY_FILE = credential file paths (takes precedence)
 var (
 	envKeysRead   bool
 	anthKeyCached string
@@ -190,16 +191,93 @@ var (
 // 抹除而非仅读取的原因同 config.PostgresDSN：norma 的 Bash 无条件继承
 // os.Environ()，进程环境里留着明文 key 就等于 agent 用 env / printenv 直接读走。
 // 缓存后重复调用仍能拿到值。
+//
+// 两个来源，文件优先（口径同 db.AdminDSN 的「文件 > 环境变量」）：
+//
+//	ANTHROPIC_API_KEY_FILE / OPENAI_API_KEY_FILE —— 密钥文件路径
+//	ANTHROPIC_API_KEY / OPENAI_API_KEY           —— 明文环境变量
+//
+// 文件优先的理由：明文环境变量会留在内核保存的 exec 期环境块里（os.Unsetenv
+// 只改 Go 进程那一份），同 UID 的 agent 子进程一条「cat /proc/*/environ」就
+// 读得到；文件读入即烧掉，暴露窗口小得多。两个来源都在时用文件的值，环境变量
+// 那份照旧被抹掉。
 func envAPIKeys() (anth, oai string) {
 	if envKeysRead {
 		return anthKeyCached, oaiKeyCached
 	}
-	anthKeyCached = os.Getenv("ANTHROPIC_API_KEY")
-	oaiKeyCached = os.Getenv("OPENAI_API_KEY")
+	anthKeyCached = resolveAPIKey("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_FILE")
+	oaiKeyCached = resolveAPIKey("OPENAI_API_KEY", "OPENAI_API_KEY_FILE")
 	envKeysRead = true
 	_ = os.Unsetenv("ANTHROPIC_API_KEY")
 	_ = os.Unsetenv("OPENAI_API_KEY")
 	return anthKeyCached, oaiKeyCached
+}
+
+// resolveAPIKey 解析单个 provider 的 key：文件来源优先于环境变量。
+//
+// 文件来源读不到 / 内容为空时按「该来源无 key」处理（那里已记一条只含路径的
+// 日志），随后仍看环境变量——既有部署靠环境变量供给，不能因为多了文件口就
+// 起不来。环境变量这一路不 TrimSpace：与改动前逐字一致（key 的空白归上游管）。
+func resolveAPIKey(envName, fileName string) string {
+	if path := strings.TrimSpace(os.Getenv(fileName)); path != "" {
+		if key, ok := readAndBurnKeyFile(path); ok {
+			if strings.TrimSpace(os.Getenv(envName)) != "" {
+				log.Printf("[agent] %s 与 %s 同时设置：采用文件来源 %s，环境变量那份已丢弃",
+					envName, fileName, path)
+			}
+			return key
+		}
+	}
+	return os.Getenv(envName)
+}
+
+// readAndBurnKeyFile 读密钥文件，读入即把磁盘上那份抹掉。
+//
+// 口径同 config.readAndBurnDSNFile 与 db.readAndBurnAdminDSNFile：读入 →
+// TrimSpace → 抹掉（先清零再删）。内容已在内存里，磁盘副本没有存在价值（容器里
+// /app/data 之类的地方是 agent 的工作区根，agent 够得着）。
+//
+// 与 DSN 的两处差别：
+//   - 抹不掉只告警、不阻断：docker compose 的 secret 是只读挂载，清零与删除都
+//     必然失败——那是部署形态，不是错误。绝不能因此让启动失败。
+//   - 内容为空不报错：缺 key 时 LLM 探测引擎本就该保持空闲，不是致命故障。
+//
+// ok=false 表示这个来源没有可用 key（读不到 / 内容为空）。日志只含路径，
+// 绝不出现密钥的值或片段。
+func readAndBurnKeyFile(path string) (string, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("[agent] 读取密钥文件 %q 失败（按该来源无 key 处理）：%v", path, err)
+		return "", false
+	}
+	key := strings.TrimSpace(string(b))
+	burnKeyFile(path)
+	if key == "" {
+		log.Printf("[agent] 密钥文件 %q 内容为空（按该来源无 key 处理）", path)
+		return "", false
+	}
+	return key, true
+}
+
+// burnKeyFile 把磁盘上的密钥副本抹掉：先清零再删，删除失败时至少内容不在了。
+//
+// 抹不掉（只读挂载）只告警、不阻断启动——见 readAndBurnKeyFile 的说明。
+// 日志只含路径，不含密钥内容。
+func burnKeyFile(path string) {
+	zeroed := false
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+		if err := f.Truncate(0); err == nil {
+			zeroed = true
+		}
+		_ = f.Close()
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if zeroed {
+			log.Printf("[agent] 密钥文件 %q 删除失败（内容已清零）：%v", path, err)
+		} else {
+			log.Printf("[agent] 密钥文件 %q 抹不掉（只读挂载？内容仍在盘上——docker secret 即此形态）：%v", path, err)
+		}
+	}
 }
 
 // ScrubSecretEnv 把 API key 从进程环境里抹掉，无论是否用得上。
@@ -209,6 +287,10 @@ func envAPIKeys() (anth, oai string) {
 // Bash 子进程无条件继承 os.Environ()，agent 一条 env 就能读到。
 func ScrubSecretEnv() {
 	envAPIKeys()
+	// 再抹一次：envAPIKeys 命中缓存时不会走到它内部的 unset，这里保证
+	// 「无论是否用得上，进程环境里都不留明文 key」这条不变量。
+	_ = os.Unsetenv("ANTHROPIC_API_KEY")
+	_ = os.Unsetenv("OPENAI_API_KEY")
 }
 
 func FromEnv() (Config, bool) {
