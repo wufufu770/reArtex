@@ -429,11 +429,16 @@ func (d *DB) RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingIn
 				"task_id": in.TaskID, "exploration_id": in.ExplorationID,
 				"asset_ids": in.AssetIDs, "reason": "foreign_asset",
 			})
-			_, _ = d.AppendAuditEvent(AuditEvent{
+			if _, aerr := d.AppendAuditEvent(AuditEvent{
 				Actor: "worker", ToolName: "report_finding", Action: "writeback_rejected",
 				Source: "agent", Reason: "锚定资产超出本次任务授权范围，写回被拒绝",
 				Payload: payload,
-			})
+			}); aerr != nil {
+				// 0.18.6（A8）：注释写明「拒绝本身是事实、必须留痕」——审计写失败
+				// 不能吞。拒绝语义保留（errors.Is 仍识别 ErrAnchorOutOfScope），但
+				// 调用方必须知道审计链缺了这一条（对齐 exceptions.go / finding_dedup.go 口径）。
+				return nil, fmt.Errorf("%w（越权写回拒绝的审计留痕失败，必须人工核查）: %v", err, aerr)
+			}
 			return nil, err
 		}
 	}

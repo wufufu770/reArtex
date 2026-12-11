@@ -98,12 +98,18 @@ func (d *DB) EnqueueFindingValidation(ctx context.Context, findingID int64, prio
 VALUES ($1, $2) ON CONFLICT DO NOTHING`, findingID, priority)
 	if err != nil {
 		err = fmt.Errorf("finding %d 入队失败: %w", findingID, err)
-		if payload, jerr := json.Marshal(map[string]any{"finding_id": findingID, "error": err.Error()}); jerr == nil {
-			_, _ = d.AppendAuditEvent(AuditEvent{
-				Actor: "platform", ToolName: "finding_validation_queue",
-				Action: "validation_enqueue_failed", Reason: err.Error(),
-				Payload: payload, Source: "platform",
-			})
+		// 0.18.6（A8）：卡面要求「入队失败不阻塞 finding 落库，但必须留痕」——
+		// 留痕失败不能吞：payload 序列化失败与审计写失败都上抛（对齐 finding_dedup.go 口径）。
+		payload, jerr := json.Marshal(map[string]any{"finding_id": findingID, "error": err.Error()})
+		if jerr != nil {
+			return fmt.Errorf("%w（入队失败审计 payload 序列化失败，必须人工核查）: %v", err, jerr)
+		}
+		if _, aerr := d.AppendAuditEvent(AuditEvent{
+			Actor: "platform", ToolName: "finding_validation_queue",
+			Action: "validation_enqueue_failed", Reason: err.Error(),
+			Payload: payload, Source: "platform",
+		}); aerr != nil {
+			return fmt.Errorf("%w（入队失败审计留痕失败，必须人工核查）: %v", err, aerr)
 		}
 		return err
 	}
