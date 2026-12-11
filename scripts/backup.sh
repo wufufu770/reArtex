@@ -93,7 +93,7 @@ detect_pg_container() {
 PG_CONTAINER="$(detect_pg_container)"
 echo "── 目标容器：$PG_CONTAINER（库 $PG_DB）"
 
-echo "── [1/3] pg_dump → $OUT/db.sql.gz"
+echo "── [1/4] pg_dump → $OUT/db.sql.gz"
 if ! docker exec "$PG_CONTAINER" pg_dump -U "$PG_USER" "$PG_DB" | gzip -c > "$OUT/db.sql.gz"; then
   rm -f "$OUT/db.sql.gz"
   echo "pg_dump 失败——已删除半份产物，不留坏备份。" >&2
@@ -117,7 +117,7 @@ case "$dump_head" in
     ;;
 esac
 
-echo "── [2/3] 工作目录 → $OUT/data.tar.gz（排除 logs）"
+echo "── [2/4] 工作目录 → $OUT/data.tar.gz（排除 logs）"
 # 外置组件的 SQLite 库（amber-memory / veto-eval）同样是数据面，必须一起进
 # 备份集；整目录打包即含 -wal/-shm（否则 WAL 里未落盘的事务会丢）。
 # 目录不存在时逐个跳过，风格同工作目录。
@@ -138,7 +138,7 @@ if [ "${#tar_members[@]}" -gt 0 ]; then
   tar -czf "$OUT/data.tar.gz" --exclude='*/logs' "${tar_members[@]}"
 fi
 
-echo "── [3/3] 审计链头 → $OUT/audit-head.txt"
+echo "── [3/4] 审计链头 → $OUT/audit-head.txt"
 # 区分「链为空/表未建」与「导出真失败」：前者是正常状态、记一行即可；后者
 # 不再被 2>/dev/null 吞掉（吞掉会让备份看起来完整、实际丢了防篡改锚点）。
 err_file="$OUT/.audit-err"
@@ -160,6 +160,24 @@ else
   exit 1
 fi
 
+echo "── [4/4] 平台主密钥（与库内密文成对）→ $OUT/master_key"
+# 主密钥与库内密文是**成对**的：只恢复库不恢复密钥，密文列（LLM API Key、recon
+# 凭据、小程序 token）就解不开；只恢复密钥不恢复库同样对不上。默认一并纳入备份集。
+# BACKUP_MASTER_KEY=0 可跳过（适用于把备份放在信任度更低的位置、密钥自行另存）。
+MASTER_KEY_SRC="${ARTEX_MASTER_KEY_FILE:-./secrets/master_key}"
+if [ "${BACKUP_MASTER_KEY:-1}" = "0" ]; then
+  echo "   （BACKUP_MASTER_KEY=0：跳过。⚠ 库内若有密文列，这份备份将无法解密）"
+  MASTER_KEY_STATE="skipped"
+elif [ -f "$MASTER_KEY_SRC" ]; then
+  cp -p "$MASTER_KEY_SRC" "$OUT/master_key"
+  chmod 600 "$OUT/master_key"
+  MASTER_KEY_STATE="included"
+  echo "   已纳入。⚠ 这份备份集同时含库与主密钥：能解开库内密文，须与 db.sql.gz 同等保管。"
+else
+  MASTER_KEY_STATE="absent"
+  echo "   （未发现 $MASTER_KEY_SRC：未启用主密钥，或密钥不在本机——若库内有密文列，这份备份无法解密）"
+fi
+
 # 来源清单：容器/库/时间/产物 sha256。
 {
   echo "# reArtex 备份来源清单"
@@ -168,6 +186,7 @@ fi
   echo "pg_database: $PG_DB"
   echo "pg_user: $PG_USER"
   echo "data_dir: $DATA_DIR"
+  echo "master_key: $MASTER_KEY_STATE"
   echo "--- sha256 ---"
   (cd "$OUT" && sha256sum ./* 2>/dev/null || true)
 } > "$OUT/manifest.txt"

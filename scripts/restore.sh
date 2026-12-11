@@ -107,6 +107,22 @@ if [ "$HAVE_DATA" = "1" ]; then
   tar -xzf "$DATA_TGZ"
 fi
 
+# 主密钥必须与库成对恢复（见 backup.sh 的 [4/4]）：库已回滚到备份时刻，密钥也
+# 必须是那一刻的那把，否则密文列解不开。备份集里没有 master_key 时不覆盖现有密钥，
+# 只提示——存量备份（早于本步）没有这一项。
+if [ -f "$BACKUP_DIR/master_key" ]; then
+  MASTER_KEY_DST="${ARTEX_MASTER_KEY_FILE:-./secrets/master_key}"
+  if [ -f "$MASTER_KEY_DST" ] && ! cmp -s "$BACKUP_DIR/master_key" "$MASTER_KEY_DST"; then
+    echo "⚠ 现有主密钥 $MASTER_KEY_DST 与备份里的不同：库已回滚到备份时刻，必须换成备份这把，否则密文列解不开。"
+  fi
+  mkdir -p "$(dirname "$MASTER_KEY_DST")"
+  cp "$BACKUP_DIR/master_key" "$MASTER_KEY_DST"
+  chmod 600 "$MASTER_KEY_DST"
+  echo "   主密钥已按备份恢复 → $MASTER_KEY_DST"
+else
+  echo "   （备份集里没有 master_key：若当前启用着主密钥且库内有密文列，恢复后解不开——确认是否配套）"
+fi
+
 echo "── [4/4] 审计链头核对"
 ACTUAL_HEAD="$(db_tail_query | awk 'NF{$1=$1;print}')"
 if [ "$EXPECT_HEAD" != "$ACTUAL_HEAD" ]; then
