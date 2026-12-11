@@ -23,6 +23,17 @@ cd "$(dirname "$0")" || exit 1
 BIN=./artex
 [ -x "$BIN" ] || { echo "[artex] 找不到可执行文件 $BIN" >&2; exit 1; }
 
+# JWT 签名密钥的挂载自检（见 init-jwt-key.sh）。
+#
+# compose 把宿主机单文件挂到 ./jwt.key（容器内 /app/jwt.key）。源文件不存在时
+# Docker 会在宿主机建一个**目录**并挂进来 —— 应用读不到密钥、也写不进去，只会
+# 反复崩溃重启，日志里是干巴巴的写文件失败。这里提前把它喊成一句人话。
+if [ -d ./jwt.key ]; then
+	echo "[artex] ./jwt.key 是目录而不是文件：compose 的单文件挂载源不存在。" >&2
+	echo "[artex] 请在宿主机先运行 ./init-jwt-key.sh 生成 secrets/jwt.key 再启动。" >&2
+	exit 1
+fi
+
 RESTART_CODE=75
 MAX_DELAY=60
 

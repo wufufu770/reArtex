@@ -68,6 +68,12 @@ services:
       # 把项目根目录的 skills 挂进容器（覆盖镜像内置的 /app/skills）；
       # 改 skill 无需重建镜像，容器读的就是宿主机这份。
       - ./skills:/app/skills
+      # JWT 签名密钥：保持容器内原路径 /app/jwt.key（pathguard 的平台秘密清单按
+      # 真实路径写死在这一条上，换目录会让拦截失效），把宿主机生成的文件挂上来
+      # 持久化 —— 否则每次重建容器都会换一把密钥、全端掉线。见 init-jwt-key.sh。
+      # 源文件必须先存在：不存在时 Docker 会在宿主机建一个目录挂进来，应用读不到
+      # 密钥也写不进去，只会崩溃重启（start.sh 里有对应的显式报错）。
+      - ${ARTEX_JWT_KEY_FILE:-./secrets/jwt.key}:/app/jwt.key:ro
     restart: unless-stopped
 
   # B-01F：CVE 情报 sidecar —— 独立容器、独立数据卷（cvedata），故障不阻断
