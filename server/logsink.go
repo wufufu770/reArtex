@@ -136,9 +136,19 @@ func (s *logSinkT) add(l LogLine) {
 		s.ring = s.ring[len(s.ring)-s.cap:]
 	}
 	ch := s.dbCh
-	subs := make([]chan LogLine, 0, len(s.subs))
+	// Fan out to SSE subscribers *while still holding s.mu*. Unsubscribe tears a
+	// subscriber down with delete+close, so delivery and teardown must be
+	// mutually exclusive: sending outside the lock let add() push into a
+	// channel that a concurrent unsubscribe had already closed, and
+	// "send on closed channel" in a background goroutine takes the whole
+	// process down. The send stays non-blocking (drop when the subscriber's
+	// buffer is full, same as Broadcaster.Publish), so holding the lock cannot
+	// stall on a subscriber that stopped reading.
 	for sub := range s.subs {
-		subs = append(subs, sub)
+		select {
+		case sub <- l:
+		default:
+		}
 	}
 	s.mu.Unlock()
 
@@ -146,13 +156,6 @@ func (s *logSinkT) add(l LogLine) {
 	if ch != nil {
 		select {
 		case ch <- dbWriteReq{seq: l.Seq, ll: l}:
-		default:
-		}
-	}
-
-	for _, sub := range subs {
-		select {
-		case sub <- l:
 		default:
 		}
 	}
@@ -185,6 +188,10 @@ func (s *logSinkT) subscribe() (<-chan LogLine, func()) {
 	var once sync.Once
 	return ch, func() {
 		once.Do(func() {
+			// The delete MUST happen under s.mu: add() delivers to every channel
+			// in s.subs under that same lock, so once this delete completes no
+			// further send can target ch and the close below cannot race a
+			// send on a closed channel. The close itself does not need the lock.
 			s.mu.Lock()
 			delete(s.subs, ch)
 			s.mu.Unlock()
