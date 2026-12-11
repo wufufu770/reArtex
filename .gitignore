@@ -77,6 +77,10 @@ core.*
 # Mimosa hook 状态（任意层级，测试产物，永不入库）
 **/.mimosa/
 
+# 备份集（scripts/backup.sh 默认输出目录）：含数据库全量转储（内含明文 LLM API Key）
+# 与工作目录打包，属测试/运维产物，绝不进版本库（推送纪律 §4）。
+/backups/
+
 # 运行时日志
 artex.log
 amber-memory/amber.log
