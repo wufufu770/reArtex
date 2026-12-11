@@ -833,6 +833,40 @@ func Open(dsn string) (*DB, error) {
 	return d, nil
 }
 
+// OpenRuntime 打开一条**运行期**连接：与 Open 同构，但一次 DDL 都不跑。
+//
+// 为什么需要它：Open 的语义是「连接 + 幂等补 schema + 播种」，启动期必须如此
+// ——存量库升级靠这次自愈（db/auto_migration_acceptance_test.go 把它当契约钉住：
+// 丢列后下一个 Open 必须把列补回来）。但**运行期**再调 Open 会把全套 DDL 在
+// 活库上重跑一遍：80 余个 Ensure*Schema 里的 ALTER TABLE ... ADD COLUMN IF NOT
+// EXISTS 对 tasks/findings/assets 等热表拿 ACCESS EXCLUSIVE，阻塞该表全部读写；
+// 同一窗口内 schemaMigrationHeld>0 又让长事务（db/task_archives*.go 等）不再与
+// DDL 互斥 ⇒ 可撞 42P01/42701。
+//
+// 触发点只有一个：agent/bg_task.go 的后台命令账本——它拿不到 server 装配的那条
+// *db.DB，于是自己按需开一条小池连接。那条连接只做业务读写，不需要补 schema。
+//
+// 不跑 DDL ⇒ 不拿迁移锁（逃逸口不开，长事务照常与 DDL 互斥）、不建库、不播种。
+// 但**必须**给新池打上「各层已就位」标记：标记键是连接池指针，新池全 miss ⇒
+// 首次访问会懒执行 DDL（受限角色 42501；单 DSN 部署则又是一次活库 DDL）。
+func OpenRuntime(dsn string) (*DB, error) {
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB.SetMaxOpenConns(maxOpenConns)
+	sqlDB.SetMaxIdleConns(maxOpenConns)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+	d := &DB{DB: sqlDB}
+	if err := sqlDB.Ping(); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
+	}
+	markRuntimeSchemasReady(sqlDB)
+	return d, nil
+}
+
 // builtinAgent describes one of the fixed agents and its prompt-variable catalog.
 type builtinAgent struct {
 	key, name, role, desc string

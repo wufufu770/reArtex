@@ -251,7 +251,9 @@ func bgRegistry() (*BgTaskRegistry, error) {
 			defaultBgRegistryErr = err
 			return
 		}
-		d, err := db.Open(dsn)
+		// 运行期开库：用 OpenRuntime —— 这条连接只做后台命令的记账与回收，不需要
+		// 也不应该在活库上再跑一遍全量 DDL（详见 db.OpenRuntime 的说明）。
+		d, err := db.OpenRuntime(dsn)
 		if err != nil {
 			defaultBgRegistryErr = err
 			return
