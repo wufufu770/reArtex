@@ -79,6 +79,8 @@ core.*
 
 # 运行时日志
 artex.log
+amber-memory/amber.log
+veto-eval/veto.log
 veto_eval.egg-info/
 .venv/
 

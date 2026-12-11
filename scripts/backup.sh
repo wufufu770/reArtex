@@ -9,32 +9,168 @@
 #   - 审计链头（最大 seq + 其 digest）单独落文件——跨介质校验用（哈希链的
 #     防篡改闭环：链头在外部介质上，库内全量重写可被发现）；
 #   - 非破坏性：只读操作，不锁业务表（pg_dump 一致性快照）。
-
+#
+# 容器探测（通用口径）：
+#   旧版把默认容器名写死成某个固定名字（artex-pg），换部署形态就可能静默备份
+#   到「另一个也在跑的 postgres 容器」——实测本机就同时存在 compose 的
+#   reartex-postgres-1 与游离的 artex-pg 两个容器、都含 artex 库。现在按
+#   ① PG_CONTAINER 环境变量 → ② 本仓库 compose 的 postgres 服务（权威）→
+#   ③ 运行中的 postgres 镜像容器（历史默认名优先）的顺序取候选，并逐个核对
+#   「容器里确实有目标库」才采用；一个都没有就报错退出，不产出半份备份。
+#   备份集另落 manifest.txt 记录来源容器/库/时间/各产物 sha256——备份没有
+#   来源记录，就无法事后判断「这份备份到底是哪份数据」。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OUT="${1:-backups/$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$OUT"
 
-PG_CONTAINER="${PG_CONTAINER:-artex-pg}"
 PG_USER="${PG_USER:-artex}"
 PG_DB="${PG_DB:-artex}"
 DATA_DIR="${DATA_DIR:-./data}"
 
+# container_has_db <容器>：容器里存在目标库。
+# 逐行比对而非管道 grep -q：本脚本开了 pipefail，grep -q 命中即退会让上游
+# 收到 SIGPIPE（141）把整条管道判成失败——宁可多读几行也不做早退管道。
+container_has_db() {
+  local listing line db
+  listing="$(docker exec "$1" psql -U "$PG_USER" -lqt 2>/dev/null || true)"
+  [ -n "$listing" ] || return 1
+  while IFS= read -r line; do
+    db="${line%%|*}"
+    db="${db// /}"
+    [ "$db" = "$PG_DB" ] && return 0
+  done <<< "$listing"
+  return 1
+}
+
+# detect_pg_container：按优先级挑出「确实含目标库」的 postgres 容器名。
+detect_pg_container() {
+  if [ -n "${PG_CONTAINER:-}" ]; then
+    printf '%s\n' "$PG_CONTAINER"
+    return 0
+  fi
+
+  local id name image
+  # ② 本仓库 compose 的 postgres 服务（任意项目名都成立）——权威优先
+  id="$(docker compose ps -q postgres 2>/dev/null || true)"
+  id="${id%%$'\n'*}"
+  if [ -n "$id" ]; then
+    name="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##' || true)"
+    if [ -n "$name" ] && container_has_db "$name"; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+    [ -n "$name" ] && echo "   （compose 的 postgres 容器 $name 里没有库 $PG_DB，继续找）" >&2
+  fi
+
+  # ③ 运行中的 postgres 镜像容器：历史默认名 artex-pg 优先，其余按启动序
+  local rest=() ordered=()
+  while IFS=$'\t' read -r name image; do
+    case "$image" in
+      *postgres*) [ -n "$name" ] && rest+=("$name") ;;
+    esac
+  done < <(docker ps --format '{{.Names}}\t{{.Image}}' 2>/dev/null || true)
+  for name in "${rest[@]:-}"; do
+    [ -n "$name" ] && [ "$name" = "artex-pg" ] && ordered+=("$name")
+  done
+  for name in "${rest[@]:-}"; do
+    [ -n "$name" ] && [ "$name" != "artex-pg" ] && ordered+=("$name")
+  done
+  for name in "${ordered[@]:-}"; do
+    [ -n "$name" ] || continue
+    if container_has_db "$name"; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+  done
+
+  echo "找不到含数据库 $PG_DB 的 postgres 容器（候选：${ordered[*]:-无}）。" >&2
+  echo "请确认容器在跑，或用 PG_CONTAINER=<容器名> 显式指定。" >&2
+  return 1
+}
+
+PG_CONTAINER="$(detect_pg_container)"
+echo "── 目标容器：$PG_CONTAINER（库 $PG_DB）"
+
 echo "── [1/3] pg_dump → $OUT/db.sql.gz"
-docker exec "$PG_CONTAINER" pg_dump -U "$PG_USER" "$PG_DB" | gzip > "$OUT/db.sql.gz"
+if ! docker exec "$PG_CONTAINER" pg_dump -U "$PG_USER" "$PG_DB" | gzip -c > "$OUT/db.sql.gz"; then
+  rm -f "$OUT/db.sql.gz"
+  echo "pg_dump 失败——已删除半份产物，不留坏备份。" >&2
+  exit 1
+fi
+# 产物自检：gzip 完整 + 非空 + 确实是 pg_dump 输出（防止「导出成功但内容不对」）。
+# 注意：不能写 gzip -dc | head -20 | grep——head 早退会让 gzip 吃 SIGPIPE，
+# 在 pipefail 下整条管道被判失败（实测误报过一次）。sed -n 不早退，安全。
+if ! gzip -t "$OUT/db.sql.gz" 2>/dev/null || [ ! -s "$OUT/db.sql.gz" ]; then
+  rm -f "$OUT/db.sql.gz"
+  echo "pg_dump 产物自检不过（空/损坏）——已删除，不留坏备份。" >&2
+  exit 1
+fi
+dump_head="$(gzip -dc "$OUT/db.sql.gz" 2>/dev/null | sed -n '1,20p' || true)"
+case "$dump_head" in
+  *"PostgreSQL database dump"*) ;;
+  *)
+    rm -f "$OUT/db.sql.gz"
+    echo "pg_dump 产物不是 pg_dump 输出——已删除，不留坏备份。" >&2
+    exit 1
+    ;;
+esac
 
 echo "── [2/3] 工作目录 → $OUT/data.tar.gz（排除 logs）"
+# 外置组件的 SQLite 库（amber-memory / veto-eval）同样是数据面，必须一起进
+# 备份集；整目录打包即含 -wal/-shm（否则 WAL 里未落盘的事务会丢）。
+# 目录不存在时逐个跳过，风格同工作目录。
+tar_members=()
 if [ -d "$DATA_DIR" ]; then
-  tar -czf "$OUT/data.tar.gz" --exclude='*/logs' -C "$(dirname "$DATA_DIR")" "$(basename "$DATA_DIR")"
+  tar_members+=(-C "$(dirname "$DATA_DIR")" "$(basename "$DATA_DIR")")
 else
   echo "   （工作目录不存在，跳过：$DATA_DIR）"
 fi
+for comp in amber-memory/data veto-eval/data; do
+  if [ -d "$comp" ]; then
+    tar_members+=(-C . "$comp")
+  else
+    echo "   （组件数据目录不存在，跳过：$comp）"
+  fi
+done
+if [ "${#tar_members[@]}" -gt 0 ]; then
+  tar -czf "$OUT/data.tar.gz" --exclude='*/logs' "${tar_members[@]}"
+fi
 
 echo "── [3/3] 审计链头 → $OUT/audit-head.txt"
-docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
-  "SELECT seq || ' ' || digest FROM audit_events ORDER BY seq DESC LIMIT 1" \
-  > "$OUT/audit-head.txt" 2>/dev/null || echo "（审计链为空）" > "$OUT/audit-head.txt"
+# 区分「链为空/表未建」与「导出真失败」：前者是正常状态、记一行即可；后者
+# 不再被 2>/dev/null 吞掉（吞掉会让备份看起来完整、实际丢了防篡改锚点）。
+err_file="$OUT/.audit-err"
+if head_line="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
+    "SELECT seq || ' ' || digest FROM audit_events ORDER BY seq DESC LIMIT 1" 2>"$err_file")"; then
+  if [ -z "$(printf '%s' "$head_line" | tr -d '[:space:]')" ]; then
+    echo "（审计链为空）" > "$OUT/audit-head.txt"
+  else
+    printf '%s\n' "$head_line" > "$OUT/audit-head.txt"
+  fi
+  rm -f "$err_file"
+elif grep -q 'does not exist' "$err_file" 2>/dev/null; then
+  echo "（审计链为空：audit_events 表不存在）" > "$OUT/audit-head.txt"
+  rm -f "$err_file"
+else
+  echo "审计链头导出失败（不是「链为空」），备份不可信：" >&2
+  cat "$err_file" >&2
+  rm -f "$err_file"
+  exit 1
+fi
+
+# 来源清单：容器/库/时间/产物 sha256。
+{
+  echo "# reArtex 备份来源清单"
+  echo "created_at: $(date -Iseconds)"
+  echo "pg_container: $PG_CONTAINER"
+  echo "pg_database: $PG_DB"
+  echo "pg_user: $PG_USER"
+  echo "data_dir: $DATA_DIR"
+  echo "--- sha256 ---"
+  (cd "$OUT" && sha256sum ./* 2>/dev/null || true)
+} > "$OUT/manifest.txt"
 
 echo "✅ 备份完成：$OUT"
 ls -la "$OUT"

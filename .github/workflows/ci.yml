@@ -274,3 +274,41 @@ jobs:
         run: |
           go build -tags embedui -o /tmp/artex-e2e ./cmd/artex
           ./scripts/e2e_smoke.sh /tmp/artex-e2e 8791
+
+  # ⑦ Python 组件单测（amber-memory / veto-eval）
+  #
+  # 这两个组件此前完全没有 CI 门：仓库里有 24 个受版本控制的 Python 文件与 11 个
+  # 测试文件（amber 6 + veto 5），但一个都没在 CI 里跑过 —— 坏了也没人知道。
+  # 本地实跑口径：amber 117 测 + veto 76 测全绿（httpx2 2.18.1）。组件包不需
+  # editable 安装——测试只 import 包目录（amber/ veto/ 在仓内），无 importlib.metadata
+  # 依赖，cwd 上 sys.path 即可，故 CI 只装 requirements.txt + httpx2。
+  #
+  # httpx2 必须显式装：starlette≥1.0 的 testclient 依赖 httpx2（不再用 httpx），
+  # 缺它会在 import 期抛 RuntimeError —— 而组件测试里的 except ImportError 抓不到
+  # RuntimeError，整个测试模块直接崩。两个组件都用 fastapi.testclient，所以
+  # 两边都要装。
+  python-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            amber-memory/requirements.txt
+            veto-eval/requirements.txt
+      - name: amber-memory 单元测试
+        working-directory: amber-memory
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          python3 -m pip install httpx2
+          python3 -m unittest discover -s tests -p "test_*.py"
+      - name: veto-eval 单元测试
+        working-directory: veto-eval
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          python3 -m pip install httpx2
+          python3 -m unittest discover -s tests -p "test_*.py"
