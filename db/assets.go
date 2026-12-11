@@ -223,7 +223,14 @@ func marshalStringArray(items []string) string {
 	}
 	escaped := make([]string, len(items))
 	for i, s := range items {
-		escaped[i] = `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+		// PostgreSQL 数组字面量里 "\" 是转义符：元素里的反斜杠必须先转成
+		// "\\"，否则 PG 遇到 "\x"（x 非 \\ 或 "）会直接报 malformed array
+		// literal —— 一条坏值就能让整次资产写入全灭。
+		// 顺序不能反：先转 "\" 再转 '"'，否则刚加的 "\\" 会被再转义一次。
+		// 口径与姊妹函数 marshalJSONBArray 保持一致。
+		e := strings.ReplaceAll(s, `\`, `\\`)
+		e = strings.ReplaceAll(e, `"`, `\"`)
+		escaped[i] = `"` + e + `"`
 	}
 	return "{" + strings.Join(escaped, ",") + "}"
 }

@@ -1,12 +1,16 @@
 package db
 
 import (
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // testSetup opens a DB and returns both stores. Skips if no PG.
@@ -876,6 +880,76 @@ func TestMarshalStringArray(t *testing.T) {
 	got2 := marshalStringArray(nil)
 	if got2 != "{}" {
 		t.Errorf("empty: %q", got2)
+	}
+}
+
+// marshalStringArray 的转义口径：PG 数组字面量里 "\" 是转义符，元素里的
+// 反斜杠必须转成 "\\"。漏掉这一步时 PG 会把整条 INSERT 判成
+// malformed array literal —— 一条坏值就让整次资产写入全灭。
+func TestMarshalStringArrayEscapesBackslash(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want string
+	}{
+		{"反斜杠", []string{`a\b`}, `{"a\\b"}`},
+		{"引号", []string{`a"b`}, `{"a\"b"}`},
+		{"反斜杠+引号", []string{`a\"b`}, `{"a\\\"b"}`},
+		{"结尾反斜杠", []string{`a\`}, `{"a\\"}`},
+		{"连续反斜杠", []string{`a\\b`}, `{"a\\\\b"}`},
+		{"空元素", []string{"", ""}, `{"",""}`},
+		{"多元素", []string{`a\b`, `c"d`, `e\f`}, `{"a\\b","c\"d","e\\f"}`},
+	}
+	for _, tc := range cases {
+		got := marshalStringArray(tc.in)
+		if got != tc.want {
+			t.Errorf("%s: marshalStringArray(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
+// 真库往返：把 marshalStringArray 的输出当 PG 数组字面量灌进 $1::text[]，
+// 再用 array_to_json 读回来跟原值比对。旧实现（漏转义 "\"）会让 PG 直接
+// 报 malformed array literal。没有测试库时按 db 包惯例跳过。
+func TestMarshalStringArrayRoundTrip(t *testing.T) {
+	dsn := testDSN(t)
+	conn, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Skipf("打开测试库失败: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.Ping(); err != nil {
+		t.Skipf("postgres 不可用: %v", err)
+	}
+
+	cases := [][]string{
+		{`a\b`},
+		{`a"b`},
+		{`a\"b`},
+		{`a\`, `b`},
+		{`a\b`, `c"d`, `e\f"g`},
+		{"", "x"},
+		{`a\\b`},
+		{},
+	}
+	for _, in := range cases {
+		literal := marshalStringArray(in)
+		var raw string
+		if err := conn.QueryRow(`SELECT array_to_json($1::text[])::text`, literal).Scan(&raw); err != nil {
+			t.Fatalf("PG 解析数组字面量 %q 失败: %v", literal, err)
+		}
+		var got []string
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("解析 array_to_json 结果 %q 失败: %v", raw, err)
+		}
+		if len(got) != len(in) {
+			t.Fatalf("字面量 %q 往返后元素数 %d, want %d", literal, len(got), len(in))
+		}
+		for i := range in {
+			if got[i] != in[i] {
+				t.Errorf("字面量 %q 往返后第 %d 个元素 = %q, want %q", literal, i, got[i], in[i])
+			}
+		}
 	}
 }
 
