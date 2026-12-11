@@ -218,7 +218,8 @@ jobs:
           # diff 基线要取到 event.before，浅克隆取不到。
           fetch-depth: 0
       - name: Tier-0 硬锁（强制）
-        if: github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000'
+        # 触发面：push / pull_request / workflow_call 三条都要跑（不再用 if 把 PR 与
+        # 发版路径整道门跳过）。基线选择全部下放到 run 里按事件类型判定。
         # --tier 2 = 允许层级上限 2：只有 Tier-0 清单触碰违规（0.15.93 修正）。
         # 0.15.92 曾误写 --tier 1——tier 是「允许上限」，1 会把 Tier-2（server/db/
         # web 等常规开发面）也判越层，实测 A 批区间 48 条误报，每次普通推送必红；
@@ -231,11 +232,29 @@ jobs:
         # 原值喂 guard 再崩），新内容全量面由 secret-scan all（整树+全历史）、
         # go-test、e2e-smoke 覆盖；分支推送不受影响，硬锁照常强制。
         run: |
-          BASE=$(git rev-parse --verify "${{ github.event.before }}^{commit}" 2>/dev/null || true)
+          set -eu
+          BASE=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # PR：基线取 base.sha。解析不出来必须红——PR 上的 Tier-0 硬锁不允许
+            # 静默跳过（旧版正是用 if 把整条 PR 路径跳过了）。
+            BASE=$(git rev-parse --verify "${{ github.event.pull_request.base.sha }}^{commit}" 2>/dev/null || true)
+            if [ -z "$BASE" ]; then
+              echo "PR 基线 base.sha 无法解析为 commit —— Tier-0 硬锁必须在 PR 上执行，拒绝静默跳过" >&2
+              exit 1
+            fi
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            BASE=$(git rev-parse --verify "${{ github.event.before }}^{commit}" 2>/dev/null || true)
+          fi
           if [ -z "$BASE" ]; then
-            echo "event.before 无法解析为 commit（tag 对象已被强推移除）——跳过区间硬锁；内容/测试面由其余门覆盖"
+            # 发版/tag 场景的 before 常是已被强推移除的 tag 对象（无区间可 diff）。
+            # 这里**不做大区间回落**（不用 merge-base 默认分支、也不用上一个 tag）：
+            # 本地分支可能长期领先远端（本仓实测领先 90 个提交、最近 tag 仍是
+            # v0.17.3），任何大区间都会把历史里早已按 A-16 例外流程放行的 Tier-0
+            # 触碰重新扫出来误报，把发版卡死。保持跳过但**响亮说明**，不再静默。
+            echo "⚠️ 无可用基线（event.before 不可解析为 commit）——本次区间硬锁未执行；内容/测试面由 secret-scan all（整树+全历史）、go-test、e2e-smoke 覆盖" >&2
             exit 0
           fi
+          echo "Tier-0 区间硬锁基线：$BASE（事件 ${{ github.event_name }}）"
           python3 scripts/rsi_guard.py --base "$BASE" --enforce --tier 2
 
   # e2e 冒烟（0.14.9 H1）：内嵌前端（embedui）起真服务——45 条路由 HTTP 200 +
