@@ -2665,6 +2665,16 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
+	// 任务级统计（tokens / goals_total / goals_met / in_flight）：与任务列表
+	// 同一数据源（TaskListMetricsAll）、同一口径，取本任务那一条——详情与列表
+	// 的数字必须一致（此前详情恒为 0）。读取失败时保持 0，不把详情打成 500。
+	if metrics, err := s.m.PG().TaskListMetricsAll(); err == nil {
+		metric := metrics[t.ExpID]
+		dto.Tokens = tokenTotalDTO(metric.Tokens)
+		dto.GoalsTotal = metric.Goals.Total
+		dto.GoalsMet = metric.Goals.Met
+		dto.InFlight = metric.RunningIntents
+	}
 	// C-02C2：详情刷新后仍要看到资源模式。只附加与创建/PATCH 相同的只读键，不改写入规则。
 	body := taskLevelView(dto, t.Goal, t.Description, s.taskRowOf(t.ID))
 	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 && s.m.pg != nil {
