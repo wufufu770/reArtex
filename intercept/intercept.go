@@ -225,6 +225,11 @@ func (i *Interceptor) Invalidate() {
 }
 
 func (i *Interceptor) loadLocked() error {
+	if i.db == nil {
+		// 0.18.5（A6）：数据源不可用按读库失败处理并上抛——旧实现会 panic，
+		// 或（吞错路径下）让 enabledTools 保持 nil 而被读成 false = 放行。
+		return errors.New("拦截规则数据源未连接（fail-closed）")
+	}
 	rules, err := i.db.ListInterceptRules()
 	if err != nil {
 		return err
@@ -289,24 +294,29 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 	return i.cached, nil
 }
 
-// IsToolEnabled returns true if the named tool is in the intercept-enabled set
-// (i.e. it should enter the rule-matching path). Uses the same double-check lock
-// pattern as rules().
-func (i *Interceptor) IsToolEnabled(name string) bool {
+// IsToolEnabled 报告该工具是否在 intercept_enabled_tools 名单内（决定是否进入
+// 规则匹配路径）。用与 rules() 相同的双检锁。
+//
+// 0.18.5（A6）：读库失败必须上抛。旧实现 `_ = i.loadLocked()` 吞错后
+// enabledTools 仍是 nil，nil map 读出 false ⇒ guard 把它当「不在名单内」直接
+// 放行——DB 一抖，整套规则面静默失效、调用全部放行（fail-open）。
+func (i *Interceptor) IsToolEnabled(name string) (bool, error) {
 	i.mu.RLock()
 	if i.enabledTools != nil {
 		v := i.enabledTools[name]
 		i.mu.RUnlock()
-		return v
+		return v, nil
 	}
 	i.mu.RUnlock()
 
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			return false, err
+		}
 	}
-	return i.enabledTools[name]
+	return i.enabledTools[name], nil
 }
 
 // GetEnabledTools returns the ordered list of tool names that are currently
@@ -762,21 +772,26 @@ func matchRule(r db.InterceptRule) Decision {
 	return dec
 }
 
-// Match evaluates the rule list (priority DESC) against a tool call.
-// Returns (Decision, true) for the first matching enabled rule, or
-// (Decision{}, false) if no rule matches.
-func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
+// Match 按优先级（DESC）求值规则表：命中第一条 enabled 规则返回
+// (Decision, true, nil)，无规则命中返回 (Decision{}, false, nil)。
+//
+// 0.18.5（A6）：读库失败上抛。旧实现把 err 当「未命中」返回 (Decision{}, false)，
+// guard 随后问判官、判官不可用就放行——读库失败等于规则面不存在（fail-open）。
+func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool, error) {
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
-		return Decision{}, false
+	if err != nil {
+		return Decision{}, false, err
+	}
+	if len(rules) == 0 {
+		return Decision{}, false, nil
 	}
 	normalized := NormalizeToolInput(input)
 	for _, r := range rules {
 		if ruleMatches(r, toolName, input, normalized) {
-			return matchRule(r.InterceptRule), true
+			return matchRule(r.InterceptRule), true, nil
 		}
 	}
-	return Decision{}, false
+	return Decision{}, false, nil
 }
 
 // ruleMatches 先判 tool_scope（A-10），再做既有匹配。

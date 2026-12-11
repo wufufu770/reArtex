@@ -10,6 +10,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"regexp"
 	"sync"
 	"time"
@@ -154,11 +155,18 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	// 做整条求值——审计与审批记录里看到的就是实际执行的工具（保真性论证见
 	// intercept.UnwrapDeferredName）。
 	effName, effInput := intercept.UnwrapDeferredName(ev.ToolName, ev.Input)
-	if !g.interceptor.IsToolEnabled(effName) {
+	enabled, err := g.interceptor.IsToolEnabled(effName)
+	if err != nil {
+		return g.blockOnInterceptReadError(ctx, ev, effName, effInput, err)
+	}
+	if !enabled {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, effName, effInput)
-	dec, matched := g.interceptor.Match(effName, effInput)
+	dec, matched, err := g.interceptor.Match(effName, effInput)
+	if err != nil {
+		return g.blockOnInterceptReadError(ctx, ev, effName, effInput, err)
+	}
 	if !matched {
 		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 		// or unwired, keep current behavior and allow.
@@ -191,6 +199,23 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		return hook.Result{}
 	}
 	return hook.Result{}
+}
+
+// blockOnInterceptReadError：拦截规则面读库失败时按 fail-closed 拒绝（0.18.5，A6）。
+//
+// 旧实现两处叠加成 fail-open：IsToolEnabled 吞掉 loadLocked 错误后读 nil map 得
+// false（当「不在名单内」放行），Match 把读库错误当「未命中」（随后判官不可用即
+// 放行）。DB 一抖，整套 DB 规则静默失效、全部放行。错误详情只进服务端日志，
+// 不回给 agent（避免把库结构信息带进模型上下文）。
+func (g *Guard) blockOnInterceptReadError(ctx context.Context, ev hook.Event, toolName string, input []byte, err error) hook.Result {
+	log.Printf("[guard] 拦截规则读取失败，按 fail-closed 拒绝 %s: %v", toolName, err)
+	msg := "拦截规则读取失败（数据库不可用），按 fail-closed 拒绝本次调用；请稍后重试。"
+	dec := intercept.Decision{Action: "deny", Message: msg}
+	logCtx := intercept.WithCall(ctx, toolName, input)
+	g.interceptor.Log(logCtx, intercept.ConvIDFromContext(logCtx), dec, toolName, input, "denied")
+	g.interceptor.AppendDecisionEvent(logCtx, dec, toolName, input, "deny")
+	g.record(ev.ToolName, "block", msg, "")
+	return g.block(toolName, systemBlockMessage(msg), "")
 }
 
 // systemBlockMessage frames an intercept block as an ARTEX platform-governance

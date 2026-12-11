@@ -138,8 +138,8 @@ func TestAcceptanceNoDoubleApprovalForPendingDelete(t *testing.T) {
 		"ask", "旧审批规则（模拟）", 10, true, true, 60, "deny", nil); err != nil {
 		t.Fatalf("建拦截规则: %v", err)
 	}
-	if dec, matched := f.server.m.interceptor.Match("delete_file", []byte(`{"path":"/tmp/acc/no-double"}`)); !matched || dec.Action != "ask" {
-		t.Fatalf("前置确认：ask 规则应命中 delete_file: matched=%v dec=%+v", matched, dec)
+	if dec, matched, merr := f.server.m.interceptor.Match("delete_file", []byte(`{"path":"/tmp/acc/no-double"}`)); merr != nil || !matched || dec.Action != "ask" {
+		t.Fatalf("前置确认：ask 规则应命中 delete_file: matched=%v dec=%+v err=%v", matched, dec, merr)
 	}
 	// ② 删除请求照常转 DeleteApproval pending（装真实台账闸）。
 	agent.InstallActionGate(agent.ActionGateDeps{Store: agent.DBDeleteApprovalStore{D: f.pg},

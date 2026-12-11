@@ -130,11 +130,11 @@ func TestToolScopeEndToEndMatch(t *testing.T) {
 	ic.Invalidate()
 
 	input := []byte(`{"command":"secret_scan --all"}`)
-	if _, hit := ic.Match("Bash", input); !hit {
-		t.Fatal("scope 内工具应命中规则")
+	if _, hit, merr := ic.Match("Bash", input); merr != nil || !hit {
+		t.Fatalf("scope 内工具应命中规则（err=%v）", merr)
 	}
-	if _, hit := ic.Match("Read", input); hit {
-		t.Fatal("scope 外工具不应命中规则")
+	if _, hit, merr := ic.Match("Read", input); merr != nil || hit {
+		t.Fatalf("scope 外工具不应命中规则（err=%v）", merr)
 	}
 
 	// scope 含未注册工具名（如暂未注册的 MCP 工具）：加载/匹配不报错。
@@ -144,7 +144,7 @@ func TestToolScopeEndToEndMatch(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = d.DeleteInterceptRule(r2.ID) })
 	ic.Invalidate()
-	if _, hit := ic.Match("Bash", []byte(`{"command":"zzz_unregistered"}`)); hit {
+	if _, hit, merr := ic.Match("Bash", []byte(`{"command":"zzz_unregistered"}`)); merr != nil || hit {
 		t.Fatal("scope 外（未注册工具）不应命中")
 	}
 	_ = context.Background()

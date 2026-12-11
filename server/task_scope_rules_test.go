@@ -159,7 +159,10 @@ func TestEvidencePreservationBlocksAntiForensics(t *testing.T) {
 	names := evidenceRuleNames()
 
 	for _, sample := range evidenceSamples {
-		dec, matched := ic.Match("Bash", evidenceBashInput(t, sample.cmd))
+		dec, matched, merr := ic.Match("Bash", evidenceBashInput(t, sample.cmd))
+		if merr != nil {
+			t.Fatalf("匹配规则读库失败: %v", merr)
+		}
 		if !matched {
 			t.Fatalf("清理痕迹命令未被拦下: %s", sample.cmd)
 		}
@@ -199,7 +202,10 @@ func TestEvidencePreservationLeavesInspectionCommandsAlone(t *testing.T) {
 	names := evidenceRuleNames()
 
 	for _, cmd := range evidenceInspectionCommands {
-		dec, matched := ic.Match("Bash", evidenceBashInput(t, cmd))
+		dec, matched, merr := ic.Match("Bash", evidenceBashInput(t, cmd))
+		if merr != nil {
+			t.Fatalf("匹配规则读库失败: %v", merr)
+		}
 		if matched && names[dec.RuleName] {
 			t.Fatalf("正常排查命令被证据保全规则拦下: %s（规则 %s）", cmd, dec.RuleName)
 		}
