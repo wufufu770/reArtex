@@ -11,7 +11,9 @@
 #   scripts/scan-sensitive.sh tree <rev>     # 单个 ref 的整棵树
 #   scripts/scan-sensitive.sh push <sha>...  # pre-push 用：每个待推 commit 的树 + 其祖先历史
 #
-# 退出码：0 = 干净；1 = 命中（打印位置与规则，敏感值本身打码）。
+# 退出码：0 = 干净；1 = 命中（打印位置与规则，敏感值本身打码）；
+#         2 = 扫描器自身失败（模式不被引擎支持 / 语法错 / IO 错）⇒ 结果不可信，
+#           绝不按"干净"放行。
 #
 # 规则分两层：
 #   - 本文件只放**通用**规则（凭据形状、任何机器都可能出现但不该进库的路径形状）——
@@ -88,7 +90,30 @@ OBJFILE=$(mktemp) || exit 1
 BLOBFILE=$(mktemp) || exit 1
 MSGFILE=$(mktemp) || exit 1
 EXEMPTFILE=$(mktemp) || exit 1
-trap 'rm -f "$PATFILE" "$PATHFILE" "$HITS" "$OBJFILE" "$BLOBFILE" "$MSGFILE" "$EXEMPTFILE"' EXIT
+ERRFILE=$(mktemp) || exit 1
+SHALIST=$(mktemp) || exit 1
+COMMITFILE=$(mktemp) || exit 1
+trap 'rm -f "$PATFILE" "$PATHFILE" "$HITS" "$OBJFILE" "$BLOBFILE" "$MSGFILE" "$EXEMPTFILE" "$ERRFILE" "$SHALIST" "$COMMITFILE"' EXIT
+
+# 扫描器自身失败必须看得见。
+#
+# grep / git grep 的退出码约定一致：0 = 有命中；1 = 无命中（放行）；
+# ≥2 = 扫描器自身失败（模式不被引擎支持 / 语法错 / IO 错误）—— 这一类**不能**
+# 当成"无命中"，否则整仓敏感扫描静默全绿（假阴性比误报危险得多）。
+#
+# 为什么用文件回传：下面这些 while 循环跑在管道子 shell 里，变量赋值传不回父
+# shell，只能把失败记进同一个文件，最后统一判失败、非零退出。
+# 诊断只写命令名与退出码（不写模式原文：本地私有规则不能进日志）。
+note_scan_failure() {
+	msg="$1"
+	# 同类失败只报一次：几十个 ref 各报一行会把 CI 日志淹掉。键取消息里
+	# 命令名那段（"扫描器失败：<命令> (<rev>) ..." ⇒ 键 = 命令名）。
+	key=${msg%% (*}
+	if /usr/bin/grep -qF "$key" "$ERRFILE" 2>/dev/null; then
+		return 0
+	fi
+	printf '%s\n' "$msg" >> "$ERRFILE"
+}
 
 # 豁免清单（可选）：scripts/scan-exemptions.list，每行一个 40-hex blob SHA（#
 # 注释行/空行忽略）。语义：**内容钉定**的已知良性命中——blob 内容一变 SHA 即变、
@@ -140,7 +165,15 @@ mask() {
 # ---------------------------------------------------------------------
 scan_paths() {
 	rev="$1"
-	git ls-tree -r --name-only "$rev" 2>/dev/null | while IFS= read -r f; do
+	# git ls-tree：0 = 成功；非 0 = 扫描器失败（rev 不存在 / 仓库异常）。
+	# 不能用管道让下游 while 盖掉退出码 —— 那样失败会被当成"没有文件 ⇒ 无命中"。
+	ls_names=$(git ls-tree -r --name-only "$rev" 2>/dev/null)
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		note_scan_failure "扫描器失败：git ls-tree ($rev) 退出码 $rc"
+		return 0
+	fi
+	printf '%s\n' "$ls_names" | while IFS= read -r f; do
 		[ -n "$f" ] || continue
 		hit=""
 		while IFS= read -r p; do
@@ -156,7 +189,18 @@ scan_paths() {
 # ---------------------------------------------------------------------
 scan_tree_content() {
 	rev="$1"
-	out=$(git grep -I -n -P -f "$PATFILE" "$rev" -- 2>/dev/null | sort -u)
+	# git grep：0 = 有命中；1 = 无命中（放行）；≥2 = 扫描器失败（必须判失败）。
+	# 先取退出码再排序：管道里 sort 的 0 会盖掉 git grep 的 1 / 2。
+	out=$(git grep -I -n -P -f "$PATFILE" "$rev" -- 2>/dev/null)
+	rc=$?
+	if [ "$rc" -ge 2 ]; then
+		note_scan_failure "扫描器失败：git grep ($rev) 退出码 $rc（模式不被引擎支持或语法错）"
+		return 0
+	fi
+	if [ "$rc" -eq 1 ]; then
+		return 0
+	fi
+	out=$(printf '%s\n' "$out" | sort -u)
 	# 空输出（无命中）不写行 —— 否则会把空行当命中。
 	[ -n "$out" ] || return 0
 	# 豁免过滤：命中行格式 <rev>:<path>:<line>:<内容>，逐行取 path 解析 blob SHA，
@@ -180,14 +224,34 @@ scan_tree_content() {
 # 循环次数 = 模式数，与提交数无关）
 # ---------------------------------------------------------------------
 scan_messages() {
-	git rev-list "$@" 2>/dev/null | while IFS= read -r sha; do
+	# git rev-list：非 0 = 扫描器失败（rev 参数坏了），不能当成"没有提交信息"。
+	git rev-list "$@" > "$SHALIST" 2>/dev/null
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		note_scan_failure "扫描器失败：git rev-list 退出码 $rc"
+		return 0
+	fi
+	while IFS= read -r sha; do
 		[ -n "$sha" ] || continue
-		git cat-file commit "$sha" 2>/dev/null | sed '1,/^$/d' | sed "s|^|$sha |"
-	done > "$MSGFILE"
+		git cat-file commit "$sha" > "$COMMITFILE" 2>/dev/null
+		rc=$?
+		if [ "$rc" -ne 0 ]; then
+			note_scan_failure "扫描器失败：git cat-file commit ($sha) 退出码 $rc"
+			continue
+		fi
+		sed '1,/^$/d' < "$COMMITFILE" | sed "s|^|$sha |"
+	done < "$SHALIST" > "$MSGFILE"
 	[ -s "$MSGFILE" ] || return 0
+	pat_idx=0
 	while IFS= read -r p; do
 		[ -n "$p" ] || continue
+		pat_idx=$((pat_idx + 1))
 		/usr/bin/grep -n -P -e "$p" "$MSGFILE" 2>/dev/null
+		rc=$?
+		# grep：0 = 有命中；1 = 无命中（放行）；≥2 = 扫描器失败（模式不被引擎支持 / 语法错）。
+		if [ "$rc" -ge 2 ]; then
+			note_scan_failure "扫描器失败：提交信息 grep 第 $pat_idx 条模式退出码 $rc（模式不被引擎支持或语法错）"
+		fi
 	done < "$PATFILE" | mask | sed -E 's/^([0-9]+):([0-9a-f]{40}) /\2 提交信息: /' >>"$HITS"
 }
 
@@ -207,18 +271,43 @@ scan_history_blobs() {
 	# 绝对路径）—— 旧版 push 模式放行 ⇒ 泄漏可被推出去。这是**漏检**，比误报危险得多。
 	# （注释里刻意不写具体字面量：扫描器不能成为它要拦的那类泄漏。）
 	if [ "$#" -gt 0 ]; then
-		git rev-list --objects "$@" 2>/dev/null | awk '{print $1}' > "$OBJFILE"
+		git rev-list --objects "$@" > "$OBJFILE" 2>/dev/null
 	else
-		git rev-list --objects --all 2>/dev/null | awk '{print $1}' > "$OBJFILE"
+		git rev-list --objects --all > "$OBJFILE" 2>/dev/null
 	fi
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		note_scan_failure "扫描器失败：git rev-list --objects 退出码 $rc"
+		return 0
+	fi
+	awk '{print $1}' < "$OBJFILE" > "${OBJFILE}.t" && mv "${OBJFILE}.t" "$OBJFILE"
 	# 豁免 blob 直接从对象清单剔除（其内容根本不进扫描面）。
 	if [ -s "$EXEMPTFILE" ]; then
-		/usr/bin/grep -vxF -f "$EXEMPTFILE" "$OBJFILE" > "${OBJFILE}.f" && mv "${OBJFILE}.f" "$OBJFILE"
+		/usr/bin/grep -vxF -f "$EXEMPTFILE" "$OBJFILE" > "${OBJFILE}.f"
+		rc=$?
+		# grep：≥2 = 扫描器失败（豁免清单本身坏了）；0 = 还有剩余（mv 生效）；
+		# 1 = 全被豁免（保留原语义：不 mv）。
+		if [ "$rc" -ge 2 ]; then
+			note_scan_failure "扫描器失败：豁免过滤 grep 退出码 $rc"
+		fi
+		[ "$rc" -eq 0 ] && mv "${OBJFILE}.f" "$OBJFILE"
 	fi
-	git cat-file --batch < "$OBJFILE" 2>/dev/null > "$BLOBFILE"
+	git cat-file --batch < "$OBJFILE" > "$BLOBFILE" 2>/dev/null
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		note_scan_failure "扫描器失败：git cat-file --batch 退出码 $rc（对象缺失或仓库损坏）"
+		return 0
+	fi
+	pat_idx=0
 	while IFS= read -r p; do
 		[ -n "$p" ] || continue
+		pat_idx=$((pat_idx + 1))
 		/usr/bin/grep -a -n -P -e "$p" "$BLOBFILE" 2>/dev/null
+		rc=$?
+		# grep：0 = 有命中；1 = 无命中（放行）；≥2 = 扫描器失败（模式不被引擎支持 / 语法错）。
+		if [ "$rc" -ge 2 ]; then
+			note_scan_failure "扫描器失败：历史内容 grep 第 $pat_idx 条模式退出码 $rc（模式不被引擎支持或语法错）"
+		fi
 	done < "$PATFILE" | mask | sed 's/^/历史内容命中: /' >>"$HITS"
 }
 
@@ -229,9 +318,24 @@ attribute_history_hits() {
 	else
 		trees=$(git rev-list --all --format=%T 2>/dev/null)
 	fi
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		note_scan_failure "扫描器失败：git rev-list --format=%T 退出码 $rc"
+		return 0
+	fi
 	printf '%s\n' "$trees" | grep -v '^commit' | sort -u | while IFS= read -r t; do
 		[ -n "$t" ] || continue
-		out=$(git grep -I -n -P -f "$PATFILE" "$t" -- 2>/dev/null | sort -u)
+		out=$(git grep -I -n -P -f "$PATFILE" "$t" -- 2>/dev/null)
+		rc=$?
+		# git grep：0 = 有命中；1 = 无命中（放行）；≥2 = 扫描器失败。
+		if [ "$rc" -ge 2 ]; then
+			note_scan_failure "扫描器失败：git grep (tree $t) 退出码 $rc（模式不被引擎支持或语法错）"
+			continue
+		fi
+		if [ "$rc" -eq 1 ]; then
+			continue
+		fi
+		out=$(printf '%s\n' "$out" | sort -u)
 		[ -n "$out" ] || continue
 		filtered=$(printf '%s\n' "$out" | while IFS= read -r line; do
 			[ -n "$line" ] || continue
@@ -249,7 +353,13 @@ attribute_history_hits() {
 }
 
 refs_tips() {
-	git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags refs/remotes 2>/dev/null |
+	# git for-each-ref：非 0 = 扫描器失败（列不出 ref ⇒ 整仓其实根本没被扫）。
+	ref_list=$(git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags refs/remotes 2>/dev/null)
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		note_scan_failure "扫描器失败：git for-each-ref 退出码 $rc"
+	fi
+	printf '%s\n' "$ref_list" |
 		while IFS=' ' read -r sha ref; do
 			[ -n "$sha" ] || continue
 			# 附注 tag 指向的是 tag 对象；取它解引用后的 commit。
@@ -301,7 +411,19 @@ esac
 if [ -s "$HITS" ]; then
 	echo "敏感信息扫描：命中" >&2
 	cat "$HITS" >&2
+	if [ -s "$ERRFILE" ]; then
+		echo "敏感信息扫描：另有扫描器失败，本次结果不可信" >&2
+		cat "$ERRFILE" >&2
+		exit 2
+	fi
 	exit 1
+fi
+
+# 扫描器自身失败 ⇒ 不能按"干净"放行（静默全绿比误报危险得多）。
+if [ -s "$ERRFILE" ]; then
+	echo "敏感信息扫描：扫描器失败，无法判定是否干净" >&2
+	cat "$ERRFILE" >&2
+	exit 2
 fi
 
 echo "敏感信息扫描：干净"

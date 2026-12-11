@@ -42,6 +42,14 @@ forward() {
 }
 trap forward INT TERM
 
+# stopping=1 时干净退出：退出码 0，与「正常停止」一致，
+# 避免 docker 的 restart: unless-stopped 把脚本当成失败反复重启。
+stop_if_stopping() {
+	[ "$stopping" -eq 1 ] || return 0
+	echo "[artex] 已停止"
+	exit 0
+}
+
 # ── CVE 情报 sidecar（B-01F）────────────────────────────────────────────
 #
 # ./reartex-cve-mcp/reartex-cve-mcp 存在时随本脚本一起拉起：独立进程、独立
@@ -92,6 +100,11 @@ trap stop_cve_sidecar EXIT
 
 delay=1
 while :; do
+	# 退避 sleep 期间收到 TERM 时，forward 只置 stopping=1（那时没有子进程可转发），
+	# sleep 结束后若直接回到循环头就会再拉起一个收不到 TERM 的 artex ⇒ 容器 stop
+	# 卡到 10s 后被 SIGKILL 硬杀。这里先查一次：命中即按正常停止退出。
+	stop_if_stopping
+
 	# sidecar 死亡后随 artex 重启补拉一次；首次进入或跳过场景只尝试一回，
 	# 不在循环里反复刷提示。
 	if [ "$cve_pid" -ne 0 ] && ! kill -0 "$cve_pid" 2>/dev/null; then
@@ -102,6 +115,10 @@ while :; do
 	if [ "$cve_attempted" -eq 0 ]; then
 		start_cve_sidecar
 	fi
+
+	# 循环头到拉起子进程之间仍可能收到 TERM：再查一次，
+	# 免得起一个收不到信号的新 artex（那会让容器 stop 卡到 SIGKILL 硬杀）。
+	stop_if_stopping
 
 	"$BIN" "$@" &
 	child=$!
@@ -116,10 +133,7 @@ while :; do
 	fi
 	child=0
 
-	if [ "$stopping" -eq 1 ]; then
-		echo "[artex] 已停止"
-		exit 0
-	fi
+	stop_if_stopping
 
 	case "$code" in
 		0)
