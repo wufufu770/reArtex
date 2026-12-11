@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -115,6 +116,15 @@ func (c *Chain) ResetCooldowns() {
 
 // ── 路径 1：内置 WebFetch ───────────────────────────────────────────────────
 
+// maxBodyBytes 是单次抓取的正文上限（512 KiB，与旧实现的缓冲区同量级）。
+const maxBodyBytes = 512 * 1024
+
+// readBody 限长读满响应体。旧实现只调一次 resp.Body.Read —— TCP 分片时第一片
+// 不足缓冲区就返回，正文被静默截断（检索结果与蒸馏草稿都建立在半截正文上）。
+func readBody(resp *http.Response) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+}
+
 // WebFetchRetriever 走平台内置 WebFetch（egress 治理复用）。
 type WebFetchRetriever struct {
 	Client *http.Client
@@ -128,13 +138,17 @@ func (w *WebFetchRetriever) Fetch(ctx context.Context, query string) ([]SourceDo
 	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 		return nil, fmt.Errorf("非 URL 查询走 WebSearch 路径（V2）")
 	}
-	client := w.Client
-	if client == nil {
-		client = http.DefaultClient
+	if w.Client == nil {
+		// 出口客户端必须由装配方注入（带超时 + netguard 拨号守卫）；回落
+		// http.DefaultClient 等于绕开全部出网治理，正文还会随提议回显。
+		return nil, fmt.Errorf("出口客户端未注入（本路 fail-closed 关闭）")
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("User-Agent", "reartex-peaksearch")
-	resp, err := client.Do(req)
+	resp, err := w.Client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -142,9 +156,11 @@ func (w *WebFetchRetriever) Fetch(ctx context.Context, query string) ([]SourceDo
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	body := make([]byte, 512*1024)
-	n, _ := resp.Body.Read(body)
-	text := strings.ToValidUTF8(string(body[:n]), "")
+	body, err := readBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.ToValidUTF8(string(body), "")
 	if strings.TrimSpace(text) == "" {
 		return nil, fmt.Errorf("空响应")
 	}
@@ -218,11 +234,10 @@ func (d *DomainRetriever) Fetch(ctx context.Context, query string) ([]SourceDocu
 		return nil, fmt.Errorf("host %s 不在授权目标域范围", req.URL.Hostname())
 	}
 	req.Header.Set("User-Agent", "reartex-peaksearch")
-	client := d.Client
-	if client == nil {
-		client = http.DefaultClient
+	if d.Client == nil {
+		return nil, fmt.Errorf("出口客户端未注入（本路 fail-closed 关闭）")
 	}
-	resp, err := client.Do(req)
+	resp, err := d.Client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -230,9 +245,11 @@ func (d *DomainRetriever) Fetch(ctx context.Context, query string) ([]SourceDocu
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	body := make([]byte, 512*1024)
-	n, _ := resp.Body.Read(body)
-	text := strings.ToValidUTF8(string(body[:n]), "")
+	body, err := readBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.ToValidUTF8(string(body), "")
 	if strings.TrimSpace(text) == "" {
 		return nil, fmt.Errorf("空响应")
 	}
@@ -272,11 +289,10 @@ func (m *MCPRetriever) Fetch(ctx context.Context, query string) ([]SourceDocumen
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "reartex-peaksearch")
-	client := m.Client
-	if client == nil {
-		client = http.DefaultClient
+	if m.Client == nil {
+		return nil, fmt.Errorf("出口客户端未注入（本路 fail-closed 关闭）")
 	}
-	resp, err := client.Do(req)
+	resp, err := m.Client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -284,8 +300,10 @@ func (m *MCPRetriever) Fetch(ctx context.Context, query string) ([]SourceDocumen
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("MCP HTTP %d", resp.StatusCode)
 	}
-	body := make([]byte, 512*1024)
-	n, _ := resp.Body.Read(body)
+	body, err := readBody(resp)
+	if err != nil {
+		return nil, err
+	}
 	var parsed struct {
 		Results []struct {
 			URL     string `json:"url"`
@@ -294,9 +312,9 @@ func (m *MCPRetriever) Fetch(ctx context.Context, query string) ([]SourceDocumen
 			Content string `json:"content"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal(body[:n], &parsed); err != nil || len(parsed.Results) == 0 {
+	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed.Results) == 0 {
 		// 非结构化响应：整段当原文（宽容口径，MCP 形态不一）。
-		text := strings.ToValidUTF8(string(body[:n]), "")
+		text := strings.ToValidUTF8(string(body), "")
 		if strings.TrimSpace(text) == "" {
 			return nil, fmt.Errorf("MCP 空响应")
 		}

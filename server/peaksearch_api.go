@@ -159,11 +159,14 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 //     关键字的 MCP 才装配；本机未注册 ⇒ 不在链上，链=3 路，差异登记）；
 //  3. 目标域直取（录制代理口径客户端 + 授权范围 host 白名单，空范围 = 本路关）。
 func (s *Server) peakNetworkRetrievers() []peaksearch.Retriever {
-	out := []peaksearch.Retriever{&peaksearch.WebFetchRetriever{}}
+	// 三条网络路径共用同一个受治理出口客户端（带超时；无代理时过 netguard 段守卫）。
+	// 0.18.2：WebFetchRetriever 不再允许 nil 客户端回落 http.DefaultClient——那是
+	// 绕开全部出网治理的带回显 SSRF（正文随 proposal 回显给调用方）。
+	client := s.peakProxyClient()
+	out := []peaksearch.Retriever{&peaksearch.WebFetchRetriever{Client: client}}
 	if mr := s.peakMCPRetriever(); mr != nil {
 		out = append(out, mr)
 	}
-	client := s.peakProxyClient()
 	return append(out, &peaksearch.DomainRetriever{Client: client, AllowedHosts: s.peakScopeHosts()})
 }
 

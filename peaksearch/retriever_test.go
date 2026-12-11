@@ -152,3 +152,66 @@ func TestChainAllFailReportsHonestly(t *testing.T) {
 		t.Fatal("全路失败应报错")
 	}
 }
+
+func TestRetrieversFailClosedWithoutClient(t *testing.T) {
+	// 0.18.2：nil 客户端不得回落 http.DefaultClient——那是无超时、不过 netguard、
+	// 无重定向策略的裸出网，正文还会随提议回显。三条网络路径一律 fail-closed。
+	ctx := context.Background()
+	wf := &WebFetchRetriever{}
+	if _, err := wf.Fetch(ctx, "https://127.0.0.1:1/x"); err == nil || !strings.Contains(err.Error(), "出口客户端未注入") {
+		t.Fatalf("WebFetch nil 客户端应 fail-closed: %v", err)
+	}
+	dr := &DomainRetriever{AllowedHosts: []string{"127.0.0.1"}}
+	if _, err := dr.Fetch(ctx, "https://127.0.0.1:1/x"); err == nil || !strings.Contains(err.Error(), "出口客户端未注入") {
+		t.Fatalf("Domain nil 客户端应 fail-closed: %v", err)
+	}
+	mr := &MCPRetriever{Endpoint: "http://127.0.0.1:1/mcp"}
+	if _, err := mr.Fetch(ctx, "q"); err == nil || !strings.Contains(err.Error(), "出口客户端未注入") {
+		t.Fatalf("MCP nil 客户端应 fail-closed: %v", err)
+	}
+}
+
+func TestFetchRejectsMalformedURLWithoutPanic(t *testing.T) {
+	// 0.18.2：旧实现 `req, _ := http.NewRequestWithContext(...)` 吞错后直接
+	// req.Header.Set ⇒ 非法 URL 触发 nil 解引用 panic。
+	ctx := context.Background()
+	const bad = "http://[::1"
+	if _, err := (&WebFetchRetriever{Client: http.DefaultClient}).Fetch(ctx, bad); err == nil {
+		t.Fatal("WebFetch 非法 URL 应报错")
+	}
+	if _, err := (&DomainRetriever{Client: http.DefaultClient, AllowedHosts: []string{"127.0.0.1"}}).Fetch(ctx, bad); err == nil {
+		t.Fatal("Domain 非法 URL 应报错")
+	}
+	if _, err := (&MCPRetriever{Endpoint: bad, Client: http.DefaultClient}).Fetch(ctx, "q"); err == nil {
+		t.Fatal("MCP 非法端点应报错")
+	}
+}
+
+func TestFetchReadsFullBodyAcrossChunks(t *testing.T) {
+	// 0.18.2：旧实现只 Read 一次 ⇒ TCP 分片时正文被静默截断。分片写入 + Flush
+	// 逼出多次读，断言读满。
+	const chunks = 6
+	part := strings.Repeat("a", 64*1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fl, _ := w.(http.Flusher)
+		for i := 0; i < chunks; i++ {
+			_, _ = w.Write([]byte(part))
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+	want := chunks * len(part)
+	docs, err := (&WebFetchRetriever{Client: srv.Client()}).Fetch(context.Background(), srv.URL)
+	if err != nil || len(docs) != 1 {
+		t.Fatalf("WebFetch 应取回正文: %v", err)
+	}
+	if len(docs[0].RawText) != want {
+		t.Fatalf("WebFetch 正文应读满 %d 字节，实际 %d（单次 Read 会截断）", want, len(docs[0].RawText))
+	}
+	docs2, err := (&DomainRetriever{Client: srv.Client(), AllowedHosts: []string{"127.0.0.1"}}).Fetch(context.Background(), srv.URL)
+	if err != nil || len(docs2) != 1 || len(docs2[0].RawText) != want {
+		t.Fatalf("Domain 正文应读满 %d 字节: %v", want, err)
+	}
+}
