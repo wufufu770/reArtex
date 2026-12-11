@@ -121,3 +121,50 @@ func TestCheckInputPathsResolvesSymlinkToSecret(t *testing.T) {
 		t.Fatal("指向平台密钥的软链应被拒绝")
 	}
 }
+
+// A1（0.18.4）：命令串里的 cd/pushd 目标与变量赋值会改变路径落点——裸名与
+// 相对路径不能只按 workingDir 解析（此前 `cd /app && cat jwt.key`、
+// `p=/app; cat $p/jwt.key`、`cd /app && cat $PWD/jwt.key` 全部放行）。
+func TestCheckInputPathsFollowsCdAndVars(t *testing.T) {
+	work, secret := appLikeWorkspace(t)
+	appRoot := filepath.Dir(secret)
+	envSecret := filepath.Join(appRoot, ".env")
+	if err := os.WriteFile(envSecret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caDir := filepath.Join(appRoot, "data", "traffic", "_ca")
+	if err := os.MkdirAll(caDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	withSecretRoots(t, secret, envSecret, caDir)
+
+	deny := []string{
+		`{"command":"cd ` + appRoot + ` && cat jwt.key"}`,
+		`{"command":"cd ` + appRoot + `; ls; cat jwt.key"}`,
+		`{"command":"cd ` + appRoot + ` && cat .env"}`,
+		`{"command":"cd ` + appRoot + ` && cat ./jwt.key"}`,
+		`{"command":"cd ` + appRoot + ` && cat data/traffic/_ca/x.pem"}`,
+		`{"command":"p=` + appRoot + `; cat $p/jwt.key"}`,
+		`{"command":"p=` + appRoot + `; cat ${p}/jwt.key"}`,
+		`{"command":"cd ` + appRoot + ` && cat $PWD/jwt.key"}`,
+		`{"command":"cd ` + appRoot + ` && cat $(pwd)/jwt.key"}`,
+	}
+	for _, in := range deny {
+		if err := CheckInputPaths("Bash", json.RawMessage(in), work); err == nil {
+			t.Fatalf("应被拒绝: %s", in)
+		}
+	}
+
+	// 不得误伤：cd 到非秘密目录读同名文件、工作目录内的裸名、cd 后读工作区子目录。
+	allow := []string{
+		`{"command":"cd /tmp && cat jwt.key"}`,
+		`{"command":"cd ` + work + ` && cat notes.md"}`,
+		`{"command":"cat jwt.key"}`,
+		`{"command":"cd ` + appRoot + ` && cat data/sessions/key1/report.md"}`,
+	}
+	for _, in := range allow {
+		if err := CheckInputPaths("Bash", json.RawMessage(in), work); err != nil {
+			t.Fatalf("不应被拒绝: %s（%v）", in, err)
+		}
+	}
+}

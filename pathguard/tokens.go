@@ -114,30 +114,69 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 	stringValues(v, &strs)
 
 	seen := make(map[string]bool)
+	judge := func(cand, base string) error {
+		key := cand + "\x00" + base
+		if seen[key] {
+			return nil
+		}
+		seen[key] = true
+		return checkCandidate(toolName, cand, base)
+	}
 	for _, s := range strs {
 		s = urlLikeRe.ReplaceAllString(s, " ")
-		for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
-			return strings.ContainsRune(tokenSplitter, r)
-		}) {
-			for _, cand := range tokenCandidates(tok) {
-				if seen[cand] {
-					continue
-				}
-				seen[cand] = true
-
-				cleaned := joinWithBase(cand, workingDir)
-				if err := denyReason(cleaned); err != nil {
-					return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
-				}
-				real, err := resolveReal(cand, workingDir)
-				if err != nil {
-					return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
-				}
-				if err := denyReason(real); err != nil {
-					return fmt.Errorf("拒绝 %s 的路径 %q（真实路径 %s）: %w", toolName, cand, real, err)
+		// A1（0.18.4）：命令串里的 cd/pushd 与变量赋值会改变路径候选的落点，
+		// 裸名与相对路径不能只按 workingDir 解析。赋值表先展开成一个额外扫描源，
+		// 每个扫描源各自算自己的 cd 目标（`cd $p` 展开后才知道是哪）。
+		vars := shellVars(s)
+		sources := []string{s}
+		if len(vars) > 0 {
+			if expanded := expandVars(s, vars); expanded != s {
+				sources = append(sources, expanded)
+			}
+		}
+		for _, src := range sources {
+			cdDirs := shellBases(src, workingDir)
+			hasVarRef := strings.ContainsAny(src, "$`")
+			bases := append([]string{workingDir}, cdDirs...)
+			for _, tok := range strings.FieldsFunc(src, func(r rune) bool {
+				return strings.ContainsRune(tokenSplitter, r)
+			}) {
+				for _, cand := range tokenCandidates(tok) {
+					for _, base := range bases {
+						if err := judge(cand, base); err != nil {
+							return err
+						}
+					}
+					// 被 $ / ` 切断出来的绝对后缀：前缀不可静态确定（$PWD、$(pwd)、
+					// 未赋值的变量），按各基目录再拼一次。
+					if hasVarRef && strings.HasPrefix(cand, "/") {
+						rel := strings.TrimPrefix(cand, "/")
+						for _, base := range bases {
+							if err := judge(filepath.Join(base, rel), ""); err != nil {
+								return err
+							}
+						}
+					}
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// checkCandidate 对单个候选按给定基目录做「字符串层 + 真实路径层」两段判定
+// （A-11 口径；0.18.4 起供 workingDir 与各 cd 目标复用，报错文案不变）。
+func checkCandidate(toolName, cand, base string) error {
+	cleaned := joinWithBase(cand, base)
+	if err := denyReason(cleaned); err != nil {
+		return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
+	}
+	real, err := resolveReal(cand, base)
+	if err != nil {
+		return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
+	}
+	if err := denyReason(real); err != nil {
+		return fmt.Errorf("拒绝 %s 的路径 %q（真实路径 %s）: %w", toolName, cand, real, err)
 	}
 	return nil
 }
@@ -150,10 +189,16 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 // 超长 token 是压缩文本之类的杂物，不值得为它逐层爬文件系统。
 func tokenCandidates(tok string) []string {
 	cands := pathCandidates(tok)
+	bare := strings.TrimRight(tok, ".,;:!?)]}'\"")
+	// 0.18.4：含 / 但无路径起点的 token（`data/traffic/_ca/x.pem`）此前只取「从
+	// 第一个 / 起的后缀」，前缀段被丢掉——整段相对路径也必须是一个候选，否则
+	// 按子目录相对路径读秘密仍然漏判。
+	if bare != "" && len(bare) <= 96 && strings.ContainsRune(bare, '/') && !pathStart(bare, 0) {
+		cands = append(cands, bare)
+	}
 	if len(cands) > 0 {
 		return cands
 	}
-	bare := strings.TrimRight(tok, ".,;:!?)]}'\"")
 	if bare == "" || len(bare) > 96 || strings.ContainsRune(bare, '/') {
 		return nil
 	}
