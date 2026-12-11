@@ -59,30 +59,75 @@ func (b *DroidBridge) allowTok(tok string) bool {
 	return false
 }
 
-// flatten 把「su -c <cmd>」形态递归拆出真实命令 token 序列再过白名单。
-// 非 su 形态原样返回。白名单校验失败返回错误。
+// shellSafeArg 校验要交给设备端 shell 的字符串：只允许保守字符集。
+//
+// 为什么不能只闸首 token：adb shell 会把 argv 重新拼成一条命令交给设备端
+// /system/bin/sh 解释，参数里的 ; | & > < $ ` ( ) 与引号、换行同样会被执行。
+// 旧实现只比首 token、且先 strings.Trim(tok, "\"'`;,()") 剥元字符——
+// `ls; reboot` 的首 token 剥完是 `ls`，整条命令因此过了白名单（0.18.3 修）。
+func shellSafeArg(s string) error {
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == ' ', r == '-', r == '_', r == '.', r == '/', r == ':', r == ',', r == '=', r == '+', r == '@', r == '%':
+		default:
+			return fmt.Errorf("命令含设备端 shell 会解释的字符 %q（只允许字母数字与 - _ . / : , = + @ %% 与空格）", r)
+		}
+	}
+	return nil
+}
+
+// validCaptureID：captureID 只接受 newCaptureID 的形态（32 位小写 hex）。
+// 它既拼进设备端 pkill 命令，又派生出**宿主机** pull 落盘路径，必须既不可
+// 注入也不可穿越。
+func validCaptureID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// flatten 把「su -c <cmd>」形态递归拆出真实命令 token 序列，再整体过元字符闸
+// 与白名单。非 su 形态原样返回。校验失败返回错误。
 func (b *DroidBridge) flatten(command string) ([]string, error) {
-	toks := strings.Fields(strings.TrimSpace(command))
-	if len(toks) == 0 {
+	cmd := strings.TrimSpace(command)
+	if cmd == "" {
 		return nil, fmt.Errorf("空命令")
 	}
-	if toks[0] == "su" {
-		// 形态仅接受 su -c '<cmd>' 或 su 0 -c '<cmd>'；其余 su 用法拒绝。
-		rest := toks[1:]
-		if len(rest) >= 2 && rest[0] == "0" {
-			rest = rest[1:]
+	if cmd == "su" || strings.HasPrefix(cmd, "su ") {
+		// 形态仅接受 su [-0] -c '<命令>'；其余 su 用法拒绝。
+		rest := strings.TrimSpace(strings.TrimPrefix(cmd, "su"))
+		if rest == "0" || strings.HasPrefix(rest, "0 ") {
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, "0"))
 		}
-		if len(rest) < 2 || rest[0] != "-c" {
+		if !strings.HasPrefix(rest, "-c ") {
 			return nil, fmt.Errorf("su 用法只支持 su [-0] -c '<命令>'")
 		}
-		inner := strings.TrimSpace(strings.Join(rest[1:], " "))
-		inner = strings.Trim(inner, "'\"")
+		inner := strings.TrimSpace(rest[len("-c "):])
+		if len(inner) >= 2 && (inner[0] == '\'' || inner[0] == '"') && inner[len(inner)-1] == inner[0] {
+			inner = inner[1 : len(inner)-1]
+		} else if strings.ContainsAny(inner, "'\"") {
+			return nil, fmt.Errorf("su -c 的命令必须整体用一对引号包住")
+		}
+		// su 不是绕过元字符闸的门：内层递归再过一遍。
 		return b.flatten(inner)
+	}
+	if err := shellSafeArg(cmd); err != nil {
+		return nil, err
+	}
+	toks := strings.Fields(cmd)
+	if len(toks) == 0 {
+		return nil, fmt.Errorf("空命令")
 	}
 	// 白名单闸的是命令（首个 token）；参数不进白名单（dumpsys package
 	// 这类「命令 子命令」形态合法），参数里的路径由服务层
 	// CommandPathsInScope 做 scope 闸——两层各守各的门。
-	if !b.allowTok(toks[0]) && !b.allowTok(strings.Trim(toks[0], "\"'`;,()")) {
+	if !b.allowTok(toks[0]) {
 		return nil, fmt.Errorf("命令 %q 不在设备 shell 白名单", toks[0])
 	}
 	return toks, nil
@@ -105,6 +150,10 @@ func (b *DroidBridge) Shell(ctx context.Context, deviceID, command string) (stri
 // adb 无设备的报错行（含 "* daemon" / "adb: no devices"）透传给调用方
 // 判断——不编造解析规则，标定后收紧。
 func (b *DroidBridge) ListFiles(ctx context.Context, deviceID, path string) ([]string, error) {
+	// path 同样进设备端 shell（adb shell ls -1 <path>），元字符闸不能漏。
+	if err := shellSafeArg(path); err != nil {
+		return nil, err
+	}
 	out, err := b.adb(ctx, "-s", deviceID, "shell", "ls", "-1", path)
 	if err != nil {
 		return nil, err
@@ -140,6 +189,11 @@ func (b *DroidBridge) StartCapture(ctx context.Context, deviceID string) (string
 // StopCapture pkill 设备端 tcpdump 并把 pcap pull 回 localDir，返回本地
 // 文件路径。
 func (b *DroidBridge) StopCapture(ctx context.Context, deviceID, captureID string) (string, error) {
+	// captureID 来自请求体：既拼进设备端 pkill 命令，又派生宿主机 pull 落盘
+	// 路径——只认 newCaptureID 的形态，其余一律拒绝。
+	if !validCaptureID(captureID) {
+		return "", fmt.Errorf("captureID 非法（应为 32 位小写 hex）：%q", captureID)
+	}
 	remote := b.captureRemotePath(captureID)
 	if _, err := b.adb(ctx, "-s", deviceID, "shell", "su", "-c", fmt.Sprintf("pkill -f %s", remote)); err != nil {
 		return "", fmt.Errorf("停止设备端 tcpdump: %w", err)

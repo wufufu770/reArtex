@@ -36,7 +36,7 @@ func TestDroidBridgeFailsClosedWithoutADB(t *testing.T) {
 	if _, err := b.StartCapture(ctx, "SERIAL1"); !errors.Is(err, ErrToolMissing) {
 		t.Fatalf("adb 缺失时 StartCapture 应 ErrToolMissing，got %v", err)
 	}
-	if _, err := b.StopCapture(ctx, "SERIAL1", "cid"); !errors.Is(err, ErrToolMissing) {
+	if _, err := b.StopCapture(ctx, "SERIAL1", strings.Repeat("a", 32)); !errors.Is(err, ErrToolMissing) {
 		t.Fatalf("adb 缺失时 StopCapture 应 ErrToolMissing，got %v", err)
 	}
 	if err := b.DebugApp(ctx, "SERIAL1", "com.example.app"); !errors.Is(err, ErrToolMissing) {
@@ -146,5 +146,58 @@ func TestNewCaptureID(t *testing.T) {
 			t.Fatalf("captureID 碰撞: %s", id)
 		}
 		seen[id] = true
+	}
+}
+
+// 0.18.3：adb shell 会把 argv 重新拼成一条命令交给设备端 sh 解释，所以元字符
+// 必须整串拒绝——只闸首 token（且先剥元字符）等于放行 `ls; reboot`。
+func TestDroidShellRejectsMetachars(t *testing.T) {
+	b := NewDroidBridge()
+	bad := []string{
+		"ls; reboot",
+		"ls && reboot",
+		"ls | reboot",
+		"id > /sdcard/x",
+		"cat $(id)",
+		"cat `id`",
+		"id &",
+		"ls\nreboot",
+		"cat /sdcard/*",
+		"cat '/etc/passwd'",
+		"su -c 'id; reboot'",
+	}
+	for _, cmd := range bad {
+		if _, err := b.flatten(cmd); err == nil {
+			t.Fatalf("含元字符的命令必须拒绝: %q", cmd)
+		}
+	}
+	// 白名单内、纯安全字符的命令仍放行（不误伤既有合法形态）。
+	for _, cmd := range []string{
+		"id",
+		"dumpsys package com.example.app",
+		"getprop ro.build.version.sdk",
+		"su -c 'dumpsys package com.example.app'",
+	} {
+		if _, err := b.flatten(cmd); err != nil {
+			t.Fatalf("白名单内安全命令应放行 %q: %v", cmd, err)
+		}
+	}
+}
+
+// 0.18.3：同样进设备端 shell 的 ListFiles 路径与 StopCapture 的 captureID
+// （后者还派生宿主机 pull 落盘路径）必须在触碰 adb 之前被拒。
+func TestDroidRejectsInjectionBeforeTouchingADB(t *testing.T) {
+	b := NewDroidBridge()
+	ctx := context.Background()
+	if _, err := b.ListFiles(ctx, "SERIAL1", "/sdcard; reboot"); err == nil || errors.Is(err, ErrToolMissing) {
+		t.Fatalf("ListFiles 注入路径应在触碰 adb 前拒绝: %v", err)
+	}
+	for _, bad := range []string{"cid; reboot", "../../etc/evil", "cid", strings.Repeat("A", 32)} {
+		if _, err := b.StopCapture(ctx, "SERIAL1", bad); err == nil || errors.Is(err, ErrToolMissing) {
+			t.Fatalf("StopCapture 非法 captureID %q 应在触碰 adb 前拒绝: %v", bad, err)
+		}
+	}
+	if !validCaptureID(strings.Repeat("a", 32)) {
+		t.Fatal("32 位小写 hex 应合法")
 	}
 }
