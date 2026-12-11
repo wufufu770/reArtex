@@ -10,8 +10,10 @@ package db
 // rolled_back，全部 CAS 单向；回滚原因必填留痕。
 
 import (
+	"database/sql"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -49,6 +51,12 @@ func (d *DB) ProposeRSIMerge(evoID string) (int64, error) {
 		evoID,
 	).Scan(&id)
 	if err != nil {
+		// ON CONFLICT DO NOTHING 命中唯一索引冲突时不返回行，Scan 得到
+		// sql.ErrNoRows——按不变量视为「提案已存在/待决未清」，返回 (0, nil)
+		// 交由调用方跳过，绝不重复立案，也不误报失败。
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("登记 RSI 提案失败: %w", err)
 	}
 	return id, nil
