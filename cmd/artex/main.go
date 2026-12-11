@@ -165,6 +165,14 @@ func run() int {
 		Addr:              *addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// 0.18.7（A12）：此前只有 ReadHeaderTimeout —— 头读完之后的 body 可以无限慢地
+		// 滴（慢速 body 占连接），未认证端点还能拿大 body 打内存。ReadTimeout 覆盖
+		//「头 + body 读完」全过程；取值刻意放大到 15 分钟，必须高于最大上传通道
+		//（工作区上传 512 MiB）在慢链路上的耗时。
+		ReadTimeout: 15 * time.Minute,
+		IdleTimeout: 120 * time.Second,
+		// 刻意不设 WriteTimeout：本进程有 5 处 SSE 长连接（日志订阅、侧问、MITM 流、
+		// 更新进度、会话流），写超时会把它们在空闲时直接掐断。
 	}
 
 	go func() {

@@ -180,7 +180,8 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := decode(r, &req); err != nil || req.Password == "" {
+	// 0.18.7（A12）：未认证端点收紧到 4 KiB——大 body 打内存的正是这两条。
+	if err := decodeMax(r, &req, maxAuthBodyBytes); err != nil || req.Password == "" {
 		writeErr(w, 400, "密码不能为空")
 		return
 	}
@@ -276,7 +277,8 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := decode(r, &req); err != nil {
+	// 0.18.7（A12）：登录同样未认证，收紧到 4 KiB。
+	if err := decodeMax(r, &req, maxAuthBodyBytes); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}

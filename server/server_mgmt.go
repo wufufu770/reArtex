@@ -78,7 +78,28 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+// maxDecodeBodyBytes 是 decode() 的默认请求体上限（8 MiB）。
+//
+// 0.18.7（A12）：decode 此前对请求体体积毫无上限——86 处调用点里 44 处自带
+// MaxBytesReader，剩下的（含未认证的 /api/auth/init|login）一律裸读，一个几十 MB
+// 的 body 就能让 JSON 解码把整块读进内存。8 MiB 远高于任何 JSON 接口的真实载荷
+// （现有显式上限最大 1 MiB；上传走各自独立的 20/128/512 MiB 通道，不经 decode）。
+const maxDecodeBodyBytes = 8 << 20
+
+// maxAuthBodyBytes 是未认证 auth 端点的请求体上限（口令就几个字节）。
+const maxAuthBodyBytes = 4 << 10
+
+// decodeMax 按给定上限解析 JSON 请求体：超限返回 *http.MaxBytesError，调用方按
+// 既有的 400 分支处理即可。
+//
+// 传 nil ResponseWriter：MaxBytesReader 只在 w 实现 requestTooLarger 时才去标记
+// 「请求过大」，nil 走不到那条分支，语义上仍是纯读限（decode 没有 w 可传）。
+func decodeMax(r *http.Request, v any, max int64) error {
+	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, max)).Decode(v)
+}
+
+// decode 解析 JSON 请求体（默认 8 MiB 上限）。
+func decode(r *http.Request, v any) error { return decodeMax(r, v, maxDecodeBodyBytes) }
 
 // ---------- tasks (delete) ----------
 
