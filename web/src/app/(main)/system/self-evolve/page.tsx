@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { DatabaseIcon, ExternalLinkIcon, GaugeIcon, RefreshCwIcon, SearchIcon, ShieldCheckIcon } from "lucide-react";
+import { DatabaseIcon, GaugeIcon, RefreshCwIcon, SearchIcon, ShieldCheckIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -323,14 +323,15 @@ export default function SelfEvolvePage() {
         <CardContent className="flex flex-col gap-3 text-sm">
           <div className="rounded-md border p-3">
             <p className="font-medium">① 起 Amber 服务（外置记忆库）</p>
-            <pre className="bg-muted mt-1 overflow-auto rounded-md px-3 py-2 font-mono text-xs">{`cd amber-memory && pip install -e . && amber-server   # 或 uvicorn amber.server:create_app --factory
+            <pre className="bg-muted mt-1 overflow-auto rounded-md px-3 py-2 font-mono text-xs">{`# amber-memory 自 0.18.12 起不再随本仓分发（测试阶段，后续单独建库）
+pip install -e . && amber-server   # 或 uvicorn amber.server:create_app --factory
 # 鉴权（可选但建议）：AMBER_REQUIRE_API_AUTH=1 + AMBER_OWNER_TOKEN/AMBER_WORKER_TOKEN
 # reArtex 侧：本页打开「启用」+ 服务地址（或 通知推送 → 外置记忆库 卡片）`}</pre>
           </div>
           <div className="rounded-md border p-3">
             <p className="font-medium">② agent 测评器（Veto）评分</p>
-            <pre className="bg-muted mt-1 overflow-auto rounded-md px-3 py-2 font-mono text-xs">{`# 任务终态后回执已自动导出（本页可查）；评分在 veto-eval 仓：
-cd veto-eval && python -m veto.eval_core score data/veto/<任务号>/responses.json
+            <pre className="bg-muted mt-1 overflow-auto rounded-md px-3 py-2 font-mono text-xs">{`# 任务终态后回执已自动导出（本页可查）；评分在独立的 veto-eval 仓（测试阶段）：
+python -m veto.eval_core score data/veto/<任务号>/responses.json
 # 基线对比：python -m veto.eval_core compare baseline.json candidate.json`}</pre>
           </div>
           <div className="rounded-md border p-3">
@@ -340,14 +341,10 @@ cd veto-eval && python -m veto.eval_core score data/veto/<任务号>/responses.j
               到位前本页的所有面都是只读——这是有意的安全裁决，不是缺失。
             </p>
           </div>
-          <a
-            className="text-primary inline-flex items-center gap-1 text-xs"
-            href="https://github.com/Autumn-27/artex/tree/main/amber-memory"
-            target="_blank"
-            rel="noreferrer"
-          >
-            <ExternalLinkIcon className="size-3" /> amber-memory 部署手册（仓内 README）
-          </a>
+          <p className="text-muted-foreground text-xs">
+            agent 测评器（veto-eval）与外置记忆库（amber-memory）仍在测试阶段：自 0.18.12 起不再随本仓分发，
+            后续会各自单独建库放到 GitHub。本仓只保留 HTTP 客户端与本页的只读可见面。
+          </p>
         </CardContent>
       </Card>
     </div>

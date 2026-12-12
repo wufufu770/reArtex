@@ -51,7 +51,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// ── trusted_record 原语（Go 侧实现；Python 侧在 veto-eval/veto/trusted_record.py）──
+// ── trusted_record 原语（Go 侧实现；Python 侧在外置测评器仓 veto-eval 的 veto/trusted_record.py）──
 
 const (
 	vetoSignaturePrefix = "hmac-sha256:"

@@ -22,7 +22,7 @@ func TestSelfLockFace(t *testing.T) {
 			t.Fatalf("应返回 ErrProtectedPath 哨兵: %v", err)
 		}
 	}
-	if err := SelfLockCheck([]string{"agent/prompt.go", "evidence/collector.go", "server/golden_suite.go"}); err != nil {
+	if err := SelfLockCheck([]string{"agent/prompt.go", "evidence/collector.go", "server/engine.go"}); err != nil {
 		t.Fatalf("可演化 harness 组件不应拒: %v", err)
 	}
 	// 多路径混合：一条命中即整组拒。

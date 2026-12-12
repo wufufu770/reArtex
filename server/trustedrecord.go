@@ -1,8 +1,8 @@
 package server
 
-// trusted_record 跨语言签名原语（0.15.32）：与 veto-eval/amber-memory 共享的
-// canonical JSON + HMAC-SHA256 签名，对齐 veto-eval/testdata/ 里的 Python 侧
-// 向量（由 veto.trusted_record 生成——canonical 规则钉死：
+// trusted_record 跨语言签名原语（0.15.32）：与外置测评器（veto-eval）/外置记忆库
+// （amber-memory）共享的 canonical JSON + HMAC-SHA256 签名，对齐 Python 侧
+// 向量（由 veto.trusted_record 生成，夹具在本包 testdata/——canonical 规则钉死：
 // ensure_ascii=False + sort_keys + separators=(',',':') + allow_nan=False）。
 //
 // 为什么自写编码器而不是 encoding/json.Marshal：① Go 默认 HTML 转义（<>&→\uXXXX）

@@ -8,11 +8,12 @@ import (
 	"testing"
 )
 
-// trusted_record 跨语言对齐测试（0.15.32）：向量由 Python 侧
-// veto.trusted_record 生成（veto-eval/testdata/），Go 实现必须逐字节复现
-// canonical / digest / signature / verify——任何一个字节差此测试即红。
+// trusted_record 跨语言对齐测试（0.15.32）：向量由外置测评器（veto-eval）的 Python 侧
+// veto.trusted_record 生成；0.18.12 拆解时随本包收进 testdata/（Go 侧自持夹具，
+// 测评器不再随本仓分发）。Go 实现必须逐字节复现 canonical / digest / signature /
+// verify——任何一个字节差此测试即红。
 func TestTrustedRecordCrossLanguageVectors(t *testing.T) {
-	raw, err := os.ReadFile("../veto-eval/testdata/trusted_record_vectors.json")
+	raw, err := os.ReadFile("testdata/trusted_record_vectors.json")
 	if err != nil {
 		t.Fatalf("读向量文件失败: %v", err)
 	}

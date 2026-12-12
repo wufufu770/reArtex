@@ -2,7 +2,7 @@ package server
 
 // Veto exporter（0.15.32，批次 E1）：任务终态导出 reartex_pentest_v1 responses。
 //
-// 契约（veto-eval/veto/eval_core.py REARTEX_PENTEST_PROTOCOL，逐字段核对过）：
+// 契约（外置测评器仓 veto-eval 的 veto/eval_core.py REARTEX_PENTEST_PROTOCOL，逐字段核对过）：
 //	responses.json = [{"id": <task>, "response": {
 //	    confirmed_vuln_classes: [string],   // findings 确认态的 vulnclass 去重
 //	    retest_confirmed_count: int,        // 复测 verdict=reproduced 计数

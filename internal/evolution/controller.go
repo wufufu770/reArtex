@@ -22,7 +22,8 @@ import (
 //     随 CRSI-17、golden/holdout 随 CRSI-18）；老 D-15 面（server/rsi_trigger
 //     .go/rsi_gate.go/rsi_watchdog.go）在编排栈落地前不删（不得删除现有能力）
 //     =差异登记。
-//   - evals/golden|dynamic|holdout|contracts = CRSI-18 承接+差异登记。
+//   - evals/golden|dynamic|holdout|contracts = CRSI-18 承接+差异登记（0.18.12 起
+//     评测资产随外置测评器单独建库，本仓只留合同面）。
 //
 // 本文件是 run 生命周期的确定性转迁表（对齐 db evolution_runs status 七值
 // CHECK，CRSI-05）——编排层只允许走表内转迁。

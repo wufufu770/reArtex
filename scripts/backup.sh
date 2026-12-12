@@ -118,22 +118,14 @@ case "$dump_head" in
 esac
 
 echo "── [2/4] 工作目录 → $OUT/data.tar.gz（排除 logs）"
-# 外置组件的 SQLite 库（amber-memory / veto-eval）同样是数据面，必须一起进
-# 备份集；整目录打包即含 -wal/-shm（否则 WAL 里未落盘的事务会丢）。
-# 目录不存在时逐个跳过，风格同工作目录。
+# 0.18.12 起外置记忆库（amber-memory）与测评器（veto-eval）不再随本仓分发，
+# 它们的 SQLite 数据面由各自仓的运维脚本备份，不进本仓备份集。
 tar_members=()
 if [ -d "$DATA_DIR" ]; then
   tar_members+=(-C "$(dirname "$DATA_DIR")" "$(basename "$DATA_DIR")")
 else
   echo "   （工作目录不存在，跳过：$DATA_DIR）"
 fi
-for comp in amber-memory/data veto-eval/data; do
-  if [ -d "$comp" ]; then
-    tar_members+=(-C . "$comp")
-  else
-    echo "   （组件数据目录不存在，跳过：$comp）"
-  fi
-done
 if [ "${#tar_members[@]}" -gt 0 ]; then
   tar -czf "$OUT/data.tar.gz" --exclude='*/logs' "${tar_members[@]}"
 fi

@@ -38,7 +38,7 @@ func autoRolloutPlan() []AutoRolloutStep {
 			Carrier:  "internal/actionpolicy.ActionGate+db/delete_approvals 台账（AUTO-24/27/31/34：删除唯一人工入口+digest 回放+12 行矩阵）",
 			Rollback: "不回滚——结构安全面，无 flag 可关（ARTEX_DELETE_APPROVAL_REQUIRED 只告警不生效）"},
 		{Order: 2, Name: "启用 single 主 agent，但暂时不启用自动派生，先跑 10 个 Golden Eval",
-			Carrier:  "resolved_topology='single' 创建即落（AUTO-05/36）+agent/topology_router.go（AUTO-20/43）+golden_suite.go I-08 ≥12 题跑分（AUTO-32 三模式×3 矩阵）",
+			Carrier:  "resolved_topology='single' 创建即落（AUTO-05/36）+agent/topology_router.go（AUTO-20/43）；黄金集跑分（I-08/AUTO-32）自 0.18.12 起随外置测评器仓，不在本仓承载",
 			Rollback: "ARTEX_AUTO_TOPOLOGY_ENABLED=false（三门派生禁用，全部落 single——12.2 旋钮）"},
 		{Order: 3, Name: "开启 difficulty/depth AUTO",
 			Carrier:  "server/task_intake.go ⑤ 判定链（AUTO-03 六步+AUTO-08/09 分类器+规则回退）+tasks 九列（AUTO-05）",

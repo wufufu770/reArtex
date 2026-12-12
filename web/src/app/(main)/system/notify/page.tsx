@@ -520,7 +520,7 @@ export default function NotifyPage() {
             />
             <p className="text-muted-foreground text-xs">
               角色令牌（AMBER_WORKER_TOKEN / AMBER_OWNER_TOKEN）是服务环境变量面
-              {settings?.amber_token_set ? "——已配置" : "——未配置（匿名只写隔离区）"}； amber-memory/ 目录含部署手册。
+              {settings?.amber_token_set ? "——已配置" : "——未配置（匿名只写隔离区）"}；外置记忆库仍在测试阶段，后续单独建库。
             </p>
           </div>
           <div className="sm:col-span-2 flex items-center gap-3">

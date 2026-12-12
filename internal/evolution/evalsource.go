@@ -8,11 +8,12 @@ import (
 
 // evalsource（卡 CRSI-18：6.3 I-08 保留黄金基线，新增动态回归和隐藏 Holdout）。
 //
-// 卡面对账（现状盘点）：evals/golden/ 在册 14 个冻结 golden 任务文件（server/
-// golden_suite.go 726 行旧 I-08 面 LoadGoldenSuite 只读装载）——「旧 12–15 个
-// golden tasks 不废弃，它们是固定锚点，不再代表全部能力」=本卡保留零删改。
-// evals/dynamic|holdout|model_transfer|contracts 四子目录=本卡落合同面
-// （internal/evolution/evalsource.go）+目录声明（evals/README.md）；各目录实际
+// 卡面对账（现状盘点）：冻结黄金集（13 份定义文件）与 evals/ 资产目录自 0.18.12 起随外置
+// 测评器（veto-eval）单独建库，不再随本仓分发——server/golden_suite.go 的只读装载
+// 面与 evals/README.md 的目录声明一并移出。「旧 12–15 个 golden tasks 不废弃，它们
+// 是固定锚点，不再代表全部能力」的语义不变，由测评器仓承接。
+// evals/dynamic|holdout|model_transfer|contracts 四类=本卡落合同面
+// （internal/evolution/evalsource.go，纯类型与门禁、零目录 IO）；各类实际
 // 评测内容与执行编排随 CRSI-29/30 宿主卡（差异登记）。holdout 层语义
 // （HiddenFromProposer=不允许进入 proposer prompt）已在 CRSI-11 evalmatrix.go
 // 冻结，本卡补访问控制与泄漏检查面。
