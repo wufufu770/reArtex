@@ -1,8 +1,40 @@
-**reArtex** —— 自 v0.15.95 以来的累积发布（0.15.96 → 0.17.3）：任务执行地基（Supervisor 租约/意图生命周期/异常中心）、发现质量门与自动验证、报告导出、LLM 用量治理、单循环守卫、知识引擎与 Veto 评估、Owner 上下文、工具与集成、通知/审批/MITM，以及连接池挂死根因修复。
+**reArtex** —— 自 v0.15.95 以来的累积发布（0.15.96 → 0.18.16）：任务执行地基（Supervisor 租约/意图生命周期/异常中心）、发现质量门与自动验证、报告导出、LLM 用量治理、单循环守卫、知识引擎与 Veto 评估、Owner 上下文、工具与集成、通知/审批/MITM，以及连接池挂死根因修复。
 
 > 维护纪律：本文件描述「下一个 tag」要发布的内容（自 v0.15.95 起的全跨度累积）。
 > 标题**不钉版本号**——release 页的 tag 自带版本显示，钉版本就是旧描述
 > 陈旧那次的根源。每次发版有新内容时同步更新本文件。
+
+## 本轮变更（0.17.4 → 0.18.16）
+
+### 安全边界修复
+
+- A2 peaksearch 改 fail-closed + 受治理客户端，修 nil 解引用与截断读（0.18.2）。
+- A3 device shell 白名单改整串元字符拒绝（0.18.3）。
+- A1 pathguard 路径候选跟随 cd/pushd 目标与 shell 变量，`cd /app && cat jwt.key` 不再放行（0.18.4，Tier-0）。
+- A6 intercept 规则读库失败改 fail-closed，DB 一抖不再整套规则静默失效（0.18.5，Tier-0）。
+- A8 越权写回拒绝的审计失败上抛（0.18.6）。
+- A12 decode 内置请求体上限 + http.Server 读超时（0.18.7）。
+
+### 运行时正确性
+
+- B1 租约心跳只对「租约不在手上」停手，瞬时错误不再误杀在飞意图（0.18.8）。
+- B2 状态结算 CAS 加 claimed_by 归属校验，意图易主后旧 Worker 不再改写新主人的意图（0.18.9）。
+
+### 部署与仓库治理
+
+- B12 compose 镜像 tag 不再默认 latest；verify-secret-env.sh 改三态，读不到 environ 不再打 OK（0.18.10）。
+- C1 仓库瘦身：删截图、specs 与过时文档，跟踪文件 2188 → 2153（0.18.11）。
+- C2 agent 测评器与外置记忆库拆出本仓，黄金集 Go 面与 CI 发布门一并移除，跟踪文件 2153 → 2082（0.18.12）。
+- C3 README 按当前版本重写：9 张文本结构图、完整目录结构、外置组件边界（0.18.13）。
+- C5 发布冒烟的环境块洁净性门改用 `docker exec --privileged`（0.18.14）。
+- C6 Tier-0 例外登记补录，作者显式确认后公开（0.18.15）。
+- C7 本发布说明更新（0.18.16）。
+
+### 验证口径（本轮）
+
+- 全量回归 `go test ./db/ ./server/ -count=1 -timeout 30m` 实跑通过（db 264.9s / server 651.0s）；`go test ./internal/...` 全绿；`go build ./...` 与 `go vet ./server/ ./internal/... ./cmd/...` 干净；web `tsc --noEmit` exit 0。
+- 版本门 `scripts/verify-readme-version.sh` exit 0；`scripts/rsi_guard.py --staged --enforce --tier 2` 逐卡通过；敏感信息闸 `scan-sensitive.sh push` 干净。
+- 发布冒烟门按 release.yml 同形态本地实跑：普通 exec exit 2（UNVERIFIED，不打 OK）/ `--privileged` exec exit 0（实读 2 个进程，无带值平台秘密）。
 
 ## 任务执行地基（D 阶段）
 
@@ -26,7 +58,7 @@
 
 ## 知识引擎与 Veto 评估（I 阶段）
 
-- 知识引擎/Playbook/skills-kb/Peak Search（I-01..I-04）；Amber 记忆观察态接线（I-05）；Veto 评估客户端全 fail-closed + `veto_runs` 台账 + 跨语言 HMAC 签名向量钉死（I-06）；sidequestion 对齐（I-07）；黄金基线 13 题冻结定义 + 套件指纹 + pass^3 跑分器 + 发布门（CI 侧 `cmd/veto-gate` 验签 + 台账门双读面，fail-closed）（I-08）。
+- 知识引擎/Playbook/skills-kb/Peak Search（I-01..I-04）；Amber 记忆观察态接线（I-05）；Veto 评估客户端全 fail-closed + `veto_runs` 台账 + 跨语言 HMAC 签名向量钉死（I-06）；sidequestion 对齐（I-07）；I-08 黄金基线与发布门自 0.18.12 起随外置测评器（veto-eval）移出本仓，本仓只保留 Veto HTTP 客户端、`veto_runs` 台账与 trusted_record 签名原语。
 
 ## Owner 上下文与项目追踪（J 阶段）
 
@@ -56,6 +88,7 @@
 ## 兼容与升级
 
 - 数据库迁移全自动（各阶段幂等 `schema_*.sql` + Ensure*Schema），无手工步骤。
-- 黄金集发布门（release.yml golden-gate）自 0.15.218 起 fail-closed：`ARTEX_GOLDEN_RECORD` / `ARTEX_VETO_TRUST_KEY` 两个 secrets 需操作侧完成一次当月黄金跑分后配置（record 与定义集指纹绑定，改题即失效；仅当月有效）。
+- 黄金集发布门（release.yml golden-gate）与 `cmd/veto-gate` 自 0.18.12 起随外置测评器移出本仓；测评器独立建库后该门回到测评器仓的发布链。
+- agent 测评器（veto-eval）与外置记忆库（amber-memory）仍在测试阶段，自 0.18.12 起不再随本仓分发，后续各自单独建库放到 GitHub；未部署时 Amber 默认关闭、相关接口返回 409，任务终态的 reartex_pentest_v1 导出照常落 data/veto/。
 - 沿承既有安全口径：CVE/OSV/Monitor/PoC/知识各面只落情报表，绝不直接形成 finding、绝不自动建任务/扩 scope；外部凭据只存环境变量或引用（auth_ref），永不入库、不落日志；未归属出网默认拒绝、SoD 装配缺失翻默认拒绝等硬化语义不变。
 - K-10 设备测试命令串为标准公开语法最小实现，未经真机标定（无真机环境，fail-closed 闸门先行）；K-11 wxapkg 按公开文档口径，真实微信版本兼容广测待真实样本。
