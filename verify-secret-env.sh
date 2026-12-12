@@ -18,6 +18,10 @@
 # SYS_PTRACE、seccomp、跨 UID 都会让它失败），`[ -r ]` 只看权限位 —— 实测本机
 # `[ -r ]` 为真而 open 报 Permission denied ⇒ 读不到时循环体整个被跳过、leak 恒 0，
 # 脚本照样打印 OK（假绿）。现在改为真正尝试打开：打不开就记 UNVERIFIED 并以 2 退出。
+#
+# 0.18.14 起：读【应用进程自身】的 environ 需要 CAP_SYS_PTRACE —— 普通
+# `docker exec` 读不到（实测 exit 2），门必须用 `docker exec --privileged`
+# 调用才能真正实读；否则按设计记 UNVERIFIED（fail-closed，不打 OK）。
 set -u
 
 # 平台自身的凭据键。空值不算泄露（键在但没值，读走也没有秘密）。

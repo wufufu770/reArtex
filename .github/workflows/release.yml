@@ -240,5 +240,11 @@ jobs:
           # 本就不含它），实测仍然读得到 —— 这条残留要靠「工具进程与 artex
           # 不同 UID」才能闭合，属 per-task 隔离那一档。脚本留在镜像里供
           # 运维自查，不作为发布门。
-          docker exec "$cid" /usr/local/bin/verify-secret-env.sh 1
+          # 0.18.14：这道门必须带 --privileged 跑。应用进程（artex）自身的
+          # /proc/<pid>/environ 对同 UID 的 root 普通 exec 也读不到（内核
+          # ptrace_may_access 拒绝，普通 docker exec 不带 CAP_SYS_PTRACE），
+          # 脚本按设计记 UNVERIFIED 并以 2 退出 —— 门会恒红而不是假绿。
+          # 本地实跑：普通 exec exit 2、--privileged exec exit 0（实读 2 个进程）。
+          # --privileged 只影响这一次 exec 进程，不改变容器自身的能力集。
+          docker exec --privileged "$cid" /usr/local/bin/verify-secret-env.sh 1
           docker rm -f "$cid"
