@@ -2609,6 +2609,40 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 	return e.runIntent(ctx, t, name, worker, intent, "", "")
 }
 
+// leaseHeartbeat 是意图租约心跳循环（B1，0.18.8）。
+//
+// 只有「租约不在手上」（db.ErrLeaseNotHeld：已过期 / 已易主 / 意图不再是
+// running）才立即停手：onLost 取消 workCtx，本轮执行就此收束。瞬时 DB 错误
+// （连接抖动、锁等待、statement timeout……）只记日志并继续——契约见
+// db/intent_lease.go：一次续租失败不影响运行，TTL 内没有心跳才过期；真正易主
+// 由后续心跳的 ErrLeaseNotHeld 与结算面带归属的 CAS（B2）兜底。
+//
+// 把任意续租错误都当「失去租约」，会把一次网络抖动放大成在飞意图被误杀：
+// 意图仍在自己手上、租约还有余量，却因为一次 Exec 失败被 cancel，且结算面
+// 随后照常把它落成终态——那不是防双写，是制造丢活。
+func leaseHeartbeat(ctx context.Context, stop <-chan struct{}, interval time.Duration, renew func() error, onLost, onTransient func(error)) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			err := renew()
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, db.ErrLeaseNotHeld) {
+				onLost(err)
+				return
+			}
+			onTransient(err)
+		}
+	}
+}
+
 // runIntent executes and fully settles one already-claimed (state=running) intent.
 // Both the pool worker loop (via runWorkerStep) and the human-message handler (via
 // runDetachedIntent, a dedicated goroutine outside the worker pool) call it, so the
@@ -2638,34 +2672,26 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWorkForTask(intent.ID, t, workCancel)
 	// D-05（0.15.128）：租约心跳——执行期间每 IntentLeaseHeartbeat 续一次租。
-	// 续租失败（租约已过期易主）= 本 work 对意图已无所有权 ⇒ 立即停手：cancel
-	// workCtx 收束本轮执行，后续写回会被状态机 CAS 拒绝（state 已不是 running）
-	// ——双写保护由状态机兜底，心跳只负责「尽早发现」。存量无租约行（NULL）
-	// 心跳照常放行（兼容口径见 db/intent_lease.go）。
+	// 只有「租约不在手上」（db.ErrLeaseNotHeld：已过期 / 已易主 / 不再 running）
+	// 才立即停手：cancel workCtx 收束本轮执行，后续写回会被状态机 CAS 拒绝
+	// （state 已不是 running，或归属已变更，见 B2）——双写保护由状态机兜底，
+	// 心跳只负责「尽早发现」。瞬时 DB 错误只记日志、下个心跳重试（B1，0.18.8）。
+	// 存量无租约行（NULL）心跳照常放行（兼容口径见 db/intent_lease.go）。
 	hbStop := make(chan struct{})
 	// 心跳盯住的是【打标前】的 ctx 快照：workCtx 变量随后会被 WithTaskContext
 	// 重赋值（下方），goroutine 闭包读变量会与该赋值构成数据竞态（-race 实证，
 	// 0.15.128 引入、0.15.132 修复）——取消传播不受影响（包装 ctx 的 cancel
 	// 会传递到基 ctx 的 Done）。
 	hbCtx := workCtx
-	go func() {
-		tick := time.NewTicker(db.IntentLeaseHeartbeat)
-		defer tick.Stop()
-		for {
-			select {
-			case <-hbStop:
-				return
-			case <-hbCtx.Done():
-				return
-			case <-tick.C:
-				if err := t.Store.RenewLease(intent.ID, name, db.IntentLeaseTTL); err != nil {
-					log.Printf("[lease] task %s 意图 #%d 续租失败（%v）——停手防双写", t.ID, intent.ID, err)
-					workCancel(errors.New("lease lost: " + err.Error()))
-					return
-				}
-			}
-		}
-	}()
+	go leaseHeartbeat(hbCtx, hbStop, db.IntentLeaseHeartbeat,
+		func() error { return t.Store.RenewLease(intent.ID, name, db.IntentLeaseTTL) },
+		func(err error) {
+			log.Printf("[lease] task %s 意图 #%d 租约已不在手上（%v）——停手防双写", t.ID, intent.ID, err)
+			workCancel(errors.New("lease lost: " + err.Error()))
+		},
+		func(err error) {
+			log.Printf("[lease] task %s 意图 #%d 续租暂时失败（%v）——下个心跳重试（TTL 内无心跳才过期）", t.ID, intent.ID, err)
+		})
 	defer close(hbStop)
 	// 补投上次没交付完的纠偏：它们在库里（崩溃/收场都没丢），这次执行接着给。
 	e.replayPendingSteers(t, intent.ID)
