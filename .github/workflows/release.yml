@@ -91,7 +91,7 @@ jobs:
 
   # ③ 汇总所有 zip → 创建 GitHub Release
   release:
-    needs: [binaries, golden-gate]
+    needs: [binaries]
     runs-on: ubuntu-latest
     steps:
       # body_path 指向仓库里的 RELEASE_NOTES.md —— 本 job 此前没有 checkout，
