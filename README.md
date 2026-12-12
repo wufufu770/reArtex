@@ -2,11 +2,13 @@
 
 **一个以安全边界为核心的 AI 辅助渗透测试与攻击面验证平台。**
 
-reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单体后端、内嵌 Next.js 静态前端和 PostgreSQL，Agent 能力由 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、业务逻辑验证、流量留证和可审计的操作控制构建完整工作流。
+reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单体后端、内嵌 Next.js 静态前端和 PostgreSQL，
+Agent 能力由随仓库维护的 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、
+业务逻辑验证、流量留证和可审计的操作控制构建完整工作流，并在 Agent 与底层工具之间建立独立的执行控制面。
 
-> **当前版本：`v0.18.12`**  
+> **当前版本：`v0.18.13`**  
 > 当前版本号以仓库根目录 `VERSION` 文件及 GitHub Release 为准。  
-> **项目仍在快速演进中。** README 中的“当前能力”对应仓库已发布实现；“后续演进方向”是架构路线，不代表已经合并到当前版本。
+> **项目仍在快速演进中。** README 中的「当前能力」对应仓库已发布实现；「后续演进方向」是架构路线，不代表已经合并到当前版本。
 
 <p align="center">
   <a href="https://github.com/wufufu770/reArtex/releases">Releases</a> ·
@@ -15,7 +17,6 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
   <a href="https://github.com/wufufu770/reArtex/issues">Issues</a>
 </p>
 
-
 ---
 
 ## 目录
@@ -23,6 +24,14 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
 - [项目定位](#项目定位)
 - [当前能力](#当前能力)
 - [系统架构](#系统架构)
+  - [总体架构](#总体架构)
+  - [任务与意图生命周期](#任务与意图生命周期)
+  - [工具调用安全闸](#工具调用安全闸)
+  - [数据模型：探索图、资产图与锚点](#数据模型探索图资产图与锚点)
+  - [部署拓扑](#部署拓扑)
+  - [数据面与备份](#数据面与备份)
+  - [发布与验证流水线](#发布与验证流水线)
+- [agent 测评器与外置记忆库（测试阶段）](#agent-测评器与外置记忆库测试阶段)
 - [技术栈](#技术栈)
 - [快速开始](#快速开始)
   - [Docker Compose 部署（推荐）](#docker-compose-部署推荐)
@@ -32,6 +41,7 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
 - [配置说明](#配置说明)
 - [运行与维护](#运行与维护)
 - [目录结构](#目录结构)
+- [近期加固](#近期加固)
 - [后续演进方向](#后续演进方向)
 - [安全使用边界](#安全使用边界)
 - [贡献与反馈](#贡献与反馈)
@@ -53,24 +63,22 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 
 ## 当前能力
 
-以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.12` 发布说明。
+以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.13` 发布说明。
 
 ### 1. 任务编排与 Agent 执行
 
 - **Main Agent**：面向用户的任务对话与编排入口，可读取任务态势、调用任务工具，并对运行中的 Worker 进行 `steer` 纠偏。
 - **Planner**：结合目标、探索图和当前任务上下文拆解目标、生成或调整执行意图。
-- **Worker**：领取意图并调用工具执行，将新资产、事实、发现和执行记录写回任务状态。
+- **Worker**：领取意图并调用工具执行，将新资产、事实、发现和执行记录写回任务状态。意图由租约保护：认领写 `claimed_by` 并按心跳续租，结算走带归属校验的 CAS。
 - **任务控制**：支持任务暂停、恢复、取消和并发准入；运行中的 Worker 支持单项控制，任务并发上限可配置，排队任务按 FIFO 准入。
 - **任务继承**：新任务可以关联多个来源任务，并只读继承直接来源任务的目标、事实、漏洞、已完成意图、资产范围和上下文；新任务仍保持独立的执行队列、工作目录和对话历史。
 - **LLM 用量记录**：按任务、会话、模型和配置统计输入、输出及缓存 Token，并记录运行轮次、耗时、终止原因等执行信息。
 
-> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.12` 已交付能力。
+> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.13` 已交付能力。
 
 ### 2. 双图数据模型：探索图与资产图
 
-reArtex 用两类图表达不同层次的信息：
-
-- **探索图（Exploration Graph）**：记录单个任务的目标、意图、执行推进、事实、发现及其关系，回答“这个任务做过什么、为什么继续这样做”。
+- **探索图（Exploration Graph）**：记录单个任务的目标、意图、执行推进、事实、发现及其关系，回答「这个任务做过什么、为什么继续这样做」。
 - **资产图（Asset Graph）**：跨任务维护共享资产及其关系，支持企业、根域名、子域名、IP、服务和接口等资产的组织与查询。
 - **锚点关联**：将任务探索过程与资产实体关联起来，可以从任务探索方向追踪涉及的资产，也可以从资产反查相关任务和执行记录。
 - **企业与任务范围**：支持企业资产范围、任务测试资产和来源任务上下文；域名、URL、IP、CIDR、ICP 及企业关键词可按规则识别和使用。
@@ -80,8 +88,7 @@ reArtex 用两类图表达不同层次的信息：
 
 - 集中查看跨任务发现，支持按任务或资产组织与筛选。
 - 发现记录可关联资产、执行轨迹、请求响应和证据。
-- 支持编辑发现名称、类别、严重程度和处置状态。
-- 支持从发现创建深入验证意图。
+- 支持编辑发现名称、类别、严重程度和处置状态，并支持从发现创建深入验证意图。
 - 提供独立复测会话，复测结论区分**仍可复现、已修复、无法确认**，并保留历次结论与证据。
 - 复测结果可以同步更新漏洞处置状态，避免只保留一次性的判断。
 
@@ -97,12 +104,9 @@ reArtex 用两类图表达不同层次的信息：
 
 ### 5. 业务建模与行为差异发现
 
-业务建模能力维护两层模型：
+业务建模能力维护两层模型：**Design**（系统或业务「声称应该如何工作」的设计层描述）与 **Behavior**（测试过程中观察到的实际行为）。
 
-- **Design**：系统或业务“声称应该如何工作”的设计层描述。
-- **Behavior**：测试过程中观察到的实际行为。
-
-当设计声明与实际行为之间存在可验证差异时，系统可以将差异转化为发现，形成“业务建模 → 行为验证 → 差异 → 发现”的闭环。建模可由发现或任务创建等事件触发。
+当设计声明与实际行为之间存在可验证差异时，系统可以将差异转化为发现，形成「业务建模 → 行为验证 → 差异 → 发现」的闭环。建模可由发现或任务创建等事件触发。
 
 ### 6. 安全控制、范围约束与审计
 
@@ -110,11 +114,11 @@ reArtex 将工具执行控制放在 Agent 与底层工具之间，而不是只�
 
 - **范围约束**：任务可维护 allow/deny 操作约束，并将约束注入 Planner 与 Worker 的执行上下文。
 - **SoD 审查链**：对工具意图和复合命令进行规整与审查；复合命令会按子动作检查，不能因为整体字符串通过就跳过内部动作判定。
-- **命令拦截**：支持字符串/正则规则，并可在规则未命中时使用模型进行 `ALLOW` / `ASK` / `DENY` 语义判定；模型判定失败和审批超时按配置处理。
+- **命令拦截**：支持字符串/正则规则，并可在规则未命中时使用模型进行 `ALLOW` / `ASK` / `DENY` 语义判定；规则读库失败按 fail-closed 阻断，模型判定失败和审批超时按配置处理。
 - **审批与复核**：保留审批门、复核过期控制和结构化审计结果；拒绝原因包含被拒绝的目标或操作信息。
 - **路径与本地操作边界**：对工作目录写入、路径访问和本地操作进行区分，兼顾任务工作区操作与范围外访问控制。
 - **数据库最小权限**：Docker 部署通过 `scripts/db-role-bootstrap.sh` 创建受限运行角色。运行期角色没有创建表、删除表或修改数据库结构的权限；启动迁移使用单独的管理连接。
-- **凭据保护**：Docker Compose 使用 secret 文件传递数据库连接信息，避免将数据库口令直接暴露在容器环境变量配置面。
+- **凭据保护**：Docker Compose 使用 secret 文件传递数据库连接信息与 LLM 凭据，避免把口令直接暴露在容器环境变量配置面；应用启动自检会检查进程环境块中是否残留平台秘密。
 - **交付安全检查**：发布流程包含测试门、二进制版本校验、容器环境块检查、ptrace 能力检查和构建来源证明。
 
 这些控制降低了误操作和权限越界风险，但不等同于对任意不可信工具、同 UID 子进程或宿主机的完整沙箱隔离。生产或高风险环境仍应采用独立主机/容器、网络策略和最小权限部署。
@@ -123,9 +127,8 @@ reArtex 将工具执行控制放在 Agent 与底层工具之间，而不是只�
 
 - 提供独立 HTTP 流量录制代理，默认监听 `8788`。
 - 将请求与响应作为完整 exchange 保存；大正文可进入按内容 hash 去重的 blob 存储。
-- 支持流量全文检索，包括正文子串与中文检索。
+- 支持流量全文检索，包括正文子串与中文检索；大正文支持流式下载，历史数据保持兼容读取。
 - 工具执行、流量和发现之间保留关联，便于复核 Agent 的实际操作与结论。
-- 大正文支持流式下载；历史数据保持兼容读取。
 
 ### 8. LLM、模型兼容与故障切换
 
@@ -140,13 +143,14 @@ reArtex 将工具执行控制放在 Agent 与底层工具之间，而不是只�
 
 - 支持本地 Skills 目录和技能管理。
 - 支持远程 MCP 的 Streamable HTTP（`http`）和旧版 SSE（`sse`）连接模式。
+- 镜像内置 `reartex-cve-mcp` sidecar 的只读客户端，提供 CVE 情报查询能力。
 - Docker 镜像预装 Playwright MCP / CLI 与 Chromium，减少首次使用浏览器工具时的运行时下载步骤。
 - 镜像当前对公开 Skills 做构建期白名单校验，避免本地私有技能被意外打包进公开镜像。
 
 ### 10. 报告、备份与交付设施
 
 - 提供任务、发现、执行过程和流量等数据的管理界面。
-- `backup.sh` 支持导出 PostgreSQL、工作目录和审计链头等备份内容。
+- `scripts/backup.sh` 支持导出 PostgreSQL、工作目录和审计链头等备份内容。
 - CI 包含 Go 编译、vet、测试与前端检查；端到端冒烟覆盖主要路由。
 - Release 支持 Linux、macOS、Windows 多平台二进制打包，并提供 `SHA256SUMS`、SBOM 和构建来源证明。
 - Docker 镜像发布到 GitHub Container Registry，并执行发布后启动冒烟检查。
@@ -155,67 +159,258 @@ reArtex 将工具执行控制放在 Agent 与底层工具之间，而不是只�
 
 ## 系统架构
 
+本节用文本结构图（Mermaid）描述系统分层、生命周期、控制面、数据模型、部署拓扑与交付链路，不使用图片文件。
+
+### 总体架构
+
 ```mermaid
 flowchart TB
-    U["浏览器 / 操作人员"] --> UI["Next.js 静态前端"]
-    UI -->|"HTTP / SSE"| API["Go 单体服务"]
+    U["操作人员 / 浏览器"] --> UI["Next.js 静态前端（内嵌于 Go 二进制）"]
+    UI -->|"HTTP + SSE"| API["server/：HTTP API · 鉴权 · 任务与会话生命周期"]
 
-    API --> MGR["任务与会话管理"]
-    MGR --> MAIN["Main Agent"]
-    MGR --> PLAN["Planner"]
-    PLAN --> Q["任务意图 / 执行队列"]
-    Q --> WORKER["Worker 会话"]
+    subgraph RUNTIME["任务运行时"]
+        MAIN["Main Agent：对话 · 编排 · steer 纠偏"]
+        PLAN["Planner：拆解目标 → 生成意图"]
+        QUEUE["意图队列与租约（open → running → 终态）"]
+        WORKER["Worker：认领意图 → 调用工具 → 写回"]
+        MAIN --> PLAN --> QUEUE --> WORKER
+    end
 
-    MAIN --> TOOLS["Agent 工具层"]
-    WORKER --> TOOLS
-    TOOLS --> GUARD["范围约束 / SoD / 拦截审批"]
-    GUARD --> EXT["系统工具 / Skills / MCP / 浏览器"]
+    API --> RUNTIME
 
-    MAIN --> GRAPH["探索图与资产图"]
-    PLAN --> GRAPH
-    WORKER --> GRAPH
+    subgraph GATE["执行控制面（位于 Agent 与工具之间）"]
+        SCOPE["范围约束 allow / deny"]
+        SOD["SoD 审查链（复合命令逐子动作）"]
+        INTERCEPT["intercept：规则 + 模型判定"]
+        PATH["pathguard / netguard：路径与出网边界"]
+        APPROVAL["审批门 · 复核过期 · 删除确认"]
+        SCOPE --> SOD --> INTERCEPT --> PATH --> APPROVAL
+    end
 
-    API --> LLM["LLM Profile / 配置链 / LLM Pool"]
-    API --> TRAFFIC["流量录制代理与证据"]
-    API --> EDGE["偏锋探索 / 方法论注册表"]
-    API --> BIZ["业务建模与差异发现"]
+    RUNTIME --> GATE
+    GATE --> TOOLS["工具层：系统命令 · Skills · MCP · 浏览器（Playwright）"]
+
+    RUNTIME --> GRAPH["探索图 / 资产图 / 锚点"]
+    RUNTIME --> FIND["发现 · 复测 · 证据"]
+    API --> LLM["LLM Profile · 配置链 · Pool · 用量账本"]
+    API --> TRAFFIC["流量录制代理（8788）与检索"]
+    API --> EDGE["偏锋探索与方法论注册表"]
+    API --> BIZ["业务建模：Design / Behavior 差异"]
 
     GRAPH --> PG[("PostgreSQL")]
-    TRAFFIC --> DATA[("data/：SQLite / Blob / 本地状态")]
+    FIND --> PG
+    LLM --> PG
+    TRAFFIC --> DATA[("data/：SQLite · Blob · 工作目录")]
+    GATE --> AUDIT["审计链（HMAC 链头）"]
+    AUDIT --> PG
 ```
 
-### 关键组件
+#### 关键组件
 
-| 组件                      | 主要职责                                    |
-| ------------------------- | ------------------------------------------- |
-| `web/`                    | Next.js 前端，静态导出后由 Go 服务内嵌      |
-| `server/`                 | HTTP API、SSE、鉴权、任务与服务生命周期管理 |
-| `agent/`                  | Agent 角色、提示词、执行逻辑与工具定义      |
-| `db/`                     | PostgreSQL schema、数据访问与权限脚本       |
-| `guard/`、`intercept/`    | 工具执行控制、审查与审批                    |
-| `netguard/`、`pathguard/` | 网络范围与路径访问控制                      |
-| `traffic/`、`evidence/`   | HTTP 流量、证据记录与查询                   |
-| `enrich/`                 | DNS、HTTP 等异步资产补全                    |
-| `llmpool/`、`llmrec/`     | LLM 配置池、故障处理与调用记录              |
-| `mcphttp/`、`skills/`     | MCP 接入与可扩展技能                        |
-| `report/`                 | 报告与结果整理                              |
-| `selfupdate/`             | 应用自更新与回滚流程                        |
+| 组件 | 主要职责 |
+| --- | --- |
+| `web/` | Next.js 前端，静态导出后由 Go 服务内嵌 |
+| `server/` | HTTP API、SSE、鉴权、任务与服务生命周期管理 |
+| `agent/` | Agent 角色、提示词、执行逻辑与工具定义 |
+| `db/` | PostgreSQL schema、数据访问与权限脚本 |
+| `guard/`、`intercept/` | 工具执行控制、审查与审批 |
+| `netguard/`、`pathguard/` | 网络范围与路径访问控制 |
+| `traffic/`、`evidence/` | HTTP 流量、证据记录与查询 |
+| `enrich/` | DNS、HTTP 等异步资产补全 |
+| `llmpool/`、`llmrec/`、`llmregistry/` | LLM 配置池、调用记录与模型元数据 |
+| `mcphttp/`、`skills/`、`cveintel/` | MCP 接入、可扩展技能与 CVE 情报客户端 |
+| `internal/` | 内部共享模块（策略、演进合同、守卫等） |
+| `report/`、`selfupdate/` | 报告整理、应用自更新与回滚 |
+
+### 任务与意图生命周期
+
+意图状态取值与数据库约束一致（`open` / `running` / `paused` / `done` / `blocked` / `exhausted` / `stopped` / `deleted`）。
+
+```mermaid
+stateDiagram-v2
+    [*] --> open: Planner 生成意图
+    open --> running: Worker 认领（写 claimed_by + 租约）
+    running --> paused: 任务暂停 / 人工干预
+    paused --> running: 恢复
+    running --> blocked: 依赖未满足
+    blocked --> open: 解除阻塞
+    running --> done: 结算（带归属 CAS）
+    running --> exhausted: 超时 / 预算耗尽
+    running --> stopped: 取消 · kill · planner 终止
+    open --> deleted: 人工删除
+    done --> [*]
+    exhausted --> [*]
+    stopped --> [*]
+    deleted --> [*]
+```
+
+两条与租约相关的约束（0.18.8 / 0.18.9 起）：
+
+- **心跳只对「租约不在手上」停手**：续租遇到瞬时错误（连接抖动、锁等待）时继续重试，只有明确失去租约才取消在飞意图。
+- **结算校验归属**：状态结算的 CAS 同时比对 `claimed_by`，意图被回收并被他人重新认领后，旧 Worker 的结算会被拒绝，不会改写新主人的意图。
+
+### 工具调用安全闸
+
+```mermaid
+flowchart TD
+    CALL["Agent 发起工具调用"] --> SCOPE{"任务范围约束<br/>allow / deny"}
+    SCOPE -->|"命中 deny"| DENY["拒绝 + 审计留痕"]
+    SCOPE -->|"放行"| SOD{"SoD 审查链<br/>复合命令拆子动作"}
+    SOD -->|"子动作违规"| DENY
+    SOD -->|"通过"| RULE{"intercept 规则<br/>字符串 / 正则"}
+    RULE -->|"命中 DENY"| DENY
+    RULE -->|"命中 ASK"| APPROVE{"人工审批"}
+    RULE -->|"未命中"| MODEL{"模型判定<br/>ALLOW / ASK / DENY"}
+    MODEL -->|"DENY"| DENY
+    MODEL -->|"ASK"| APPROVE
+    MODEL -->|"ALLOW"| PATH{"pathguard / netguard<br/>路径与出网边界"}
+    MODEL -->|"判定失败"| CFG{"按配置处理"}
+    APPROVE -->|"拒绝 / 超时"| DENY
+    APPROVE -->|"批准"| PATH
+    PATH -->|"越界"| DENY
+    PATH -->|"在界内"| EXEC["执行工具"]
+    EXEC --> WRITE["结果写回：事实 / 资产 / 发现 / 流量"]
+    DENY --> AUDIT["审计事件入链"]
+    WRITE --> AUDIT
+```
+
+规则面读库失败时按 fail-closed 处理：整套 DB 规则面不可用时阻断并留痕，而不是静默放行（0.18.5 起）。
+
+### 数据模型：探索图、资产图与锚点
+
+```mermaid
+flowchart LR
+    subgraph TASKDOM["任务域"]
+        T["任务 task"]
+        I["意图 intent"]
+        S["会话 session"]
+        F["事实 fact"]
+        T --> I
+        T --> S
+        I --> F
+    end
+
+    subgraph ASSETDOM["资产域（跨任务共享）"]
+        E["企业"]
+        A["资产：根域 / 子域 / IP / 服务 / 接口"]
+        R["资产关系"]
+        E --> A --> R
+    end
+
+    subgraph FINDDOM["发现域"]
+        FD["发现 finding"]
+        RT["复测记录"]
+        EV["证据 / 流量快照"]
+        FD --> RT
+        FD --> EV
+    end
+
+    ANCHOR["锚点 anchor：任务探索 ↔ 资产实体"]
+    I --> ANCHOR
+    ANCHOR --> A
+    F --> FD
+    FD --> A
+```
+
+### 部署拓扑
+
+```mermaid
+flowchart TB
+    HOST["宿主机"]
+    subgraph COMPOSE["docker compose"]
+        PG[("postgres<br/>命名卷 pgdata")]
+        ARTEX["artex 容器<br/>Go 单二进制 + 内嵌前端<br/>8787 Web/API · 8788 流量代理"]
+        CVE["cve-mcp 容器<br/>reartex-cve-mcp sidecar<br/>命名卷 cvedata"]
+    end
+    HOST --> COMPOSE
+    ARTEX -->|"运行期：受限角色 artex_app"| PG
+    ARTEX -->|"启动迁移：管理连接"| PG
+    ARTEX -->|"Streamable HTTP MCP"| CVE
+    ARTEX --> SECRETS["secrets/（0600 · 只读挂载）<br/>pg_dsn · pg_dsn_admin · jwt.key · LLM key"]
+    ARTEX --> DATA["data/：SQLite · 流量 blob · 工作目录"]
+```
+
+### 数据面与备份
+
+```mermaid
+flowchart TB
+    BK["scripts/backup.sh"] --> DUMP["PostgreSQL 全量转储"]
+    BK --> TAR["data/ 打包（排除 logs）"]
+    BK --> HEAD["审计链头"]
+    DUMP --> OUT["备份集（含平台主密钥文件）"]
+    TAR --> OUT
+    HEAD --> OUT
+    NOTE["三者必须同批恢复：链头与库不一致会破坏审计连续性"] -.-> OUT
+```
+
+### 发布与验证流水线
+
+```mermaid
+flowchart LR
+    TAG["推送 tag v*"] --> CI["ci.yml：go-test · frontend · secret-scan · readme-version · rsi-guard"]
+    CI --> FE["前端静态导出"]
+    FE --> BIN["五平台交叉编译 + zip + SHA256SUMS + SBOM"]
+    BIN --> REL["GitHub Release + 构建来源证明"]
+    BIN --> IMG["GHCR 镜像"]
+    IMG --> SMOKE["发布后冒烟：启动 · 二进制版本 · 环境块洁净 · ptrace 能力"]
+```
+
+---
+
+## agent 测评器与外置记忆库（测试阶段）
+
+**agent 测评器（veto-eval）与外置记忆库（amber-memory）仍在测试阶段，后续会各自单独建库放到 GitHub 上。**
+
+自 `v0.18.12` 起，这两个外置组件不再随本仓分发：冻结黄金定义集（`evals/`）、评测器源码（`veto-eval/`）、
+基线采集脚本（`eval/`）、记忆库源码（`amber-memory/`）以及只服务于冻结黄金集的发布门工具（`cmd/veto-gate`）均已移出。
+
+```mermaid
+flowchart LR
+    subgraph REARTEX["reArtex（本仓）"]
+        EXPORT["任务终态自动导出<br/>reartex_pentest_v1 → data/veto/"]
+        CLIENT["HTTP 客户端<br/>server/amber_client.go · server/veto_client.go"]
+        VISIBLE["只读可见面<br/>/api/self-evolve/*"]
+        LEDGER["veto_runs 台账<br/>trusted_record 跨语言签名原语"]
+        CONTRACT["internal/evolution<br/>合同面（纯类型与门禁）"]
+    end
+
+    subgraph EXT["外置组件（测试阶段 · 后续单独建库）"]
+        VETO["agent 测评器 veto-eval<br/>评分 · 基线对比 · pass^k"]
+        AMBER["外置记忆库 amber-memory<br/>正式记忆 · 隔离区 · 语义检索"]
+    end
+
+    EXPORT --> VETO
+    CLIENT --> VETO
+    CLIENT --> AMBER
+    VISIBLE --> CLIENT
+    VETO --> LEDGER
+    CONTRACT -.->|"合同"| VETO
+```
+
+**本仓保留**（对接外置服务的集成面，不是外置组件本身）：
+
+- `server/amber_client.go`、`server/veto_client.go`：两个外置服务的 HTTP 客户端；
+- `/api/self-evolve/*`：自进化面板的只读可见面（记忆浏览、隔离区、语义检索、导出清单）；
+- `veto_runs` 台账与 `trusted_record` 跨语言签名原语（测试向量随本包 `server/testdata/` 自持）；
+- `internal/evolution`：演进合同面（纯类型与门禁，零目录 IO）。
+
+**未部署外置组件时的行为**：Amber 开关默认关闭，相关接口返回 `409` 并说明原因；任务终态的 `reartex_pentest_v1` 导出照常落到 `data/veto/`，不依赖外置服务。
 
 ---
 
 ## 技术栈
 
-| 层             | 技术                                         |
-| -------------- | -------------------------------------------- |
-| 后端           | Go 1.26+                                     |
-| Agent SDK      | `norma`                                      |
-| 前端           | Next.js、React、TypeScript                   |
-| 主数据库       | PostgreSQL 16                                |
-| 流量与本地状态 | SQLite、Blob 文件                            |
-| 实时通信       | HTTP API、SSE                                |
-| 工具扩展       | Skills、MCP、Playwright                      |
-| 部署           | Docker Compose、单二进制                     |
-| 发布           | GitHub Actions、GHCR、SBOM、Build Provenance |
+| 层 | 技术 |
+| --- | --- |
+| 后端 | Go 1.26+ |
+| Agent SDK | `norma`（随仓库维护于 `third_party/norma/`） |
+| 前端 | Next.js、React、TypeScript |
+| 主数据库 | PostgreSQL |
+| 流量与本地状态 | SQLite、Blob 文件 |
+| 实时通信 | HTTP API、SSE |
+| 工具扩展 | Skills、MCP、Playwright |
+| 部署 | Docker Compose、单二进制 |
+| 发布 | GitHub Actions、GHCR、SBOM、Build Provenance |
 
 ---
 
@@ -239,7 +434,7 @@ cp .env.example .env
 ```dotenv
 # 版本建议跟仓库根目录 VERSION 文件一致（发版时由 CI 的 scripts/verify-readme-version.sh 校验）；
 # 或见 Releases 页最新 tag。建议固定版本，不要用可变的 latest——出问题没法确定跑的是哪一版。
-ARTEX_TAG=v0.18.12
+ARTEX_TAG=v0.18.13
 
 POSTGRES_USER=artex
 POSTGRES_PASSWORD=请替换为强随机密码
@@ -255,7 +450,7 @@ ARTEX_LLM_PROXY=
 ```
 
 自 0.18.10 起 compose **不再给 `ARTEX_TAG` 默认值**：不设或留空会直接报错——registry 上的
-`latest` 与仓库 `VERSION` 可能脱节（此前核实它仍指向 `v0.17.3`），默认它等于静默部署旧二进制。
+`latest` 与仓库 `VERSION` 可能脱节，默认它等于静默部署旧二进制。
 确需跟随最新镜像可显式设 `latest`；正式或长期环境建议固定到明确版本。
 
 #### 1.1 生成容器启动所需的 secret 文件
@@ -332,9 +527,9 @@ http://localhost:8787
 
 默认端口：
 
-| 端口   | 用途              | 默认绑定    |
-| ------ | ----------------- | ----------- |
-| `8787` | Web UI 与 API     | `0.0.0.0`   |
+| 端口 | 用途 | 默认绑定 |
+| --- | --- | --- |
+| `8787` | Web UI 与 API | `0.0.0.0` |
 | `8788` | HTTP 流量录制代理 | `127.0.0.1` |
 
 ### 预编译版本
@@ -377,7 +572,7 @@ start.bat
 
 - Go 1.26 或更高版本
 - Node.js 20 或更高版本与 npm
-- PostgreSQL 16（或兼容版本）
+- PostgreSQL（或兼容版本）
 - `rsync`（使用仓库 `build.sh` 构建前端资源时需要）
 - Linux / macOS 开发环境；Windows 可通过 WSL 等兼容环境构建
 
@@ -434,22 +629,16 @@ CGO_ENABLED=0 go build \
 
 ### 典型工作流
 
-```text
-明确授权范围
-    ↓
-创建任务 / 关联企业资产
-    ↓
-Main Agent 理解需求与任务态势
-    ↓
-Planner 生成执行意图
-    ↓
-Worker 在范围与工具审查约束下执行
-    ↓
-资产、事实、发现、流量与证据写回
-    ↓
-继续规划 / 人工纠偏 / 深入验证
-    ↓
-漏洞复测与结果整理
+```mermaid
+flowchart TD
+    A["明确授权范围"] --> B["创建任务 / 关联企业资产"]
+    B --> C["Main Agent 理解需求与任务态势"]
+    C --> D["Planner 生成执行意图"]
+    D --> E["Worker 在范围与工具审查约束下执行"]
+    E --> F["资产、事实、发现、流量与证据写回"]
+    F --> G["继续规划 / 人工纠偏 / 深入验证"]
+    G --> D
+    G --> H["漏洞复测与结果整理"]
 ```
 
 ---
@@ -475,22 +664,22 @@ LLM 配置既可以由环境变量提供初始值，也可以在 Web UI 的 **LL
 
 ### 常用环境变量
 
-| 变量                 | 用途                                    |
-| -------------------- | --------------------------------------- |
-| `ARTEX_CONFIG`       | 指定配置文件路径                        |
-| `ARTEX_PG_DSN`       | PostgreSQL 连接串，优先于 `config.json` |
-| `ARTEX_SKILL_DIR`    | Skills 根目录                           |
-| `ANTHROPIC_API_KEY`  | Anthropic API Key（明文环境变量；容器部署请改用下一行） |
-| `OPENAI_API_KEY`     | OpenAI API Key（同上）                  |
+| 变量 | 用途 |
+| --- | --- |
+| `ARTEX_CONFIG` | 指定配置文件路径 |
+| `ARTEX_PG_DSN` | PostgreSQL 连接串，优先于 `config.json` |
+| `ARTEX_SKILL_DIR` | Skills 根目录 |
+| `ANTHROPIC_API_KEY` | Anthropic API Key（明文环境变量；容器部署请改用下一行） |
+| `OPENAI_API_KEY` | OpenAI API Key（同上） |
 | `ANTHROPIC_API_KEY_FILE` | Anthropic API Key 文件路径，优先于环境变量；读入即尝试抹除磁盘副本 |
-| `OPENAI_API_KEY_FILE`    | OpenAI API Key 文件路径，同上           |
+| `OPENAI_API_KEY_FILE` | OpenAI API Key 文件路径，同上 |
 | `ARTEX_REQUIRE_ENV_SCRUB` | 设为 `1` 时，进程环境块里仍有非空平台秘密则拒绝启动（基础 compose 默认开启） |
-| `ARTEX_KEY_DIR`      | JWT 签名密钥所在目录（默认与可执行文件同级；容器内即镜像层，不持久） |
-| `ARTEX_MASTER_KEY_FILE` | 平台主密钥文件路径（库内敏感列加密 + 审计链 HMAC 派生）；必须在数据目录之外，且与备份成对（`scripts/backup.sh` 会一并纳入） |
-| `ARTEX_LLM_PROVIDER` | 默认 LLM Provider                       |
-| `ARTEX_LLM_MODEL`    | 默认模型名称                            |
-| `ARTEX_LLM_BASE_URL` | 自定义 LLM API Base URL                 |
-| `ARTEX_LLM_PROXY`    | LLM 出站代理                            |
+| `ARTEX_KEY_DIR` | JWT 签名密钥所在目录（默认与可执行文件同级；容器内即镜像层，不持久） |
+| `ARTEX_MASTER_KEY_FILE` | 平台主密钥文件路径（库内敏感列加密 + 审计链 HMAC 派生）；必须在数据目录之外，且与备份成对 |
+| `ARTEX_LLM_PROVIDER` | 默认 LLM Provider |
+| `ARTEX_LLM_MODEL` | 默认模型名称 |
+| `ARTEX_LLM_BASE_URL` | 自定义 LLM API Base URL |
+| `ARTEX_LLM_PROXY` | LLM 出站代理 |
 
 Docker Compose 还使用 `POSTGRES_USER`、`POSTGRES_PASSWORD`、`POSTGRES_DB` 和 `ARTEX_TAG` 等部署变量，完整默认值见 `.env.example`。
 
@@ -535,11 +724,12 @@ ARTEX_PG_CONTAINER="$(docker compose ps -q postgres)" \
 Docker Compose 默认持久化：
 
 - PostgreSQL 命名卷：`pgdata`
+- CVE 情报 sidecar 命名卷：`cvedata`
 - 项目本地数据目录：`./data`
 - Skills 目录：`./skills`
 - 数据库 secret：`./secrets/`
 
-不要只备份 PostgreSQL 而忽略 `data/`。本地 SQLite、流量 blob、JWT 密钥和工作目录等数据也可能影响实例恢复。仓库提供 `backup.sh`，建议结合实际部署配置定期备份，并将备份保存到独立介质。
+不要只备份 PostgreSQL 而忽略 `data/`。本地 SQLite、流量 blob、JWT 密钥和工作目录等数据也可能影响实例恢复。仓库提供 `scripts/backup.sh`，建议结合实际部署配置定期备份，并将备份保存到独立介质。
 
 ### 反向代理与 SSE
 
@@ -589,28 +779,45 @@ SSE 被代理缓冲时，浏览器可能能够建立连接，却无法实时收�
 ```text
 reArtex/
 ├── agent/                 # Agent 角色、提示词、工具与执行逻辑
+├── annotate/              # 红框标注解析（行号区间 / 子串 / JSON 路径）
+├── attachment/            # 附件自动转图流水线
 ├── cmd/artex/             # Go 程序入口
 ├── config/                # 配置相关代码
+├── cveintel/              # reartex-cve-mcp sidecar 的只读客户端
 ├── db/                    # PostgreSQL schema 与权限 SQL
+├── device/                # 设备桥接驱动（命令白名单与参数校验）
 ├── docs/                  # 项目文档
+├── email-intake/          # 邮件接入组件（独立 Python 服务）
 ├── enrich/                # DNS / HTTP 等资产补全
+├── events/                # outbox 事件派发控制面
 ├── evidence/              # 证据管理
+├── feishu-bridge/         # 飞书接入组件（独立 Python 服务）
 ├── guard/                 # 工具安全控制
 ├── intercept/             # 命令拦截与审批
-├── internal/              # 内部共享模块
+├── internal/              # 内部共享模块（策略、演进合同、守卫等）
 ├── llmpool/               # LLM 配置池
 ├── llmrec/                # LLM 调用记录
+├── llmregistry/           # 模型元数据推断
 ├── mcphttp/               # MCP HTTP 接入
+├── miniprogram/           # 微信小程序 wxapkg 解包面
 ├── netguard/              # 网络范围控制
+├── notify/                # 通知渠道
+├── patches/               # third_party/norma 的随仓补丁
 ├── pathguard/             # 文件路径控制
+├── peaksearch/            # 尖峰探索检索链
+├── reartex-cve-mcp/       # CVE 情报 sidecar（独立 Go module 与容器）
+├── renderpipeline/        # 标注入库管线
+├── renderstore/           # 渲染图内容寻址存取
 ├── report/                # 报告能力
 ├── scripts/               # 数据库角色、备份等运维脚本
 ├── selfupdate/            # 更新与回滚
 ├── server/                # HTTP API、SSE 与服务管理
+├── sidequestion/          # 主 Agent 检查点捕获
 ├── skills/                # Skills
 ├── third_party/norma/     # 随仓库维护的 norma 依赖
 ├── traffic/               # 流量录制与检索
 ├── web/                   # Next.js 前端
+├── wechat-ilink/          # 微信接入组件（独立 Python 服务）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── CHANGELOG.md
@@ -621,9 +828,24 @@ reArtex/
 
 ---
 
+## 近期加固
+
+以下为 `v0.18.8` – `v0.18.13` 的主要变更，完整记录见 `CHANGELOG.md`。
+
+| 版本 | 变更 |
+| --- | --- |
+| `0.18.8` | 租约心跳只对「租约不在手上」停手：瞬时错误不再误杀在飞意图 |
+| `0.18.9` | 状态结算 CAS 增加 `claimed_by` 归属校验：意图易主后旧 Worker 不再改写新主人的意图 |
+| `0.18.10` | compose 镜像 tag 不再默认 `latest`（不给默认值）；`verify-secret-env.sh` 改三态（读不到不再打 OK） |
+| `0.18.11` | 仓库瘦身：删除截图、specs 与过时文档，跟踪文件 2188 → 2153 |
+| `0.18.12` | agent 测评器与外置记忆库拆出本仓；黄金集 Go 面与 CI 发布门一并移除，跟踪文件 2153 → 2082 |
+| `0.18.13` | README 按当前版本重写：补全结构图、目录结构与外置组件边界说明 |
+
+---
+
 ## 后续演进方向
 
-以下是项目架构路线，不应与 `v0.18.12` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
+以下是项目架构路线，不应与 `v0.18.13` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
 
 ### AUTO + Single-Agent
 
@@ -635,7 +857,7 @@ reArtex/
 ### 删除动作人工确认
 
 - 对真实资源删除、不可逆数据清理和破坏性操作保留明确的人工确认。
-- 将“编辑代码或文本时移除一段内容”与“删除业务资源或系统数据”区分处理。
+- 将「编辑代码或文本时移除一段内容」与「删除业务资源或系统数据」区分处理。
 - 优先使用停用、归档和弃用，避免不必要的不可逆删除。
 
 ### CRSI：持续递归自我改进
@@ -645,6 +867,10 @@ reArtex/
 - 让 Proposer、Evaluator 和 Selector 基于历史证据提出、验证和选择改进，而不是只保留一次成功的修改。
 - 通过候选隔离、动态回归、模型迁移评测、隐藏测试、Canary 和自动回滚控制演进风险。
 - CRSI 的优化对象是 Agent Harness 与执行系统，不等同于自动训练或修改底层模型权重。
+
+### 外置组件独立建库
+
+- agent 测评器与外置记忆库在测试阶段稳定后各自单独建库，并回到各自的发布与验证链路。
 
 **在相关代码和测试真正合并前，不要把 AUTO、Single-Agent 或 CRSI 描述成当前版本已经具备的功能。**
 
