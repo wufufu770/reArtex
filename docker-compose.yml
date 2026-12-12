@@ -15,7 +15,10 @@ services:
     restart: unless-stopped
 
   artex:
-    image: ghcr.io/wufufu770/reartex:${ARTEX_TAG:-latest}
+    # 0.18.10：不再默认 latest —— registry 上的 latest 与仓库 VERSION 早已脱节
+    # （此前核实它仍指向 v0.17.3），默认它等于静默部署旧二进制。必填：与仓库
+    # VERSION 对应的不可变 tag（如 v0.18.9）。
+    image: "ghcr.io/wufufu770/reartex:${ARTEX_TAG:?请在 .env 显式设置 ARTEX_TAG（与仓库根目录 VERSION 对应的不可变 tag）；不设默认值——latest 会静默跑到 registry 上的旧镜像}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,7 +87,10 @@ services:
   # 基线复用运行镜像：glibc 与预编译二进制兼容、自带 curl（健康检查用），
   # 不为 sidecar 单独维护一套镜像。
   cve-mcp:
-    image: ghcr.io/wufufu770/reartex:${ARTEX_TAG:-latest}
+    # 0.18.10：不再默认 latest —— registry 上的 latest 与仓库 VERSION 早已脱节
+    # （此前核实它仍指向 v0.17.3），默认它等于静默部署旧二进制。必填：与仓库
+    # VERSION 对应的不可变 tag（如 v0.18.9）。
+    image: "ghcr.io/wufufu770/reartex:${ARTEX_TAG:?请在 .env 显式设置 ARTEX_TAG（与仓库根目录 VERSION 对应的不可变 tag）；不设默认值——latest 会静默跑到 registry 上的旧镜像}"
     entrypoint: ["/srv/cve-mcp/reartex-cve-mcp"]
     command: ["serve", ":8400"]
     environment:

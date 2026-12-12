@@ -9,10 +9,19 @@
 #   缺省 README.md 与 VERSION（仓库根）。
 #
 # 退出码：0=一致；1=不一致；2=用法/环境问题（校验没做成，同样算失败）。
+#
+# 0.18.10 追加：.env.example 的 ARTEX_TAG 必须与 VERSION 一致（compose 自 0.18.10 起
+# 必填、不给 latest 默认值，新部署照抄 .env.example —— 它漂了就是「新人装到旧镜像」）。
+# 只在【不带参数】的仓库实跑里生效；带显式路径的探针腿（CI 用临时 README/VERSION）
+# 不碰 .env.example，保持原有语义。
 set -eu
 
 readme="${1:-README.md}"
 version_file="${2:-VERSION}"
+env_example="${3:-}"
+if [ -z "$env_example" ] && [ "$#" -eq 0 ]; then
+	env_example=".env.example"
+fi
 
 if [ ! -r "$readme" ]; then
 	echo "读不到 README：$readme" >&2
@@ -44,6 +53,24 @@ if [ "$got" != "$want" ]; then
 	echo "README 版本与 VERSION 不一致：README=$got VERSION=$want" >&2
 	echo "发版时请同步更新 README（当前版本行与安装示例 ARTEX_TAG），或见 Releases 页最新 tag。" >&2
 	exit 1
+fi
+
+# .env.example 的 ARTEX_TAG 钉死校验（仅仓库实跑，见文件头说明）。
+if [ -n "$env_example" ]; then
+	if [ ! -r "$env_example" ]; then
+		echo "读不到 .env.example：$env_example" >&2
+		exit 2
+	fi
+	tag="$(grep -E '^ARTEX_TAG=' "$env_example" | head -1 | sed 's/^ARTEX_TAG=//' | tr -d ' \t\r\n' || true)"
+	tag="${tag#v}"
+	if [ -z "$tag" ]; then
+		echo "$env_example 里没有非空的 ARTEX_TAG= —— 新部署照抄它会拿到空 tag（compose 必填，直接报错）" >&2
+		exit 1
+	fi
+	if [ "$tag" != "$want" ]; then
+		echo "$env_example 的 ARTEX_TAG=$tag 与 VERSION=$want 不一致——新用户照抄会装到旧镜像" >&2
+		exit 1
+	fi
 fi
 
 exit 0

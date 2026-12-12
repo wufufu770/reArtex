@@ -27,8 +27,14 @@ update_docker(){
     || die "未检测到 docker / docker compose，请先用 ./install.sh 安装部署"
   [ -f .env ] || die "未找到 .env，请先运行 ./install.sh 完成首次部署"
 
-  # 可选：升级到指定版本 tag（不填则沿用 .env 中的 ARTEX_TAG，缺省为 latest）
-  local tag; tag="$(ask '目标镜像 tag（回车沿用 .env / latest）' '')"
+  # 0.18.10 起 compose 不再给 ARTEX_TAG 默认值（latest 会静默跑到旧镜像）：
+  # .env 里没有或留空时 compose 会直接报错——这里提前给出人话。
+  if ! grep -qE '^ARTEX_TAG=.+' .env; then
+    die ".env 里没有有效的 ARTEX_TAG——compose 自 0.18.10 起必填、不给 latest 默认值。请填与仓库 VERSION 对应的 tag，例如 v$(cat VERSION 2>/dev/null || echo 0.18.9)"
+  fi
+
+  # 可选：升级到指定版本 tag（不填则沿用 .env 中的 ARTEX_TAG）
+  local tag; tag="$(ask '目标镜像 tag（回车沿用 .env 中的 ARTEX_TAG）' '')"
   if [ -n "$tag" ]; then
     if grep -q '^ARTEX_TAG=' .env; then
       sed -i.bak "s|^ARTEX_TAG=.*|ARTEX_TAG=${tag}|" .env && rm -f .env.bak

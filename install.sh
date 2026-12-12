@@ -35,15 +35,23 @@ install_docker(){
   ensure_docker
   if [ ! -f .env ]; then
     cp .env.example .env 2>/dev/null || true
-    local pw key
+    local pw key tag
     pw="$(ask 'Postgres 密码（回车随机生成）' "$(rand)")"
     key="$(ask 'ANTHROPIC_API_KEY（可留空，后续在 UI 配）' '')"
+    # 0.18.10：compose 不再给 ARTEX_TAG 默认值（latest 会静默跑到旧镜像）——
+    # 默认填仓库 VERSION 对应的 tag，回车即用它。
+    tag="$(ask '镜像 tag（回车用仓库当前版本）' "v$(cat VERSION 2>/dev/null || echo latest)")"
     sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pw}|" .env
     sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${key}|" .env
+    sed -i.bak "s|^ARTEX_TAG=.*|ARTEX_TAG=${tag}|" .env
     rm -f .env.bak
-    ok "已生成 .env（POSTGRES_PASSWORD 已设置）"
+    ok "已生成 .env（POSTGRES_PASSWORD 已设置，ARTEX_TAG=${tag}）"
   else
     info "沿用已存在的 .env"
+  fi
+  # 0.18.10：compose 必填 ARTEX_TAG —— 存量 .env 没有或留空时提前报人话。
+  if ! grep -qE '^ARTEX_TAG=.+' .env; then
+    die ".env 里没有有效的 ARTEX_TAG——compose 自 0.18.10 起必填、不给 latest 默认值。请填与仓库 VERSION 对应的 tag，例如 v$(cat VERSION 2>/dev/null || echo 0.18.9)"
   fi
   info "拉取镜像并启动…"
   docker compose pull || true
