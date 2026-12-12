@@ -797,6 +797,34 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 	return n == 1, err
 }
 
+// CompareAndSetIntentStateOwned 与 CompareAndSetIntentState 同语义，但额外要求
+// 认领归属未变（claimed_by IS NOT DISTINCT FROM owner）——B2（0.18.9）。
+//
+// 为什么需要它：意图被回收器 CAS 回 open、再被另一个 worker 认领后，state 又是
+// running，只比 state 的 CAS 仍会命中——旧 worker 的「running → done」会把新主人
+// 的意图改写掉（终态写错人，产出与状态对不上）。归属条件让「谁认领谁结算」成为
+// 状态边界的一部分。
+//
+// owner 为空串时只匹配 claimed_by IS NULL 的行（严格等价，**不做**「空 = 不校验」）：
+// 免得调用方把「没传 owner」误当成放行。不经过认领的路径（detached 人工消息、调度器
+// 租约回收、pause/resume API、自愈、治理重开）继续用无归属版本。
+//
+// 已知残留：同一 worker 名字在回收后重新认领同一条意图时 claimed_by 不变，旧
+// goroutine 的结算仍会命中——本卡只闭合「换了主人」这一面（见 CHANGELOG 差异登记）。
+func (s *ExplorationStore) CompareAndSetIntentStateOwned(id int64, expected, state, owner string) (bool, error) {
+	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END,
+    outcomes = CASE WHEN $5 THEN COALESCE(outcomes,'[]'::jsonb) || jsonb_build_array($1::text) ELSE outcomes END
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4 AND claimed_by IS NOT DISTINCT FROM NULLIF($6, '')`,
+		state, id, s.expID, expected, terminal, owner)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // IntentClaimedAt 读意图当前租约的起算点（H-05 意图预算窗口的起点，0.15.201）。
 // claimed_at 为 NULL（未认领）或行不存在时回退 created_at——认领前 created_at
 // 是唯一可靠的时间锚点。注意 claimed_at 在 pause→resume 重认领时会刷新（租约

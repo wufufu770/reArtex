@@ -766,6 +766,32 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 	return nil
 }
 
+// transitionIntentStateOwned 是带认领归属的迁移（B2，0.18.9）：除状态外还要求
+// claimed_by 未变——意图被回收回 open、再被另一个 worker 认领后，state 又是
+// running，只比状态的 CAS 仍会命中，旧 worker 会把新主人的意图改写掉。
+// DAG 镜像与结算检查点照旧走 syncPlanNodeOnTransition（与无归属版本同形）。
+func transitionIntentStateOwned(store *db.ExplorationStore, intentID int64, expected, state, owner string) error {
+	changed, err := store.CompareAndSetIntentStateOwned(intentID, expected, state, owner)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("%w: 意图 %d 不再是 %s 状态，或认领归属已变更（owner=%q）", db.ErrIntentStateConflict, intentID, expected, owner)
+	}
+	syncPlanNodeOnTransition(store, intentID, state)
+	return nil
+}
+
+// settleIntentState 按 owner 选择结算 CAS：owner 非空 ⇒ 带归属校验（本轮执行者
+// 必须仍是认领者）；owner 为空 ⇒ 退回无归属 CAS，行为与 0.18.8 逐字一致——
+// 不经过认领的路径（detached 人工消息）claimed_by 不可信，不能强制校验。
+func settleIntentState(store *db.ExplorationStore, intentID int64, expected, state, owner string) error {
+	if owner == "" {
+		return transitionIntentState(store, intentID, expected, state)
+	}
+	return transitionIntentStateOwned(store, intentID, expected, state, owner)
+}
+
 // syncPlanNodeOnTransition 把一次意图状态迁移镜像进 plan_nodes（D-02，0.15.127）。
 // 权威永远是 exploration_nodes 的真实 state；镜像走权威写通道（expectVersion<0，
 // 回收/结算类权威写，见 db.PlanStore.SetNodeStatus）。镜像缺失（意图建在镜像
@@ -2057,7 +2083,7 @@ func (e *Engine) tryLockIntentOps(taskID string) *sync.Mutex {
 //
 // ⚠️ 调用方（worker finalize）必须已持有该任务的 intentOps 锁——本函数不再
 // 自取（重入 TryLock 必失败会把 D1 软着陆整个废掉）。
-func (e *Engine) tryExtendActiveIntent(t *Task, intentID int64, wrote agent.WriteCounts, workerName string, reason harness.TerminalReason) bool {
+func (e *Engine) tryExtendActiveIntent(t *Task, intentID int64, wrote agent.WriteCounts, workerName string, reason harness.TerminalReason, owner string) bool {
 	if wrote.Facts+wrote.Assets+wrote.Findings <= 0 {
 		return false // 本轮零产出：照旧 exhausted
 	}
@@ -2073,7 +2099,7 @@ func (e *Engine) tryExtendActiveIntent(t *Task, intentID int64, wrote agent.Writ
 	e.intentExtends[key]++
 	n := e.intentExtends[key]
 	e.stagnationMu.Unlock()
-	if err := transitionIntentState(t.Store, intentID, "running", "open"); err != nil {
+	if err := settleIntentState(t.Store, intentID, "running", "open", owner); err != nil {
 		log.Printf("[extend] task %s intent %d 转回 open 失败（照旧 exhausted）: %v", t.ID, intentID, err)
 		return false
 	}
@@ -2606,7 +2632,8 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 			e.ClaimMirror(t.ID, name, intent.ID, summary)
 		}()
 	}
-	return e.runIntent(ctx, t, name, worker, intent, "", "")
+	// 池内路径经认领，claimed_by == name ⇒ 结算面强制校验归属（B2）。
+	return e.runIntent(ctx, t, name, worker, intent, "", "", name)
 }
 
 // leaseHeartbeat 是意图租约心跳循环（B1，0.18.8）。
@@ -2651,7 +2678,11 @@ func leaseHeartbeat(ctx context.Context, stop <-chan struct{}, interval time.Dur
 // transcript marker that dedups re-injection across model_error retries. The caller
 // must already hold one task-operation admission for the whole sequence so a delete
 // cannot observe quiescence between the LLM return and the final DB writes.
-func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
+//
+// owner 是本轮执行的认领归属（B2，0.18.9）：池内 worker 传自己的 name（claimed_by
+// 由此等于它），结算一律走带归属的 CAS；detached 人工消息路径不经过认领，传空串
+// 退回无归属 CAS。
+func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message, owner string) bool {
 	hasChatMessage := message != ""
 	// D-09-W3（0.15.141）：检查点续跑注入（claim 后、agent run 前）——可重试
 	// 失败后重新认领时，把检查点里的「已完成步骤」就地追加进 intent payload
@@ -2663,7 +2694,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+		if err := settleIntentState(t.Store, intent.ID, "running", "open", owner); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
 		}
 		return true
@@ -2834,7 +2865,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	var controlErr error
 	defer func() { completeWork(controlErr) }()
 	if action == "pause" {
-		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
+		controlErr = settleIntentState(t.Store, intent.ID, "running", "paused", owner)
 		if controlErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 暂停状态落库失败: %v", name, t.ID, intent.ID, controlErr)
 			return true
@@ -2847,7 +2878,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		// Park the stopped run in paused before handing cleanup to the API. If the
 		// request disconnects after cancellation, the intent remains recoverable and
 		// a later cancel can finish cleanup instead of leaving a phantom running row.
-		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
+		controlErr = settleIntentState(t.Store, intent.ID, "running", "paused", owner)
 		if controlErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 取消栅栏落库失败: %v", name, t.ID, intent.ID, controlErr)
 			return true
@@ -2860,7 +2891,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// so it is re-claimed on resume — the worker will resume the prior LLM
 	// conversation from its transcript instead of restarting from scratch.
 	if ectx.Err() != nil && taskExecutionPaused(context.Cause(ectx)) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+		if err := settleIntentState(t.Store, intent.ID, "running", "open", owner); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 任务暂停回退失败: %v", name, t.ID, intent.ID, err)
 		}
 		return true
@@ -2868,7 +2899,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// 任务超时收尾的硬兜底 cancel(非 pause、非 kill)取消了本 run → 归为 exhausted(已收尾),
 	// 不要误标 blocked。此时 worker 通常已在 settlement 阶段把结果写回。
 	if ectx.Err() != nil && e.isSettling(t.ID) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
+		if err := settleIntentState(t.Store, intent.ID, "running", "exhausted", owner); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 超时收尾状态落库失败: %v", name, t.ID, intent.ID, err)
 		} else {
 			e.settleEdgeCellOnIntentDone(t, intent.ID, "exhausted") // 0.15.55：终态回写格点（下同）
@@ -2880,7 +2911,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// 任务已判完成(done via 常规路径)→ 上面 cancelExec 取消了本 run。意图结果已无意义,
 	// 标 stopped(不是 blocked),别污染已完成任务的意图状态。
 	if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
+		if err := settleIntentState(t.Store, intent.ID, "running", "stopped", owner); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 终态停止落库失败: %v", name, t.ID, intent.ID, err)
 		} else {
 			e.settleEdgeCellOnIntentDone(t, intent.ID, "stopped")
@@ -2891,7 +2922,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
 	if killed {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
+		if err := settleIntentState(t.Store, intent.ID, "running", "stopped", owner); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d planner 停止落库失败: %v", name, t.ID, intent.ID, err)
 		} else {
 			// 被终止同样是终态：格点必须同步回写（若下面 reopen 放回 frontier，
@@ -2929,7 +2960,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	switch {
 	case err != nil:
 		state = "blocked"
-	case intentOps != nil && (reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout) && e.tryExtendActiveIntent(t, intent.ID, wrote, name, reason):
+	case intentOps != nil && (reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout) && e.tryExtendActiveIntent(t, intent.ID, wrote, name, reason, owner):
 		// 已延期重开：跳过 exhausted 落库（意图已在 tryExtend 里转回 open），
 		// 本步返回 true（认领循环继续），记账照跑。
 		e.noteIntentWriteBack(t, wrote)
@@ -2961,7 +2992,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		// v0.10.1：模型链耗尽 ⇒ 任务级止损（自动暂停等人恢复）。同轮风暴只触发一次。
 		e.noteLLMQuotaExhausted(t)
 	} else {
-		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
+		if stateErr := settleIntentState(t.Store, intent.ID, "running", state, owner); stateErr != nil {
 			// F2 finalize 幂等化：CAS 冲突时读回最终态——已是任一终态 ⇒ 另一写者
 			// 已把它收尾，本次写回放弃、产出经下方兜底标记并入 handoff（按
 			// IntentHasHandoffFact 去重），不再当故障处理（此前 #85 现场：done 落库
@@ -3106,7 +3137,9 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	release = false // ownership of the admission passes to the goroutine
 	go func() {
 		defer e.decInflight(t.ID)
-		e.runIntent(ctx, t, "chat", worker, node, requestID, agentMessage)
+		// detached 路径不经过认领（paused → running 的 CAS 不写 claimed_by），
+		// 归属不可信 ⇒ owner 传空，走无归属 CAS（B2）。
+		e.runIntent(ctx, t, "chat", worker, node, requestID, agentMessage, "")
 	}()
 	return nil
 }

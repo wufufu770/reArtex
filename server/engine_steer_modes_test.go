@@ -141,7 +141,8 @@ func TestBargeInPausesThenResumesWithMessage(t *testing.T) {
 	// agentsForTask）。
 	e.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) { return nil, worker })
 
-	go func() { _ = e.runIntent(context.Background(), task, "worker-1", worker, intent, "", "") }()
+	// 意图未经认领直接 running（claimed_by 为 NULL）⇒ owner 传空。
+	go func() { _ = e.runIntent(context.Background(), task, "worker-1", worker, intent, "", "", "") }()
 	waitForWorkRegistered(t, e, intent.ID)
 
 	// 硬打断：一步完成「暂停在飞 work → 等收场 → 续跑注入消息」。

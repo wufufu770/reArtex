@@ -225,7 +225,8 @@ func wiringRunIntent(t *testing.T, s *Server, task *Task, intentID int64) {
 	worker.SetNonStreaming(func() bool { return true })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s.engine.runIntent(ctx, task, "worker-1", worker, node, "", "")
+	// 意图未经认领直接 running（claimed_by 为 NULL）⇒ owner 传空。
+	s.engine.runIntent(ctx, task, "worker-1", worker, node, "", "", "")
 }
 
 // wiringStrategyConfidence 读一条策略的 confidence（票有没有真的落库）。

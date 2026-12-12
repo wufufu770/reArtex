@@ -87,7 +87,8 @@ func TestKillWorkInjectsSettleBeforeTearingDown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	finished := make(chan bool, 1)
-	go func() { finished <- e.runIntent(ctx, task, "worker-1", worker, intent, "", "") }()
+	// 意图由 killTestIntent 直接建成 running（未经过认领，claimed_by 为 NULL）⇒ owner 传空。
+	go func() { finished <- e.runIntent(ctx, task, "worker-1", worker, intent, "", "", "") }()
 
 	waitForWorkRegistered(t, e, intent.ID)
 	if err := e.KillWork(intent.ID); err != nil {
