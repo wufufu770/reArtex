@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,152 @@ import (
 
 // cap 6（v6 B1 提量）：快模型批量裁决吞吐 ≈ 20+ 次/分钟，覆盖渗透峰值。
 var auditorSema = make(chan struct{}, 6)
+
+// ---------- 失败分类与有界重试（SD-5）----------
+//
+// 一次抖动不再等于一次拒绝。auditor 是链内唯一的 LLM 阶段，网关偶发 5xx、
+// 首字节超时、以及输出形态抖动（tool_uses 少一个/多一个、JSON 少个逗号）都属
+// 「可能只是抖了」；而 provider 不可用（配置问题）与 verdict 非法（理解问题）
+// 重试也没有对象——重试只会把同一份输出再要一遍。
+//
+// 口径：
+//   - 最大尝试 2（首发 + 1 次重试）；
+//   - 单次上限 90s 不变（30s 已被实证不够：网关默认开思考）；
+//   - 总预算 120s（外层 context.WithTimeout）：第二次只能用剩余额度，
+//     不允许「90s × 2 = 180s」这种累加；
+//   - 只在快速失败时重试（首败耗时 < 20s）：慢失败重试等于把 90s 变 180s，
+//     而 worker 在单次裁决上等 3 分钟没有意义；
+//   - 退避 600ms + 0~300ms 抖动：6 路并发槽同时重试时错开，不一起撞网关；
+//   - 排队等槽时调用方取消、调用方 ctx 已取消/超时 —— 不重试（结构上在重试
+//     循环之前就返回了）。
+//
+// 失败仍返回 error（链侧既有 auditorFallback 按种类兜底，默认转人工 ask），
+// 只有成功才入缓存：本卡不改任何判决语义，也不把失败改成放行。
+
+// auditorFailureKind 是一次尝试失败的分类（重试决策与观测共用）。
+type auditorFailureKind string
+
+const (
+	auditorFailNone     auditorFailureKind = "" // 成功
+	auditorFailProvider auditorFailureKind = "provider_unavailable"
+	auditorFailStream   auditorFailureKind = "stream"          // 流式失败/网关错误/超时
+	auditorFailShape    auditorFailureKind = "tool_uses"       // tool_uses 不是恰好 1 个契约调用
+	auditorFailParse    auditorFailureKind = "json_parse"      // 工具入参不是合法 JSON
+	auditorFailVerdict  auditorFailureKind = "verdict_invalid" // verdict 不在 pass|deny|ask
+)
+
+// retryable 给出该失败是否值得再试一次（与耗时无关的那一半判据）。
+func (k auditorFailureKind) retryable() bool {
+	switch k {
+	case auditorFailStream, auditorFailShape, auditorFailParse:
+		return true
+	}
+	return false
+}
+
+// auditorRetryPolicy 是有界重试的全部参数（值语义，测试可整体替换）。
+type auditorRetryPolicy struct {
+	MaxAttempts      int           // 最大尝试次数（首发 + 重试）
+	AttemptBudget    time.Duration // 单次尝试上限
+	TotalBudget      time.Duration // 外层总预算（含退避）
+	BackoffBase      time.Duration // 重试前基线退避
+	BackoffJitter    time.Duration // 额外随机抖动上限（0..jitter）
+	RetryIfFailUnder time.Duration // 只有「首败耗时 < 此值」才重试
+}
+
+// auditorDefaultRetryPolicy 是生产取值：2 次 / 90s / 120s / 600ms+300ms / 20s。
+func auditorDefaultRetryPolicy() auditorRetryPolicy {
+	return auditorRetryPolicy{
+		MaxAttempts:      2,
+		AttemptBudget:    90 * time.Second,
+		TotalBudget:      120 * time.Second,
+		BackoffBase:      600 * time.Millisecond,
+		BackoffJitter:    300 * time.Millisecond,
+		RetryIfFailUnder: 20 * time.Second,
+	}
+}
+
+// backoff 返回两次尝试之间要等的时长：基线 + [0, jitter] 的均匀抖动。
+func (p auditorRetryPolicy) backoff() time.Duration {
+	d := p.BackoffBase
+	if p.BackoffJitter > 0 {
+		d += time.Duration(rand.Int63n(int64(p.BackoffJitter) + 1))
+	}
+	return d
+}
+
+// auditorAttemptFn 执行一次尝试并把失败归类（成功时 kind 为 auditorFailNone）。
+type auditorAttemptFn func(actx context.Context, attempt int) (sod.AuditorVerdict, auditorFailureKind, error)
+
+// runAuditorAttempts 跑有界重试，返回最后一次尝试的结果（失败即 error）。
+//
+// 预算是「整条调用」的：bctx 以 TotalBudget 起算，每次尝试从 bctx 派生
+// AttemptBudget 的子 ctx ⇒ 第二次尝试只能用剩余额度；剩余不够一次退避时直接
+// 放弃，不再白等。调用方 ctx 取消/超时一律不重试。
+func runAuditorAttempts(ctx context.Context, pol auditorRetryPolicy, fn auditorAttemptFn) (sod.AuditorVerdict, error) {
+	if err := ctx.Err(); err != nil {
+		return sod.AuditorVerdict{}, fmt.Errorf("auditor 调用前调用方已取消: %w", err)
+	}
+	bctx, cancel := context.WithTimeout(ctx, pol.TotalBudget)
+	defer cancel()
+
+	var lastErr error
+	for attempt := 1; attempt <= pol.MaxAttempts; attempt++ {
+		if attempt > 1 && bctx.Err() != nil {
+			break // 总预算已耗完：不再发起新尝试
+		}
+		actx, acancel := context.WithTimeout(bctx, pol.AttemptBudget)
+		startedAt := time.Now()
+		v, kind, err := fn(actx, attempt)
+		acancel()
+		if err == nil {
+			return v, nil
+		}
+		lastErr = err
+		if !kind.retryable() || attempt >= pol.MaxAttempts {
+			break
+		}
+		if time.Since(startedAt) >= pol.RetryIfFailUnder {
+			break // 慢失败不重试（把 90s 变 180s 没有意义）
+		}
+		if ctx.Err() != nil {
+			break // 调用方已取消/超时
+		}
+		wait := pol.backoff()
+		if dl, ok := bctx.Deadline(); ok && time.Until(dl) <= wait {
+			break // 预算不够一次退避
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-bctx.Done():
+			t.Stop()
+			return sod.AuditorVerdict{}, lastErr
+		case <-t.C:
+		}
+	}
+	return sod.AuditorVerdict{}, lastErr
+}
+
+// auditorSuggestCapAdjust / auditorSuggestCategory 是裁决里两条可选建议的形状。
+type auditorSuggestCapAdjust struct {
+	Category     string `json:"category"`
+	SuggestedCap int    `json:"suggested_cap"`
+	Reason       string `json:"reason"`
+}
+
+type auditorSuggestCategory struct {
+	Name    string `json:"name"`
+	Pattern string `json:"pattern"`
+	Action  string `json:"action"`
+	Reason  string `json:"reason"`
+}
+
+// auditorParsed 是一次成功解析的结果（裁决 + 可选建议）。
+type auditorParsed struct {
+	Verdict    sod.AuditorVerdict
+	SuggestCap *auditorSuggestCapAdjust
+	SuggestCat *auditorSuggestCategory
+}
 
 // ---------- 裁决缓存 ----------
 
@@ -180,23 +327,23 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 		return v, nil
 	}
 
-	started := time.Now()
+	pol := auditorDefaultRetryPolicy()
+
 	select {
 	case auditorSema <- struct{}{}:
 		defer func() { <-auditorSema }()
 	case <-ctx.Done():
+		// 等槽期间调用方已取消：不重试（重试也无槽可用）。
 		return sod.AuditorVerdict{}, fmt.Errorf("等待 auditor 并发槽时调用方取消: %w", ctx.Err())
 	}
-	// 30s（v6 B2 提速）：glm-5.3-flash 实测中位 ~7s；30s 兜底足够，超时更快
-	// 转下一通道（种类 fallback→ask），不让 worker 在单次裁决上吊死。
-	cctx, cancel := context.WithTimeout(ctx, 90*time.Second) // 90s（v9-batch1e）：网关默认开思考，30s 不够
-	defer cancel()
-	// 重入标记：auditor 自己的模型调用不得再进链。
-	cctx = sod.WithReentrancy(cctx)
 
 	prov, ok := s.auditorProvider()
 	if !ok || prov == nil {
-		return sod.AuditorVerdict{}, errors.New("auditor 模型不可用")
+		// 没有可重试的对象（provider 根本没解析出来）⇒ 立即返回，不浪费预算。
+		// 但仍然留痕：否则「auditor 一直不可用」与「auditor 从未被调用」在账面
+		// 上无法区分；attempt=0 表示这次调用没走到模型。
+		return sod.AuditorVerdict{}, s.auditorAttemptFailed(req, auditorFailProvider, 0, pol.MaxAttempts,
+			errors.New("auditor 模型不可用"), 0)
 	}
 
 	// 任务上下文（goal/类别）——查不到就从简。
@@ -223,9 +370,30 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 		Temperature: &temp,
 		// 同 normalizer（v9-batch1e）：不强制 disabled，避免网关禁思考空响应。
 	}
+	out, err := runAuditorAttempts(ctx, pol, func(actx context.Context, attempt int) (sod.AuditorVerdict, auditorFailureKind, error) {
+		return s.auditorAttempt(actx, prov, req, llmReq, pol, attempt)
+	})
+	if err != nil {
+		// 失败仍上抛（不缓存、不改成放行）：链侧既有 auditorFallback 按种类兜底，
+		// 默认转人工 ask。本卡只把「一次抖动」变成「再试一次」。
+		return sod.AuditorVerdict{}, err
+	}
+	if out.Reason == "" {
+		out.Reason = "（auditor 未给理由）"
+	}
+	s.auditorCache.put(k, out)
+	return out, nil
+}
+
+// auditorAttempt 是一次尝试：一次模型调用 + 输出解析；成功时顺带落建议队列。
+// 失败一律 log + llm_records（带 attempt），并返回分类供重试决策。
+func (s *Server) auditorAttempt(actx context.Context, prov llm.Provider, req sod.AuditorRequest, llmReq llm.CompletionRequest, pol auditorRetryPolicy, attempt int) (sod.AuditorVerdict, auditorFailureKind, error) {
+	// 重入标记：auditor 自己的模型调用不得再进链（每次尝试都带，重试也不例外）。
+	actx = sod.WithReentrancy(actx)
+	started := time.Now()
 	acc := llm.NewAccumulator()
 	var streamErr error
-	for ev, err := range prov.Stream(cctx, llmReq) {
+	for ev, err := range prov.Stream(actx, llmReq) {
 		if err != nil {
 			streamErr = err
 			break
@@ -234,45 +402,48 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 	}
 	latency := int(time.Since(started) / time.Millisecond)
 	if streamErr == nil {
-		streamErr = cctx.Err()
+		streamErr = actx.Err()
 	}
 	if streamErr != nil {
-		log.Printf("[auditor] 模型调用失败: %v", streamErr)
-		s.recordAuditorFailure(req, streamErr, latency)
-		return sod.AuditorVerdict{}, fmt.Errorf("auditor 模型调用失败: %w", streamErr)
+		return sod.AuditorVerdict{}, auditorFailStream, s.auditorAttemptFailed(req, auditorFailStream,
+			attempt, pol.MaxAttempts, fmt.Errorf("auditor 模型调用失败: %w", streamErr), latency)
 	}
+	parsed, kind, perr := auditorParseVerdict(acc.Message())
+	if perr != nil {
+		return sod.AuditorVerdict{}, kind, s.auditorAttemptFailed(req, kind, attempt, pol.MaxAttempts, perr, latency)
+	}
+	parsed.Verdict.LatencyMs = latency
+	s.recordAuditorLLM(req, parsed.Verdict, latency, attempt, pol.MaxAttempts)
+	s.queueAuditorSuggestions(req, parsed)
+	return parsed.Verdict, auditorFailNone, nil
+}
 
-	uses := acc.Message().ToolUses()
+// auditorParseVerdict 把一次模型输出解析成裁决（纯函数，便于打桩验收）。
+// 三类「输出形态」失败此前完全静默（tool_uses 缺失/多余、JSON 解析失败、
+// verdict 非法）：这里只负责分类与造错，日志与账目由 auditorAttemptFailed 统一补。
+func auditorParseVerdict(msg llm.Message) (auditorParsed, auditorFailureKind, error) {
+	uses := msg.ToolUses()
 	if len(uses) != 1 || uses[0].Name != "sod_auditor_verdict" {
-		return sod.AuditorVerdict{}, fmt.Errorf("auditor 输出不合规（tool_uses=%d）", len(uses))
+		return auditorParsed{}, auditorFailShape, fmt.Errorf("auditor 输出不合规（tool_uses=%d）", len(uses))
 	}
 	var raw struct {
-		Verdict          string `json:"verdict"`
-		ReasonCode       string `json:"reason_code"`
-		Reason           string `json:"reason"`
-		ExploitRelevance string `json:"exploit_relevance"`
-		Category         string `json:"category"`
-		TargetHint       string `json:"target_hint"`
-		AnomalyFlag      bool   `json:"anomaly_flag"`
-		AnomalyReason    string `json:"anomaly_reason"`
-		SuggestCapAdjust *struct {
-			Category     string `json:"category"`
-			SuggestedCap int    `json:"suggested_cap"`
-			Reason       string `json:"reason"`
-		} `json:"suggest_cap_adjust"`
-		SuggestCategory *struct {
-			Name    string `json:"name"`
-			Pattern string `json:"pattern"`
-			Action  string `json:"action"`
-			Reason  string `json:"reason"`
-		} `json:"suggest_category"`
+		Verdict          string                   `json:"verdict"`
+		ReasonCode       string                   `json:"reason_code"`
+		Reason           string                   `json:"reason"`
+		ExploitRelevance string                   `json:"exploit_relevance"`
+		Category         string                   `json:"category"`
+		TargetHint       string                   `json:"target_hint"`
+		AnomalyFlag      bool                     `json:"anomaly_flag"`
+		AnomalyReason    string                   `json:"anomaly_reason"`
+		SuggestCapAdjust *auditorSuggestCapAdjust `json:"suggest_cap_adjust"`
+		SuggestCategory  *auditorSuggestCategory  `json:"suggest_category"`
 	}
 	if err := json.Unmarshal(uses[0].Input, &raw); err != nil {
-		return sod.AuditorVerdict{}, fmt.Errorf("auditor JSON 解析失败: %w", err)
+		return auditorParsed{}, auditorFailParse, fmt.Errorf("auditor JSON 解析失败: %w", err)
 	}
 	verdict := strings.ToLower(strings.TrimSpace(raw.Verdict))
 	if verdict != "pass" && verdict != "deny" && verdict != "ask" {
-		return sod.AuditorVerdict{}, fmt.Errorf("auditor verdict 非法: %q", raw.Verdict)
+		return auditorParsed{}, auditorFailVerdict, fmt.Errorf("auditor verdict 非法: %q", raw.Verdict)
 	}
 	out := sod.AuditorVerdict{
 		Verdict:          verdict,
@@ -284,17 +455,15 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 		AnomalyFlag:      raw.AnomalyFlag,
 		AnomalyReason:    strings.TrimSpace(raw.AnomalyReason),
 		DecidedBy:        "auditor",
-		LatencyMs:        latency,
 	}
-	s.recordAuditorLLM(req, out, latency)
-	if out.Reason == "" {
-		out.Reason = "（auditor 未给理由）"
-	}
-	s.auditorCache.put(k, out)
+	return auditorParsed{Verdict: out, SuggestCap: raw.SuggestCapAdjust, SuggestCat: raw.SuggestCategory}, auditorFailNone, nil
+}
 
-	// 建议队列（best-effort；v4.1 §3 观察建议循环）。
-	if raw.SuggestCapAdjust != nil && raw.SuggestCapAdjust.Category != "" {
-		sc := raw.SuggestCapAdjust
+// queueAuditorSuggestions 落建议队列（best-effort；v4.1 §3 观察建议循环）。
+// 只在裁决成功时调用一次——与缓存同口径：失败不产生建议。
+func (s *Server) queueAuditorSuggestions(req sod.AuditorRequest, p auditorParsed) {
+	if p.SuggestCap != nil && p.SuggestCap.Category != "" {
+		sc := p.SuggestCap
 		cap := sc.SuggestedCap
 		if cap < 0 {
 			cap = 0
@@ -311,8 +480,8 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 			log.Printf("[auditor] cap 建议落库失败（忽略）: %v", err)
 		}
 	}
-	if raw.SuggestCategory != nil && raw.SuggestCategory.Name != "" {
-		sc := raw.SuggestCategory
+	if p.SuggestCat != nil && p.SuggestCat.Name != "" {
+		sc := p.SuggestCat
 		action := sc.Action
 		if action != sodpolicy.CategoryActionHardDeny && action != sodpolicy.CategoryActionAsk &&
 			action != sodpolicy.CategoryActionAuditor && action != sodpolicy.CategoryActionPass {
@@ -326,7 +495,6 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 			log.Printf("[auditor] 建议落库失败（忽略）: %v", err)
 		}
 	}
-	return out, nil
 }
 
 // recordNormalizerFailure 是 ChainDeps.OnNormalizerEvent 的落点（方案 v9.2
@@ -346,10 +514,27 @@ func (s *Server) recordNormalizerFailure(ev sod.NormalizerEvent) {
 	}
 }
 
+// auditorAttemptFailed 记录一次失败尝试：日志 + llm_records（带 attempt），
+// 并原样返回错误供上抛。此前 tool_uses 缺失、JSON 解析失败、verdict 非法三类
+// 只 return error——不 log、不记账，出问题时账面完全看不见。
+func (s *Server) auditorAttemptFailed(req sod.AuditorRequest, kind auditorFailureKind, attempt, maxAttempts int, cause error, latencyMs int) error {
+	log.Printf("[auditor] 第 %d/%d 次尝试失败（kind=%s，可重试=%v）: %v",
+		attempt, maxAttempts, kind, kind.retryable(), cause)
+	s.recordAuditorFailure(req, kind, attempt, maxAttempts, cause, latencyMs)
+	return cause
+}
+
 // recordAuditorFailure 把失败的裁决调用也记进 llm_records（不然黑盒）。
-func (s *Server) recordAuditorFailure(req sod.AuditorRequest, cause error, latencyMs int) {
+// kind/attempt/attempts 一并入账：重试救回多少次、哪种失败最常出现才查得出来。
+func (s *Server) recordAuditorFailure(req sod.AuditorRequest, kind auditorFailureKind, attempt, maxAttempts int, cause error, latencyMs int) {
+	if s.m == nil || s.m.pg == nil {
+		// 没有库时只留日志：记账失败不得把裁决流程打崩（provider 不可用这条
+		// 分支以前不触库，加了记账后必须有这层兜底）。
+		return
+	}
 	body, _ := json.Marshal(map[string]any{
 		"tool": req.ToolName, "reason": req.Reason, "error": cause.Error(),
+		"kind": string(kind), "attempt": attempt, "attempts": maxAttempts,
 	})
 	if err := s.m.pg.InsertLLMRecord(&db.LLMRecord{
 		Worker: "auditor", Model: "auditor-lane", Status: "error",
@@ -361,15 +546,15 @@ func (s *Server) recordAuditorFailure(req sod.AuditorRequest, cause error, laten
 }
 
 // recordAuditorLLM 把裁决调用记进 llm_records（可观测性：v4 §5-1 的教训）。
-func (s *Server) recordAuditorLLM(req sod.AuditorRequest, v sod.AuditorVerdict, latencyMs int) {
+func (s *Server) recordAuditorLLM(req sod.AuditorRequest, v sod.AuditorVerdict, latencyMs, attempt, maxAttempts int) {
 	// llm_records 的口径是模型通道审计；auditor 通道记 worker=auditor。
 	// 失败不吞——但也不影响裁决。
 	body, _ := json.Marshal(map[string]any{
 		"tool": req.ToolName, "verdict": v.Verdict, "reason": v.Reason,
 		"reason_code": v.ReasonCode, "anomaly": v.AnomalyFlag,
+		"attempt": attempt, "attempts": maxAttempts,
 	})
-	_, err := "", error(nil)
-	err = s.m.pg.InsertLLMRecord(&db.LLMRecord{
+	err := s.m.pg.InsertLLMRecord(&db.LLMRecord{
 		Worker: "auditor", Model: "auditor-lane", Status: "ok",
 		LatencyMs: latencyMs, RawResponse: string(body),
 	})
