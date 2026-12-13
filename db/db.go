@@ -518,6 +518,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureDeleteApprovalsSchema(); err != nil {
 			return fmt.Errorf("apply delete approvals schema: %w", err)
 		}
+		// AUTO-56（0.18.25）：delete_approval_credentials 删除审批回放凭证（原始
+		// 入参的短期密文 + TTL + 销毁）。同款理由：库里没表这件事要在启动期暴露，
+		// 而不是等回放侧在运行期报「关系不存在」。幂等 DDL，见
+		// db/schema_delete_approval_credentials.sql。
+		if err := schemaDB.EnsureDeleteApprovalCredentialsSchema(); err != nil {
+			return fmt.Errorf("apply delete approval credentials schema: %w", err)
+		}
 		// J-05（0.15.223）：task_summaries（任务进度/结果总结，终态收口一次生成）。
 		// 幂等 DDL，见 db/schema_task_summary.sql。
 		if err := schemaDB.EnsureTaskSummarySchema(); err != nil {

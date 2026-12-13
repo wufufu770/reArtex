@@ -200,14 +200,44 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 		Status:        string(DeleteApprovalPending),
 		ExpiresAt:     expires,
 	}
-	if _, err := d.ExecContext(ctx,
+	// AUTO-56（0.18.25）：回放凭证——**原始入参**（req.Payload，不是脱敏后的
+	// payload）加密后与审批单**同事务**落库；凭证 expires_at 取审批的 expires_at。
+	// 主密钥不可用 / 原始入参为空 / 凭证表 DDL 不可用 ⇒ 不写凭证行、审批单照常
+	// 创建（既有建单行为不回归；回放侧读不到凭证即 fail-closed）。**绝不降级明文。**
+	cipher := sealDeleteApprovalCredential(row.ID, req.Payload)
+	credSchemaOK := false
+	if cipher != "" {
+		if err := d.EnsureDeleteApprovalCredentialsSchema(); err == nil {
+			credSchemaOK = true
+		}
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("开启删除审批事务: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO delete_approvals
 		   (id, task_id, session_id, tool_name, target_refs, action_payload,
 		    action_digest, reason, status, expires_at)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		row.ID, row.TaskID, row.SessionID, row.ToolName, targets,
 		payload, row.ActionDigest, row.Reason, row.Status, row.ExpiresAt); err != nil {
+		_ = tx.Rollback()
 		return nil, fmt.Errorf("写入删除审批: %w", err)
+	}
+	if cipher != "" && credSchemaOK {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO delete_approval_credentials (approval_id, ciphertext, expires_at)
+			 SELECT a.id, $2, a.expires_at FROM delete_approvals a WHERE a.id = $1
+			 ON CONFLICT (approval_id) DO NOTHING`,
+			row.ID, cipher); err != nil {
+			// 凭证写不进去就不留「可批准却无法回放」的空转单：整单回滚。
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("写入删除审批回放凭证: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("提交删除审批事务: %w", err)
 	}
 	return row, nil
 }
@@ -310,16 +340,28 @@ func (d *DB) DenyDelete(ctx context.Context, id, humanActor, reason string) erro
 	if strings.TrimSpace(humanActor) == "" {
 		return errors.New("驳回必须留痕操作人（humanActor 必填）")
 	}
-	res, err := d.ExecContext(ctx,
-		`UPDATE delete_approvals
-		    SET status='denied', approved_by=$2, approved_at=now(),
-		        result_summary=$3
-		  WHERE id=$1 AND status='pending'`,
-		id, humanActor, reason)
+	// AUTO-56：拒绝与凭证销毁同一条语句（CTE）；只有真的翻面才销毁。
+	destroyCTE, err := destroyCredentialsForFlipped(DeleteApprovalCredentialDestroyedDenied)
 	if err != nil {
+		return err
+	}
+	if err := d.EnsureDeleteApprovalCredentialsSchema(); err != nil {
+		return err
+	}
+	var n int
+	if err := d.QueryRowContext(ctx,
+		`WITH flipped AS (
+		    UPDATE delete_approvals
+		      SET status='denied', approved_by=$2, approved_at=now(),
+		          result_summary=$3
+		    WHERE id=$1 AND status='pending'
+		    RETURNING id
+		 ), `+destroyCTE+`
+		 SELECT count(*) FROM flipped`,
+		id, humanActor, reason).Scan(&n); err != nil {
 		return fmt.Errorf("驳回删除审批: %w", err)
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
+	if n == 0 {
 		return ErrDeleteApprovalInvalid
 	}
 	return nil
@@ -355,13 +397,25 @@ func (d *DB) ConsumeDeleteApproval(ctx context.Context, id string, bind DeleteAp
 	if err != nil {
 		return nil, fmt.Errorf("序列化目标引用: %w", err)
 	}
+	// AUTO-56：核销与凭证销毁在**同一条语句**里完成（CTE）——不存在「已核销但
+	// 凭证还在」的中间态；0 行（绑定失配/已核销/已过期）时 flipped 为空 ⇒ 不销毁。
+	destroyCTE, err := destroyCredentialsForFlipped(DeleteApprovalCredentialDestroyedConsumed)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.EnsureDeleteApprovalCredentialsSchema(); err != nil {
+		return nil, err
+	}
 	row, err := scanDeleteApproval(d.QueryRowContext(ctx,
-		`UPDATE delete_approvals
-		    SET status='consumed', consumed_at=now()
-		  WHERE id=$1 AND status='approved' AND task_id=$2 AND tool_name=$3
-		    AND session_id=$4 AND target_refs=$5::jsonb AND action_digest=$6
-		    AND expires_at > now()
-		  RETURNING `+deleteApprovalColumns,
+		`WITH flipped AS (
+		    UPDATE delete_approvals
+		      SET status='consumed', consumed_at=now()
+		    WHERE id=$1 AND status='approved' AND task_id=$2 AND tool_name=$3
+		      AND session_id=$4 AND target_refs=$5::jsonb AND action_digest=$6
+		      AND expires_at > now()
+		    RETURNING `+deleteApprovalColumns+`
+		 ), `+destroyCTE+`
+		 SELECT `+deleteApprovalColumns+` FROM flipped`,
 		id, bind.TaskID, bind.ToolName, bind.SessionID, string(targets), bind.Digest))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: 凭证无效（不存在/状态不符/绑定失配/已核销/已过期）", ErrDeleteApprovalInvalid)
@@ -423,7 +477,18 @@ func (d *DB) ExpireDeleteApprovals(ctx context.Context, now time.Time, limit int
 		q += ` FOR UPDATE`
 	}
 	q += updateSuffix
-	rows, err := d.QueryContext(ctx, q, args...)
+	// AUTO-56：批量翻面与凭证销毁同一条语句（CTE）——本次翻面的每一行都销毁凭证，
+	// 未被选中的行（已翻面/未到期/被锁住）一律不碰。
+	destroyCTE, err := destroyCredentialsForFlipped(DeleteApprovalCredentialDestroyedExpired)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.EnsureDeleteApprovalCredentialsSchema(); err != nil {
+		return nil, err
+	}
+	full := `WITH flipped AS (` + q + `), ` + destroyCTE + `
+	 SELECT ` + deleteApprovalColumns + ` FROM flipped`
+	rows, err := d.QueryContext(ctx, full, args...)
 	if err != nil {
 		return nil, fmt.Errorf("翻面过期审批: %w", err)
 	}
@@ -450,15 +515,23 @@ func (d *DB) ExpireDeleteApprovalIfDue(ctx context.Context, id string) (bool, er
 	if err := d.ensureDeleteApprovalsSchema(); err != nil {
 		return false, err
 	}
-	res, err := d.ExecContext(ctx,
-		`UPDATE delete_approvals SET status='expired'
-		  WHERE id=$1 AND status='pending' AND expires_at <= now()`, id)
+	// AUTO-56：单条翻面与凭证销毁同一条语句（CTE）；未翻面（0 行）⇒ 不销毁。
+	destroyCTE, err := destroyCredentialsForFlipped(DeleteApprovalCredentialDestroyedExpired)
 	if err != nil {
-		return false, fmt.Errorf("翻面过期审批: %w", err)
+		return false, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("读翻面行数: %w", err)
+	if err := d.EnsureDeleteApprovalCredentialsSchema(); err != nil {
+		return false, err
+	}
+	var n int
+	if err := d.QueryRowContext(ctx,
+		`WITH flipped AS (
+		    UPDATE delete_approvals SET status='expired'
+		    WHERE id=$1 AND status='pending' AND expires_at <= now()
+		    RETURNING id
+		 ), `+destroyCTE+`
+		 SELECT count(*) FROM flipped`, id).Scan(&n); err != nil {
+		return false, fmt.Errorf("翻面过期审批: %w", err)
 	}
 	return n > 0, nil
 }

@@ -6,7 +6,7 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
 Agent 能力由随仓库维护的 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、
 业务逻辑验证、流量留证和可审计的操作控制构建完整工作流，并在 Agent 与底层工具之间建立独立的执行控制面。
 
-> **当前版本：`v0.18.24`**  
+> **当前版本：`v0.18.25`**  
 > 当前版本号以仓库根目录 `VERSION` 文件及 GitHub Release 为准。  
 > **项目仍在快速演进中。** README 中的「当前能力」对应仓库已发布实现；「后续演进方向」是架构路线，不代表已经合并到当前版本。
 
@@ -63,7 +63,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 
 ## 当前能力
 
-以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.24` 发布说明。
+以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.25` 发布说明。
 
 ### 1. 任务编排与 Agent 执行
 
@@ -74,7 +74,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 - **任务继承**：新任务可以关联多个来源任务，并只读继承直接来源任务的目标、事实、漏洞、已完成意图、资产范围和上下文；新任务仍保持独立的执行队列、工作目录和对话历史。
 - **LLM 用量记录**：按任务、会话、模型和配置统计输入、输出及缓存 Token，并记录运行轮次、耗时、终止原因等执行信息。
 
-> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.24` 已交付能力。
+> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.25` 已交付能力。
 
 ### 2. 双图数据模型：探索图与资产图
 
@@ -434,7 +434,7 @@ cp .env.example .env
 ```dotenv
 # 版本建议跟仓库根目录 VERSION 文件一致（发版时由 CI 的 scripts/verify-readme-version.sh 校验）；
 # 或见 Releases 页最新 tag。建议固定版本，不要用可变的 latest——出问题没法确定跑的是哪一版。
-ARTEX_TAG=v0.18.24
+ARTEX_TAG=v0.18.25
 
 POSTGRES_USER=artex
 POSTGRES_PASSWORD=请替换为强随机密码
@@ -830,7 +830,7 @@ reArtex/
 
 ## 近期加固
 
-以下为 `v0.18.8` – `v0.18.24` 的主要变更，完整记录见 `CHANGELOG.md`。
+以下为 `v0.18.8` – `v0.18.25` 的主要变更，完整记录见 `CHANGELOG.md`。
 
 | 版本 | 变更 |
 | --- | --- |
@@ -851,12 +851,13 @@ reArtex/
 | `0.18.22` | 删除审批生产装配接线（`server/assembly.go` 装配 ActionGate 时传 `TaskOf`，任务身份取宿主既有运行上下文 `agent.RunInfo`；生产环境删除工具调用可建出 pending 审批单，缺任务身份仍 fail-closed） |
 | `0.18.23` | 删除审批生命周期补全——过期真正生效（`db.ApproveDelete` 改为带 `expires_at > now()` 条件的原子更新，过期单批准不成立；`ExpireDeleteApprovals` 接成 `server.RunDeleteApprovalSweeper` 定时扫描，把无人操作的过期 pending 翻成 `expired`；过期与拒绝分开通知 Agent 与 UI） |
 | `0.18.24` | 回放凭证请求级化 + 消费侧全绑定（`BeginActionGateReplay` 改为把一次性凭证注入本次请求的 ctx，取代进程级单槽——别的请求既消费不了也清不掉它；`ConsumeDeleteApproval` 改为单条原子条件更新，`task_id` / `tool_name` / `session_id` / `target_refs` / `action_digest` 全部精确匹配才核销，并发核销只有一方成功） |
+| `0.18.25` | 回放凭证落库（`db/schema_delete_approval_credentials.sql`：原始入参以 AES-256-GCM 短期密文落独立子表，AAD 绑定 `approval_id`、TTL 不晚于审批；`consumed` / `denied` / `expired` 翻面时同语句销毁密文且不可恢复；主密钥不可用不降级明文，建单照常、读取 fail-closed） |
 
 ---
 
 ## 后续演进方向
 
-以下是项目架构路线，不应与 `v0.18.24` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
+以下是项目架构路线，不应与 `v0.18.25` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
 
 ### AUTO + Single-Agent
 
