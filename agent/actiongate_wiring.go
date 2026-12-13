@@ -20,10 +20,11 @@ package agent
 // 口）。批量不构成旁路：batch 每步独立消费 CheckPermissions（AUTO-21 行为
 // 探测钉住），删除步逐步过闸。
 //
-// 人工批准后的回放：宿主经 BeginActionGateReplay 注入一次性凭证（agent 路
-// 径无任何注入面——凭证不来自模型输入，结构上无权伪造），再重放原始调用，
-// 回放重新从 enforceToolPolicy 走完整管道，闸门以 CallerKind=operator 核销
-// 一次性审批凭证（digest+task 精确匹配）后放行。
+// 人工批准后的回放：宿主经 BeginActionGateReplay 把一次性凭证注入**本次请求**
+// 的 ctx（agent 路径无任何注入面——键类型未导出、凭证不来自模型输入，结构上
+// 无权伪造），再重放原始调用，回放重新从 enforceToolPolicy 走完整管道，闸门以
+// CallerKind=operator 核销一次性审批凭证（task/session/tool/目标/digest 全绑定
+// 精确匹配，AUTO-47）后放行。凭证是请求级的：别的请求读不到、也清不掉它。
 //
 // 差异登记：①闸内 scope 腿由上游 Stage-1 三腿（角色边界/pathguard/入参路径
 // 解析）承担，闸内不重复实现第二套 scope 判定（单一规则面纪律）；②任务身
@@ -144,9 +145,23 @@ var (
 	actionGateTaskOf func(ctx context.Context) (int64, string)
 )
 
-var replaySlot struct {
-	mu sync.Mutex
-	id string // 宿主回放一次性凭证；空=无回放
+// replayCredentialKey 是回放凭证的 ctx 键类型（**未导出**）：只有 agent 包内
+// 能构造这个键，模型输入、工具入参、MCP 载荷都造不出它 ⇒ agent 结构上无权
+// 伪造凭证（AUTO-47：凭证随请求传递，不再落进程级单槽）。
+type replayCredentialKey struct{}
+
+// replayCredential 是一次请求链上的一次性凭证槽（并发安全；取走即失效）。
+type replayCredential struct {
+	mu    sync.Mutex
+	id    string
+	taken bool
+}
+
+// live 报告凭证是否仍未被取走。
+func (c *replayCredential) live() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.taken
 }
 
 // InstallActionGate 装配删除闸（server 启动接线调用；幂等覆盖）。
@@ -168,33 +183,44 @@ func ResetActionGateForTest() {
 	defer actionGateMu.Unlock()
 	actionGate = nil
 	actionGateTaskOf = nil
-	replaySlot.mu.Lock()
-	replaySlot.id = ""
-	replaySlot.mu.Unlock()
 }
 
-// BeginActionGateReplay 注入宿主回放的一次性凭证（仅宿主回放路径调用；
-// agent 输入无权伪造）。槽位被占时返回 false（一次只放一笔回放）。
-func BeginActionGateReplay(approvalID string) bool {
+// BeginActionGateReplay 把一次性回放凭证注入**本次请求**的 ctx（仅宿主回放
+// 路径调用；agent 输入无权伪造——键类型未导出，凭证也不经模型可控通道传递）。
+//
+// 返回派生 ctx 与是否注入成功：空 ID 拒绝；同一 ctx 链上已有未取走的凭证时
+// 拒绝（一次只放一笔回放）。凭证只活在这条 ctx 链上：别的请求的 ctx 读不到它，
+// 别的请求的工具调用既消费不了、也清不掉它（AUTO-47 核心验收点）。
+func BeginActionGateReplay(ctx context.Context, approvalID string) (context.Context, bool) {
 	if strings.TrimSpace(approvalID) == "" {
-		return false
+		return ctx, false
 	}
-	replaySlot.mu.Lock()
-	defer replaySlot.mu.Unlock()
-	if replaySlot.id != "" {
-		return false
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	replaySlot.id = approvalID
-	return true
+	if cur, ok := ctx.Value(replayCredentialKey{}).(*replayCredential); ok && cur != nil && cur.live() {
+		return ctx, false
+	}
+	return context.WithValue(ctx, replayCredentialKey{}, &replayCredential{id: approvalID}), true
 }
 
-// popReplayApproval 取走一次性凭证（取走即清槽）。
-func popReplayApproval() string {
-	replaySlot.mu.Lock()
-	defer replaySlot.mu.Unlock()
-	id := replaySlot.id
-	replaySlot.id = ""
-	return id
+// takeReplayApproval 取走本次请求的一次性凭证（取走即失效；同一 ctx 链上第二
+// 次读为空）。ctx 上没有凭证 ⇒ 空串 ⇒ 按 agent 通道处理（无凭证）。
+func takeReplayApproval(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	c, ok := ctx.Value(replayCredentialKey{}).(*replayCredential)
+	if !ok || c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.taken {
+		return ""
+	}
+	c.taken = true
+	return c.id
 }
 
 // ---------- 管道插入位 ----------
@@ -230,10 +256,22 @@ func checkActionGate(ctx context.Context, outerName string, input json.RawMessag
 	}
 	callerKind := ap.CallerKindAgent
 	approvalID := ""
-	if id := popReplayApproval(); id != "" {
-		// 宿主回放：凭证取走即清槽（一次性），CallerKind=operator。
+	var targetRefs []string
+	if id := takeReplayApproval(ctx); id != "" {
+		// 宿主回放：凭证取走即失效（一次性），CallerKind=operator。
 		callerKind = "operator"
 		approvalID = id
+		// 目标引用投影（**只用于核销绑定**，不参与任何放行判断）：与建单面同一
+		// 识别函数、同一兜底（识别不出目标则取工具名），保证与台账 target_refs
+		// 同口径；投影失败即 fail-closed 拒绝（不猜目标、不放行）。
+		_, ts, cerr := ap.ClassifyAction(meta, params)
+		if cerr != nil {
+			return "[ActionGate] 回放目标引用无法识别（fail-closed）: " + cerr.Error()
+		}
+		if len(ts) == 0 {
+			ts = []string{toolName}
+		}
+		targetRefs = ts
 	}
 	res, err := gate.BeforeExecute(ctx, ap.ActionEnvelope{
 		TaskID:     taskID,
@@ -241,8 +279,8 @@ func checkActionGate(ctx context.Context, outerName string, input json.RawMessag
 		ToolName:   toolName,
 		Effect:     meta.Effect,
 		Input:      params,
-		TargetRefs: nil, // 目标引用由闸核语义识别产出（AUTO-22/23）
-		ScopeID:    "",  // scope 腿由上游 Stage-1 承担（差异登记①）
+		TargetRefs: targetRefs, // 无凭证时保持 nil（目标引用由闸核语义识别产出）
+		ScopeID:    "",         // scope 腿由上游 Stage-1 承担（差异登记①）
 		CallerKind: callerKind,
 		ApprovalID: approvalID,
 	})
@@ -290,13 +328,20 @@ func (s DBDeleteApprovalStore) CreatePending(ctx context.Context, a ap.ActionEnv
 	return row.ID, nil
 }
 
-// ConsumeApproval 一次性核销：业务性失败（不存在/失配/状态/过期/跨任务）
+// ConsumeApproval 一次性核销：全绑定（task/session/tool/目标/digest）逐项精确
+// 匹配才核销；业务性失败（不存在/失配/状态/过期/跨任务/跨会话/换工具/换目标）
 // 映射 ok=false，基础设施错误透传。
-func (s DBDeleteApprovalStore) ConsumeApproval(ctx context.Context, approvalID, digest string, taskID int64) (bool, error) {
+func (s DBDeleteApprovalStore) ConsumeApproval(ctx context.Context, approvalID string, bind ap.ApprovalBinding) (bool, error) {
 	if s.D == nil {
 		return false, errors.New("删除审批台账未装配（fail-closed）")
 	}
-	_, err := s.D.ConsumeDeleteApproval(ctx, approvalID, digest, taskID)
+	_, err := s.D.ConsumeDeleteApproval(ctx, approvalID, db.DeleteApprovalBinding{
+		TaskID:     bind.TaskID,
+		SessionID:  bind.SessionID,
+		ToolName:   bind.ToolName,
+		TargetRefs: bind.TargetRefs,
+		Digest:     bind.Digest,
+	})
 	if errors.Is(err, db.ErrDeleteApprovalInvalid) {
 		return false, nil
 	}

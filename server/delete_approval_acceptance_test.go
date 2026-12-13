@@ -28,6 +28,17 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
+// delApprovalBind 按台账行构造核销绑定（除刻意改动的那一项，其余与建单一致）。
+func delApprovalBind(row *db.DeleteApproval, taskID int64, digest string) db.DeleteApprovalBinding {
+	return db.DeleteApprovalBinding{
+		TaskID:     taskID,
+		SessionID:  row.SessionID,
+		ToolName:   row.ToolName,
+		TargetRefs: row.TargetRefs,
+		Digest:     digest,
+	}
+}
+
 // TestAcceptanceTamperFaces 钉 7.7-②：篡改面全失败——审批只对「这一条 digest
 // + 这一个 task + approved 且未过期 + 首次核销」生效。
 func TestAcceptanceTamperFaces(t *testing.T) {
@@ -53,23 +64,23 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 		}
 	}
 	// ① 未批准不得执行。
-	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, digest, taskID)
+	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, delApprovalBind(row, taskID, digest))
 	invalid("未批准核销", err)
 	// ② 批准后参数改变一个字符不得执行。
 	if err := pg.ApproveDelete(ctx, row.ID, "operator-acc"); err != nil {
 		t.Fatalf("批准: %v", err)
 	}
-	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, "digest-acc-tampeR", taskID)
+	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, delApprovalBind(row, taskID, "digest-acc-tampeR"))
 	invalid("digest 单字符篡改", err)
 	// ③ 跨 task 不得执行。
-	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, digest, task2)
+	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, delApprovalBind(row, task2, digest))
 	invalid("跨 task", err)
 	// ④ 正确核销恰一次；重复回放失败。
-	got, err := pg.ConsumeDeleteApproval(ctx, row.ID, digest, taskID)
+	got, err := pg.ConsumeDeleteApproval(ctx, row.ID, delApprovalBind(row, taskID, digest))
 	if err != nil || got.Status != string(db.DeleteApprovalConsumed) {
 		t.Fatalf("正确核销应翻 consumed: %v %+v", err, got)
 	}
-	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, digest, taskID)
+	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, delApprovalBind(row, taskID, digest))
 	invalid("重复回放", err)
 	// ⑤ 过期凭证不得执行：AUTO-46 起过期单**批准不成立**（按过期拒绝）；核销侧
 	// 的过期判定改用「先批准、再把 expires_at 拨到过去」覆盖。
@@ -85,7 +96,7 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 	if err := pg.ApproveDelete(ctx, row2.ID, "operator-acc"); !errors.Is(err, db.ErrDeleteApprovalExpired) {
 		t.Fatalf("过期单批准应按过期拒绝: %v", err)
 	}
-	_, err = pg.ConsumeDeleteApproval(ctx, row2.ID, digest+"-stale", taskID)
+	_, err = pg.ConsumeDeleteApproval(ctx, row2.ID, delApprovalBind(row2, taskID, digest+"-stale"))
 	invalid("过期核销", err)
 	row3, err := pg.CreateDeleteApproval(ctx, db.DeleteApprovalRequest{
 		TaskID: taskID, ToolName: "delete_file", TargetRefs: []string{"/tmp/acc/stale-approved"},
@@ -102,7 +113,7 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 	if _, err := pg.Exec(`UPDATE delete_approvals SET expires_at = now() - interval '1 second' WHERE id=$1`, row3.ID); err != nil {
 		t.Fatalf("拨过期: %v", err)
 	}
-	_, err = pg.ConsumeDeleteApproval(ctx, row3.ID, digest+"-stale-approved", taskID)
+	_, err = pg.ConsumeDeleteApproval(ctx, row3.ID, delApprovalBind(row3, taskID, digest+"-stale-approved"))
 	invalid("过期已批准核销", err)
 }
 

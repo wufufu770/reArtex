@@ -26,7 +26,7 @@ func (s *delGateFakeStore) CreatePending(ctx context.Context, a ap.ActionEnvelop
 	return "ap-tier-fake-1", nil
 }
 
-func (s *delGateFakeStore) ConsumeApproval(ctx context.Context, approvalID, digest string, taskID int64) (bool, error) {
+func (s *delGateFakeStore) ConsumeApproval(ctx context.Context, approvalID string, bind ap.ApprovalBinding) (bool, error) {
 	return true, nil
 }
 

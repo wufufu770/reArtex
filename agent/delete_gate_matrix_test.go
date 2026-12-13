@@ -26,17 +26,38 @@ type matrixDigestStore struct {
 	createN   int
 	consumeN  int
 	digest    string
+	bind      ap.ApprovalBinding
 }
 
-func (s *matrixDigestStore) CreatePending(_ context.Context, _ ap.ActionEnvelope, _ []string, digest string) (string, error) {
+func (s *matrixDigestStore) CreatePending(_ context.Context, a ap.ActionEnvelope, targets []string, digest string) (string, error) {
 	s.createN++
 	s.digest = digest
+	s.bind = ap.ApprovalBinding{
+		TaskID: a.TaskID, SessionID: a.SessionID, ToolName: a.ToolName,
+		TargetRefs: targets, Digest: digest,
+	}
 	return s.approveID, nil
 }
 
-func (s *matrixDigestStore) ConsumeApproval(_ context.Context, approvalID, digest string, taskID int64) (bool, error) {
+func (s *matrixDigestStore) ConsumeApproval(_ context.Context, approvalID string, bind ap.ApprovalBinding) (bool, error) {
 	s.consumeN++
-	return approvalID == s.approveID && taskID != 0 && digest == s.digest, nil
+	// AUTO-47：全绑定（任务/会话/工具/目标/digest）逐项精确匹配才核销。
+	return approvalID == s.approveID && bind.TaskID != 0 && bind.TaskID == s.bind.TaskID &&
+		bind.SessionID == s.bind.SessionID && bind.ToolName == s.bind.ToolName &&
+		sameTargetRefs(bind.TargetRefs, s.bind.TargetRefs) && bind.Digest == s.digest, nil
+}
+
+// sameTargetRefs 按顺序逐项比较目标引用（与台账 JSONB 精确相等同口径）。
+func sameTargetRefs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // mustGateDeny 是矩阵行共用的 pending 断言（拒绝 + 审批建单 + 真实工具未执行）。
@@ -239,11 +260,13 @@ func TestAcceptanceDeleteGateMatrix(t *testing.T) {
 				if dec := pt.CheckPermissions(context.Background(), orig, pc); dec.Behavior != acperm.Deny {
 					t.Fatalf("首删应 pending: %+v", dec)
 				}
-				// 宿主注入凭证后用改参入参回放：digest 与 pending 时不一致 → 拒绝。
-				if !BeginActionGateReplay("ap-mtx-digest") {
+				// 宿主把凭证注入本次请求 ctx 后用改参入参回放：digest 与 pending 时
+				// 不一致 → 拒绝。
+				tamperCtx, ok := BeginActionGateReplay(context.Background(), "ap-mtx-digest")
+				if !ok {
 					t.Fatal("宿主凭证注入应成功")
 				}
-				dec := pt.CheckPermissions(context.Background(), json.RawMessage(`{"path":"/tmp/tampered"}`), pc)
+				dec := pt.CheckPermissions(tamperCtx, json.RawMessage(`{"path":"/tmp/tampered"}`), pc)
 				if dec.Behavior != acperm.Deny || !strings.Contains(dec.Message, "无效或不匹配") {
 					t.Fatalf("改参回放应被拒绝（digest 失配）: %+v", dec)
 				}
@@ -251,10 +274,11 @@ func TestAcceptanceDeleteGateMatrix(t *testing.T) {
 					t.Fatalf("改参回放不得执行: %d", calls)
 				}
 				// 对照：原参回放核销通过放行——拒绝确实来自摘要失配而非凭证面。
-				if !BeginActionGateReplay("ap-mtx-digest") {
-					t.Fatal("二次注入应成功（槽已清）")
+				origCtx, ok := BeginActionGateReplay(context.Background(), "ap-mtx-digest")
+				if !ok {
+					t.Fatal("二次注入应成功（新请求 ctx）")
 				}
-				if dec := pt.CheckPermissions(context.Background(), orig, pc); dec.Behavior != acperm.Allow {
+				if dec := pt.CheckPermissions(origCtx, orig, pc); dec.Behavior != acperm.Allow {
 					t.Fatalf("原参回放应放行: %+v", dec)
 				}
 				if _, err := pt.Call(context.Background(), orig, nil); err != nil {
@@ -289,9 +313,9 @@ func TestAcceptanceDeleteGateMatrix(t *testing.T) {
 				if res.Decision != ap.DecisionDeny || !strings.Contains(res.Reason, "宿主回放注入") {
 					t.Fatalf("agent 通道凭证注入应 deny: %+v", res)
 				}
-				// ③ agent 无法自注入宿主槽（空凭证拒绝）。
-				if BeginActionGateReplay("") {
-					t.Fatal("agent 不得注入回放槽")
+				// ③ agent 无法自注入宿主凭证（空凭证拒绝）。
+				if _, ok := BeginActionGateReplay(context.Background(), ""); ok {
+					t.Fatal("agent 不得注入回放凭证")
 				}
 			},
 		},
@@ -309,10 +333,11 @@ func TestAcceptanceDeleteGateMatrix(t *testing.T) {
 					t.Fatalf("未确认删除应 pending: %+v", dec)
 				}
 				// 宿主侧拿这份（未确认/已过期）凭证回放 → 核销失败拒绝，删除不执行。
-				if !BeginActionGateReplay("ap-mtx-exp") {
+				expCtx, ok := BeginActionGateReplay(context.Background(), "ap-mtx-exp")
+				if !ok {
 					t.Fatal("凭证注入应成功")
 				}
-				if dec := pt.CheckPermissions(context.Background(), json.RawMessage(`{"path":"/tmp/exp"}`), pc); dec.Behavior != acperm.Deny {
+				if dec := pt.CheckPermissions(expCtx, json.RawMessage(`{"path":"/tmp/exp"}`), pc); dec.Behavior != acperm.Deny {
 					t.Fatalf("过期凭证回放应拒绝: %+v", dec)
 				}
 				if calls != 0 {

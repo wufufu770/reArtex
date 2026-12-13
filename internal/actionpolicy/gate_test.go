@@ -18,6 +18,7 @@ type fakeDeleteStore struct {
 	consumeOK   bool
 	consumeErr  error
 	consumedIDs []string
+	lastBind    ApprovalBinding
 }
 
 func (f *fakeDeleteStore) CreatePending(ctx context.Context, a ActionEnvelope, targets []string, digest string) (string, error) {
@@ -31,8 +32,9 @@ func (f *fakeDeleteStore) CreatePending(ctx context.Context, a ActionEnvelope, t
 	return f.approveID, nil
 }
 
-func (f *fakeDeleteStore) ConsumeApproval(ctx context.Context, approvalID, digest string, taskID int64) (bool, error) {
+func (f *fakeDeleteStore) ConsumeApproval(ctx context.Context, approvalID string, bind ApprovalBinding) (bool, error) {
 	f.consumedIDs = append(f.consumedIDs, approvalID)
+	f.lastBind = bind
 	if f.consumeErr != nil {
 		return false, f.consumeErr
 	}
@@ -111,7 +113,11 @@ func TestActionGateBeforeExecute(t *testing.T) {
 	}
 
 	// ⑤ 宿主回放：凭证核销通过 → allow；agent 通道注入凭证 deny；核销失败 deny。
-	replayEnv := ActionEnvelope{TaskID: 7, ToolName: delMeta.Name, Effect: delMeta.Effect, Input: delInput, CallerKind: "operator", ApprovalID: "ap-123"}
+	replayEnv := ActionEnvelope{
+		TaskID: 7, SessionID: "sess-1", ToolName: delMeta.Name, Effect: delMeta.Effect,
+		Input: delInput, TargetRefs: []string{"/tmp/secret.txt"},
+		CallerKind: "operator", ApprovalID: "ap-123",
+	}
 	store = &fakeDeleteStore{consumeOK: true}
 	gateOK = &ActionGate{Del: store}
 	res, err = gateOK.BeforeExecute(ctx, replayEnv)
@@ -120,6 +126,12 @@ func TestActionGateBeforeExecute(t *testing.T) {
 	}
 	if len(store.consumedIDs) != 1 || store.consumedIDs[0] != "ap-123" {
 		t.Fatalf("回放应核销凭证 ap-123: %v", store.consumedIDs)
+	}
+	// AUTO-47：核销必须带全绑定（任务/会话/工具/目标/digest），缺一项即不可核销。
+	if store.lastBind.TaskID != 7 || store.lastBind.SessionID != "sess-1" ||
+		store.lastBind.ToolName != delMeta.Name || store.lastBind.Digest != InputDigest(delInput) ||
+		len(store.lastBind.TargetRefs) != 1 || store.lastBind.TargetRefs[0] != "/tmp/secret.txt" {
+		t.Fatalf("核销应携带全绑定: %+v", store.lastBind)
 	}
 	agentForged := replayEnv
 	agentForged.CallerKind = CallerKindAgent

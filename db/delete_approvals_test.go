@@ -33,6 +33,17 @@ func openDeleteApprovalTask(t *testing.T, d *DB) int64 {
 	return task.ID
 }
 
+// bindOf 按台账行构造核销绑定（除刻意改动的那一项，其余与建单一致）。
+func bindOf(row *DeleteApproval, taskID int64) DeleteApprovalBinding {
+	return DeleteApprovalBinding{
+		TaskID:     taskID,
+		SessionID:  row.SessionID,
+		ToolName:   row.ToolName,
+		TargetRefs: row.TargetRefs,
+		Digest:     row.ActionDigest,
+	}
+}
+
 // deleteApprovalReq 是测试用最小请求。
 func deleteApprovalReq(taskID int64, payload string) DeleteApprovalRequest {
 	return DeleteApprovalRequest{
@@ -88,7 +99,7 @@ func TestDeleteApprovalsLifecycle(t *testing.T) {
 	}
 
 	// ③ pending 态核销 → 业务失败（状态不符）。
-	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, row.ActionDigest, taskID); !errors.Is(err, ErrDeleteApprovalInvalid) {
+	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
 		t.Fatalf("pending 态核销应业务失败: %v", err)
 	}
 
@@ -96,22 +107,24 @@ func TestDeleteApprovalsLifecycle(t *testing.T) {
 	if err = d.ApproveDelete(ctx, row.ID, "operator-1"); err != nil {
 		t.Fatalf("批准: %v", err)
 	}
-	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, "wrong-digest", taskID); !errors.Is(err, ErrDeleteApprovalInvalid) {
+	badDigest := bindOf(row, taskID)
+	badDigest.Digest = "wrong-digest"
+	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, badDigest); !errors.Is(err, ErrDeleteApprovalInvalid) {
 		t.Fatalf("digest 失配核销应业务失败: %v", err)
 	}
-	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, row.ActionDigest, taskID+999999); !errors.Is(err, ErrDeleteApprovalInvalid) {
+	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID+999999)); !errors.Is(err, ErrDeleteApprovalInvalid) {
 		t.Fatalf("跨任务核销应业务失败: %v", err)
 	}
-	if _, err = d.ConsumeDeleteApproval(ctx, "00000000-0000-0000-0000-000000000000", row.ActionDigest, taskID); !errors.Is(err, ErrDeleteApprovalInvalid) {
+	if _, err = d.ConsumeDeleteApproval(ctx, "00000000-0000-0000-0000-000000000000", bindOf(row, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
 		t.Fatalf("不存在的审批核销应业务失败: %v", err)
 	}
 
 	// ⑤ 正确核销：consumed；重复核销 → 业务失败（一次性）。
-	consumed, err := d.ConsumeDeleteApproval(ctx, row.ID, row.ActionDigest, taskID)
+	consumed, err := d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID))
 	if err != nil || consumed.Status != string(DeleteApprovalConsumed) || consumed.ConsumedAt == nil {
 		t.Fatalf("核销应翻 consumed: %v %+v", err, consumed)
 	}
-	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, row.ActionDigest, taskID); !errors.Is(err, ErrDeleteApprovalInvalid) {
+	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
 		t.Fatalf("重复核销应业务失败: %v", err)
 	}
 
@@ -123,7 +136,7 @@ func TestDeleteApprovalsLifecycle(t *testing.T) {
 	if err = d.DenyDelete(ctx, row2.ID, "operator-2", "目标不对"); err != nil {
 		t.Fatalf("驳回: %v", err)
 	}
-	if _, err = d.ConsumeDeleteApproval(ctx, row2.ID, row2.ActionDigest, taskID); !errors.Is(err, ErrDeleteApprovalInvalid) {
+	if _, err = d.ConsumeDeleteApproval(ctx, row2.ID, bindOf(row2, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
 		t.Fatalf("denied 核销应业务失败: %v", err)
 	}
 	denied, err := d.ListDeleteApprovals(ctx, string(DeleteApprovalDenied))
@@ -203,7 +216,7 @@ func TestDeleteApprovalsLifecycle(t *testing.T) {
 	if _, err = d.ExecContext(ctx, `UPDATE delete_approvals SET expires_at = now() - interval '1 second' WHERE id=$1`, row4b.ID); err != nil {
 		t.Fatalf("拨过期 4b: %v", err)
 	}
-	if _, err = d.ConsumeDeleteApproval(ctx, row4b.ID, row4b.ActionDigest, taskID); !errors.Is(err, ErrDeleteApprovalInvalid) {
+	if _, err = d.ConsumeDeleteApproval(ctx, row4b.ID, bindOf(row4b, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
 		t.Fatalf("过期已批准核销应业务失败: %v", err)
 	}
 
@@ -414,7 +427,7 @@ func TestExpireDeleteApprovalsSweepSemantics(t *testing.T) {
 	if err = d.ApproveDelete(ctx, consumed.ID, "operator-s"); err != nil {
 		t.Fatalf("批准 consumed 前置: %v", err)
 	}
-	if _, err = d.ConsumeDeleteApproval(ctx, consumed.ID, consumed.ActionDigest, taskID); err != nil {
+	if _, err = d.ConsumeDeleteApproval(ctx, consumed.ID, bindOf(consumed, taskID)); err != nil {
 		t.Fatalf("核销: %v", err)
 	}
 	pushDue(consumed.ID)
@@ -568,7 +581,7 @@ func TestApproveRejectsIllegalTransitions(t *testing.T) {
 	if err := d.ApproveDelete(ctx, consumed.ID, "operator-i"); err != nil {
 		t.Fatalf("批准: %v", err)
 	}
-	if _, err := d.ConsumeDeleteApproval(ctx, consumed.ID, consumed.ActionDigest, taskID); err != nil {
+	if _, err := d.ConsumeDeleteApproval(ctx, consumed.ID, bindOf(consumed, taskID)); err != nil {
 		t.Fatalf("核销: %v", err)
 	}
 	if err := d.ApproveDelete(ctx, consumed.ID, "operator-i"); !errors.Is(err, ErrDeleteApprovalInvalid) || errors.Is(err, ErrDeleteApprovalExpired) {
@@ -599,5 +612,147 @@ func TestApproveRejectsIllegalTransitions(t *testing.T) {
 		if err != nil || got == nil || got.Status != want {
 			t.Fatalf("非法转移不得改写台账 %s（应 %s）: %v %+v", id, want, err, got)
 		}
+	}
+}
+
+// TestConsumeDeleteApprovalFullBinding 钉 AUTO-47 的消费侧全绑定：核销是单条
+// 带条件的原子更新，task_id / tool_name / session_id / target_refs /
+// action_digest 任何一项与建单不一致都 0 行 ⇒ 凭证无效（fail-closed），且失配
+// 核销不得改动台账；全绑定匹配才翻 consumed，且只能成功一次。
+func TestConsumeDeleteApprovalFullBinding(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	row, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/bind"}`))
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	if err = d.ApproveDelete(ctx, row.ID, "operator-bind"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	mutate := func(f func(b *DeleteApprovalBinding)) DeleteApprovalBinding {
+		b := bindOf(row, taskID)
+		f(&b)
+		return b
+	}
+	cases := []struct {
+		name string
+		bind DeleteApprovalBinding
+	}{
+		{"换工具", mutate(func(b *DeleteApprovalBinding) { b.ToolName = "shell" })},
+		{"换会话", mutate(func(b *DeleteApprovalBinding) { b.SessionID = "sess-other" })},
+		{"会话置空（不许为空即跳过）", mutate(func(b *DeleteApprovalBinding) { b.SessionID = "" })},
+		{"换目标值", mutate(func(b *DeleteApprovalBinding) { b.TargetRefs = []string{"/tmp/other"} })},
+		{"目标多一项", mutate(func(b *DeleteApprovalBinding) { b.TargetRefs = []string{"/tmp/secret.txt", "/tmp/extra"} })},
+		{"目标为空", mutate(func(b *DeleteApprovalBinding) { b.TargetRefs = nil })},
+		{"换任务", mutate(func(b *DeleteApprovalBinding) { b.TaskID = taskID + 999999 })},
+		{"换摘要", mutate(func(b *DeleteApprovalBinding) { b.Digest = "digest-other" })},
+	}
+	for _, tc := range cases {
+		if _, err := d.ConsumeDeleteApproval(ctx, row.ID, tc.bind); !errors.Is(err, ErrDeleteApprovalInvalid) {
+			t.Fatalf("[%s] 绑定失配核销应凭证无效: %v", tc.name, err)
+		}
+	}
+	// 失配核销不得改动台账（仍 approved、未消费）。
+	got, err := d.DeleteApprovalByID(ctx, row.ID)
+	if err != nil || got == nil || got.Status != string(DeleteApprovalApproved) || got.ConsumedAt != nil {
+		t.Fatalf("失配核销不得改台账: %v %+v", err, got)
+	}
+	// 顺序敏感：两目标单按相反顺序核销同样失配（JSONB 精确相等）。
+	rowB, err := d.CreateDeleteApproval(ctx, func() DeleteApprovalRequest {
+		r := deleteApprovalReq(taskID, `{"path":"/tmp/order"}`)
+		r.TargetRefs = []string{"/tmp/a", "/tmp/b"}
+		r.Digest = "digest-order"
+		return r
+	}())
+	if err != nil {
+		t.Fatalf("建两目标审批: %v", err)
+	}
+	if err = d.ApproveDelete(ctx, rowB.ID, "operator-bind"); err != nil {
+		t.Fatalf("批准两目标审批: %v", err)
+	}
+	reversed := bindOf(rowB, taskID)
+	reversed.TargetRefs = []string{"/tmp/b", "/tmp/a"}
+	if _, err = d.ConsumeDeleteApproval(ctx, rowB.ID, reversed); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("目标顺序不同应失配: %v", err)
+	}
+	// 全绑定匹配才核销；再核销一次失败（一次性）。
+	consumed, err := d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID))
+	if err != nil || consumed.Status != string(DeleteApprovalConsumed) || consumed.ConsumedAt == nil {
+		t.Fatalf("全绑定匹配应核销: %v %+v", err, consumed)
+	}
+	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("重复核销应凭证无效: %v", err)
+	}
+}
+
+// TestConsumeDeleteApprovalEmptySessionBinds 钉 session 精确相等：任务内运行
+// 两侧都是空串即匹配；非空与空串互不匹配（不许「有一边为空就跳过」）。
+func TestConsumeDeleteApprovalEmptySessionBinds(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	row, err := d.CreateDeleteApproval(ctx, func() DeleteApprovalRequest {
+		r := deleteApprovalReq(taskID, `{"path":"/tmp/sess-empty"}`)
+		r.SessionID = ""
+		return r
+	}())
+	if err != nil {
+		t.Fatalf("建空会话审批: %v", err)
+	}
+	if err = d.ApproveDelete(ctx, row.ID, "operator-sess"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	withSession := bindOf(row, taskID)
+	withSession.SessionID = "sess-x"
+	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, withSession); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("非空会话核销空串单应失配: %v", err)
+	}
+	if _, err = d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID)); err != nil {
+		t.Fatalf("空串核销空串单应成功: %v", err)
+	}
+}
+
+// TestConsumeDeleteApprovalConcurrentSingleWinner 钉一次性与并发：并发核销同一
+// 审批只有一方成功（条件更新在库里对同一行互斥），终态恰一次 consumed。
+func TestConsumeDeleteApprovalConcurrentSingleWinner(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	row, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/race-consume"}`))
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	if err = d.ApproveDelete(ctx, row.ID, "operator-race"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	okN, invalidN := 0, 0
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, cerr := d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID))
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case cerr == nil:
+				okN++
+			case errors.Is(cerr, ErrDeleteApprovalInvalid):
+				invalidN++
+			default:
+				t.Errorf("并发核销不得报基础设施错误: %v", cerr)
+			}
+		}()
+	}
+	wg.Wait()
+	if okN != 1 || invalidN != n-1 {
+		t.Fatalf("并发核销应恰一方成功: ok=%d invalid=%d", okN, invalidN)
+	}
+	got, err := d.DeleteApprovalByID(ctx, row.ID)
+	if err != nil || got == nil || got.Status != string(DeleteApprovalConsumed) {
+		t.Fatalf("终态应恰一次 consumed: %v %+v", err, got)
 	}
 }

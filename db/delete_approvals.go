@@ -10,9 +10,11 @@ package db
 //     的原子更新**（status='pending' AND expires_at > now()），过期单批准不
 //     成立（AUTO-46）；条件不满足时按「已过期」与「状态已变/不存在」给不同
 //     的拒绝理由；
-//   - ConsumeDeleteApproval：宿主回放时一次性核销——事务内 SELECT ... FOR
-//     UPDATE，验证 status=approved、未过期、digest 完全一致、task 匹配后，
-//     原子改为 consumed。重复消费、参数变化、过期、跨 task 使用一律失败；
+//   - ConsumeDeleteApproval：宿主回放时一次性核销——**单条带条件的原子更新**
+//     （AUTO-47），条件里同时钉住 status=approved、未过期、task_id / tool_name /
+//     session_id / target_refs / action_digest 全绑定精确匹配，命中才原子改为
+//     consumed。重复消费、参数变化、换工具、换目标、换会话、过期、跨 task 使用
+//     一律失败（0 行 ⇒ 凭证无效）；
 //   - ExpireDeleteApprovals：把过期 pending 批量翻 expired，并返回**本次翻面
 //     的行**（RETURNING；重复执行幂等——已翻面的不再被选中，调用方据此做到
 //     「只有翻面成功的那一次才通知」）；
@@ -20,7 +22,9 @@ package db
 //
 // 卡面差异登记：ConsumeDeleteApproval 增加 taskID 参数（卡面签名草图只有
 // (ctx,id,digest)），原因是卡面同段明文要求「跨 task 使用一律失败」——不验
-// task 就兑现不了该条款，按条款优先于签名草图处理。
+// task 就兑现不了该条款，按条款优先于签名草图处理。AUTO-47 再把入参收敛成
+// DeleteApprovalBinding（补 tool_name / session_id / target_refs 全绑定），并把
+// 「先查再改」换成单条条件更新。
 
 import (
 	"context"
@@ -321,59 +325,49 @@ func (d *DB) DenyDelete(ctx context.Context, id, humanActor, reason string) erro
 	return nil
 }
 
-// ConsumeDeleteApproval 宿主回放时一次性核销：事务内 FOR UPDATE 锁行，验证
-// status=approved、未过期、digest 完全一致、task 匹配后原子翻 consumed。
-// 业务失败（重复消费/参数变化/过期/跨任务/状态不符）返回包装的
-// ErrDeleteApprovalInvalid；基础设施错误原样透传。
-func (d *DB) ConsumeDeleteApproval(ctx context.Context, id, digest string, taskID int64) (*DeleteApproval, error) {
+// DeleteApprovalBinding 是核销时必须与台账**逐项精确匹配**的全绑定（AUTO-47）。
+// 任何一项不符 ⇒ 条件更新 0 行 ⇒ 凭证无效（fail-closed）：
+//   - TaskID / ToolName / Digest：跨任务、换工具、改参数一律失配；
+//   - SessionID：精确相等（任务内运行两边都是空串即匹配；不许「为空则跳过」）；
+//   - TargetRefs：按 JSONB 精确相等比对（顺序敏感；任何一边为空都不跳过）。
+type DeleteApprovalBinding struct {
+	TaskID     int64
+	SessionID  string
+	ToolName   string
+	TargetRefs []string
+	Digest     string
+}
+
+// ConsumeDeleteApproval 宿主回放时一次性核销：**单条带条件的原子更新**（不做
+// 「先查再改」）——条件同时钉住 id / status='approved' / task_id / tool_name /
+// session_id / target_refs / action_digest / 未过期，命中才翻 consumed；0 行一律
+// 按「凭证无效」返回包装的 ErrDeleteApprovalInvalid（不区分是哪一项不符，避免把
+// 绑定面泄露给 agent）。基础设施错误原样透传。
+//
+// 一次性与并发：条件更新在库里对同一行加行锁，且 status='approved' 是前置条件，
+// 并发核销只有一方命中（另一方 0 行），已 consumed 的行不再满足条件。过期判定用
+// 库内 now()，与批准/翻面语句同一时钟（AUTO-46 口径不回归）。
+func (d *DB) ConsumeDeleteApproval(ctx context.Context, id string, bind DeleteApprovalBinding) (*DeleteApproval, error) {
 	if err := d.ensureDeleteApprovalsSchema(); err != nil {
 		return nil, err
 	}
-	tx, err := d.BeginTx(ctx, nil)
+	targets, err := json.Marshal(orEmptySlice(bind.TargetRefs))
 	if err != nil {
-		return nil, fmt.Errorf("开启核销事务: %w", err)
+		return nil, fmt.Errorf("序列化目标引用: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	row := &DeleteApproval{}
-	var targetRefs, payload []byte
-	err = tx.QueryRowContext(ctx,
-		`SELECT id, task_id, session_id, tool_name, target_refs, action_payload,
-		        action_digest, reason, status, requested_at, expires_at,
-		        approved_by, approved_at, consumed_at, result_summary
-		   FROM delete_approvals WHERE id=$1 FOR UPDATE`, id).
-		Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
-			&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
-			&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary)
+	row, err := scanDeleteApproval(d.QueryRowContext(ctx,
+		`UPDATE delete_approvals
+		    SET status='consumed', consumed_at=now()
+		  WHERE id=$1 AND status='approved' AND task_id=$2 AND tool_name=$3
+		    AND session_id=$4 AND target_refs=$5::jsonb AND action_digest=$6
+		    AND expires_at > now()
+		  RETURNING `+deleteApprovalColumns,
+		id, bind.TaskID, bind.ToolName, bind.SessionID, string(targets), bind.Digest))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: 审批不存在", ErrDeleteApprovalInvalid)
+		return nil, fmt.Errorf("%w: 凭证无效（不存在/状态不符/绑定失配/已核销/已过期）", ErrDeleteApprovalInvalid)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("锁定审批行: %w", err)
-	}
-	if row.TaskID != taskID {
-		return nil, fmt.Errorf("%w: 跨任务使用", ErrDeleteApprovalInvalid)
-	}
-	if row.ActionDigest != digest {
-		return nil, fmt.Errorf("%w: 参数摘要失配（审批仅对这一条 digest 生效）", ErrDeleteApprovalInvalid)
-	}
-	if row.Status != string(DeleteApprovalApproved) {
-		return nil, fmt.Errorf("%w: 状态=%s 非 approved", ErrDeleteApprovalInvalid, row.Status)
-	}
-	if time.Now().After(row.ExpiresAt) {
-		return nil, fmt.Errorf("%w: 已过期", ErrDeleteApprovalInvalid)
-	}
-	consumedAt := time.Now()
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE delete_approvals SET status='consumed', consumed_at=$2 WHERE id=$1`, id, consumedAt); err != nil {
 		return nil, fmt.Errorf("核销审批: %w", err)
-	}
-	row.TargetRefs = scanStringSlice(targetRefs)
-	row.ActionPayload = payload
-	row.Status = string(DeleteApprovalConsumed)
-	row.ConsumedAt = &consumedAt
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("提交核销事务: %w", err)
 	}
 	return row, nil
 }

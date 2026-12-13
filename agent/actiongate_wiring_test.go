@@ -12,7 +12,9 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	ap "github.com/Autumn-27/artex/internal/actionpolicy"
@@ -55,6 +57,7 @@ type gateFakeStore struct {
 	createN    int
 	consumeOK  bool
 	consumeIDs []string
+	lastBind   ap.ApprovalBinding
 }
 
 func (s *gateFakeStore) CreatePending(ctx context.Context, a ap.ActionEnvelope, targets []string, digest string) (string, error) {
@@ -62,8 +65,9 @@ func (s *gateFakeStore) CreatePending(ctx context.Context, a ap.ActionEnvelope, 
 	return s.approveID, nil
 }
 
-func (s *gateFakeStore) ConsumeApproval(ctx context.Context, approvalID, digest string, taskID int64) (bool, error) {
+func (s *gateFakeStore) ConsumeApproval(ctx context.Context, approvalID string, bind ap.ApprovalBinding) (bool, error) {
 	s.consumeIDs = append(s.consumeIDs, approvalID)
+	s.lastBind = bind
 	return s.consumeOK, nil
 }
 
@@ -172,29 +176,32 @@ func TestActionGateWiringReplay(t *testing.T) {
 	if dec := pt.CheckPermissions(context.Background(), json.RawMessage(`{"path":"/tmp/r"}`), pc); dec.Behavior != acperm.Deny {
 		t.Fatalf("首删应 pending 拒绝: %+v", dec)
 	}
-	// ② 宿主注入一次性凭证后重放同一调用 → 核销放行。
-	if !BeginActionGateReplay("ap-wire-3") {
+	// ② 宿主把一次性凭证注入**本次请求**的 ctx 后重放同一调用 → 核销放行。
+	rctx, ok := BeginActionGateReplay(context.Background(), "ap-wire-3")
+	if !ok {
 		t.Fatal("宿主回放凭证注入应成功")
 	}
-	if dec := pt.CheckPermissions(context.Background(), json.RawMessage(`{"path":"/tmp/r"}`), pc); dec.Behavior != acperm.Allow {
+	if dec := pt.CheckPermissions(rctx, json.RawMessage(`{"path":"/tmp/r"}`), pc); dec.Behavior != acperm.Allow {
 		t.Fatalf("宿主回放核销后应放行: %+v", dec)
 	}
 	if len(store.consumeIDs) != 1 || store.consumeIDs[0] != "ap-wire-3" {
 		t.Fatalf("应核销 ap-wire-3: %v", store.consumeIDs)
 	}
-	// ③ 凭证一次性：槽位已清，同一删除再次请求 → 又是 pending（不是永久 allowlist）。
-	if BeginActionGateReplay("") {
-		t.Fatal("空凭证不得入槽")
+	// ③ 凭证一次性：同一 ctx 链上凭证已取走，同一删除再次请求 → 又是 pending
+	//（不是永久 allowlist）。
+	if _, ok := BeginActionGateReplay(context.Background(), ""); ok {
+		t.Fatal("空凭证不得注入")
 	}
-	if dec := pt.CheckPermissions(context.Background(), json.RawMessage(`{"path":"/tmp/r"}`), pc); dec.Behavior != acperm.Deny {
-		t.Fatalf("凭证核销后删除应重新 pending（一次性）: %+v", dec)
+	if dec := pt.CheckPermissions(rctx, json.RawMessage(`{"path":"/tmp/r"}`), pc); dec.Behavior != acperm.Deny {
+		t.Fatalf("凭证取走后删除应重新 pending（一次性）: %+v", dec)
 	}
-	// ④ 槽位占用时二次注入失败（一次只放一笔回放）。
-	if !BeginActionGateReplay("ap-wire-4") {
-		t.Fatal("第二次注入应成功（槽已清）")
+	// ④ 同一请求链上已有未取走凭证时二次注入失败（一次只放一笔回放）。
+	rctx2, ok := BeginActionGateReplay(context.Background(), "ap-wire-4")
+	if !ok {
+		t.Fatal("第二次注入应成功（新请求 ctx）")
 	}
-	if BeginActionGateReplay("ap-wire-5") {
-		t.Fatal("槽位占用时注入应失败")
+	if _, ok := BeginActionGateReplay(rctx2, "ap-wire-5"); ok {
+		t.Fatal("同一请求链上已有未取走凭证时注入应失败")
 	}
 }
 
@@ -208,5 +215,253 @@ func TestActionGateWiringLegacyCompat(t *testing.T) {
 	dec := pt.CheckPermissions(context.Background(), json.RawMessage(`{"path":"/tmp/x"}`), acperm.Context{Mode: acperm.ModeBypass})
 	if dec.Behavior != acperm.Allow {
 		t.Fatalf("未装闸应保持既有行为（放行进内层检查）: %+v", dec)
+	}
+}
+
+// ---------- AUTO-47：请求级凭证 + 全绑定核销 ----------
+
+// gateTaskKey 是测试用的任务身份 ctx 键（让 TaskOf 能按请求区分任务/会话）。
+type gateTaskKey struct{}
+
+type gateTask struct {
+	taskID  int64
+	session string
+}
+
+func withGateTask(ctx context.Context, taskID int64, session string) context.Context {
+	return context.WithValue(ctx, gateTaskKey{}, gateTask{taskID: taskID, session: session})
+}
+
+// bindingStore 是全绑定校验型存储桩：建单记下绑定，核销时逐项精确匹配且一次性
+// （真实台账语义的最小代理）。并发安全。
+type bindingStore struct {
+	mu       sync.Mutex
+	seq      int
+	pending  map[string]ap.ApprovalBinding
+	consumed map[string]bool
+	consumeN int
+}
+
+func newBindingStore() *bindingStore {
+	return &bindingStore{pending: map[string]ap.ApprovalBinding{}, consumed: map[string]bool{}}
+}
+
+func (s *bindingStore) CreatePending(_ context.Context, a ap.ActionEnvelope, targets []string, digest string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	id := fmt.Sprintf("ap-bind-%d", s.seq)
+	s.pending[id] = ap.ApprovalBinding{
+		TaskID: a.TaskID, SessionID: a.SessionID, ToolName: a.ToolName,
+		TargetRefs: targets, Digest: digest,
+	}
+	return id, nil
+}
+
+func (s *bindingStore) ConsumeApproval(_ context.Context, approvalID string, bind ap.ApprovalBinding) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.consumeN++
+	want, ok := s.pending[approvalID]
+	if !ok || s.consumed[approvalID] {
+		return false, nil
+	}
+	if want.TaskID != bind.TaskID || want.SessionID != bind.SessionID || want.ToolName != bind.ToolName ||
+		want.Digest != bind.Digest || !sameTargetRefs(want.TargetRefs, bind.TargetRefs) {
+		return false, nil
+	}
+	s.consumed[approvalID] = true
+	return true, nil
+}
+
+func (s *bindingStore) consumeCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.consumeN
+}
+
+func (s *bindingStore) consumedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.consumed)
+}
+
+// installScopedGateForTest 装闸并让任务身份按请求 ctx 解析（多请求可并发）。
+func installScopedGateForTest(t *testing.T, store ap.DeleteApprovalStore) {
+	t.Helper()
+	InstallActionGate(ActionGateDeps{
+		Store: store,
+		TaskOf: func(ctx context.Context) (int64, string) {
+			if v, ok := ctx.Value(gateTaskKey{}).(gateTask); ok {
+				return v.taskID, v.session
+			}
+			return 0, ""
+		},
+	})
+	RegisterActionMeta(ap.ToolMeta{Name: "delete_file", Effect: ap.EffectDelete})
+	RegisterActionMeta(ap.ToolMeta{Name: "delete_other", Effect: ap.EffectDelete})
+	t.Cleanup(func() {
+		ResetActionGateForTest()
+		actionMetaMu.Lock()
+		delete(actionMetas, "delete_file")
+		delete(actionMetas, "delete_other")
+		actionMetaMu.Unlock()
+	})
+}
+
+// TestActionGateReplayRequestScoped 钉 AUTO-47 的核心验收点：凭证是请求级的——
+// 别的请求的工具调用既消费不了、也清不掉它；两个并发审批各核销各的，不串单。
+func TestActionGateReplayRequestScoped(t *testing.T) {
+	store := newBindingStore()
+	installScopedGateForTest(t, store)
+	pc := acperm.Context{Mode: acperm.ModeBypass}
+	callsA, callsB, callsC := 0, 0, 0
+	ptA := enforceToolPolicy(&gateFakeTool{name: "delete_file", called: &callsA})
+	ptB := enforceToolPolicy(&gateFakeTool{name: "delete_other", called: &callsB})
+	ptC := enforceToolPolicy(&gateFakeTool{name: "file_reader", called: &callsC})
+	ctxA := withGateTask(context.Background(), 42, "sess-a")
+	ctxB := withGateTask(context.Background(), 43, "sess-b")
+	inA := json.RawMessage(`{"path":"/tmp/req-a"}`)
+	inB := json.RawMessage(`{"path":"/tmp/req-b"}`)
+
+	// ① 两个请求各自建单（各自任务/会话/工具/目标）。
+	if dec := ptA.CheckPermissions(ctxA, inA, pc); dec.Behavior != acperm.Deny {
+		t.Fatalf("A 首删应 pending: %+v", dec)
+	}
+	if dec := ptB.CheckPermissions(ctxB, inB, pc); dec.Behavior != acperm.Deny {
+		t.Fatalf("B 首删应 pending: %+v", dec)
+	}
+	const idA, idB = "ap-bind-1", "ap-bind-2"
+
+	// ② 宿主各把凭证注入自己的请求 ctx。
+	rctxA, ok := BeginActionGateReplay(ctxA, idA)
+	if !ok {
+		t.Fatal("A 凭证注入应成功")
+	}
+	rctxB, ok := BeginActionGateReplay(ctxB, idB)
+	if !ok {
+		t.Fatal("B 凭证注入应成功")
+	}
+
+	// ③ 无关请求的一次无关工具调用：不得消费、也不得清掉 A/B 的凭证。
+	if dec := ptC.CheckPermissions(context.Background(), json.RawMessage(`{"path":"/tmp/read"}`), pc); dec.Behavior != acperm.Allow {
+		t.Fatalf("无关非删除调用应放行: %+v", dec)
+	}
+	if store.consumeCalls() != 0 {
+		t.Fatalf("无关调用不得触达核销: %d", store.consumeCalls())
+	}
+
+	// ④ A、B 并发回放：各自核销自己的凭证（不串单）。
+	var wg sync.WaitGroup
+	var decA, decB acperm.Decision
+	wg.Add(2)
+	go func() { defer wg.Done(); decA = ptA.CheckPermissions(rctxA, inA, pc) }()
+	go func() { defer wg.Done(); decB = ptB.CheckPermissions(rctxB, inB, pc) }()
+	wg.Wait()
+	if decA.Behavior != acperm.Allow || decB.Behavior != acperm.Allow {
+		t.Fatalf("两个并发审批应各自核销放行: A=%+v B=%+v", decA, decB)
+	}
+	if store.consumedCount() != 2 {
+		t.Fatalf("应恰核销两笔各自凭证: %d", store.consumedCount())
+	}
+
+	// ⑤ 一次性：同一 ctx 链上凭证已取走，再删又是 pending。
+	if dec := ptA.CheckPermissions(rctxA, inA, pc); dec.Behavior != acperm.Deny {
+		t.Fatalf("凭证取走后应重新 pending: %+v", dec)
+	}
+	if callsA != 0 || callsB != 0 {
+		t.Fatalf("删除未获准时真实工具不得执行: A=%d B=%d", callsA, callsB)
+	}
+}
+
+// TestActionGateReplayBindingFaces 钉凭证不能挪作他用：换工具、换目标、换参数
+// （digest）、换任务、换会话一律核销失败（fail-closed），原样重放才放行；同一
+// 审批不得二次核销。
+func TestActionGateReplayBindingFaces(t *testing.T) {
+	store := newBindingStore()
+	installScopedGateForTest(t, store)
+	pc := acperm.Context{Mode: acperm.ModeBypass}
+	calls := 0
+	ptDel := enforceToolPolicy(&gateFakeTool{name: "delete_file", called: &calls})
+	ptOther := enforceToolPolicy(&gateFakeTool{name: "delete_other", called: &calls})
+	ctxA := withGateTask(context.Background(), 42, "sess-a")
+	orig := json.RawMessage(`{"path":"/tmp/orig"}`)
+	if dec := ptDel.CheckPermissions(ctxA, orig, pc); dec.Behavior != acperm.Deny {
+		t.Fatalf("首删应 pending: %+v", dec)
+	}
+	const id = "ap-bind-1"
+	replay := func(ctx context.Context, pt actool.CoreTool, in json.RawMessage) acperm.Decision {
+		rctx, ok := BeginActionGateReplay(ctx, id)
+		if !ok {
+			t.Fatal("凭证注入应成功")
+		}
+		return pt.CheckPermissions(rctx, in, pc)
+	}
+	faces := []struct {
+		name string
+		ctx  context.Context
+		pt   actool.CoreTool
+		in   json.RawMessage
+	}{
+		{"换工具", ctxA, ptOther, orig},
+		{"换目标", ctxA, ptDel, json.RawMessage(`{"path":"/tmp/other"}`)},
+		{"换参数（同目标）", ctxA, ptDel, json.RawMessage(`{"path":"/tmp/orig","force":true}`)},
+		{"换任务", withGateTask(context.Background(), 43, "sess-a"), ptDel, orig},
+		{"换会话", withGateTask(context.Background(), 42, "sess-b"), ptDel, orig},
+	}
+	for _, f := range faces {
+		dec := replay(f.ctx, f.pt, f.in)
+		if dec.Behavior != acperm.Deny || !strings.Contains(dec.Message, "无效或不匹配") {
+			t.Fatalf("[%s] 凭证不得挪作他用: %+v", f.name, dec)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("失配回放不得执行真实工具: %d", calls)
+	}
+	// 原样重放（任务/会话/工具/目标/参数全一致）才核销放行。
+	if dec := replay(ctxA, ptDel, orig); dec.Behavior != acperm.Allow {
+		t.Fatalf("原样重放应核销放行: %+v", dec)
+	}
+	// 同一审批再核销一次失败（台账侧一次性）。
+	if dec := replay(ctxA, ptDel, orig); dec.Behavior != acperm.Deny {
+		t.Fatalf("同一审批不得二次核销: %+v", dec)
+	}
+}
+
+// TestActionGateReplayAgentChannelDenied 钉 agent 通道不可伪造：闸核对
+// CallerKind=agent 且带凭证的调用一律 deny，且不触达核销。
+func TestActionGateReplayAgentChannelDenied(t *testing.T) {
+	store := newBindingStore()
+	g := &ap.ActionGate{Del: store}
+	res, err := g.BeforeExecute(context.Background(), ap.ActionEnvelope{
+		TaskID: 42, SessionID: "sess-a", ToolName: "delete_file", Effect: ap.EffectDelete,
+		Input:      json.RawMessage(`{"path":"/tmp/x"}`),
+		TargetRefs: []string{"/tmp/x"},
+		CallerKind: ap.CallerKindAgent, ApprovalID: "ap-forged",
+	})
+	if err != nil {
+		t.Fatalf("闸核: %v", err)
+	}
+	if res.Decision != ap.DecisionDeny || !strings.Contains(res.Reason, "宿主回放注入") {
+		t.Fatalf("agent 通道凭证注入应 deny: %+v", res)
+	}
+	if store.consumeCalls() != 0 {
+		t.Fatalf("agent 伪造凭证不得触达核销: %d", store.consumeCalls())
+	}
+}
+
+// TestActionGateReplayCredentialIgnoredWhenGateNotInstalled 钉闸门未装配时行为
+// 不变：ctx 上带着凭证也照旧放行（不消费、不拒绝）。
+func TestActionGateReplayCredentialIgnoredWhenGateNotInstalled(t *testing.T) {
+	ResetActionGateForTest()
+	t.Cleanup(ResetActionGateForTest)
+	calls := 0
+	pt := enforceToolPolicy(&gateFakeTool{name: "delete_file", called: &calls})
+	rctx, ok := BeginActionGateReplay(context.Background(), "ap-none")
+	if !ok {
+		t.Fatal("凭证注入应成功")
+	}
+	if dec := pt.CheckPermissions(rctx, json.RawMessage(`{"path":"/tmp/x"}`), acperm.Context{Mode: acperm.ModeBypass}); dec.Behavior != acperm.Allow {
+		t.Fatalf("未装闸应保持既有行为: %+v", dec)
 	}
 }

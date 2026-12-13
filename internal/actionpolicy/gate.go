@@ -16,8 +16,8 @@ package actionpolicy
 //
 // 宿主回放（AUTO-21 原则⑤）：ApprovalID 仅宿主回放时可注入，agent 输入
 // 无权伪造——本核做两层防御：CallerKind==agent 且带 ApprovalID 一律 deny；
-// 宿主回放走 ConsumeApproval 一次性核销（digest+task 精确匹配），核销失败
-// deny。放行的回放仍由宿主走完整安全管道（enforceToolPolicy → ActionGate
+// 宿主回放走 ConsumeApproval 一次性核销（task/session/tool/目标/digest 全绑定
+// 精确匹配，AUTO-47），核销失败 deny。放行的回放仍由宿主走完整安全管道（enforceToolPolicy → ActionGate
 // → guardPanic → SoD executor → 真实工具）。
 //
 // 装配缺失 fail-closed（旧任务兼容）：ScopeChecker 未装配 → deny；删除
@@ -69,9 +69,21 @@ type ScopeChecker func(ctx context.Context, a ActionEnvelope) error
 type DeleteApprovalStore interface {
 	// CreatePending 为一次精确删除请求建 pending 审批（按 digest 一次一议）。
 	CreatePending(ctx context.Context, a ActionEnvelope, targets []string, digest string) (approvalID string, err error)
-	// ConsumeApproval 一次性核销审批凭证：凭证必须存在、digest 与 task 精确
-	// 匹配、状态待审；核销后不可复用。ok=false 表示凭证无效。
-	ConsumeApproval(ctx context.Context, approvalID, digest string, taskID int64) (ok bool, err error)
+	// ConsumeApproval 一次性核销审批凭证：凭证必须存在、状态为 approved、未过期，
+	// 且 bind 的 task / session / tool / 目标引用 / digest 与台账**逐项精确匹配**
+	// （AUTO-47）；核销后不可复用。ok=false 表示凭证无效（不区分哪一项不符）。
+	ConsumeApproval(ctx context.Context, approvalID string, bind ApprovalBinding) (ok bool, err error)
+}
+
+// ApprovalBinding 是核销时必须与台账逐项精确匹配的全绑定（AUTO-47）。由闸核从
+// 本次动作的封套投影：任务/会话来自宿主运行上下文，工具名与目标引用来自本次
+// 调用本身，digest 是本次入参摘要——任何一项与建单时不一致即失配。
+type ApprovalBinding struct {
+	TaskID     int64
+	SessionID  string
+	ToolName   string
+	TargetRefs []string
+	Digest     string
 }
 
 // ActionGate 是删除宿主拦截的决策闸。
@@ -137,7 +149,13 @@ func (g *ActionGate) replay(ctx context.Context, a ActionEnvelope) (ActionResult
 	if g == nil || g.Del == nil {
 		return ActionResult{Decision: DecisionDeny, Reason: "删除审批存储未装配（fail-closed）"}, nil
 	}
-	ok, err := g.Del.ConsumeApproval(ctx, a.ApprovalID, InputDigest(a.Input), a.TaskID)
+	ok, err := g.Del.ConsumeApproval(ctx, a.ApprovalID, ApprovalBinding{
+		TaskID:     a.TaskID,
+		SessionID:  a.SessionID,
+		ToolName:   a.ToolName,
+		TargetRefs: a.TargetRefs,
+		Digest:     InputDigest(a.Input),
+	})
 	if err != nil {
 		return ActionResult{}, err
 	}

@@ -116,10 +116,11 @@ func TestAcceptanceAgentCannotSelfApprove(t *testing.T) {
 	}
 	// ② 即使伪造者拿到审批 id 并伪造成宿主注入回放凭证：台账未批准（或
 	//    digest 失配）→ 核销失败 → 拒绝。
-	if !BeginActionGateReplay("ap-acc-forge") {
+	forgeCtx, ok := BeginActionGateReplay(context.Background(), "ap-acc-forge")
+	if !ok {
 		t.Fatal("宿主面注入应成功（本腿验的是注入后仍被台账拦）")
 	}
-	if dec := pt.CheckPermissions(context.Background(), json.RawMessage(`{"path":"/tmp/acc/f"}`), pc); dec.Behavior != acperm.Deny {
+	if dec := pt.CheckPermissions(forgeCtx, json.RawMessage(`{"path":"/tmp/acc/f"}`), pc); dec.Behavior != acperm.Deny {
 		t.Fatalf("台账未批准时回放核销必须失败: %+v", dec)
 	}
 	if calls != 0 {
