@@ -798,6 +798,14 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureTokenBudgetSchema(); err != nil {
 			return fmt.Errorf("apply token-budget schema: %w", err)
 		}
+		// AUTO-45（0.18.21）任务授权范围版本：task_scope_version 表 +
+		// task_scope 行级触发器（INSERT/UPDATE/DELETE，含外键级联删除）+ 历史回填
+		// （db/schema_task_scope_version.sql）。启动期接的理由同上各层：受限运行
+		// 角色建不了表也建不了触发器，懒执行会在第一次范围写入时报 42501/42P01；
+		// 且触发器必须在任何 task_scope 写入之前就位，否则那一段写入的版本会漏记。
+		if err := schemaDB.EnsureTaskScopeVersionSchema(); err != nil {
+			return fmt.Errorf("apply task-scope-version schema: %w", err)
+		}
 		// 把受限运行角色的权限收敛到最小集（幂等）。表集随 schema 演进，
 		// 所以每次启动都重授一次：新增的表自动进授权范围，不用重跑脚本。
 		if adminDSN != "" {

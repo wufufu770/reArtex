@@ -377,4 +377,7 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	vetoSchemaReady.Store(pool, struct{}{})               // db/veto_runs.go
 	workerCapabilitiesSchemaReady.Store(pool, struct{}{}) // db/worker_capabilities.go
 	workerKnowledgeSchemaReady.Store(pool, struct{}{})    // db/worker_knowledge.go
+	// AUTO-45（0.18.21）任务授权范围版本（db/task_scope_version.go）：启动期已由
+	// 迁移连接建表+触发器，运行期懒执行变空操作。
+	taskScopeVersionSchemaReady.Store(pool, struct{}{}) // db/task_scope_version.go
 }
