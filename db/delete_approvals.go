@@ -39,6 +39,17 @@ package db
 //     语句）；executing 到期 → failed（到期前不自动处置）；
 //   - executing → failed 的凭证销毁原因改用新增的 failed 枚举值。
 //
+// AUTO-50（0.18.29）收口展示口径与值级脱敏：
+//   - 台账 action_payload 存的是**脱敏后**的 payload，而 action_digest 算在
+//     **原始入参**上（actionpolicy.InputDigest）⇒ 操作者看到的摘要与被授权的
+//     digest 本就不是同一份数据。本卡**不改 digest 口径**（仍在原始入参上算），
+//     改为把口径差在展示面写清楚：UI 显式标注「这是脱敏视图，授权以 digest
+//     为准」并展示完整 digest（方案 B，理由见 docs/安全不变量清单.md §4）。
+//   - 脱敏从「只按键名匹配」扩到**值级**：值内嵌的秘密（命令行内联口令、URL
+//     内嵌口令、Bearer/JWT、私钥块、已知凭据前缀、高熵串）不再落库、不再进
+//     API 响应。既有键名脱敏行为不回归；digest、绑定、核销、状态机、凭证密文
+//     一律不受影响（值级脱敏只作用于落库的展示 payload）。
+//
 // 卡面差异登记：ConsumeDeleteApproval 增加 taskID 参数（卡面签名草图只有
 // (ctx,id,digest)），原因是卡面同段明文要求「跨 task 使用一律失败」——不验
 // task 就兑现不了该条款，按条款优先于签名草图处理。AUTO-47 再把入参收敛成
@@ -52,6 +63,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -1128,9 +1141,24 @@ func scanStringSlice(b []byte) []string {
 	return out
 }
 
+// redactedMarker 是**统一**的脱敏标记（键名脱敏与值级脱敏共用同一个标记，
+// 不带类型/长度/来源线索，替换后不可逆）。
+const redactedMarker = "[REDACTED]"
+
 // redactSecrets 递归走 JSON 值，把 secret 形键（键名含敏感词，大小写不
 // 敏感）的值替换为 [REDACTED]；数组逐项处理；非对象/数组原样返回；解析
 // 失败原样返回（payload 本应最小化，脱敏是纵深防御不是唯一防线）。
+//
+// AUTO-50 补**值级脱敏**：键名脱敏之外，每个字符串值本身再过一遍
+// redactStringSecrets——值内嵌的秘密（命令行内联口令、URL 内嵌口令、Bearer /
+// JWT、私钥块、已知凭据前缀、高熵串）一律替换成 redactedMarker。
+//
+// 边界（别让后来人误以为它改了什么）：
+//   - 只作用于落库的**展示面** action_payload；**不碰 action_digest**（digest 由
+//     闸门侧 actionpolicy.InputDigest 在**原始入参**上算，本层看不到原始入参，
+//     也不改它的任何字节）；
+//   - 不碰 target_refs / reason（目标引用是必须逐条展示的精确删除清单）；
+//   - 不碰回放凭证（AUTO-56 封的仍是原始入参，TTL / AAD / 销毁一律不动）。
 func redactSecrets(input json.RawMessage) (json.RawMessage, error) {
 	if len(input) == 0 {
 		return input, nil
@@ -1160,7 +1188,7 @@ func redactValue(v any) any {
 		out := make(map[string]any, len(t))
 		for k, val := range t {
 			if isSecretKey(k) {
-				out[k] = "[REDACTED]"
+				out[k] = redactedMarker
 				continue
 			}
 			out[k] = redactValue(val)
@@ -1172,6 +1200,10 @@ func redactValue(v any) any {
 			out[i] = redactValue(item)
 		}
 		return out
+	case string:
+		// AUTO-50 值级脱敏：键名不敏感的值里也可能内嵌秘密（command 里的
+		// token、URL 内嵌口令、私钥块……）。顶层裸字符串同样走这条腿。
+		return redactStringSecrets(t)
 	default:
 		return v
 	}
@@ -1186,4 +1218,175 @@ func isSecretKey(k string) bool {
 		}
 	}
 	return false
+}
+
+// ── 值级脱敏（AUTO-50）─────────────────────────────────────────────────
+//
+// 覆盖的形状（每一条都对应一个可复现的落库/展示泄露场景）：
+//  1. 私钥块       -----BEGIN … PRIVATE KEY----- … -----END … PRIVATE KEY-----
+//  2. URL 内嵌口令  scheme://user:pass@host
+//  3. JWT          eyJ….….…（三段 base64url）
+//  4. 授权头       Bearer … / Basic …
+//  5. 命令行内联    --password=xxx / --token xxx（flag 名含敏感词）
+//  6. 环境变量形    TOKEN=xxx / export API_KEY=xxx（键名含敏感词）
+//  7. 已知凭据前缀  ghp_ / xoxb- / AKIA / sk- / AIza / ya29. / glpat- …
+//  8. 高熵串        独立 token，长度 + 字符类 + 香农熵三重判据（阈值见下）
+//
+// 统一标记 redactedMarker，替换后**不可逆**：不留前缀、不留后缀、不留长度，
+// 也不留「截断了多少」这类线索（截断式脱敏仍泄露前缀，本卡不用）。
+var (
+	privateKeyBlockRe = regexp.MustCompile(`(?s)-----BEGIN [A-Za-z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Za-z0-9 ]*PRIVATE KEY-----|\z)`)
+	urlCredentialRe   = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)([^\s/:@]+):([^\s/@]+)@`)
+	jwtRe             = regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}`)
+	bearerRe          = regexp.MustCompile(`(?i)\b(bearer|basic)([ \t]+)([A-Za-z0-9._\-+/=]{8,})`)
+	flagSecretRe      = regexp.MustCompile(`(?i)(--?[A-Za-z0-9_\-]*(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|cookie|private[_-]?key|credential)[A-Za-z0-9_\-]*)(\s*=\s*|[ \t]+)(?:("[^"]*")|('[^']*')|([^\s"'-][^\s"']*))`)
+	envSecretRe       = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|cookie|private[_-]?key|credential)[A-Za-z0-9_]*)(\s*=\s*)([^\s"';&|]+)`)
+	knownPrefixRe     = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,}|A[KS]IA[0-9A-Z]{16}|(?:sk|pk)_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{20,}|ya29\.[0-9A-Za-z_\-]{20,}|glpat-[A-Za-z0-9_\-]{16,}|npm_[A-Za-z0-9]{20,}|shpat_[A-Za-z0-9]{16,}|dop_v1_[A-Za-z0-9]{20,})`)
+	uuidShapeRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	hexOnlyRe         = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+)
+
+// redactStringSecrets 对单个字符串值做值级脱敏。顺序钉死：先整块形状（私钥块 /
+// URL 口令 / JWT / 授权头），再上下文形状（命令行 flag / 环境变量 / 已知前缀），
+// 最后才是无上下文的高熵扫描——前面的规则会把秘密整段吃掉，后面的规则不会把
+// 已经变成标记的文本再改一次（替换结果对同一规则幂等）。
+func redactStringSecrets(s string) string {
+	if s == "" {
+		return s
+	}
+	out := privateKeyBlockRe.ReplaceAllString(s, redactedMarker)
+	out = urlCredentialRe.ReplaceAllString(out, "${1}${2}:"+redactedMarker+"@")
+	out = jwtRe.ReplaceAllString(out, redactedMarker)
+	out = bearerRe.ReplaceAllString(out, "${1}${2}"+redactedMarker)
+	out = flagSecretRe.ReplaceAllString(out, "${1}${2}"+redactedMarker)
+	out = envSecretRe.ReplaceAllString(out, "${1}${2}"+redactedMarker)
+	out = knownPrefixRe.ReplaceAllString(out, redactedMarker)
+	return redactHighEntropyRuns(out)
+}
+
+// 高熵串阈值（AUTO-50）。选值理由（实测数据钉在 db/delete_approvals_test.go 的
+// 正反例用例里）：
+//   - 长度 ≥32：24 字符的串经验香农熵上限只有 log2(24)≈4.58，与阈值区间重叠，
+//     分不开「随机串」与「长标识符」；32 起的随机 base62 实测均值 4.54。
+//   - 熵 ≥4.2 bit/char：把长标识符挡在外面——实测
+//     delete_approval_credentials_table_v2 3.72、
+//     my-very-long-identifier-name-1234 3.98、
+//     workspace-artifacts-2026-12-13-final-v2 4.12（全部 <4.2 ⇒ 不脱敏），
+//     而 base64 凭据 4.61、ghp_… 5.17、sk-live-… 4.79（全部 ≥4.2 ⇒ 脱敏）。
+//   - 字符类 ≥3：排除纯小写+数字、纯大写+数字这类更像编号/标识符的形态。
+//   - **纯 hex 与 UUID 形状显式排除**：sha256 / git sha / UUID 是标识符不是秘密，
+//     靠长度与字符类根本分不开，只能显式让路（已知边界：纯 hex 形态的秘密只被
+//     上下文形状与已知前缀规则覆盖，不由高熵规则覆盖）。
+//   - 已知边界（不是漏判，是刻意的取舍）：长度 24–31 的高熵串、以及紧贴 URL /
+//     路径分隔符的 token 不走高熵规则——它们要么靠上下文形状（flag / 环境变量 /
+//     授权头 / 已知前缀）覆盖，要么按「正常长路径与长 URL 不误伤」让路。
+const (
+	highEntropyMinLen       = 32
+	highEntropyMinBits      = 4.2
+	highEntropyMinCharClass = 3
+)
+
+// entropyRunBoundary 是**不参与**高熵扫描的边界字符：token 两侧出现它们即判定
+// 该 token 是 URL / 路径 / 邮箱 / 查询串的一部分（不是独立 token），一律不脱敏。
+// 这条边界就是「正常长路径、长 URL、邮箱不被误伤」的落点。
+const entropyRunBoundary = "/.:@?&#\\%~"
+
+// redactHighEntropyRuns 扫描字符串里的独立 token（[A-Za-z0-9_-+] 连续段），
+// 命中高熵判据的整段替换为 redactedMarker（整段替换，不留任何前后缀）。
+func redactHighEntropyRuns(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if !isEntropyRunByte(s[i]) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isEntropyRunByte(s[j]) {
+			j++
+		}
+		run := s[i:j]
+		if isHighEntropySecret(run, entropyBoundaryAllows(s, i-1), entropyBoundaryAllows(s, j)) {
+			b.WriteString(redactedMarker)
+		} else {
+			b.WriteString(run)
+		}
+		i = j
+	}
+	return b.String()
+}
+
+// entropyBoundaryAllows 报告 s[idx] 处的字符是否允许作为独立 token 的边界
+// （越界=串首/串尾，视为允许）。
+func entropyBoundaryAllows(s string, idx int) bool {
+	if idx < 0 || idx >= len(s) {
+		return true
+	}
+	return !strings.ContainsRune(entropyRunBoundary, rune(s[idx]))
+}
+
+// isEntropyRunByte 报告 c 是否属于高熵扫描的 token 字符集。
+func isEntropyRunByte(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		return true
+	case c == '_', c == '-', c == '+':
+		return true
+	}
+	return false
+}
+
+// isHighEntropySecret 是高熵串判据（长度 + 显式排除 + 字符类 + 香农熵）。
+func isHighEntropySecret(run string, okBefore, okAfter bool) bool {
+	if !okBefore || !okAfter || len(run) < highEntropyMinLen {
+		return false
+	}
+	if hexOnlyRe.MatchString(run) || uuidShapeRe.MatchString(run) {
+		return false
+	}
+	var upper, lower, digit, symbol bool
+	for i := 0; i < len(run); i++ {
+		switch c := run[i]; {
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= '0' && c <= '9':
+			digit = true
+		default:
+			symbol = true
+		}
+	}
+	classes := 0
+	for _, on := range []bool{upper, lower, digit, symbol} {
+		if on {
+			classes++
+		}
+	}
+	if classes < highEntropyMinCharClass {
+		return false
+	}
+	return shannonBitsPerByte(run) >= highEntropyMinBits
+}
+
+// shannonBitsPerByte 算字符串的经验香农熵（bit/字符）。
+func shannonBitsPerByte(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	var counts [256]int
+	for i := 0; i < len(s); i++ {
+		counts[s[i]]++
+	}
+	n := float64(len(s))
+	var h float64
+	for _, c := range counts {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		h -= p * math.Log2(p)
+	}
+	return h
 }

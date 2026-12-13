@@ -10,6 +10,8 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1731,5 +1733,159 @@ func TestDeleteApprovalStatesSchemaIdempotent(t *testing.T) {
 	// 新三值可写（八值约束在位）。
 	if _, err := d.ExecContext(ctx, `UPDATE delete_approvals SET status='queued' WHERE id=$1`, row.ID); err != nil {
 		t.Fatalf("queued 应可写: %v", err)
+	}
+}
+
+// ── AUTO-50：值级脱敏验收 ───────────────────────────────────────────────
+//
+// 夹具纪律：所有「秘密」都是一眼假的占位（EXAMPLE-NOT-A-SECRET 及其变体），
+// 不写任何形似真实的凭据。
+
+// TestRedactStringSecretsCoversValueLevelShapes 钉住值级脱敏覆盖的八类形状：
+// 命中即整段替换为统一标记，且**不可逆**（输出里不留秘密的任何前缀）。
+func TestRedactStringSecretsCoversValueLevelShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string // 空串=只断言「原值不残留 + 有标记」
+	}{
+		{name: "命令行内联等号", in: "rm -f /tmp/x --password=EXAMPLE-NOT-A-SECRET", want: "rm -f /tmp/x --password=[REDACTED]"},
+		{name: "命令行内联空格", in: "curl --token EXAMPLE-NOT-A-SECRET https://example.com", want: "curl --token [REDACTED] https://example.com"},
+		{name: "环境变量形", in: "TOKEN=EXAMPLE-NOT-A-SECRET", want: "TOKEN=[REDACTED]"},
+		{name: "export 环境变量形", in: "export API_KEY=EXAMPLE-NOT-A-SECRET", want: "export API_KEY=[REDACTED]"},
+		{name: "URL 内嵌口令", in: "https://user:EXAMPLE-NOT-A-SECRET@example.com/x", want: "https://user:[REDACTED]@example.com/x"},
+		{name: "Bearer 授权头", in: "Authorization: Bearer EXAMPLE-NOT-A-SECRET", want: "Authorization: Bearer [REDACTED]"},
+		{name: "JWT 三段", in: "eyJEXAMPLE-NOT-A-SECRET.eyJEXAMPLE-NOT-A-SECRET.EXAMPLE-NOT-A-SECRET"},
+		{name: "私钥块", in: "-----BEGIN EXAMPLE PRIVATE KEY-----\nEXAMPLE-NOT-A-SECRET\n-----END EXAMPLE PRIVATE KEY-----"},
+		{name: "已知凭据前缀 ghp_", in: "ghp_EXAMPLENOTASECRET0000"},
+		{name: "已知凭据前缀 sk-", in: "sk-EXAMPLE-NOT-A-SECRET-0000"},
+		{name: "已知凭据前缀 AKIA", in: "AKIAEXAMPLENOTASECRET"},
+		{name: "裸高熵串", in: "EXAMPLE-NOT-A-SECRET-abcdefghijklmnop"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := redactStringSecrets(c.in)
+			if strings.Contains(got, "EXAMPLE-NOT-A-SECRET") || strings.Contains(got, "EXAMPLENOTASECRET") {
+				t.Fatalf("值内嵌秘密必须被脱敏: in=%q got=%q", c.in, got)
+			}
+			if strings.Contains(got, "EXAM") {
+				t.Fatalf("脱敏必须不可逆（不得保留秘密前缀）: got=%q", got)
+			}
+			if !strings.Contains(got, redactedMarker) {
+				t.Fatalf("脱敏后必须带统一标记: got=%q", got)
+			}
+			if c.want != "" && got != c.want {
+				t.Fatalf("脱敏结果应逐字等于 %q，实际 %q", c.want, got)
+			}
+		})
+	}
+}
+
+// TestRedactStringSecretsKeepsBenignIdentifiers 钉住误伤边界：正常长标识符 /
+// 哈希 / UUID / 长路径 / 长 URL / 邮箱 / 普通删除命令**一个字节都不许变**。
+// 阈值理由见 db/delete_approvals.go 的 highEntropyMin* 常量注释。
+func TestRedactStringSecretsKeepsBenignIdentifiers(t *testing.T) {
+	benign := []string{
+		// 哈希与 UUID：显式排除（标识符不是秘密）
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+		"550e8400-e29b-41d4-a716-446655440000",
+		// 长路径与长 URL：token 两侧是 / . : ? ⇒ 判定为路径/URL 的一部分
+		"/var/lib/artex/workspaces/task-000123/artifacts/2026-12-13/output.json",
+		"https://example.com/api/v1/workspaces/task-000123/artifacts?page=2",
+		// 长标识符：长度够但熵不够（实测 3.72 / 3.98 / 4.12 < 4.2）
+		"delete_approval_credentials_table_v2",
+		"my-very-long-identifier-name-1234",
+		"workspace-artifacts-2026-12-13-final-v2",
+		// 普通删除命令与邮箱
+		"rm -rf /tmp/stale-1 /tmp/stale-2",
+		"operator@example.com",
+	}
+	for _, in := range benign {
+		if got := redactStringSecrets(in); got != in {
+			t.Fatalf("正常标识符/哈希/URL 不得被误伤: in=%q got=%q", in, got)
+		}
+	}
+}
+
+// TestRedactSecretsKeyNameRedactionNotRegressed 钉住既有键名脱敏不回归，且值级
+// 脱敏与键名脱敏叠加生效（键名脱敏后的值不再走值级规则）。
+func TestRedactSecretsKeyNameRedactionNotRegressed(t *testing.T) {
+	out, err := redactSecrets(json.RawMessage(`{"path":"/tmp/secret.txt","api_key":"RAW-API-KEY","nested":{"token":"RAW-TOKEN"},"command":"rm -f /tmp/x --password=EXAMPLE-NOT-A-SECRET"}`))
+	if err != nil {
+		t.Fatalf("脱敏不应报错: %v", err)
+	}
+	s := string(out)
+	for _, leak := range []string{"RAW-API-KEY", "RAW-TOKEN", "EXAMPLE-NOT-A-SECRET"} {
+		if strings.Contains(s, leak) {
+			t.Fatalf("秘密不得残留: %s 仍在 %s", leak, s)
+		}
+	}
+	if !strings.Contains(s, "/tmp/secret.txt") {
+		t.Fatalf("非敏感字段应原样保留: %s", s)
+	}
+	if !strings.Contains(s, "--password=[REDACTED]") {
+		t.Fatalf("值级脱敏应与键名脱敏叠加: %s", s)
+	}
+}
+
+// TestRedactSecretsIsIdempotent 钉住脱敏对已脱敏文本幂等（标记不会被二次改写）。
+func TestRedactSecretsIsIdempotent(t *testing.T) {
+	once := redactStringSecrets("TOKEN=EXAMPLE-NOT-A-SECRET --password=EXAMPLE-NOT-A-SECRET")
+	twice := redactStringSecrets(once)
+	if once != twice {
+		t.Fatalf("脱敏必须幂等: once=%q twice=%q", once, twice)
+	}
+}
+
+// TestCreateDeleteApprovalValueLevelRedactionKeepsDigestOnRawInput 钉住两件事：
+//  1. 值内嵌秘密**不落库**、也不出现在读面（API 响应面就是这一份）；
+//  2. action_digest 仍按**原始入参**计算（sha256(raw)），与脱敏规则无关。
+func TestCreateDeleteApprovalValueLevelRedactionKeepsDigestOnRawInput(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	raw := json.RawMessage(`{"path":"/tmp/auto50/target.txt","command":"rm -f /tmp/auto50/target.txt --password=EXAMPLE-NOT-A-SECRET","env":"TOKEN=EXAMPLE-NOT-A-SECRET","url":"https://user:EXAMPLE-NOT-A-SECRET@example.com/x","note":"Bearer EXAMPLE-NOT-A-SECRET"}`)
+	sum := sha256.Sum256(raw)
+	wantDigest := hex.EncodeToString(sum[:])
+	row, err := d.CreateDeleteApproval(ctx, DeleteApprovalRequest{
+		TaskID:     taskID,
+		SessionID:  "sess-auto50",
+		ToolName:   "delete_file",
+		TargetRefs: []string{"/tmp/auto50/target.txt"},
+		Payload:    raw,
+		Digest:     wantDigest,
+		Reason:     "AUTO-50 值级脱敏验收",
+	})
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	if row.ActionDigest != wantDigest {
+		t.Fatalf("digest 必须仍按原始入参计算: want=%s got=%s", wantDigest, row.ActionDigest)
+	}
+	if strings.Contains(string(row.ActionPayload), "EXAMPLE-NOT-A-SECRET") {
+		t.Fatalf("值内嵌秘密不得落库: %s", string(row.ActionPayload))
+	}
+	if !strings.Contains(string(row.ActionPayload), "/tmp/auto50/target.txt") {
+		t.Fatalf("非敏感字段应原样保留: %s", string(row.ActionPayload))
+	}
+	rows, err := d.ListDeleteApprovals(ctx, string(DeleteApprovalPending))
+	if err != nil {
+		t.Fatalf("查台账: %v", err)
+	}
+	var read *DeleteApproval
+	for _, r := range rows {
+		if r.ID == row.ID {
+			read = r
+		}
+	}
+	if read == nil {
+		t.Fatal("读面应含新审批")
+	}
+	if read.ActionDigest != wantDigest {
+		t.Fatalf("读面 digest 必须与建单一致: %s", read.ActionDigest)
+	}
+	if strings.Contains(string(read.ActionPayload), "EXAMPLE-NOT-A-SECRET") {
+		t.Fatalf("读面（API 响应面）不得含值内嵌秘密: %s", string(read.ActionPayload))
 	}
 }

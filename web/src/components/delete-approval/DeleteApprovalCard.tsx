@@ -12,11 +12,22 @@
 //   - 拒绝必须填理由（留痕纪律）；拒绝后 agent 侧收到 DELETE_DENIED（服务端
 //     notifyDeleteDenied 会话镜像播报；前端用同口径文案给即时反馈）；
 //   - 用户不处理时默认过期，删除不会执行（过期时间在卡片上可见）。
+//
+// AUTO-50 追加的纪律：
+//   - 展示口径标注常驻：action_payload 是**脱敏视图**，不是被授权的内容；
+//     授权以 action_digest 为准，卡片同时展示**完整** digest 供核对
+//     （标注不折叠、不隐藏、不靠颜色传达）；
+//   - 真实执行状态按八值显示（statusView）：approved / queued / executing
+//     都不显示为「已执行」，只有 consumed 才代表闸门核销放行过这一次；
+//   - 不承诺执行器尚未接线的能力：文案改为「批准 ≠ 执行」，是否已执行以
+//     台账状态为准（见 APPROVAL_NOT_EXECUTION_NOTE）；
+//   - 非 pending 的单一律不提供裁决入口（按钮禁用）。
 
 import * as React from "react";
 
 import { AlertTriangleIcon, RefreshCwIcon } from "lucide-react";
 
+import { APPROVAL_NOT_EXECUTION_NOTE, REDACTED_VIEW_NOTE, statusView } from "@/components/delete-approval/status-view";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -64,14 +75,17 @@ export function DeleteApprovalCard({
   const wildcard = hasWildcardTarget(approval.target_refs);
   const targets = summarizeTargets(approval.target_refs, 8);
   const reasonTrimmed = denyReason.trim();
+  // 真实执行状态（八值映射；未知状态按未执行 + 不可裁决处理）。
+  const view = statusView(approval.status);
+  const canDecide = view.actionable && !wildcard;
 
   const handleApprove = () => {
-    if (wildcard) return; // 通配目标不给确认入口（宁可挡住也不模糊授权）
+    if (!canDecide) return; // 通配目标或非 pending 的单不给确认入口（宁可挡住也不模糊授权）
     setDeniedNote("");
     onApprove(approval.id);
   };
   const handleDeny = () => {
-    if (!reasonTrimmed) return; // 理由必填（留痕纪律）
+    if (!view.actionable || !reasonTrimmed) return; // 理由必填（留痕纪律）
     onDeny(approval.id, reasonTrimmed);
     setDeniedNote(describeDenialFeedback(approval.tool_name, approval.target_refs));
   };
@@ -80,7 +94,7 @@ export function DeleteApprovalCard({
     <Card size="sm">
       <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
         <CardTitle className="text-base font-semibold">删除审批 #{digestShort(approval.id)}</CardTitle>
-        <Badge variant="secondary">{approval.status}</Badge>
+        <Badge variant={view.executed ? "default" : "secondary"}>{view.label}</Badge>
       </CardHeader>
       <CardContent className="space-y-2">
         <div className="text-sm">
@@ -123,27 +137,41 @@ export function DeleteApprovalCard({
           </div>
         )}
         <div className="text-sm">
-          <span className="font-medium">参数摘要：</span>
-          <code className="font-mono text-xs break-all">{summarizePayload(approval.action_payload)}</code>
+          <span className="font-medium">执行状态：</span>
+          {view.detail}
+        </div>
+        <div>
+          <div className="text-sm font-medium">参数（脱敏视图，仅供核对）：</div>
+          <div className="mt-1 rounded-md bg-muted p-2 text-xs text-muted-foreground">{REDACTED_VIEW_NOTE}</div>
+          <code className="mt-1 block font-mono text-xs break-all">{summarizePayload(approval.action_payload)}</code>
         </div>
         <div className="text-xs text-muted-foreground">
-          digest <code className="font-mono">{digestShort(approval.action_digest)}</code> · 申请于{" "}
-          {new Date(approval.requested_at).toLocaleString()} · {expiryLabel(approval.expires_at)}
+          授权以 digest 为准（完整值，可核对）：
+          <code className="block font-mono break-all">{approval.action_digest}</code>
+        </div>
+        <div className="text-xs text-muted-foreground">
+          申请于 {new Date(approval.requested_at).toLocaleString()} · {expiryLabel(approval.expires_at)}
         </div>
         <div className="rounded-md bg-amber-500/10 p-2 text-sm text-amber-700 dark:text-amber-400">
-          删除不可逆：确认后仅对这一条 digest 生效的一次执行将被放行（批准不产生任何自动放行通道）。
+          {APPROVAL_NOT_EXECUTION_NOTE}
         </div>
         <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Button size="sm" disabled={busy || wildcard} onClick={handleApprove}>
+          <Button size="sm" disabled={busy || !canDecide} onClick={handleApprove}>
             确认这一次删除
           </Button>
           <Input
             className="h-8 w-64"
             placeholder="拒绝理由（必填）"
             value={denyReason}
+            disabled={busy || !view.actionable}
             onChange={(e) => setDenyReason(e.target.value)}
           />
-          <Button size="sm" variant="outline" disabled={busy || !reasonTrimmed} onClick={handleDeny}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy || !view.actionable || !reasonTrimmed}
+            onClick={handleDeny}
+          >
             拒绝
           </Button>
         </div>
@@ -160,6 +188,7 @@ export function DeleteApprovalPanel() {
   const [busyId, setBusyId] = React.useState("");
   const [busyErr, setBusyErr] = React.useState<Record<string, string>>({});
   const [loaded, setLoaded] = React.useState(false);
+  const [note, setNote] = React.useState("");
 
   const refresh = React.useCallback(async () => {
     try {
@@ -184,9 +213,15 @@ export function DeleteApprovalPanel() {
     setBusyErr((prev) => ({ ...prev, [id]: "" }));
     try {
       if (action === "approve") {
-        await api.deleteApprovalApprove(id);
+        const receipt = await api.deleteApprovalApprove(id);
+        // 批准 ≠ 执行：本面板只列待审单，批准后该单离开列表；真实执行状态以
+        // 台账为准，这里只回显服务端返回的状态，不承诺任何尚未发生的结果。
+        setNote(
+          `已批准 #${digestShort(id)}：台账状态 ${statusView(receipt.status).label}——批准不等于执行，删除尚未被执行；真实执行状态以台账为准（本面板只列待审单）。`,
+        );
       } else {
         await api.deleteApprovalDeny(id, reason ?? "");
+        setNote("");
       }
       await refresh();
     } catch (err) {
@@ -209,6 +244,7 @@ export function DeleteApprovalPanel() {
       </CardHeader>
       <CardContent className="space-y-2">
         {error && <div className="text-sm text-destructive">{error}</div>}
+        {note && <div className="text-sm text-muted-foreground">{note}</div>}
         {loaded && items.length === 0 && <div className="text-sm text-muted-foreground">暂无待审删除请求。</div>}
         <div className="space-y-2">
           {items.map((row) => (
