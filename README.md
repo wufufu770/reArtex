@@ -6,7 +6,7 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
 Agent 能力由随仓库维护的 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、
 业务逻辑验证、流量留证和可审计的操作控制构建完整工作流，并在 Agent 与底层工具之间建立独立的执行控制面。
 
-> **当前版本：`v0.18.33`**  
+> **当前版本：`v0.18.34`**  
 > 当前版本号以仓库根目录 `VERSION` 文件及 GitHub Release 为准。  
 > **项目仍在快速演进中。** README 中的「当前能力」对应仓库已发布实现；「后续演进方向」是架构路线，不代表已经合并到当前版本。
 
@@ -63,7 +63,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 
 ## 当前能力
 
-以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.33` 发布说明。
+以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.34` 发布说明。
 
 ### 1. 任务编排与 Agent 执行
 
@@ -74,7 +74,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 - **任务继承**：新任务可以关联多个来源任务，并只读继承直接来源任务的目标、事实、漏洞、已完成意图、资产范围和上下文；新任务仍保持独立的执行队列、工作目录和对话历史。
 - **LLM 用量记录**：按任务、会话、模型和配置统计输入、输出及缓存 Token，并记录运行轮次、耗时、终止原因等执行信息。
 
-> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.33` 已交付能力。
+> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.34` 已交付能力。
 
 ### 2. 双图数据模型：探索图与资产图
 
@@ -434,7 +434,7 @@ cp .env.example .env
 ```dotenv
 # 版本建议跟仓库根目录 VERSION 文件一致（发版时由 CI 的 scripts/verify-readme-version.sh 校验）；
 # 或见 Releases 页最新 tag。建议固定版本，不要用可变的 latest——出问题没法确定跑的是哪一版。
-ARTEX_TAG=v0.18.33
+ARTEX_TAG=v0.18.34
 
 POSTGRES_USER=artex
 POSTGRES_PASSWORD=请替换为强随机密码
@@ -830,7 +830,7 @@ reArtex/
 
 ## 近期加固
 
-以下为 `v0.18.8` – `v0.18.33` 的主要变更，完整记录见 `CHANGELOG.md`。
+以下为 `v0.18.8` – `v0.18.34` 的主要变更，完整记录见 `CHANGELOG.md`。
 
 | 版本 | 变更 |
 | --- | --- |
@@ -860,12 +860,13 @@ reArtex/
 | `0.18.31` | 合并闸人工 ask 超时去硬编码（`SD-1`）：`server/merged_gate_wiring.go` 的 `elevateAsk` 不再写死 300s/deny，改为走统一 ask 超时解析器（`server/intercept.go` 新增纯函数 `resolveAskTimeout` + 读 settings 的壳），默认 **60s/deny**；优先级 显式意图 > 分来源设置（`intercept_ask_timeout_*.<source>`）> 全局设置 > 代码默认；钳制 `clamp(secs,10,900)`、不可解析或 ≤0 ⇒ 60、动作白名单 `deny\|allow` 非法值 ⇒ deny；`allow` 需一次性确认标记 `intercept_ask_timeout_allow_confirmed=1`，未确认按 deny 执行并 WARN 一次（形态同 `confirm_fail_open`）。判官默认、数据迁移、auditor 重试、低风险放行、`decision_source` 推导均未改（属 `SD-2`/`SD-5`/`SD-6`/`SD-7`） |
 | `0.18.32` | 判官 ask 超时默认 300→60 + 存量迁移（`SD-2`）：`intercept/intercept.go` 的 `defaultJudgeAskTimeoutSecs` 300→**60**（动作仍 deny）；`server/intercept.go` 的 `askRuleDefaultTimeoutSeconds` 不再自称一个 300 的漂移值，改为引用统一常量 `askDefaultTimeoutSeconds`（60）——DDL 默认、运行时兜底、判官默认、写入面默认终于同值；启动期一次性迁移把存量 `intercept_rules`（`action='ask' AND timeout_seconds=300 AND timeout_action='deny'`）与 `settings.llm_judge_ask_timeout_seconds=300` 改写为 60，两个守卫键 `done:<rows>` 保证重复启动不再改写（`db/ask_timeout_migration.go`，含只读预检 SQL 与回滚 SQL）。已知歧义：300 与旧默认同形、无法区分平台写入与管理员特意设置，本卡按旧默认处理 |
 | `0.18.33` | 审批载荷规整（`SD-3`，消除「秒拒」）：合并闸交给审批层的**截断脱敏预览**此前被当成原始 JSON 直接写进 `intercept_pending.tool_input`（JSONB）——`RedactPreview` 按**字节**截断后不保证 JSON 合法，非法 JSON 的 INSERT 硬失败（`22P02`），`HandleAsk` 静默 `return false` ⇒ 长载荷的每次 ask 都表现为**瞬时拒绝**且待审行与审计行同时缺失。两层落地：①**源头**（`server/merged_gate_wiring.go`，Tier-0，A-16）新增 `mergedGateAskPayload`——预览为空落 `{}`、本身合法 JSON **原样透传**、否则包成 `{"_preview","_preview_len","_preview_limit","_truncated","_redacted","_source":"merged_gate"}` 信封（`json.Marshal` 保证合法，只含脱敏后文本，不含原始载荷）；②**入库兜底**（`db/intercept.go`）`CreateInterceptPending` / `CreateDecidedIntercept` 共用 `jsonSafeInput`——空 ⇒ `{}`、合法 JSON ⇒ 原样、非法 JSON / 非法 UTF-8 ⇒ 只落 `{"_invalid_json","_sha256","_len"}` 摘要（**绝不落原文片段**）。未改脱敏规则、`PayloadPreviewMaxBytes`、`internal/sod` 与 `intercept/` 下任何文件，写库失败的可观测性属 `SD-4` |
+| `0.18.34` | 审批写库失败不再静默（`SD-4`）：`HandleAsk` 在 `CreateInterceptPending` 失败时不再只 `return false`——①进程级计数 `AskPersistFailures()`（atomic 计数；`DecidedPersistFailures()` 计 `Log` 的同类失败）②`[intercept][error]` 日志含工具名 / `rule_id` / 规则名 / 来源 / `input_digest` / 单行限长错误（**不含原始入参、不含秘密**）③审计事件 `ask_persist_failed` 经既有 `appendAuditEvent` 链路进 `audit_events` 哈希链（成功路径的 `ask` 事件在 INSERT **之后**才写，失败时不在失败分支单补就完全无痕）。**判决语义零变化**：写不进库仍 `return false`（未批准 ⇒ deny），不重试、不放行；`Log` 仍是 best-effort（不改工具调用结果）。未改 SD-1/SD-2/SD-3 任何逻辑、`decision_source` 与审计 marker（SD-7）、任何 UI、现役库 |
 
 ---
 
 ## 后续演进方向
 
-以下是项目架构路线，不应与 `v0.18.33` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
+以下是项目架构路线，不应与 `v0.18.34` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
 
 ### AUTO + Single-Agent
 

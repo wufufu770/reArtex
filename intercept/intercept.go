@@ -21,7 +21,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -922,6 +924,51 @@ func defaultMessage(action, name string) string {
 	}
 }
 
+// ---------- 审批写库失败的可观测面（SD-4，0.18.34）----------
+//
+// 为什么要这三件套：写库失败时 pending 行、审批卡、审计行（appendAuditEvent 在
+// INSERT 成功之后才执行）会**同时消失**，HandleAsk 只回一个 false —— 调用方看到
+// 的是「审批未通过」，现场没有任何线索。SD-3 修的是「载荷非法导致写不进」这条
+// 链路，本卡补的是「写不进时人能不能看见」：计数 + error 日志 + 审计事件。
+
+// askPersistFailures 计进程启动以来「审批 pending 行写库失败」的次数。
+// 与 auditAppendFailures（A-05）同形态：失败不改判决，但必须可数。
+var askPersistFailures atomic.Int64
+
+// decidedPersistFailures 计「已裁决记录（Log）写库失败」的次数。
+var decidedPersistFailures atomic.Int64
+
+// AskPersistFailures 返回进程启动以来审批 pending 写库失败的次数（诊断/测试读取）。
+func AskPersistFailures() int64 { return askPersistFailures.Load() }
+
+// DecidedPersistFailures 返回进程启动以来已裁决记录写库失败的次数（诊断/测试读取）。
+func DecidedPersistFailures() int64 { return decidedPersistFailures.Load() }
+
+// safePersistErrText 把写库错误压成**单行、限长**的日志文本。
+//
+// 只取首行并截断是有意的：PostgreSQL 的 DETAIL/HINT 行会把出问题的列值原样回显
+// （唯一冲突的 Key (...)=(...)、22P02 的 offending token 等），而那些值可能就是
+// 工具入参的一部分 —— 原始入参不得进日志，错误文本是它唯一可能漏出来的地方。
+// 主消息（含 SQLSTATE）保留，定位够用。
+func safePersistErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if i := strings.IndexByte(msg, '\x0a'); i >= 0 {
+		msg = msg[:i]
+	}
+	const maxPersistErrLen = 200
+	if len(msg) > maxPersistErrLen {
+		cut := maxPersistErrLen
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "…"
+	}
+	return msg
+}
+
 // Log records an allow/deny rule or model decision into intercept_pending as an ALREADY-decided
 // row (status = "allowed" | "denied"), for observability. Unlike HandleAsk it does NOT
 // block and needs no user action — it makes explicit review decisions visible on the history
@@ -932,7 +979,15 @@ func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolN
 	taskID, agentName, _ := taskInfoFromCtx(ctx) // 观测记录用展示名；SoD 键只进 pending 行
 	audit := auditFor(ctx, dec, input, status)
 	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)
-	if err == nil {
+	if err != nil {
+		// SD-4：判定记录写不进库同样不再静默。Log 仍是 best-effort（不改工具调用的
+		// 结果），但 history 页会凭空少这一行 —— 事后必须能从日志 + 计数反查根因。
+		// denied 的审计链在下面无条件追加，所以这条失败不会同时缺审计行（allow 不进
+		// 链是既有口径，本卡不改，否则等于给 allow 面平白加一条链噪音）。
+		decidedPersistFailures.Add(1)
+		log.Printf("[intercept][error] 判定记录写库失败（history 页缺这一行，判定结果不受影响）: tool=%s rule_id=%d rule=%q status=%s input_digest=%s err=%s",
+			toolName, dec.RuleID, dec.RuleName, status, digestInput(input), safePersistErrText(err))
+	} else {
 		i.bindResult(ctx, id, audit)
 	}
 	// 被拦下的判定进审计链：intercept_pending 的行可以直接被改，链能报出断在第几条。
@@ -979,7 +1034,8 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	// pending 前按来源分档检查。短路表 ask 不在这里重复拦——guard 的短路 ask
 	// 分支已按同档口径检查过（两处都拦会写出两条 denied 行）。防疲劳拒绝在
 	// CreateInterceptPending 之前返回：不产生新的 pending 行、不进入等待分支。
-	if src := decisionSourceOf(dec); src != AskSourceShortCircuit && i.AskBurstExceededFor(ctx, toolName, src) {
+	src := decisionSourceOf(dec)
+	if src != AskSourceShortCircuit && i.AskBurstExceededFor(ctx, toolName, src) {
 		esc := dec
 		esc.Action = "deny"
 		esc.Message = "同一 agent 在时间窗内对本工具的审批请求已超阈值，按防疲劳策略直接拒绝。"
@@ -996,6 +1052,17 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	audit := auditFor(ctx, dec, input, "pending")
 	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, pendingAgentName(agentName, sodKey), toolName, input, dec.Message, audit)
 	if err != nil {
+		// SD-4：写库失败不再静默。旧实现直接 return false —— 待审行、审批卡、审计行
+		// 同时消失，调用方只看到「审批未通过」，事后若不翻 PG 日志对齐就查不出根因。
+		// 判决不变：写不进库 ⇒ 没有批准 ⇒ false（fail-closed，绝不放行、绝不重试）。
+		askPersistFailures.Add(1)
+		log.Printf("[intercept][error] 审批写库失败（pending 行未落库，按未批准处理）: tool=%s rule_id=%d rule=%q source=%s model_fallback=%v agent=%s input_digest=%s err=%s",
+			toolName, ruleID, dec.RuleName, src, dec.ModelFallback, pendingAgentName(agentName, sodKey), digestInput(input), safePersistErrText(err))
+		// 审计单独落：成功路径的 appendAuditEvent 在 INSERT **之后**才走，失败时不补这
+		// 一条，审计链对这次 ask 就完全无痕。事件名 ask_persist_failed 与 deny/ask/
+		// timeout 并列，可被 /api/metrics 之外的既有审计面（history/链校验）读到。
+		// appendAuditEvent 自己吞错（A-05 计数 + 日志），不会 panic，也不改变返回值。
+		i.appendAuditEvent(ctx, dec, toolName, input, "ask_persist_failed")
 		return false
 	}
 	// 外部通道广播挂点（0.15.19 飞书桥）：pending 行已落库即推，异步 best-effort
