@@ -104,13 +104,16 @@ func (s *Server) elevateAsk(ctx context.Context, req sod.AskRequest) (bool, stri
 	if s.m == nil || s.m.interceptor == nil {
 		return false, "", fmt.Errorf("拦截器未装配")
 	}
+	// 超时策略走统一解析器（SD-1）：默认 60s / deny，可按来源（merged_gate）
+	// 或全局用 intercept_ask_timeout_* 设置覆盖；allow 需一次性确认标记。
+	timeoutSeconds, timeoutAction := s.resolveAskTimeoutFor(askSourceMergedGate, askTimeoutIntent{})
 	dec := intercept.Decision{
 		Action:         "ask",
 		Message:        req.Reason,
 		RuleName:       "[合并闸] auditor/种类升级",
 		TimeoutEnabled: true,
-		TimeoutSeconds: askRuleDefaultTimeoutSeconds,
-		TimeoutAction:  "deny",
+		TimeoutSeconds: timeoutSeconds,
+		TimeoutAction:  timeoutAction,
 	}
 	convID := req.ConversationID
 	approved := s.m.interceptor.HandleAsk(ctx, convID, dec, req.ToolName, []byte(req.PayloadPreview))

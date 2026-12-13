@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
@@ -599,6 +601,207 @@ func normalizeAskTimeout(req *interceptRuleReq) {
 // 60s 对「人抬头看一眼审批页」太短（联动测试实测：worker 等 60s 就被超时拒绝，
 // 人根本来不及批）——300s 给够走过来点一次的窗口；仍可按规则显式覆盖。
 const askRuleDefaultTimeoutSeconds = 300
+
+// ---------- 统一 ask 超时解析器（SD-1：方案 §2「方案 A」）----------
+//
+// 四类 ask 来源共用一套设置键与一套优先级：
+//
+//	调用方显式意图 > 分来源设置 > 全局设置 > 代码默认（60s / deny）
+//
+// 纯函数部分（resolveAskTimeout 及其解析/钳制辅助）不碰 DB，可直接单测；
+// 读 settings 表的壳（askTimeoutSettingsFor / resolveAskTimeoutFor）另放一层。
+
+// ask 超时来源：前三档沿用 intercept.AskSource*（与 decision_source 落库口径
+// 一致），merged_gate 是本卡新增的唯一值——合并闸的人工 ask。
+const (
+	askSourceRule         = intercept.AskSourceRule
+	askSourceShortCircuit = intercept.AskSourceShortCircuit
+	askSourceModel        = intercept.AskSourceModel
+	askSourceMergedGate   = "merged_gate"
+)
+
+const (
+	// askDefaultTimeoutSeconds 是全部 ask 通路的代码默认等待上限（唯一常量）。
+	askDefaultTimeoutSeconds = 60
+	// askDefaultTimeoutAction 是超时后的代码默认动作：一律不放行。
+	askDefaultTimeoutAction = "deny"
+	// askTimeoutMinSeconds / askTimeoutMaxSeconds 是运维可配区间的钳制边界。
+	askTimeoutMinSeconds = 10
+	askTimeoutMaxSeconds = 900
+
+	// 设置键：分来源为 "<prefix>.<source>"，全局为 "<prefix>"。
+	askTimeoutSecondsSettingPrefix = "intercept_ask_timeout_seconds"
+	askTimeoutActionSettingPrefix  = "intercept_ask_timeout_action"
+	// askTimeoutAllowConfirmedSetting 是 action=allow 的一次性确认标记
+	// （形态同 Audit #42 的 confirm_fail_open：没有标记就不放行）。
+	askTimeoutAllowConfirmedSetting = "intercept_ask_timeout_allow_confirmed"
+)
+
+// askTimeoutIntent 是调用方的显式意图（DB 规则行的 timeout_*、判官配置里的
+// ask_timeout_*）。零值 = 无显式意图：seconds=0 与 action="" 都按「未指定」处理，
+// 与 normalizeAskTimeout / HandleAsk 既有的 <=0 判定同口径。
+type askTimeoutIntent struct {
+	Seconds int
+	Action  string
+}
+
+// askTimeoutSettings 是解析器要的设置快照（settings 表里的原始字符串）。
+// 抽成结构体是为了让优先级与钳制逻辑不依赖 DB，可单测。
+type askTimeoutSettings struct {
+	SourceSeconds  string
+	GlobalSeconds  string
+	SourceAction   string
+	GlobalAction   string
+	AllowConfirmed bool
+}
+
+// askSettingKind 表示一级设置字符串的三种形态。
+type askSettingKind int
+
+const (
+	askSettingAbsent  askSettingKind = iota // 空白：该级未配置，看下一级
+	askSettingValid                         // 解析成功
+	askSettingInvalid                       // 非空但不可用：直接按代码默认执行
+)
+
+// askTimeoutAllowWarnOnce 保证「未确认的 allow」只 WARN 一次（热路径不刷屏）。
+var askTimeoutAllowWarnOnce sync.Once
+
+// parseAskTimeoutSecondsSetting 解析一级秒数设置：空白 = 未配置；可解析且 >0 =
+// 有效（交 clampAskTimeoutSeconds 钳制）；其余（非数字 / ≤0）= 非法。
+func parseAskTimeoutSecondsSetting(raw string) (int, askSettingKind) {
+	txt := strings.TrimSpace(raw)
+	if txt == "" {
+		return 0, askSettingAbsent
+	}
+	n, err := strconv.Atoi(txt)
+	if err != nil || n <= 0 {
+		return 0, askSettingInvalid
+	}
+	return n, askSettingValid
+}
+
+// parseAskTimeoutActionSetting 解析一级动作设置：白名单 deny|allow（大小写不敏感）。
+func parseAskTimeoutActionSetting(raw string) (string, askSettingKind) {
+	txt := strings.ToLower(strings.TrimSpace(raw))
+	if txt == "" {
+		return "", askSettingAbsent
+	}
+	switch txt {
+	case "allow", "deny":
+		return txt, askSettingValid
+	default:
+		return "", askSettingInvalid
+	}
+}
+
+// clampAskTimeoutSeconds 把秒数夹到 [10, 900]：写 5 也至少等 10s（不制造「秒拒」），
+// 写 5000 也只等 900s（不回到「无限等」）。
+func clampAskTimeoutSeconds(secs int) int {
+	if secs < askTimeoutMinSeconds {
+		return askTimeoutMinSeconds
+	}
+	if secs > askTimeoutMaxSeconds {
+		return askTimeoutMaxSeconds
+	}
+	return secs
+}
+
+// resolveAskTimeout 是统一 ask 超时解析器（纯函数）：
+// 优先级 调用方显式意图 > 分来源设置 > 全局设置 > 代码默认 60s / deny。
+//
+// 纪律：
+//   - 某一级「非空但不可用」（非数字 / ≤0 / 动作不在白名单）时直接落到代码默认，
+//     不静默回落到下一级——写坏的键不该悄悄把等待窗口拉长。
+//   - 动作只有 deny|allow 两个合法值；allow 需一次性确认标记
+//     intercept_ask_timeout_allow_confirmed=1，未确认按 deny 执行（WARN 一次）。
+//   - 默认动作恒为 deny：本卡只改「等多久」，不改「批不批」。
+func resolveAskTimeout(source string, intent askTimeoutIntent, st askTimeoutSettings) (int, string) {
+	secs := askDefaultTimeoutSeconds
+	if intent.Seconds > 0 {
+		secs = clampAskTimeoutSeconds(intent.Seconds)
+	} else {
+		switch raw, kind := parseAskTimeoutSecondsSetting(st.SourceSeconds); kind {
+		case askSettingValid:
+			secs = clampAskTimeoutSeconds(raw)
+		case askSettingInvalid:
+			secs = askDefaultTimeoutSeconds
+		default:
+			switch rawGlobal, kindGlobal := parseAskTimeoutSecondsSetting(st.GlobalSeconds); kindGlobal {
+			case askSettingValid:
+				secs = clampAskTimeoutSeconds(rawGlobal)
+			case askSettingInvalid:
+				secs = askDefaultTimeoutSeconds
+			}
+		}
+	}
+
+	action := askDefaultTimeoutAction
+	if a := strings.ToLower(strings.TrimSpace(intent.Action)); a != "" {
+		switch a {
+		case "allow", "deny":
+			action = a
+		default:
+			action = askDefaultTimeoutAction
+		}
+	} else {
+		switch raw, kind := parseAskTimeoutActionSetting(st.SourceAction); kind {
+		case askSettingValid:
+			action = raw
+		case askSettingInvalid:
+			action = askDefaultTimeoutAction
+		default:
+			switch rawGlobal, kindGlobal := parseAskTimeoutActionSetting(st.GlobalAction); kindGlobal {
+			case askSettingValid:
+				action = rawGlobal
+			case askSettingInvalid:
+				action = askDefaultTimeoutAction
+			}
+		}
+	}
+
+	if action == "allow" && !st.AllowConfirmed {
+		askTimeoutAllowWarnOnce.Do(func() {
+			log.Printf("[intercept] ask 超时动作 allow 未确认（需 %s=1）——来源 %s 按 deny 执行", askTimeoutAllowConfirmedSetting, source)
+		})
+		action = askDefaultTimeoutAction
+	}
+	return secs, action
+}
+
+// askTimeoutSettingValue 读一个设置键；读失败按「未配置」处理（可用性优先，
+// 读不到就走代码默认，而代码默认是最严的一档）。
+func askTimeoutSettingValue(pg *db.DB, key string) string {
+	if pg == nil {
+		return ""
+	}
+	v, _, err := pg.GetSetting(key)
+	if err != nil {
+		return ""
+	}
+	return v
+}
+
+// askTimeoutSettingsFor 组装某一来源的解析输入（settings 表读取层）。
+func (s *Server) askTimeoutSettingsFor(source string) askTimeoutSettings {
+	var st askTimeoutSettings
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return st
+	}
+	if src := strings.TrimSpace(source); src != "" {
+		st.SourceSeconds = askTimeoutSettingValue(s.m.pg, askTimeoutSecondsSettingPrefix+"."+src)
+		st.SourceAction = askTimeoutSettingValue(s.m.pg, askTimeoutActionSettingPrefix+"."+src)
+	}
+	st.GlobalSeconds = askTimeoutSettingValue(s.m.pg, askTimeoutSecondsSettingPrefix)
+	st.GlobalAction = askTimeoutSettingValue(s.m.pg, askTimeoutActionSettingPrefix)
+	st.AllowConfirmed = strings.TrimSpace(askTimeoutSettingValue(s.m.pg, askTimeoutAllowConfirmedSetting)) == "1"
+	return st
+}
+
+// resolveAskTimeoutFor 是调用点落点：读设置 + 解析。
+func (s *Server) resolveAskTimeoutFor(source string, intent askTimeoutIntent) (int, string) {
+	return resolveAskTimeout(source, intent, s.askTimeoutSettingsFor(source))
+}
 
 func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
