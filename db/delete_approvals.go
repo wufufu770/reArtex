@@ -6,11 +6,16 @@ package db
 //   - CreateDeleteApproval：为一次精确删除请求建 pending 审批（action_payload
 //     经 redactSecrets 递归脱敏后落库；审批仅对这一条 action_digest 生效）；
 //   - ApproveDelete / DenyDelete：人工通道，仅 pending 可裁决，裁决留痕
-//     （approved_by/approved_at；deny 理由进 result_summary）；
+//     （approved_by/approved_at；deny 理由进 result_summary）；批准是**带条件
+//     的原子更新**（status='pending' AND expires_at > now()），过期单批准不
+//     成立（AUTO-46）；条件不满足时按「已过期」与「状态已变/不存在」给不同
+//     的拒绝理由；
 //   - ConsumeDeleteApproval：宿主回放时一次性核销——事务内 SELECT ... FOR
 //     UPDATE，验证 status=approved、未过期、digest 完全一致、task 匹配后，
 //     原子改为 consumed。重复消费、参数变化、过期、跨 task 使用一律失败；
-//   - ExpireDeleteApprovals：把过期 pending 批量翻 expired；
+//   - ExpireDeleteApprovals：把过期 pending 批量翻 expired，并返回**本次翻面
+//     的行**（RETURNING；重复执行幂等——已翻面的不再被选中，调用方据此做到
+//     「只有翻面成功的那一次才通知」）；
 //   - ListDeleteApprovals：人工 UI 的台账读取（按状态过滤）。
 //
 // 卡面差异登记：ConsumeDeleteApproval 增加 taskID 参数（卡面签名草图只有
@@ -81,6 +86,12 @@ const (
 // 过期/跨任务）：闸门侧适配层把它映射为凭证无效（ok=false），基础设施错误
 // 才透传为 err。
 var ErrDeleteApprovalInvalid = errors.New("delete approval 凭证无效（不存在/状态不符/参数失配/过期/跨任务）")
+
+// ErrDeleteApprovalExpired 是「过期」这一类拒绝的专用标记（AUTO-46）：包住
+// ErrDeleteApprovalInvalid（仍是业务性失败，闸门侧映射不变），但让调用方能
+// 用 errors.Is 把「已过期」与「状态已变/不存在」分开——批准路径据此给不同
+// 的拒绝理由并触发过期翻面与通知，扫描器与批准路径共用同一套语义。
+var ErrDeleteApprovalExpired = fmt.Errorf("%w: 审批已过期", ErrDeleteApprovalInvalid)
 
 // DeleteApproval 是一行审批台账。
 type DeleteApproval struct {
@@ -233,7 +244,21 @@ func (d *DB) countPendingDeleteApprovalsSince(ctx context.Context, taskID int64,
 	return n, nil
 }
 
-// ApproveDelete 把一条 pending 审批裁决为 approved（人工通道留痕）。
+// ApproveDelete 把一条**未过期**的 pending 审批裁决为 approved（人工通道留痕）。
+//
+// AUTO-46：批准是**一条带条件的原子更新**——`status='pending' AND
+// expires_at > now()` 在同一条语句里判定，不做「先查再改」的两步，扫描器与
+// 批准之间不存在「查的时候还没过期、改的时候已过期」的竞态窗口。条件不满足
+// 时只读一次台账分类拒绝理由（分类只影响理由与后续通知，不影响「不可批准」
+// 这一事实）：
+//   - 已过期（status=expired，或仍 pending 但 expires_at <= now()）
+//     → ErrDeleteApprovalExpired（调用方据此翻面 + 通知）；
+//   - 不存在 / 状态已变（approved/denied/consumed）→ ErrDeleteApprovalInvalid
+//     （既有语义不变）。
+//
+// 本函数**不**自行翻面：翻面由调用方经 ExpireDeleteApprovalIfDue 做（原子、
+// 幂等），这样「谁翻面谁通知」——批准路径与扫描器并发时只有翻面成功的一方
+// 发通知，不会重复播报。非过期路径的行为与改动前逐字一致。
 func (d *DB) ApproveDelete(ctx context.Context, id, humanActor string) error {
 	if strings.TrimSpace(humanActor) == "" {
 		return errors.New("审批必须留痕操作人（humanActor 必填）")
@@ -241,15 +266,39 @@ func (d *DB) ApproveDelete(ctx context.Context, id, humanActor string) error {
 	res, err := d.ExecContext(ctx,
 		`UPDATE delete_approvals
 		    SET status='approved', approved_by=$2, approved_at=now()
-		  WHERE id=$1 AND status='pending'`,
+		  WHERE id=$1 AND status='pending' AND expires_at > now()`,
 		id, humanActor)
 	if err != nil {
 		return fmt.Errorf("批准删除审批: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		status, due, found, qerr := d.deleteApprovalState(ctx, id)
+		if qerr != nil {
+			return fmt.Errorf("读删除审批状态: %w", qerr)
+		}
+		if found && (status == string(DeleteApprovalExpired) ||
+			(status == string(DeleteApprovalPending) && due)) {
+			return fmt.Errorf("%w: 审批已过期，不能批准", ErrDeleteApprovalExpired)
+		}
 		return ErrDeleteApprovalInvalid
 	}
 	return nil
+}
+
+// deleteApprovalState 读单条审批的当前状态与「是否已到 expires_at」。
+// 到期判定用库内 now()，与批准/翻面语句同一时钟（避免进程时钟与库时钟
+// 不一致时出现「批准判未过期、扫描判已过期」的缝隙）。不存在返回 found=false。
+func (d *DB) deleteApprovalState(ctx context.Context, id string) (status string, due bool, found bool, err error) {
+	err = d.QueryRowContext(ctx,
+		`SELECT status, (expires_at <= now()) FROM delete_approvals WHERE id=$1`, id).
+		Scan(&status, &due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, false, nil
+	}
+	if err != nil {
+		return "", false, false, err
+	}
+	return status, due, true, nil
 }
 
 // DenyDelete 把一条 pending 审批裁决为 denied（理由进 result_summary 留痕）。
@@ -329,22 +378,95 @@ func (d *DB) ConsumeDeleteApproval(ctx context.Context, id, digest string, taskI
 	return row, nil
 }
 
-// ExpireDeleteApprovals 把过期 pending 批量翻 expired，返回翻面行数。
-func (d *DB) ExpireDeleteApprovals(ctx context.Context, now time.Time) (int, error) {
+// deleteApprovalColumns 是台账读面的统一列序（SELECT 与 RETURNING 共用）。
+const deleteApprovalColumns = `id, task_id, session_id, tool_name, target_refs, action_payload,
+	       action_digest, reason, status, requested_at, expires_at,
+	       approved_by, approved_at, consumed_at, result_summary`
+
+// deleteApprovalRowScanner 兼容 *sql.Row 与 *sql.Rows。
+type deleteApprovalRowScanner interface{ Scan(dest ...any) error }
+
+// scanDeleteApproval 按 deleteApprovalColumns 的列序扫一行。
+func scanDeleteApproval(sc deleteApprovalRowScanner) (*DeleteApproval, error) {
+	row := &DeleteApproval{}
+	var targetRefs, payload []byte
+	if err := sc.Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
+		&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
+		&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary); err != nil {
+		return nil, err
+	}
+	row.TargetRefs = scanStringSlice(targetRefs)
+	row.ActionPayload = payload
+	return row, nil
+}
+
+// ExpireDeleteApprovals 把过期 pending 批量翻 expired，返回**本次翻面**的行
+// （AUTO-46）。
+//
+//   - 一条 UPDATE ... RETURNING 原子完成判定与翻面：条件是 status='pending'
+//     AND expires_at <= $1，非 pending 的单一律不碰，重复执行幂等（已翻面的
+//     不再被选中 ⇒ 第二轮返回空集，调用方据此不会重复通知）；
+//   - limit 是单轮水位（<=0 表示不限批）：子查询按 expires_at 升序取前 limit
+//     条并 FOR UPDATE SKIP LOCKED——不阻塞正在批准的事务，被锁住的行下一轮
+//     再扫；外层再复判一次 status/expires_at，保证子查询与更新之间状态变了也
+//     不会误翻。
+func (d *DB) ExpireDeleteApprovals(ctx context.Context, now time.Time, limit int) ([]*DeleteApproval, error) {
 	if err := d.ensureDeleteApprovalsSchema(); err != nil {
-		return 0, err
+		return nil, err
+	}
+	const updatePrefix = `UPDATE delete_approvals SET status='expired'
+	  WHERE id IN (SELECT id FROM delete_approvals
+	                WHERE status='pending' AND expires_at <= $1`
+	const updateSuffix = `)
+	    AND status='pending' AND expires_at <= $1
+	  RETURNING ` + deleteApprovalColumns
+	q := updatePrefix
+	args := []any{now}
+	if limit > 0 {
+		q += ` ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED`
+		args = append(args, limit)
+	} else {
+		q += ` FOR UPDATE`
+	}
+	q += updateSuffix
+	rows, err := d.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("翻面过期审批: %w", err)
+	}
+	defer rows.Close()
+	var out []*DeleteApproval
+	for rows.Next() {
+		row, err := scanDeleteApproval(rows)
+		if err != nil {
+			return nil, fmt.Errorf("扫描翻面审批行: %w", err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读翻面结果: %w", err)
+	}
+	return out, nil
+}
+
+// ExpireDeleteApprovalIfDue 原子把**单条**已过期的 pending 审批翻 expired，
+// 返回 true 表示「本次调用翻面成功」。幂等：已非 pending（含已被扫描器翻过
+// 的 expired）一律返回 false 且不动那一行。批准路径在拿到
+// ErrDeleteApprovalExpired 后调用它——只有翻面成功的一方负责通知。
+func (d *DB) ExpireDeleteApprovalIfDue(ctx context.Context, id string) (bool, error) {
+	if err := d.ensureDeleteApprovalsSchema(); err != nil {
+		return false, err
 	}
 	res, err := d.ExecContext(ctx,
 		`UPDATE delete_approvals SET status='expired'
-		  WHERE status='pending' AND expires_at <= $1`, now)
+		  WHERE id=$1 AND status='pending' AND expires_at <= now()`, id)
 	if err != nil {
-		return 0, fmt.Errorf("翻面过期审批: %w", err)
+		return false, fmt.Errorf("翻面过期审批: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return 0, fmt.Errorf("读翻面行数: %w", err)
+		return false, fmt.Errorf("读翻面行数: %w", err)
 	}
-	return int(n), nil
+	return n > 0, nil
 }
 
 // ListDeleteApprovals 按状态列出审批台账（空串=全部；非法状态报错）。

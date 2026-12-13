@@ -249,6 +249,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 不许在额度死态下被收尾成「已完成」）。走人工暂停同一条控制链。
 	s.engine.OnLLMQuotaExhausted = s.autoPauseTaskOnLLMQuota
 	go s.RunSupervisionLoop(s.ctx)
+	// AUTO-46：删除审批过期扫描（生产起；go test 下不启动——测试自己造过期单并
+	// 断言其状态，后台扫描会把这些单提前翻面、与断言互相踩；与 runValidationWorker
+	// 同款口径）。
+	if !testing.Testing() {
+		go s.RunDeleteApprovalSweeper(s.ctx)
+	}
 	// E-05：自动验证队列执行器（带租约的轮询；D-06 事件驱动落地后可改 Notify 唤醒）。
 	// go test 下不启动：一次测试进程里多个 New() 各拉一个 worker，对着共享测试库
 	// 轮询/开会话（测试库里 retester 种子是启用态），与测试断言互相踩。执行器逻辑

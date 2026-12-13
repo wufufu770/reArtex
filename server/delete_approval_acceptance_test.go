@@ -71,7 +71,8 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 	}
 	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, digest, taskID)
 	invalid("重复回放", err)
-	// ⑤ 过期凭证不得执行（显式负 TTL=已过期；批准后核销仍失败）。
+	// ⑤ 过期凭证不得执行：AUTO-46 起过期单**批准不成立**（按过期拒绝）；核销侧
+	// 的过期判定改用「先批准、再把 expires_at 拨到过去」覆盖。
 	row2, err := pg.CreateDeleteApproval(ctx, db.DeleteApprovalRequest{
 		TaskID: taskID, ToolName: "delete_file", TargetRefs: []string{"/tmp/acc/stale"},
 		Payload: json.RawMessage(`{"path":"/tmp/acc/stale"}`),
@@ -81,11 +82,28 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 		t.Fatalf("建过期审批: %v", err)
 	}
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM delete_approvals WHERE id=$1`, row2.ID) })
-	if err := pg.ApproveDelete(ctx, row2.ID, "operator-acc"); err != nil {
-		t.Fatalf("批准过期单: %v", err)
+	if err := pg.ApproveDelete(ctx, row2.ID, "operator-acc"); !errors.Is(err, db.ErrDeleteApprovalExpired) {
+		t.Fatalf("过期单批准应按过期拒绝: %v", err)
 	}
 	_, err = pg.ConsumeDeleteApproval(ctx, row2.ID, digest+"-stale", taskID)
 	invalid("过期核销", err)
+	row3, err := pg.CreateDeleteApproval(ctx, db.DeleteApprovalRequest{
+		TaskID: taskID, ToolName: "delete_file", TargetRefs: []string{"/tmp/acc/stale-approved"},
+		Payload: json.RawMessage(`{"path":"/tmp/acc/stale-approved"}`),
+		Digest:  digest + "-stale-approved", ExpiresIn: 15 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("建待批准审批: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM delete_approvals WHERE id=$1`, row3.ID) })
+	if err := pg.ApproveDelete(ctx, row3.ID, "operator-acc"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	if _, err := pg.Exec(`UPDATE delete_approvals SET expires_at = now() - interval '1 second' WHERE id=$1`, row3.ID); err != nil {
+		t.Fatalf("拨过期: %v", err)
+	}
+	_, err = pg.ConsumeDeleteApproval(ctx, row3.ID, digest+"-stale-approved", taskID)
+	invalid("过期已批准核销", err)
 }
 
 // TestAcceptanceAgentCannotDriveApprovals 钉 7.7-③：agent 侧三条路全部无效。

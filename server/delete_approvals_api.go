@@ -20,6 +20,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -78,6 +79,13 @@ func (s *Server) deleteApprovalApproveHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err := pg.ApproveDelete(r.Context(), id, "operator"); err != nil {
+		// AUTO-46：过期单批准不成立——原子翻面（幂等）并通知；只有本次翻面
+		// 成功才播报，与后台扫描器并发时同一条单只通知一次。
+		if errors.Is(err, db.ErrDeleteApprovalExpired) {
+			s.expireAndNotifyDeleteApproval(pg, id, "approve")
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, deleteApprovalErrStatus(err), err.Error())
 		return
 	}
@@ -152,12 +160,71 @@ func (s *Server) notifyDeleteDenied(pg *db.DB, id, reason string) {
 	if !ok || t == nil {
 		return // 任务不在册（已删除）：会话镜像无从播报，审计链已留痕
 	}
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: fmt.Sprintf("DELETE_DENIED：删除审批 #%s（%s → %s）被操作者拒绝（理由：%s）。删除未执行；请继续其他非删除工作，并在报告中标注该删除未执行。同一删除如再次申请将重新进入审批（一次一议），请勿盲目重试。", id, row.ToolName, deleteApprovalTargets(row), reason)})
+}
+
+// deleteApprovalTargets 是播报里的目标清单（空清单退回工具名）。
+func deleteApprovalTargets(row *db.DeleteApproval) string {
 	targets := strings.Join(row.TargetRefs, ", ")
 	if targets == "" {
-		targets = row.ToolName
+		return row.ToolName
+	}
+	return targets
+}
+
+// expireAndNotifyDeleteApproval 原子翻面一条已过期的 pending 审批并通知
+// （AUTO-46）。**翻面与通知绑定**：只有「本次调用翻面成功」才播报——后台扫描
+// 器与批准路径并发时同一条单只会被一方翻面，通知因此恰好一次；翻面失败只记
+// 日志（下一轮扫描会兜住），不 panic、不静默。
+func (s *Server) expireAndNotifyDeleteApproval(pg *db.DB, id, trigger string) {
+	flipped, err := pg.ExpireDeleteApprovalIfDue(context.Background(), id)
+	if err != nil {
+		log.Printf("[delete-approval] 过期翻面失败（#%s，%s 触发）: %v", id, trigger, err)
+		return
+	}
+	if !flipped {
+		return // 已被扫描器翻面并通知过；本路径不重复播报
+	}
+	row, err := pg.DeleteApprovalByID(context.Background(), id)
+	if err != nil || row == nil {
+		log.Printf("[delete-approval] DELETE_EXPIRED 通知读审批失败（#%s）: %v", id, err)
+		return
+	}
+	s.announceDeleteApprovalExpired(pg, row, trigger)
+}
+
+// announceDeleteApprovalExpired 对一条**本次翻面成功**的审批落审计链并播报
+// （AUTO-46）。扫描器与批准路径共用这一处，两条路径的通知面完全一致。
+func (s *Server) announceDeleteApprovalExpired(pg *db.DB, row *db.DeleteApproval, trigger string) {
+	// 审计链（增值层，失败只记日志不回滚翻面）。
+	b, _ := json.Marshal(map[string]any{"approval_id": row.ID, "status": "expired", "trigger": trigger})
+	if _, err := pg.AppendAuditEvent(db.AuditEvent{
+		Actor:    "system",
+		ToolName: "delete_approval",
+		Action:   "delete_approval.expired",
+		Reason:   "审批已过期（未裁决）",
+		Payload:  b,
+	}); err != nil {
+		log.Printf("[delete-approval] 过期审计写失败（不回滚翻面）: %v", err)
+	}
+	s.notifyDeleteExpired(row)
+}
+
+// notifyDeleteExpired 把 DELETE_EXPIRED 播报到审批所属任务的会话镜像：worker
+// 每轮读会话历史即收到（Agent 面），同一活动流也是 UI 的可见面。与 DELETE_DENIED
+// **分开**：过期是「无人裁决、自动作废」，不是操作者拒绝——事件类型与措辞都不同，
+// agent 据此知道该删除没有被否决、只是需要重新申请。
+func (s *Server) notifyDeleteExpired(row *db.DeleteApproval) {
+	if s == nil || s.m == nil || row == nil {
+		return
+	}
+	t, ok := s.m.Task(strconv.FormatInt(row.TaskID, 10))
+	if !ok || t == nil {
+		return // 任务不在册（已删除）：会话镜像无从播报，审计链已留痕
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-		Summary: fmt.Sprintf("DELETE_DENIED：删除审批 #%s（%s → %s）被操作者拒绝（理由：%s）。删除未执行；请继续其他非删除工作，并在报告中标注该删除未执行。同一删除如再次申请将重新进入审批（一次一议），请勿盲目重试。", id, row.ToolName, targets, reason)})
+		Summary: fmt.Sprintf("DELETE_EXPIRED：删除审批 #%s（%s → %s）已过期作废（无人裁决，不是被拒绝）。删除未执行；请继续其他非删除工作，并在报告中标注该删除未执行。如仍需删除请重新申请（一次一议，新单重新进入审批）。", row.ID, row.ToolName, deleteApprovalTargets(row))})
 }
 
 // deleteApprovalErrStatus 业务失败（凭证无效/不在待审态）→ 409；其余 → 500。
