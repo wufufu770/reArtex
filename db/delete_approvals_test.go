@@ -756,3 +756,220 @@ func TestConsumeDeleteApprovalConcurrentSingleWinner(t *testing.T) {
 		t.Fatalf("终态应恰一次 consumed: %v %+v", err, got)
 	}
 }
+
+// ---------- AUTO-48：审批绑定任务授权范围版本 ----------
+
+// bumpScopeForApproval 插一条范围行（触发器抬版本）并返回变更后的版本号。
+func bumpScopeForApproval(t *testing.T, d *DB, taskID int64, domain string) int64 {
+	t.Helper()
+	var id int64
+	if err := d.QueryRowContext(context.Background(),
+		`INSERT INTO task_scope(task_id, kind, domain, source) VALUES ($1,'root_domain',$2,'agent') RETURNING id`,
+		taskID, domain).Scan(&id); err != nil {
+		t.Fatalf("插入范围行: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.ExecContext(context.Background(), `DELETE FROM task_scope WHERE id=$1`, id)
+	})
+	v, err := d.ScopeVersionOf(context.Background(), taskID)
+	if err != nil {
+		t.Fatalf("读任务范围版本: %v", err)
+	}
+	return v
+}
+
+// TestCreateDeleteApprovalBindsScopeVersion 钉 AUTO-48 的建单绑定：审批行记下建单
+// 当时的范围版本（落库列值与返回行一致）；范围变更后新建的单绑新版本；任务不存在
+// 时 fail-closed 不建单（不写 0 冒充「未变更」）。
+func TestCreateDeleteApprovalBindsScopeVersion(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+
+	v0, err := d.ScopeVersionOf(ctx, taskID)
+	if err != nil {
+		t.Fatalf("读范围版本: %v", err)
+	}
+	row, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/sv-0"}`))
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	if row.ScopeVersion != v0 {
+		t.Fatalf("审批应绑定建单时的范围版本: got=%d want=%d", row.ScopeVersion, v0)
+	}
+	var stored int64
+	if err := d.QueryRowContext(ctx, `SELECT scope_version FROM delete_approvals WHERE id=$1`, row.ID).Scan(&stored); err != nil {
+		t.Fatalf("读落库 scope_version: %v", err)
+	}
+	if stored != v0 {
+		t.Fatalf("落库 scope_version 应与建单版本一致: got=%d want=%d", stored, v0)
+	}
+
+	// 范围变更后新建的单绑新版本（旧单不会被合并复用成新单）。
+	v1 := bumpScopeForApproval(t, d, taskID, "sv-one.example")
+	if v1 <= v0 {
+		t.Fatalf("范围变更应抬版本: %d -> %d", v0, v1)
+	}
+	row2, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/sv-1"}`))
+	if err != nil {
+		t.Fatalf("范围变更后建审批: %v", err)
+	}
+	if row2.ScopeVersion != v1 {
+		t.Fatalf("范围变更后新建的单应绑新版本: got=%d want=%d", row2.ScopeVersion, v1)
+	}
+	if row2.ID == row.ID {
+		t.Fatal("范围变更后不得复用旧在途单")
+	}
+
+	// fail-closed：任务不存在（读不到范围版本）→ 不建单。
+	before := 0
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM delete_approvals WHERE task_id=$1`, int64(99999999)).Scan(&before); err != nil {
+		t.Fatalf("读台账: %v", err)
+	}
+	if _, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(99999999, `{"path":"/tmp/sv-nope"}`)); err == nil {
+		t.Fatal("任务不存在时建单必须 fail-closed 失败（不写 0 冒充未变更）")
+	}
+	after := 0
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM delete_approvals WHERE task_id=$1`, int64(99999999)).Scan(&after); err != nil {
+		t.Fatalf("读台账: %v", err)
+	}
+	if after != before {
+		t.Fatalf("fail-closed 不得留下审批行: %d -> %d", before, after)
+	}
+}
+
+// TestConsumeDeleteApprovalRejectsAfterScopeChange 钉「范围一旦变更，旧审批失效」：
+// 建单并批准后范围变更 → 回放核销被拒（凭证**不消耗**：台账仍 approved、未消费）；
+// 范围未变更的单照常核销成功。
+func TestConsumeDeleteApprovalRejectsAfterScopeChange(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+
+	stale, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/sv-stale"}`))
+	if err != nil {
+		t.Fatalf("建旧审批: %v", err)
+	}
+	if err = d.ApproveDelete(ctx, stale.ID, "operator-sv"); err != nil {
+		t.Fatalf("批准旧审批: %v", err)
+	}
+	// 范围变更（撤销/新增都算：触发器按行变更抬版本）。
+	bumpScopeForApproval(t, d, taskID, "sv-change.example")
+
+	// ① 旧审批核销被拒，且凭证不被消耗。
+	if _, err := d.ConsumeDeleteApproval(ctx, stale.ID, bindOf(stale, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("范围变更后旧审批核销应凭证无效: %v", err)
+	}
+	got, err := d.DeleteApprovalByID(ctx, stale.ID)
+	if err != nil || got == nil || got.Status != string(DeleteApprovalApproved) || got.ConsumedAt != nil {
+		t.Fatalf("被拒的核销不得改动台账（凭证不消耗）: %v %+v", err, got)
+	}
+
+	// ② 范围变更后重新审批的新单照常核销成功。
+	fresh, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/sv-fresh"}`))
+	if err != nil {
+		t.Fatalf("建新审批: %v", err)
+	}
+	if err = d.ApproveDelete(ctx, fresh.ID, "operator-sv"); err != nil {
+		t.Fatalf("批准新审批: %v", err)
+	}
+	consumed, err := d.ConsumeDeleteApproval(ctx, fresh.ID, bindOf(fresh, taskID))
+	if err != nil || consumed.Status != string(DeleteApprovalConsumed) {
+		t.Fatalf("范围未再变更的新单应核销成功: %v %+v", err, consumed)
+	}
+}
+
+// TestConsumeScopeVersionComparedInsideStatement 钉 TOCTOU 闭合：当前范围版本在
+// **核销那一条语句里**取，不靠 Go 侧预读。
+//
+// 形态：同一事务里先读一次旧版本（模拟「Go 侧先读一次再核销」），随后另一连接提交
+// 范围变更，再在**同一事务**里执行核销语句（用与生产同一份谓词常量）。若比对只靠
+// Go 侧预读，这一步会核销成功；语句内取当前版本 ⇒ 0 行 ⇒ 仍被拒。
+func TestConsumeScopeVersionComparedInsideStatement(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	row, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/sv-toctou"}`))
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	if err = d.ApproveDelete(ctx, row.ID, "operator-toctou"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("开事务: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var preRead int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE((SELECT version FROM task_scope_version WHERE task_id=$1), 0) FROM tasks WHERE id=$1`,
+		taskID).Scan(&preRead); err != nil {
+		t.Fatalf("事务内预读版本: %v", err)
+	}
+	if preRead != row.ScopeVersion {
+		t.Fatalf("预读版本应等于审批绑定版本: preRead=%d bind=%d", preRead, row.ScopeVersion)
+	}
+
+	// 另一连接提交范围变更（预读之后、核销之前）。
+	newV := bumpScopeForApproval(t, d, taskID, "sv-toctou.example")
+	if newV == preRead {
+		t.Fatalf("范围变更应抬版本: %d", newV)
+	}
+
+	targets, err := json.Marshal(row.TargetRefs)
+	if err != nil {
+		t.Fatalf("序列化目标引用: %v", err)
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE delete_approvals SET status='consumed', consumed_at=now()
+		   WHERE id=$1 AND status='approved' AND task_id=$2 AND tool_name=$3
+		     AND session_id=$4 AND target_refs=$5::jsonb AND action_digest=$6
+		     AND expires_at > now()
+		     AND `+consumeScopeVersionPredicate,
+		row.ID, taskID, row.ToolName, row.SessionID, string(targets), row.ActionDigest)
+	if err != nil {
+		t.Fatalf("事务内核销语句: %v", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		t.Fatalf("读影响行数: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("范围在预读之后变更，语句内核销必须 0 行（TOCTOU 未闭合）: %d", n)
+	}
+	_ = tx.Rollback()
+
+	// 台账未被改写、凭证未消耗；公开接口同样被拒。
+	got, err := d.DeleteApprovalByID(ctx, row.ID)
+	if err != nil || got == nil || got.Status != string(DeleteApprovalApproved) || got.ConsumedAt != nil {
+		t.Fatalf("被拒核销不得改动台账: %v %+v", err, got)
+	}
+	if _, err := d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("范围已变更的审批核销应凭证无效: %v", err)
+	}
+}
+
+// TestDeleteApprovalScopeVersionSchemaIdempotent 钉迁移幂等：重复应用 DDL 不报错，
+// 列在位且 NOT NULL BIGINT。
+func TestDeleteApprovalScopeVersionSchemaIdempotent(t *testing.T) {
+	d := openTestDB(t)
+	deleteApprovalScopeVersionSchemaReady.Delete(d.DB)
+	if err := d.EnsureDeleteApprovalScopeVersionSchema(); err != nil {
+		t.Fatalf("首次应用 DDL: %v", err)
+	}
+	deleteApprovalScopeVersionSchemaReady.Delete(d.DB)
+	if err := d.EnsureDeleteApprovalScopeVersionSchema(); err != nil {
+		t.Fatalf("重复应用 DDL 应幂等: %v", err)
+	}
+	var nullable, dtype string
+	if err := d.QueryRow(
+		`SELECT is_nullable, data_type FROM information_schema.columns
+		  WHERE table_name='delete_approvals' AND column_name='scope_version'`).Scan(&nullable, &dtype); err != nil {
+		t.Fatalf("读列定义: %v", err)
+	}
+	if nullable != "NO" || dtype != "bigint" {
+		t.Fatalf("scope_version 应为 NOT NULL BIGINT: nullable=%s type=%s", nullable, dtype)
+	}
+}

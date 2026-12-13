@@ -525,6 +525,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureDeleteApprovalCredentialsSchema(); err != nil {
 			return fmt.Errorf("apply delete approval credentials schema: %w", err)
 		}
+		// AUTO-48（0.18.26）：delete_approvals.scope_version（审批单绑定任务授权
+		// 范围版本；回放核销时必须等于当前版本）。同款理由：列不在要在启动期暴露，
+		// 而不是等回放核销在运行期报「列不存在」。幂等 DDL，见
+		// db/schema_delete_approval_scope_version.sql。
+		if err := schemaDB.EnsureDeleteApprovalScopeVersionSchema(); err != nil {
+			return fmt.Errorf("apply delete approval scope version schema: %w", err)
+		}
 		// J-05（0.15.223）：task_summaries（任务进度/结果总结，终态收口一次生成）。
 		// 幂等 DDL，见 db/schema_task_summary.sql。
 		if err := schemaDB.EnsureTaskSummarySchema(); err != nil {

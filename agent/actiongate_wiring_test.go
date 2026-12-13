@@ -465,3 +465,47 @@ func TestActionGateReplayCredentialIgnoredWhenGateNotInstalled(t *testing.T) {
 		t.Fatalf("未装闸应保持既有行为: %+v", dec)
 	}
 }
+
+// TestActionGateWiringReplayRechecksCurrentPermission 钉 AUTO-48 的接线面：
+//   - 回放不再短路：带删除凭证回放**非删除**工具被拒，且不触达核销（凭证不消耗）；
+//   - 原样回放删除调用时，核销绑定的目标引用由闸核识别产出（接线层不再自己投影）。
+func TestActionGateWiringReplayRechecksCurrentPermission(t *testing.T) {
+	store := &gateFakeStore{approveID: "ap-wire-48", consumeOK: true}
+	installGateForTest(t, store, 42)
+	calls := 0
+	pc := acperm.Context{Mode: acperm.ModeBypass}
+	del := enforceToolPolicy(&gateFakeTool{name: "delete_file", called: &calls})
+	reader := enforceToolPolicy(&gateFakeTool{name: "file_reader", called: &calls})
+
+	// ① 拿删除凭证回放非删除工具 → 拒绝，且不得触达核销。
+	rctx, ok := BeginActionGateReplay(context.Background(), "ap-wire-48")
+	if !ok {
+		t.Fatal("凭证注入应成功")
+	}
+	dec := reader.CheckPermissions(rctx, json.RawMessage(`{"path":"/tmp/x"}`), pc)
+	if dec.Behavior != acperm.Deny || !strings.Contains(dec.Message, "不是删除") {
+		t.Fatalf("带删除凭证回放非删除动作应拒绝: %+v", dec)
+	}
+	if len(store.consumeIDs) != 0 {
+		t.Fatalf("非删除回放不得触达核销（凭证不消耗）: %v", store.consumeIDs)
+	}
+
+	// ② 原样回放删除调用 → 核销放行；目标引用由闸核产出。
+	rctx2, ok := BeginActionGateReplay(context.Background(), "ap-wire-48")
+	if !ok {
+		t.Fatal("凭证注入应成功")
+	}
+	dec = del.CheckPermissions(rctx2, json.RawMessage(`{"path":"/tmp/r48"}`), pc)
+	if dec.Behavior != acperm.Allow {
+		t.Fatalf("原样回放应核销放行: %+v", dec)
+	}
+	if len(store.consumeIDs) != 1 {
+		t.Fatalf("应恰核销一次: %v", store.consumeIDs)
+	}
+	if len(store.lastBind.TargetRefs) != 1 || store.lastBind.TargetRefs[0] != "/tmp/r48" {
+		t.Fatalf("核销目标引用应由闸核识别产出: %+v", store.lastBind)
+	}
+	if calls != 0 {
+		t.Fatalf("本用例只走 CheckPermissions，不应执行真实工具: %d", calls)
+	}
+}

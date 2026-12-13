@@ -256,22 +256,12 @@ func checkActionGate(ctx context.Context, outerName string, input json.RawMessag
 	}
 	callerKind := ap.CallerKindAgent
 	approvalID := ""
-	var targetRefs []string
 	if id := takeReplayApproval(ctx); id != "" {
 		// 宿主回放：凭证取走即失效（一次性），CallerKind=operator。
+		// 目标引用**不在接线层投影**（AUTO-48 收口）：闸核重跑 ClassifyAction 时
+		// 自行产出核销绑定用的目标引用——识别面单一，接线层不再有第二套投影。
 		callerKind = "operator"
 		approvalID = id
-		// 目标引用投影（**只用于核销绑定**，不参与任何放行判断）：与建单面同一
-		// 识别函数、同一兜底（识别不出目标则取工具名），保证与台账 target_refs
-		// 同口径；投影失败即 fail-closed 拒绝（不猜目标、不放行）。
-		_, ts, cerr := ap.ClassifyAction(meta, params)
-		if cerr != nil {
-			return "[ActionGate] 回放目标引用无法识别（fail-closed）: " + cerr.Error()
-		}
-		if len(ts) == 0 {
-			ts = []string{toolName}
-		}
-		targetRefs = ts
 	}
 	res, err := gate.BeforeExecute(ctx, ap.ActionEnvelope{
 		TaskID:     taskID,
@@ -279,8 +269,8 @@ func checkActionGate(ctx context.Context, outerName string, input json.RawMessag
 		ToolName:   toolName,
 		Effect:     meta.Effect,
 		Input:      params,
-		TargetRefs: targetRefs, // 无凭证时保持 nil（目标引用由闸核语义识别产出）
-		ScopeID:    "",         // scope 腿由上游 Stage-1 承担（差异登记①）
+		TargetRefs: nil, // 目标引用一律由闸核语义识别产出（回放绑定同源），接线层不填
+		ScopeID:    "",  // scope 腿由上游 Stage-1 承担（差异登记①）
 		CallerKind: callerKind,
 		ApprovalID: approvalID,
 	})
@@ -309,6 +299,9 @@ type DBDeleteApprovalStore struct {
 }
 
 // CreatePending 建一条精确审批（payload 脱敏在 db 层做）。
+// AUTO-48：db 层建单时用 db.ScopeVersionOf 读当前任务范围版本并绑定到审批行；
+// 读不到（任务不存在/报错）即 fail-closed 不建单（不写 0 冒充「未变更」），
+// 错误原样透传给闸核（宿主侧 fail-closed 拒绝）。
 func (s DBDeleteApprovalStore) CreatePending(ctx context.Context, a ap.ActionEnvelope, targets []string, digest string) (string, error) {
 	if s.D == nil {
 		return "", errors.New("删除审批台账未装配（fail-closed）")
@@ -331,6 +324,11 @@ func (s DBDeleteApprovalStore) CreatePending(ctx context.Context, a ap.ActionEnv
 // ConsumeApproval 一次性核销：全绑定（task/session/tool/目标/digest）逐项精确
 // 匹配才核销；业务性失败（不存在/失配/状态/过期/跨任务/跨会话/换工具/换目标）
 // 映射 ok=false，基础设施错误透传。
+//
+// AUTO-48：范围版本比对同样在 db 层的核销语句内闭合——审批绑定的
+// scope_version 必须等于**当前**任务范围版本（当前版本用子查询在语句内取，
+// 防 TOCTOU）。适配器**不**在 Go 侧预读版本、不把它塞进绑定：预读会让范围
+// 在「预读 → 核销」之间变更时旧审批仍被核销。范围变更 ⇒ 0 行 ⇒ ok=false。
 func (s DBDeleteApprovalStore) ConsumeApproval(ctx context.Context, approvalID string, bind ap.ApprovalBinding) (bool, error) {
 	if s.D == nil {
 		return false, errors.New("删除审批台账未装配（fail-closed）")

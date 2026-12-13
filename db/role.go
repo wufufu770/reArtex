@@ -383,4 +383,7 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// AUTO-56（0.18.25）删除审批回放凭证（db/delete_approval_credentials.go）：
 	// 启动期已由迁移连接建表，运行期懒执行变空操作。
 	deleteApprovalCredentialsSchemaReady.Store(pool, struct{}{}) // db/delete_approval_credentials.go
+	// AUTO-48（0.18.26）删除审批单的范围版本列（db/delete_approvals.go）：启动期
+	// 已由迁移连接补列，运行期懒执行变空操作。
+	deleteApprovalScopeVersionSchemaReady.Store(pool, struct{}{}) // db/delete_approvals.go
 }

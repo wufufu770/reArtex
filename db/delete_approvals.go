@@ -46,6 +46,29 @@ var deleteApprovalsSchemaSQL string
 // deleteApprovalsSchemaReady 按连接池标记 DDL 已就位（与 EnsureLoopSchema 同款）。
 var deleteApprovalsSchemaReady sync.Map
 
+//go:embed schema_delete_approval_scope_version.sql
+var deleteApprovalScopeVersionSchemaSQL string
+
+// deleteApprovalScopeVersionSchemaReady 按连接池标记 DDL 已就位（markRuntimeSchemasReady 同键）。
+var deleteApprovalScopeVersionSchemaReady sync.Map
+
+// EnsureDeleteApprovalScopeVersionSchema 幂等补上 delete_approvals.scope_version 列
+// （AUTO-48）。启动期用迁移连接调用；运行期连接被 markRuntimeSchemasReady 标成
+// 就位后不再执行 DDL。
+func (d *DB) EnsureDeleteApprovalScopeVersionSchema() error {
+	if d == nil || d.DB == nil {
+		return errors.New("数据库未装配")
+	}
+	if _, ok := deleteApprovalScopeVersionSchemaReady.Load(d.DB); ok {
+		return nil
+	}
+	if _, err := d.Exec(deleteApprovalScopeVersionSchemaSQL); err != nil {
+		return fmt.Errorf("应用删除审批范围版本 schema 失败: %w", err)
+	}
+	deleteApprovalScopeVersionSchemaReady.Store(d.DB, struct{}{})
+	return nil
+}
+
 // EnsureDeleteApprovalsSchema 幂等补上删除审批台账 DDL。启动期用迁移连接调用。
 func (d *DB) EnsureDeleteApprovalsSchema() error {
 	if d == nil || d.DB == nil {
@@ -114,6 +137,9 @@ type DeleteApproval struct {
 	ApprovedAt    *time.Time      `json:"approved_at"`
 	ConsumedAt    *time.Time      `json:"consumed_at"`
 	ResultSummary string          `json:"result_summary"`
+	// ScopeVersion 是建单时的任务授权范围版本（AUTO-48；db.ScopeVersionOf 口径）。
+	// 回放核销时必须等于**当前**版本（核销语句内取，防 TOCTOU），不等即旧审批失效。
+	ScopeVersion int64 `json:"scope_version"`
 }
 
 // DeleteApprovalRequest 是建审批的入参。
@@ -157,6 +183,13 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	if strings.TrimSpace(req.Digest) == "" {
 		return nil, errors.New("delete approval 需要 action digest（一次一议）")
 	}
+	// AUTO-48：审批单绑定建单时的任务授权范围版本。读不到（任务不存在/报错）即
+	// fail-closed 不建单——不写 0 冒充「未变更」：0 是合法版本值（范围自迁移以来
+	// 从未变更才是 0），把它与「查不到任务」混同会让回放侧把查不到误判成范围未变。
+	scopeVersion, err := d.ScopeVersionOf(ctx, req.TaskID)
+	if err != nil {
+		return nil, fmt.Errorf("读任务授权范围版本失败（fail-closed，不建审批）: %w", err)
+	}
 	payload, err := redactSecrets(req.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("payload 脱敏失败: %w", err)
@@ -170,9 +203,11 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	// 申请照常新开），再限速（窗口内待审超限拒绝建单）。
 	if existing, err := d.pendingDeleteApprovalByDigest(ctx, req.TaskID, req.Digest); err != nil {
 		return nil, fmt.Errorf("查在途同 digest 审批: %w", err)
-	} else if existing != nil {
+	} else if existing != nil && existing.ScopeVersion == scopeVersion {
 		return existing, nil
 	}
+	// AUTO-48：范围已变更的在途同 digest 单**不得**被合并复用（复用等于让旧审批
+	// 继续有效）⇒ 另开新单；防疲劳限速照常生效，旧单等裁决或过期。
 	if n, err := d.countPendingDeleteApprovalsSince(ctx, req.TaskID, time.Now().Add(-DeleteApprovalBurstWindow)); err != nil {
 		return nil, fmt.Errorf("查审批防疲劳窗口: %w", err)
 	} else if n >= DeleteApprovalBurstLimit {
@@ -199,6 +234,7 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 		Reason:        req.Reason,
 		Status:        string(DeleteApprovalPending),
 		ExpiresAt:     expires,
+		ScopeVersion:  scopeVersion,
 	}
 	// AUTO-56（0.18.25）：回放凭证——**原始入参**（req.Payload，不是脱敏后的
 	// payload）加密后与审批单**同事务**落库；凭证 expires_at 取审批的 expires_at。
@@ -218,10 +254,11 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO delete_approvals
 		   (id, task_id, session_id, tool_name, target_refs, action_payload,
-		    action_digest, reason, status, expires_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		    action_digest, reason, status, expires_at, scope_version)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		row.ID, row.TaskID, row.SessionID, row.ToolName, targets,
-		payload, row.ActionDigest, row.Reason, row.Status, row.ExpiresAt); err != nil {
+		payload, row.ActionDigest, row.Reason, row.Status, row.ExpiresAt,
+		row.ScopeVersion); err != nil {
 		_ = tx.Rollback()
 		return nil, fmt.Errorf("写入删除审批: %w", err)
 	}
@@ -245,24 +282,16 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 // pendingDeleteApprovalByDigest 读同 task+digest 的在途 pending 单（防疲劳合并
 // 用；不存在返回 nil, nil）。
 func (d *DB) pendingDeleteApprovalByDigest(ctx context.Context, taskID int64, digest string) (*DeleteApproval, error) {
-	row := &DeleteApproval{}
-	var targetRefs, payload []byte
-	err := d.QueryRowContext(ctx, `SELECT id, task_id, session_id, tool_name, target_refs, action_payload,
-		       action_digest, reason, status, requested_at, expires_at,
-		       approved_by, approved_at, consumed_at, result_summary
-		  FROM delete_approvals WHERE task_id=$1 AND action_digest=$2 AND status='pending'
-		  ORDER BY requested_at DESC LIMIT 1`, taskID, digest).
-		Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
-			&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
-			&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary)
+	row, err := scanDeleteApproval(d.QueryRowContext(ctx,
+		`SELECT `+deleteApprovalColumns+`
+		   FROM delete_approvals WHERE task_id=$1 AND action_digest=$2 AND status='pending'
+		   ORDER BY requested_at DESC LIMIT 1`, taskID, digest))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	row.TargetRefs = scanStringSlice(targetRefs)
-	row.ActionPayload = payload
 	return row, nil
 }
 
@@ -386,6 +415,12 @@ type DeleteApprovalBinding struct {
 // 按「凭证无效」返回包装的 ErrDeleteApprovalInvalid（不区分是哪一项不符，避免把
 // 绑定面泄露给 agent）。基础设施错误原样透传。
 //
+// AUTO-48：条件里再加一条 scope_version 比对——审批绑定的范围版本必须等于
+// **当前**任务范围版本，且当前版本在**本条语句内**用子查询取（见
+// consumeScopeVersionPredicate），不在 Go 侧预读：范围一旦变更，旧审批失效、
+// 要求重新审批；范围在「预读」与「核销」之间变更也不会被漏判（TOCTOU）。
+// 任一侧读不到版本（任务行不存在 / 该列缺失）⇒ 条件不成立或语句报错 ⇒ 拒绝。
+//
 // 一次性与并发：条件更新在库里对同一行加行锁，且 status='approved' 是前置条件，
 // 并发核销只有一方命中（另一方 0 行），已 consumed 的行不再满足条件。过期判定用
 // 库内 now()，与批准/翻面语句同一时钟（AUTO-46 口径不回归）。
@@ -413,12 +448,13 @@ func (d *DB) ConsumeDeleteApproval(ctx context.Context, id string, bind DeleteAp
 		    WHERE id=$1 AND status='approved' AND task_id=$2 AND tool_name=$3
 		      AND session_id=$4 AND target_refs=$5::jsonb AND action_digest=$6
 		      AND expires_at > now()
+		      AND `+consumeScopeVersionPredicate+`
 		    RETURNING `+deleteApprovalColumns+`
 		 ), `+destroyCTE+`
 		 SELECT `+deleteApprovalColumns+` FROM flipped`,
 		id, bind.TaskID, bind.ToolName, bind.SessionID, string(targets), bind.Digest))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: 凭证无效（不存在/状态不符/绑定失配/已核销/已过期）", ErrDeleteApprovalInvalid)
+		return nil, fmt.Errorf("%w: 凭证无效（不存在/状态不符/绑定失配/已核销/已过期/范围已变更）", ErrDeleteApprovalInvalid)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("核销审批: %w", err)
@@ -427,9 +463,23 @@ func (d *DB) ConsumeDeleteApproval(ctx context.Context, id string, bind DeleteAp
 }
 
 // deleteApprovalColumns 是台账读面的统一列序（SELECT 与 RETURNING 共用）。
+// 含 AUTO-48 的 scope_version —— 所有读面必须走这一份，避免新列漏扫。
 const deleteApprovalColumns = `id, task_id, session_id, tool_name, target_refs, action_payload,
 	       action_digest, reason, status, requested_at, expires_at,
-	       approved_by, approved_at, consumed_at, result_summary`
+	       approved_by, approved_at, consumed_at, result_summary, scope_version`
+
+// consumeScopeVersionPredicate 是核销语句里「审批绑定的范围版本必须等于**当前**
+// 任务范围版本」的条件片段（AUTO-48）。
+//
+// 当前版本在**核销这一条语句里**用子查询取（读 task_scope_version，任务行不存在
+// ⇒ 子查询无行 ⇒ 比较结果为 NULL ⇒ 条件不成立），不在 Go 侧预读：范围若在
+// 「预读」与「核销」之间变更，Go 侧比对会漏判（TOCTOU），语句内取则不会。
+// 版本语义与 db.ScopeVersionOf 一致：任务存在但无版本行（范围自迁移以来从未变更）
+// ⇒ 0；任务行不存在 ⇒ 读不到 ⇒ 拒绝（fail-closed，不与 0 混同）。
+// ⚠️ 片段里的 $2 是核销语句的 task_id 绑定参数，调用点不得改变该序号。
+const consumeScopeVersionPredicate = `scope_version = (
+	         SELECT COALESCE((SELECT v.version FROM task_scope_version v WHERE v.task_id = $2), 0)
+	           FROM tasks t WHERE t.id = $2)`
 
 // deleteApprovalRowScanner 兼容 *sql.Row 与 *sql.Rows。
 type deleteApprovalRowScanner interface{ Scan(dest ...any) error }
@@ -440,7 +490,8 @@ func scanDeleteApproval(sc deleteApprovalRowScanner) (*DeleteApproval, error) {
 	var targetRefs, payload []byte
 	if err := sc.Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
 		&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
-		&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary); err != nil {
+		&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary,
+		&row.ScopeVersion); err != nil {
 		return nil, err
 	}
 	row.TargetRefs = scanStringSlice(targetRefs)
@@ -544,10 +595,7 @@ func (d *DB) ListDeleteApprovals(ctx context.Context, status string) ([]*DeleteA
 	if status != "" && !ValidDeleteApprovalStatus(status) {
 		return nil, fmt.Errorf("非法状态过滤值 %q", status)
 	}
-	q := `SELECT id, task_id, session_id, tool_name, target_refs, action_payload,
-	             action_digest, reason, status, requested_at, expires_at,
-	             approved_by, approved_at, consumed_at, result_summary
-	        FROM delete_approvals`
+	q := `SELECT ` + deleteApprovalColumns + ` FROM delete_approvals`
 	args := []any{}
 	if status != "" {
 		q += ` WHERE status=$1 ORDER BY requested_at DESC LIMIT 200`
@@ -562,15 +610,10 @@ func (d *DB) ListDeleteApprovals(ctx context.Context, status string) ([]*DeleteA
 	defer rows.Close()
 	var out []*DeleteApproval
 	for rows.Next() {
-		row := &DeleteApproval{}
-		var targetRefs, payload []byte
-		if err := rows.Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
-			&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
-			&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary); err != nil {
+		row, err := scanDeleteApproval(rows)
+		if err != nil {
 			return nil, fmt.Errorf("扫描审批行: %w", err)
 		}
-		row.TargetRefs = scanStringSlice(targetRefs)
-		row.ActionPayload = payload
 		out = append(out, row)
 	}
 	return out, rows.Err()
@@ -582,28 +625,25 @@ func (d *DB) DeleteApprovalByID(ctx context.Context, id string) (*DeleteApproval
 	if err := d.ensureDeleteApprovalsSchema(); err != nil {
 		return nil, err
 	}
-	row := &DeleteApproval{}
-	var targetRefs, payload []byte
-	err := d.QueryRowContext(ctx, `SELECT id, task_id, session_id, tool_name, target_refs, action_payload,
-	             action_digest, reason, status, requested_at, expires_at,
-	             approved_by, approved_at, consumed_at, result_summary
-	        FROM delete_approvals WHERE id=$1`, id).
-		Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
-			&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
-			&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary)
+	row, err := scanDeleteApproval(d.QueryRowContext(ctx,
+		`SELECT `+deleteApprovalColumns+` FROM delete_approvals WHERE id=$1`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("读删除审批: %w", err)
 	}
-	row.TargetRefs = scanStringSlice(targetRefs)
-	row.ActionPayload = payload
 	return row, nil
 }
 
-// ensureDeleteApprovalsSchema 是访问层的幂等入口。
-func (d *DB) ensureDeleteApprovalsSchema() error { return d.EnsureDeleteApprovalsSchema() }
+// ensureDeleteApprovalsSchema 是访问层的幂等入口：台账本体 + scope_version 列
+// 都要就位（读面统一列序已含 scope_version，缺列会在运行期报 42703）。
+func (d *DB) ensureDeleteApprovalsSchema() error {
+	if err := d.EnsureDeleteApprovalsSchema(); err != nil {
+		return err
+	}
+	return d.EnsureDeleteApprovalScopeVersionSchema()
+}
 
 // orEmptySlice 把 nil 切片折成空切片（JSONB 列落 '[]' 而非 NULL）。
 func orEmptySlice(in []string) []string {

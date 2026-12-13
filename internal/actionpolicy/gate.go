@@ -14,11 +14,19 @@ package actionpolicy
 //     delete_pending（审批仅对这一条 digest 生效，不形成永久 allowlist）；
 //  4. 其他 scope 内非删除动作自动进入原有安全执行链（allow）。
 //
-// 宿主回放（AUTO-21 原则⑤）：ApprovalID 仅宿主回放时可注入，agent 输入
-// 无权伪造——本核做两层防御：CallerKind==agent 且带 ApprovalID 一律 deny；
-// 宿主回放走 ConsumeApproval 一次性核销（task/session/tool/目标/digest 全绑定
-// 精确匹配，AUTO-47），核销失败 deny。放行的回放仍由宿主走完整安全管道（enforceToolPolicy → ActionGate
-// → guardPanic → SoD executor → 真实工具）。
+// 宿主回放（AUTO-21 原则⑤ + AUTO-48 两段校验）：ApprovalID 仅宿主回放时可注入，
+// agent 输入无权伪造——CallerKind==agent 且带 ApprovalID 一律 deny。
+//
+// 「已批准」不等于通行证：回放**不短路**，必须重跑当前执行许可，再核销凭证。
+//   第 1 段 当前执行许可（不消耗凭证）：重跑本核第 1 步 g.Scope（生产装配是
+//     直通校验器，但**必须真的调用**，不得跳过）与第 2 步 ClassifyAction——
+//     识别失败 deny；识别结果必须是删除（审批只对删除签发），非删除 deny；
+//     目标引用由本核产出（AUTO-47 的接线层投影收口进闸核，单一识别面）。
+//   第 2 段 审批有效性 + 原子核销（单条语句）：ConsumeApproval 全绑定精确匹配
+//     （task/session/tool/目标/digest，AUTO-47）+ 未过期 + 审批绑定的 scope_version
+//     必须等于**当前**任务范围版本（当前版本在核销语句内取，防 TOCTOU）。
+// 前置检查失败一律**不消耗凭证**、直接拒绝。放行的回放仍由宿主走完整安全管道
+// （enforceToolPolicy → ActionGate → guardPanic → SoD executor → 真实工具）。
 //
 // 装配缺失 fail-closed（旧任务兼容）：ScopeChecker 未装配 → deny；删除
 // 分类命中但 DeleteStore 未装配 → deny（绝不静默放行删除）。
@@ -72,12 +80,19 @@ type DeleteApprovalStore interface {
 	// ConsumeApproval 一次性核销审批凭证：凭证必须存在、状态为 approved、未过期，
 	// 且 bind 的 task / session / tool / 目标引用 / digest 与台账**逐项精确匹配**
 	// （AUTO-47）；核销后不可复用。ok=false 表示凭证无效（不区分哪一项不符）。
+	// AUTO-48：台账侧同时要求审批绑定的 scope_version 等于当前任务范围版本
+	// （当前版本在核销那一条语句里取，不经本接口传参——传参会重新打开 TOCTOU）。
 	ConsumeApproval(ctx context.Context, approvalID string, bind ApprovalBinding) (ok bool, err error)
 }
 
 // ApprovalBinding 是核销时必须与台账逐项精确匹配的全绑定（AUTO-47）。由闸核从
-// 本次动作的封套投影：任务/会话来自宿主运行上下文，工具名与目标引用来自本次
-// 调用本身，digest 是本次入参摘要——任何一项与建单时不一致即失配。
+// 本次动作的封套投影：任务/会话来自宿主运行上下文，工具名来自本次调用本身，
+// 目标引用由闸核自己的 ClassifyAction 产出（不采信封套里的 TargetRefs——那是
+// 调用方可填字段，采信它等于让调用方自报绑定），digest 是本次入参摘要——任何
+// 一项与建单时不一致即失配。
+//
+// 刻意**不含** ScopeVersion：当前范围版本必须在核销语句内读取（防 TOCTOU），
+// 由台账实现自行闭合；闸核不预读、不传参。
 type ApprovalBinding struct {
 	TaskID     int64
 	SessionID  string
@@ -97,7 +112,8 @@ const CallerKindAgent = "agent"
 
 // BeforeExecute 在真实工具执行前做确定性闸门决策（无模型参与）。
 func (g *ActionGate) BeforeExecute(ctx context.Context, a ActionEnvelope) (ActionResult, error) {
-	// 宿主回放分支：带审批凭证的调用先核销一次性凭证。
+	// 宿主回放分支：带审批凭证的调用**不短路**——重跑当前执行许可（scope +
+	// 动作识别）后才核销一次性凭证（AUTO-48 两段校验，见 replay）。
 	if a.ApprovalID != "" {
 		return g.replay(ctx, a)
 	}
@@ -140,20 +156,51 @@ func (g *ActionGate) BeforeExecute(ctx context.Context, a ActionEnvelope) (Actio
 	return ActionResult{Decision: DecisionAllow}, nil
 }
 
-// replay 处理宿主回放：核销一次性审批凭证（digest+task 精确匹配）。agent
-// 通道注入凭证一律 deny（凭证只能由宿主回放路径注入）。
+// replay 处理宿主回放（AUTO-48 两段校验，顺序钉死：先当前许可、后原子核销）。
+//
+//	防御：CallerKind==agent 一律 deny（凭证只能由宿主回放路径注入）。
+//	装配：Scope 或 Del 未装配一律 deny（fail-closed，绝不因「有凭证」就放行）。
+//	第 1 段（不消耗凭证）：g.Scope(ctx,a) + ClassifyAction；识别失败 / 非删除 → deny。
+//	第 2 段（单条语句原子核销）：全绑定 + 未过期 + scope_version 等于当前版本。
+//
+// 前置检查失败**不消耗凭证**：核销只在第 1 段全部通过后才会被调用。
 func (g *ActionGate) replay(ctx context.Context, a ActionEnvelope) (ActionResult, error) {
 	if a.CallerKind == CallerKindAgent {
 		return ActionResult{Decision: DecisionDeny, Reason: "审批凭证只能由宿主回放注入，agent 输入无权伪造"}, nil
 	}
-	if g == nil || g.Del == nil {
+	if g == nil || g.Scope == nil {
+		return ActionResult{Decision: DecisionDeny, Reason: "scope 校验器未装配（fail-closed）"}, nil
+	}
+	if g.Del == nil {
 		return ActionResult{Decision: DecisionDeny, Reason: "删除审批存储未装配（fail-closed）"}, nil
 	}
+
+	// ── 第 1 段：当前执行许可（不消耗凭证）──────────────────────────────
+	// 「已批准」只说明当时有人批过；当前是否仍被允许执行必须重跑本核自己的腿。
+	if err := g.Scope(ctx, a); err != nil {
+		return ActionResult{Decision: DecisionDeny, Reason: err.Error()}, nil
+	}
+	meta := ToolMeta{Name: a.ToolName, Effect: a.Effect}
+	class, targets, err := ClassifyAction(meta, a.Input)
+	if err != nil {
+		return ActionResult{Decision: DecisionDeny, Reason: "action cannot be classified"}, nil
+	}
+	if class != ActionDelete {
+		// 审批只对删除签发：带着删除凭证回放非删除动作 = 凭证挪作他用，一律 deny。
+		return ActionResult{Decision: DecisionDeny, Reason: "回放动作不是删除（审批只对删除签发，拒绝放行）"}, nil
+	}
+	if len(targets) == 0 {
+		targets = []string{a.ToolName} // 与建单面同一兜底，保证与台账 target_refs 同口径
+	}
+
+	// ── 第 2 段：审批有效性 + 原子核销（单条语句）──────────────────────
+	// 全绑定（task/session/tool/目标/digest）+ 未过期 + scope_version 等于当前版本，
+	// 全部由台账侧在同一条条件更新里判定；目标引用取本核上面产出的那一组。
 	ok, err := g.Del.ConsumeApproval(ctx, a.ApprovalID, ApprovalBinding{
 		TaskID:     a.TaskID,
 		SessionID:  a.SessionID,
 		ToolName:   a.ToolName,
-		TargetRefs: a.TargetRefs,
+		TargetRefs: targets,
 		Digest:     InputDigest(a.Input),
 	})
 	if err != nil {
@@ -162,7 +209,7 @@ func (g *ActionGate) replay(ctx context.Context, a ActionEnvelope) (ActionResult
 	if !ok {
 		return ActionResult{Decision: DecisionDeny, Reason: "审批凭证无效或不匹配（一次性凭证已核销或不存在）"}, nil
 	}
-	return ActionResult{Decision: DecisionAllow, Reason: "宿主回放：凭证核销通过，仍走完整安全管道"}, nil
+	return ActionResult{Decision: DecisionAllow, Reason: "宿主回放：当前许可重跑通过 + 凭证核销通过，仍走完整安全管道"}, nil
 }
 
 // InputDigest 是精确到入参的审批摘要（sha256 hex；审批仅对这一条 digest
