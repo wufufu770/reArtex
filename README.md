@@ -6,7 +6,7 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
 Agent 能力由随仓库维护的 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、
 业务逻辑验证、流量留证和可审计的操作控制构建完整工作流，并在 Agent 与底层工具之间建立独立的执行控制面。
 
-> **当前版本：`v0.18.36`**  
+> **当前版本：`v0.18.37`**  
 > 当前版本号以仓库根目录 `VERSION` 文件及 GitHub Release 为准。  
 > **项目仍在快速演进中。** README 中的「当前能力」对应仓库已发布实现；「后续演进方向」是架构路线，不代表已经合并到当前版本。
 
@@ -63,7 +63,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 
 ## 当前能力
 
-以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.36` 发布说明。
+以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.37` 发布说明。
 
 ### 1. 任务编排与 Agent 执行
 
@@ -434,7 +434,7 @@ cp .env.example .env
 ```dotenv
 # 版本建议跟仓库根目录 VERSION 文件一致（发版时由 CI 的 scripts/verify-readme-version.sh 校验）；
 # 或见 Releases 页最新 tag。建议固定版本，不要用可变的 latest——出问题没法确定跑的是哪一版。
-ARTEX_TAG=v0.18.36
+ARTEX_TAG=v0.18.37
 
 POSTGRES_USER=artex
 POSTGRES_PASSWORD=请替换为强随机密码
@@ -830,7 +830,7 @@ reArtex/
 
 ## 近期加固
 
-以下为 `v0.18.8` – `v0.18.36` 的主要变更，完整记录见 `CHANGELOG.md`。
+以下为 `v0.18.8` – `v0.18.37` 的主要变更，完整记录见 `CHANGELOG.md`。
 
 | 版本 | 变更 |
 | --- | --- |
@@ -864,11 +864,13 @@ reArtex/
 | `0.18.35` | auditor 失败有界重试（`SD-5`）：审计裁决此前「一次抖动 = 一次拒绝」——一次模型调用失败即 `recordAuditorFailure` 并返回 error，链侧 `auditorFallback` 默认转人工 ask；且 `tool_uses` 缺失、JSON 解析失败、verdict 非法三类**完全不 log、不记账**。改动（`server/auditor_gate.go`，Tier-0，A-16）：①**有界重试**——最大 2 次（首发 + 1），单次上限仍 90s，外层总预算 **120s**（第二次只能用剩余额度，不再「90s × 2 = 180s」累加），退避 **600ms + 0~300ms 抖动**（6 路并发槽同时重试时错开撞网关），**只有快速失败（首败耗时 < 20s）才重试**（慢失败重试等于把 90s 变 180s）；②**失败分类**——流式失败/网关错误/超时、`tool_uses != 1`、JSON 解析失败 ⇒ 可重试；provider 不可用、verdict 非法、等槽时调用方取消、调用方已取消/超时 ⇒ 立即返回不浪费预算；③**观测补齐**——每次尝试（含失败）都落 `llm_records`，`raw_response` 补 `kind`/`attempt`/`attempts`，此前三类静默分支统一走 `log` + 记账。**判决语义零变化**：失败仍返回 error（默认转人工 ask）、缓存仍只在成功时写入、verdict 与链侧 `auditorFallback` 均未改；不把失败改成放行（低风险放行属 `SD-6`） |
 | `0.18.36` | auditor 失败后的确定性低风险放行（`SD-6`，**默认关**）：合并闸对「未命中任何种类」的调用在 auditor 失败时只有一条兜底（ask，等人；未批即拒）⇒ 模型故障窗口里每个良性动作先白等一个 ask 超时。改动（`internal/sod/mergedgate.go`，Tier-0，A-16）：①**唯一生效出口** `auditorFallback` 且**只对 `cat == nil`**（未命中种类）——命中种类的调用继续听管理员写的 `sod_categories.fallback`，本档不替管理员改主意；越界出网 `outOfScopeRoute` / 授权面收紧 `engagementElevate` / 种类配额超限 `categoryCapOK` 三个出口**一律不放行**，且本卡未动它们。②**七条确定性低风险判据**（全部既有字段、零新增模型判断）：未命中种类 / 非对目标写（`TargetWrite`）/ 非爆破（`BruteForce`）/ 无任务目录外路径（`OutsidePaths`）/ 种类 ∈ {benign, local_safe}（**明确排除 `intel_source`**：情报源白名单证明的是「读的对象合规」，不是「载荷里没有外传」——查询串可携带数据）/ 不触宿主敏感面（`sodpolicy.SensitiveHit`）/ 闸门在（`deps.Gate != nil`）。③**放行 ≠ 跳过检查**：`kind="gate"` + `ScopePassReason="fallback_pass_lowrisk"`，随后 `enforceGate` **照跑闸门五道检查**（scope 按构造通过；熔断 / 额度 / tier2 / anomaly 仍执行）——它跳过的是 LLM 裁决。④**默认关 + 一次性确认**：settings `sod.auditor_fail_action=retry_pass_lowrisk` **且** `sod.auditor_lowrisk_pass_confirmed=1` 才生效（形态照 I7 的 `confirm_fail_open`），未确认时按 `retry_ask` 执行并 WARN 一次；DB 未装配 ⇒ 关。⑤**有界**：每任务最多 **20 次**低风险放行（进程内存计数，`sync.Map` + atomic CAS，超预算回落 `ask`；**已知局限、不进安全承诺**：重启清零、不跨实例）。审计 marker `auditor_fallback=pass_lowrisk`（含 `auditor_fallback_cause`）与 `lowrisk_blocked_by=<判据|budget_exhausted>`；**默认关时不写任何新标记**，审计与 0.18.35 逐字一致。已按用户要求登记进 `docs/安全不变量清单.md` §4（第二条受控 fail-open 路径） |
 
+| `0.18.37` | 配置面与可观测性收口（`SD-7`，**判定语义零变化**）：SD-1/SD-6 把 settings 键接进了判定面，但管理员在 UI 上既看不到也改不了——不知道默认是多少、不知道 `allow` 到底有没有生效、不知道 auditor 第二档是否已确认。落地（`server/intercept.go`，Tier-2）：①**端点不新开路由**（路由表在 `server/server.go`，超出本卡文件预算）：`GET /api/intercept/judge` 的响应追加 `ask_timeout_config` 段（内嵌 `JudgeConfig` 保持既有扁平形状，老 UI 零影响），`PUT` 带该段时只写超时/兜底、**judge 字段一律不碰**（否则「只改超时」的请求会把 `JudgeConfig` 零值写库、静默关掉判官）；鉴权与既有 judge 端点逐字相同（同一条 `requireAuth` 后的路由）。②**读的是生效值**——走与运行时同一套口径（`resolveAskTimeout` + `auditorFailActionView`），返回全局/各来源的生效秒数与动作、`allow` 是否已确认、判官 ask 超时、auditor 生效动作与确认标记，以及代码默认 `60s/deny` 与钳制边界 `[10,900]`；并**如实标注**只有 `merged_gate` 档的设置被运行时读取（规则 ask 吃规则行的 `timeout_seconds`、短路吃短路表、判官吃 `llm_judge_ask_timeout_*`），`settings_applied`/`runtime_source` 两个字段把这件事说清楚——本卡只呈现、不接线（接线会改各通路判定输入）。③**写校验**——`action=allow` 而本次请求无 `allow_confirmed=true` ⇒ 400；`sod.auditor_fail_action=retry_pass_lowrisk` 而无 `lowrisk_pass_confirmed=true` ⇒ 400；未知来源 / 动作不在白名单 / 秒数超出 `[10,900]` ⇒ 400，一律不静默写入；先整份请求验完再落库，写入只走既有 `SetSetting`（无新存储路径、无新凭据面）。④**UI**——`系统 → 命令拦截 → 模型配置` 内新增「审批超时与故障兜底」卡片（同一面板内，不新开页面）：全局档与合并闸档可写，其余三档只读并标「未接线」，`allow` 与低风险放行各有显式确认勾选；文案写明超时默认按「拒绝」处理、低风险放行是新增的自动放行面且默认关；顺带把前端表单初值与 mock 桩里过时的 `ask_timeout_seconds: 300` 改回 60。**三类结案区分**：`intercept_pending.status` 的 `timeout`/`denied`（审批记录页已分别标注「已超时」「已拒绝」）与审计事件 `ask_persist_failed` 已能区分「超时按动作结案」「人工拒绝」「审批入库失败」，本卡只做只读核对、**不新增字段**。**未改**：默认仍 60s/deny，`resolveAskTimeout` 的优先级/钳制/非法值落默认/未确认 allow 降级 deny 一字未动，`elevateAsk` 签名与 `ChainDeps.ElevateAsk` 未动，`/api/metrics` 计数未接（另一张卡）、白名单写端点与配置总览页未做（C-01..C-11）、审批历史分页未做。未碰任何 Tier-0 文件（`rsi_guard --staged --enforce --tier 2` 不带 `--allow-tier0` 通过） |
+
 ---
 
 ## 后续演进方向
 
-以下是项目架构路线，不应与 `v0.18.36` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
+以下是项目架构路线，不应与 `v0.18.37` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
 
 ### AUTO + Single-Agent
 

@@ -1892,6 +1892,55 @@ export interface JudgeConfig {
   fail_action: "allow" | "ask" | "deny"; // 模型出错/超时/不可解析时的回退
   ask_timeout_seconds: number; // 模型判 ask 转人工后的审批等待超时
   ask_timeout_action: "allow" | "deny"; // 审批超时后的默认动作
+  // SD-7(0.18.37)：GET 时随判官配置一起下发的「全通路 ask 超时 + auditor 兜底」
+  // 生效配置（后端把它搭在同一条 judge 路由上，写入用 ask_timeout_config 段）。
+  ask_timeout_config?: AskTimeoutConfig;
+}
+
+// AskTimeoutLevelConfig: 一档(全局或某个来源)的 ask 超时现状。
+// seconds/action 是**生效值**(后端解析口径)；configured 表示 settings 里写过没有；
+// allow_unconfirmed 表示「写了 allow 但缺确认标记 → 运行时按 deny 执行」。
+// settings_applied/runtime_source 说明这一档的设置当前是否真的被运行时读取。
+export interface AskTimeoutLevelConfig {
+  source: string; // "" = 全局
+  seconds: number;
+  action: "allow" | "deny";
+  configured: boolean;
+  allow_unconfirmed: boolean;
+  settings_applied: boolean;
+  runtime_source: "settings" | "rule_row" | "short_circuit_table" | "judge_config";
+}
+
+// AskTimeoutConfig: GET 返回的整块生效配置(默认值 / 钳制边界 / 各档 / 判官 / auditor)。
+export interface AskTimeoutConfig {
+  defaults: { seconds: number; action: "allow" | "deny"; min_seconds: number; max_seconds: number };
+  global: AskTimeoutLevelConfig;
+  sources: Record<string, AskTimeoutLevelConfig>;
+  allow_confirmed: boolean;
+  judge: { ask_timeout_seconds: number; ask_timeout_action: "allow" | "deny" };
+  auditor: {
+    fail_action: "retry_ask" | "retry_pass_lowrisk";
+    fail_action_stored: string;
+    lowrisk_pass_confirmed: boolean;
+    lowrisk_unconfirmed: boolean;
+  };
+}
+
+// AskTimeoutLevelUpdate: 单档写入意图。未给出的字段 = 不写；clear=true = 清空该档两个键。
+export interface AskTimeoutLevelUpdate {
+  seconds?: number;
+  action?: "allow" | "deny" | "";
+  clear?: boolean;
+}
+
+// AskTimeoutConfigUpdate: PUT /intercept/judge 的 ask_timeout_config 段。
+// action=allow 必须同时带 allow_confirmed=true，否则后端 400；
+// auditor.fail_action=retry_pass_lowrisk 必须同时带 lowrisk_pass_confirmed=true。
+export interface AskTimeoutConfigUpdate {
+  global?: AskTimeoutLevelUpdate;
+  sources?: Record<string, AskTimeoutLevelUpdate>;
+  allow_confirmed?: boolean;
+  auditor?: { fail_action?: "retry_ask" | "retry_pass_lowrisk" | ""; lowrisk_pass_confirmed?: boolean };
 }
 
 // JudgeUsage: 模型兜底审批(judge 通道)的累计 token 用量 + 近 N 天每日序列。

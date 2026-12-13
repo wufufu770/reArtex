@@ -998,6 +998,21 @@ function parseBody(body?: BodyInit | null): Record<string, unknown> {
   }
 }
 
+// mockAskTimeoutLevel 造一档 ask 超时的生效配置桩(SD-7)。形状与后端 GET
+// /intercept/judge 的 ask_timeout_config 段逐字段一致：只差「哪个来源」「由谁决定」
+// 「设置当前是否被运行时读取」这三项。
+function mockAskTimeoutLevel(source: string, runtimeSource: string, applied: boolean) {
+  return {
+    source,
+    seconds: 60,
+    action: "deny" as "allow" | "deny",
+    configured: false,
+    allow_unconfirmed: false,
+    settings_applied: applied,
+    runtime_source: runtimeSource as "settings" | "rule_row" | "short_circuit_table" | "judge_config",
+  };
+}
+
 export async function mockHandle<T>(method: string, rawPath: string, body?: BodyInit | null): Promise<T> {
   advanceMockRetests();
   await delay();
@@ -2460,8 +2475,29 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       prompt: "",
       timeout_seconds: 15,
       fail_action: "deny",
-      ask_timeout_seconds: 300,
+      // SD-7(0.18.37)：必须是 60(与后端 defaultJudgeAskTimeoutSecs 一致)，不再是
+      // 过时的 300 —— 否则 demo 里的判官 ask 超时看起来是后端的 5 倍。
+      ask_timeout_seconds: 60,
       ask_timeout_action: "deny",
+      // SD-7：ask 超时 / auditor 兜底的生效配置桩(形状与后端 GET 一致)。
+      ask_timeout_config: {
+        defaults: { seconds: 60, action: "deny" as "allow" | "deny", min_seconds: 10, max_seconds: 900 },
+        global: mockAskTimeoutLevel("", "settings", true),
+        sources: {
+          rule: mockAskTimeoutLevel("rule", "rule_row", false),
+          shortcircuit: mockAskTimeoutLevel("shortcircuit", "short_circuit_table", false),
+          model: mockAskTimeoutLevel("model", "judge_config", false),
+          merged_gate: mockAskTimeoutLevel("merged_gate", "settings", true),
+        },
+        allow_confirmed: false,
+        judge: { ask_timeout_seconds: 60, ask_timeout_action: "deny" as "allow" | "deny" },
+        auditor: {
+          fail_action: "retry_ask" as "retry_ask" | "retry_pass_lowrisk",
+          fail_action_stored: "",
+          lowrisk_pass_confirmed: false,
+          lowrisk_unconfirmed: false,
+        },
+      },
     };
   if (path === "/intercept/judge" && m === "PUT") return { ok: true };
   if (path === "/intercept/judge/usage" && m === "GET")

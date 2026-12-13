@@ -476,29 +476,57 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 // interceptGetJudgeConfig returns the resolved judge configuration. Prompt is the
 // effective prompt (built-in template when unset), so the UI can prefill it.
 func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.m.interceptor.GetJudgeConfig())
+	writeJSON(w, 200, judgeConfigResponse{
+		JudgeConfig: s.m.interceptor.GetJudgeConfig(),
+		AskTimeout:  s.buildAskTimeoutConfigView(s.m.pg),
+	})
+}
+
+// judgeConfigResponse 是判官配置 + SD-7 的 ask 超时 / auditor 兜底生效配置。
+// 内嵌 JudgeConfig 保持既有的扁平形状：老 UI 与本文件原有的写入口径都不变。
+type judgeConfigResponse struct {
+	intercept.JudgeConfig
+	AskTimeout askTimeoutConfigView `json:"ask_timeout_config"`
+}
+
+// judgeConfigUpdateReq 是 PUT /api/intercept/judge 的请求体。
+//
+// 一次请求只做一类写入：带 ask_timeout_config 时按它写，judge 字段一律不碰 ——
+// 否则「只改 ask 超时」的请求会把 JudgeConfig 的零值当成管理员意图写库
+// （enabled=false、profile_id=0、prompt=""），静默把判官关掉。
+type judgeConfigUpdateReq struct {
+	intercept.JudgeConfig
+	AskTimeoutConfig *askTimeoutConfigUpdate `json:"ask_timeout_config"`
 }
 
 // interceptSetJudgeConfig persists the judge configuration.
 func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request) {
-	var req intercept.JudgeConfig
+	var req judgeConfigUpdateReq
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	switch req.FailAction {
+	// 一次请求只做一类写入：带 ask_timeout_config 时按它写，judge 字段一律不碰
+	// （否则「只改 ask 超时」的请求会把 JudgeConfig 的零值当成管理员意图写库：
+	// enabled=false、profile_id=0、prompt=""，静默把判官关掉）。
+	if req.AskTimeoutConfig != nil {
+		s.applyAskTimeoutConfig(w, req.AskTimeoutConfig)
+		return
+	}
+	cfg := req.JudgeConfig
+	switch cfg.FailAction {
 	case "allow", "ask", "deny":
 	default:
 		writeErr(w, 400, "fail_action 必须是 allow、ask 或 deny")
 		return
 	}
-	switch req.AskTimeoutAction {
+	switch cfg.AskTimeoutAction {
 	case "allow", "deny":
 	default:
 		writeErr(w, 400, "ask_timeout_action 必须是 allow 或 deny")
 		return
 	}
-	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {
+	if err := s.m.interceptor.SetJudgeConfig(cfg); err != nil {
 		// Audit #42：未带显式确认写 allow 是客户端错误（400），不是服务端错误。
 		if errors.Is(err, intercept.ErrFailOpenConfirmRequired) {
 			writeErr(w, 400, err.Error())
@@ -807,6 +835,370 @@ func (s *Server) askTimeoutSettingsFor(source string) askTimeoutSettings {
 // resolveAskTimeoutFor 是调用点落点：读设置 + 解析。
 func (s *Server) resolveAskTimeoutFor(source string, intent askTimeoutIntent) (int, string) {
 	return resolveAskTimeout(source, intent, s.askTimeoutSettingsFor(source))
+}
+
+// ---------- SD-7：ask 超时与 auditor 兜底的配置面（读生效值 / 写校验）----------
+//
+// 为什么需要这一层：SD-1/SD-6 把设置键接进了判定面，但管理员在 UI 上既看不到
+// 也改不了 —— 不知道默认是多少、不知道 allow 到底有没有生效、不知道 auditor 的
+// 第二档是否已确认。本层只做「看得见 + 改得对」：
+//
+//   - 读：走与运行时同一套口径（resolveAskTimeout / auditorFailActionView），返回
+//     **生效值**而不是 settings 里的原始字符串 —— 否则「库里写 5000、运行时钳到
+//     900」「库里写 allow、实际按 deny 执行」这类差异在页面上看不出来；
+//   - 写：一律走 db.GetSetting/SetSetting（既有封装、既有存储路径），先把整份请求
+//     验完再落库（半写的配置比不写更坏），非法值一律 400，不静默写入。
+//
+// 本层不改任何判定语义：默认仍是 60s/deny，钳制与降级规则一个字都没动。
+
+const (
+	// settingAuditorFailAction / settingAuditorLowriskPassConfirmed 与
+	// internal/sod/mergedgate.go 的同名常量**同键**（那边是 Tier-0，既不能改也
+	// 未导出）。这里必然重复字面量：改键必须两边一起改，否则是静默失效。
+	settingAuditorFailAction           = "sod.auditor_fail_action"
+	settingAuditorLowriskPassConfirmed = "sod.auditor_lowrisk_pass_confirmed"
+
+	// auditor 失败动作的两个合法值（与 internal/sod 的 failAction* 常量同值）。
+	auditorFailActionRetryAsk         = "retry_ask"
+	auditorFailActionRetryPassLowrisk = "retry_pass_lowrisk"
+)
+
+// askTimeoutConfigSources 是可配的来源档；全局档用空字符串代表。
+var askTimeoutConfigSources = []string{askSourceRule, askSourceShortCircuit, askSourceModel, askSourceMergedGate}
+
+// askTimeoutDefaultsView 是代码默认值与钳制边界：UI 要能说清「未配置时按什么
+// 执行」，否则管理员看到的 60 会像是「有人配过 60」。
+type askTimeoutDefaultsView struct {
+	Seconds    int    `json:"seconds"`
+	Action     string `json:"action"`
+	MinSeconds int    `json:"min_seconds"`
+	MaxSeconds int    `json:"max_seconds"`
+}
+
+// askTimeoutLevelView 是一档（全局或某个来源）的 ask 超时现状。
+//
+// Seconds/Action 是**生效值**；Configured 说明 settings 里这一档到底写过没有；
+// AllowUnconfirmed 说明「写了 allow 但缺确认标记，运行时按 deny 执行」。
+// SettingsApplied / RuntimeSource 说明「这一档的设置当前到底有没有人读」——
+// 见 askTimeoutRuntimeSource 的说明。
+type askTimeoutLevelView struct {
+	Source           string `json:"source"`
+	Seconds          int    `json:"seconds"`
+	Action           string `json:"action"`
+	Configured       bool   `json:"configured"`
+	AllowUnconfirmed bool   `json:"allow_unconfirmed"`
+	SettingsApplied  bool   `json:"settings_applied"`
+	RuntimeSource    string `json:"runtime_source"`
+}
+
+type askTimeoutJudgeView struct {
+	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
+	AskTimeoutAction  string `json:"ask_timeout_action"`
+}
+
+type askTimeoutAuditorView struct {
+	FailAction           string `json:"fail_action"`        // 生效值
+	FailActionStored     string `json:"fail_action_stored"` // settings 原值（看清「写了但没确认」）
+	LowriskPassConfirmed bool   `json:"lowrisk_pass_confirmed"`
+	LowriskUnconfirmed   bool   `json:"lowrisk_unconfirmed"` // 写了第二档但缺确认 → 按 retry_ask 执行
+}
+
+// askTimeoutConfigView 是 GET 返回的整块生效配置。
+type askTimeoutConfigView struct {
+	Defaults       askTimeoutDefaultsView         `json:"defaults"`
+	Global         askTimeoutLevelView            `json:"global"`
+	Sources        map[string]askTimeoutLevelView `json:"sources"`
+	AllowConfirmed bool                           `json:"allow_confirmed"`
+	Judge          askTimeoutJudgeView            `json:"judge"`
+	Auditor        askTimeoutAuditorView          `json:"auditor"`
+}
+
+// askTimeoutRuntimeSource 说明某一档的等待时长「实际由谁决定」。
+//
+// 现状（0.18.37）：只有合并闸的人工 ask 读 settings（server/merged_gate_wiring.go
+// 的 elevateAsk 走 resolveAskTimeoutFor）。规则 ask 吃规则行的 timeout_seconds、
+// 短路 ask 吃短路表、判官 ask 吃 llm_judge_ask_timeout_*（intercept 包）。
+// 把这件事在接口里说清楚，比让管理员以为「写了一组没人读的键」要好 —— 本卡只
+// 呈现，不接线（接线会改各通路的判定输入，属于另一张卡的语义改动）。
+func askTimeoutRuntimeSource(source string) string {
+	switch source {
+	case askSourceRule:
+		return "rule_row"
+	case askSourceShortCircuit:
+		return "short_circuit_table"
+	case askSourceModel:
+		return "judge_config"
+	}
+	return "settings"
+}
+
+// askTimeoutLevelOf 把一档的 settings 快照换算成生效视图。
+func askTimeoutLevelOf(source string, st askTimeoutSettings) askTimeoutLevelView {
+	secs, action := resolveAskTimeout(source, askTimeoutIntent{}, st)
+	view := askTimeoutLevelView{
+		Source:          source,
+		Seconds:         secs,
+		Action:          action,
+		SettingsApplied: source == "" || source == askSourceMergedGate,
+		RuntimeSource:   askTimeoutRuntimeSource(source),
+	}
+	if source == "" {
+		view.Configured = strings.TrimSpace(st.GlobalSeconds) != "" || strings.TrimSpace(st.GlobalAction) != ""
+	} else {
+		view.Configured = strings.TrimSpace(st.SourceSeconds) != "" || strings.TrimSpace(st.SourceAction) != ""
+	}
+	// allow 被降级：拿同一份快照、只把确认标记改成 true 再解析一次（同一个纯函数，
+	// 不改语义）。若此时是 allow 而真实快照解析出 deny，这一档就是「写了 allow 但
+	// 没确认」—— UI 据此提示，而不是让管理员以为放行已经开了。
+	if !st.AllowConfirmed {
+		probe := st
+		probe.AllowConfirmed = true
+		if _, probeAction := resolveAskTimeout(source, askTimeoutIntent{}, probe); probeAction == "allow" {
+			view.AllowUnconfirmed = true
+		}
+	}
+	return view
+}
+
+// auditorFailActionView 把 settings 里存的 auditor 失败动作换算成运行时生效值。
+//
+// 纯函数，口径与 internal/sod 的 auditorFailActionEffective **逐条一致**（那边是
+// Tier-0 且未导出，此处必然重复一份）：默认 retry_ask；只有显式第二档 + 确认标记
+// "1" 才生效为 retry_pass_lowrisk。改一边不改另一边 = 页面显示与运行时不一致。
+func auditorFailActionView(stored, confirmed string) (effective string, unconfirmed bool) {
+	if strings.TrimSpace(stored) != auditorFailActionRetryPassLowrisk {
+		return auditorFailActionRetryAsk, false
+	}
+	if strings.TrimSpace(confirmed) != "1" {
+		return auditorFailActionRetryAsk, true
+	}
+	return auditorFailActionRetryPassLowrisk, false
+}
+
+// buildAskTimeoutConfigView 组装生效配置。pg 可能为 nil（DB 未装配）：这是只读面，
+// 读不到就诚实显示代码默认，不报错。
+func (s *Server) buildAskTimeoutConfigView(pg *db.DB) askTimeoutConfigView {
+	view := askTimeoutConfigView{
+		Defaults: askTimeoutDefaultsView{
+			Seconds:    askDefaultTimeoutSeconds,
+			Action:     askDefaultTimeoutAction,
+			MinSeconds: askTimeoutMinSeconds,
+			MaxSeconds: askTimeoutMaxSeconds,
+		},
+		Sources: make(map[string]askTimeoutLevelView, len(askTimeoutConfigSources)),
+		Judge:   askTimeoutJudgeView{AskTimeoutSeconds: askDefaultTimeoutSeconds, AskTimeoutAction: askDefaultTimeoutAction},
+		Auditor: askTimeoutAuditorView{FailAction: auditorFailActionRetryAsk},
+	}
+	globalSettings := s.askTimeoutSettingsFor("")
+	view.AllowConfirmed = globalSettings.AllowConfirmed
+	view.Global = askTimeoutLevelOf("", globalSettings)
+	for _, src := range askTimeoutConfigSources {
+		view.Sources[src] = askTimeoutLevelOf(src, s.askTimeoutSettingsFor(src))
+	}
+	// 判官 ask 超时：拦截层交给 HandleAsk 的就是 llm_judge_ask_timeout_* 的这两个
+	// 值（未配置即 60s/deny），与运行时逐字一致，因此不再过 resolveAskTimeout。
+	if s.m != nil && s.m.interceptor != nil {
+		jc := s.m.interceptor.GetJudgeConfig()
+		view.Judge = askTimeoutJudgeView{AskTimeoutSeconds: jc.AskTimeoutSeconds, AskTimeoutAction: jc.AskTimeoutAction}
+	}
+	if pg != nil {
+		stored, _, _ := pg.GetSetting(settingAuditorFailAction)
+		confirmed, _, _ := pg.GetSetting(settingAuditorLowriskPassConfirmed)
+		effective, unconfirmed := auditorFailActionView(stored, confirmed)
+		view.Auditor = askTimeoutAuditorView{
+			FailAction:           effective,
+			FailActionStored:     strings.TrimSpace(stored),
+			LowriskPassConfirmed: strings.TrimSpace(confirmed) == "1",
+			LowriskUnconfirmed:   unconfirmed,
+		}
+	}
+	return view
+}
+
+// askTimeoutLevelUpdate 是一档的写入意图。字段用指针区分「未指定」与「显式值」：
+// JSON 里 0 / "" / 缺省必须分得开（0 是非法值，不是「清空」）。
+type askTimeoutLevelUpdate struct {
+	Seconds *int    `json:"seconds"`
+	Action  *string `json:"action"`
+	Clear   bool    `json:"clear"`
+}
+
+// askTimeoutAuditorUpdate 是 auditor 兜底的写入意图。
+type askTimeoutAuditorUpdate struct {
+	FailAction           *string `json:"fail_action"`
+	LowriskPassConfirmed *bool   `json:"lowrisk_pass_confirmed"`
+}
+
+// askTimeoutConfigUpdate 是 ask_timeout_config 段的请求体。
+type askTimeoutConfigUpdate struct {
+	Global         *askTimeoutLevelUpdate            `json:"global"`
+	Sources        map[string]*askTimeoutLevelUpdate `json:"sources"`
+	AllowConfirmed *bool                             `json:"allow_confirmed"`
+	Auditor        *askTimeoutAuditorUpdate          `json:"auditor"`
+}
+
+// askTimeoutLevelKeys 返回一档的两个设置键（全局档不带后缀）。
+func askTimeoutLevelKeys(source string) (secondsKey, actionKey string) {
+	if source == "" {
+		return askTimeoutSecondsSettingPrefix, askTimeoutActionSettingPrefix
+	}
+	return askTimeoutSecondsSettingPrefix + "." + source, askTimeoutActionSettingPrefix + "." + source
+}
+
+// askTimeoutLevelName 是 400 文案里的档位名。
+func askTimeoutLevelName(source string) string {
+	if source == "" {
+		return "全局 ask 超时"
+	}
+	return "来源 " + source + " 的 ask 超时"
+}
+
+func isKnownAskTimeoutSource(source string) bool {
+	for _, src := range askTimeoutConfigSources {
+		if src == source {
+			return true
+		}
+	}
+	return false
+}
+
+// settingWrite 是一次设置写入（空值 = 清空该键，回到继承/默认）。
+type settingWrite struct{ key, value string }
+
+// applyAskTimeoutConfig 校验并落库 ask_timeout_config 段。
+//
+// 纪律（本卡验收口径）：
+//   - 先把整份请求验完再写第一条 —— 半写的配置比不写更坏；
+//   - action=allow 必须**本次请求**带 allow_confirmed=true，否则 400（形态照
+//     Audit #42 的 confirm_fail_open：存量/手滑都不得悄悄恢复放行默认）；
+//   - auditor 第二档必须本次带 lowrisk_pass_confirmed=true，否则 400；
+//   - 非法值（未知来源 / 动作不在白名单 / 秒数超出钳制区间）一律 400，不静默
+//     写入 —— 写坏的键会拉长等待窗口，或让页面看起来「已经配好」。
+func (s *Server) applyAskTimeoutConfig(w http.ResponseWriter, upd *askTimeoutConfigUpdate) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	if upd.Global == nil && len(upd.Sources) == 0 && upd.Auditor == nil && upd.AllowConfirmed == nil {
+		writeErr(w, 400, "没有可写入的配置项")
+		return
+	}
+
+	var writes []settingWrite
+	wantsAllow := false
+
+	// ---- 1) ask 超时各档：先全验，再统一落库 ----
+	levels := map[string]*askTimeoutLevelUpdate{}
+	if upd.Global != nil {
+		levels[""] = upd.Global
+	}
+	for src, lv := range upd.Sources {
+		if !isKnownAskTimeoutSource(src) {
+			writeErr(w, 400, fmt.Sprintf("未知的 ask 超时来源 %q（只接受 %s）", src, strings.Join(askTimeoutConfigSources, "、")))
+			return
+		}
+		if lv != nil {
+			levels[src] = lv
+		}
+	}
+	ordered := append([]string{""}, askTimeoutConfigSources...)
+	for _, src := range ordered {
+		lv := levels[src]
+		if lv == nil {
+			continue
+		}
+		secKey, actKey := askTimeoutLevelKeys(src)
+		if lv.Clear {
+			if lv.Seconds != nil || lv.Action != nil {
+				writeErr(w, 400, fmt.Sprintf("%s：clear 不能与 seconds/action 同时给出", askTimeoutLevelName(src)))
+				return
+			}
+			writes = append(writes, settingWrite{secKey, ""}, settingWrite{actKey, ""})
+			continue
+		}
+		if lv.Seconds != nil {
+			n := *lv.Seconds
+			if n < askTimeoutMinSeconds || n > askTimeoutMaxSeconds {
+				writeErr(w, 400, fmt.Sprintf("%s 的秒数需在 [%d, %d] 之间（收到 %d）：超界值运行时会被钳制，写入面直接拒绝，免得页面显示与生效值不一致",
+					askTimeoutLevelName(src), askTimeoutMinSeconds, askTimeoutMaxSeconds, n))
+				return
+			}
+			writes = append(writes, settingWrite{secKey, strconv.Itoa(n)})
+		}
+		if lv.Action != nil {
+			switch act := strings.ToLower(strings.TrimSpace(*lv.Action)); act {
+			case "allow", "deny":
+				if act == "allow" {
+					wantsAllow = true
+				}
+				writes = append(writes, settingWrite{actKey, act})
+			case "":
+				// 空串 = 清空该键，回到「继承全局 / 代码默认」。
+				writes = append(writes, settingWrite{actKey, ""})
+			default:
+				writeErr(w, 400, fmt.Sprintf("%s 的动作必须是 allow 或 deny（收到 %q）", askTimeoutLevelName(src), *lv.Action))
+				return
+			}
+		}
+	}
+	if wantsAllow && (upd.AllowConfirmed == nil || !*upd.AllowConfirmed) {
+		writeErr(w, 400, "超时动作 allow 需显式确认：请求需带 allow_confirmed=true（未确认的 allow 运行时按 deny 执行）")
+		return
+	}
+
+	// ---- 2) auditor 故障兜底 ----
+	if a := upd.Auditor; a != nil {
+		failAction := ""
+		if a.FailAction != nil {
+			failAction = strings.ToLower(strings.TrimSpace(*a.FailAction))
+			switch failAction {
+			case auditorFailActionRetryAsk, auditorFailActionRetryPassLowrisk:
+				if failAction == auditorFailActionRetryPassLowrisk && (a.LowriskPassConfirmed == nil || !*a.LowriskPassConfirmed) {
+					writeErr(w, 400, "sod.auditor_fail_action=retry_pass_lowrisk 需显式确认：请求需带 auditor.lowrisk_pass_confirmed=true（未确认时运行时按 retry_ask 执行）")
+					return
+				}
+				if failAction == auditorFailActionRetryAsk && a.LowriskPassConfirmed != nil && *a.LowriskPassConfirmed {
+					writeErr(w, 400, "auditor 失败动作 retry_ask 与 lowrisk_pass_confirmed=true 矛盾")
+					return
+				}
+			case "":
+				// 清空 = 回到默认 retry_ask。
+			default:
+				writeErr(w, 400, fmt.Sprintf("auditor 失败动作必须是 retry_ask 或 retry_pass_lowrisk（收到 %q）", *a.FailAction))
+				return
+			}
+			writes = append(writes, settingWrite{settingAuditorFailAction, failAction})
+			if failAction != auditorFailActionRetryPassLowrisk {
+				// 离开第二档就清确认标记（形态照 Audit #42：离开 allow 清 confirm_fail_open）。
+				writes = append(writes, settingWrite{settingAuditorLowriskPassConfirmed, ""})
+			}
+		}
+		if a.LowriskPassConfirmed != nil && (a.FailAction == nil || failAction == auditorFailActionRetryPassLowrisk) {
+			v := ""
+			if *a.LowriskPassConfirmed {
+				v = "1"
+			}
+			writes = append(writes, settingWrite{settingAuditorLowriskPassConfirmed, v})
+		}
+	}
+
+	// ---- 3) ask 超时 allow 的确认标记 ----
+	if upd.AllowConfirmed != nil {
+		v := ""
+		if *upd.AllowConfirmed {
+			v = "1"
+		}
+		writes = append(writes, settingWrite{askTimeoutAllowConfirmedSetting, v})
+	}
+
+	// ---- 4) 落库（验完全部之后才开始写） ----
+	for _, wr := range writes {
+		if err := pg.SetSetting(wr.key, wr.value); err != nil {
+			writeErr(w, 500, fmt.Sprintf("写入 %s 失败：%v", wr.key, err))
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {

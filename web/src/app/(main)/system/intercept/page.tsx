@@ -22,6 +22,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type {
+  AskTimeoutConfig,
   InterceptAction,
   InterceptRule,
   JudgeConfig,
@@ -181,7 +182,10 @@ const defaultJudge = (): JudgeConfig => ({
   // 若这里仍是 "allow"，管理员打开页面直接保存就会把 "allow" 写回 DB，
   // 静默恢复「判官挂了也放行」的 fail-open。
   fail_action: "deny",
-  ask_timeout_seconds: 300,
+  // SD-7(0.18.37)：与后端 defaultJudgeAskTimeoutSecs 对齐(60，不再是 300)。
+  // 这里若仍是 300，管理员打开页面直接保存就会把过时的 300 写回 DB，
+  // 让判官 ask 的等待窗口比代码默认长 5 倍。
+  ask_timeout_seconds: 60,
   ask_timeout_action: "deny",
 });
 
@@ -432,6 +436,319 @@ function JudgeCard() {
         </Button>
       </div>
     </div>
+  );
+}
+
+// ---- SD-7：全通路 ask 超时与 auditor 故障兜底 ----
+
+// ASK_TIMEOUT_READONLY 是只呈现的档位：本卡不把它们的设置接到判定面(接线会改
+// 各通路的判定输入)，所以这里显示后端解析出的**设置值**并明确标注「未接线」。
+const ASK_TIMEOUT_READONLY: { key: string; label: string; hint: string }[] = [
+  {
+    key: "rule",
+    label: "拦截规则 ask",
+    hint: "等待时长由规则行的超时字段决定(未配置时 60 秒 / 拒绝)",
+  },
+  {
+    key: "shortcircuit",
+    label: "短路表 ask",
+    hint: "等待时长由短路表决定(未配置时 60 秒 / 拒绝)",
+  },
+  {
+    key: "model",
+    label: "判官 ask",
+    hint: "等待时长由上方判官配置决定，本档设置当前不参与判定",
+  },
+];
+
+function AskTimeoutCard() {
+  const [cfg, setCfg] = React.useState<AskTimeoutConfig | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [saving, setSaving] = React.useState(false);
+  const [globalSeconds, setGlobalSeconds] = React.useState("60");
+  const [globalAction, setGlobalAction] = React.useState<"allow" | "deny">("deny");
+  const [mergedSeconds, setMergedSeconds] = React.useState("60");
+  const [mergedAction, setMergedAction] = React.useState<"allow" | "deny">("deny");
+  const [allowConfirm, setAllowConfirm] = React.useState(false);
+  const [auditorAction, setAuditorAction] = React.useState<"retry_ask" | "retry_pass_lowrisk">("retry_ask");
+  const [lowriskConfirm, setLowriskConfirm] = React.useState(false);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const c = await api.interceptGetAskTimeoutConfig();
+      setCfg(c);
+      setGlobalSeconds(String(c.global.seconds));
+      setGlobalAction(c.global.action);
+      const merged = c.sources.merged_gate;
+      setMergedSeconds(String(merged?.seconds ?? c.defaults.seconds));
+      setMergedAction(merged?.action ?? c.defaults.action);
+      setAllowConfirm(c.allow_confirmed);
+      setAuditorAction(c.auditor.fail_action);
+      setLowriskConfirm(c.auditor.lowrisk_pass_confirmed);
+    } catch (e) {
+      toast.error(`加载超时/兜底配置失败: ${(e as Error).message}`);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const minSeconds = cfg?.defaults.min_seconds ?? 10;
+  const maxSeconds = cfg?.defaults.max_seconds ?? 900;
+  // 任何一个可写档选了「放行」，就必须显式确认 —— 与后端 400 的口径一致。
+  const wantsAllow = globalAction === "allow" || mergedAction === "allow";
+
+  function readSeconds(raw: string, label: string): number | null {
+    const n = Number.parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < minSeconds || n > maxSeconds) {
+      toast.error(`${label} 需在 ${minSeconds}-${maxSeconds} 秒之间`);
+      return null;
+    }
+    return n;
+  }
+
+  async function save() {
+    const g = readSeconds(globalSeconds, "全局等待超时");
+    if (g === null) return;
+    const m = readSeconds(mergedSeconds, "合并闸等待超时");
+    if (m === null) return;
+    if (wantsAllow && !allowConfirm) {
+      toast.error("把超时动作改成「放行」必须勾选确认：未确认的 allow 运行时仍按拒绝执行");
+      return;
+    }
+    if (auditorAction === "retry_pass_lowrisk" && !lowriskConfirm) {
+      toast.error("开启低风险自动放行必须勾选确认");
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.interceptSetAskTimeoutConfig({
+        global: { seconds: g, action: globalAction },
+        sources: { merged_gate: { seconds: m, action: mergedAction } },
+        // 改成非 allow 时显式清掉确认标记(形态照判官 fail_action 离开 allow 即清)。
+        allow_confirmed: wantsAllow,
+        auditor: {
+          fail_action: auditorAction,
+          ...(auditorAction === "retry_pass_lowrisk" ? { lowrisk_pass_confirmed: true } : {}),
+        },
+      });
+      toast.success("超时与兜底配置已保存");
+      await load();
+    } catch (e) {
+      toast.error(`保存失败: ${(e as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardContent className="space-y-4 p-4">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <p className="font-semibold text-sm">审批超时与故障兜底</p>
+            <p className="mt-0.5 text-muted-foreground text-xs">
+              人工审批等不到人时的统一口径：默认 <span className="font-medium text-foreground">60 秒</span>、到点按{" "}
+              <span className="font-medium text-foreground">拒绝</span>{" "}
+              处理（本卡不改「批不批」，只改「等多久」）。可配区间 {minSeconds}-{maxSeconds} 秒。
+            </p>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 shrink-0 text-xs"
+            onClick={load}
+            disabled={loading || saving}
+          >
+            刷新
+          </Button>
+        </div>
+
+        {loading ? (
+          <p className="text-muted-foreground text-sm">加载中…</p>
+        ) : (
+          <>
+            <div className="rounded-lg border px-4 py-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <p className="font-medium text-sm">全局默认</p>
+                  <p className="text-muted-foreground text-xs">
+                    {cfg?.global.configured ? "已显式配置" : "未配置，按代码默认 60 秒 / 拒绝执行"}
+                  </p>
+                </div>
+                <Badge variant={cfg?.global.configured ? "secondary" : "outline"} className="shrink-0 text-[10px]">
+                  {cfg?.global.configured ? "已配置" : "默认"}
+                </Badge>
+              </div>
+              <div className="flex items-end gap-3">
+                <Field label="等待超时（秒）">
+                  <Input
+                    type="number"
+                    min={minSeconds}
+                    max={maxSeconds}
+                    className="w-28"
+                    value={globalSeconds}
+                    onChange={(e) => setGlobalSeconds(e.target.value)}
+                  />
+                </Field>
+                <Field label="超时后动作">
+                  <Select value={globalAction} onValueChange={(v) => setGlobalAction(v as "allow" | "deny")}>
+                    <SelectTrigger className="w-36">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="deny">拒绝（默认）</SelectItem>
+                      <SelectItem value="allow">放行（需确认）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              </div>
+            </div>
+
+            <div className="rounded-lg border px-4 py-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <p className="font-medium text-sm">合并闸 ask（auditor / 种类升级）</p>
+                  <p className="text-muted-foreground text-xs">
+                    当前唯一真正读取这些设置的 ask 通路；未配置时继承上面的全局档
+                  </p>
+                </div>
+                <Badge
+                  variant={cfg?.sources.merged_gate?.configured ? "secondary" : "outline"}
+                  className="shrink-0 text-[10px]"
+                >
+                  {cfg?.sources.merged_gate?.configured ? "已配置" : "继承全局"}
+                </Badge>
+              </div>
+              <div className="flex items-end gap-3">
+                <Field label="等待超时（秒）">
+                  <Input
+                    type="number"
+                    min={minSeconds}
+                    max={maxSeconds}
+                    className="w-28"
+                    value={mergedSeconds}
+                    onChange={(e) => setMergedSeconds(e.target.value)}
+                  />
+                </Field>
+                <Field label="超时后动作">
+                  <Select value={mergedAction} onValueChange={(v) => setMergedAction(v as "allow" | "deny")}>
+                    <SelectTrigger className="w-36">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="deny">拒绝（默认）</SelectItem>
+                      <SelectItem value="allow">放行（需确认）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              </div>
+            </div>
+
+            {wantsAllow && (
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-amber-400/50 bg-amber-50/40 px-4 py-3 dark:bg-amber-950/20">
+                <div>
+                  <p className="font-medium text-sm">确认「超时即放行」</p>
+                  <p className="text-muted-foreground text-xs">
+                    不勾选时后端直接拒绝写入(400)；未确认的 allow 即使已在库里，运行时也按拒绝执行。
+                  </p>
+                </div>
+                <Switch checked={allowConfirm} onCheckedChange={setAllowConfirm} />
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <p className="font-semibold text-[10px] text-muted-foreground uppercase tracking-wider">
+                其他 ask 通路（只读，设置键当前未接线）
+              </p>
+              {cfg
+                ? ASK_TIMEOUT_READONLY.map((s) => {
+                    const lv = cfg.sources[s.key];
+                    if (!lv) return null;
+                    return (
+                      <div
+                        key={s.key}
+                        className="flex items-start justify-between gap-3 rounded-md bg-muted/30 px-3 py-2"
+                      >
+                        <div>
+                          <p className="font-medium text-xs">{s.label}</p>
+                          <p className="text-[11px] text-muted-foreground">{s.hint}</p>
+                        </div>
+                        <Badge variant="outline" className="shrink-0 text-[10px]">
+                          {lv.settings_applied ? "生效" : "未接线"} · {lv.seconds}s /{" "}
+                          {lv.action === "allow" ? "放行" : "拒绝"}
+                        </Badge>
+                      </div>
+                    );
+                  })
+                : null}
+            </div>
+
+            <Separator />
+
+            <div className="space-y-3">
+              <div>
+                <p className="font-medium text-sm">auditor（LLM 裁决岗）不可用时</p>
+                <p className="text-muted-foreground text-xs">
+                  「转人工」是既有行为：等人，未批即拒。「低风险放行」是新增的自动放行面、默认关 ——
+                  只对未命中任何种类的确定性低风险动作生效，放行后闸门五道检查照跑，每任务上限 20 次。
+                </p>
+              </div>
+              <Field label="失败后动作">
+                <Select
+                  value={auditorAction}
+                  onValueChange={(v) => setAuditorAction(v as "retry_ask" | "retry_pass_lowrisk")}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="retry_ask">转人工审批（默认）</SelectItem>
+                    <SelectItem value="retry_pass_lowrisk">低风险自动放行（需确认）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              {cfg?.auditor.lowrisk_unconfirmed && (
+                <p className="text-[11px] text-amber-600">
+                  当前配置写了低风险放行但缺确认标记，运行时按「转人工审批」执行。
+                </p>
+              )}
+              {auditorAction === "retry_pass_lowrisk" && (
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-amber-400/50 bg-amber-50/40 px-4 py-3 dark:bg-amber-950/20">
+                  <div>
+                    <p className="font-medium text-sm">确认开启低风险自动放行</p>
+                    <p className="text-muted-foreground text-xs">
+                      这是一条新增的自动放行面：勾选后 auditor
+                      故障窗口内符合条件的动作不再等人。不勾选则写入被拒(400)，运行时按「转人工审批」执行。
+                    </p>
+                  </div>
+                  <Switch checked={lowriskConfirm} onCheckedChange={setLowriskConfirm} />
+                </div>
+              )}
+            </div>
+
+            <p className="text-muted-foreground text-xs">
+              判官 ask 超时（模型判为「转人工」时）：
+              <span className="font-medium text-foreground">
+                {cfg?.judge.ask_timeout_seconds ?? 60} 秒 /{" "}
+                {cfg?.judge.ask_timeout_action === "allow" ? "放行" : "拒绝"}
+              </span>
+              ，在上方「模型配置」里修改。
+            </p>
+
+            <div className="flex justify-end">
+              <Button size="sm" onClick={save} disabled={saving}>
+                {saving ? "保存中…" : "保存超时与兜底"}
+              </Button>
+            </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -800,8 +1117,10 @@ export default function InterceptPage() {
         </TabsContent>
 
         {/* ---- tab: 模型配置 ---- */}
-        <TabsContent value="judge" className="mt-4">
+        <TabsContent value="judge" className="mt-4 space-y-4">
           <JudgeCard />
+          {/* SD-7：全通路 ask 超时 + auditor 故障兜底（同一面板内，不另开页面） */}
+          <AskTimeoutCard />
         </TabsContent>
       </Tabs>
 

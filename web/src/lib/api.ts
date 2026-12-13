@@ -24,6 +24,8 @@ import type {
   AmberMemoryHit,
   AmberMemoryItem,
   ArchiveBatchItem,
+  AskTimeoutConfig,
+  AskTimeoutConfigUpdate,
   Asset,
   AssetInterceptRule,
   AssetInterceptRuleInput,
@@ -2217,6 +2219,17 @@ export const api = {
   // ---- intercept LLM judge (模型兜底审批,全局配置) ----
   interceptGetJudgeConfig: () => get<JudgeConfig>("/intercept/judge"),
   interceptSetJudgeConfig: (cfg: JudgeConfig) => put<{ ok: boolean }>("/intercept/judge", cfg),
+
+  // ---- SD-7(0.18.37)：全通路 ask 超时 + auditor 故障兜底(搭在 judge 路由上) ----
+  // GET 与 judge 配置同一条响应，这里只取 ask_timeout_config 段并做缺失保护：
+  // 后端旧版本不返回该段时宁可报错，也不让页面静默显示一套假默认值。
+  interceptGetAskTimeoutConfig: async (): Promise<AskTimeoutConfig> => {
+    const cfg = await get<JudgeConfig>("/intercept/judge");
+    if (!cfg.ask_timeout_config) throw new Error("后端未返回 ask_timeout_config(版本不匹配？)");
+    return cfg.ask_timeout_config;
+  },
+  interceptSetAskTimeoutConfig: (cfg: AskTimeoutConfigUpdate) =>
+    put<{ ok: boolean }>("/intercept/judge", { ask_timeout_config: cfg }),
   interceptJudgeUsage: (days = 30) => get<JudgeUsage>(`/intercept/judge/usage?days=${days}`),
 
   // ---- commands (tool execution history, any tool) ----
