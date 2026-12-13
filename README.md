@@ -6,7 +6,7 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
 Agent 能力由随仓库维护的 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、
 业务逻辑验证、流量留证和可审计的操作控制构建完整工作流，并在 Agent 与底层工具之间建立独立的执行控制面。
 
-> **当前版本：`v0.18.35`**  
+> **当前版本：`v0.18.36`**  
 > 当前版本号以仓库根目录 `VERSION` 文件及 GitHub Release 为准。  
 > **项目仍在快速演进中。** README 中的「当前能力」对应仓库已发布实现；「后续演进方向」是架构路线，不代表已经合并到当前版本。
 
@@ -63,7 +63,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 
 ## 当前能力
 
-以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.35` 发布说明。
+以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.36` 发布说明。
 
 ### 1. 任务编排与 Agent 执行
 
@@ -74,7 +74,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 - **任务继承**：新任务可以关联多个来源任务，并只读继承直接来源任务的目标、事实、漏洞、已完成意图、资产范围和上下文；新任务仍保持独立的执行队列、工作目录和对话历史。
 - **LLM 用量记录**：按任务、会话、模型和配置统计输入、输出及缓存 Token，并记录运行轮次、耗时、终止原因等执行信息。
 
-> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.35` 已交付能力。
+> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.36` 已交付能力。
 
 ### 2. 双图数据模型：探索图与资产图
 
@@ -434,7 +434,7 @@ cp .env.example .env
 ```dotenv
 # 版本建议跟仓库根目录 VERSION 文件一致（发版时由 CI 的 scripts/verify-readme-version.sh 校验）；
 # 或见 Releases 页最新 tag。建议固定版本，不要用可变的 latest——出问题没法确定跑的是哪一版。
-ARTEX_TAG=v0.18.35
+ARTEX_TAG=v0.18.36
 
 POSTGRES_USER=artex
 POSTGRES_PASSWORD=请替换为强随机密码
@@ -830,7 +830,7 @@ reArtex/
 
 ## 近期加固
 
-以下为 `v0.18.8` – `v0.18.35` 的主要变更，完整记录见 `CHANGELOG.md`。
+以下为 `v0.18.8` – `v0.18.36` 的主要变更，完整记录见 `CHANGELOG.md`。
 
 | 版本 | 变更 |
 | --- | --- |
@@ -862,12 +862,13 @@ reArtex/
 | `0.18.33` | 审批载荷规整（`SD-3`，消除「秒拒」）：合并闸交给审批层的**截断脱敏预览**此前被当成原始 JSON 直接写进 `intercept_pending.tool_input`（JSONB）——`RedactPreview` 按**字节**截断后不保证 JSON 合法，非法 JSON 的 INSERT 硬失败（`22P02`），`HandleAsk` 静默 `return false` ⇒ 长载荷的每次 ask 都表现为**瞬时拒绝**且待审行与审计行同时缺失。两层落地：①**源头**（`server/merged_gate_wiring.go`，Tier-0，A-16）新增 `mergedGateAskPayload`——预览为空落 `{}`、本身合法 JSON **原样透传**、否则包成 `{"_preview","_preview_len","_preview_limit","_truncated","_redacted","_source":"merged_gate"}` 信封（`json.Marshal` 保证合法，只含脱敏后文本，不含原始载荷）；②**入库兜底**（`db/intercept.go`）`CreateInterceptPending` / `CreateDecidedIntercept` 共用 `jsonSafeInput`——空 ⇒ `{}`、合法 JSON ⇒ 原样、非法 JSON / 非法 UTF-8 ⇒ 只落 `{"_invalid_json","_sha256","_len"}` 摘要（**绝不落原文片段**）。未改脱敏规则、`PayloadPreviewMaxBytes`、`internal/sod` 与 `intercept/` 下任何文件，写库失败的可观测性属 `SD-4` |
 | `0.18.34` | 审批写库失败不再静默（`SD-4`）：`HandleAsk` 在 `CreateInterceptPending` 失败时不再只 `return false`——①进程级计数 `AskPersistFailures()`（atomic 计数；`DecidedPersistFailures()` 计 `Log` 的同类失败）②`[intercept][error]` 日志含工具名 / `rule_id` / 规则名 / 来源 / `input_digest` / 单行限长错误（**不含原始入参、不含秘密**）③审计事件 `ask_persist_failed` 经既有 `appendAuditEvent` 链路进 `audit_events` 哈希链（成功路径的 `ask` 事件在 INSERT **之后**才写，失败时不在失败分支单补就完全无痕）。**判决语义零变化**：写不进库仍 `return false`（未批准 ⇒ deny），不重试、不放行；`Log` 仍是 best-effort（不改工具调用结果）。未改 SD-1/SD-2/SD-3 任何逻辑、`decision_source` 与审计 marker（SD-7）、任何 UI、现役库 |
 | `0.18.35` | auditor 失败有界重试（`SD-5`）：审计裁决此前「一次抖动 = 一次拒绝」——一次模型调用失败即 `recordAuditorFailure` 并返回 error，链侧 `auditorFallback` 默认转人工 ask；且 `tool_uses` 缺失、JSON 解析失败、verdict 非法三类**完全不 log、不记账**。改动（`server/auditor_gate.go`，Tier-0，A-16）：①**有界重试**——最大 2 次（首发 + 1），单次上限仍 90s，外层总预算 **120s**（第二次只能用剩余额度，不再「90s × 2 = 180s」累加），退避 **600ms + 0~300ms 抖动**（6 路并发槽同时重试时错开撞网关），**只有快速失败（首败耗时 < 20s）才重试**（慢失败重试等于把 90s 变 180s）；②**失败分类**——流式失败/网关错误/超时、`tool_uses != 1`、JSON 解析失败 ⇒ 可重试；provider 不可用、verdict 非法、等槽时调用方取消、调用方已取消/超时 ⇒ 立即返回不浪费预算；③**观测补齐**——每次尝试（含失败）都落 `llm_records`，`raw_response` 补 `kind`/`attempt`/`attempts`，此前三类静默分支统一走 `log` + 记账。**判决语义零变化**：失败仍返回 error（默认转人工 ask）、缓存仍只在成功时写入、verdict 与链侧 `auditorFallback` 均未改；不把失败改成放行（低风险放行属 `SD-6`） |
+| `0.18.36` | auditor 失败后的确定性低风险放行（`SD-6`，**默认关**）：合并闸对「未命中任何种类」的调用在 auditor 失败时只有一条兜底（ask，等人；未批即拒）⇒ 模型故障窗口里每个良性动作先白等一个 ask 超时。改动（`internal/sod/mergedgate.go`，Tier-0，A-16）：①**唯一生效出口** `auditorFallback` 且**只对 `cat == nil`**（未命中种类）——命中种类的调用继续听管理员写的 `sod_categories.fallback`，本档不替管理员改主意；越界出网 `outOfScopeRoute` / 授权面收紧 `engagementElevate` / 种类配额超限 `categoryCapOK` 三个出口**一律不放行**，且本卡未动它们。②**七条确定性低风险判据**（全部既有字段、零新增模型判断）：未命中种类 / 非对目标写（`TargetWrite`）/ 非爆破（`BruteForce`）/ 无任务目录外路径（`OutsidePaths`）/ 种类 ∈ {benign, local_safe}（**明确排除 `intel_source`**：情报源白名单证明的是「读的对象合规」，不是「载荷里没有外传」——查询串可携带数据）/ 不触宿主敏感面（`sodpolicy.SensitiveHit`）/ 闸门在（`deps.Gate != nil`）。③**放行 ≠ 跳过检查**：`kind="gate"` + `ScopePassReason="fallback_pass_lowrisk"`，随后 `enforceGate` **照跑闸门五道检查**（scope 按构造通过；熔断 / 额度 / tier2 / anomaly 仍执行）——它跳过的是 LLM 裁决。④**默认关 + 一次性确认**：settings `sod.auditor_fail_action=retry_pass_lowrisk` **且** `sod.auditor_lowrisk_pass_confirmed=1` 才生效（形态照 I7 的 `confirm_fail_open`），未确认时按 `retry_ask` 执行并 WARN 一次；DB 未装配 ⇒ 关。⑤**有界**：每任务最多 **20 次**低风险放行（进程内存计数，`sync.Map` + atomic CAS，超预算回落 `ask`；**已知局限、不进安全承诺**：重启清零、不跨实例）。审计 marker `auditor_fallback=pass_lowrisk`（含 `auditor_fallback_cause`）与 `lowrisk_blocked_by=<判据|budget_exhausted>`；**默认关时不写任何新标记**，审计与 0.18.35 逐字一致。已按用户要求登记进 `docs/安全不变量清单.md` §4（第二条受控 fail-open 路径） |
 
 ---
 
 ## 后续演进方向
 
-以下是项目架构路线，不应与 `v0.18.35` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
+以下是项目架构路线，不应与 `v0.18.36` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
 
 ### AUTO + Single-Agent
 
