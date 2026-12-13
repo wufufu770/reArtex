@@ -58,3 +58,20 @@ func TestNormalizeAskTimeoutLeavesNonAskAlone(t *testing.T) {
 		}
 	}
 }
+
+// 规则写入面默认值必须与统一 ask 超时常量同源（SD-2，0.18.32）：不再是自成一套的
+// 300，而是 askDefaultTimeoutSeconds（60）—— 与 DDL 默认、运行时兜底同值。
+func TestAskRuleDefaultTimeoutIsUnifiedConstant(t *testing.T) {
+	if askRuleDefaultTimeoutSeconds != askDefaultTimeoutSeconds {
+		t.Fatalf("写入面默认值必须引用统一常量 %d，得到 %d",
+			askDefaultTimeoutSeconds, askRuleDefaultTimeoutSeconds)
+	}
+	if askRuleDefaultTimeoutSeconds != 60 {
+		t.Fatalf("ask 规则默认超时应为 60 秒，得到 %d", askRuleDefaultTimeoutSeconds)
+	}
+	req := interceptRuleReq{Action: "ask"}
+	normalizeAskTimeout(&req)
+	if req.TimeoutSeconds != 60 || req.TimeoutAction != "deny" {
+		t.Fatalf("归一化后应为 60s/deny，得到 %ds/%q", req.TimeoutSeconds, req.TimeoutAction)
+	}
+}

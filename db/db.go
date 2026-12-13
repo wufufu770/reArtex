@@ -1172,6 +1172,13 @@ ON CONFLICT DO NOTHING`); err != nil {
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	// ask 超时默认 300→60 的存量数据迁移（SD-2，0.18.32）：旧写入面把 300 写进了
+	// intercept_rules 与 settings.llm_judge_ask_timeout_seconds，代码默认改小之后
+	// 不迁移这两处，存量实例仍然要白等 300s。两个守卫键保证重复启动不再改写；
+	// 语义上只会更早产出 deny，不会放过任何调用。见 db/ask_timeout_migration.go。
+	if err := d.MigrateAskTimeoutDefaults(); err != nil {
+		return fmt.Errorf("migrate ask timeout defaults: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}

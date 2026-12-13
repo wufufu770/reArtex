@@ -6,7 +6,7 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
 Agent 能力由随仓库维护的 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、
 业务逻辑验证、流量留证和可审计的操作控制构建完整工作流，并在 Agent 与底层工具之间建立独立的执行控制面。
 
-> **当前版本：`v0.18.31`**  
+> **当前版本：`v0.18.32`**  
 > 当前版本号以仓库根目录 `VERSION` 文件及 GitHub Release 为准。  
 > **项目仍在快速演进中。** README 中的「当前能力」对应仓库已发布实现；「后续演进方向」是架构路线，不代表已经合并到当前版本。
 
@@ -63,7 +63,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 
 ## 当前能力
 
-以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.31` 发布说明。
+以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.32` 发布说明。
 
 ### 1. 任务编排与 Agent 执行
 
@@ -74,7 +74,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 - **任务继承**：新任务可以关联多个来源任务，并只读继承直接来源任务的目标、事实、漏洞、已完成意图、资产范围和上下文；新任务仍保持独立的执行队列、工作目录和对话历史。
 - **LLM 用量记录**：按任务、会话、模型和配置统计输入、输出及缓存 Token，并记录运行轮次、耗时、终止原因等执行信息。
 
-> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.31` 已交付能力。
+> 当前发布版本仍然包含 Main Agent、Planner 和 Worker 等既有运行角色。后续计划中的 Single-Agent 主执行架构尚不能视为 `v0.18.32` 已交付能力。
 
 ### 2. 双图数据模型：探索图与资产图
 
@@ -434,7 +434,7 @@ cp .env.example .env
 ```dotenv
 # 版本建议跟仓库根目录 VERSION 文件一致（发版时由 CI 的 scripts/verify-readme-version.sh 校验）；
 # 或见 Releases 页最新 tag。建议固定版本，不要用可变的 latest——出问题没法确定跑的是哪一版。
-ARTEX_TAG=v0.18.31
+ARTEX_TAG=v0.18.32
 
 POSTGRES_USER=artex
 POSTGRES_PASSWORD=请替换为强随机密码
@@ -830,7 +830,7 @@ reArtex/
 
 ## 近期加固
 
-以下为 `v0.18.8` – `v0.18.31` 的主要变更，完整记录见 `CHANGELOG.md`。
+以下为 `v0.18.8` – `v0.18.32` 的主要变更，完整记录见 `CHANGELOG.md`。
 
 | 版本 | 变更 |
 | --- | --- |
@@ -858,12 +858,13 @@ reArtex/
 | `0.18.29` | 删除审批展示口径与值级脱敏对齐：台账 `action_payload` 补**值级脱敏**（私钥块 / URL 内嵌口令 / JWT / Bearer / 命令行内联 `--password=` / 环境变量形 `TOKEN=` / 已知凭据前缀 / 高熵串；整段替换为统一标记 `[REDACTED]` 且不可逆，不再落库、不再进 API 响应；既有键名脱敏不回归，`action_digest` 仍按原始入参计算、不受脱敏影响）；前端按八值状态显示**真实执行状态**（`approved` / `queued` / `executing` 都不显示为已执行，只有 `consumed` 代表闸门核销放行过这一次），参数区常驻标注「脱敏视图，授权以 digest 为准」并展示完整 digest，未兑现的「一次执行将被放行」文案改写为「批准 ≠ 执行」 |
 | `0.18.30` | 宿主工具调用入口（`AUTO-58`）**调查 + 合同 + 登记，未接线**：实核路 A（走 `harness` 真链）不可行——`execOne` 是未导出类型 `loop` 的方法、唯一调用点消费**模型产出的 tool_use 块**，`Query` 每轮先发模型请求，**不存在「不产生模型轮次的单次工具执行」形态**，而 `third_party/norma/` 是 Tier-0 硬锁目录不能导出；路 B（用已导出构件复现）缺三样**链本身要读**的运行面身份——角色边界副闸读 `AgentKey`、PathGuard 读 `WorkingDir`、SoD 执行器读 `RunInfo.IntentID`（`IntentID<=0` ⇒ 不受管 ⇒ 直连内层工具、不索要凭证），而台账与回放凭证都没有这三列；且闸核目标引用取**原始 argv 字符串**，换工作目录会让同一条审批删掉另一个文件而全绑定仍然匹配 ⇒ **不造 invoker、不造任何旁路、不接生产启动接线**，生产行为不变（仍拒绝认领、不触库、不消耗审批、不刷通知）；invoker 合同（运行面必须项 + fail-closed 清单 + 等价性证明方式）、候选方案与风险、后续卡清单写进 `docs/安全不变量清单.md` §4 |
 | `0.18.31` | 合并闸人工 ask 超时去硬编码（`SD-1`）：`server/merged_gate_wiring.go` 的 `elevateAsk` 不再写死 300s/deny，改为走统一 ask 超时解析器（`server/intercept.go` 新增纯函数 `resolveAskTimeout` + 读 settings 的壳），默认 **60s/deny**；优先级 显式意图 > 分来源设置（`intercept_ask_timeout_*.<source>`）> 全局设置 > 代码默认；钳制 `clamp(secs,10,900)`、不可解析或 ≤0 ⇒ 60、动作白名单 `deny\|allow` 非法值 ⇒ deny；`allow` 需一次性确认标记 `intercept_ask_timeout_allow_confirmed=1`，未确认按 deny 执行并 WARN 一次（形态同 `confirm_fail_open`）。判官默认、数据迁移、auditor 重试、低风险放行、`decision_source` 推导均未改（属 `SD-2`/`SD-5`/`SD-6`/`SD-7`） |
+| `0.18.32` | 判官 ask 超时默认 300→60 + 存量迁移（`SD-2`）：`intercept/intercept.go` 的 `defaultJudgeAskTimeoutSecs` 300→**60**（动作仍 deny）；`server/intercept.go` 的 `askRuleDefaultTimeoutSeconds` 不再自称一个 300 的漂移值，改为引用统一常量 `askDefaultTimeoutSeconds`（60）——DDL 默认、运行时兜底、判官默认、写入面默认终于同值；启动期一次性迁移把存量 `intercept_rules`（`action='ask' AND timeout_seconds=300 AND timeout_action='deny'`）与 `settings.llm_judge_ask_timeout_seconds=300` 改写为 60，两个守卫键 `done:<rows>` 保证重复启动不再改写（`db/ask_timeout_migration.go`，含只读预检 SQL 与回滚 SQL）。已知歧义：300 与旧默认同形、无法区分平台写入与管理员特意设置，本卡按旧默认处理 |
 
 ---
 
 ## 后续演进方向
 
-以下是项目架构路线，不应与 `v0.18.31` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
+以下是项目架构路线，不应与 `v0.18.32` 已实现功能混为一谈。具体进度以代码、版本号和后续 Release 为准。
 
 ### AUTO + Single-Agent
 

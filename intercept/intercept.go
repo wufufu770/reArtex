@@ -391,10 +391,16 @@ const (
 // FailAction 默认 deny：判官不可用（超时、报错、输出不可解析）时若回落 allow，
 // 等于「审批形同虚设」—— 只要让判官失效就能绕过全部规则。管理员仍可在
 // 「系统 → 命令拦截」里显式改成 allow / ask，那是有意的放宽。
+//
+// AskTimeoutSecs（SD-2，0.18.32）：300 → 60，与统一 ask 超时常量（server 包的
+// askDefaultTimeoutSeconds）、DDL 默认（db/schema.sql 的 intercept_rules
+// .timeout_seconds DEFAULT 60）同值。本卡只搬「等多久」，不改「批不批」——
+// AskTimeoutAction 仍是 deny。存量把该键写成显式 300 的实例由启动期迁移改写
+// （db/ask_timeout_migration.go）。
 const (
 	defaultJudgeTimeoutSecs      = 15
 	defaultJudgeFailAction       = "deny"
-	defaultJudgeAskTimeoutSecs   = 300
+	defaultJudgeAskTimeoutSecs   = 60
 	defaultJudgeAskTimeoutAction = "deny"
 )
 

@@ -40,3 +40,15 @@ func TestDefaultJudgeAskTimeoutActionIsDeny(t *testing.T) {
 		t.Fatalf("ask 超时默认动作必须是 deny，得到 %q", defaultJudgeAskTimeoutAction)
 	}
 }
+
+// ask 超时默认等待上限也必须与统一 ask 超时口径一致（SD-2，0.18.32）：300 → 60。
+// 判官 ask 是「问人」这条面上的最后一环：等 300s 才 deny，人没抬头就是白等。
+// 本卡只搬「等多久」，不改「批不批」——动作仍是 deny。
+func TestDefaultJudgeAskTimeoutIsSixtySeconds(t *testing.T) {
+	if defaultJudgeAskTimeoutSecs != 60 {
+		t.Fatalf("判官 ask 超时默认应为 60 秒（0.18.32 SD-2），得到 %d", defaultJudgeAskTimeoutSecs)
+	}
+	if defaultJudgeAskTimeoutAction != "deny" {
+		t.Fatalf("判官 ask 超时默认动作必须仍是 deny，得到 %q", defaultJudgeAskTimeoutAction)
+	}
+}

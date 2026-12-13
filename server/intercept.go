@@ -598,9 +598,15 @@ func normalizeAskTimeout(req *interceptRuleReq) {
 }
 
 // askRuleDefaultTimeoutSeconds 是 ask 规则未显式配置时的默认等待上限。
-// 60s 对「人抬头看一眼审批页」太短（联动测试实测：worker 等 60s 就被超时拒绝，
-// 人根本来不及批）——300s 给够走过来点一次的窗口；仍可按规则显式覆盖。
-const askRuleDefaultTimeoutSeconds = 300
+//
+// SD-2（0.18.32）：不再自成一个 300 的漂移值，直接引用统一 ask 超时常量
+// askDefaultTimeoutSeconds（60s）。理由：同一张表的 DDL 默认（db/schema.sql 的
+// intercept_rules.timeout_seconds DEFAULT 60）、运行时兜底（intercept 包的
+// defaultAskTimeoutSecs）、判官默认（intercept 包的 defaultJudgeAskTimeoutSecs）
+// 全是 60，只有这个写入面常量是 300 —— 它会让「未配置」的 ask 规则被判得比
+// 代码默认更宽，属于写入面漂移而非设计值。管理员仍可按规则显式覆盖。
+// 存量里被旧写入面补过 300 的规则行由启动期迁移改写（db/ask_timeout_migration.go）。
+const askRuleDefaultTimeoutSeconds = askDefaultTimeoutSeconds
 
 // ---------- 统一 ask 超时解析器（SD-1：方案 §2「方案 A」）----------
 //
