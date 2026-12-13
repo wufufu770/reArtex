@@ -116,11 +116,68 @@ func (s *Server) elevateAsk(ctx context.Context, req sod.AskRequest) (bool, stri
 		TimeoutAction:  timeoutAction,
 	}
 	convID := req.ConversationID
-	approved := s.m.interceptor.HandleAsk(ctx, convID, dec, req.ToolName, []byte(req.PayloadPreview))
+	// 审批载荷规整（SD-3）：req.PayloadPreview 是 internal/sod 的脱敏预览，经
+	// PayloadPreviewMaxBytes 按**字节**截断后不保证仍是合法 JSON —— 直接当载荷
+	// 传下去会让 JSONB 写入失败、HandleAsk 静默按未批准返回（「秒拒」）。
+	approved := s.m.interceptor.HandleAsk(ctx, convID, dec, req.ToolName, mergedGateAskPayload(req.PayloadPreview))
 	if !approved {
 		return false, "", nil
 	}
 	return true, "human", nil
+}
+
+// mergedGateAskPayload 把合并闸的脱敏预览变成「交给审批层的一定是合法 JSON」。
+//
+// 为什么需要这一层：internal/sod 交给这里的 PayloadPreview 是
+// RedactPreview(payload, sodpolicy.PayloadPreviewMaxBytes) 的结果 —— 先脱敏、
+// 后按**字节**截断，而截断只保证不切半个 UTF-8 字符（internal/sod/redact.go 的
+// truncateUTF8），**不保证结果仍是合法 JSON**。审批层把这段字节直接写进
+// intercept_pending.tool_input（JSONB），非法 JSON 的 INSERT 硬失败
+// （SQLSTATE 22P02），HandleAsk 随即静默返回 false ⇒ 合并闸把它当「未批准」，
+// 长载荷的每一次 ask 都表现为**瞬时拒绝**，且待审行与审计行同时缺失（不是超时，
+// 不需要等人）。
+//
+// 口径（与方案 §4.1 C1 同义，只是落点放在宿主接线侧，避免扩建 Tier-0 的
+// internal/sod 面积）：
+//   - 预览为空 ⇒ `{}`（没有预览可用，但 JSONB 仍需一个合法值）；
+//   - 预览本身就是合法 JSON ⇒ **原样**传（小载荷零行为变化）；
+//   - 否则 ⇒ 包进信封：只有**脱敏后**的预览文本 + 元信息，**不含原始载荷**
+//     （原始载荷只以摘要登记，见 sodpolicy.PayloadPreviewMaxBytes 的注释；信封
+//     里出现的任何秘密都已经是 «redacted»）。
+//
+// 信封里没有「原始字节数」：宿主侧只拿得到截断后的字符串，拿不到原始长度，
+// 所以用 _preview_len（预览字节数）+ _preview_limit（上限）表达同一件事，并把
+// 「达到上限」如实标成 _truncated（恰好等于上限的完整载荷无法区分，宁可真）。
+func mergedGateAskPayload(preview string) []byte {
+	if preview == "" {
+		return []byte("{}")
+	}
+	if json.Valid([]byte(preview)) {
+		return []byte(preview)
+	}
+	env := struct {
+		Preview      string `json:"_preview"`
+		PreviewLen   int    `json:"_preview_len"`
+		PreviewLimit int    `json:"_preview_limit"`
+		Truncated    bool   `json:"_truncated"`
+		Redacted     bool   `json:"_redacted"`
+		Source       string `json:"_source"`
+		Note         string `json:"_note"`
+	}{
+		Preview:      preview,
+		PreviewLen:   len(preview),
+		PreviewLimit: sodpolicy.PayloadPreviewMaxBytes,
+		Truncated:    len(preview) >= sodpolicy.PayloadPreviewMaxBytes,
+		Redacted:     true,
+		Source:       "merged_gate",
+		Note:         "脱敏预览（原始载荷不入库）；载荷被截断后不是合法 JSON，故以信封承载",
+	}
+	b, err := json.Marshal(env)
+	if err != nil {
+		// json.Marshal 对字符串不会失败；真出了也必须给审批层一个合法 JSON。
+		return []byte("{\"_source\":\"merged_gate\",\"_encode_error\":true}")
+	}
+	return b
 }
 
 // sodCategoryUsed 是 ChainDeps.CategoryUsed 的落点（账本即计数器）。

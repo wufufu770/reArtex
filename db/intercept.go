@@ -1,11 +1,14 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // InterceptRule is one row of intercept_rules.
@@ -142,14 +145,55 @@ func (d *DB) ToggleInterceptRule(id int64, enabled bool) error {
 	return err
 }
 
+// jsonSafeInput 把任意工具入参规整成「一定能写进 JSONB 列」的值。
+//
+// 为什么入库层还要再兜一层：intercept_pending.tool_input 是 JSONB，喂进非法
+// JSON 时整条 INSERT 硬失败（SQLSTATE 22P02），而 HandleAsk 把写库失败当「未
+// 批准」静默返回 false ⇒ 待审行、审计行、审批卡同时消失，调用方看到的是**瞬时
+// 拒绝**。源头规整（合并闸把预览包成 JSON 信封）只覆盖一条通路，任何新调用方
+// （外部通道/脚本/未来的 MCP 桥）再喂一次非 JSON 就又断一次 —— 唯一写库口是最后
+// 一道能覆盖全部调用方的地方。
+//
+// 三档口径（与方案 §4.1 C2 一致）：
+//   - 空 ⇒ `{}`（沿用现状，pending 行仍需一个合法 JSON 值）；
+//   - 合法 JSON ⇒ 原样（零行为变化）；
+//   - 非法 JSON / 非法 UTF-8 ⇒ 只落摘要信封（sha256 + 字节数），**绝不落任何原文
+//     片段**：入库层不知道脱敏规则，落原文等于绕过脱敏（内部规范：原始载荷只以
+//     摘要 + 脱敏预览入库，见 internal/sodpolicy 的 PayloadPreviewMaxBytes）。
+//
+// 非法 UTF-8 也走摘要档：json.Valid 只查语法、不看 UTF-8 合法性，而 PostgreSQL
+// 的 text 协议拒绝非法字节（SQLSTATE 22021）—— 同样是「写不进」的一种。
+func jsonSafeInput(input []byte) json.RawMessage {
+	if len(input) == 0 {
+		return json.RawMessage("{}")
+	}
+	if json.Valid(input) && utf8.Valid(input) {
+		return json.RawMessage(input)
+	}
+	sum := sha256.Sum256(input)
+	out, err := json.Marshal(struct {
+		InvalidJSON bool   `json:"_invalid_json"`
+		SHA256      string `json:"_sha256"`
+		Len         int    `json:"_len"`
+		Note        string `json:"_note"`
+	}{
+		InvalidJSON: true,
+		SHA256:      hex.EncodeToString(sum[:]),
+		Len:         len(input),
+		Note:        "入参不是合法 JSON（可能被截断或含非法字节），仅存摘要；原文不入库",
+	})
+	if err != nil {
+		// 不可能发生（全是字符串/整数）；真出了也必须给 JSONB 一个合法值。
+		return json.RawMessage("{}")
+	}
+	return json.RawMessage(out)
+}
+
 // CreateInterceptPending inserts a pending approval record and returns its ID.
 // convID == 0 → conversation_id stored as NULL (background task).
 // taskID == "" → task_id stored as NULL.
 func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*InterceptAudit) (int64, error) {
-	raw := json.RawMessage(input)
-	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
-	}
+	raw := jsonSafeInput(input)
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -176,10 +220,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 // rule matches for observability — they don't block and need no user action, so unlike
 // CreateInterceptPending (which starts 'pending') this records the outcome directly.
 func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, toolName string, input []byte, status, reason string, audits ...*InterceptAudit) (int64, error) {
-	raw := json.RawMessage(input)
-	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
-	}
+	raw := jsonSafeInput(input)
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
