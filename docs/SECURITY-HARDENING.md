@@ -357,4 +357,39 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 
 **未推送：** 本卡只留本地提交，未推送、未触碰任何远端。
 
+---
+
+## 2026-12-13｜跨文档安全口径校正登记（DOC-01，0.18.20）
+
+**范围：** 纯文档卡。主体为 `docs/SoD链覆盖边界.md` 的逐条代码实核与校正；另在 `docs/安全不变量清单.md` §4 追加一条已确认新卡（`AUTO-55`）；本节为本卡的 append 登记。
+
+**复核范围（哪几份文档、哪些断言）：**
+
+- `docs/SoD链覆盖边界.md` 全文 177 行逐条与代码对核，覆盖：四段式链结构与 hook 落点；五道检查的短路顺序与原因码全集；fail-closed 七码；anomaly 非拒绝；`sod_decisions` 留痕与哈希链；「已覆盖」表 9 行；「未覆盖」表 8 行；「明确不在范围内」表 6 行；口径速查表（原因码 / 放行工具清单 / 阈值 / DB 表 / 相关代码位置）；一句话总结。
+- 断言核验方式：文件存在性（`glob`）、符号与行号（`grep -n` / 定点读源码）、集合计数（`NotGatedTools` 实数用脚本数出）、阈值常量逐个读值。
+- 未复核：`docs/` 下其余文档（`SECURITY-HARDENING.md` 既有正文、`RSI修改标准.md`、`实施基线-v0.18.18.md` 等）——卡面限定只改本卡允许的 7 个文件。
+
+**实际改动处数：** `docs/SoD链覆盖边界.md` 共 **16 处**校正，分三类——
+
+1. **方向性错误 3 处**（与代码方向相反）：
+   - 「未覆盖」表称 chat 未装链、planner / mainagent 连 hook 都没装 → 四路自 SEC-01（0.15.95）起全部挂 guard hook 且全部套 SoD 链（`server/engine.go:2763` / `:1653` / `:1670`；`server/task_llm.go:741`；`server/server.go:747` / `:1057`；`agent/chat.go:314-317`）。
+   - 「非任务上下文」行称链不能在 chat 上开启（否则全拒） → 链已在 chat 上开启，实际落法是「放行清单只读直通 + 其余 gated 工具按 `scope_check_unavailable` 拒绝并留账本」（`internal/sod/chain.go:500` + `:1285`）。
+   - 「已覆盖」表把 `record_fact` 列为进链 → `record_fact` / `record_progress` 已在 `internal/sodpolicy/policy.go:194-216` 的 `NotGatedTools` 里，**不进链**。
+2. **事实校正 11 处**：文件头「依据计划 `.omo/plans/…`」路径在本仓不存在；hook 落点行号（`server/engine.go:2763`，链在 budget/loopguard/idlestop/guard 四层之外）；`websearch.go:77` → `:123`；MCP stdio spawn 描述（A-07B fd-exec 后已无 `exec.Command`，`stdio.go:41` / `:65`）；MCP stdio 降权行号（`stdio.go:47-50`）；原因码全集补 `credential_circuit_open`（`policy.go:50`）；放行工具清单 10 项 → 实数 25 项（`policy.go:194-216`，表体与前言各改一处）；规整器超时 20 秒 → **120 秒**（`policy.go:105`）；规整器 token 上限 2048 → **4096**（`policy.go:115`）；DB 表清单补 `sod_manual_overrides`（`db/schema_sod.sql:96-121`，「只有观测状态」的例外）；相关代码位置表补 4 行（`mergedgate.go` / `server/sod_context_reader.go` / `GatedTool`）。
+3. **补登未记载的链内机制 3 条**（新增「链内旁路机制」一节，计 1 处改动）：人工复核改判放行（`internal/sod/chain.go:539`，跳过规整与裁决）；降级档（`ARTEX_SOD_DEGRADE_ENABLED` 启动期开关，默认关，Tier2 写类确定性放行、闸门五道检查照跑）；合并闸（`sod.merged_gate`，默认 off）。
+4. **结构性补全 1 处**：一句话总结里「未接线的 agent 路径」已过期，按四路全挂链的事实改写，并指向「链内旁路机制」一节。
+
+> 合计：3 + 11 + 1 + 1 = **16 处**，与「共 16 处」一致。
+
+**未改动处及原因：**
+
+- 「明确不在范围内」表 6 行、「已覆盖」表其余 8 行、fail-closed 七码与 anomaly 语义、五道检查短路顺序、凭证四条保证、链不重入链、范围变更必失效——**逐条与代码一致，未改**（不为了改而改）。
+- `internal/sod/scope.go:12-14` 与 `agent/sod_scope.go:12-14` 的文件头注释仍写「SoD 链只挂在 worker 的 hook 上」，与宿主接线不符——两者在 Tier-0 冻结面内，本卡不改，已在文档里登记为注释校正建议。
+- `docs/安全不变量清单.md` 的 I1–I12 状态表与 §0–§3 **未改**（卡面禁止）；§4 已有的 15 条**未改**，仅追加第 16 条 + `AUTO-55` 条目。
+- 全部 `.go` / `.sql` / `.ts` / `.tsx` / `scripts/` / `.github/` 文件**未改**；`.gitignore` 未改；未新增仓库文件。
+
+**Tier-0 声明：** 本卡**未触碰任何 Tier-0 文件**（`scripts/rsi_guard.py` 清单内的整目录与 29 个 `TIER_0_EXACT` 单文件、`guard/`、`netguard/`、`pathguard/`、`internal/sod/`、`internal/evolutionguard/` 等均未修改），**不触发 A-16 例外流程**；本节不新增例外登记行。
+
+**未推送：** 本卡只留本地提交，未推送、未触碰任何远端。
+
 
