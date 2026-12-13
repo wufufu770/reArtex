@@ -30,6 +30,15 @@ package db
 //     → queued，**不执行任何工具**；HTTP 重试幂等（已 queued/executing 的单不重复
 //     入队、不产生第二次执行机会）。执行腿属 AUTO-57。
 //
+// AUTO-57（0.18.28）收口执行腿的状态与核销前置：
+//   - ClaimDeleteApprovalForExecution：执行器认领的唯一入口（queued 且未过期 →
+//     executing，单条原子条件更新；通用转移入口不提供该边，避免绕过未过期条件）；
+//   - ConsumeDeleteApproval 的前置状态由 approved 改为 **executing**：未经执行器
+//     认领的单（pending / approved / queued）一律不可核销，其余条件不放宽；
+//   - 滞留处置：queued 到期 → expired（新增专用边 queued → expired，与凭证销毁同
+//     语句）；executing 到期 → failed（到期前不自动处置）；
+//   - executing → failed 的凭证销毁原因改用新增的 failed 枚举值。
+//
 // 卡面差异登记：ConsumeDeleteApproval 增加 taskID 参数（卡面签名草图只有
 // (ctx,id,digest)），原因是卡面同段明文要求「跨 task 使用一律失败」——不验
 // task 就兑现不了该条款，按条款优先于签名草图处理。AUTO-47 再把入参收敛成
@@ -138,18 +147,24 @@ const (
 //
 //	pending   → approved | denied | expired
 //	approved  → queued
-//	queued    → executing
+//	queued    → executing | expired
 //	executing → consumed | failed
 //
 // denied / expired / consumed / failed 是**终态**（表里没有出边）。failed **不自动
 // 重试**（重复执行风险）——需要再次执行时重新发起审批（一次一议）。
 //
 // 「批准 ≠ 执行」：批准只把单翻到 approved 并入队到 queued；queued → executing →
-// consumed/failed 的执行腿由 AUTO-57 的宿主回放执行器承担，本卡不实现。
+// consumed/failed 的执行腿由 AUTO-57 的宿主回放执行器承担。
+//
+// AUTO-57 补的一条边 queued → expired：已入队却到期仍无人认领的单不能永远停在
+// queued（凭证还在、仍可被认领）⇒ 到期即翻 expired，并与凭证销毁同语句。
+// executing 滞留（执行器崩溃）**到期前不自动处置**——没有 claimed_at 列，区分不了
+// 「刚认领」与「已崩溃」；而 status 停在 executing ⟹ 闸门从未核销 ⟹ 工具确定未被
+// 调用，到期后翻 failed 即可。两条都是专用路径（见 deleteApprovalDedicatedTransitions）。
 var deleteApprovalTransitions = map[DeleteApprovalStatus][]DeleteApprovalStatus{
 	DeleteApprovalPending:   {DeleteApprovalApproved, DeleteApprovalDenied, DeleteApprovalExpired},
 	DeleteApprovalApproved:  {DeleteApprovalQueued},
-	DeleteApprovalQueued:    {DeleteApprovalExecuting},
+	DeleteApprovalQueued:    {DeleteApprovalExecuting, DeleteApprovalExpired},
 	DeleteApprovalExecuting: {DeleteApprovalConsumed, DeleteApprovalFailed},
 	DeleteApprovalDenied:    nil,
 	DeleteApprovalExpired:   nil,
@@ -165,8 +180,11 @@ var deleteApprovalDedicatedTransitions = map[[2]DeleteApprovalStatus]string{
 	{DeleteApprovalPending, DeleteApprovalApproved}: "ApproveDelete / ApproveAndEnqueueDelete（带 expires_at > now() 的原子条件更新）",
 	{DeleteApprovalPending, DeleteApprovalDenied}:   "DenyDelete（与凭证销毁同语句）",
 	{DeleteApprovalPending, DeleteApprovalExpired}:  "ExpireDeleteApprovalIfDue / ExpireDeleteApprovals（与凭证销毁同语句）",
+	{DeleteApprovalQueued, DeleteApprovalExecuting}: "ClaimDeleteApprovalForExecution（带 expires_at > now() 的原子条件更新；" +
+		"通用入口不提供，避免绕过未过期条件）",
+	{DeleteApprovalQueued, DeleteApprovalExpired}: "ExpireQueuedDeleteApprovals（到期 queued 翻 expired，与凭证销毁同语句）",
 	{DeleteApprovalExecuting, DeleteApprovalConsumed}: "ConsumeDeleteApproval（单条原子条件更新：全绑定 + scope_version + 未过期；" +
-		"前置状态目前仍是 approved，AUTO-57 落地执行器时改为 executing）",
+		"AUTO-57 起前置状态是 executing——未经执行器认领的单不可核销）",
 }
 
 // ValidDeleteApprovalTransition 报告 from → to 是否在合法转移表内（未知状态值一律
@@ -475,11 +493,12 @@ func (d *DB) deleteApprovalState(ctx context.Context, id string) (status string,
 
 // TransitionDeleteApproval 按状态机转移表把一条审批从 from 原子翻到 to（AUTO-49）。
 //
-// **只提供没有专用加固实现的转移**：approved → queued、queued → executing、
-// executing → failed。其余转移（pending → approved/denied/expired、
+// **只提供没有专用加固实现的转移**：approved → queued、executing → failed。其余
+// 转移（pending → approved/denied/expired、queued → executing、queued → expired、
 // executing → consumed）由表里写明的专用函数承担（见
 // deleteApprovalDedicatedTransitions），通用入口刻意不提供——另起一条通用语句
-// 等于给状态机开一条绕过 expires_at 原子校验、全绑定 + scope_version 核销的旁路。
+// 等于给状态机开一条绕过 expires_at 原子校验、绕过认领条件、全绑定 +
+// scope_version 核销的旁路。
 //
 // 语义：
 //   - 非法转移（不在转移表内 / 含未知状态值）⇒ ErrDeleteApprovalIllegalTransition，
@@ -489,8 +508,7 @@ func (d *DB) deleteApprovalState(ctx context.Context, id string) (status string,
 //   - 转移是**带 status 前置条件的原子更新**（WHERE id=$1 AND status=$2），不做
 //     「先查再改」；
 //   - executing → failed 是终态且不重试 ⇒ 与翻面**同一条语句**销毁回放凭证
-//     （CTE；销毁原因沿用既有封闭枚举的 manual——新增 failed 枚举值需改
-//     db/delete_approval_credentials.go，不在本卡文件范围，登记给 AUTO-57）。
+//     （CTE；销毁原因用 AUTO-57 补进封闭枚举的 failed，杜绝二次使用）。
 func (d *DB) TransitionDeleteApproval(ctx context.Context, id string, from, to DeleteApprovalStatus) (*DeleteApproval, error) {
 	if d == nil || d.DB == nil {
 		return nil, errors.New("数据库未装配")
@@ -526,7 +544,7 @@ func (d *DB) transitionDeleteApprovalQ(ctx context.Context, q deleteApprovalQuer
 		if err := d.EnsureDeleteApprovalCredentialsSchema(); err != nil {
 			return nil, err
 		}
-		destroyCTE, err := destroyCredentialsForFlipped(DeleteApprovalCredentialDestroyedManual)
+		destroyCTE, err := destroyCredentialsForFlipped(DeleteApprovalCredentialDestroyedFailed)
 		if err != nil {
 			return nil, err
 		}
@@ -703,6 +721,55 @@ func (d *DB) DenyDelete(ctx context.Context, id, humanActor, reason string) erro
 	return nil
 }
 
+// ClaimDeleteApprovalForExecution 是**执行器认领**的唯一入口（AUTO-57）：
+// 把一条已入队且未过期的单原子翻到 executing，返回认领到的行。
+//
+//   - 单条带条件的原子更新：`WHERE id=$1 AND status='queued' AND expires_at > now()`，
+//     不做「先查再改」；并发/重复触发只有一方命中（另一方 0 行）⇒ 幂等且不产生
+//     第二次执行机会；
+//   - queued 之外的状态（pending / approved / executing / 终态）一律不可认领；
+//     过期不可认领（0 行时按「已过期」与「状态不符/不存在」给不同理由，都包住
+//     ErrDeleteApprovalInvalid，调用方映射不变）；
+//   - **认领不销毁凭证**：回放凭证正是执行器认领后要读的那一份；
+//   - 本函数不做任何工具调用，也不核销——核销只发生在闸门回放路径里
+//     （ConsumeDeleteApproval），执行器不得自行改状态绕过闸门。
+//
+// 认领后 status 停在 executing ⟹ 闸门从未核销 ⟹ 工具确定未被调用（这是 AUTO-57
+// 滞留口径的判据：没有 claimed_at 列，到期前不自动处置）。
+func (d *DB) ClaimDeleteApprovalForExecution(ctx context.Context, id string) (*DeleteApproval, error) {
+	if d == nil || d.DB == nil {
+		return nil, errors.New("数据库未装配")
+	}
+	if err := d.ensureDeleteApprovalsSchema(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(id) == "" {
+		return nil, fmt.Errorf("%w: 审批 id 为空", ErrDeleteApprovalInvalid)
+	}
+	row, err := scanDeleteApproval(d.QueryRowContext(ctx,
+		`UPDATE delete_approvals SET status='executing'
+		  WHERE id=$1 AND status='queued' AND expires_at > now()
+		  RETURNING `+deleteApprovalColumns, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		status, due, found, qerr := d.deleteApprovalState(ctx, id)
+		if qerr != nil {
+			return nil, fmt.Errorf("读删除审批状态: %w", qerr)
+		}
+		if !found {
+			return nil, fmt.Errorf("%w: 审批不存在", ErrDeleteApprovalInvalid)
+		}
+		if due {
+			return nil, fmt.Errorf("%w: 审批已过期，不能认领", ErrDeleteApprovalExpired)
+		}
+		return nil, fmt.Errorf("%w: 当前状态 %s 不可认领（只有 queued 且未过期的单可被认领）",
+			ErrDeleteApprovalInvalid, status)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("认领删除审批: %w", err)
+	}
+	return row, nil
+}
+
 // DeleteApprovalBinding 是核销时必须与台账**逐项精确匹配**的全绑定（AUTO-47）。
 // 任何一项不符 ⇒ 条件更新 0 行 ⇒ 凭证无效（fail-closed）：
 //   - TaskID / ToolName / Digest：跨任务、换工具、改参数一律失配；
@@ -717,7 +784,7 @@ type DeleteApprovalBinding struct {
 }
 
 // ConsumeDeleteApproval 宿主回放时一次性核销：**单条带条件的原子更新**（不做
-// 「先查再改」）——条件同时钉住 id / status='approved' / task_id / tool_name /
+// 「先查再改」）——条件同时钉住 id / status='executing' / task_id / tool_name /
 // session_id / target_refs / action_digest / 未过期，命中才翻 consumed；0 行一律
 // 按「凭证无效」返回包装的 ErrDeleteApprovalInvalid（不区分是哪一项不符，避免把
 // 绑定面泄露给 agent）。基础设施错误原样透传。
@@ -728,7 +795,13 @@ type DeleteApprovalBinding struct {
 // 要求重新审批；范围在「预读」与「核销」之间变更也不会被漏判（TOCTOU）。
 // 任一侧读不到版本（任务行不存在 / 该列缺失）⇒ 条件不成立或语句报错 ⇒ 拒绝。
 //
-// 一次性与并发：条件更新在库里对同一行加行锁，且 status='approved' 是前置条件，
+// AUTO-57：核销前置状态由 approved 改为 **executing**——只有被宿主回放执行器认领
+// （ClaimDeleteApprovalForExecution）过的单才可核销；approved / queued / pending
+// 一律不可核销（生产批准路径已原子推到 queued，若前置仍是 approved 则生产上不存在
+// 可核销的行，回放闭环不可达）。其余条件（全绑定、scope_version 子查询、未过期、
+// 一次性、并发单赢家）**一律不放宽**。
+//
+// 一次性与并发：条件更新在库里对同一行加行锁，且 status='executing' 是前置条件，
 // 并发核销只有一方命中（另一方 0 行），已 consumed 的行不再满足条件。过期判定用
 // 库内 now()，与批准/翻面语句同一时钟（AUTO-46 口径不回归）。
 func (d *DB) ConsumeDeleteApproval(ctx context.Context, id string, bind DeleteApprovalBinding) (*DeleteApproval, error) {
@@ -752,7 +825,7 @@ func (d *DB) ConsumeDeleteApproval(ctx context.Context, id string, bind DeleteAp
 		`WITH flipped AS (
 		    UPDATE delete_approvals
 		      SET status='consumed', consumed_at=now()
-		    WHERE id=$1 AND status='approved' AND task_id=$2 AND tool_name=$3
+		    WHERE id=$1 AND status='executing' AND task_id=$2 AND tool_name=$3
 		      AND session_id=$4 AND target_refs=$5::jsonb AND action_digest=$6
 		      AND expires_at > now()
 		      AND `+consumeScopeVersionPredicate+`
@@ -892,6 +965,87 @@ func (d *DB) ExpireDeleteApprovalIfDue(ctx context.Context, id string) (bool, er
 		return false, fmt.Errorf("翻面过期审批: %w", err)
 	}
 	return n > 0, nil
+}
+
+// flipStrandedDeleteApprovals 是 AUTO-57 滞留处置的共用执行面：把 from 状态里
+// **已到期**的单原子翻到 to，并**同一条语句**销毁凭证（reason 来自封闭枚举）。
+//
+// 口径：
+//   - 只碰 status=from 且 expires_at <= now 的行；未到期的**一律不碰**
+//     （executing 到期前不自动处置：没有 claimed_at 列，区分不了刚认领与已崩溃；
+//     而停在 executing ⟹ 闸门从未核销 ⟹ 工具确定未被调用）；
+//   - limit 是单轮水位（<=0 不限批），子查询按 expires_at 升序 + FOR UPDATE SKIP
+//     LOCKED（不阻塞正在认领/核销的事务），外层再复判一次 status/expires_at；
+//   - 返回**本次翻面**的行 ⇒ 调用方据此做到「只有翻面成功的那一次才通知」，
+//     重复执行幂等。
+func (d *DB) flipStrandedDeleteApprovals(ctx context.Context, now time.Time, limit int,
+	from, to DeleteApprovalStatus, reason DeleteApprovalCredentialDestroyReason) ([]*DeleteApproval, error) {
+	if d == nil || d.DB == nil {
+		return nil, errors.New("数据库未装配")
+	}
+	if err := d.ensureDeleteApprovalsSchema(); err != nil {
+		return nil, err
+	}
+	if !ValidDeleteApprovalTransition(string(from), string(to)) {
+		return nil, fmt.Errorf("%w: %s → %s 不在状态机转移表内", ErrDeleteApprovalIllegalTransition, from, to)
+	}
+	destroyCTE, err := destroyCredentialsForFlipped(reason)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.EnsureDeleteApprovalCredentialsSchema(); err != nil {
+		return nil, err
+	}
+	q := `UPDATE delete_approvals SET status=$3
+	  WHERE id IN (SELECT id FROM delete_approvals
+	                WHERE status=$2 AND expires_at <= $1`
+	args := []any{now, string(from), string(to)}
+	if limit > 0 {
+		q += ` ORDER BY expires_at LIMIT $4 FOR UPDATE SKIP LOCKED`
+		args = append(args, limit)
+	} else {
+		q += ` FOR UPDATE`
+	}
+	q += `)
+	    AND status=$2 AND expires_at <= $1
+	  RETURNING ` + deleteApprovalColumns
+	full := `WITH flipped AS (` + q + `), ` + destroyCTE + `
+	 SELECT ` + deleteApprovalColumns + ` FROM flipped`
+	rows, err := d.QueryContext(ctx, full, args...)
+	if err != nil {
+		return nil, fmt.Errorf("处置滞留删除审批（%s → %s）: %w", from, to, err)
+	}
+	defer rows.Close()
+	var out []*DeleteApproval
+	for rows.Next() {
+		row, serr := scanDeleteApproval(rows)
+		if serr != nil {
+			return nil, fmt.Errorf("扫描滞留处置结果: %w", serr)
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// ExpireQueuedDeleteApprovals 把**已到期仍无人认领**的 queued 单原子翻 expired，
+// 并与凭证销毁同语句（AUTO-57 补的 queued → expired 专用边）。
+//
+// 已入队却到期无人认领的单不能永远停在 queued：凭证还在、仍可被认领。翻面后
+// 凭证销毁（原因 expired），调用方对**本次翻面**的行发 DELETE_EXPIRED 通知。
+func (d *DB) ExpireQueuedDeleteApprovals(ctx context.Context, now time.Time, limit int) ([]*DeleteApproval, error) {
+	return d.flipStrandedDeleteApprovals(ctx, now, limit,
+		DeleteApprovalQueued, DeleteApprovalExpired, DeleteApprovalCredentialDestroyedExpired)
+}
+
+// FailStrandedExecutingDeleteApprovals 把**已到期仍停在 executing** 的单原子翻
+// failed，并与凭证销毁同语句（AUTO-57 滞留口径）。
+//
+// executing 滞留 = 执行器认领后崩溃或未跑完。到期前**不处置**（无 claimed_at 列）；
+// 到期后翻 failed（终态不重试）+ 凭证销毁（原因 failed）。停在 executing ⟹ 闸门
+// 从未核销 ⟹ 工具确定未被调用，因此到期翻 failed 不会掩盖一次已发生的执行。
+func (d *DB) FailStrandedExecutingDeleteApprovals(ctx context.Context, now time.Time, limit int) ([]*DeleteApproval, error) {
+	return d.flipStrandedDeleteApprovals(ctx, now, limit,
+		DeleteApprovalExecuting, DeleteApprovalFailed, DeleteApprovalCredentialDestroyedFailed)
 }
 
 // ListDeleteApprovals 按状态列出审批台账（空串=全部；非法状态报错）。

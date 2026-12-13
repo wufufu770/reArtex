@@ -60,13 +60,19 @@ const (
 	DeleteApprovalCredentialDestroyedDenied   DeleteApprovalCredentialDestroyReason = "denied"
 	DeleteApprovalCredentialDestroyedExpired  DeleteApprovalCredentialDestroyReason = "expired"
 	DeleteApprovalCredentialDestroyedManual   DeleteApprovalCredentialDestroyReason = "manual"
+	// DeleteApprovalCredentialDestroyedFailed 是 AUTO-57 补的枚举值：执行腿失败
+	// （凭证不可用 / 闸门或许可拒绝 / 落账未核销 / executing 滞留到期）翻 failed 时
+	// 与状态翻面同语句销毁凭证，杜绝二次使用。列上没有 CHECK 约束（见
+	// db/schema_delete_approval_credentials.sql），无需迁移。
+	DeleteApprovalCredentialDestroyedFailed DeleteApprovalCredentialDestroyReason = "failed"
 )
 
 // validDeleteApprovalCredentialDestroyReason 报告 r 是否封闭枚举之一（空串不合法）。
 func validDeleteApprovalCredentialDestroyReason(r DeleteApprovalCredentialDestroyReason) bool {
 	switch r {
 	case DeleteApprovalCredentialDestroyedConsumed, DeleteApprovalCredentialDestroyedDenied,
-		DeleteApprovalCredentialDestroyedExpired, DeleteApprovalCredentialDestroyedManual:
+		DeleteApprovalCredentialDestroyedExpired, DeleteApprovalCredentialDestroyedManual,
+		DeleteApprovalCredentialDestroyedFailed:
 		return true
 	}
 	return false

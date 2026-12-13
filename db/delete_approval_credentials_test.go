@@ -140,6 +140,14 @@ func TestDeleteApprovalCredentialDestroyedOnTerminalStates(t *testing.T) {
 	if err := d.ApproveDelete(ctx, rowC.ID, "operator-1"); err != nil {
 		t.Fatalf("批准: %v", err)
 	}
+	// AUTO-57：核销前置状态是 executing —— 批准与核销之间补「入队 + 认领」建态前置
+	// （本卡裁决允许的改动；AUTO-56 的断言与语义不变）。
+	if _, enq, err := d.ApproveAndEnqueueDelete(ctx, rowC.ID, "operator-1"); err != nil || !enq {
+		t.Fatalf("入队: enqueued=%v err=%v", enq, err)
+	}
+	if _, err := d.ClaimDeleteApprovalForExecution(ctx, rowC.ID); err != nil {
+		t.Fatalf("认领: %v", err)
+	}
 	if _, err := d.ConsumeDeleteApproval(ctx, rowC.ID, bindOf(rowC, taskID)); err != nil {
 		t.Fatalf("核销: %v", err)
 	}
@@ -393,6 +401,14 @@ func TestDeleteApprovalCredentialSurvivesFailedConsume(t *testing.T) {
 	}
 	if err := d.ApproveDelete(ctx, row.ID, "operator-1"); err != nil {
 		t.Fatalf("批准: %v", err)
+	}
+	// AUTO-57：核销前置状态是 executing —— 批准与核销之间补「入队 + 认领」建态前置
+	// （本卡裁决允许的改动；AUTO-56 的断言与语义不变）。
+	if _, enq, err := d.ApproveAndEnqueueDelete(ctx, row.ID, "operator-1"); err != nil || !enq {
+		t.Fatalf("入队: enqueued=%v err=%v", enq, err)
+	}
+	if _, err := d.ClaimDeleteApprovalForExecution(ctx, row.ID); err != nil {
+		t.Fatalf("认领: %v", err)
 	}
 	bad := bindOf(row, taskID)
 	bad.Digest = "wrong-digest"

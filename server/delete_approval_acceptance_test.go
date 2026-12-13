@@ -41,8 +41,20 @@ func delApprovalBind(row *db.DeleteApproval, taskID int64, digest string) db.Del
 	}
 }
 
+// delApprovalEnqueueAndClaim 把一条已批准的单推进到 executing（AUTO-57：核销前置
+// 状态是 executing，未经执行器认领的单不可核销）。
+func delApprovalEnqueueAndClaim(t *testing.T, pg *db.DB, id, actor string) {
+	t.Helper()
+	if _, enq, err := pg.ApproveAndEnqueueDelete(context.Background(), id, actor); err != nil || !enq {
+		t.Fatalf("入队 %s: enqueued=%v err=%v", id, enq, err)
+	}
+	if _, err := pg.ClaimDeleteApprovalForExecution(context.Background(), id); err != nil {
+		t.Fatalf("认领 %s: %v", id, err)
+	}
+}
+
 // TestAcceptanceTamperFaces 钉 7.7-②：篡改面全失败——审批只对「这一条 digest
-// + 这一个 task + approved 且未过期 + 首次核销」生效。
+// + 这一个 task + 已被执行器认领且未过期 + 首次核销」生效。
 func TestAcceptanceTamperFaces(t *testing.T) {
 	pg, _, _ := delApprovalServer(t)
 	ctx := context.Background()
@@ -72,6 +84,7 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 	if err := pg.ApproveDelete(ctx, row.ID, "operator-acc"); err != nil {
 		t.Fatalf("批准: %v", err)
 	}
+	delApprovalEnqueueAndClaim(t, pg, row.ID, "operator-acc")
 	_, err = pg.ConsumeDeleteApproval(ctx, row.ID, delApprovalBind(row, taskID, "digest-acc-tampeR"))
 	invalid("digest 单字符篡改", err)
 	// ③ 跨 task 不得执行。
@@ -112,6 +125,7 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 	if err := pg.ApproveDelete(ctx, row3.ID, "operator-acc"); err != nil {
 		t.Fatalf("批准: %v", err)
 	}
+	delApprovalEnqueueAndClaim(t, pg, row3.ID, "operator-acc")
 	if _, err := pg.Exec(`UPDATE delete_approvals SET expires_at = now() - interval '1 second' WHERE id=$1`, row3.ID); err != nil {
 		t.Fatalf("拨过期: %v", err)
 	}
