@@ -174,8 +174,8 @@ func TestDeleteApprovalApproveExpiredRejectedAndNotified(t *testing.T) {
 	if code, body = delApprovalDo(t, h, tok, "POST", "/api/delete-approvals/"+live.ID+"/approve", nil); code != 200 {
 		t.Fatalf("未过期单批准应 200: %d %v", code, body)
 	}
-	if got, err = pg.DeleteApprovalByID(ctx, live.ID); err != nil || got.Status != string(db.DeleteApprovalApproved) {
-		t.Fatalf("未过期单应翻 approved: %v %+v", err, got)
+	if got, err = pg.DeleteApprovalByID(ctx, live.ID); err != nil || got.Status != string(db.DeleteApprovalQueued) {
+		t.Fatalf("未过期单应批准并入队为 queued（AUTO-49：批准 ≠ 执行）: %v %+v", err, got)
 	}
 }
 

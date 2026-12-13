@@ -53,7 +53,7 @@ func (s *Server) deleteApprovalsListHandler(w http.ResponseWriter, r *http.Reque
 		status = ""
 	}
 	if status != "" && !db.ValidDeleteApprovalStatus(status) {
-		writeErr(w, 400, "status 只接受 pending|approved|denied|expired|consumed|all")
+		writeErr(w, 400, "status 只接受 pending|approved|denied|expired|consumed|queued|executing|failed|all")
 		return
 	}
 	rows, err := pg.ListDeleteApprovals(r.Context(), status)
@@ -67,7 +67,16 @@ func (s *Server) deleteApprovalsListHandler(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, 200, map[string]any{"approvals": rows})
 }
 
-// deleteApprovalApproveHandler 人工批准一条 pending 审批。
+// deleteApprovalApproveHandler 人工批准一条 pending 审批（AUTO-49 起：**批准 ≠ 执行**）。
+//
+// 本 handler 只做三件事——①登记批准并入队（db.ApproveAndEnqueueDelete：同一事务里
+// pending → approved → queued）；②落可审计事件；③通知 Agent/UI「已批准、待执行」。
+// **这里没有任何工具调用路径**：不读回放凭证、不调 BeginActionGateReplay、不发起
+// 任何 server 侧工具调用。执行腿（queued → executing → consumed/failed）由 AUTO-57
+// 的宿主回放执行器承担。
+//
+// HTTP 重试幂等：对已 queued/executing 的单重复批准返回 200 + enqueued=false，不重复
+// 入队、不产生第二次执行机会；denied / consumed / failed / 不存在 → 409（状态已变）。
 func (s *Server) deleteApprovalApproveHandler(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -78,28 +87,67 @@ func (s *Server) deleteApprovalApproveHandler(w http.ResponseWriter, r *http.Req
 		writeErr(w, 400, "审批 id 缺失")
 		return
 	}
-	if err := pg.ApproveDelete(r.Context(), id, "operator"); err != nil {
+	row, enqueued, err := pg.ApproveAndEnqueueDelete(r.Context(), id, "operator")
+	if err != nil {
 		// AUTO-46：过期单批准不成立——原子翻面（幂等）并通知；只有本次翻面
 		// 成功才播报，与后台扫描器并发时同一条单只通知一次。
 		if errors.Is(err, db.ErrDeleteApprovalExpired) {
 			s.expireAndNotifyDeleteApproval(pg, id, "approve")
-			writeErr(w, 409, err.Error())
+			writeErr(w, 409, "审批已过期，不能批准")
 			return
 		}
-		writeErr(w, deleteApprovalErrStatus(err), err.Error())
+		// 业务性拒绝：详情只进服务端日志（不把台账内部状态/转移面回给调用方）。
+		if errors.Is(err, db.ErrDeleteApprovalInvalid) {
+			log.Printf("[delete-approval] 批准被拒（#%s，不存在/状态已变/非法转移）: %v", id, err)
+			writeErr(w, 409, "审批不可批准（不存在或状态已变）")
+			return
+		}
+		log.Printf("[delete-approval] 批准失败（#%s）: %v", id, err)
+		writeErr(w, 500, "批准失败")
 		return
 	}
-	b, _ := json.Marshal(map[string]any{"approval_id": id, "status": "approved"})
-	// 审计失败只记日志（链是增值层不回滚业务写）。
-	if _, err := pg.AppendAuditEvent(db.AuditEvent{
-		Actor:    "operator",
-		ToolName: "delete_approval",
-		Action:   "delete_approval.approved",
-		Payload:  b,
-	}); err != nil {
-		log.Printf("[delete-approval] 审计写失败（不回滚裁决）: %v", err)
+	status := string(db.DeleteApprovalQueued)
+	if row != nil && row.Status != "" {
+		status = row.Status
 	}
-	writeJSON(w, 200, map[string]any{"approval_id": id, "status": "approved"})
+	// 审计链（增值层，失败只记日志不回滚业务写）：批准与入队各留一条；幂等重试
+	// 只留一条 no-op 事件，不重复写 approved/queued。
+	actions := []string{"delete_approval.approve_noop"}
+	if enqueued {
+		actions = []string{"delete_approval.approved", "delete_approval.queued"}
+	}
+	for _, action := range actions {
+		b, _ := json.Marshal(map[string]any{"approval_id": id, "status": status, "enqueued": enqueued})
+		if _, aerr := pg.AppendAuditEvent(db.AuditEvent{
+			Actor:    "operator",
+			ToolName: "delete_approval",
+			Action:   action,
+			Payload:  b,
+		}); aerr != nil {
+			log.Printf("[delete-approval] 审计写失败（不回滚裁决，action=%s）: %v", action, aerr)
+		}
+	}
+	// 只通知「已批准、待执行」——**不恢复、不唤醒原任务**（任务恢复超出 M1）。
+	if enqueued && row != nil {
+		s.notifyDeleteApproved(row)
+	}
+	writeJSON(w, 200, map[string]any{"approval_id": id, "status": status, "enqueued": enqueued})
+}
+
+// notifyDeleteApproved 把「已批准、待执行」播报到审批所属任务的会话镜像（Agent 面）
+// 与活动流（UI 面）。best-effort：任务不在册/播报失败只记日志，不影响裁决落账。
+// 措辞刻意写明「尚未执行」——批准不等于放行，执行结果的通知属 AUTO-57。
+func (s *Server) notifyDeleteApproved(row *db.DeleteApproval) {
+	if s == nil || s.m == nil || row == nil {
+		return
+	}
+	t, ok := s.m.Task(strconv.FormatInt(row.TaskID, 10))
+	if !ok || t == nil {
+		return // 任务不在册（已删除）：会话镜像无从播报，审计链已留痕
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: fmt.Sprintf("DELETE_APPROVED：删除审批 #%s（%s → %s）已批准并入队，**尚未执行**——执行由宿主回放执行器按一次性凭证完成，批准本身不构成放行。请继续其他非删除工作。",
+			row.ID, row.ToolName, deleteApprovalTargets(row))})
 }
 
 // deleteApprovalDenyHandler 人工驳回一条 pending 审批（理由必填，留痕纪律）。

@@ -973,3 +973,511 @@ func TestDeleteApprovalScopeVersionSchemaIdempotent(t *testing.T) {
 		t.Fatalf("scope_version 应为 NOT NULL BIGINT: nullable=%s type=%s", nullable, dtype)
 	}
 }
+
+// ---------- AUTO-49：八值状态机 + 批准并入队（批准 ≠ 执行） ----------
+
+// allDeleteApprovalStatuses 是状态机八值（测试枚举面）。
+var allDeleteApprovalStatuses = []DeleteApprovalStatus{
+	DeleteApprovalPending, DeleteApprovalApproved, DeleteApprovalDenied, DeleteApprovalExpired,
+	DeleteApprovalConsumed, DeleteApprovalQueued, DeleteApprovalExecuting, DeleteApprovalFailed,
+}
+
+// TestDeleteApprovalTransitionTable 钉转移表本身（纯函数，不触库）：
+// 合法转移恰为 7 条，其余 57 条组合一律非法；含未知状态值一律非法。
+func TestDeleteApprovalTransitionTable(t *testing.T) {
+	legal := map[[2]DeleteApprovalStatus]bool{
+		{DeleteApprovalPending, DeleteApprovalApproved}:   true,
+		{DeleteApprovalPending, DeleteApprovalDenied}:     true,
+		{DeleteApprovalPending, DeleteApprovalExpired}:    true,
+		{DeleteApprovalApproved, DeleteApprovalQueued}:    true,
+		{DeleteApprovalQueued, DeleteApprovalExecuting}:   true,
+		{DeleteApprovalExecuting, DeleteApprovalConsumed}: true,
+		{DeleteApprovalExecuting, DeleteApprovalFailed}:   true,
+	}
+	if len(legal) != 7 {
+		t.Fatalf("合法转移应为 7 条: %d", len(legal))
+	}
+	legalN := 0
+	for _, from := range allDeleteApprovalStatuses {
+		for _, to := range allDeleteApprovalStatuses {
+			got := ValidDeleteApprovalTransition(string(from), string(to))
+			want := legal[[2]DeleteApprovalStatus{from, to}]
+			if got != want {
+				t.Fatalf("转移 %s → %s 判定错误: got=%v want=%v", from, to, got, want)
+			}
+			if got {
+				legalN++
+			}
+		}
+	}
+	if legalN != len(legal) {
+		t.Fatalf("枚举到的合法转移数应等于表大小: %d vs %d", legalN, len(legal))
+	}
+	// 终态无出边。
+	for _, terminal := range []DeleteApprovalStatus{DeleteApprovalDenied, DeleteApprovalExpired,
+		DeleteApprovalConsumed, DeleteApprovalFailed} {
+		for _, to := range allDeleteApprovalStatuses {
+			if ValidDeleteApprovalTransition(string(terminal), string(to)) {
+				t.Fatalf("终态 %s 不得有出边（→ %s）", terminal, to)
+			}
+		}
+	}
+	// 未知状态值 / 空串一律非法。
+	for _, bad := range []string{"", "PENDING", "done", "approved ", "queue"} {
+		if ValidDeleteApprovalTransition(bad, string(DeleteApprovalQueued)) ||
+			ValidDeleteApprovalTransition(string(DeleteApprovalPending), bad) {
+			t.Fatalf("未知状态值 %q 不得构成合法转移", bad)
+		}
+	}
+}
+
+// TestTransitionDeleteApprovalLegalAndIllegal 钉：每条合法转移经其**拥有路径**成功；
+// 每条非法转移被拒且台账一个字节都不改写。
+func TestTransitionDeleteApprovalLegalAndIllegal(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	newRow := func(path string) *DeleteApproval {
+		t.Helper()
+		row, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"`+path+`"}`))
+		if err != nil {
+			t.Fatalf("建审批 %s: %v", path, err)
+		}
+		return row
+	}
+	statusOf := func(id string) string {
+		t.Helper()
+		got, err := d.DeleteApprovalByID(ctx, id)
+		if err != nil || got == nil {
+			t.Fatalf("读台账 %s: %v %+v", id, err, got)
+		}
+		return got.Status
+	}
+
+	// —— 合法转移：逐条经各自拥有路径 ——
+	// pending → approved（专用：ApproveDelete）
+	a := newRow("/tmp/sm-approved")
+	if err := d.ApproveDelete(ctx, a.ID, "op-sm"); err != nil {
+		t.Fatalf("pending → approved: %v", err)
+	}
+	if statusOf(a.ID) != string(DeleteApprovalApproved) {
+		t.Fatalf("应 approved: %s", statusOf(a.ID))
+	}
+	// pending → denied（专用：DenyDelete）
+	b := newRow("/tmp/sm-denied")
+	if err := d.DenyDelete(ctx, b.ID, "op-sm", "目标不对"); err != nil {
+		t.Fatalf("pending → denied: %v", err)
+	}
+	if statusOf(b.ID) != string(DeleteApprovalDenied) {
+		t.Fatalf("应 denied: %s", statusOf(b.ID))
+	}
+	// pending → expired（专用：ExpireDeleteApprovalIfDue）
+	c := newRow("/tmp/sm-expired")
+	if _, err := d.ExecContext(ctx, `UPDATE delete_approvals SET expires_at = now() - interval '1 hour' WHERE id=$1`, c.ID); err != nil {
+		t.Fatalf("拨过期: %v", err)
+	}
+	if flipped, err := d.ExpireDeleteApprovalIfDue(ctx, c.ID); err != nil || !flipped {
+		t.Fatalf("pending → expired: flipped=%v err=%v", flipped, err)
+	}
+	// approved → queued（通用转移入口）
+	if _, err := d.TransitionDeleteApproval(ctx, a.ID, DeleteApprovalApproved, DeleteApprovalQueued); err != nil {
+		t.Fatalf("approved → queued: %v", err)
+	}
+	if statusOf(a.ID) != string(DeleteApprovalQueued) {
+		t.Fatalf("应 queued: %s", statusOf(a.ID))
+	}
+	// queued → executing
+	if _, err := d.TransitionDeleteApproval(ctx, a.ID, DeleteApprovalQueued, DeleteApprovalExecuting); err != nil {
+		t.Fatalf("queued → executing: %v", err)
+	}
+	if statusOf(a.ID) != string(DeleteApprovalExecuting) {
+		t.Fatalf("应 executing: %s", statusOf(a.ID))
+	}
+	// executing → failed（终态、不重试）
+	if _, err := d.TransitionDeleteApproval(ctx, a.ID, DeleteApprovalExecuting, DeleteApprovalFailed); err != nil {
+		t.Fatalf("executing → failed: %v", err)
+	}
+	if statusOf(a.ID) != string(DeleteApprovalFailed) {
+		t.Fatalf("应 failed: %s", statusOf(a.ID))
+	}
+	// executing → consumed：**本卡不可达**——核销（ConsumeDeleteApproval）的前置状态
+	// 仍是 approved，改前置属 AUTO-57。通用入口必须拒绝，不得提供绕过全绑定与
+	// scope_version 条件的旁路。
+	e := newRow("/tmp/sm-exec")
+	if err := d.ApproveDelete(ctx, e.ID, "op-sm"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	if _, err := d.TransitionDeleteApproval(ctx, e.ID, DeleteApprovalApproved, DeleteApprovalQueued); err != nil {
+		t.Fatalf("入队: %v", err)
+	}
+	if _, err := d.TransitionDeleteApproval(ctx, e.ID, DeleteApprovalQueued, DeleteApprovalExecuting); err != nil {
+		t.Fatalf("执行中: %v", err)
+	}
+	if _, err := d.TransitionDeleteApproval(ctx, e.ID, DeleteApprovalExecuting, DeleteApprovalConsumed); !errors.Is(err, ErrDeleteApprovalTransitionOwned) {
+		t.Fatalf("executing → consumed 应由专用核销路径承担: %v", err)
+	}
+	if statusOf(e.ID) != string(DeleteApprovalExecuting) {
+		t.Fatalf("被拒的转移不得改写台账: %s", statusOf(e.ID))
+	}
+
+	// —— 非法转移：全枚举，台账不被改写 ——
+	before := map[string]string{a.ID: string(DeleteApprovalFailed), b.ID: string(DeleteApprovalDenied),
+		c.ID: string(DeleteApprovalExpired), e.ID: string(DeleteApprovalExecuting)}
+	owned := map[[2]DeleteApprovalStatus]bool{
+		{DeleteApprovalPending, DeleteApprovalApproved}:   true,
+		{DeleteApprovalPending, DeleteApprovalDenied}:     true,
+		{DeleteApprovalPending, DeleteApprovalExpired}:    true,
+		{DeleteApprovalExecuting, DeleteApprovalConsumed}: true,
+	}
+	for _, from := range allDeleteApprovalStatuses {
+		for _, to := range allDeleteApprovalStatuses {
+			if ValidDeleteApprovalTransition(string(from), string(to)) {
+				if !owned[[2]DeleteApprovalStatus{from, to}] {
+					continue // 通用入口负责的合法转移，上面已单独验过
+				}
+				if _, err := d.TransitionDeleteApproval(ctx, e.ID, from, to); !errors.Is(err, ErrDeleteApprovalTransitionOwned) {
+					t.Fatalf("%s → %s 应由专用路径承担: %v", from, to, err)
+				}
+				continue
+			}
+			if _, err := d.TransitionDeleteApproval(ctx, e.ID, from, to); !errors.Is(err, ErrDeleteApprovalIllegalTransition) {
+				t.Fatalf("非法转移 %s → %s 必须被拒: %v", from, to, err)
+			}
+		}
+	}
+	// 空 id / 不存在的 id。
+	if _, err := d.TransitionDeleteApproval(ctx, "  ", DeleteApprovalApproved, DeleteApprovalQueued); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("空 id 应被拒: %v", err)
+	}
+	if _, err := d.TransitionDeleteApproval(ctx, "00000000-0000-0000-0000-000000000000",
+		DeleteApprovalApproved, DeleteApprovalQueued); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("不存在的 id 应按凭证无效拒绝: %v", err)
+	}
+	// 台账未被任何非法转移改写。
+	for id, want := range before {
+		if got := statusOf(id); got != want {
+			t.Fatalf("非法转移不得改写台账 %s: got=%s want=%s", id, got, want)
+		}
+	}
+	// 前置状态不满足（合法转移但当前状态已不是 from）同样被拒。
+	if _, err := d.TransitionDeleteApproval(ctx, a.ID, DeleteApprovalApproved, DeleteApprovalQueued); !errors.Is(err, ErrDeleteApprovalIllegalTransition) {
+		t.Fatalf("前置状态不满足应被拒: %v", err)
+	}
+	if statusOf(a.ID) != string(DeleteApprovalFailed) {
+		t.Fatalf("前置状态不满足的转移不得改写台账: %s", statusOf(a.ID))
+	}
+}
+
+// TestApproveAndEnqueueAtomicAndIdempotent 钉批准并入队：原子（终态 queued 且留批准
+// 痕迹）、幂等（重复批准不重复入队）、过期/已裁决单不可批准（AUTO-46 不回归）。
+func TestApproveAndEnqueueAtomicAndIdempotent(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	newRow := func(path string) *DeleteApproval {
+		t.Helper()
+		row, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"`+path+`"}`))
+		if err != nil {
+			t.Fatalf("建审批 %s: %v", path, err)
+		}
+		return row
+	}
+
+	// ① 批准并入队：终态 queued、留操作人与批准时间；本次入队为 true。
+	row := newRow("/tmp/aq-1")
+	got, enqueued, err := d.ApproveAndEnqueueDelete(ctx, row.ID, "op-aq")
+	if err != nil || !enqueued {
+		t.Fatalf("批准并入队应成功且本次入队: enqueued=%v err=%v", enqueued, err)
+	}
+	if got.Status != string(DeleteApprovalQueued) || got.ApprovedBy != "op-aq" || got.ApprovedAt == nil {
+		t.Fatalf("终态应 queued 且留批准痕迹: %+v", got)
+	}
+	if got.ConsumedAt != nil {
+		t.Fatalf("批准不得执行（consumed_at 必须为空）: %+v", got)
+	}
+
+	// ② 幂等：重复批准返回既有结果、enqueued=false、台账不动（不产生第二次执行机会）。
+	again, enqueued2, err := d.ApproveAndEnqueueDelete(ctx, row.ID, "op-aq")
+	if err != nil || enqueued2 {
+		t.Fatalf("重复批准应幂等且不重复入队: enqueued=%v err=%v", enqueued2, err)
+	}
+	if again.Status != string(DeleteApprovalQueued) || again.ApprovedBy != "op-aq" {
+		t.Fatalf("幂等返回应与既有行一致: %+v", again)
+	}
+	// ③ executing 也在幂等面内（已入队过）。
+	if _, err := d.TransitionDeleteApproval(ctx, row.ID, DeleteApprovalQueued, DeleteApprovalExecuting); err != nil {
+		t.Fatalf("queued → executing: %v", err)
+	}
+	if _, enq, err := d.ApproveAndEnqueueDelete(ctx, row.ID, "op-aq"); err != nil || enq {
+		t.Fatalf("executing 单重复批准应幂等: enqueued=%v err=%v", enq, err)
+	}
+
+	// ④ 过期 pending 不可批准（AUTO-46 口径：本函数不自行翻面）。
+	due := newRow("/tmp/aq-due")
+	if _, err := d.ExecContext(ctx, `UPDATE delete_approvals SET expires_at = now() - interval '1 hour' WHERE id=$1`, due.ID); err != nil {
+		t.Fatalf("拨过期: %v", err)
+	}
+	if _, _, err := d.ApproveAndEnqueueDelete(ctx, due.ID, "op-aq"); !errors.Is(err, ErrDeleteApprovalExpired) {
+		t.Fatalf("过期单批准应按过期拒绝: %v", err)
+	}
+	if g, err := d.DeleteApprovalByID(ctx, due.ID); err != nil || g.Status != string(DeleteApprovalPending) || g.ApprovedBy != "" {
+		t.Fatalf("被拒的批准不得改台账（翻面由调用方做）: %v %+v", err, g)
+	}
+
+	// ⑤ 已裁决 / 终态 / 不存在：凭证无效，且不重复入队。
+	denied := newRow("/tmp/aq-denied")
+	if err := d.DenyDelete(ctx, denied.ID, "op-aq", "目标不对"); err != nil {
+		t.Fatalf("驳回: %v", err)
+	}
+	if _, enq, err := d.ApproveAndEnqueueDelete(ctx, denied.ID, "op-aq"); !errors.Is(err, ErrDeleteApprovalInvalid) || enq {
+		t.Fatalf("denied 单批准应凭证无效: enqueued=%v err=%v", enq, err)
+	}
+	failed := newRow("/tmp/aq-failed")
+	if err := d.ApproveDelete(ctx, failed.ID, "op-aq"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	if _, err := d.TransitionDeleteApproval(ctx, failed.ID, DeleteApprovalApproved, DeleteApprovalQueued); err != nil {
+		t.Fatalf("入队: %v", err)
+	}
+	if _, err := d.TransitionDeleteApproval(ctx, failed.ID, DeleteApprovalQueued, DeleteApprovalExecuting); err != nil {
+		t.Fatalf("执行中: %v", err)
+	}
+	if _, err := d.TransitionDeleteApproval(ctx, failed.ID, DeleteApprovalExecuting, DeleteApprovalFailed); err != nil {
+		t.Fatalf("失败: %v", err)
+	}
+	if _, enq, err := d.ApproveAndEnqueueDelete(ctx, failed.ID, "op-aq"); !errors.Is(err, ErrDeleteApprovalInvalid) || enq {
+		t.Fatalf("failed 单批准应凭证无效（不重试、不复活）: enqueued=%v err=%v", enq, err)
+	}
+	if _, enq, err := d.ApproveAndEnqueueDelete(ctx, "00000000-0000-0000-0000-000000000000", "op-aq"); !errors.Is(err, ErrDeleteApprovalInvalid) || enq {
+		t.Fatalf("不存在的 id 应凭证无效: enqueued=%v err=%v", enq, err)
+	}
+
+	// ⑥ 遗留 approved 单（经 ApproveDelete 留下、未入队）经批准 API 补做合法转移
+	// approved → queued；已过期的 approved 单不补入队。
+	legacy := newRow("/tmp/aq-legacy")
+	if err := d.ApproveDelete(ctx, legacy.ID, "op-legacy"); err != nil {
+		t.Fatalf("遗留批准: %v", err)
+	}
+	lq, enq, err := d.ApproveAndEnqueueDelete(ctx, legacy.ID, "op-aq")
+	if err != nil || !enq || lq.Status != string(DeleteApprovalQueued) {
+		t.Fatalf("遗留 approved 单应补入队: enqueued=%v err=%v %+v", enq, err, lq)
+	}
+	legacyDue := newRow("/tmp/aq-legacy-due")
+	if err := d.ApproveDelete(ctx, legacyDue.ID, "op-legacy"); err != nil {
+		t.Fatalf("遗留批准2: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE delete_approvals SET expires_at = now() - interval '1 hour' WHERE id=$1`, legacyDue.ID); err != nil {
+		t.Fatalf("拨过期: %v", err)
+	}
+	if _, enq, err := d.ApproveAndEnqueueDelete(ctx, legacyDue.ID, "op-aq"); !errors.Is(err, ErrDeleteApprovalExpired) || enq {
+		t.Fatalf("已过期的 approved 单不得入队: enqueued=%v err=%v", enq, err)
+	}
+	if g, err := d.DeleteApprovalByID(ctx, legacyDue.ID); err != nil || g.Status != string(DeleteApprovalApproved) {
+		t.Fatalf("被拒的入队不得改台账: %v %+v", err, g)
+	}
+
+	// ⑦ 操作人必填（留痕纪律）。
+	if _, _, err := d.ApproveAndEnqueueDelete(ctx, newRow("/tmp/aq-noactor").ID, "  "); err == nil {
+		t.Fatal("缺操作人应拒绝")
+	}
+}
+
+// TestApproveAndEnqueueConcurrentSingleEnqueue 钉并发：N 个并发批准恰有一次入队，
+// 其余幂等返回；终态恰一次 queued，不产生第二次执行机会。
+func TestApproveAndEnqueueConcurrentSingleEnqueue(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	row, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/aq-race"}`))
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	enqN, noopN, errN := 0, 0, 0
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, enq, aerr := d.ApproveAndEnqueueDelete(ctx, row.ID, "op-race")
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case aerr != nil:
+				errN++
+			case enq:
+				enqN++
+			default:
+				noopN++
+			}
+		}()
+	}
+	wg.Wait()
+	if errN != 0 {
+		t.Fatalf("并发批准不得报错: %d 次错误", errN)
+	}
+	if enqN != 1 || noopN != n-1 {
+		t.Fatalf("并发批准应恰一次入队: enq=%d noop=%d", enqN, noopN)
+	}
+	got, err := d.DeleteApprovalByID(ctx, row.ID)
+	if err != nil || got == nil || got.Status != string(DeleteApprovalQueued) {
+		t.Fatalf("终态应恰一次 queued: %v %+v", err, got)
+	}
+}
+
+// TestSweeperDoesNotFlipQueuedOrExecuting 钉扫描器不回归：AUTO-46 的扫描只翻过期
+// pending；queued / executing 即使 expires_at 已过也一律不碰（queued 滞留的处理登记
+// 给 AUTO-57）。
+func TestSweeperDoesNotFlipQueuedOrExecuting(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+	pushDue := func(id string) {
+		t.Helper()
+		if _, err := d.ExecContext(ctx, `UPDATE delete_approvals SET expires_at = now() - interval '1 hour' WHERE id=$1`, id); err != nil {
+			t.Fatalf("拨过期 %s: %v", id, err)
+		}
+	}
+	queued, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/sw-queued"}`))
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	if _, _, err := d.ApproveAndEnqueueDelete(ctx, queued.ID, "op-sw"); err != nil {
+		t.Fatalf("批准并入队: %v", err)
+	}
+	pushDue(queued.ID)
+	executing, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/sw-executing"}`))
+	if err != nil {
+		t.Fatalf("建审批2: %v", err)
+	}
+	if _, _, err := d.ApproveAndEnqueueDelete(ctx, executing.ID, "op-sw"); err != nil {
+		t.Fatalf("批准并入队2: %v", err)
+	}
+	if _, err := d.TransitionDeleteApproval(ctx, executing.ID, DeleteApprovalQueued, DeleteApprovalExecuting); err != nil {
+		t.Fatalf("queued → executing: %v", err)
+	}
+	pushDue(executing.ID)
+
+	flipped, err := d.ExpireDeleteApprovals(ctx, time.Now(), 0)
+	if err != nil {
+		t.Fatalf("扫描: %v", err)
+	}
+	for _, p := range flipped {
+		if p.ID == queued.ID || p.ID == executing.ID {
+			t.Fatalf("扫描器不得翻 queued/executing: %s (%s)", p.ID, p.Status)
+		}
+	}
+	for id, want := range map[string]string{
+		queued.ID:    string(DeleteApprovalQueued),
+		executing.ID: string(DeleteApprovalExecuting),
+	} {
+		got, gerr := d.DeleteApprovalByID(ctx, id)
+		if gerr != nil || got == nil || got.Status != want {
+			t.Fatalf("扫描后 %s 应仍为 %s: %v %+v", id, want, gerr, got)
+		}
+	}
+}
+
+// TestConsumePreconditionUnchangedAndQueuedNotConsumable 钉核销前置状态的处理口径：
+//   - 本卡**不改**核销前置（仍是 status='approved'）——AUTO-47/48 的全绑定 +
+//     scope_version + 未过期条件与 approved 态核销不回归；
+//   - 已入队的 queued / executing 单**不可核销**（批准 API 入队后没有任何路径能在
+//     执行器接手前核销它）；被拒核销不改台账。
+func TestConsumePreconditionUnchangedAndQueuedNotConsumable(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+
+	// approved 态照常核销（不回归），且仍受全绑定约束。
+	approved, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/cs-approved"}`))
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	if err := d.ApproveDelete(ctx, approved.ID, "op-cs"); err != nil {
+		t.Fatalf("批准: %v", err)
+	}
+	bad := bindOf(approved, taskID)
+	bad.Digest = "digest-other"
+	if _, err := d.ConsumeDeleteApproval(ctx, approved.ID, bad); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("绑定失配核销应凭证无效: %v", err)
+	}
+	if _, err := d.ConsumeDeleteApproval(ctx, approved.ID, bindOf(approved, taskID)); err != nil {
+		t.Fatalf("approved 态全绑定核销应成功（不回归）: %v", err)
+	}
+
+	// queued 单不可核销。
+	queued, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/cs-queued"}`))
+	if err != nil {
+		t.Fatalf("建审批2: %v", err)
+	}
+	if _, _, err := d.ApproveAndEnqueueDelete(ctx, queued.ID, "op-cs"); err != nil {
+		t.Fatalf("批准并入队: %v", err)
+	}
+	if _, err := d.ConsumeDeleteApproval(ctx, queued.ID, bindOf(queued, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("queued 单核销应凭证无效（未经执行器不得核销）: %v", err)
+	}
+	if got, gerr := d.DeleteApprovalByID(ctx, queued.ID); gerr != nil || got == nil ||
+		got.Status != string(DeleteApprovalQueued) || got.ConsumedAt != nil {
+		t.Fatalf("被拒核销不得改台账: %v %+v", gerr, got)
+	}
+	// executing 单同样不可核销（核销前置仍 approved）。
+	if _, err := d.TransitionDeleteApproval(ctx, queued.ID, DeleteApprovalQueued, DeleteApprovalExecuting); err != nil {
+		t.Fatalf("queued → executing: %v", err)
+	}
+	if _, err := d.ConsumeDeleteApproval(ctx, queued.ID, bindOf(queued, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("executing 单核销应凭证无效（核销前置改 executing 属 AUTO-57）: %v", err)
+	}
+	// 范围变更后 approved 单仍不可核销（scope_version 比对不回归）。
+	stale, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/cs-stale"}`))
+	if err != nil {
+		t.Fatalf("建审批3: %v", err)
+	}
+	if err := d.ApproveDelete(ctx, stale.ID, "op-cs"); err != nil {
+		t.Fatalf("批准3: %v", err)
+	}
+	bumpScopeForApproval(t, d, taskID, "cs-change.example")
+	if _, err := d.ConsumeDeleteApproval(ctx, stale.ID, bindOf(stale, taskID)); !errors.Is(err, ErrDeleteApprovalInvalid) {
+		t.Fatalf("范围变更后核销应凭证无效: %v", err)
+	}
+}
+
+// TestDeleteApprovalStatesSchemaIdempotent 钉迁移幂等与约束面：重复应用不报错、
+// 约束已含八值、表外 status 被拒（23514）、已就位时不重排约束。
+func TestDeleteApprovalStatesSchemaIdempotent(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	deleteApprovalStatesSchemaReady.Delete(d.DB)
+	if err := d.EnsureDeleteApprovalStatesSchema(); err != nil {
+		t.Fatalf("首次应用 DDL: %v", err)
+	}
+	deleteApprovalStatesSchemaReady.Delete(d.DB)
+	if err := d.EnsureDeleteApprovalStatesSchema(); err != nil {
+		t.Fatalf("重复应用 DDL 应幂等: %v", err)
+	}
+	var def string
+	if err := d.QueryRow(
+		`SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+		  WHERE c.conrelid = 'delete_approvals'::regclass AND c.contype='c'
+		    AND pg_get_constraintdef(c.oid) ILIKE '%status%'`).Scan(&def); err != nil {
+		t.Fatalf("读状态约束定义: %v", err)
+	}
+	for _, want := range []string{"queued", "executing", "failed", "pending", "consumed"} {
+		if !strings.Contains(def, want) {
+			t.Fatalf("状态约束应含 %q: %s", want, def)
+		}
+	}
+	// 表外状态被约束拒。
+	taskID := openDeleteApprovalTask(t, d)
+	row, err := d.CreateDeleteApproval(ctx, deleteApprovalReq(taskID, `{"path":"/tmp/states-schema"}`))
+	if err != nil {
+		t.Fatalf("建审批: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE delete_approvals SET status='bogus' WHERE id=$1`, row.ID); err == nil {
+		t.Fatal("表外 status 应被 CHECK 拒")
+	}
+	// 新三值可写（八值约束在位）。
+	if _, err := d.ExecContext(ctx, `UPDATE delete_approvals SET status='queued' WHERE id=$1`, row.ID); err != nil {
+		t.Fatalf("queued 应可写: %v", err)
+	}
+}

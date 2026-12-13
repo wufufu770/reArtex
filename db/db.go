@@ -532,6 +532,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureDeleteApprovalScopeVersionSchema(); err != nil {
 			return fmt.Errorf("apply delete approval scope version schema: %w", err)
 		}
+		// AUTO-49（0.18.27）：delete_approvals 的状态 CHECK 从五值扩到八值（补
+		// queued / executing / failed）。同款理由：约束没扩要在启动期暴露，而不是
+		// 等批准路径写 queued 时在运行期报 23514。幂等 DDL（已就位则不重排热表
+		// 约束），见 db/schema_delete_approval_states.sql。
+		if err := schemaDB.EnsureDeleteApprovalStatesSchema(); err != nil {
+			return fmt.Errorf("apply delete approval states schema: %w", err)
+		}
 		// J-05（0.15.223）：task_summaries（任务进度/结果总结，终态收口一次生成）。
 		// 幂等 DDL，见 db/schema_task_summary.sql。
 		if err := schemaDB.EnsureTaskSummarySchema(); err != nil {

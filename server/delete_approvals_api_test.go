@@ -139,12 +139,20 @@ func TestDeleteApprovalsAPI(t *testing.T) {
 		t.Fatalf("非法 status 应 400: %d", code)
 	}
 
-	// ④ approve → 200；重复 approve → 409（只对 pending 有效）。
+	// ④ approve → 200（登记批准并入队，AUTO-49：批准 ≠ 执行）；重复 approve → 200
+	// 幂等（不重复入队、不产生第二次执行机会）。
 	if code, body = delApprovalDo(t, h, tok, "POST", "/api/delete-approvals/"+row.ID+"/approve", nil); code != 200 {
 		t.Fatalf("approve 应 200: %d %v", code, body)
 	}
-	if code, _ = delApprovalDo(t, h, tok, "POST", "/api/delete-approvals/"+row.ID+"/approve", nil); code != 409 {
-		t.Fatalf("重复 approve 应 409: %d", code)
+	if got, gerr := pg.DeleteApprovalByID(ctx, row.ID); gerr != nil || got == nil || got.Status != string(db.DeleteApprovalQueued) {
+		t.Fatalf("批准后应入队为 queued（不执行）: %v %+v", gerr, got)
+	}
+	code, body = delApprovalDo(t, h, tok, "POST", "/api/delete-approvals/"+row.ID+"/approve", nil)
+	if code != 200 {
+		t.Fatalf("重复 approve 应幂等 200: %d %v", code, body)
+	}
+	if enq, _ := body["enqueued"].(bool); enq {
+		t.Fatalf("重复 approve 不得再次入队: %v", body)
 	}
 
 	// ⑤ deny 理由必填（留痕纪律）；denied 后核销业务失败（409 面）。

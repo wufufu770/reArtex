@@ -21,11 +21,13 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	ap "github.com/Autumn-27/artex/internal/actionpolicy"
 )
 
 // delApprovalBind 按台账行构造核销绑定（除刻意改动的那一项，其余与建单一致）。
@@ -281,5 +283,134 @@ func TestAcceptanceDeniedDeleteContinues(t *testing.T) {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("DELETE_DENIED 播报应含 %q: %q", want, summary)
 		}
+	}
+}
+
+// ---------- AUTO-49：批准 ≠ 执行（登记 + 入队 + 可审计事件） ----------
+
+// countingApprovalStore 是闸门存储面的计数桩：批准路径若触达执行/核销面，
+// 计数会 >0——本用例要求全程为 0（批准 handler 不执行任何工具）。
+type countingApprovalStore struct {
+	mu       sync.Mutex
+	createN  int
+	consumeN int
+}
+
+func (c *countingApprovalStore) CreatePending(context.Context, ap.ActionEnvelope, []string, string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.createN++
+	return "", errors.New("本用例不建单")
+}
+
+func (c *countingApprovalStore) ConsumeApproval(context.Context, string, ap.ApprovalBinding) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.consumeN++
+	return false, nil
+}
+
+func (c *countingApprovalStore) counts() (int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.createN, c.consumeN
+}
+
+// TestAcceptanceApproveEnqueuesWithoutExecuting 钉「批准 ≠ 执行」的 API 面：
+// 批准只登记批准并入队（queued）、落审计、通知「已批准、待执行」——**不触达任何
+// 工具执行/核销面**；HTTP 重试幂等（不重复入队、不产生第二次执行机会）。
+func TestAcceptanceApproveEnqueuesWithoutExecuting(t *testing.T) {
+	s, pg, taskID, task := sweeperFixture(t)
+	ctx := context.Background()
+	tok, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+	h := s.Handler()
+	row := newSweepApproval(t, pg, taskID, "/tmp/auto49-approve", 15*time.Minute)
+
+	counter := &countingApprovalStore{}
+	agent.InstallActionGate(agent.ActionGateDeps{
+		Store:  counter,
+		TaskOf: func(context.Context) (int64, string) { return taskID, "sess-auto49" },
+	})
+	t.Cleanup(agent.ResetActionGateForTest)
+
+	// ① 批准 → 200；状态 queued（登记 + 入队），不是 approved、不是 consumed。
+	code, body := delApprovalDo(t, h, tok, "POST", "/api/delete-approvals/"+row.ID+"/approve", nil)
+	if code != 200 {
+		t.Fatalf("批准应 200: %d %v", code, body)
+	}
+	if body["status"] != string(db.DeleteApprovalQueued) {
+		t.Fatalf("批准后应入队为 queued: %v", body)
+	}
+	if enq, _ := body["enqueued"].(bool); !enq {
+		t.Fatalf("首次批准应入队: %v", body)
+	}
+
+	// ② 台账：queued、留操作人、**未消费**（批准不等于放行）。
+	got, err := pg.DeleteApprovalByID(ctx, row.ID)
+	if err != nil || got == nil || got.Status != string(db.DeleteApprovalQueued) ||
+		got.ConsumedAt != nil || got.ApprovedBy != "operator" {
+		t.Fatalf("台账应 queued 且未执行: %v %+v", err, got)
+	}
+
+	// ③ 批准路径不触达任何执行/核销面（桩计数恒 0）。
+	if c, k := counter.counts(); c != 0 || k != 0 {
+		t.Fatalf("批准路径不得触达闸门存储面（建单=%d 核销=%d）", c, k)
+	}
+	// ④ 核销面仍拒绝 queued 单（未经执行器进入 executing 不得核销）。
+	if _, err := pg.ConsumeDeleteApproval(ctx, row.ID, delApprovalBind(got, taskID, got.ActionDigest)); !errors.Is(err, db.ErrDeleteApprovalInvalid) {
+		t.Fatalf("queued 单核销应凭证无效: %v", err)
+	}
+
+	// ⑤ 可审计：批准与入队各留一条事件。
+	for _, action := range []string{"delete_approval.approved", "delete_approval.queued"} {
+		var n int
+		if err := pg.QueryRow(
+			`SELECT COUNT(*) FROM audit_events WHERE action=$1 AND payload LIKE '%'||$2||'%'`,
+			action, row.ID).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("审计 %s 应恰一条: n=%d err=%v", action, n, err)
+		}
+	}
+
+	// ⑥ 通知面：会话镜像播报「已批准、待执行 / 尚未执行」（不恢复、不唤醒任务）。
+	var summary string
+	if err := pg.QueryRow(
+		`SELECT summary FROM activity WHERE exploration_id=$1 AND summary LIKE '%DELETE_APPROVED%' ORDER BY id DESC LIMIT 1`,
+		task.ExpID).Scan(&summary); err != nil {
+		t.Fatalf("批准后应有 DELETE_APPROVED 播报: %v", err)
+	}
+	for _, want := range []string{row.ID, "尚未执行", "不构成放行"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("DELETE_APPROVED 播报应含 %q: %q", want, summary)
+		}
+	}
+
+	// ⑦ HTTP 重试幂等：200、enqueued=false、审计与播报不重复、台账不动、仍不触达执行面。
+	code, body = delApprovalDo(t, h, tok, "POST", "/api/delete-approvals/"+row.ID+"/approve", nil)
+	if code != 200 {
+		t.Fatalf("重复批准应幂等 200: %d %v", code, body)
+	}
+	if enq, _ := body["enqueued"].(bool); enq {
+		t.Fatalf("重复批准不得再次入队: %v", body)
+	}
+	var queuedAudit, approvedNotice int
+	if err := pg.QueryRow(
+		`SELECT COUNT(*) FROM audit_events WHERE action='delete_approval.queued' AND payload LIKE '%'||$1||'%'`,
+		row.ID).Scan(&queuedAudit); err != nil || queuedAudit != 1 {
+		t.Fatalf("重复批准不得重复落 queued 审计: n=%d err=%v", queuedAudit, err)
+	}
+	if err := pg.QueryRow(
+		`SELECT COUNT(*) FROM activity WHERE exploration_id=$1 AND summary LIKE '%DELETE_APPROVED%'`,
+		task.ExpID).Scan(&approvedNotice); err != nil || approvedNotice != 1 {
+		t.Fatalf("重复批准不得重复播报: n=%d err=%v", approvedNotice, err)
+	}
+	if c, k := counter.counts(); c != 0 || k != 0 {
+		t.Fatalf("重试路径同样不得触达闸门存储面（建单=%d 核销=%d）", c, k)
+	}
+	if again, gerr := pg.DeleteApprovalByID(ctx, row.ID); gerr != nil || again == nil ||
+		again.Status != string(db.DeleteApprovalQueued) || again.ConsumedAt != nil {
+		t.Fatalf("重试后台账应仍为 queued 且未执行: %v %+v", gerr, again)
 	}
 }
