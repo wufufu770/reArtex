@@ -80,11 +80,17 @@ func wireToolDenialRecorder(ic *intercept.Interceptor) {
 // 由失效/重建替换时与进程退出统一收。
 func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
 	// AUTO-24（0.17.30）：删除闸装配——ActionGate 装进工具安全管道（Stage-1，
-	// 删除动作宿主拦截+宿主回放一次性核销）。台账走 db 面适配器；任务身份
-	// 解析（TaskOf）随后续卡接线，缺任务上下文的删除请求在台账处 fail-closed
-	//（不静默放行）。幂等：wireAgentAugment 每次装配覆盖安装。
+	// 删除动作宿主拦截+宿主回放一次性核销）。台账走 db 面适配器。
+	// AUTO-55（0.18.22）：任务身份解析（TaskOf）接到宿主既有的运行上下文
+	//（agent.RunInfo，见 server/actiongate_taskof.go）——生产环境的一次删除工具
+	// 调用因此能在台账里建出 pending 审批单；解析不出任务身份时仍返回 (0,"")，
+	// 删除请求在台账处 fail-closed（不静默放行、不建 task_id=0 的单）。
+	// 幂等：wireAgentAugment 每次装配覆盖安装。
 	if pg != nil {
-		agent.InstallActionGate(agent.ActionGateDeps{Store: agent.DBDeleteApprovalStore{D: pg}})
+		agent.InstallActionGate(agent.ActionGateDeps{
+			Store:  agent.DBDeleteApprovalStore{D: pg},
+			TaskOf: actionGateTaskOf,
+		})
 	}
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		value, release, err := agent.GetOrBuildAssembly(agentKey,
