@@ -50,6 +50,21 @@ package db
 //     API 响应。既有键名脱敏行为不回归；digest、绑定、核销、状态机、凭证密文
 //     一律不受影响（值级脱敏只作用于落库的展示 payload）。
 //
+// AUTO-59（0.18.38）建单侧运行面身份绑定（存储面，A59-1）：
+//   - delete_approvals 加三列 agent_key / intent_id / working_dir（独立幂等 DDL：
+//     db/schema_delete_approval_run_identity.sql；三列 NULLABLE 且**无 DEFAULT**）；
+//   - CreateDeleteApproval 校验三面并写库（任一缺失即拒建单、不落行），在途合并
+//     额外要求三面逐字相同（A 意图的在途单不得被 B 意图复用）；
+//   - ConsumeDeleteApproval 的单条原子条件更新**追加**三条精确相等谓词
+//     （agent_key=$7 / intent_id=$8 / working_dir=$9）：既有九面一条不删、不挪，
+//     $1..$6 与 consumeScopeVersionPredicate 里的 $2 序号不变。NULL 永不等于任何
+//     值 ⇒ 存量单自然 fail-closed（不回填、不迁移，到期由既有过期扫描翻 expired）；
+//   - 读面 deleteApprovalColumns / scanDeleteApproval 同步补三列（否则 42703）；
+//     三字段随 /api 审批列表可见（都不是秘密：审批台要判断「谁、在哪个目录申请的」），
+//     但**不得**进 agent 可见的工具结果 / 错误文案（不把运行面结构泄露给模型）。
+//   - 中间态（必须如实登记）：A59-2 / A59-3 落地前 agent 侧调用点仍传零值 ⇒
+//     生产上「建不出删除审批单、也核销不了」= fail-closed，不放行任何删除。
+//
 // 卡面差异登记：ConsumeDeleteApproval 增加 taskID 参数（卡面签名草图只有
 // (ctx,id,digest)），原因是卡面同段明文要求「跨 task 使用一律失败」——不验
 // task 就兑现不了该条款，按条款优先于签名草图处理。AUTO-47 再把入参收敛成
@@ -139,6 +154,34 @@ func (d *DB) EnsureDeleteApprovalsSchema() error {
 		return fmt.Errorf("应用删除审批 schema 失败: %w", err)
 	}
 	deleteApprovalsSchemaReady.Store(d.DB, struct{}{})
+	return nil
+}
+
+//go:embed schema_delete_approval_run_identity.sql
+var deleteApprovalRunIdentitySchemaSQL string
+
+// deleteApprovalRunIdentitySchemaReady 按连接池标记 DDL 已就位（markRuntimeSchemasReady 同键）。
+var deleteApprovalRunIdentitySchemaReady sync.Map
+
+// EnsureDeleteApprovalRunIdentitySchema 幂等补上 delete_approvals 的**建单侧运行面
+// 身份**三列（AUTO-59：agent_key / intent_id / working_dir）与兜底 CHECK 约束。
+// 启动期用迁移连接调用；运行期连接被 markRuntimeSchemasReady 标成就位后不再执行 DDL。
+//
+// 幂等与并发：ADD COLUMN IF NOT EXISTS 幂等；约束段是「查 → 加」两步，两个连接同时
+// 首启可能撞 duplicate_object（42710）——DDL 里捕获该错后按「已在位即忽略」处理
+// （不加咨询锁，不引入新的锁面）。校验 / 回滚见
+// db/schema_delete_approval_run_identity.sql 文件头。
+func (d *DB) EnsureDeleteApprovalRunIdentitySchema() error {
+	if d == nil || d.DB == nil {
+		return errors.New("数据库未装配")
+	}
+	if _, ok := deleteApprovalRunIdentitySchemaReady.Load(d.DB); ok {
+		return nil
+	}
+	if _, err := d.Exec(deleteApprovalRunIdentitySchemaSQL); err != nil {
+		return fmt.Errorf("应用删除审批运行面身份 schema 失败: %w", err)
+	}
+	deleteApprovalRunIdentitySchemaReady.Store(d.DB, struct{}{})
 	return nil
 }
 
@@ -269,6 +312,14 @@ type DeleteApproval struct {
 	// ScopeVersion 是建单时的任务授权范围版本（AUTO-48；db.ScopeVersionOf 口径）。
 	// 回放核销时必须等于**当前**版本（核销语句内取，防 TOCTOU），不等即旧审批失效。
 	ScopeVersion int64 `json:"scope_version"`
+	// AgentKey / IntentID / WorkingDir 是**建单侧运行面身份**（AUTO-59）：发起这次
+	// 删除的 lane、意图与工作目录。存量行（建列之前的单）三列是 NULL，读回零值
+	// （"" / 0 / ""）——它们核销必失败（NULL 永不等于任何值）。
+	// 三者都不是秘密（审批台需要它们判断「这张单是谁、在哪个目录申请的」），随
+	// /api 审批列表可见；但不得进 agent 可见的工具结果 / 错误文案。
+	AgentKey   string `json:"agent_key"`
+	IntentID   int64  `json:"intent_id"`
+	WorkingDir string `json:"working_dir"`
 }
 
 // DeleteApprovalRequest 是建审批的入参。
@@ -285,6 +336,16 @@ type DeleteApprovalRequest struct {
 	Reason string
 	// ExpiresIn 是有效期；<=0 时取 DeleteApprovalDefaultTTL。
 	ExpiresIn time.Duration
+	// AgentKey / IntentID / WorkingDir 是**建单侧运行面身份**（AUTO-59），由 agent
+	// 层读出后以纯数据类型穿过 ActionEnvelope 传进来：db 层**不推导、不兜底**，
+	// 只校验 + 落库 + 比对（agent 已 import db，反向 import 成环；db 也读不到 ctx）。
+	// 三条禁令（违反其中一条 = 伪造身份）：
+	//  1. 不得用零值 / 默认值冒充（""、0、"/"、进程 cwd）；
+	//  2. 不得用**任务级运行面**（task dir / task_id）顶替意图级身份；
+	//  3. 不得从 db.tool_usage 按时间窗反查（并发 worker 下有歧义，反查只是猜测）。
+	AgentKey   string
+	IntentID   int64
+	WorkingDir string
 }
 
 // ValidDeleteApprovalStatus 报告 s 是否状态流八值之一（空串不合法）。
@@ -313,6 +374,21 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	if strings.TrimSpace(req.Digest) == "" {
 		return nil, errors.New("delete approval 需要 action digest（一次一议）")
 	}
+	// AUTO-59：建单侧运行面身份**三面齐全**才建单（fail-closed，不落行）。
+	// 校验用 TrimSpace 判「实质为空」，落库仍写**原值**（核销侧逐字比对，两侧同源）。
+	// 这里刻意不给任何兜底（不取进程 cwd、不填 task 级目录、不反查 tool_usage）：
+	// 兜底值等于伪造身份——"看起来像绑定了"比没有值更危险（intent_id=0 在 SoD 侧
+	// 等于「不受管」，见 agent/sod_scope.go）。planner / mainagent / chat 恒 IntentID=0
+	// ⇒ 从此建不出删除审批单（用户已认账的可用性收窄，方向是 fail-closed）。
+	if strings.TrimSpace(req.AgentKey) == "" {
+		return nil, errors.New("delete approval 需要 agent_key（建单侧运行面身份：哪条 lane）")
+	}
+	if req.IntentID <= 0 {
+		return nil, errors.New("delete approval 需要 intent_id > 0（建单侧运行面身份：哪个意图；任务级身份不得顶替）")
+	}
+	if strings.TrimSpace(req.WorkingDir) == "" {
+		return nil, errors.New("delete approval 需要 working_dir（建单侧运行面身份：哪个工作目录）")
+	}
 	// AUTO-48：审批单绑定建单时的任务授权范围版本。读不到（任务不存在/报错）即
 	// fail-closed 不建单——不写 0 冒充「未变更」：0 是合法版本值（范围自迁移以来
 	// 从未变更才是 0），把它与「查不到任务」混同会让回放侧把查不到误判成范围未变。
@@ -331,9 +407,15 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	// A-08 防疲劳（AUTO-31）：先合并（同 task+digest 在途 pending 复用同一单
 	// ——一个在途 digest 恰一张单，一次一议不变；已裁决行不合并，拒绝后重新
 	// 申请照常新开），再限速（窗口内待审超限拒绝建单）。
+	// AUTO-59：复用条件**同时**要求 scope_version 与运行面三面相同——只按
+	// task+digest 复用会让 A 意图的在途单被 B 意图（或另一个目录上的一次执行）
+	// 借走，正是本卡要消灭的借用。身份不同 ⇒ 各自建单（防疲劳限速照常生效）。
 	if existing, err := d.pendingDeleteApprovalByDigest(ctx, req.TaskID, req.Digest); err != nil {
 		return nil, fmt.Errorf("查在途同 digest 审批: %w", err)
-	} else if existing != nil && existing.ScopeVersion == scopeVersion {
+	} else if existing != nil && existing.ScopeVersion == scopeVersion &&
+		existing.AgentKey == req.AgentKey &&
+		existing.IntentID == req.IntentID &&
+		existing.WorkingDir == req.WorkingDir {
 		return existing, nil
 	}
 	// AUTO-48：范围已变更的在途同 digest 单**不得**被合并复用（复用等于让旧审批
@@ -365,6 +447,9 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 		Status:        string(DeleteApprovalPending),
 		ExpiresAt:     expires,
 		ScopeVersion:  scopeVersion,
+		AgentKey:      req.AgentKey,
+		IntentID:      req.IntentID,
+		WorkingDir:    req.WorkingDir,
 	}
 	// AUTO-56（0.18.25）：回放凭证——**原始入参**（req.Payload，不是脱敏后的
 	// payload）加密后与审批单**同事务**落库；凭证 expires_at 取审批的 expires_at。
@@ -384,11 +469,12 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO delete_approvals
 		   (id, task_id, session_id, tool_name, target_refs, action_payload,
-		    action_digest, reason, status, expires_at, scope_version)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		    action_digest, reason, status, expires_at, scope_version,
+		    agent_key, intent_id, working_dir)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 		row.ID, row.TaskID, row.SessionID, row.ToolName, targets,
 		payload, row.ActionDigest, row.Reason, row.Status, row.ExpiresAt,
-		row.ScopeVersion); err != nil {
+		row.ScopeVersion, row.AgentKey, row.IntentID, row.WorkingDir); err != nil {
 		_ = tx.Rollback()
 		return nil, fmt.Errorf("写入删除审批: %w", err)
 	}
@@ -787,13 +873,19 @@ func (d *DB) ClaimDeleteApprovalForExecution(ctx context.Context, id string) (*D
 // 任何一项不符 ⇒ 条件更新 0 行 ⇒ 凭证无效（fail-closed）：
 //   - TaskID / ToolName / Digest：跨任务、换工具、改参数一律失配；
 //   - SessionID：精确相等（任务内运行两边都是空串即匹配；不许「为空则跳过」）；
-//   - TargetRefs：按 JSONB 精确相等比对（顺序敏感；任何一边为空都不跳过）。
+//   - TargetRefs：按 JSONB 精确相等比对（顺序敏感；任何一边为空都不跳过）；
+//   - AgentKey / IntentID / WorkingDir（AUTO-59 建单侧运行面身份三面）：精确相等。
+//     三者把「同一份 argv」升格为「同一批文件」（相对路径按同一基目录解析）并禁止
+//     交叉意图借用同一张单；存量行三列为 NULL ⇒ 与任何值都不相等 ⇒ 核销必失败。
 type DeleteApprovalBinding struct {
 	TaskID     int64
 	SessionID  string
 	ToolName   string
 	TargetRefs []string
 	Digest     string
+	AgentKey   string
+	IntentID   int64
+	WorkingDir string
 }
 
 // ConsumeDeleteApproval 宿主回放时一次性核销：**单条带条件的原子更新**（不做
@@ -813,6 +905,13 @@ type DeleteApprovalBinding struct {
 // 一律不可核销（生产批准路径已原子推到 queued，若前置仍是 approved 则生产上不存在
 // 可核销的行，回放闭环不可达）。其余条件（全绑定、scope_version 子查询、未过期、
 // 一次性、并发单赢家）**一律不放宽**。
+//
+// AUTO-59：条件**末尾追加**三条运行面身份谓词（agent_key=$7 / intent_id=$8 /
+// working_dir=$9）。它们只做精确相等、**不删不挪任何既有谓词、不 OR 放宽**：既有九面
+// （id / status / task_id / tool_name / session_id / target_refs / action_digest /
+// expires_at / scope_version 子查询）逐字保持，参数序号 $1..$6 与
+// consumeScopeVersionPredicate 里的 $2 一律不变。存量行三列是 NULL ⇒ 三值逻辑下
+// 条件不成立 ⇒ 0 行 ⇒ 凭证无效（fail-closed，不回填存量行）。
 //
 // 一次性与并发：条件更新在库里对同一行加行锁，且 status='executing' 是前置条件，
 // 并发核销只有一方命中（另一方 0 行），已 consumed 的行不再满足条件。过期判定用
@@ -842,12 +941,14 @@ func (d *DB) ConsumeDeleteApproval(ctx context.Context, id string, bind DeleteAp
 		      AND session_id=$4 AND target_refs=$5::jsonb AND action_digest=$6
 		      AND expires_at > now()
 		      AND `+consumeScopeVersionPredicate+`
+		      AND agent_key=$7 AND intent_id=$8 AND working_dir=$9
 		    RETURNING `+deleteApprovalColumns+`
 		 ), `+destroyCTE+`
 		 SELECT `+deleteApprovalColumns+` FROM flipped`,
-		id, bind.TaskID, bind.ToolName, bind.SessionID, string(targets), bind.Digest))
+		id, bind.TaskID, bind.ToolName, bind.SessionID, string(targets), bind.Digest,
+		bind.AgentKey, bind.IntentID, bind.WorkingDir))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: 凭证无效（不存在/状态不符/绑定失配/已核销/已过期/范围已变更）", ErrDeleteApprovalInvalid)
+		return nil, fmt.Errorf("%w: 凭证无效（不存在/状态不符/绑定失配/运行面身份失配/已核销/已过期/范围已变更）", ErrDeleteApprovalInvalid)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("核销审批: %w", err)
@@ -856,10 +957,13 @@ func (d *DB) ConsumeDeleteApproval(ctx context.Context, id string, bind DeleteAp
 }
 
 // deleteApprovalColumns 是台账读面的统一列序（SELECT 与 RETURNING 共用）。
-// 含 AUTO-48 的 scope_version —— 所有读面必须走这一份，避免新列漏扫。
+// 含 AUTO-48 的 scope_version 与 AUTO-59 的运行面身份三列 —— 所有读面必须走这一份，
+// 避免新列漏扫（列序与 scanDeleteApproval 的扫描顺序**严格一致**，缺/错序即 42703
+// 或错位取值）。三列可空：存量行读回零值（"" / 0 / ""）。
 const deleteApprovalColumns = `id, task_id, session_id, tool_name, target_refs, action_payload,
 	       action_digest, reason, status, requested_at, expires_at,
-	       approved_by, approved_at, consumed_at, result_summary, scope_version`
+	       approved_by, approved_at, consumed_at, result_summary, scope_version,
+	       agent_key, intent_id, working_dir`
 
 // consumeScopeVersionPredicate 是核销语句里「审批绑定的范围版本必须等于**当前**
 // 任务范围版本」的条件片段（AUTO-48）。
@@ -881,14 +985,21 @@ type deleteApprovalRowScanner interface{ Scan(dest ...any) error }
 func scanDeleteApproval(sc deleteApprovalRowScanner) (*DeleteApproval, error) {
 	row := &DeleteApproval{}
 	var targetRefs, payload []byte
+	// AUTO-59：身份三列可空，用 Null* 中转后折成零值（结构体保持值类型，不引入指针）。
+	// NULL（存量行）⇒ "" / 0 / "" ⇒ 与任何核销绑定都不相等 ⇒ 核销必失败（fail-closed）。
+	var agentKey, workingDir sql.NullString
+	var intentID sql.NullInt64
 	if err := sc.Scan(&row.ID, &row.TaskID, &row.SessionID, &row.ToolName, &targetRefs, &payload,
 		&row.ActionDigest, &row.Reason, &row.Status, &row.RequestedAt, &row.ExpiresAt,
 		&row.ApprovedBy, &row.ApprovedAt, &row.ConsumedAt, &row.ResultSummary,
-		&row.ScopeVersion); err != nil {
+		&row.ScopeVersion, &agentKey, &intentID, &workingDir); err != nil {
 		return nil, err
 	}
 	row.TargetRefs = scanStringSlice(targetRefs)
 	row.ActionPayload = payload
+	row.AgentKey = agentKey.String
+	row.IntentID = intentID.Int64
+	row.WorkingDir = workingDir.String
 	return row, nil
 }
 
@@ -1111,13 +1222,16 @@ func (d *DB) DeleteApprovalByID(ctx context.Context, id string) (*DeleteApproval
 }
 
 // ensureDeleteApprovalsSchema 是访问层的幂等入口：台账本体 + scope_version 列 +
-// 八值状态约束都要就位（读面统一列序已含 scope_version，缺列会在运行期报 42703；
-// 状态约束没扩到八值时 queued/executing/failed 会被 23514 拒）。
+// 八值状态约束 + 运行面身份三列都要就位（读面统一列序已含这些列，缺列会在运行期报
+// 42703；状态约束没扩到八值时 queued/executing/failed 会被 23514 拒）。
 func (d *DB) ensureDeleteApprovalsSchema() error {
 	if err := d.EnsureDeleteApprovalsSchema(); err != nil {
 		return err
 	}
 	if err := d.EnsureDeleteApprovalScopeVersionSchema(); err != nil {
+		return err
+	}
+	if err := d.EnsureDeleteApprovalRunIdentitySchema(); err != nil {
 		return err
 	}
 	return d.EnsureDeleteApprovalStatesSchema()

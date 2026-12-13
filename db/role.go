@@ -389,4 +389,7 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// AUTO-49（0.18.27）删除审批状态机八值约束（db/delete_approvals.go）：启动期
 	// 已由迁移连接换约束，运行期懒执行变空操作。
 	deleteApprovalStatesSchemaReady.Store(pool, struct{}{}) // db/delete_approvals.go
+	// AUTO-59（0.18.38）删除审批单的建单侧运行面身份三列（db/delete_approvals.go）：
+	// 启动期已由迁移连接补列+约束，运行期懒执行变空操作。
+	deleteApprovalRunIdentitySchemaReady.Store(pool, struct{}{}) // db/delete_approvals.go
 }

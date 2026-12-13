@@ -539,6 +539,13 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureDeleteApprovalStatesSchema(); err != nil {
 			return fmt.Errorf("apply delete approval states schema: %w", err)
 		}
+		// AUTO-59（0.18.38）：delete_approvals 的建单侧运行面身份三列（agent_key /
+		// intent_id / working_dir）+ 兜底 CHECK 约束。同款理由：读面统一列序已引用这三
+		// 列，漏接启动期会让首个读在受限角色下报 42703。幂等 DDL（含并发首启的 42710
+		// 捕获），见 db/schema_delete_approval_run_identity.sql。
+		if err := schemaDB.EnsureDeleteApprovalRunIdentitySchema(); err != nil {
+			return fmt.Errorf("apply delete approval run identity schema: %w", err)
+		}
 		// J-05（0.15.223）：task_summaries（任务进度/结果总结，终态收口一次生成）。
 		// 幂等 DDL，见 db/schema_task_summary.sql。
 		if err := schemaDB.EnsureTaskSummarySchema(); err != nil {

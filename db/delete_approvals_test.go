@@ -43,10 +43,17 @@ func bindOf(row *DeleteApproval, taskID int64) DeleteApprovalBinding {
 		ToolName:   row.ToolName,
 		TargetRefs: row.TargetRefs,
 		Digest:     row.ActionDigest,
+		AgentKey:   row.AgentKey,
+		IntentID:   row.IntentID,
+		WorkingDir: row.WorkingDir,
 	}
 }
 
 // deleteApprovalReq 是测试用最小请求。
+//
+// AUTO-59：建单侧运行面身份三面是必填（缺失即 fail-closed 拒建单）——这里给测试
+// 夹具一组固定的真实身份，既有用例的断言一律不动。需要换身份的用例照旧在返回的
+// 结构体上改字段。
 func deleteApprovalReq(taskID int64, payload string) DeleteApprovalRequest {
 	return DeleteApprovalRequest{
 		TaskID:     taskID,
@@ -56,6 +63,9 @@ func deleteApprovalReq(taskID int64, payload string) DeleteApprovalRequest {
 		Payload:    json.RawMessage(payload),
 		Digest:     "digest-" + payload,
 		Reason:     "测试删除",
+		AgentKey:   "worker",
+		IntentID:   1,
+		WorkingDir: "/work/intent-1",
 	}
 }
 
@@ -1856,6 +1866,9 @@ func TestCreateDeleteApprovalValueLevelRedactionKeepsDigestOnRawInput(t *testing
 		Payload:    raw,
 		Digest:     wantDigest,
 		Reason:     "AUTO-50 值级脱敏验收",
+		AgentKey:   "worker",
+		IntentID:   1,
+		WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批: %v", err)
