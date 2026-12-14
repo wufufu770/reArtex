@@ -352,6 +352,14 @@ type RecordFindingInput struct {
 	// 超出 1–4 整单拒绝。证据等级高于可验证上限时由系统降级，不按自报原样落库。
 	ImpactLevel   int
 	EvidenceLevel int
+	// RootCauseKey 是调用方预先算好的根因标记键（evidence.RootCauseKeyFromEvidence；
+	// db 层不依赖 evidence 包，依赖方向反了）。空键 = 自由文本归因不可靠，不参与
+	// 去重闸（宁缺勿错口径）。非空键在 INSERT 内同事务写入，供查重闸与人工合并使用。
+	RootCauseKey string
+	// EvidenceStatus 是调用方算好的证据交叉验证态（verified/unverified/na）。
+	// 空值落库为 na（与既有列默认一致）；非空值必须属于三态之一。随 INSERT 一起
+	// 写入，不再做 INSERT 后的补写 UPDATE（避免崩溃窗口丢列）。
+	EvidenceStatus string
 }
 
 type RecordedFinding struct {
@@ -401,6 +409,45 @@ func replayEvidenceID(in RecordFindingInput, prepared []PreparedTrafficEvidence)
 func (d *DB) RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
 	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 		return nil, err
+	}
+	// DEDUP-1 重复上报硬闸：锁后立刻按 (task_id, root_cause_key) 查活行。
+	// 放在任务锁之后才能保证并发上报同一 key 只落一条（同任务串行化）。
+	// 拒绝集合按 task_id 收窄：跨任务同 key 不拦，仍走既有「标记 + 人工合并」。
+	rootCauseKey := strings.TrimSpace(in.RootCauseKey)
+	if rootCauseKey != "" && in.TaskID > 0 {
+		existingID, found, err := d.findActiveFindingByRootCauseTx(ctx, tx, in.TaskID, rootCauseKey)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			disabled, err := findingDedupGateDisabledTx(tx)
+			if err != nil {
+				return nil, err
+			}
+			if !disabled {
+				return nil, &FindingDedupConflictError{ExistingFindingID: existingID, TaskID: in.TaskID}
+			}
+			// 闸被 operator 显式关闭（且已确认）时放行，但必须留审计痕。
+			payload, _ := json.Marshal(map[string]any{
+				"task_id": in.TaskID, "existing_finding_id": existingID,
+			})
+			if _, aerr := d.AppendAuditEvent(AuditEvent{
+				Actor: "worker", ToolName: "report_finding", Action: "finding_dedup_gate_bypassed",
+				Source: "agent", Reason: "operator 显式关闭重复上报硬闸，放行同根因重复上报",
+				Payload: payload,
+			}); aerr != nil {
+				return nil, fmt.Errorf("去重闸旁路审计落链失败，拒绝放行（需人工核查）: %w", aerr)
+			}
+		}
+	}
+	evidenceStatus := strings.TrimSpace(in.EvidenceStatus)
+	if evidenceStatus == "" {
+		evidenceStatus = "na"
+	}
+	switch evidenceStatus {
+	case "verified", "unverified", "na":
+	default:
+		return nil, fmt.Errorf("evidence_status 只能是 verified/unverified/na，收到 %q", evidenceStatus)
 	}
 	if in.TaskID > 0 {
 		var expID int64
@@ -503,8 +550,8 @@ VALUES($1,'finding',$2,9,'pending',$3) RETURNING id`, in.ExplorationID, string(p
 	}
 	raw, _ := json.Marshal(assets)
 	replayID := replayEvidenceID(in, prepared)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,replay_evidence_id,impact_level,evidence_level,evidence_level_requested,evidence_level_reason)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), replayID, impact, applied, requested, reason).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,replay_evidence_id,impact_level,evidence_level,evidence_level_requested,evidence_level_reason,root_cause_key,evidence_status)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), replayID, impact, applied, requested, reason, rootCauseKey, evidenceStatus).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	out.ImpactLevel = impact

@@ -190,11 +190,10 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 		if err != nil {
 			return err
 		}
-		out, err = s.DB.RecordFindingTx(ctx, tx, in, prepared)
-		if err != nil {
-			return err
-		}
-		// 证据交叉验证 + root_cause 标记（0.15.35）：同事务 best-effort 旁路。
+		// DEDUP-1：root_cause_key 与 evidence_status 必须在 INSERT 之前算好并随行
+		// 写入（不再 INSERT 后补 UPDATE——两次之间崩溃会永久丢 key，查重闸也拿不到
+		// 时间顺序上的 key）。证据交叉验证只依赖 exploration/evidence 与事务内
+		// activity，不依赖 finding id，因此可以前置到 RecordFindingTx 之前。
 		// E-03（0.15.170）：验证失败不静默——错误带出事务，提交后补审计留痕
 		//（状态已 fail-closed 落 'na'，审计只补「为什么 na」的出处）。
 		status, verr := s.VerifyEvidenceAgainstActivity(ctx, tx, in.ExplorationID, in.Evidence)
@@ -202,10 +201,12 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 			verifyErr = verr
 			status = "na"
 		}
-		rck := RootCauseKeyFromEvidence(in.VulnClass, in.Evidence)
-		_, _ = tx.ExecContext(ctx,
-			`UPDATE findings SET evidence_status=$2, root_cause_key=$3 WHERE id=$1`,
-			out.FindingID, status, rck)
+		in.RootCauseKey = RootCauseKeyFromEvidence(in.VulnClass, in.Evidence)
+		in.EvidenceStatus = status
+		out, err = s.DB.RecordFindingTx(ctx, tx, in, prepared)
+		if err != nil {
+			return err
+		}
 		return nil
 	})
 	if err == nil && verifyErr != nil {
@@ -513,4 +514,3 @@ func normalizeEvidenceLine(s string) string {
 
 // markEvidenceAndRootCause 的逻辑已并入 Store.Record（E-03，0.15.170）：验证失败
 // 需带出事务补审计留痕（fail-closed 落 na 不变，审计补「为什么 na」的出处）。
-

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/evidence"
 	"github.com/Autumn-27/artex/internal/ingestsanitize"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -1896,6 +1897,14 @@ func parseFindingLevel(raw json.RawMessage) (int, error) {
 	return n, nil
 }
 
+// findingDuplicateRejectionMessage 是 DEDUP-1 重复上报硬闸的拒绝文案：不只说
+// 「不行」，还写清怎么补，并提前堵住「改摘要绕过」（闸键只看 vulnclass+host+
+// 路径模式，换措辞再报就会绕过）。
+func findingDuplicateRejectionMessage(existingID int64) string {
+	return fmt.Sprintf("report_finding 预检拒绝[%s]：本任务已存在同根因漏洞（已有 finding_id=%d）。请勿重复上报，也不要通过改写摘要绕过去重：① 若只是补充证据/流量，请用 bind_finding_traffic(finding_id=%d) 或在已有 finding 详情中补充证据，不要重新上报；② 若确属不同根因（不同参数 / 不同 sink / 不同利用方式），请在 summary 中写明与 finding_id=%d 的差异，并把 vulnclass 精确到可区分的类别后重新上报。",
+		db.FindingDedupRejectCode, existingID, existingID, existingID)
+}
+
 func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", `记录确认的漏洞。任务上下文传当前 intent_id。返回 finding_id（独立漏洞记录 ID）与 finding_node_id（探索节点 ID，第一行保留该编号）。
 
@@ -1980,6 +1989,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			return actool.Errorf(err.Error()), nil
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), ImpactLevel: impact, EvidenceLevel: evidenceLevel}
+		// DEDUP-1：key 由调用方前置算好传入 db 层（db 不依赖 evidence）；无 recorder
+		// 的委派回退路径同样带上 key，才能被同一道查重闸覆盖并把 key 写进 INSERT。
+		input.RootCauseKey = evidence.RootCauseKeyFromEvidence(a.VulnClass, a.Evidence)
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1989,6 +2001,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			recorded, err = t.ts.RecordFinding(ctx, input)
 		}
 		if err != nil {
+			var dup *db.FindingDedupConflictError
+			if errors.As(err, &dup) {
+				return actool.Errorf(findingDuplicateRejectionMessage(dup.ExistingFindingID)), nil
+			}
 			return actool.Errorf(err.Error()), nil
 		}
 		if t.notifyFinding != nil {

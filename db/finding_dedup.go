@@ -27,10 +27,12 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -70,13 +72,82 @@ var (
 	// ErrDedupSeverityConflict 同 key 但严重度冲突：卡面「宁可重复，不可错并」——
 	// 不带显式 override 不许合并，override 会记进审计。
 	ErrDedupSeverityConflict = errors.New("同根因但严重度冲突，需显式确认才能合并")
+	// ErrFindingDuplicateRootCause 是 DEDUP-1 重复上报硬闸的哨兵错误：本任务已
+	// 存在同 root_cause_key 的活行。错误详情用 FindingDedupConflictError 携带
+	// 已有 finding_id（调用方据此给下一步指引）。
+	ErrFindingDuplicateRootCause = errors.New("duplicate_root_cause")
 )
+
+// FindingDedupRejectCode 是重复上报拒绝文案里的机器可读原因码。
+const FindingDedupRejectCode = "duplicate_root_cause"
+
+// 重复上报硬闸的 operator 显式开关。默认开；只有同时写
+// finding_dedup_gate=off 与 finding_dedup_gate_off_confirmed=1 才旁路，
+// 未确认的 off 一律按默认开执行（fail-closed，形态同 confirm_fail_open /
+// intercept_ask_timeout_allow_confirmed 的一次性确认纪律）。旁路放行会写
+// finding_dedup_gate_bypassed 审计。
+const (
+	FindingDedupGateSetting             = "finding_dedup_gate"
+	FindingDedupGateOffConfirmedSetting = "finding_dedup_gate_off_confirmed"
+)
+
+// FindingDedupConflictError 表示同任务已存在同根因的活 finding。
+type FindingDedupConflictError struct {
+	ExistingFindingID int64
+	TaskID            int64
+}
+
+func (e *FindingDedupConflictError) Error() string {
+	return fmt.Sprintf("%s: 本任务已存在同根因漏洞 finding_id=%d", FindingDedupRejectCode, e.ExistingFindingID)
+}
+
+func (e *FindingDedupConflictError) Unwrap() error { return ErrFindingDuplicateRootCause }
+
+// findActiveFindingByRootCauseTx 在任务锁内按 (task_id, root_cause_key) 取已有的
+// 活行。死亡态口径照抄 ListDedupCandidates：duplicate / ignored / false_positive
+// 不拦（复核后判死、重打一次的合法路径）。taskID<=0 或空 key 不参与查重
+// （空键是自由文本归因不可靠的合法状态，不得互相拦）。
+func (d *DB) findActiveFindingByRootCauseTx(ctx context.Context, tx *sql.Tx, taskID int64, key string) (int64, bool, error) {
+	if taskID <= 0 || key == "" {
+		return 0, false, nil
+	}
+	var id int64
+	err := tx.QueryRowContext(ctx, `
+SELECT id FROM findings
+WHERE task_id = $1
+  AND root_cause_key = $2
+  AND parent_finding_id IS NULL
+  AND status NOT IN ('duplicate', 'ignored', 'false_positive')
+ORDER BY created_at, id
+LIMIT 1`, taskID, key).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("查询同根因活 finding 失败: %w", err)
+	}
+	return id, true, nil
+}
+
+// findingDedupGateDisabledTx 判定去重闸是否被 operator 显式关闭并确认。
+func findingDedupGateDisabledTx(tx *sql.Tx) (bool, error) {
+	var gate, confirmed string
+	err := tx.QueryRow(`SELECT
+  COALESCE((SELECT value FROM settings WHERE key=$1), ''),
+  COALESCE((SELECT value FROM settings WHERE key=$2), '')`,
+		FindingDedupGateSetting, FindingDedupGateOffConfirmedSetting).Scan(&gate, &confirmed)
+	if err != nil {
+		return false, fmt.Errorf("读取去重闸开关失败: %w", err)
+	}
+	return strings.EqualFold(strings.TrimSpace(gate), "off") &&
+		strings.TrimSpace(confirmed) == "1", nil
+}
 
 // AffectedLocation 是父 finding 的 affected_locations[] 一项：同一根因出现过的
 // 位置（含父自己——首个位置是父自己，合并后组里每个成员都有出处）。
 type AffectedLocation struct {
-	Endpoint  string `json:"endpoint"`         // 证据里的首条 URL（可空；自由文本归因不可靠时不硬造）
-	Param     string `json:"param,omitempty"`  // 本仓 findings 无参数字段，恒空（卡面字段 N/A 留档）
+	Endpoint  string `json:"endpoint"`          // 证据里的首条 URL（可空；自由文本归因不可靠时不硬造）
+	Param     string `json:"param,omitempty"`   // 本仓 findings 无参数字段，恒空（卡面字段 N/A 留档）
 	TaskID    *int64 `json:"task_id,omitempty"` // 来源任务：父自己=首次发现任务，子=各自任务（跨任务合并的来源标注）
 	FindingID int64  `json:"finding_id"`
 	FirstSeen string `json:"first_seen"` // RFC3339；取库里 created_at（权威），调用方传的不采纳
@@ -256,23 +327,23 @@ func locationExists(locs []AffectedLocation, findingID int64) bool {
 
 // DedupCandidateMember 是候选组里一条 finding 的投影。
 type DedupCandidateMember struct {
-	FindingID int64   `json:"finding_id"`
-	Name      string  `json:"name"`
-	VulnClass string  `json:"vulnclass"`
-	Severity  string  `json:"severity"`
-	Status    string  `json:"status"`
-	TaskID    *int64  `json:"task_id,omitempty"`
-	CreatedAt string  `json:"created_at"`
+	FindingID int64  `json:"finding_id"`
+	Name      string `json:"name"`
+	VulnClass string `json:"vulnclass"`
+	Severity  string `json:"severity"`
+	Status    string `json:"status"`
+	TaskID    *int64 `json:"task_id,omitempty"`
+	CreatedAt string `json:"created_at"`
 }
 
 // DedupCandidateGroup 是一组「疑似同根因」候选：同 root_cause_key 的未合并行
 // ≥2 条。SeverityConflict/CrossTask 是给人工的裁决提示（冲突组合并需显式 override）。
 type DedupCandidateGroup struct {
-	RootCauseKey    string                `json:"root_cause_key"`
-	Count           int                   `json:"count"`
-	SeverityConflict bool                `json:"severity_conflict"`
-	CrossTask       bool                  `json:"cross_task"`
-	Members         []DedupCandidateMember `json:"members"`
+	RootCauseKey     string                 `json:"root_cause_key"`
+	Count            int                    `json:"count"`
+	SeverityConflict bool                   `json:"severity_conflict"`
+	CrossTask        bool                   `json:"cross_task"`
+	Members          []DedupCandidateMember `json:"members"`
 }
 
 // ListDedupCandidates 列出待人工裁决的同根因组：未合并（无父且非 duplicate）、
@@ -314,10 +385,10 @@ LIMIT $2`, taskID, limit)
 	var out []DedupCandidateGroup
 	for rows.Next() {
 		var (
-			g      DedupCandidateGroup
-			mRaw   []byte
-			sevK   int
-			taskK  int
+			g     DedupCandidateGroup
+			mRaw  []byte
+			sevK  int
+			taskK int
 		)
 		if err := rows.Scan(&g.RootCauseKey, &g.Count, &sevK, &taskK, &mRaw); err != nil {
 			return nil, fmt.Errorf("读去重候选行失败: %w", err)
@@ -337,12 +408,12 @@ LIMIT $2`, taskID, limit)
 // FindingMergeView 是一条 finding 的合并视图：父视角给出子清单与合并账本；
 // 子视角给出父指针。人工合并后的持久读面（不挤 Finding DTO，零列表查询变更）。
 type FindingMergeView struct {
-	FindingID        int64              `json:"finding_id"`
-	IsDuplicate      bool               `json:"is_duplicate"`
-	ParentFindingID  int64              `json:"parent_finding_id,omitempty"`
-	MergeCount       int                `json:"merge_count"`
-	AffectedLocations []AffectedLocation `json:"affected_locations"`
-	Children         []DedupCandidateMember `json:"children,omitempty"`
+	FindingID         int64                  `json:"finding_id"`
+	IsDuplicate       bool                   `json:"is_duplicate"`
+	ParentFindingID   int64                  `json:"parent_finding_id,omitempty"`
+	MergeCount        int                    `json:"merge_count"`
+	AffectedLocations []AffectedLocation     `json:"affected_locations"`
+	Children          []DedupCandidateMember `json:"children,omitempty"`
 }
 
 // GetFindingMergeView 读合并视图（父或子都可用：子返回 is_duplicate+parent 指针）。
