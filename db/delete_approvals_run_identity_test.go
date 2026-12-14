@@ -639,3 +639,340 @@ func TestEnsureDeleteApprovalRunIdentitySchemaConcurrentBoot(t *testing.T) {
 		t.Fatalf("42710 路径后约束应恰一份且已校验: n=%d validated=%v", n, ok)
 	}
 }
+
+// ── T4 + T5：跨 worker / 同意图换目录 —— 逐面隔离 ─────────────────────────
+
+// T4/T5 的真运行面：三条用例都以它为建单身份，核销时**只改一面**。
+// （既有 TestConsumeDeleteApprovalRunIdentityCrossIntent 同时改了 intent_id 与
+// working_dir——它能证明「跨意图借不走」，但证明不了是哪条谓词拦下的；下面补齐
+// 单面隔离。既有断言一律不动。）
+const (
+	ridT45Agent  = "worker"
+	ridT45Intent = int64(71)
+	ridT45Dir    = "/work/intent-71"
+)
+
+// ridFaceDiffs 数出绑定相对台账行改了几个运行面身份，并列出面名。T4/T5/T6/T9 的
+// 逐面隔离自检用：**必须恰好一面不同**，否则「哪条谓词拦下的」无从证明。
+func ridFaceDiffs(row *DeleteApproval, bind DeleteApprovalBinding) (int, []string) {
+	n := 0
+	var which []string
+	if bind.AgentKey != row.AgentKey {
+		n++
+		which = append(which, "agent_key")
+	}
+	if bind.IntentID != row.IntentID {
+		n++
+		which = append(which, "intent_id")
+	}
+	if bind.WorkingDir != row.WorkingDir {
+		n++
+		which = append(which, "working_dir")
+	}
+	return n, which
+}
+
+// TestConsumeDeleteApprovalRunIdentitySingleFaceIsolation 钉 T4（跨 worker：同任务、
+// 同 digest、同目录，只换 intent_id / 只换 agent_key）与 T5（同意图换目录：只换
+// working_dir，用**任务级目录**顶替意图目录）——每个用例只改一面，且：
+//   - 核销失败 + ErrDeleteApprovalInvalid + 文案「凭证无效」；
+//   - 台账不动（仍 executing、未消费）；
+//   - 真运行面在该失败之后**仍能**核销成功 ⇒ 失败确由那**一面**拦下，不是单被弄坏；
+//   - 三例文案逐字相同，且不泄露面名 / 取值（沿用 A59-1 口径）。
+func TestConsumeDeleteApprovalRunIdentitySingleFaceIsolation(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+
+	cases := []struct {
+		name   string
+		face   string
+		mutate func(b *DeleteApprovalBinding)
+	}{
+		{
+			"T4 只换 intent_id（跨 worker 同任务同 digest 同目录）",
+			"intent_id",
+			func(b *DeleteApprovalBinding) { b.IntentID = ridT45Intent + 1 },
+		},
+		{
+			"T4 只换 agent_key（同一意图同目录的另一条 lane）",
+			"agent_key",
+			func(b *DeleteApprovalBinding) { b.AgentKey = "auditor" },
+		},
+		{
+			"T5 只换 working_dir（任务级目录顶替意图目录）",
+			"working_dir",
+			func(b *DeleteApprovalBinding) { b.WorkingDir = "/work" },
+		},
+	}
+
+	msgs := map[string]string{}
+	for i, tc := range cases {
+		row := ridClaim(t, d, ridReq(taskID, "iso-"+strconv.Itoa(i), ridT45Agent, ridT45Intent, ridT45Dir))
+
+		// 前置：未改动前，绑定与台账**逐面相同**（否则后面的「只改一面」不成立）。
+		bind := bindOf(row, taskID)
+		if n, which := ridFaceDiffs(row, bind); n != 0 {
+			t.Fatalf("[%s] 前置：绑定应与台账逐面相同，实际改了 %d 面 %v", tc.name, n, which)
+		}
+		tc.mutate(&bind)
+		// 硬自检：恰好一面不同，且是声明的那一面。
+		if n, which := ridFaceDiffs(row, bind); n != 1 || which[0] != tc.face {
+			t.Fatalf("[%s] 用例必须恰好改动一面 %q，实际改了 %d 面 %v", tc.name, tc.face, n, which)
+		}
+
+		_, err := d.ConsumeDeleteApproval(ctx, row.ID, bind)
+		if !errors.Is(err, ErrDeleteApprovalInvalid) {
+			t.Fatalf("[%s] 单面失配核销必须凭证无效: %v", tc.name, err)
+		}
+		if !strings.Contains(err.Error(), "凭证无效") {
+			t.Fatalf("[%s] 失配文案应是「凭证无效」口径: %v", tc.name, err)
+		}
+		msgs[tc.name] = err.Error()
+
+		// 失配核销不得改动台账：仍 executing、未消费。
+		if got, gerr := d.DeleteApprovalByID(ctx, row.ID); gerr != nil || got == nil ||
+			got.Status != string(DeleteApprovalExecuting) || got.ConsumedAt != nil {
+			t.Fatalf("[%s] 失配核销不得改动台账（应仍 executing、未消费）: %v %+v", tc.name, gerr, got)
+		}
+
+		// 真运行面仍可核销：失败只因那一面，不是因为单被前面几步弄坏。
+		if _, err := d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID)); err != nil {
+			t.Fatalf("[%s] 真运行面在单面失配之后应仍可核销（一次性凭证未被误耗）: %v", tc.name, err)
+		}
+	}
+
+	// 文案**不指认哪一面**：三例（含 intent_id / agent_key / working_dir）逐字相同。
+	var first, firstName string
+	for name, m := range msgs {
+		if first == "" {
+			first, firstName = m, name
+			continue
+		}
+		if m != first {
+			t.Fatalf("单面失配文案必须与具体哪一面无关：%q → %q，而 %q → %q", firstName, first, name, m)
+		}
+	}
+	for _, leak := range []string{"agent_key", "intent_id", "working_dir", "auditor", "/work"} {
+		if strings.Contains(first, leak) {
+			t.Fatalf("失配文案不得泄露绑定面 %q: %s", leak, first)
+		}
+	}
+}
+
+// ── T6：intent_id <= 0 不受管（db 侧） ────────────────────────────────────
+
+// TestDeleteApprovalRunIdentityIntentNonPositiveUnmanaged 钉 T6 的 db 侧三条腿：
+//  1. 建单侧：intent_id = 0 / 负数一律拒建单且**不落行**（×4 全矩阵归 T2，这里只
+//     为 T6 自包含重钉「不受管身份换不来审批单」这一条）；
+//  2. 库层兜底：绕过 Go 校验直接 INSERT intent_id<=0 ⇒ 被 CHECK 约束
+//     delete_approvals_run_identity_binding 拒（23514；NULL 仍放行 = 存量行，见 T7）；
+//  3. 核销侧：拿一张真单（intent>0），绑定带 intent_id=0 / 负数 ⇒ 0 行（凭证无效）。
+//
+// 覆盖归属：agent 层的同一条承诺（planner/mainagent/chat 恒 IntentID=0 ⇒ 建不出
+// 删除审批单）已由 A59-2 的 TestCheckActionGateIntentZeroFailsClosed 覆盖，本卡
+// 不再在 agent 层重复堆用例。
+func TestDeleteApprovalRunIdentityIntentNonPositiveUnmanaged(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+
+	rows := func() int {
+		t.Helper()
+		var n int
+		if err := d.QueryRowContext(ctx,
+			"SELECT count(*) FROM delete_approvals WHERE task_id=$1", taskID).Scan(&n); err != nil {
+			t.Fatalf("读台账行数: %v", err)
+		}
+		return n
+	}
+
+	// ① 建单侧拒（不落行）。
+	before := rows()
+	for _, intent := range []int64{0, -9} {
+		if _, err := d.CreateDeleteApproval(ctx,
+			ridReq(taskID, "t6-create", ridT45Agent, intent, ridT45Dir)); err == nil {
+			t.Fatalf("建单侧 intent_id=%d 必须拒建单（不受管身份不得换来审批单）", intent)
+		}
+	}
+	if after := rows(); after != before {
+		t.Fatalf("intent_id<=0 拒建单不得留下审批行: %d -> %d", before, after)
+	}
+
+	// ② 库层兜底：CHECK 约束拒 intent_id<=0（不依赖 Go 侧校验存活）。
+	backstopIDs := []string{
+		"33333333-4444-5555-6666-777777777770",
+		"33333333-4444-5555-6666-777777777771",
+	}
+	t.Cleanup(func() {
+		_, _ = d.ExecContext(context.Background(),
+			"DELETE FROM delete_approvals WHERE id IN ($1,$2)", backstopIDs[0], backstopIDs[1])
+	})
+	for i, bad := range []int64{0, -3} {
+		sqlInsert := "INSERT INTO delete_approvals " +
+			"(id, task_id, session_id, tool_name, target_refs, action_payload, " +
+			"action_digest, status, expires_at, agent_key, intent_id, working_dir) " +
+			"VALUES ($1,$2,'','delete_file','[]'::jsonb,'{}'::jsonb,$3,'pending', " +
+			"now() + interval '10 minutes', $4, $5, $6)"
+		_, err := d.ExecContext(ctx, sqlInsert,
+			backstopIDs[i], taskID, "t6-check-"+strconv.FormatInt(bad, 10),
+			ridT45Agent, bad, ridT45Dir)
+		if err == nil {
+			t.Fatalf("库层意图 CHECK 必须拒 intent_id=%d（兜底不得形同虚设）", bad)
+		}
+		if !strings.Contains(err.Error(), "delete_approvals_run_identity_binding") &&
+			!strings.Contains(err.Error(), "23514") {
+			t.Fatalf("intent_id=%d 应被运行面身份 CHECK 拒（23514）: %v", bad, err)
+		}
+	}
+
+	// ③ 核销侧：真单（intent 71）配 intent_id=0 / 负数的绑定 ⇒ 0 行。
+	row := ridClaim(t, d, ridReq(taskID, "t6-consume", ridT45Agent, ridT45Intent, ridT45Dir))
+	for _, bad := range []int64{0, -1} {
+		bind := bindOf(row, taskID)
+		bind.IntentID = bad
+		if n, which := ridFaceDiffs(row, bind); n != 1 || which[0] != "intent_id" {
+			t.Fatalf("intent_id=%d 用例必须只改 intent_id 一面: %d 面 %v", bad, n, which)
+		}
+		if _, err := d.ConsumeDeleteApproval(ctx, row.ID, bind); !errors.Is(err, ErrDeleteApprovalInvalid) {
+			t.Fatalf("核销侧 intent_id=%d（不受管）必须 0 行、凭证无效: %v", bad, err)
+		}
+		if got, err := d.DeleteApprovalByID(ctx, row.ID); err != nil || got == nil ||
+			got.Status != string(DeleteApprovalExecuting) || got.ConsumedAt != nil {
+			t.Fatalf("intent_id=%d 失配核销不得改动台账: %v %+v", bad, err, got)
+		}
+	}
+	// 真意图仍可核销：拒绝来自 intent_id 这一面，不是单坏了。
+	if _, err := d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID)); err != nil {
+		t.Fatalf("真意图在 intent_id<=0 失配之后应仍可核销: %v", err)
+	}
+}
+
+// ── T8：并发同身份核销 —— 恰好一个赢家 ───────────────────────────────────
+
+// TestConsumeDeleteApprovalRunIdentityConcurrentSameIdentity 钉 T8：N 个 goroutine
+// 用**同一批绑定**并发核销同一张单 ⇒ 恰好 1 个成功、其余全部 ErrDeleteApprovalInvalid
+// （收集全部结果逐条判定，不断言「至少一个失败」）。
+// 与 AUTO-57 的 TestConsumeDeleteApprovalConcurrentSingleWinner 的差别：那条钉的是
+// 一次性语义本身（身份三面当时还不存在），本条钉的是**身份三面齐备后**同一运行面
+// 的并发单赢家——两者都不放宽。
+func TestConsumeDeleteApprovalRunIdentityConcurrentSameIdentity(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+
+	row := ridClaim(t, d, ridReq(taskID, "t8", ridT45Agent, ridT45Intent, ridT45Dir))
+	bind := bindOf(row, taskID) // 三面与台账逐字相同（同身份）
+
+	const n = 8
+	errs := make([]error, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start // 齐发：尽量把 N 个 UPDATE 压到同一行上
+			_, err := d.ConsumeDeleteApproval(ctx, row.ID, bind)
+			errs[i] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	okN, invalidN := 0, 0
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			okN++
+		case errors.Is(err, ErrDeleteApprovalInvalid):
+			invalidN++
+		default:
+			t.Fatalf("第 %d 个并发核销报了非「凭证无效」错误（基础设施错误不得混进单赢家断言）: %v", i, err)
+		}
+	}
+	if okN != 1 || invalidN != n-1 {
+		t.Fatalf("并发同身份核销应恰 1 成功、其余 %d 全凭证无效: ok=%d invalid=%d (n=%d)",
+			n-1, okN, invalidN, n)
+	}
+	got, err := d.DeleteApprovalByID(ctx, row.ID)
+	if err != nil || got == nil || got.Status != string(DeleteApprovalConsumed) || got.ConsumedAt == nil {
+		t.Fatalf("并发单赢家后终态应恰一次 consumed 且记 consumed_at: %v %+v", err, got)
+	}
+}
+
+// ── T9：并发跨身份核销 —— 全部失败 ───────────────────────────────────────
+
+// TestConsumeDeleteApprovalRunIdentityConcurrentCrossIdentity 钉 T9：同一张单
+// （intent 71），两个不同 intent_id（72 / 73）各若干 goroutine 并发核销 ⇒
+// **全部失败**（0 成功），台账仍 executing、未被消费；随后真意图仍能核销
+// （证明失败来自意图面失配，不是并发把单弄坏或永久锁住）。
+// 逐面隔离：目录与 lane 与台账逐字相同，只动 intent_id。
+func TestConsumeDeleteApprovalRunIdentityConcurrentCrossIdentity(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	taskID := openDeleteApprovalTask(t, d)
+
+	row := ridClaim(t, d, ridReq(taskID, "t9", ridT45Agent, ridT45Intent, ridT45Dir))
+	foreign := []int64{ridT45Intent + 1, ridT45Intent + 2}
+	const perIdentity = 3
+	total := len(foreign) * perIdentity
+
+	errs := make([]error, total)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for k := 0; k < total; k++ {
+		bind := bindOf(row, taskID)
+		bind.IntentID = foreign[k%len(foreign)] // 只换 intent_id
+		if n, which := ridFaceDiffs(row, bind); n != 1 || which[0] != "intent_id" {
+			t.Fatalf("并发跨身份用例必须只改 intent_id 一面: %d 面 %v", n, which)
+		}
+		wg.Add(1)
+		go func(k int, bind DeleteApprovalBinding) {
+			defer wg.Done()
+			<-start
+			_, err := d.ConsumeDeleteApproval(ctx, row.ID, bind)
+			errs[k] = err
+		}(k, bind)
+	}
+	close(start)
+	wg.Wait()
+
+	okN, invalidN := 0, 0
+	for k, err := range errs {
+		switch {
+		case err == nil:
+			okN++
+		case errors.Is(err, ErrDeleteApprovalInvalid):
+			invalidN++
+		default:
+			t.Fatalf("第 %d 个并发跨身份核销报了非「凭证无效」错误: %v", k, err)
+		}
+	}
+	if okN != 0 {
+		t.Fatalf("并发跨身份核销必须全部失败（A 意图的单不得被 B/C 借走）: 成功 %d/%d", okN, total)
+	}
+	if invalidN != total {
+		t.Fatalf("并发跨身份核销应全部为凭证无效: invalid=%d total=%d", invalidN, total)
+	}
+	if got, err := d.DeleteApprovalByID(ctx, row.ID); err != nil || got == nil ||
+		got.Status != string(DeleteApprovalExecuting) || got.ConsumedAt != nil {
+		t.Fatalf("并发跨身份全败后台账不得被改动（应仍 executing、未消费）: %v %+v", err, got)
+	}
+	// 真意图随后仍可核销：单没有被并发弄坏，也不是「谁都核销不了」。
+	if _, err := d.ConsumeDeleteApproval(ctx, row.ID, bindOf(row, taskID)); err != nil {
+		t.Fatalf("真意图在跨身份并发全败后应仍可核销: %v", err)
+	}
+}
+
+// ── T11：AUTO-47/48 回归锁 ────────────────────────────────────────────────
+
+// ridT11RegressionCases 是 T11 指向的既有用例（tamper / scope / 过期 / 并发），
+// 本卡**一个字符都没改**它们。T11 是「文件级」承诺：能自证的只有「这些用例仍在
+// 跑且通过」，以 go test ./db/ 的全量输出为凭；此常量只做登记，避免将来顺手改掉
+// 它们时没人发现。
+const ridT11RegressionCases = "TestConsumeDeleteApprovalRunIdentityTamper," +
+	"TestConsumeDeleteApprovalFullBinding,TestConsumeDeleteApprovalEmptySessionBinds," +
+	"TestConsumeDeleteApprovalConcurrentSingleWinner,TestConsumeDeleteApprovalRejectsAfterScopeChange," +
+	"TestConsumeScopeVersionComparedInsideStatement,TestExpireDeleteApprovalsSweepSemantics," +
+	"TestConsumeRequiresExecutorClaim,TestApproveAndSweepConcurrency"

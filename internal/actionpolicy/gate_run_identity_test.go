@@ -170,3 +170,84 @@ func TestGateRunIdentityEmptyIsNotDefaulted(t *testing.T) {
 			bind.AgentKey, bind.IntentID, bind.WorkingDir)
 	}
 }
+
+// TestGateRunIdentityBindingFollowsReplayEnvelopePerFace 钉「投影是**本次封套**的
+// 纯函数」：建单腿用身份 A，回放腿用逐面只改**一面**的身份 B（其余两面与 A 逐字
+// 相同）⇒ 回放绑定必须在**那一面**变成 B 的值、另两面仍是 A 的值。
+//
+// 这排除三种走样（任一成立都会让跨身份借用重新成立）：
+//   - 把建单时的三面缓存/复用给回放腿（绑定会整体退回 A）；
+//   - 从台账行反查身份（此处无台账行可查，回放绑定会多出 A 的值）；
+//   - 三面里漏投一面（漏投的那面会退回零值/建单值，等于该面失效）。
+//
+// 台账替身按 consumeOK=true 应答，故本节只验投影口径；「失配 ⇒ 0 行 ⇒ 拒绝」的
+// 台账判定归 db 侧 T4/T5/T6/T8/T9。
+func TestGateRunIdentityBindingFollowsReplayEnvelopePerFace(t *testing.T) {
+	ctx := context.Background()
+	input := json.RawMessage(`{"path":"/work/intent-9/out.bin"}`)
+	const (
+		createAgent  = "worker"
+		createIntent = int64(9)
+		createDir    = "/work/intent-9"
+	)
+
+	cases := []struct {
+		name       string
+		agentKey   string
+		intentID   int64
+		workingDir string
+	}{
+		{"只换 agent_key", "auditor", createIntent, createDir},
+		{"只换 intent_id", createAgent, createIntent + 1, createDir},
+		{"只换 working_dir", createAgent, createIntent, "/work"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			store := &fakeDeleteStore{approveID: "ap-identity-face", consumeOK: true}
+			gate := identityTestGate(store)
+
+			// ① 建单腿：身份 A（三面齐全 ⇒ 转 delete_pending）。
+			if res, err := gate.BeforeExecute(ctx,
+				runIdentityEnv(input, createAgent, createIntent, createDir)); err != nil ||
+				res.Decision != DecisionDeletePending {
+				t.Fatalf("建单腿: %v %+v", err, res)
+			}
+
+			// ② 回放腿：身份 B（逐面只改一面）。
+			replayEnv := runIdentityEnv(input, c.agentKey, c.intentID, c.workingDir)
+			replayEnv.CallerKind = "operator"
+			replayEnv.ApprovalID = "ap-identity-face"
+			if res, err := gate.BeforeExecute(ctx, replayEnv); err != nil || res.Decision != DecisionAllow {
+				t.Fatalf("回放腿: %v %+v", err, res)
+			}
+
+			// ③ 绑定如实投影本次封套（不是建单身份、不是零值）。
+			bind := store.lastBind
+			if bind.AgentKey != c.agentKey || bind.IntentID != c.intentID || bind.WorkingDir != c.workingDir {
+				t.Fatalf("回放绑定必须如实投影本次封套: agent=%q intent=%d dir=%q",
+					bind.AgentKey, bind.IntentID, bind.WorkingDir)
+			}
+			// 自检：绑定与建单身份**恰好差一面**（只差被改的那一面）。
+			diff := 0
+			if bind.AgentKey != createAgent {
+				diff++
+			}
+			if bind.IntentID != createIntent {
+				diff++
+			}
+			if bind.WorkingDir != createDir {
+				diff++
+			}
+			if diff != 1 {
+				t.Fatalf("用例必须只改一面，实际差 %d 面（改多了就证明不了是哪一面在跟着封套走）", diff)
+			}
+			// ④ 回放腿不得反向污染建单腿的投影（建单腿收到的仍是 A）。
+			if store.lastEnv.AgentKey != createAgent || store.lastEnv.IntentID != createIntent ||
+				store.lastEnv.WorkingDir != createDir {
+				t.Fatalf("建单腿身份被回放污染: agent=%q intent=%d dir=%q",
+					store.lastEnv.AgentKey, store.lastEnv.IntentID, store.lastEnv.WorkingDir)
+			}
+		})
+	}
+}
