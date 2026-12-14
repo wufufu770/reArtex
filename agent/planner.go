@@ -359,16 +359,17 @@ func renderPlanDagProgress(ts *db.ExplorationStore) string {
 	}
 	var running, next, failed []string
 	for _, n := range nodes {
-		label := planNodeLabel(n)
 		switch n.Status {
 		case db.PlanNodeInProgress:
-			running = append(running, label)
+			// 进行中只列 #id：summary 与血缘见上方本轮态势的 running_intents，
+			// 避免同一轮 prompt 重复注入。paused 意图不在态势里，需 node_detail(id) 查。
+			running = append(running, fmt.Sprintf("#%d", n.NodeID))
 		case db.PlanNodePending:
 			if ready[n.NodeID] {
-				next = append(next, label)
+				next = append(next, planNodeLabel(n))
 			}
 		case db.PlanNodeFailed:
-			failed = append(failed, label)
+			failed = append(failed, planNodeLabel(n))
 		}
 	}
 	if len(running)+len(next)+len(failed) == 0 {
@@ -385,7 +386,7 @@ func renderPlanDagProgress(ts *db.ExplorationStore) string {
 			b.WriteString("    - " + it + "\n")
 		}
 	}
-	writeList("进行中：", running)
+	writeList("进行中（仅 #id；summary/血缘见上方本轮态势 running_intents；paused 不在其中，需 node_detail(id) 查）：", running)
 	writeList("下一步可派（前置已满足）：", next)
 	writeList("已失败（勿原样重派，先看原因）：", failed)
 	b.WriteString("据此派活：只派「下一步可派」里的步骤；进行中的等它的产出 fact；失败项先判原因再决定重试或换路。")

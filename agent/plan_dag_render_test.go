@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -109,12 +110,68 @@ func TestRenderPlanDagProgressSections(t *testing.T) {
 	}
 
 	got := renderPlanDagProgress(ts)
-	for _, want := range []string{"进行中", "下一步可派", "已失败", "正在拿凭据", "横向移动", "爆破失败"} {
+	// 进行中分组降级为 id-only（TOK-2a）：只出现 #<id>，摘要文本改由上方本轮态势
+	// 的 running_intents 承载，不应在 DAG 进度块里重复。
+	runningLine := "    - #" + strconv.FormatInt(iRunning, 10) + "\n"
+	if !strings.Contains(got, "进行中（仅 #id；summary/血缘见上方本轮态势 running_intents；paused 不在其中，需 node_detail(id) 查）：") {
+		t.Fatalf("进行中分组标题缺说明:\n%s", got)
+	}
+	if !strings.Contains(got, runningLine) {
+		t.Fatalf("进行中应只列 #%d:\n%s", iRunning, got)
+	}
+	if strings.Contains(got, "正在拿凭据") {
+		t.Fatalf("进行中节点的 summary 不应再出现在 DAG 进度块:\n%s", got)
+	}
+	// 「下一步可派」与「已失败」两桶逐字不变（回归护栏）。
+	readyLine := "    - #" + strconv.FormatInt(iReady, 10) + " 「横向移动」\n"
+	failedLine := "    - #" + strconv.FormatInt(iFailed, 10) + " 「爆破失败」\n"
+	for _, want := range []string{
+		"  下一步可派（前置已满足）：\n" + readyLine,
+		"  已失败（勿原样重派，先看原因）：\n" + failedLine,
+		"据此派活：只派「下一步可派」里的步骤；进行中的等它的产出 fact；失败项先判原因再决定重试或换路。",
+	} {
 		if !strings.Contains(got, want) {
-			t.Fatalf("进度块缺 %q:\n%s", want, got)
+			t.Fatalf("进度块缺/变形 %q:\n%s", want, got)
 		}
 	}
 	if strings.Contains(got, "被前置挡住") {
 		t.Fatalf("被前置挡住的节点不应出现在「可派」里:\n%s", got)
+	}
+}
+
+// paused 意图在 PlanStatusForIntentState 里同样映射为 in_progress，但权威态势的
+// running_intents 只收 state==running：DAG 块仍要列出它的 #id，摘要不重复注入，
+// 引导语给出 node_detail(id) 的查询路径。
+func TestRenderPlanDagProgressInProgressPausedIDOnly(t *testing.T) {
+	ts := newRenderTestStore(t)
+	pg := ts.DB()
+	ps := pg.Plan(ts.ID())
+	iPaused, err := ts.AddNode(db.KindIntent, map[string]any{"summary": "等待审批暂停"}, 4, "paused", "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ts.SetNodeState(iPaused, "deleted") })
+	pl, merr := json.Marshal(map[string]any{"summary": "等待审批暂停"})
+	if merr != nil {
+		t.Fatalf("marshal: %v", merr)
+	}
+	if err := ps.UpsertNode(&db.PlanNode{NodeID: iPaused, Priority: 4, Payload: json.RawMessage(pl)}); err != nil {
+		t.Fatalf("镜像写入: %v", err)
+	}
+	if err := ps.RebuildAfterRestart(); err != nil {
+		t.Fatalf("对齐: %v", err)
+	}
+	got := renderPlanDagProgress(ts)
+	if !strings.Contains(got, "    - #"+strconv.FormatInt(iPaused, 10)+"\n") {
+		t.Fatalf("paused 意图应只以 #id 出现在进行中:\n%s", got)
+	}
+	if strings.Contains(got, "等待审批暂停") {
+		t.Fatalf("paused 意图的 summary 不应再出现在 DAG 进度块:\n%s", got)
+	}
+	if !strings.Contains(got, "node_detail(id)") {
+		t.Fatalf("进行中说明应指引 paused 用 node_detail(id) 查:\n%s", got)
+	}
+	if !strings.Contains(got, "据此派活：只派「下一步可派」里的步骤；进行中的等它的产出 fact；失败项先判原因再决定重试或换路。") {
+		t.Fatalf("块尾引导语不完整:\n%s", got)
 	}
 }
