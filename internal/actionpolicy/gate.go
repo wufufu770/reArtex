@@ -59,6 +59,17 @@ type ActionEnvelope struct {
 	ScopeID    string
 	CallerKind string
 	ApprovalID string // 仅宿主回放时可注入；agent 输入无权伪造
+
+	// 运行面身份三面（AUTO-59）：这次动作在哪条 lane、哪个意图、哪个工作目录下
+	// 发起。三者一律由宿主从**运行上下文**读出后以纯数据类型送进来（agent 层
+	// 读 ctx 与执行期形参），闸核只做投影、不解释：
+	//   - **不解析入参 JSON**（入参是调用方可填字段，采信它等于让调用方自报身份）；
+	//   - **不从台账行反查**（反查是猜测，并发运行面下有歧义）；
+	//   - **不兜底**（空值不得填 "/"、进程 cwd、任务级目录或零值冒充——空就一路
+	//     传到台账，由台账的精确相等谓词拒建单/拒核销，方向是删不了）。
+	AgentKey   string
+	IntentID   int64
+	WorkingDir string
 }
 
 // ActionResult 是闸门决策结果。
@@ -93,12 +104,22 @@ type DeleteApprovalStore interface {
 //
 // 刻意**不含** ScopeVersion：当前范围版本必须在核销语句内读取（防 TOCTOU），
 // 由台账实现自行闭合；闸核不预读、不传参。
+//
+// AUTO-59：运行面身份三面（AgentKey / IntentID / WorkingDir）与目标引用同一条
+// 纪律——**一律从本次封套投影**，闸核不从入参 JSON 解析、不从台账行反查、不给
+// 零值兜底。建单腿（CreatePending 收 envelope）与回放腿（本结构体）因此同源：
+// 同一运行面发起的建单与回放，三面逐字相等；换 lane / 换意图 / 换目录即失配，
+// 台账条件更新 0 行 ⇒ 凭证无效（fail-closed）。
 type ApprovalBinding struct {
 	TaskID     int64
 	SessionID  string
 	ToolName   string
 	TargetRefs []string
 	Digest     string
+	// 运行面身份三面：取值口径与 ActionEnvelope 同名三段逐字一致（同一封套投影）。
+	AgentKey   string
+	IntentID   int64
+	WorkingDir string
 }
 
 // ActionGate 是删除宿主拦截的决策闸。
@@ -202,6 +223,11 @@ func (g *ActionGate) replay(ctx context.Context, a ActionEnvelope) (ActionResult
 		ToolName:   a.ToolName,
 		TargetRefs: targets,
 		Digest:     InputDigest(a.Input),
+		// AUTO-59：运行面身份三面取自**本次封套**（与建单腿同源；不从入参 JSON
+		// 解析、不从台账反查、不兜底）。空值照实投影 ⇒ 台账谓词失配 ⇒ 拒核销。
+		AgentKey:   a.AgentKey,
+		IntentID:   a.IntentID,
+		WorkingDir: a.WorkingDir,
 	})
 	if err != nil {
 		return ActionResult{}, err

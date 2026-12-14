@@ -126,6 +126,13 @@ func (g gateInvoker) InvokeDeleteApprovalReplay(ctx context.Context, row *db.Del
 		Input:      raw,
 		CallerKind: "operator",
 		ApprovalID: row.ID,
+		// AUTO-59（A59-2）：invoker 接缝按台账三列**先构造运行面**再发这一次回放
+		// 调用——三面只能从台账行带出（生产侧由执行器从行里读出后透传，见
+		// server/delete_approval_executor.go 的接线）。这里不填 ⇒ 生产适配器无可
+		// 投影 ⇒ db 侧三条谓词失配 ⇒ 核销 0 行（gate_refused）。
+		AgentKey:   row.AgentKey,
+		IntentID:   row.IntentID,
+		WorkingDir: row.WorkingDir,
 	})
 	if err != nil {
 		return err

@@ -225,10 +225,27 @@ func takeReplayApproval(ctx context.Context) string {
 
 // ---------- 管道插入位 ----------
 
-// checkActionGate 是 ActionGate 的 Stage-1 入口：返回 ""=放行，非空=拒绝
-// 理由（policyTool 记录留痕并转 Denied）。deferred 外层在此解包（hook 链
-// 入口），内层语义按内层工具识别。
+// checkActionGate 是 ActionGate 的 Stage-1 入口（**旧入口**：不带工作目录）：返回
+// ""=放行，非空=拒绝理由（policyTool 记录留痕并转 Denied）。
+//
+// AUTO-59：它退化成 checkActionGateWithWorkDir 的「工作目录传空」形态——**刻意**
+// 不从 ctx 猜、不取进程 cwd、不拿审阅目录（intercept 的审阅溯源目录）顶替执行
+// 目录。空 working_dir 会一路传到台账：建单被拒（三面身份 fail-closed）⇒ 生产上
+// 「建不出删除审批单、也核销不了」= 不放行任何删除，方向是删不了。放行开关是
+// 执行期把真实工作目录传进来的接线（checkActionGateWithWorkDir）。
 func checkActionGate(ctx context.Context, outerName string, input json.RawMessage) string {
+	return checkActionGateWithWorkDir(ctx, outerName, input, "")
+}
+
+// checkActionGateWithWorkDir 是带工作目录的 Stage-1 入口：返回 ""=放行，非空=
+// 拒绝理由。deferred 外层在此解包（hook 链入口），内层语义按内层工具识别。
+//
+// AUTO-59：workingDir 必须是**本次执行真正生效的工作目录**（与工具执行期
+// ToolContext.WorkingDir 同源，调用方按执行期实际值传入）。本函数不解析入参
+// JSON、不从 ctx 推导、不做「为空则填默认值」的兜底——传空就是空，空值由台账
+// 侧拒建单/拒核销（fail-closed）。闸核把它作为运行面身份第三面投影进建单与
+// 回放绑定两条腿。
+func checkActionGateWithWorkDir(ctx context.Context, outerName string, input json.RawMessage, workingDir string) string {
 	actionGateMu.RLock()
 	gate, taskOf := actionGate, actionGateTaskOf
 	actionGateMu.RUnlock()
@@ -264,8 +281,15 @@ func checkActionGate(ctx context.Context, outerName string, input json.RawMessag
 		approvalID = id
 	}
 	res, err := gate.BeforeExecute(ctx, ap.ActionEnvelope{
-		TaskID:     taskID,
-		SessionID:  sessionID,
+		TaskID:    taskID,
+		SessionID: sessionID,
+		// AUTO-59 运行面身份：lane 与意图来自**宿主运行上下文**（ctx 上的
+		// AgentKey / RunInfo.IntentID），工作目录来自**本次执行形参**。三者都不从
+		// 入参 JSON 解析、都不兜底——入参里的同名字段是调用方可填的死字段，
+		// 采信它等于让调用方自报身份。
+		AgentKey:   AgentKeyFrom(ctx),
+		IntentID:   RunInfoFrom(ctx).IntentID,
+		WorkingDir: workingDir,
 		ToolName:   toolName,
 		Effect:     meta.Effect,
 		Input:      params,
@@ -314,6 +338,12 @@ func (s DBDeleteApprovalStore) CreatePending(ctx context.Context, a ap.ActionEnv
 		Payload:    a.Input,
 		Digest:     digest,
 		Reason:     "ActionGate 删除闸（宿主拦截，一次一议）",
+		// AUTO-59：建单腿把封套里的运行面身份三面**原样**写给台账（db 层不推导、
+		// 不兜底，只校验 + 落库；任一为空即拒建单且不落行）。这里刻意不做任何
+		// 「为空则填默认值」的处理——兜底值等于伪造身份。
+		AgentKey:   a.AgentKey,
+		IntentID:   a.IntentID,
+		WorkingDir: a.WorkingDir,
 	})
 	if err != nil {
 		return "", err
@@ -339,6 +369,11 @@ func (s DBDeleteApprovalStore) ConsumeApproval(ctx context.Context, approvalID s
 		ToolName:   bind.ToolName,
 		TargetRefs: bind.TargetRefs,
 		Digest:     bind.Digest,
+		// AUTO-59：回放腿把绑定里的三面**原样**透传（与建单腿同源，逐字相等才
+		// 核销；换 lane / 换意图 / 换目录 ⇒ 台账 0 行 ⇒ 凭证无效）。不兜底。
+		AgentKey:   bind.AgentKey,
+		IntentID:   bind.IntentID,
+		WorkingDir: bind.WorkingDir,
 	})
 	if errors.Is(err, db.ErrDeleteApprovalInvalid) {
 		return false, nil
