@@ -412,7 +412,12 @@ func planNodeLabel(n *db.PlanNode) string {
 
 // renderWorkerKnowledge 把「同任务结构化知识」渲染成注入块（D-04-W3，0.15.135）：
 // worker done 结算时确定性提取的 candidate 行，Top-N（confidence DESC 限 5，
-// 低于 0.3 不注入——阈值与条数由 db 层参数约束，这里取卡面默认）。纪律：
+// 低于 0.3 不注入——阈值与条数由 db 层参数约束，这里取卡面默认）。
+//
+// 生产现状（TOK-3）：写入端 confidence 恒 0.5 且无晋升机制，db 层的
+// minConfidence 过滤与 confidence DESC 排序在生产输入下实际不产生筛选效果，
+// 注入的实为「最近 5 条 candidate」；过滤/排序语义仅由测试手工 UPDATE
+// confidence 覆盖验证。这里传给 db 的参数（5 / 0.3）保持不变。纪律：
 //   - 提示辅助不是事实依据：块内明示 candidate 性质，并要求派意图前先核对
 //     图上对应 fact——知识可能过时/被后续工作推翻（晋升/退役机制未来落地）；
 //   - 长度边界在写入侧已截断（content≤300、condition≤120），渲染面不再放大；
@@ -432,7 +437,7 @@ func renderWorkerKnowledge(ts *db.ExplorationStore) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n【同任务结构化知识（前序 worker 交接结论，candidate 态——参考线索，不是已核实事实）】：\n")
+	b.WriteString("\n\n【同任务结构化知识（前序 worker 交接结论，candidate 态——参考线索，不是已核实事实；当前无晋升机制、未按置信度筛选）】：\n")
 	for _, k := range rows {
 		line := fmt.Sprintf("    - [%s] %s", k.Capability, k.Content)
 		if k.Condition != "" {
@@ -910,7 +915,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 的真实生命周期，两者语义不同（执行约束：不得删除现有能力）。
 	input += renderPlanDagProgress(ts)
 	// D-04-W3（0.15.135）：同任务结构化知识块——前序 worker 交接结论的
-	// candidate 行（confidence DESC 限 5 条，低于 0.3 不注入）。提示辅助不是
+	// candidate 行（生产现状 TOK-3：confidence 恒 0.5、无晋升机制 ⇒ 阈值不
+	// 产生过滤，实为最近 5 条 candidate；SQL 语义仍是 confidence DESC 限 5、
+	// 低于 0.3 不注入）。提示辅助不是
 	// 事实依据：注入面明确告诉模型先核对图上 fact 再派意图。与
 	// renderPlanDagProgress 并列（DAG=生命周期，知识=工作结论），不读聊天
 	// 原文、不跨任务（db 层 WHERE exploration_id 保证）。

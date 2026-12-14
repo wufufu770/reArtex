@@ -19,7 +19,9 @@ import (
 //     写的 handoff 事实（subtype=handoff），模板化截取，不调 LLM、不读聊天
 //     记录；无 handoff 的意图不产知识行（不造第二套提取）。
 //   - 注入纪律（卡面）：Top-N 按 confidence DESC 取，低于阈值的行不注入；
-//     注入是提示辅助不是事实依据（图上 fact 才是权威）。
+//     注入是提示辅助不是事实依据（图上 fact 才是权威）。生产现状（TOK-3）：
+//     无晋升机制、confidence 恒 0.5 ⇒ 阈值过滤恒真、排序无差别，生产实际
+//     上不筛选——详见 TopWorkerKnowledge 注释。
 //   - 正交声明（N-9 裁决）：与 agent/memory.go（规则索引，append-only
 //     RuleRef）互不替代——那是指向规则的索引，这是任务内工作知识。
 //   - 键=exploration_id（与 plan_nodes 同约定，任务 1:1 探索）；不跨任务读取
@@ -82,6 +84,10 @@ ORDER BY n.id DESC LIMIT 1`,
 // AddWorkerKnowledge 写一条 candidate 知识（confidence 初值 0.5，status 固定
 // candidate——晋升机制留空不实现）。condition/content 由调用方先截断
 // （安全要求：入库前定长，注入面不再放大）。
+//
+// 生产现状（TOK-3）：这里是 worker_knowledge 的唯一生产写入点，且没有任何
+// 晋升/降级机制会改写 confidence 或 status——所以生产中每一行都恒为
+// confidence=0.5、status='candidate'。
 func (s *ExplorationStore) AddWorkerKnowledge(sourceIntentID int64, capability, condition, content string) (int64, error) {
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("worker knowledge: store 为空")
@@ -101,6 +107,12 @@ VALUES ($1, $2, $3, $4, $5, 0.5, 'candidate') RETURNING id`,
 // 低于 minConfidence 的行不注入（卡面：低于 0.3 不注入——阈值由调用方传），
 // retired 行永不注入。limit<=0 取 5（卡面默认）。跨任务隔离由
 // WHERE exploration_id 保证（安全要求：不跨任务读取）。
+//
+// 生产现状（TOK-3）：写入端 confidence 恒 0.5 且无晋升机制，因此 minConfidence
+// 在生产中不产生过滤（confidence >= $2 恒真）、ORDER BY confidence DESC 在
+// 同分下也无差别——生产里实际取到的就是「最近 limit 条 candidate」（按
+// id DESC）。过滤/排序机制本身可用，但只有测试通过手工 UPDATE confidence 才
+// 覆盖到该语义；要等晋升机制落地后才会在生产中真正生效。
 func (s *ExplorationStore) TopWorkerKnowledge(limit int, minConfidence float64) ([]*WorkerKnowledge, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("worker knowledge: store 为空")
