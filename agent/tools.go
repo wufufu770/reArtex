@@ -573,14 +573,30 @@ func (t *ToolSet) graphOverviewCompute() map[string]any {
 	out["goals"] = gsum
 	// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
 	// planner reads them every round when generating intents (否则只写不读).
+	// 条数上限 50 保持不变；单条 text 上限 400 runes（与 related_tasks 的 hint
+	// 截断同口径）+ 整块总预算 8000 runes（见 overviewHintsTotalRunes）。截断走
+	// takeWithin 的同一条 rune 截断逻辑：被截条目保留 "…" 并带 text_truncated /
+	// text_full_via；全文以图上 hint 节点为准，可用 node_detail(id) 读原样 payload。
+	// traffic_refs 是结构化引用，按同一预算整块记账（放不下才省略并留痕）。
 	hints, _ := t.ts.ListByKind(db.KindHint, 50)
 	hsum := make([]map[string]any, 0, len(hints))
+	hintBudget := overviewTextBudget{remaining: overviewHintsTotalRunes}
 	for _, h := range hints {
 		var p map[string]any
 		_ = json.Unmarshal(h.Payload, &p)
-		hint := map[string]any{"id": h.ID, "state": h.State, "text": p["text"]}
+		text, textTruncated := hintBudget.takeWithin(p["text"], overviewHintTextRunes)
+		hint := map[string]any{"id": h.ID, "state": h.State, "text": text}
+		if textTruncated {
+			hint["text_truncated"] = true
+			hint["text_full_via"] = "node_detail(id)"
+		}
 		if findingTrafficBindingEnabled() && p["traffic_refs"] != nil {
-			hint["traffic_refs"] = p["traffic_refs"]
+			if hintBudget.keepStructured(p["traffic_refs"], overviewHintTextRunes*2) {
+				hint["traffic_refs"] = p["traffic_refs"]
+			} else {
+				hint["traffic_refs_truncated"] = true
+				hint["traffic_refs_full_via"] = "node_detail(id)"
+			}
 		}
 		hsum = append(hsum, hint)
 	}
@@ -765,6 +781,12 @@ func (t *ToolSet) graphOverviewCompute() map[string]any {
 	// digest，而不是"只留下范围内那部分正文"（那根本做不到）。
 	const coldDigestsCap = 15
 	if cds, more := coldDigestsRecentVisible(t.ts, scopeID, coldDigestsCap); len(cds) > 0 {
+		// 条数上限 15 不变；单条 body 上限 1200 runes + 整块总预算 6000 runes
+		// （见 coldDigestBodyMaxRunes / coldDigestsTotalRunes）。只截断已通过
+		// coldDigestsRecentVisible 范围判定的条目（范围外成员的 digest 仍整块挡掉）；
+		// 被截条目保留 "…" 并带 body_truncated，全文用 expand_digest(id) 展开。
+		digestBudget := overviewTextBudget{remaining: coldDigestsTotalRunes}
+		boundColdDigestBodies(cds, &digestBudget)
 		out["cold_digests"] = cds // [{id, body, member_count}] —— 直接读 body (§6.1)
 		if len(more) > 0 {
 			out["cold_digests_more"] = more // 被截断的更旧 digest 的 id；用 expand_digest(id) 展开
@@ -835,6 +857,30 @@ const (
 	relatedOverviewMaxDigestsPerSource = 6
 )
 
+// 当前任务自身注入块（hints / cold_digests）的单条上限与总预算。related_tasks
+// 的既有截断不改（仍用 relatedOverview* 与 per-source overviewTextBudget）。
+const (
+	// overviewHintTextRunes：hints 单条 text 上限，与 related_tasks 的 hint 截断
+	// 同口径（relatedTaskOverviews 里 budget.take(..., 400)）。
+	overviewHintTextRunes = 400
+	// overviewHintsTotalRunes：当前任务 hints 整块总预算。条数上限 50 × 单条
+	// 400 最坏 20,000 runes；取 8,000 与 relatedOverviewMaxTextPerSource 对齐
+	// （本任务自己的提示块不超过单个来源任务的整份继承概览），最多保留 20 条
+	// 满长提示，其余条目保留 id/state 并带截断标记，全文以图上 hint 节点为准
+	// （node_detail(id)）。
+	overviewHintsTotalRunes = 8_000
+	// coldDigestBodyMaxRunes：单条 digest body 上限。digest 正文是成员 summary 的
+	// 合并叙述；1,200 = 3×400（hint/摘要单条口径），够保住叙述要点，又不让单条
+	// digest 吞掉整个冷区预算。完整正文用 expand_digest(id) 展开。
+	coldDigestBodyMaxRunes = 1_200
+	// coldDigestsTotalRunes：当前任务 cold_digests 整块 body 总预算。条数上限 15；
+	// 6,000 = 5 条满长 body，显著小于「15 条 × 1,200」的 18,000 上限；被预算截断
+	// 的条目保留 id/member_count 并带 body_truncated 标记，仍可 expand_digest(id)。
+	// related_tasks 的冷区不另设预算池，共用来源任务既有的 per-source 总预算
+	// （relatedOverviewTotalTextRunes / relatedOverviewMaxTextPerSource）。
+	coldDigestsTotalRunes = 6_000
+)
+
 // overviewTextBudget bounds inherited prompt text while preserving a fair slice
 // for every direct source. Full evidence remains available through the on-demand
 // read tools, so truncation here does not discard persisted blackboard data.
@@ -857,29 +903,34 @@ func relatedOverviewBudgetForSources(sourceCount int) int {
 	return perSource
 }
 
-func (b *overviewTextBudget) take(value any, fieldLimit int) string {
+// takeWithin 是仓内唯一的文本截断原语：TrimSpace → 按 rune 截到
+// min(fieldLimit, remaining) → 超长时以 "…" 收尾并置 b.truncated。与 take 的唯一
+// 区别是同时返回「本次调用是否截断」，供需要逐条留痕的调用方使用。
+func (b *overviewTextBudget) takeWithin(value any, fieldLimit int) (string, bool) {
 	var text string
 	switch value := value.(type) {
 	case string:
 		text = strings.TrimSpace(value)
 	case nil:
-		return ""
+		return "", false
 	default:
 		text = strings.TrimSpace(fmt.Sprint(value))
 	}
 	if text == "" {
-		return ""
+		return "", false
 	}
 	if b.remaining <= 0 || fieldLimit <= 0 {
 		b.truncated = true
-		return ""
+		return "", true
 	}
 	runes := []rune(text)
 	limit := fieldLimit
 	if limit > b.remaining {
 		limit = b.remaining
 	}
+	truncated := false
 	if len(runes) > limit {
+		truncated = true
 		b.truncated = true
 		if limit == 1 {
 			text = "…"
@@ -889,7 +940,37 @@ func (b *overviewTextBudget) take(value any, fieldLimit int) string {
 		runes = []rune(text)
 	}
 	b.remaining -= len(runes)
+	return text, truncated
+}
+
+func (b *overviewTextBudget) take(value any, fieldLimit int) string {
+	text, _ := b.takeWithin(value, fieldLimit)
 	return text
+}
+
+// keepStructured 把一个结构化字段（如 hint 的 traffic_refs）按其 JSON 文本的
+// rune 数计入同一预算：放得下就原样保留（不改形状），放不下就整块省略并置
+// b.truncated=true；调用方对省略字段打留痕标记，全文仍可从节点读取。
+// 这只是预算记账，不是第二套文本截断——字符串截断仍只走 takeWithin。
+func (b *overviewTextBudget) keepStructured(value any, fieldLimit int) bool {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return false
+	}
+	n := len([]rune(string(raw)))
+	if n == 0 {
+		return true
+	}
+	limit := fieldLimit
+	if limit > b.remaining {
+		limit = b.remaining
+	}
+	if limit <= 0 || n > limit {
+		b.truncated = true
+		return false
+	}
+	b.remaining -= n
+	return true
 }
 
 func recentTerminalIntents(store *db.ExplorationStore, limit int) []*db.Node {
@@ -1096,6 +1177,11 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		// 走范围版：digest 正文是成员 summary 的合并叙述，来源任务范围内、调用者
 		// 范围外的结论一旦被折进去，这段正文就带上了范围外的内容 —— 整体挡掉。
 		if cds, more := coldDigestsRecentVisible(ts, scopeID, relatedOverviewMaxDigestsPerSource); len(cds) > 0 {
+			// 条数上限 6 不变；单条 body 上限 1200 runes，并共用来源任务既有的
+			// per-source overviewTextBudget（不新增第二份预算池，related_tasks 的
+			// 总预算口径不变）。截断只作用于已通过范围判定的条目；被截条目保留
+			// "…" 并带 body_truncated，全文用 expand_digest(id) 展开。
+			boundColdDigestBodies(cds, &budget)
 			for _, cd := range cds {
 				cd["inherited"] = true
 				cd["source_task_id"] = source.Task.TaskID

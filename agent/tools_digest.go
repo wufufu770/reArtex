@@ -118,6 +118,21 @@ func coldDigestsRecentVisible(store *db.ExplorationStore, scopeID int64, cap int
 	return shown, moreIDs
 }
 
+// boundColdDigestBodies 把已通过范围判定（coldDigestsRecentVisible）的 digest
+// body 走同一个 overviewTextBudget（rune 截断 + "…" + 预算扣减）。被截断的条目
+// 留下 body_truncated / body_full_via 标记；完整正文仍可用 expand_digest(id)
+// 取回（expand_digest 返回原样 body 与成员列表）。范围判定不在这里重复。
+func boundColdDigestBodies(entries []map[string]any, budget *overviewTextBudget) {
+	for _, entry := range entries {
+		body, truncated := budget.takeWithin(entry["body"], coldDigestBodyMaxRunes)
+		entry["body"] = body
+		if truncated {
+			entry["body_truncated"] = true
+			entry["body_full_via"] = "expand_digest(id)"
+		}
+	}
+}
+
 // hiddenMembersFor returns a predicate telling whether a member is hidden (folded
 // into an active digest AND still cold) in the given store — so a source task's
 // overview folds exactly the way that task folds itself (§2 cross-task: "当前任务
