@@ -46,7 +46,7 @@ func (p *policyTool) CheckPermissions(ctx context.Context, input json.RawMessage
 	// 不过；拦截先于 guardPanic/SoD executor/真实工具（管道序 enforceToolPolicy
 	// → ActionGate → guardPanic → SoD → 真实工具）。delete_pending/deny 结构
 	// 性不执行删除；deferred 外层在此解包内层语义（hook 链入口，norma 不改）。
-	if reason := checkActionGate(ctx, p.Name(), input); reason != "" {
+	if reason := checkActionGateWithWorkDir(ctx, p.Name(), input, pc.WorkingDir); reason != "" {
 		recordToolDenial(ctx, p.Name(), reason, input)
 		return acperm.Denied(reason)
 	}
