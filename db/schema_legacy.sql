@@ -24,14 +24,6 @@ CREATE TABLE IF NOT EXISTS legacy_nodes (
 CREATE INDEX IF NOT EXISTS idx_legacy_state ON legacy_nodes(state) WHERE state='accepted';
 CREATE INDEX IF NOT EXISTS idx_legacy_company ON legacy_nodes(company_id);
 
-CREATE TABLE IF NOT EXISTS legacy_edges (
-    id      BIGSERIAL PRIMARY KEY,
-    src_id  BIGINT NOT NULL REFERENCES legacy_nodes(id) ON DELETE CASCADE,
-    dst_id  BIGINT NOT NULL REFERENCES legacy_nodes(id) ON DELETE CASCADE,
-    rel     TEXT NOT NULL CHECK (rel IN ('derived_from','variant_of','contradicts')),
-    UNIQUE (src_id, dst_id, rel)
-);
-
 CREATE TABLE IF NOT EXISTS legacy_usage (
     id            BIGSERIAL PRIMARY KEY,
     experience_id BIGINT NOT NULL REFERENCES legacy_nodes(id) ON DELETE CASCADE,
