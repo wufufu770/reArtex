@@ -83,6 +83,9 @@ func newExecApproval(t *testing.T, pg *db.DB, taskID int64, path string, expires
 		Payload:    raw,
 		Digest:     ap.InputDigest(raw),
 		ExpiresIn:  expiresIn,
+		AgentKey:   "worker",
+		IntentID:   1,
+		WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批: %v", err)

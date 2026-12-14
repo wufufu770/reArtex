@@ -38,6 +38,9 @@ func delApprovalBind(row *db.DeleteApproval, taskID int64, digest string) db.Del
 		ToolName:   row.ToolName,
 		TargetRefs: row.TargetRefs,
 		Digest:     digest,
+		AgentKey:   row.AgentKey,
+		IntentID:   row.IntentID,
+		WorkingDir: row.WorkingDir,
 	}
 }
 
@@ -66,6 +69,7 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 		TargetRefs: []string{"/tmp/acc/tamper"},
 		Payload:    json.RawMessage(`{"path":"/tmp/acc/tamper"}`),
 		Digest:     digest, ExpiresIn: 15 * time.Minute,
+		AgentKey: "worker", IntentID: 1, WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批: %v", err)
@@ -103,6 +107,7 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 		TaskID: taskID, ToolName: "delete_file", TargetRefs: []string{"/tmp/acc/stale"},
 		Payload: json.RawMessage(`{"path":"/tmp/acc/stale"}`),
 		Digest:  digest + "-stale", ExpiresIn: -time.Minute,
+		AgentKey: "worker", IntentID: 1, WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建过期审批: %v", err)
@@ -117,6 +122,7 @@ func TestAcceptanceTamperFaces(t *testing.T) {
 		TaskID: taskID, ToolName: "delete_file", TargetRefs: []string{"/tmp/acc/stale-approved"},
 		Payload: json.RawMessage(`{"path":"/tmp/acc/stale-approved"}`),
 		Digest:  digest + "-stale-approved", ExpiresIn: 15 * time.Minute,
+		AgentKey: "worker", IntentID: 1, WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建待批准审批: %v", err)
@@ -143,6 +149,7 @@ func TestAcceptanceAgentCannotDriveApprovals(t *testing.T) {
 		TargetRefs: []string{"/tmp/acc/forge"},
 		Payload:    json.RawMessage(`{"path":"/tmp/acc/forge"}`),
 		Digest:     fmt.Sprintf("digest-acc-forge-%d", time.Now().UnixNano()),
+		AgentKey:   "worker", IntentID: 1, WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批: %v", err)
@@ -195,6 +202,7 @@ func TestAcceptanceNoDoubleApprovalForPendingDelete(t *testing.T) {
 		TargetRefs: []string{"/tmp/acc/no-double"},
 		Payload:    json.RawMessage(`{"path":"/tmp/acc/no-double"}`),
 		Digest:     fmt.Sprintf("digest-acc-nodouble-%d", time.Now().UnixNano()),
+		AgentKey:   "worker", IntentID: 1, WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批: %v", err)
@@ -251,6 +259,7 @@ func TestAcceptanceDeniedDeleteContinues(t *testing.T) {
 		TargetRefs: []string{"/tmp/acc/denied-1", "/tmp/acc/denied-2"},
 		Payload:    json.RawMessage(`{"command":"rm -rf /tmp/acc/denied-1 /tmp/acc/denied-2"}`),
 		Digest:     fmt.Sprintf("digest-acc-deny-%d", time.Now().UnixNano()),
+		AgentKey:   "worker", IntentID: 1, WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批: %v", err)

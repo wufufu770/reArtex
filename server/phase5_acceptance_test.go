@@ -119,6 +119,9 @@ func TestPhaseFiveControlCenterAutoFace(t *testing.T) {
 		Payload:    json.RawMessage(`{"path":"/tmp/phase5/cc"}`),
 		Digest:     "digest-phase5-cc",
 		ExpiresIn:  15 * time.Minute,
+		AgentKey:   "worker",
+		IntentID:   1,
+		WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建删除审批: %v", err)

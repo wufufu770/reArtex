@@ -62,6 +62,9 @@ func newSweepApproval(t *testing.T, pg *db.DB, taskID int64, path string, expire
 		Payload:    json.RawMessage(`{"path":"` + path + `"}`),
 		Digest:     fmt.Sprintf("digest-auto46-%s-%d", path, time.Now().UnixNano()),
 		ExpiresIn:  expiresIn,
+		AgentKey:   "worker",
+		IntentID:   1,
+		WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批 %s: %v", path, err)

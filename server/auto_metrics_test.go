@@ -225,6 +225,7 @@ func TestAutoMetricsReadersDelta(t *testing.T) {
 		TaskID: taskID, SessionID: "am33-session", ToolName: "delete_file",
 		TargetRefs: []string{"/tmp/am33-target"}, Payload: []byte(`{"path":"/tmp/am33-target"}`),
 		Digest: "am33-digest", Reason: "am33-fixture",
+		AgentKey: "worker", IntentID: 1, WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建删除审批: %v", err)

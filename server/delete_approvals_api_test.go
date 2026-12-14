@@ -108,6 +108,9 @@ func TestDeleteApprovalsAPI(t *testing.T) {
 		TargetRefs: []string{"/tmp/a"},
 		Payload:    json.RawMessage(`{"path":"/tmp/a"}`),
 		Digest:     fmt.Sprintf("digest-%d", time.Now().UnixNano()),
+		AgentKey:   "worker",
+		IntentID:   1,
+		WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批: %v", err)
@@ -162,6 +165,9 @@ func TestDeleteApprovalsAPI(t *testing.T) {
 		TargetRefs: []string{"/tmp/b"},
 		Payload:    json.RawMessage(`{"path":"/tmp/b"}`),
 		Digest:     fmt.Sprintf("digest-%d", time.Now().UnixNano()),
+		AgentKey:   "worker",
+		IntentID:   1,
+		WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批2: %v", err)
@@ -216,6 +222,9 @@ func TestDeleteApprovalDenyNotifiesSession(t *testing.T) {
 		TargetRefs: []string{"/tmp/stale-1", "/tmp/stale-2"},
 		Payload:    json.RawMessage(`{"command":"rm -rf /tmp/stale-1 /tmp/stale-2"}`),
 		Digest:     fmt.Sprintf("digest-%d", time.Now().UnixNano()),
+		AgentKey:   "worker",
+		IntentID:   1,
+		WorkingDir: "/work/intent-1",
 	})
 	if err != nil {
 		t.Fatalf("建审批: %v", err)
