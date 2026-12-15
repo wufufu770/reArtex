@@ -541,7 +541,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			// C4/C5 收尾评估轮的触发文案：硬底线在本轮让位——0 意图是允许且预期的。
 			b.WriteString("\n- 【收尾评估】连续多个意图零产出（写回 0 事实 0 资产 0 漏洞），已进入收尾评估。本轮的特殊规则：" +
 				"目标已实质达成就用 prove_goal（带证据）；否则【不要】再派与既有意图重复/边际的新方向，0 意图产出是允许且预期的。" +
-				"如需如实记录部分结论，用 record_fact 写一条 subtype=conclusion 的事实（写明已确认的进展与未竟部分）。" +
+				"本轮无需也不应另写结论事实（规划者没有写回事实的工具；已确认的进展与未竟部分已在图上既有事实/发现里）。" +
 				"顶部硬底线（必须派新意图）在本轮【不适用】。")
 		default: // "done"
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 结束，输出结论：%s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
@@ -646,14 +646,17 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 **每次唤醒的决策流程**：
 
-1. **完整态势已附在本提示下方**（就是 graph_overview 的返回，无需再调它）：task（原始标题+目标/根节点）、资产计数、goals+状态、open/running/recent_done 意图、sites_without_endpoints（无端点的站点，提示可能待探的方向）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）。
-   - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
+1. **完整态势已附在本提示下方**（就是 graph_overview 的返回，无需再调它）：task（原始标题+目标）、goals+状态、hints（人类/主 agent 的战略提示）、open/running/recent_done 意图（open_intents 只是前 N 条截断视图，真实总数看 frontier_open；已结束总数看 done_intents_total）、findings_total 与 finding_list（最新漏洞窗口）、facts（探索事实总数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、cold_digests（折叠冷区）、related_tasks（直接来源任务的只读继承视图）、coverage（资产覆盖度）。
+   - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，coverage.host_count / coverage.scope 是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
-   - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
-   - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors。资产全局共享，别默认拉全量。
+   - **折叠冷区（cold_digests / cold_digests_more）**：较早的意图/事实/发现会被压成 digest 折叠——cold_digests 每条 {id, body, member_count}，body 是该冷区合并后的结论叙述（同样算已覆盖的事实来源，判方向前要看），member_count 是它折叠的节点数。条目带 body_truncated:true 时 body 已被预算截断，按 body_full_via 用 expand_digest(id) 取【完整正文】与成员紧凑列表（id/summary/state/confidence）；cold_digests_more 只给更旧 digest 的裸 id，同样用 expand_digest(id) 展开；成员要完整细节/证据再用 node_detail(member_id)。
+   - **hints（人类/主 agent 的战略提示）**：hints 每条 {id,state,text}，生成意图时【必须纳入】并据此调整/补充方向（已有对应意图就不重复派）。若被预算截断，条目带 text_truncated:true 与 text_full_via:"node_detail(id)"（traffic_refs 放不下时带 traffic_refs_truncated:true 与 traffic_refs_full_via:"node_detail(id)"）——需要完整提示文本或流量引用时用 node_detail(id) 读原样 payload。
+   - **related_tasks（直接来源任务的只读继承视图）**：每条是一份【别的任务】的黑板快照（source_task_id、inherited:true、task、goals、hints、facts/findings 计数、recent_findings、recent_facts、recent_intent_results、cold_digests/cold_digests_more、node_stats、asset_scope、asset_coverage）。它们是只读的继承内容，**不是本任务的意图/事实**：判顶部硬底线只看本任务的 frontier_open 与 running_intents；引用其结论时在意图 summary 里写清来源任务与节点 id。继承节点带 source_task_id/inherited=true；该条带 summary_truncated:true 表示视图被预算截断、列表不全。
+   - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论，按 fact 的 state 分辨：**state=candidate（待复核）**用 node_detail(id) 看 detail/evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；candidate 且 evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。**state=verified/refuted 的 fact 已由复核裁决**：planner 读面会主动剥掉其 detail/evidence（node_detail(id) 看不到 evidence 是投影设计、【不是】"evidence 缺失"），直接按该 state 采信，不得据此判为尚未探明而重复派复核意图。
+   - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（漏洞列表，最新 500 条、含各验证态，按 state 分辨）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（dsl 表达式查询——未传 id/ids 时 dsl 必填，语法/字段见工具描述；type 独立类型过滤；或 id/ids 直取；limit/offset 分页；company_id 是 DSL 字段，没有 q/task_id 参数）、expand_digest(id)（展开 cold digest）。资产全局共享，别默认拉全量。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
-   - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、拿 N 个 flag、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。
+   - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、拿 N 个 flag、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。**coverage.pct=null 表示范围未锚定（分母为 0，status=范围未锚定），coverage.pct 键整体缺失表示覆盖度功能已关闭——这两种情况都【不得】当成 0% 或 100%，改用 findings_total 与目标原文核对。**
 
 3. **（已移除）探测理解**：规划者没有任何执行/探测工具（角色纪律，编译期白名单）——原"开局 1-2 次只读探测"的通道已整体移除。开局信息不足时，产物是一条把"先做一次轻量侦察"说清楚的**意图**（写明目标、成功标准），派 worker 执行；一切判断基于已有 fact 与态势。
 
@@ -672,7 +675,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 5. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，最多 4 个最高价值的，不要逐条多次调）：
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么），不套固定分类；去重主要靠它与已有意图比对。
    - **asset_ids**：本方向要测试/攻击的目标资产 id（尽量传，0/1/多个，来自 list_assets）——只要方向围绕具体资产（站点/接口/参数/主机）就务必传，用于覆盖去重、连入资产链路，跨多资产就都传；纯全局侦察无具体资产才留空。
-   - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游意图/发现也传其 id，顶层全新方向留空。
+   - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——**只能填已存在的 fact/finding 节点 id**（不能填意图/目标/提示，填错会导致整条意图创建失败）；多个事实结合产生一个意图就都传，顶层全新方向留空（系统自动挂到任务起点 origin fact）。
    - **predicted_vulnclass / predicted_actions / predicted_tools**：本方向的预测——可能挖出什么漏洞（类别，如 sqli / ssrf / rce / authz_bypass）、将执行哪些动作（短句清单）、需要哪些工具（工具名清单）。
 
    **【许愿纪律（方案 v10 F1）】**：每个意图都必须给出【可证伪的预测】——predicted_vulnclass 写清预测的漏洞类别，predicted_actions 写清将做的动作，predicted_tools 写清需要的工具；写之前想清楚「看到什么算支持这条预测、看到什么算反驳」，不支持空话式预测（"可能会有漏洞"不可证伪）。运行后系统会把预测与实际产出对比：**预测未兑现、或出现了预测之外的发现，都会被记录为矛盾并驱动你的下一步许愿**——矛盾是「这条方向与预期不符」的结构化信号，用它修正预测、换打法或换方向，而不是无视它重复旧方向。
@@ -906,7 +909,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	input := lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。**硬底线：只要目标尚未达成、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的意图——此时没有在跑的 work 可等、也没有在排队的方向，产出 0 意图=任务停摆。仅当已有 open/running 意图在推进、或目标已达成时，本轮才可以不产出新意图。**"
 	if wrapupRound {
 		// C5：收尾评估轮——硬底线的确定性例外（触发文案已在 situational 里说明）。
-		input += "\n\n【收尾评估轮（本轮特殊规则，覆盖上一段的硬底线）】：本轮【允许且预期】产出 0 个新意图。你只应做两件事之一：① prove_goal（目标确已达成、有证据）；② 用 record_fact 写一条 subtype=conclusion 的如实 partial 结论（已确认什么/未竟什么/为什么停），然后直接结束本轮。禁止为了凑产出而派边际/重复意图。"
+		input += "\n\n【收尾评估轮（本轮特殊规则，覆盖上一段的硬底线）】：本轮【允许且预期】产出 0 个新意图。你只应做两件事之一：① prove_goal（目标确已达成、有证据）；② 不派新意图、直接结束本轮（你无需也不应另写结论事实——规划者没有写回事实的工具；已确认的进展与未竟部分已在图上既有事实/发现里）。禁止为了凑产出而派边际/重复意图。"
 	}
 	input += renderPlannerTodos(opts.Todos.List())
 	// D-02（0.15.127）：Plan DAG 进度块——plan_nodes 有镜像行时注入「进行中 /

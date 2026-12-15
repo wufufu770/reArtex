@@ -24,7 +24,7 @@ var builtinPromptDigestAnchors = map[string]string{
 	"goals": "08293b25ef67e27ce700de40c8c52bdbeb0eb9d5105695a8e9de17ee96e09dec",
 	// P1 角色工具纪律（方案 v3.1 §5.1）：planner 移除 Bash 探测授权段（工具面编译期
 	// 白名单同步收口）——有意识的提示词行为变更，锚点随之更新（2026-11-05）。
-	"planner":   "4d1f7ca0282c577f09106f1e8c95b83b3aae03bacfb7dca722d4a7aeb0b84a42", // F1 许愿纪律（方案 v10 §12）：planner 提示词加预测字段与可证伪许愿段——有意识的变更，锚点随之更新（2026-11-11）。
+	"planner":   "4a4c47047f8f2d3e43395013fa7889d77c2fe76acddd78c384153d3b79419891", // F1 许愿纪律（方案 v10 §12）：planner 提示词加预测字段与可证伪许愿段——有意识的变更，锚点随之更新（2026-11-11）。0.18.53：提示词/工具描述契约对齐（删陈旧字段/不存在工具/不可用 record_fact、补冷区/hints/related_tasks/coverage null 口径）——有意识变更，锚点随之更新（2026-12-16）。
 	"mainagent": "12bb69ee0886c4fb9beb936d882021a91104860f1da69a5e3eda3d9e345cd399",
 	"worker":    "80fbb1c610dd57e266c20b9145793339eee540b809f6db8f5336261b45879f08",
 	"auto":      "b2a71b82243607337b19f0642317fed88c144d536412d80eaaf90807f2905a1d",

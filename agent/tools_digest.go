@@ -172,11 +172,11 @@ func (t *ToolSet) resolveDigest(id int64) (*db.Node, *db.ExplorationStore, int64
 // node's full detail.
 func (t *ToolSet) expandDigest() actool.CoreTool {
 	return t.writeExpTool("expand_digest",
-		"展开一个 cold digest：返回它折叠的成员紧凑列表（id/summary/state/confidence），与概览 recent_facts/recent_done_intents 同形状。要某条完整细节/证据用 node_detail(member_id)。",
+		"展开一个 cold digest：返回 {id, state(active/superseded), body, members}——body 是该 digest 的【完整正文】（概览 cold_digests 条目带 body_truncated:true / body_full_via:\"expand_digest(id)\" 时用它取全文；cold_digests_more 的裸 id 也用它展开），members 是它折叠的成员紧凑列表（id/summary/state/confidence），与概览 recent_facts/recent_done_intents 同形状。关联任务的 digest 与成员带 inherited=true/source_task_id（只读）。要某条完整细节/证据用 node_detail(member_id)。",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"id": map[string]any{"type": "integer", "description": "digest 节点 id（来自概览 cold_digests）"},
+				"id": map[string]any{"type": "integer", "description": "digest 节点 id（来自概览 cold_digests 或 cold_digests_more）"},
 			},
 			"required": []any{"id"},
 		},
