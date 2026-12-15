@@ -1,25 +1,32 @@
 package agent
 
 // G-05 确定性结果缓存（严格分类，白名单制）——重复的只读工具调用零执行零重
-// 推理成本。三条铁律（卡面口径）：
+// 推理成本。四条铁律：
 //
-//  1. 默认拒绝：只有 resultCacheAllowlist 里的工具可缓存（初始 3 个已核对的
-//     只读工具；扩白名单 = 改代码常量 + 评审，不接受运行时热改）；其余一律
-//     ResultCacheNonCacheable；被 agent/sensitive_result.go 判定为敏感输出
-//     的工具一律 ResultCacheNever。
-//  2. 命中 ≠ 跳过安全检查：缓存壳插在 enforceToolPolicy 内侧（CheckPermissions
-//     在更外层先行）——命中跳过的只是「重复执行」，读权限收紧后命中照样被拒。
-//  3. 内容防线：写缓存前扫输出，命中秘密模式（私钥/AWS key/通用令牌赋值）
+//  1. 默认拒绝：只有 resultCacheAllowlist 里的工具可缓存（扩白名单 = 改代码
+//     常量 + 评审，不接受运行时热改）；其余一律 ResultCacheNonCacheable；
+//     被 agent/sensitive_result.go 判定为敏感输出的一律 ResultCacheNever。
+//  2. 键必须绑定运行身份：工具名 + 任务身份（RunInfo.TaskID）+ 调用方角色
+//     （AgentKeyFrom(ctx)）+ 规范化参数。任一身份在调用上下文中取不到 ⇒ 完全
+//     绕过缓存（不读、不写），绝不退化成共享的 "unknown" 键。命中时跳过的是
+//     工具处理器内部的可见性与角色投影校验，因此键必须与这些校验的输入同界。
+//  3. 范围/状态敏感的工具不进白名单：node_detail（任务范围可见性 + planner
+//     fact 分级投影）与 strategy_get（状态/版本会变）在范围指纹/版本换键机制
+//     落地前不缓存；命中仍先经 enforceToolPolicy，但那只保留读权限判定。
+//  4. 内容防线：写缓存前扫输出，命中秘密模式（私钥/AWS key/通用令牌赋值）
 //     静默丢弃并记 meter——「缓存未命中」不是故障，不报错不打断。
 //
-// 键复用 loopguard 的 loopSignature（工具名 + 键排序 canonical 参数 JSON 的
-// SHA-256，H-03 同源）；值 = 完整内容块 JSON + cached_at + ttl；进程内
-// sync.Map + 条目上限（量大了再落库，不一步到位）。
+// 键 = SHA-256(工具名 + taskID + role + 键排序 canonical 参数 JSON)；值 = 完整
+// 内容块 JSON + cached_at + ttl + 身份字段（get 时二次比对）；进程内 sync.Map
+// + 条目上限（量大了再落库，不一步到位）。
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,24 +39,27 @@ import (
 type ResultCacheClass int
 
 const (
-	ResultCacheNever      ResultCacheClass = iota // 永不缓存（含敏感工具）
-	ResultCacheNonCacheable                        // 默认：不缓存（白名单外）
-	ResultCacheCacheable                           // 白名单：可缓存
+	ResultCacheNever        ResultCacheClass = iota // 永不缓存（含敏感工具）
+	ResultCacheNonCacheable                         // 默认：不缓存（白名单外）
+	ResultCacheCacheable                            // 白名单：可缓存
 )
 
-// resultCacheAllowlist 是唯一可缓存的白名单：工具名 → TTL（只读查询 15 分钟，
-// 静态按需加载 60 分钟）。名单以 agent/tools.go 等的实际注册名为准，逐一核对：
-//   - node_detail  —— readExpTool 只读，按 id 取探索节点完整内容（节点正文
-//     append-only，15 分钟内的状态漂移由 TTL 兜底）；
-//   - list_goals   —— readExpTool 只读，目标节点清单；
-//   - strategy_get —— readExpTool 只读、defaultUnbound，策略正文按 id 静态
-//     加载（learn 才 bump version）——静态分析档 60 分钟。
+// resultCacheAllowlist 是唯一可缓存的白名单：工具名 → TTL。名单以
+// agent/tools.go 等的实际注册名为准，逐一核对：
+//   - list_goals —— readExpTool 只读；读实现是 ListByKind(KindGoal)（仅按本
+//     探索图归属过滤，不做资产范围过滤，goal 也不是资产锚定节点），因此输出只
+//     依赖任务身份，配合「taskID + 角色」键可安全保留 15 分钟加速。
+//   - node_detail —— 移出白名单：受任务范围可见性（GetNodeWithSourcesVisible）
+//     与角色投影（planner 对非 candidate fact 剥 detail/evidence）双重约束，
+//     缓存命中会跳过 Call 内部这两项校验；在范围指纹机制就绪前不缓存。
+//   - strategy_get —— 移出白名单：策略可被置 retired/quarantined 或 bump
+//     version，缓存命中会直接返回旧状态/旧正文；缓存装饰器只拿到 CoreTool、
+//     没有 ToolSet/DB 句柄，无法在 get/put 时做状态+版本换键，按卡面 fallback
+//     移出，消除陈旧窗口。
 //   - （expand_digest 虽只读语义但注册为 writeExpTool——写入面注册的工具不进
 //     白名单，宁缺勿滥。）
 var resultCacheAllowlist = map[string]time.Duration{
-	"node_detail": 15 * time.Minute,
-	"list_goals":  15 * time.Minute,
-	"strategy_get": 60 * time.Minute,
+	"list_goals": 15 * time.Minute,
 }
 
 // resultCacheMaxEntries 是进程内缓存的条目上限（超限后放弃写入——缓存是纯
@@ -71,10 +81,10 @@ func classifyResultCache(tool string) ResultCacheClass {
 // 丢弃不入缓存——宁可反复真执行，也不让凭据落进跨会话共享的进程内缓存）。
 // 扩表 = 改代码 + 评审，与白名单同纪律。
 var resultCacheSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),         // 私钥 PEM
-	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),                           // AWS AccessKeyId
-	regexp.MustCompile(`ghp_[A-Za-z0-9]{30,}`),                       // GitHub PAT
-	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),               // Slack token
+	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),                                                 // 私钥 PEM
+	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),                                                                   // AWS AccessKeyId
+	regexp.MustCompile(`ghp_[A-Za-z0-9]{30,}`),                                                               // GitHub PAT
+	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),                                                       // Slack token
 	regexp.MustCompile(`(?i)(api[_-]?key|secret|passwd|password|token)\s*[=:]\s*["']?[A-Za-z0-9+/_.-]{16,}`), // 通用令牌赋值
 }
 
@@ -88,11 +98,41 @@ func resultCacheOutputHasSecret(output []byte) bool {
 	return false
 }
 
-// resultCacheEntry 是一条缓存（完整内容块的 JSON + 时间 + TTL）。
+// resultCacheEntry 是一条缓存（完整内容块的 JSON + 时间 + TTL + 身份副本）。
+// TaskID/AgentKey 在 get 时与调用身份二次比对，防御键构建遗漏导致的串用。
 type resultCacheEntry struct {
 	Content  json.RawMessage `json:"content"`
 	CachedAt time.Time       `json:"cached_at"`
 	TTL      time.Duration   `json:"ttl"`
+	TaskID   int64           `json:"task_id"`
+	AgentKey string          `json:"agent_key"`
+}
+
+// resultCacheIdentity 是缓存键的运行身份：任务身份 + 调用方角色。
+// 任一缺失都视为无身份（fail-closed：完全绕过缓存）。
+type resultCacheIdentity struct {
+	TaskID   int64
+	AgentKey string
+}
+
+func (id resultCacheIdentity) valid() bool {
+	return id.TaskID > 0 && id.AgentKey != ""
+}
+
+// resultCacheIdentityFrom 从调用上下文取缓存键身份（taskID 取自 RunInfo，
+// 角色取自 WithAgentKey）。取不全返回 false ⇒ 调用方必须绕过缓存。
+func resultCacheIdentityFrom(ctx context.Context) (resultCacheIdentity, bool) {
+	if ctx == nil {
+		return resultCacheIdentity{}, false
+	}
+	id := resultCacheIdentity{
+		TaskID:   RunInfoFrom(ctx).TaskID,
+		AgentKey: AgentKeyFrom(ctx),
+	}
+	if !id.valid() {
+		return resultCacheIdentity{}, false
+	}
+	return id, true
 }
 
 // ResultCache 是进程内确定性结果缓存。
@@ -103,8 +143,18 @@ type ResultCache struct {
 	drops sync.Map // tool -> *atomic.Int64（秘密丢弃计数）
 }
 
-func (c *ResultCache) key(tool string, args json.RawMessage) string {
-	return loopSignature(tool, args) // 与 H-03 loopguard 共用规范化 + SHA-256
+func (c *ResultCache) key(tool string, id resultCacheIdentity, args json.RawMessage) string {
+	h := sha256.New()
+	h.Write([]byte("resultcache-v2"))
+	h.Write([]byte{0})
+	h.Write([]byte(tool))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.FormatInt(id.TaskID, 10)))
+	h.Write([]byte{0})
+	h.Write([]byte(id.AgentKey))
+	h.Write([]byte{0})
+	h.Write(loopCanonicalJSON(args)) // 与 H-03 loopguard 共用 canonical 参数规范化
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (c *ResultCache) count(m *sync.Map, tool string) {
@@ -112,17 +162,21 @@ func (c *ResultCache) count(m *sync.Map, tool string) {
 	v.(*atomic.Int64).Add(1)
 }
 
-// get 取一条未过期缓存；返回内容块与指纹前 8 位。
-func (c *ResultCache) get(tool string, args json.RawMessage) ([]llm.ContentBlock, string, bool) {
-	if classifyResultCache(tool) != ResultCacheCacheable {
+// get 取一条未过期缓存；返回内容块与指纹前 8 位。身份缺失或条目身份与
+// 调用身份不一致一律 miss（不触碰条目）。
+func (c *ResultCache) get(tool string, id resultCacheIdentity, args json.RawMessage) ([]llm.ContentBlock, string, bool) {
+	if !id.valid() || classifyResultCache(tool) != ResultCacheCacheable {
 		return nil, "", false
 	}
-	k := c.key(tool, args)
+	k := c.key(tool, id, args)
 	v, ok := c.m.Load(k)
 	if !ok {
 		return nil, "", false
 	}
 	e := v.(resultCacheEntry)
+	if e.TaskID != id.TaskID || e.AgentKey != id.AgentKey {
+		return nil, "", false // 身份二次比对：键构建遗漏/损坏条目不得出货
+	}
 	if time.Since(e.CachedAt) > e.TTL {
 		c.m.Delete(k)
 		c.size.Add(-1)
@@ -138,9 +192,10 @@ func (c *ResultCache) get(tool string, args json.RawMessage) ([]llm.ContentBlock
 	return blocks, k[:8], true
 }
 
-// put 写一条缓存（白名单外/错误结果/带 Extra 注入的结果/命中秘密模式均不写）。
-func (c *ResultCache) put(tool string, args json.RawMessage, res actool.Result) {
-	if classifyResultCache(tool) != ResultCacheCacheable || res.IsError || len(res.Extra) > 0 {
+// put 写一条缓存（身份缺失/白名单外/错误结果/带 Extra 注入的结果/命中秘密
+// 模式均不写）。
+func (c *ResultCache) put(tool string, id resultCacheIdentity, args json.RawMessage, res actool.Result) {
+	if !id.valid() || classifyResultCache(tool) != ResultCacheCacheable || res.IsError || len(res.Extra) > 0 {
 		return
 	}
 	b, err := json.Marshal(res.Content)
@@ -155,8 +210,14 @@ func (c *ResultCache) put(tool string, args json.RawMessage, res actool.Result) 
 	if c.size.Load() >= resultCacheMaxEntries {
 		return
 	}
-	k := c.key(tool, args)
-	if _, loaded := c.m.LoadOrStore(k, resultCacheEntry{Content: b, CachedAt: time.Now(), TTL: resultCacheAllowlist[tool]}); !loaded {
+	k := c.key(tool, id, args)
+	if _, loaded := c.m.LoadOrStore(k, resultCacheEntry{
+		Content:  b,
+		CachedAt: time.Now(),
+		TTL:      resultCacheAllowlist[tool],
+		TaskID:   id.TaskID,
+		AgentKey: id.AgentKey,
+	}); !loaded {
 		c.size.Add(1)
 	}
 }
@@ -166,8 +227,8 @@ func (c *ResultCache) drop(tool string) {
 	v.(*atomic.Int64).Add(1)
 }
 
-// globalResultCache 是进程级唯一实例（工具结果跨 run 共享——同一平台进程内
-// 相同只读查询天然同答）。
+// globalResultCache 是进程级唯一实例；条目按 (taskID, role, 工具, 参数) 隔离，
+// 严禁同一查询跨任务/跨角色复用（工具输出依赖任务范围、角色投影与数据状态）。
 var globalResultCache = NewResultCache()
 
 // NewResultCache 建空缓存（测试隔离用；生产路径用 globalResultCache）。
@@ -211,16 +272,23 @@ func (w *resultCachedTool) Call(ctx context.Context, in json.RawMessage, tc *act
 	if classifyResultCache(w.Name()) != ResultCacheCacheable {
 		return w.CoreTool.Call(ctx, in, tc)
 	}
-	if blocks, key8, ok := globalResultCache.get(w.Name(), in); ok {
+	id, ok := resultCacheIdentityFrom(ctx)
+	if !ok {
+		// fail-closed：缺 taskID 或角色 ⇒ 不读不写，直接真执行。
+		return w.CoreTool.Call(ctx, in, tc)
+	}
+	if blocks, key8, ok := globalResultCache.get(w.Name(), id, in); ok {
 		return actool.Result{Content: append(blocks, cachedResultMarker(key8))}, nil
 	}
 	res, err := w.CoreTool.Call(ctx, in, tc)
 	if err == nil && !res.IsError {
-		globalResultCache.put(w.Name(), in, res)
+		globalResultCache.put(w.Name(), id, in, res)
 	}
 	return res, err
 }
 
 // resultCacheWrap 给工具套缓存壳。装饰位置在 enforceToolPolicy 内侧
-//（agent/assembly.go）：权限判定先行，命中不绕过任何安全检查。
+// （agent/assembly.go）：工具层权限判定先行，但命中会跳过工具处理器内部的
+// 范围可见性与角色投影校验——因此键必须绑定 (taskID, role)，且范围/状态
+// 敏感工具不进白名单（见 resultCacheAllowlist 注释）。
 func resultCacheWrap(t actool.CoreTool) actool.CoreTool { return &resultCachedTool{CoreTool: t} }
