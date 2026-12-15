@@ -248,6 +248,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// v0.10.1：模型链耗尽 ⇒ 任务自动暂停（用户拍板：额度用完等人手工恢复，
 	// 不许在额度死态下被收尾成「已完成」）。走人工暂停同一条控制链。
 	s.engine.OnLLMQuotaExhausted = s.autoPauseTaskOnLLMQuota
+	// 0.18.51：确定性无进展窗口达标 ⇒ 自动暂停（仅暂停，不写 done/timeout）。
+	s.engine.OnNoProgressStall = s.autoPauseTaskOnNoProgress
 	go s.RunSupervisionLoop(s.ctx)
 	// AUTO-46：删除审批过期扫描（生产起；go test 下不启动——测试自己造过期单并
 	// 断言其状态，后台扫描会把这些单提前翻面、与断言互相踩；与 runValidationWorker
@@ -1240,7 +1242,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/reports/{id}", s.reportsUpdate)
 	mux.HandleFunc("DELETE /api/reports/{id}", s.reportsDelete)
 	mux.HandleFunc("GET /api/reports/{id}/download", s.reportsDownload)
-	mux.HandleFunc("POST /api/reports/combine", s.reportsCombine) // F-04：多报告合并导出（0.15.180）
+	mux.HandleFunc("POST /api/reports/combine", s.reportsCombine)        // F-04：多报告合并导出（0.15.180）
 	mux.HandleFunc("POST /api/reports/{id}/archive", s.reportsArchive)   // F-07：归档（0.15.182）
 	mux.HandleFunc("DELETE /api/reports/{id}/archive", s.reportsArchive) // F-07：还原
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
@@ -1297,8 +1299,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/stats", s.findingStats)
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
 	s.registerFindingTraffic(mux)
-	s.registerFindingAnnotate(mux)      // F-08：红框标注出图/下载（0.15.183）
-	s.registerFindingAttachments(mux)   // F-09：附件上传/列表/下载/页图（0.15.184）
+	s.registerFindingAnnotate(mux)    // F-08：红框标注出图/下载（0.15.183）
+	s.registerFindingAttachments(mux) // F-09：附件上传/列表/下载/页图（0.15.184）
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
 	// E-04：人工合并原语（自动标记不自动合并——合并是显式 operator 动作）。
@@ -1328,9 +1330,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/tokens", s.tokenStats)
 	mux.HandleFunc("GET /api/tokens/daily", s.tokenDailyStats)
 	mux.HandleFunc("GET /api/tokens/conversations", s.conversationTokens)
-	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats) // 全局 llm_usage 聚合（仪表盘新版视图）
-	mux.HandleFunc("GET /api/llm/role-models", s.roleModelsListHandler)         // K-09：六角色绑定视图（含回退与调用点状态）
-	mux.HandleFunc("PUT /api/llm/role-models/{role}", s.roleModelsSetHandler)   // K-09：绑定/改绑（非法角色与不存在 profile 400）
+	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats)                         // 全局 llm_usage 聚合（仪表盘新版视图）
+	mux.HandleFunc("GET /api/llm/role-models", s.roleModelsListHandler)             // K-09：六角色绑定视图（含回退与调用点状态）
+	mux.HandleFunc("PUT /api/llm/role-models/{role}", s.roleModelsSetHandler)       // K-09：绑定/改绑（非法角色与不存在 profile 400）
 	mux.HandleFunc("DELETE /api/llm/role-models/{role}", s.roleModelsDeleteHandler) // K-09：解绑→回退默认
 	// K-10：设备测试（登记/能力调用/抓包会话）。闸门顺序与审计口径见 devices_api.go 头注释。
 	mux.HandleFunc("GET /api/devices", s.devicesListHandler)
@@ -1348,7 +1350,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/traffic/all", s.deleteAllTraffic)
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
-	mux.HandleFunc("GET /api/traffic/storage", s.trafficStorageHandler)   // K-08：索引库回收状态（只读 PRAGMA+文件字节数）
+	mux.HandleFunc("GET /api/traffic/storage", s.trafficStorageHandler)  // K-08：索引库回收状态（只读 PRAGMA+文件字节数）
 	mux.HandleFunc("POST /api/traffic/compact", s.trafficCompactHandler) // K-08：人工压实（老库一次性转增量回收）
 	// L-04（0.15.242）MITM 中心：按项目代理生命周期 + 实时流量 + CA 指引。
 	mux.HandleFunc("POST /api/mitm/projects/{id}/start", s.mitmStartHandler)
@@ -1420,9 +1422,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/conversations/runs", s.systemRunsList)
 	mux.HandleFunc("POST /api/conversations/delete/batch", s.pgDeleteConversationsBatch)
 	mux.HandleFunc("PATCH /api/conversations/{id}", s.pgRenameConversation)
-	s.registerSingleLoopRoutes(mux)        // 0.15.44 #12 会话单循环硬锁
-	s.registerTaskEscalationRoutes(mux)    // 0.15.44 #12 升级提议（list + decide）
-	s.registerContextSnapshotRoutes(mux)   // H-12（0.15.209）上下文快照（manual/list/restore）
+	s.registerSingleLoopRoutes(mux)      // 0.15.44 #12 会话单循环硬锁
+	s.registerTaskEscalationRoutes(mux)  // 0.15.44 #12 升级提议（list + decide）
+	s.registerContextSnapshotRoutes(mux) // H-12（0.15.209）上下文快照（manual/list/restore）
 	mux.HandleFunc("PATCH /api/conversations/{id}/profile", s.pgUpdateConversation)
 	mux.HandleFunc("DELETE /api/conversations/{id}", s.pgDeleteConversation)
 	mux.HandleFunc("GET /api/conversations/{id}/messages", s.pgConversationMessages)
@@ -1615,6 +1617,8 @@ func (s *Server) Handler() http.Handler {
 	s.registerPersonalRoutes(mux)
 	// 启动诊断清单（0.14.6 E3）：降级/未配置状态聚合面。
 	mux.HandleFunc("GET /api/diagnostics", s.diagnosticsHandler)
+	// 0.18.51：无进展自动暂停只读诊断面（生效阈值/上下限/遥测；requireAuth 内）。
+	mux.HandleFunc("GET /api/diagnostics/progress-stall", s.progressStallDiagnostics)
 	// 偏锋运行 REST（0.15.2）：发起/人工停止。
 	s.registerEdgeRunRoutes(mux)
 

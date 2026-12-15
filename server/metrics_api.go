@@ -61,6 +61,7 @@ func (s *Server) metricsPrometheus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	renderSchedMetrics(w)
 	s.renderCredBreakerMetrics(w)
+	renderProgressStallMetrics(w)
 }
 
 // renderCredBreakerMetrics 输出凭据熔断器的即时状态（A-13，0.15.83）：

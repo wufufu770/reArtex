@@ -167,6 +167,10 @@ type Engine struct {
 	// 「已完成」）。engine 侧只判定与播报（noteLLMQuotaExhausted），暂停动作
 	// 走 server 的人工暂停同一条控制链。nil = 未装配（测试）。
 	OnLLMQuotaExhausted func(taskID string)
+	// OnNoProgressStall 是「无有效产出窗口达标 → 任务自动暂停」的宿主落点
+	// （0.18.51）：只暂停、绝不写 done/timeout，恢复走人工 resume。engine 侧
+	// 只判定与播报，暂停动作由宿主走既有自动暂停控制链。nil = 未装配（测试）。
+	OnNoProgressStall func(taskID string)
 	// quotaPausedOnce 记「本任务已因额度耗尽暂停过」——同一轮耗尽风暴里多个
 	// worker 同时撞墙只触发一次暂停；Resume 时清除，下次耗尽再触发。
 	quotaPausedOnce sync.Map
@@ -195,6 +199,8 @@ type Engine struct {
 	drained          map[string]bool
 	stagnationMu     sync.Mutex
 	stagnation       map[string]*taskStagnation
+	// progressNow 是可注入时钟（nil = time.Now），测试驱动无进展窗口的分钟维度。
+	progressNow func() time.Time
 
 	// intentOps 是 per-task 的意图转换互斥锁（方案 v9.2 §3.5-F2）：串行化引擎
 	// 内部的终态落库（worker finalize）与延期/治理转换（D1 延期、监督者
@@ -494,6 +500,8 @@ func (e *Engine) Resume(t *Task) {
 	e.paused.Delete(t.ID)
 	// v0.10.1：人工恢复 = 额度止损闸重新武装（下次链耗尽可再次自动暂停）。
 	e.quotaPausedOnce.Delete(t.ID)
+	// 0.18.51：人工恢复 = 无进展窗口重新起算（避免恢复后因旧锚点立刻再次暂停）。
+	e.resetProgressStallOnResume(t.ID)
 	t.Notify()
 	// D-06（0.15.132）：恢复 = worker 群也要被唤醒（挂起中的 worker 等的是
 	// workerWake 广播，不是 notify）。
@@ -2036,6 +2044,12 @@ type taskStagnation struct {
 	zeroWrites   int  // 连续零产出收尾的意图数
 	wrapup       bool // 收尾评估模式（planner 本轮允许 conclude/0 意图）
 	wrapupRounds int  // 进入收尾评估后跑了几轮规划（仍 0 产出则递增）
+	// 确定性无进展窗口（0.18.51）：以有效产出（confirmed/verified fact 或
+	// confirmed finding）为锚点，不做 LLM 判定。
+	lastEffectiveAtDB time.Time // 已见有效节点的 MAX(updated_at)（DB 内单调探针）
+	progressAnchor    time.Time // 上次有效产出/窗口起算时刻（分钟维度）
+	noProgressRounds  int       // 自上次有效产出以来的规划轮数
+	noProgressPaused  bool      // 本窗口已触发自动暂停（人工 resume 清除）
 }
 
 func (e *Engine) stagnationOf(taskID string) *taskStagnation {
@@ -2130,73 +2144,144 @@ func (e *Engine) recentConclusionLocked(t *Task) bool {
 }
 
 // noteIntentWriteBack 是 C4 的记账点：意图终态收尾时按写回量更新停滞状态。
-// 有效写回（>0）清零并退出收尾评估；零产出递增，达阈值进收尾评估并注入
-// 【收尾评估】触发（planner 本轮允许 conclude/0 意图——C5 的例外）。
+// 0.18.51 不变量修复：有效产出（B 口径：confirmed/verified fact 或 confirmed
+// finding）到来才清零并退出 wrapup；wrapup 期间零产出计数继续累计，任何非
+// 有效写回都不再清掉 wrapup。无进展窗口在意图结算边界一并判定。
 func (e *Engine) noteIntentWriteBack(t *Task, wrote agent.WriteCounts) {
+	if t == nil {
+		return
+	}
 	st := e.stagnationOf(t.ID)
+	snap, qerr := queryEffectiveOutput(t)
+	now := e.stallNow()
 	e.stagnationMu.Lock()
 	if e.lastConclusionAt == nil {
 		e.lastConclusionAt = map[string]time.Time{}
 	}
-	if wrote.Total() > 0 {
-		*st = taskStagnation{} // 任何有效写回清零（真有进展的任务永不被误杀）
+	if qerr != nil {
+		e.stagnationMu.Unlock()
+		log.Printf("[stagnation] task %s 读取有效产出失败，跳过本次记账: %v", t.ID, qerr)
+		return
+	}
+	if applyEffectiveSnapshotLocked(st, snap, now) {
+		wasWrapup := resetStagnationForProgressLocked(st, snap, now)
+		if wasWrapup {
+			stagnationCounters.wrapupResets.Add(1)
+		}
 		if wrote.Findings+wrote.Assets > 0 {
 			// D2 三门收敛：结论物（finding/资产）入账时刻——收尾判定的
 			// 「产出期」依据（事实量大不等于接近结论，结论物才算）。
-			e.lastConclusionAt[t.ID] = time.Now()
+			e.lastConclusionAt[t.ID] = now
 		}
 		e.stagnationMu.Unlock()
+		log.Printf("[stagnation] task %s 检测到有效产出（confirmed/verified fact 或 confirmed finding），清零停滞计数与无进展窗口", t.ID)
+		return
+	}
+	// 本轮结算没有新的有效产出。
+	stagnationCounters.zeroWrites.Add(1)
+	if st.progressAnchor.IsZero() {
+		st.progressAnchor = now
+	}
+	if st.wrapup {
+		// 不变量修复：wrapup 期间零产出计数继续累计；任意非有效写回都不清掉
+		// wrapup（只由有效产出退出）。
+		st.zeroWrites++
+		e.stagnationMu.Unlock()
+		e.maybePauseNoProgress(t, progressBoundarySettlement)
+		return
+	}
+	if wrote.Total() > 0 {
+		// 既有 C4 判据（不改口径）：非 wrapup 态任一 raw 写回都算「非零写回」，
+		// 清零连续零写回计数；但它不是有效产出，不重置无进展窗口。
+		st.zeroWrites = 0
+		if wrote.Findings+wrote.Assets > 0 {
+			e.lastConclusionAt[t.ID] = now
+		}
+		e.stagnationMu.Unlock()
+		e.maybePauseNoProgress(t, progressBoundarySettlement)
 		return
 	}
 	st.zeroWrites++
 	// D2 三门收敛（d2d 借鉴）：零产出计数到线 ≠ 立即收尾——任务近期有过
 	// 结论物入账（finding/资产/事实）说明整体仍在产出期，「有 churn 不关」。
 	// 推迟本轮判定，不重置计数（连续性还在）。
-	if st.zeroWrites >= stagnationThreshold && !st.wrapup && e.recentConclusionLocked(t) {
+	if st.zeroWrites >= stagnationThreshold && e.recentConclusionLocked(t) {
 		log.Printf("[stagnation] task %s 零产出到线但近期有结论物入账——收尾判定推迟（三门收敛）", t.ID)
 		e.stagnationMu.Unlock()
+		e.maybePauseNoProgress(t, progressBoundarySettlement)
 		return
 	}
-	if st.zeroWrites < stagnationThreshold || st.wrapup {
+	if st.zeroWrites < stagnationThreshold {
 		e.stagnationMu.Unlock()
+		e.maybePauseNoProgress(t, progressBoundarySettlement)
 		return
 	}
 	st.wrapup = true
 	st.wrapupRounds = 0
+	stagnationCounters.wrapupTriggered.Add(1)
+	zeroWrites := st.zeroWrites
 	e.stagnationMu.Unlock()
-	summary := fmt.Sprintf("【收尾评估】已连续 %d 个意图零产出（写回 0 事实 0 资产 0 漏洞）。进入收尾评估轮：请判定目标是否已实质达成——要么 prove_goal（有证据），要么停止派新方向并给出如实的 partial 结论；本轮允许 0 意图产出。", st.zeroWrites)
+	summary := fmt.Sprintf("【收尾评估】已连续 %d 个意图零产出（写回 0 事实 0 资产 0 漏洞）。进入收尾评估轮：请判定目标是否已实质达成——要么 prove_goal（有证据），要么停止派新方向并给出如实的 partial 结论；本轮允许 0 意图产出。", zeroWrites)
 	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 	// 注入 wrapup 触发：下一轮 planner 读到收尾评估指令（C5 的例外口）。
+	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "wrapup",
 		Summary: "连续零产出，进入收尾评估"})
-	log.Printf("[stagnation] task %s 连续 %d 个零产出意图，进入收尾评估", t.ID, st.zeroWrites)
+	t.trigMu.Unlock()
+	log.Printf("[stagnation] task %s 连续 %d 个零产出意图，进入收尾评估", t.ID, zeroWrites)
+	e.maybePauseNoProgress(t, progressBoundarySettlement)
 }
 
-// noteWrapupRoundResult 是收尾评估轮的结算：0 新意图 ⇒ 轮数递增；达到上限 ⇒
-// 确定性收尾（done + concluded marker + 冻结 + 蒸馏）。有新意图 ⇒ 轮数清零
-// （规划仍在产出，给它继续的机会）。
+// noteWrapupRoundResult 是收尾评估轮的结算：本轮是否仍在推进改用「本轮是否
+// 有有效产出」判定（B 口径），新意图本身不再清零 wrapupRounds；无有效产出则
+// 轮数递增，达到上限走既有确定性收尾 done(concluded)。无进展窗口先于收尾判定：
+// 命中即只暂停、绝不写 done/timeout。
 func (e *Engine) noteWrapupRoundResult(t *Task, intentsBefore int) {
-	st := e.stagnationOf(t.ID)
-	e.stagnationMu.Lock()
-	if !st.wrapup {
-		e.stagnationMu.Unlock()
+	_ = intentsBefore // 0.18.51：新意图数不再作为「仍在推进」的依据
+	if t == nil {
 		return
 	}
-	after, err := t.Store.CountIntents()
-	if err != nil || after > intentsBefore {
-		st.wrapupRounds = 0 // 本轮产出了新意图：还在推进
+	st := e.stagnationOf(t.ID)
+	snap, qerr := queryEffectiveOutput(t)
+	now := e.stallNow()
+	if qerr != nil {
+		log.Printf("[stagnation] task %s 规划轮读取有效产出失败，跳过本轮 wrapup 结算: %v", t.ID, qerr)
+		e.maybePauseNoProgress(t, progressBoundaryPlanning)
+		return
+	}
+	shouldSettle := false
+	rounds := 0
+	e.stagnationMu.Lock()
+	if applyEffectiveSnapshotLocked(st, snap, now) {
+		wasWrapup := resetStagnationForProgressLocked(st, snap, now)
+		if wasWrapup {
+			stagnationCounters.wrapupResets.Add(1)
+		}
 		e.stagnationMu.Unlock()
+		log.Printf("[stagnation] task %s 有效产出恢复，退出收尾评估并重置无进展窗口", t.ID)
+		// 有效产出已重置窗口：本轮规划边界不再计为无进展轮，也不触发暂停。
+		return
+	}
+	if !st.wrapup {
+		e.stagnationMu.Unlock()
+		e.maybePauseNoProgress(t, progressBoundaryPlanning)
 		return
 	}
 	st.wrapupRounds++
-	shouldSettle := st.wrapupRounds >= wrapupConcludeRounds
+	rounds = st.wrapupRounds
+	shouldSettle = st.wrapupRounds >= wrapupConcludeRounds
 	if shouldSettle {
 		st.wrapup = false
 	}
 	e.stagnationMu.Unlock()
+	// 确定性无进展暂停优先于 C4 收尾：命中即返回，不写 done / timeout。
+	if e.maybePauseNoProgress(t, progressBoundaryPlanning) {
+		return
+	}
 	if !shouldSettle {
 		return
 	}
+	log.Printf("[stagnation] task %s 收尾评估 %d 轮无有效产出 → 进入既有收尾判定", t.ID, rounds)
 	// v0.10.1 门4：额度死态下的「连续零产出」全是堵死的假象——不收尾，转自动暂停。
 	if e.refuseDoneIfQuotaBlocked(t, "停滞闸收尾") {
 		return
@@ -2420,7 +2505,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
 		// what fired this round (worker done / finding; may be several — debounce
 		// coalesces a burst; empty for time/heartbeat wakes).
-		triggers := t.drainTriggers()
+		// C4 收尾评估规则必须每轮可达：wrapup 态下由 plannerRoundTriggers 每轮
+		// 重新注入 wrapup 触发（此前只 append 一次，被硬底线反打后指令丢失）。
+		triggers := e.plannerRoundTriggers(t)
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		// 执行档位自动缩放（0.15.17）：planner 轮界评估，settings 门控默认 off。
 		e.maybeAutoScale(t, taskIDInt, e.nextPlannerRound(t.ID))
