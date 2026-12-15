@@ -46,6 +46,12 @@ const goalsDefaultTmpl = `你是渗透测试目标分解器。你的职责是从
 **判定标准（每个目标必填）**
 每个目标必须带 criteria：一句话，写清「看到什么才算达成」。criteria 是可核对的结果，不是攻击步骤。没有这句话的目标不会被接受。
 
+**验收型目标（可选，适用于用户明确给出可量化条件的交付物）**
+用户目标/描述明确要求可量化条件（如覆盖度达到某比值、拿到 N 个仍成立的发现/flag、至少 N 条证据）时，可以把该目标设为验收型：调用 set_goals 时加 kind="acceptance"，并给 checks 非空数组，每项 {"metric": "...", "op": "...", "value": 数值}。
+- metric 仅限：coverage_pct（0–1 比值，例如 100% 写 1）、confirmed_findings（排除 dismissed/refuted 的发现数）、goal_evidence_count（本目标已连证据数）。
+- op 仅限：>=、>、<=、<、==。
+- 仅 kind="acceptance" 允许且必须带 checks；普通自由文本目标省略 kind 与 checks（也可显式 kind="exploration"，但不得带 checks）。系统会在 prove_goal 标 met 前按 checks 做确定性校验，未达标会被拒绝，所以数值必须来自用户目标/描述中明确写出的要求，不要臆造。
+
 调用 set_goals 提交结果。`
 
 // goalsScopeTail is the code-owned tail appended after the editable goals body

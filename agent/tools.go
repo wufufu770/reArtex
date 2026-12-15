@@ -1929,6 +1929,22 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
 			}
+			// 证据状态校验：refuted（已证伪）/ dismissed（已驳回）不能证明目标达成；
+			// 其余状态一律放行。拒绝发生在建边与标 met 之前，不改图、不改目标状态。
+			if st := strings.ToLower(strings.TrimSpace(nodeStateOf(evidenceNode))); st == "refuted" || st == "dismissed" {
+				return actool.Errorf(fmt.Sprintf("evidence_id=%d 状态为 %s，不能作为证明目标的证据：refuted（已证伪）/dismissed（已驳回）的结论不能证明目标达成。请改用仍成立的事实或漏洞节点，或先补充新的证据节点后再调用 prove_goal。", ev, st)), nil
+			}
+			// 验收型目标：在标 met 前跑确定性谓词；任一条件不满足（含指标不可用）
+			// 一律拒绝，不建边、不标 met。存量自由文本目标（无 kind）走原路径。
+			goalKind, checks, err := parseStoredGoalSpec(goalNode.Payload)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("目标 %d 的验收条件无法解析: %v", goal, err)), nil
+			}
+			if goalKind == GoalKindAcceptance {
+				if err := t.checkAcceptanceGoal(goal, ev, goalTextOf(goalNode), checks); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+			}
 			if err := t.ts.Link(ev, db.RelProves, goal); err != nil {
 				return actool.Errorf("连接证据失败: " + err.Error()), nil
 			}
@@ -1961,6 +1977,23 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
+			if t.ts == nil {
+				return actool.Errorf("goal_met 不可用：需要任务上下文（探索图），当前取不到本任务的目标清单，不能直接收官。"), nil
+			}
+			goals, err := t.ts.ListByKind(db.KindGoal, 1000)
+			if err != nil {
+				return actool.Errorf("goal_met 拒绝：读取本任务目标清单失败: " + err.Error()), nil
+			}
+			var pending []string
+			for _, g := range goals {
+				if g == nil || g.State == "met" || g.State == "abandoned" {
+					continue
+				}
+				pending = append(pending, fmt.Sprintf("id=%d text=%q", g.ID, goalTextOf(g)))
+			}
+			if len(pending) > 0 {
+				return actool.Errorf(fmt.Sprintf("goal_met 拒绝：仍有 %d 个未了结目标（state 不是 met/abandoned）：%s。请先逐个调用 prove_goal(goal_id, evidence_id, reason) 证明达成，或将其放弃（abandoned）后再调用 goal_met。", len(pending), strings.Join(pending, "；"))), nil
+			}
 			t.GoalMet = true
 			t.Reason = a.Reason
 			return actool.Text("acknowledged: goal marked met"), nil
@@ -2341,9 +2374,11 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 }
 
 type goalItem struct {
-	Text      string `json:"text"`
-	VulnClass string `json:"vulnclass"`
-	Criteria  string `json:"criteria"`
+	Text      string          `json:"text"`
+	VulnClass string          `json:"vulnclass"`
+	Criteria  string          `json:"criteria"`
+	Kind      string          `json:"kind,omitempty"`
+	Checks    json.RawMessage `json:"checks,omitempty"`
 }
 
 // addOneGoal 挂一条 goal 节点(open)到探索图:连到任务根(origin fact,rel spawns)。
@@ -2358,9 +2393,20 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 	if criteria == "" {
 		return 0, fmt.Errorf("criteria 不能为空：每个目标要有一句话判定标准")
 	}
+	kind, checks, err := normalizeGoalKindAndChecks(it.Kind, it.Checks)
+	if err != nil {
+		return 0, err
+	}
 	payload := map[string]any{"text": text, "criteria": criteria}
 	if vc := strings.TrimSpace(it.VulnClass); vc != "" {
 		payload["vulnclass"] = vc
+	}
+	// kind 省略 = 自由文本：payload 不写 kind/checks，存量 JSON 形状逐字节不变。
+	if kind != "" {
+		payload["kind"] = kind
+	}
+	if kind == GoalKindAcceptance {
+		payload["checks"] = checks
 	}
 	origin := t.worker
 	if origin == "" {
@@ -2383,12 +2429,15 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 		"给【本任务】新增探索目标(goal)。目标=最终可交付/可核验的结果,不是攻击步骤或侦察动作。\n"+
 			"★每个目标必须带 criteria：一句话判定标准，写清看到什么证据才算达成。没有 criteria 的目标会被拒绝，不入库。\n"+
 			"★优先批量:多个目标放进 goals 数组一次提交,返回 ids 与之等长同序(失败项 id=0,详情见 errors)。单条则省略 goals 直接给顶层 text 和 criteria。\n"+
-			"vulnclass 可选:对应漏洞类(如 SQLi/IDOR),业务逻辑类目标留空。目标是否达成由系统判定标记 met,本工具只负责新增。",
+			"vulnclass 可选:对应漏洞类(如 SQLi/IDOR),业务逻辑类目标留空。目标是否达成由系统判定标记 met,本工具只负责新增。\n"+
+			"★验收型目标(可选):目标有可量化验收条件时传 kind=\"acceptance\" 并给 checks 非空数组,每项 {metric, op, value}。metric 仅限 coverage_pct(0–1 比值) / confirmed_findings(排除 dismissed/refuted 的发现数) / goal_evidence_count(本目标已连证据数);op 仅限 >= / > / <= / < / ==。prove_goal 标 met 前会按 checks 做确定性校验,任一不满足即拒绝。kind 省略=自由文本(存量行为不变);kind=exploration 或省略时不得带 checks。",
 		obj(map[string]any{
-			"goals":     map[string]any{"type": "array", "description": "【优先用这个】要新增的目标数组,按顺序处理。每个元素:text(必填)+ criteria(必填,一句话判定标准)+ vulnclass(可选)。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"goals":     map[string]any{"type": "array", "description": "【优先用这个】要新增的目标数组,按顺序处理。每个元素:text(必填)+ criteria(必填,一句话判定标准)+ vulnclass(可选)+ kind(可选:acceptance 验收型 / exploration 自由文本)+ checks(仅 kind=acceptance 允许且必填: [{metric,op,value}],metric 仅限 coverage_pct/confirmed_findings/goal_evidence_count,op 仅限 >=/>/<=/</==,value 为数值)。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"text":      str("[单条] 一个独立可验证的最终目标"),
 			"criteria":  str("[单条] 一句话判定标准：看到什么证据才算这个目标达成"),
 			"vulnclass": str("[单条] 对应漏洞类(若明确),如 SQLi/IDOR;业务逻辑目标可留空"),
+			"kind":      str("[单条] 可选：acceptance（验收型，必须带 checks）/ exploration（探索型自由文本）；省略=自由文本"),
+			"checks":    map[string]any{"type": "array", "description": "[单条] 仅 kind=acceptance 允许且必填：确定性验收条件数组，每项 {metric, op, value}", "items": map[string]any{"type": "object", "properties": map[string]any{"metric": map[string]any{"type": "string", "enum": []string{GoalMetricCoveragePct, GoalMetricConfirmedFindings, GoalMetricGoalEvidenceCount}}, "op": map[string]any{"type": "string", "enum": []string{">=", ">", "<=", "<", "=="}}, "value": map[string]any{"type": "number"}}, "required": []string{"metric", "op", "value"}}},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {

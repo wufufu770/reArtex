@@ -1559,6 +1559,33 @@ func (s *ExplorationStore) CountByKindVisible(taskID int64, kind string) (int, e
 	return s.countByKindFilteredVisible(taskID, kind, "")
 }
 
+// CountConfirmedFindingsVisible 统计本探索里【仍成立】的发现节点数（排除
+// dismissed/refuted），可见性与 CountByKindVisible/ListByKindVisible 同一套。
+//
+// findings_total 走 CountByKindVisible，WHERE 只有 kind 与范围可见性，被驳回/证伪的
+// 发现也会计入；验收型目标的 confirmed_findings 指标需要独立口径，不能复用它。
+func (s *ExplorationStore) CountConfirmedFindingsVisible(taskID int64) (int, error) {
+	fragment, err := s.db.Assets().ScopeFragmentFor(taskID)
+	if err != nil {
+		return 0, err
+	}
+	args := append([]any{}, fragment.Args...)
+	args = append(args, s.expID)
+	expPos := len(args)
+	args = append(args, KindFinding)
+	kindPos := len(args)
+	query := `WITH ` + fragment.CTE + `
+SELECT COUNT(*) FROM exploration_nodes
+WHERE exploration_id = $` + strconv.Itoa(expPos) + ` AND kind = $` + strconv.Itoa(kindPos) + `
+  AND state NOT IN ('dismissed','refuted')
+  AND ` + scopedNodeVisibilityNoOutOfScope
+	var n int
+	if err := s.db.QueryRow(query, args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // CountKindsUnscoped 统计本探索图上给定 kind 的节点总数——【不做】scope 可见性
 // 过滤。
 //
