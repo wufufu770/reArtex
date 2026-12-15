@@ -400,3 +400,4 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 **未推送：** 本卡只留本地提交，未推送、未触碰任何远端。
 
 
+- 2026-12-16 | 0.18.50（本地提交未推送） | internal/sod/chain.go（deferredInnerCall 解包助手 + deferredInnerName 复用 + mintDeferredInnerToken 仅两处 approve 路径补铸内层凭证）、internal/sod/deferred_executor_token_test.go（新增） | A-16：0.18.50 延迟转发内层凭证补铸：internal/sod/chain.go 只在 approve 裁决（finalize 与人工改判）为 ExecuteExtraTool 内层工具补铸同源四元组一次性凭证，不改任何判定面与放行清单 | 用户按 A-16 明确授权实施本 Tier-0 安全修复卡（修复受管路径 deferred/MCP 工具被 SoD 执行器全量误拒）；影响面：deny/needs_review 不铸、解不出内层名/放行清单内层跳过补铸、内层键不可转让不可重放；回归钉：internal/sod/deferred_executor_token_test.go 全部用例 + 既有 sod_safety_pins_test.go / token_test.go / executor_test.go；回滚 = 单提交 revert

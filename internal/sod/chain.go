@@ -555,6 +555,12 @@ func (c *Chain) PreToolUse(ctx context.Context, name string, input []byte) (bool
 			if terr != nil {
 				return c.deny(ctx, call, sodpolicy.ReasonTokenInvalid, "无法生成执行凭证，按失败关闭处理")
 			}
+			// 0.18.50：延迟转发（ExecuteExtraTool）的内层工具在执行器侧也要
+			// 凭证 —— 外层已批准，补铸内层四元组键（仅 approve 裁决，deny /
+			// needs_review 不铸）。
+			if _, ierr := c.mintDeferredInnerToken(call); ierr != nil {
+				return c.deny(ctx, call, sodpolicy.ReasonTokenInvalid, "无法生成内层执行凭证，按失败关闭处理")
+			}
 			if ovr.Scope == "once" {
 				_ = c.deps.DB.ConsumeSodManualOverride(ovr.ID) // 用后即焚（焚不掉最多多放一次，凭证本身仍是一次性）
 			}
@@ -830,6 +836,16 @@ func (c *Chain) finalize(ctx context.Context, call chainCall, out GateOutput, no
 			c.record(ctx, rec)
 			return true, blockMessage(rec), nil
 		}
+		// 0.18.50：延迟转发（ExecuteExtraTool）的内层工具在执行器侧也要凭证
+		// —— 外层已批准，补铸内层四元组键（仅 approve 裁决，deny /
+		// needs_review 不铸）。params 取自与外侧凭证相同的 call.payload 字节。
+		if _, ierr := c.mintDeferredInnerToken(call); ierr != nil {
+			rec.Verdict = sodpolicy.VerdictDeny
+			rec.ReasonCode = sodpolicy.ReasonTokenInvalid
+			rec.Note = "无法生成内层执行凭证，按失败关闭处理"
+			c.record(ctx, rec)
+			return true, blockMessage(rec), nil
+		}
 		rec.TokenDigest = digest
 		c.record(ctx, rec)
 		return false, "", updated
@@ -1000,16 +1016,55 @@ func (c *Chain) evaluate(ctx context.Context, call chainCall, normalized Normali
 // 语义与 intercept.UnwrapDeferredName 一致——两包各持一份实现（internal/sod 不
 // import intercept 以保持依赖纪律），一致性由 sod 测试与 intercept 包互验钉死。
 func deferredInnerName(tool string, payload []byte) string {
+	if inner, _, ok := deferredInnerCall(tool, payload); ok {
+		return inner
+	}
+	return tool
+}
+
+// deferredInnerCall 解包 ExecuteExtraTool 载荷，返回内层工具名与内层执行器
+// 将要接收的 params 字节。params 缺省时镜像 third_party/norma/tool/deferred.go
+// 的行为（置 {}）—— 两端口径必须一致，否则内层凭证摘要对不上。
+//
+// 非转发器 / JSON 坏 / tool_name 为空 ⇒ ok=false：调用方不得回退外层名补铸
+// 内层凭证（那会为一枚解不出的载荷凭空造钥匙，违背最小授权面）。
+func deferredInnerCall(tool string, payload []byte) (string, json.RawMessage, bool) {
 	if tool != "ExecuteExtraTool" {
-		return tool
+		return "", nil, false
 	}
 	var probe struct {
-		ToolName string `json:"tool_name"`
+		ToolName string          `json:"tool_name"`
+		Params   json.RawMessage `json:"params"`
 	}
 	if err := json.Unmarshal(payload, &probe); err != nil || probe.ToolName == "" {
-		return tool
+		return "", nil, false
 	}
-	return probe.ToolName
+	params := probe.Params
+	if len(params) == 0 {
+		params = json.RawMessage("{}")
+	}
+	return probe.ToolName, params, true
+}
+
+// mintDeferredInnerToken 在外层放行的裁决路径上，为延迟转发器的内层工具补铸
+// 一次性执行凭证（四元组 = (CanonicalDigest(params), taskID, sourceAgent, 内层名)）。
+//
+// 只在 approve 路径调用：deny / needs_review 一律不铸。params 取自与外侧凭证
+// 绑定的同一份字节（call.payload，含 hook 改写后的 updated），保证内层执行器
+// 在 deferred.Run 里收到的参数与这里算出的摘要同源。
+//
+// 内层工具在放行清单里（执行器不套装饰器）⇒ 跳过补铸，避免无谓凭证。
+// 解不出内层名（deferredInnerCall 返回 false）⇒ 同样跳过。
+func (c *Chain) mintDeferredInnerToken(call chainCall) (string, error) {
+	innerName, params, ok := deferredInnerCall(call.toolName, call.payload)
+	if !ok || !GatedTool(innerName) {
+		return "", nil
+	}
+	_, digest, err := c.deps.Tokens.Mint(CanonicalDigest(params), call.taskID, call.sourceAgent, innerName)
+	if err != nil {
+		return "", err
+	}
+	return digest, nil
 }
 
 // desktopHostTargets 读任务级宿主授权集合（tasks.host_targets）。deps.DB 未装配
