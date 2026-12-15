@@ -92,9 +92,13 @@ const (
 )
 
 // FindingDedupConflictError 表示同任务已存在同根因的活 finding。
+// ExistingStatus / ExistingNodeState 让调用方（拒绝文案）能区分旧记录是仍有效
+// 还是已处于豁免态（防御分支）。
 type FindingDedupConflictError struct {
 	ExistingFindingID int64
 	TaskID            int64
+	ExistingStatus    string
+	ExistingNodeState string
 }
 
 func (e *FindingDedupConflictError) Error() string {
@@ -105,28 +109,35 @@ func (e *FindingDedupConflictError) Unwrap() error { return ErrFindingDuplicateR
 
 // findActiveFindingByRootCauseTx 在任务锁内按 (task_id, root_cause_key) 取已有的
 // 活行。死亡态口径照抄 ListDedupCandidates：duplicate / ignored / false_positive
-// 不拦（复核后判死、重打一次的合法路径）。taskID<=0 或空 key 不参与查重
-// （空键是自由文本归因不可靠的合法状态，不得互相拦）。
-func (d *DB) findActiveFindingByRootCauseTx(ctx context.Context, tx *sql.Tx, taskID int64, key string) (int64, bool, error) {
+// 以及节点验证态 dismissed 不拦（复核后判死、重打一次的合法路径；dismissed 是
+// 终局裁决——节点 state='dismissed' 而 findings.status 保持 pending 是常态）。
+// 必须用 NOT EXISTS 而非 INNER JOIN/NOT IN：AddFinding 形态的 node_id 可为 NULL，
+// 等值比较对 NULL 为 NULL，NOT EXISTS 才能让这些行照常被当作活行。
+// taskID<=0 或空 key 不参与查重（空键是自由文本归因不可靠的合法状态，不得互相拦）。
+func (d *DB) findActiveFindingByRootCauseTx(ctx context.Context, tx *sql.Tx, taskID int64, key string) (id int64, status, nodeState string, found bool, err error) {
 	if taskID <= 0 || key == "" {
-		return 0, false, nil
+		return 0, "", "", false, nil
 	}
-	var id int64
-	err := tx.QueryRowContext(ctx, `
-SELECT id FROM findings
-WHERE task_id = $1
-  AND root_cause_key = $2
-  AND parent_finding_id IS NULL
-  AND status NOT IN ('duplicate', 'ignored', 'false_positive')
-ORDER BY created_at, id
-LIMIT 1`, taskID, key).Scan(&id)
+	err = tx.QueryRowContext(ctx, `
+SELECT f.id, COALESCE(f.status, ''), COALESCE(n.state, '')
+FROM findings f
+LEFT JOIN exploration_nodes n
+  ON n.id = f.node_id AND n.kind = 'finding'
+WHERE f.task_id = $1
+  AND f.root_cause_key = $2
+  AND f.parent_finding_id IS NULL
+  AND f.status NOT IN ('duplicate', 'ignored', 'false_positive', 'dismissed')
+  AND NOT EXISTS (SELECT 1 FROM exploration_nodes n2
+                  WHERE n2.id = f.node_id AND n2.kind = 'finding' AND n2.state = 'dismissed')
+ORDER BY f.created_at, f.id
+LIMIT 1`, taskID, key).Scan(&id, &status, &nodeState)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
+		return 0, "", "", false, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("查询同根因活 finding 失败: %w", err)
+		return 0, "", "", false, fmt.Errorf("查询同根因活 finding 失败: %w", err)
 	}
-	return id, true, nil
+	return id, status, nodeState, true, nil
 }
 
 // findingDedupGateDisabledTx 判定去重闸是否被 operator 显式关闭并确认。
@@ -373,7 +384,9 @@ SELECT root_cause_key, count(*) AS n,
 FROM findings
 WHERE COALESCE(root_cause_key, '') <> ''
   AND parent_finding_id IS NULL
-  AND status NOT IN ('duplicate', 'ignored', 'false_positive')
+  AND status NOT IN ('duplicate', 'ignored', 'false_positive', 'dismissed')
+  AND NOT EXISTS (SELECT 1 FROM exploration_nodes n
+                  WHERE n.id = findings.node_id AND n.kind = 'finding' AND n.state = 'dismissed')
 GROUP BY root_cause_key
 HAVING count(*) >= 2 AND ($1 = 0 OR count(*) FILTER (WHERE task_id = $1) >= 1)
 ORDER BY n DESC, root_cause_key

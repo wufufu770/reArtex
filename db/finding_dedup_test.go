@@ -209,3 +209,72 @@ func TestListDedupCandidates(t *testing.T) {
 		t.Fatalf("合并后 rc_g2 组应消失: %+v", after)
 	}
 }
+
+func TestListDedupCandidatesExcludesDismissedNode(t *testing.T) {
+	d, taskID := dedupSetup(t)
+	ctx := context.Background()
+	if err := d.EnsureFindingValidationSchema(); err != nil {
+		t.Fatalf("应用 finding 验证 schema: %v", err)
+	}
+	var expID int64
+	if err := d.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil {
+		t.Fatalf("读 exploration_id: %v", err)
+	}
+	key := "rc_dismissed_candidate"
+	// 旧记录带真实 finding 节点，随后置节点 dismissed（findings.status 保持 pending）。
+	rec, err := d.Exploration(expID).RecordFinding(ctx, RecordFindingInput{
+		TaskID: taskID, ExplorationID: expID, VulnClass: "sqli", Name: "已驳回 finding",
+		Severity: "high", Summary: "摘要", Evidence: "证据", Worker: "worker-a",
+		RootCauseKey: key,
+	})
+	if err != nil {
+		t.Fatalf("登记带节点 finding: %v", err)
+	}
+	if _, err := d.Exec(`UPDATE exploration_nodes SET state='dismissed' WHERE id=$1`, rec.NodeID); err != nil {
+		t.Fatalf("置节点 dismissed: %v", err)
+	}
+	// 一条 NULL node_id 的活记录：dismissed 行不算数，单条不成组。
+	seedDedupFinding(t, d, taskID, key, "high")
+	groups, err := d.ListDedupCandidates(ctx, 0, 0)
+	if err != nil {
+		t.Fatalf("列候选: %v", err)
+	}
+	for _, g := range groups {
+		if g.RootCauseKey == key {
+			t.Fatalf("节点 dismissed 的行不应凑成候选组: %+v", g)
+		}
+	}
+	// 再补一条 NULL node_id 活记录 ⇒ 组出现，成员只含两条活记录（NULL node_id 不被误杀）。
+	active2 := seedDedupFinding(t, d, taskID, key, "high")
+	groups, err = d.ListDedupCandidates(ctx, 0, 0)
+	if err != nil {
+		t.Fatalf("再列候选: %v", err)
+	}
+	var got *DedupCandidateGroup
+	for i := range groups {
+		if groups[i].RootCauseKey == key {
+			got = &groups[i]
+			break
+		}
+	}
+	if got == nil {
+		t.Fatal("两条 NULL node_id 活记录应组成候选组")
+	}
+	if got.Count != 2 || len(got.Members) != 2 {
+		t.Fatalf("候选组应只含 2 条活记录: count=%d members=%d", got.Count, len(got.Members))
+	}
+	for _, m := range got.Members {
+		if m.FindingID == rec.FindingID {
+			t.Fatalf("dismissed 节点行 %d 不得出现在候选成员里: %+v", rec.FindingID, got.Members)
+		}
+	}
+	foundActive2 := false
+	for _, m := range got.Members {
+		if m.FindingID == active2 {
+			foundActive2 = true
+		}
+	}
+	if !foundActive2 {
+		t.Fatalf("NULL node_id 活记录 %d 不应被 NOT EXISTS 误杀: %+v", active2, got.Members)
+	}
+}

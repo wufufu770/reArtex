@@ -2017,11 +2017,26 @@ func parseFindingLevel(raw json.RawMessage) (int, error) {
 }
 
 // findingDuplicateRejectionMessage 是 DEDUP-1 重复上报硬闸的拒绝文案：不只说
-// 「不行」，还写清怎么补，并提前堵住「改摘要绕过」（闸键只看 vulnclass+host+
-// 路径模式，换措辞再报就会绕过）。
-func findingDuplicateRejectionMessage(existingID int64) string {
-	return fmt.Sprintf("report_finding 预检拒绝[%s]：本任务已存在同根因漏洞（已有 finding_id=%d）。请勿重复上报，也不要通过改写摘要绕过去重：① 若只是补充证据/流量，请用 bind_finding_traffic(finding_id=%d) 或在已有 finding 详情中补充证据，不要重新上报；② 若确属不同根因（不同参数 / 不同 sink / 不同利用方式），请在 summary 中写明与 finding_id=%d 的差异，并把 vulnclass 精确到可区分的类别后重新上报。",
-		db.FindingDedupRejectCode, existingID, existingID, existingID)
+// 「不行」，还写清被撞旧记录的当前状态（findings.status + 节点验证态）与下一步。
+// 不再诱导改写 vulnclass 绕闸；但保留「不要改写摘要绕过去重」的约束。
+func findingDuplicateRejectionMessage(existingID int64, existingStatus, existingNodeState string) string {
+	if existingStatus == "" {
+		existingStatus = "unknown"
+	}
+	if existingNodeState == "" {
+		existingNodeState = "unknown"
+	}
+	exempt := existingNodeState == db.FindingValidationStateDismissed ||
+		existingStatus == db.FindingDuplicate ||
+		existingStatus == db.FindingIgnored ||
+		existingStatus == db.FindingFalsePositive ||
+		existingStatus == db.FindingValidationStateDismissed
+	if exempt {
+		return fmt.Sprintf("report_finding 预检拒绝[%s]：本任务命中的同根因旧记录（已有 finding_id=%d，status=%s，节点验证态=%s）已处于豁免状态，理论上不应触发拦截。请稍后重试；若持续出现，请如实报告该内部矛盾，不要通过改写摘要或 vulnclass 绕过。",
+			db.FindingDedupRejectCode, existingID, existingStatus, existingNodeState)
+	}
+	return fmt.Sprintf("report_finding 预检拒绝[%s]：本任务已存在同根因且仍然有效的漏洞（已有 finding_id=%d，status=%s，节点验证态=%s）。请勿重复上报，也不要通过改写摘要绕过去重：① 若只是补充证据/流量，请用 bind_finding_traffic(finding_id=%d) 或在已有 finding 详情中补充证据，不要重新上报；② 若确属不同根因，请写清与 finding_id=%d 的具体差异（哪个参数 / 哪个 sink / 哪种利用方式），由确定性层判定是否同根因。",
+		db.FindingDedupRejectCode, existingID, existingStatus, existingNodeState, existingID, existingID)
 }
 
 func (t *ToolSet) addFinding() actool.CoreTool {
@@ -2122,7 +2137,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			var dup *db.FindingDedupConflictError
 			if errors.As(err, &dup) {
-				return actool.Errorf(findingDuplicateRejectionMessage(dup.ExistingFindingID)), nil
+				return actool.Errorf(findingDuplicateRejectionMessage(dup.ExistingFindingID, dup.ExistingStatus, dup.ExistingNodeState)), nil
 			}
 			return actool.Errorf(err.Error()), nil
 		}

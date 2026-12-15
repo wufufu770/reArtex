@@ -415,7 +415,7 @@ func (d *DB) RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingIn
 	// 拒绝集合按 task_id 收窄：跨任务同 key 不拦，仍走既有「标记 + 人工合并」。
 	rootCauseKey := strings.TrimSpace(in.RootCauseKey)
 	if rootCauseKey != "" && in.TaskID > 0 {
-		existingID, found, err := d.findActiveFindingByRootCauseTx(ctx, tx, in.TaskID, rootCauseKey)
+		existingID, existingStatus, existingNodeState, found, err := d.findActiveFindingByRootCauseTx(ctx, tx, in.TaskID, rootCauseKey)
 		if err != nil {
 			return nil, err
 		}
@@ -425,7 +425,12 @@ func (d *DB) RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingIn
 				return nil, err
 			}
 			if !disabled {
-				return nil, &FindingDedupConflictError{ExistingFindingID: existingID, TaskID: in.TaskID}
+				return nil, &FindingDedupConflictError{
+					ExistingFindingID: existingID,
+					TaskID:            in.TaskID,
+					ExistingStatus:    existingStatus,
+					ExistingNodeState: existingNodeState,
+				}
 			}
 			// 闸被 operator 显式关闭（且已确认）时放行，但必须留审计痕。
 			payload, _ := json.Marshal(map[string]any{
