@@ -712,9 +712,11 @@ func (s *Server) seedReconDefaultBindings() {
 // orchestration + platform tools into already-seeded rows ONCE per version flag —
 // SeedTool is first-insert-only, so a new param (e.g. spawn_task 的 llm_profile) never
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
-// Bump the flag whenever these tools' schemas/descriptions change in code.
+// Bump the flag whenever these tools' schemas/descriptions change in code —
+// 存量库上的 flag 一旦为 true，函数直接 return，不会重跑；忘记 bump 等于改动对
+// 存量库零生效。
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_spawn_task_category" // v8: spawn_task 新增 category 入参
+	const flag = "tool_schema_refresh_v9_exploration_desc" // v9: 5 个探索工具(含 4 个非编排/平台工具)描述纠偏
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -732,7 +734,15 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     SeedTool 首插入only，旧库已 seed 的 schema 否则收不到这个新参数。
 	//   - list_facts：改为分页，新增 limit/before/q 入参；旧库已 seed 的空 schema 否则
 	//     在工具管理页显示「无参数」，模型也拿不到这几个参数说明。
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
+	//   - graph_overview/list_findings/node_detail/expand_digest（0.18.53 探索工具
+	//     描述契约纠偏）：只刷这 4 个 + 上面 3 个共 7 个白名单工具，不动其余内置工具
+	//     （避免覆盖用户在工具管理页自定义的描述）。
+	// 注意：以后任何白名单工具的描述/schema 再变，必须再次 bump 上面的 flag，
+	// 否则 flag 已为 true 的存量库收不到新描述。
+	refreshBuiltin := map[string]bool{
+		"goal_met": true, "insert_assets": true, "list_facts": true,
+		"graph_overview": true, "list_findings": true, "node_detail": true, "expand_digest": true,
+	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue
@@ -765,11 +775,13 @@ func (s *Server) unbindGoalMetDefault() {
 
 // reseedGoalsPrompt 把 goals 目标拆解器的提示词刷成【当前代码默认】——因为默认正文新增了
 // 「先抽操作约束(set_constraints)再拆目标」这一步,而 SeedPromptIfEmpty 首插入only,旧库
-// 已有的 version 1 收不到这步。这里用版本管理【追加一个新版本】并切过去(ResetPromptToDefault),
-// 旧的版本仍保留在历史里,用户若自定义过可从版本记录找回。settings flag 守卫 → 只做一次;
-// 以后默认再变就 bump 这个 flag。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。
+// 已有的 version 1 收不到这步。v2(0.18.54):默认正文新增「验收型目标 kind=acceptance +
+// checks」段,存量库旧 flag 已为 true 故 bump 到此版本再刷一次。这里用版本管理【追加一个
+// 新版本】并切过去(ResetPromptToDefault),旧的版本仍保留在历史里,用户若自定义过可从版本
+// 记录找回。settings flag 守卫 → 只做一次;以后默认再变就【再次 bump】这个 flag,否则
+// flag 已为 true 的存量库不会重刷。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。
 func (s *Server) reseedGoalsPrompt() {
-	const flag = "goals_prompt_constraint_step_v1"
+	const flag = "goals_prompt_constraint_step_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -823,14 +835,16 @@ func (s *Server) reseedMainAgentPrompt() {
 	log.Printf("[prompts] mainagent 提示词已追加新默认版本(加入目标达成后反问建目标,一次性)")
 }
 
-// reseedPlannerPrompt 把 planner 提示词刷成【当前代码默认】——默认正文做了精简重构,并把「克制」降级为
-// 仅去重、新增「深度优先于覆盖度」「硬底线:目标未达成且无在跑意图必须产出」、给否定结论复核加上界。
-// 每次默认有实质变更就 bump 下面的 flag(当前 v2)让存量旧库再刷一次。SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理
+// reseedPlannerPrompt 把 planner 提示词刷成【当前代码默认】——v2 默认正文做了精简重构,并把「克制」
+// 降级为仅去重、新增「深度优先于覆盖度」「硬底线:目标未达成且无在跑意图必须产出」、给否定结论复核
+// 加上界。v3(0.18.54):提示词/工具描述契约对齐——删除陈旧字段与不存在的工具、不再指示 planner 调
+// 不可用的 record_fact、补 cold_digests/hints/related_tasks/coverage null 口径。存量库旧 flag 已为
+// true 故 bump 到此版本再刷一次。SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理
 // 【追加一个新版本】并切过去(ResetPromptToDefault),旧版本仍保留在历史里,用户若自定义过可从版本记录
-// 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
-// reseedGoalsPrompt 完全同构。
+// 找回。settings flag 守卫 → 只做一次;以后默认再变就【再次 bump】这个 flag,否则 flag 已为 true 的
+// 存量库不会重刷。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_compact_realistic_v2"
+	const flag = "planner_prompt_compact_realistic_v3"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

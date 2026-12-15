@@ -21,7 +21,8 @@ import (
 var builtinPromptDigestAnchors = map[string]string{
 	// C-05B：目标拆解提示词要求每个目标带一句话判定标准。工具本身会拒绝空 criteria，
 	// 这里同步提示词，锚点是有意识更新（2026-11-27）。已有库里编辑过的 goals 提示词不会被覆盖。
-	"goals": "08293b25ef67e27ce700de40c8c52bdbeb0eb9d5105695a8e9de17ee96e09dec",
+	// 0.18.52：有意识新增「验收型目标 kind=acceptance + checks」段——锚点随之更新（2026-12-16）。
+	"goals": "91abf745fedebb613cb8b1b6b40a798d755e5ec5fc76bff62ac6a3237998e301",
 	// P1 角色工具纪律（方案 v3.1 §5.1）：planner 移除 Bash 探测授权段（工具面编译期
 	// 白名单同步收口）——有意识的提示词行为变更，锚点随之更新（2026-11-05）。
 	"planner":   "4a4c47047f8f2d3e43395013fa7889d77c2fe76acddd78c384153d3b79419891", // F1 许愿纪律（方案 v10 §12）：planner 提示词加预测字段与可证伪许愿段——有意识的变更，锚点随之更新（2026-11-11）。0.18.53：提示词/工具描述契约对齐（删陈旧字段/不存在工具/不可用 record_fact、补冷区/hints/related_tasks/coverage null 口径）——有意识变更，锚点随之更新（2026-12-16）。
