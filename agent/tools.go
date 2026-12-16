@@ -1554,6 +1554,110 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	return id, nil
 }
 
+// ---------------------------------------------------------------------------
+// planner add_intent 同语义硬闸（0.18.57）
+//
+// 背景：loopguard 只按「完整参数哈希」拦同一调用，管不住 planner 跨轮换措辞
+// 重复派同一条方向——token 与规划轮次会被无限烧掉。这里在批循环这一层加两道
+// 确定性闸门（不改 addOneIntent 签名，也不改非 planner 路径）：
+//
+//	闸 A（同语义去重）：提交意图的归一化摘要与本 exploration 已在途（open /
+//	  running / paused）意图的归一化摘要完全相同 ⇒ 拒绝该条。
+//	闸 B（同语义重派上限）：同语义在途数 F 已达 planner_semantic_redispatch_cap
+//	  （默认 2，有效范围 0..10；越界夹取到边界，坏值回落默认 2）⇒ 拒绝再派。
+//	  cap=0 视为【关闭上限闸 B】，只保留闸 A（否则 F=0 时 0<0 会把首次也全拒）。
+//
+// 状态口径：open / running / paused 算在途（与 HasActiveIntent 只数 open/running
+// 不同——paused 不算在途是 HasActiveIntent 的口径，本闸门把 paused 也纳入判重，
+// 因为暂停意图仍可恢复、继续派同语义只会制造重复劳动）；done / stopped / deleted
+// 等终态不计入 F。
+//
+// 原子性：单飞 planner + Go 侧查询，不加 DDL/唯一索引（addOneIntent 无论调用者
+// 都写 origin='planner'，唯一索引会破坏 mainagent 直投；SQL 表达式索引会固化
+// locale 漂移；存量重复未知；PG CREATE UNIQUE INDEX 不支持 NOT VALID）。
+// ---------------------------------------------------------------------------
+
+// PlannerSemanticRedispatchCapSettingKey 是 planner 同语义重派上限的 settings 键。
+const PlannerSemanticRedispatchCapSettingKey = "planner_semantic_redispatch_cap"
+
+const (
+	defaultPlannerSemanticRedispatchCap = 2
+	minPlannerSemanticRedispatchCap     = 0
+	maxPlannerSemanticRedispatchCap     = 10
+)
+
+// activeIntentSummariesForGate 是在途意图候选加载的调用点（测试可替换以计数）。
+var activeIntentSummariesForGate = func(ts *db.ExplorationStore) ([]db.ActiveIntentSummary, error) {
+	return ts.ListActiveIntentSummaries()
+}
+
+// readPlannerSemanticRedispatchCap 读上限 settings（口径同 server 包
+// readBoundedIntSetting）：缺失/空白/非整数回落默认 2；越界夹取到 0..10。
+// 返回 0 表示关闭上限闸 B（只保留闸 A），见上方说明。
+func readPlannerSemanticRedispatchCap(pg *db.DB) int {
+	if pg == nil {
+		return defaultPlannerSemanticRedispatchCap
+	}
+	v, ok, err := pg.GetSetting(PlannerSemanticRedispatchCapSettingKey)
+	if err != nil {
+		log.Printf("[intent-gate] settings %s 读取失败，回落默认 %d: %v", PlannerSemanticRedispatchCapSettingKey, defaultPlannerSemanticRedispatchCap, err)
+		return defaultPlannerSemanticRedispatchCap
+	}
+	if !ok {
+		return defaultPlannerSemanticRedispatchCap
+	}
+	raw := strings.TrimSpace(v)
+	if raw == "" {
+		return defaultPlannerSemanticRedispatchCap
+	}
+	n, perr := strconv.Atoi(raw)
+	if perr != nil {
+		log.Printf("[intent-gate] settings %s=%q 不是整数，回落默认 %d", PlannerSemanticRedispatchCapSettingKey, raw, defaultPlannerSemanticRedispatchCap)
+		return defaultPlannerSemanticRedispatchCap
+	}
+	if n < minPlannerSemanticRedispatchCap {
+		log.Printf("[intent-gate] settings %s=%q 低于下限，夹取到 %d", PlannerSemanticRedispatchCapSettingKey, raw, minPlannerSemanticRedispatchCap)
+		return minPlannerSemanticRedispatchCap
+	}
+	if n > maxPlannerSemanticRedispatchCap {
+		log.Printf("[intent-gate] settings %s=%q 高于上限，夹取到 %d", PlannerSemanticRedispatchCapSettingKey, raw, maxPlannerSemanticRedispatchCap)
+		return maxPlannerSemanticRedispatchCap
+	}
+	return n
+}
+
+// plannerSemanticGateReject 对单条意图摘要跑闸 A + 闸 B（同语义 = NormalizeIntentSummary
+// 精确相等，只在 Go 侧比对）。返回空串 = 放行；非空 = 拒绝文案。
+func plannerSemanticGateReject(summary string, active []db.ActiveIntentSummary, capVal int) string {
+	norm := db.NormalizeIntentSummary(summary)
+	if norm == "" {
+		return ""
+	}
+	var hits []db.ActiveIntentSummary
+	for _, a := range active {
+		if db.NormalizeIntentSummary(a.Summary) == norm {
+			hits = append(hits, a)
+		}
+	}
+	if len(hits) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(hits))
+	for _, h := range hits {
+		ids = append(ids, fmt.Sprintf("#%d(state=%s)", h.ID, h.State))
+	}
+	first := hits[0]
+	escape := "若确实是不同资产或入口，请把差异写进 summary。"
+	note := "口径说明：HasActiveIntent 只数 open/running（paused 不算在途）；本闸门的状态范围是 open/running/paused。"
+	if capVal > 0 && len(hits) >= capVal {
+		return fmt.Sprintf("同语义意图重派达上限：%s=%d，当前已在途同语义意图 %d 条（%s），拒绝再派。被撞的既有意图 #%d（state=%s，摘要：%q）。请换一条语义不同的方向；%s%s",
+			PlannerSemanticRedispatchCapSettingKey, capVal, len(hits), strings.Join(ids, "、"),
+			first.ID, first.State, first.Summary, escape, note)
+	}
+	return fmt.Sprintf("同语义去重：与已在途意图 #%d（state=%s，摘要：%q）归一化摘要完全相同，拒绝重复派发（命中：%s）。请换一条语义不同的方向；%s%s",
+		first.ID, first.State, first.Summary, strings.Join(ids, "、"), escape, note)
+}
+
 func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
@@ -1591,10 +1695,43 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				items = []intentItem{a.intentItem}
 			}
 
+			// 0.18.57 同语义硬闸：只有双条件都成立（服务端装配的 worker=planner 且
+			// ctx 上的 agent key=planner，模型不可伪造）才启用；非 planner 路径零新增查询、
+			// 行为与改动前逐字节一致。
+			plannerGate := t.worker == "planner" && AgentKeyFrom(ctx) == "planner"
+			var gateActive []db.ActiveIntentSummary
+			gateCap := defaultPlannerSemanticRedispatchCap
+			if plannerGate {
+				if t.ts != nil {
+					if pg := t.ts.DB(); pg != nil {
+						active, gerr := activeIntentSummariesForGate(t.ts)
+						if gerr != nil {
+							// 读候选失败（瞬时 DB 故障）按放行处理：addOneIntent 自身还会落库失败；
+							// 不能因为闸门读失败把 planner 整轮意图全拒导致停摆。
+							log.Printf("[intent-gate] 读取在途意图候选失败，本轮跳过同语义闸门: %v", gerr)
+							plannerGate = false
+						} else {
+							gateActive = active
+							gateCap = readPlannerSemanticRedispatchCap(pg)
+						}
+					} else {
+						plannerGate = false
+					}
+				} else {
+					plannerGate = false
+				}
+			}
+
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
 			createdAny := false
 			for i, it := range items {
+				if plannerGate {
+					if msg := plannerSemanticGateReject(it.Summary, gateActive, gateCap); msg != "" {
+						errs[strconv.Itoa(i)] = msg
+						continue
+					}
+				}
 				id, err := t.addOneIntent(it)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
@@ -1602,6 +1739,10 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				}
 				ids[i] = id
 				createdAny = true
+				if plannerGate {
+					// 本批刚建好的意图即刻计入在途候选：批次内部同语义重复/超上限同样被拦。
+					gateActive = append(gateActive, db.ActiveIntentSummary{ID: id, Summary: it.Summary, State: "open"})
+				}
 			}
 
 			// 人经主 agent 直投意图 → 若任务已 done（无 open 目标的 goalless 分支），把它

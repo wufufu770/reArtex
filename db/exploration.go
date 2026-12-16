@@ -343,6 +343,45 @@ ORDER BY id ASC`, s.expID, strings.ReplaceAll(norm, " ", ""))
 	return 0, false, rows.Err()
 }
 
+// ActiveIntentSummary 是一条【在途意图】的轻量候选行（id + 摘要 + 状态），
+// 供 planner 的同语义去重/重派上限闸门在 Go 侧做归一化比对。
+type ActiveIntentSummary struct {
+	ID      int64
+	Summary string
+	State   string
+}
+
+// ListActiveIntentSummaries 取本探索图内全部在途意图（state IN open/running/paused）
+// 的 id / 原始摘要 / 状态。
+//
+// 为什么不在 SQL 里做 lower()/regexp_replace/ILIKE：PG 的 lower()/正则字符类受
+// locale/ctype 影响，同一条摘要在不同部署上可能粗筛出不同结果；这里只按结构化
+// 条件取候选，归一化与精确相等判定全部交给 Go 侧 NormalizeIntentSummary，消除
+// locale 依赖（候选量级是单探索图的在途意图数，扫描成本可控）。
+//
+// 状态范围刻意包含 paused（与 HasActiveIntent 只数 open/running 的口径不同：
+// paused 意图仍可恢复，继续派同语义会叠加重复劳动）；done/stopped/deleted 等
+// 终态不在候选里。
+func (s *ExplorationStore) ListActiveIntentSummaries() ([]ActiveIntentSummary, error) {
+	rows, err := s.db.Query(`
+SELECT id, coalesce(payload->>'summary',''), state FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running','paused')
+ORDER BY id ASC`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ActiveIntentSummary
+	for rows.Next() {
+		var row ActiveIntentSummary
+		if err := rows.Scan(&row.ID, &row.Summary, &row.State); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 // HasActiveEdgeIntent 报本探索图上是否还有【在飞的偏锋假设意图】（payload 带
 // edge_cell 键且 state ∈ open/running/paused）。
 //
