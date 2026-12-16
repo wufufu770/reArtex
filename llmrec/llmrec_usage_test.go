@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"iter"
-	"os"
 	"testing"
 	"time"
 
@@ -39,9 +38,9 @@ func (p usageEventProvider) Stream(context.Context, llm.CompletionRequest) iter.
 // 读回的是**折叠之后**的用量，即账本真正记下来的数。
 func recordStreamUsage(t *testing.T, events []llm.StreamEvent) (input, output, cacheRead, cacheWrite int) {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("requires isolated derived test database (%v)", err)
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {

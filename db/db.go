@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -178,10 +179,21 @@ func coordinateWithSchemaMigration(tx *sql.Tx) error {
 // built-in default — it errors if neither source is configured.
 func DSN() (dsn, source string, err error) {
 	if dsnCached != "" {
+		if err := enforceTestDSNGate(dsnCached); err != nil {
+			return "", "", err
+		}
 		return dsnCached, dsnSource, nil
+	}
+	if testing.Testing() &&
+		strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")) == "" &&
+		strings.TrimSpace(os.Getenv("ARTEX_PG_DSN_FILE")) == "" {
+		return "", "", fmt.Errorf("测试期禁止回落配置文件 %s 的数据库配置（database.dsn/database 字段）：请显式设置 ARTEX_PG_DSN 或 ARTEX_PG_DSN_FILE 指向派生测试库（%s*）", config.Path(), testDSNRequiredPrefix)
 	}
 	dsn, source, err = config.PostgresDSN()
 	if err != nil {
+		return "", "", err
+	}
+	if err := enforceTestDSNGate(dsn); err != nil {
 		return "", "", err
 	}
 	dsnCached, dsnSource = dsn, source
@@ -200,6 +212,41 @@ var (
 	dsnCached string
 	dsnSource string
 )
+
+// testDSNRequiredPrefix 是 go test 进程内唯一允许连接的库名前缀。
+// 与 internal/testdb.Setup 的派生库命名（"artex_test_" + 包名）对齐；
+// 裸库名 artex_test 也是主控本地使用的基线测试库。
+const testDSNRequiredPrefix = "artex_test"
+
+// testDSNDatabaseName 只解析连接串取出库名，不建立任何连接。
+// 支持 URL（postgres://...）与 key=value（host=... dbname=...）两种形态。
+func testDSNDatabaseName(dsn string) (string, error) {
+	cfg, err := pgconn.ParseConfig(dsn)
+	if err != nil {
+		// 不把底层错误拼进返回文案：解析错误可能回显包含口令的连接串原文。
+		return "", fmt.Errorf("测试期连接串无法解析为合法 DSN（错误详情已隐去以防泄露凭据）")
+	}
+	return cfg.Database, nil
+}
+
+// enforceTestDSNGate 是 go test 进程内的全局硬闸门：任何测试都不得连到非派生测试库。
+//
+// 仅在 testing.Testing() 为 true 时生效；生产路径（testing.Testing() 为 false）
+// 立即返回 nil，行为逐字节不变。闸门在建立连接之前调用（DSN / Open / OpenRuntime），
+// 拒绝库名不以 artex_test 开头的连接串（config.json 里的开发/现役库 fallback）。
+func enforceTestDSNGate(dsn string) error {
+	if !testing.Testing() {
+		return nil
+	}
+	name, err := testDSNDatabaseName(dsn)
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(name, testDSNRequiredPrefix) {
+		return fmt.Errorf("测试期禁止连接非派生库 %q：库名必须以 %q 开头；测试期禁止回落配置文件（config.json 的开发/现役库）或连接现役库", name, testDSNRequiredPrefix)
+	}
+	return nil
+}
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
@@ -282,6 +329,9 @@ func ensureDatabase(dsn string) error {
 // 没配迁移连接串时 schema 应用退回运行期连接 —— 单 DSN 部署照旧工作
 // （那条路径的角色本来就是高权限的，不需要这一层防护）。
 func Open(dsn string) (*DB, error) {
+	if err := enforceTestDSNGate(dsn); err != nil {
+		return nil, err
+	}
 	adminDSN, adminSource, err := AdminDSN()
 	if err != nil {
 		return nil, err
@@ -886,6 +936,9 @@ func Open(dsn string) (*DB, error) {
 // 但**必须**给新池打上「各层已就位」标记：标记键是连接池指针，新池全 miss ⇒
 // 首次访问会懒执行 DDL（受限角色 42501；单 DSN 部署则又是一次活库 DDL）。
 func OpenRuntime(dsn string) (*DB, error) {
+	if err := enforceTestDSNGate(dsn); err != nil {
+		return nil, err
+	}
 	sqlDB, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err

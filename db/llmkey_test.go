@@ -14,9 +14,9 @@ import (
 // db 包已有 TestMain，派生库连接串已由它设进 ARTEX_PG_DSN。
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("无测试库（ARTEX_PG_DSN 未设置）")
+	dsn, _, err := DSN()
+	if err != nil {
+		t.Skipf("无派生测试库（%v）", err)
 	}
 	d, err := Open(dsn)
 	if err != nil {

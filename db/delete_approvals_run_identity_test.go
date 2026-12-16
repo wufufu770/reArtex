@@ -26,7 +26,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -519,9 +518,9 @@ func TestDeleteApprovalRunIdentityKeepsCredentialBehaviour(t *testing.T) {
 func TestEnsureDeleteApprovalRunIdentitySchemaConcurrentBoot(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("无测试库（ARTEX_PG_DSN 未设置）")
+	dsn, _, err := DSN()
+	if err != nil {
+		t.Skipf("无派生测试库（%v）", err)
 	}
 	const constraint = "delete_approvals_run_identity_binding"
 	dropConstraint := func() {

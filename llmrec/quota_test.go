@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"iter"
-	"os"
 	"strings"
 	"testing"
 
@@ -26,13 +25,13 @@ import (
 // quotaTestDB 开一个测试库（llmrec 包的 TestMain 已经把 ARTEX_PG_DSN 指到
 // 本包的派生库）。
 //
-// 为什么直接读环境变量而不是 db.DSN()：db.DSN() 读入即把环境变量抹掉（防口令
-// 泄进 Bash 子进程的环境），谁先调用谁就把后面的用例饿着。
+// 走 db.DSN()：受测试期硬闸门约束（只认 artex_test* 派生库、不回落配置文件），
+// 且连接串在包级缓存里保留，后续用例不会因环境变量被抹除而饿着。
 func quotaTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("requires isolated derived test database (%v)", err)
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
