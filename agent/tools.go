@@ -193,6 +193,9 @@ func (t *ToolSet) SetMemoryDB(pg *db.DB) { t.memoryDB = pg }
 
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
 
+// TaskID reports the PG task id bound to this ToolSet (0 when unknown).
+func (t *ToolSet) TaskID() int64 { return t.taskID }
+
 // scopeTaskID 解析本次读写的【有效任务上下文】——范围判定的唯一输入。
 //
 // 为什么不是直接用 t.taskID：跨任务的编排工具（server 的 get_task_graph /

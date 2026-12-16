@@ -179,9 +179,19 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	_ = json.Unmarshal(in, &m)
 	delete(m, "task_id")
 	inner, _ := json.Marshal(m)
+	taskID, err := strconv.ParseInt(strings.TrimSpace(t.ID), 10, 64)
+	if err != nil || taskID <= 0 {
+		return actool.Errorf("task id 非法: " + t.ID), nil
+	}
 	tsx := agent.NewToolSet(t.Store, "orchestrator")
-	if s.m.Assets() != nil {
-		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
+	// 任务身份与覆盖度开关必须成对注入：coverageDisabled 零值即「启用」，短板
+	// 注入会让委派路径按错误口径算出态势，并把它写进共享快照缓存污染主路径。
+	// 开关真实取值与主路径同源（as.CoverageEnabled；as 为空时沿用主路径默认启用）。
+	as := s.m.Assets()
+	tsx.SetTaskID(taskID)
+	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
+	if as != nil {
+		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetNotify(t.Notify)         // 通用唤醒（无专用回调的写操作走它；读工具为 no-op）
 	tsx.SetNotifyHint(t.NotifyHint) // add_hint → 记一条「人新增了 N 条战略提示：…」触发并唤醒 planner
