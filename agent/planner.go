@@ -921,6 +921,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// C5：收尾评估轮——硬底线的确定性例外（触发文案已在 situational 里说明）。
 		input += "\n\n【收尾评估轮（本轮特殊规则，覆盖上一段的硬底线）】：本轮【允许且预期】产出 0 个新意图。你只应做两件事之一：① prove_goal（目标确已达成、有证据）；② 不派新意图、直接结束本轮（你无需也不应另写结论事实——规划者没有写回事实的工具；已确认的进展与未竟部分已在图上既有事实/发现里）。禁止为了凑产出而派边际/重复意图。"
 	}
+	// G3-d：已标不可达目标的确定性硬底线让位——数据驱动（open 且 blocked_reason 非空），
+	// 不靠模型自己记得；拼进本轮 user input（不进 sysBody，遵守 PREFIX-1 缓存断点纪律）。
+	// ts == nil 或读取失败 ⇒ 不注入（空串，零行为变化）。
+	if ts != nil {
+		if goals, gerr := ts.ListByKind(db.KindGoal, 100); gerr == nil {
+			input += unreachableGoalsFloorClause(goals)
+		}
+	}
 	input += renderPlannerTodos(opts.Todos.List())
 	// D-02（0.15.127）：Plan DAG 进度块——plan_nodes 有镜像行时注入「进行中 /
 	// 下一步可派 / 失败」的结构化进度（权威状态每轮入口已对齐）。空 DAG 返回
@@ -973,6 +981,37 @@ func dropNamedTools(tools []actool.CoreTool, names ...string) []actool.CoreTool 
 		out = append(out, tool)
 	}
 	return out
+}
+
+// unreachableGoalsFloorClause 返回「已标不可达目标」的确定性硬底线例外段（空串 = 无此类目标/不注入）。
+// G3-d：存在 state == "open" 且 blocked_reason 非空的目标时，硬底线对这些目标让位——
+// 不为它们派新意图、也不为满足硬底线而另开同语义意图；它们已挂起等人工裁定（人可能修改
+// 目标或解除不可达标记）。原因文本原样来自人工/planner，只做长度截断（≤200 rune，带截断标记）。
+// 纯函数、数据驱动、无 DB/LLM 依赖：无匹配目标返回空串（正常任务零 token 成本、零行为变化）。
+func unreachableGoalsFloorClause(goals []*db.Node) string {
+	const maxReasonRunes = 200
+	var lines []string
+	for _, g := range goals {
+		if g == nil || g.State != "open" {
+			continue
+		}
+		reason := g.BlockedReason
+		if strings.TrimSpace(reason) == "" {
+			continue
+		}
+		if rs := []rune(reason); len(rs) > maxReasonRunes {
+			reason = string(rs[:maxReasonRunes]) + "…（已截断）"
+		}
+		lines = append(lines, fmt.Sprintf("\n- 目标 #%d：%s", g.ID, reason))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n【已标不可达目标的硬底线例外（本轮特殊规则，覆盖顶部与本轮 input 里的硬底线）】：以下目标已被标记为「在当前条件下不可达」，顶部硬底线与本轮 input 里的硬底线**对这些目标不适用**：不要为它们派新意图，也不要为了满足硬底线而另开同语义意图。它们已挂起等人工裁定（人可能修改目标或解除不可达标记）。")
+	b.WriteString(strings.Join(lines, ""))
+	b.WriteString("\n若你判定**其它**目标在当前条件下也确实无法达成，用 mark_goal_unreachable 写清具体原因（这不是放弃或了结目标，只是标记为不可达并挂起等人工裁定）。")
+	return b.String()
 }
 
 // BacklogWatermarkSettingKey 是积压水位的 settings 键（T5）：open 意图数超过
