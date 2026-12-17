@@ -36,6 +36,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,6 +49,10 @@ const (
 	DefaultTimeout = 5 * time.Second
 	// MaxResponseBytes 是响应体硬上限（lookup 全量记录 + search 列表均远小于此）。
 	MaxResponseBytes = 8 << 20
+	// cacheTTL 是进程内结果缓存的存活时间。
+	cacheTTL = 5 * time.Minute
+	// cacheMaxEntries 是结果缓存的条目上限（超限时先清过期、再按插入序号驱逐）。
+	cacheMaxEntries = 512
 )
 
 // 有类型错误（调用方按 errors.Is 分派降级语义）。
@@ -59,10 +64,28 @@ var (
 )
 
 // Client 是只读客户端。零值不可用，须经 New 构造。
+// cache 为指针字段：WithTimeout 会值拷贝 Client，带 mutex 的缓存必须共享指针
+// 才不触发 copylocks，且超时副本复用同一份缓存。
 type Client struct {
-	base string
-	hc   *http.Client
-	max  int64
+	base  string
+	hc    *http.Client
+	max   int64
+	cache *resultCache
+	now   func() time.Time // 未导出时钟（测试可替换；New 置 time.Now）
+}
+
+// resultCache 是 per-Client 的进程内结果缓存：键为工具名 + 入参规范化 JSON，
+// 值为原始响应文本（每次命中重新解码，绝不缓存已解码结构体）。
+type resultCache struct {
+	mu      sync.Mutex
+	entries map[string]cacheEntry
+	seq     uint64
+}
+
+type cacheEntry struct {
+	text    string
+	expires time.Time
+	seq     uint64
 }
 
 // New 构造客户端。baseURL 校验：仅 http/https、host 必填、无 userinfo/
@@ -87,9 +110,11 @@ func New(baseURL string) (*Client, error) {
 		return nil, fmt.Errorf("cveintel: base URL 不得含 userinfo/query/fragment")
 	}
 	return &Client{
-		base: strings.TrimRight(raw, "/"),
-		hc:   &http.Client{Timeout: DefaultTimeout},
-		max:  MaxResponseBytes,
+		base:  strings.TrimRight(raw, "/"),
+		hc:    &http.Client{Timeout: DefaultTimeout},
+		max:   MaxResponseBytes,
+		cache: &resultCache{entries: make(map[string]cacheEntry)},
+		now:   time.Now,
 	}, nil
 }
 
@@ -104,6 +129,73 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 	cp := *c
 	cp.hc = &http.Client{Timeout: d}
 	return &cp
+}
+
+// cacheKey 生成缓存键：工具名 + 入参规范化 JSON（encoding/json 对 map 键排序，
+// 相同入参必得相同键）。marshal 失败（实践中不会发生）返回 ok=false，调用方不缓存。
+func cacheKey(tool string, args map[string]any) (string, bool) {
+	b, err := json.Marshal(args)
+	if err != nil {
+		return "", false
+	}
+	return tool + ":" + string(b), true
+}
+
+func (c *Client) cacheNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// cacheGet 命中且未过期时返回原始响应文本；过期条目顺手清除。
+func (c *Client) cacheGet(key string) (string, bool) {
+	if c.cache == nil || key == "" {
+		return "", false
+	}
+	now := c.cacheNow()
+	c.cache.mu.Lock()
+	defer c.cache.mu.Unlock()
+	e, ok := c.cache.entries[key]
+	if !ok {
+		return "", false
+	}
+	if !now.Before(e.expires) {
+		delete(c.cache.entries, key)
+		return "", false
+	}
+	return e.text, true
+}
+
+// cachePut 写入原始响应文本（仅成功结果由调用方走到这里）。写入前先清过期项；
+// 仍达上限则按插入序号淘汰最旧的一条（确定性，插入序号唯一递增）。
+func (c *Client) cachePut(key, text string) {
+	if c.cache == nil || key == "" {
+		return
+	}
+	now := c.cacheNow()
+	c.cache.mu.Lock()
+	defer c.cache.mu.Unlock()
+	for k, e := range c.cache.entries {
+		if !now.Before(e.expires) {
+			delete(c.cache.entries, k)
+		}
+	}
+	if _, exists := c.cache.entries[key]; !exists && len(c.cache.entries) >= cacheMaxEntries {
+		var victim string
+		var victimSeq uint64
+		first := true
+		for k, e := range c.cache.entries {
+			if first || e.seq < victimSeq {
+				victim, victimSeq, first = k, e.seq, false
+			}
+		}
+		if victim != "" {
+			delete(c.cache.entries, victim)
+		}
+	}
+	c.cache.seq++
+	c.cache.entries[key] = cacheEntry{text: text, expires: now.Add(cacheTTL), seq: c.cache.seq}
 }
 
 // cveRequest/cveResponse 是 JSON-RPC 信封（与 amber_client 同形态）。
@@ -219,9 +311,15 @@ func (c *Client) Lookup(ctx context.Context, cveID string) (*Record, error) {
 	if !cveIDForm.MatchString(id) {
 		return nil, fmt.Errorf("cveintel: cve_id 非法形态")
 	}
-	text, err := c.call(ctx, "cve_lookup", map[string]any{"cve_id": id})
-	if err != nil {
-		return nil, err
+	args := map[string]any{"cve_id": id}
+	key, cacheable := cacheKey("cve_lookup", args)
+	text, cached := c.cacheGet(key)
+	if !cached {
+		var err error
+		text, err = c.call(ctx, "cve_lookup", args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var probe struct {
 		SchemaVersion string `json:"schema_version"`
@@ -232,7 +330,7 @@ func (c *Client) Lookup(ctx context.Context, cveID string) (*Record, error) {
 		return nil, fmt.Errorf("%w: lookup 输出非法: %v", ErrProtocol, err)
 	}
 	if probe.Found != nil && !*probe.Found {
-		return nil, nil // not-found 显式语义
+		return nil, nil // not-found 显式语义（不缓存：可能随 sidecar 同步变为 found）
 	}
 	if probe.SchemaVersion != SchemaVersion {
 		return nil, fmt.Errorf("%w: %q", ErrIncompatible, probe.SchemaVersion)
@@ -244,6 +342,9 @@ func (c *Client) Lookup(ctx context.Context, cveID string) (*Record, error) {
 	if rec.CVEID == "" {
 		return nil, fmt.Errorf("%w: 缺 cve_id", ErrProtocol)
 	}
+	if cacheable && !cached {
+		c.cachePut(key, text)
+	}
 	return &rec, nil
 }
 
@@ -254,11 +355,19 @@ func (c *Client) Search(ctx context.Context, q string, limit int) ([]Record, err
 		return nil, fmt.Errorf("cveintel: limit 必须为 1-100")
 	}
 	args := map[string]any{"query": q, "limit": fmt.Sprint(limit)}
-	text, err := c.call(ctx, "cve_search", args)
-	if err != nil {
-		return nil, err
+	key, cacheable := cacheKey("cve_search", args)
+	text, cached := c.cacheGet(key)
+	if !cached {
+		var err error
+		text, err = c.call(ctx, "cve_search", args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if strings.TrimSpace(text) == "null" {
+		if cacheable && !cached {
+			c.cachePut(key, text)
+		}
 		return []Record{}, nil // sidecar 空结果形态（B-03C 既有行为）
 	}
 	var recs []Record
@@ -269,6 +378,9 @@ func (c *Client) Search(ctx context.Context, q string, limit int) ([]Record, err
 		if r.CVEID == "" {
 			return nil, fmt.Errorf("%w: search[%d] 缺 cve_id", ErrProtocol, i)
 		}
+	}
+	if cacheable && !cached {
+		c.cachePut(key, text)
 	}
 	return recs, nil
 }
@@ -285,9 +397,14 @@ type MatchItem struct {
 var verdictSet = map[string]bool{"affected": true, "not_affected": true, "maybe": true}
 
 func (c *Client) matchCall(ctx context.Context, args map[string]any) ([]MatchItem, error) {
-	text, err := c.call(ctx, "cve_match_component", args)
-	if err != nil {
-		return nil, err
+	key, cacheable := cacheKey("cve_match_component", args)
+	text, cached := c.cacheGet(key)
+	if !cached {
+		var err error
+		text, err = c.call(ctx, "cve_match_component", args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var items []MatchItem
 	if err := json.Unmarshal([]byte(text), &items); err != nil {
@@ -297,6 +414,9 @@ func (c *Client) matchCall(ctx context.Context, args map[string]any) ([]MatchIte
 		if !verdictSet[it.Verdict] {
 			return nil, fmt.Errorf("%w: match[%d] 非法三态 %q", ErrProtocol, i, it.Verdict)
 		}
+	}
+	if cacheable && !cached {
+		c.cachePut(key, text)
 	}
 	return items, nil
 }

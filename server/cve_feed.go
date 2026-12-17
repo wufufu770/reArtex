@@ -98,7 +98,7 @@ func (s *Server) cveFeed(w http.ResponseWriter, r *http.Request) {
 
 	out := CVEFeedResult{Days: days, Items: []CVEFeedItem{}}
 
-	cl, err := cveIntelClient()
+	cl, err := s.cveIntelClient()
 	if err != nil {
 		if strings.Contains(err.Error(), "CVE_MCP_URL") {
 			// 未配置：显式 unavailable（绝不伪造「没有 CVE」）。
@@ -295,7 +295,7 @@ func (s *Server) cveFeedDispatch(w http.ResponseWriter, r *http.Request) {
 		alive[tid] = err == nil && t != nil
 	}
 
-	cl, err := cveIntelClient()
+	cl, err := s.cveIntelClient()
 	if err != nil {
 		if strings.Contains(err.Error(), "CVE_MCP_URL") {
 			writeErr(w, 503, "CVE 服务未配置（CVE_MCP_URL 为空）")

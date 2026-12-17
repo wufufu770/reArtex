@@ -233,7 +233,7 @@ func (s *Server) RunCVEMatchBatch(ctx context.Context, publishedAfter time.Time)
 	if publishedAfter.IsZero() {
 		return stats, fmt.Errorf("cve-batch: publishedAfter 水位必填（绝不全库回扫）")
 	}
-	cl, err := cveIntelClient()
+	cl, err := s.cveIntelClient()
 	if err != nil {
 		if strings.Contains(err.Error(), "CVE_MCP_URL") {
 			stats.Unavailable = true

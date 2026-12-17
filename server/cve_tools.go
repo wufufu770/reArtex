@@ -34,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
 
@@ -47,19 +48,38 @@ var errCveNotConfigured = errors.New("CVE 服务未配置（CVE_MCP_URL 为空�
 // newCveIntelClient 是客户端构造钩子（测试注入短超时客户端用；生产即 cveintel.New）。
 var newCveIntelClient = func(base string) (*cveintel.Client, error) { return cveintel.New(base) }
 
-// cveIntelClient 每次调用现构造客户端：无状态（零连接缓存），构造即完成端点
-// SSRF 校验；CVE_MCP_URL 在进程启动期由部署注入（B-01F start.sh / compose），
-// 运行期不变 ⇒ 不需要缓存。空值 = 未配置 → 调用方走显式 unavailable，绝不回退
-// 写死地址。
-func cveIntelClient() (*cveintel.Client, error) {
+// cveIntelClientSlot 是 Server 作用域的单槽客户端记忆（有界，仅保存最近一次
+// {server, baseURL, client}）：CVE_MCP_URL 在运行期不变时复用同一 *cveintel.Client，
+// 让客户端内的进程内 TTL 结果缓存在同任务/同服务的多次情报查询间生效；baseURL
+// 变化（或换了 Server 实例）时重新经 newCveIntelClient 构造（钩子仍被尊重，构造
+// 仍完成端点 SSRF 校验）。单槽足够：生产期 CVE_MCP_URL 不变，测试里每个 fake
+// 都是新 URL，会自然重建。
+var cveIntelClientSlot struct {
+	mu   sync.Mutex
+	srv  *Server
+	base string
+	cl   *cveintel.Client
+}
+
+// cveIntelClient 返回 Server 作用域复用的 cveintel 客户端（构造时完成端点
+// SSRF 校验；CVE_MCP_URL 为空 = 未配置 → 调用方走显式 unavailable，绝不回退
+// 写死地址）。同一 Server + 同一 baseURL 复用上次实例，其余情况走
+// newCveIntelClient 钩子重建。
+func (s *Server) cveIntelClient() (*cveintel.Client, error) {
 	base := cveintel.URLFromEnv()
 	if base == "" {
 		return nil, errCveNotConfigured
+	}
+	cveIntelClientSlot.mu.Lock()
+	defer cveIntelClientSlot.mu.Unlock()
+	if cveIntelClientSlot.cl != nil && cveIntelClientSlot.srv == s && cveIntelClientSlot.base == base {
+		return cveIntelClientSlot.cl, nil
 	}
 	cl, err := newCveIntelClient(base)
 	if err != nil {
 		return nil, fmt.Errorf("CVE 客户端构造失败: %w", err)
 	}
+	cveIntelClientSlot.srv, cveIntelClientSlot.base, cveIntelClientSlot.cl = s, base, cl
 	return cl, nil
 }
 
@@ -236,7 +256,7 @@ func (s *Server) toolCveLookup() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			cl, err := cveIntelClient()
+			cl, err := s.cveIntelClient()
 			if err != nil {
 				return cveUnavailableResult(err)
 			}
@@ -273,7 +293,7 @@ func (s *Server) toolCveSearch() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			cl, err := cveIntelClient()
+			cl, err := s.cveIntelClient()
 			if err != nil {
 				return cveUnavailableResult(err)
 			}
@@ -309,7 +329,7 @@ func (s *Server) toolCveMatchComponent() actool.CoreTool {
 			eco := cveOptStrArg(m, "ecosystem")
 			ver := cveOptStrArg(m, "version")
 			cveID := cveOptStrArg(m, "cve_id")
-			cl, err := cveIntelClient()
+			cl, err := s.cveIntelClient()
 			if err != nil {
 				return cveUnavailableResult(err)
 			}
@@ -359,7 +379,7 @@ func (s *Server) toolCveSyncStatus() actool.CoreTool {
 		"读 CVE 情报库的同步状态（只读；kev/nvd/ghsa 三源各自的新鲜度、记录数、最后成功/失败时间）。用于判断情报可信度：stale 或 unknown 的源说明数据可能过时，匹配结果要打折看待。绝不触发同步。结果带 status：ok（sources 三源明细）；unavailable=服务不可用。",
 		objSchema(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
-			cl, err := cveIntelClient()
+			cl, err := s.cveIntelClient()
 			if err != nil {
 				return cveUnavailableResult(err)
 			}
