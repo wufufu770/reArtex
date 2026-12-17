@@ -369,11 +369,57 @@ func artifactSpec(dir string) string {
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本任务工作目录 " + dir + "**（相对路径即写在这里，也可用该绝对路径）——**不要写 /tmp、不要用其它绝对路径**。"
 }
 
-// workerArtifactSpec is the worker's 段 [C]: its per-intent run dir is pre-created
-// by the engine (ensureRunDir), so it just writes relative paths there — no manual
-// mkdir, no cross-worker name collisions.
-func workerArtifactSpec(runDir string) string {
-	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。"
+// workerArtifactSpec is the worker's stable 段 [C] discipline sentence: its
+// per-intent run dir is pre-created by the engine (ensureRunDir), so it just
+// writes relative paths there. The concrete runDir path is per-intent and lives
+// OUTSIDE the cache prefix (see workerRunDirNote) so it cannot bust the provider
+// prompt cache across intents.
+func workerArtifactSpec() string {
+	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。"
+}
+
+// workerRunDirNote carries the concrete per-intent working directory path. It is
+// appended AFTER the provider cache boundary (PREFIX-1): runDir is
+// <base>/tasks/<taskID>/i<intentID>, different for every intent, so putting it in
+// the cached prefix would make each intent miss the cache.
+func workerRunDirNote(runDir string) string {
+	return "\n\n本次意图的专属工作目录 `" + runDir + "`（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）。"
+}
+
+// systemWithCachePrefix builds the system-prompt segments for all four lanes
+// (PREFIX-1): deferredSystem's stable segments (plus the optional global MCP
+// block) form the cacheable prefix. When there is no global block deferredSystem
+// returns boundary 0 (no cache breakpoint at all), so we raise it to len(system)
+// to cache the stable prefix. tail holds per-request segments (dynamic time line,
+// worker per-intent tail, chat group digest/shared context) and is appended only
+// AFTER the boundary, so it never enters the cached prefix.
+func systemWithCachePrefix(stable string, def DeferredInfo, tail ...string) ([]string, int) {
+	system, boundary := deferredSystem(stable, def)
+	if boundary == 0 {
+		boundary = len(system)
+	}
+	for _, seg := range tail {
+		if seg == "" {
+			continue
+		}
+		system = append(system, seg)
+	}
+	return system, boundary
+}
+
+// workerSystemSegments is the pure assembly point for a worker's system prompt
+// (PREFIX-1): the stable prefix is everything identical across intents of the
+// same task/config; the tail carries the per-intent run dir, the claimed intent,
+// its target assets and the launch instruction, all placed AFTER the cache
+// boundary.
+func workerSystemSegments(stable, runDir, intentTask, assetLine string, def DeferredInfo, dynamic string) ([]string, int) {
+	return systemWithCachePrefix(stable, def,
+		workerRunDirNote(runDir),
+		intentTask,
+		assetLine,
+		"\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。",
+		dynamic,
+	)
 }
 
 // ensureRunDir builds and creates an agent's working directory under base:
@@ -402,8 +448,10 @@ func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
 // G-02：返回 [stable, dynamic] 两段——stable 是可缓存的系统提示词主体（不含
 // {{.Now}}，同一配置下逐字不变），dynamic 是动态时间行（每轮重算）。代码持有
-// 的尾段（trafficTool / 中间产物输出规约 / 写回纪律 / 评级基准）全部拼在 stable
-// 上：它们只随配置变化，仍留在缓存边界之内。
+// 的稳定尾段（trafficTool / 中间产物输出规约纪律句 / 写回纪律 / KB 义务 /
+// 评级基准）全部拼在 stable 上：它们只随配置变化，仍留在缓存边界之内；逐意图
+// 的专属工作目录（runDir）已移出缓存前缀，改由调用方用 workerRunDirNote 追加
+// 在断点之后（PREFIX-1）。
 func workerSystem(proxyAddr, caCert, dataDir, runDir string) (string, string) {
 	stable, dynamic, _ := renderSystemSplit("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir})
 	// caCert is present only when the recording MITM is on, which is exactly when
@@ -420,7 +468,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) (string, string) {
 	// E1-7：评级基准进 worker 系统提示词——「决定报不报/怎么判级」的当下就要能看到
 	// 标准，不能等 report_finding 传错 severity 才被报错文案教一次（唯一语义源见
 	// rating_baseline.go）。
-	return stable + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + writeBackDiscipline + kbWriteBackDuty + RatingBaselineDoc, dynamic
+	return stable + workerTrafficBlock(caCert != "") + workerArtifactSpec() + writeBackDiscipline + kbWriteBackDuty + RatingBaselineDoc, dynamic
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -562,8 +610,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if d := w.categoryDiscipline(); d != "" {
 		sysBody += d
 	}
-	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
-	sysBody += renderIntentTask(intent)
+	// PREFIX-1：逐意图内容（专属工作目录 → 意图块 → 意图锚定资产块 → 启动指令）
+	// 不再拼进稳定段 sysBody，而是由 workerSystemSegments 放在缓存断点之后。
+	assetLine := ""
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			// 【读侧范围隔离】这里取的是意图锚定资产的【完整行】（含 auth 凭据），
@@ -573,7 +622,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			// 范围解析为平台范围（默认空）⇒ 一个资产都不给（fail-closed），绝不是"全都给"。
 			if assets, err := as.GetByIDsInScope(taskID, ids); err == nil && len(assets) > 0 {
 				if b, err := json.Marshal(assets); err == nil {
-					sysBody += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
+					assetLine = "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
 				}
 				// 意图明确针对的这些资产 → 自动纳入任务测试范围（与 insertAssets 同一套
 				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
@@ -589,13 +638,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
-	system, boundary := deferredSystem(sysBody, def)
-	if sysDynamic != "" {
-		// G-02：动态时间行追加为边界之外的最后一段（boundary 在 deferredSystem 里
-		// 按 stable 段数取值，append 不改变它）——时间戳不再破坏 provider 缓存前缀。
-		system = append(system, sysDynamic)
-	}
+	// 稳定段（workerSystem + constraintBlock + categoryDiscipline）留在断点之内；
+	// 逐意图内容与动态时间行都落在断点之外（PREFIX-1 + G-02）。
+	system, boundary := workerSystemSegments(sysBody, runDir, renderIntentTask(intent), assetLine, def, sysDynamic)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)

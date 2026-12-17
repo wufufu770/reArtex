@@ -160,11 +160,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	mainStable, mainDynamic := mainAgentSystem(goal, m.workDir, mainDir)
-	system, boundary := deferredSystem(mainStable, def)
-	if mainDynamic != "" {
-		// G-02：动态时间行追加为边界之外的最后一段（boundary 按 stable 段数取值）。
-		system = append(system, mainDynamic)
-	}
+	// PREFIX-1：无全局 MCP 工具时也把稳定 mainStable 设为缓存前缀；G-02 的动态
+	// 时间行仍追加在断点之外。
+	system, boundary := systemWithCachePrefix(mainStable, def, mainDynamic)
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,

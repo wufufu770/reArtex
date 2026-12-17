@@ -824,12 +824,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
 	MeterPlannerScan(emit, scanData, len(sysBody))
-	system, boundary := deferredSystem(sysBody, def)
-	if sysDynamic != "" {
-		// G-02：动态时间行放缓存边界之外——planner 是最高频唤醒面，缓存前缀里
-		// 一次时间戳就意味着每轮全价重读系统段。
-		system = append(system, sysDynamic)
-	}
+	// PREFIX-1：无全局 MCP 工具时也把稳定 sysBody 设为缓存前缀（systemWithCachePrefix
+	// 在 deferredSystem 返回 boundary 0 时提升为 len(system)）；G-02 的动态时间行
+	// 仍放在断点之外——planner 是最高频唤醒面，缓存前缀里一次时间戳就意味着每轮全价重读系统段。
+	system, boundary := systemWithCachePrefix(sysBody, def, sysDynamic)
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)

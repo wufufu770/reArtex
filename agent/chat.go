@@ -206,11 +206,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	chatStable, chatDynamic := chatSystem(agentKey, c.workDir, sessionWorkDir)
 	// H-09（0.15.205）：Skill 速查表拼进稳定段（装配缓存产物，会话内不变 ⇒
 	// G-02 缓存继续命中；无技能的 agent 为空串不注入）。
-	system, boundary := deferredSystem(chatStable+groupDigest+shared+def.SkillCheatSheet, def)
-	if chatDynamic != "" {
-		// G-02：动态时间行放缓存边界之外（boundary 按 stable 段数取值，append 不变）。
-		system = append(system, chatDynamic)
-	}
+	// PREFIX-1：稳定前缀只留 chatStable + SkillCheatSheet；逐轮的群消息 groupDigest
+	// 与跨会话共享 shared 挪到缓存断点之后的独立段（相对顺序不变），动态时间行
+	// 仍在断点之外。无全局 MCP 工具时也设断点。
+	system, boundary := systemWithCachePrefix(chatStable+def.SkillCheatSheet, def, groupDigest, shared, chatDynamic)
 	// 触发词闸门（EDGE E6，合并施工）：确定性检测「用户明确提出偏锋探索」。
 	// 注入走【本轮】（拼进传给 runner 的消息），不拼死进 system——chat 是常驻
 	// 会话（transcript 跨轮复用），system 前缀直接关系 KV 缓存（W3 记忆块为
