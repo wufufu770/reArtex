@@ -4,7 +4,7 @@ package db
 //
 // 分工与纪律：
 //   - 本文件只做【登记与状态机】（Raise/Resolve/OpenByTask），不做处置语义
-//     （六类自动恢复处置、超时自动处置、触发点接线都在 AUTO-30 改造后的
+//     （七类自动恢复处置、超时自动处置、触发点接线都在 AUTO-30 改造后的
 //     server/exception_center.go）——表层与处置层分离，处置动作一律走既有
 //     方法（Pause/SetTaskStatusGuarded 等），本文件不重新发明权限。
 //   - 【白名单之外不立案】：Raise 白名单是第一道（返回显式错误，不静默），
@@ -33,7 +33,7 @@ var (
 	exceptionsSchemaReady sync.Map
 )
 
-// 六类异常常量（D-12-W1 五类 + AUTO-30 第六类）。语义边界：
+// 七类异常常量（D-12-W1 五类 + AUTO-30 第六类 + G3-a 第七类）。语义边界：
 //
 //	env_failure        —— 执行环境失败（工具/网络/依赖环境不可用；AUTO-30：
 //	                        自动恢复——有限重试后标记 blocked，任务继续其他分支）；
@@ -48,18 +48,25 @@ var (
 //	                        升级——D-11-W4 的升级载体复用本类，exception id
 //	                        即 escalation_id；AUTO-30：动作维持拒绝，任务继续
 //	                        其他分支，不再默认停世界等人）；
-//	delete_action      —— AUTO-30（0.17.33）新增、唯一人工类：删除动作的处置
+//	delete_action      —— AUTO-30（0.17.33）新增、人工类之一：删除动作的处置
 //	                        不在异常队列——转 delete_approvals 专账一次性人工
 //	                        确认（用户确认/拒绝/超时），异常通道只留记录，
-//	                        不混淆异常与审批（卡面明文）。
+//	                        不混淆异常与审批（卡面明文）；
+//	goal_unreachable   —— G3-a（0.18.59）新增、人工类之一：某目标在当前条件下
+//	                        不可达（goal 节点 blocked_reason 落库为人工给出的
+//	                        原因）。任务只暂停等人工裁定，异常侧永不自动处置、
+//	                        不自动结算（避免「不可达」被自动洗白成 resolved）。
 const (
 	ExceptionEnvFailure        = "env_failure"
 	ExceptionEvidenceConflict  = "evidence_conflict"
 	ExceptionBudgetExhausted   = "budget_exhausted"
 	ExceptionGoalChanged       = "goal_changed"
 	ExceptionCannotJudgeSafely = "cannot_judge_safely"
-	// ExceptionDeleteAction 是第六类、唯一人工类（AUTO-30）。
+	// ExceptionDeleteAction 是第六类、人工类之一（AUTO-30；处置在 delete_approvals 专账）。
 	ExceptionDeleteAction = "delete_action"
+	// ExceptionGoalUnreachable 是第七类、人工类之一（G3-a，0.18.59）：目标在当前
+	// 条件下不可达——任务只暂停等人工裁定，异常侧永不自动处置、不自动结算。
+	ExceptionGoalUnreachable = "goal_unreachable"
 )
 
 // RaiseBy 是立案来源的约定值。llm-proposal 是保留字面量：模型提议的立案走
@@ -81,11 +88,12 @@ const (
 	ExceptionStatusDismissed = "dismissed"
 )
 
-// ValidExceptionKind 报告 kind 是否在六类白名单内（第七类=白名单外的一切）。
+// ValidExceptionKind 报告 kind 是否在七类白名单内（白名单外的一切都拒绝立案）。
 func ValidExceptionKind(kind string) bool {
 	switch kind {
 	case ExceptionEnvFailure, ExceptionEvidenceConflict, ExceptionBudgetExhausted,
-		ExceptionGoalChanged, ExceptionCannotJudgeSafely, ExceptionDeleteAction:
+		ExceptionGoalChanged, ExceptionCannotJudgeSafely, ExceptionDeleteAction,
+		ExceptionGoalUnreachable:
 		return true
 	}
 	return false
@@ -130,7 +138,7 @@ func (d *DB) RaiseException(taskID int64, kind string, payload json.RawMessage, 
 	if !ValidExceptionKind(kind) {
 		// 白名单外拒绝立案：不静默改写、不落库、不降级成日志——立案通道的
 		// 语义就是「白名单之外不立案」（卡面安全要求）。
-		return 0, fmt.Errorf("异常类型 %q 不在六类白名单内，拒绝立案（env_failure/evidence_conflict/budget_exhausted/goal_changed/cannot_judge_safely/delete_action）", kind)
+		return 0, fmt.Errorf("异常类型 %q 不在七类白名单内，拒绝立案（env_failure/evidence_conflict/budget_exhausted/goal_changed/cannot_judge_safely/delete_action/goal_unreachable）", kind)
 	}
 	if taskID <= 0 {
 		return 0, fmt.Errorf("task_id 非法（%d）", taskID)

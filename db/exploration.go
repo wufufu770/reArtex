@@ -733,6 +733,34 @@ WHERE id=$3 AND exploration_id=$4 AND kind='goal'`, evidenceID, strings.TrimSpac
 	return nil
 }
 
+// SetGoalBlockedReason 标记/解除一个 goal 的「不可达原因」（G3-a，0.18.59）。
+// blocked_reason 是 kind 无关的通用列；这里只动 kind='goal' 且 state='open' 的行，
+// 不会触碰意图（意图侧 SQL 全带 kind='intent' 约束，不会被误解锁/误读）。
+// reason 去空白后为空 ⇒ 写 NULL（解除标记）；非空 ⇒ 写该值。
+// 不改 state、不碰 completed_at；content_version 自增（与既有写路径同口径，
+// digest 缓存失效）。不存在 / 不是 goal / 不在本探索 / 非 open 状态 ⇒ 报错不改行。
+func (s *ExplorationStore) SetGoalBlockedReason(goalID int64, reason string) error {
+	if goalID <= 0 {
+		return fmt.Errorf("目标不存在或不是 open 状态")
+	}
+	var val any
+	if trimmed := strings.TrimSpace(reason); trimmed != "" {
+		val = trimmed
+	}
+	res, err := s.db.Exec(`
+UPDATE exploration_nodes
+SET blocked_reason = $1,
+    content_version = content_version + 1
+WHERE id=$2 AND exploration_id=$3 AND kind='goal' AND state='open'`, val, goalID, s.expID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("目标不存在或不是 open 状态")
+	}
+	return nil
+}
+
 // DeleteGoal hard-deletes a goal node; scoped to kind='goal' so it can never drop
 // an intent/fact by id. The edges (spawns) and anchors reference it with ON DELETE
 // CASCADE, so they go with it; activity.node_id is ON DELETE SET NULL. Returns an

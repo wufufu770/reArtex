@@ -17,9 +17,10 @@ package server
 //     前的近似口径）。evidence_conflict（E-03/E-05）信号未就绪——降级不接，
 //     只保留默认处置与动作表（卡面停止条件的降级路径）。
 //   - 【超时自动恢复逐类确定】：open 超 30 分钟未处理 → 按 AutoRecoveryFor
-//     六类处置表自动处置（AUTO-30：五类系统异常自动恢复继续跑、不再默认停
-//     世界等人；delete_action 唯一人工类永不自动处置——终态在 delete_approvals
-//     专账），resolution 标 auto-recovery，走审计链，绝不静默消失；
+//     七类处置表自动处置（AUTO-30：五类系统异常自动恢复继续跑、不再默认停
+//     世界等人；delete_action 与 goal_unreachable 两个人工类永不自动处置——
+//     delete_action 终态在 delete_approvals 专账，goal_unreachable 任务已暂停
+//     等人工裁定），resolution 标 auto-recovery，走审计链，绝不静默消失；
 //     pending_review（llm-proposal）永不自动处置——复核是 Supervisor
 //     的权（D-01-W2），模型提议不能被自动采纳也不能被自动驳回成放行。
 //   - 【自动路径绝不洗白终态】：自动恢复只会拒绝动作/记录标记（任务继续）
@@ -37,6 +38,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,26 +67,32 @@ const (
 // AutoRecovery Center（AUTO-30，0.17.33：D-12 改为 AutoRecovery Center）
 //
 // 旧 DefaultDisposition 五类映射（pause_task/reject_action/settle_task）已被
-// 本表取代并移除：原「超时停世界等人」的默认处置升级为六类自动恢复——五类
-// 系统异常自动处置继续跑，delete_action 唯一人工类转 delete_approvals 专账。
+// 本表取代并移除：原「超时停世界等人」的默认处置升级为七类自动恢复——五类
+// 系统异常自动处置继续跑，delete_action 人工类转 delete_approvals 专账，
+// goal_unreachable 人工类（G3-a，0.18.59）只暂停不自动结算。
 // 控制中心 API 的 default_disposition 字段同步改源（AutoRecoveryFor.Action）。
 // ============================================================================
 
-// AutoRecoveryPolicy 是六类异常的自动恢复处置表的一行（卡面表格逐行钉死）。
-// 原五类异常不再默认需要人处理：自动处置 + 确定性结束态；delete_action 是
-// 唯一人工类——处置在 delete_approvals 专账（用户确认/拒绝/超时），异常通道
-// 只留记录，不混淆异常与审批（卡面明文）。
+// AutoRecoveryPolicy 是七类异常的自动恢复处置表的一行（卡面表格逐行钉死）。
+// 原五类异常不再默认需要人处理：自动处置 + 确定性结束态；人工类有两个——
+// delete_action 处置在 delete_approvals 专账（用户确认/拒绝/超时），异常通道
+// 只留记录，不混淆异常与审批（卡面明文）；goal_unreachable（G3-a，0.18.59）
+// 任务已暂停等人工裁定，异常侧永不自动处置、不自动结算。
 type AutoRecoveryPolicy struct {
-	// Human 标记唯一人工类（delete_action）：sweep 永不自动处置，终态在专账。
+	// Human 标记人工类（delete_action / goal_unreachable）：sweep 永不自动
+	// 处置（delete_action 终态在专账；goal_unreachable 只暂停等人工裁定）。
 	Human bool
-	// Redirect 是人工类的处置载体（"delete_approvals"）；自动类为空。
+	// Redirect 是人工类的处置载体（delete_action→"delete_approvals"；
+	// goal_unreachable→"goal_unreachable"，控制中心渲染 human:<Redirect>，
+	// 必须非空）；自动类为空。
 	Redirect string
 	// Action 是自动处置动作标识（resolution 与 API 的 default_disposition 载体）：
 	//   blocked_marker / resolve_unresolved / settle_partial / replan_record /
 	// deny_continue；人工类为空。
 	Action string
 	// EndState 是卡面列③「何时结束」的确定性结束态：
-	//   blocked / unresolved / partial / replanned / continue / approval_terminal。
+	//   blocked / unresolved / partial / replanned / continue / approval_terminal / awaiting_human
+	// （awaiting_human = goal_unreachable：任务已暂停等人工裁定）。
 	EndState string
 	// Summary 是处置播报与 resolution 的确定性一句话。
 	Summary string
@@ -106,9 +114,12 @@ type AutoRecoveryPolicy struct {
 //	cannot_judge_safely → 动作维持拒绝（守卫面已拒），任务继续其他分支；
 //	                     无安全路径的 blocked/partial 标记随执行面落地（差异
 //	                     登记，AUTO-43 Phase 验收）；
-//	delete_action      → 唯一人工类：建 DeleteApproval 挂起该次删除，用户确认
+//	delete_action      → 人工类：建 DeleteApproval 挂起该次删除，用户确认
 //	                     /拒绝/超时（专账 ExpireDeleteApprovals）——异常侧
-//	                     永不自动处置。
+//	                     永不自动处置；
+//	goal_unreachable   → 人工类（G3-a，0.18.59）：某目标在当前条件下不可达，
+//	                     任务已被暂停等人工裁定——异常侧永不自动处置、不自动
+//	                     结算（否则「不可达」会被自动洗白成 resolved）。
 func AutoRecoveryFor(kind string) (AutoRecoveryPolicy, bool) {
 	switch kind {
 	case db.ExceptionEnvFailure:
@@ -130,6 +141,10 @@ func AutoRecoveryFor(kind string) (AutoRecoveryPolicy, bool) {
 		return AutoRecoveryPolicy{Human: true, Redirect: "delete_approvals",
 			EndState: "approval_terminal",
 			Summary:  "删除动作转 DeleteApproval 专账一次性人工确认（确认/拒绝/超时）；异常通道只留记录，不混淆异常与审批"}, true
+	case db.ExceptionGoalUnreachable:
+		return AutoRecoveryPolicy{Human: true, Redirect: "goal_unreachable",
+			EndState: "awaiting_human",
+			Summary:  "目标在当前条件下不可达：任务已暂停等人工裁定，异常侧永不自动处置、不自动结算"}, true
 	}
 	return AutoRecoveryPolicy{}, false
 }
@@ -166,12 +181,22 @@ func ActionsFor(kind string) []ExceptionAction {
 	case db.ExceptionGoalChanged:
 		return []ExceptionAction{
 			{"accept_replan", "接受新目标重规划", 2},
-			{"abandon_goal", "放弃目标记未完成", 2},
+			// abandon_goal 的 key 保持不变（control_center_api 与既有测试钉住），label 改为
+			// 诚实描述实际行为：ExecuteAction 走 settleOnBudgetTimeout——只把任务落超时
+			// 终态，不改任何 goal 的 state（G3-a，0.18.59）。
+			{"abandon_goal", "收尾结算为超时（不改目标状态）", 2},
 		}
 	case db.ExceptionCannotJudgeSafely:
 		return []ExceptionAction{
 			{"reject_action", "拒绝本次动作", 2},
 			{"one_time_grant", "一次性授权", 3},
+		}
+	case db.ExceptionGoalUnreachable:
+		// 只放 ExecuteAction 当前已能执行的确定性子集：ExecuteAction 签名拿不到
+		// exception id / payload，拿不到是哪个目标，所以不放需要 goal id 的动作；
+		// 「解除不可达」走 REST（POST /api/tasks/{id}/goals/{gid}/unreachable）。
+		return []ExceptionAction{
+			{"settle_task", "收尾结算", 2},
 		}
 	}
 	return nil
@@ -258,6 +283,51 @@ func (c *ExceptionCenter) RaiseGoalChanged(t *Task, oldText, newText string) {
 	}) {
 		log.Printf("[exception] task %s 人工修改目标 → goal_changed 已立案（old→new 待人工确认接受重规划或放弃）", t.ID)
 	}
+}
+
+// ── 触发源⑤：goal_unreachable（人工标目标不可达，G3-a，0.18.59）───────────────
+
+// RaiseGoalUnreachable 把「某个目标在当前条件下不可达」变成可表达、可落库、
+// 可见、且只暂停不自动结算的一等状态（G3-a，0.18.59）。三步（顺序固定）：
+//
+//	① 目标 blocked_reason 落库（SetGoalBlockedReason：不改 state、不碰
+//	   completed_at；reason 非空才能立案）；
+//	② 以 system 来源立案 goal_unreachable（payload 带 goal_id/reason，不放任何
+//	   凭据；同任务同类 open 去重——第二个目标被标不可达时不重复堆卡，但其
+//	   blocked_reason 仍落库、任务仍暂停）；
+//	③ 走人工暂停同一条控制链把任务暂停（pauseViaControlChain）。
+//
+// 暂停失败（已暂停/已终态/删除中）按非致命处理并记日志：任务已处于暂停态时
+// 「仅暂停不自动结算」的要求依然成立——绝不因暂停失败就改成结算（异常侧
+// Human 类永不自动处置，由人裁定）。
+func (c *ExceptionCenter) RaiseGoalUnreachable(t *Task, goalID int64, reason string) error {
+	if c == nil || c.PG == nil {
+		return fmt.Errorf("异常中心未装配")
+	}
+	if t == nil || t.Store == nil {
+		return fmt.Errorf("任务未装配目标存储")
+	}
+	if goalID <= 0 {
+		return fmt.Errorf("goal id 非法（%d）", goalID)
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return fmt.Errorf("不可达原因不能为空")
+	}
+	if err := t.Store.SetGoalBlockedReason(goalID, reason); err != nil {
+		return err
+	}
+	if c.raiseSystem(t.ExpID, db.ExceptionGoalUnreachable, map[string]any{
+		"goal_id": goalID, "reason": reason,
+	}) {
+		log.Printf("[exception] task %s 目标 #%d 标为不可达 → goal_unreachable 已立案（仅暂停等人工裁定，不自动结算）", t.ID, goalID)
+	}
+	if err := c.pauseViaControlChain(t); err != nil {
+		// 非致命：已暂停/终态/删除中时暂停本就不必再执行——「仅暂停不结算」
+		// 依然成立，绝不改成结算。
+		log.Printf("[exception] task %s 目标 #%d 标不可达后暂停未执行（可能已暂停/终态）: %v", t.ID, goalID, err)
+	}
+	return nil
 }
 
 // ── 触发源②：env_failure（D-09 健康探针连续失败）───────────────────────────
@@ -371,9 +441,10 @@ func (c *ExceptionCenter) CheckBudgets() {
 // ── 超时默认处置（SweepTimeouts）────────────────────────────────────────────
 
 // SweepTimeouts 由 scheduler.step 周期调（内部 60s 水位节流）：
-// ① open 超 ExceptionTimeout 未处理的异常按 AutoRecoveryFor 六类表自动恢复
+// ① open 超 ExceptionTimeout 未处理的异常按 AutoRecoveryFor 七类表自动恢复
 //
-//	处置（AUTO-30：五类自动继续、delete_action 跳过留记录），resolution 标
+//	处置（AUTO-30：五类自动继续、人工类 delete_action / goal_unreachable 跳过
+//	留记录），resolution 标
 //	auto-recovery 并落审计；pending_review 永不自动处置（复核是 Supervisor
 //	的权，D-01-W2）。
 //
@@ -401,8 +472,10 @@ func (c *ExceptionCenter) SweepTimeouts(ctx context.Context) error {
 // 日志，不中断 sweep）：
 //   - 五类系统异常 → 按 AutoRecoveryFor 自动处置（resolution 标 auto-recovery，
 //     播报走活动流）——不再默认停世界等人；
-//   - delete_action（唯一人工类）→ 永不自动处置（跳过）：终态在 delete_approvals
-//     专账（用户确认/拒绝/超时），异常侧只留记录；
+//   - 人工类（Human:true：delete_action / goal_unreachable）→ 永不自动处置
+//     （跳过）：delete_action 终态在 delete_approvals 专账（用户确认/拒绝/超时），
+//     异常侧只留记录；goal_unreachable 任务已暂停等人工裁定，不被自动洗白成
+//     resolved（G3-a，0.18.59）；
 //   - 表缺行（白名单外）→ 跳过（宁可多记录，也不执行未定义的动作）。
 func (c *ExceptionCenter) disposeStale(ctx context.Context) {
 	for _, t := range c.runningTasks() {
@@ -427,8 +500,9 @@ func (c *ExceptionCenter) disposeStale(ctx context.Context) {
 				continue
 			}
 			if pol.Human {
-				// 唯一人工类：异常侧永不自动处置——删除的终态在专账
-				// （用户确认/拒绝/超时），不混淆异常与审批（卡面明文）。
+				// 人工类（delete_action / goal_unreachable）：异常侧永不自动处置
+				// ——删除的终态在专账（用户确认/拒绝/超时），不混淆异常与审批；
+				// goal_unreachable 任务已暂停等人工裁定，不自动结算。
 				continue
 			}
 			outcome := c.executeAutoRecovery(t, e.Kind, pol)

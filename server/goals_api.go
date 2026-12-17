@@ -135,6 +135,89 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, goalDTO(updated))
 }
 
+// markGoalUnreachable 人工把某个目标标为「当前条件下不可达」或解除该标记
+// （POST /api/tasks/{id}/goals/{gid}/unreachable，body {"reason":"..."}；G3-a，0.18.59）。
+//
+//	reason 非空 ⇒ 写 goal 的 blocked_reason + 立案 goal_unreachable（人工类，
+//	  异常侧永不自动处置/不自动结算）+ 走人工暂停控制链把任务暂停（仅暂停不结算）；
+//	  不 reviveTask——任务由人裁定后再决定恢复/收尾。
+//	reason 为空 ⇒ 解除不可达：只清 blocked_reason（不自动复活任务——解除标记与
+//	  恢复暂停是两件事，恢复仍由人工 resume 决定，避免与人工暂停语义打架）。
+//
+// 校验：目标不存在/不是 goal ⇒ 404；目标非 open（已达成或已放弃）⇒ 409；
+// 任务已终态 ⇒ 409（不能暂停，也不允许改成结算）。
+func (s *Server) markGoalUnreachable(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	if !s.engine.beginTaskOperation(t.ID) {
+		writeErr(w, 409, "任务正在删除,无法标记目标不可达")
+		return
+	}
+	defer s.engine.decInflight(t.ID)
+
+	gid, err := strconv.ParseInt(r.PathValue("gid"), 10, 64)
+	if err != nil || gid <= 0 {
+		writeErr(w, 400, "bad goal id")
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	reason := strings.TrimSpace(body.Reason)
+
+	node, err := t.Store.GetNode(gid)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if node == nil || node.Kind != db.KindGoal {
+		writeErr(w, 404, "目标不存在")
+		return
+	}
+	if node.State != "open" {
+		writeErr(w, 409, "目标已达成或已放弃(非 open 状态),不能标为不可达")
+		return
+	}
+	if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		writeErr(w, 409, "任务已终态,不能标为不可达(不允许改成结算)")
+		return
+	}
+	if reason == "" {
+		// 解除不可达：只清 blocked_reason 标记，不自动复活任务。
+		if err := t.Store.SetGoalBlockedReason(gid, ""); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	} else {
+		c := s.exceptionCenter()
+		if c == nil {
+			writeErr(w, 503, "异常中心未装配(数据库不可用)")
+			return
+		}
+		if err := c.RaiseGoalUnreachable(t, gid, reason); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	updated, err := t.Store.GetNode(gid)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if updated == nil {
+		writeErr(w, 500, "目标更新后读取失败")
+		return
+	}
+	writeJSON(w, 200, goalDTO(updated))
+}
+
 // deleteGoal 人工删除一个目标(硬删除,级联删边/锚点):删库 → 记「用户删除了该目标 X」
 // 触发唤醒 planner 据此重判剩余目标。按产品决策,删除【不】复活任务。
 func (s *Server) deleteGoal(w http.ResponseWriter, r *http.Request) {
