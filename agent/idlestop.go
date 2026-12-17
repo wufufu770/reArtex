@@ -120,6 +120,7 @@ func (s *IdleStop) ObserveCall() (bool, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.frozen {
+		gateCounters.idleFrozenRepeat.Add(1)
 		return true, "[idlestop] 本意图已判定空转（连续两个窗口零进展）——不再执行新工具调用。" +
 			"请立即综合已有信息给出结论与建议的下一步，结束本轮。"
 	}
@@ -128,14 +129,17 @@ func (s *IdleStop) ObserveCall() (bool, string) {
 			// 首个空转窗口：nudge 一次，窗口清零重新计量（grace 轮）。
 			s.nudged = true
 			s.idle = 0
+			gateCounters.idleNudge.Add(1)
 			return true, fmt.Sprintf("[idlestop] 最近 %d 次工具调用没有产生新进展（没有新文件读、新发现、状态变更或新的检索结果）。"+
 				"本次调用未执行：请综合已有信息给出结论，或换一个有依据的策略；若确实无事可做，请直接结束本轮。", idleStopWindowCalls)
 		}
 		// grace 轮仍空转 ⇒ 冻结（卡面：干净 halt，不删上下文；转录即快照）。
 		s.frozen = true
+		gateCounters.idleFreeze.Add(1)
 		return true, "[idlestop] 缓冲轮后仍无新进展——判定本意图空转，冻结新工具调用。" +
 			"请输出已有部分结论与结构化摘要（已做工作、未完成原因），结束本轮；后续可由规划者换角度重开。"
 	}
+	gateCounters.idleAllow.Add(1)
 	return false, ""
 }
 

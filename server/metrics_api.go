@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -62,6 +63,7 @@ func (s *Server) metricsPrometheus(w http.ResponseWriter, _ *http.Request) {
 	renderSchedMetrics(w)
 	s.renderCredBreakerMetrics(w)
 	renderProgressStallMetrics(w)
+	renderAgentGateMetrics(w)
 }
 
 // renderCredBreakerMetrics 输出凭据熔断器的即时状态（A-13，0.15.83）：
@@ -81,6 +83,18 @@ func (s *Server) renderCredBreakerMetrics(w http.ResponseWriter) {
 		}
 		fmt.Fprintf(w, "credbreaker_open{profile_id=%d,host=%q} 1\n", k.ProfileID, k.Host)
 		open++
+	}
+}
+
+// renderAgentGateMetrics 输出三个 agent 侧闸门（loopguard / idlestop / finding
+// 质量门）的进程内累计判定计数（OBS-1，0.18.65）。判定与计数写入仍在 agent 包
+// 内，这里只渲染只读快照；重启归零。finding 门计数还包含存量评级检查经
+// agent/grading.go 调 CheckFindingGate 的次数（如实计入，不只 report_finding
+// 写回路径）。
+func renderAgentGateMetrics(w http.ResponseWriter) {
+	fmt.Fprint(w, "# HELP artex_agent_gate_decisions_total Agent-side gate decisions since process start by gate and action (loopguard, idlestop, finding quality gate). finding counts also include legacy grading checks via CheckFindingGate.\n# TYPE artex_agent_gate_decisions_total counter\n")
+	for _, smp := range agent.GateMetricsSnapshot() {
+		fmt.Fprintf(w, "artex_agent_gate_decisions_total{gate=%q,action=%q} %d\n", smp.Gate, smp.Action, smp.Value)
 	}
 }
 

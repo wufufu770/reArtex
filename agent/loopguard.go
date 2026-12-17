@@ -83,16 +83,20 @@ func (g *LoopGuard) Observe(tool string, input []byte) LoopVerdict {
 	n := g.sigs[sig]
 	switch {
 	case n < 2:
+		gateCounters.loopAllow.Add(1)
 		return LoopVerdict{Block: false}
 	case n < LoopGuardBlockThreshold:
+		gateCounters.loopWarn.Add(1)
 		return LoopVerdict{Block: false, Warn: true, Message: fmt.Sprintf(
 			"[loopguard] 该调用已重复第 %d 次（参数相同或振荡）。请换策略，不要重复同一调用。", n)}
 	}
 	g.blocked++
 	if g.blocked >= LoopGuardEscalateAfter {
+		gateCounters.loopEscalate.Add(1)
 		return LoopVerdict{Block: true, Message: fmt.Sprintf(
 			"[loopguard] 该调用已第 %d 次重复执行且已被拦 %d 次——本轮策略整体失效，请停止重试，直接输出已取得的结论收尾。", n, g.blocked)}
 	}
+	gateCounters.loopBlock.Add(1)
 	return LoopVerdict{Block: true, Message: fmt.Sprintf(
 		"[loopguard] 相同调用已重复 %d 次（第 %d 次被拦）：换方法、换参数、换路径，或确认该方向已探尽后转下一方向。不要原样重试。", n, g.blocked)}
 }
