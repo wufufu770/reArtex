@@ -336,6 +336,14 @@ func Open(dsn string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 测试期：非空 admin DSN 同样受硬闸门约束（迁移连接是超级用户，能跑 DDL，
+	// 必须和运行期 DSN 一样不得连到非派生库）。生产路径 testing.Testing() 为假
+	// ⇒ enforceTestDSNGate 立即返回 nil，行为逐字节不变。
+	if adminDSN != "" {
+		if err := enforceTestDSNGate(adminDSN); err != nil {
+			return nil, err
+		}
+	}
 	// 建库与 schema 应用都必须走「有 DDL 权限」的那条连接。
 	schemaDSN := dsn
 	if adminDSN != "" {
