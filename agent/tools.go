@@ -99,6 +99,11 @@ type ToolSet struct {
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
 	steerWork func(intentID int64, msg string) error
+	// markGoalUnreachable, if set, marks a goal unreachable with a reason and pauses
+	// the task for human adjudication (宿主 callback, wired by the planner; agent 包
+	// 不能 import server，所以只能走回调)。nil = the mark_goal_unreachable tool
+	// 报告宿主未接线。
+	markGoalUnreachable func(goalID int64, reason string) error
 	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
 	// domain, HTTP probe for a site). nil = no engine enrichment.
 	enrich EnrichTrigger
@@ -571,7 +576,7 @@ func (t *ToolSet) graphOverviewCompute() map[string]any {
 	for _, g := range goals {
 		var p map[string]any
 		_ = json.Unmarshal(g.Payload, &p)
-		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
+		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"], "blocked_reason": g.BlockedReason})
 	}
 	out["goals"] = gsum
 	// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
@@ -2853,6 +2858,54 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 		})
 }
 
+// markGoalUnreachableTool lets the planner report that a goal genuinely cannot be
+// achieved under the current conditions: it records the reason and pauses the task
+// for human adjudication (never silently abandons/completes the goal). The host
+// callback (server ExceptionCenter) owns the db write + exception raise + pause;
+// agent 包不能 import server，所以这里只暴露回调。
+func (t *ToolSet) markGoalUnreachableTool() actool.CoreTool {
+	return t.writeExpTool("mark_goal_unreachable", "当你判定某个目标在当前条件下确实无法达成时调用：写清具体原因，把该目标标记为不可达并暂停任务等待人工裁定。仅当你能明确说明该目标为何在当前条件下确实无法达成时才使用；必须写清具体原因；调用后任务会被暂停等人工裁定，这不是放弃或了结目标（目标状态不变，由人工裁定）。",
+		obj(map[string]any{
+			"goal_id": idp("要标记为不可达的目标 id"),
+			"reason":  str("该目标在当前条件下确实无法达成的具体原因"),
+		}, "goal_id", "reason"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.markGoalUnreachable == nil {
+				return actool.Errorf("mark_goal_unreachable 当前不可用：宿主未接线"), nil
+			}
+			var a struct {
+				GoalID json.RawMessage `json:"goal_id"`
+				Reason string          `json:"reason"`
+			}
+			_ = json.Unmarshal(in, &a)
+			id := pid(a.GoalID)
+			if id <= 0 {
+				return actool.Errorf("goal_id 必填"), nil
+			}
+			node, err := t.ts.GetNode(id)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("读取目标 %d 失败：%v", id, err)), nil
+			}
+			if node == nil || node.Kind != db.KindGoal {
+				return actool.Errorf("goal_id 必须是本任务的目标（goal）节点"), nil
+			}
+			if node.State != "open" {
+				return actool.Errorf(fmt.Sprintf("目标 %d 当前状态为 %s，只有 open 状态的目标才能标为不可达（已 met/abandoned 的目标不能改判）", id, node.State)), nil
+			}
+			reason := strings.TrimSpace(a.Reason)
+			if reason == "" {
+				return actool.Errorf("reason 必填：必须写清该目标为何在当前条件下确实无法达成"), nil
+			}
+			if err := t.markGoalUnreachable(id, reason); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			// 写后失效：list_goals 有 15 分钟结果缓存且键不含 content_version，不淘汰
+			// 的话 planner 同参重读会拿到标记前的旧目标状态。
+			invalidateResultCache("list_goals", t.taskID)
+			return actool.Text(fmt.Sprintf("目标 %d 已标记为不可达并暂停任务等待人工裁定；原因：%s", id, reason)), nil
+		})
+}
+
 // getWorkerOutput returns a work's final (or截至中止时的) conclusion text by intent id.
 func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 	return t.readExpTool("get_worker_output", "取本任务或直接关联任务某条意图(work)的最终输出结论。关联任务结果带 source_task_id/inherited=true 且只读。正常结束返回其总结；被终止(stopped)/异常的 work 返回其截至中止时的最后输出。",
@@ -3157,7 +3210,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// 不是一回事 —— 审查更轻、护栏更严（成员/范围/去重/配额），不改任何归属。
 		// 放在这里是为了让它进目录（tools 表据此登记，绑定到群成员 agent key）。
 		toolProposeIntent(t),
-		t.killWorkTool(), t.steerWorkTool(),
+		t.killWorkTool(), t.steerWorkTool(), t.markGoalUnreachableTool(),
 		// report_finding【不给 planner】（v0.11.1 P0 修复）：planner 没挂 SoD 链、
 		// 也没接 findingValidator ⇒ 登记路径零校验；实测 LLM 可在未执行任何工具的
 		// 情况下「幻觉登记」编造的漏洞并随即宣布目标达成（20 秒假完成）。规划者的

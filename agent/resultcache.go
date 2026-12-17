@@ -101,6 +101,7 @@ func resultCacheOutputHasSecret(output []byte) bool {
 // resultCacheEntry 是一条缓存（完整内容块的 JSON + 时间 + TTL + 身份副本）。
 // TaskID/AgentKey 在 get 时与调用身份二次比对，防御键构建遗漏导致的串用。
 type resultCacheEntry struct {
+	Tool     string          `json:"tool"`
 	Content  json.RawMessage `json:"content"`
 	CachedAt time.Time       `json:"cached_at"`
 	TTL      time.Duration   `json:"ttl"`
@@ -212,6 +213,7 @@ func (c *ResultCache) put(tool string, id resultCacheIdentity, args json.RawMess
 	}
 	k := c.key(tool, id, args)
 	if _, loaded := c.m.LoadOrStore(k, resultCacheEntry{
+		Tool:     tool,
 		Content:  b,
 		CachedAt: time.Now(),
 		TTL:      resultCacheAllowlist[tool],
@@ -225,6 +227,34 @@ func (c *ResultCache) put(tool string, id resultCacheIdentity, args json.RawMess
 func (c *ResultCache) drop(tool string) {
 	v, _ := c.drops.LoadOrStore(tool, &atomic.Int64{})
 	v.(*atomic.Int64).Add(1)
+}
+
+// evict 淘汰指定 (tool, taskID) 的全部缓存条目（跨角色/参数）。
+//
+// G3-c 写后失效：list_goals 有 15 分钟 TTL，键不含 content_version，全仓也没有
+// 其它失效通道；planner 标完目标不可达后若同参重读 list_goals 会拿到旧状态并
+// 重新派活。drop() 只是计数 meter，不是淘汰，所以这里单独做 Range+Delete。
+func (c *ResultCache) evict(tool string, taskID int64) {
+	c.m.Range(func(k, v any) bool {
+		e, ok := v.(resultCacheEntry)
+		if !ok {
+			return true
+		}
+		if e.Tool == tool && e.TaskID == taskID {
+			c.m.Delete(k)
+			c.size.Add(-1)
+		}
+		return true
+	})
+}
+
+// invalidateResultCache 是包内可调用的失效入口：淘汰全局缓存里 (tool, taskID)
+// 的条目。taskID 非法（<=0）时不动作。
+func invalidateResultCache(tool string, taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	globalResultCache.evict(tool, taskID)
 }
 
 // globalResultCache 是进程级唯一实例；条目按 (taskID, role, 工具, 参数) 隔离，

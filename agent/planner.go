@@ -44,6 +44,10 @@ type Planner struct {
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 
+	// markGoalUnreachable 是宿主回调（Server ExceptionCenter）：标记某目标不可达并
+	// 暂停任务等人工裁定（nil = 工具不可用）。agent 包不能 import server ⇒ 走回调。
+	markGoalUnreachable func(goalID int64, reason string) error
+
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
 	// session, but the shared store lets it record a serial exploit chain once and
@@ -312,6 +316,13 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetMarkGoalUnreachable wires the host callback that marks a goal unreachable with a
+// reason and pauses the task for human adjudication (server ExceptionCenter). The
+// agent package cannot import server, so the planner only exposes the callback.
+func (p *Planner) SetMarkGoalUnreachable(fn func(goalID int64, reason string) error) {
+	p.markGoalUnreachable = fn
+}
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
@@ -746,8 +757,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// 校验层兜底，不再出现零校验登记。
 		tsx.SetFindingValidator(ts.ValidateFinding)
 	}
-	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
-	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
+	tsx.killWork = p.killWork                       // enable kill_work tool (nil = unavailable)
+	tsx.steerWork = p.steerWork                     // enable steer_work tool (nil = unavailable)
+	tsx.markGoalUnreachable = p.markGoalUnreachable // enable mark_goal_unreachable tool (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}

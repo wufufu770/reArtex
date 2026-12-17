@@ -58,6 +58,7 @@ var plannerToolAllow = map[string]bool{
 	"propose_intent":           true,
 	"kill_work":                true,
 	"steer_work":               true,
+	"mark_goal_unreachable":    true,
 	"prove_goal":               true,
 	"goal_met":                 true,
 	"report_finding":           true,
