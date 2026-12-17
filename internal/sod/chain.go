@@ -1221,8 +1221,18 @@ var taskInternalWriteTools = map[string]bool{
 	"list_assets": true, "list_companies": true,
 	"get_task_graph": true, "list_task_findings": true,
 	"get_task_node_detail": true, "get_task_worker_trace": true,
-	"list_worker_traces":   true,
-	"bind_finding_traffic": true, "arbiter_resolve": true,
+	"list_worker_traces": true,
+	// 0.18.67：reporter 已绑定且其种子提示词第 3 步要求调用的两个跨任务只读
+	// host 工具（server/orchestration.go roTool 绑定，delegateToTask 校验 task
+	// 存在后复用任务内只读逻辑）。目标是任务引用（task_id）而非主机，规整器
+	// 产不出目标线索 ⇒ 不登记会落到「无可判定目标」fail-closed 误拒（与
+	// 0.15.50 同类）。豁免的只是 LLM 规整：BaselineHit 先于一切豁免执行、
+	// 熔断/额度/tier2 检查照跑、scope 按构造通过。host 名
+	// list_task_worker_traces / search_task_worker_traces 与内层名
+	// list_worker_traces 是两个不同名字，不得互相替代。
+	"list_task_worker_traces":   true,
+	"search_task_worker_traces": true,
+	"bind_finding_traffic":      true, "arbiter_resolve": true,
 	// 0.15.52 偏锋数据面 + finding 报告写侧：同一家族——目标是任务/图/账本
 	// 引用而非主机。实测（生产 sod_decisions 实锤）：worker 经 ExecuteExtraTool
 	// 调 edge_consult（params 只有 task_id）被「无可判定目标」拒绝 ×2；
