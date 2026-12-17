@@ -4,9 +4,14 @@ RSI 治理门禁（0.15.18，批次 C 观察模式）——reArtex 修改标准�
 
 用途（源自外部实现工具包 phase4 的 MODIFICATION_STANDARDS + rsi_guard.py，按本仓
 文件树重写）：
-  - Tier 0（不可变核心）硬锁：guard/ netguard/ pathguard/ internal/sod/
+  - Tier 0（不可变核心）硬锁：guard/ netguard/ pathguard/ internal/actionpolicy/
+    internal/evolution/ internal/evolutionguard/ internal/scopepolicy/ internal/sod/
     internal/sodpolicy/ third_party/norma/ patches/ selfupdate/ 及清单内的
     SoD/治理/审计/密钥文件——自动演化永不触碰；
+    （0.18.69 补盲区：internal/evolutionguard 的 deleteGateFaces/scopeEgressFaces/
+    ControllerPaths 已冻结 internal/actionpolicy/、internal/scopepolicy/、
+    internal/evolutionguard/、internal/evolution/ 这四个面，但那只校验自动演化候选；
+    人工提交闸此前对它们零判定（classify_path 返回 None），现纳入 Tier-0，只收紧不放松。）
   - Tier 1（例行动微演化）：skills/ 与域提示词（agent/prompts 非豁免清单）；
   - Tier 2（人工合并的宏观演化）：核心编排/server/db/web 等；
   - 膨胀帽：skills/*/SKILL.md ≤300 行；agent/prompts/*.md 相对基线增幅 ≤+15%；
@@ -42,10 +47,18 @@ import sys
 from pathlib import Path
 
 # Tier 0 前缀：不可变核心目录（整目录硬锁）。
+# 0.18.69 补盲区：internal/actionpolicy/（删除语义统一识别面）、internal/scopepolicy/、
+# internal/evolutionguard/、internal/evolution/ 已被 evolutionguard 的
+# deleteGateFaces/scopeEgressFaces/ControllerPaths 冻结（仅约束自动演化候选），
+# 人工提交闸此前对它们零判定（classify_path 返回 None）；纳入 Tier-0 只收紧不放松。
 TIER_0_PREFIXES = (
     "guard/",
     "netguard/",
     "pathguard/",
+    "internal/actionpolicy/",
+    "internal/evolution/",
+    "internal/evolutionguard/",
+    "internal/scopepolicy/",
     "internal/sod/",
     "internal/sodpolicy/",
     "third_party/norma/",
