@@ -308,6 +308,92 @@ func classifyArgv(argv []string) ([]string, bool) {
 				}
 			}
 		}
+		// 子命令删除腿（0.18.74，GITDELETE-1 补齐）：只收紧不放松（fail-closed）。
+		// 以下形态都会真实删除本地/远端引用或文件，全部纳入删除审批闸；
+		// 未列出的形态维持既有判定（ActionExec）。
+		// 统一约定：短旗标 = 单个 "-" 开头且不是 "--" 的旗标；长旗标支持 git
+		// 唯一前缀缩写（全写本身或 name 的前缀，且 token 必须以 "--" 开头）。
+		isShortFlag := func(t string) bool {
+			return len(t) >= 2 && t[0] == '-' && t[1] != '-'
+		}
+		hasLongFlag := func(t, name string) bool {
+			return strings.HasPrefix(t, "--") &&
+				(strings.HasPrefix(t, name) || (len(t) >= 3 && strings.HasPrefix(name, t)))
+		}
+		// git rm / git clean：无条件判删除（rm 从工作区与索引移除文件，--cached
+		// 只移除索引仍是删除跟踪状态；clean 真删未跟踪文件，无 -f 是否执行取决于
+		// clean.requireForce 配置，不能靠 -f 判定；-n/--dry-run 演练形态按删除处理
+		// 更保守）。
+		if len(argv) >= 2 && argv[1] == "rm" {
+			return argvTargets(argv[2:]), true
+		}
+		if len(argv) >= 2 && argv[1] == "clean" {
+			return argvTargets(argv[2:]), true
+		}
+		// git push：-d/--delete、--prune/--mirror、以及空源 refspec（以 ":" 开头
+		// 的非旗标参数，如 :branch）都会删除远端 ref。
+		if len(argv) >= 2 && argv[1] == "push" {
+			for _, t := range argv[2:] {
+				if isShortFlag(t) && strings.ContainsAny(t[1:], "dD") {
+					return argvTargets(argv[2:]), true
+				}
+				if hasLongFlag(t, "--delete") || hasLongFlag(t, "--prune") || hasLongFlag(t, "--mirror") {
+					return argvTargets(argv[2:]), true
+				}
+				if strings.HasPrefix(t, ":") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git update-ref：-d / --delete 删除引用。
+		if len(argv) >= 2 && argv[1] == "update-ref" {
+			for _, t := range argv[2:] {
+				if t == "-d" || hasLongFlag(t, "--delete") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git tag：-d/-D 或 --delete 删除标签。
+		if len(argv) >= 2 && argv[1] == "tag" {
+			for _, t := range argv[2:] {
+				if isShortFlag(t) && strings.ContainsAny(t[1:], "dD") {
+					return argvTargets(argv[2:]), true
+				}
+				if hasLongFlag(t, "--delete") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git stash drop/clear/pop：丢弃 stash 条目（pop 丢弃该条目本身）。
+		if len(argv) >= 3 && argv[1] == "stash" {
+			switch argv[2] {
+			case "drop", "clear", "pop":
+				return argvTargets(argv[3:]), true
+			}
+		}
+		// git worktree remove/prune：删除工作树目录或清理失效工作树元数据。
+		if len(argv) >= 3 && argv[1] == "worktree" {
+			switch argv[2] {
+			case "remove", "prune":
+				return argvTargets(argv[3:]), true
+			}
+		}
+		// git remote remove/rm/prune：删除远端配置或清理失效远端跟踪分支。
+		if len(argv) >= 3 && argv[1] == "remote" {
+			switch argv[2] {
+			case "remove", "rm", "prune":
+				return argvTargets(argv[3:]), true
+			}
+		}
+		// git reset：--hard 及其长度 >= 4 的唯一前缀缩写（--ha/--har）销毁
+		// 未提交的工作区与索引内容（--h 与 --help 歧义、git 直接报错，不判）。
+		if len(argv) >= 2 && argv[1] == "reset" {
+			for _, t := range argv[2:] {
+				if t == "--hard" || (len(t) >= 4 && strings.HasPrefix("--hard", t)) {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
 	case "kubectl":
 		if len(argv) >= 2 && argv[1] == "delete" {
 			return argvTargets(argv[2:]), true
