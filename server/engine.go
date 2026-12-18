@@ -4062,6 +4062,16 @@ func (e *Engine) refuseDoneIfNoOutput(t *Task, why string) bool {
 	if won, err := e.m.SetTaskStatusGuarded(t.ID, "paused"); err != nil {
 		log.Printf("[conclude-guard] task %s 转暂停失败: %v", t.ID, err)
 	} else if won {
+		// v0.18.76（PAUSE-GUARD-REAL-1）：status='paused' 只是状态列文案，不置 paused
+		// 布尔列与引擎暂停位的任务实际上仍在跑（UI 显 running、异常中心仍当运行中扫、
+		// goalless 分支会重入守卫重复播报）。补真暂停：先置引擎暂停位并取消在飞运行，
+		// 再把 paused 列落库；落库失败时 fail-closed 保留引擎暂停位，不回滚 status。
+		e.Pause(t.ID, agent.AbortPausedByOrchestrator)
+		if err := e.m.ApplyTaskPause(t.ID); err != nil {
+			log.Printf("[conclude-guard] task %s 真暂停落库失败（引擎暂停位已保留，fail-closed）: %v", t.ID, err)
+			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+				Summary: "【自动暂停】任务已暂停但 DB 暂停位未落库：引擎已暂停、不会继续执行；请人工确认后处理（可恢复任务或手工收尾）。"})
+		}
 		return true
 	}
 	return false
