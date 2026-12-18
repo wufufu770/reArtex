@@ -45,15 +45,15 @@ func (s *Server) seedMpTools() {
 	agent.InvalidateAssembly()
 }
 
-// toolMpTokenSave 保存/轮换 token（加密落库，transcript 只见指纹）。
+// toolMpTokenSave 保存/轮换 token（配置主密钥后加密落库，未配置时明文过渡列；transcript 只见指纹）。
 func (s *Server) toolMpTokenSave() actool.CoreTool {
 	return wrTool("mp_token_save",
-		"保存/轮换一条小程序凭据到 token 池（按任务+应用+角色标签作用域绑定，落库即加密）。凭据值不进会话消息——直接把值作为参数传给本工具，返回的是指纹（sha256 前 16 位）；后续用 mp_token_list 看清单、mp_token_get(reveal=true) 在构造 Burp 重放 replacement 的使用时刻取明文。",
+		"保存/轮换一条小程序凭据到 token 池（按任务+应用+角色标签作用域绑定；配置主密钥（ARTEX_MASTER_KEY_FILE）后新写入即加密落库，未配置主密钥时明文落 token_plain 过渡列）。凭据值不进会话消息——直接把值作为参数传给本工具，返回的是指纹（sha256 前 16 位）；后续用 mp_token_list 看清单、mp_token_get(reveal=true) 在构造 Burp 重放 replacement 的使用时刻取明文。",
 		objSchema(map[string]any{
 			"task_id": map[string]any{"type": "integer", "description": "任务 id（必填——池按任务作用域绑定）"},
 			"app_id":  strParam("小程序 AppID（必填，如 wx1a2b3c4d）"),
 			"label":   strParam("角色标签（必填，如 admin / userA / userB / anonymous）"),
-			"value":   strParam("凭据值（必填；落库即加密，审计面只有指纹）"),
+			"value":   strParam("凭据值（必填；审计面只有指纹；配置主密钥（ARTEX_MASTER_KEY_FILE）后落库加密，未配置主密钥时明文落 token_plain 过渡列）"),
 			"scope":   strParam("作用域：task（默认）| company"),
 		}, "task_id", "app_id", "label", "value"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -65,6 +65,11 @@ func (s *Server) toolMpTokenSave() actool.CoreTool {
 				Scope  string `json:"scope"`
 			}
 			_ = json.Unmarshal(in, &a)
+			// 凭据强制加密模式（0.14.6 E2）：与 REST 入口 ①（POST /api/miniprogram/tokens）
+			// 同口径——开启后未配置主密钥时拒绝明文凭据写入；命中时不落库、不写审计。
+			if requireMasterKeyBlocked(s) {
+				return actool.Errorf("已开启凭据强制加密模式（require_master_key）：未配置主密钥（ARTEX_MASTER_KEY_FILE），请先配置主密钥再保存 token"), nil
+			}
 			fp, encrypted, err := s.m.pg.UpsertMiniprogramToken(a.TaskID, a.AppID, a.Label, a.Value, a.Scope)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil

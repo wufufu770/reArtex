@@ -2108,6 +2108,15 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
+	// 凭据强制加密模式（0.14.6 E2）：开启后未配置主密钥时拒绝写入。
+	// ⚠️ 这里必须【无条件】判闸：上面的回填让 cfg.APIKey 恒非空，到达
+	// saveLLMConfig→SaveProfile 时 p.APIKey 必非空——未配主密钥时 SaveProfile
+	// 会把明文 key 重写回 api_key 列。若像入口 ③ 那样只在请求体带新 key 时判闸，
+	// 「只改模型、不重输 key」的请求会漏过并把既有 key 明文重写。
+	if requireMasterKeyBlocked(s) {
+		writeErr(w, 409, "已开启凭据强制加密模式（require_master_key）：未配置主密钥（ARTEX_MASTER_KEY_FILE），请先配置主密钥再写入 api_key")
+		return
+	}
 	// Validate provider construction before persisting it as the active profile.
 	if _, err := cfg.NewProvider(); err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
