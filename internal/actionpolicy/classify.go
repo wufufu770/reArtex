@@ -394,6 +394,62 @@ func classifyArgv(argv []string) ([]string, bool) {
 				}
 			}
 		}
+		// 子命令删除腿（0.18.75，GITDELETE-2 补齐）：只收紧不放松（fail-closed）。
+		// 以下形态同样会真实删除引用/notes/子模块内容，全部纳入删除审批闸；
+		// 未列出的形态维持既有判定（ActionExec）。
+		// git update-ref --stdin：stdin 中可能出现 "delete <ref>" 行，argv 无法判定
+		// 是否删除，按删除处理是唯一不漏判的保守选择（--stdin 及其唯一前缀缩写命中）。
+		if len(argv) >= 2 && argv[1] == "update-ref" {
+			for _, t := range argv[2:] {
+				if hasLongFlag(t, "--stdin") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git symbolic-ref -d/--delete：删除符号引用。
+		if len(argv) >= 2 && argv[1] == "symbolic-ref" {
+			for _, t := range argv[2:] {
+				if t == "-d" || hasLongFlag(t, "--delete") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git replace -d/-D/--delete：删除 replace 引用。
+		if len(argv) >= 2 && argv[1] == "replace" {
+			for _, t := range argv[2:] {
+				if isShortFlag(t) && strings.ContainsAny(t[1:], "dD") {
+					return argvTargets(argv[2:]), true
+				}
+				if hasLongFlag(t, "--delete") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git notes remove/prune：删除 notes。
+		if len(argv) >= 3 && argv[1] == "notes" {
+			switch argv[2] {
+			case "remove", "prune":
+				return argvTargets(argv[3:]), true
+			}
+		}
+		// git submodule deinit：移除子模块工作区内容。
+		if len(argv) >= 3 && argv[1] == "submodule" {
+			if argv[2] == "deinit" {
+				return argvTargets(argv[3:]), true
+			}
+		}
+		// git remote set-head -d/-D/--delete：删除远端 HEAD 引用（既有 remote
+		// remove/rm/prune 腿在上方逐字保持，本腿只新增 set-head 的删除形态）。
+		if len(argv) >= 3 && argv[1] == "remote" && argv[2] == "set-head" {
+			for _, t := range argv[2:] {
+				if isShortFlag(t) && strings.ContainsAny(t[1:], "dD") {
+					return argvTargets(argv[2:]), true
+				}
+				if hasLongFlag(t, "--delete") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
 	case "kubectl":
 		if len(argv) >= 2 && argv[1] == "delete" {
 			return argvTargets(argv[2:]), true
