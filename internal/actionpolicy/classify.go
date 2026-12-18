@@ -285,11 +285,25 @@ func classifyArgv(argv []string) ([]string, bool) {
 		}
 		return nil, false
 	case "git":
-		// git branch -D/-d <name...>
+		// git branch 的删除形态只有三种：-d <name>、-D <name>、--delete <name>
+		// （短旗标可与其它短旗组合成 bundle，如 -vd、-dD）。
+		// 短旗标腿（行为与收窄前逐字一致）：单个 "-" 开头且不是 "--" 的旗标
+		// （len(t) >= 2 && t[0] == '-' && t[1] != '-'），t[1:] 含 d 或 D 即判删除。
+		// 长旗标腿（收窄）：git 长旗标支持唯一前缀缩写，而 git branch 中唯一以
+		// "--d" 开头的长旗标就是 "--delete"，故 "--delete" 本身、它的任意前缀
+		// 缩写（--d/--de/--del/--dele/--delet）以及一切以 "--delete" 开头的形态
+		// （--delete=… 这类 git 不接受但按删除处理更保守）判删除。
+		// 可证明不漏任何真实删除：git branch 的删除只有 -d/-D/--delete 三种形态，
+		// 短旗标腿原样覆盖前两种，长旗标腿覆盖第三种及其全部合法缩写；
+		// --merged / --no-merged / --edit-description / --sort=… 不属于任何删除
+		// 形态，它们本身不删除任何东西，收窄后落到「非删除」。
 		if len(argv) >= 3 && argv[1] == "branch" {
 			for i, t := range argv[2:] {
-				if strings.HasPrefix(t, "-") && strings.ContainsAny(t[1:], "dD") {
-					// -D / -d / 组合短旗标；旗标之后的非旗标参数是分支名。
+				shortDelete := len(t) >= 2 && t[0] == '-' && t[1] != '-' && strings.ContainsAny(t[1:], "dD")
+				longDelete := strings.HasPrefix(t, "--") &&
+					(strings.HasPrefix(t, "--delete") || (len(t) >= 3 && strings.HasPrefix("--delete", t)))
+				if shortDelete || longDelete {
+					// -D / -d / 组合短旗标 / --delete 及其缩写；旗标之后的非旗标参数是分支名。
 					return argvTargets(argv[3+i:]), true
 				}
 			}
