@@ -210,6 +210,14 @@ jobs:
   # 与卡面差异（如实说明）：CI 命令未带 --require-evo-id——本仓全部提交均为人工
   # 主导的常规提交（无一处带 EVO 编号），在 CI 强制校验会让每次推送都失败；evo-id
   # 校验保留给自主改进流水线显式启用（guard 的 --require-evo-id 随时可用）。
+  #
+  # 0.18.73 追加（Tier-0 例外通道，默认不生效）：本 job 允许仓库管理员通过仓库变量
+  # RSI_ALLOW_TIER0 显式开启「区间例外通道」——仅当 vars.RSI_ALLOW_TIER0 非空时才向
+  # scripts/rsi_guard.py 传 --allow-tier0 "$RSI_ALLOW_TIER0"；变量未设置时命令与旧版
+  # 逐字相同，硬锁默认行为不变。该变量只由仓库管理员在 GitHub 仓库设置中维护，
+  # 不在代码里写默认值、不静默放宽：--base 模式下 guard 仍要求例外理由逐字出现在
+  # base..HEAD 区间提交信息中，未留痕照样判违规 exit 1；理由为何仍需按 A-16 走
+  # 例外登记 + PR 复核流程不变。
   rsi-guard:
     runs-on: ubuntu-latest
     steps:
@@ -218,6 +226,9 @@ jobs:
           # diff 基线要取到 event.before，浅克隆取不到。
           fetch-depth: 0
       - name: Tier-0 硬锁（强制）
+        env:
+          # 默认不生效：仓库变量未设置时 vars.RSI_ALLOW_TIER0 为空串，走 else 分支与旧版逐字相同。
+          RSI_ALLOW_TIER0: ${{ vars.RSI_ALLOW_TIER0 }}
         # 触发面：push / pull_request / workflow_call 三条都要跑（不再用 if 把 PR 与
         # 发版路径整道门跳过）。基线选择全部下放到 run 里按事件类型判定。
         # --tier 2 = 允许层级上限 2：只有 Tier-0 清单触碰违规（0.15.93 修正）。
@@ -255,7 +266,12 @@ jobs:
             exit 0
           fi
           echo "Tier-0 区间硬锁基线：$BASE（事件 ${{ github.event_name }}）"
+          if [ -n "${RSI_ALLOW_TIER0:-}" ]; then
+            echo "⚠️ 已设置仓库变量 RSI_ALLOW_TIER0，本次区间以例外通道放行 Tier-0 触碰；理由仍须逐字出现在区间提交信息中，否则 guard 仍判违规" >&2
+            python3 scripts/rsi_guard.py --base "$BASE" --enforce --tier 2 --allow-tier0 "$RSI_ALLOW_TIER0"
+          else
           python3 scripts/rsi_guard.py --base "$BASE" --enforce --tier 2
+          fi
 
   # e2e 冒烟（0.14.9 H1）：内嵌前端（embedui）起真服务——45 条路由 HTTP 200 +
   # 尾斜杠 200 serve + legacy 308 链 + 登录页平台标识。需要前端产物（frontend
