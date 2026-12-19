@@ -13,6 +13,7 @@ package db
 // 是本仓设计能力）；锁是会话粒度 opt-in。
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
 	"fmt"
@@ -20,6 +21,13 @@ import (
 	"sync"
 	"time"
 )
+
+// EscalationProposalTTL 是待审升级提议的默认有效期：24 小时（G5-A）。
+// 取舍：删除审批默认 15 分钟，但对「等人工批准建任务」的升级提议太短——
+// 人工可能隔夜处理；而提议重提成本很低、一天前的上下文已陈旧，24 小时是
+// 「给人工足够窗口」与「不让陈旧提议长期淹没审批队列」的折中。
+// 过期只触发超时通知，不禁止裁决（提议仍为 pending，人工仍可批准/驳回）。
+const EscalationProposalTTL = 24 * time.Hour
 
 //go:embed schema_selfloop.sql
 var selfLoopSchemaSQL string
@@ -87,6 +95,19 @@ type TaskEscalationProposal struct {
 	CreatedAt  time.Time      `json:"created_at"`
 	DecidedAt  sql.NullTime   `json:"decided_at,omitempty"`
 	TaskID     sql.NullString `json:"task_id,omitempty"` // 批准后落成的任务号
+	// G5-A（0.18.78）：有效期与超时通知标记。用指针（而非 sql.NullTime）避免
+	// JSON 序列化成 {Time,Valid} 污染 API；NULL ⇒ nil（存量行不参与过期）。
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	ExpiredNotifiedAt *time.Time `json:"expired_notified_at,omitempty"`
+}
+
+// nullTimePtr 把 sql.NullTime 折成 *time.Time（NULL ⇒ nil）。
+func nullTimePtr(nt sql.NullTime) *time.Time {
+	if !nt.Valid {
+		return nil
+	}
+	t := nt.Time
+	return &t
 }
 
 // CreateTaskEscalationProposal 写一张待审提议（payload = 原始 spawn 参数 JSON）。
@@ -103,9 +124,9 @@ func (d *DB) CreateTaskEscalationProposal(sessionID int64, agentKey, taskRef, ti
 	}
 	var id int64
 	err := d.QueryRow(`
-INSERT INTO task_escalation_proposals (session_id, agent_key, task_ref, title, goal, rationale, payload, status, proposed_by)
-VALUES ($1, $2, NULLIF($3,''), $4, $5, $6, $7, 'pending', $8) RETURNING id`,
-		sessionID, agentKey, taskRef, title, goal, rationale, payload, proposedBy).Scan(&id)
+INSERT INTO task_escalation_proposals (session_id, agent_key, task_ref, title, goal, rationale, payload, status, proposed_by, expires_at)
+VALUES ($1, $2, NULLIF($3,''), $4, $5, $6, $7, 'pending', $8, now() + make_interval(secs => $9)) RETURNING id`,
+		sessionID, agentKey, taskRef, title, goal, rationale, payload, proposedBy, int64(EscalationProposalTTL.Seconds())).Scan(&id)
 	return id, err
 }
 
@@ -119,7 +140,7 @@ func (d *DB) ListTaskEscalationProposals(status string, limit int) ([]*TaskEscal
 	}
 	q := `SELECT id, COALESCE(session_id,0), COALESCE(agent_key,''), COALESCE(task_ref,''),
 		title, goal, COALESCE(rationale,''), payload, status, COALESCE(proposed_by,''),
-		created_at, decided_at, task_id
+		created_at, decided_at, task_id, expires_at, expired_notified_at
 	FROM task_escalation_proposals`
 	args := []any{limit}
 	if s := strings.TrimSpace(status); s != "" {
@@ -135,11 +156,15 @@ func (d *DB) ListTaskEscalationProposals(status string, limit int) ([]*TaskEscal
 	out := []*TaskEscalationProposal{}
 	for rows.Next() {
 		p := &TaskEscalationProposal{}
+		var expiresAt, expiredNotifiedAt sql.NullTime
 		if err := rows.Scan(&p.ID, &p.SessionID, &p.AgentKey, &p.TaskRef, &p.Title, &p.Goal,
 			&p.Rationale, &p.Payload, &p.Status, &p.ProposedBy,
-			&p.CreatedAt, &p.DecidedAt, &p.TaskID); err != nil {
+			&p.CreatedAt, &p.DecidedAt, &p.TaskID,
+			&expiresAt, &expiredNotifiedAt); err != nil {
 			return nil, err
 		}
+		p.ExpiresAt = nullTimePtr(expiresAt)
+		p.ExpiredNotifiedAt = nullTimePtr(expiredNotifiedAt)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -151,21 +176,82 @@ func (d *DB) GetTaskEscalationProposal(id int64) (*TaskEscalationProposal, error
 		return nil, err
 	}
 	p := &TaskEscalationProposal{}
+	var expiresAt, expiredNotifiedAt sql.NullTime
 	err := d.QueryRow(`
 SELECT id, COALESCE(session_id,0), COALESCE(agent_key,''), COALESCE(task_ref,''),
 	title, goal, COALESCE(rationale,''), payload, status, COALESCE(proposed_by,''),
-	created_at, decided_at, task_id
+	created_at, decided_at, task_id, expires_at, expired_notified_at
 FROM task_escalation_proposals WHERE id=$1`, id).
 		Scan(&p.ID, &p.SessionID, &p.AgentKey, &p.TaskRef, &p.Title, &p.Goal,
 			&p.Rationale, &p.Payload, &p.Status, &p.ProposedBy,
-			&p.CreatedAt, &p.DecidedAt, &p.TaskID)
+			&p.CreatedAt, &p.DecidedAt, &p.TaskID, &expiresAt, &expiredNotifiedAt)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 		return nil, err
 	}
+	p.ExpiresAt = nullTimePtr(expiresAt)
+	p.ExpiredNotifiedAt = nullTimePtr(expiredNotifiedAt)
 	return p, nil
+}
+
+// ClaimExpiredEscalationProposals 把「已过期且未通知过」的 pending 提议原子
+// 标记 expired_notified_at=now()，返回**本次标记成功**的行（G5-A，0.18.78）。
+//
+//   - 一条 UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED) ... RETURNING
+//     原子完成判定与标记：条件含 status='pending' AND expires_at IS NOT NULL
+//     AND expires_at <= $1 AND expired_notified_at IS NULL；非 pending / 无有效期
+//     （存量行）/ 已通知过的一律不碰 ⇒ 重复扫描幂等（第二轮返回空集，不重复通知）；
+//   - 只写 expired_notified_at，绝不改 status / decided_at / task_id——过期是
+//     「无人裁决超时」的通知，不是裁决（提议仍待审，人工仍可批准/驳回）；
+//   - limit 是单轮水位（<=0 表示不限批）：子查询按 expires_at 升序取前 limit 条
+//     并 FOR UPDATE SKIP LOCKED（不阻塞并发裁决事务，被锁住的行下一轮再扫）；
+//     外层再复判一次条件，保证子查询与更新之间状态变了也不会误标记。
+func (d *DB) ClaimExpiredEscalationProposals(ctx context.Context, now time.Time, limit int) ([]*TaskEscalationProposal, error) {
+	if err := d.EnsureSelfLoopSchema(); err != nil {
+		return nil, err
+	}
+	const updatePrefix = `UPDATE task_escalation_proposals SET expired_notified_at=now()
+	  WHERE id IN (SELECT id FROM task_escalation_proposals
+	                WHERE status='pending' AND expires_at IS NOT NULL AND expires_at <= $1 AND expired_notified_at IS NULL`
+	const updateSuffix = `)
+	    AND status='pending' AND expires_at IS NOT NULL AND expires_at <= $1 AND expired_notified_at IS NULL
+	  RETURNING id, COALESCE(session_id,0), COALESCE(agent_key,''), COALESCE(task_ref,''),
+		title, goal, COALESCE(rationale,''), payload, status, COALESCE(proposed_by,''),
+		created_at, decided_at, task_id, expires_at, expired_notified_at`
+	q := updatePrefix
+	args := []any{now}
+	if limit > 0 {
+		q += ` ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED`
+		args = append(args, limit)
+	} else {
+		q += ` ORDER BY expires_at FOR UPDATE SKIP LOCKED`
+	}
+	q += updateSuffix
+	rows, err := d.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("标记过期升级提议: %w", err)
+	}
+	defer rows.Close()
+	out := []*TaskEscalationProposal{}
+	for rows.Next() {
+		p := &TaskEscalationProposal{}
+		var expiresAt, expiredNotifiedAt sql.NullTime
+		if err := rows.Scan(&p.ID, &p.SessionID, &p.AgentKey, &p.TaskRef, &p.Title, &p.Goal,
+			&p.Rationale, &p.Payload, &p.Status, &p.ProposedBy,
+			&p.CreatedAt, &p.DecidedAt, &p.TaskID,
+			&expiresAt, &expiredNotifiedAt); err != nil {
+			return nil, fmt.Errorf("扫描过期升级提议行: %w", err)
+		}
+		p.ExpiresAt = nullTimePtr(expiresAt)
+		p.ExpiredNotifiedAt = nullTimePtr(expiredNotifiedAt)
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读过期升级提议结果: %w", err)
+	}
+	return out, nil
 }
 
 // DecideTaskEscalationProposal 人工裁决一张提议（CAS：pending → decided 状态；

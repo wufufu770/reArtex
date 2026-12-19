@@ -1,3 +1,20 @@
+## 0.18.78 — feat(escalation)：待审升级提议加有效期 + 过期扫描 + 超时通知（G5-A）
+
+**现状**：`single_loop='on'` 会话里 agent 只能调 `propose_task_escalation` 写一张 pending 升级提议，人工批准后端才用 payload 确定性建任务（`db/schema_selfloop.sql:1-8`）。pending 提议此前没有有效期、也没有超时通知：人工不操作就永远停在 pending，陈旧提议淹没人工审批队列（真提议被埋），发起方 agent 也收不到「升级无人处理」的回执。
+
+**落地**（业务文件 4 个：`db/schema_selfloop.sql`、`db/escalation.go`、`server/escalation_sweeper.go`、`server/server.go`；新增测试 1 个：`server/escalation_expiry_test.go`）：
+- `db/schema_selfloop.sql` 仅在文件末尾追加 `expires_at` / `expired_notified_at` 两列（`ADD COLUMN IF NOT EXISTS`，均可空）与 partial 索引 `idx_escalation_pending_expiry`；`expires_at IS NULL` 的存量行不参与过期（保守取舍：不追溯，避免首轮扫描对存量陈旧提议集中爆发通知）；不改既有 CREATE TABLE 块、不改 `status` CHECK。
+- `db/escalation.go`：新增 `EscalationProposalTTL = 24 * time.Hour`；`TaskEscalationProposal` 增 `ExpiresAt` / `ExpiredNotifiedAt` 两个 `*time.Time` 字段（JSON `omitempty`，NULL ⇒ nil）；`CreateTaskEscalationProposal` 签名与 8 个位置参数不变，INSERT 显式列加 `expires_at` 用 `now() + make_interval(secs => $9)` 注入 TTL；List/Get 同步读两列；新增原子入口 `ClaimExpiredEscalationProposals(ctx, now, limit)`（一条 UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED) ... RETURNING，只写 `expired_notified_at`，绝不改 `status`/`decided_at`/`task_id`）；`DecideTaskEscalationProposal` 一字未改。
+- `server/escalation_sweeper.go`（新建，照 `delete_approval_sweeper.go` 形态）：扫描周期 60 秒、单轮水位 200；`RunEscalationExpirySweeper` 带 nil 守卫 + ticker + ctx 退出；`sweepExpiredEscalationProposals` 只对本次标记成功的行通知，DB 出错只记日志等下一轮；`announceEscalationExpired` 落审计链 `task_escalation.expired`（payload 带 proposal_id / task_ref / expires_at / trigger）并播报任务会话镜像，措辞与「被拒绝」区分且写明「提议仍待审」；任务不在册只留审计。
+- `server/server.go`：仅在删除审批扫描启动块之后追加一个同款 `if !testing.Testing() { go s.RunEscalationExpirySweeper(s.ctx) }`（go test 下不启动，与删除扫描同理由）；仅此一个 hunk。
+- 未改 `server/escalation_api.go`、`DecideTaskEscalationProposal`、`status` CHECK、任何既有测试文件、`web/`；未做过期禁止批准/过期自动驳回/存量回填。
+
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l` 四个 Go 文件无输出；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./db -run 'Escalation|SelfLoop' -count=1 -timeout 10m` exit 0（`ok github.com/Autumn-27/artex/db 5.466s [no tests to run]`）；`go test ./server/ -run 'Escalation|SelfLoop|SubagentGate|ContextSnapshot|DeleteApprovalSweeper' -count=1 -timeout 20m -v` 全通过（`ok github.com/Autumn-27/artex/server 60.156s`，新增 5 个用例 + 既有 9 个用例全部 PASS）；`go test ./agent -run 'Phase4' -count=1 -timeout 30m` exit 0（`[no tests to run]`，既有测试名为 `TestPhaseFourDelegatedRecordChain`，属卡面给定过滤词不匹配）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。
+
+**对齐检查**：版本链四件套一致：`VERSION` 0.18.78 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.78` / 本文件顶部定点插入（未覆盖写）；业务文件 4 个（`db/schema_selfloop.sql`、`db/escalation.go`、`server/escalation_sweeper.go`、`server/server.go`）+ 新增测试 1 个（`server/escalation_expiry_test.go`），均为 Tier-2，未用 `--allow-tier0`；既有测试文件零改动；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
+
+**差异登记**：无功能偏差。取舍：TTL 取 24 小时（`db/escalation.go` `EscalationProposalTTL` 注释）；扫描周期 60 秒、单轮水位 200（`server/escalation_sweeper.go` 常量注释）；`expires_at IS NULL` 存量行不追溯（`db/schema_selfloop.sql` 末尾注释）；过期不禁止批准/不改 status（`db/escalation.go` `ClaimExpiredEscalationProposals` 注释 + `db/schema_selfloop.sql` 注释）。为在显式列清单/SELECT/Scan 中同步新增两列，对既有行做了必要修改（逻辑零删除）；`db/escalation.go` 新增 `context` import。`agent` 包定向过滤词 `Phase4` 未命中既有 `TestPhaseFourDelegatedRecordChain`（未改测试）。
+
 ## 0.18.77 — test(docs)：README 版本校验补齐 ARTEX_TAG 安装示例锚（README-TAG-CHECK-1）
 
 **现状**：`scripts/verify-readme-version.sh` 只校验 README 的「当前版本：`vX.Y.Z`」锚（`:46`）与 `.env.example` 的 `ARTEX_TAG=`（`:59-74`，仅无参仓库实跑），不校验 README 正文自己的 `ARTEX_TAG=` 安装示例行（`README.md:437`）。0.18.70 换版时 `:9`/`:66`/`.env.example` 都换成了新版本、唯独 `:437` 留在旧版本，脚本仍 exit 0 漏检——新用户照抄 README 安装示例会装到旧镜像。

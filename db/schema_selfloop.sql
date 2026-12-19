@@ -27,3 +27,15 @@ CREATE TABLE IF NOT EXISTS task_escalation_proposals (
 );
 
 CREATE INDEX IF NOT EXISTS idx_escalation_status ON task_escalation_proposals (status, created_at DESC);
+
+-- G5-A（0.18.78）：待审提议有效期 + 超时通知标记。两列均可空：
+--   - expires_at IS NULL = 本卡之前的存量行，不参与过期（保守取舍：不追溯，
+--     避免首轮扫描对存量陈旧提议集中爆发通知）；
+--   - expired_notified_at 是扫描器「已就超时发出通知」的幂等标记（NULL = 未通知）；
+--   - 过期不改 status / decided_at / task_id：过期只是「无人裁决超时」的通知，
+--     提议仍是 pending，人工仍可批准或驳回（不改变任何裁决语义）。
+ALTER TABLE task_escalation_proposals ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE task_escalation_proposals ADD COLUMN IF NOT EXISTS expired_notified_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_escalation_pending_expiry
+	ON task_escalation_proposals (expires_at)
+	WHERE status = 'pending' AND expires_at IS NOT NULL AND expired_notified_at IS NULL;

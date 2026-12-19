@@ -257,6 +257,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if !testing.Testing() {
 		go s.RunDeleteApprovalSweeper(s.ctx)
 	}
+	// G5-A（0.18.78）：升级提议有效期届满扫描（只超时通知，不改裁决语义）；
+	// go test 下不启动——理由同删除审批过期扫描：测试自己造过期提议并断言其
+	// 通知状态，后台扫描会提前标记、与断言互相踩。
+	if !testing.Testing() {
+		go s.RunEscalationExpirySweeper(s.ctx)
+	}
 	// E-05：自动验证队列执行器（带租约的轮询；D-06 事件驱动落地后可改 Notify 唤醒）。
 	// go test 下不启动：一次测试进程里多个 New() 各拉一个 worker，对着共享测试库
 	// 轮询/开会话（测试库里 retester 种子是启用态），与测试断言互相踩。执行器逻辑
