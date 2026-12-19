@@ -14,6 +14,13 @@
 # 必填、不给 latest 默认值，新部署照抄 .env.example —— 它漂了就是「新人装到旧镜像」）。
 # 只在【不带参数】的仓库实跑里生效；带显式路径的探针腿（CI 用临时 README/VERSION）
 # 不碰 .env.example，保持原有语义。
+#
+# 0.18.77 追加：README 自身的 ARTEX_TAG= 安装示例行也必须存在且与 VERSION 一致。
+# 来由：0.18.70 那次换版只改了当前版本锚、当前能力说明与 .env.example，README 的
+# ARTEX_TAG= 示例行（现 :437）留在旧版本，本脚本仍 exit 0 漏检。
+# 同样只在【不带参数】的仓库实跑里生效（与 .env.example 腿同一判定 [ "$#" -eq 0 ]）；
+# 带显式路径的探针腿（CI 用临时 README/VERSION）不碰 README 的 ARTEX_TAG 示例，
+# 保持原有语义，不改变探针腿的失败原因。
 set -eu
 
 readme="${1:-README.md}"
@@ -69,6 +76,20 @@ if [ -n "$env_example" ]; then
 	fi
 	if [ "$tag" != "$want" ]; then
 		echo "$env_example 的 ARTEX_TAG=$tag 与 VERSION=$want 不一致——新用户照抄会装到旧镜像" >&2
+		exit 1
+	fi
+fi
+
+# README 自身的 ARTEX_TAG= 安装示例校验（仅无参仓库实跑，见文件头说明）。
+if [ "$#" -eq 0 ]; then
+	readme_tag="$(grep -E '^ARTEX_TAG=' "$readme" | head -1 | sed 's/^ARTEX_TAG=//' | tr -d ' \t\r\n' || true)"
+	readme_tag="${readme_tag#v}"
+	if [ -z "$readme_tag" ]; then
+		echo "README 里没有非空的 ARTEX_TAG= 安装示例——文档结构漂移，人工核对" >&2
+		exit 1
+	fi
+	if [ "$readme_tag" != "$want" ]; then
+		echo "README 的 ARTEX_TAG=$readme_tag 与 VERSION=$want 不一致——新用户照抄会装到旧镜像" >&2
 		exit 1
 	fi
 fi

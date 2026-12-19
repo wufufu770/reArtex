@@ -1,3 +1,15 @@
+## 0.18.77 — test(docs)：README 版本校验补齐 ARTEX_TAG 安装示例锚（README-TAG-CHECK-1）
+
+**现状**：`scripts/verify-readme-version.sh` 只校验 README 的「当前版本：`vX.Y.Z`」锚（`:46`）与 `.env.example` 的 `ARTEX_TAG=`（`:59-74`，仅无参仓库实跑），不校验 README 正文自己的 `ARTEX_TAG=` 安装示例行（`README.md:437`）。0.18.70 换版时 `:9`/`:66`/`.env.example` 都换成了新版本、唯独 `:437` 留在旧版本，脚本仍 exit 0 漏检——新用户照抄 README 安装示例会装到旧镜像。
+
+**落地**（业务文件 1 个：`scripts/verify-readme-version.sh`）：仅在文件头注释区追加一段来由说明（0.18.77 追加、起因 0.18.70 `:437` 漏替换、为何只在无参仓库实跑生效），并在 `.env.example` 校验腿之后新增一条「README 的 `^ARTEX_TAG=` 必须存在且等于 VERSION」的校验：判定条件与 `.env.example` 腿同为 `[ "$#" -eq 0 ]`（仅无参仓库实跑，带显式路径的 CI 三条探针腿语义不变）；提取口径同 `.env.example` 腿（`grep -E '^ARTEX_TAG=' "$readme" | head -1 | sed 's/^ARTEX_TAG=//' | tr -d ' \t\r\n'`，再 `readme_tag="${readme_tag#v}"`）；锚丢失与不等于 `want` 均 exit 1，报错文案明确指向「README 的 ARTEX_TAG」；既有「当前版本」锚校验、`.env.example` 腿的提取与报错、退出码约定（0/1/2）逐字不变；全脚本保持 POSIX sh（无 bashism）。未改 `.github/workflows/ci.yml`、未改 `scripts/rsi_guard.py`、未删改脚本既有注释文字。
+
+**验证**（实跑）：`sh -n scripts/verify-readme-version.sh` exit 0；`sh scripts/verify-readme-version.sh`（仓库无参实跑）exit 0；临时目录无参实跑：README 的 `ARTEX_TAG=` 改旧版本 → exit 1 且报错指向 README 的 ARTEX_TAG；整行删除 → exit 1；README `当前版本` 锚改错 → exit 1；`.env.example` ARTEX_TAG 改错 → exit 1；逐字复刻 CI 三条带显式路径的探针腿（版本不一致/锚丢失/文件缺失）→ 三条均失败（放行分支不触发）；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。
+
+**对齐检查**：版本链四件套一致：`VERSION` 0.18.77 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留、未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.77` / 本文件顶部定点插入（新增行、0 删除，未覆盖写）；业务文件仅 `scripts/verify-readme-version.sh` 1 个（`rsi_guard.classify_path` 为 None，无 Tier-0、未用 `--allow-tier0`）；未改 `.github/workflows/ci.yml`；未推送、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未回显任何密钥/口令/DSN/token/密文。
+
+**差异登记**：无功能偏差；新腿只在无参仓库实跑生效，带显式路径的探针腿不校验 README ARTEX_TAG（与 `.env.example` 腿同规，避免改变探针腿失败原因）；残余缺口：仅校验 README 中第一条 `^ARTEX_TAG=` 行（与 `.env.example` 口径一致），README 若出现多行 `^ARTEX_TAG=` 只认第一条。
+
 ## 0.18.76 — fix(engine)：零产出守卫「转 paused 等人工确认」补真暂停（PAUSE-GUARD-REAL-1）
 
 **现状**：`server/engine.go` 的 `refuseDoneIfNoOutput`（v0.11.1 门5「防假完成」零产出守卫）在拦截零产出收尾时只调用 `e.m.SetTaskStatusGuarded(t.ID, "paused")`，只写 `tasks.status` 列，既不置 `tasks.paused` 布尔列，也不置引擎 `e.paused` 暂停位。后果：①`resolvedTaskStatus` 因 `status='paused'` 非终态且 `lifecycle.Paused`/`engine.IsPaused` 均为 false 把任务显示成 running；②异常中心 `runningTasks()` 仍把它当运行中任务扫描，可能自动恢复/收尾结算；③planner 循环 `IsPaused` 与 `isTerminalStatus` 均不拦，goalless 分支会再次进入守卫，`SetTerminalStatusGuarded` 再次 `won=true`，反复重播【自动暂停】活动流。既有 `server/goalless_no_output_guard_test.go` 钉住数据库原始 `status` 列必须为 `'paused'`，故必须保留 `status='paused'` 再补真暂停。
