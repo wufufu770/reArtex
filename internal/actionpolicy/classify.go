@@ -505,9 +505,24 @@ func classifyArgv(argv []string) ([]string, bool) {
 		// 仅当存在 --staged 或含大写 S 的短旗标 bundle，且不存在 --worktree 或含
 		// 大写 W 的短旗标 bundle、也不存在 --source/-s（小写 s 是 --source 不是
 		// --staged）时才放行；任何拿不准的形态一律判删除（fail-closed）。
+		// GITDISCARD-2（0.18.81）：旗标扫描必须在第一个 "--" 处停止——git 语义是
+		// "--" 之后的全部 token 都是 pathspec，不是旗标。误把 "--" 之后的 token
+		// 当旗标，会让「恢复名为 -S/--staged 的工作区文件」（git restore -- -S /
+		// git restore -- --staged）被误判成纯索引形态而绕过删除闸（真实行为是用
+		// 索引覆盖工作区同名文件，未提交改动不可恢复丢失）。也不能「出现 -- 就
+		// 无条件判删除」：git restore --staged -- x 仍是纯索引形态（只取消暂存，
+		// 不丢工作区内容），必须继续放行，故截断旗标扫描区间而非整体判删除。
+		// 目标提取沿用 argvTargets(argv[2:])（含 "--" 之后的 pathspec，保持不变）。
 		if len(argv) >= 2 && argv[1] == "restore" {
 			staged, worktree, source := false, false, false
-			for _, t := range argv[2:] {
+			flagArgs := argv[2:]
+			for idx, t := range argv[2:] {
+				if t == "--" {
+					flagArgs = argv[2 : 2+idx]
+					break
+				}
+			}
+			for _, t := range flagArgs {
 				if isShortFlag(t) {
 					if strings.ContainsRune(t[1:], 'S') {
 						staged = true

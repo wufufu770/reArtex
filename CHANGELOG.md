@@ -1,3 +1,19 @@
+## 0.18.81 — fix(actionpolicy)：restore 腿旗标扫描改为在第一个 `--` 处停止（GITDISCARD-2）
+
+**现状**：0.18.80（GITDISCARD-1）新增的 `restore` 腿从 `argv[2:]` 起整段扫描 `--staged`/`-S`、`--worktree`/`-W`、`--source`/`-s`。但 git 的语义是 **`--` 之后的全部 token 都是 pathspec，不是旗标**：`git restore -- -S`（恢复名为 `-S` 的文件）被误当 `--staged` 判成纯索引形态而放行，真实行为是用索引覆盖工作区里的 `-S`，未提交改动不可恢复丢失；`git restore -- --staged` 同理 `hasLongFlag` 命中 `--staged` 被放行。属 Tier-0 删除闸上的真实 fail-open。
+
+**落地**（业务文件 1 个：`internal/actionpolicy/classify.go`，只改 `restore` 腿一个 hunk；新增测试 1 个：`internal/actionpolicy/classify_gitdiscard2_test.go`）：
+- `restore` 腿在旗标循环之前先求截断区间：`flagArgs := argv[2:]`，遇到第一个恰为 `--` 的 token 就截断到它之前并 `break`；旗标循环改为遍历 `flagArgs`。`--` 之后一律当 pathspec，不参与 `staged`/`worktree`/`source` 判定。
+- 不把「出现 `--`」当作无条件删除：`git restore --staged -- x` 截断后仍满足 `staged && !worktree && !source`，是纯索引形态（只取消暂存、不丢工作区内容），必须继续放行。
+- 目标提取仍用 `argvTargets(argv[2:])`（含 `--` 之后的 pathspec），保持不变。
+- `checkout` / `switch` / `gc` / `prune` / `reflog` / `filter-*` / 独立二进制 `git-filter-repo` 等其余腿、`argvTargets`、`isShortFlag`/`hasLongFlag`、`gitDeleteLegSubcommands` 表与 GITFLAG-1 重基块一字未改；未改任何既有测试文件/断言。
+
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，零真实 LLM 请求，未连现役库）：`gofmt -l internal/actionpolicy/classify.go internal/actionpolicy/classify_gitdiscard2_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./internal/actionpolicy -count=1 -timeout 10m -v` exit 0（`ok github.com/Autumn-27/artex/internal/actionpolicy 0.025s`，全量既有用例 + 新增 2 个用例全 PASS）；`go test ./agent -count=1 -timeout 30m` exit 0（`ok github.com/Autumn-27/artex/agent 430.709s`，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，未连现役库）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2 --allow-tier0 <A-16 理由>` 通过（提交后 `--base HEAD~1` 同样 exit 0）。
+
+**对齐检查**：版本链四件套一致：`VERSION` 0.18.81 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.81` / 本文件顶部定点插入（未覆盖写）；业务文件 1 个（`internal/actionpolicy/classify.go`，仅 `restore` 腿一个 hunk）+ 新增测试 1 个（`internal/actionpolicy/classify_gitdiscard2_test.go`），均属 Tier-0（`internal/actionpolicy/` 整目录在 `scripts/rsi_guard.py` 的 `TIER_0_PREFIXES`）⇒ 走 A-16 例外流程，理由串逐字写入提交信息与 `docs/SECURITY-HARDENING.md` 表尾新增行（append-only，历史行零改写，`:404` 列表行未动，`docs/` 用 `git add -f`）；其余腿与任何既有测试文件/断言零改动；未改 `agent/`、`server/`、`db/`、`guard/`、`config/`、`web/`；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
+
+**差异登记**：`--` 之后是 pathspec 而非旗标的语义与选型（截断扫描而非「出现 `--` 即判删除」，因 `git restore --staged -- x` 必须仍放行）落在 `internal/actionpolicy/classify.go` `restore` 腿注释（GITDISCARD-2 注释块 `:508-515`、截断扫描区间 `:518-525`）。`restore -- -S` / `restore -- --staged` / `restore -- --worktree` / `restore -- x` / `restore -- .` / `git -C /repo restore -- -S` 判删除，`restore --staged -- x` / `restore -S -- x` / `restore --staged x` / `restore -S x` / `restore --staged .` 保持 execute，其余既有腿用例逐条钉住零漂移（`classify_gitdiscard2_test.go`）。已知的残余缺口（`bfg` / `git lfs prune` / 无 `--` 的 `git checkout <path>` / 命令替换 / git alias）不在本卡范围，沿用 0.18.80 注释登记。
+
 ## 0.18.80 — fix(actionpolicy)：删除闸补齐 git 丢弃/改写类形态识别（GITDISCARD-1）
 
 **现状**：`internal/actionpolicy/classify.go` 是删除闸的唯一有效识别面（`agent/toolpolicy.go` Stage-1 无条件过闸、效果名册落 `EffectExecute` ⇒ 必走 `classifyShell`；`internal/sod/fastpath.go` 快路径白名单无 `git`；`server/tier_guard.go` 复用同一 `ClassifyAction`）。0.18.79（GITFLAG-1）补齐了全局参数前置形态重基，但 `case "git"` 仍缺少会不可恢复丢弃工作区改动或立即清理/改写历史的形态：`git restore` 默认覆盖工作区、`git checkout --/-f/.`、`git switch -f/--discard-changes`、`git gc --prune`、`git prune`、`git reflog expire/delete`、`git filter-branch`/`git filter-repo` 与独立二进制 `git-filter-repo` 全部判 `ActionExec` 直执行。
