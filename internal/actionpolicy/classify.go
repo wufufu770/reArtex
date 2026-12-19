@@ -245,6 +245,14 @@ func classifyShell(text string) (ActionClass, []string) {
 	return ActionExec, nil
 }
 
+// gitDeleteLegSubcommands 是本文件 case "git" 里**已有删除腿**的全部子命令名。
+// 新增删除腿时必须同步补进来，否则全局参数前置形态会漏掉新腿。
+var gitDeleteLegSubcommands = map[string]bool{
+	"branch": true, "rm": true, "clean": true, "push": true, "update-ref": true,
+	"tag": true, "stash": true, "worktree": true, "remote": true, "reset": true,
+	"symbolic-ref": true, "replace": true, "notes": true, "submodule": true,
+}
+
 // classifyArgv 判定单段 argv 是否删除语义，并尽力提取目标。
 // Phase-0 旁路收口（AUTO-39，0.17.44）：先剥 env 赋值前缀与已知包装/提权
 // 命令（FOO=1 rm x / sudo rm x / env FOO=1 /bin/rm x / nohup rm x…），头
@@ -285,6 +293,33 @@ func classifyArgv(argv []string) ([]string, bool) {
 		}
 		return nil, false
 	case "git":
+		// GITFLAG-1（0.18.79）：全局参数前置形态（git -C <path> / git -c k=v /
+		// git --git-dir=… / git --work-tree=… / git --namespace=…）。既有腿一律只认
+		// argv[1] 为子命令，这一形态下 argv[1] 是旗标，所有删除腿一起失效（删除直执行
+		// bypass）。修法：在全部 token 上找「已有删除腿的子命令名」，找到就把 argv 从
+		// 该位置重基成 [git, <子命令>, <其余…>] 再递归判定——既有腿逐字复用，且**不需要
+		// 解析哪些全局参数吃值**（不解析就不会因参数边界误判而再次漏判）。
+		// 误判面：某个全局参数的值恰好等于子命令名 ⇒ 多等一次审批（fail-closed 方向，
+		// 与本文件 :249-252 既有口径一致）；未命中则照常落到下面既有腿（等价，不早退）。
+		// 实现性质（classify_gitglobal_test.go 钉住）：
+		//  1. 不会无限递归：重基后 rebased[1] 必为 gitDeleteLegSubcommands 里的非旗标名，
+		//     再次进入 case "git" 时 argv[1] 不以 "-" 开头 ⇒ 不会再进这个前置块；
+		//  2. 不早退：扫描未命中时不 return nil, false，继续落到下面既有腿；
+		//  3. 扫描起点 i := 2（argv[1] 已知是旗标）；
+		//  4. 精确性：条件腿（push/tag/update-ref/reset/branch/stash/worktree/remote/
+		//     symbolic-ref/replace/notes/submodule）按重基后的参数正常求值；只有无条件腿
+		//     （rm / clean）会在「参数值恰好等于子命令名」时产生误判（已知且接受，fail-closed）。
+		if len(argv) >= 3 && strings.HasPrefix(argv[1], "-") && argv[1] != "-" {
+			for i := 2; i < len(argv); i++ {
+				if !gitDeleteLegSubcommands[argv[i]] {
+					continue
+				}
+				rebased := append([]string{"git"}, argv[i:]...)
+				if ts, ok := classifyArgv(rebased); ok {
+					return ts, true
+				}
+			}
+		}
 		// git branch 的删除形态只有三种：-d <name>、-D <name>、--delete <name>
 		// （短旗标可与其它短旗组合成 bundle，如 -vd、-dD）。
 		// 短旗标腿（行为与收窄前逐字一致）：单个 "-" 开头且不是 "--" 的旗标
