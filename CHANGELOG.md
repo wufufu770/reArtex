@@ -1,3 +1,28 @@
+## 0.18.80 — fix(actionpolicy)：删除闸补齐 git 丢弃/改写类形态识别（GITDISCARD-1）
+
+**现状**：`internal/actionpolicy/classify.go` 是删除闸的唯一有效识别面（`agent/toolpolicy.go` Stage-1 无条件过闸、效果名册落 `EffectExecute` ⇒ 必走 `classifyShell`；`internal/sod/fastpath.go` 快路径白名单无 `git`；`server/tier_guard.go` 复用同一 `ClassifyAction`）。0.18.79（GITFLAG-1）补齐了全局参数前置形态重基，但 `case "git"` 仍缺少会不可恢复丢弃工作区改动或立即清理/改写历史的形态：`git restore` 默认覆盖工作区、`git checkout --/-f/.`、`git switch -f/--discard-changes`、`git gc --prune`、`git prune`、`git reflog expire/delete`、`git filter-branch`/`git filter-repo` 与独立二进制 `git-filter-repo` 全部判 `ActionExec` 直执行。
+
+**落地**（业务文件 1 个：`internal/actionpolicy/classify.go`，只增不删；新增测试 1 个：`internal/actionpolicy/classify_gitdiscard_test.go`）：
+- `classify.go` 的 `case "git"` 内新增：
+  - `restore`：默认形态、`--worktree`/`-W`、`--source`/`-s` 及组合形态判删除；唯一例外是纯索引形态（存在 `--staged` 或含大写 `S` 的短旗标 bundle，且不存在 `--worktree`/含大写 `W` 的短旗标 bundle 与 `--source`/`-s`）放行（小写 `-s` 是 `--source` 不是 `--staged`，拿不准一律判删除）。
+  - `checkout`：仅任一 token 恰为 `--`、恰为 `-f`/`--force`、或任一位置参数恰为 `.` 判删除；不对短旗标做含 `f` 的宽泛匹配（`-bfeature` 分支名含 `f` 不判删除），位置参数扫描避开 `-b`/`-B`/`--orphan` 等带值旗标取值。
+  - `switch`：仅 `-f`/`--force`/`--discard-changes` 判删除。
+  - `gc`：仅出现 `--prune` 长旗标（含 `--prune=…` 与 `hasLongFlag` 唯一前缀缩写）判删除；`git gc`/`--auto`/`--aggressive` 属带 `gc.pruneExpire` 宽限期的常规维护，不判删除。
+  - `prune`：无条件判删除（与 `clean` 同款口径，`-n` 演练形态也保守判删除）。
+  - `reflog`：`argv[2]` 为 `expire`/`delete` 时无条件判删除（reflog 是找回旧提交的唯一恢复路径，日期解析是漏判藏身处；代价是 `reflog expire --expire=90.days` 这类维护也需审批）；其它子命令不判删除。
+  - `filter-branch` / `filter-repo`：无条件判删除（历史重写工具；`filter-branch` 默认留 `refs/original`，`filter-repo` 会移除备份引用，风险更高）。
+- `classifyArgv` 的 `switch head` 新增独立二进制 case `git-filter-repo` 无条件判删除（`cmdBase` 按路径基名归一，`/usr/local/bin/git-filter-repo` 同样命中；补 `git filter-repo` 而不补它会留等价绕过）。
+- `gitDeleteLegSubcommands` 表同步扩展 `restore`/`checkout`/`switch`/`gc`/`prune`/`reflog`/`filter-branch`/`filter-repo`，全局参数前置形态（`git -C /repo …`）同样命中新腿。
+- 目标提取全部沿用 `argvTargets`（`restore`/`checkout`/`switch`/`gc`/`prune`/`filter-*` 取 `argv[2:]`，`reflog expire/delete` 取 `argv[3:]`，独立二进制取 `argv[1:]`）。
+- 明确不做：不放松 `branch -d`（`-d`/`-D`/`--delete`/组合短旗标维持原判定）；不纳入 `rebase`、`commit --amend`、`tag -f/--force`、`push --force`/`--force-with-lease`/`+refspec`（历史/远端改写，可由 ORIG_HEAD/reflog 回滚或属高频正常操作，`push --force` 应另立远端历史改写规则）；不纳入 `config --unset`/`--remove-section`、`stash apply/save/push/list/show/branch/create/store`、`repack -d`、`update-index`。
+- 已知残余缺口（注释已写明，不伪装成已覆盖）：`bfg`（通常 `java -jar bfg.jar`）、`git lfs prune`、无 `--` 的 `git checkout <path>`（argv 无法可靠区分分支名与路径名）、命令替换/反引号内的 git、git alias 间接调用。
+- 既有腿、`argvTargets`、`isShortFlag`/`hasLongFlag`、`shellDeleteCommands`、`shellWrapperCommands`、GITFLAG-1 重基块逻辑与任何既有测试文件/断言零改动。
+
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，零真实 LLM 请求，未连现役库）：`gofmt -l internal/actionpolicy/classify.go internal/actionpolicy/classify_gitdiscard_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./internal/actionpolicy -count=1 -timeout 10m -v` exit 0（`ok github.com/Autumn-27/artex/internal/actionpolicy 0.066s`，全量既有用例 + 新增 4 个用例全 PASS）；`go test ./agent -count=1 -timeout 30m` exit 0（`ok github.com/Autumn-27/artex/agent 433.090s`，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，未连现役库）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged/--base ... --allow-tier0 <A-16 理由>` exit 0。
+
+**对齐检查**：版本链四件套一致：`VERSION` 0.18.80 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.80` / 本文件顶部定点插入（未覆盖写）；业务文件 1 个（`internal/actionpolicy/classify.go`，只增不删，删除行 0）+ 新增测试 1 个（`internal/actionpolicy/classify_gitdiscard_test.go`），均属 Tier-0（`internal/actionpolicy/` 整目录在 `scripts/rsi_guard.py` 的 `TIER_0_PREFIXES`）⇒ 走 A-16 例外流程，理由串逐字写入提交信息与 `docs/SECURITY-HARDENING.md` 表尾新增行（append-only，历史行零改写，`:404` 列表行未动，`docs/` 用 `git add -f`）；既有 16 条删除腿与任何既有测试文件/断言零改动；未改 `agent/`、`server/`、`db/`、`guard/`、`config/`、`web/`；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
+
+**差异登记**：每条取舍落在 `classify.go` 注释：restore 纯索引例外 `:503-536`；checkout 只认 `--`/`-f`/`.` 且不做宽泛短旗标匹配 `:537-563`；switch 仅三旗标 `:564-572`；gc 只闸 `--prune` 与常规维护理由 `:573-582`；prune/reflog expire/delete 无条件及 reflog 取舍 `:583-596`；filter-branch/filter-repo 无条件与备份引用差异 `:597-602`；独立二进制 `git-filter-repo` `:603-607`；明确不做清单与已知残余缺口（bfg/git lfs prune/无 `--` checkout/命令替换/alias）`:490-502`。`git checkout <path>` 无 `--`、`bfg`、`git lfs prune`、命令替换/反引号、git alias 为已知残余缺口，未覆盖；纯索引 restore 按卡面「存在 --staged/S 且无 --worktree/W」判定，并额外将 `--source`/`-s` 视为删除（更保守 fail-closed）；`hasLongFlag` 唯一前缀缩写语义沿用于新腿（如 `--source=…`、`--prune=…` 命中）。`agent` 包设置派生 `ARTEX_PG_DSN` 后全量 433.090s 通过，无既有基线失败。
 ## 0.18.79 — fix(actionpolicy)：删除闸补齐 git 全局参数前置形态（GITFLAG-1）
 
 **现状**：`internal/actionpolicy/classify.go` 是删除闸的唯一有效识别面（`agent/toolpolicy.go` Stage-1 无条件过闸、效果名册落 `EffectExecute` ⇒ 必走 `classifyShell`；`internal/sod/fastpath.go` 快路径白名单无 `git`；`server/tier_guard.go` 复用同一 `ClassifyAction`）。`classifyArgv` 只剥 `VAR=val` 与 `sudo/env/command/nohup/time` 包装，`case "git"` 的每条删除腿都只认 `argv[1] == "<子命令>"`；`git -C /repo clean -fd`、`git -c k=v push --delete origin main`、`git --git-dir=/x --work-tree=/y reset --hard` 这类全局参数前置形态下 `argv[1]` 是旗标，全部删除腿一起失效 → `classifyShell` 判 `ActionExec` → 删除闸直接放行。

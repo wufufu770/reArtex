@@ -251,6 +251,8 @@ var gitDeleteLegSubcommands = map[string]bool{
 	"branch": true, "rm": true, "clean": true, "push": true, "update-ref": true,
 	"tag": true, "stash": true, "worktree": true, "remote": true, "reset": true,
 	"symbolic-ref": true, "replace": true, "notes": true, "submodule": true,
+	"restore": true, "checkout": true, "switch": true, "gc": true,
+	"prune": true, "reflog": true, "filter-branch": true, "filter-repo": true,
 }
 
 // classifyArgv 判定单段 argv 是否删除语义，并尽力提取目标。
@@ -485,6 +487,124 @@ func classifyArgv(argv []string) ([]string, bool) {
 				}
 			}
 		}
+		// 子命令删除腿（0.18.80，GITDISCARD-1 补齐）：只收紧不放松（fail-closed）。
+		// 覆盖会不可恢复地丢弃工作区改动、或立即清理/改写历史的 git 形态。
+		// 明确不做（本卡边界，避免漂移）：不放松既有 branch -d/-D/--delete（含组合
+		// 短旗标）；不把 rebase / commit --amend / tag -f|--force / push --force|
+		// --force-with-lease|+refspec 纳入（历史/远端改写通常可由 ORIG_HEAD/reflog
+		// 回滚或属正常高频操作，push --force 若要管控应另立远端历史改写规则，不并入
+		// 删除闸）；不纳入 config --unset/--remove-section（配置键变更非数据/对象
+		// 删除）；不纳入 stash apply/save/push/list/show/branch/create/store、repack -d、
+		// update-index（非删除/无数据丢失/索引可重建）。
+		// 已知残余缺口（未覆盖，不在文档里伪装成已覆盖）：bfg（通常经 java -jar
+		// bfg.jar 调用）、git lfs prune（嵌套二进制/缓存维护）、无 "--" 的
+		// git checkout <path>（argv 无法可靠区分分支名与路径名）、命令替换/反引号
+		// 内的 git（未做 shell 展开解析）、git alias 间接调用。
+		// git restore：默认形态、--worktree/-W、--source/-s 及组合形态覆盖工作区
+		// 内容 ⇒ 判删除；唯一例外是「纯索引」形态（只取消暂存，不丢工作区内容）：
+		// 仅当存在 --staged 或含大写 S 的短旗标 bundle，且不存在 --worktree 或含
+		// 大写 W 的短旗标 bundle、也不存在 --source/-s（小写 s 是 --source 不是
+		// --staged）时才放行；任何拿不准的形态一律判删除（fail-closed）。
+		if len(argv) >= 2 && argv[1] == "restore" {
+			staged, worktree, source := false, false, false
+			for _, t := range argv[2:] {
+				if isShortFlag(t) {
+					if strings.ContainsRune(t[1:], 'S') {
+						staged = true
+					}
+					if strings.ContainsRune(t[1:], 'W') {
+						worktree = true
+					}
+					if strings.ContainsRune(t[1:], 's') {
+						source = true
+					}
+					continue
+				}
+				if hasLongFlag(t, "--staged") {
+					staged = true
+				}
+				if hasLongFlag(t, "--worktree") {
+					worktree = true
+				}
+				if hasLongFlag(t, "--source") {
+					source = true
+				}
+			}
+			if !(staged && !worktree && !source) {
+				return argvTargets(argv[2:]), true
+			}
+		}
+		// git checkout：只认三种丢弃工作区/强制的形态——任一 token 恰为 "--"
+		// （git checkout -- <path> / git checkout HEAD -- <path>）、任一 token 恰为
+		// -f / --force、或任一位置参数（非旗标）恰为 "."（git checkout .）。普通切
+		// 分支绝不判删除；不对短旗标做含 f 的宽泛匹配（-bfeature 的分支名可能含 f），
+		// 位置参数扫描避开 -b/-B/--orphan 等带值旗标吃掉的取值。
+		if len(argv) >= 2 && argv[1] == "checkout" {
+			for _, t := range argv[2:] {
+				if t == "--" || t == "-f" || t == "--force" {
+					return argvTargets(argv[2:]), true
+				}
+			}
+			for i := 2; i < len(argv); i++ {
+				t := argv[i]
+				if t == "--" {
+					break
+				}
+				if strings.HasPrefix(t, "-") && t != "-" {
+					if t == "-b" || t == "-B" || t == "--orphan" || t == "--conflict" || t == "--pathspec-from-file" {
+						i++ // 跳过带值旗标的取值
+					}
+					continue
+				}
+				if t == "." {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git switch：仅 -f / --force / --discard-changes 判删除（强制切换/丢弃
+		// 工作区改动）；普通 switch <branch> 与 switch -c <new> 不判删除。
+		if len(argv) >= 2 && argv[1] == "switch" {
+			for _, t := range argv[2:] {
+				if t == "-f" || hasLongFlag(t, "--force") || hasLongFlag(t, "--discard-changes") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git gc：只闸「立即清理」形态——出现 --prune 长旗标本身、--prune=… 或其
+		// 唯一前缀缩写时判删除；git gc / git gc --auto / git gc --aggressive 默认
+		// 受 gc.pruneExpire 宽限期保护，属常规维护，不判删除（避免把常规维护全拦下）。
+		if len(argv) >= 2 && argv[1] == "gc" {
+			for _, t := range argv[2:] {
+				if hasLongFlag(t, "--prune") {
+					return argvTargets(argv[2:]), true
+				}
+			}
+		}
+		// git prune：无条件判删除（与 clean 同款口径；显式对象清理，agent 极少
+		// 用于常规维护，-n 演练形态也按删除处理更保守）。
+		if len(argv) >= 2 && argv[1] == "prune" {
+			return argvTargets(argv[2:]), true
+		}
+		// git reflog expire/delete：无条件判删除。reflog 是找回旧提交的唯一恢复
+		// 路径，expire 的日期解析正是漏判藏身处；代价是 reflog expire --expire=90.days
+		// 这类维护也要走一次审批（接受该取舍）。其它 reflog 子命令（如 show）不判删除。
+		if len(argv) >= 3 && argv[1] == "reflog" {
+			switch argv[2] {
+			case "expire", "delete":
+				return argvTargets(argv[3:]), true
+			}
+		}
+		// git filter-branch / filter-repo：无条件判删除（历史重写工具）。
+		// filter-branch 默认保留 refs/original，filter-repo 会移除备份引用，风险更高；
+		// 两者都会重写历史，故一律纳入删除审批闸。
+		if len(argv) >= 2 && (argv[1] == "filter-branch" || argv[1] == "filter-repo") {
+			return argvTargets(argv[2:]), true
+		}
+	case "git-filter-repo":
+		// 独立二进制 git-filter-repo（cmdBase 按路径基名归一，/usr/local/bin/
+		// git-filter-repo 同样命中）：与 git filter-repo 是两条不同调用路径，
+		// 只补前者会留等价绕过，无条件判删除。
+		return argvTargets(argv[1:]), true
 	case "kubectl":
 		if len(argv) >= 2 && argv[1] == "delete" {
 			return argvTargets(argv[2:]), true
