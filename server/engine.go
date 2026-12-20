@@ -2395,6 +2395,13 @@ func (e *Engine) noteWrapupRoundResult(t *Task, intentsBefore int) {
 		e.maybePauseNoProgress(t, progressBoundaryPlanning)
 		return
 	}
+	// 在审验证仍存活 ⇒ 本轮不结算 wrapup、不递增 wrapupRounds、不落 done、
+	// 不调暂停（验证会话胜出后 ApplyRetestVerdict 仍能改写结论）。
+	if snap.InFlightValidation > 0 {
+		e.stagnationMu.Unlock()
+		log.Printf("[stagnation] task %s 仍有 %d 条验证在审，推迟收尾评估结算", t.ID, snap.InFlightValidation)
+		return
+	}
 	st.wrapupRounds++
 	rounds = st.wrapupRounds
 	shouldSettle = st.wrapupRounds >= wrapupConcludeRounds

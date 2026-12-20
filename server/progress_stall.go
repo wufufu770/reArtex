@@ -117,6 +117,9 @@ type effectiveOutputSnapshot struct {
 	Count      int
 	MaxID      int64
 	MaxUpdated time.Time
+	// InFlightValidation 是仍在审的验证队列行数（queued/leased 且 attempts<max_attempts）。
+	// 仅用于「验证在审期间不自动暂停/不判收尾」的闸门，不参与有效产出 Count 口径。
+	InFlightValidation int
 }
 
 func queryEffectiveOutput(t *Task) (effectiveOutputSnapshot, error) {
@@ -140,6 +143,22 @@ WHERE exploration_id = $1
 	if err != nil {
 		return snap, fmt.Errorf("读有效产出失败: %w", err)
 	}
+	// 在审验证是 DB 瞬时状态（非新计数器）：验证会话异步跑，收尾/暂停判定
+	// 需等它落地，避免验证被收尾饿死。查询失败沿调用方「跳过本轮判定」语义。
+	var taskID int64
+	if n, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil {
+		taskID = n
+	}
+	var inFlight int
+	if err := d.QueryRow(`
+SELECT COUNT(*) FROM finding_validation_queue q
+JOIN findings f ON f.id = q.finding_id
+WHERE f.task_id = $1
+  AND q.status IN ('queued','leased')
+  AND q.attempts < q.max_attempts`, taskID).Scan(&inFlight); err != nil {
+		return snap, fmt.Errorf("读在审验证数失败: %w", err)
+	}
+	snap.InFlightValidation = inFlight
 	return snap, nil
 }
 
@@ -256,6 +275,10 @@ func (e *Engine) maybePauseNoProgress(t *Task, boundary progressBoundary) bool {
 		return false
 	}
 	if len(running) > 0 {
+		return false
+	}
+	// 在审验证仍存活 ⇒ 不触发自动暂停（等验证会话落定后再判）。
+	if snap.InFlightValidation > 0 {
 		return false
 	}
 

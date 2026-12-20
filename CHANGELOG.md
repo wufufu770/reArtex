@@ -1,3 +1,23 @@
+## 0.18.85 — fix(stagnation)：在审验证期间不判收尾/不自动暂停（VALIDATION-STALL-1）
+
+**现状**：验证队列 worker 与任务生命周期互不等待。`runValidationWorker` 只随进程 ctx 退出，任务 `done` 与无进展自动暂停都不停止该 worker；但收尾判定不等验证——`queryEffectiveOutput` 只数 `fact.confirmed/verified` 与 `finding.confirmed`，在审的 `queued`/`leased` validation 既不是 confirmed 也不计入快照。C4 连续 `stagnationThreshold`（6）个零写回意图进入 wrapup，2 轮无新有效产出即落 `done(concluded)`（`wrapupConcludeRounds=2`），而此时验证会话仍在异步跑，后续 `ApplyRetestVerdict` 即使把 finding 升为 confirmed，报告/收尾摘要已生成；同理 `maybePauseNoProgress` 在阈值到且无运行中意图时直接暂停，不检查在审验证。本质是「验证被收尾饿死」，不是「验证被取消」。
+
+**落地**（业务文件恰好 2 个：`server/progress_stall.go`、`server/engine.go`；新增测试 1 个：`server/progress_stall_validation_test.go`）：
+- `server/progress_stall.go`：`effectiveOutputSnapshot` 新增 `InFlightValidation int` 字段（只作闸门，**不改** `Count`/`MaxID`/`MaxUpdated` 口径，在审不计有效产出）；`queryEffectiveOutput` 在原查询后加一条只读计数查询（`finding_validation_queue q JOIN findings f ON f.id=q.finding_id WHERE f.task_id=$1 AND q.status IN ('queued','leased') AND q.attempts<q.max_attempts`），查询失败返回 error 沿用调用方「跳过本轮判定」语义（DB 瞬时状态，非新计数器）；`maybePauseNoProgress` 在「运行中意图仍存活」检查之后增加 `if snap.InFlightValidation > 0 { return false }`，在审验证期间不自动暂停。
+- `server/engine.go`：`noteWrapupRoundResult` 在有效产出/非 wrapup 分支之后、`st.wrapupRounds++` 之前插入 `snap.InFlightValidation > 0` 闸门——先 `stagnationMu.Unlock()` 再 return（不递增 `wrapupRounds`、不落 `done`、不调暂停）。
+- 明确不做：不改 `Count`/`MaxID`/`MaxUpdated` 语义；不新增第三套停滞计数器（复用 `zeroWrites`/`wrapupRounds`/`noProgressRounds`/`noProgressPaused`）；不改 `wrapupConcludeRounds=2`、`stagnationThreshold=6`、done 语义、`conclusion` 写入与终态守卫；不改共识矩阵/`ApplyRetestVerdict`/E-07；不改 `db/finding_validation_queue.go`/`db/finding_retests.go`/`server/finding_validation_queue.go`/`server/finding_retests.go`；不改 `db/schema.sql`；不新增 `Ensure*`/`*Ready`；不改 `noteIntentWriteBack` 与 wrapup 进入逻辑；不改任何既有测试文件与断言。
+
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，零真实 LLM 请求，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现场派生指向 `artex_test`，未连现役库，未回显任何密钥/DSN）：
+- `go build ./...`：exit 0；`go vet ./...`：exit 0
+- `gofmt -l server/progress_stall.go server/engine.go server/progress_stall_validation_test.go`：无输出（exit 0）
+- `go test ./server/ -run 'TestProgressStallInFlightValidationBlocksAutoPause|TestWrapupRoundDefersWhileValidationInFlight|TestValidationInFlightFilteringAndTaskIsolation' -count=1 -timeout 20m -v`：exit 0，三条全 PASS（29.58s / 6.05s / 4.89s），`ok github.com/Autumn-27/artex/server 42.033s`
+- 回归既有 `go test ./server/ -run 'TestProgressStall|TestWrapup|TestNoProgress|TestStagnation' -count=1 -timeout 20m -v`：exit 0，既有 6 条全 PASS（TestProgressStallWrapupInvariantsAndAutoPause / TestProgressStallEffectiveOutputResetsWindow / TestProgressStallIneffectiveStatesDoNotResetWindow / TestProgressStallDoesNotTriggerWhileIntentRunning / TestProgressStallPausesTaskWithoutTimeout / TestProgressStallSettingsClampFallbackAndDiagnostics），`ok github.com/Autumn-27/artex/server 64.296s`
+- 版本链：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` exit 0
+
+**对齐检查**：版本链四件套一致：`VERSION` 0.18.85 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.85` / 本文件顶部定点插入（只增不删）；业务文件恰好 2 个 + 新增测试 1 个（只新增测试文件，未改任何既有测试文件），全部 Tier-2，无需 A-16/--allow-tier0；未改 `db/schema.sql`；未 `git push`、未碰远端、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go get`/`go list -mod=mod`。
+
+**差异登记**：卡面 SQL 写 `f.task_id = <task.ID>`，实现按 `Task.ID` 为字符串、`findings.task_id` 为 BIGINT 的现有约定在 Go 侧 `strconv.ParseInt` 解析后作为 BIGINT 参数传入（解析失败按 0 处理，不额外报错）；闸门位置落在 `noteWrapupRoundResult` 的「有效产出检查 + 非 wrapup 分支」之后、`st.wrapupRounds++` 之前，以确保有效产出恢复/非 wrapup 规划边界的既有行为不被跳过（卡面表述为「qerr 检查之后、wrapupRounds++ 之前」，与该落点一致）；测试库经 `db.Open` 启动期完整应用 `EnsureFindingValidationQueueSchema`（含 0.18.84 的 `reason_code` 列），无需新增任何 `Ensure*`/`*Ready`；卡面提供的回归正则未覆盖新增的 `TestValidationInFlightFilteringAndTaskIsolation`，已在第一条新增用例命令中实跑覆盖。
+
 ## 0.18.84 — fix(validation)：复测失败原因留存与自动验证配置自愈（RETEST-REASON-1）
 
 **现状**：生产验证队列 9/9 全 dead（attempts=3/3），last_error 唯一取值 `"retester 会话未正常完结：failed"`，27 条 retest 全 failed/verdict 空/error=空结论兜底文案，两个复测工具 calls=0，finding confirmed=0。三条根因：(1) `server/finding_validation_queue.go` reaper default 分支写死 reason，完全丢弃 `latest.Error` 与失败类别；(2) 自动队列 `validationRetestBlocked` 不校验工具是否绑定 retester，与手动入口 `startFindingRetest` 前置条件不一致，绑定缺失时静默跑无工具会话；(3) `seedFindingRetester` 只调 `SeedTool`（ON CONFLICT DO NOTHING），存量库绑定被删后永不恢复。
