@@ -129,32 +129,8 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
-	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if a == nil || !a.Enabled {
-		writeErr(w, 409, "漏洞复测 Agent 不存在或未启用，请在 Agent 管理中配置 retester")
-		return
-	}
-	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
-		t, err := pg.GetTool(key)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		if t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
-			writeErr(w, 409, "请为复测 Agent 启用并绑定工具："+key)
-			return
-		}
-	}
-	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
-		writeErr(w, 503, s.chatUnavailableReason())
-		return
-	}
-	if s.ctx.Err() != nil {
-		writeErr(w, 503, "服务正在停止")
+	if status, _, reason := s.findingRetestPrecondition(pg); status != 0 {
+		writeErr(w, status, reason)
 		return
 	}
 	retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, req.Notes)
@@ -182,6 +158,42 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusAccepted
 	}
 	writeJSON(w, code, map[string]any{"retest": retest, "created": created})
+}
+
+// findingRetestPrecondition 复测面的前置条件单一真源（手动入口与自动验证队列
+// 共用）：agent 存在启用、两个复测工具存在启用**且绑定 retester**、会话模型
+// 可用、服务未停止。通过返回 status=0；否则返回 HTTP 状态码（沿用既有 409/
+// 500/503 语义）、机器可读 reasonCode 与面向用户/B 端的 reason。
+func (s *Server) findingRetestPrecondition(pg *db.DB) (httpStatus int, reasonCode, reason string) {
+	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil {
+		return http.StatusInternalServerError, "retester_agent_read_failed", err.Error()
+	}
+	if a == nil || !a.Enabled {
+		return http.StatusConflict, "retester_agent_unavailable",
+			"漏洞复测 Agent 不存在或未启用，请在 Agent 管理中配置 retester"
+	}
+	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
+		t, err := pg.GetTool(key)
+		if err != nil {
+			return http.StatusInternalServerError, "retester_tool_read_failed", err.Error()
+		}
+		if t == nil || !t.Enabled {
+			return http.StatusConflict, "retester_tool_unavailable",
+				"请为复测 Agent 启用并绑定工具：" + key
+		}
+		if !slices.Contains(t.Agents, a.Key) {
+			return http.StatusConflict, "retester_tool_unbound",
+				"复测工具未绑定 retester Agent：" + key + "（请在 Agent 管理中为 retester 绑定并启用）"
+		}
+	}
+	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
+		return http.StatusServiceUnavailable, "chat_unavailable", s.chatUnavailableReason()
+	}
+	if s.ctx.Err() != nil {
+		return http.StatusServiceUnavailable, "server_stopping", "服务正在停止"
+	}
+	return 0, "", ""
 }
 
 // Both tools derive the finding from server-owned conversation context. Tool
@@ -243,6 +255,13 @@ func (s *Server) seedFindingRetester() error {
 		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
 			return err
 		}
+	}
+	// SeedTool 是 ON CONFLICT DO NOTHING（不覆盖既有行），存量库里绑定被删/缺绑
+	// 时只靠 SeedTool 永远补不回来——这里幂等补绑 retester，保证自动验证队列
+	// 与手动复测入口共享同一可用配置。
+	if err := s.m.pg.AddAgentToToolBinding(db.FindingRetestAgentKey,
+		[]string{"get_finding_retest_context", "record_finding_retest_result"}); err != nil {
+		return err
 	}
 	const flag = "finding_retester_seed_v1"
 	tx, err := s.m.pg.Begin()

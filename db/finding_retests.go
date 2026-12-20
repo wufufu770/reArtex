@@ -12,6 +12,10 @@ import (
 
 const FindingRetestAgentKey = "retester"
 
+// FindingRetestNoVerdictReason 是 fail-conservative 的兜底文案：会话正常结束但
+// 未调用 record_finding_retest_result 保存结论。分类器与写点引用同一常量。
+const FindingRetestNoVerdictReason = "Agent 未保存复测结论，请查看会话后重新复测"
+
 var ErrRetestNotRunning = errors.New("本次复测已结束或尚未开始，请从漏洞详情发起新的复测")
 
 // FindingRetest is an immutable historical test once its conversation turn ends.
@@ -275,7 +279,7 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	var finalStatus, verdict string
 	err = tx.QueryRow(`UPDATE finding_retests SET
 	status=CASE WHEN $2='completed' AND verdict='' THEN 'failed' ELSE $2 END,
-	error=CASE WHEN $2='completed' AND verdict='' THEN 'Agent 未保存复测结论，请查看会话后重新复测' ELSE $3 END,
+	error=CASE WHEN $2='completed' AND verdict='' THEN '`+FindingRetestNoVerdictReason+`' ELSE $3 END,
 	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict`, id, status, reason).Scan(&finalStatus, &verdict)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // A replay must not overwrite a later manual triage decision.
@@ -298,6 +302,32 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// RetestFailureClass 把一条已终态/在途的复测记录机械分类成机器可读 code 与
+// 面向人工的 detail（纯函数，不查库、不改写记录）。队列收割与测试共用。
+func RetestFailureClass(r *FindingRetest) (code, detail string) {
+	if r == nil {
+		return "retest_execution_failed", "复测记录不存在"
+	}
+	switch {
+	case r.Status == "completed" && r.Verdict != "":
+		return "retest_completed", ""
+	case r.Status == "failed" && r.Verdict == "" && r.Error == FindingRetestNoVerdictReason:
+		return "retest_no_verdict", "复测会话正常结束但未调用 record_finding_retest_result 保存结论"
+	case r.Status == "failed":
+		errText := r.Error
+		if errText == "" {
+			errText = "未知错误"
+		}
+		return "retest_execution_failed", "复测会话执行失败：" + errText
+	case r.Status == "stopped":
+		return "retest_stopped", "复测会话被停止/中断：" + r.Error
+	case r.Status == "pending" || r.Status == "running":
+		return "retest_in_progress", ""
+	default:
+		return "retest_in_progress", ""
+	}
 }
 
 func (d *DB) RecoverFindingRetests() error {

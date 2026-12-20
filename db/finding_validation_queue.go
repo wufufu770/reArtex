@@ -66,6 +66,7 @@ type QueuedValidation struct {
 	LeaseOwner  string     `json:"lease_owner"`
 	LeaseUntil  *time.Time `json:"lease_until,omitempty"`
 	LastError   string     `json:"last_error,omitempty"`
+	ReasonCode  string     `json:"reason_code,omitempty"`
 	NextRunAt   time.Time  `json:"next_run_at"`
 	RetestID    int64      `json:"retest_id"`
 	CreatedAt   time.Time  `json:"created_at"`
@@ -73,12 +74,12 @@ type QueuedValidation struct {
 }
 
 const valqCols = `id, finding_id, status, priority, attempts, max_attempts, lease_owner,
- lease_until, last_error, next_run_at, retest_id, created_at, updated_at`
+ lease_until, last_error, reason_code, next_run_at, retest_id, created_at, updated_at`
 
 func scanValq(scanner interface{ Scan(...any) error }) (*QueuedValidation, error) {
 	var v QueuedValidation
 	if err := scanner.Scan(&v.ID, &v.FindingID, &v.Status, &v.Priority, &v.Attempts,
-		&v.MaxAttempts, &v.LeaseOwner, &v.LeaseUntil, &v.LastError, &v.NextRunAt,
+		&v.MaxAttempts, &v.LeaseOwner, &v.LeaseUntil, &v.LastError, &v.ReasonCode, &v.NextRunAt,
 		&v.RetestID, &v.CreatedAt, &v.UpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -168,14 +169,21 @@ func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, l
 		limit = 10
 	}
 	// 1) 崩了租约过期即回 queued（回队列不清 attempts——无进展的重试也计费）。
+	// 仅当 last_error 为空时填默认文案，不覆盖上一次已知失败原因。
 	if _, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
- SET status='queued', lease_owner='', lease_until=NULL, updated_at=now()
+ SET status='queued', lease_owner='', lease_until=NULL,
+     reason_code='lease_expired',
+     last_error=CASE WHEN last_error='' THEN '验证租约过期，已回队列重试' ELSE last_error END,
+     updated_at=now()
  WHERE status='leased' AND lease_until < now()`); err != nil {
 		return nil, fmt.Errorf("收回过期租约失败: %w", err)
 	}
 	// 2) 重试预算耗尽 → 死信（人工处理，卡面验收）。
 	if _, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
- SET status='dead', lease_owner='', lease_until=NULL, updated_at=now()
+ SET status='dead', lease_owner='', lease_until=NULL,
+     reason_code='attempts_exhausted',
+     last_error=CASE WHEN last_error='' THEN '重试预算耗尽，转人工处理' ELSE last_error END,
+     updated_at=now()
  WHERE status='queued' AND attempts >= max_attempts`); err != nil {
 		return nil, fmt.Errorf("死信判定失败: %w", err)
 	}
@@ -216,14 +224,20 @@ func (d *DB) RenewValidationLeases(ctx context.Context, owner string, lease time
 
 // FinishValidation 收尾：ok → done；失败且还有重试预算 → queued+退避；
 // 预算耗尽 → dead（死信，人工处理）。last_error 永远落最新原因。
+// 兼容旧签名：不携带分类码时 code 记空串（成功后清空 reason_code）。
 func (d *DB) FinishValidation(ctx context.Context, id int64, ok bool, errMsg string) error {
+	return d.FinishValidationWithCode(ctx, id, ok, "", errMsg)
+}
+
+// FinishValidationWithCode 与 FinishValidation 同语义，额外落机器可读 reason_code。
+func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, code, errMsg string) error {
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
 	if ok {
 		_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
- SET status='done', lease_owner='', lease_until=NULL, last_error='', updated_at=now()
- WHERE id=$1`, id)
+ SET status='done', lease_owner='', lease_until=NULL, last_error='', reason_code=$2, updated_at=now()
+ WHERE id=$1`, id, code)
 		if err != nil {
 			return fmt.Errorf("验证收尾失败: %w", err)
 		}
@@ -235,10 +249,10 @@ func (d *DB) FinishValidation(ctx context.Context, id int64, ok bool, errMsg str
 	// 退避 2^attempts 分钟封顶 32（attempts 在取租约时已 +1，首次失败 attempts=1 → 2 分钟）。
 	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
  SET status=CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
-     lease_owner='', lease_until=NULL, last_error=$2,
+     lease_owner='', lease_until=NULL, last_error=$2, reason_code=$3,
      next_run_at=now()+make_interval(mins=>LEAST(power(2, attempts)::int, 32)),
      updated_at=now()
- WHERE id=$1`, id, errMsg)
+ WHERE id=$1`, id, errMsg, code)
 	if err != nil {
 		return fmt.Errorf("验证失败收尾失败: %w", err)
 	}
@@ -246,21 +260,35 @@ func (d *DB) FinishValidation(ctx context.Context, id int64, ok bool, errMsg str
 }
 
 // SetValidationRetest 记 spawn 的 retester 会话句柄（崩溃重租后靠它重新挂会话）。
+// 行不在 leased（句柄已失效/被回收）时必须报错，调用方据此封口新会话避免僵尸。
 func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64) error {
-	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue SET retest_id=$2, updated_at=now()
+	res, err := d.ExecContext(ctx, `UPDATE finding_validation_queue SET retest_id=$2, updated_at=now()
  WHERE id=$1 AND status='leased'`, id, retestID)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("验证队列行 %d 不在 leased 状态，无法登记 retest_id", id)
+	}
+	return nil
 }
 
 // FailValidationConflict 两路结论冲突的终态：failed 待人工（与可重试的退避失败
 // 不同源——结论冲突重试无意义，重复跑 oracle/会话只会得到同一个矛盾）。
 func (d *DB) FailValidationConflict(ctx context.Context, id int64, reason string) error {
+	return d.FailValidationConflictWithCode(ctx, id, "validation_conflict", reason)
+}
+
+// FailValidationConflictWithCode 同 FailValidationConflict，额外落机器可读 reason_code。
+func (d *DB) FailValidationConflictWithCode(ctx context.Context, id int64, code, reason string) error {
 	if len(reason) > 2000 {
 		reason = reason[:2000]
 	}
 	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
- SET status='failed', lease_owner='', lease_until=NULL, last_error=$2, updated_at=now()
- WHERE id=$1`, id, reason)
+ SET status='failed', lease_owner='', lease_until=NULL, last_error=$2, reason_code=$3, updated_at=now()
+ WHERE id=$1`, id, reason, code)
 	return err
 }
 

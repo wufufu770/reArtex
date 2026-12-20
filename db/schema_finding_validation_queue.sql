@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS finding_validation_queue (
     lease_owner  TEXT NOT NULL DEFAULT '',
     lease_until  TIMESTAMPTZ,
     last_error   TEXT NOT NULL DEFAULT '',
+    reason_code  TEXT NOT NULL DEFAULT '', -- 失败/跳过分类码（机器可读，0.18.84）
     next_run_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     retest_id    BIGINT NOT NULL DEFAULT 0, -- spawn 的 retester 会话句柄（0=尚未/无需）
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -28,3 +29,6 @@ CREATE TABLE IF NOT EXISTS finding_validation_queue (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_valq_active
     ON finding_validation_queue (finding_id) WHERE status IN ('queued','leased');
 CREATE INDEX IF NOT EXISTS idx_valq_due ON finding_validation_queue (status, next_run_at);
+
+-- 0.18.84：存量库补 reason_code 列（CREATE TABLE IF NOT EXISTS 不会给已有表加列）。
+ALTER TABLE finding_validation_queue ADD COLUMN IF NOT EXISTS reason_code TEXT NOT NULL DEFAULT '';

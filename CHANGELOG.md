@@ -1,3 +1,30 @@
+## 0.18.84 — fix(validation)：复测失败原因留存与自动验证配置自愈（RETEST-REASON-1）
+
+**现状**：生产验证队列 9/9 全 dead（attempts=3/3），last_error 唯一取值 `"retester 会话未正常完结：failed"`，27 条 retest 全 failed/verdict 空/error=空结论兜底文案，两个复测工具 calls=0，finding confirmed=0。三条根因：(1) `server/finding_validation_queue.go` reaper default 分支写死 reason，完全丢弃 `latest.Error` 与失败类别；(2) 自动队列 `validationRetestBlocked` 不校验工具是否绑定 retester，与手动入口 `startFindingRetest` 前置条件不一致，绑定缺失时静默跑无工具会话；(3) `seedFindingRetester` 只调 `SeedTool`（ON CONFLICT DO NOTHING），存量库绑定被删后永不恢复。
+
+**落地**（业务文件恰好 5 个：`db/schema_finding_validation_queue.sql`、`db/finding_validation_queue.go`、`db/finding_retests.go`、`server/finding_validation_queue.go`、`server/finding_retests.go`；新增测试 2 个：`db/finding_validation_reason_test.go`、`server/finding_validation_reason_test.go`）：
+- `db/schema_finding_validation_queue.sql`：队列表新增 `reason_code TEXT NOT NULL DEFAULT ''` 列，并在文件尾追加幂等 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` 兼容存量库；未新增 `Ensure*`/`*Ready` 函数，未改 `db/schema.sql`。
+- `db/finding_validation_queue.go`：`QueuedValidation` / `valqCols` / `scanValq` 同步 `reason_code`；新增 `FinishValidationWithCode`（旧 `FinishValidation` 保持签名并委托，last_error 文本不变）与 `FailValidationConflictWithCode`（旧函数委托 code `validation_conflict`）；`SetValidationRetest` 校验 `RowsAffected`，非 leased 行返回错误；`LeaseDueValidations` 过期回收写 `lease_expired`、预算耗尽写 `attempts_exhausted`，且仅当 `last_error=''` 时补默认文案。
+- `db/finding_retests.go`：导出 `FindingRetestNoVerdictReason` 并让 `FinishFindingRetest` SQL 引用同一常量（fail-conservative 语义一字未改）；新增纯函数 `RetestFailureClass` 覆盖 completed/no_verdict/execution_failed/stopped/in_progress 五类。
+- `server/finding_validation_queue.go`：reaper 失败分支改用 `db.RetestFailureClass(latest)` 取 code+detail，经 `FinishValidationWithCode` 落码，reason 含 detail/status/retest_id，日志只打 queue/finding/retest_id/code/status；`validateOne` 统一失败收尾与分类码（finding_missing/human_status_skip/evidence_unverified/前置条件或 spawn 失败码）；`spawnValidationRetest` 在 `SetValidationRetest` 失败且本次 `created==true` 时立即 `finishRetest(retest.ID,"failed","登记队列会话句柄失败")` 封口；`aggregateValidation` 冲突与各 done 分支写对应码（validation_conflict/done_human_priority/done_adversarial_blocked/apply_verdict_failed/done_noop_inconclusive/done_applied_reproduced/done_applied_fixed），共识矩阵 `validationConsensus` 一字未改；`validationRetestBlocked` 改为委托单一真源前置条件（含工具绑定 retester 校验），不跳过验证。
+- `server/finding_retests.go`：新增 `findingRetestPrecondition(pg)` 收拢手动入口与自动队列的前置检查，`startFindingRetest` 改为调用它并保持 400/400/400/404/503 顺序与状态码不变；`seedFindingRetester` 在 SeedTool 循环后调用 `AddAgentToToolBinding` 幂等补绑两个复测工具。
+- 明确不做：不调大 `max_attempts`、不批量重置 dead 行、不给 `FinishValidation` 加无限重试；空 verdict 仍 fail-conservative 为 failed；不改共识矩阵/`ApplyRetestVerdict`/E-07；不改任何既有测试文件与断言；不改 `db/schema.sql`；不新增 `Ensure*`/`*Ready` 函数。
+
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，零真实 LLM 请求，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现场派生指向 `artex_test`，未连现役库，未回显任何密钥/DSN）：
+- `gofmt -l` 全部 5 个业务 .go 文件 + 2 个新增测试文件：无输出（exit 0）
+- `go build ./...`：exit 0；`go vet ./...`：exit 0
+- `go test ./db -run 'TestRetestFailureClass|TestValidationQueueReasonCodePersistence' -count=1 -timeout 15m -v`：exit 0，两条 PASS（0.01s / 23.32s），`ok github.com/Autumn-27/artex/db 25.198s`
+- `go test ./server/ -run 'TestValidationRetestBlockedRequiresToolBinding|TestSeedFindingRetesterRebindsExistingTools|TestSpawnValidationRetestSealsWhenSetHandleFails|TestReapFailedRetestWritesClassificationCode' -count=1 -timeout 20m -v`：exit 0，四条 PASS（21.22s / 3.05s / 3.21s / 6.34s），`ok github.com/Autumn-27/artex/server 35.252s`
+- 指定既有回归 `go test ./db -run 'TestFinishValidation|TestFinishFindingRetest|TestSchemaReady' ... -v`：exit 0，PASS 2 条（TestFinishFindingRetestEmitsStatusChange 22.64s / TestSchemaReadyMemoRegistered 0.39s），`ok ... 24.168s`
+- 指定既有回归 `go test ./server/ -run 'TestFindingRetest|TestValidationQueue|TestValidationConsensus' ... -v`：exit 0，命中 TestValidationConsensusMatrix PASS（0.00s），`ok ... 1.171s`
+- 额外相邻回归 `go test ./db -run 'TestValidationQueue|TestRetest' ... -v`：exit 0，既有队列/复测用例与新增用例全 PASS，`ok ... 62.579s`
+- 额外相邻回归 `go test ./server/ -run 'TestRetest' ... -v`：exit 0，5 条既有复测用例（含 stop/failure/no_verdict、400/400/400/404/503 与 prompt 保真）全 PASS，`ok ... 44.225s`
+- 版本链：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` exit 0
+
+**对齐检查**：版本链四件套一致：`VERSION` 0.18.84 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留）/ `.env.example` `ARTEX_TAG=v0.18.84` / 本文件顶部定点插入（只增不删）；业务文件恰好 5 个 + 新增测试 2 个（只新增测试文件，未改任何既有测试文件），全部 Tier-2，无需 A-16/--allow-tier0，未改 `db/schema.sql`、`docs/SECURITY-HARDENING.md`；未 `git push`、未碰远端、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go get`/`go list -mod=mod`。
+
+**差异登记**：卡面要求 `validationRetestBlocked` 补工具绑定校验且 `findingRetestPrecondition` 为单一真源，实现为 `findingRetestPrecondition` 返回 `(httpStatus, reasonCode, reason)`，`validationRetestBlocked` 保留原签名作薄包装委托同一真源，自动队列直接消费同一 reasonCode；工具未绑定时 code 为 `retester_tool_unbound`、手动入口仍返回 409 且原因明确点名工具；spawn 阶段创建会话失败/句柄登记失败统一 code `spawn_failed`。`aggregateValidation` 中「回写前读取 finding 失败」分支不在卡面点名 done 码清单内，保留原 `FinishValidation(false, ...)` 退避语义。未新增 `finding_retests.failure_code` 列；未改空 verdict fail-conservative 文本。
+
 ## 0.18.83 — fix(edge)：意图终态回写格点收敛为幂等条件原语（EDGE-1）
 
 **现状**：`server/edge_wake.go` 的 `settleEdgeCellOnIntentDone` 不幂等——每次调用都重写带 `ts` 的 `criterion_state`，`FoldEdgeCell` 无条件覆盖终态（可把 `confirmed` 覆盖成 `disproven`），`ReopenEdgeCell` 只判 `state='dispatched'` 不校验意图归属（会把别人在飞的格点误重开）。同时 `server/engine.go` 的 worker finalize 只在 CAS 成功分支调格点回写，CAS 冲突分支不补跑；`settleIntentsOnConclude` 批量收尾不回写；`StopIntent` 先转 exhausted 再被 `SetIntentBlockedReason` 覆盖为 blocked。
