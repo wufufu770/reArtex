@@ -85,6 +85,9 @@ func decideEdgeWake(hasCells, doctrineReady, inWatermark, controllerBusy, workIn
 
 // fireEdgeWake 每 tick 调一次。
 func (sc *Scheduler) fireEdgeWake() {
+	// 0) reconciliation：把滞留 dispatched 且无在飞意图的格点收敛掉
+	//    （首个 scheduler tick 即等价启动 sweep；跨任务全量扫描带节流）。
+	sc.reconcileStaleEdgeCells(0)
 	runs, err := sc.pg.ListOpenEdgeRuns()
 	if err != nil || len(runs) == 0 {
 		return
@@ -96,6 +99,8 @@ func (sc *Scheduler) fireEdgeWake() {
 			schedCounters.taskMissingSkip.Add(1)
 			continue // 任务已归档/删除：运行行留待人工收（不自动判 stop）
 		}
+		// 本任务在算判据哈希之前再收敛一次，保证本轮判据看到已收敛格点。
+		sc.reconcileStaleEdgeCells(run.TaskID)
 		cells, _ := sc.pg.ListEdgeCells(run.TaskID)
 		// ① 判据成立检测（决策①：主路径，每 tick 判定不被水位延迟）。
 		doctrine := false
@@ -209,18 +214,19 @@ func stallAdvance(lastHash, hash string, rounds int) int {
 
 // settleEdgeCellOnIntentDone 意图终态回写偏锋格点（0.15.53：判据推进的落点）。
 //
-// 此前 edge_dispatch 的「判据进度随其终态更新」只是一句回执文案——回写路径
-// 不存在：UpdateEdgeCellCriterion 零调用者、格点永远停在 dispatched、判据
-// 哈希建完格就冻结 ⇒ criterion_stalled 必然误杀（实测 3 条运行全灭，re-open
-// 的 task 6 运行在验证未归的空窗期被收）。
-//
 // 回写口径（与 settleGapOnIntentDone 同源的预测兑现判定）：
 //   - done + 预测兑现（产出 finding 命中 predicted_vulnclass）⇒ confirmed（终态）；
 //   - done + 未兑现 ⇒ disproven（终态，负空间结论也是结论）；
-//   - exhausted/stopped/blocked ⇒ 回 open 待复投（尝试封顶由 dispatch 记账把关）。
+//   - exhausted/stopped/blocked/deleted ⇒ 回 open 待复投（尝试封顶由 dispatch 记账把关）。
 //
-// 无论哪个分支都写 criterion_state（判据哈希动 = 有推进）。best-effort：失败
-// 只记日志，不影响意图终态本身。
+// 0.18.83 起写成幂等条件 UPDATE（db.SettleEdgeCellByIntent）：
+//   - 幂等键 = (intent_id, exploration_nodes.attempts, 终态)，写在 criterion_state
+//     的 settled_intent_id / settled_attempt / settled_outcome；
+//   - 相同 key 再次抵达直接 no-op（CAS 冲突补跑/批量补跑/迟到重放不重复写判据）；
+//   - 不再无条件覆盖终态格点（旧 FoldEdgeCell 可把 confirmed 覆成 disproven），
+//     也不再看 state='dispatched' 就误重开（旧 ReopenEdgeCell 不看意图 id/attempt）。
+//
+// best-effort：失败只记日志，不影响意图终态本身。
 func (e *Engine) settleEdgeCellOnIntentDone(t *Task, intentID int64, state string) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -234,20 +240,24 @@ func (e *Engine) settleEdgeCellOnIntentDone(t *Task, intentID int64, state strin
 	if err != nil || taskID <= 0 {
 		return
 	}
-	node, err := t.Store.GetNode(intentID)
-	if err != nil || node == nil {
+	meta, err := t.Store.IntentSettlementMeta(intentID)
+	if err != nil || meta == nil {
 		return
 	}
-	var payload map[string]any
-	_ = json.Unmarshal(node.Payload, &payload)
-	rawCell, _ := payload["edge_cell"].(string)
-	cellID := strings.TrimSpace(rawCell)
+	cellID := strings.TrimSpace(meta.EdgeCell)
 	if cellID == "" {
 		return // 非偏锋假设意图
 	}
 	note := map[string]any{"intent_id": intentID, "outcome": state, "ts": time.Now().Unix()}
-	switch state {
-	case "done":
+	settlement := db.EdgeCellSettlement{
+		TaskID:         taskID,
+		CellID:         cellID,
+		IntentID:       intentID,
+		IntentAttempts: meta.Attempts,
+		Outcome:        state,
+		Criterion:      note,
+	}
+	if state == "done" {
 		// 预测兑现判定与 settleGapOnIntentDone 同源。预测取 intent_predictions；
 		// 0.15.53 前下发的偏锋假设没登记过预测——回退读意图载荷的
 		// predicted_vulnclass（AddIntentInScope 的载荷里一直有）。
@@ -258,8 +268,12 @@ func (e *Engine) settleEdgeCellOnIntentDone(t *Task, intentID int64, state strin
 			want = strings.ToLower(strings.TrimSpace(pred.PredictedVulnclass))
 		}
 		if want == "" {
-			if rawPred, _ := payload["predicted_vulnclass"].(string); strings.TrimSpace(rawPred) != "" {
-				want = strings.ToLower(strings.TrimSpace(rawPred))
+			if node, nerr := t.Store.GetNode(intentID); nerr == nil && node != nil {
+				var payload map[string]any
+				_ = json.Unmarshal(node.Payload, &payload)
+				if rawPred, _ := payload["predicted_vulnclass"].(string); strings.TrimSpace(rawPred) != "" {
+					want = strings.ToLower(strings.TrimSpace(rawPred))
+				}
 			}
 		}
 		if want != "" {
@@ -273,19 +287,74 @@ func (e *Engine) settleEdgeCellOnIntentDone(t *Task, intentID int64, state strin
 				}
 			}
 		}
-		if err := e.m.pg.UpdateEdgeCellCriterion(taskID, cellID, note); err != nil {
-			log.Printf("[edge] task %s 格点 %s 判据状态写失败（忽略）: %v", t.ID, cellID, err)
+		settlement.Verdict = terminal
+	}
+	if _, err := e.m.pg.SettleEdgeCellByIntent(settlement); err != nil {
+		log.Printf("[edge] task %s 格点 %s 判据回写失败（忽略）: %v", t.ID, cellID, err)
+	}
+}
+
+// reconciliation 扫描参数：全量 sweep 跨 task 查 state='dispatched' 没有专用
+// 索引，靠 limit + 节流兜住成本；单任务收敛走 (task_id,state) 索引，逐 open
+// run 在算判据哈希之前跑。
+const (
+	edgeReconcileSweepKey             = "edge_reconcile_sweep"
+	edgeReconcileSweepIntervalSeconds = 30
+	edgeReconcileSweepLimit           = 100
+	edgeReconcileTaskLimit            = 50
+)
+
+// reconcileStaleEdgeCells 收敛滞留 dispatched 的格点（重启/崩溃/非 worker
+// 终态写点/批量收尾后无人回写格点的兜底）：
+//   - 该格点最新意图存在且已是终态 ⇒ 复用幂等的 settleEdgeCellOnIntentDone；
+//   - 最新意图不存在（或从未建过）⇒ 条件重开（不递减 attempts、不伪造结论）。
+//
+// taskID<=0 = 跨任务全量 sweep（带 limit 与 30s 节流；首个 tick 即跑）；
+// taskID>0 = 该任务即时收敛（fireEdgeWake 在算 cells/hash 前调用）。
+func (sc *Scheduler) reconcileStaleEdgeCells(taskID int64) {
+	if sc == nil || sc.pg == nil || sc.s == nil || sc.s.engine == nil {
+		return
+	}
+	var cells []*db.StaleEdgeCell
+	if taskID <= 0 {
+		now := sc.now().Unix()
+		if lastRaw, err := sc.pg.GetSchedState(edgeReconcileSweepKey); err == nil && lastRaw != "" {
+			if last, err := strconv.ParseInt(lastRaw, 10, 64); err == nil && now-last < edgeReconcileSweepIntervalSeconds {
+				return
+			}
 		}
-		if err := e.m.pg.FoldEdgeCell(taskID, cellID, terminal); err != nil {
-			log.Printf("[edge] task %s 格点 %s 终态写失败（忽略）: %v", t.ID, cellID, err)
+		_ = sc.pg.SetSchedState(edgeReconcileSweepKey, strconv.FormatInt(now, 10))
+		var err error
+		cells, err = sc.pg.ListStaleDispatchedEdgeCells(edgeReconcileSweepLimit)
+		if err != nil {
+			return
 		}
-	default:
-		// exhausted/stopped/blocked ⇒ 本轮尝试未确证：格点回 open 待复投。
-		if err := e.m.pg.UpdateEdgeCellCriterion(taskID, cellID, note); err != nil {
-			log.Printf("[edge] task %s 格点 %s 判据状态写失败（忽略）: %v", t.ID, cellID, err)
+	} else {
+		var err error
+		cells, err = sc.pg.ListStaleDispatchedEdgeCellsForTask(taskID, edgeReconcileTaskLimit)
+		if err != nil {
+			return
 		}
-		if err := e.m.pg.ReopenEdgeCell(taskID, cellID); err != nil {
-			log.Printf("[edge] task %s 格点 %s 重开失败（忽略）: %v", t.ID, cellID, err)
+	}
+	for _, c := range cells {
+		if c == nil {
+			continue
+		}
+		if c.LatestIntentID > 0 {
+			if !isTerminalIntentState(c.LatestIntentState) {
+				continue
+			}
+			t, ok := sc.s.m.Task(strconv.FormatInt(c.TaskID, 10))
+			if !ok || t == nil {
+				continue
+			}
+			sc.s.engine.settleEdgeCellOnIntentDone(t, c.LatestIntentID, c.LatestIntentState)
+			continue
+		}
+		// 没有任何带 edge_cell 的意图：条件重开（此时若并发出现新在飞意图，
+		// ReopenStaleEdgeCell 的 NOT EXISTS 条件会放弃改行）。
+		if _, err := sc.pg.ReopenStaleEdgeCell(c.TaskID, c.CellID); err != nil {
+			log.Printf("[edge] task %d 格点 %s reconciliation 重开失败（忽略）: %v", c.TaskID, c.CellID, err)
 		}
 	}
 }

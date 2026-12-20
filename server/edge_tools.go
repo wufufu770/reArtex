@@ -26,6 +26,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -532,29 +533,9 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 			if inflightID, has, ierr := store.HasActiveEdgeCellIntent(a.CellID); ierr == nil && has {
 				return actool.Text(fmt.Sprintf("格点 %s 有在飞假设（intent #%d）未落定，跳过下发——等它验证出终态后再复投。", a.CellID, inflightID)), nil
 			}
-			// ③ 格点记账先行：尝试数 +1；达上限即封格并拒绝继续下发。
-			attempts, err := s.m.pg.RecordEdgeDispatch(a.TaskID, a.CellID)
-			autoCreated := false
-			if err != nil {
-				// 0.15.52 建格缺口：格点不存在时自动建格（坐标系随下发逐步建立）。
-				// 此前这里直接报「先用 edge_activate 的 cells 参数初始化坐标系」——
-				// 但 edge_activate 只绑 mainagent，edge_exec 的工具箱里没有任何建格
-				// 入口，坐标系永远建不起来（实测 3 条运行全部 criterion_stalled 收场）。
-				_, methID, _ := s.m.pg.TaskEdgeFields(a.TaskID)
-				if uerr := s.m.pg.UpsertEdgeCell(a.TaskID, a.CellID, methID, map[string]any{}); uerr != nil {
-					return actool.Errorf(fmt.Sprintf("格点 %q 不存在且自动建格失败: %v", a.CellID, uerr)), nil
-				}
-				attempts, err = s.m.pg.RecordEdgeDispatch(a.TaskID, a.CellID)
-				if err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-				autoCreated = true
-			}
-			if attempts > db.EdgeCellMaxAttempts {
-				_ = s.m.pg.FoldEdgeCell(a.TaskID, a.CellID, db.EdgeCellDisproven)
-				return actool.Text(fmt.Sprintf("格点 %q 已封（尝试 %d/%d 次未确证 → disproven）。换下一个格点或换方法论。", a.CellID, attempts, db.EdgeCellMaxAttempts)), nil
-			}
-			// ④ 意图落图：带可证伪预测 + created_by=edge（范围/拦截/parent 校验全继承基座写路径）。
+			// ③ 意图载荷与锚点范围预检：锚点判定走独立连接池，必须在 Begin 之前
+			// 完成（不能在持有写事务时再取连接，避免连接池自锁）。拒绝发生在
+			// 格点记账之前 ⇒ attempts 不被白烧。
 			payload := map[string]any{
 				"summary":             a.Summary,
 				"predicted_vulnclass": strings.TrimSpace(a.PredictedVulnclass),
@@ -568,20 +549,89 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 			if anchors == nil {
 				anchors = []int64{}
 			}
-			id, err := store.AddIntentInScopeWithCreator(a.TaskID, payload, a.Priority, anchors, "member", "edge")
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
+			if aerr := store.CheckAnchorsInScope(a.TaskID, anchors); aerr != nil {
+				return actool.Errorf(aerr.Error()), nil
 			}
-			// 0.15.53：预测落 intent_predictions（F1 登记面此前只接了 add_intent
-			// 路径——偏锋假设不登记 ⇒ 兑现判定/矛盾对照拿不到预测全靠瞎猜）。
-			if _, perr := s.m.pg.InsertIntentPrediction(id, a.PredictedVulnclass, []string{a.Prediction}, nil); perr != nil {
-				log.Printf("[edge] task %d 意图 #%d 预测登记失败（忽略）: %v", a.TaskID, id, perr)
+			// ④ 同事务编排：格点记账（行锁/状态守卫）→ 在飞复检 → 封顶/意图落图。
+			// 任一步失败 Rollback：attempts 与 state 都回退，不再出现「先写后建、
+			// 意图创建失败白烧一次 attempts」的半截态。
+			attempts := 0
+			autoCreated := false
+			var intentID int64
+			for pass := 0; pass < 2 && intentID <= 0; pass++ {
+				tx, berr := s.m.pg.Begin()
+				if berr != nil {
+					return actool.Errorf(fmt.Sprintf("开启下发事务失败: %v", berr)), nil
+				}
+				att, cellState, derr := s.m.pg.RecordEdgeDispatchTx(tx, a.TaskID, a.CellID)
+				if errors.Is(derr, db.ErrEdgeCellNotFound) {
+					_ = tx.Rollback()
+					if autoCreated {
+						return actool.Errorf(fmt.Sprintf("格点 %q 自动建格后仍不存在", a.CellID)), nil
+					}
+					// 0.15.52 建格缺口：格点不存在时自动建格（坐标系随下发逐步建立）。
+					// 此前这里直接报「先用 edge_activate 的 cells 参数初始化坐标系」——
+					// 但 edge_activate 只绑 mainagent，edge_exec 的工具箱里没有任何建格
+					// 入口，坐标系永远建不起来（实测 3 条运行全部 criterion_stalled 收场）。
+					_, methID, _ := s.m.pg.TaskEdgeFields(a.TaskID)
+					if uerr := s.m.pg.UpsertEdgeCell(a.TaskID, a.CellID, methID, map[string]any{}); uerr != nil {
+						return actool.Errorf(fmt.Sprintf("格点 %q 不存在且自动建格失败: %v", a.CellID, uerr)), nil
+					}
+					autoCreated = true
+					continue
+				}
+				if derr != nil {
+					_ = tx.Rollback()
+					if errors.Is(derr, db.ErrEdgeCellNotDispatchable) {
+						return actool.Text(fmt.Sprintf("格点 %q 已终态（%s），不再下发。换下一个格点或换方法论。", a.CellID, cellState)), nil
+					}
+					return actool.Errorf(derr.Error()), nil
+				}
+				attempts = att
+				// 在飞复检（锁住格点行后再查一次 exploration_nodes）：早门是
+				// check-then-act；这里在行锁下重查 + 失败自动回滚，防并发两次都过门。
+				if inflightID, has, ierr := store.HasActiveEdgeCellIntentTx(tx, a.CellID); ierr != nil {
+					_ = tx.Rollback()
+					return actool.Errorf(fmt.Sprintf("格点 %s 在飞复检失败: %v", a.CellID, ierr)), nil
+				} else if has {
+					_ = tx.Rollback()
+					return actool.Text(fmt.Sprintf("格点 %s 有在飞假设（intent #%d）未落定，跳过下发——等它验证出终态后再复投。", a.CellID, inflightID)), nil
+				}
+				if attempts > db.EdgeCellMaxAttempts {
+					if ferr := s.m.pg.FoldEdgeCellTx(tx, a.TaskID, a.CellID, db.EdgeCellDisproven); ferr != nil {
+						_ = tx.Rollback()
+						return actool.Errorf(fmt.Sprintf("格点 %q 封格失败: %v", a.CellID, ferr)), nil
+					}
+					if cerr := tx.Commit(); cerr != nil {
+						return actool.Errorf(fmt.Sprintf("格点 %q 封格提交失败: %v", a.CellID, cerr)), nil
+					}
+					return actool.Text(fmt.Sprintf("格点 %q 已封（尝试 %d/%d 次未确证 → disproven）。换下一个格点或换方法论。", a.CellID, attempts, db.EdgeCellMaxAttempts)), nil
+				}
+				// 意图落图：带可证伪预测 + created_by=edge（锚点范围已预检）。
+				id, ierr := store.AddIntentInScopeWithCreatorTx(tx, a.TaskID, payload, a.Priority, anchors, "member", "edge")
+				if ierr != nil {
+					_ = tx.Rollback()
+					return actool.Errorf(ierr.Error()), nil
+				}
+				if cerr := tx.Commit(); cerr != nil {
+					return actool.Errorf(fmt.Sprintf("下发事务提交失败: %v", cerr)), nil
+				}
+				intentID = id
+			}
+			if intentID <= 0 {
+				return actool.Errorf(fmt.Sprintf("格点 %q 下发未落库", a.CellID)), nil
+			}
+			// 0.15.53：预测落 intent_predictions（提交后 best-effort；F1 登记面
+			// 此前只接了 add_intent 路径——偏锋假设不登记 ⇒ 兑现判定/矛盾对照拿
+			// 不到预测全靠瞎猜）。
+			if _, perr := s.m.pg.InsertIntentPrediction(intentID, a.PredictedVulnclass, []string{a.Prediction}, nil); perr != nil {
+				log.Printf("[edge] task %d 意图 #%d 预测登记失败（忽略）: %v", a.TaskID, intentID, perr)
 			}
 			note := ""
 			if autoCreated {
 				note = "（格点不存在已自动建格）"
 			}
-			return actool.Text(fmt.Sprintf("假设已下发为 intent #%d（格点 %s，尝试 %d/%d）%s。worker 领走后判据进度随其终态更新。", id, a.CellID, attempts, db.EdgeCellMaxAttempts, note)), nil
+			return actool.Text(fmt.Sprintf("假设已下发为 intent #%d（格点 %s，尝试 %d/%d）%s。worker 领走后判据进度随其终态更新。", intentID, a.CellID, attempts, db.EdgeCellMaxAttempts, note)), nil
 		})
 }
 

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -151,6 +153,257 @@ RETURNING attempts`, taskID, cellID, EdgeCellDispatched).Scan(&attempts)
 		return 0, fmt.Errorf("record edge dispatch: %w", err)
 	}
 	return attempts, nil
+}
+
+// ErrEdgeCellNotFound 表示事务内记下发时格点不存在（调用方据此触发自动建格）。
+var ErrEdgeCellNotFound = errors.New("edge cell not found")
+
+// ErrEdgeCellNotDispatchable 表示格点已到终态（confirmed/disproven/folded），
+// 状态守卫拒绝再下发。
+var ErrEdgeCellNotDispatchable = errors.New("edge cell not dispatchable")
+
+// RecordEdgeDispatchTx 是 RecordEdgeDispatch 的事务内版本：锁住格点行、校验
+// 状态守卫（仅 open/dispatched 可下发）后 attempts+1、state → dispatched。
+// 返回更新后的 attempts 与行锁读到的旧状态；失败由调用方回滚整个事务
+// （attempts 与 state 都回退到下发前）。
+func (d *DB) RecordEdgeDispatchTx(tx *sql.Tx, taskID int64, cellID string) (int, string, error) {
+	if err := d.ensureEdgeSchema(); err != nil {
+		return 0, "", err
+	}
+	if tx == nil {
+		return 0, "", fmt.Errorf("record edge dispatch tx: nil tx")
+	}
+	var attempts int
+	var state string
+	err := tx.QueryRow(
+		"SELECT attempts, state FROM edge_cells WHERE task_id=$1 AND cell_id=$2 FOR UPDATE",
+		taskID, cellID).Scan(&attempts, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", ErrEdgeCellNotFound
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("record edge dispatch tx: %w", err)
+	}
+	if state != EdgeCellOpen && state != EdgeCellDispatched {
+		return attempts, state, fmt.Errorf("%w: %s", ErrEdgeCellNotDispatchable, state)
+	}
+	if err := tx.QueryRow(
+		"UPDATE edge_cells SET attempts = attempts + 1, state = $3 WHERE task_id=$1 AND cell_id=$2 RETURNING attempts",
+		taskID, cellID, EdgeCellDispatched).Scan(&attempts); err != nil {
+		return 0, state, fmt.Errorf("record edge dispatch tx: %w", err)
+	}
+	return attempts, state, nil
+}
+
+// FoldEdgeCellTx 是 FoldEdgeCell 的事务内版本（封格与下发记账同事务提交/回滚）。
+func (d *DB) FoldEdgeCellTx(tx *sql.Tx, taskID int64, cellID, state string) error {
+	if err := d.ensureEdgeSchema(); err != nil {
+		return err
+	}
+	if tx == nil {
+		return fmt.Errorf("fold edge cell tx: nil tx")
+	}
+	if state != EdgeCellFolded && state != EdgeCellDisproven && state != EdgeCellConfirmed {
+		return fmt.Errorf("非法格点终态 %q", state)
+	}
+	_, err := tx.Exec("UPDATE edge_cells SET state=$3 WHERE task_id=$1 AND cell_id=$2", taskID, cellID, state)
+	return err
+}
+
+// EdgeCellSettlement 是一次「意图终态 → 格点回写」的幂等载荷。
+//
+// 幂等键 = (intent_id, intent_attempts, terminal_state)，落在 criterion_state 的
+// settled_intent_id / settled_attempt / settled_outcome 三个键上：
+//   - 相同 key 再次抵达 = no-op（迟到重放/批量补跑不重复写判据）；
+//   - done：仅当格点仍处于 open/dispatched 且 marker 不是同 key 时才写
+//     confirmed/disproven——绝不覆盖其它意图已落定的格点终态；
+//   - 非 done（exhausted/stopped/blocked/deleted…）：仅当格点 state='dispatched'
+//     时放回 open（其余情况只按幂等键写判据，供 replay 收敛）。
+type EdgeCellSettlement struct {
+	TaskID         int64
+	CellID         string
+	IntentID       int64
+	IntentAttempts int
+	Outcome        string // 意图终态
+	Verdict        string // done 时的格点终态：confirmed / disproven
+	Criterion      map[string]any
+}
+
+// SettleEdgeCellByIntent 以条件 UPDATE 写格点判据/状态。返回是否真的改了一行
+// （false = 幂等命中、格点已处于其它意图的终态、或被另一在飞意图占用，未覆盖）。
+//
+// 归属守卫：若同探索图上仍有别的意图（id<>本次意图，state in open/running/
+// paused）挂在同一格点上，本次结算不改行——旧 ReopenEdgeCell 只看 state=
+// dispatched 不看归属，会把别人在飞的格点误重开/抢写终态。
+func (d *DB) SettleEdgeCellByIntent(s EdgeCellSettlement) (bool, error) {
+	if err := d.ensureEdgeSchema(); err != nil {
+		return false, err
+	}
+	if s.TaskID <= 0 || strings.TrimSpace(s.CellID) == "" || s.IntentID <= 0 || strings.TrimSpace(s.Outcome) == "" {
+		return false, fmt.Errorf("格点结算参数不完整")
+	}
+	criterion := map[string]any{}
+	for k, v := range s.Criterion {
+		criterion[k] = v
+	}
+	criterion["settled_intent_id"] = s.IntentID
+	criterion["settled_attempt"] = s.IntentAttempts
+	criterion["settled_outcome"] = s.Outcome
+	cs, err := json.Marshal(criterion)
+	if err != nil {
+		return false, err
+	}
+	keyIntent := strconv.FormatInt(s.IntentID, 10)
+	keyAttempt := strconv.Itoa(s.IntentAttempts)
+	if s.Outcome == "done" {
+		if s.Verdict != EdgeCellConfirmed && s.Verdict != EdgeCellDisproven {
+			return false, fmt.Errorf("非法格点结论 %q", s.Verdict)
+		}
+		res, err := d.Exec("UPDATE edge_cells "+
+			"SET criterion_state=$3::jsonb, state=$4 "+
+			"WHERE task_id=$1 AND cell_id=$2 "+
+			"  AND state IN ('open','dispatched') "+
+			"  AND NOT (COALESCE(criterion_state->>'settled_intent_id','') = $5 "+
+			"           AND COALESCE(criterion_state->>'settled_attempt','') = $6 "+
+			"           AND COALESCE(criterion_state->>'settled_outcome','') = $7) "+
+			"  AND NOT EXISTS ("+
+			"    SELECT 1 FROM exploration_nodes a "+
+			"    JOIN tasks t ON t.exploration_id = a.exploration_id "+
+			"    WHERE t.id = edge_cells.task_id AND t.deleted_at IS NULL "+
+			"      AND a.kind = 'intent' "+
+			"      AND a.state IN ('open','running','paused') "+
+			"      AND a.id <> $8 "+
+			"      AND a.payload->>'edge_cell' = edge_cells.cell_id)",
+			s.TaskID, s.CellID, cs, s.Verdict, keyIntent, keyAttempt, s.Outcome, s.IntentID)
+		if err != nil {
+			return false, fmt.Errorf("settle edge cell: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}
+	res, err := d.Exec("UPDATE edge_cells "+
+		"SET criterion_state=$3::jsonb, "+
+		"    state = CASE WHEN state='dispatched' THEN 'open' ELSE state END "+
+		"WHERE task_id=$1 AND cell_id=$2 "+
+		"  AND state IN ('open','dispatched') "+
+		"  AND NOT (COALESCE(criterion_state->>'settled_intent_id','') = $4 "+
+		"           AND COALESCE(criterion_state->>'settled_attempt','') = $5 "+
+		"           AND COALESCE(criterion_state->>'settled_outcome','') = $6) "+
+		"  AND NOT EXISTS ("+
+		"    SELECT 1 FROM exploration_nodes a "+
+		"    JOIN tasks t ON t.exploration_id = a.exploration_id "+
+		"    WHERE t.id = edge_cells.task_id AND t.deleted_at IS NULL "+
+		"      AND a.kind = 'intent' "+
+		"      AND a.state IN ('open','running','paused') "+
+		"      AND a.id <> $7 "+
+		"      AND a.payload->>'edge_cell' = edge_cells.cell_id)",
+		s.TaskID, s.CellID, cs, keyIntent, keyAttempt, s.Outcome, s.IntentID)
+	if err != nil {
+		return false, fmt.Errorf("settle edge cell: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// StaleEdgeCell 是滞留 dispatched 的格点及其最新意图信息（reconciliation 输入）。
+type StaleEdgeCell struct {
+	TaskID               int64
+	CellID               string
+	Attempts             int
+	LatestIntentID       int64
+	LatestIntentState    string
+	LatestIntentAttempts int
+}
+
+// ListStaleDispatchedEdgeCells 列出跨任务滞留 dispatched 的格点：同探索图上
+// 不存在任何在飞意图（open/running/paused，payload edge_cell=cell_id），并带回
+// 该格点最新一条意图的 id/state/attempts。limit<=0 取 100。
+func (d *DB) ListStaleDispatchedEdgeCells(limit int) ([]*StaleEdgeCell, error) {
+	return d.listStaleDispatchedEdgeCells(0, limit)
+}
+
+// ListStaleDispatchedEdgeCellsForTask 是 ListStaleDispatchedEdgeCells 的单任务版
+// （fireEdgeWake 在算判据哈希之前对本任务即时收敛，走 (task_id,state) 索引）。
+func (d *DB) ListStaleDispatchedEdgeCellsForTask(taskID int64, limit int) ([]*StaleEdgeCell, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	return d.listStaleDispatchedEdgeCells(taskID, limit)
+}
+
+func (d *DB) listStaleDispatchedEdgeCells(taskID int64, limit int) ([]*StaleEdgeCell, error) {
+	if err := d.ensureEdgeSchema(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := d.Query(`
+SELECT ec.task_id, ec.cell_id, ec.attempts,
+       COALESCE(li.id, 0), COALESCE(li.state, ''), COALESCE(li.attempts, 0)
+FROM edge_cells ec
+JOIN tasks t ON t.id = ec.task_id AND t.deleted_at IS NULL
+LEFT JOIN LATERAL (
+    SELECT n.id, n.state, n.attempts
+    FROM exploration_nodes n
+    WHERE n.exploration_id = t.exploration_id
+      AND n.kind = 'intent'
+      AND n.payload->>'edge_cell' = ec.cell_id
+    ORDER BY n.id DESC
+    LIMIT 1
+) li ON true
+WHERE ec.state = 'dispatched'
+  AND ($2::bigint = 0 OR ec.task_id = $2::bigint)
+  AND NOT EXISTS (
+    SELECT 1 FROM exploration_nodes a
+    WHERE a.exploration_id = t.exploration_id
+      AND a.kind = 'intent'
+      AND a.state IN ('open','running','paused')
+      AND a.payload->>'edge_cell' = ec.cell_id
+  )
+ORDER BY ec.task_id, ec.cell_id
+LIMIT $1`, limit, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*StaleEdgeCell{}
+	for rows.Next() {
+		c := &StaleEdgeCell{}
+		if err := rows.Scan(&c.TaskID, &c.CellID, &c.Attempts,
+			&c.LatestIntentID, &c.LatestIntentState, &c.LatestIntentAttempts); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ReopenStaleEdgeCell 把「已 dispatched 且无在飞意图」的滞留格点放回 open。
+// 条件 UPDATE 兜住与并发新下发的竞争：此刻若已有在飞意图（或格点已不在
+// dispatched / 任务已删），不改任何行。不递减 attempts、不伪造结论。
+func (d *DB) ReopenStaleEdgeCell(taskID int64, cellID string) (bool, error) {
+	if err := d.ensureEdgeSchema(); err != nil {
+		return false, err
+	}
+	res, err := d.Exec(`
+UPDATE edge_cells ec
+SET state=$3
+FROM tasks t
+WHERE ec.task_id=$1 AND ec.cell_id=$2 AND ec.state=$4
+  AND t.id = ec.task_id AND t.deleted_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM exploration_nodes a
+    WHERE a.exploration_id = t.exploration_id
+      AND a.kind = 'intent'
+      AND a.state IN ('open','running','paused')
+      AND a.payload->>'edge_cell' = ec.cell_id
+  )`, taskID, cellID, EdgeCellOpen, EdgeCellDispatched)
+	if err != nil {
+		return false, fmt.Errorf("reopen stale edge cell: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // FoldEdgeCell 封格（熔断③或判据否定）：state → folded/disproven。

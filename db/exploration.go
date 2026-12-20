@@ -217,12 +217,22 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 
 // AddNode writes a typed reasoning node with optional anchors to asset ids.
 func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
-	raw, _ := json.Marshal(payload)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	id, err := s.insertNodeTx(tx, kind, payload, priority, state, origin, anchors)
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
+// insertNodeTx 是节点写入的事务内内核（AddNode 与 AddIntentInScopeWithCreatorTx
+// 共用；调用方持有事务与提交/回滚）。
+func (s *ExplorationStore) insertNodeTx(tx *sql.Tx, kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
+	raw, _ := json.Marshal(payload)
 	var id int64
 	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
@@ -235,7 +245,7 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 			return 0, err
 		}
 	}
-	return id, tx.Commit()
+	return id, nil
 }
 
 // AddNodeInScope writes a typed reasoning node with optional anchors, but only
@@ -491,6 +501,60 @@ func (s *ExplorationStore) AddIntentInScopeWithCreator(taskID int64, payload map
 	return s.AddIntentInScope(taskID, markIntentCreator(payload, creator), priority, anchors, origin)
 }
 
+// AddIntentInScopeWithCreatorTx 是 AddIntentInScopeWithCreator 的事务内版本：
+// 复用调用方事务写入意图与锚点（与格点下发记账同事务提交/回滚）。
+//
+// 前置条件：调用方必须在 Begin 之前完成锚点范围判定（CheckAnchorsInScope）——
+// 范围判定走独立连接池，不能在持有写事务时再取连接（连接池自锁风险）。这里
+// 只保留「有锚点必须有任务上下文」这一条不依赖池的校验。
+func (s *ExplorationStore) AddIntentInScopeWithCreatorTx(tx *sql.Tx, taskID int64, payload map[string]any, priority int, anchors []int64, origin, creator string) (int64, error) {
+	if tx == nil {
+		return 0, fmt.Errorf("add intent tx: nil tx")
+	}
+	if origin == "" {
+		origin = "planner"
+	}
+	if len(anchors) > 0 && taskID <= 0 {
+		return 0, ErrAnchorNoTaskContext
+	}
+	return s.insertNodeTx(tx, "intent", markIntentCreator(payload, creator), priority, "open", origin, anchors)
+}
+
+// CheckAnchorsInScope 暴露锚点范围判定，供事务化写路径在 Begin 之前预检
+// （判定走独立连接池；成功返回 nil，越界/无任务上下文/不存在均为拒绝）。
+func (s *ExplorationStore) CheckAnchorsInScope(taskID int64, anchors []int64) error {
+	if len(anchors) == 0 {
+		return nil
+	}
+	if taskID <= 0 {
+		return ErrAnchorNoTaskContext
+	}
+	return s.db.anchorAssetsInScope(taskID, anchors)
+}
+
+// HasActiveEdgeCellIntentTx 是 HasActiveEdgeCellIntent 的事务内版本（下发事务
+// 锁住格点行后复检，堵住「两个并发下发都过了早期门」的窗口）。
+func (s *ExplorationStore) HasActiveEdgeCellIntentTx(tx *sql.Tx, cellID string) (int64, bool, error) {
+	if tx == nil {
+		return 0, false, nil
+	}
+	if strings.TrimSpace(cellID) == "" {
+		return 0, false, nil
+	}
+	var id int64
+	err := tx.QueryRow(`
+SELECT id FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running','paused')
+  AND payload->>'edge_cell' = $2 LIMIT 1`, s.expID, cellID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
 // AddGoal writes a goal node (state open).
 func (s *ExplorationStore) AddGoal(payload map[string]any, origin string) (int64, error) {
 	return s.AddNode("goal", payload, 0, "open", origin, nil)
@@ -607,17 +671,35 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	return err
 }
 
+// StopNonTerminalIntentsReturning 任务收尾时把残留的非终态意图（open/blocked）
+// 一次原子 UPDATE 置 stopped，并用 RETURNING id 拿到被清理的意图 id，供调用方
+// 逐条 fan-out 终态侧效（DAG 镜像 / 格点回写等）。旧 StopNonTerminalIntents
+// 变薄包装保留原签名/返回类型。
+func (s *ExplorationStore) StopNonTerminalIntentsReturning(reason string) ([]int64, error) {
+	rows, err := s.db.Query(`UPDATE exploration_nodes SET state='stopped', blocked_reason=$2, content_version=content_version+1, completed_at=now()
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','blocked')
+RETURNING id`, s.expID, reason)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // StopNonTerminalIntents 任务收尾时把残留的非终态意图统一置 stopped（方案 v9
 // 批次1⑦：终态必须是终态——done 任务不再携带 open/blocked 尾巴污染监督快照
 // 与 rerun 队列）。返回清理条数。
 func (s *ExplorationStore) StopNonTerminalIntents(reason string) (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='stopped', blocked_reason=$2, content_version=content_version+1, completed_at=now()
-WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','blocked')`, s.expID, reason)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	ids, err := s.StopNonTerminalIntentsReturning(reason)
+	return int64(len(ids)), err
 }
 
 // UpdateGoalPayload rewrites a goal node's text (and optional vulnclass).
@@ -836,6 +918,30 @@ func (s *ExplorationStore) IntentState(id int64) (string, error) {
 	err := s.db.QueryRow(`SELECT state FROM exploration_nodes
 WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, id, s.expID).Scan(&state)
 	return state, err
+}
+
+// IntentSettlementMeta 是意图结算所需的只读元数据：状态、认领计数（幂等键
+// intent_attempts）与所挂偏锋格点。
+type IntentSettlementMeta struct {
+	IntentID int64
+	State    string
+	Attempts int
+	EdgeCell string
+}
+
+// IntentSettlementMeta 读一条意图的结算元数据（不存在返回 nil, nil）。
+func (s *ExplorationStore) IntentSettlementMeta(id int64) (*IntentSettlementMeta, error) {
+	m := &IntentSettlementMeta{IntentID: id}
+	err := s.db.QueryRow(`SELECT state, attempts, COALESCE(payload->>'edge_cell','')
+FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, id, s.expID).
+		Scan(&m.State, &m.Attempts, &m.EdgeCell)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {

@@ -800,6 +800,133 @@ func settleIntentState(store *db.ExplorationStore, intentID int64, expected, sta
 	return transitionIntentStateOwned(store, intentID, expected, state, owner)
 }
 
+// intentFinalizeCtx 携带 worker finalize 专属的侧效入参（reason/runErr）——
+// selfHealOnSettlement / recordIntentBreaker 只在 worker finalize CAS 赢家且
+// 非 replay 时执行（replay 会把终态重新打开/重复烧熔断计数）。
+type intentFinalizeCtx struct {
+	reason harness.TerminalReason
+	runErr error
+}
+
+// intentSettleOpts 是结算原语的调用选项。
+type intentSettleOpts struct {
+	blockReason string             // CAS 赢家后附写 blocked_reason（LLM 额度/治理停止）
+	finalize    *intentFinalizeCtx // 仅 worker finalize CAS 赢家非 replay 传非 nil
+	kbOutcome   bool               // 是否允许 KB 记账（保持 worker finalize 三态口径）
+}
+
+// settleIntentTerminal 是「意图置终态」的单一结算原语：
+//  1. settleIntentState 落终态（带 owner CAS；成功路径内已同步 DAG 镜像）；
+//  2. CAS 冲突时读回最终态——已是任一终态（含 deleted）⇒ 不报故障，以读回的
+//     最终态 cur 调用侧效分发器（replay=true，只补跑幂等状态派生侧效）；
+//  3. 落定后统一分发终态侧效（dispatchIntentSettlement）。
+//
+// 返回 final=最终态；won=CAS 是否本次赢家；conflict=CAS 冲突且读回已是终态；
+// err 为底层 CAS 错误（conflict 时也带回，供调用方如实记录日志）。
+func (e *Engine) settleIntentTerminal(t *Task, intentID int64, expected, target, owner string, opts *intentSettleOpts) (string, bool, bool, error) {
+	if opts == nil {
+		opts = &intentSettleOpts{}
+	}
+	if err := settleIntentState(t.Store, intentID, expected, target, owner); err != nil {
+		if cur, gerr := t.Store.IntentState(intentID); gerr == nil && isTerminalIntentState(cur) {
+			e.dispatchIntentSettlement(t, intentID, cur, true, nil, opts.kbOutcome)
+			return cur, false, true, err
+		}
+		return "", false, false, err
+	}
+	if opts.blockReason != "" {
+		_ = t.Store.SetIntentBlockedReason(intentID, opts.blockReason)
+	}
+	e.dispatchIntentSettlement(t, intentID, target, false, opts.finalize, opts.kbOutcome)
+	return target, true, false, nil
+}
+
+// dispatchIntentSettlement 是终态侧效分发器。
+//
+//	replay=false —— 本次 CAS 赢家，走正常侧效；
+//	replay=true  —— 补跑路径（CAS 冲突读回终态 / 批量收尾），只跑幂等的状态
+//	                派生侧效，绝不跑 selfHeal/breaker。
+//
+// 幂等守卫：
+//   - DAG 镜像：syncPlanNodeOnTransition（状态幂等；replay 时再写一次收敛）；
+//   - 矛盾：replay 时按 (task_id,intent_id) 存在性短路；
+//   - gap：replay 时按 gaps.closed_by_intent 短路；
+//   - worker_knowledge：recordWorkerKnowledge 内按 source_intent_id 短路；
+//   - KB：kb_ledger UNIQUE(strategy_id,intent_id,outcome) 天然幂等。
+func (e *Engine) dispatchIntentSettlement(t *Task, intentID int64, state string, replay bool, fin *intentFinalizeCtx, kbOutcome bool) {
+	if e == nil || t == nil || t.Store == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[settle] task %s 意图 #%d 终态侧效分发 panic（忽略）: %v", taskIDForLog(t), intentID, r)
+		}
+	}()
+	if replay {
+		syncPlanNodeOnTransition(t.Store, intentID, state)
+	}
+	if !replay || !e.intentHasContradiction(t, intentID) {
+		e.detectContradiction(t, intentID, state)
+	}
+	if !replay || !e.intentGapClosedBy(intentID) {
+		e.settleGapOnIntentDone(t, intentID, state)
+	}
+	e.settleEdgeCellOnIntentDone(t, intentID, state)
+	threeState := state == "done" || state == "blocked" || state == "exhausted"
+	needNode := threeState || fin != nil
+	var intent *db.Node
+	if needNode {
+		if node, err := t.Store.GetNode(intentID); err == nil {
+			intent = node
+		}
+	}
+	if intent != nil {
+		e.recordWorkerKnowledge(t, intent, state)
+		if kbOutcome && threeState {
+			e.recordKBOutcome(t, intent, state)
+		}
+	}
+	if fin != nil && intent != nil {
+		// 仅 worker finalize CAS 赢家且非 replay。
+		e.recordIntentBreaker(t, intentID, state, fin.reason, fin.runErr)
+		e.selfHealOnSettlement(t, intent, state, fin.reason, fin.runErr)
+	}
+}
+
+// intentHasContradiction 是矛盾补跑的存在性幂等守卫（replay 用）：同一意图已有
+// 矛盾行 ⇒ 不再重跑矛盾检测（避免重放重复落库/重复路由）。
+func (e *Engine) intentHasContradiction(t *Task, intentID int64) bool {
+	if e == nil || e.m == nil || e.m.pg == nil || t == nil {
+		return false
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return false
+	}
+	var exists bool
+	if err := e.m.pg.QueryRow(
+		`SELECT EXISTS(SELECT 1 FROM contradictions WHERE task_id=$1 AND intent_id=$2)`,
+		taskID, intentID).Scan(&exists); err != nil {
+		return false
+	}
+	return exists
+}
+
+// intentGapClosedBy 是 gap 补跑的幂等守卫（replay 用）：已由该意图闭合过 gap
+// ⇒ 跳过消账，避免 replay 再闭合一条无关的 open gap。
+func (e *Engine) intentGapClosedBy(intentID int64) bool {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return false
+	}
+	var exists bool
+	if err := e.m.pg.QueryRow(
+		`SELECT EXISTS(SELECT 1 FROM gaps WHERE closed_by_intent=$1)`,
+		intentID).Scan(&exists); err != nil {
+		return false
+	}
+	return exists
+}
+
 // syncPlanNodeOnTransition 把一次意图状态迁移镜像进 plan_nodes（D-02，0.15.127）。
 // 权威永远是 exploration_nodes 的真实 state；镜像走权威写通道（expectVersion<0，
 // 回收/结算类权威写，见 db.PlanStore.SetNodeStatus）。镜像缺失（意图建在镜像
@@ -2075,8 +2202,9 @@ const intentExtendSupervisorBudget = 5
 
 // isTerminalIntentState 报告一个意图状态是否终态（与 db 层 CompareAndSetIntentState
 // 的 terminal 判定同口径；引擎侧只读，不重复造第二份 SQL）。
+// deleted 也是终态（与 db.IsSettledIntentState 对齐；软删除后的意图不再回写）。
 func isTerminalIntentState(state string) bool {
-	return state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
+	return state == "done" || state == "blocked" || state == "exhausted" || state == "stopped" || state == "deleted"
 }
 
 // tryLockIntentOps 取该任务的意图转换互斥锁（方案 v9.2 §3.5-F2）。返回 nil =
@@ -2986,10 +3114,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// 任务超时收尾的硬兜底 cancel(非 pause、非 kill)取消了本 run → 归为 exhausted(已收尾),
 	// 不要误标 blocked。此时 worker 通常已在 settlement 阶段把结果写回。
 	if ectx.Err() != nil && e.isSettling(t.ID) {
-		if err := settleIntentState(t.Store, intent.ID, "running", "exhausted", owner); err != nil {
-			log.Printf("[worker %s] task %s 意图 #%d 超时收尾状态落库失败: %v", name, t.ID, intent.ID, err)
-		} else {
-			e.settleEdgeCellOnIntentDone(t, intent.ID, "exhausted") // 0.15.55：终态回写格点（下同）
+		if cur, _, conflict, serr := e.settleIntentTerminal(t, intent.ID, "running", "exhausted", owner, nil); serr != nil {
+			if conflict {
+				log.Printf("[worker %s] task %s 意图 #%d 超时收尾落库冲突：已被并发落为 %s（幂等补跑侧效）: %v", name, t.ID, intent.ID, cur, serr)
+			} else {
+				log.Printf("[worker %s] task %s 意图 #%d 超时收尾状态落库失败: %v", name, t.ID, intent.ID, serr)
+			}
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务超时收尾结束(exhausted)，写回 %s", name, t.ID, intent.ID, wrote)
 		e.touch(t.ID)
@@ -2998,10 +3128,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// 任务已判完成(done via 常规路径)→ 上面 cancelExec 取消了本 run。意图结果已无意义,
 	// 标 stopped(不是 blocked),别污染已完成任务的意图状态。
 	if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
-		if err := settleIntentState(t.Store, intent.ID, "running", "stopped", owner); err != nil {
-			log.Printf("[worker %s] task %s 意图 #%d 终态停止落库失败: %v", name, t.ID, intent.ID, err)
-		} else {
-			e.settleEdgeCellOnIntentDone(t, intent.ID, "stopped")
+		if cur, _, conflict, serr := e.settleIntentTerminal(t, intent.ID, "running", "stopped", owner, nil); serr != nil {
+			if conflict {
+				log.Printf("[worker %s] task %s 意图 #%d 终态停止落库冲突：已被并发落为 %s（幂等补跑侧效）: %v", name, t.ID, intent.ID, cur, serr)
+			} else {
+				log.Printf("[worker %s] task %s 意图 #%d 终态停止落库失败: %v", name, t.ID, intent.ID, serr)
+			}
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
@@ -3009,12 +3141,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
 	if killed {
-		if err := settleIntentState(t.Store, intent.ID, "running", "stopped", owner); err != nil {
-			log.Printf("[worker %s] task %s 意图 #%d planner 停止落库失败: %v", name, t.ID, intent.ID, err)
-		} else {
-			// 被终止同样是终态：格点必须同步回写（若下面 reopen 放回 frontier，
-			// 该意图仍是「在飞」，在飞门会挡住复投，最终态落定时再覆盖一次）。
-			e.settleEdgeCellOnIntentDone(t, intent.ID, "stopped")
+		if cur, _, conflict, serr := e.settleIntentTerminal(t, intent.ID, "running", "stopped", owner, nil); serr != nil {
+			if conflict {
+				log.Printf("[worker %s] task %s 意图 #%d planner 停止落库冲突：已被并发落为 %s（幂等补跑侧效）: %v", name, t.ID, intent.ID, cur, serr)
+			} else {
+				log.Printf("[worker %s] task %s 意图 #%d planner 停止落库失败: %v", name, t.ID, intent.ID, serr)
+			}
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 被终止(stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
@@ -3073,47 +3205,44 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				intent.ID, b.UsedTokens, b.TokenLimit, b.UsedTurns)})
 	}
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
-		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
+		// LLM 链耗尽同样走单一结算原语：CAS running→blocked（带 owner）+ 附写
+		// blocked_reason + 派发状态派生侧效（此前 SetIntentBlockedReason 无
+		// CAS/无侧效，格点会滞留 dispatched）。fin=nil：保留额度阻塞的止损语义，
+		// 不执行 selfHeal（避免把 blocked 重开成 open 绕过额度守卫）。
+		opts := &intentSettleOpts{blockReason: db.IntentBlockedLLMQuota, kbOutcome: true}
+		if cur, _, conflict, serr := e.settleIntentTerminal(t, intent.ID, "running", "blocked", owner, opts); serr != nil {
+			if conflict {
+				log.Printf("[worker %s] task %s 意图 #%d LLM 链耗尽落库冲突：已被并发落为 %s（幂等补跑侧效）: %v", name, t.ID, intent.ID, cur, serr)
+			} else {
+				log.Printf("[worker %s] task %s 意图 #%d LLM 链耗尽 blocked 落库失败: %v", name, t.ID, intent.ID, serr)
+			}
+		}
 		e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
 			Summary: "【LLM 通道故障】意图 #" + fmt.Sprintf("%d", intent.ID) + " 因模型链耗尽转 blocked——请检查 LLM 配置（key/额度），或通过治理工具/设置页切换备用配置"})
 		// v0.10.1：模型链耗尽 ⇒ 任务级止损（自动暂停等人恢复）。同轮风暴只触发一次。
 		e.noteLLMQuotaExhausted(t)
 	} else {
-		if stateErr := settleIntentState(t.Store, intent.ID, "running", state, owner); stateErr != nil {
+		// F2/F5（方案 v10 §12+§16）：worker 终态（done/blocked/exhausted 三态）
+		// 统一经单一结算原语落库并分发终态侧效（detectContradiction /
+		// settleGapOnIntentDone / settleEdgeCellOnIntentDone /
+		// recordWorkerKnowledge / recordKBOutcome / recordIntentBreaker /
+		// selfHealOnSettlement）；CAS 冲突且读回已是终态时，以读回的最终态
+		// cur 幂等补跑状态派生侧效（selfHeal/breaker 不重放）。
+		opts := &intentSettleOpts{
+			finalize:  &intentFinalizeCtx{reason: reason, runErr: err},
+			kbOutcome: true,
+		}
+		cur, _, conflict, stateErr := e.settleIntentTerminal(t, intent.ID, "running", state, owner, opts)
+		if stateErr != nil {
 			// F2 finalize 幂等化：CAS 冲突时读回最终态——已是任一终态 ⇒ 另一写者
 			// 已把它收尾，本次写回放弃、产出经下方兜底标记并入 handoff（按
 			// IntentHasHandoffFact 去重），不再当故障处理（此前 #85 现场：done 落库
 			// 撞并发 ⇒ 日志喊「落库失败」+ 兜底标记 fact，看起来像丢产出）。
-			if cur, gerr := t.Store.IntentState(intent.ID); gerr == nil && isTerminalIntentState(cur) {
+			if conflict {
 				log.Printf("[worker %s] task %s 意图 #%d 终态 %s 落库冲突：已被并发落为 %s（幂等放弃本次写回，产出经兜底并入 handoff）", name, t.ID, intent.ID, state, cur)
 			} else {
 				log.Printf("[worker %s] task %s 意图 #%d 终态 %s 落库失败: %v", name, t.ID, intent.ID, state, stateErr)
 			}
-		} else {
-			// F2/F5（方案 v10 §12+§16）：worker 终态（done/blocked/exhausted 三态）
-			// 落库成功后的奇点循环钩子。两者都 fail-closed（内部一切失败只记日志，
-			// 不改写终态、不阻塞认领循环）：
-			//   detectContradiction —— F2 确定性 diff（预测 vs 实际）+ F3 路由；
-			//   settleGapOnIntentDone —— F5 空缺消账（仅 done 兑现 evidence 类）。
-			// exhausted/无预测在钩子内部自行短路。
-			e.detectContradiction(t, intent.ID, state)
-			e.settleGapOnIntentDone(t, intent.ID, state)
-			// 0.15.53：偏锋格点回写（payload 带 edge_cell 的假设意图才动作）。
-			// 此前「判据进度随终态更新」只是一句回执文案——没有任何回写路径，
-			// 格点永远停在 dispatched、判据哈希建完格就冻结 ⇒ 停滞熔断必然误杀。
-			e.settleEdgeCellOnIntentDone(t, intent.ID, state)
-			// D-04-W3（0.15.135）：done 结算的结构化知识提取——交接结论确定性
-			// 截取成 candidate 行（best-effort，失败只记日志不阻塞结算）。
-			e.recordWorkerKnowledge(t, intent, state)
-			// I-03（0.15.213）：KB 确定性记账——挂策略引用的意图终态未兑现
-			//（无 finding）记 miss；连败 5 次自动退役（best-effort，fail-closed）。
-			e.recordKBOutcome(t, intent, state)
-			// D-09-W1（0.15.139）：意图派发熔断记账——done=成功清零；可重试类
-			// 失败计数，达阈值熔断打开（审计必落，绝不静默）。
-			e.recordIntentBreaker(t, intent.ID, state, reason, err)
-			// D-09-W3（0.15.141）：自愈恢复——可重试类失败按策略表 requeue/
-			// 停止/标注（消费 D-04-W1 分类；预算=plan_nodes.max_retries）。
-			e.selfHealOnSettlement(t, intent, state, reason, err)
 		}
 	}
 	// C4 停滞闸记账：按写回量更新停滞状态（0 写回递增 / 有效写回清零）。
@@ -3649,6 +3778,15 @@ func (e *Engine) recordWorkerKnowledge(t *Task, intent *db.Node, state string) {
 	if e == nil || t == nil || t.Store == nil || intent == nil || state != "done" {
 		return
 	}
+	if e.m != nil && e.m.pg != nil {
+		// 幂等守卫：同一源意图只产一条 candidate（replay/补跑不重复入库）。
+		var dup bool
+		if qerr := e.m.pg.QueryRow(
+			`SELECT EXISTS(SELECT 1 FROM worker_knowledge WHERE exploration_id=$1 AND source_intent_id=$2)`,
+			t.Store.ID(), intent.ID).Scan(&dup); qerr == nil && dup {
+			return
+		}
+	}
 	summary, ok, err := t.Store.IntentHandoffSummary(intent.ID)
 	if err != nil {
 		log.Printf("[worker-knowledge] task %s 意图 #%d 交接摘要读取失败（跳过）: %v", t.ID, intent.ID, err)
@@ -3975,13 +4113,15 @@ func (e *Engine) StopIntent(taskID string, intentID int64, reason string) (bool,
 		return false, fmt.Sprintf("意图 #%d 的终态转换正在进行，本次停止放弃（下轮监督重试）", intentID)
 	}
 	defer ops.Unlock()
-	if err := transitionIntentState(t.Store, intentID, "running", "exhausted"); err != nil {
+	// 单一结算原语：CAS running→blocked + 附写治理停止原因 + 幂等侧效分发。
+	// 最终真实终态是 blocked（保持既有裁决语义，不再先 exhausted 再被无条件覆盖）。
+	cur, _, conflict, err := e.settleIntentTerminal(t, intentID, "running", "blocked", "", &intentSettleOpts{blockReason: "治理停止：" + reason})
+	if err != nil {
+		if conflict {
+			return false, fmt.Sprintf("停止失败（意图不在 running 态，已并发落为 %s）: %v", cur, err)
+		}
 		return false, "停止失败（意图不在 running 态？）: " + err.Error()
 	}
-	// 0.15.53：治理停止同样是意图终态——偏锋格点必须同步回写（否则格点滞留
-	// dispatched，停滞熔断会拿冻结的判据哈希误杀整条运行）。
-	e.settleEdgeCellOnIntentDone(t, intentID, "exhausted")
-	_ = t.Store.SetIntentBlockedReason(intentID, "治理停止："+reason)
 	summary := fmt.Sprintf("【治理停止】意图 #%d 已停（%s）——监督者判定跑偏/无前景", intentID, trunc(reason, 80))
 	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 	return true, summary
@@ -3994,10 +4134,15 @@ func (e *Engine) settleIntentsOnConclude(t *Task, reason string) {
 	if t == nil || t.Store == nil {
 		return
 	}
-	if n, err := t.Store.StopNonTerminalIntents(reason); err != nil {
+	if ids, err := t.Store.StopNonTerminalIntentsReturning(reason); err != nil {
 		log.Printf("[conclude] task %s 非终态意图清理失败: %v", t.ID, err)
-	} else if n > 0 {
-		log.Printf("[conclude] task %s 收尾清理非终态意图 %d 条", t.ID, n)
+	} else if len(ids) > 0 {
+		log.Printf("[conclude] task %s 收尾清理非终态意图 %d 条", t.ID, len(ids))
+		// 提交后逐条 fan-out 终态侧效（DAG 镜像 + 幂等状态派生）；best-effort：
+		// 侧效内部失败只记日志，不回滚已提交的批量收尾。
+		for _, id := range ids {
+			e.dispatchIntentSettlement(t, id, "stopped", true, nil, false)
+		}
 	}
 	// W11①（方案 v10 §6）：终态同时过期 task/task_tool 级 SoD 改判（随任务生命周期，
 	// 终态后改判不可用）。本函数是所有终态路径的汇合点（ConcludeTask / 停滞闸 /

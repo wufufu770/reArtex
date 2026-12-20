@@ -1,3 +1,27 @@
+## 0.18.83 — fix(edge)：意图终态回写格点收敛为幂等条件原语（EDGE-1）
+
+**现状**：`server/edge_wake.go` 的 `settleEdgeCellOnIntentDone` 不幂等——每次调用都重写带 `ts` 的 `criterion_state`，`FoldEdgeCell` 无条件覆盖终态（可把 `confirmed` 覆盖成 `disproven`），`ReopenEdgeCell` 只判 `state='dispatched'` 不校验意图归属（会把别人在飞的格点误重开）。同时 `server/engine.go` 的 worker finalize 只在 CAS 成功分支调格点回写，CAS 冲突分支不补跑；`settleIntentsOnConclude` 批量收尾不回写；`StopIntent` 先转 exhausted 再被 `SetIntentBlockedReason` 覆盖为 blocked。
+
+**落地**（业务文件 5 个：`db/edge_run.go`、`db/exploration.go`、`server/edge_tools.go`、`server/edge_wake.go`、`server/engine.go`；新增测试 2 个：`db/edge_settle_test.go`、`server/edge_settle_idempotent_test.go`）：
+- `db/edge_run.go`：新增 `SettleEdgeCellByIntent` 幂等条件 UPDATE，幂等键 `(intent_id, intent_attempts, terminal_state)` 落在 `criterion_state` 的 `settled_intent_id`/`settled_attempt`/`settled_outcome`；done 仅在 `state IN ('open','dispatched')` 且非同一 key 时写 confirmed/disproven，非 done 仅在 open/dispatched 时更新且只把 dispatched 放回 open；并新增归属守卫——同探索图上仍有其它在飞意图（`open/running/paused`）挂在同一格点时不改行。另含事务内下发/封格（`RecordEdgeDispatchTx`/`FoldEdgeCellTx`）与滞留 dispatched 的 reconciliation（`ListStaleDispatchedEdgeCells*`/`ReopenStaleEdgeCell`）。
+- `db/exploration.go`：新增 `AddIntentInScopeWithCreatorTx`/`CheckAnchorsInScope`/`HasActiveEdgeCellIntentTx`、`StopNonTerminalIntentsReturning`（返回被收尾意图 id 供侧效 fan-out，旧 `StopNonTerminalIntents` 变薄包装保持签名/返回类型）、`IntentSettlementMeta`。
+- `server/edge_tools.go`：`edge_dispatch` 改为单事务编排（行锁记账→在飞复检→封顶/意图落图→提交；锚点范围在 Begin 之前预检），失败整体回滚。
+- `server/edge_wake.go`：`settleEdgeCellOnIntentDone` 切换到 `SettleEdgeCellByIntent`；`fireEdgeWake` 增加滞留格点 reconciliation（跨任务 30s 节流 sweep + 单任务即时收敛）。
+- `server/engine.go`：新增单一终态结算原语 `settleIntentTerminal` + 侧效分发器 `dispatchIntentSettlement`；CAS 冲突且读回已终态时以读回终态幂等补跑状态派生侧效（`replay=true` 只补跑 DAG 镜像/矛盾/gap/格点/知识/KB，**不重放** `selfHealOnSettlement` 与 `recordIntentBreaker`）；`settleIntentsOnConclude` 逐条 fan-out；`StopIntent` 直接 CAS `running→blocked` 并附写治理停止原因，真实终态保持 blocked。
+- 明确不做：不放宽 `EdgeCellMaxAttempts=2`；不改 `settleIntentState`/`transitionIntentState`/`CompareAndSetIntentState(Owned)`/`syncPlanNodeOnTransition` 的签名与语义；不改 `SetIntentBlockedReason` 会改状态的行为；`StopIntent` 裁决语义保持 blocked；不改任何既有测试文件/断言；不改 `db/schema.sql`。
+
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，零真实 LLM 请求，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，未连现役库）：
+- `gofmt -l db/edge_run.go db/exploration.go server/edge_tools.go server/edge_wake.go server/engine.go db/edge_settle_test.go server/edge_settle_idempotent_test.go`：无输出（exit 0）
+- `go build ./...`：exit 0；`go vet ./...`：exit 0
+- `go test ./db -run 'TestEdgeSettleByIntentIdempotentAndOwnership' -count=1 -timeout 15m -v`：exit 0，PASS 24.05s，`ok github.com/Autumn-27/artex/db 25.384s`
+- `go test ./server/ -run 'TestEdgeSettleIdempotentServerSide|TestEdgeSettleConflictReplayNoSelfHeal|TestStopIntentKeepsBlocked' -count=1 -timeout 20m -v`：exit 0，三条全 PASS（25.22s / 4.41s / 4.57s），`ok github.com/Autumn-27/artex/server 35.979s`
+- 回归既有 edge 用例 `go test ./server/ -run 'TestSettleEdgeCellOnIntentDone|TestEdgeInitCellsAndDispatchAutoCreate|TestEdgeDispatchInFlightGate|TestEdgeConcludeRefusesWhileInFlight|TestEdgeCellHashesMovesOnBookkeeping' -count=1 -timeout 20m -v`：exit 0，五条全 PASS，`ok github.com/Autumn-27/artex/server 40.033s`
+- `sh scripts/verify-readme-version.sh`：exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2`：exit 0
+
+**对齐检查**：版本链四件套一致：`VERSION` 0.18.83 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.83` / 本文件顶部定点插入（只增不删）；业务文件恰好 5 个 + 新增测试 2 个（未改任何既有测试文件），均为 Tier-2，不需要 A-16/--allow-tier0，未改 `docs/SECURITY-HARDENING.md` 与 `db/schema.sql`；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
+
+**差异登记**：`ReopenEdgeCell` 保留原签名与实现（未被结算路径再调用），"对不属于该意图的格点不生效" 由 `SettleEdgeCellByIntent` 的状态守卫 + 幂等键 + 在飞意图归属守卫承接，并在 `db/edge_settle_test.go`、`server/edge_settle_idempotent_test.go` 中断言已终态格点、被另一在飞意图占用格点、重投后旧 key 重放均不被重开/改写。工作区承接了前一个被中断实施代理留下的 5 文件未提交改动（含事务化下发记账与滞留格点 reconciliation），核实自洽且编译/测试通过，未回滚。事后自证实际输出：`git show --name-only --format= HEAD | grep '_test\.go$'` 仅命中 `db/edge_settle_test.go` 与 `server/edge_settle_idempotent_test.go`；`CHANGELOG.md` 的 numstat 为 +24 -0；5 个业务文件 numstat 为 `db/edge_run.go` +253 -0、`db/exploration.go` +115 -9、`server/edge_tools.go` +81 -31、`server/edge_wake.go` +97 -28、`server/engine.go` +196 -51（合计 +742 -119，删除行均来自前一个被中断代理的替换式改动，本轮未新增业务删除）。注意：`git show --numstat` 每行以	分隔的增/删计数开头而不是 `-`，故卡面 `grep '^-[^-]'` 对 numstat 输出恒无命中，不能作为「零删除行」证据；真实删除计数见第二列 119。
+
 ## 0.18.82 — fix(tasks)：SetTerminalStatusGuarded 对非终态入参不再盖 completed_at（DEADLINE-STAMP-1）
 
 **现状**：`db/tasks.go` 的 `SetTerminalStatusGuarded` 只守卫目标行「尚未终态」（`WHERE ... AND status NOT IN ('done','failed','timeout')`），却不校验入参是否为终态，`completed_at` 被无条件 `COALESCE(completed_at, now())` 盖章；而同文件 `SetStatus` 的口径是「仅终态盖一次、非终态清空」。唯一调用方 `Manager.SetTaskStatusGuarded`（doc 写「仅写 TERMINAL 状态」）被零产出守卫以 `"paused"` 调用（`server/engine.go` `refuseDoneIfNoOutput`），且 `won` 后无条件把内存句柄 `CompletedAt` 也盖上当前 unix 秒。结果：暂停任务破坏 `db.Task.CompletedAt` 字段契约（非终态应 nil）、DTO `completed_at`/`completed_unix` 在 UI 显示「已完成于 X」，`COALESCE` 令该假时间戳此后无法清除，并波及报告与归档恢复。
