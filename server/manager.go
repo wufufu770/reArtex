@@ -1602,8 +1602,15 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
-			if state.CompletedAt == 0 {
-				state.CompletedAt = time.Now().Unix()
+			// Mirror the DB's completed_at rule (same as SetStatus): stamp once for a
+			// terminal incoming status, clear for a non-terminal one — the zero-output
+			// guard calls this with "paused", which must not show a finish time.
+			if pgdb.IsTerminal(status) {
+				if state.CompletedAt == 0 {
+					state.CompletedAt = time.Now().Unix()
+				}
+			} else {
+				state.CompletedAt = 0
 			}
 		})
 	}

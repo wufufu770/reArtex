@@ -1,3 +1,19 @@
+## 0.18.82 — fix(tasks)：SetTerminalStatusGuarded 对非终态入参不再盖 completed_at（DEADLINE-STAMP-1）
+
+**现状**：`db/tasks.go` 的 `SetTerminalStatusGuarded` 只守卫目标行「尚未终态」（`WHERE ... AND status NOT IN ('done','failed','timeout')`），却不校验入参是否为终态，`completed_at` 被无条件 `COALESCE(completed_at, now())` 盖章；而同文件 `SetStatus` 的口径是「仅终态盖一次、非终态清空」。唯一调用方 `Manager.SetTaskStatusGuarded`（doc 写「仅写 TERMINAL 状态」）被零产出守卫以 `"paused"` 调用（`server/engine.go` `refuseDoneIfNoOutput`），且 `won` 后无条件把内存句柄 `CompletedAt` 也盖上当前 unix 秒。结果：暂停任务破坏 `db.Task.CompletedAt` 字段契约（非终态应 nil）、DTO `completed_at`/`completed_unix` 在 UI 显示「已完成于 X」，`COALESCE` 令该假时间戳此后无法清除，并波及报告与归档恢复。
+
+**落地**（业务文件 2 个：`db/tasks.go`、`server/manager.go`；新增测试 1 个：`server/deadline_stamp_test.go`）：
+- `db/tasks.go` `SetTerminalStatusGuarded` 的 `completed_at` 改为与 `SetStatus` 同口径的 `CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END`；`WHERE` 守卫与 `won` 语义不变，不校验入参终态性（零产出守卫仍以 `"paused"` 调用）；doc 注释写明 WHERE 只守卫目标行、不校验入参、非终态清空口径。
+- `server/manager.go` `SetTaskStatusGuarded` 内存镜像改用 `pgdb.IsTerminal(status)`：终态时保持「`CompletedAt == 0` 才盖当前 unix 秒」，非终态时置 0，与 DB 的 `ELSE NULL` 对齐。
+- 新增 `server/deadline_stamp_test.go`（4 个用例）：非终态 `paused` 不盖 completed_at（DB NULL / 内存句柄 0 / DTO 空）、终态 `done` 盖一次且已终态任务再调 `won=false` 不改写首次时间戳、连续终态写入不重复盖章、`SetStatus("running")` 回到非终态清空 completed_at 与内存镜像。
+- 不改 `SetStatus`、`db.IsTerminal`、任何既有测试文件/断言；不改 `SetTaskStatusGuarded` 后 `noteTaskGrade`/`noteTaskSummary` 的调用与语义（对 `"paused"` 仍会被调用，属另一独立问题，已知未改）。
+
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，零真实 LLM 请求，未连现役库）：`gofmt -l db/tasks.go server/manager.go server/deadline_stamp_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./db -run 'Task|Terminal|Status|Queue' -count=1 -timeout 15m` exit 0（`ok github.com/Autumn-27/artex/db 364.013s`，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，未连现役库）；`go test ./server/ -run 'DeadlineStamp|TerminalStatus|Goalless|PauseGuard|RefuseDoneIfNoOutput|ExceptionCenter|ExceptionGoalUnreachable|TaskSummary|SchedulerG3|AutoMetrics' -count=1 -timeout 20m` exit 0（`ok github.com/Autumn-27/artex/server 110.636s`，新增 4 个用例与既有守卫/暂停/异常中心/总结/调度/指标用例全 PASS，无基线失败命中）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` exit 0。
+
+**对齐检查**：版本链四件套一致：`VERSION` 0.18.82 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.82` / 本文件顶部定点插入（未覆盖写）；业务文件 2 个（`db/tasks.go` 仅 `SetTerminalStatusGuarded` 的 SQL 与 doc 注释一个 hunk；`server/manager.go` 仅内存镜像一个 hunk）+ 新增测试 1 个（`server/deadline_stamp_test.go`），均为 Tier-2，无需 A-16/--allow-tier0，未改 `docs/SECURITY-HARDENING.md`；既有测试文件与断言零改动；未改 `db/triggers.go`、`server/report_gen.go`、`db/task_archives_restore.go`；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
+
+**差异登记**：SQL 口径与 `SetStatus` 对齐的说明落在 `db/tasks.go` `SetTerminalStatusGuarded` 的 doc 注释 `:1073-1084`（WHERE 只保证目标任务尚未终态、不校验入参；零产出守卫以 `"paused"` 调用；completed_at 仅终态入参盖一次、非终态清空）；内存镜像判终态落在 `server/manager.go` `:1605-1614`（`pgdb.IsTerminal(status)` + 非终态置 0）；新增测试断言说明落在 `server/deadline_stamp_test.go` 文件头 `:13-26`。已知未改：`server/manager.go` `:1619-1623` 的 `noteTaskGrade` / `noteTaskSummary` 调用仍会对 `"paused"` 执行（其中 `noteTaskGrade` 会清评级、`noteTaskSummary` 内部按 `IsTerminal` 提前返回，均为既有行为），属与本卡独立的另一个问题，本卡不碰。
+
 ## 0.18.81 — fix(actionpolicy)：restore 腿旗标扫描改为在第一个 `--` 处停止（GITDISCARD-2）
 
 **现状**：0.18.80（GITDISCARD-1）新增的 `restore` 腿从 `argv[2:]` 起整段扫描 `--staged`/`-S`、`--worktree`/`-W`、`--source`/`-s`。但 git 的语义是 **`--` 之后的全部 token 都是 pathspec，不是旗标**：`git restore -- -S`（恢复名为 `-S` 的文件）被误当 `--staged` 判成纯索引形态而放行，真实行为是用索引覆盖工作区里的 `-S`，未提交改动不可恢复丢失；`git restore -- --staged` 同理 `hasLongFlag` 命中 `--staged` 被放行。属 Tier-0 删除闸上的真实 fail-open。

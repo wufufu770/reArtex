@@ -1070,15 +1070,23 @@ UPDATE tasks
 	return err
 }
 
-// SetTerminalStatusGuarded sets a terminal status only when the task is NOT already
+// SetTerminalStatusGuarded writes status only when the task row is NOT already
 // terminal, so a completed↔timeout race resolves to the first writer (won=true).
 // Returns won=false (no error) when another terminal status already stuck — the
 // caller then leaves it alone. Non-terminal transitions / re-run still use SetStatus.
+//
+// The WHERE clause guards only the TARGET ROW ("the task is not yet terminal"); it
+// does NOT validate the incoming status — the zero-output guard calls this with
+// "paused" (engine.refuseDoneIfNoOutput). completed_at follows the same rule as
+// SetStatus: stamped once (COALESCE keeps the first stamp stable) only when the
+// incoming status is terminal (done/failed/timeout); a non-terminal write clears it
+// (ELSE NULL) so a task that never reached / left a terminal state carries no stale
+// finish time. won semantics are unchanged (won reports whether the row was updated).
 func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err error) {
 	res, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
-       completed_at = COALESCE(completed_at, now())
+       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
  WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
 	if err != nil {
 		return false, err
