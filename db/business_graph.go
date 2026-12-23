@@ -216,6 +216,10 @@ func (d *DB) UpsertBizNodeInScope(taskID, companyID int64, in BizNodeInput) (int
 	if err != nil {
 		return 0, fmt.Errorf("props: %w", err)
 	}
+	// JSONB-B3b：props 进 jsonb 前清洗；业务节点是核心数据，清洗失败整单拒。
+	if props, err = CleanJSONB(props); err != nil {
+		return 0, fmt.Errorf("biz_nodes.props 不可写: %w", err)
+	}
 	var id int64
 	err = d.QueryRow(`
 INSERT INTO biz_nodes(company_id, task_id, layer, node_type, name, raw_name, description, props, confidence, source)
@@ -285,6 +289,10 @@ func (d *DB) UpsertBizEdgeInScope(taskID, companyID int64, in BizEdgeInput) (int
 	if err != nil {
 		return 0, fmt.Errorf("props: %w", err)
 	}
+	// JSONB-B3b：props 进 jsonb 前清洗；业务边是核心数据，清洗失败整单拒。
+	if props, err = CleanJSONB(props); err != nil {
+		return 0, fmt.Errorf("biz_edges.props 不可写: %w", err)
+	}
 	confidence := strings.TrimSpace(in.Confidence)
 	if confidence != "observed" {
 		confidence = "inferred"
@@ -352,6 +360,17 @@ func (d *DB) RecordBizDiffInScope(taskID, companyID int64, diffType, description
 	}
 	designJSON, _ := json.Marshal(designRef)
 	behaviorJSON, _ := json.Marshal(behaviorRef)
+	// JSONB-B3b：两侧证据进 jsonb 前清洗；差异记录是核心数据，失败整单拒。
+	if cleaned, err := CleanJSONB(designJSON); err != nil {
+		return 0, fmt.Errorf("biz_layer_diffs.design_ref 不可写: %w", err)
+	} else {
+		designJSON = cleaned
+	}
+	if cleaned, err := CleanJSONB(behaviorJSON); err != nil {
+		return 0, fmt.Errorf("biz_layer_diffs.behavior_ref 不可写: %w", err)
+	} else {
+		behaviorJSON = cleaned
+	}
 	var id int64
 	err := d.QueryRow(`
 INSERT INTO biz_layer_diffs(company_id, task_id, diff_type, severity, design_ref, behavior_ref, description, wstg_ref, stride_ref)
@@ -678,6 +697,10 @@ func (d *DB) UpdateBizDiffStatus(id int64, status string, behaviorRef map[string
 		if err != nil {
 			return err
 		}
+		// JSONB-B3b：behavior_ref 进 jsonb 前清洗，失败拒绝（不半写状态/证据）。
+		if b, err = CleanJSONB(b); err != nil {
+			return fmt.Errorf("biz_layer_diffs.behavior_ref 不可写: %w", err)
+		}
 		_, err = d.Exec(`UPDATE biz_layer_diffs SET status=$2, behavior_ref=$3 WHERE id=$1`, id, status, b)
 		return err
 	}
@@ -793,8 +816,14 @@ func (d *DB) SnapshotBizModel(companyID, taskID int64, snapshot json.RawMessage,
 	if err := d.ensureBizSchema(); err != nil {
 		return 0, err
 	}
+	// JSONB-B3b：快照是回滚点，进 jsonb 前清洗；失败拒绝而不是落一份空快照。
+	cleaned, err := CleanJSONB(snapshot)
+	if err != nil {
+		return 0, fmt.Errorf("biz_model_versions.snapshot 不可写: %w", err)
+	}
+	snapshot = cleaned
 	var version int
-	err := d.QueryRow(`
+	err = d.QueryRow(`
 INSERT INTO biz_model_versions(company_id, task_id, version, snapshot, change_summary)
 VALUES ($1,$2,
   COALESCE((SELECT MAX(version)+1 FROM biz_model_versions WHERE company_id=$1), 1),

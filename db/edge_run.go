@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -130,6 +131,10 @@ func (d *DB) UpsertEdgeCell(taskID int64, cellID, methodologyID string, criterio
 	cs, err := json.Marshal(criterionState)
 	if err != nil {
 		return err
+	}
+	// JSONB-B3b：criterion_state 进 jsonb 前清洗；判据进度是核心记账，坏值拒绝。
+	if cs, err = CleanJSONB(cs); err != nil {
+		return fmt.Errorf("edge_cells.criterion_state 不可写: %w", err)
 	}
 	_, err = d.Exec(`
 INSERT INTO edge_cells(task_id, cell_id, methodology_id, criterion_state)
@@ -531,6 +536,14 @@ func (d *DB) ConcludeEdgeRun(runID int64, stopReason string, stopDetail map[stri
 	b, err := json.Marshal(stopDetail)
 	if err != nil {
 		return err
+	}
+	// JSONB-B3b：stop_detail 是附属明细——不可写时降级空对象并记日志（不得静默），
+	// stop_reason 仍必须落库，否则运行永远收不了尾。
+	if cleaned, cerr := CleanJSONB(b); cerr != nil {
+		log.Printf("[edge] stop_detail 不可写，降级为空对象: %v", cerr)
+		b = []byte(`{}`)
+	} else {
+		b = cleaned
 	}
 	_, err = d.Exec(`UPDATE edge_runs SET stop_reason=$2, stop_detail=$3 WHERE id=$1`,
 		runID, stopReason, b)

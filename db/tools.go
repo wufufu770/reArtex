@@ -3,7 +3,18 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 )
+
+// cleanToolJSONB 清洗进 tools 表 JSONB 列的载荷。工具定义是核心数据：清洗失败
+// 带落点拒绝写入，绝不静默丢字段。
+func cleanToolJSONB(field string, raw json.RawMessage) (json.RawMessage, error) {
+	cleaned, err := CleanJSONB(raw)
+	if err != nil {
+		return nil, fmt.Errorf("tools.%s 不可写: %w", field, err)
+	}
+	return cleaned, nil
+}
 
 // Tool is one row of the built-in tool catalog. key + handler live in code; this
 // row carries only the page-editable surface: description, parameter schema
@@ -35,7 +46,15 @@ func (d *DB) SeedTool(key, desc string, schema, agents json.RawMessage) error {
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
-	_, err := d.Exec(`
+	schema, err := cleanToolJSONB("schema", schema)
+	if err != nil {
+		return err
+	}
+	agents, err = cleanToolJSONB("agents", agents)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
 ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
@@ -80,7 +99,15 @@ func (d *DB) UpsertToolForce(key, desc string, schema, agents json.RawMessage) e
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
-	_, err := d.Exec(`
+	schema, err := cleanToolJSONB("schema", schema)
+	if err != nil {
+		return err
+	}
+	agents, err = cleanToolJSONB("agents", agents)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
 ON CONFLICT (key) DO UPDATE
@@ -100,7 +127,11 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
+	schema, err := cleanToolJSONB("schema", schema)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
 	return err
 }
 
@@ -162,7 +193,19 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
-	_, err := d.Exec(`
+	schema, err := cleanToolJSONB("schema", schema)
+	if err != nil {
+		return err
+	}
+	exec, err = cleanToolJSONB("exec", exec)
+	if err != nil {
+		return err
+	}
+	agents, err = cleanToolJSONB("agents", agents)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred)
 VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
 		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
@@ -184,7 +227,19 @@ func (d *DB) UpdateCustomTool(t *Tool) error {
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
-	_, err := d.Exec(`
+	schema, err := cleanToolJSONB("schema", schema)
+	if err != nil {
+		return err
+	}
+	exec, err = cleanToolJSONB("exec", exec)
+	if err != nil {
+		return err
+	}
+	agents, err = cleanToolJSONB("agents", agents)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8
 WHERE key=$1 AND system=false`,
 		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
@@ -225,7 +280,15 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
-	_, err := d.Exec(`
+	schema, err := cleanToolJSONB("schema", schema)
+	if err != nil {
+		return err
+	}
+	agents, err = cleanToolJSONB("agents", agents)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
 		key, desc, schema, agents, enabled)
 	return err

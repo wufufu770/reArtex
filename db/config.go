@@ -352,6 +352,18 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	}
 	modelsJSON, _ := json.Marshal(p.Models)
 	baseURLsJSON, _ := json.Marshal(p.BaseURLs)
+	// JSONB-B3b：models/base_urls 进 jsonb 列前清洗（NUL 转义/孤立代理项/非法
+	// UTF-8 会让 PostgreSQL 拒整行）。profile 的核心配置清洗失败就拒绝，不静默丢。
+	if cleaned, err := CleanJSONB(modelsJSON); err != nil {
+		return 0, fmt.Errorf("llm_profiles.models 不可写: %w", err)
+	} else {
+		modelsJSON = cleaned
+	}
+	if cleaned, err := CleanJSONB(baseURLsJSON); err != nil {
+		return 0, fmt.Errorf("llm_profiles.base_urls 不可写: %w", err)
+	} else {
+		baseURLsJSON = cleaned
+	}
 	if p.ID == 0 {
 		var id int64
 		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,models,base_urls,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,api_key_cipher)
@@ -1145,6 +1157,17 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	}
 	if env == "" {
 		env = "{}"
+	}
+	// JSONB-B3b：args/env 是 jsonb 列，写前清洗；清洗失败拒绝保存（配置是核心数据）。
+	if cleaned, err := CleanJSONB([]byte(args)); err != nil {
+		return 0, fmt.Errorf("mcp_servers.args 不可写: %w", err)
+	} else {
+		args = string(cleaned)
+	}
+	if cleaned, err := CleanJSONB([]byte(env)); err != nil {
+		return 0, fmt.Errorf("mcp_servers.env 不可写: %w", err)
+	} else {
+		env = string(cleaned)
 	}
 	if m.ID == 0 {
 		var id int64

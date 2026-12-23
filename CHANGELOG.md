@@ -1,3 +1,16 @@
+## 0.18.132 — fix(jsonb)：B3b 组四个文件写点接入 CleanJSONB（JSONB-B3b）
+
+**现状**：工具定义、profile models/base_urls、MCP args/env、业务图节点/边/差异/快照、偏锋判据状态等写点未清洗，坏载荷会让整条写入失败。
+
+**落地**（业务文件 4 个：`db/tools.go`、`db/config.go`、`db/business_graph.go`、`db/edge_run.go`；新增测试 1 个：`db/jsonb_b3b_test.go`）：
+- 核心数据（工具 schema/agents/exec、profile models/base_urls、MCP args/env、业务图、判据状态）：清洗失败**拒绝**并带列名。
+- 附属明细（`ConcludeEdgeRun.stop_detail`）：降级 `{}` + 日志，`stop_reason` 仍落库。
+- 不重复处理 0.18.130 已覆盖的写点。
+
+**验证**（隔离库，独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestJSONBB3b'` → `ok 35.370s`；`go test ./db -run '^TestMigrateLLMProfileKeys$'`（单独）→ `ok 23.622s`（该用例在混合批次里偶红是既有的共享库顺序依赖，与本次无关）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.131 — fix(jsonb)：通知渠道与事件快照写点接入 CleanJSONB（JSONB-B3a）
 
 **现状**：`notification_channels.config/filter` 与 `notification_events.snapshot` 直接写 jsonb，含 NUL 转义/孤立代理项/非法 UTF-8 时整条写入失败。
