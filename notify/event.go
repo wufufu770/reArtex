@@ -37,6 +37,10 @@ type Item struct {
 	// 状态变更事件专用；两项均非空时渲染成「待处理 → 已修复」。
 	FromStatus string
 	ToStatus   string
+	// DeliveryID 是这条条目对应的投递行 id（NOTIF-IDEM-1b）：接收端可用它做
+	// 端到端去重（同一投递因标记失败被重发时 id 不变）。0 表示无投递身份
+	//（如渠道测试消息），渲染时省略。
+	DeliveryID int64
 }
 
 // IsStatusChange 报告该条目是否为状态变更事件。

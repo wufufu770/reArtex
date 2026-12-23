@@ -48,7 +48,8 @@ const webhookDefaultTemplate = `{
       "severity": {{json $it.Severity}},
       "summary": {{json $it.Summary}},
       "assets": {{json $it.Assets}},
-      "detail_url": {{json $it.DetailURL}}
+      "detail_url": {{json $it.DetailURL}}{{if $it.DeliveryID}},
+      "delivery_id": {{$it.DeliveryID}}{{end}}
     }
 {{- end}}
   ]
@@ -76,6 +77,8 @@ type webhookItem struct {
 	DetailURL     string
 	FromStatus    string
 	ToStatus      string
+	// DeliveryID 是投递行 id（NOTIF-IDEM-1b），接收端可据此做端到端去重。
+	DeliveryID int64
 	// StatusLabel 是状态变更的可读描述，如「待处理 → 已修复」；非状态变更时为空。
 	StatusLabel string
 }
@@ -214,6 +217,7 @@ func newWebhookTemplateData(m Message) webhookTemplateData {
 			DetailURL:     it.DetailURL,
 			FromStatus:    it.FromStatus,
 			ToStatus:      it.ToStatus,
+			DeliveryID:    it.DeliveryID,
 		}
 		if it.IsStatusChange() {
 			wi.StatusLabel = StatusLabel(it.FromStatus) + " → " + StatusLabel(it.ToStatus)

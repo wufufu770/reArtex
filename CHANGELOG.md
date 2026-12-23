@@ -1,3 +1,16 @@
+## 0.18.98 — feat(notify)：Webhook 载荷暴露 delivery_id，接收端可做端到端去重（NOTIF-IDEM-1b）
+
+**现状**：投递是 at-least-once（租约自愈），接收端没有任何稳定身份可用来去重；`notify.Item` 也不携带投递行 id。
+
+**落地**（业务文件 3 个：`notify/event.go`、`notify/webhook.go`、`server/notifier.go`；新增测试 1 个：`notify/delivery_id_test.go`）：
+- `notify.Item` 增 `DeliveryID int64`（0 = 无投递身份，如渠道测试消息）。
+- `server/notifier.go`：`itemFor(ctx, snap, baseURL, deliveryID)` 由 `dl.ID` 填充；`renderSingle`/`renderBatch` 两处调用点同步（与 included 一一对应，digest 批量逐项对齐）。
+- `notify/webhook.go`：`webhookItem` 增 `DeliveryID` 并映射；默认模板用 `{{if $it.DeliveryID}}` 条件输出，DeliveryID=0 时输出与旧版逐字一致（既有测试不改仍绿）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./notify ./server` 通过；`go test ./notify` → `ok 1.235s`（新增：有 id 输出、0 不输出、批量逐项对齐）；`go test ./server -run 'TestNotify|TestDelivery'`（隔离库）→ `ok 105.697s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.97 — docs(skill)：playwright-cli SKILL.md 缩到 300 行帽内并修正 mcps 指向（SKILL-TRIM-1）
 
 **现状**：`skills/playwright-cli/SKILL.md` 已 421 行，超过 `skills/*/SKILL.md` 的 300 行绝对帽（rsi_guard 强制，规则是「只能缩不能涨」）；frontmatter 的 `mcps: [browser]` 指向已判死的旧 browser MCP 行（BROWSER-1 已把 canonical 行定为 `playwright-cli`）。

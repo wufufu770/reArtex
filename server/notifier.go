@@ -417,7 +417,7 @@ func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery
 	if err != nil {
 		return notify.Message{}, err
 	}
-	item, err := n.itemFor(ctx, snap, baseURL)
+	item, err := n.itemFor(ctx, snap, baseURL, dl.ID)
 	if err != nil {
 		return notify.Message{}, err
 	}
@@ -443,7 +443,7 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 			log.Printf("[notify] 汇总批次中跳过无法解析的快照 delivery=%d: %v", dl.ID, err)
 			continue
 		}
-		item, err := n.itemFor(ctx, snap, baseURL)
+		item, err := n.itemFor(ctx, snap, baseURL, dl.ID)
 		if err != nil {
 			return notify.Message{}, nil, err
 		}
@@ -462,7 +462,8 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 }
 
 // itemFor 把事件快照渲染成待推送条目，顺带解析资产名与详情回链。
-func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
+// deliveryID 是该条目对应的投递行 id（NOTIF-IDEM-1b，端到端去重用；0=无）。
+func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string, deliveryID int64) (notify.Item, error) {
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
 		// 资产名解析失败不该阻止推送：读不到名字比收不到通知轻得多，
@@ -478,6 +479,7 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		Assets:     assets,
 		FromStatus: snap.FromStatus,
 		ToStatus:   snap.ToStatus,
+		DeliveryID: deliveryID,
 	}
 	if baseURL != "" {
 		// 详情页路由见 web/src/app/(main)/function/findings/detail/page.tsx，
