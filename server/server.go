@@ -263,6 +263,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if !testing.Testing() {
 		go s.RunEscalationExpirySweeper(s.ctx)
 	}
+	// 0.18.86：拦截规则 / 启用工具内存缓存自愈。缓存此前没有 TTL，只在同进程
+	// HTTP 写路径触发 Invalidate()——外部写库或 API 读库与运行期缓存会长期分叉
+	// （例如 API 显示 60 秒、运行期仍按缓存里的旧值 5 秒等待）。低频清空后下一次
+	// rules() 全量重载；go test 下不启动（与上面两个扫描同款口径）。
+	if !testing.Testing() {
+		go s.RunInterceptRuleCacheRefresh(s.ctx)
+	}
 	// E-05：自动验证队列执行器（带租约的轮询；D-06 事件驱动落地后可改 Notify 唤醒）。
 	// go test 下不启动：一次测试进程里多个 New() 各拉一个 worker，对着共享测试库
 	// 轮询/开会话（测试库里 retester 种子是启用态），与测试断言互相踩。执行器逻辑
@@ -500,6 +507,37 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	s.wireExternalChannels()  // 0.15.19/20 外部通道:ask pending 落库后扇出（飞书桥/企微群）
 	return s
+}
+
+// interceptRuleCacheRefreshInterval 是拦截规则内存缓存的自愈周期：60 秒。
+// 一次 Invalidate() 只是写锁 + 置 nil（O(1)），真正的代价落在下一次 rules() 的
+// 全量重载；60s 既能收敛外部写库造成的漂移，又不至于频繁全表读。
+const interceptRuleCacheRefreshInterval = 60 * time.Second
+
+// RunInterceptRuleCacheRefresh 周期清空拦截器规则缓存（0.18.86）。
+//
+// 形态沿用 RunDeleteApprovalSweeper / RunEscalationExpirySweeper：Server 启动时
+// go 起一次、ticker 驱动、ctx.Done() 退出；拦截器未装配或 ctx 为空时如实记一行
+// 日志后返回——不 panic、不忙等。它只调用 Invalidate()，不改任何判定语义。
+func (s *Server) RunInterceptRuleCacheRefresh(ctx context.Context) {
+	if s == nil || s.m == nil || s.m.interceptor == nil {
+		log.Printf("[intercept-cache] 规则缓存刷新未启动：拦截器未装配")
+		return
+	}
+	if ctx == nil {
+		log.Printf("[intercept-cache] 规则缓存刷新未启动：上下文为空")
+		return
+	}
+	ticker := time.NewTicker(interceptRuleCacheRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.m.interceptor.Invalidate()
+		}
+	}
 }
 
 // Restored deadline and worker loops must inherit the same context as new tasks,

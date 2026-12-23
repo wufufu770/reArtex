@@ -1247,6 +1247,12 @@ ON CONFLICT DO NOTHING`); err != nil {
 	if err := d.MigrateAskTimeoutDefaults(); err != nil {
 		return fmt.Errorf("migrate ask timeout defaults: %w", err)
 	}
+	// ask 超时下界 1..9 → 10 的存量迁移（0.18.86）：运行时只对 <=0 兜底 60，
+	// 写着 1..9 的规则/判官设置会真的只等几秒就按 deny 拒绝。新守卫键与 SD-2 独立；
+	// 只迁真正生效的 1..9（<=0 与 timeout_enabled=false 不动）。见 db/ask_timeout_migration.go。
+	if err := d.MigrateAskTimeoutMinSeconds(); err != nil {
+		return fmt.Errorf("migrate ask timeout min seconds: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}

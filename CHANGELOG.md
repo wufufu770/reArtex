@@ -1,3 +1,22 @@
+## 0.18.86 — fix(intercept)：ask 超时下界收口（APPROVAL-1）
+
+**现状**：ask 超时的下界只在部分入口被钳制，运行期与写入口不一致。`HandleAsk` 对 `timeout_seconds <= 0` 兜底 60 秒，但对正数不夹下界；判官 ask 设置（`llm_judge_ask_timeout_seconds`）同样只兜 `<=0 → 60`。写入口方面：`validateInterceptRuleReq` 不校验 `timeout_seconds`（前端输入框 `min=5`，5 秒是合法可写值），判官配置 API 也不钳制。叠加「拦截规则内存缓存无 TTL、`Invalidate()` 只在同进程 HTTP 写路径调用」，外部写库或多进程改库时 API 读库显示 60 秒、运行期仍按缓存里的旧值等待，形成「配置 60、实际 5 秒」的漂移与秒拒。
+
+**落地**（业务文件恰好 5 个：`server/intercept.go`、`db/ask_timeout_migration.go`、`db/db.go`、`server/server.go`、`web/src/app/(main)/system/intercept/page.tsx`；新增测试 2 个：`db/ask_timeout_min_migration_test.go`、`server/intercept_timeout_clamp_test.go`）：
+- `server/intercept.go`：新增 `normalizeAskTimeoutSeconds`（`<=0 → 60`、`1..9 → 10`、`>=10` 原样，复用既有 `askTimeoutMinSeconds=10`），`normalizeAskTimeout` 改用它；`interceptSetJudgeConfig` 写入口同样经过它。选钳制而非 400 拒绝：前端保存回写整份配置，旧库存着 5 时拒绝会让「改任何字段都失败」。
+- `db/ask_timeout_migration.go`：新增 `MigrateAskTimeoutMinSeconds`，把存量中**真正生效**的 1..9 秒一次性收敛到 10：`intercept_rules` 只迁 `action='ask' AND timeout_enabled=true AND timeout_seconds > 0 AND timeout_seconds < 10`（`<=0` 运行时已是 60 不动；`timeout_enabled=false` 走无限等待不动）；`settings` 只迁 `llm_judge_ask_timeout_seconds`，先以 `^\+?[0-9]+$` 正则守卫、再用 `CASE` 做 numeric 比较，非法串绝不进入 `::numeric`（避免启动失败）。单事务内完成改写与守卫落库，两个独立守卫键 `intercept_ask_timeout_min_rules_migrated_v1` / `intercept_ask_timeout_min_judge_migrated_v1`（值 `done:<rows>`）保证幂等。
+- `db/db.go`：启动期接线该迁移。
+- `server/server.go`：新增 `RunInterceptRuleCacheRefresh`（60 秒周期调用 `Invalidate()`，`!testing.Testing()` 下启动，形态沿用既有 sweeper），收敛外部写库造成的缓存漂移。
+- `web/src/app/(main)/system/intercept/page.tsx`：两处 ask 超时输入 `min={5} → min={10}`（判官模型超时 `min=1` 不在本卡范围）。
+
+**验证**（实跑，Go 1.26.3，`GOFLAGS=-mod=readonly`、`GOPROXY=off`，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现场派生指向 `artex_test`，未连现役库，未回显密钥/DSN）：
+- `go build ./...` / `go vet ./...`：exit 0；`gofmt -l`（6 个 Go 文件）：无输出
+- 新增用例：`go test ./db -run 'TestMigrateAskTimeoutMinSeconds'` → `ok 32.351s`；`go test ./server -run 'TestNormalizeAskTimeoutClampsLowerBound|TestInterceptSetJudgeConfigClampsAskTimeout|TestInterceptCreateRuleClampsAskTimeoutViaAPI|TestInterceptRuleCacheRefreshLifecycle'` → `ok 30.826s`
+- 既有回归：`go test ./db -run 'TestMigrateAskTimeoutDefaults'` → `ok 25.806s`；`go test ./server -run 'TestAskTimeout|TestJudgeConfigGetKeepsFlatShape|TestAuditorFailActionViewMirrorsTier0|TestMergedGateAskTimeoutNotHardcoded'` → `ok 48.295s`；`go test ./intercept` → `ok 0.163s`
+- 版本链：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` exit 0
+
+**对齐检查**：版本链四件套一致（`VERSION` 0.18.86 / `README.md` 三处定点（当前版本锚、当前能力说明、`ARTEX_TAG` 示例）/ `.env.example` `ARTEX_TAG=v0.18.86` / 本文件顶部定点插入）；未改任何既有测试文件；全部 Tier-2，无需 A-16；未 `git push`、未碰远端与现役进程/数据库、未发真实 LLM 请求。
+
 ## 0.18.85 — fix(stagnation)：在审验证期间不判收尾/不自动暂停（VALIDATION-STALL-1）
 
 **现状**：验证队列 worker 与任务生命周期互不等待。`runValidationWorker` 只随进程 ctx 退出，任务 `done` 与无进展自动暂停都不停止该 worker；但收尾判定不等验证——`queryEffectiveOutput` 只数 `fact.confirmed/verified` 与 `finding.confirmed`，在审的 `queued`/`leased` validation 既不是 confirmed 也不计入快照。C4 连续 `stagnationThreshold`（6）个零写回意图进入 wrapup，2 轮无新有效产出即落 `done(concluded)`（`wrapupConcludeRounds=2`），而此时验证会话仍在异步跑，后续 `ApplyRetestVerdict` 即使把 finding 升为 confirmed，报告/收尾摘要已生成；同理 `maybePauseNoProgress` 在阈值到且无运行中意图时直接暂停，不检查在审验证。本质是「验证被收尾饿死」，不是「验证被取消」。

@@ -402,7 +402,7 @@ function JudgeCard() {
                 <Field label="审批等待超时（秒）">
                   <Input
                     type="number"
-                    min={5}
+                    min={10}
                     value={cfg.ask_timeout_seconds}
                     onChange={(e) => {
                       const n = parseInt(e.target.value, 10);
@@ -1294,7 +1294,7 @@ export default function InterceptPage() {
                     <Field label="超时时间（秒）">
                       <Input
                         type="number"
-                        min={5}
+                        min={10}
                         className="w-28"
                         value={form.timeout_seconds}
                         onChange={(e) => {

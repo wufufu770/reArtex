@@ -526,6 +526,10 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "ask_timeout_action 必须是 allow 或 deny")
 		return
 	}
+	// 0.18.86：判官 ask 超时同样补下界钳制（口径同 normalizeAskTimeoutSeconds：
+	// <=0→60、1..9→10、>=10 原样保留）。只改 server 写入口，不改
+	// intercept.SetJudgeConfig —— 该包级入口被 agent 测试直接以 1 秒写库。
+	cfg.AskTimeoutSeconds = normalizeAskTimeoutSeconds(cfg.AskTimeoutSeconds)
 	if err := s.m.interceptor.SetJudgeConfig(cfg); err != nil {
 		// Audit #42：未带显式确认写 allow 是客户端错误（400），不是服务端错误。
 		if errors.Is(err, intercept.ErrFailOpenConfirmRequired) {
@@ -617,12 +621,29 @@ func normalizeAskTimeout(req *interceptRuleReq) {
 		return
 	}
 	req.TimeoutEnabled = true
-	if req.TimeoutSeconds <= 0 {
-		req.TimeoutSeconds = askRuleDefaultTimeoutSeconds
-	}
+	req.TimeoutSeconds = normalizeAskTimeoutSeconds(req.TimeoutSeconds)
 	if req.TimeoutAction == "" {
 		req.TimeoutAction = "deny"
 	}
+}
+
+// normalizeAskTimeoutSeconds 是 ask 超时秒数的写入面统一口径（0.18.86）：
+//
+//	<=0  → 60（未配置 / 负值，沿用统一 ask 默认；绝不能把 0 直接钳成 10）
+//	1..9 → 10（钳到下界，不制造「秒拒」——运行时 timer 只看这一秒数）
+//	>=10 → 原样保留（含 >900：本卡只补下界，不改既有的上界行为）
+//
+// 为什么钳制而不是 400 拒绝：前端保存会回写整份配置，旧库存着 5 时改任何字段
+// 都会被整份回传，拒绝语义会让「改任何字段都失败」；钳制让存量值在下次保存时
+// 自然收敛到安全下界。
+func normalizeAskTimeoutSeconds(secs int) int {
+	if secs <= 0 {
+		return askRuleDefaultTimeoutSeconds
+	}
+	if secs < askTimeoutMinSeconds {
+		return askTimeoutMinSeconds
+	}
+	return secs
 }
 
 // askRuleDefaultTimeoutSeconds 是 ask 规则未显式配置时的默认等待上限。
