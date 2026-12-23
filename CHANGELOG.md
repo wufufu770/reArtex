@@ -1,3 +1,16 @@
+## 0.18.87 — fix(feishu-bridge)：allowlist 空集改为拒绝所有（FEISHU-ALLOWLIST-1）
+
+**现状**：`feishu-bridge/bridge/feishu_ws.py` 的入站判定写成 `if allowed and sender not in allowed`，`FEISHU_ALLOWED_OPEN_IDS` 为空集时短路放行**所有**发件人。这与 `config.py` 注释与 README 承诺的「空集=拒绝所有私聊指令（宁漏勿误）」相反，属越权风险：未配置 allowlist 的部署对任何能给机器人发私聊的人开放 `/start`、`/pause`、`/resume`、`/approve`、`/deny`。
+
+**落地**（业务文件 2 个：`feishu-bridge/bridge/config.py`、`feishu-bridge/bridge/feishu_ws.py`；新增测试 1 个：`feishu-bridge/tests/test_allowlist.py`）：
+- `config.py`：新增纯函数 `sender_allowed(allowed_open_ids, sender_id)`，语义即「精确成员判定，空集拒绝所有」，便于脱离 lark SDK 单测。
+- `feishu_ws.py`：判定改为 `if not sender_allowed(...)`，拒绝路径日志保持原样。
+- 明确不做：不做大小写/空白归一（避免宽松匹配扩大授权面）；审批广播出向不受 allowlist 影响（原本就只发收）。
+
+**验证**：`cd feishu-bridge && python3 -m unittest discover -s tests -v` → 4 条全 PASS（空集拒绝、白名单内通过、名单外拒绝、不做归一化）；`python3 -m py_compile bridge/config.py bridge/feishu_ws.py` 通过。版本链 `sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` exit 0。
+
+**对齐检查**：版本链四件套一致；未改任何既有测试文件；未 `git push`、未碰远端与现役进程/数据库。
+
 ## 0.18.86 — fix(intercept)：ask 超时下界收口（APPROVAL-1）
 
 **现状**：ask 超时的下界只在部分入口被钳制，运行期与写入口不一致。`HandleAsk` 对 `timeout_seconds <= 0` 兜底 60 秒，但对正数不夹下界；判官 ask 设置（`llm_judge_ask_timeout_seconds`）同样只兜 `<=0 → 60`。写入口方面：`validateInterceptRuleReq` 不校验 `timeout_seconds`（前端输入框 `min=5`，5 秒是合法可写值），判官配置 API 也不钳制。叠加「拦截规则内存缓存无 TTL、`Invalidate()` 只在同进程 HTTP 写路径调用」，外部写库或多进程改库时 API 读库显示 60 秒、运行期仍按缓存里的旧值等待，形成「配置 60、实际 5 秒」的漂移与秒拒。

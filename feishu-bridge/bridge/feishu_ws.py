@@ -11,7 +11,7 @@ from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
 
 from .approval_coordinator import FirstResponderCoordinator
 from .command_router import handle_inbound_command
-from .config import BridgeConfig
+from .config import BridgeConfig, sender_allowed
 from .reartex_client import ReartexClient
 
 logger = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ class FeishuWebSocketAdapter:
     def _on_message(self, data: Any) -> None:
         try:
             sender_id = data.event.sender.sender_id.open_id
-            if self.cfg.feishu_allowed_open_ids and sender_id not in self.cfg.feishu_allowed_open_ids:
+            if not sender_allowed(self.cfg.feishu_allowed_open_ids, sender_id):
                 logger.warning("未授权飞书发件人已拦（宁漏勿误）： %s", sender_id)
                 return
             content = json.loads(data.event.message.content or "{}")

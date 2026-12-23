@@ -10,6 +10,15 @@ def _split_csv(val: str) -> set[str]:
     return {item.strip() for item in val.split(",") if item.strip()}
 
 
+def sender_allowed(allowed_open_ids: set[str], sender_id: str) -> bool:
+    """发件人 allowlist 判定：空集=拒绝所有（宁漏勿误）。
+
+    0.18.87（FEISHU-ALLOWLIST-1）：此前 feishu_ws 用 `if allowed and sender not in allowed`
+    短路，空集时反而放行所有人，与本配置的「空集=拒绝所有」承诺相反。
+    """
+    return sender_id in allowed_open_ids
+
+
 @dataclass(frozen=True)
 class BridgeConfig:
     reartex_base_url: str
