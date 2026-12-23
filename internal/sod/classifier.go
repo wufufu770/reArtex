@@ -223,7 +223,7 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 	// --- ④ 路径出界分析（v6.2：读侧命令不判 outside_write——ls/cat/grep
 	// 等对任何路径都只是「看」，越界读交给敏感面种类与锁定基线兜底）。 ---
 	outside := outsidePaths(taskID, text)
-	if len(outside) > 0 && commandBearer(tool) && sodpolicy.SensitiveHit([]byte(text)) == "" {
+	if len(outside) > 0 && commandBearer(tool) && sodpolicy.SensitiveHitArgs(tool, []byte(text)) == "" {
 		// C-CL-1（0.18.115）：整条只读 ⇒ 全部丢弃；混合命令按段过滤。
 		cmd := extractCommandField(text)
 		if readOnlyCommand(cmd) {

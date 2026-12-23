@@ -133,7 +133,7 @@ func categoryMatches(cat *sodpolicy.SodCategory, tool string, cls ClassResult, p
 	case sodpolicy.RecognizeOutsideWrite:
 		return cls.Kind == ClassOutsideWrite
 	case sodpolicy.RecognizeSensitiveRead:
-		return sodpolicy.SensitiveHit(payload) != ""
+		return sodpolicy.SensitiveHitArgs(tool, payload) != ""
 	case sodpolicy.RecognizeStateChange:
 		return cls.Kind == ClassStateChange
 	case sodpolicy.RecognizeScopeExpansion:

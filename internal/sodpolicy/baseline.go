@@ -13,6 +13,7 @@ package sodpolicy
 
 import (
 	"regexp"
+	"strings"
 
 	"github.com/Autumn-27/artex/internal/shellcmd"
 )
@@ -204,6 +205,119 @@ func SensitiveHit(payload []byte) string {
 		}
 	}
 	return ""
+}
+
+// SensitiveHitArgs 是 SensitiveHit 的命令面收窄版（C-CL-2，0.18.117）：
+// 命令类工具只扫「文件消费位」参数，搜索模式/脚本/程序位不扫（mention ≠ access）。
+// 非命令工具与解析失败仍走整串（宁多判）。
+func SensitiveHitArgs(tool string, payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	if !baselineCommandTools[lower(tool)] {
+		return SensitiveHit(payload)
+	}
+	cmd := commandField(string(payload))
+	p := shellcmd.Parse(cmd)
+	if !p.OK {
+		return SensitiveHit(payload)
+	}
+	for _, seg := range p.Segments {
+		for _, arg := range fileConsumingArgs(seg.Argv) {
+			for _, re := range sensitivePathRes {
+				if m := re.FindString(arg); m != "" {
+					return clip(m, 80)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// fileConsumingArgs 返回一段 argv 中会被当作文件路径消费的参数。
+// 已知命令按参数角色剔除模式/脚本/程序位；未知命令保守全收（非旗标参数）。
+func fileConsumingArgs(argv []string) []string {
+	for len(argv) > 0 {
+		if isEnvAssignment(argv[0]) {
+			argv = argv[1:]
+			continue
+		}
+		switch argv[0] {
+		case "sudo", "env", "command", "nohup", "time", "nice":
+			argv = argv[1:]
+			continue
+		case "timeout":
+			argv = argv[1:]
+			if len(argv) > 0 && isDurationToken(argv[0]) {
+				argv = argv[1:]
+			}
+			continue
+		}
+		break
+	}
+	if len(argv) == 0 {
+		return nil
+	}
+	var out []string
+	if argv[0] == "find" {
+		for i := 1; i < len(argv); i++ {
+			switch argv[i] {
+			case "-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-lname", "-ilname", "-wholename":
+				i++ // 跳过模式值
+				continue
+			}
+			if strings.HasPrefix(argv[i], "-") {
+				continue
+			}
+			out = append(out, argv[i])
+		}
+		return out
+	}
+	skipFirstOperand := false
+	switch argv[0] {
+	case "grep", "egrep", "fgrep", "rg", "sed", "awk":
+		skipFirstOperand = true // 第一个非旗标是 pattern/脚本/程序
+	}
+	for _, a := range argv[1:] {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if skipFirstOperand {
+			skipFirstOperand = false
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func isEnvAssignment(tok string) bool {
+	i := strings.IndexByte(tok, '=')
+	if i <= 0 {
+		return false
+	}
+	for _, r := range tok[:i] {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func isDurationToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for i, r := range tok {
+		if r >= '0' && r <= '9' {
+			continue
+		}
+		if i == len(tok)-1 && strings.ContainsRune("smhd", r) {
+			return true
+		}
+		return false
+	}
+	return true
 }
 
 // IntelSourceAllowed 报告 host 是否命中情报源白名单（后缀匹配）。

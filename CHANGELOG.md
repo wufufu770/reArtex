@@ -1,3 +1,17 @@
+## 0.18.117 — fix(sensitive)：敏感面只看文件消费位，搜索模式不再算访问（C-CL-2a）
+
+**现状**：`SensitiveHit` 对整串匹配，`grep -rn "id_rsa" .` 会被当敏感面读取送 auditor；搜索字符串 ≠ 访问文件。
+
+**落地**（业务文件 3 个：`internal/sodpolicy/baseline.go`、`internal/sod/classifier.go`、`internal/sod/categories.go`；新增测试 1 个：`internal/sodpolicy/sensitive_args_test.go`）：
+- `SensitiveHitArgs(tool, payload)`：命令类工具按段取「文件消费位」参数再匹配敏感面；grep/rg 的首个模式位、sed 脚本位、awk 程序位、find 的 `-name/-path/-regex` 模式值跳过；cat/head 等全部非旗标参数仍按路径判；未知命令保守全收；前置赋值与 sudo/env/timeout 等包装器剥离。
+- 非命令工具与解析失败退回整串 `SensitiveHit`（宁多判）。
+- 消费点：分类器的出界豁免与 `sensitive_read` 种类识别改用 `SensitiveHitArgs`；合并闸/amber/诊断包仍用整串。
+- 拆分登记：网络目标按段归属（URL 只在网络工具段或非只读段算目标）为 `C-CL-2b`，另卡。
+
+**验证**（独立复跑，隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sodpolicy ./internal/sod` 通过；`./internal/sodpolicy` → `ok 0.055s`；`./internal/sod` 整包 → `ok 33.545s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.116 — fix(intercept)：内置入参正则规则对全只读命令豁免（C-IC-1）
 
 **现状**：内置的入参正则规则对整串匹配，`grep -rn "rm -rf" .` 这类只读搜索会被内置规则命中，与「mention ≠ use」的判定方向不一致。
