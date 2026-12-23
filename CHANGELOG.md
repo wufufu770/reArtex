@@ -1,3 +1,19 @@
+## 0.18.104 — fix(jsonb)：统一 JSONB 写入口清洗，B1 组五个高风险文件（JSONB-B1）
+
+**现状**：静态扫描出 122 个未清洗的 Go 供值 JSONB 写点；jsonb 会拒绝 `\u0000` 转义、孤立代理项（22P05）与非法 UTF-8（22021），坏载荷让整条写入失败。
+
+**落地**（业务文件 5 个：`db/exploration.go`、`db/intercept.go`、`db/intercept_detail.go`、`db/assets.go`、`db/task_archives_restore.go`；新增测试 5 个）：
+- `db/exploration.go`：在既有 `jsonbClean` 旁新增严格入口 `CleanJSONB`（非法 UTF-8 → U+FFFD；先删裸 NUL 再按奇偶规则删真 `\u0000`；孤立代理项 → U+FFFD、合法对保留；最终 JSON 校验 `ErrJSONBInvalid`；幂等、带 fast-path）。节点 payload / goal payload 拒绝、activity metadata 降级 `{}`。
+- `db/intercept.go`：`jsonSafeInput` 与两个 INSERT 前清洗（失败拒绝或落摘要信封）。
+- `db/intercept_detail.go`：审计 patch 清洗失败拒绝（不降级成字符串）。
+- `db/assets.go`：`marshalJSONBArray` 在数组字面量转义之前逐元素清洗（转义后清洗会被奇偶规则当字面文本放过）。
+- `db/task_archives_restore.go`：整行恢复路径 Exec 前清洗并拒绝回滚；统计类降级。
+- 范围外同类写点（`restoreExplorationStub`、流式 `llm_records`）留给 B2/B3。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；定向用例 → `ok 26.352s`；既有锁定文件回归 → `ok 71.162s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.103 — fix(checkpoint)：side-question 快照身份归一化、死信留档与 JSONB 清洗（CKPT-1）
 
 **现状**：`side_question_sessions` 的 CHECK 要求「仅会话」或「任务+探索」二选一，但运行时会同时带 `conv-` 会话 ID 与 TaskID/ExpID，快照把四列一起写 ⇒ 23514 毒丸被静默丢弃；`context_snapshots.messages` 直写 RawMessage 未清洗 ⇒ 22P05；`flushSideSnapshots` 的 pending 删除与 latest 清理不做同快照判定。

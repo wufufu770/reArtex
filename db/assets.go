@@ -208,6 +208,11 @@ func marshalJSONBArray(items []map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		// 必须在 PG 数组字面量转义【之前】清洗：转义后每个反斜杠都变成两个，
+		// jsonb 收到的已是字面文本，\u0000 的奇偶判定会把它当普通文本放过。
+		if b, err = CleanJSONB(b); err != nil {
+			return "", fmt.Errorf("jsonb 数组元素 %d 清洗失败: %w", i, err)
+		}
 		// PostgreSQL array literal for jsonb[]: each element must be
 		// double-quoted with internal backslashes and double-quotes escaped.
 		s := strings.ReplaceAll(string(b), `\`, `\\`)
@@ -451,8 +456,15 @@ func (s *AssetStore) AppendIPPort(ipStr string, port int, serviceName string) er
 	if ipStr == "" || port == 0 {
 		return nil
 	}
-	entry, _ := json.Marshal(map[string]any{"port": port, "service": serviceName})
-	_, err := s.db.Exec(`
+	entry, err := json.Marshal(map[string]any{"port": port, "service": serviceName})
+	if err != nil {
+		return err
+	}
+	// 单元素 jsonb[] 写点：与 marshalJSONBArray 同一口径（先清洗，再交给 PG）。
+	if entry, err = CleanJSONB(entry); err != nil {
+		return fmt.Errorf("open_ports 元素清洗失败: %w", err)
+	}
+	_, err = s.db.Exec(`
 UPDATE assets SET
     open_ports = (
         SELECT ARRAY(

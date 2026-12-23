@@ -168,7 +168,11 @@ func jsonSafeInput(input []byte) json.RawMessage {
 		return json.RawMessage("{}")
 	}
 	if json.Valid(input) && utf8.Valid(input) {
-		return json.RawMessage(input)
+		// 语法与 UTF-8 都合法，但 jsonb 还会拒 NUL 转义（22P05）与孤立代理项：
+		// 再规整一次；规整失败就落摘要档，绝不把 jsonb 写不进的字节原样交出去。
+		if cleaned, err := CleanJSONB(input); err == nil {
+			return json.RawMessage(cleaned)
+		}
 	}
 	sum := sha256.Sum256(input)
 	out, err := json.Marshal(struct {
@@ -194,6 +198,12 @@ func jsonSafeInput(input []byte) json.RawMessage {
 // taskID == "" → task_id stored as NULL.
 func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*InterceptAudit) (int64, error) {
 	raw := jsonSafeInput(input)
+	// 写库前最后一道：jsonSafeInput 已规整，但任何调用方拿到的字节都必须能进 jsonb。
+	cleaned, err := CleanJSONB(raw)
+	if err != nil {
+		return 0, fmt.Errorf("审批载荷清洗失败: %w", err)
+	}
+	raw = cleaned
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -208,7 +218,7 @@ func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, too
 		ruleIDPtr = &ruleID
 	}
 	var id int64
-	err := d.QueryRow(`
+	err = d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason, audits), firstAudit(audits)).Scan(&id)
@@ -221,6 +231,11 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 // CreateInterceptPending (which starts 'pending') this records the outcome directly.
 func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, toolName string, input []byte, status, reason string, audits ...*InterceptAudit) (int64, error) {
 	raw := jsonSafeInput(input)
+	cleaned, err := CleanJSONB(raw)
+	if err != nil {
+		return 0, fmt.Errorf("审批载荷清洗失败: %w", err)
+	}
+	raw = cleaned
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -238,7 +253,7 @@ func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, too
 	// decision_kind 三档口径（L-01）：自动裁决行按来源归并落档——rule/shortcircuit
 	// → auto，模型兜底 → ai；unknown 不写档位（interceptKind 返回空串，不猜）。
 	source := interceptSource(ruleID, reason, audits)
-	err := d.QueryRow(`
+	err = d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, decision_kind, audit)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10, $11) RETURNING id`,
 		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, source, interceptKind(source), firstAudit(audits)).Scan(&id)

@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrIntentStateConflict marks a failed compare-and-set transition. Callers use
@@ -71,6 +73,100 @@ func jsonbClean(b []byte) []byte {
 		out = append(out, b[i])
 	}
 	return out
+}
+
+// ErrJSONBInvalid marks a payload that is still not writable to a jsonb column
+// after CleanJSONB repaired everything it knows how to repair.
+var ErrJSONBInvalid = errors.New("jsonb: 载荷清洗后仍不可写")
+
+// CleanJSONB turns raw JSON bytes into what PostgreSQL jsonb accepts, without
+// decoding and re-encoding (that would rewrite numbers, whitespace, key order
+// and duplicate keys). In order, every step behind a fast path:
+//
+//  1. invalid UTF-8 → U+FFFD (PostgreSQL's text protocol rejects it, 22021);
+//  2. NUL: bare 0x00 bytes first, then real \u0000 escapes with the same
+//     even/odd backslash rule as jsonbClean (jsonb rejects the escape, 22P05).
+//     The order matters: deleting a bare NUL can join a backslash with a
+//     trailing "u0000" into a new escape that then must also be removed;
+//  3. lone surrogate escapes \uD800-\uDFFF → \uFFFD (jsonb rejects them);
+//     a high surrogate directly followed by a low surrogate is a genuine pair
+//     and is kept verbatim; literal text such as \\uD800 is not an escape and
+//     is left alone;
+//  4. a final syntax check; anything still invalid is ErrJSONBInvalid.
+//
+// It is idempotent: cleaning a cleaned payload returns it unchanged.
+func CleanJSONB(raw []byte) ([]byte, error) {
+	out := raw
+	if !utf8.Valid(out) {
+		out = bytes.ToValidUTF8(out, []byte("\uFFFD"))
+	}
+	if bytes.IndexByte(out, 0) >= 0 {
+		out = bytes.ReplaceAll(out, []byte{0}, nil)
+	}
+	out = jsonbClean(out)
+	if bytes.Contains(out, []byte(`\u`)) {
+		out = jsonbFixSurrogates(out)
+	}
+	if err := json.Unmarshal(out, new(json.RawMessage)); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrJSONBInvalid, err)
+	}
+	return out, nil
+}
+
+// jsonbFixSurrogates rewrites lone UTF-16 surrogate escapes to \uFFFD. Pairs
+// (\uD800-\uDBFF immediately followed by \uDC00-\uDFFF) are preserved, and the
+// even/odd backslash rule keeps literal text such as \\uD800 untouched.
+func jsonbFixSurrogates(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	bs := 0 // consecutive backslashes already emitted before position i
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\\' && bs%2 == 0 && i+5 < len(b) && b[i+1] == 'u' {
+			if cp, ok := jsonHex4(b[i+2 : i+6]); ok && cp >= 0xD800 && cp <= 0xDFFF {
+				if cp <= 0xDBFF && i+11 < len(b) && b[i+6] == '\\' && b[i+7] == 'u' {
+					if lo, ok := jsonHex4(b[i+8 : i+12]); ok && lo >= 0xDC00 && lo <= 0xDFFF {
+						out = append(out, b[i:i+12]...) // genuine pair
+						i += 11
+						bs = 0
+						continue
+					}
+				}
+				out = append(out, `\uFFFD`...)
+				i += 5
+				bs = 0
+				continue
+			}
+		}
+		if b[i] == '\\' {
+			bs++
+		} else {
+			bs = 0
+		}
+		out = append(out, b[i])
+	}
+	return out
+}
+
+// jsonHex4 parses exactly four hexadecimal digits (either case).
+func jsonHex4(b []byte) (int, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	v := 0
+	for _, c := range b[:4] {
+		var d int
+		switch {
+		case c >= '0' && c <= '9':
+			d = int(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = int(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = v*16 + d
+	}
+	return v, true
 }
 
 // Node is a typed reasoning node (= old task_nodes). kind ∈ goal|intent|finding|hint.
@@ -232,7 +328,14 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 // insertNodeTx 是节点写入的事务内内核（AddNode 与 AddIntentInScopeWithCreatorTx
 // 共用；调用方持有事务与提交/回滚）。
 func (s *ExplorationStore) insertNodeTx(tx *sql.Tx, kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
-	raw, _ := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
+	raw, err = CleanJSONB(raw)
+	if err != nil {
+		return 0, fmt.Errorf("节点 payload 清洗失败: %w", err)
+	}
 	var id int64
 	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
@@ -733,6 +836,10 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 	if err != nil {
 		return err
 	}
+	out, err = CleanJSONB(out)
+	if err != nil {
+		return fmt.Errorf("目标 payload 清洗失败: %w", err)
+	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(out), id, s.expID)
 	if err != nil {
 		return err
@@ -1195,6 +1302,12 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 				"token_day":           bucket.Day.Format(time.DateOnly),
 				"token_rollup":        true,
 			})
+			if cleaned, err := CleanJSONB(metadata); err != nil {
+				log.Printf("[exploration] token rollup activity metadata 不可写，降级 {}: %v", err)
+				metadata = []byte(`{}`)
+			} else {
+				metadata = cleaned
+			}
 			if _, err := tx.Exec(`INSERT INTO activity(
 				exploration_id, worker, kind, summary, metadata,
 				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
@@ -2378,9 +2491,15 @@ func (s *ExplorationStore) Stats() (map[string]int, error) {
 
 // AppendActivity records one worker step and returns its id.
 func (s *ExplorationStore) AppendActivity(a Activity) (int64, error) {
-	metadata := a.Metadata
+	metadata := []byte(a.Metadata)
 	if len(metadata) == 0 {
-		metadata = json.RawMessage(`{}`)
+		metadata = []byte(`{}`)
+	}
+	if cleaned, err := CleanJSONB(metadata); err != nil {
+		log.Printf("[exploration] activity metadata 不可写，降级 {}: %v", err)
+		metadata = []byte(`{}`)
+	} else {
+		metadata = cleaned
 	}
 	var id int64
 	err := s.db.QueryRow(`

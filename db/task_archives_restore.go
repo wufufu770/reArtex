@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -28,9 +29,19 @@ func (d *DB) CompleteTaskArchive(
 	if err != nil {
 		return err
 	}
+	// 恢复对账依赖 data_counts：不可写就拒绝，绝不静默改写。
+	if countsRaw, err = CleanJSONB(countsRaw); err != nil {
+		return fmt.Errorf("归档 data_counts 清洗失败: %w", err)
+	}
 	statsRaw, err := json.Marshal(snapshot.AggregateStats)
 	if err != nil {
 		return err
+	}
+	if cleaned, err := CleanJSONB(statsRaw); err != nil {
+		log.Printf("[archive] aggregate_stats 不可写，降级 {}: %v", err)
+		statsRaw = []byte(`{}`)
+	} else {
+		statsRaw = cleaned
 	}
 	tx, err := d.Begin()
 	if err != nil {
@@ -295,6 +306,12 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, err
 	}
 	warningsRaw, _ := json.Marshal(warnings)
+	if cleaned, err := CleanJSONB(warningsRaw); err != nil {
+		log.Printf("[archive] warnings 不可写，降级 []: %v", err)
+		warningsRaw = []byte(`[]`)
+	} else {
+		warningsRaw = cleaned
+	}
 	if _, err := tx.Exec(`UPDATE task_archives SET warnings=$2,phase='database_restored',progress=85,error='' WHERE id=$1`, archiveID, string(warningsRaw)); err != nil {
 		return nil, err
 	}
@@ -314,6 +331,9 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
 	raw, err := json.Marshal(row)
 	if err != nil {
 		return err
+	}
+	if raw, err = CleanJSONB(raw); err != nil {
+		return fmt.Errorf("恢复任务行清洗失败: %w", err)
 	}
 	_, err = tx.Exec(`UPDATE tasks current SET
  name=archived.name,category_id=archived.category_id,description=archived.description,goal=archived.goal,
@@ -410,7 +430,11 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	if rawRowCount(raw) == 0 {
 		return nil
 	}
-	_, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
+	cleaned, err := CleanJSONB(raw)
+	if err != nil {
+		return fmt.Errorf("归档表 %s 行 JSON 清洗失败: %w", table, err)
+	}
+	_, err = tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(cleaned))
 	return err
 }
 
@@ -479,7 +503,13 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 			warnings = append(warnings, fmt.Sprintf("资产 ID %d 已被占用，恢复为 %d", oldID, candidate))
 		}
 		row["task_ids"] = mergeJSONTaskID(row["task_ids"], taskID)
-		assetRaw, _ := json.Marshal(row)
+		assetRaw, err := json.Marshal(row)
+		if err != nil {
+			return nil, nil, err
+		}
+		if assetRaw, err = CleanJSONB(assetRaw); err != nil {
+			return nil, nil, fmt.Errorf("恢复资产 %d 清洗失败: %w", oldID, err)
+		}
 		res, err := tx.Exec(`INSERT INTO assets SELECT * FROM json_populate_record(NULL::assets,$1::json) ON CONFLICT DO NOTHING`, string(assetRaw))
 		if err != nil {
 			return nil, nil, err
@@ -713,7 +743,13 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	encoded, _ := json.Marshal(rows)
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	if encoded, err = CleanJSONB(encoded); err != nil {
+		return fmt.Errorf("恢复审批行清洗失败: %w", err)
+	}
 	_, err = tx.Exec(`INSERT INTO intercept_pending SELECT * FROM json_populate_recordset(NULL::intercept_pending,$1::json)`, string(encoded))
 	return err
 }
