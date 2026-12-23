@@ -1,3 +1,17 @@
+## 0.18.102 — fix(compaction)：冷图压缩有界重试、单块超时与毒丸块出队（COMPACT-1）
+
+**现状**：冷图压缩 `compress` 失败（provider 错误或空 body）一次即放弃，只记一行日志；所有块共享 5 分钟总预算（一个卡死的块能吃掉后面全部块）；同一块下一轮继续重试同一段内容。现役实测 66 分钟内 321 次空 body、1351 次超时，且同一 block 反复出现。
+
+**落地**（业务文件 1 个：`agent/cold_digest.go`；新增测试 1 个：`agent/cold_digest_retry_test.go`）：
+- `compress`：空 body 与 provider 错误都做有界重试（最多 3 次尝试、2s 固定退避、尊重 ctx 取消）。
+- `foldBlock`：单块独立 90s 超时（在共享总预算内再收紧）。
+- 毒丸出队：块成员签名（排序无关）→ 失败计数；连续失败 2 次后本轮跳过；成功清零；计数在进程内存（重启重置，登记为边界）。
+- 明确不做：不改压缩提示词与 MaxTokens、不改触发阈值（75%）、不改 maxDur 总预算。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent` 通过；`go test ./agent -run 'TestColdCompress|TestBlockFailure|TestMarkBlockFailure'` → `ok 10.335s`（空 body 重试成功、provider 错误重试、持续失败达到尝试上限、ctx 取消不再重试、毒丸出队与清零、nil map 安全）；回归 `go test ./agent -run 'TestCold|TestCompact|TestBuildCompression'` → `ok 10.295s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.101 — fix(sessions)：会话→任务身份单一来源（TASKCTX-1）
 
 **现状**：会话 turn 的任务身份靠 `hallTaskForConversation` + `sessionBoundTaskForConversation` 反查；复测会话创建时只写 `conversations(agent_key,title)`，不带任务身份 ⇒ SoD 拿不到任务上下文 fail-closed（内网实测 14 次 retest 工具调用全被 `scope_check_unavailable` 拒绝）。

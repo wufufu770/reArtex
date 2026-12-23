@@ -56,21 +56,39 @@ type Compactor struct {
 	mu      sync.Mutex
 	running map[int64]bool
 	lastRun map[int64]time.Time
+	// blockFails 记录每个块连续压缩失败的次数（COMPACT-1）：达到上限后本轮
+	// 跳过该块，避免「毒丸块」在每轮都重试同一段内容。成员签名 → 次数。
+	blockFails map[string]int
 }
+
+// COMPACT-1（0.18.102）：冷图压缩失败治理。此前 compress 失败只记一行日志：
+// 空 body 不重试、所有块共享 5 分钟总预算（一个卡死的块能吃掉后面全部块）、
+// 同一块下一轮继续重试。
+const (
+	// coldCompressMaxAttempts 是单块压缩的最大尝试次数（含首次）。
+	coldCompressMaxAttempts = 3
+	// coldCompressRetryBackoff 是两次尝试之间的固定退避。
+	coldCompressRetryBackoff = 2 * time.Second
+	// coldCompressBlockTimeout 是单块的独立上限（在共享总预算 maxDur 之内再收紧）。
+	coldCompressBlockTimeout = 90 * time.Second
+	// coldBlockMaxFailures 是同一块连续失败多少次后跳过（毒丸出队）。
+	coldBlockMaxFailures = 2
+)
 
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
 func NewCompactor(prov llm.Provider, model string) *Compactor {
 	return &Compactor{
-		prov:     prov,
-		model:    model,
-		params:   defaultColdParams(),
-		n:        20,
-		m:        8,
-		cooldown: 60 * time.Second,
-		maxDur:   5 * time.Minute,
-		running:  map[int64]bool{},
-		lastRun:  map[int64]time.Time{},
+		prov:       prov,
+		model:      model,
+		params:     defaultColdParams(),
+		n:          20,
+		m:          8,
+		cooldown:   60 * time.Second,
+		maxDur:     5 * time.Minute,
+		running:    map[int64]bool{},
+		lastRun:    map[int64]time.Time{},
+		blockFails: map[string]int{},
 	}
 }
 
@@ -260,8 +278,50 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
 	}
 	for _, b := range toCreate {
+		if c.blockPoisoned(b) {
+			log.Printf("[compaction] exp=%d block=%v 连续失败已达上限，本轮跳过（毒丸出队）", ts.ID(), b.Members)
+			continue
+		}
 		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
 	}
+}
+
+// blockKey 是块的身份：成员 id 排序后拼接（分组顺序不保证稳定）。
+func blockKey(b block) string {
+	ids := append([]int64(nil), b.Members...)
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var sb strings.Builder
+	for _, id := range ids {
+		sb.WriteString(strconv.FormatInt(id, 10))
+		sb.WriteByte(',')
+	}
+	return sb.String()
+}
+
+// blockPoisoned 报告该块是否已连续失败到上限（本轮不再请求模型）。
+func (c *Compactor) blockPoisoned(b block) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.blockFails[blockKey(b)] >= coldBlockMaxFailures
+}
+
+// markBlockFailure 记一次失败并返回累计次数。
+func (c *Compactor) markBlockFailure(b block) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.blockFails == nil {
+		c.blockFails = map[string]int{}
+	}
+	k := blockKey(b)
+	c.blockFails[k]++
+	return c.blockFails[k]
+}
+
+// clearBlockFailure 在成功后清零该块的失败计数。
+func (c *Compactor) clearBlockFailure(b block) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.blockFails, blockKey(b))
 }
 
 // foldBlock compresses one block and writes its digest — with a commit-time
@@ -269,11 +329,16 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
-	body, err := c.compress(ctx, g, b, nodeByID)
+	// COMPACT-1：单块独立超时，避免一个卡死的块吃光整轮共享预算。
+	blockCtx, cancel := context.WithTimeout(ctx, coldCompressBlockTimeout)
+	body, err := c.compress(blockCtx, g, b, nodeByID)
+	cancel()
 	if err != nil {
-		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
+		fails := c.markBlockFailure(b)
+		log.Printf("[compaction] compress exp=%d block=%v fails=%d: %v", ts.ID(), b.Members, fails, err)
 		return
 	}
+	c.clearBlockFailure(b)
 	// Re-read fresh state and drop any member that revived while we compressed.
 	fresh, _, err := loadColdGraph(ts)
 	if err != nil {
@@ -615,15 +680,29 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
 		MaxTokens: 1500,
 	}
-	msg, _, _, err := c.prov.Complete(ctx, req)
-	if err != nil {
-		return "", err
+	// COMPACT-1：空 body 与 provider 错误都做有界重试（此前空 body 一次即放弃，
+	// 而现役模型 thinking 开启时 95% 的压缩返回空 body）。
+	var lastErr error
+	for attempt := 1; attempt <= coldCompressMaxAttempts; attempt++ {
+		if attempt > 1 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(coldCompressRetryBackoff):
+			}
+		}
+		msg, _, _, err := c.prov.Complete(ctx, req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body := strings.TrimSpace(msg.Text())
+		if body != "" {
+			return body, nil
+		}
+		lastErr = fmt.Errorf("empty body from model")
 	}
-	body := strings.TrimSpace(msg.Text())
-	if body == "" {
-		return "", fmt.Errorf("empty body from model")
-	}
-	return body, nil
+	return "", lastErr
 }
 
 // compressionSystemPrompt is the §4 body prompt.
