@@ -1,3 +1,18 @@
+## 0.18.91 — fix(validation-queue)：任务暂停时不再领取复测（LOOP-VALID-1）
+
+**现状**：`LeaseDueValidations` 只按 `status='queued' AND next_run_at <= now()` 发租约，不查任务是否暂停；而 `attempts` 只在取租约时 +1、全仓无任何递减/重置，因此暂停期间每领一次就永久消耗一次重试预算，且会派发新的 retester 会话。
+
+**落地**（业务文件 1 个：`db/finding_validation_queue.go`；新增测试 1 个：`db/finding_validation_queue_pause_test.go`）：
+- 租约子查询内、`LIMIT` 之前加 `NOT EXISTS (SELECT 1 FROM findings f JOIN tasks t ON t.id=f.task_id WHERE f.id=q2.finding_id AND (t.paused OR t.status='paused'))`。
+- 谓词放在子查询内（而非外层 WHERE）的原因：否则暂停行仍会被 `FOR UPDATE` 锁定并占掉批次名额。
+- `findings.task_id` 可空：无任务 finding 的 `NOT EXISTS` 为真，照常领取。
+- 恢复无需 hook：行保持 `queued`、attempts 不变，下一轮自动领取。
+- 不做（残留窗口已登记）：租约刚发出后任务才暂停的 TOCTOU 窗口需要 server 侧 `DeferValidation` 原语加固，留作后续卡；在飞 retester 会话不因暂停取消（取消会让复测落 stopped 并烧掉 attempts）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestValidationQueue' -count=1` → `ok 40.063s`（新增：暂停不领取且 attempts=0、恢复后领取 attempts=1、无任务 finding 不受影响；既有队列用例同批全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；无 schema 变更；全部 Tier-2；未 `git push`。
+
 ## 0.18.90 — fix(session-waker)：任务暂停时只拦 agent 接力并停泊到恢复（LOOP-WAKE-1）
 
 **现状**：session-waker 的 agent 接力与人工消息共用同一条入口，任务暂停后没有任何暂停判定：暂停中的会话仍会被接力唤醒并发起 LLM turn。暂停只取消任务执行 ctx 与主 Agent chat，不取消会话唤醒 turn。

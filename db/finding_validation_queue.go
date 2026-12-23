@@ -188,13 +188,21 @@ func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, l
 		return nil, fmt.Errorf("死信判定失败: %w", err)
 	}
 	// 3) 发租约：到期的 queued 行按优先级/先进先出，SKIP LOCKED 防多实例抢同行。
+	// LOOP-VALID-1（0.18.91）：所属任务暂停的行不领取（findings.task_id 可空；
+	// 无任务/NULL 不受影响）。谓词必须在子查询内、LIMIT 之前，否则暂停行仍会被
+	// FOR UPDATE 锁住并占掉批次名额。不领取 = 不消耗 attempts（attempts 只在
+	// 本语句 +1），恢复后下一轮自动继续。`paused` 布尔列是暂停的权威标志，
+	// 兼容旧版本遗留的 status='paused'。
 	rows, err := d.QueryContext(ctx, `UPDATE finding_validation_queue q
  SET status='leased', lease_owner=$1, lease_until=now()+make_interval(secs=>$2),
      attempts=attempts+1, updated_at=now()
  WHERE q.id IN (
-   SELECT id FROM finding_validation_queue
-   WHERE status='queued' AND next_run_at <= now()
-   ORDER BY priority DESC, created_at ASC
+   SELECT q2.id FROM finding_validation_queue q2
+   WHERE q2.status='queued' AND q2.next_run_at <= now()
+     AND NOT EXISTS (
+       SELECT 1 FROM findings f JOIN tasks t ON t.id = f.task_id
+       WHERE f.id = q2.finding_id AND (t.paused OR t.status = 'paused'))
+   ORDER BY q2.priority DESC, q2.created_at ASC
    LIMIT $3
    FOR UPDATE SKIP LOCKED)
  RETURNING `+valqCols, owner, lease.Seconds(), limit)
