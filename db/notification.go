@@ -153,16 +153,32 @@ func (d *DB) SaveNotificationChannel(ctx context.Context, c *NotificationChannel
 	enabled := c.IsEnabled()
 
 	if c.ID == 0 {
+		cfg, err := CleanJSONB(c.Config)
+		if err != nil {
+			return 0, fmt.Errorf("渠道 config 不可写: %w", err)
+		}
+		flt, err := CleanJSONB(c.Filter)
+		if err != nil {
+			return 0, fmt.Errorf("渠道 filter 不可写: %w", err)
+		}
 		var id int64
-		err := d.QueryRowContext(ctx, `INSERT INTO notification_channels(name,kind,enabled,config,mode,filter,rate_per_min)
+		err = d.QueryRowContext(ctx, `INSERT INTO notification_channels(name,kind,enabled,config,mode,filter,rate_per_min)
 VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-			c.Name, c.Kind, enabled, string(c.Config), c.Mode, string(c.Filter), c.RatePerMin).Scan(&id)
+			c.Name, c.Kind, enabled, string(cfg), c.Mode, string(flt), c.RatePerMin).Scan(&id)
 		return id, err
+	}
+	cfg, err := CleanJSONB(c.Config)
+	if err != nil {
+		return 0, fmt.Errorf("渠道 config 不可写: %w", err)
+	}
+	flt, err := CleanJSONB(c.Filter)
+	if err != nil {
+		return 0, fmt.Errorf("渠道 filter 不可写: %w", err)
 	}
 	res, err := d.ExecContext(ctx, `UPDATE notification_channels
 SET name=$2, kind=$3, enabled=$4, config=$5, mode=$6, filter=$7, rate_per_min=$8
 WHERE id=$1`,
-		c.ID, c.Name, c.Kind, enabled, string(c.Config), c.Mode, string(c.Filter), c.RatePerMin)
+		c.ID, c.Name, c.Kind, enabled, string(cfg), c.Mode, string(flt), c.RatePerMin)
 	if err != nil {
 		return 0, err
 	}
@@ -232,12 +248,18 @@ func RecordNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string, fin
 		log.Printf("[notify] 序列化推送事件失败 finding=%d: %v", findingID, err)
 		return false
 	}
+	// JSONB-B3a（0.18.131）：快照进 jsonb 前清洗；失败按尽力语义丢弃本条推送。
+	cleanRaw, err := CleanJSONB(raw)
+	if err != nil {
+		log.Printf("[notify] 推送事件快照不可写 finding=%d: %v", findingID, err)
+		return false
+	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT notify_event`); err != nil {
 		log.Printf("[notify] 建立保存点失败 finding=%d: %v", findingID, err)
 		return false
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,$2,$3)`,
-		kind, findingID, string(raw)); err != nil {
+		kind, findingID, string(cleanRaw)); err != nil {
 		log.Printf("[notify] 写入推送事件失败 finding=%d（漏洞记录不受影响）: %v", findingID, err)
 		// 回滚到保存点，把事务从 aborted 状态里救回来。
 		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT notify_event`); rbErr != nil {
@@ -257,9 +279,14 @@ func (d *DB) AddNotificationEvent(ctx context.Context, kind string, findingID in
 	if err != nil {
 		return 0, fmt.Errorf("序列化通知事件快照失败: %w", err)
 	}
+	// JSONB-B3a（0.18.131）：snapshot 进 jsonb 前清洗；失败按尽力语义记日志并返回。
+	cleanRaw, err := CleanJSONB(raw)
+	if err != nil {
+		return 0, fmt.Errorf("通知事件快照不可写: %w", err)
+	}
 	var id int64
 	err = d.QueryRowContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,$2,$3) RETURNING id`,
-		kind, findingID, string(raw)).Scan(&id)
+		kind, findingID, string(cleanRaw)).Scan(&id)
 	return id, err
 }
 

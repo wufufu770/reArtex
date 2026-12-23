@@ -1,3 +1,16 @@
+## 0.18.131 — fix(jsonb)：通知渠道与事件快照写点接入 CleanJSONB（JSONB-B3a）
+
+**现状**：`notification_channels.config/filter` 与 `notification_events.snapshot` 直接写 jsonb，含 NUL 转义/孤立代理项/非法 UTF-8 时整条写入失败。
+
+**落地**（业务文件 1 个：`db/notification.go`；新增测试 1 个：`db/notification_channel_jsonb_test.go`）：
+- 渠道保存（INSERT/UPDATE）：config/filter 清洗失败**拒绝**并报错。
+- 事件快照（事务内尽力写 / 独立写）：清洗失败按尽力语义**丢弃本条推送**（漏洞写入不受影响，与原 SAVEPOINT 语义一致）。
+- 登记后续：`db/tools.go`、`db/config.go`、`db/business_graph.go`、`db/edge_run.go` 余下写点为 JSONB-B3b。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestNotificationChannelConfigWithNULIsCleaned'` → `ok 24.431s`（含 NUL 的 config/filter 入库后无残留）；回归 `./db -run 'TestNotification|TestNotify'` → `ok 44.746s`；`./server -run 'TestNotify'` → `ok 110.692s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.130 — fix(jsonb)：B2 组五个写点接入 CleanJSONB（JSONB-B2）
 
 **现状**：B1 之外的未清洗 JSONB 写点仍可能因 NUL/孤立代理项/非法 UTF-8 让整条写入失败（记忆账本、领域事件、活动元数据、偏锋格点结算、工具 schema 升级）。
