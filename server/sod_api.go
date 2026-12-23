@@ -118,6 +118,8 @@ type sodCircuitDTO struct {
 	OpenedAt      string `json:"opened_at,omitempty"`
 	Reason        string `json:"reason"`
 	UpdatedAt     string `json:"updated_at,omitempty"`
+	// Error 只在状态行无法解析时非空（该行仍返回，State=unknown）。
+	Error string `json:"error,omitempty"`
 }
 
 // sodDecisionList 读决策账本。
@@ -384,7 +386,7 @@ func (s *Server) sodCircuitList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "读工具熔断状态失败: "+err.Error())
 		return
 	}
-	rows, err := pg.Query(`SELECT tool_key, state, fail_count, opened_at, reason, updated_at
+	rows, err := pg.QueryContext(r.Context(), `SELECT tool_key, state, fail_count, opened_at, reason, updated_at
 FROM sod_tool_circuit ORDER BY tool_key LIMIT $1`, sodCircuitListLimit)
 	if err != nil {
 		writeErr(w, 500, "读工具熔断状态失败: "+err.Error())
@@ -393,6 +395,7 @@ FROM sod_tool_circuit ORDER BY tool_key LIMIT $1`, sodCircuitListLimit)
 	defer rows.Close()
 	out := []sodCircuitDTO{}
 	counts := map[string]int{}
+	degraded := false
 	for rows.Next() {
 		var (
 			key      string
@@ -406,12 +409,20 @@ FROM sod_tool_circuit ORDER BY tool_key LIMIT $1`, sodCircuitListLimit)
 			writeErr(w, 500, "读工具熔断状态失败: "+err.Error())
 			return
 		}
-		state, err := pg.ToolCircuitState(key)
+		// SOD-LATENCY-1（0.18.127）：用行里已有的 state/opened_at 做读时折算，
+		// 不再逐行回查数据库（此前 1+N 条 SQL，且内层查询无 context）。
+		state, err := db.EffectiveToolCircuitState(recorded, openedAt, time.Now())
 		if err != nil {
-			// 状态解析不出来 ⇒ 报错（fail closed），不跳过这一行：跳过去就等于
-			// 「这个工具没熔断」，而闸门那边恰恰是拒绝。
-			writeErr(w, 500, "读工具熔断状态失败: "+err.Error())
-			return
+			// 状态解析不出来 ⇒ 该行显式标 unknown（不跳过、不整页 500）：
+			// 跳过去等于「这个工具没熔断」，而闸门那边恰恰是拒绝。
+			counts["unknown"]++
+			out = append(out, sodCircuitDTO{
+				ToolKey: key, State: "unknown", RecordedState: recorded, Present: true,
+				FailCount: fails, OpenedAt: sodTimeRFC(openedAt), Reason: reason,
+				UpdatedAt: sodTimeRFC(updated), Error: err.Error(),
+			})
+			degraded = true
+			continue
 		}
 		counts[state]++
 		out = append(out, sodCircuitDTO{
@@ -433,6 +444,7 @@ FROM sod_tool_circuit ORDER BY tool_key LIMIT $1`, sodCircuitListLimit)
 		"circuits": out,
 		"count":    len(out),
 		"states":   counts,
+		"degraded": degraded,
 		"note": "state 是闸门此刻实际执行的有效状态（开路超期后按 half_open 处理）；" +
 			"recorded_state 是行里记着的原始值。",
 	})

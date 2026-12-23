@@ -5089,9 +5089,18 @@ func cors(next http.Handler) http.Handler {
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
+	// B1（SOD-LATENCY-1，0.18.127）：先序列化再写头。旧实现先 WriteHeader 再
+	// Encode 且忽略错误 ⇒ 序列化失败会留下「200 + 空 body」。
+	body, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"响应编码失败"}` + "\n"))
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(append(body, '\n'))
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {

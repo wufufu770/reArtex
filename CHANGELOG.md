@@ -1,3 +1,17 @@
+## 0.18.127 — fix(sod)：熔断列表去 N+1 并带 context；writeJSON 先序列化再写头（SOD-LATENCY-1 / API-EMPTY-BODY-1）
+
+**现状**：`sodCircuitList` 外层取 N 行后，每行再独立查一次 `ToolCircuitState`（1+N 条 SQL，最多 201 条），且内层查询无 context；`writeJSON` 先 `WriteHeader` 再 `Encode` 且忽略错误 ⇒ 序列化失败会留下「200 + 空 body」。内网实测该端点 15 次中 13 次返回 0 字节。
+
+**落地**（业务文件 3 个：`server/sod_api.go`、`db/sod.go`、`server/server.go`；新增测试 3 个：`db/sod_effective_state_test.go`、`server/api_response_test.go`、`server/sod_circuit_aggregate_test.go`）：
+- `db/sod.go`：导出 `EffectiveToolCircuitState`（白名单校验 + open 超期折算 half_open 的纯函数），`ToolCircuitState` 内部复用。
+- `server/sod_api.go`：熔断列表直接用外层行里已有的 `state/opened_at` 做读时折算（零额外查询）；`Query` → `QueryContext(r.Context())`；非法状态行返回 `State:"unknown"` + 行级 `error` + 顶层 `degraded:true`（不跳过、不整页 500）。
+- `server/server.go`：`writeJSON` 先 `json.Marshal`，失败写 500 + 错误正文；成功才写头与 body。
+- 明确不做：不改判定/熔断阈值；auditor 背压、角色策略缓存、提示词缓存等延迟优化另卡；recover 中间件另卡。
+
+**验证**（隔离库，独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./server ./db` 通过；`go test ./db -run 'TestToolCircuit|TestEffective'` → `ok 30.947s`；`go test ./server -run 'TestSod|TestWriteJSON|TestApi'` → `ok 84.539s`（含源码扫描钉：熔断列表不得再逐行回查、必须带 context、必须用读时折算）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.126 — fix(validation)：判死只对真实队列行生效，保留句柄登记失败封口路径（RETEST-TASKLESS-1b）
 
 **现状**：0.18.122 在 `spawnValidationRetest` 里对无任务 finding 直接判死，但该函数也被直接调用（无队列行，`it.ID=0`）用于验证「登记会话句柄失败时封口遗留复测」；判死路径提前返回，吞掉了这条封口逻辑（e2e 回归发现：`TestSpawnValidationRetestSealsWhenSetHandleFails` 红）。

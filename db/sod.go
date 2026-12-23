@@ -423,7 +423,7 @@ func (d *DB) ToolCircuitState(toolKey string) (string, error) {
 	}
 	switch state {
 	case sodpolicy.CircuitClosed, sodpolicy.CircuitOpen, sodpolicy.CircuitHalfOpen:
-		return effectiveCircuitState(state, openedAt, time.Now()), nil
+		return EffectiveToolCircuitState(state, openedAt, time.Now())
 	default:
 		return "", fmt.Errorf("工具熔断状态无法解析: %q", state)
 	}
@@ -515,6 +515,18 @@ ON CONFLICT (tool_key) DO UPDATE
 		return fmt.Errorf("提交熔断计数事务失败: %w", err)
 	}
 	return nil
+}
+
+// EffectiveToolCircuitState 是某行熔断状态的**有效**值（读时折算，纯函数）：
+// state 白名单校验（closed/open/half_open），open 超期折成 half_open。
+// SOD-LATENCY-1（0.18.127）：从 ToolCircuitState 抽出，供批量读面零 N+1 复用。
+func EffectiveToolCircuitState(state string, openedAt *time.Time, now time.Time) (string, error) {
+	switch state {
+	case sodpolicy.CircuitClosed, sodpolicy.CircuitOpen, sodpolicy.CircuitHalfOpen:
+		return effectiveCircuitState(state, openedAt, now), nil
+	default:
+		return "", fmt.Errorf("工具熔断状态无法解析: %q", state)
+	}
 }
 
 // effectiveCircuitState 算出某行熔断的**有效**状态。
