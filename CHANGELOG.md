@@ -1,3 +1,16 @@
+## 0.18.113 — feat(shellcmd)：只读判定器 ReadOnly / NoWriteSurface（C-RO-1）
+
+**现状**：无统一只读判定；既有启发式不区分「搜索模式里的危险词」与「真正执行」。
+
+**落地**（业务文件 1 个：`internal/shellcmd/readonly.go`（新）；新增测试 1 个：`internal/shellcmd/readonly_test.go`）：
+- `ReadOnly(cmd)`：严格白名单。解析失败/命令替换/heredoc/输出重定向到非 /dev/null 一律拒绝；剥包装器（sudo/env/command/nohup/time/timeout/nice）与前置赋值后逐段判定；`sort -o`、`uniq` 双操作数、`xxd -r` 双操作数、`sed -i/-f/执行命令`、`awk system/print>/getline`、`find -exec/-delete/-fprint*`、`git` 全局 `-c` 与写子命令、`tar` 解包/建包、`unzip` 非列表模式全部拒绝。
+- `NoWriteSurface(cmd)`：已知只读头放行；未知头只有在无写指示符时放行（保守回退）。
+- 48 条 golden 正反例 + 未知头分层用例。
+
+**验证**：`gofmt` 无输出、`go vet ./internal/shellcmd` 通过；`go test ./internal/shellcmd` → `ok 0.036s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；本卡只改 `internal/shellcmd`（非 Tier-0）；未 `git push`。
+
 ## 0.18.112 — feat(shellcmd)：增强解析入口 Parse（C-SHL-2）
 
 **现状**：legacy 解析不识别引号外转义、命令替换、heredoc 正文与重定向，复杂命令会被错误切段（如 `2>&1` 的 `&` 被当分隔符、heredoc 正文被当命令）。
