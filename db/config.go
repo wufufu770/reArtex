@@ -285,6 +285,16 @@ func (d *DB) SetPoolMembers(ids []int64) error {
 
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
+	// ROLE-1（0.18.108）：改名时同步 role_models 的展示绑定，避免悬空静默回退。
+	oldName := ""
+	if p.ID > 0 {
+		_ = d.QueryRow(`SELECT name FROM llm_profiles WHERE id=$1`, p.ID).Scan(&oldName)
+	}
+	syncRoleModelName := func() {
+		if oldName != "" && oldName != p.Name {
+			_, _ = d.Exec(`UPDATE role_models SET profile_name=$1 WHERE profile_name=$2`, p.Name, oldName)
+		}
+	}
 	hint := p.APIKeyHint
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
@@ -342,11 +352,13 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6,$7,NULLIF($8,''),NULLIF($9,''),$
 		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,rate_per_second=$7,rate_per_minute=$8,context_window_k=$9,reasoning_effort=$10,priority=$11,pool_exclude=$12,thinking_type=$13,streaming=$14,max_tokens=$15,max_tokens_field=$16,session_header_key=$17,retry_connect_attempts=$18,retry_connect_interval_ms=$19,retry_empty_attempts=$20,retry_empty_interval_ms=$21,retry_stream_attempts=$22,retry_stream_interval_ms=$23 WHERE id=$24`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, string(modelsJSON), p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
+		syncRoleModelName()
 		return p.ID, err
 	}
 	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,api_key=$7,api_key_hint=$8,rate_per_second=$9,rate_per_minute=$10,context_window_k=$11,reasoning_effort=$12,priority=$13,pool_exclude=$14,thinking_type=$15,streaming=$16,max_tokens=$17,max_tokens_field=$18,session_header_key=$19,retry_connect_attempts=$20,retry_connect_interval_ms=$21,retry_empty_attempts=$22,retry_empty_interval_ms=$23,retry_stream_attempts=$24,retry_stream_interval_ms=$25,api_key_cipher=NULLIF($26,'') WHERE id=$27`,
 		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, string(modelsJSON), plainColumn, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, cipherText, p.ID)
+	syncRoleModelName()
 	return p.ID, err
 }
 
@@ -519,6 +531,12 @@ ORDER BY x.task_id`, id)
 		return false, err
 	}
 	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	// ROLE-1（0.18.108）：profile 删除时清掉 role_models 的悬空绑定（表无外键，
+	// 不清就会静默回退到默认主模型而看不出原因）。
+	if _, err := tx.ExecContext(ctx, `DELETE FROM role_models
+WHERE profile_name=(SELECT name FROM llm_profiles WHERE id=$1)`, id); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_profiles WHERE id=$1`, id); err != nil {

@@ -55,8 +55,13 @@ type roleModelView struct {
 	UpdatedBy   string `json:"updated_by,omitempty"`
 	UpdatedAt   string `json:"updated_at,omitempty"`
 	Fallback    bool   `json:"fallback"`
-	CallPoint   string `json:"call_point"`
-	Note        string `json:"note"`
+	// ROLE-1（0.18.108）：绑定三态与生效来源。bound 但 profile 缺失/不可读时
+	// binding_valid=false + invalid_reason，绝不把悬空绑定显示成正常。
+	BindingValid  bool   `json:"binding_valid"`
+	InvalidReason string `json:"invalid_reason,omitempty"`
+	Effective     string `json:"effective"`
+	CallPoint     string `json:"call_point"`
+	Note          string `json:"note"`
 }
 
 func (s *Server) roleModelsListHandler(w http.ResponseWriter, _ *http.Request) {
@@ -70,20 +75,39 @@ func (s *Server) roleModelsListHandler(w http.ResponseWriter, _ *http.Request) {
 		byRole[m.Role] = m
 	}
 	views := make([]roleModelView, 0, len(db.AllRoles))
+	// ROLE-1（0.18.108）：一次性取 profile 现值，用于三态判定与「显示当前模型
+	// 而不是绑定时的快照」。
+	profiles, perr := s.m.pg.ListProfiles()
+	byName := map[string]*db.LLMProfile{}
+	if perr == nil {
+		for _, p := range profiles {
+			byName[p.Name] = p
+		}
+	}
 	for _, role := range db.AllRoles {
 		st := roleCallPoints[role]
 		if m, ok := byRole[role]; ok {
-			views = append(views, roleModelView{
+			v := roleModelView{
 				Role: m.Role, Vendor: m.Vendor, Model: m.Model, ProfileName: m.ProfileName,
 				UpdatedBy: m.UpdatedBy, UpdatedAt: m.UpdatedAt.UTC().Format("2006-01-02 15:04:05"),
-				Fallback: false, CallPoint: st.CallPoint, Note: st.Note,
-			})
+				Fallback: false, CallPoint: st.CallPoint, Note: st.Note, Effective: "role_models 绑定",
+			}
+			if p, found := byName[m.ProfileName]; found && perr == nil {
+				v.BindingValid = true
+				v.Vendor = vendorForBaseURL(p.BaseURL)
+				v.Model = p.Model // 现值优先于快照
+			} else {
+				v.InvalidReason = "profile 不存在或不可读：" + m.ProfileName
+				v.Effective = "回退默认（绑定悬空）"
+			}
+			views = append(views, v)
 			continue
 		}
-		// 未绑定：回退默认主模型——页面明确标注，不静默用错模型（卡面①）。
+		// 未绑定：回退默认主模型。profile_name 留空（fallback=true 已表达），
+		// 不用伪名字冒充真实 profile。
 		views = append(views, roleModelView{
 			Role: role, Fallback: true, CallPoint: st.CallPoint, Note: st.Note,
-			ProfileName: "（未绑定——回退默认主模型）",
+			Effective: "默认主模型",
 		})
 	}
 	writeJSON(w, 200, map[string]any{"roles": views})
@@ -119,6 +143,12 @@ func (s *Server) roleModelsSetHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "profile 不存在："+req.ProfileName)
 		return
 	}
+	// ROLE-1（0.18.108）：写入口验证 provider 可构建（缺 key/配置非法直接 400），
+	// 不再只验「名字存在」。
+	if _, _, ok := s.providerForProfile(profile.ID); !ok {
+		writeErr(w, 400, "profile 无法构建 provider（缺少 API key 或配置非法）："+profile.Name)
+		return
+	}
 	m := &db.RoleModel{
 		Role: role, Vendor: vendorForBaseURL(profile.BaseURL), Model: profile.Model,
 		ProfileName: profile.Name, UpdatedBy: "operator",
@@ -131,6 +161,11 @@ func (s *Server) roleModelsSetHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// ROLE-1：绑定变更留审计（对照 role_policy 的审计口径）。
+	_, _ = s.m.pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "operator", ToolName: "role-models", Action: "role_models.set",
+		Reason: "角色 " + role + " 绑定 " + profile.Name,
+	})
 	st := roleCallPoints[role]
 	writeJSON(w, 200, map[string]any{"role": role, "profile_name": profile.Name,
 		"model": profile.Model, "call_point": st.CallPoint, "note": st.Note})
@@ -146,6 +181,11 @@ func (s *Server) roleModelsDeleteHandler(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// ROLE-1（0.18.108）：解绑同样留审计。
+	_, _ = s.m.pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "operator", ToolName: "role-models", Action: "role_models.delete",
+		Reason: "角色 " + role + " 解绑（回退默认主模型）",
+	})
 	writeJSON(w, 200, map[string]any{"role": role, "fallback": true})
 }
 

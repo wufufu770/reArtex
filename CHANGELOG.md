@@ -1,3 +1,18 @@
+## 0.18.108 — fix(role-models)：绑定三态化、写入口可构建校验与审计、改名/删除同步（ROLE-1 降级版）
+
+**现状**：role_models 绑定只展示快照；绑定的 profile 被删除/改名后静默回退；未绑定行用伪 profile 名；PUT 只验名字存在不验可构建；绑定变更无审计。
+
+**落地**（业务文件 2 个：`server/role_models_api.go`、`db/config.go`；新增测试 2 个：`server/role_models_integrity_test.go`、`db/role_models_extra_test.go`）：
+- 列表：绑定行标记 `binding_valid` / `invalid_reason` / `effective`，模型与厂商取 profile **现值**而非快照；未绑定行 `profile_name` 留空（`fallback=true` 已表达）。
+- PUT：`providerForProfile` 可构建校验（缺 key/配置非法直接 400）；PUT/DELETE 都追加 `audit_events`。
+- `db/config.go`：`SaveProfile` 改名时同步 `role_models.profile_name`；`DeleteProfileContext` 在同一事务清掉悬空绑定。
+- 明确未做（需 A-16）：把 `gate`/`review` 角色真正接进 auditor/normalizer 调用点（`auditor_gate.go`/`sod_chain.go`、`role_policy.go` 均属 Tier-0）。等授权后另卡实施。
+- 预检同时纠正判定：`supervise` 无模型调用点（确定性状态机），`max_turns=0`/`run_seconds=0` 是产品默认不是缺陷。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./server ./db` 通过；`go test ./server -run 'TestRoleModels'` → `ok 25.893s`；`go test ./db -run 'TestProfileRenameSyncsRoleModels|TestRoleModels'` → `ok 22.429s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.107 — feat(notify)：IM 渲染面展示 delivery_id（NOTIF-IDEM-1c）
 
 **现状**：0.18.98 只把 delivery_id 带进 Webhook 模板；Markdown/HTML/Telegram/飞书卡片都没有，运维在 IM 里看到告警时无法对上投递行。
