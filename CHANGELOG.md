@@ -1,3 +1,18 @@
+## 0.18.110 — fix(sod)：复测工具登记任务内写，修复空目标成批误拒（RETEST-SOD-1）
+
+**现状**：`get_finding_retest_context` / `record_finding_retest_result` 不在 SoD 放行清单也不在任务内写清单。旧链（默认）规整后目标为空 ⇒ 闸门 scope 直接 `out_of_scope` 拒绝；合并闸 enforce 下 context 工具靠良性分类能过，但 result 工具的自由文本可被送 auditor/种类配额。内网 102 次复测会话全部因此无 verdict。
+
+**落地**（业务文件 2 个：`internal/sod/chain.go`、`internal/sod/mergedgate.go`；新增测试 1 个：`internal/sod/retest_internal_write_test.go`）：
+- `taskInternalWriteTools` 增两个工具名（插在 `update_finding_report` 之后，避免整块 gofmt 重排）。
+- `mergedVerdictWith` 中、`mk` 之后加任务内写早返回分支：`mergedVerdictWith` 直接交闸门，scope 记 `pass(task_internal_write)`，markers 带 `bypassed_normalizer=true`。识别按解包后的内层名。
+- 其余检查照跑：BaselineHit 在模式分流前；熔断/额度/tier2/anomaly 在 `Gate.Evaluate`；凭证与审计走同一 `finalize`。
+- 明确不做：不进 `NotGatedTools`、不新增种类种子（一次性旗标 + 可被管理员改档，不是稳定不变量）。
+- 残余风险（登记）：result 工具的自由文本不再经 auditor 内容审阅；存储型提示注入由下游把 evidence 当不可信数据处理。
+
+**验证**（独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod` 通过；`go test ./internal/sod` 整包 → `ok 0.421s`（新用例：精确查表、deferred 内层名、enforce 早返回与反向控制）；`go test ./server -run 'TestFindingRetest|TestValidationRetest|TestRetest'` → `ok 47.749s`；`go test ./db -run 'TestFindingRetest|TestRetest'` → `ok 50.123s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；A-16 例外按用户 2026-12-23 全量授权登记于 `docs/SECURITY-HARDENING.md`；未 `git push`。
+
 ## 0.18.109 — fix(intercept)：回收无等待者的僵尸待审批（PENDING-REAP-1）
 
 **现状**：`intercept_pending` 没有任何启动期/周期清扫；等待计时器只活在进程内，重启即失，任务结束后行也不清理。内网实测 95 条 pending 平均滞留 43.9h。

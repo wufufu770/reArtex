@@ -106,6 +106,19 @@ func (c *Chain) mergedVerdictWith(ctx context.Context, call chainCall, name stri
 		return mergedDecision{kind: kind, markers: map[string]string{}, cls: cls}
 	}
 
+	// RETEST-SOD-1（0.18.110）：任务内结构化写在 enforce 态与旧链对齐。这类工具
+	// 的写目标是本任务账本/回执，没有外部 host 可判；分类→种类→auditor 是为
+	// 「外部目标风险」设计的，对它不适用。直接交闸门：scope 按构造通过，
+	// 熔断/额度/tier2/anomaly 照跑，凭证与审计走同一条 finalize 出口，审计带
+	// bypassed_normalizer（§4 不变式 4）。识别按解包后的内层名（与旧链
+	// chain.go 的 deferredInnerName + TaskInternalWrite 同口径）。
+	if TaskInternalWrite(deferredInnerName(name, call.payload)) {
+		d := mk("gate")
+		d.gateIn = c.gateInput(call, NormalizerResult{}, "task_internal_write")
+		d.markers["bypassed_normalizer"] = "true"
+		return d
+	}
+
 	var cats []sodpolicy.SodCategory
 	if c.deps.Categories != nil {
 		cats, _ = c.deps.Categories()

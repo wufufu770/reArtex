@@ -1249,6 +1249,12 @@ var taskInternalWriteTools = map[string]bool{
 	"edge_consult": true, "edge_coverage": true, "edge_methodologies": true,
 	"edge_init_cells": true, "edge_dispatch": true, "edge_switch": true,
 	"update_finding_report": true,
+
+	// RETEST-SOD-1（0.18.110）：复测两工具的目标是本会话的 finding 账本/回执，
+	// 不是主机。context 只读本会话；result 由会话身份限定写 finding_retests，
+	// 入参不能指定 finding（域级校验在 db/finding_retests.go）。不登记则旧链
+	// 规整器产不出目标 ⇒ 空目标 fail-closed 成批误拒（内网 102 次会话全灭）。
+	"get_finding_retest_context": true, "record_finding_retest_result": true,
 }
 
 // TaskInternalWrite 报告该工具是否为任务内结构化写（跳过规整、scope 按构造通过）。
