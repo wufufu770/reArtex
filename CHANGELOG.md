@@ -1,3 +1,18 @@
+## 0.18.106 — feat(observability)：删除闸装配状态可读 + required 声明（GUARD-1 B+C）
+
+**现状**：`ActionGateInstalled()` 没有暴露到任何 HTTP 接口，`server.New`/装配点也没有日志；运维不触发一次删除调用就无法确认闸是否在位。生产装配也没有「必须装闸」的显式声明。
+
+**落地**（业务文件 3 个：`agent/actiongate_wiring.go`、`server/assembly.go`、`server/server.go`；新增测试 1 个：`agent/actiongate_required_test.go`）：
+- `agent/actiongate_wiring.go`：新增 `SetActionGateRequired(bool)` 与 `ActionGateStatus() (installed, required)`（受既有 `actionGateMu` 保护，无新依赖）；`ResetActionGateForTest` 保持原签名与语义（既有 `t.Cleanup(ResetActionGateForTest)` 不受影响）。
+- `server/assembly.go`：生产装配成功后声明 required 并打装配日志；`pg=nil` 时如实记「未装配、删除请求将 fail-closed」。
+- `server/server.go`：`/api/health` 增加 `action_gate_installed` 与 `action_gate_required` 两个字段。
+- 明确不做（预检结论）：不采用启动硬失败（A）——`server.New` 在 `pg == nil` 时仍被测试/嵌入调用，硬失败有兼容面风险。
+- 发现并登记新卡 `TESTISO-1`：`TestTierGuardDeleteMetadataRoutesToGate` 的隔离缺陷（单独跑绿、同包其它测试装闸后必红），需要单独修测试隔离。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./server` 通过；`go test ./agent -run 'TestActionGateRequiredLifecycle'` → `ok 0.957s`；`go test ./server -run 'TestTierGuardDeleteMetadataRoutesToGate$'`（单独）→ `ok 0.927s`（同批运行时的红是既有隔离缺陷，非本卡引入）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.105 — fix(budget)：BudgetRunner 接执行档位硬预算，任务级口径单源解析（BUDGET-1）
 
 **现状**：`BudgetRunner` 已是被强制的闸门（80% 提示、100% 冻结、收尾注入综合指令、done→exhausted），但它只从 `token_budgets` 取限额；该表默认为空 ⇒ 整个 runner 空转。UI 上「重火力」标的 800K 熔断预算从不进入强制源；且 H-05 用单意图窗口（IntentUsageSince），若直接把任务级 800K 套上去，同一任务每个意图都会重新拿到全额。

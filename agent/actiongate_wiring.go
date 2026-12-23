@@ -178,11 +178,31 @@ func InstallActionGate(deps ActionGateDeps) {
 }
 
 // ResetActionGateForTest 摘除闸门（测试旧任务兼容腿用）。
+//
+// GUARD-1（0.18.106）：生产装配用 SetActionGateRequired 声明「必须装闸」，
+// /api/health 同时暴露 installed/required；本函数保持测试语义不变。
 func ResetActionGateForTest() {
 	actionGateMu.Lock()
 	defer actionGateMu.Unlock()
 	actionGate = nil
 	actionGateTaskOf = nil
+}
+
+// actionGateRequired 由生产装配显式声明（受 actionGateMu 保护）。
+var actionGateRequired bool
+
+// SetActionGateRequired 声明本进程是否要求闸门在位（生产装配置 true，幂等）。
+func SetActionGateRequired(v bool) {
+	actionGateMu.Lock()
+	defer actionGateMu.Unlock()
+	actionGateRequired = v
+}
+
+// ActionGateStatus 一次性报告 (已装配, 已声明必须装配)，供 /api/health 与日志。
+func ActionGateStatus() (installed, required bool) {
+	actionGateMu.RLock()
+	defer actionGateMu.RUnlock()
+	return actionGate != nil, actionGateRequired
 }
 
 // BeginActionGateReplay 把一次性回放凭证注入**本次请求**的 ctx（仅宿主回放

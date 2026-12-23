@@ -91,6 +91,12 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			Store:  agent.DBDeleteApprovalStore{D: pg},
 			TaskOf: actionGateTaskOf,
 		})
+		// GUARD-1（0.18.106）：声明必须装闸 + 装配日志。/api/health 暴露状态，
+		// 运维不用触发一次删除调用就能确认闸在位。
+		agent.SetActionGateRequired(true)
+		log.Printf("[assembly] 删除闸 ActionGate 已装配（required=true；身份解析=宿主 RunInfo）")
+	} else {
+		log.Printf("[assembly] 删除闸 ActionGate 未装配（pg=nil）：删除请求将在台账处 fail-closed")
 	}
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		value, release, err := agent.GetOrBuildAssembly(agentKey,

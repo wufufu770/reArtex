@@ -1703,7 +1703,14 @@ func (s *Server) Handler() http.Handler {
 // --- handlers ---
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "artex", "version": BuildVersion})
+	// GUARD-1（0.18.106）：删除闸的装配状态可读（installed/required）。
+	// required=true 而 installed=false 表示生产装配漏挂，应立即排查。
+	installed, required := agent.ActionGateStatus()
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "service": "artex", "version": BuildVersion,
+		"action_gate_installed": installed,
+		"action_gate_required":  required,
+	})
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
