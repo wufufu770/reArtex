@@ -1,3 +1,13 @@
+## 0.18.135 — fix(engine)：任何终态复活都清理收尾门（TIMEOUT-EPOCH-1）
+
+**现状**：复活（admitTask）只在「`timeout` → running」时清 `settling/deadline/stamped/coordStarted`。从 `done`/`failed` 复活时旧收尾门残留：worker 永远跳过新意图；上一轮收尾的守卫写还可能把刚复活的状态覆盖回终态。
+
+**落地**（业务文件 1 个：`server/goals.go`；新增测试 1 个：`server/timeout_epoch_test.go`）：`wasTerminal` 时一律清理（不再区分哪个终态），并登记残留：`SetTerminalStatusGuarded` 没有 expected-status CAS，极窄窗口内旧收尾仍可能覆盖新复活（settle 代次另卡）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestResetRevivalGatesClearsAll|TestDeadline|TestTaskAdmission|TestQueuedTaskCanPauseAndResume'` → `ok 47.441s`（新用例钉住四道门全清且不影响其它任务；既有准入/截止时间套件全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.134 — fix(compaction)：提高压缩输出上限 + 失败后的确定性兜底摘要（COLD-DIGEST-1）
 
 **现状**：COMPACT-1 给了有界重试、单块超时与毒丸出队，但压缩请求的输出上限仍是 1500：thinking 开启的模型会把预算吃光返回空 body（内网实测 95% 空 body）；连续失败的块被出队后永远压在冷区，没有兜底。

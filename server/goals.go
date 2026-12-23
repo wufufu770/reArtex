@@ -215,10 +215,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		return false, err
 	}
-	if lifecycle.Status == "timeout" && status == "running" {
-		// ApplyTaskAdmission reset this timed-out run's persisted clock. Clear the
-		// matching Engine gates before either parking it in FIFO or starting work;
-		// otherwise the old settling flag would make every worker skip forever.
+	if wasTerminal {
+		// TIMEOUT-EPOCH-1（0.18.135）：任何终态复活（done/failed/timeout）都要清引擎
+		// 收尾门。此前只清 timeout ⇒ done/failed 复活后旧 settling 残留，worker 永远
+		// 跳过，且上一轮收尾的守卫写仍可能把刚复活的状态覆盖回终态。
+		// 残留（已登记）：SetTerminalStatusGuarded 没有 expected-status CAS，极窄窗口内
+		// 旧收尾仍可能覆盖新复活；settle 代次另卡。
 		s.engine.resetTimeoutRevival(t.ID)
 	}
 	if shouldQueue {
