@@ -1,3 +1,17 @@
+## 0.18.88 — fix(intercept/feishu-bridge)：审批裁决归属与 actor 审计（FEISHU-APPROVAL-1）
+
+**现状**：飞书桥的首响锁 `FirstResponderCoordinator.register` 是空实现，`resolve_once` 不校验该审批是否真的广播过、也不校验发件人是否收件人——任何 allowlist 内的用户只要知道编号就能裁决任意 pending 审批；Go 侧 `/api/intercept/pending/{id}/decide` 不接收裁决者身份，审计里无法追溯是谁批的。
+
+**落地**（业务文件恰好 5 个：`server/intercept.go`、`feishu-bridge/bridge/approval_coordinator.py`、`broadcast.py`、`command_router.py`、`reartex_client.py`；新增测试 2 个：`server/intercept_decide_audit_test.go`、`feishu-bridge/tests/test_approval_coordinator.py`）：
+- `approval_coordinator.py`：登记面改为真实收件人台账；`resolve_once` 对「从未广播」与「非收件人」一律拒绝（fail-closed），已决仍拒绝重复裁决。台账在进程内存，桥重启后须等重新广播。
+- `broadcast.py`：广播审批卡前 `register(pending_id, allowlist)`。
+- `command_router.py` / `reartex_client.py`：`/approve|/deny` 把 `actor=feishu:<open_id>` 随裁决请求发出。
+- `server/intercept.go`：decide 请求新增可选 `actor` 字段；裁决成功后向审计链追加 `intercept_decide` 事件（actor 缺省记 `web-ui`）。actor 仅作归因，鉴权边界仍是通道身份，不能扩权；审计写入失败只记日志，不回滚已原子的裁决。
+
+**验证**：`cd feishu-bridge && python3 -m unittest discover -s tests` → 8 条全 PASS（空集拒绝、非收件人拒绝、首响唯一、重复登记覆盖）；`go build ./...`/`go vet ./server`/`gofmt` 通过；`go test ./server -run 'TestInterceptDecideWritesActorAudit|TestInterceptDetailHTTP'` → `ok 26.539s`（新测试钉住 actor 透传与 web-ui 缺省，既有测试钉住 decide 语义不变）。
+
+**对齐检查**：版本链四件套一致；未改任何既有测试文件；全部 Tier-2；未 `git push`、未碰远端与现役进程/数据库。
+
 ## 0.18.87 — fix(feishu-bridge)：allowlist 空集改为拒绝所有（FEISHU-ALLOWLIST-1）
 
 **现状**：`feishu-bridge/bridge/feishu_ws.py` 的入站判定写成 `if allowed and sender not in allowed`，`FEISHU_ALLOWED_OPEN_IDS` 为空集时短路放行**所有**发件人。这与 `config.py` 注释与 README 承诺的「空集=拒绝所有私聊指令（宁漏勿误）」相反，属越权风险：未配置 allowlist 的部署对任何能给机器人发私聊的人开放 `/start`、`/pause`、`/resume`、`/approve`、`/deny`。

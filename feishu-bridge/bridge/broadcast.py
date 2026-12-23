@@ -31,8 +31,8 @@ def create_app(
         pending_id = payload.get("pending_id")
         if not isinstance(pending_id, int) or pending_id <= 0:
             raise HTTPException(status_code=400, detail="pending_id 必须是正整数")
-        # 首响锁登记：卡片发出前先占位，防同批广播重复渲染。
-        coordinator.register(pending_id, payload)
+        # 首响锁登记：卡片发出前先登记收件人（只有被广播的人才有权裁决）。
+        coordinator.register(pending_id, set(cfg.feishu_allowed_open_ids))
         adapter.send_approval_card(payload)
         return {"ok": True, "delivered_to": len(cfg.feishu_allowed_open_ids)}
 

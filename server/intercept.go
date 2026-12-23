@@ -398,6 +398,9 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		// E1-5（方案 v10 §9）：批准时可选「同时放行本任务后续同类调用」——签发
 		// (task, tool, agent) 级 task_tool 通配凭据；仅限非基线工具，随任务终态过期。
 		TaskTool bool `json:"task_tool"`
+		// FEISHU-APPROVAL-1（0.18.88）：裁决者归因（如 feishu:<open_id>）。
+		// 只作审计归因；鉴权边界仍是 requireAuth 的通道身份，actor 不能扩权。
+		Actor string `json:"actor"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -433,6 +436,24 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+		}
+	}
+	// FEISHU-APPROVAL-1（0.18.88）：裁决归因写审计链。actor 缺省记 web-ui
+	// （网页审批面不带 actor）。审计失败只记日志，不回滚已原子的裁决。
+	if s.m != nil && s.m.pg != nil {
+		actor := strings.TrimSpace(req.Actor)
+		if actor == "" {
+			actor = "web-ui"
+		}
+		if _, aerr := s.m.pg.AppendAuditEvent(db.AuditEvent{
+			Actor:    actor,
+			ToolName: "intercept_decide",
+			Action:   req.Decision,
+			Reason:   fmt.Sprintf("拦截审批人工裁决 #%d", id),
+			Payload:  json.RawMessage(fmt.Sprintf(`{"pending_id":%d,"task_tool_issued":%t}`, id, issued)),
+			Source:   "server",
+		}); aerr != nil {
+			log.Printf("[intercept] 裁决审计写入失败 pending=%d: %v", id, aerr)
 		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "task_tool_issued": issued})

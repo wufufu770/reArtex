@@ -47,10 +47,15 @@ class ReartexClient:
         resp.raise_for_status()
         return resp.json()
 
-    def decide_pending(self, pending_id: int, decision: str, task_tool: bool = False) -> dict[str, Any]:
+    def decide_pending(
+        self, pending_id: int, decision: str, task_tool: bool = False, actor: str = ""
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"decision": decision, "task_tool": task_tool}
+        if actor:
+            payload["actor"] = actor
         resp = self._client.post(
             f"/api/intercept/pending/{pending_id}/decide",
-            json={"decision": decision, "task_tool": task_tool},
+            json=payload,
         )
         resp.raise_for_status()
         return resp.json()

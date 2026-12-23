@@ -78,7 +78,7 @@ def handle_inbound_command(
         if not outcome["accepted"]:
             return outcome["message"]
         try:
-            client.decide_pending(approval_id, decision)
+            client.decide_pending(approval_id, decision, actor=f"feishu:{sender_id}")
             return outcome["message"]
         except Exception as exc:  # noqa: BLE001
             return f"首响已锁定（{decision}），但 reArtex 裁决回调失败：{exc}"
