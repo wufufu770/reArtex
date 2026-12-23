@@ -287,7 +287,16 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 		}
 		sent, rest := deliveries[:delivered], deliveries[delivered:]
 		if err := n.pg.MarkDeliveriesSent(ctx, deliveryIDs(sent)); err != nil {
+			// NOTIF-IDEM-1d（0.18.94）：消息已发出但标记失败。若放任行停在
+			// sending，租约到期会被重领重发。改用不受调用方取消影响的短超时
+			// 上下文，把行显式标为 uncertain（不自动重发，等待人工核对）。
 			log.Printf("[notify] 标记已送达失败 channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(sent), err)
+			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if uErr := n.pg.MarkDeliveriesUncertain(markCtx, deliveryIDs(sent),
+				fmt.Sprintf("已发出但标记失败，可能已送达: %v", err)); uErr != nil {
+				log.Printf("[notify] 标记 uncertain 也失败 channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(sent), uErr)
+			}
+			cancel()
 		}
 		if len(rest) > 0 {
 			// 本条消息已达渠道长度上限：剩下的立刻回队，由下一个 tick 续发。

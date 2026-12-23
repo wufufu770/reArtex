@@ -324,6 +324,21 @@ SET state=$1, sent_at=now(), last_error='' WHERE id IN (`+ph+`)`, append([]any{N
 	return err
 }
 
+// MarkDeliveriesUncertain 把一批可能已发出的投递标记为 uncertain（不自动重发）。
+// 只在「发送成功但标记写失败」的降级路径调用：宁可停住等人工核对，也不要自动
+// 重领重发造成重复消息。使用独立短超时上下文（不受调用方取消影响）。
+func (d *DB) MarkDeliveriesUncertain(ctx context.Context, ids []int64, reason string) error {
+	ph, args := placeholders(3, ids)
+	if len(args) == 0 {
+		return nil
+	}
+	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
+SET state=$1, last_error=$2
+WHERE id IN (`+ph+`) AND state='sending'`,
+		append([]any{NotifyStateUncertain, truncateNotifyError(reason)}, args...)...)
+	return err
+}
+
 // RescheduleDeliveries 把一批投递退回 pending 并推后重试时间。
 //
 // 退回 pending 而不是引入新的中间状态，是为了让「还剩几次机会」只由一个地方
@@ -379,7 +394,7 @@ func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) err
 func (d *DB) RetryNotificationDelivery(ctx context.Context, id int64) error {
 	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$2, attempts=0, next_attempt_at=now(), last_error=''
-WHERE id=$1 AND state IN ($3,$4)`, id, NotifyStatePending, NotifyStateFailed, NotifyStateSkipped)
+WHERE id=$1 AND state IN ($3,$4,$5)`, id, NotifyStatePending, NotifyStateFailed, NotifyStateSkipped, NotifyStateUncertain)
 	if err != nil {
 		return err
 	}

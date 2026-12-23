@@ -34,6 +34,10 @@ const (
 	NotifyStateSent    = "sent"    // 已送达
 	NotifyStateFailed  = "failed"  // 重试耗尽或永久失败，可手动重发
 	NotifyStateSkipped = "skipped" // 渠道已停用，不再发送
+	// NotifyStateUncertain：消息已发出但「已送达」标记写失败（或标记前进程崩溃的
+	// 保守归类），可能已送达也可能没送达。不自动重发（会重复），等待人工核对/
+	// 手动重发（NOTIF-IDEM-1d，0.18.94）。领取条件刻意不含它。
+	NotifyStateUncertain = "uncertain"
 )
 
 // 推送模式。

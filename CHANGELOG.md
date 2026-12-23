@@ -1,3 +1,17 @@
+## 0.18.94 — fix(notify)：标记失败显式化为 uncertain，不再静默重发（NOTIF-IDEM-1d）
+
+**现状**：投递发送成功后 `MarkDeliveriesSent` 失败只记日志，行停在 `sending`，租约到期后被重新领取并**再次发送**（重复消息窗口）。`state` 列无 CHECK、可扩展，不需要新列。
+
+**落地**（业务文件 3 个：`db/notification.go`、`db/notification_delivery.go`、`server/notifier.go`；新增测试 1 个：`db/notification_uncertain_test.go`）：
+- `db/notification.go`：新增 `NotifyStateUncertain`。
+- `db/notification_delivery.go`：新增 `MarkDeliveriesUncertain`（只把 `state='sending'` 的行置为 `uncertain` 并留原因）；`RetryNotificationDelivery` 允许从 `uncertain` 人工重发（回 pending、attempts 清零）。领取条件刻意不含 uncertain（不自动重发）。
+- `server/notifier.go`：标记失败时改用 `context.WithoutCancel` + 5s 超时的独立上下文写 uncertain；若连它都失败，才退回原日志路径。
+- 残留窗口（卡面登记）：数据库整体不可用导致降级写入也失败时，行仍停在 sending 并可能重发；端到端保护需接收端按 delivery_id 去重（后续子卡 1b/1e）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestUncertainNotClaimableButRetryable|TestNotificationDeliveryUniqueEventChannel'` → `ok 25.958s`（uncertain 到期不被领取、可人工重发回 pending/attempts=0）；回归 `go test ./server -run 'TestNotify|TestDelivery'` → `ok 104.225s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.93 — fix(notify)：投递的 (event_id, channel_id) 唯一身份与历史去重（NOTIF-IDEM-1a）
 
 **现状**：`notification_deliveries` 没有任何 `(event_id, channel_id)` 唯一约束，历史上重复行会让同一机器人双发；fan-out 的插入也没有冲突处理。`CHANGELOG` 的 L-03 条目早已登记过这个缺口。
