@@ -1,3 +1,17 @@
+## 0.18.90 — fix(session-waker)：任务暂停时只拦 agent 接力并停泊到恢复（LOOP-WAKE-1）
+
+**现状**：session-waker 的 agent 接力与人工消息共用同一条入口，任务暂停后没有任何暂停判定：暂停中的会话仍会被接力唤醒并发起 LLM turn。暂停只取消任务执行 ctx 与主 Agent chat，不取消会话唤醒 turn。
+
+**落地**（业务文件 3 个：`server/session_waker.go`、`server/task_control.go`、`server/goals.go`；新增测试 1 个：`server/session_waker_pause_test.go`）：
+- `session_waker.go`：`launchSessionWakeTurn` 在**占 busy 之前**判定 `depth > 0 && sessionTaskPaused(sessionID)` ⇒ 经 `queuePendingWake` 入队后返回（不占 busy、不置 presence=working）；新增 `sessionTaskPaused`（`SessionTaskID` → Manager 内 `Task` → 持久化暂停标志，不用 `engine.IsPaused`）与 `drainPausedSessionWakes(taskID)`（枚举任务名下全部会话及成员线程逐个 drain）；`drainPendingWake` 暂停时整体早退保留队列。depth=0 的人工消息不受影响。
+- `task_control.go`：resume 分支 `!queued` 时调用 drain。
+- `goals.go`：`startAdmittedTask` 在 `engine.Resume` 之后兜底 drain（覆盖并发满排队后 FIFO 晋升的路径）。
+- 已知边界（注释已登记）：队列在进程内存、重启即清；`pendingWake` 不带 chainID（恢复以空链投递）；drain 合并取最大 depth，人消息唤醒可能被连带延后。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；新增 4 条用例 `ok 37.220s`；相关既有用例（`TestSessionWake*|TestWake*|TestQueuePending*|TestQueuedTaskCanPauseAndResumeAtFIFOTail|TestResumeClearsDrain`）`ok 54.128s`；`-race` 定向 `ok 44.989s` 无竞争报告。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.89 — fix(scheduler)：任务暂停时压制 edge 唤醒（LOOP-EDGE-1）
 
 **现状**：`fireEdgeWake`（5s tick）只要存在未收尾的 edge run 就唤醒 `edge_exec` 控制轮（≥60s 水位一次），全程不查任务是否暂停——`ListOpenEdgeRuns` 也不过滤暂停任务。实测事故链：任务暂停后每分钟仍新建「偏锋总控轮」对话并发起 LLM 请求，直到容器被物理停止。

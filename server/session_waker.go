@@ -196,6 +196,25 @@ func (s *Server) launchSessionWakeTurn(sessionID int64, agentKey, prompt string,
 		return
 	}
 	busyKey := s.convBusyKey(c.ID)
+	// 暂停闸门（LOOP-WAKE-1）：任务被用户暂停时，agent 接力（depth>0）不再起
+	// turn，只入队等恢复；人发消息（depth=0）照常起 turn。
+	//
+	// 必须在占 busy 之前判定：若先占 busy 再排队返回，就没有任何 turn 会去清
+	// busyKey，成员会永久冻结。排队路径也不置 presence=working（没在跑）。
+	// 判据是持久化的用户暂停标志（Task.Paused），不是 engine.IsPaused ——
+	// 后者还包括排队、删除屏障、LLM 不可用等内部原因，不能当「人按了暂停」。
+	//
+	// 已知限制：drain 合并时取队列里最大的 depth ⇒ 队列中由人消息引发的唤醒
+	// 可能被接力消息连带延后到恢复之后（暂停期间本就不该有新 turn 烧额度）。
+	if depth > 0 && s.sessionTaskPaused(sessionID) {
+		if followUp != nil {
+			s.queuePendingWake(busyKey, *followUp, depth)
+		} else {
+			s.queuePendingWake(busyKey, db.SessionMessage{SessionID: sessionID,
+				Kind: db.SessionMessageKindNote, Body: prompt}, depth)
+		}
+		return
+	}
 	s.chatMu.Lock()
 	busy := s.chatBusy[busyKey]
 	if !busy {
@@ -485,6 +504,13 @@ func stringsSubtract(base, except []string) []string {
 // drainPendingWake 在成员的 turn 结束后，把暂存的定向消息合并成一条后续唤醒。
 // 合并正文按到达顺序拼接（带每条来源），深度取队列里最大的 —— 封顶口径从紧。
 func (s *Server) drainPendingWake(sessionID int64, agentKey string, c *db.Conversation, depth int, chainID string) {
+	// 任务暂停时不投递后续唤醒：队列原样保留，等 resume 路径统一 drain。
+	// 若在这里弹出再经 launch 的闸门塞回去，合并正文会被反复包裹；直接早退更干净。
+	// 队列是内存结构（server.go 的 sessionWakePending），重启即清 —— 消息本体已在
+	// session_messages 落库，丢失的只是这次自动跟进，不做持久化。
+	if s.sessionTaskPaused(sessionID) {
+		return
+	}
 	busyKey := s.convBusyKey(c.ID)
 	s.chatMu.Lock()
 	q := s.sessionWakePending[busyKey]
@@ -524,6 +550,74 @@ func (s *Server) queuePendingWake(busyKey string, msg db.SessionMessage, depth i
 	}
 	s.sessionWakePending[busyKey] = q
 	log.Printf("[session-wake] %s 正在跑，暂存定向消息 #%d（队列 %d）", busyKey, msg.ID, len(q))
+}
+
+// drainPausedSessionWakes 在任务恢复后，把该任务名下所有会话线程的暂存唤醒
+// 投递出去（LOOP-WAKE-1 的恢复出口）。
+//
+// 为什么枚举全部会话/线程：一个任务可能被多个会话持有绑定（SessionByTask 只取
+// 第一条），而暂存队列按「成员对话线程」分键 ⇒ 会话 → ConversationsForSession
+// 的全部线程逐个 drain，才能覆盖多成员/多会话。
+//
+// 两个登记过的边界（不扩 pendingWake 结构）：
+//   - pendingWake 不携带 chainID：恢复时以空链身份投递，wakeChainBook 对空链
+//     恒放行（同边去重只对本进程内仍活着的链有意义）；
+//   - host 口吻已固化在暂存 prompt 正文里，恢复投递不需要额外的 host 标志。
+//
+// 调用时机必须是 engine.Resume 之后（task_control 的 resume 分支 / startAdmittedTask）：
+// 提前调用只会被 drain 的暂停早退挡住，恢复后再调才真正起 turn。
+func (s *Server) drainPausedSessionWakes(taskID string) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	// 快路径：没有暂存唤醒就不必扫会话表（本函数挂在高频的任务启动路径上）。
+	s.chatMu.Lock()
+	pending := len(s.sessionWakePending) > 0
+	s.chatMu.Unlock()
+	if !pending {
+		return
+	}
+	numeric, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+	if err != nil || numeric <= 0 {
+		return
+	}
+	sessions, err := s.m.pg.ListSessions("")
+	if err != nil {
+		log.Printf("[session-wake] 恢复任务 %s 时列会话失败: %v", taskID, err)
+		return
+	}
+	for i := range sessions {
+		sess := &sessions[i]
+		if sess.TaskID == nil || *sess.TaskID != numeric {
+			continue
+		}
+		convs, err := s.m.pg.ConversationsForSession(sess.ID)
+		if err != nil {
+			log.Printf("[session-wake] 恢复任务 %s 时列会话 %d 的线程失败: %v", taskID, sess.ID, err)
+			continue
+		}
+		for _, c := range convs {
+			s.drainPendingWake(sess.ID, c.AgentKey, c, 0, "")
+		}
+	}
+}
+
+// sessionTaskPaused 报告会话主绑定任务是否处于用户暂停（持久化标志 Task.Paused）。
+// 只看用户暂停：engine.IsPaused 还包含排队/删除屏障/LLM 不可用等内部原因。
+// 无绑定 / 任务不在本进程的任务表 ⇒ 视为未暂停（唤醒照常，fail-open）。
+func (s *Server) sessionTaskPaused(sessionID int64) bool {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return false
+	}
+	taskID, ok, err := s.m.pg.SessionTaskID(sessionID)
+	if err != nil || !ok || taskID <= 0 {
+		return false
+	}
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil {
+		return false
+	}
+	return t.lifecycleSnapshot().Paused
 }
 
 // sessionWakePrompt 构造定向唤醒提示词。唤醒是确定性注入（不是模型的自由发挥）：

@@ -264,10 +264,16 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 			defer s.engine.decInflight(t.ID)
 			s.startTaskEngine(t)
 		}()
+		// LOOP-WAKE-1：拿到运行槽（engine.Resume 之后）再投递暂停期间积压的
+		// 会话接力唤醒；队列为空时是零成本的快路径。
+		s.drainPausedSessionWakes(t.ID)
 		return
 	}
 	s.engine.Run(s.ctx, t)
 	s.engine.Resume(t)
+	// LOOP-WAKE-1：恢复/准入完成后投递暂停期间积压的会话接力唤醒（幂等：
+	// 队列弹出后重复调用是空操作）。
+	s.drainPausedSessionWakes(t.ID)
 	// Run returns early for an already-started task. Explicitly ensure a timeout
 	// coordinator exists after resume; resetTimeoutRevival cleared the completed
 	// coordinator's marker and the next real call will stamp a fresh deadline.

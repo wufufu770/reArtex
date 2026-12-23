@@ -193,6 +193,12 @@ func (s *Server) applyTaskControlInner(t *Task, action string, pauseCause error)
 		if s.engine.Drained(t.ID) {
 			s.engine.Drain(t.ID, false)
 		}
+		// LOOP-WAKE-1：恢复已真正放行后，把暂停期间积压的会话接力唤醒投递出去。
+		// queued=true 时引擎仍暂停（并发满只入队），等 startAdmittedTask 拿到
+		// 运行槽并 engine.Resume 后再 drain（那里已接同一出口）。
+		if !queued {
+			s.drainPausedSessionWakes(t.ID)
+		}
 		// F1 语义补全：恢复成功后统计 blocked 尾巴数带回 UI。计数失败不阻塞
 		// 恢复本身（best-effort——它只是提示，不是恢复链路的组成部分）。
 		if t.Store != nil {
