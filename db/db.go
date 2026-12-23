@@ -1131,18 +1131,9 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		}
 		_ = d.SetSetting("arbiter_chat_visible_v1", "true")
 	}
-	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (用户
-	// 需要时自行启用), no proxy by default. The traffic-capture toggle injects/strips
-	// the recording proxy + CA at runtime (server.Manager.syncBrowserMCPProxy).
-	// Insert only if absent so we never clobber user edits (args/env/enabled/
-	// visibility) on restart.
-	if _, err := d.Exec(`
-INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
-ON CONFLICT (name) DO NOTHING`,
-		`["@playwright/mcp","--headless"]`); err != nil {
-		return fmt.Errorf("seed browser mcp: %w", err)
-	}
+	// BROWSER-1（0.18.96）：不再为新库播种名为 browser 的旧 MCP 行。它用 npx 启动，
+	// 在 stdio 命令守卫下即使启用也连不上；真正使用的是下方 playwright-cli 行。
+	// 存量库里的 browser 行保持原样（种子历来 ON CONFLICT DO NOTHING，不删用户配置）。
 	// v0.9.17：playwright-cli 的 MCP 入口（用户明确要求「playwright-cli 的 mcp
 	// 要配置上」，此前库里只有名字叫 browser 的同一套 @playwright/mcp，与
 	// playwright-cli skill 对不上号）。与 browser 同一二进制、默认启用；可见性

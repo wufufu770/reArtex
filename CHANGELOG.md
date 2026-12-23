@@ -1,3 +1,17 @@
+## 0.18.96 — fix(browser)：MCP 双轨收敛，录制代理挂到真正启用的行（BROWSER-1）
+
+**现状**：`browser` MCP 默认禁用且无可见性种子（启动守卫下 npx 命令即使启用也连不上）；真正启用且全 agent 可见的是 `playwright-cli`。但录制代理同步只认名字 `browser` ⇒ 默认态浏览器流量不进录制代理（抓包空转）。`playwright-cli` skill 的 frontmatter 也仍写 `mcps: [browser]`。
+
+**落地**（业务文件 2 个：`server/manager.go`、`db/db.go`；新增测试 1 个：`server/playwright_skill_mcps_test.go`）：
+- `server/manager.go`：`browserMCPName` 的值改为 `playwright-cli`（标识符名保留，既有测试引用它）。
+- `db/db.go`：删除旧 `browser` 种子（存量库的行保持原样，不删用户配置）。
+- 拆出 `SKILL-TRIM-1`（已入队）：`skills/playwright-cli/SKILL.md` 的 `mcps: [browser]` 需改 `[playwright-cli]`，但该文件 421 行、超过 `skills/*/SKILL.md` 的 300 行绝对帽（rsi_guard 强制），必须先缩行再改，不能在本卡夹带。
+- 已排队（另卡）：`delivery_id` 展示面、`chrome-devtools`/`agent-desktop` 是否纳入「浏览器流量全录」、`/usr/bin/playwright-mcp --help` 与 HTTPS 抓包端到端实测。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server ./db` 通过；`go test ./server -run 'TestBrowserMCPNameIsCanonicalPlaywrightCLI|TestSyncBrowserMCPProxyEnvFileMode|TestResolveMCPEnv'` → `ok 18.836s`（既有同步测试在新的 canonical 行上保持绿；新测试钉住常量指向）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.95 — fix(notify)：退避下标 off-by-one（NOTIF-IDEM-1f）
 
 **现状**：`attempts` 在领取投递时已 +1，失败分支却用 `notifyBackoff[min(attempts, len-1)]` 取下标，首次失败（attempts=1）直接取到 5s，第一档 1s 永远不可达。

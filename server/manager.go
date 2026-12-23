@@ -775,7 +775,11 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 
 // browserMCPName is the seeded Playwright MCP whose proxy args + CA env are kept
 // in sync with the traffic-capture toggle.
-const browserMCPName = "browser"
+//
+// BROWSER-1（0.18.96）：值从历史的 "browser" 改为真正启用且全 agent 可见的
+// "playwright-cli"。旧 "browser" 行用 npx 启动，在 stdio 命令守卫下即使启用也连不上；
+// 标识符名保留（既有测试引用它），只改值。
+const browserMCPName = "playwright-cli"
 
 // syncBrowserMCPProxy reconciles the seeded browser MCP's proxy args + CA env with
 // the current traffic-capture state: capture on → route Playwright through the
