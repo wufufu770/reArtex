@@ -1,3 +1,18 @@
+## 0.18.109 — fix(intercept)：回收无等待者的僵尸待审批（PENDING-REAP-1）
+
+**现状**：`intercept_pending` 没有任何启动期/周期清扫；等待计时器只活在进程内，重启即失，任务结束后行也不清理。内网实测 95 条 pending 平均滞留 43.9h。
+
+**落地**（业务文件 5 个：`db/intercept_reap.go`（新）、`db/intercept.go`、`db/db.go`、`server/pending_sweeper.go`（新）、`server/server.go`；新增测试 2 个）：
+- 两列可空 `owner` / `heartbeat_at`（幂等 ALTER，旧归档缺键填 NULL 仍可恢复）；建 pending 时打点。
+- 30s 清扫器：续心跳（只续自己的）→ 选行（他人心跳超 5 分钟 / 无心跳超 24 小时 / 任务已终态或删除，`FOR UPDATE SKIP LOCKED`，批量 200）→ 逐行 CAS `ResolveIntercept(timeout, deny)`。
+- 结案语义：`status=timeout`、`decision_kind=auto`、audit 合并 `effective_action=deny`、`decision_reason=审批已过期回收（无等待者）`、`execution_status=not_executed`，**绝不置 allowed**；reason 列不动。
+- 审计 `system/intercept_decide/timeout` + 任务/会话聚合播报「不是人工拒绝」；不新增 notify 类型、不唤醒任务。
+- 活等待不被误杀（有测试：真实 HandleAsk 等待中的行在清扫后仍 pending 且可正常裁决）。
+
+**验证**（隔离库，独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；定向 `./db` → `ok 48.807s`、`./server` → `ok 41.654s`；`./intercept` 整包 → `ok 80.308s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.108 — fix(role-models)：绑定三态化、写入口可构建校验与审计、改名/删除同步（ROLE-1 降级版）
 
 **现状**：role_models 绑定只展示快照；绑定的 profile 被删除/改名后静默回退；未绑定行用伪 profile 名；PUT 只验名字存在不验可构建；绑定变更无审计。

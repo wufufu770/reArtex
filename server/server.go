@@ -273,6 +273,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if !testing.Testing() {
 		go s.RunInterceptRuleCacheRefresh(s.ctx)
 	}
+	// PENDING-REAP-1：僵尸待审审批回收（owner + 心跳；只回收无等待者的行，绝不
+	// 置 allowed）。go test 下不启动——测试自己造过期行并断言，后台扫描会提前
+	// 翻面、与断言互相踩；与上面三个扫描同款口径。
+	if !testing.Testing() {
+		go s.RunPendingSweeper(s.ctx)
+	}
 	// E-05：自动验证队列执行器（带租约的轮询；D-06 事件驱动落地后可改 Notify 唤醒）。
 	// go test 下不启动：一次测试进程里多个 New() 各拉一个 worker，对着共享测试库
 	// 轮询/开会话（测试库里 retester 种子是启用态），与测试断言互相踩。执行器逻辑

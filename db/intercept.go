@@ -218,10 +218,13 @@ func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, too
 		ruleIDPtr = &ruleID
 	}
 	var id int64
+	// PENDING-REAP-1：pending 行落等待者身份与首个心跳（见 db/intercept_reap.go）。
+	// owner 让回收器区分「本进程正在等」与「等待者已死」，heartbeat_at 让活实例
+	// 能续期；两列可空（旧 archive 恢复会填 NULL）。
 	err = d.QueryRow(`
-INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason, audits), firstAudit(audits)).Scan(&id)
+INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit, owner, heartbeat_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now()) RETURNING id`,
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason, audits), firstAudit(audits), PendingOwner()).Scan(&id)
 	return id, err
 }
 

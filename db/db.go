@@ -534,6 +534,12 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureInterceptKindSchema(); err != nil {
 			return fmt.Errorf("apply intercept decision kind schema: %w", err)
 		}
+		// PENDING-REAP-1：intercept_pending 的等待者身份 owner + 心跳 heartbeat_at。
+		// 两列可空（归档恢复对旧 archive 缺键填 NULL）；回收扫描靠它们区分活等待
+		// 与僵尸行（见 db/intercept_reap.go）。幂等，启动期补一次即可。
+		if err := schemaDB.EnsureInterceptReapSchema(); err != nil {
+			return fmt.Errorf("apply intercept reap schema: %w", err)
+		}
 		// L-03（0.15.241）：notify_teams + notify_team_routes 团队路由矩阵。
 		// 幂等，启动期补一次即可。
 		if err := schemaDB.EnsureNotifyTeamsSchema(); err != nil {
