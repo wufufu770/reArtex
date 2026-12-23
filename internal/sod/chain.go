@@ -587,11 +587,16 @@ func (c *Chain) PreToolUse(ctx context.Context, name string, input []byte) (bool
 	// ⑤.8 锁定基线（v4.1 §10-F1 防御性复查）：guard 预检已在一切 allow 短路
 	// 之前拦过一次；这里兜「guard 未装配 / 被 env 停用」的路径，并让基线拒绝
 	// 也留 sod 账本行（可回放、可统计）。
-	if bReason, bHit := sodpolicy.BaselineHit(call.toolName, call.payload); bReason != "" {
-		if bReason == sodpolicy.ReasonDestructiveAction && c.deps.OnBaselineDestructive != nil {
-			c.deps.OnBaselineDestructive(call.taskID, call.toolName, bHit)
+	if bv := sodpolicy.BaselineHitDetail(call.toolName, call.payload); bv.Reason != "" {
+		if bv.Reason == sodpolicy.ReasonDestructiveAction && c.deps.OnBaselineDestructive != nil {
+			c.deps.OnBaselineDestructive(call.taskID, call.toolName, bv.Hit)
 		}
-		return c.deny(ctx, call, bReason, "锁定基线命中（"+bHit+"）：删除/破坏、平台凭据与平台自身配置不可被任何机制放行")
+		// C-BL-1（0.18.114）：结构化命中信息进裁决 note（命令段可定位）。
+		hit := bv.Hit
+		if bv.SegmentIndex > 0 {
+			hit = fmt.Sprintf("%s；命令段 %d：%s", bv.Hit, bv.SegmentIndex, bv.Segment)
+		}
+		return c.deny(ctx, call, bv.Reason, "锁定基线命中（"+hit+"）：删除/破坏、平台凭据与平台自身配置不可被任何机制放行")
 	}
 
 	// ⑥ 合并闸三态（v4.1 §1）。off=旧链；shadow=旧链权威+新链对照（§11-G1）；

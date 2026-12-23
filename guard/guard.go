@@ -10,6 +10,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"regexp"
 	"sync"
@@ -86,7 +87,12 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	// 锁定基线预检（方案 v4.1 §10-F1）：必须先于一切 allow 短路 / allow 规则。
 	// 基线凌驾于具名规则之上——allow 短路没有放行删除/破坏/平台自身配置的权利；
 	// 平台凭据另有 pathguard 在 Stage-1 更早拦（双保险）。
-	if reason, hit := sodpolicy.BaselineHit(ev.ToolName, ev.Input); reason != "" {
+	if bv := sodpolicy.BaselineHitDetail(ev.ToolName, ev.Input); bv.Reason != "" {
+		// C-BL-1（0.18.114）：结构化命中信息（命令段可定位）。
+		hit := bv.Hit
+		if bv.SegmentIndex > 0 {
+			hit = fmt.Sprintf("%s；命令段 %d：%s", bv.Hit, bv.SegmentIndex, bv.Segment)
+		}
 		msg := systemBlockMessage("锁定基线命中（" + hit + "）：删除/破坏、平台凭据与平台自身配置不可被任何机制放行")
 		if g.interceptor != nil {
 			dec := intercept.Decision{Action: "deny", Message: msg}

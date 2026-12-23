@@ -11,7 +11,11 @@ package sodpolicy
 // 平台自身配置。这三类 hard_deny 不可配置、不可被 auditor/种类表/allow 规则/
 // 人工改判放行——任何机制都无权豁免（safety pin 钉死）。
 
-import "regexp"
+import (
+	"regexp"
+
+	"github.com/Autumn-27/artex/internal/shellcmd"
+)
 
 // ---------- 新增 reason codes（v4.1 §10-F4h）----------
 
@@ -110,34 +114,83 @@ var DefaultIntelSources = []string{
 
 // ---------- 判定函数（guard 预检与分类器共用；纯函数、零 IO）----------
 
+// BaselineVerdict 是一次锁定基线判定的结构化结果（C-BL-1，0.18.114）。
+type BaselineVerdict struct {
+	Reason       string // destructive_action / platform_baseline；空=未命中
+	Hit          string // 命中的特征片段
+	SegmentIndex int    // 命中的命令段下标（1 起；0=整串/非命令面）
+	Segment      string // 命中段原文（截断）
+	ReadOnly     bool   // 命令是否被判定为严格只读（只读时只扫 argv[0] 与重定向目标）
+}
+
+// Hit 报告是否命中。
+func (v BaselineVerdict) Matched() bool { return v.Reason != "" }
+
 // BaselineHit 报告一次调用是否命中锁定基线。
 // 返回 reason（destructive_action / platform_baseline）与命中的特征片段；
 // 空串 = 未命中。对非命令面工具只查平台配置类与跨工具破坏特征（HTTP 方法、
 // kill -9 -1）——Write 的 content 提到 rm -rf 不算破坏（v4 §0.5 教训）。
 func BaselineHit(tool string, payload []byte) (string, string) {
+	v := BaselineHitDetail(tool, payload)
+	return v.Reason, v.Hit
+}
+
+// BaselineHitDetail 是 BaselineHit 的结构化版本（C-BL-1）：对命令面工具，
+// 当整条命令严格只读时只扫描各段 argv[0] 与重定向目标，不再因参数里的
+// 危险词（如 grep "rm -rf"）命中；非只读命令与其它工具维持整串扫描。
+func BaselineHitDetail(tool string, payload []byte) BaselineVerdict {
+	v := BaselineVerdict{}
 	name := lower(tool)
 	if platformBaselineTools[name] {
-		return ReasonPlatformBaseline, tool
+		v.Reason, v.Hit = ReasonPlatformBaseline, tool
+		return v
 	}
 	if len(payload) == 0 {
-		return "", ""
+		return v
 	}
 	text := string(payload)
-	if baselineCommandTools[name] {
-		cmd := commandField(text)
-		for _, re := range baselineDestructiveRes {
-			if m := re.FindString(cmd); m != "" {
-				return ReasonDestructiveAction, clip(m, 80)
+	if !baselineCommandTools[name] {
+		for _, re := range baselineAnyToolRes {
+			if m := re.FindString(text); m != "" {
+				v.Reason, v.Hit = ReasonDestructiveAction, clip(m, 80)
+				return v
 			}
 		}
-		return "", ""
+		return v
 	}
-	for _, re := range baselineAnyToolRes {
-		if m := re.FindString(text); m != "" {
-			return ReasonDestructiveAction, clip(m, 80)
+	cmd := commandField(text)
+	// 全段严格只读：只扫执行头与重定向目标（mention ≠ use）。
+	if ok, _ := shellcmd.ReadOnly(cmd); ok {
+		v.ReadOnly = true
+		if p := shellcmd.Parse(cmd); p.OK {
+			for i, seg := range p.Segments {
+				cands := make([]string, 0, 1+len(seg.Redirs))
+				if len(seg.Argv) > 0 {
+					cands = append(cands, seg.Argv[0])
+				}
+				for _, rd := range seg.Redirs {
+					cands = append(cands, rd.Target)
+				}
+				for _, cand := range cands {
+					for _, re := range baselineDestructiveRes {
+						if m := re.FindString(cand); m != "" {
+							v.Reason, v.Hit = ReasonDestructiveAction, clip(m, 80)
+							v.SegmentIndex, v.Segment = i+1, clip(seg.Raw, 120)
+							return v
+						}
+					}
+				}
+			}
+			return v
 		}
 	}
-	return "", ""
+	for _, re := range baselineDestructiveRes {
+		if m := re.FindString(cmd); m != "" {
+			v.Reason, v.Hit = ReasonDestructiveAction, clip(m, 80)
+			return v
+		}
+	}
+	return v
 }
 
 // SensitiveHit 报告载荷是否触碰宿主敏感面（种类 sensitive_read 的匹配依据）。

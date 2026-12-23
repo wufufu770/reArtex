@@ -1,3 +1,17 @@
+## 0.18.114 — fix(baseline)：锁定基线段级化，只读搜索不再因参数里的危险词命中（C-BL-1）
+
+**现状**：锁定基线对命令串整串正则匹配，`grep -rn "rm -rf" .`、`cat x | grep shutdown` 这类只读搜索会被当破坏动作硬拒（且不区分 mention 与 use）。
+
+**落地**（业务文件 3 个：`internal/sodpolicy/baseline.go`、`guard/guard.go`、`internal/sod/chain.go`；新增测试 1 个：`internal/sodpolicy/baseline_readonly_test.go`）：
+- `BaselineVerdict{Reason,Hit,SegmentIndex,Segment,ReadOnly}` + `BaselineHitDetail`；`BaselineHit` 保留为包装。
+- 命令面工具且整条命令严格只读（`shellcmd.ReadOnly`）时，只扫各段 argv[0] 与重定向目标；否则整串照旧。
+- guard 与 SoD 链改用结构化命中，拒绝文案带命令段定位。
+- 明确不做：不改非命令工具的跨工具特征（`-X DELETE`、`kill -9 -1` 仍对任意工具生效）；锁定基线仍先于一切豁免。
+
+**验证**（独立复跑，隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sodpolicy ./guard ./internal/sod` 通过；`./internal/sodpolicy` → `ok 0.055s`（只读搜索不命中、真破坏仍命中、Write 正文不按命令面判、混合命令整串扫描、包装函数兼容）；`./guard` → `ok 0.070s`；`./internal/sod` → `ok 32.493s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.113 — feat(shellcmd)：只读判定器 ReadOnly / NoWriteSurface（C-RO-1）
 
 **现状**：无统一只读判定；既有启发式不区分「搜索模式里的危险词」与「真正执行」。
