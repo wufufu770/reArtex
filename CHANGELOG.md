@@ -1,3 +1,16 @@
+## 0.18.111 — refactor(shellcmd)：shell 解析器抽取为共享包（C-SHL-1）
+
+**现状**：`splitShellChain` / `tokenizeArgv` 只存在于 `internal/actionpolicy`（未导出），后续只读判定需要同一套分段语义，复制会造成两份漂移的实现。
+
+**落地**（业务文件 2 个：`internal/actionpolicy/classify.go`、`internal/shellcmd/parse.go`（新）；新增测试 1 个：`internal/shellcmd/parse_test.go`）：
+- 新包 `internal/shellcmd`（非 Tier-0，只依赖标准库）：`SplitChainLegacy` / `TokenizeArgvLegacy` 为原实现的逐字副本。
+- `internal/actionpolicy/classify.go`：`splitShellChain`/`tokenizeArgv` 改为薄包装，删除本地实现与 `isSpaceRune`。删除语义判定继续使用 legacy 语义，零漂移。
+- 明确不做：本卡不引入增强解析（C-SHL-2 才做，且只在新的 `Parse` 入口）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/actionpolicy ./internal/shellcmd` 通过；`go test ./internal/shellcmd` → `ok 0.036s`（新用例：引号/分隔符/不闭合/空串语义表）；`go test ./internal/actionpolicy` → `ok 0.059s`（既有 `TestClassifyShellChainSplit` 等全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；A-16 例外按全量授权登记于 `docs/SECURITY-HARDENING.md`；未 `git push`。
+
 ## 0.18.110 — fix(sod)：复测工具登记任务内写，修复空目标成批误拒（RETEST-SOD-1）
 
 **现状**：`get_finding_retest_context` / `record_finding_retest_result` 不在 SoD 放行清单也不在任务内写清单。旧链（默认）规整后目标为空 ⇒ 闸门 scope 直接 `out_of_scope` 拒绝；合并闸 enforce 下 context 工具靠良性分类能过，但 result 工具的自由文本可被送 auditor/种类配额。内网 102 次复测会话全部因此无 verdict。
