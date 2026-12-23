@@ -1120,6 +1120,18 @@ func (e *Engine) ExecutionProfileFor(taskID int64) (agent.TaskExecutionProfile, 
 	return p, true
 }
 
+// runBudgetProfileHardLimit 取任务执行档位的硬预算（BUDGET-1 单源解析的档位腿）：
+// 档位未注册/无预算时返回 0（不影响 token_budgets 与 settings 的既有语义）。
+func runBudgetProfileHardLimit(e *Engine, taskID int64) int64 {
+	if e == nil {
+		return 0
+	}
+	if p, ok := e.ExecutionProfileFor(taskID); ok {
+		return p.HardTokenBudget
+	}
+	return 0
+}
+
 // maybeAutoScale 在 planner 轮界评估自动升降档（settings 键 auto_scaling 门控，
 // 默认 off——零开销直到显式开启）。信号：任务 token 总量（熔断预算压力）+
 // 高危发现（升档）。变更即更新档位并落一条 system 活动（UI/轨迹可见，不进 prompt）。
@@ -2975,7 +2987,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		claimSince = intent.CreatedAt
 	}
 	budgetRunner := agent.NewBudgetRunner(nil, e.m.pg,
-		agent.LoadIntentBudget(e.m.pg, wTaskID), db.ParseExpID(t.ID), claimSince)
+		agent.LoadIntentBudgetWithFallback(e.m.pg, wTaskID, runBudgetProfileHardLimit(e, wTaskID)), db.ParseExpID(t.ID), claimSince)
 	hooks := steerHooks{
 		// H-04（0.15.200）+ H-05（0.15.201）：链序 budget → loopguard → idlestop →
 		// guard（卡面顺序「先算 budget，100% 即冻结，后续 loopguard/idle 不重复

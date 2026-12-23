@@ -1,3 +1,16 @@
+## 0.18.105 — fix(budget)：BudgetRunner 接执行档位硬预算，任务级口径单源解析（BUDGET-1）
+
+**现状**：`BudgetRunner` 已是被强制的闸门（80% 提示、100% 冻结、收尾注入综合指令、done→exhausted），但它只从 `token_budgets` 取限额；该表默认为空 ⇒ 整个 runner 空转。UI 上「重火力」标的 800K 熔断预算从不进入强制源；且 H-05 用单意图窗口（IntentUsageSince），若直接把任务级 800K 套上去，同一任务每个意图都会重新拿到全额。
+
+**落地**（业务文件 2 个：`agent/budget.go`、`server/engine.go`；新增测试 1 个：`agent/budget_resolve_test.go`）：
+- `agent/budget.go`：新增 `resolveRunBudget(budgetLimit, profileHardLimit)` 与 `LoadIntentBudgetWithFallback` 单源解析（`token_budgets` 优先，无则执行档位硬预算兜底）；`IntentBudget.TaskScoped` 标记档位来源，`Refresh` 对任务级口径改用 `TotalTokensForTask`（任务累计），既有 per-intent 窗口语义不变。
+- `server/engine.go`：`runBudgetProfileHardLimit` 从 `ExecutionProfileFor` 取 `HardTokenBudget`，BudgetRunner 构造改用带兜底的加载。
+- 残留（后续卡）：控制中心与 task summary 的 `budget.token_limit` 展示面尚未收编到同一解析器；`auto_scaling` 仍是独立开关（EXEC-AUTOSCALE-1）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./server` 通过；`go test ./agent -run 'TestResolveRunBudget|TestBudget'` → `ok 0.268s`（token_budgets 优先、档位兜底并标任务级、两者皆无则不挂、负数视为无）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.104 — fix(jsonb)：统一 JSONB 写入口清洗，B1 组五个高风险文件（JSONB-B1）
 
 **现状**：静态扫描出 122 个未清洗的 Go 供值 JSONB 写点；jsonb 会拒绝 `\u0000` 转义、孤立代理项（22P05）与非法 UTF-8（22021），坏载荷让整条写入失败。

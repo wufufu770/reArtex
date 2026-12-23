@@ -44,6 +44,9 @@ type IntentBudget struct {
 	WarnRatio  float64 // 默认 0.8，与 token_budgets.warn_ratio 同值
 	UsedTokens int64   // 本意图窗口已用（IntentUsageSince，input+output 口径）
 	UsedTurns  int
+	// TaskScoped 表示限额来自任务级来源（执行档位硬预算）：此时用量必须按
+	// 任务累计（TotalTokensForTask），否则同一任务里每个意图都会重新拿到全额。
+	TaskScoped bool // BUDGET-1（0.18.105）
 
 	mu            sync.Mutex
 	Warned        bool // 80% 提示已触发（待交付）
@@ -71,9 +74,55 @@ func LoadIntentBudget(pg *db.DB, taskID int64) *IntentBudget {
 	return b
 }
 
+// resolveRunBudget 是运行时预算限额的单源选择（BUDGET-1）：
+// token_budgets（任务级或全局，已由 EvaluateTokenBudget 合并）有值则用它；
+// 否则用执行档位的硬预算兜底（super_heavy=800K）。第二个返回值表示该限额
+// 是否为任务级口径（来自档位兜底时为 true）。
+func resolveRunBudget(budgetLimit, profileHardLimit int64) (int64, bool) {
+	if budgetLimit > 0 {
+		return budgetLimit, false
+	}
+	if profileHardLimit > 0 {
+		return profileHardLimit, true
+	}
+	return 0, false
+}
+
+// LoadIntentBudgetWithFallback 在 token_budgets 无可用限额时回退到执行档位的
+// 硬预算。仅当限额来自档位时改用任务累计口径（见 TaskScoped）。
+func LoadIntentBudgetWithFallback(pg *db.DB, taskID int64, profileHardLimit int64) *IntentBudget {
+	b := LoadIntentBudget(pg, taskID)
+	var budgetLimit int64
+	if b != nil {
+		budgetLimit = b.TokenLimit
+	}
+	limit, scoped := resolveRunBudget(budgetLimit, profileHardLimit)
+	if limit <= 0 {
+		return nil
+	}
+	if b == nil {
+		b = &IntentBudget{TaskID: strconv.FormatInt(taskID, 10), WarnRatio: 0.8}
+	}
+	b.TokenLimit = limit
+	b.TaskScoped = scoped
+	return b
+}
+
 // Refresh 重查本意图窗口用量（读失败沿用上次读数——软预算不因故障变严）。
 func (b *IntentBudget) Refresh(pg *db.DB, explorationID int64, since time.Time) {
 	if b == nil || pg == nil {
+		return
+	}
+	if b.TaskScoped {
+		// BUDGET-1：任务级预算按任务累计读（同一任务的全部意图共享一份额度）。
+		used, err := pg.TotalTokensForTask(b.TaskID)
+		if err != nil {
+			log.Printf("[budget] 任务用量回查失败（沿用上次读数 %d）: %v", b.UsedTokens, err)
+			return
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.UsedTokens = used
 		return
 	}
 	used, turns, err := pg.IntentUsageSince(explorationID, since)
