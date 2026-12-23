@@ -210,7 +210,7 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 	}
 
 	// --- ③ 出网目标提取 + 形态判定。 ---
-	hosts := extractHosts(text)
+	hosts := extractHostsForTool(tool, text)
 	res.Hosts = hosts
 	res.HTTPGet, res.DNSQuery = egressShape(tool, text)
 	// 对目标的写动作（POST/PUT/上传形态 + 有远端目标）——用户拍板到人工，
@@ -294,6 +294,38 @@ func innerExtraTool(text string) string {
 		return probe.ToolName
 	}
 	return ""
+}
+
+// extractHostsForTool 按工具形态提取远端主机（C-CL-2b）：命令类工具按段归属，
+// 只读搜索段（且非网络工具段）里的 URL 字面量不算连接目标；其它工具与解析失败
+// 走整串（宁多判）。
+func extractHostsForTool(tool, text string) []string {
+	if !commandBearer(tool) {
+		return extractHosts(text)
+	}
+	cmd := extractCommandField(text)
+	p := shellcmd.Parse(cmd)
+	if !p.OK {
+		return extractHosts(text)
+	}
+	seen := map[string]bool{}
+	var hosts []string
+	for _, seg := range p.Segments {
+		head := ""
+		if len(seg.Argv) > 0 {
+			head = seg.Argv[0]
+		}
+		if ok, _ := shellcmd.ReadOnly(seg.Raw); ok && !networkToolRe.MatchString(head) {
+			continue
+		}
+		for _, h := range extractHosts(seg.Raw) {
+			if !seen[h] {
+				seen[h] = true
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	return hosts
 }
 
 // extractHosts 从载荷里提取远端主机（URL host；不做裸词扫描——把 flag.txt

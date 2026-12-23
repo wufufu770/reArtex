@@ -1,3 +1,16 @@
+## 0.18.121 — fix(scope)：网络目标按命令段归属，搜索段 URL 不再是出网目标（C-CL-2b）
+
+**现状**：`extractHosts` 对整串提取 URL host，`networkIndicatorRe` 也整串匹配——`grep -rn "https://example.com" .` 会被当成对 example.com 的出网，触发 scope 判定/拒绝。
+
+**落地**（业务文件 2 个：`internal/sod/classifier.go`、`internal/sod/chain.go`；新增测试 1 个：`internal/sod/classifier_network_segment_test.go`）：
+- `extractHostsForTool(tool, text)`：命令类工具按段归属，只读且非网络工具段的 URL 字面量不提取；其它工具与解析失败走整串。
+- `commandTouchesNetwork(cmd)`：B5 反向守卫的段级版，替换复合子段与「no_egress_local」两处整串判定。
+- 明确不做：不改 `networkAPIRe`（代码体真实出网能力）与 `scopePassFileTarget` 的构造放行；不改裸词主机提取策略。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod` 通过；`go test ./internal/sod` 整包（含全部 golden）→ `ok 33.901s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.120 — fix(messages)：拒绝文案结构化，说清规则/判定面/继续方式（C-MSG-1）
 
 **现状**：模型面的拒绝文案信息量不足——基线只说「命中（片段）」、DB 规则不带规则身份、合并闸只有一行 `[SoD] 拒绝执行：reason_code=…；note（工具=…）`。渗透 agent 容易把它当成目标站防护去绕过，而不是平台策略。

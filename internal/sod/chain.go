@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/shellcmd"
 	"github.com/Autumn-27/artex/internal/sodpolicy"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -695,6 +696,10 @@ func (c *Chain) PreToolUse(ctx context.Context, name string, input []byte) (bool
 		// compound_local_segment，理由进审计）；其余四道检查照跑。有网络
 		// 指示符的复合动作：目标段逐条对 scope 裁决，无目标段按本地子段通过。
 		compoundNetwork := networkIndicatorRe.Match(call.payload)
+		if commandBearer(call.toolName) {
+			// C-CL-2b：按段归属，只读搜索段里的 URL 字面量不算出网。
+			compoundNetwork = commandTouchesNetwork(extractCommandField(string(call.payload)))
+		}
 		for i := range normalized.MultiIntent {
 			sub := normalized
 			sub.StructuredIntent = normalized.MultiIntent[i]
@@ -726,7 +731,7 @@ func (c *Chain) PreToolUse(ctx context.Context, name string, input []byte) (bool
 		// 照跑；理由如实进审计。
 		scopePass = "compound_evaluated"
 	} else if call.toolName == "Bash" && normalized.StructuredIntent.TargetHint == "" &&
-		!networkIndicatorRe.Match(call.payload) {
+		!commandTouchesNetwork(extractCommandField(string(call.payload))) {
 		// 单意图 Bash：无目标线索且载荷无网络指示符 ⇒ 纯本地命令（无法出网），
 		// scope 按构造通过（no_egress_local）——否则一切本地分析命令被「无可
 		// 判定目标」拒绝（实测 授权测试靶场 任务的 grep/tshark/排序全被拦）。
@@ -1269,6 +1274,30 @@ func TaskInternalWrite(name string) bool { return taskInternalWriteTools[name] }
 // 'http://host/x' 的 '/' 前是 ':' 或 '/' ⇒ 不算路径；'-o /tmp/x' 的 '/' 前是
 // 空白 ⇒ 算。B5 的判定输入。
 var localPathTokenRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9+:._\-/])(/[A-Za-z0-9._\-]+(?:/[A-Za-z0-9._\-]+)*)`)
+
+// commandTouchesNetwork 按段判定「这条命令在碰网络」（C-CL-2b，B5 反向守卫的段级版）：
+// 网络指示符出现在只读搜索段里只是搜索模式，不触发完整 scope 判定；网络工具段与
+// 非只读段照旧。解析失败退回整串（宁多判）。
+func commandTouchesNetwork(cmd string) bool {
+	p := shellcmd.Parse(cmd)
+	if !p.OK {
+		return networkIndicatorRe.MatchString(cmd)
+	}
+	for _, seg := range p.Segments {
+		if !networkIndicatorRe.MatchString(seg.Raw) {
+			continue
+		}
+		head := ""
+		if len(seg.Argv) > 0 {
+			head = seg.Argv[0]
+		}
+		if ok, _ := shellcmd.ReadOnly(seg.Raw); ok && !networkToolRe.MatchString(head) {
+			continue
+		}
+		return true
+	}
+	return false
+}
 
 // networkIndicatorRe 是「这条命令在碰网络」的确定性指示符（B5 的反向守卫）：
 // URL 方案 / IP 字面量 / host:port / 裸域名。命中任何一个 ⇒ 不豁免（照旧走
