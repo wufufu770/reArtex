@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/sod"
 )
 
@@ -57,12 +58,19 @@ func (s *Server) sodContextReader() sod.ContextReader {
 			if !s.managedIntentBound(ri) {
 				return sod.RunContext{}
 			}
-			return agent.SodContextReader(ctx)
+			rc := agent.SodContextReader(ctx)
+			// RETEST-OBS-1b（0.18.124）：补 ConversationID（审计行此前恒 conv=0）。
+			rc.ConversationID = intercept.ConvIDFromContext(ctx)
+			return rc
 		}
 
 		// ② 带任务的非 worker 路径：受管，身份取 ctx 运行 key。
 		if ri.TaskID > 0 {
-			return sod.RunContext{TaskID: ri.TaskID, AgentKey: agent.AgentKeyFrom(ctx)}
+			return sod.RunContext{
+				TaskID:         ri.TaskID,
+				ConversationID: intercept.ConvIDFromContext(ctx),
+				AgentKey:       agent.AgentKeyFrom(ctx),
+			}
 		}
 
 		// ③ 无任务：显式空上下文（链的 fail-closed 拒绝面接管 gated 调用）。

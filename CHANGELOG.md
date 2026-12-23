@@ -1,3 +1,15 @@
+## 0.18.124 — fix(sod)：上下文读法补 ConversationID，审计行不再恒 conv=0（RETEST-OBS-1b）
+
+**现状**：`RunContext` 已有 `ConversationID` 字段，但 `sodContextReader` 的 worker 与非 worker 两条受管分支都不填它，SoD 决策/审计行恒 conv=0，无法把拒绝归到具体会话。
+
+**落地**（业务文件 1 个：`server/sod_context_reader.go`；新增测试 1 个：`server/sod_context_reader_convid_test.go`）：
+- 两条受管分支从 `intercept.ConvIDFromContext(ctx)` 填 `ConversationID`。
+- 无任务路径仍返回显式空上下文（零值语义钉子不变）；无会话 id 时为 0（不伪造）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestSodReader|TestSodContext'` → `ok 48.878s`（新用例：填 42、无 id 为 0、无任务仍空上下文；既有零值/worker 绑定用例全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；`server/sod_context_reader.go` 为 Tier-2；未 `git push`。
+
 ## 0.18.123 — fix(retest)：空 verdict 保留真实最后错误，不再只留固定文案（RETEST-OBS-1a）
 
 **现状**：复测会话正常结束但未保存结论时，`error` 被固定文案覆盖，真实原因（最后一条错误活动）只能翻会话记录；失败分类又要求与固定文案逐字相等。
