@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/shellcmd"
 )
 
 // ctxKey is the unexported context key type to avoid collisions.
@@ -910,6 +911,30 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool, erro
 	return Decision{}, false, nil
 }
 
+// commandTool 报告工具名是否属于 shell 命令面（与 SoD 分类器的 commandBearer 同口径的最小集）。
+func commandTool(toolName string) bool {
+	switch strings.ToLower(toolName) {
+	case "bash", "shell_open", "shell_send", "shell_write", "shell_read":
+		return true
+	}
+	return false
+}
+
+// decodedCommandField 从入参 JSON 里取解码后的 command 字段，仅用于只读判定；
+// 解码失败返回空串（此时不做豁免，规则照常匹配）。
+func decodedCommandField(input []byte) string {
+	var obj map[string]any
+	if err := json.Unmarshal(input, &obj); err != nil {
+		return ""
+	}
+	for _, k := range []string{"command", "cmd", "script"} {
+		if v, ok := obj[k].(string); ok {
+			return v
+		}
+	}
+	return ""
+}
+
 // ruleMatches 先判 tool_scope（A-10），再做既有匹配。
 //
 // scope 判定在 MatchTarget 之前：scope 不含当前工具的规则【整体跳过】——不論
@@ -918,6 +943,17 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool, erro
 func ruleMatches(r compiledRule, toolName string, input []byte, normalized string) bool {
 	if len(r.ToolScope) > 0 && !toolInScope(toolName, r.ToolScope) {
 		return false
+	}
+	// C-IC-1（0.18.116）：内置的入参正则规则对「全只读命令」豁免（mention ≠ use）。
+	// 只限 [内置] + tool_input + regex + 命令类工具：自定义规则、非命令工具、
+	// 工具名规则全部不变。命令取 JSON 解码后的字段（防双重转义绕过）。
+	if strings.HasPrefix(r.Name, "[内置]") && r.MatchTarget == "tool_input" &&
+		r.MatchType == "regex" && commandTool(toolName) {
+		if cmd := decodedCommandField(input); cmd != "" {
+			if ok, _ := shellcmd.ReadOnly(cmd); ok {
+				return false
+			}
+		}
 	}
 	var subjects []string
 	switch r.MatchTarget {

@@ -1,3 +1,16 @@
+## 0.18.116 — fix(intercept)：内置入参正则规则对全只读命令豁免（C-IC-1）
+
+**现状**：内置的入参正则规则对整串匹配，`grep -rn "rm -rf" .` 这类只读搜索会被内置规则命中，与「mention ≠ use」的判定方向不一致。
+
+**落地**（业务文件 1 个：`intercept/intercept.go`；新增测试 1 个：`intercept/readonly_exempt_test.go`）：
+- `ruleMatches` 增加豁免分支：仅 `[内置]` 前缀 + `tool_input` + `regex` + 命令类工具，且命令经 `shellcmd.ReadOnly` 严格判定为只读时跳过该规则。
+- 命令取 JSON **解码后**的 `command/cmd/script` 字段（防双重转义绕过）。
+- 明确不做：自定义规则、`tool_name` 规则、`contains` 规则、非命令工具（如 Write 正文）一律不豁免。
+
+**验证**（独立复跑，隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./intercept` 通过；`go test ./intercept` 整包 → `ok 81.387s`（新用例：只读豁免、真破坏命中、非只读复合命中、自定义规则不豁免、非命令工具不豁免、非 regex/tool_name 不豁免、解码后判定）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.115 — fix(classifier)：只读判定改用共享判定器，出界路径按命令段过滤（C-CL-1）
 
 **现状**：`readOnlyCommand` 只是对整串做写指示符正则；复合命令里一段写指示符会让所有段的出界路径都变成 outside_write，而只读段里的出界路径又无法单独豁免。
