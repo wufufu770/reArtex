@@ -1,3 +1,16 @@
+## 0.18.118 — fix(pathguard)：按 argv 角色判定，cd 只取真实命令段（C-PG-1）
+
+**现状**：`cdTargetRe` 纯正则，引号/搜索模式里的 "cd /app" 也会被当基目录；裸 token 不分参数角色，`grep "jwt.key"` 的模式位也被当文件路径。
+
+**落地**（业务文件 2 个：`pathguard/shell_indirection.go`、`pathguard/tokens.go`；新增测试 1 个：`pathguard/tokens_role_test.go`）：
+- `shellBases`：`shellcmd.Parse` 后只从 head 为 `cd`/`pushd` 的真实段取目标；裸 `cd` 回落家目录；解析失败退回旧正则（宁多判）。
+- `roleFilteredTokens`/`skipRoleArgs`：grep 家族首个模式位、sed 脚本位、awk 程序位、find 的 `-name/-path/-regex` 模式值不参与路径判定；其它参数全保留；未知命令全收。
+- 明确不做：不做只读豁免（读秘密正是要拦的）；不改秘密清单与 resolveReal。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./pathguard` 通过；`go test ./pathguard` → `ok 0.255s`；`go test ./agent -run 'TestPolicyTool|TestPathGuard|TestCheckInput'` → `ok 0.315s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.117 — fix(sensitive)：敏感面只看文件消费位，搜索模式不再算访问（C-CL-2a）
 
 **现状**：`SensitiveHit` 对整串匹配，`grep -rn "id_rsa" .` 会被当敏感面读取送 auditor；搜索字符串 ≠ 访问文件。

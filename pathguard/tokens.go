@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/Autumn-27/artex/internal/shellcmd"
 )
 
 // 入参路径片段的提取与判定。
@@ -138,9 +140,7 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 			cdDirs := shellBases(src, workingDir)
 			hasVarRef := strings.ContainsAny(src, "$`")
 			bases := append([]string{workingDir}, cdDirs...)
-			for _, tok := range strings.FieldsFunc(src, func(r rune) bool {
-				return strings.ContainsRune(tokenSplitter, r)
-			}) {
+			for _, tok := range roleFilteredTokens(src) {
 				for _, cand := range tokenCandidates(tok) {
 					for _, base := range bases {
 						if err := judge(cand, base); err != nil {
@@ -162,6 +162,59 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 		}
 	}
 	return nil
+}
+
+// roleFilteredTokens 把命令串切成 token，并按 argv 角色剔除「搜索模式/脚本/
+// 程序位」（C-PG-1，0.18.118）：读秘密正是要拦的，所以不做只读豁免；只剔除
+// 不会被当作文件路径消费的参数位。解析失败退回整串切分（宁多判）。
+func roleFilteredTokens(s string) []string {
+	split := func(v string) []string {
+		return strings.FieldsFunc(v, func(r rune) bool { return strings.ContainsRune(tokenSplitter, r) })
+	}
+	p := shellcmd.Parse(s)
+	if !p.OK {
+		return split(s)
+	}
+	var out []string
+	for _, seg := range p.Segments {
+		skip := make([]bool, len(seg.Argv))
+		skipRoleArgs(seg.Argv, skip)
+		for i, arg := range seg.Argv {
+			if skip[i] {
+				continue
+			}
+			out = append(out, split(arg)...)
+		}
+	}
+	return out
+}
+
+// skipRoleArgs 标记不会被当作文件路径消费的参数位：grep 家族的首个模式位、
+// sed 脚本位、awk 程序位、find 的模式参数值。未知命令不跳过（宁多判）。
+func skipRoleArgs(argv []string, skip []bool) {
+	if len(argv) == 0 {
+		return
+	}
+	switch argv[0] {
+	case "grep", "egrep", "fgrep", "rg", "sed", "awk":
+		for i := 1; i < len(argv); i++ {
+			if strings.HasPrefix(argv[i], "-") {
+				continue
+			}
+			skip[i] = true
+			return
+		}
+	case "find":
+		for i := 1; i < len(argv); i++ {
+			switch argv[i] {
+			case "-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-lname", "-ilname", "-wholename":
+				if i+1 < len(argv) {
+					skip[i+1] = true
+					i++
+				}
+			}
+		}
+	}
 }
 
 // checkCandidate 对单个候选按给定基目录做「字符串层 + 真实路径层」两段判定

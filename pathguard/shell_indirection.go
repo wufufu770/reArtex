@@ -4,6 +4,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"github.com/Autumn-27/artex/internal/shellcmd"
 )
 
 // shell 间接层（0.18.4，A1）：命令串里的 cd/pushd 与变量赋值会改变路径候选的
@@ -40,6 +42,10 @@ func unquote(s string) string {
 
 // shellBases 返回命令串里出现过的 cd/pushd 目标目录，按 workingDir 归一成可判定
 // 的路径（去重、保持出现顺序）。不带参数的 cd 回落到家目录。
+//
+// C-PG-1（0.18.118）：按段判定——只有 head 是 cd/pushd 的真实命令段才算基目录；
+// 引号/搜索模式里的 "cd /x" 不再被当成 cd（旧正则不区分语境）。解析失败时退回
+// 旧正则行为（宁多判）。
 func shellBases(s, workingDir string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -54,6 +60,25 @@ func shellBases(s, workingDir string) []string {
 		}
 		seen[abs] = true
 		out = append(out, abs)
+	}
+	p := shellcmd.Parse(s)
+	if p.OK {
+		for _, seg := range p.Segments {
+			if len(seg.Argv) == 0 {
+				continue
+			}
+			switch seg.Argv[0] {
+			case "cd", "pushd":
+				if len(seg.Argv) >= 2 {
+					add(seg.Argv[1])
+				} else {
+					if home, err := os.UserHomeDir(); err == nil {
+						add(home)
+					}
+				}
+			}
+		}
+		return out
 	}
 	for _, m := range cdTargetRe.FindAllStringSubmatch(s, -1) {
 		add(m[1])
