@@ -566,6 +566,29 @@ func judgeFailAction(stored string) string {
 	return defaultJudgeFailAction
 }
 
+// judgeAskTimeoutFloorSecs 是 judge 超时的生效下界（judge 专用，独立于
+// APPROVAL-1 的通用 [10,900] 下界）：判官禁用时，存量 2s/allow 不得在下次
+// 启用时复活（内网实证：2s 自动放行 169 条）。
+const judgeAskTimeoutFloorSecs = 60
+
+// effectiveJudgeAskTimeout 是 judge ask 超时的生效值（纯函数，可单测）：
+// 启用时用存储值（<=0 → 默认）；禁用时下界 60 且动作强制 deny。
+func effectiveJudgeAskTimeout(enabled bool, secs int, action string) (int, string) {
+	if secs <= 0 {
+		secs = defaultJudgeAskTimeoutSecs
+	}
+	if !enabled {
+		if secs < judgeAskTimeoutFloorSecs {
+			secs = judgeAskTimeoutFloorSecs
+		}
+		return secs, defaultJudgeAskTimeoutAction
+	}
+	if action != "allow" && action != "deny" {
+		action = defaultJudgeAskTimeoutAction
+	}
+	return secs, action
+}
+
 // judgeConfig reads the judge configuration from settings, applying defaults for
 // missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
@@ -595,9 +618,9 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = defaultJudgeTimeoutSecs
 	}
-	if c.AskTimeoutSeconds <= 0 {
-		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
-	}
+	// APPROVAL-2（0.18.125）：生效值收敛（禁用 ⇒ ≥60s 且 deny）。只改读出口，
+	// 不动 APPROVAL-1 的通用 [10,900] 下界与落库值。
+	c.AskTimeoutSeconds, c.AskTimeoutAction = effectiveJudgeAskTimeout(c.Enabled, c.AskTimeoutSeconds, c.AskTimeoutAction)
 	return c
 }
 

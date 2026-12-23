@@ -551,6 +551,18 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 	// <=0→60、1..9→10、>=10 原样保留）。只改 server 写入口，不改
 	// intercept.SetJudgeConfig —— 该包级入口被 agent 测试直接以 1 秒写库。
 	cfg.AskTimeoutSeconds = normalizeAskTimeoutSeconds(cfg.AskTimeoutSeconds)
+	// APPROVAL-2（0.18.125）：判官禁用时不允许保留 allow 超时动作；启用 allow
+	// 且存在 ask 规则时，必须先有一次显式确认（否则 400）。
+	if !cfg.Enabled {
+		cfg.AskTimeoutAction = "deny"
+	} else if cfg.AskTimeoutAction == "allow" {
+		if !s.m.pg.GetBool(askTimeoutAllowConfirmedSetting, false) {
+			if hasAsk, err := s.m.pg.HasEnabledAskRule(); err == nil && hasAsk {
+				writeErr(w, 400, "存在 ask 规则时启用超时放行（allow）必须先确认 "+askTimeoutAllowConfirmedSetting)
+				return
+			}
+		}
+	}
 	if err := s.m.interceptor.SetJudgeConfig(cfg); err != nil {
 		// Audit #42：未带显式确认写 allow 是客户端错误（400），不是服务端错误。
 		if errors.Is(err, intercept.ErrFailOpenConfirmRequired) {

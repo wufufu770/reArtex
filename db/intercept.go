@@ -91,6 +91,17 @@ func normalizeToolScope(scope []string) []string {
 }
 
 // ListInterceptRules returns all rules ordered by priority DESC then id.
+// HasEnabledAskRule 报告是否存在启用中的 ask 规则（APPROVAL-2：存在 ask 规则时，
+// 超时放行 allow 必须先有一次显式确认）。
+func (d *DB) HasEnabledAskRule() (bool, error) {
+	var exists bool
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM intercept_rules WHERE enabled AND action='ask')`).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
 func (d *DB) ListInterceptRules() ([]InterceptRule, error) {
 	rows, err := d.Query(`SELECT ` + interceptRuleCols + ` FROM intercept_rules ORDER BY priority DESC, id`)
 	if err != nil {

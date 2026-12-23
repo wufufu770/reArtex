@@ -1,3 +1,19 @@
+## 0.18.125 — fix(intercept)：judge 禁用时 ask 超时生效值收敛为 ≥60s 且 deny（APPROVAL-2）
+
+**现状**：判官禁用后，其 ask 超时配置仍可能保留极短秒数 + allow 动作（内网实测 `2s/allow`，最近 200 条审批 169 条在 2.1 秒后被自动放行、human 0 条）。APPROVAL-1 只钳制了写入口 [10,900]，没有处理「禁用状态下的生效语义」与「未确认 allow」。
+
+**落地**（业务文件 3 个：`intercept/intercept.go`、`server/intercept.go`、`db/intercept.go`；新增测试 1 个：`intercept/approval2_timeout_policy_test.go`）：
+- `effectiveJudgeAskTimeout(enabled, secs, action)` 纯函数：禁用 ⇒ 下界 60s 且动作强制 deny；启用 ⇒ 存储值原样（<=0 走默认、非法动作走默认）。
+- `judgeConfig()` 读出口应用它（运行时与 API/UI 同源；只改生效值，不改落库值）。
+- judge 写入口：禁用时强制动作 deny；启用 allow 且存在 ask 规则且未确认 `intercept_ask_timeout_allow_confirmed` ⇒ 400。
+- `db.HasEnabledAskRule()` 支撑上述判定。
+- 明确不改：APPROVAL-1 的通用 [10,900] 下界与规则/合并闸超时语义；规则写入面 `allow` 的既有行为（既有测试钉住）。
+- 待验证（登记）：2.1s 放行的具体来源需生产 SQL 对账（judge 当时是否启用 / 规则行 / 合并闸设置）；本卡先把「禁用态不得复活短 allow」这一可确定面收口。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./intercept ./server ./db` 通过；`go test ./intercept -run 'TestEffectiveJudgeAskTimeout|TestJudge'` → `ok 2.642s`；`go test ./server -run 'TestAskTimeout|TestJudge|TestInterceptTimeout'` → `ok 58.766s`（既有下界/视图/确认用例全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.124 — fix(sod)：上下文读法补 ConversationID，审计行不再恒 conv=0（RETEST-OBS-1b）
 
 **现状**：`RunContext` 已有 `ConversationID` 字段，但 `sodContextReader` 的 worker 与非 worker 两条受管分支都不填它，SoD 决策/审计行恒 conv=0，无法把拒绝归到具体会话。
