@@ -1,3 +1,15 @@
+## 0.18.129 — fix(llm)：通道健康不再误报「未配置 API Key」（LLM-CHANNEL-KEY-1）
+
+**现状**：通道健康用 `ListProfiles` 的读法判断有没有 key，而该读法只带 `api_key_hint` 与密文列、不带明文过渡列；无主密钥的部署（key 落明文列）因此恒报「未配置 API Key，进不了轮换池」，即使实际可用（内网实证 `has_key=false` 而 `key_set=true`）。
+
+**落地**（业务文件 2 个：`db/config.go`、`server/llm_channels.go`；新增测试 1 个：`db/profile_has_key_test.go`）：
+- `db.ProfileHasKey(id)`：单行判定 `api_key` 或 `api_key_cipher` 非空；不存在返回 `false,nil`。不动共享列清单与扫描顺序。
+- 通道健康优先用它，读失败才回退旧字段。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestProfileHasKey'` → `ok 25.124s`（明文 key 判有、无 key 判无、不存在 false,nil）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.128 — fix(engine)：终态提交即取消在飞执行，认领/重试/统计补齐终态守卫（TIMEOUT-ENFORCE-1）
 
 **现状**：多条终态写入路径只写状态、不取消在飞执行；已在 `worker.Execute` 里的意图继续多轮 LLM 调用，租约持续续期，于是「summary 已 timeout 而引擎仍在跑」长期共存。`/api/stats` 的 `running` 也不看终态，`Started` 终态后仍为真。

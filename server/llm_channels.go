@@ -103,8 +103,13 @@ func ValidateLLMChannels(d *db.DB, days int) ([]ChannelHealth, []string, error) 
 			ProfileID: p.ID, ProfileName: p.Name, Priority: p.Priority,
 			PoolExclude: p.PoolExclude, IsDefault: p.IsDefault,
 		}
-		// key：PoolProfiles 的入链硬条件（无 key 的配置进不了池）。
-		ch.HasKey = p.APIKey != "" || p.APIKeyCipher != ""
+		// key：PoolProfiles 的入链硬条件（无 key 的配置进不了池）。明文与密文列
+		// 任一非空即算有 key（列表读法只带 hint/密文，不能用来判定）。
+		if has, err := d.ProfileHasKey(p.ID); err == nil {
+			ch.HasKey = has
+		} else {
+			ch.HasKey = p.APIKey != "" || p.APIKeyCipher != ""
+		}
 		if !ch.HasKey {
 			issues = append(issues, fmt.Sprintf("通道 %q 未配置 API Key，进不了轮换池（PoolProfiles 只收带 key 的通道）", p.Name))
 		}

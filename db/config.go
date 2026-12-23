@@ -126,6 +126,24 @@ func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile
 	return nil
 }
 
+// ProfileHasKey 报告某个 profile 是否配置了 API key（明文过渡列或加密列任一非空）。
+//
+// LLM-CHANNEL-KEY-1（0.18.129）：列表读法 profileCols 只带 hint 与密文列，不证明
+// 明文列；无主密钥部署（明文过渡列）时通道健康会误报「未配置 API Key」。这里
+// 单独一问，不动共享列清单与扫描顺序。
+func (d *DB) ProfileHasKey(id int64) (bool, error) {
+	var has bool
+	err := d.QueryRow(`SELECT COALESCE(api_key,'') <> '' OR COALESCE(api_key_cipher,'') <> ''
+FROM llm_profiles WHERE id=$1`, id).Scan(&has)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return has, nil
+}
+
 func (d *DB) ListProfiles() ([]*LLMProfile, error) {
 	rows, err := d.Query(`SELECT ` + profileCols + ` FROM llm_profiles ORDER BY id`)
 	if err != nil {
