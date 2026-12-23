@@ -16,10 +16,12 @@ package db
 // finding_traffic 证据快照——对象都不是会话上下文，不复用，只新建表。
 
 import (
+	"bytes"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +32,35 @@ var contextSnapshotSchemaSQL string
 
 // contextSnapshotSchemaReady 记录某个连接已应用过本 DDL。
 var contextSnapshotSchemaReady sync.Map
+
+// jsonbNormalize turns arbitrary JSON bytes into what PostgreSQL jsonb accepts.
+// Decoding with UseNumber and re-encoding repairs the byte-level defects jsonb
+// rejects or silently mangles: invalid UTF-8 and lone surrogate escapes become
+// U+FFFD, valid surrogate pairs become real UTF-8, and numbers keep their exact
+// literal (no float64 rounding). The result then goes through jsonbClean, which
+// removes the \u0000 escapes jsonb refuses. Trailing content after the first
+// JSON value and syntactically invalid JSON are errors, so callers can fail
+// before touching the database.
+func jsonbNormalize(raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("JSON 之后存在多余内容")
+		}
+		return nil, err
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return jsonbClean(out), nil
+}
 
 // EnsureContextSnapshotSchema 应用上下文快照 DDL（幂等）。
 func (d *DB) EnsureContextSnapshotSchema() error {
@@ -81,16 +112,20 @@ func (d *DB) SaveContextSnapshot(s *ContextSnapshot) (int64, error) {
 	if len(s.Messages) == 0 {
 		s.Messages = json.RawMessage("[]")
 	}
+	messages, err := jsonbNormalize(s.Messages)
+	if err != nil {
+		return 0, fmt.Errorf("messages 不是合法 JSON: %w", err)
+	}
 	unlocked := s.UnlockedTools
 	if unlocked == nil {
 		unlocked = []string{}
 	}
 	var id int64
-	err := d.QueryRow(
+	err = d.QueryRow(
 		`INSERT INTO context_snapshots
 		   (session_id, name, kind, messages, unlocked_tools, usage_tokens, created_by)
 		 VALUES ($1,$2,$3,$4,$5::text[],$6,$7) RETURNING id`,
-		s.SessionID, s.Name, s.Kind, []byte(s.Messages), marshalStringArray(unlocked), s.UsageTokens, s.CreatedBy,
+		s.SessionID, s.Name, s.Kind, messages, marshalStringArray(unlocked), s.UsageTokens, s.CreatedBy,
 	).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("写上下文快照失败: %w", err)

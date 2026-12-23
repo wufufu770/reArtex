@@ -106,30 +106,62 @@ func (s *Server) flushSideSnapshots() {
 		err := s.m.pg.SaveSideSnapshot(ctx, snap)
 		cancel()
 		s.side.mu.Lock()
-		if err == nil || errors.Is(err, db.ErrSideParentGone) {
-			if cur, ok := s.side.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
-				delete(s.side.latest, key)
-			}
-		} else if sidePersistPermanent(err) || s.side.fails[key] >= sidePersistMaxRetries {
+		poison := reconcileCheckpointResult(s.side, key, snap, err)
+		s.side.mu.Unlock()
+		if poison {
 			// 毒丸出队（0.15.5 实战）：约束/外键类错误对同一快照是**永久性**的
 			// （父组合非法/父行已删）——重试不可能成功，只会每 tick 刷屏并拖住
 			// flush 循环（实测 授权测试靶场 任务删除后每秒数条无限重试）。侧问
 			// 交换行（side_question_requests）有独立持久化，丢 checkpoint 不丢
-			// 已落库内容；出队时把 key 与父 id 打进日志（此前零上下文排不动）。
-			delete(s.side.pending, key)
-			delete(s.side.fails, key)
+			// 已落库内容；出队时把 key 与父 id 打进日志（此前零上下文排不动），
+			// 并把快照写进死信表留档（父行删了也能取证）。
 			log.Printf("[btw] checkpoint 丢弃毒丸快照 key=%s parent={conv:%d task:%d exp:%d intent:%d run:%d v%d}: %v",
 				key, snap.Parent.ConversationID, snap.Parent.TaskID, snap.Parent.ExplorationID,
 				snap.Parent.IntentID, snap.RunID, snap.Version, err)
-		} else if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
-			s.side.fails[key]++
-			s.side.pending[key] = snap
+			dlCtx, dlCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if dlErr := s.m.pg.SaveCheckpointDeadLetter(dlCtx, snap, err); dlErr != nil {
+				log.Printf("[btw] checkpoint 死信写入失败 key=%s run=%d v%d: %v", key, snap.RunID, snap.Version, dlErr)
+			}
+			dlCancel()
 		}
-		s.side.mu.Unlock()
 		if err != nil && !errors.Is(err, db.ErrSideParentGone) {
 			log.Printf("[btw] checkpoint persistence: key=%s err=%v", key, err)
 		}
 	}
+}
+
+// reconcileCheckpointResult folds one persistence attempt back into the
+// in-memory checkpoint state. The caller must hold s.side.mu. It returns true
+// when the attempted snapshot was evicted as poison (permanent failure or retry
+// budget exhausted); the caller then writes the dead letter after unlocking.
+//
+// Every removal is conditional on run_id+version so a stale attempt can never
+// drop a newer pending/latest checkpoint published meanwhile.
+func reconcileCheckpointResult(st *sideQuestionState, key string, snap sidequestion.Snapshot, err error) (poison bool) {
+	if err == nil || errors.Is(err, db.ErrSideParentGone) {
+		if cur, ok := st.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
+			delete(st.latest, key)
+		}
+		return false
+	}
+	if sidePersistPermanent(err) || st.fails[key] >= sidePersistMaxRetries {
+		if cur, ok := st.pending[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
+			delete(st.pending, key)
+		}
+		if cur, ok := st.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
+			delete(st.latest, key)
+		}
+		delete(st.fails, key)
+		return true
+	}
+	// Transient: count the failure and requeue unless a strictly newer snapshot
+	// already awaits persistence (that newer one must not inherit this attempt's
+	// failure count). An equal pending entry is the same snapshot: count it too.
+	if cur, ok := st.pending[key]; !ok || cur.RunID < snap.RunID || cur.RunID == snap.RunID && cur.Version <= snap.Version {
+		st.fails[key]++
+		st.pending[key] = snap
+	}
+	return false
 }
 
 // sidePersistMaxRetries 是非永久错误的容忍上限（超过按毒丸出队）。
@@ -144,7 +176,9 @@ func sidePersistPermanent(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "23514") || // check_violation
 		strings.Contains(msg, "23503") || // foreign_key_violation
-		strings.Contains(msg, "23505") // unique_violation（同键冲突且无法自愈的形态）
+		strings.Contains(msg, "23505") || // unique_violation（同键冲突且无法自愈的形态）
+		strings.Contains(msg, "22P05") || // untranslatable_character（jsonb 拒绝的转义）
+		strings.Contains(msg, "22021") // character_not_in_repertoire（非法 UTF-8/NUL）
 }
 
 func (s *Server) sideSnapshot(ctx context.Context, p sidequestion.Parent) (*sidequestion.Snapshot, error) {

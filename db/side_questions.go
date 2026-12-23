@@ -14,9 +14,25 @@ import (
 var ErrSideBusy = errors.New("当前会话已有旁路问题正在回答")
 var ErrSideParentGone = errors.New("旁路父会话已删除或归档")
 
+// NormalizeSideParent collapses a parent identity to exactly one arm, with the
+// conversation taking priority. Mixed identities (a group-chat member carries
+// both its conversation and the task bound to the group) are legal in RunInfo
+// but violate side_question_sessions_check, so every side-question boundary
+// normalizes instead of rejecting them. Negative ids are not identities: they
+// normalize to the task arm (and the caller's zero-value guard then decides).
+func NormalizeSideParent(p sidequestion.Parent) sidequestion.Parent {
+	if p.ConversationID > 0 {
+		p.TaskID, p.ExplorationID, p.IntentID = 0, 0, 0
+	} else {
+		p.ConversationID = 0
+	}
+	return p
+}
+
 // Lock the real parent before the side session, also covering soft task/intent
 // deletion. A delayed checkpoint cannot recreate data after archive cleanup.
 func lockSideParent(ctx context.Context, tx *sql.Tx, p sidequestion.Parent) error {
+	p = NormalizeSideParent(p)
 	var id int64
 	var err error
 	if p.ConversationID > 0 {
@@ -41,8 +57,16 @@ func nullableSideID(id int64) any {
 }
 
 func (d *DB) SaveSideSnapshot(ctx context.Context, s sidequestion.Snapshot) error {
+	// Finalize the single-arm identity BEFORE serialization: the four columns and
+	// the snapshot JSON must describe the same parent, otherwise a mixed identity
+	// hidden inside the JSONB comes back as a CHECK-violating poison snapshot the
+	// next time a side question persists it.
+	s.Parent = NormalizeSideParent(s.Parent)
 	b, err := json.Marshal(s)
 	if err != nil {
+		return err
+	}
+	if b, err = jsonbNormalize(b); err != nil {
 		return err
 	}
 	tx, err := d.BeginTx(ctx, nil)
@@ -56,7 +80,7 @@ func (d *DB) SaveSideSnapshot(ctx context.Context, s sidequestion.Snapshot) erro
 	_, err = tx.ExecContext(ctx, `INSERT INTO side_question_sessions(session_key,conversation_id,task_id,exploration_id,intent_id,run_id,version,snapshot)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(session_key) DO UPDATE SET run_id=EXCLUDED.run_id,version=EXCLUDED.version,snapshot=EXCLUDED.snapshot
 WHERE (side_question_sessions.run_id,side_question_sessions.version)<(EXCLUDED.run_id,EXCLUDED.version)`,
-		s.Parent.Key(), nullableSideID(s.Parent.ConversationID), nullableSideID(s.Parent.TaskID), nullableSideID(s.Parent.ExplorationID), nullableSideID(s.Parent.IntentID), s.RunID, s.Version, string(jsonbClean(b)))
+		s.Parent.Key(), nullableSideID(s.Parent.ConversationID), nullableSideID(s.Parent.TaskID), nullableSideID(s.Parent.ExplorationID), nullableSideID(s.Parent.IntentID), s.RunID, s.Version, string(b))
 	if err != nil {
 		return err
 	}
@@ -74,7 +98,43 @@ func (d *DB) SideSnapshot(ctx context.Context, key string) (*sidequestion.Snapsh
 	}
 	var s sidequestion.Snapshot
 	err = json.Unmarshal(b, &s)
+	if err == nil {
+		// Legacy rows may predate single-arm normalization.
+		s.Parent = NormalizeSideParent(s.Parent)
+	}
 	return &s, err
+}
+
+// SaveCheckpointDeadLetter keeps a forensic copy of a checkpoint that was
+// evicted as poison. There is deliberately no foreign key: the parent row is
+// often already gone, and evidence must outlive it. The table lives in the
+// context-snapshot schema and is not part of task archives.
+func (d *DB) SaveCheckpointDeadLetter(ctx context.Context, s sidequestion.Snapshot, cause error) error {
+	if d == nil {
+		return fmt.Errorf("db 为空")
+	}
+	if err := d.EnsureContextSnapshotSchema(); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(s)
+	if err != nil {
+		// The snapshot itself may be exactly what cannot be marshaled (that is a
+		// poison shape too): leave a minimal, valid JSON clue instead of nothing.
+		payload, _ = json.Marshal(map[string]string{"marshal_error": utf8Clean(err.Error())})
+	}
+	reason := ""
+	if cause != nil {
+		reason = utf8Clean(cause.Error())
+		if r := []rune(reason); len(r) > 2000 {
+			reason = string(r[:2000])
+		}
+	}
+	_, err = d.ExecContext(ctx, `INSERT INTO checkpoint_dead_letters(session_key,conversation_id,task_id,exploration_id,intent_id,run_id,version,payload,cause)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(session_key,run_id,version) DO NOTHING`,
+		s.Parent.Key(), nullableSideID(s.Parent.ConversationID), nullableSideID(s.Parent.TaskID),
+		nullableSideID(s.Parent.ExplorationID), nullableSideID(s.Parent.IntentID),
+		s.RunID, s.Version, payload, reason)
+	return err
 }
 
 const sideCols = `id,ordinal,session_key,generation,client_id,question,answer,status,error,model,snapshot_at,created_at,sequence,usage,context_info`
@@ -158,6 +218,9 @@ func (d *DB) SideReplay(ctx context.Context, key string) ([]sidequestion.Exchang
 }
 
 func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clientID, question string) (*sidequestion.Exchange, bool, error) {
+	// The parent lock and the session key must address the same identity arm, even
+	// when the snapshot comes from memory un-normalized.
+	s.Parent = NormalizeSideParent(s.Parent)
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err

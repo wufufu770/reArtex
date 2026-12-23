@@ -1,3 +1,17 @@
+## 0.18.103 — fix(checkpoint)：side-question 快照身份归一化、死信留档与 JSONB 清洗（CKPT-1）
+
+**现状**：`side_question_sessions` 的 CHECK 要求「仅会话」或「任务+探索」二选一，但运行时会同时带 `conv-` 会话 ID 与 TaskID/ExpID，快照把四列一起写 ⇒ 23514 毒丸被静默丢弃；`context_snapshots.messages` 直写 RawMessage 未清洗 ⇒ 22P05；`flushSideSnapshots` 的 pending 删除与 latest 清理不做同快照判定。
+
+**落地**（业务文件 5 个：`db/side_questions.go`、`agent/side_questions.go`、`db/context_snapshot.go`、`server/side_questions.go`、`db/schema_context_snapshot.sql`；新增测试 4 个）：
+- `NormalizeSideParent`（会话优先单臂），在写入口、锁父行、`json.Marshal` 之前的 `SaveSideSnapshot`、`StartSideRequest`、读出口统一应用；`conv-` 解析只接受正数。RunInfo 与合并语义一字不改（既有测试钉住混合身份）。
+- 新表 `checkpoint_dead_letters`（BYTEA 原始载荷、无外键、唯一键、不进归档），复用 `EnsureContextSnapshotSchema`；`SaveCheckpointDeadLetter` 在毒丸出队后以独立 3s 超时写入，失败只记日志。
+- `jsonbNormalize`：解码（UseNumber）→重编码（孤立代理项/非法 UTF-8 → U+FFFD、合法代理对保留、数字不丢精度）→ 既有 `jsonbClean` 删 NUL；用于 `SaveContextSnapshot` 与 side 快照写入。
+- `reconcileCheckpointResult`：pending/latest 只在仍是同一快照（RunID+Version）时才删除；重试预算与永久错误分类（新增 22P05/22021）。
+
+**验证**（隔离库 `artex_test_epochverify`）：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./db ./server` 通过；`./agent` → `ok 1.019s`；`./db`（Side/ContextSnapshot/死信）→ `ok 56.830s`；`./server`（reconcile/flush）→ `ok 46.073s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.102 — fix(compaction)：冷图压缩有界重试、单块超时与毒丸块出队（COMPACT-1）
 
 **现状**：冷图压缩 `compress` 失败（provider 错误或空 body）一次即放弃，只记一行日志；所有块共享 5 分钟总预算（一个卡死的块能吃掉后面全部块）；同一块下一轮继续重试同一段内容。现役实测 66 分钟内 321 次空 body、1351 次超时，且同一 block 反复出现。
