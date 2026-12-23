@@ -1,0 +1,225 @@
+package shellcmd
+
+// C-SHL-2（0.18.112）：增强解析入口。与 legacy 入口并存：
+//   - Parse 处理引号外转义、$()/反引号/进程替换、heredoc 正文、重定向与 2>&1；
+//   - legacy 入口（parse.go）逐字不变，删除语义判定继续用它。
+//
+// 解析是保守的：任何不闭合/无法确定的形态返回 OK=false；含命令替换或
+// heredoc 的段由 HasSubst/HasHeredoc 显式标记，只读判定据此一律拒绝
+// （宁可少豁免，不可放行）。
+
+import (
+	"regexp"
+	"strings"
+)
+
+// Redir 是一个重定向（Op 如 ">", ">>", "<", ">&", "<<", "<<<"；Target 是目标）。
+type Redir struct {
+	Op     string
+	Target string
+}
+
+// Segment 是命令链里的一段。
+type Segment struct {
+	Raw        string
+	Argv       []string
+	Redirs     []Redir
+	HasSubst   bool // 含 $() / 反引号 / <() / >()
+	HasHeredoc bool // 含 << 或 <<< 的正文形态
+}
+
+// Parsed 是 Parse 的结果。OK=false 表示无法解析（引号/替换不闭合等）。
+type Parsed struct {
+	Segments []Segment
+	OK       bool
+}
+
+var redirRe = regexp.MustCompile(`^(?:\d*|&)(>>|<<<|>&|&>|<<|<|>)(.*)$`)
+
+// Parse 解析命令链。
+func Parse(cmd string) Parsed {
+	cleaned, heredoc := blankHeredocBodies(cmd)
+	segs, ok := splitSegments(cleaned)
+	if !ok {
+		return Parsed{OK: false}
+	}
+	out := make([]Segment, 0, len(segs))
+	for _, raw := range segs {
+		out = append(out, parseSegment(raw, heredoc))
+	}
+	return Parsed{Segments: out, OK: true}
+}
+
+// blankHeredocBodies 把 heredoc 正文（<<DELIM 之后到 DELIM 行）从命令串里挖掉，
+// 避免正文行被当成命令段。返回处理后的串与是否发现过 heredoc。
+func blankHeredocBodies(cmd string) (string, bool) {
+	r := []rune(cmd)
+	var out strings.Builder
+	has := false
+	sq, dq := false, false
+	i := 0
+	for i < len(r) {
+		ch := r[i]
+		switch {
+		case ch == '\'' && !dq:
+			sq = !sq
+			out.WriteRune(ch)
+			i++
+		case ch == '"' && !sq:
+			dq = !dq
+			out.WriteRune(ch)
+			i++
+		case ch == '\\' && !sq && i+1 < len(r):
+			out.WriteRune(ch)
+			out.WriteRune(r[i+1])
+			i += 2
+		case !sq && !dq && ch == '<' && i+1 < len(r) && r[i+1] == '<' && (i+2 >= len(r) || r[i+2] != '<'):
+			has = true
+			out.WriteString("<<")
+			i += 2
+			if i < len(r) && r[i] == '-' {
+				out.WriteRune('-')
+				i++
+			}
+			for i < len(r) && (r[i] == ' ' || r[i] == '\t') {
+				out.WriteRune(r[i])
+				i++
+			}
+			var delim strings.Builder
+			for i < len(r) && !isSpaceRune(r[i]) && r[i] != '\n' {
+				if r[i] == '\'' || r[i] == '"' {
+					i++
+					continue
+				}
+				delim.WriteRune(r[i])
+				i++
+			}
+			d := delim.String()
+			// 抄完本行剩余部分与换行。
+			for i < len(r) && r[i] != '\n' {
+				out.WriteRune(r[i])
+				i++
+			}
+			if i < len(r) {
+				out.WriteRune('\n')
+				i++
+			}
+			// 跳过正文直到定界符行。
+			for i < len(r) && d != "" {
+				j := i
+				for j < len(r) && r[j] != '\n' {
+					j++
+				}
+				line := strings.TrimSpace(string(r[i:j]))
+				if j < len(r) {
+					j++
+				}
+				i = j
+				if line == d {
+					break
+				}
+			}
+		default:
+			out.WriteRune(ch)
+			i++
+		}
+	}
+	return out.String(), has
+}
+
+// splitSegments 是增强版分段：引号/转义/替换/反引号内的分隔符不切；
+// `2>&1` 与 `&>` 里的 & 不切。
+func splitSegments(s string) ([]string, bool) {
+	var segs []string
+	var cur strings.Builder
+	sq, dq := false, false
+	depth := 0 // $() / <() / >() 嵌套
+	bt := false
+	r := []rune(s)
+	for i := 0; i < len(r); i++ {
+		ch := r[i]
+		next := rune(0)
+		if i+1 < len(r) {
+			next = r[i+1]
+		}
+		switch {
+		case ch == '\'' && !dq && depth == 0 && !bt:
+			sq = !sq
+			cur.WriteRune(ch)
+		case ch == '"' && !sq && depth == 0 && !bt:
+			dq = !dq
+			cur.WriteRune(ch)
+		case ch == '\\' && !sq && depth == 0 && !bt && i+1 < len(r):
+			cur.WriteRune(ch)
+			cur.WriteRune(r[i+1])
+			i++
+		case !sq && !dq && !bt && ((ch == '$' && next == '(') || ((ch == '<' || ch == '>') && next == '(')):
+			depth++
+			cur.WriteRune(ch)
+			cur.WriteRune(next)
+			i++
+		case depth > 0 && ch == '(':
+			depth++
+			cur.WriteRune(ch)
+		case depth > 0 && ch == ')':
+			depth--
+			cur.WriteRune(ch)
+		case !sq && !dq && depth == 0 && ch == '`':
+			bt = !bt
+			cur.WriteRune(ch)
+		case !sq && !dq && depth == 0 && !bt && (ch == ';' || ch == '\n' || ch == '\r' || ch == '|'):
+			if ch == '|' && next == '|' {
+				i++
+			}
+			segs = append(segs, cur.String())
+			cur.Reset()
+		case !sq && !dq && depth == 0 && !bt && ch == '&':
+			// 2>&1 / >&2 / &>out：& 属于重定向，不切段。
+			if i > 0 && r[i-1] == '>' {
+				cur.WriteRune(ch)
+				continue
+			}
+			if next == '>' {
+				cur.WriteRune(ch)
+				continue
+			}
+			if next == '&' {
+				i++
+			}
+			segs = append(segs, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteRune(ch)
+		}
+	}
+	if sq || dq || depth > 0 || bt {
+		return nil, false
+	}
+	segs = append(segs, cur.String())
+	return segs, true
+}
+
+// parseSegment 把一段原文拆成 argv 与重定向。
+func parseSegment(raw string, heredoc bool) Segment {
+	seg := Segment{Raw: raw}
+	seg.HasHeredoc = heredoc && strings.Contains(raw, "<<")
+	if strings.Contains(raw, "$(") || strings.Contains(raw, "`") ||
+		strings.Contains(raw, "<(") || strings.Contains(raw, ">(") {
+		seg.HasSubst = true
+	}
+	toks := TokenizeArgvLegacy(raw)
+	for i := 0; i < len(toks); i++ {
+		tk := toks[i]
+		if m := redirRe.FindStringSubmatch(tk); m != nil {
+			op, target := m[1], m[2]
+			if target == "" && i+1 < len(toks) {
+				target = toks[i+1]
+				i++
+			}
+			seg.Redirs = append(seg.Redirs, Redir{Op: op, Target: target})
+			continue
+		}
+		seg.Argv = append(seg.Argv, tk)
+	}
+	return seg
+}

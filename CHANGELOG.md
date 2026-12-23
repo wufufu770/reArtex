@@ -1,3 +1,16 @@
+## 0.18.112 — feat(shellcmd)：增强解析入口 Parse（C-SHL-2）
+
+**现状**：legacy 解析不识别引号外转义、命令替换、heredoc 正文与重定向，复杂命令会被错误切段（如 `2>&1` 的 `&` 被当分隔符、heredoc 正文被当命令）。
+
+**落地**（业务文件 1 个：`internal/shellcmd/enhanced.go`（新）；新增测试 1 个：`internal/shellcmd/enhanced_test.go`）：
+- `Parse(cmd) Parsed`：`Segment{Raw, Argv, Redirs, HasSubst, HasHeredoc}`。引号/转义/`$()`/反引号/`<()`/`>()` 内的分隔符不切段；`2>&1`、`>&2`、`&>out` 不切段；heredoc 正文挖除并按段标记；重定向从 argv 剥离（`2>&1` → `{Op:">&",Target:"1"}`）。
+- 保守语义：不闭合返回 `OK=false`；含替换/heredoc 的段显式标记，供只读判定一律拒绝。
+- legacy 入口逐字不变，删除语义判定继续用它。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/shellcmd` 通过；`go test ./internal/shellcmd` → `ok 0.042s`（分段边界、不闭合、heredoc 正文、替换标记、重定向剥离 + legacy 两表全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；本卡只改 `internal/shellcmd`（非 Tier-0）；未 `git push`。
+
 ## 0.18.111 — refactor(shellcmd)：shell 解析器抽取为共享包（C-SHL-1）
 
 **现状**：`splitShellChain` / `tokenizeArgv` 只存在于 `internal/actionpolicy`（未导出），后续只读判定需要同一套分段语义，复制会造成两份漂移的实现。
