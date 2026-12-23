@@ -1371,7 +1371,8 @@ func GatedTool(name string) bool {
 //
 // 消息里带 reason_code：它必须能被机器唯一定位到落在哪道检查上。
 func blockMessage(rec *DecisionRecord) string {
-	return fmt.Sprintf("[SoD] 拒绝执行：reason_code=%s；%s（工具=%s）", rec.ReasonCode, rec.Note, rec.ToolName)
+	// C-MSG-1（0.18.120）：结构化文案；reason_code 形态与 note 原样保留。
+	return sodpolicy.MergedGateBlockMessage(rec.ReasonCode, rec.Note, rec.ToolName)
 }
 
 // findingIDKeys 是「本次调用点名了哪个 finding」的判据（代码常量）。

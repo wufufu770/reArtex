@@ -1,3 +1,17 @@
+## 0.18.120 — fix(messages)：拒绝文案结构化，说清规则/判定面/继续方式（C-MSG-1）
+
+**现状**：模型面的拒绝文案信息量不足——基线只说「命中（片段）」、DB 规则不带规则身份、合并闸只有一行 `[SoD] 拒绝执行：reason_code=…；note（工具=…）`。渗透 agent 容易把它当成目标站防护去绕过，而不是平台策略。
+
+**落地**（业务文件 3 个：`internal/sodpolicy/blockmessage.go`（新）、`guard/guard.go`、`internal/sod/chain.go`；新增测试 1 个：`internal/sodpolicy/blockmessage_test.go`）：
+- `BaselineBlockMessage`：规则名（破坏动作/平台自身配置）、命中（含命令段定位）、判定面（字符串预筛、非执行结果）、继续方式、以及「只是在搜索/展示该字符串」的替代建议。
+- `MergedGateBlockMessage`：首行保持 `[SoD] 拒绝执行：reason_code=<code>`；随后工具、判定（note 原样，含被钉目标句）、判定面、继续方式。
+- DB 规则的拒绝/审批消息补规则身份（名称 + 编号）。
+- 明确不做：不改任何裁决、计数、放行语义；合并闸的 hint 统一（`denialHintFor` 迁包）另卡。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./guard ./internal/sod ./internal/sodpolicy` 通过；`./internal/sodpolicy` → `ok 0.053s`；`./guard` → `ok 29.810s`；`./internal/sod` → `ok 33.057s`；`./server`（详情/提示相关）→ `ok 34.481s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.119 — fix(escalation)：B6 计数按规则分桶，工具成功后清零（C-ESC-1）
 
 **现状**：拦截规则的拒绝没有结构化 reason_code，全部落在 `rule_deny` 一个桶里——三条不同规则的误拦就能把意图打成 blocked；且工具成功调用后计数从不清零，历史上的拒绝会一直累计。

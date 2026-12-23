@@ -88,12 +88,8 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	// 基线凌驾于具名规则之上——allow 短路没有放行删除/破坏/平台自身配置的权利；
 	// 平台凭据另有 pathguard 在 Stage-1 更早拦（双保险）。
 	if bv := sodpolicy.BaselineHitDetail(ev.ToolName, ev.Input); bv.Reason != "" {
-		// C-BL-1（0.18.114）：结构化命中信息（命令段可定位）。
-		hit := bv.Hit
-		if bv.SegmentIndex > 0 {
-			hit = fmt.Sprintf("%s；命令段 %d：%s", bv.Hit, bv.SegmentIndex, bv.Segment)
-		}
-		msg := systemBlockMessage("锁定基线命中（" + hit + "）：删除/破坏、平台凭据与平台自身配置不可被任何机制放行")
+		// C-MSG-1（0.18.120）：结构化文案（规则/命中/段/判定面/继续方式）。
+		msg := sodpolicy.BaselineBlockMessage(bv)
 		if g.interceptor != nil {
 			dec := intercept.Decision{Action: "deny", Message: msg}
 			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
@@ -186,7 +182,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	case "deny":
 		// 观测:deny 命中不阻塞审批,直接记一条 denied（历史/任务拦截页可见）。
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, effName, effInput, "denied")
-		return g.block(effName, systemBlockMessage(dec.Message), "")
+		return g.block(effName, systemBlockMessage(ruleBlockReason(dec)), "")
 	case "allow":
 		// Record explicit rule and model approvals so review details remain auditable.
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, effName, effInput, "allowed")
@@ -200,7 +196,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		}
 		convID := intercept.ConvIDFromContext(ctx)
 		if !g.interceptor.HandleAsk(ctx, convID, dec, effName, effInput) {
-			return g.block(effName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
+			return g.block(effName, systemBlockMessage(ruleBlockReason(dec)+"；人工审批未通过（用户拒绝或审批超时）"), "")
 		}
 		return hook.Result{}
 	}
@@ -239,6 +235,18 @@ func (g *Guard) blockOnInterceptReadError(ctx context.Context, ev hook.Event, to
 func systemBlockMessage(reason string) string {
 	return "【ARTEX 平台管控·非目标防御】此调用被平台拦截。" +
 		"原因：" + reason + "。此操作被禁止。"
+}
+
+// ruleBlockReason 给 DB 规则的拒绝补上规则身份（名称/编号）（C-MSG-1，0.18.120）：
+// 模型面能区分「哪条策略」，而不是一句泛泛的拒绝。
+func ruleBlockReason(dec intercept.Decision) string {
+	if dec.RuleName == "" && dec.RuleID == 0 {
+		return dec.Message
+	}
+	if dec.RuleID != 0 {
+		return fmt.Sprintf("%s（规则：%s #%d）", dec.Message, dec.RuleName, dec.RuleID)
+	}
+	return fmt.Sprintf("%s（规则：%s）", dec.Message, dec.RuleName)
 }
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
