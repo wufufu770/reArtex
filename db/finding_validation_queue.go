@@ -267,6 +267,24 @@ func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, co
 	return nil
 }
 
+// AbandonValidation 把一行直接判死（不再自动重试）：用于「重试也不可能成功」的
+// 确定性失败（RETEST-TASKLESS-1：finding 无任务身份时永远拿不到 SoD 任务
+// 上下文）。attempts 不变，status='dead'，等待人工处理。
+func (d *DB) AbandonValidation(ctx context.Context, id int64, code, errMsg string) error {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return err
+	}
+	if len(errMsg) > 2000 {
+		errMsg = errMsg[:2000]
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+SET status='dead', lease_owner='', lease_until=NULL, last_error=$2, reason_code=$3, updated_at=now()
+WHERE id=$1`, id, errMsg, code); err != nil {
+		return fmt.Errorf("验证判死失败: %w", err)
+	}
+	return nil
+}
+
 // SetValidationRetest 记 spawn 的 retester 会话句柄（崩溃重租后靠它重新挂会话）。
 // 行不在 leased（句柄已失效/被回收）时必须报错，调用方据此封口新会话避免僵尸。
 func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64) error {

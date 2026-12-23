@@ -223,6 +223,15 @@ func (s *Server) spawnValidationRetest(pg *db.DB, it *db.QueuedValidation, f *db
 		}
 		return c, r
 	}
+	// RETEST-TASKLESS-1（0.18.122）：无任务身份的 finding 永远拿不到 SoD 任务
+	// 上下文，派发只会白烧一次 attempts（会话跑完也必被拒）。在工具绑定等前置
+	// 条件校验之后直接判死转人工，不再自动重试。
+	if f.TaskID == nil {
+		if err := pg.AbandonValidation(s.ctx, it.ID, "taskless_finding", "finding 未绑定任务，无法建立 SoD 任务上下文"); err != nil {
+			log.Printf("[validation-queue] 判死失败（queue=%d finding=%d）: %v", it.ID, it.FindingID, err)
+		}
+		return "", ""
+	}
 	retest, conv, created, err := pg.CreateFindingRetest(s.ctx, f.ID, "自动验证队列派发（无人工发起）")
 	if err != nil {
 		return "spawn_failed", "创建复测会话失败: " + err.Error()

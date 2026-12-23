@@ -1,3 +1,16 @@
+## 0.18.122 — fix(validation)：无任务 finding 直接判死转人工，不再白烧 attempts（RETEST-TASKLESS-1）
+
+**现状**：finding 未绑定任务时，复测会话永远拿不到 SoD 任务上下文（必被拒），但队列仍会派发三次、每次消耗一次 attempts 并烧一次 retester 会话。
+
+**落地**（业务文件 2 个：`db/finding_validation_queue.go`、`server/finding_validation_queue.go`；新增测试 1 个：`server/finding_validation_queue_taskless_test.go`）：
+- 新增 `AbandonValidation(ctx, id, code, msg)`：直接判死（dead），不再自动重试。
+- `spawnValidationRetest` 在既有前置条件（工具绑定/可用性）校验**之后**判 `f.TaskID == nil` ⇒ 判死并写 `taskless_finding` 与明确原因，不建会话。放在绑定校验之后是为了保持既有失败原因优先级。
+- 明确不做：不改变无任务 finding 的其它人工路径。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./server -run 'TestValidateOneAbandonsTasklessFinding|TestValidation'` → `ok 34.882s`（新用例：直接 dead + 原因 + 零复测会话；既有验证队列用例全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.121 — fix(scope)：网络目标按命令段归属，搜索段 URL 不再是出网目标（C-CL-2b）
 
 **现状**：`extractHosts` 对整串提取 URL host，`networkIndicatorRe` 也整串匹配——`grep -rn "https://example.com" .` 会被当成对 example.com 的出网，触发 scope 判定/拒绝。
