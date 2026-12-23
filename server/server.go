@@ -1840,7 +1840,14 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	filtering := difficulty != "" || grade != ""
 	list := s.m.List()
-	metrics, _ := s.m.PG().TaskListMetricsAll()
+	// TASKS-API-PERF-1（0.18.133）：只聚合列表里实际存在的任务，不再全表聚合。
+	expIDs := make([]int64, 0, len(list))
+	for _, t := range list {
+		if t.ExpID > 0 {
+			expIDs = append(expIDs, t.ExpID)
+		}
+	}
+	metrics, _ := s.m.PG().TaskListMetricsFor(expIDs)
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	dtos := make([]any, 0, len(list))
 	for _, t := range list {
@@ -2754,9 +2761,10 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
 	// 任务级统计（tokens / goals_total / goals_met / in_flight）：与任务列表
-	// 同一数据源（TaskListMetricsAll）、同一口径，取本任务那一条——详情与列表
-	// 的数字必须一致（此前详情恒为 0）。读取失败时保持 0，不把详情打成 500。
-	if metrics, err := s.m.PG().TaskListMetricsAll(); err == nil {
+	// 同一数据源、同一口径，取本任务那一条——详情与列表的数字必须一致（此前
+	// 详情恒为 0）。TASKS-API-PERF-1（0.18.133）：只聚合本任务，不再全表聚合。
+	// 读取失败时保持 0，不把详情打成 500。
+	if metrics, err := s.m.PG().TaskListMetricsFor([]int64{t.ExpID}); err == nil {
 		metric := metrics[t.ExpID]
 		dto.Tokens = tokenTotalDTO(metric.Tokens)
 		dto.GoalsTotal = metric.Goals.Total

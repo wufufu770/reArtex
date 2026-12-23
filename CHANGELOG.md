@@ -1,3 +1,17 @@
+## 0.18.133 — perf(tasks)：任务列表/详情只聚合所需任务（TASKS-API-PERF-1）
+
+**现状**：`/api/tasks` 与任务详情每次都调 `TaskListMetricsAll()` 对**全部任务**做 5 路 LATERAL 聚合（activity SUM、最新活动、goal 计数、running 意图、findings 分档）。详情只为一个任务取统计，过滤列表也只需要一小部分，却付全表代价；内网实测列表接口 >60s 无响应。
+
+**落地**（业务文件 2 个：`db/exploration.go`、`server/server.go`；新增测试 1 个：`db/task_metrics_for_test.go`）：
+- 新增 `TaskListMetricsFor(explorationIDs []int64)`：同一 SQL 加 `($1::bigint[] IS NULL OR task.exploration_id = ANY($1))`；`TaskListMetricsAll` 变为 `For(nil)`。
+- 列表：只传当前列表里的 exploration id（空列表明确返回空，不退化成全量）。
+- 详情：只传本任务一个 id。
+- 明确不做：不改聚合口径/索引；activity 历史仍按需 SUM（rollup 表另卡）。
+
+**验证**（隔离库，独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestTaskListMetrics'` → `ok 28.648s`（按 id 只返回目标任务、全量含全部、空集合返回空）；`go test ./server -run 'TestTaskList|TestTaskDetail|TestTaskMetrics'` → `ok 27.874s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.132 — fix(jsonb)：B3b 组四个文件写点接入 CleanJSONB（JSONB-B3b）
 
 **现状**：工具定义、profile models/base_urls、MCP args/env、业务图节点/边/差异/快照、偏锋判据状态等写点未清洗，坏载荷会让整条写入失败。

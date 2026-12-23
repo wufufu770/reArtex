@@ -2604,6 +2604,13 @@ type TaskListMetrics struct {
 // The lateral lookups use the per-exploration indexes instead of grouping the
 // complete activity history on every poll.
 func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
+	return d.TaskListMetricsFor(nil)
+}
+
+// TaskListMetricsFor 是 TaskListMetricsAll 的按需版本（TASKS-API-PERF-1，0.18.133）：
+// 只聚合给定 exploration id（nil = 全部）。任务详情只为一个任务取统计，此前却全表
+// 聚合；过滤列表同理。
+func (d *DB) TaskListMetricsFor(explorationIDs []int64) (map[int64]TaskListMetrics, error) {
 	rows, err := d.Query(`
 		SELECT task.exploration_id,
 		       COALESCE(token_metrics.input_tokens,0),
@@ -2653,7 +2660,8 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			FROM findings
 			WHERE task_id=task.id
 		) finding_metrics ON true
-		WHERE task.deleted_at IS NULL`)
+		WHERE task.deleted_at IS NULL
+		  AND ($1::bigint[] IS NULL OR task.exploration_id = ANY($1))`, explorationIDs)
 	if err != nil {
 		return nil, err
 	}
