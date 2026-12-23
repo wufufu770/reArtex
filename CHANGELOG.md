@@ -1,3 +1,13 @@
+## 0.18.95 — fix(notify)：退避下标 off-by-one（NOTIF-IDEM-1f）
+
+**现状**：`attempts` 在领取投递时已 +1，失败分支却用 `notifyBackoff[min(attempts, len-1)]` 取下标，首次失败（attempts=1）直接取到 5s，第一档 1s 永远不可达。
+
+**落地**（业务文件 1 个：`server/notifier.go`；新增测试 1 个：`server/notify_backoff_test.go`）：抽出 `backoffFor(attempts)` 按 `attempts-1` 取档（≤0 归第一档、超界取最后一档），失败分支改用它。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestBackoffForAttempts|TestNotify|TestDelivery'` → `ok 109.081s`（新用例钉住 1→1s、2→5s、3→30s、0→1s、超界→最后一档）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.94 — fix(notify)：标记失败显式化为 uncertain，不再静默重发（NOTIF-IDEM-1d）
 
 **现状**：投递发送成功后 `MarkDeliveriesSent` 失败只记日志，行停在 `sending`，租约到期后被重新领取并**再次发送**（重复消息窗口）。`state` 列无 CHECK、可扩展，不需要新列。

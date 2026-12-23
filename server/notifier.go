@@ -60,12 +60,28 @@ const (
 	notifySendTimeout = 30 * time.Second
 )
 
-// notifyBackoff 是失败重试的退避序列，下标为已尝试次数。
+// notifyBackoff 是失败重试的退避序列，下标为「失败前已消耗的尝试次数」。
 // 3 次机会（含首次）与 db.MaxNotifyAttempts 对应，两者必须一起改。
 var notifyBackoff = []time.Duration{
 	time.Second,
 	5 * time.Second,
 	30 * time.Second,
+}
+
+// backoffFor 返回第 attempts 次尝试失败后的退避时长。
+//
+// NOTIF-IDEM-1f（0.18.95）：attempts 在领取时已经 +1，所以首次失败时
+// attempts=1，应取第一档 1s。此前的 `notifyBackoff[min(attempts, len-1)]`
+// 让首次失败直接跳到 5s，1s 档永远不可达。
+func backoffFor(attempts int) time.Duration {
+	idx := attempts - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(notifyBackoff) {
+		idx = len(notifyBackoff) - 1
+	}
+	return notifyBackoff[idx]
 }
 
 // Notifier 是漏洞推送的投递引擎。
@@ -331,7 +347,7 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 		case dl.Attempts >= db.MaxNotifyAttempts:
 			exhaustedIDs = append(exhaustedIDs, dl.ID)
 		default:
-			delay := notifyBackoff[min(dl.Attempts, len(notifyBackoff)-1)]
+			delay := backoffFor(dl.Attempts)
 			byDelay[delay] = append(byDelay[delay], dl.ID)
 		}
 	}
