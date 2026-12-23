@@ -1097,11 +1097,17 @@ func appendMemoryLogID(tx *sql.Tx, scope MemoryScope, op, actor string, entryID 
 		entryKey = strconv.FormatInt(*entryID, 10)
 	}
 	newHash := memoryChainHash(prev, op, actor, entryKey, string(detail))
+	// JSONB-B2（0.18.130）：detail 进 jsonb 列前清洗（NUL/孤立代理项/非法 UTF-8
+	// 会让 PostgreSQL 拒绝整条写入，账本行丢失）。
+	cleanedDetail, err := CleanJSONB(detail)
+	if err != nil {
+		return 0, fmt.Errorf("记忆写入账 detail 不可写: %w", err)
+	}
 	var id int64
 	err = tx.QueryRow(`INSERT INTO memory_write_log(
  scope_type, scope_id, op, actor, entry_id, prev_hash, new_hash, detail)
 VALUES($1,$2,$3,$4,$5,$6,$7,($8::text)::jsonb) RETURNING id`,
-		scope.Type, scope.ID, op, actor, entryID, prev, newHash, string(detail)).Scan(&id)
+		scope.Type, scope.ID, op, actor, entryID, prev, newHash, string(cleanedDetail)).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("写记忆写入账失败: %w", err)
 	}

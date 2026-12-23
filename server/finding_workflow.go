@@ -76,7 +76,13 @@ func (s *Server) seedFindingWorkflowTools() {
 			}
 		}
 		raw, _ := json.Marshal(schema)
-		result, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, key, string(raw), string(row.Schema))
+		// JSONB-B2（0.18.130）：写 tools.schema 前清洗；失败跳过本次升级（非致命）。
+		cleaned, cerr := db.CleanJSONB(raw)
+		if cerr != nil {
+			log.Printf("[evidence] upgrade %s: schema 不可写: %v", key, cerr)
+			return
+		}
+		result, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, key, string(cleaned), string(row.Schema))
 		if err != nil {
 			log.Printf("[evidence] upgrade %s: %v", key, err)
 			return

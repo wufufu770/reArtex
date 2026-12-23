@@ -75,6 +75,12 @@ func (d *DB) EnqueueEvent(ev *DomainEventRecord) (id int64, deduped bool, err er
 	}
 	ev.Payload = clean
 	_ = redacted // 键路径已记录进 payload 的 _sanitized 标记块（可观测面）
+	// JSONB-B2（0.18.130）：脱敏之后再清洗 jsonb 可写性（NUL/孤立代理项/非法 UTF-8），
+	// 坏载荷如实报错而不是让整条事件写入失败。
+	cleanedPayload, err := CleanJSONB(ev.Payload)
+	if err != nil {
+		return 0, false, fmt.Errorf("domain event payload 不可写: %w", err)
+	}
 	if ev.SchemaVersion == 0 {
 		ev.SchemaVersion = 1
 	}
@@ -90,7 +96,7 @@ ON CONFLICT (event_id) DO NOTHING
 RETURNING id`,
 		ev.EventID, ev.Type, ev.SchemaVersion, ev.TaskID, ev.CompanyID,
 		ev.ExecutionID, ev.CorrelationID, ev.CausationID, ev.ScopeVersion,
-		string(ev.Payload), ev.OccurredAt)
+		string(cleanedPayload), ev.OccurredAt)
 	if err := row.Scan(&id); err == nil {
 		return id, false, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {

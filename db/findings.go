@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"sort"
 	"strconv"
@@ -807,6 +808,13 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	}
 	metadata := audit.Metadata
 	if len(metadata) == 0 {
+		metadata = json.RawMessage(`{}`)
+	}
+	// JSONB-B2（0.18.130）：metadata 清洗失败降级 {}（审计活动仍落，不因附属元数据丢记录）。
+	if cleaned, err := CleanJSONB(metadata); err == nil {
+		metadata = cleaned
+	} else {
+		log.Printf("[activity] metadata 不可写，降级为空对象: %v", err)
 		metadata = json.RawMessage(`{}`)
 	}
 	if err := tx.QueryRow(`

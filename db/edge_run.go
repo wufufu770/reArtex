@@ -253,6 +253,10 @@ func (d *DB) SettleEdgeCellByIntent(s EdgeCellSettlement) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// JSONB-B2（0.18.130）：写 jSONB 列前清洗，坏值拒绝（结算不能半写）。
+	if cs, err = CleanJSONB(cs); err != nil {
+		return false, err
+	}
 	keyIntent := strconv.FormatInt(s.IntentID, 10)
 	keyAttempt := strconv.Itoa(s.IntentAttempts)
 	if s.Outcome == "done" {
@@ -438,6 +442,10 @@ func (d *DB) UpdateEdgeCellCriterion(taskID int64, cellID string, criterionState
 	if err != nil {
 		return err
 	}
+	// JSONB-B2（0.18.130）：写 jSONB 列前清洗，坏值拒绝。
+	if cs, err = CleanJSONB(cs); err != nil {
+		return err
+	}
 	_, err = d.Exec(`UPDATE edge_cells SET criterion_state=$3 WHERE task_id=$1 AND cell_id=$2`,
 		taskID, cellID, cs)
 	return err
@@ -497,6 +505,10 @@ func (d *DB) AppendEdgeCriterionTrace(runID int64, entry map[string]any) error {
 	}
 	b, err := json.Marshal(entry)
 	if err != nil {
+		return err
+	}
+	// JSONB-B2（0.18.130）：criterion_trace 追加前清洗。
+	if b, err = CleanJSONB(b); err != nil {
 		return err
 	}
 	_, err = d.Exec(`

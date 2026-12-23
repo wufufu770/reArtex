@@ -1,3 +1,17 @@
+## 0.18.130 — fix(jsonb)：B2 组五个写点接入 CleanJSONB（JSONB-B2）
+
+**现状**：B1 之外的未清洗 JSONB 写点仍可能因 NUL/孤立代理项/非法 UTF-8 让整条写入失败（记忆账本、领域事件、活动元数据、偏锋格点结算、工具 schema 升级）。
+
+**落地**（业务文件 5 个：`db/memory.go`、`db/events.go`、`db/findings.go`、`db/edge_run.go`、`server/finding_workflow.go`）：
+- 记忆写入账 detail、领域事件 payload、偏锋 criterion_state / criterion_trace：清洗失败**拒绝**并带落点（账本与结算不能半写）。
+- 活动 metadata：清洗失败**降级 `{}` + 日志**（审计活动本身仍落）。
+- 工具 schema 升级：清洗失败跳过本次升级并记日志（非致命）。
+- 明确不做：不改 B1 已覆盖的写点；`jsonbClean` 语义不变。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestEdge|TestMemory|TestDomainEvent|TestActivity'` → `ok 80.352s`；`go test ./server -run 'TestEvidence|TestFindingWorkflow'` → `ok 63.864s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.129 — fix(llm)：通道健康不再误报「未配置 API Key」（LLM-CHANNEL-KEY-1）
 
 **现状**：通道健康用 `ListProfiles` 的读法判断有没有 key，而该读法只带 `api_key_hint` 与密文列、不带明文过渡列；无主密钥的部署（key 落明文列）因此恒报「未配置 API Key，进不了轮换池」，即使实际可用（内网实证 `has_key=false` 而 `key_set=true`）。
