@@ -110,6 +110,9 @@ const delivery: Record<string, StatusMeta> = {
   sent: { label: "已送达", tone: "green" },
   failed: { label: "失败", tone: "red" },
   skipped: { label: "已跳过", tone: "neutral" },
+  // NOTIF-IDEM-1e：消息已发出但「已送达」标记写失败，可能已送达也可能没有。
+  // 不自动重发（会重复），只能人工核对后手动重发。
+  uncertain: { label: "结果不确定", tone: "amber" },
 };
 
 // 群消息箱状态。blocked = 投递前被拦下（落库留痕，但不进接收方上下文）。

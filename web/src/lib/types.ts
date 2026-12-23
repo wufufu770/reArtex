@@ -1212,7 +1212,7 @@ export interface NotificationDelivery {
   channel_id: number;
   channel_name: string;
   channel_kind: string;
-  state: "pending" | "sending" | "sent" | "failed" | "skipped";
+  state: "pending" | "sending" | "sent" | "failed" | "skipped" | "uncertain";
   attempts: number;
   last_error: string;
   batch_id?: number;

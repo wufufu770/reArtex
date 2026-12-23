@@ -1,3 +1,16 @@
+## 0.18.100 — feat(web)：uncertain 投递状态可见、可筛选、可带警告重发（NOTIF-IDEM-1e）
+
+**现状**：0.18.94 引入 `uncertain` 投递状态后，前端状态映射/类型/筛选/重发入口都没有它，历史里只能看到原始英文并用 fallback 样式。
+
+**落地**（业务文件 3 个：`web/src/lib/status.ts`、`web/src/lib/types.ts`、`web/src/app/(main)/system/notify/_components/delivery-list.tsx`）：
+- 状态映射新增 `uncertain: 结果不确定（amber）`。
+- `NotificationDelivery.state` 联合类型加 `"uncertain"`。
+- 投递历史状态筛选下拉加入 uncertain；重发按钮对 uncertain 可见，并带警告提示「该消息可能已发出，重发会造成重复」。
+
+**验证**：`cd web && npx tsc --noEmit -p tsconfig.json` → exit 0。web 无组件测试体系（Biome 检查留待统一前端门禁）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；未 `git push`。
+
 ## 0.18.99 — fix(intercept)：规则版本 epoch 轮询，外部改库后缓存约 1s 内失效（INTERCEPT-EPOCH-1）
 
 **现状**：拦截规则与 `intercept_enabled_tools` 的进程内缓存无 TTL，`Invalidate()` 只在同进程写路径调用；外部直接改库（另一进程、psql）时 API 读库显示新值、运行期仍用旧缓存（内网实测「配置 60 秒、运行期 5 秒」）。

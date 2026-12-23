@@ -85,7 +85,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">全部状态</SelectItem>
-            {["pending", "sending", "sent", "failed", "skipped"].map((s) => (
+            {["pending", "sending", "sent", "failed", "skipped", "uncertain"].map((s) => (
               <SelectItem key={s} value={s}>
                 {statusMeta("delivery", s).label}
               </SelectItem>
@@ -148,9 +148,15 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
                     <TableCell className="text-muted-foreground text-sm">{d.attempts}</TableCell>
                     <TableCell className="text-muted-foreground max-w-md text-xs break-all">{d.last_error}</TableCell>
                     <TableCell>
-                      {/* 只有失败/跳过的才给重发入口：已送达的重发会造成重复推送。 */}
-                      {(d.state === "failed" || d.state === "skipped") && (
-                        <Button size="sm" variant="outline" onClick={() => retry(d.id)}>
+                      {/* 只有失败/跳过/不确定的才给重发入口：已送达的重发会造成重复推送。
+                          不确定态可能已发出，重发前必须人工核对（按钮带警告提示）。 */}
+                      {(d.state === "failed" || d.state === "skipped" || d.state === "uncertain") && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          title={d.state === "uncertain" ? "该消息可能已发出，重发会造成重复" : undefined}
+                          onClick={() => retry(d.id)}
+                        >
                           <RotateCcwIcon /> 重发
                         </Button>
                       )}
