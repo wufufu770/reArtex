@@ -560,18 +560,13 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	defer func() {
 		log.Printf("[chat] conv %d turn 结束", c.ID)
 	}()
-	// v0.11.2（「群聊发命令没人认领」根因之二）：把会话的任务身份放进 ctx——群成员
-	// 会话经 chat_group_members 绑定到群/任务，但此前 server 侧从不注入 RunInfo ⇒
-	// chat turn 的 TaskID 恒零 ⇒ 成员被唤醒也反查不到群（collectGroupMailbox 收空）、
-	// 探索图工具全部不可用。此处按 conv 反查群绑定的任务自动注入；独立聊天查不到
-	// 绑定 ⇒ 行为不变。WithRunInfoMerged（chat lane）保留 ctx 已有值，不冲突。
+	// v0.11.2（「群聊发命令没人认领」根因之二）：把会话的任务身份放进 ctx。此前
+	// server 侧从不注入 RunInfo ⇒ chat turn 的 TaskID 恒零。TASKCTX-1 起统一走
+	// resolveConversationTaskIdentity：conversations.task_id 优先，再回落大厅群
+	// 成员 > 会话绑定（见 server/chat_group.go）。独立聊天查不到 ⇒ 行为不变。
+	// WithRunInfoMerged（chat lane）保留 ctx 已有值，不冲突。
 	if c != nil && agent.RunInfoFrom(ctx).TaskID == 0 {
-		if taskID, expID, ok := s.hallTaskForConversation(c.ID); ok {
-			ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: taskID, ExplorationID: expID})
-		} else if taskID, expID, ok := s.sessionBoundTaskForConversation(c.ID); ok {
-			// 上下文绑定（0.17.84）：大厅路径不中时回落会话绑定（sessions.task_id）。
-			// 此前只有任务大厅群成员能拿到任务身份 ⇒ 总控会话绑了任务的 @唤醒 turn 依然
-			// TaskID=0 ⇒ finding/SoD/策略/记忆/联网工具全部 fail-closed（「缺少任务上下文」）。
+		if taskID, expID, ok := s.resolveConversationTaskIdentity(c.ID); ok {
 			ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: taskID, ExplorationID: expID})
 		}
 	}
@@ -841,7 +836,11 @@ func mergeTriggeredRuns(items []triggeredRun) triggeredRun {
 // (event bodies carry no timestamps, so per-task grouping reads better for the agent).
 func mergeAllRuns(items []triggeredRun) triggeredRun {
 	if len(items) == 1 {
-		return items[0]
+		out := items[0]
+		if len(out.taskIDs) == 0 && out.taskID > 0 {
+			out.taskIDs = []int64{out.taskID}
+		}
+		return out
 	}
 	first := items[0]
 	order := []int64{}
@@ -865,11 +864,20 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 			fmt.Fprintf(&b, "\n── 触发 %d（task#%d）──\n%s\n", seq, tid, it.message)
 		}
 	}
+	// TASKCTX-1：合并条目保留全部来源任务（去重、首个出现顺序），不再只剩首个
+	// taskID。0（interval / 无任务触发）不是任务身份，不进 taskIDs。
+	taskIDs := make([]int64, 0, len(order))
+	for _, tid := range order {
+		if tid > 0 {
+			taskIDs = append(taskIDs, tid)
+		}
+	}
 	return triggeredRun{
 		agentKey:  first.agentKey,
 		title:     fmt.Sprintf("合并触发 · 全部 · %d 条", len(items)),
 		message:   b.String(),
 		taskID:    first.taskID,
+		taskIDs:   taskIDs,
 		mergeable: true,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
 	}
@@ -927,6 +935,18 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 				log.Printf("[trigger] 对话 %d 已挂靠会话 %d（task %d）", c.ID, sess.ID, item.taskID)
 			}
 		}
+	}
+	// TASKCTX-1：来源任务同时写到会话身份（conversations.task_id），turn 解析优先
+	// 读它，不再只靠上面的会话挂靠反查。merge_mode=all 的合并条目可能跨多个任务
+	// （item.taskIDs）：单一列只能表达一个身份，保留首个为主身份，其余任务仍在
+	// taskIDs 里（mergeAllRuns 不再丢弃），并留日志便于排查。
+	if item.taskID > 0 {
+		if terr := pg.SetConversationTask(c.ID, item.taskID); terr != nil {
+			log.Printf("[trigger] 对话 %d 写任务身份失败: %v", c.ID, terr)
+		}
+	}
+	if len(item.taskIDs) > 1 {
+		log.Printf("[trigger] 对话 %d 合并了多个任务 %v，conversations.task_id 取首个 %d", c.ID, item.taskIDs, item.taskID)
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {

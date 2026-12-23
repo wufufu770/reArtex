@@ -196,13 +196,16 @@ type provEntry struct {
 // taskID + mergeable let the drainer coalesce several event triggers (finding/goal)
 // from the SAME task into one conversation before it starts (interval fires don't merge).
 type triggeredRun struct {
-	agentKey  string
-	title     string
-	message   string // 事件正文(触发语 + 工具/入参/返回等);不含任务描述/目标头
-	taskID    int64  // source task for finding/goal triggers; 0 for interval/none
-	taskDesc  string // 任务描述(任务级,同任务相同);合并时只渲染一次
-	taskGoal  string // 任务目标(任务级,同任务相同);合并时只渲染一次
-	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	agentKey string
+	title    string
+	message  string // 事件正文(触发语 + 工具/入参/返回等);不含任务描述/目标头
+	taskID   int64  // source task for finding/goal triggers; 0 for interval/none
+	taskDesc string // 任务描述(任务级,同任务相同);合并时只渲染一次
+	taskGoal string // 任务目标(任务级,同任务相同);合并时只渲染一次
+	// TASKCTX-1：合并运行覆盖的全部任务 id（去重、首个出现顺序；0=interval 不入列）。
+	// mergeAllRuns 之前只保留首个 taskID，跨任务合并的信息在这里不再丢失。
+	taskIDs   []int64
+	mergeable bool // true for finding/goal event triggers (merge by taskID)
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {

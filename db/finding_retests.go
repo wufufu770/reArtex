@@ -95,11 +95,13 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	defer tx.Rollback()
 	var title string
 	var snapshot []byte
+	var findingTaskID sql.NullInt64
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'),
 	jsonb_build_object('finding', to_jsonb(f),
 	 'assets', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM assets a WHERE f.asset_ids @> to_jsonb(ARRAY[a.id])), '[]'::jsonb),
-	 'constraints', COALESCE((SELECT jsonb_agg(to_jsonb(c)) FROM task_constraints c JOIN tasks t ON t.exploration_id=c.exploration_id WHERE t.id=f.task_id), '[]'::jsonb))
-	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &snapshot)
+	 'constraints', COALESCE((SELECT jsonb_agg(to_jsonb(c)) FROM task_constraints c JOIN tasks t ON t.exploration_id=c.exploration_id WHERE t.id=f.task_id), '[]'::jsonb)),
+	f.task_id
+	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &snapshot, &findingTaskID)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -118,6 +120,18 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 		FindingRetestAgentKey, fmt.Sprintf("复测 #%d · %s", findingID, title)))
 	if err != nil {
 		return nil, nil, false, err
+	}
+	// TASKCTX-1：复测会话的任务身份在同一事务里落到 conversations.task_id
+	// （finding 的任务归属）⇒ turn 解析直接命中，不再依赖 chat_group/session
+	// 反查（复测会话两者都没有）。finding 未挂任务时保持 NULL。
+	//
+	// 已知限制：这里补的只是任务身份，不改变工具闸门的政策判定——retester 的
+	// TargetHint 为空时仍可能被 out_of_scope / normalizer_unavailable 拒；
+	// 那是政策面，另卡评估，本卡不偷做。
+	if findingTaskID.Valid && findingTaskID.Int64 > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE conversations SET task_id=$2 WHERE id=$1`, c.ID, findingTaskID.Int64); err != nil {
+			return nil, nil, false, err
+		}
 	}
 	r, err = scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests(finding_id,conversation_id,notes,snapshot) VALUES ($1,$2,$3,$4) RETURNING `+retestCols,
 		findingID, c.ID, strings.TrimSpace(notes), snapshot))

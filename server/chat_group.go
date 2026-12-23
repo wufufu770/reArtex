@@ -708,3 +708,31 @@ WHERE c.id = $1 AND s.task_id IS NOT NULL
 LIMIT 1`, convID).Scan(&taskID, &expID)
 	return taskID, expID, err == nil && taskID > 0
 }
+
+// resolveConversationTaskIdentity 是会话→任务身份的唯一解析入口（TASKCTX-1）：
+// conversations.task_id（建会话时写下的直接身份）优先，查不到再按历史顺序回落
+// 任务大厅群成员绑定 > 会话绑定（sessions.task_id）。三路都不中（独立聊天）⇒
+// ok=false，行为与旧的两级回落一致。
+//
+// 已知限制：本解析器只补「任务身份」，不改变工具闸门的政策判定——例如 retester
+// 的空 TargetHint 仍可能被 out_of_scope / normalizer_unavailable 拒；那是政策面，
+// 另卡评估，本卡不偷做。
+func (s *Server) resolveConversationTaskIdentity(convID int64) (taskID, expID int64, ok bool) {
+	if s == nil || s.m == nil || s.m.pg == nil || convID <= 0 {
+		return 0, 0, false
+	}
+	// 1) 直接身份：conversations.task_id（复测会话、触发运行等在创建时写入）。
+	if id, found, err := s.m.pg.ResolveConversationTask(convID); err != nil {
+		log.Printf("[chat] conv %d 读直接任务身份失败，继续走历史回落: %v", convID, err)
+	} else if found {
+		var exp int64
+		if err := s.m.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&exp); err == nil {
+			return id, exp, true
+		}
+	}
+	// 2/3) 历史回落：大厅群成员 > 会话绑定（顺序保持不变）。
+	if taskID, expID, ok := s.hallTaskForConversation(convID); ok {
+		return taskID, expID, true
+	}
+	return s.sessionBoundTaskForConversation(convID)
+}

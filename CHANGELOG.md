@@ -1,3 +1,20 @@
+## 0.18.101 — fix(sessions)：会话→任务身份单一来源（TASKCTX-1）
+
+**现状**：会话 turn 的任务身份靠 `hallTaskForConversation` + `sessionBoundTaskForConversation` 反查；复测会话创建时只写 `conversations(agent_key,title)`，不带任务身份 ⇒ SoD 拿不到任务上下文 fail-closed（内网实测 14 次 retest 工具调用全被 `scope_check_unavailable` 拒绝）。
+
+**落地**（业务文件 6 个：`db/schema_session.sql`、`db/conversation.go`、`db/finding_retests.go`、`server/chat_group.go`、`server/conversations.go`、`server/server.go`；新增测试 2 个：`db/conversation_task_test.go`、`server/conversation_task_identity_test.go`）：
+- `conversations.task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL` + 部分索引（幂等）。
+- `db/conversation.go`：`SetConversationTask` / `ResolveConversationTask`（无绑定/任务软删 ⇒ ok=false）。
+- `db/finding_retests.go`：建复测会话时同事务写 `task_id`；**签名不变**。
+- `server/chat_group.go`：`resolveConversationTaskIdentity` 单一解析器，优先级 `conversations.task_id` > 大厅 > 会话绑定；两个旧 helper 保留。
+- `server/conversations.go`：`runConversationTurn` 改调解析器；`mergeAllRuns` 产出全部 `taskIDs`；触发运行建会话时写 `task_id`。
+- 偏差登记：`triggeredRun` 的 `taskIDs` 字段声明在 `server/server.go`（无法绕开），故业务文件为 6 个而非 5 个。
+- 已知限制：`task_id` 是单值列，跨任务合并仍以首个任务为主身份；身份补齐不改变闸门政策判定，retester 工具仍可能被拒（另卡评估）。
+
+**验证**（隔离库 `artex_test_epochverify`）：`gofmt`（Go 文件）无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestSetResolveConversationTask|TestCreateFindingRetestWritesConversationTask|TestRetest|TestConversationIDsByProfile|TestConversationPinOrderingAndPatch|TestEnsureSessionSchema'` → `ok 68.896s`；`go test ./server -run 'TestResolveConversationTaskIdentityPriority|TestMergeAllRuns|TestSessionBoundTaskForConversation|TestSessionTaskBindUnbindRebind|TestSessionPatchBindUnbindHTTP|TestTriggerPark'` → `ok 73.241s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；三条钉子（sod.RunContext 不加字段、CreateFindingRetest 签名、sessionBoundTaskForConversation）均未碰；全部 Tier-2；未 `git push`。
+
 ## 0.18.100 — feat(web)：uncertain 投递状态可见、可筛选、可带警告重发（NOTIF-IDEM-1e）
 
 **现状**：0.18.94 引入 `uncertain` 投递状态后，前端状态映射/类型/筛选/重发入口都没有它，历史里只能看到原始英文并用 fallback 样式。

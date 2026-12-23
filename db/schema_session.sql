@@ -152,6 +152,14 @@ CREATE INDEX IF NOT EXISTS idx_session_messages_receipt ON session_messages(rece
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS session_id BIGINT REFERENCES sessions(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_session ON conversations(session_id) WHERE session_id IS NOT NULL;
 
+-- ---------- conversations.task_id（TASKCTX-1）----------
+-- 会话→任务身份的直接来源：建会话时（复测在同一事务、触发运行在创建会话时）
+-- 写下，turn 解析优先读它，不再只靠 chat_group/session 反查。
+-- 可空：纯对话型会话不挂任务。ON DELETE SET NULL 与 sessions.task_id 同款
+-- （删任务不删会话记录，红线：不删数据）。
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_conversations_task ON conversations(task_id) WHERE task_id IS NOT NULL;
+
 -- ---------- chat_groups.session_id（proposal §4.7 第 3 条）----------
 -- 群 = session 的一种（kind='task_hall'）；chat_groups 保留，task_id 继续用。
 ALTER TABLE chat_groups ADD COLUMN IF NOT EXISTS session_id BIGINT REFERENCES sessions(id) ON DELETE SET NULL;

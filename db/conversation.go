@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -387,6 +388,55 @@ func (d *DB) AttachConversationToSession(convID, sessionID int64) error {
 	}
 	_, err := d.Exec(`UPDATE conversations SET session_id=$2 WHERE id=$1 AND session_id IS NULL`, convID, sessionID)
 	return err
+}
+
+// SetConversationTask 写下对话的任务身份（conversations.task_id，TASKCTX-1）：
+// 会话→任务身份的直接来源，turn 解析（server 侧 resolveConversationTaskIdentity）
+// 优先读它。幂等（重复写同值无副作用）；对话不存在报错。只碰 task_id 一列，
+// updated_at 由 trg_conversations_upd 维护。
+func (d *DB) SetConversationTask(conversationID, taskID int64) error {
+	if conversationID <= 0 || taskID <= 0 {
+		return fmt.Errorf("conversationID/taskID 必须为正")
+	}
+	if err := d.ensureSessionSchema(); err != nil {
+		return err
+	}
+	res, err := d.Exec(`UPDATE conversations SET task_id=$2 WHERE id=$1`, conversationID, taskID)
+	if err != nil {
+		return fmt.Errorf("写对话任务身份失败: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("对话 %d 不存在", conversationID)
+	}
+	return nil
+}
+
+// ResolveConversationTask 读对话的任务身份（conversations.task_id）：无绑定、
+// 对话不存在或任务已（软）删除 ⇒ (0,false,nil)；只有基础设施故障返回 error。
+// 软删除过滤与 hall/session 两条历史回落链同口径（都 JOIN tasks.deleted_at IS NULL）。
+func (d *DB) ResolveConversationTask(conversationID int64) (taskID int64, ok bool, err error) {
+	if conversationID <= 0 {
+		return 0, false, nil
+	}
+	if err := d.ensureSessionSchema(); err != nil {
+		return 0, false, err
+	}
+	var id sql.NullInt64
+	err = d.QueryRow(`SELECT c.task_id FROM conversations c
+JOIN tasks t ON t.id=c.task_id AND t.deleted_at IS NULL
+WHERE c.id=$1 AND c.task_id IS NOT NULL`, conversationID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("读对话任务身份失败: %w", err)
+	}
+	if !id.Valid || id.Int64 <= 0 {
+		return 0, false, nil
+	}
+	return id.Int64, true, nil
 }
 
 // ListSystemRuns 是「系统运行」摘要列表（A3）：origin != human 的对话按时间
