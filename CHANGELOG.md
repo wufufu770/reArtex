@@ -1,3 +1,20 @@
+## 0.18.92 — fix(triggers)：任务暂停时 agent_triggers 停泊而不是丢事件（LOOP-TRIG-1）
+
+**现状**：六类 agent_triggers（interval/finding/goal/timeout/taskcreate/toolcall）在发火时先把水位/已发集合推进，再 `StartTriggeredRun`，全程不查任务是否暂停。简单在入口 return 会**永久吞事件**；让水位不推进又会被单标量水位卡成跨任务队头阻塞；内存停泊队列重启即丢。
+
+**落地**（业务文件 5 个：`server/trigger_park.go`（新）、`server/scheduler.go`、`server/conversations.go`、`server/task_control.go`、`server/scheduler_metrics.go`；新增测试 1 个：`server/trigger_park_test.go`）：
+- `trigger_park.go`：停泊核心。per-task 键 `trigger_parked:<taskID>` 复用 `scheduler_state`（跨重启持久）；导出字段 DTO；事件键 `<kind>:<nodeID>:<triggerID>` 与合并键（子键排序 sha256 前 16 hex）；按键去重、每任务上限 100 丢最旧；`dropParkedTriggers`（任务不存在/终态显式丢弃并计数）；`drainParkedTriggers`（锁内认领→释放锁→启动，锁内判暂停即停，剩余留 DB）；`sweepParkedTriggers` 每 tick 兜底；64 路分段锁；`taskPausedByUser` 用 Manager 持久化 `Paused`（nil 安全）。
+- `scheduler.go`：step 内先 sweep；finding/goal/timeout/taskcreate/toolcall 五个发火点统一走 `fireAgentTrigger`：暂停 ⇒ 停泊，停泊失败 ⇒ 不推进该批水位/不标记 fired（goal 改为成功后置 fired）。interval（taskID=0，agent 级时钟）不参与。
+- `conversations.go`：`runTriggeredRun` 建会话前的出队守卫：任务型条目在任务暂停时整条转停泊（覆盖暂停前已入队的窗口），不建会话、不起 LLM。
+- `task_control.go`：resume 成功分支 drain。
+- `scheduler_metrics.go`：`triggerPausedParks` / `triggerParkedDrains` / `triggerParkDrops` 三个计数器 + Prometheus 行。
+- 偏差（已写进代码注释）：未给 `triggeredRun` 加 parkKey 字段（该类型在 `server/server.go`，超出本卡 5 文件预算），出队守卫改用内容键；因此共用 `StartTriggeredRun` 的其它任务型唤醒（SoD 复核、监督等）在任务暂停时也会被停泊到恢复后投递——语义是延迟而非丢失。
+- 已知边界：`merge_mode=all` 合并条目只带首个任务的 taskID，若合并内另一任务仍暂停，该条会在首任务恢复后整体运行（窗口窄，属既有合并语义）；停泊写失败时水位不推进，下轮可能重复发火（at-least-once）；drain 认领后进程崩溃会丢该条（与既有内存触发队列同一持久性级别）；停泊体积未设字节上限。
+
+**验证**（我自己复跑，不采信子代理报告）：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestTriggerPark|TestTriggerDequeGuard|TestTriggerInterval|TestTriggerResumeControl' -count=1` → `ok 62.510s`；相关既有用例（`TestMerge|TestFindingTrafficFailedReportDoesNotTrigger|TestEdgeWakeSkipsPausedTask|TestSessionWakePaused|TestQueuedTaskCanPauseAndResume|TestTaskDeleteBarrier`）→ `ok 45.295s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.91 — fix(validation-queue)：任务暂停时不再领取复测（LOOP-VALID-1）
 
 **现状**：`LeaseDueValidations` 只按 `status='queued' AND next_run_at <= now()` 发租约，不查任务是否暂停；而 `attempts` 只在取租约时 +1、全仓无任何递减/重置，因此暂停期间每领一次就永久消耗一次重试预算，且会派发新的 retester 会话。

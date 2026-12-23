@@ -193,6 +193,12 @@ func (s *Server) applyTaskControlInner(t *Task, action string, pauseCause error)
 		if s.engine.Drained(t.ID) {
 			s.engine.Drain(t.ID, false)
 		}
+		// LOOP-TRIG-1：恢复已放行后，把暂停期间停泊的 agent 触发事件投递出去。
+		// 失败路径在上面已提前 return；每 tick 的 sweep 是同一出口的兜底
+		// （队列弹出后重复调用是空操作）。
+		if taskID, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil {
+			s.drainParkedTriggers(taskID)
+		}
 		// LOOP-WAKE-1：恢复已真正放行后，把暂停期间积压的会话接力唤醒投递出去。
 		// queued=true 时引擎仍暂停（并发满只入队），等 startAdmittedTask 拿到
 		// 运行槽并 engine.Resume 后再 drain（那里已接同一出口）。

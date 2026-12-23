@@ -884,6 +884,36 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
 	}()
+	// LOOP-TRIG-1 出队守卫：任务在入队之后才被暂停的窗口（resume drain 入队 →
+	// 再次暂停 → 出队；以及暂停前已在队列里的条目）在这里收敛。不建会话、不发
+	// 起 LLM 请求，整条事件转持久停泊，恢复后从 resume/sweep 出口 drain。
+	// interval（taskID=0）不受任务暂停影响，照常出队。
+	if item.taskID > 0 && s.taskPausedByUser(item.taskID) {
+		p := parkedTrigger{
+			Key:       runParkKey(item),
+			AgentKey:  item.agentKey,
+			Title:     item.title,
+			Message:   item.message,
+			TaskID:    item.taskID,
+			TaskDesc:  item.taskDesc,
+			TaskGoal:  item.taskGoal,
+			Mergeable: item.mergeable,
+		}
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			if err = s.parkTrigger(item.taskID, p); err == nil {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if err != nil {
+			// 数据库持续写不进：既不能在暂停态起 LLM 轮，也无法持久化 ⇒ 记数
+			// 丢弃（宁可少跑一轮，也不在用户暂停时偷偷发请求）。
+			log.Printf("[trigger] 任务 %d 暂停中，出队条目停泊失败，已丢弃: %v", item.taskID, err)
+			schedCounters.triggerParkDrops.Add(1)
+		}
+		return
+	}
 	pg := s.m.pg
 	c, err := pg.CreateConversationOf(item.agentKey, firstLine(item.title, 60), nil, triggerOriginOf(item.title))
 	if err != nil {

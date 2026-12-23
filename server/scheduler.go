@@ -179,6 +179,10 @@ func (sc *Scheduler) step() {
 	// agent，不能配 agent_triggers（HTTP 面对内置 400），它的轮间接力走这里。
 	schedCounters.tickTotal.Add(1)
 	sc.fireEdgeWake()
+	// LOOP-TRIG-1：每 tick 兜底处理任务暂停期间停泊的 agent 触发事件。放在
+	// triggers 提前返回之前：没有启用触发器时也要把重启/直改暂停标志留下的
+	// 停泊队列收敛掉（恢复 drain / 终态丢弃）。
+	sc.s.sweepParkedTriggers()
 	// 意图仲裁唤醒（0.14.1 批次二）：open 冲突按水位唤醒 arbiter 调研判定。
 	sc.fireConflictArbitration()
 	triggers, err := sc.pg.ListEnabledTriggers()
@@ -496,7 +500,36 @@ func (sc *Scheduler) maybeCVEMatch() {
 	}
 }
 
+// taskPausedByUser 报告一条任务型触发事件所属任务是否被用户暂停。
+// scheduler 可能被裸构造（sc.s 为 nil，如 finding_traffic_test.go），必须判空；
+// interval 触发器 taskID=0（agent 级时钟）恒不暂停。
+func (sc *Scheduler) taskPausedByUser(taskID int64) bool {
+	if sc == nil || sc.s == nil || taskID <= 0 {
+		return false
+	}
+	return sc.s.taskPausedByUser(taskID)
+}
+
+// fireAgentTrigger 是 agent 触发器的统一发火点（LOOP-TRIG-1）：
+//   - 任务未暂停 ⇒ 照常 StartTriggeredRun；
+//   - 任务已暂停 ⇒ 事件写入持久停泊队列（不发起 LLM 请求、不丢事件），水位由
+//     调用方照常推进；
+//   - 停泊写失败 ⇒ 返回 error，调用方不推进该批水位 / 不标记 fired，下轮重试
+//     （at-least-once；重复发火比丢事件可接受）。
+//
+// 只服务 agent_triggers 的六个发火点。其它共用 StartTriggeredRun 的唤醒
+// （supervision/gapwake/arbiter/SoD/edge）不在本机制作用域内。
+func (sc *Scheduler) fireAgentTrigger(p parkedTrigger) error {
+	if sc.taskPausedByUser(p.TaskID) {
+		return sc.s.parkTrigger(p.TaskID, p)
+	}
+	sc.s.StartTriggeredRun(p.AgentKey, p.Title, p.Message, p.TaskID, p.Mergeable, p.TaskDesc, p.TaskGoal)
+	return nil
+}
+
 // fireIntervals fires triggers whose interval has elapsed since last_fire.
+// interval 触发器是 agent 级时钟（taskID=0），不属于任何任务 ⇒ 任务暂停不影响
+// 它（LOOP-TRIG-1 的明确不覆盖项）。
 func (sc *Scheduler) fireIntervals(triggers []*db.AgentTrigger) {
 	now := time.Now()
 	for _, tr := range triggers {
@@ -541,7 +574,20 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 		msgCtx := fmt.Sprintf("\n\n【本次由任务发现 finding 触发】\n发现: [%s/%s] %s",
 			e.VulnClass, e.Severity, e.Summary)
 		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("finding 触发 · task#%d", e.TaskID), tr.FindingMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			if err := sc.fireAgentTrigger(parkedTrigger{
+				Key:       triggerParkKey("finding", e.NodeID, tr.ID),
+				AgentKey:  tr.AgentKey,
+				Title:     fmt.Sprintf("finding 触发 · task#%d", e.TaskID),
+				Message:   tr.FindingMessage + msgCtx,
+				TaskID:    e.TaskID,
+				TaskDesc:  e.TaskDesc,
+				TaskGoal:  e.TaskGoal,
+				Mergeable: true,
+			}); err != nil {
+				// 停泊写失败：不推进该批水位，下轮重试（at-least-once）。
+				log.Printf("[trigger] 任务 %d 暂停，finding 事件停泊失败（水位不推进）: %v", e.TaskID, err)
+				return
+			}
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
@@ -576,15 +622,36 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 		if fired[e.NodeID] {
 			continue
 		}
-		fired[e.NodeID] = true
-		changed = true
 		if len(want) == 0 {
+			// Mark goals as consumed even with no active trigger (see above).
+			fired[e.NodeID] = true
+			changed = true
 			continue
 		}
 		msgCtx := fmt.Sprintf("\n\n【本次由任务完成目标触发】\n达成目标: %s", e.Summary)
+		parkFailed := false
 		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("目标触发 · task#%d", e.TaskID), tr.GoalMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			if err := sc.fireAgentTrigger(parkedTrigger{
+				Key:       triggerParkKey("goal", e.NodeID, tr.ID),
+				AgentKey:  tr.AgentKey,
+				Title:     fmt.Sprintf("目标触发 · task#%d", e.TaskID),
+				Message:   tr.GoalMessage + msgCtx,
+				TaskID:    e.TaskID,
+				TaskDesc:  e.TaskDesc,
+				TaskGoal:  e.TaskGoal,
+				Mergeable: true,
+			}); err != nil {
+				// 停泊写失败：不标记 fired，下轮重试（at-least-once）。
+				log.Printf("[trigger] 任务 %d 暂停，goal 事件停泊失败（不标记 fired）: %v", e.TaskID, err)
+				parkFailed = true
+				break
+			}
 		}
+		if parkFailed {
+			break
+		}
+		fired[e.NodeID] = true
+		changed = true
 	}
 	if changed {
 		sc.saveFiredGoalSet(fired)
@@ -616,7 +683,20 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 		}
 		msgCtx := "\n\n【本次由任务超时触发】"
 		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("超时触发 · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			if err := sc.fireAgentTrigger(parkedTrigger{
+				Key:       triggerParkKey("task_timeout", e.NodeID, tr.ID),
+				AgentKey:  tr.AgentKey,
+				Title:     fmt.Sprintf("超时触发 · task#%d", e.TaskID),
+				Message:   tr.TaskTimeoutMessage + msgCtx,
+				TaskID:    e.TaskID,
+				TaskDesc:  e.TaskDesc,
+				TaskGoal:  e.TaskGoal,
+				Mergeable: true,
+			}); err != nil {
+				// 停泊写失败：不推进该批水位，下轮重试（at-least-once）。
+				log.Printf("[trigger] 任务 %d 暂停，超时事件停泊失败（水位不推进）: %v", e.TaskID, err)
+				return
+			}
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
@@ -647,7 +727,20 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 		}
 		msgCtx := "\n\n【本次由任务创建触发】"
 		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("任务创建触发 · task#%d", e.TaskID), tr.TaskCreateMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			if err := sc.fireAgentTrigger(parkedTrigger{
+				Key:       triggerParkKey("task_create", e.NodeID, tr.ID),
+				AgentKey:  tr.AgentKey,
+				Title:     fmt.Sprintf("任务创建触发 · task#%d", e.TaskID),
+				Message:   tr.TaskCreateMessage + msgCtx,
+				TaskID:    e.TaskID,
+				TaskDesc:  e.TaskDesc,
+				TaskGoal:  e.TaskGoal,
+				Mergeable: true,
+			}); err != nil {
+				// 停泊写失败：不推进该批水位，下轮重试（at-least-once）。
+				log.Printf("[trigger] 任务 %d 暂停，任务创建事件停泊失败（水位不推进）: %v", e.TaskID, err)
+				return
+			}
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
@@ -692,7 +785,20 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			if !containsFold(tr.ToolNames, e.Tool) {
 				continue
 			}
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("工具触发 · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			if err := sc.fireAgentTrigger(parkedTrigger{
+				Key:       triggerParkKey("tool_call", e.NodeID, tr.ID),
+				AgentKey:  tr.AgentKey,
+				Title:     fmt.Sprintf("工具触发 · %s · task#%d", e.Tool, e.TaskID),
+				Message:   tr.ToolCallMessage + msgCtx,
+				TaskID:    e.TaskID,
+				TaskDesc:  e.TaskDesc,
+				TaskGoal:  e.TaskGoal,
+				Mergeable: true,
+			}); err != nil {
+				// 停泊写失败：不推进该批水位，下轮重试（at-least-once）。
+				log.Printf("[trigger] 任务 %d 暂停，工具调用事件停泊失败（水位不推进）: %v", e.TaskID, err)
+				return
+			}
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))

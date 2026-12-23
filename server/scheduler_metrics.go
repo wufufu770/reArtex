@@ -23,6 +23,10 @@ type schedMetrics struct {
 	doctrineDone    atomic.Int64 // 判据成立机械收尾次数
 	taskMissingSkip atomic.Int64 // 运行行存在但任务不在 manager（归档/删除）跳过次数
 	pausedSkips     atomic.Int64 // 任务暂停时压制 edge 唤醒的次数（LOOP-EDGE-1）
+	// LOOP-TRIG-1：任务暂停期间 agent 触发事件的停泊面。
+	triggerPausedParks  atomic.Int64 // 成功写入停泊队列的事件数（去重命中不算）
+	triggerParkedDrains atomic.Int64 // 停泊队列投递成功条数
+	triggerParkDrops    atomic.Int64 // 停泊丢弃条数（超上限 / 任务不存在/终态 / 损坏）
 }
 
 var schedCounters schedMetrics
@@ -41,6 +45,9 @@ func renderSchedMetrics(w http.ResponseWriter) {
 	row("artex_edge_doctrine_concludes_total", "Doctrine-complete mechanical conclusions (all cells terminal).", schedCounters.doctrineDone.Load())
 	row("artex_edge_task_missing_total", "Open edge runs whose task is absent from the manager (archived/deleted) — skipped, run left for manual close.", schedCounters.taskMissingSkip.Load())
 	row("artex_edge_paused_skips_total", "Edge wake-ups suppressed because the owning task is paused (LOOP-EDGE-1).", schedCounters.pausedSkips.Load())
+	row("artex_trigger_paused_parks_total", "Agent-trigger events parked persistently because their task is paused (LOOP-TRIG-1).", schedCounters.triggerPausedParks.Load())
+	row("artex_trigger_parked_drains_total", "Parked agent-trigger events delivered after resume (LOOP-TRIG-1).", schedCounters.triggerParkedDrains.Load())
+	row("artex_trigger_park_drops_total", "Parked agent-trigger events dropped: over cap, task gone/terminal, or corrupt state (LOOP-TRIG-1).", schedCounters.triggerParkDrops.Load())
 	// A-05：审计链缺口可观测——追加失败不再只留一行日志。
 	row("artex_audit_append_failures_total", "Audit-chain append failures since process start (best-effort writes; each one is a visible chain gap).", intercept.AuditAppendFailures())
 }
