@@ -73,7 +73,37 @@ const (
 	coldCompressBlockTimeout = 90 * time.Second
 	// coldBlockMaxFailures 是同一块连续失败多少次后跳过（毒丸出队）。
 	coldBlockMaxFailures = 2
+	// coldDigestMaxTokens 是压缩请求的输出上限。1500 时 thinking 开启的模型常把
+	// 预算吃光、返回空 body（内网实测 95% 空 body）。（COLD-DIGEST-1）
+	coldDigestMaxTokens = 4000
+	// coldFallbackMaxRunes 是确定性兜底摘要的长度上限。
+	coldFallbackMaxRunes = 800
 )
+
+// coldFallbackDigest 在压缩彻底失败时产出一段确定性摘要：按块成员顺序拼接
+// 节点摘要并截断。宁可牺牲细节，也不让这一片永远压在冷区反复重试。
+// 无任何可用摘要时返回空串（仍按失败处理）。
+func coldFallbackDigest(b block, nodeByID map[int64]*db.Node) string {
+	var sb strings.Builder
+	for _, id := range b.Members {
+		s := strings.TrimSpace(nodeSummary(nodeByID[id]))
+		if s == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("；")
+		}
+		sb.WriteString(s)
+		if len([]rune(sb.String())) >= coldFallbackMaxRunes {
+			break
+		}
+	}
+	out := []rune(sb.String())
+	if len(out) > coldFallbackMaxRunes {
+		out = out[:coldFallbackMaxRunes]
+	}
+	return string(out)
+}
 
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
@@ -336,7 +366,17 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 	if err != nil {
 		fails := c.markBlockFailure(b)
 		log.Printf("[compaction] compress exp=%d block=%v fails=%d: %v", ts.ID(), b.Members, fails, err)
-		return
+		// COLD-DIGEST-1（0.18.134）：连续失败到上限后用确定性摘要兜底，让这一片
+		// 不再无限重试，也不永远压在冷区（摘要就是成员节点原文的截断拼接）。
+		if fails < coldBlockMaxFailures {
+			return
+		}
+		fb := coldFallbackDigest(b, nodeByID)
+		if fb == "" {
+			return
+		}
+		log.Printf("[compaction] exp=%d block=%v 用确定性兜底摘要（%d 字符）", ts.ID(), b.Members, len([]rune(fb)))
+		body = fb
 	}
 	c.clearBlockFailure(b)
 	// Re-read fresh state and drop any member that revived while we compressed.
@@ -678,7 +718,7 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 	req := llm.CompletionRequest{
 		System:    []string{compressionSystemPrompt},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
-		MaxTokens: 1500,
+		MaxTokens: coldDigestMaxTokens,
 	}
 	// COMPACT-1：空 body 与 provider 错误都做有界重试（此前空 body 一次即放弃，
 	// 而现役模型 thinking 开启时 95% 的压缩返回空 body）。

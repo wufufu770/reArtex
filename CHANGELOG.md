@@ -1,3 +1,16 @@
+## 0.18.134 — fix(compaction)：提高压缩输出上限 + 失败后的确定性兜底摘要（COLD-DIGEST-1）
+
+**现状**：COMPACT-1 给了有界重试、单块超时与毒丸出队，但压缩请求的输出上限仍是 1500：thinking 开启的模型会把预算吃光返回空 body（内网实测 95% 空 body）；连续失败的块被出队后永远压在冷区，没有兜底。
+
+**落地**（业务文件 1 个：`agent/cold_digest.go`；新增测试 1 个：`agent/cold_digest_fallback_test.go`）：
+- `coldDigestMaxTokens = 4000`（给 thinking 之后的正文留空间）。
+- `coldFallbackDigest`：连续失败到上限后，用成员节点摘要拼接并截断（≤800 rune）作为确定性 digest，让该块不再无限重试也不丢；无素材时仍按失败处理。
+- 明确不做：不改压缩提示词、不动 ReasoningEffort（模型兼容风险），不改触发阈值。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent` 通过；`go test ./agent -run 'TestCold|TestBlockFailure'` → `ok 10.296s`（新用例：拼接、截断、无素材为空；既有重试/毒丸用例全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.133 — perf(tasks)：任务列表/详情只聚合所需任务（TASKS-API-PERF-1）
 
 **现状**：`/api/tasks` 与任务详情每次都调 `TaskListMetricsAll()` 对**全部任务**做 5 路 LATERAL 聚合（activity SUM、最新活动、goal 计数、running 意图、findings 分档）。详情只为一个任务取统计，过滤列表也只需要一小部分，却付全表代价；内网实测列表接口 >60s 无响应。
