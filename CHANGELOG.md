@@ -1,3 +1,16 @@
+## 0.18.89 — fix(scheduler)：任务暂停时压制 edge 唤醒（LOOP-EDGE-1）
+
+**现状**：`fireEdgeWake`（5s tick）只要存在未收尾的 edge run 就唤醒 `edge_exec` 控制轮（≥60s 水位一次），全程不查任务是否暂停——`ListOpenEdgeRuns` 也不过滤暂停任务。实测事故链：任务暂停后每分钟仍新建「偏锋总控轮」对话并发起 LLM 请求，直到容器被物理停止。
+
+**落地**（业务文件 2 个：`server/edge_wake.go`、`server/scheduler_metrics.go`；新增测试 1 个：`server/edge_wake_pause_test.go`）：
+- `edge_wake.go`：放行分支（写水位/唤醒之前）加 `if t.Paused { schedCounters.pausedSkips.Add(1); continue }`。水位不推进 ⇒ 恢复后下一 tick 立即续跑；对账、判据成立机械收尾、停滞熔断等非 LLM 分支不受影响。
+- `scheduler_metrics.go`：新增 `pausedSkips` 计数器并暴露 `artex_edge_paused_skips_total`（可观测，不静默）。
+- 明确不做：不改 `ListOpenEdgeRuns` 的过滤（运行行保持可被对账/收尾）、不改其它后台循环（agent_triggers / 复测队列 / session-waker 各自独立卡）。
+
+**验证**：`go build ./...`、`go vet ./server`、`gofmt` 通过；`go test ./server -run 'TestEdgeWakeSkipsPausedTask|TestSchedMetricsRender|TestDecideEdgeWake' -count=1` → `ok 23.542s`（新集成用例钉住：暂停时不唤醒/不写水位/计数增加，恢复后立即唤醒并推进水位；既有纯函数与指标渲染用例保持绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.88 — fix(intercept/feishu-bridge)：审批裁决归属与 actor 审计（FEISHU-APPROVAL-1）
 
 **现状**：飞书桥的首响锁 `FirstResponderCoordinator.register` 是空实现，`resolve_once` 不校验该审批是否真的广播过、也不校验发件人是否收件人——任何 allowlist 内的用户只要知道编号就能裁决任意 pending 审批；Go 侧 `/api/intercept/pending/{id}/decide` 不接收裁决者身份，审计里无法追溯是谁批的。

@@ -167,6 +167,13 @@ func (sc *Scheduler) fireEdgeWake() {
 				map[string]any{"task_id": run.TaskID, "stop_reason": db.StopReasonStalled, "rounds": st.StallRounds + 1})
 			continue
 		}
+		// ③ 放行前：任务暂停时不唤醒 LLM 控制轮（LOOP-EDGE-1）。水位不推进
+		// ⇒ 恢复后下一 tick 立即续跑；对账、判据成立、熔断等非 LLM 分支已在
+		// 上方 switch 内处理，不受影响。
+		if t.Paused {
+			schedCounters.pausedSkips.Add(1)
+			continue
+		}
 		// ③ 放行：记水位 → 推进停滞对账（推进即落库，0.13.2 修复语义）。
 		_ = sc.pg.SetSchedState(edgeWakeKey(run.TaskID), strconv.FormatInt(now, 10))
 		st.StallRounds = stallAdvance(st.StallLastHash, hash, st.StallRounds)

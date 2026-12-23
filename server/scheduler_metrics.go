@@ -22,6 +22,7 @@ type schedMetrics struct {
 	circuitBreaks   atomic.Int64 // 判据停滞熔断次数
 	doctrineDone    atomic.Int64 // 判据成立机械收尾次数
 	taskMissingSkip atomic.Int64 // 运行行存在但任务不在 manager（归档/删除）跳过次数
+	pausedSkips     atomic.Int64 // 任务暂停时压制 edge 唤醒的次数（LOOP-EDGE-1）
 }
 
 var schedCounters schedMetrics
@@ -39,6 +40,7 @@ func renderSchedMetrics(w http.ResponseWriter) {
 	row("artex_edge_circuit_breaks_total", "Criterion-stalled circuit breaks concluded by the scheduler.", schedCounters.circuitBreaks.Load())
 	row("artex_edge_doctrine_concludes_total", "Doctrine-complete mechanical conclusions (all cells terminal).", schedCounters.doctrineDone.Load())
 	row("artex_edge_task_missing_total", "Open edge runs whose task is absent from the manager (archived/deleted) — skipped, run left for manual close.", schedCounters.taskMissingSkip.Load())
+	row("artex_edge_paused_skips_total", "Edge wake-ups suppressed because the owning task is paused (LOOP-EDGE-1).", schedCounters.pausedSkips.Load())
 	// A-05：审计链缺口可观测——追加失败不再只留一行日志。
 	row("artex_audit_append_failures_total", "Audit-chain append failures since process start (best-effort writes; each one is a visible chain gap).", intercept.AuditAppendFailures())
 }
