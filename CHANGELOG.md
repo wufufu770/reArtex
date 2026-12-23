@@ -1,3 +1,15 @@
+## 0.18.97 — docs(skill)：playwright-cli SKILL.md 缩到 300 行帽内并修正 mcps 指向（SKILL-TRIM-1）
+
+**现状**：`skills/playwright-cli/SKILL.md` 已 421 行，超过 `skills/*/SKILL.md` 的 300 行绝对帽（rsi_guard 强制，规则是「只能缩不能涨」）；frontmatter 的 `mcps: [browser]` 指向已判死的旧 browser MCP 行（BROWSER-1 已把 canonical 行定为 `playwright-cli`）。
+
+**落地**（业务文件 1 个：`skills/playwright-cli/SKILL.md`；新增测试 1 个：`server/playwright_skill_frontmatter_test.go`）：
+- SKILL.md 421 → 219 行：保留全部高频命令（core/navigation/keyboard/mouse/save/tabs/storage/network/devtools 摘要）、raw output、open 参数、snapshot/targeting、session、安装与交互式 UI review 工作流；低频能力（视频录制、元素高亮、视频章节等）改指既有 `references/*.md`。frontmatter 改为 `mcps: [playwright-cli]`。
+- 新测试钉住 frontmatter 指向与 300 行帽，防止再次膨胀。
+
+**验证**：`go test ./server -run 'TestPlaywrightCLISkillFrontmatterAndCap|TestBrowserMCPNameIsCanonicalPlaywrightCLI' -count=1` → `ok 0.619s`；`wc -l` 实测 219 行。
+
+**对齐检查**：版本链四件套一致；未改既有测试；skills/ 属 Tier 1（`--tier 2` 允许）；未 `git push`。
+
 ## 0.18.96 — fix(browser)：MCP 双轨收敛，录制代理挂到真正启用的行（BROWSER-1）
 
 **现状**：`browser` MCP 默认禁用且无可见性种子（启动守卫下 npx 命令即使启用也连不上）；真正启用且全 agent 可见的是 `playwright-cli`。但录制代理同步只认名字 `browser` ⇒ 默认态浏览器流量不进录制代理（抓包空转）。`playwright-cli` skill 的 frontmatter 也仍写 `mcps: [browser]`。
