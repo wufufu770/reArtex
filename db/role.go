@@ -304,6 +304,9 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// A-10（0.15.76）：intercept_rules.tool_scope 列（db/intercept_scope.go）——
 	// 启动期已应用，运行期免 DDL。
 	interceptScopeSchemaReady.Store(pool, struct{}{})
+	// INTERCEPT-EPOCH-1：拦截规则版本 epoch 表/触发器（db/intercept_rule_epoch.go）
+	// ——启动期已应用，运行期免 DDL。
+	interceptRuleEpochSchemaReady.Store(pool, struct{}{})
 	// L-01（0.15.239）：intercept_pending.decision_kind 三档口径列（db/intercept_kind.go）
 	// ——启动期已应用，运行期免 DDL。
 	interceptKindSchemaReady.Store(pool, struct{}{})

@@ -1,3 +1,21 @@
+## 0.18.99 — fix(intercept)：规则版本 epoch 轮询，外部改库后缓存约 1s 内失效（INTERCEPT-EPOCH-1）
+
+**现状**：拦截规则与 `intercept_enabled_tools` 的进程内缓存无 TTL，`Invalidate()` 只在同进程写路径调用；外部直接改库（另一进程、psql）时 API 读库显示新值、运行期仍用旧缓存（内网实测「配置 60 秒、运行期 5 秒」）。
+
+**落地**（业务文件 5 个：`db/schema_intercept_rule_epoch.sql`（新）、`db/intercept_rule_epoch.go`（新）、`intercept/intercept.go`、`db/db.go`、`db/role.go`；新增测试 3 个：`intercept/epoch_test.go`、`intercept/epoch_integration_test.go`、`db/intercept_rule_epoch_test.go`）：
+- 单行版本表 `intercept_rule_epoch` + AFTER 行级触发器（`intercept_rules` 全事件；`settings` 只对 `intercept_enabled_tools`），单行 upsert 原子递增。
+- `EnsureInterceptRuleEpochSchema` 启动期应用、运行期就位标记。
+- `Interceptor` 注入版本读取函数；`rules()`/`IsToolEnabled()` 入口每秒最多探测一次（TryLock 单飞、2s 读超时），版本变化才 `Invalidate`；读失败保留旧缓存并限频记日志；首次成功读保守失效一次；60s ticker 保留兜底。
+- Tier-0：`intercept/intercept.go` 按 A-16 例外提交（用户 2026-12-23 显式授权，登记见 `docs/SECURITY-HARDENING.md`），理由：仅收紧缓存一致性，不改判定语义。
+
+**验证**（独立复跑；带库用例在独立临时库 `artex_epochverify` 上跑，未并发踩共享 `artex_test`）：
+- `gofmt` 无输出、`go build ./...`、`go vet ./intercept` 通过；
+- 纯单测 7 条 PASS，`-race` 通过（`ok 1.445s`）；
+- `go test ./intercept -run 'TestRuleEpochReloads'` → `ok 30.524s`；
+- `go test ./db -run 'TestInterceptRuleEpoch'` → `ok 40.661s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；A-16 登记行已追加；未 `git push`。
+
 ## 0.18.98 — feat(notify)：Webhook 载荷暴露 delivery_id，接收端可做端到端去重（NOTIF-IDEM-1b）
 
 **现状**：投递是 at-least-once（租约自愈），接收端没有任何稳定身份可用来去重；`notify.Item` 也不携带投递行 id。

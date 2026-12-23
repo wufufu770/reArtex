@@ -524,6 +524,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureInterceptToolScopeSchema(); err != nil {
 			return fmt.Errorf("apply intercept tool scope schema: %w", err)
 		}
+		// INTERCEPT-EPOCH-1：拦截规则版本 epoch（单行表 + 递增触发器）。
+		// 必须在 applySchema 之后：触发器引用 intercept_rules 与 settings。
+		if err := schemaDB.EnsureInterceptRuleEpochSchema(); err != nil {
+			return fmt.Errorf("apply intercept rule epoch schema: %w", err)
+		}
 		// L-01（0.15.239）：intercept_pending.decision_kind 三档口径（人工/自动/AI）
 		// 列+历史行回填+检索索引。幂等，启动期补一次即可。
 		if err := schemaDB.EnsureInterceptKindSchema(); err != nil {

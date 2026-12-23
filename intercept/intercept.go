@@ -152,6 +152,9 @@ type Interceptor struct {
 	// failOpenWarnOnce 保证 Audit #42 的「存量 allow 未确认」警告每个进程只打
 	// 一次（judgeConfig 在每次兜底裁决与 GET 时都会走这条路径）。
 	failOpenWarnOnce sync.Once
+	// epoch 是规则版本轮询闸（INTERCEPT-EPOCH-1）：外部直接改库时让缓存在
+	// 节流窗口（1s）后失效。nil = 未装配（无数据源或纯单测）。
+	epoch *ruleEpochGate
 }
 
 // SetAskListener 注册 ask pending 广播回调（0.15.19 外部通道；nil=卸载）。回调
@@ -185,6 +188,9 @@ func New(d *db.DB) *Interceptor {
 	i := &Interceptor{db: d, pending: newPendingManager()}
 	i.migrateJudgeFailAction()
 	if d != nil {
+		// INTERCEPT-EPOCH-1：规则版本轮询（db 层 epoch 由触发器维护）。60s
+		// ticker 保留兜底；这里负责把「外部改库」的可见延迟压到 ~1s。
+		i.epoch = newRuleEpochGate(d.InterceptRuleEpoch)
 		// A-08：防疲劳覆盖面在启动时显式留痕（阈值/窗口是可热改的可用性参数，
 		// 这里打的是【当前值】，运行期以 settings 现读为准）。
 		log.Printf("[intercept] 审批防疲劳覆盖三档来源（shortcircuit/rule/model），阈值 %d、窗口 %ds",
@@ -224,6 +230,106 @@ func (i *Interceptor) Invalidate() {
 	i.cached = nil
 	i.enabledTools = nil
 	i.mu.Unlock()
+}
+
+// 规则版本轮询（INTERCEPT-EPOCH-1）的节奏。
+const (
+	// ruleEpochPollInterval 是每进程最短轮询间隔：1 秒最多读一次库。
+	ruleEpochPollInterval = time.Second
+	// ruleEpochReadTimeout 是单次读 epoch 的超时：库抖时不拖住工具调用主链。
+	ruleEpochReadTimeout = 2 * time.Second
+	// ruleEpochErrLogEvery 是读失败日志的限频：每秒一条会刷屏，1 分钟一条够定位。
+	ruleEpochErrLogEvery = time.Minute
+)
+
+// ruleEpochGate 把「规则面版本」轮询限频成每进程每秒最多一次，并只在版本
+// 变化时告诉调用方失效缓存。
+//
+// 两级锁：probe 用 TryLock 保证同一时刻只有一个探测在跑（已有探测则本次直接
+// 跳过，不排队、不阻塞主链）；state 保护节流时间戳、已知版本与错误日志时间。
+// read 与 now 可注入，纯单测不需要真库、不需要真等待。
+type ruleEpochGate struct {
+	read func(context.Context) (int64, error)
+	now  func() time.Time
+
+	probe sync.Mutex
+	state sync.Mutex
+	// 以下字段由 state 保护。
+	last       time.Time // 上次探测时刻（节流基准）
+	lastErrLog time.Time // 上次读失败日志时刻（限频）
+	version    int64     // 最近一次成功读到的版本
+	known      bool      // 是否已有一次成功读（失败不得清掉它）
+}
+
+func newRuleEpochGate(read func(context.Context) (int64, error)) *ruleEpochGate {
+	return &ruleEpochGate{read: read, now: time.Now}
+}
+
+// refresh 探测一次版本；返回 true 表示调用方应失效缓存。
+//
+// 语义：
+//   - 1 秒节流：距上次探测不足 1 秒直接跳过；
+//   - 单飞：已有探测在跑（TryLock 失败）本次跳过，不排队；
+//   - 读超时 2 秒；读失败保留旧缓存与已知版本，日志至少间隔 1 分钟；
+//   - 首次成功读保守失效一次（缓存可能在本进程开始跟踪版本之前就已加载）；
+//   - 版本变化才失效（同版本不失效，避免每秒重载规则）。
+func (g *ruleEpochGate) refresh() bool {
+	if g == nil || g.read == nil {
+		return false
+	}
+	if !g.probe.TryLock() {
+		return false
+	}
+	now := g.now()
+	g.state.Lock()
+	if !g.last.IsZero() && now.Sub(g.last) < ruleEpochPollInterval {
+		g.state.Unlock()
+		g.probe.Unlock()
+		return false
+	}
+	g.last = now
+	g.state.Unlock()
+
+	// 探测期间持有 probe：并发调用者在 TryLock 处直接跳过。
+	ctx, cancel := context.WithTimeout(context.Background(), ruleEpochReadTimeout)
+	v, err := g.read(ctx)
+	cancel()
+
+	g.state.Lock()
+	invalidate := false
+	var logErr error
+	switch {
+	case err != nil:
+		// 读失败：不动 version/known，旧缓存照用；日志限频。
+		if g.lastErrLog.IsZero() || now.Sub(g.lastErrLog) >= ruleEpochErrLogEvery {
+			g.lastErrLog = now
+			logErr = err
+		}
+	case !g.known:
+		g.known = true
+		g.version = v
+		invalidate = true
+	case v != g.version:
+		g.version = v
+		invalidate = true
+	}
+	g.state.Unlock()
+	g.probe.Unlock()
+	if logErr != nil {
+		log.Printf("[intercept] 规则版本轮询失败，沿用旧缓存: %v", logErr)
+	}
+	return invalidate
+}
+
+// refreshRuleEpoch 是 rules() / IsToolEnabled() 的入口钩子：版本变化才失效
+// 缓存（Invalidate 在 gate 锁外调用）。nil gate = 未装配，空操作。
+func (i *Interceptor) refreshRuleEpoch() {
+	if i.epoch == nil {
+		return
+	}
+	if i.epoch.refresh() {
+		i.Invalidate()
+	}
 }
 
 func (i *Interceptor) loadLocked() error {
@@ -277,6 +383,7 @@ func (i *Interceptor) loadLocked() error {
 }
 
 func (i *Interceptor) rules() ([]compiledRule, error) {
+	i.refreshRuleEpoch()
 	i.mu.RLock()
 	if i.cached != nil {
 		out := i.cached
@@ -303,6 +410,7 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 // enabledTools 仍是 nil，nil map 读出 false ⇒ guard 把它当「不在名单内」直接
 // 放行——DB 一抖，整套规则面静默失效、调用全部放行（fail-open）。
 func (i *Interceptor) IsToolEnabled(name string) (bool, error) {
+	i.refreshRuleEpoch()
 	i.mu.RLock()
 	if i.enabledTools != nil {
 		v := i.enabledTools[name]
