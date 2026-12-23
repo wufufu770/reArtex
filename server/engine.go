@@ -3082,7 +3082,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
 	for attempt := 1; attempt <= maxRetries &&
 		retryableWorkerModelError(reason, err) &&
-		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
+		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID) &&
+		!isTerminalStatus(t.lifecycleSnapshot().Status); attempt++ {
 		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
 			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
 		if sleepCtx(workCtx, retryBackoff) {
@@ -3434,6 +3435,10 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 // task_concurrency_limit）——没有槽位的任务根本不会跑到认领这一步。两级并发因此
 // 是"先 M 后 N"：M 决定哪些群能开跑，N 决定一个群里能同时跑几个。
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
+	// TIMEOUT-ENFORCE-1（纵深）：内存镜像已是终态就不再认领新意图。
+	if st := t.lifecycleSnapshot().Status; isTerminalStatus(st) {
+		return nil
+	}
 	if !e.dispatcherMayClaim(t, name) {
 		return nil
 	}

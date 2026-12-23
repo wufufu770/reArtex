@@ -266,6 +266,12 @@ type Manager struct {
 	// server/task_summary.go 的 HeadlineGen。
 	TaskHeadlineGen HeadlineGen
 
+	// OnTerminalCommitted 在终态（done/failed/timeout）成功落库后回调
+	//（TIMEOUT-ENFORCE-1）：宿主据此取消仍在运行的 Planner/Worker 执行。
+	// 只在真正提交终态（won=true 或 SetStatus 成功）时调用；不得做 DB 工作
+	//（调用方持有 taskStateMu）。
+	OnTerminalCommitted func(taskID int64, status string)
+
 	// mitmRuns 是按项目的 MITM 代理注册表（L-04，0.15.242）：projectID → 运行中
 	// 实例。同项目不并存；生命周期（启动/停止/收尾）都在 server/mitm_api.go。
 	mitmMu   sync.Mutex
@@ -1619,6 +1625,10 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 		})
 	}
 	m.mu.Unlock()
+	// TIMEOUT-ENFORCE-1：终态已提交 ⇒ 取消仍在运行的执行（只做快速取消，不做 DB 工作）。
+	if pgdb.IsTerminal(status) && m.OnTerminalCommitted != nil {
+		m.OnTerminalCommitted(n, status)
+	}
 	// 终态已经落库。评级失败不回滚状态。没抢到终态的写入不评级。
 	noteTaskGrade(m.pg, n, status)
 	// J-05（0.15.223）：终态总结同点生成一次（与评级同守卫语义——只有抢到
@@ -1751,6 +1761,10 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	// TIMEOUT-ENFORCE-1：终态提交后取消仍在运行的执行。
+	if pgdb.IsTerminal(status) && m.OnTerminalCommitted != nil {
+		m.OnTerminalCommitted(n, status)
+	}
 	// 进入终态算一次；离开终态清掉，避免重开后还挂着上一轮的等级。
 	noteTaskGrade(m.pg, n, status)
 	return nil

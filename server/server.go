@@ -245,6 +245,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.DenialWatcher = func(taskID, toolName, denialMessage string, intentID int64) {
 		s.onToolDenial(taskID, toolName, denialMessage, intentID)
 	}
+	// TIMEOUT-ENFORCE-1：终态提交即取消该任务仍在运行的执行（B 主修法）。
+	m.OnTerminalCommitted = func(taskID int64, status string) {
+		s.engine.cancelExec(strconv.FormatInt(taskID, 10), agent.AbortTaskTerminal)
+	}
 	// C-ESC-1：工具成功调用后清掉该 (task, tool, intent) 的连续拒绝计数。
 	s.engine.ToolSuccessWatcher = func(taskID, toolName string, intentID int64) {
 		s.denials.resetToolAll(taskID, toolName, intentID)
@@ -1776,7 +1780,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
 	activeCalls := s.engine.ActiveLLMCalls(t.ID)
-	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused
+	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused && !isTerminalStatus(t.lifecycleSnapshot().Status)
 	// A live event-driven engine with no work is healthy idle. Only a persisted
 	// running intent without any corresponding LLM call can be considered stalled.
 	stalled := running && activeCalls == 0 && inFlight > 0 && last > 0 && time.Now().Unix()-last > 120

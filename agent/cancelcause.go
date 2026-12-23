@@ -39,6 +39,11 @@ var (
 		"规划者判定任务目标已达成并将任务置为 done，随后取消仍在运行的 Worker；这些意图会标记为 stopped，而不是失败")
 	AbortSettleDrainTimeout = cause("settle_drain_timeout", "任务超时收尾的等待时间已用尽",
 		"任务到达 timeout 后等待正在运行的 Worker 优雅收尾，但 90 秒 drain 宽限仍不足，因此执行硬取消；意图会标记为 exhausted，收尾阶段已经写入的事实和资产会保留")
+	// AbortTaskTerminal 是任务终态（done/failed/timeout）提交后对仍在运行的
+	// Planner/Worker 的取消（TIMEOUT-ENFORCE-1）。不得与暂停类 cause 混用：
+	// 意图不应因它退回 open。
+	AbortTaskTerminal = cause("task_terminal", "任务已到终态，取消仍在运行的执行",
+		"任务的终态（done/failed/timeout）已提交，宿主取消了该任务仍在运行的 Planner/Worker；这些运行不会再产生新的模型调用")
 
 	// Per-work context.
 	AbortKilledByPlanner = cause("killed_by_planner", "规划者终止了这条意图",

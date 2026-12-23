@@ -1,3 +1,18 @@
+## 0.18.128 — fix(engine)：终态提交即取消在飞执行，认领/重试/统计补齐终态守卫（TIMEOUT-ENFORCE-1）
+
+**现状**：多条终态写入路径只写状态、不取消在飞执行；已在 `worker.Execute` 里的意图继续多轮 LLM 调用，租约持续续期，于是「summary 已 timeout 而引擎仍在跑」长期共存。`/api/stats` 的 `running` 也不看终态，`Started` 终态后仍为真。
+
+**落地**（业务文件 4 个：`server/manager.go`、`server/server.go`、`server/engine.go`、`agent/cancelcause.go`；新增测试 1 个：`server/terminal_enforce_test.go`）：
+- 新取消原因 `AbortTaskTerminal`（不属于暂停类，意图不会因此退回 open）。
+- `Manager.OnTerminalCommitted` 回调：`SetTaskStatusGuarded` 抢到终态、`SetTaskStatus` 写入终态后触发；`NewServer` 装配为 `engine.cancelExec(...)`。
+- 纵深：`claimNext` 对内存终态不再认领；`model_error` 重试条件加终态检查。
+- 显示：`/api/stats` 的 `running` 加 `!isTerminalStatus`。
+- 明确不做（已登记）：resume-vs-settle 的旧终态覆盖（另卡 TIMEOUT-EPOCH-1）；不强制改写 running 意图行；不取消主 Agent 对话（语义需单独决策）；summary 陈旧标记的 UI 收口（B 已解决运行态，C 面另卡）。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./server ./agent` 通过；`go test ./server -run 'TestCancelExecWithTerminalCause|TestTerminalCauseIsNotPauseClass|TestDeadlineStamp|TestTaskSummary|TestCancelCause|TestTaskAdmission'` → `ok 48.960s`（新用例：终态 cause 取消 exec、非暂停类；既有 deadline/summary/admission 全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.127 — fix(sod)：熔断列表去 N+1 并带 context；writeJSON 先序列化再写头（SOD-LATENCY-1 / API-EMPTY-BODY-1）
 
 **现状**：`sodCircuitList` 外层取 N 行后，每行再独立查一次 `ToolCircuitState`（1+N 条 SQL，最多 201 条），且内层查询无 context；`writeJSON` 先 `WriteHeader` 再 `Encode` 且忽略错误 ⇒ 序列化失败会留下「200 + 空 body」。内网实测该端点 15 次中 13 次返回 0 字节。
