@@ -245,6 +245,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.DenialWatcher = func(taskID, toolName, denialMessage string, intentID int64) {
 		s.onToolDenial(taskID, toolName, denialMessage, intentID)
 	}
+	// C-ESC-1：工具成功调用后清掉该 (task, tool, intent) 的连续拒绝计数。
+	s.engine.ToolSuccessWatcher = func(taskID, toolName string, intentID int64) {
+		s.denials.resetToolAll(taskID, toolName, intentID)
+	}
 	// F4：空缺驱动唤醒的宿主落点（server/gapwake.go）——F2 矛盾检测经此开空缺
 	// + 定向唤醒（authorization 类只入账不唤醒）。
 	s.engine.GapOpener = s.openGap

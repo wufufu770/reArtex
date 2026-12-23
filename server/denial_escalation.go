@@ -26,10 +26,13 @@ package server
 // 墙照样会重新升级，漏不了。
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/Autumn-27/artex/db"
@@ -41,9 +44,29 @@ const denialEscalationThreshold = 3
 
 // denialKey 是计数键：task \x00 tool \x00 reason_code \x00 intent_id。
 // intent 维度：不同意图撞同一堵墙互不牵连（不同意图各自计数、各自升级）。
+// reason 维度对拦截规则的拒绝带消息摘要（见 denialRuleDim）：避免不同规则
+// 共用 rule_deny 一个桶（C-ESC-1，0.18.119）。
 type denialKey struct {
 	task, tool, reason string
 	intent             int64
+}
+
+// denialRuleDim 给出计数键的规则维度：只有拦截规则的兜底码 rule_deny 需要
+// 摘要区分（不同规则此前共用这一个桶）；有结构化 reason_code 时为空。
+func denialRuleDim(reasonCode, denialMessage string) string {
+	if reasonCode != "rule_deny" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(denialMessage)))
+	return hex.EncodeToString(sum[:4])
+}
+
+// denialKeyReason 把规则维度并进计数键的 reason 段（不改变 recordDenial 签名）。
+func denialKeyReason(reasonCode, denialMessage string) string {
+	if dim := denialRuleDim(reasonCode, denialMessage); dim != "" {
+		return reasonCode + ":" + dim
+	}
+	return reasonCode
 }
 
 // intentOf 取可选意图 id（省略 ⇒ 0 = 意图未知）。
@@ -108,6 +131,18 @@ func (d *denialEscalation) resetTool(taskID, toolName, reasonCode string, intent
 	delete(d.count, denialKey{taskID, toolName, reasonCode, intentOf(intentID)})
 }
 
+// resetToolAll 在工具调用成功后清掉该 (task, tool, intent) 的全部拒绝计数
+// （C-ESC-1）：成功说明墙已被绕过或条件已变，旧计数不应继续累计。
+func (d *denialEscalation) resetToolAll(taskID, toolName string, intentID int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k := range d.count {
+		if k.task == taskID && k.tool == toolName && k.intent == intentID {
+			delete(d.count, k)
+		}
+	}
+}
+
 // onToolDenial 是 B6 的观察点：工具调用被拒（拦截规则 / SoD 链）时由引擎回灌
 // 处调用。intentID 可选：被拒调用所属的意图 id（省略或 0 = 意图未知）。
 // 达到阈值 ⇒ 该意图转 blocked + 会话播报；意图未知 ⇒ 只发升级播报，不阻断
@@ -127,10 +162,11 @@ func (s *Server) onToolDenial(taskID, toolName, denialMessage string, intentID .
 			s.openGap(numeric, db.GapAuthorization, trunc(denialMessage, 300))
 		}
 	}
-	if !s.denials.recordDenial(taskID, toolName, reasonCode, iid) {
+	keyReason := denialKeyReason(reasonCode, denialMessage)
+	if !s.denials.recordDenial(taskID, toolName, keyReason, iid) {
 		return
 	}
-	s.denials.resetTool(taskID, toolName, reasonCode, iid)
+	s.denials.resetTool(taskID, toolName, keyReason, iid)
 	numeric, _ := strconv.ParseInt(taskID, 10, 64)
 	if numeric <= 0 || s.m == nil {
 		return

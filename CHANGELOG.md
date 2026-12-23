@@ -1,3 +1,17 @@
+## 0.18.119 — fix(escalation)：B6 计数按规则分桶，工具成功后清零（C-ESC-1）
+
+**现状**：拦截规则的拒绝没有结构化 reason_code，全部落在 `rule_deny` 一个桶里——三条不同规则的误拦就能把意图打成 blocked；且工具成功调用后计数从不清零，历史上的拒绝会一直累计。
+
+**落地**（业务文件 3 个：`server/denial_escalation.go`、`server/engine.go`、`server/server.go`；新增测试 1 个：`server/denial_reset_test.go`）：
+- `denialKeyReason`：只有 `rule_deny` 兜底码追加拒绝消息摘要（前 4 字节 hex），不同规则不再共桶；有结构化 code 时保持原码。
+- `denialEscalation.resetToolAll(task, tool, intent)`：成功调用后清掉该组合的全部桶。
+- `Engine.ToolSuccessWatcher` 在 `tool_result` 非错误时异步回调（吞 panic），`NewServer` 装配到 `resetToolAll`。
+- 不改变既有 `recordDenial/resetTool` 签名（既有测试直接调用三参形态）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestDenial'` → `ok 1.148s`（新用例：不同规则不共桶、同规则稳定、有 code 不追加维度、成功清零后重新计数、任务间隔离；既有 B6 用例全绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.118 — fix(pathguard)：按 argv 角色判定，cd 只取真实命令段（C-PG-1）
 
 **现状**：`cdTargetRe` 纯正则，引号/搜索模式里的 "cd /app" 也会被当基目录；裸 token 不分参数角色，`grep "jwt.key"` 的模式位也被当文件路径。

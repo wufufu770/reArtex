@@ -182,6 +182,10 @@ type Engine struct {
 	// intentID)。intentID = 被拒调用所属的意图 id（0 = 未知）——宿主据此只阻断
 	// 那一条意图，不牵连同任务的其它在跑意图。nil = 不观察。宿主（NewServer）装配。
 	DenialWatcher func(taskID, toolName, denialMessage string, intentID int64)
+	// ToolSuccessWatcher 是 B6 计数的清零观察者（C-ESC-1）：工具调用成功后回调
+	// (taskID, toolName, intentID)，宿主清掉该 (task, tool, intent) 的连续拒绝计数。
+	// nil = 不观察。宿主（NewServer）装配。
+	ToolSuccessWatcher func(taskID, toolName string, intentID int64)
 	// GapOpener 是 F4 空缺驱动唤醒的宿主落点（server/gapwake.go）：F2 矛盾检测
 	// 记 evidence/path 类空缺时回调宿主（宿主做去重入库 + authorization 以外的
 	// 定向唤醒）。nil = 只播报不开空缺（测试形态）。宿主（NewServer）装配。
@@ -2058,6 +2062,22 @@ func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
 				}
 			}()
 			watcher(t.ID, r.Tool, r.Summary, intentID)
+		}()
+	}
+	if r.Kind == "tool_result" && !r.IsError && e.ToolSuccessWatcher != nil {
+		// C-ESC-1：成功即清该 (task, tool, intent) 的连续拒绝计数。
+		watcher := e.ToolSuccessWatcher
+		var intentID int64
+		if r.NodeID != nil {
+			intentID = *r.NodeID
+		}
+		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[escalation] 成功清零 panic（task %s）: %v", t.ID, rec)
+				}
+			}()
+			watcher(t.ID, r.Tool, intentID)
 		}()
 	}
 	if e.ActivityMirror != nil {
