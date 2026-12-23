@@ -291,10 +291,19 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		return err
 	}
 	var finalStatus, verdict string
+	// RETEST-OBS-1（0.18.123）：空 verdict 的固定文案后追加会话里最后一条错误摘要
+	// （此前真实原因被固定文案覆盖，只能翻会话记录）。取不到就只用固定文案。
+	var conversationID int64
+	var lastConvErr string
+	_ = tx.QueryRow(`SELECT COALESCE(conversation_id,0) FROM finding_retests WHERE id=$1`, id).Scan(&conversationID)
+	if conversationID > 0 {
+		_ = tx.QueryRow(`SELECT left(summary,300) FROM conversation_activities
+WHERE conversation_id=$1 AND is_error AND COALESCE(summary,'')<>'' ORDER BY id DESC LIMIT 1`, conversationID).Scan(&lastConvErr)
+	}
 	err = tx.QueryRow(`UPDATE finding_retests SET
 	status=CASE WHEN $2='completed' AND verdict='' THEN 'failed' ELSE $2 END,
-	error=CASE WHEN $2='completed' AND verdict='' THEN '`+FindingRetestNoVerdictReason+`' ELSE $3 END,
-	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict`, id, status, reason).Scan(&finalStatus, &verdict)
+	error=CASE WHEN $2='completed' AND verdict='' THEN '`+FindingRetestNoVerdictReason+`' || CASE WHEN $4 <> '' THEN '｜最后错误: ' || $4 ELSE '' END ELSE $3 END,
+	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict`, id, status, reason, lastConvErr).Scan(&finalStatus, &verdict)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // A replay must not overwrite a later manual triage decision.
 	}
@@ -327,7 +336,10 @@ func RetestFailureClass(r *FindingRetest) (code, detail string) {
 	switch {
 	case r.Status == "completed" && r.Verdict != "":
 		return "retest_completed", ""
-	case r.Status == "failed" && r.Verdict == "" && r.Error == FindingRetestNoVerdictReason:
+	case r.Status == "failed" && r.Verdict == "" &&
+		(r.Error == FindingRetestNoVerdictReason || strings.HasPrefix(r.Error, FindingRetestNoVerdictReason+"｜最后错误: ")):
+		// RETEST-OBS-1：固定文案可带「｜最后错误: …」诊断后缀，分类不变；
+		// 其它近似文案仍归执行失败（既有精确匹配纪律）。
 		return "retest_no_verdict", "复测会话正常结束但未调用 record_finding_retest_result 保存结论"
 	case r.Status == "failed":
 		errText := r.Error

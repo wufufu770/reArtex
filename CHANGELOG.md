@@ -1,3 +1,16 @@
+## 0.18.123 — fix(retest)：空 verdict 保留真实最后错误，不再只留固定文案（RETEST-OBS-1a）
+
+**现状**：复测会话正常结束但未保存结论时，`error` 被固定文案覆盖，真实原因（最后一条错误活动）只能翻会话记录；失败分类又要求与固定文案逐字相等。
+
+**落地**（业务文件 1 个：`db/finding_retests.go`；新增测试 1 个：`db/finding_retests_observability_test.go`）：
+- `FinishFindingRetest`：空 verdict 时在固定文案后追加 `｜最后错误: <会话最后一条 is_error 活动摘要，≤300>`（取不到就只用固定文案；conversation_id 为空时跳过）。
+- `RetestFailureClass`：只接受精确文案或带该特定分隔符的诊断后缀；其它近似文案仍归执行失败（既有精确匹配纪律不变）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestRetestFailureClass|TestFindingRetest'` → `ok 1.030s`（新用例：精确与带后缀都归 no_verdict、其它错误与近似文案仍归执行失败、固定文案前缀受钉）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+- 同卡剩余部分（另卡）：`RunContext` 填 `ConversationID`（Tier-0）。
+
 ## 0.18.122 — fix(validation)：无任务 finding 直接判死转人工，不再白烧 attempts（RETEST-TASKLESS-1）
 
 **现状**：finding 未绑定任务时，复测会话永远拿不到 SoD 任务上下文（必被拒），但队列仍会派发三次、每次消耗一次 attempts 并烧一次 retester 会话。
