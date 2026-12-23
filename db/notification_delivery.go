@@ -3,11 +3,33 @@ package db
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
+
+//go:embed schema_notify_delivery.sql
+var notifyDeliverySchemaSQL string
+
+// notifyDeliverySchemaReady 记录某个连接已经建过投递唯一身份索引。
+var notifyDeliverySchemaReady sync.Map
+
+// EnsureNotifyDeliverySchema 应用通知投递唯一身份 DDL（幂等；首次会对历史
+// 重复行做一次性去重并备份）。启动迁移块应用一次、markRuntimeSchemasReady
+// 打就位标记，运行期懒执行变空操作（受限角色无 DDL 权限）。
+func (d *DB) EnsureNotifyDeliverySchema() error {
+	if _, ok := notifyDeliverySchemaReady.Load(d.DB); ok {
+		return nil
+	}
+	if _, err := d.Exec(notifyDeliverySchemaSQL); err != nil {
+		return fmt.Errorf("应用通知投递唯一身份 schema 失败: %w", err)
+	}
+	notifyDeliverySchemaReady.Store(d.DB, struct{}{})
+	return nil
+}
 
 // 本文件是投递任务的领取与状态流转。
 //

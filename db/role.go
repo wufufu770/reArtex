@@ -310,6 +310,9 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// L-03（0.15.241）：notify_teams + notify_team_routes 团队路由矩阵
 	// （db/notify_teams.go）——启动期已应用，运行期免 DDL。
 	notifyTeamsSchemaReady.Store(pool, struct{}{})
+	// NOTIF-IDEM-1a（0.18.93）：notification_deliveries 唯一身份索引
+	// （db/notification_delivery.go）——启动期已应用，运行期免 DDL。
+	notifyDeliverySchemaReady.Store(pool, struct{}{})
 	// L-04（0.15.242）：replay_flows WebFuzz 重放历史（db/replay_flows.go）——
 	// 启动期已应用，运行期免 DDL。
 	replayFlowsSchemaReady.Store(pool, struct{}{})

@@ -534,6 +534,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureNotifyTeamsSchema(); err != nil {
 			return fmt.Errorf("apply notify teams schema: %w", err)
 		}
+		// NOTIF-IDEM-1a（0.18.93）：notification_deliveries 的 (event_id, channel_id)
+		// 唯一身份 + 历史重复行一次性去重备份。幂等，启动期补一次即可。
+		if err := schemaDB.EnsureNotifyDeliverySchema(); err != nil {
+			return fmt.Errorf("apply notify delivery schema: %w", err)
+		}
 		// L-04（0.15.242）：replay_flows WebFuzz 重放历史。幂等，启动期补一次即可。
 		if err := schemaDB.EnsureReplayFlowsSchema(); err != nil {
 			return fmt.Errorf("apply replay flows schema: %w", err)

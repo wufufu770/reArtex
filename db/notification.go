@@ -397,8 +397,17 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 			vals = append(vals, fmt.Sprintf("($%d,$%d)", len(args)+1, len(args)+2))
 			args = append(args, p.eventID, p.channelID)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id) VALUES `+strings.Join(vals, ","), args...); err != nil {
+		// NOTIF-IDEM-1a（0.18.93）：(event_id, channel_id) 唯一索引已存在，冲突即
+		// 已有同事件同渠道的投递行（历史重复或并发/重放）——静默跳过，不让整轮
+		// fan-out 事务失败、事件卡在未分派。投递数按真实插入行数计。
+		res, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id) VALUES `+strings.Join(vals, ",")+` ON CONFLICT (event_id, channel_id) DO NOTHING`, args...)
+		if err != nil {
 			return 0, 0, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			deliveryCount = int(n)
+		} else {
+			deliveryCount = len(toInsert)
 		}
 	}
 
@@ -412,7 +421,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	if _, err := tx.ExecContext(ctx, `UPDATE notification_events SET fanned_out=true WHERE id IN (`+strings.Join(ids, ",")+`)`, markArgs...); err != nil {
 		return 0, 0, err
 	}
-	return len(events), len(toInsert), tx.Commit()
+	return len(events), deliveryCount, tx.Commit()
 }
 
 // listEnabledNotificationChannelsTx 在事务里取启用中的渠道。数量很少，

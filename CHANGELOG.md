@@ -1,3 +1,18 @@
+## 0.18.93 — fix(notify)：投递的 (event_id, channel_id) 唯一身份与历史去重（NOTIF-IDEM-1a）
+
+**现状**：`notification_deliveries` 没有任何 `(event_id, channel_id)` 唯一约束，历史上重复行会让同一机器人双发；fan-out 的插入也没有冲突处理。`CHANGELOG` 的 L-03 条目早已登记过这个缺口。
+
+**落地**（业务文件 5 个：`db/schema_notify_delivery.sql`（新）、`db/notification_delivery.go`、`db/db.go`、`db/role.go`、`db/notification.go`；新增测试 1 个：`db/notification_idem_test.go`）：
+- `schema_notify_delivery.sql`：唯一索引 `uq_notification_deliveries_event_channel(event_id, channel_id)`（前导列同时补上 `notification_events` 级联删除缺失的外键索引）；建索引前对历史重复行做**一次性**去重（每组保留 sent 优先 → sent_at 最新 → attempts 最大 → id 最小），被删行写入 `notification_deliveries_dedup_backup`（含 `kept_id`），仅在索引不存在时执行，索引在位后重放是纯 no-op。
+- `notification_delivery.go`：`EnsureNotifyDeliverySchema`（embed + sync.Map memo，范式同 notify_teams）。
+- `db.go` / `role.go`：启动迁移接线与运行期就位标记。
+- `notification.go`：fan-out 插入改 `ON CONFLICT (event_id, channel_id) DO NOTHING`，投递数按真实 `RowsAffected` 计；冲突不再让整轮 fan-out 事务失败。
+- 残留窗口（登记，由后续子卡解决）：唯一键不消除「已发出但标记失败 → 重领重发」，需 uncertain 状态 + 接收端按 delivery_id 去重。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestNotificationDeliveryUniqueEventChannel|TestFanOutIdempotentWithUniqueKey|TestNotifyDeliveryDedupeMigrationKeepsSent|TestSchemaReady'` → `ok 30.115s`（唯一冲突 23505、二轮分派零新增、迁移只留 sent 行且备份 kept_id）；回归 `go test ./db -run 'TestNotification|TestNotify|TestFanOut'` → `ok 50.428s`，`./notify` → `ok 1.524s`，`./server -run 'TestNotify|TestDelivery'` → `ok 109.709s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；`schema.sql` 未动（独立幂等文件）；全部 Tier-2；未 `git push`。
+
 ## 0.18.92 — fix(triggers)：任务暂停时 agent_triggers 停泊而不是丢事件（LOOP-TRIG-1）
 
 **现状**：六类 agent_triggers（interval/finding/goal/timeout/taskcreate/toolcall）在发火时先把水位/已发集合推进，再 `StartTriggeredRun`，全程不查任务是否暂停。简单在入口 return 会**永久吞事件**；让水位不推进又会被单标量水位卡成跨任务队头阻塞；内存停泊队列重启即丢。
