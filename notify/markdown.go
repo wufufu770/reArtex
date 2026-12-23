@@ -200,4 +200,8 @@ func writeItem(b *strings.Builder, it Item, prefix string, single bool) {
 	if it.DetailURL != "" {
 		fmt.Fprintf(b, "[查看详情](%s)\n", it.DetailURL)
 	}
+	// NOTIF-IDEM-1c（0.18.107）：投递身份只在有值时展示（测试消息/旧调用不带）。
+	if it.DeliveryID > 0 {
+		fmt.Fprintf(b, "**投递 ID**：%d\n", it.DeliveryID)
+	}
 }

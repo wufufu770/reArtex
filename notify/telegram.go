@@ -145,6 +145,10 @@ func telegramHTML(m Message) (string, int) {
 	if it.DetailURL != "" {
 		b.WriteString(fmt.Sprintf("\n\n<a href=\"%s\">查看详情</a>", telegramEscapeAttr(it.DetailURL)))
 	}
+	// NOTIF-IDEM-1c（0.18.107）：投递身份只在有值时展示。
+	if it.DeliveryID > 0 {
+		b.WriteString(fmt.Sprintf("\n<b>投递 ID</b>：%d", it.DeliveryID))
+	}
 	return TruncateHTML(b.String(), telegramTextLimit), 1
 }
 

@@ -1,3 +1,13 @@
+## 0.18.107 — feat(notify)：IM 渲染面展示 delivery_id（NOTIF-IDEM-1c）
+
+**现状**：0.18.98 只把 delivery_id 带进 Webhook 模板；Markdown/HTML/Telegram/飞书卡片都没有，运维在 IM 里看到告警时无法对上投递行。
+
+**落地**（业务文件 4 个：`notify/markdown.go`、`notify/html.go`、`notify/telegram.go`、`notify/feishu.go`；新增测试 1 个：`notify/delivery_id_display_test.go`）：单条/完整模式末尾条件输出「投递 ID」（`DeliveryID>0` 才输出，批量行不加以控制长度）。零值时输出与旧版逐字一致，既有测试不改仍绿。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./notify` 通过；`go test ./notify` → `ok 1.878s`（新增：四种渲染器有值时包含、零值时不包含）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.106 — feat(observability)：删除闸装配状态可读 + required 声明（GUARD-1 B+C）
 
 **现状**：`ActionGateInstalled()` 没有暴露到任何 HTTP 接口，`server.New`/装配点也没有日志；运维不触发一次删除调用就无法确认闸是否在位。生产装配也没有「必须装闸」的显式声明。

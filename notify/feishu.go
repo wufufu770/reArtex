@@ -193,6 +193,10 @@ func feishuItemLines(it Item) string {
 			out += fmt.Sprintf("\n**摘要**：%s", s)
 		}
 	}
+	// NOTIF-IDEM-1c（0.18.107）：投递身份只在有值时展示。
+	if it.DeliveryID > 0 {
+		out += fmt.Sprintf("\n**投递 ID**：%d", it.DeliveryID)
+	}
 	return out
 }
 

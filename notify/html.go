@@ -118,6 +118,10 @@ func htmlItem(it Item, full bool) string {
 	if it.DetailURL != "" {
 		fmt.Fprintf(&b, `<div style="margin-top:6px;"><a href="%s" style="color:#1677ff;">查看详情</a></div>`, htmlEscapeAttr(it.DetailURL))
 	}
+	// NOTIF-IDEM-1c（0.18.107）：投递身份只在有值时展示。
+	if it.DeliveryID > 0 {
+		fmt.Fprintf(&b, `<div style="color:#8c8c8c;font-size:12px;">投递 ID：%d</div>`, it.DeliveryID)
+	}
 	b.WriteString(`</div>`)
 	return b.String()
 }
