@@ -1,3 +1,13 @@
+## 0.18.126 — fix(validation)：判死只对真实队列行生效，保留句柄登记失败封口路径（RETEST-TASKLESS-1b）
+
+**现状**：0.18.122 在 `spawnValidationRetest` 里对无任务 finding 直接判死，但该函数也被直接调用（无队列行，`it.ID=0`）用于验证「登记会话句柄失败时封口遗留复测」；判死路径提前返回，吞掉了这条封口逻辑（e2e 回归发现：`TestSpawnValidationRetestSealsWhenSetHandleFails` 红）。
+
+**落地**（业务文件 1 个：`server/finding_validation_queue.go`）：判死条件加 `it.ID > 0`——只有真实租约行才判死；无队列行的直接调用保持原语义（建会话→登记失败→封口 failed）。
+
+**验证**（隔离库）：`gofmt` 无输出；`go test ./server -run 'TestSpawnValidationRetestSealsWhenSetHandleFails|TestValidateOneAbandonsTasklessFinding|TestValidation'` → `ok 37.928s`（两条路径同时绿）。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.125 — fix(intercept)：judge 禁用时 ask 超时生效值收敛为 ≥60s 且 deny（APPROVAL-2）
 
 **现状**：判官禁用后，其 ask 超时配置仍可能保留极短秒数 + allow 动作（内网实测 `2s/allow`，最近 200 条审批 169 条在 2.1 秒后被自动放行、human 0 条）。APPROVAL-1 只钳制了写入口 [10,900]，没有处理「禁用状态下的生效语义」与「未确认 allow」。
