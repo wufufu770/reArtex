@@ -96,6 +96,9 @@ func TestTierGuardReadOnlyDirectPass(t *testing.T) {
 // （Tier1 只读照旧 A 级直放）。
 func TestTierGuardDeleteMetadataRoutesToGate(t *testing.T) {
 	g := newEnabledGuard(t)
+	// TESTISO-1（0.18.136）：同包其它测试可能已装闸且不复位，而步骤①假设未装闸
+	//（cleanup 里的复位不够）——开头必须显式复位。
+	agent.ResetActionGateForTest()
 	// 给 Tier1 只读工具名注册删除元数据（识别面覆盖层级面：删除语义优先）。
 	agent.RegisterActionMeta(ap.ToolMeta{Name: "list_assets", Effect: ap.EffectDelete})
 	t.Cleanup(func() {

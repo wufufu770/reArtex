@@ -156,8 +156,12 @@ func TestActionGateTaskOfResolvesRunInfo(t *testing.T) {
 // 下一次删除工具调用能建出 pending 审批单（task_id 非 0、session_id 正确）。
 func TestActionGateProductionAssemblyCreatesPendingApproval(t *testing.T) {
 	f := newAuto55Fixture(t)
-	ctx := agent.WithRunInfo(context.Background(),
-		agent.RunInfo{TaskID: f.taskID, SessionID: "sess-auto55-prod"})
+	// TESTISO-1（0.18.136）：AUTO-59 起建单要求运行面身份三面齐全（AgentKey /
+	// IntentID>0 / WorkingDir）。夹具此前只给 TaskID+SessionID，必被 fail-closed
+	// 拒绝。这里补齐身份（IntentID 用稳定正数：建单侧只校验 >0，意图↔任务绑定
+	// 由 SoD 回放面另行校验）。
+	ctx := agent.WithAgentKey(agent.WithRunInfo(context.Background(),
+		agent.RunInfo{TaskID: f.taskID, SessionID: "sess-auto55-prod", IntentID: 1}), "worker")
 
 	dec := f.deleteTool.CheckPermissions(ctx, json.RawMessage(`{"path":"/tmp/auto55/target"}`),
 		acperm.Context{Mode: acperm.ModeBypass, WorkingDir: t.TempDir()})

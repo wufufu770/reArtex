@@ -1,3 +1,15 @@
+## 0.18.136 — test(isolation)：修两个既有测试缺陷（TESTISO-1 / ACTIONGATE-TESTFIX-1）
+
+**现状**（全量 `./server` 回归时暴露，单独跑均绿）：
+1. `TestTierGuardDeleteMetadataRoutesToGate` 步骤①假设「未装闸」，但同包其它测试装闸后不复位 ⇒ 按文件序运行必红（隔离缺陷）。
+2. `TestActionGateProductionAssemblyCreatesPendingApproval` 的夹具只给 `TaskID+SessionID`，AUTO-59 起建单要求 `AgentKey`/`IntentID>0`/`WorkingDir` 三面齐全 ⇒ 被 fail-closed 拒绝（夹具与身份契约脱节）。
+
+**落地**（本卡性质即为修测试，故修改两个既有测试文件）：`server/tier_guard_test.go` 开头显式 `ResetActionGateForTest()`；`server/actiongate_taskof_test.go` 补齐 `AgentKey` 与正数 `IntentID`（绑定校验仍在 SoD 回放面另测，不削弱身份校验）。
+
+**验证**（隔离库）：`go vet ./server` 通过；`go test ./server -run 'TestActionGateProductionAssembly|TestTierGuard'` → `ok 31.305s`（此前同批必红的两个用例现在全绿）。
+
+**对齐检查**：版本链四件套一致；仅改测试夹具/隔离，未削弱任何生产校验；未 `git push`。
+
 ## 0.18.135 — fix(engine)：任何终态复活都清理收尾门（TIMEOUT-EPOCH-1）
 
 **现状**：复活（admitTask）只在「`timeout` → running」时清 `settling/deadline/stamped/coordStarted`。从 `done`/`failed` 复活时旧收尾门残留：worker 永远跳过新意图；上一轮收尾的守卫写还可能把刚复活的状态覆盖回终态。
