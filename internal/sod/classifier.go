@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/internal/shellcmd"
 	"github.com/Autumn-27/artex/internal/sodpolicy"
 )
 
@@ -130,7 +131,37 @@ func dotSegmentToken(tok string) bool {
 var cmdWriteIndicatorRe = regexp.MustCompile(`(?:^|[;&|]\s*|sudo\s+|nohup\s+)(?:>{1,2}|tee|mv|cp|ln|rm|shred|dd|chmod|chown|truncate)|(?:rm|shred|dd|chmod|chown)`)
 
 func readOnlyCommand(cmd string) bool {
-	return !cmdWriteIndicatorRe.MatchString(cmd)
+	// C-CL-1（0.18.115）：改用共享只读判定器（internal/shellcmd）。已知只读命令
+	// 走白名单；未知命令回退写指示符扫描。
+	ok, _ := shellcmd.NoWriteSurface(cmd)
+	return ok
+}
+
+// filterOutsideBySegmentReadOnly 按命令段过滤出界路径（C-CL-1）：只读段里的
+// 出界路径只是「看一眼」，丢弃；写段或无法归属的 token 保留。
+func filterOutsideBySegmentReadOnly(outside []string, cmd string) []string {
+	p := shellcmd.Parse(cmd)
+	if !p.OK {
+		return outside
+	}
+	kept := make([]string, 0, len(outside))
+	for _, tok := range outside {
+		keep := true
+		for _, seg := range p.Segments {
+			if !strings.Contains(seg.Raw, tok) {
+				continue
+			}
+			if ok, _ := shellcmd.ReadOnly(seg.Raw); !ok {
+				keep = true
+				break
+			}
+			keep = false // 目前只在只读段出现；继续看是否还有写段包含它
+		}
+		if keep {
+			kept = append(kept, tok)
+		}
+	}
+	return kept
 }
 
 func harmlessSystemPath(tok string) bool {
@@ -192,10 +223,14 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 	// --- ④ 路径出界分析（v6.2：读侧命令不判 outside_write——ls/cat/grep
 	// 等对任何路径都只是「看」，越界读交给敏感面种类与锁定基线兜底）。 ---
 	outside := outsidePaths(taskID, text)
-	if len(outside) > 0 && commandBearer(tool) && readOnlyCommand(extractCommandField(text)) && sodpolicy.SensitiveHit([]byte(text)) == "" {
-		// 读侧命令且不触敏感面 ⇒ 出界路径只是「看一眼」，不判写越界
-		// （敏感面读取保留 outside 判定 → sensitive_read 种类 → auditor）。
-		outside = nil
+	if len(outside) > 0 && commandBearer(tool) && sodpolicy.SensitiveHit([]byte(text)) == "" {
+		// C-CL-1（0.18.115）：整条只读 ⇒ 全部丢弃；混合命令按段过滤。
+		cmd := extractCommandField(text)
+		if readOnlyCommand(cmd) {
+			outside = nil
+		} else {
+			outside = filterOutsideBySegmentReadOnly(outside, cmd)
+		}
 	}
 	res.OutsidePaths = outside
 

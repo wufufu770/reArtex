@@ -1,3 +1,16 @@
+## 0.18.115 — fix(classifier)：只读判定改用共享判定器，出界路径按命令段过滤（C-CL-1）
+
+**现状**：`readOnlyCommand` 只是对整串做写指示符正则；复合命令里一段写指示符会让所有段的出界路径都变成 outside_write，而只读段里的出界路径又无法单独豁免。
+
+**落地**（业务文件 2 个：`internal/sod/classifier.go`、`internal/shellcmd/readonly.go`；新增测试 1 个：`internal/sod/classifier_segment_test.go`）：
+- `readOnlyCommand` 改用 `shellcmd.NoWriteSurface`；后者对「已知命令但当前参数不满足只读条件」一律拒绝，只有未知命令才回退写指示符扫描。
+- `Classify`：整条只读 ⇒ 出界路径全部丢弃（原语义）；混合命令 ⇒ 新增 `filterOutsideBySegmentReadOnly` 按段过滤（只读段的 token 丢弃，写段或无法归属的 token 保留）；敏感面读取仍在独立分支保留 outside 判定。
+- 明确不做：不改 `localPathsAllInside`、不扩平台任务区放行、不改 golden 语义。
+
+**验证**（独立复跑，隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod ./internal/shellcmd` 通过；`go test ./internal/shellcmd` → `ok 0.032s`；`go test ./internal/sod` 整包（含全部 golden）→ `ok 33.699s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
+
 ## 0.18.114 — fix(baseline)：锁定基线段级化，只读搜索不再因参数里的危险词命中（C-BL-1）
 
 **现状**：锁定基线对命令串整串正则匹配，`grep -rn "rm -rf" .`、`cat x | grep shutdown` 这类只读搜索会被当破坏动作硬拒（且不区分 mention 与 use）。

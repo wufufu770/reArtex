@@ -118,8 +118,20 @@ func ReadOnly(cmd string) (bool, string) {
 	return true, ""
 }
 
-// NoWriteSurface 报告命令是否没有写面：已知只读头一律放行，未知头只有在
-// 不含写指示符时才放行。
+// knownCommand 报告 argv[0] 是否是本判定器认识的命令（无论当前参数是否只读）。
+func knownCommand(head string) bool {
+	if pureReadOnly[head] {
+		return true
+	}
+	switch head {
+	case "sort", "uniq", "tree", "xxd", "sed", "awk", "find", "git", "tar", "unzip":
+		return true
+	}
+	return false
+}
+
+// NoWriteSurface 报告命令是否没有写面：已知只读头一律放行，已知命令但当前
+// 参数不满足只读条件一律拒绝，未知头回退写指示符扫描。
 func NoWriteSurface(cmd string) (bool, string) {
 	p := Parse(cmd)
 	if !p.OK {
@@ -132,6 +144,9 @@ func NoWriteSurface(cmd string) (bool, string) {
 		}
 		if ok, _ := readonlyArgv(argv); ok {
 			continue
+		}
+		if knownCommand(argv[0]) {
+			return false, "known_command_write_surface"
 		}
 		if seg.HasSubst || seg.HasHeredoc {
 			return false, "command_substitution"
