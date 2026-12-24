@@ -1,3 +1,11 @@
+## 0.18.149 — test(web)：前端静态护栏统一入口（WEB-GUARDS-1，步骤 2/3）
+
+**落地**：`web/package.json` 新增 `npm run test:guards`，串起 `test:mentions`、`test-finding-detail-url.ts`（禁止节点 id 详情 URL 回退）与 `test-exec-honesty.ts`（执行画像与 PREPARING 诚实提示），让回归护栏可一键执行。
+
+**验证**：`npm run test:guards` → 三支护栏全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.148 — feat(ui)：任务列表批量删除确认与结果反馈（BATCH-DELETE-1 前端收口）
 
 **落地**（3 个前端文件）：`web/src/lib/api.ts` 新增 `deleteTasksBatch`；`web/src/app/(main)/function/tasks/page.tsx` 新增删除状态、逐项结果 toast（成功/失败分别汇总，最多 100 个）与 `DeleteTasksConfirmDialog` 二次确认；`web/src/lib/mock/handler.ts` 补 mock 分支保持离线开发口径一致。
