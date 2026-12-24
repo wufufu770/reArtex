@@ -1,3 +1,13 @@
+## 0.18.169 — fix(amber)：200 非法响应不再报成写入成功（AMBER-WRITE-HONEST-1，步骤 3 四轮 #3）
+
+**现状**：`amberWrite` 吞掉 `json.NewDecoder(...).Decode` 的错误；Amber `/mcp` 返回 HTTP 200 HTML/截断/空体时 `out.Err==nil`，函数返回 `"", nil`，不落 `write_failed` 审计，上游仍打印「经验已写入隔离区」。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`server/amber_client.go` 有界读正文（≤2MiB），先判状态码再 JSON 解码，读错/解码错/缺 `item_id` 均调用 `amberAuditWriteFailure` 并返回 error。新增 `server/amber_write_honest_test.go`（HTML、缺 item_id、正常响应三路径）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAmberWriteRejectsMalformedSuccessBody|TestAmberMalformedURLNeverPanics'` → `ok 23.639s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.168 — fix(metrics)：UsageLanesByWindow 读价失败不再产出伪 0 成本（USAGE-LANES-PRICE-ERR-1，步骤 3 四轮 #2）
 
 **现状**：`db/metrics.go` 的 `UsageLanesByWindow` 与 `server/personal_api.go` 吞掉 `ProfilePrices()` 错误置 `prices=nil`，产出全 0 成本与伪 `prices_missing`，使 `token_advisor` 成本占比规则永不触发。属 RUN-METRICS-ERR-1 同文件漏掉的调用点。

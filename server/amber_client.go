@@ -18,7 +18,9 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -108,6 +110,18 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	// AMBER-WRITE-HONEST-1：有界读正文，状态码与 JSON 解码/空 item_id 都按写失败
+	// 处理并落 write_failed 审计，绝不把 200 HTML/空体误报成「已写入隔离区」。
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		s.amberAuditWriteFailure(scope, session, err)
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		err := fmt.Errorf("amber write HTTP %d", resp.StatusCode)
+		s.amberAuditWriteFailure(scope, session, err)
+		return "", err
+	}
 	// 结果形态：{"jsonrpc":"2.0","id":1,"result":{"item_id":"..."}} 或
 	// {"jsonrpc":"2.0","id":1,"error":{"code":..,"message":".."}}。
 	var out struct {
@@ -119,14 +133,17 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		s.amberAuditWriteFailure(scope, session, err)
+		return "", fmt.Errorf("amber write 响应非法 JSON: %w", err)
+	}
 	if out.Err != nil {
 		err := fmt.Errorf("amber write mcp 错误: %s", out.Err.Message)
 		s.amberAuditWriteFailure(scope, session, err)
 		return "", err
 	}
-	if resp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("amber write HTTP %d", resp.StatusCode)
+	if out.Result.ItemID == "" {
+		err := errors.New("amber write 响应缺 item_id")
 		s.amberAuditWriteFailure(scope, session, err)
 		return "", err
 	}
