@@ -165,11 +165,16 @@ func (s *Server) amberActiveCount(scope string) int {
 // 0.15.41 修复：原先单次 Body.Read 读 1MB——Read 可能短读（内核/分块边界），
 // 大响应会被静默截断；改 io.ReadAll + 2MB 上限。
 func (s *Server) amberGet(path string) ([]byte, int, error) {
-	req, _ := http.NewRequest(http.MethodGet, s.amberBaseURL()+path, nil)
+	// AMBER-URL-GUARD-1：畸形 base_url 不能变成 nil req panic。
+	req, err := http.NewRequest(http.MethodGet, s.amberBaseURL()+path, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("Amber 地址无效: %w", err)
+	}
 	if tok := s.amberOwnerToken(); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err

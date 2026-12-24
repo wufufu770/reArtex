@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -163,8 +164,16 @@ func (s *Server) postExternal(url, secret string, body []byte, label string, pen
 // 空串=显式关闭该目标）。供 server.go 的 settings 处理器与广播面共用同一校验。
 func putExternalChannelURL(pg *db.DB, key, raw string) error {
 	u := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(raw), "/"))
-	if u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-		return fmt.Errorf("%s 需以 http:// 或 https:// 开头（或留空关闭）", key)
+	if u != "" {
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("%s 需以 http:// 或 https:// 开头（或留空关闭）", key)
+		}
+		// AMBER-URL-GUARD-1：前缀合法不代表 URL 可解析（如 "http://[::1"），
+		// 写入前用 url.ParseRequestURI + Host 拦住，避免下游 NewRequest 失败崩溃。
+		parsed, err := url.ParseRequestURI(u)
+		if err != nil || parsed.Host == "" {
+			return fmt.Errorf("%s 不是合法的 http(s) URL（含主机）", key)
+		}
 	}
 	return pg.SetSetting(key, u)
 }

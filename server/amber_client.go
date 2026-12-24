@@ -87,12 +87,21 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 		},
 	}
 	buf, _ := json.Marshal(rpc)
-	req, _ := http.NewRequest(http.MethodPost, s.amberBaseURL()+"/mcp", bytes.NewReader(buf))
+	// AMBER-URL-GUARD-1：畸形 base_url（如 "http://[::1"）会让 NewRequest 返回
+	// nil req，随后 req.Header.Set 直接 panic（scheduler 的无 recover goroutine
+	// 会连带终止进程）。这里 fail-closed 返回错误并走写失败审计。
+	req, err := http.NewRequest(http.MethodPost, s.amberBaseURL()+"/mcp", bytes.NewReader(buf))
+	if err != nil {
+		werr := fmt.Errorf("Amber 地址无效: %w", err)
+		s.amberAuditWriteFailure(scope, session, werr)
+		return "", werr
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if tok := s.amberToken(); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		s.amberAuditWriteFailure(scope, session, err)
@@ -125,9 +134,9 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 }
 
 // amberAuditWriteFailure 写失败的可观测面（I-05 折中语义②之一）：审计链事件
-//（哈希链，payload 只含 scope/session/错误摘要——不含记忆正文）。best-effort：
+// （哈希链，payload 只含 scope/session/错误摘要——不含记忆正文）。best-effort：
 // 审计失败只记日志，不改变调用方拿到的 error。开关关的路径不经过这里
-//（零行为变化纪律）。
+// （零行为变化纪律）。
 func (s *Server) amberAuditWriteFailure(scope, session string, writeErr error) {
 	if s.m == nil || s.m.pg == nil {
 		return

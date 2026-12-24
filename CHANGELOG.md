@@ -1,3 +1,16 @@
+## 0.18.159 — fix(amber)：畸形 URL 不再导致 nil req panic（AMBER-URL-GUARD-1，步骤 3 二轮 #2）
+
+**现状**：`putExternalChannelURL` 只校验 `http(s)://` 前缀；`amber_base_url="http://[::1"` 可写入，之后 `amberWrite`/`amberGet` 丢弃 `http.NewRequest` 的 err 得到 `req=nil` 并立刻 `req.Header.Set` panic；scheduler 中 `go AmberCuratorObserve()` 无 recover，会终止整个进程。
+
+**落地**（业务文件 3 个 + 新增测试 1 个）：
+- `server/amber_client.go` / `server/amber_curator.go`：检查 `NewRequest` 错误，fail-closed 返回「Amber 地址无效」（`amberWrite` 同步走 `amberAuditWriteFailure`）；两个一次性 client 加 `defer client.CloseIdleConnections()`。
+- `server/external_channels.go`：`putExternalChannelURL` 追加 `url.ParseRequestURI` + Host 校验，在设置写入面拒绝畸形 URL。
+- 新测试 `server/amber_url_guard_test.go`：设置面拒绝畸形 URL；绕过设置面直改库后 `amberWrite`/`amberGet` 均返回错误无 panic。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAmberMalformedURLNeverPanics|^TestUserJourneyE2ESmoke$'` → `ok 30.255s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.158 — perf(db)：审计链补 action/tool_name 复合索引（AUDIT-INDEX-1，步骤 3 审计 #8）
 
 **现状**：`audit_events` 只有 `UNIQUE(seq)` 索引，而度量/诊断大量按 `action`、`tool_name` 计数与筛选，数据量大后全部退化为全表顺序扫描。
