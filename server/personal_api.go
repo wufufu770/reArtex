@@ -19,6 +19,7 @@ package server
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -211,8 +212,11 @@ func (s *Server) personalListProjects(w http.ResponseWriter, r *http.Request) {
 	rows := make([]projectRow, 0, len(projects))
 	for _, p := range projects {
 		row := projectRow{PersonalProject: p, Stats: personalProjectAgg(pg, p.ID, p.UpdatedAt)}
-		_ = pg.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE status='met') FROM objectives WHERE project_id=$1`, p.ID).
-			Scan(&row.ObjectivesTotal, &row.ObjectivesMet)
+		if err := pg.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE status='met') FROM objectives WHERE project_id=$1`, p.ID).
+			Scan(&row.ObjectivesTotal, &row.ObjectivesMet); err != nil {
+			writeErr(w, 500, "统计项目目标失败: "+err.Error())
+			return
+		}
 		rows = append(rows, row)
 	}
 	writeJSON(w, 200, map[string]any{"projects": rows})
@@ -1322,23 +1326,34 @@ type personalTaskSummaryRow struct {
 }
 
 // personalSummaryRow 按 taskID 聚一行确定性摘要（goals/findings/复测同源同谓词）。
-func personalSummaryRow(pg *db.DB, taskID int64) (personalTaskSummaryRow, bool) {
+// PERSONAL-SUMMARY-ERR-1：三条计数 SQL 的失败必须上抛，不能把「库坏了」伪装成
+// 0 目标 / 0 发现 / 0 复测；仅任务行不存在返回 (row, false, nil)。
+func personalSummaryRow(pg *db.DB, taskID int64) (personalTaskSummaryRow, bool, error) {
 	row := personalTaskSummaryRow{TaskID: taskID}
 	err := pg.QueryRow(`SELECT COALESCE(name,''), status FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
 		taskID).Scan(&row.TaskName, &row.TaskStatus)
-	if err != nil {
-		return row, false
+	if errors.Is(err, sql.ErrNoRows) {
+		return row, false, nil
 	}
-	_ = pg.QueryRow(`
+	if err != nil {
+		return row, false, err
+	}
+	if err := pg.QueryRow(`
 SELECT COUNT(*) FILTER (WHERE n.kind='goal'),
        COUNT(*) FILTER (WHERE n.kind='goal' AND n.state='met')
 FROM tasks t JOIN exploration_nodes n ON n.exploration_id=t.exploration_id
-WHERE t.id=$1`, taskID).Scan(&row.GoalsTotal, &row.GoalsMet)
-	_ = pg.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE status='confirmed')
-	FROM findings WHERE task_id=$1`, taskID).Scan(&row.Findings, &row.Confirmed)
-	_ = pg.QueryRow(`SELECT COUNT(*) FROM finding_retests fr JOIN findings f ON f.id=fr.finding_id
-	WHERE f.task_id=$1 AND fr.reproduced IS TRUE`, taskID).Scan(&row.RetestsPass)
-	return row, true
+WHERE t.id=$1`, taskID).Scan(&row.GoalsTotal, &row.GoalsMet); err != nil {
+		return row, true, fmt.Errorf("统计任务目标失败: %w", err)
+	}
+	if err := pg.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE status='confirmed')
+	FROM findings WHERE task_id=$1`, taskID).Scan(&row.Findings, &row.Confirmed); err != nil {
+		return row, true, fmt.Errorf("统计任务发现失败: %w", err)
+	}
+	if err := pg.QueryRow(`SELECT COUNT(*) FROM finding_retests fr JOIN findings f ON f.id=fr.finding_id
+	WHERE f.task_id=$1 AND fr.reproduced IS TRUE`, taskID).Scan(&row.RetestsPass); err != nil {
+		return row, true, fmt.Errorf("统计任务复测失败: %w", err)
+	}
+	return row, true, nil
 }
 
 // personalListSummaries 处理 GET /api/personal/summaries?project_id=（按项目委派链
@@ -1356,7 +1371,12 @@ func (s *Server) personalListSummaries(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[*g.TaskID] = true
-		if row, ok := personalSummaryRow(pg, *g.TaskID); ok {
+		row, ok, err := personalSummaryRow(pg, *g.TaskID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if ok {
 			st := g.State
 			row.DelegState = &st
 			rows = append(rows, row)
@@ -1376,7 +1396,11 @@ func (s *Server) personalGetSummary(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "task id 非法")
 		return
 	}
-	row, ok := personalSummaryRow(pg, taskID)
+	row, ok, err := personalSummaryRow(pg, taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	if !ok {
 		writeErr(w, 404, "任务不存在或已删除")
 		return

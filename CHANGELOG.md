@@ -1,3 +1,13 @@
+## 0.18.173 — fix(personal)：任务摘要计数 SQL 错误不再伪装成 0（PERSONAL-SUMMARY-ERR-1，步骤 3 五轮 #2）
+
+**现状**：`personalSummaryRow` 三条 `_ = QueryRow(...).Scan(...)` 吞错，以及 `personalListProjects` 的 objectives 计数吞错；DB 抖动时 `/api/personal/summaries` 仍 200 返回 0 目标/0 发现/0 复测，前端误显示「空任务」。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`personalSummaryRow` 改返回 `(row, exists, err)`，仅 `sql.ErrNoRows` 表示任务不存在；三条计数失败即带落点上抛，调用方区分 404 与 500；objectives 计数失败返回 500。新测试 `server/personal_summary_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestPersonalSummaryFailsLoudlyOnDBError|TestPersonal'` → `ok 51.773s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.172 — fix(metrics)：读价失败伪 0 成本的其余三处同源点（PRICE-ERR-SIBLINGS-1，步骤 3 五轮 #1）
 
 **现状**：USAGE-LANES-PRICE-ERR-1 / RUN-METRICS-ERR-1 只修了两处，`ProfilePrices()` 错误仍在 `db/token_budget.go:attributionRows`（成本预算告警永不触发）、`db/token_intel.go:tokenIntelCosts`（UsageByModelTop 全 0 成本且 prices_missing 为空）、`server/llm_channels.go:ValidateLLMChannels`（全通道误报 0 成本）被吞成 `prices=nil`。
