@@ -24,6 +24,9 @@ type Scheduler struct {
 	s    *Server
 	pg   *db.DB
 	tick time.Duration
+	// lifecycleCtx 由 Run(ctx) 设置（SCHED-CTX-1），供 step 内在途扫描取消使用；
+	// nil 时回退 context.Background()，保持测试直接调 step() 的既有形态不变。
+	lifecycle context.Context
 
 	// now 是可注入时钟（0.14.0 批次一 A1）：生产用 time.Now；测试用 fake
 	// 控制水位/熔断的推进节奏，不再靠真实等待。
@@ -70,6 +73,7 @@ func (sc *Scheduler) Run(ctx context.Context) {
 	if sc.pg == nil {
 		return
 	}
+	sc.lifecycle = ctx
 	sc.init()
 	t := time.NewTicker(sc.tick)
 	defer t.Stop()
@@ -82,6 +86,14 @@ func (sc *Scheduler) Run(ctx context.Context) {
 			sc.step()
 		}
 	}
+}
+
+// ctxOrBackground 返回 Run(ctx) 注入的生命周期 ctx；测试直调 step() 时回退 Background。
+func (sc *Scheduler) ctxOrBackground() context.Context {
+	if sc.lifecycle != nil {
+		return sc.lifecycle
+	}
+	return context.Background()
 }
 
 // init seeds the watermarks on first run so pre-existing findings/goals don't all
@@ -159,7 +171,7 @@ func (sc *Scheduler) step() {
 	sc.sweepTokenBudgets()                                     // G-06（0.15.191）：token 预算超线告警（1h 节流，度量层只告警不拦截）
 	sc.sweepTokenAdvisor()                                     // G-08（0.15.193）：优化顾问每周评估（7d 水位，确定性规则零 LLM）
 	sc.runHealthProbes()                                       // D-09-W2（0.15.140）：四类健康探针（60s 节流，见 healthcheck.go）
-	sc.s.exceptionCenter().SweepTimeouts(context.Background()) // D-12-W2（0.15.151）：异常超时默认处置 + 近似预算触发（60s 内部水位，见 exception_center.go）
+	sc.s.exceptionCenter().SweepTimeouts(sc.ctxOrBackground()) // D-12-W2（0.15.151）：异常超时默认处置 + 近似预算触发（60s 内部水位，见 exception_center.go）
 	sc.sweepRSITriggers()                                      // D-15-W1（0.15.164）：RSI 失败聚类触发器（30min 水位，只产提案不自动改文件，见 rsi_trigger.go）
 	sc.sweepRSIWatchdogs()                                     // D-15-W3（0.15.167）：RSI 看门狗——3 次运行观察 + 守卫违规 0 容忍自动 revert Tier-1（10min 水位，见 rsi_watchdog.go）
 	sc.maybeCVEMatch()
@@ -499,7 +511,7 @@ func (sc *Scheduler) maybeCVEMatch() {
 				_ = sc.pg.SetSchedState(schedKeyCVEMatchWindow, time.Now().UTC().Format(time.RFC3339))
 				return
 			}
-			stats, err := sc.s.RunCVEMatchBatch(context.Background(), w)
+			stats, err := sc.s.RunCVEMatchBatch(sc.ctxOrBackground(), w)
 			if err != nil {
 				// 失败不推进 window：下轮重试同一时间窗（绝不丢窗）。
 				log.Printf("[cve-batch] 批次失败（window 保持 %s）: %v", window, err)

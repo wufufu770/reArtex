@@ -1,3 +1,13 @@
+## 0.18.196 — perf(scheduler)：在途扫描传递 Run(ctx) 生命周期（SCHED-CTX-1，调研2 A3）
+
+**现状**：`Scheduler.Run(ctx)` 未向 `step` 传递 ctx，`SweepTimeouts` 与 `RunCVEMatchBatch` 写死 `context.Background()`，关闭时在途扫描无法取消。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`Scheduler` 增 `lifecycle` 字段由 `Run(ctx)` 设置，两处在途扫描改用 `sc.ctxOrBackground()`；保持 `step()` 无参签名以兼容既有直调测试。新增 `server/scheduler_ctx_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestSchedulerLifecycleContextPropagation|TestAmberCuratorDueWatermark'` → `ok 0.298s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.195 — perf(db)：节点/业务锚点逐条插入改批量 unnest（ANCHOR-BATCH-1，调研1 #7）
 
 **现状**：`db/exploration.go:insertNodeTx` 与 `db/business_graph.go:UpsertBizNodeInScope` 对每个 anchor 单独 `Exec INSERT ... ON CONFLICT DO NOTHING`，K 个锚点 K 次往返。
