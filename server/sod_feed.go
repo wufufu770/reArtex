@@ -102,25 +102,29 @@ func (s *Server) sodFeed(w http.ResponseWriter, r *http.Request) {
 		"auto_pass_1h": 0, "auditor_deny_1h": 0, "human_1h": 0, "hard_deny_1h": 0, "blocked_intents": 0,
 		"override_1h": 0,
 	}
-	var n int
-	if pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE verdict='approve' AND created_at>now()-interval '1 hour'`).Scan(&n) == nil {
-		stats["auto_pass_1h"] = n
+	// SOD-FEED-ERR-1：6 条安全指标任一读失败必须 500，不能返回伪 0
+	// （大屏会把 auditor_deny/hard_deny/override 归零显示成「没有意图被挡」）。
+	sodStat := func(key, q string) bool {
+		var n int
+		if err := pg.QueryRow(q).Scan(&n); err != nil {
+			writeErr(w, 500, "统计 SoD 指标失败（"+key+"）: "+err.Error())
+			return false
+		}
+		stats[key] = n
+		return true
 	}
-	if pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE verdict='deny' AND reason_code='auditor_deny' AND created_at>now()-interval '1 hour'`).Scan(&n) == nil {
-		stats["auditor_deny_1h"] = n
-	}
-	if pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE checks->>'elevated_ask' IS NOT NULL AND created_at>now()-interval '1 hour'`).Scan(&n) == nil {
-		stats["human_1h"] = n
-	}
-	// E1-2：近 1h 人工改判放行数（此前改判在大屏上不可见）。
-	if pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE verdict='approve' AND checks->>'manual_override' IS NOT NULL AND created_at>now()-interval '1 hour'`).Scan(&n) == nil {
-		stats["override_1h"] = n
-	}
-	if pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE verdict='deny' AND reason_code IN ('destructive_action','platform_baseline','category_deny') AND created_at>now()-interval '1 hour'`).Scan(&n) == nil {
-		stats["hard_deny_1h"] = n
-	}
-	if pg.QueryRow(`SELECT count(*) FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE n.kind='intent' AND n.state='blocked' AND t.deleted_at IS NULL`).Scan(&n) == nil {
-		stats["blocked_intents"] = n
+	for _, item := range []struct{ key, q string }{
+		{"auto_pass_1h", `SELECT count(*) FROM sod_decisions WHERE verdict='approve' AND created_at>now()-interval '1 hour'`},
+		{"auditor_deny_1h", `SELECT count(*) FROM sod_decisions WHERE verdict='deny' AND reason_code='auditor_deny' AND created_at>now()-interval '1 hour'`},
+		{"human_1h", `SELECT count(*) FROM sod_decisions WHERE checks->>'elevated_ask' IS NOT NULL AND created_at>now()-interval '1 hour'`},
+		// E1-2：近 1h 人工改判放行数（此前改判在大屏上不可见）。
+		{"override_1h", `SELECT count(*) FROM sod_decisions WHERE verdict='approve' AND checks->>'manual_override' IS NOT NULL AND created_at>now()-interval '1 hour'`},
+		{"hard_deny_1h", `SELECT count(*) FROM sod_decisions WHERE verdict='deny' AND reason_code IN ('destructive_action','platform_baseline','category_deny') AND created_at>now()-interval '1 hour'`},
+		{"blocked_intents", `SELECT count(*) FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE n.kind='intent' AND n.state='blocked' AND t.deleted_at IS NULL`},
+	} {
+		if !sodStat(item.key, item.q) {
+			return
+		}
 	}
 	writeJSON(w, 200, map[string]any{"recent": rows, "pending": pend, "stats": stats, "mode": s.mergedGateMode()})
 }

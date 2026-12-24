@@ -1,3 +1,13 @@
+## 0.18.177 — fix(sod_feed)：大屏安全计数读失败不再伪装成 0（SOD-FEED-ERR-1，A-16 Tier-0 例外，步骤 3 七轮 #1）
+
+**现状**：`GET /api/sod/feed` 的 `recent`/`pending` 查询失败已 500，但紧接着 6 条 `count(*)` 写成 `if ...Scan(&n) == nil`，失败即返回 200 + 全 0（`auditor_deny_1h`/`hard_deny_1h`/`override_1h` 归零，大屏显示「没有意图被挡」）。
+
+**落地**（业务文件 1 个 + 新增测试 1 个，A-16 留痕）：`server/sod_feed.go` 统一 `sodStat` 入口，6 条指标任一失败即 500。新增 `server/sod_feed_err_test.go`；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestSodFeedStatsNeverSwallowErrors|^TestUserJourneyE2ESmoke$'` → `ok 27.779s`。
+
+**对齐检查**：版本链四件套一致；未改任何判定语义；未 `git push`。
+
 ## 0.18.176 — fix(personal)：剩余吞错与唯一性检查 fail-open 收口（PERSONAL-RESIDUAL-ERR-1，步骤 3 六轮 #1）
 
 **现状**：同文件仍有 `personalProjectAgg`（项目 0 活动）、`listAllDelegationsFiltered`（空委派列表，且让「一任务一存活委派」唯一性检查 fail-open 建重复委派）、`personalGetDelegation` 四路查询（findings/retests/events/task brief 全空）吞错返回 200。
