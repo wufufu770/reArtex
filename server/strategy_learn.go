@@ -183,6 +183,8 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created := []int64{}
+	var firstErr error
+	failed := 0
 	for _, it := range items {
 		if strings.TrimSpace(it.Name) == "" || strings.TrimSpace(it.Summary) == "" {
 			continue
@@ -195,14 +197,33 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 			Reason:    "策略摄入学习（E2-2）：" + trunc(source, 120),
 			CreatedBy: "ingest",
 		})
-		if err == nil {
-			created = append(created, pid)
+		if err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
+		created = append(created, pid)
+	}
+	// STRATEGY-LEARN-ERR-1：候选策略落库失败必须如实回显（不返回无保留 ok:true），
+	// 审计同时记录成功/失败数，避免账本与事实不一致。
+	errMsg := ""
+	if firstErr != nil {
+		errMsg = firstErr.Error()
 	}
 	_, _ = s.m.pg.AppendAuditEvent(db.AuditEvent{
 		Actor: "operator", ToolName: "strategies", Action: "strategy.ingest",
-		Reason: "摄入学习产出候选策略", Payload: mustJSONValue(map[string]any{"source": source, "count": len(created)}),
+		Reason: "摄入学习产出候选策略",
+		Payload: mustJSONValue(map[string]any{
+			"source": source, "count": len(created), "failed": failed,
+			"error": errMsg,
+		}),
 	})
+	if firstErr != nil {
+		writeErr(w, 500, fmt.Sprintf("策略摄入写入部分失败（成功 %d / 失败 %d）：%v", len(created), failed, firstErr))
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "proposals": len(created), "ids": created})
 }
 

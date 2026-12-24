@@ -1,3 +1,13 @@
+## 0.18.187 — fix(strategy)：策略摄入写入失败不再谎报成功（STRATEGY-LEARN-ERR-1，步骤 3 十轮 #2）
+
+**现状**：`server/strategy_learn.go` 吞掉 `CreateStrategyProposal` 的错误，仍写审计并 `200 {"ok":true,"proposals":0}`，操作者误判摄入成功且审计账本与事实不符。
+
+**落地**（业务文件 1 个 + 新增护栏 1 个）：记录首个写入错误与失败数，审计 payload 附 `failed`/`error`，任一失败返回 500 带「成功 N / 失败 M」。新增 `server/strategy_learn_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestStrategyIngestWriteErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 26.791s`（与第十轮同批）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.186 — fix(biz)：差异清单 total / suggest_close 读失败不再锁死翻页（BIZ-DIFF-TOTAL-ERR-1，步骤 3 十轮 #1）
 
 **现状**：`server/biz_api.go` 吞掉 `CountBizDiffs` 与 `BizDiffSuggestCloseByTask` 错误，返回 200 + `total:0` / 全 false `suggest_close`，前端 `lastPage=1` 禁用翻页（与 AUDIT-TOTAL-ERR-1 同款）；`db/business_graph.go:BizDiffSuggestCloseByTask` 还吞掉 `rows.Scan` 错误。
