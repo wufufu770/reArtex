@@ -1,3 +1,13 @@
+## 0.18.183 — fix(arbitration)：冲突重开压制意图释放失败不再谎报成功（CONFLICT-REOPEN-ERR-1，步骤 3 九轮 #2）
+
+**现状**：`POST /api/intents/conflicts/{id}/reopen` 在 `ReopenConflict` 成功后吞掉 `a_node_id/b_node_id` 查询与两次 `ReleaseIntentForArbitration` 错误，写审计并返回 `200 {"ok":true}`；前端提示「被压制的意图已恢复待命」，实际败方仍停在 `blocked`。
+
+**落地**（业务文件 1 个 + 新增护栏 1 个）：`server/intent_arbitration_api.go` 逐条检查 Query/Scan 与两次释放错误，先写重开审计再返回 500 带落点；新增 `server/conflict_reopen_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestConflictReopenReleaseErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 28.428s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.182 — fix(tasks)：未达成目标读失败不再渲染成「全部达成」（UNMET-GOALS-ERR-1，步骤 3 九轮 #1）
 
 **现状**：`unmetGoalsForTask` 在 `UnmetGoalsByTask` 报错时返回空切片，任务详情两条路径塞入 `unmet_goals: []`，前端显示「无未达成目标（收尾不会记为完成）」，与 `manager.go:1757` 的 fail-closed 终态闸与 `report_gen.go` 的诚实文案矛盾。

@@ -9,6 +9,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 )
@@ -65,14 +66,26 @@ func (s *Server) intentConflictReopen(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// 反向联动（0.14.2）：被本仲裁压制的意图回 open（只解 arbiter_deferred）。
+	// CONFLICT-REOPEN-ERR-1：重开后的压制意图释放失败必须 500 带落点，
+	// 不能返回无保留 ok:true 让前端谎报「被压制的意图已恢复待命」。
 	var aNode, bNode int64
-	if err := pg.QueryRow(`SELECT a_node_id, b_node_id FROM intent_conflicts WHERE id=$1`, id).Scan(&aNode, &bNode); err == nil {
-		_ = pg.ReleaseIntentForArbitration(aNode)
-		_ = pg.ReleaseIntentForArbitration(bNode)
+	releaseErr := pg.QueryRow(`SELECT a_node_id, b_node_id FROM intent_conflicts WHERE id=$1`, id).Scan(&aNode, &bNode)
+	if releaseErr == nil {
+		if e := pg.ReleaseIntentForArbitration(aNode); e != nil {
+			releaseErr = fmt.Errorf("释放 A 侧意图 %d 失败: %w", aNode, e)
+		}
+	}
+	if releaseErr == nil {
+		if e := pg.ReleaseIntentForArbitration(bNode); e != nil {
+			releaseErr = fmt.Errorf("释放 B 侧意图 %d 失败: %w", bNode, e)
+		}
 	}
 	s.appendArbitrationAudit("intent-arbitration", "conflict-reopen",
 		"conflict="+strconv.FormatInt(id, 10)+" 人工重开",
 		map[string]any{"conflict_id": id, "reason": req.Reason, "resolved_by": "host"})
+	if releaseErr != nil {
+		writeErr(w, 500, "冲突已重开但压制意图释放失败（前端不得报恢复待命）: "+releaseErr.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
