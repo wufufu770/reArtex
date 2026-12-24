@@ -67,31 +67,51 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 		assetIDs []byte
 	}
 	fRows := []fRow{}
+	// REPORT-GEN-ERR-1：报告正文的 5 路事实数据任一读失败即中止（500，不落半残报告），
+	// 绝不把「库坏了」写成「发现 0 条 / 差异 0 条 / 缺口 0 条」并谎报 ok:true。
 	fr, err := pg.Query(`SELECT id, vulnclass, severity, status, COALESCE(NULLIF(summary,''), NULLIF(name,'')), asset_ids
 FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
-	if err == nil {
-		for fr.Next() {
-			var f fRow
-			if fr.Scan(&f.id, &f.class, &f.sev, &f.status, &f.summary, &f.assetIDs) == nil {
-				fRows = append(fRows, f)
-			}
-		}
-		fr.Close()
+	if err != nil {
+		writeErr(w, 500, "读取报告发现清单失败: "+err.Error())
+		return
 	}
+	for fr.Next() {
+		var f fRow
+		if err := fr.Scan(&f.id, &f.class, &f.sev, &f.status, &f.summary, &f.assetIDs); err != nil {
+			fr.Close()
+			writeErr(w, 500, "扫描报告发现清单失败: "+err.Error())
+			return
+		}
+		fRows = append(fRows, f)
+	}
+	if err := fr.Err(); err != nil {
+		fr.Close()
+		writeErr(w, 500, "遍历报告发现清单失败: "+err.Error())
+		return
+	}
+	fr.Close()
 	sevCount := map[string]int{}
 	for _, f := range fRows {
 		sevCount[f.sev]++
 	}
 
 	// ---- biz 差异 ----
-	diffs, _ := pg.ListBizDiffsP(db.ListBizDiffsOpts{TaskID: req.TaskID, Limit: 500})
+	diffs, err := pg.ListBizDiffsP(db.ListBizDiffsOpts{TaskID: req.TaskID, Limit: 500})
+	if err != nil {
+		writeErr(w, 500, "读取报告业务差异失败: "+err.Error())
+		return
+	}
 	diffByStatus := map[string]int{}
 	for _, d := range diffs {
 		diffByStatus[d.Status]++
 	}
 
 	// ---- 覆盖缺口 ----
-	gaps, _ := pg.ListCoverageGaps(req.TaskID, "", 0)
+	gaps, err := pg.ListCoverageGaps(req.TaskID, "", 0)
+	if err != nil {
+		writeErr(w, 500, "读取报告覆盖缺口失败: "+err.Error())
+		return
+	}
 	gapOpen := 0
 	for _, g := range gaps {
 		if g.State == "open" {
@@ -102,30 +122,50 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 	// ---- 偏锋概况（stop_reason 分布）----
 	edgeRuns := map[string]int{}
 	er, err := pg.Query(`SELECT COALESCE(NULLIF(stop_reason,''),'运行中'), count(*) FROM edge_runs WHERE task_id=$1 GROUP BY 1`, req.TaskID)
-	if err == nil {
-		for er.Next() {
-			var k string
-			var v int
-			if er.Scan(&k, &v) == nil {
-				edgeRuns[k] = v
-			}
-		}
-		er.Close()
+	if err != nil {
+		writeErr(w, 500, "读取报告偏锋概况失败: "+err.Error())
+		return
 	}
+	for er.Next() {
+		var k string
+		var v int
+		if err := er.Scan(&k, &v); err != nil {
+			er.Close()
+			writeErr(w, 500, "扫描报告偏锋概况失败: "+err.Error())
+			return
+		}
+		edgeRuns[k] = v
+	}
+	if err := er.Err(); err != nil {
+		er.Close()
+		writeErr(w, 500, "遍历报告偏锋概况失败: "+err.Error())
+		return
+	}
+	er.Close()
 
 	// ---- 审计摘要（本任务相关动作尾部 10 条）----
 	auditLines := []string{}
 	ar, err := pg.Query(`SELECT action, reason, created_at FROM audit_events WHERE payload::text LIKE '%"task_id":' || $1::text || ',%' OR reason LIKE 'task=' || $1::text || ' %' ORDER BY seq DESC LIMIT 10`, req.TaskID)
-	if err == nil {
-		for ar.Next() {
-			var action, reason string
-			var ts time.Time
-			if ar.Scan(&action, &reason, &ts) == nil {
-				auditLines = append(auditLines, fmt.Sprintf("- `%s` %s（%s）", action, reason, ts.Format("01-02 15:04")))
-			}
-		}
-		ar.Close()
+	if err != nil {
+		writeErr(w, 500, "读取报告审计摘要失败: "+err.Error())
+		return
 	}
+	for ar.Next() {
+		var action, reason string
+		var ts time.Time
+		if err := ar.Scan(&action, &reason, &ts); err != nil {
+			ar.Close()
+			writeErr(w, 500, "扫描报告审计摘要失败: "+err.Error())
+			return
+		}
+		auditLines = append(auditLines, fmt.Sprintf("- `%s` %s（%s）", action, reason, ts.Format("01-02 15:04")))
+	}
+	if err := ar.Err(); err != nil {
+		ar.Close()
+		writeErr(w, 500, "遍历报告审计摘要失败: "+err.Error())
+		return
+	}
+	ar.Close()
 
 	// ---- 拼装 markdown（确定性模板）----
 	var b strings.Builder
@@ -240,16 +280,16 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 			log.Printf("[report-gen] task=%d 模板 %d 正文为空，回退默认拼装", req.TaskID, req.TemplateID)
 		default:
 			body = renderReportTemplate(tpl.Body, map[string]string{
-				"title":           title,
-				"goal":            oneLine(goal),
-				"generated_at":    time.Now().Format("2006-01-02 15:04"),
-				"task_status":     status + doneSuffix(done),
+				"title":        title,
+				"goal":         oneLine(goal),
+				"generated_at": time.Now().Format("2006-01-02 15:04"),
+				"task_status":  status + doneSuffix(done),
 				"severity_counts": fmt.Sprintf("critical %d / high %d / medium %d / low %d",
 					sevCount["critical"], sevCount["high"], sevCount["medium"], sevCount["low"]),
-				"findings":      findingsTable(),
+				"findings":       findingsTable(),
 				"findings_count": strconv.Itoa(len(fRows)),
-				"diffs_count":   strconv.Itoa(len(diffs)),
-				"gaps_count":    strconv.Itoa(len(gaps)),
+				"diffs_count":    strconv.Itoa(len(diffs)),
+				"gaps_count":     strconv.Itoa(len(gaps)),
 			})
 			templateRendered = true
 		}

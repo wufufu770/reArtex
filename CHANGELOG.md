@@ -1,3 +1,13 @@
+## 0.18.179 — fix(report)：报告生成事实数据读失败不再落半残报告（REPORT-GEN-ERR-1，步骤 3 七轮 #3）
+
+**现状**：`POST /api/reports/generate` 吞掉发现清单、biz 差异、覆盖缺口、偏锋 stop_reason、审计摘要五路查询错误，DB 故障时仍 `CreateReport` 落库「发现 0 条 / 差异 0 条 / 缺口 0 条」并 200 `ok:true`，与同函数 `UnmetGoalsByTask` 的诚实写「读取失败」自相矛盾。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：五路 Query/Scan/rows.Err 全部改为 500 中止且不落报告行；模板读取失败回退默认拼装的既有策略不变。新测试 `server/report_gen_err_test.go` 临时移走 `findings` 表验证中止。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestReportGenerateAbortsWhenFindingsUnreadable|TestReportTemplate'` → `ok 26.848s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.178 — fix(governance)：任务治理视图吞错隐藏裁决与改判（GOV-VIEW-ERR-1，步骤 3 七轮 #2）
 
 **现状**：`GET /api/tasks/{id}/governance` 对 `sod_decisions`、`activity`、`ListSodManualOverrides` 的 Query/Scan/Err 全部吞错，DB 故障时返回 200 + 空 `decisions/overrides/system_events`，前端渲染成「暂无裁决 / 无改判」。
