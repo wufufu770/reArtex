@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3103,13 +3104,17 @@ func (s *Server) findingStats(w http.ResponseWriter, r *http.Request) {
 
 // getFinding returns one finding by its standalone-table id (DTO finding_id),
 // with anchored assets resolved for display.
+//
+// FINDING-ID-CONSISTENCY-1：任务内列表（?task=）的 DTO.id 是 exploration_nodes.id
+// 而详情接口只认 findings.id。行 id 优先；查不到时按 node_id 映射一次，避免
+// 列表 id 直接拼进详情 URL 得到 404（旧节点无 findings 行仍保持 404）。
 func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	if id <= 0 {
 		writeErr(w, 400, "bad finding id")
 		return
 	}
-	f, err := s.m.pg.GetFinding(id)
+	f, err := s.resolveFindingByIDOrNodeID(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -3135,6 +3140,23 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 		dto.Inherited = inherited
 	}
 	writeJSON(w, 200, dto)
+}
+
+// resolveFindingByIDOrNodeID 先按 findings.id 查；未命中再按 exploration_nodes.id
+// 经 findings.node_id 映射一次（行 id 优先，消除两套 BIGSERIAL 空间的二义性）。
+func (s *Server) resolveFindingByIDOrNodeID(id int64) (*db.DBFinding, error) {
+	f, err := s.m.pg.GetFinding(id)
+	if err != nil || f != nil {
+		return f, err
+	}
+	rowID, err := s.m.pg.FindingIDByNodeID(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.m.pg.GetFinding(rowID)
 }
 
 // findingsExport 导出发现页的漏洞。

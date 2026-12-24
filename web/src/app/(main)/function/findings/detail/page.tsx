@@ -60,6 +60,9 @@ function FindingDetailInner() {
   const id = searchParams.get("id") ?? "";
   const contextTaskId = searchParams.get("context_task") ?? "";
   const [finding, setFinding] = React.useState<Finding | null>(null);
+  // FINDING-ID-CONSISTENCY-1：URL 可能是任务内列表的 exploration_nodes.id，
+  // 而所有子端点只认 findings.id；加载后一律用规范化行 id 发写操作与子请求。
+  const detailId = finding?.finding_id || finding?.id || id;
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("overview");
 
@@ -84,7 +87,7 @@ function FindingDetailInner() {
       const prev = finding.severity;
       setFinding({ ...finding, severity: next });
       try {
-        const updated = await api.setFindingSeverity(id, next);
+        const updated = await api.setFindingSeverity(detailId, next);
         setFinding(updated);
         toast.success(`严重等级已改为「${statusMeta("severity", next).label}」`);
       } catch (e) {
@@ -92,7 +95,7 @@ function FindingDetailInner() {
         toast.error("更新失败：" + (e as Error).message);
       }
     },
-    [finding, id],
+    [detailId, finding],
   );
 
   const changeStatus = React.useCallback(
@@ -101,7 +104,7 @@ function FindingDetailInner() {
       const prev = finding.status;
       setFinding({ ...finding, status: next });
       try {
-        const updated = await api.setFindingStatus(id, next);
+        const updated = await api.setFindingStatus(detailId, next);
         setFinding(updated);
         toast.success(`处理状态已改为「${statusMeta("finding", next).label}」`);
       } catch (e) {
@@ -109,7 +112,7 @@ function FindingDetailInner() {
         toast.error("更新失败：" + (e as Error).message);
       }
     },
-    [finding, id],
+    [detailId, finding],
   );
 
   if (!finding) {
@@ -174,7 +177,7 @@ function FindingDetailInner() {
                   <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
                 </CardContent>
               </Card>
-              <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
+              <FindingRetestPanel key={detailId} findingId={detailId} readOnly={finding.inherited} onCompleted={load} />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">证据 / PoC</CardTitle>
@@ -190,8 +193,8 @@ function FindingDetailInner() {
                 </CardContent>
               </Card>
               <FindingTrafficPanel
-                key={id}
-                findingId={id}
+                key={detailId}
+                findingId={detailId}
                 contextTask={contextTaskId || undefined}
                 readOnly={finding.inherited}
                 onChanged={load}

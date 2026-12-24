@@ -1,3 +1,17 @@
+## 0.18.139 — fix(findings)：详情兼容节点 id + 前端不再拼节点 id URL（FINDING-ID-CONSISTENCY-1）
+
+**现状**：任务内列表 `GET /api/exploration/findings?task=` 的 `id` 是 `exploration_nodes.id`，而详情 `GET /api/exploration/findings/{id}` 只认 `findings.id`，两套 BIGSERIAL 主键空间混用导致列表 id 直接打开详情 404；`retests-tab` 是仓内唯一把 `selected.id` 当详情 id 回退的入口。
+
+**落地**（业务文件 3 个 + 新增测试 2 个）：
+- `server/server.go`：`getFinding` 改用 `resolveFindingByIDOrNodeID`（行 id 优先，未命中时按 `findings.node_id` 映射一次；`sql.ErrNoRows` → 404）。不改任何响应字段、列表契约与 `context_task` 血缘校验。
+- `web/src/app/(main)/function/findings/detail/page.tsx`：加载后一律用规范化行 id `detailId` 调 severity/status 写接口及复测/流量子面板。
+- `web/src/app/(main)/function/tasks/detail/_tabs/retests-tab.tsx`：去掉 `|| selected.id` 回退，仅有 `finding_id` 时才渲染详情链接与复测面板。
+- 新测试：`server/finding_id_consistency_test.go`（列表两空间断言、行 id/节点 id 详情 200、孤立节点 404、非法 id 400）、`web/scripts/test-finding-detail-url.ts`（静态护栏，7 处构造点 0 处节点 id 回退）；既有测试未改。
+
+**验证**（隔离库）：`go build ./...`、`go vet ./server`、`go test ./server -run 'TestFindingDetailAcceptsNodeIDAndPrefersRowID|TestFindingLevelsAPI'` → `ok 31.161s`；`biome check` 两前端文件 0 error（仅 11 条 nursery info）；ts-node 静态护栏通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.138 — fix(bg_task)：回收先 CAS 关账后杀进程 + 错误明细不再被吞（BG-RECLAIM-1）
 
 **现状**：内网持续 11+ 分钟「回收 0 条，杀进程 5 个，错误 5 条」。根因：回收器先杀进程再 `UPDATE`，DB 更新失败后行永远留在 running，janitor 每分重扫、ESRCH 被吞成「杀成功」，且日志只打印 `len(res.Errors)` 把底层 SQLSTATE 全丢弃。

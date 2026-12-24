@@ -178,20 +178,24 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             <div className="flex flex-col gap-2">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <h2 className="min-w-0 flex-1 break-words font-medium">{findingLabel(selected)}</h2>
-                <Button asChild variant="ghost" size="sm">
-                  <Link href={`/function/findings/detail?id=${selected.finding_id || selected.id}`}>
-                    漏洞详情 <ArrowUpRightIcon data-icon="inline-end" />
-                  </Link>
-                </Button>
+                {selected.finding_id ? (
+                  <Button asChild variant="ghost" size="sm">
+                    <Link href={`/function/findings/detail?id=${selected.finding_id}`}>
+                      漏洞详情 <ArrowUpRightIcon data-icon="inline-end" />
+                    </Link>
+                  </Button>
+                ) : null}
               </div>
               <p className="line-clamp-3 break-words text-muted-foreground text-sm">{selected.summary}</p>
             </div>
-            <FindingRetestPanel
-              key={selected.id}
-              findingId={selected.finding_id || selected.id}
-              findingName={findingLabel(selected)}
-              onCompleted={refresh}
-            />
+            {selected.finding_id ? (
+              <FindingRetestPanel
+                key={selected.finding_id}
+                findingId={selected.finding_id}
+                findingName={findingLabel(selected)}
+                onCompleted={refresh}
+              />
+            ) : null}
           </div>
         ) : null}
       </div>
