@@ -158,7 +158,10 @@ func (s *Server) scanAndRecordConflicts(taskID, explorationID int64) {
 				loser = f.SideA.NodeID
 			}
 			if err := pg.SuppressIntentForArbitration(loser); err != nil {
-				log.Printf("[arbitration] 败方意图压制失败 conflict=%d loser=%d: %v", id, loser, err)
+				// ARB-RESOLVE-ERR-1：压制失败时回滚规则直裁，避免双方同时 open 执行。
+				log.Printf("[arbitration] 败方意图压制失败 conflict=%d loser=%d（回滚直裁）: %v", id, loser, err)
+				_ = pg.ReopenConflict(id)
+				continue
 			}
 			s.appendArbitrationAudit("intent-arbitration", "rule-resolve",
 				fmt.Sprintf("conflict=%d rule=%s winner=%s task=%d", id, f.RuleID, f.Winner, taskID),
@@ -185,25 +188,31 @@ func arbiterDeferKey(conflictID int64) string {
 // defer_both 计数连续达阈值即冻结（等人兜底，唯一进人路径）。
 func (s *Server) resolveIntentConflict(conflictID int64, verdict, reason string) error {
 	pg := s.m.pg
+	// ARB-RESOLVE-ERR-1：先读冲突对再落裁决；读失败即中止，不产生「已裁决但败方未压制」。
+	var aNode, bNode int64
+	needSuppress := verdict == "proceed_a" || verdict == "proceed_b"
+	if needSuppress {
+		if err := pg.QueryRow(`SELECT a_node_id, b_node_id FROM intent_conflicts WHERE id=$1`, conflictID).Scan(&aNode, &bNode); err != nil {
+			return fmt.Errorf("读取冲突意图对失败（仲裁已中止）: %w", err)
+		}
+	}
 	if err := pg.ResolveConflict(conflictID, verdict, reason, "arbiter"); err != nil {
 		return err
+	}
+	if needSuppress {
+		loser := bNode
+		if verdict == "proceed_b" {
+			loser = aNode
+		}
+		if err := pg.SuppressIntentForArbitration(loser); err != nil {
+			// 压制失败必须回滚裁决并报错，不能让冲突双方同时执行，也不能谎报落笔完成。
+			_ = pg.ReopenConflict(conflictID)
+			return fmt.Errorf("败方意图 %d 压制失败（已回滚仲裁裁决）: %w", loser, err)
+		}
 	}
 	s.appendArbitrationAudit("intent-arbitration", "arbiter-resolve",
 		fmt.Sprintf("conflict=%d verdict=%s", conflictID, verdict),
 		map[string]any{"conflict_id": conflictID, "verdict": verdict, "resolved_by": "arbiter", "reason": reason})
-	if verdict == "proceed_a" || verdict == "proceed_b" {
-		// 败方压制：读冲突行的归一对，proceed_a 压 b / proceed_b 压 a。
-		var aNode, bNode int64
-		if err := pg.QueryRow(`SELECT a_node_id, b_node_id FROM intent_conflicts WHERE id=$1`, conflictID).Scan(&aNode, &bNode); err == nil {
-			loser := bNode
-			if verdict == "proceed_b" {
-				loser = aNode
-			}
-			if err := pg.SuppressIntentForArbitration(loser); err != nil {
-				log.Printf("[arbitration] 败方意图压制失败 conflict=%d loser=%d: %v", conflictID, loser, err)
-			}
-		}
-	}
 	if verdict == "defer_both" {
 		n := 0
 		if raw, _, _ := pg.GetSetting(arbiterDeferKey(conflictID)); raw != "" {

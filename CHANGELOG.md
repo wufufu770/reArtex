@@ -1,3 +1,13 @@
+## 0.18.202 — fix(arbitration)：仲裁落笔失败回滚且不谎报成功（ARB-RESOLVE-ERR-1，最终审计 #1）
+
+**现状**：`resolveIntentConflict` 吞掉冲突对查询与 `SuppressIntentForArbitration` 错误，向 arbiter 报「仲裁落笔完成」，败方仍为 `open` ⇒ 冲突双方可同时执行（fail-open）；宿主规则直裁路径同样吞压制失败。
+
+**落地**（业务文件 1 个 + 新增护栏 1 个）：`resolveIntentConflict` 先读冲突对再落裁决，压制失败即 `ReopenConflict` 回滚并返回错误，审计仅在成功后写；规则直裁压制失败同步回滚。新增 `server/arb_resolve_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestArbiterResolveErrorsPropagate|TestConflictReopenReleaseErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 29.355s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.201 — perf(auditor)：稳定 session id 复用前缀缓存（AUDITOR-SESSION-CACHE-1，调研3 #3，A-16 Tier-0 例外）
 
 **现状**：auditor 裁决走裸 `Complete`，无稳定 session id，支持前缀缓存的网关无法复用固定 system/category_table 输入，judge lane 重复消耗 token（对应 token_advisor 规则 5）。
