@@ -51,6 +51,7 @@ export function BizTab({ taskId }: { taskId: string }) {
   const [hostTargets, setHostTargets] = React.useState<string[]>([]);
   const [hostInput, setHostInput] = React.useState("");
   const [hostDirty, setHostDirty] = React.useState(false);
+  const [hostTargetsError, setHostTargetsError] = React.useState("");
   const [loading, setLoading] = React.useState(false);
   // 意图冲突仲裁（0.14.2）：冲突对清单 + 人工重开（理由必填，写审计链）。
   const [conflicts, setConflicts] = React.useState<IntentConflict[]>([]);
@@ -67,16 +68,25 @@ export function BizTab({ taskId }: { taskId: string }) {
       api.taskBizGraph(taskId).catch(() => null),
       api.bizDiffs({ task_id: Number(taskId), limit: 100 }).catch(() => null),
       api.taskEdgeCoverage(taskId).catch(() => null),
-      api.taskHostTargets(taskId).catch(() => ({ targets: [] })),
+      api.taskHostTargets(taskId).then(
+        (r) => ({ ok: true as const, r }),
+        (e: unknown) => ({ ok: false as const, err: e }),
+      ),
       api.intentConflicts(taskId).catch(() => null),
       api.coverageGaps(taskId).catch(() => null),
     ])
       .then(([g, ds, ec, ht, cf, gp]) => {
-        // HOST-TARGETS-GET-1：回显服务端已保存的宿主授权集合，并同步编辑框。
-        const targets = ht?.targets ?? [];
-        setHostTargets(targets);
-        setHostInput(targets.join(", "));
-        setHostDirty(false);
+        // HOST-TARGETS-ERR-UI-1：GET 失败不得吞成空授权集合（否则可能误导覆盖
+        // 服务端已有授权）；失败时展示错误并禁用保存，直到重试成功。
+        if (!ht.ok) {
+          setHostTargetsError(ht.err instanceof Error ? ht.err.message : String(ht.err));
+        } else {
+          const targets = ht.r.targets ?? [];
+          setHostTargets(targets);
+          setHostInput(targets.join(", "));
+          setHostTargetsError("");
+          setHostDirty(false);
+        }
         if (g) {
           setSummary(g.summary);
           setNodes(
@@ -353,9 +363,15 @@ export function BizTab({ taskId }: { taskId: string }) {
       <div className="rounded-lg border p-3">
         <div className="mb-1 font-medium text-sm">宿主授权集合（桌面控制）</div>
         <div className="text-muted-foreground text-xs">桌面动作授权清单（空=拒绝）</div>
+        {hostTargetsError ? (
+          <p className="mt-1 text-xs text-destructive">
+            宿主授权集合读取失败：{hostTargetsError}（已禁用保存，避免覆盖服务端已有授权；请重试）
+          </p>
+        ) : null}
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <input
             className="h-8 flex-1 rounded-md border bg-background px-2 text-xs"
+            disabled={Boolean(hostTargetsError)}
             value={hostInput}
             onChange={(e) => {
               setHostInput(e.target.value);
@@ -366,7 +382,7 @@ export function BizTab({ taskId }: { taskId: string }) {
           <Button
             size="sm"
             className="h-8 text-xs"
-            disabled={!hostDirty}
+            disabled={!hostDirty || Boolean(hostTargetsError)}
             onClick={async () => {
               const parsed = hostInput
                 .split(",")
