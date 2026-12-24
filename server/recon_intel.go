@@ -100,6 +100,8 @@ func reconPostJSON(ctx context.Context, c *http.Client, endpoint string, header 
 }
 
 func reconDo(ctx context.Context, c *http.Client, req *http.Request) ([]byte, error) {
+	// TRANSPORT-LEAK-1：reconHTTPClient 每次新建 Transport 无空闲超时，必须释放。
+	defer c.CloseIdleConnections()
 	resp, err := c.Do(req)
 	if err != nil {
 		return nil, err // 代理挂/超时/DNS 失败——原样上抛（fail-closed，调用方转工具错误）

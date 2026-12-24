@@ -2324,6 +2324,8 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	// TRANSPORT-LEAK-1：一次性 Transport 无 IdleConnTimeout，必须释放空闲连接。
+	defer client.CloseIdleConnections()
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string

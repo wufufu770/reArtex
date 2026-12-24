@@ -397,8 +397,10 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		client.CloseIdleConnections()
 		return actool.Errorf("请求失败: " + err.Error()), nil
 	}
+	defer client.CloseIdleConnections()
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	out := map[string]any{"status": resp.StatusCode, "body": string(respBody)}

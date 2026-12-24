@@ -1,3 +1,13 @@
+## 0.18.163 — fix(conn)：三处每请求 Transport 释放空闲连接（TRANSPORT-LEAK-1，步骤 3 二轮 #3）
+
+**现状**：`pgListModels`、`customtool` 的 `httpProxyTransport`、`reconHTTPClient` 每次调用新建 `&http.Transport{}`（`IdleConnTimeout=0` 无上限），只关 `resp.Body`，遗留 keep-alive 连接到进程退出，长时运行耗尽 fd。
+
+**落地**（业务文件 3 个 + 新增护栏 1 个）：三个一次性 `http.Client` 在调用结束（含错误路径）执行 `CloseIdleConnections()`；`server/transport_cleanup_test.go` 静态护栏钉住三文件均释放。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestPerCallTransportsReleaseIdleConnections|TestUserJourneyE2ESmoke|TestHTTPToolTruncatesLargeBody'` → `ok 28.869s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.162 — fix(ui/api)：宿主授权集合 GET 回显闭环（HOST-TARGETS-GET-1，步骤 3 二轮 #1）
 
 **现状**：`server/miniprogram_api.go` 只注册 `PUT /api/tasks/{id}/host-targets`，前端「业务图」页签每次加载调用 `GET` 得 405 并被 `.catch(() => ({targets:[]}))` 吞掉，`_ht` 被丢弃、`setHostTargets` 从未调用，保存后重进页面恒空。
