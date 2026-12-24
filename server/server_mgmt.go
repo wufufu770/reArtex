@@ -162,9 +162,22 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
-	if !s.beginTaskDelete(id) {
-		writeErr(w, http.StatusConflict, "任务正在删除")
+	result, code, msg := s.deleteTaskPipeline(r.Context(), id, opts)
+	if code != 200 {
+		writeErr(w, code, msg)
 		return
+	}
+	writeJSON(w, 200, result)
+}
+
+// deleteTaskPipeline 是单任务删除的完整流水线（屏障 → 取消/静默 → 侧问排空 →
+// DB 级联删除 → 引擎收尾），单删与批量删除共用，保证两者语义逐字一致。
+// 返回 (结果, HTTP 状态, 错误文案)；状态 200 且 CleanupWarning 非空表示
+// PostgreSQL 已删除但外部收尾有告警（与历史单删行为一致）。
+func (s *Server) deleteTaskPipeline(ctx context.Context, id string, opts DeleteTaskOptions) (DeleteTaskResult, int, string) {
+	var result DeleteTaskResult
+	if !s.beginTaskDelete(id) {
+		return result, http.StatusConflict, "任务正在删除"
 	}
 	deleted := false
 	defer func() {
@@ -176,33 +189,26 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	// Main-agent runs use a separate context from planner/workers. Cancel it, then
 	// wait until both execution domains have returned before removing transcripts.
 	s.cancelTaskChat(id, agent.AbortTaskDeleted)
-	drainCtx, cancelDrain := context.WithTimeout(r.Context(), taskDeleteDrainTimeout)
+	drainCtx, cancelDrain := context.WithTimeout(ctx, taskDeleteDrainTimeout)
 	defer cancelDrain()
 	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {
-		writeErr(w, http.StatusConflict, "任务仍有运行中的 Agent，删除已取消")
-		return
+		return result, http.StatusConflict, "任务仍有运行中的 Agent，删除已取消"
 	}
-
 	if err := s.drainTaskSideQuestions(drainCtx, id); err != nil {
-		writeErr(w, http.StatusConflict, err.Error())
-		return
+		return result, http.StatusConflict, err.Error()
 	}
-	result, err := s.m.DeleteTask(id, opts)
+	res, err := s.m.DeleteTask(id, opts)
 	if err != nil {
 		var committed *taskDeleteCommittedError
-		if errors.As(err, &committed) {
-			// PostgreSQL is already gone. Complete runtime teardown and return the
-			// auditable counts together with the post-commit cleanup warning.
-			s.engine.StopTask(id)
-			s.taskAgentMu.Lock()
-			delete(s.taskAgents, id)
-			s.taskAgentMu.Unlock()
-			deleted = true
-			writeCommittedTaskDelete(w, result, err)
-			return
+		if !errors.As(err, &committed) {
+			return result, 500, err.Error()
 		}
-		writeErr(w, 500, err.Error())
-		return
+		// PostgreSQL is already gone. Complete runtime teardown and return the
+		// auditable counts together with the post-commit cleanup warning.
+		result = res
+		result.CleanupWarning = err.Error()
+	} else {
+		result = res
 	}
 	// Manager has removed the task from the registry, so no new API operation can
 	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
@@ -212,12 +218,56 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
 	deleted = true
-	writeJSON(w, 200, result)
+	return result, 200, ""
 }
 
 func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, err error) {
 	result.CleanupWarning = err.Error()
 	writeJSON(w, http.StatusOK, result)
+}
+
+// pgDeleteTasksBatch POST /api/tasks/delete/batch —— 批量删除任务（BATCH-DELETE-1）。
+// 与暂停/恢复批量端点同口径：逐项独立执行、不因单项失败中断其余；非法 id、
+// 不存在、正在删除、仍有在飞 Agent 都在对应 item 的 error 里回显。
+func (s *Server) pgDeleteTasksBatch(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+	var req struct {
+		TaskIDs []string `json:"task_ids"`
+		DeleteTaskOptions
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	taskIDs := normalizeBatchTaskIDs(req.TaskIDs)
+	if len(taskIDs) == 0 || len(taskIDs) > maxBatchControlIDs {
+		writeErr(w, 400, fmt.Sprintf("task_ids 数量必须为 1-%d", maxBatchControlIDs))
+		return
+	}
+	type item struct {
+		ID     string            `json:"id"`
+		OK     bool              `json:"ok"`
+		Error  string            `json:"error,omitempty"`
+		Result *DeleteTaskResult `json:"result,omitempty"`
+	}
+	items := make([]item, 0, len(taskIDs))
+	for _, parsed := range taskIDs {
+		it := item{ID: parsed.id}
+		if !parsed.valid {
+			it.Error = "bad task id"
+			items = append(items, it)
+			continue
+		}
+		res, code, msg := s.deleteTaskPipeline(r.Context(), parsed.id, req.DeleteTaskOptions)
+		if code != 200 {
+			it.Error = msg
+		} else {
+			it.OK = true
+			it.Result = &res
+		}
+		items = append(items, it)
+	}
+	writeJSON(w, 200, map[string]any{"items": items})
 }
 
 func (s *Server) waitTaskQuiescent(ctx context.Context, taskID string) error {

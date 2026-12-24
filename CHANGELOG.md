@@ -1,3 +1,14 @@
+## 0.18.147 — feat(tasks)：批量删除任务端点（BATCH-DELETE-1）
+
+**落地**（业务文件 2 个 + 新增测试 1 个）：
+- `server/server_mgmt.go`：抽取 `deleteTaskPipeline`（屏障 → 取消/静默 → 侧问排空 → DB 级联删除 → 引擎收尾），单删 `DELETE /api/tasks/{id}` 与新批量端点共用，语义逐字一致；新增 `POST /api/tasks/delete/batch`，复用 `normalizeBatchTaskIDs` / `maxBatchControlIDs=100`，逐项独立执行并返回 `{items:[{id,ok,error?,result?}]}`，单项非法/冲突不阻断其余。
+- `server/server.go`：注册路由；保留既有 `writeCommittedTaskDelete` 供既有测试共用。
+- 新测试 `server/batch_delete_test.go`：3 合法 + 1 非法 id 混合批量删除（3 成功 1 失败、DB 行确认删除）；空列表 400。
+
+**验证**（派生隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestBatchDeleteTasksPartialSuccess|^TestRouteRegistrationsAreUnique$'` → `ok 28.754s`。
+
+**对齐检查**：版本链四件套一致；未改单删行为；全部 Tier-2；未 `git push`。
+
 ## 0.18.146 — test(pool/race)：修测试连接池泄漏 + lifecycle 数据竞争（DB-TESTPOOL-1，步骤 2）
 
 **现状**（全量回归与 `-race` 压力实测发现）：
