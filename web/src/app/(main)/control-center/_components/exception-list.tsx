@@ -70,12 +70,23 @@ export function ExceptionList({
         {error ? <p className="text-destructive">读取降级：{error}</p> : null}
 
         {receipt ? (
-          <div className="flex items-start gap-2 rounded border border-emerald-500/40 bg-emerald-500/10 p-2 text-emerald-700 dark:text-emerald-300">
+          <div
+            className={
+              receipt.action_error
+                ? "flex items-start gap-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-destructive"
+                : "flex items-start gap-2 rounded border border-emerald-500/40 bg-emerald-500/10 p-2 text-emerald-700 dark:text-emerald-300"
+            }
+          >
             <CheckCircle2Icon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <div className="min-w-0 space-y-0.5">
               <div className="font-medium">
-                审计回执：异常 #{receipt.exception_id} 已处置（{receipt.action}）
+                {receipt.action_error
+                  ? `异常 #${receipt.exception_id} 已结算，但动作 ${receipt.action} 未生效`
+                  : `审计回执：异常 #${receipt.exception_id} 已处置（${receipt.action}）`}
               </div>
+              {receipt.action_error ? (
+                <div className="[overflow-wrap:anywhere] text-[11px]">动作失败：{receipt.action_error}</div>
+              ) : null}
               <div className="truncate font-mono text-[11px] opacity-85">
                 {receipt.resolution} · by {receipt.resolved_by}
               </div>

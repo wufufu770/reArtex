@@ -2942,6 +2942,7 @@ export interface ControlCenterExceptionResolveReceipt {
   resolved_by: string;
   resolution: string;
   audit_recorded: boolean;
+  action_error?: string; // 异常已结算，但 Tier≤2 自动动作执行失败（人工需跟进）
 }
 
 // ── L-04（0.15.242）：MITM 中心 + WebFuzz 发包工作台 ─────────────────────────

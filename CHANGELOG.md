@@ -1,3 +1,17 @@
+## 0.18.166 — fix(control-center)：异常处置动作失败不再谎报成功（CC-EXCEPTION-ACTION-VIS-1，步骤 3 三轮 #2）
+
+**现状**：`POST /api/control-center/tasks/{id}/exceptions/{eid}/resolve` 对 Tier≤2 异常 `_ = ExecuteAction(...)` 静默吞错，仍回 `200 {"ok":true,"audit_recorded":true}`，前端显示绿色「已处置」，而 `pause_task`/`settle_task`/`abandon_goal` 实际未执行。
+
+**落地**（业务文件 3 个 + 新增测试 1 个）：
+- `server/control_center_api.go`：捕获 `actionErr`、打 `[control-center]` 日志，并在 `ccExceptionResolveReceipt` 增加 `action_error`（非空时如实回显；不改已提交响应锁的顺序）。
+- `web/src/lib/types.ts`：补 `action_error?: string`。
+- `web/src/app/(main)/control-center/_components/exception-list.tsx`：有 `action_error` 时展示红色「已结算但动作未生效」而非绿色成功。
+- 新测试 `server/cc_exception_action_vis_test.go`：注入未装配的 ExceptionCenter 钉住 `action_error` 非空。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`、`biome check` 0 error；`go test ./server -run 'TestAskTimeoutAllowConfirmedClearedWhenNoAllowRemains|TestControlCenterExceptionActionFailureVisible'` → `ok 29.477s`；`npm run build:static` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.165 — fix(intercept)：判官启用布尔值兼容 `"true"`（ASK-TIMEOUT-JUDGE-BOOL-1，步骤 3 三轮 #1）
 
 **现状**：0.18.164 的 `effectiveAskTimeoutAllows` 用 `enabled == "1"` 判断判官是否启用，但 `SetBool("llm_judge_enabled", true)` 落库为 `"true"`，导致该分支成为死代码；判官 ask allow 已启用时清空某个超时档会误清 `allow_confirmed`。

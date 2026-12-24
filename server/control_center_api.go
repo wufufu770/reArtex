@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -701,6 +702,9 @@ type ccExceptionResolveReceipt struct {
 	ResolvedBy    string `json:"resolved_by"`
 	Resolution    string `json:"resolution"`
 	AuditRecorded bool   `json:"audit_recorded"`
+	// CC-EXCEPTION-ACTION-VIS-1：异常锁已结算，但 Tier≤2 动作失败时如实回显，
+	// 避免前端显示「已处置」而暂停/收尾实际未发生。
+	ActionError string `json:"action_error,omitempty"`
 }
 
 // controlCenterTaskExceptions 处理 GET /api/control-center/tasks/{id}/exceptions。
@@ -864,11 +868,17 @@ func (s *Server) controlCenterResolveException(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	var actionErr error
 	if matched.Tier <= 2 {
 		switch req.Action {
 		case "pause_task", "settle_task", "abandon_goal":
-			_ = s.exceptionCenter().ExecuteAction(t, ex.Kind, req.Action)
+			actionErr = s.exceptionCenter().ExecuteAction(t, ex.Kind, req.Action)
 		}
+	}
+	actionErrMsg := ""
+	if actionErr != nil {
+		actionErrMsg = actionErr.Error()
+		log.Printf("[control-center] 异常 %d 已结算但动作 %s 执行失败: %v", eid, req.Action, actionErr)
 	}
 
 	writeJSON(w, http.StatusOK, ccExceptionResolveReceipt{
@@ -878,6 +888,7 @@ func (s *Server) controlCenterResolveException(w http.ResponseWriter, r *http.Re
 		ResolvedBy:    actor,
 		Resolution:    resolution,
 		AuditRecorded: true,
+		ActionError:   actionErrMsg,
 	})
 }
 
