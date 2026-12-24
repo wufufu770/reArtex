@@ -1,3 +1,13 @@
+## 0.18.181 — fix(audit)：终态操作审计摘要读失败标记降级（AUDIT-REPORT-DEGRADED-1，步骤 3 八轮 #2）
+
+**现状**：`emitAuditSummary` 的 4 条 SoD 计数与 `BlockedIntentIDs` 全部吞错，任务终态时向活动流与绑定会话播报「硬拦 0 条 / blocked 残留 0 个意图」，把 DB 读失败伪装成安全事实（与 `【数据读取降级】` 口径相反）。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：任一读取失败即收集失败项名，摘要改为「【数据读取降级】…读取失败，0 不是真实值」，不输出伪 0 数值；正常路径文案逐字不变。新增 `server/auditor_report_degraded_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run 'TestAuditSummaryMarksDegradedOnSQLError'` → PASS（`ok 23.676s`）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.180 — fix(governance)：修 0.18.178 治理视图列名回归（GOV-VIEW-COLUMN-1，步骤 3 八轮 #1）
 
 **现状**（0.18.178 引入的确定性回归）：`GET /api/tasks/{id}/governance` 的 `sod_decisions` 查询仍引用不存在的 `note` 列（真实列名 `anomaly_reason`，`db/schema_sod.sql:15-37`）；此前被吞错掩盖，改为 500 上抛后变成所有任务的治理 tab 恒 500。
