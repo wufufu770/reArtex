@@ -113,10 +113,20 @@ func (s *Server) bizDiffsHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	total, _ := pg.CountBizDiffs(opts)
+	// BIZ-DIFF-TOTAL-ERR-1：total / suggest_close 读失败不得返回 0（会锁死前端翻页）
+	// 或全 false，与同函数 ListBizDiffsP 的 500 口径一致。
+	total, err := pg.CountBizDiffs(opts)
+	if err != nil {
+		writeErr(w, 500, "统计业务差异总数失败: "+err.Error())
+		return
+	}
 	suggest := map[int64]bool{}
 	if taskID > 0 {
-		suggest, _ = pg.BizDiffSuggestCloseByTask(taskID)
+		suggest, err = pg.BizDiffSuggestCloseByTask(taskID)
+		if err != nil {
+			writeErr(w, 500, "统计业务差异建议关闭失败: "+err.Error())
+			return
+		}
 	}
 	type diffRow struct {
 		*db.BizLayerDiff

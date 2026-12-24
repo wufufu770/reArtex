@@ -1,3 +1,13 @@
+## 0.18.186 — fix(biz)：差异清单 total / suggest_close 读失败不再锁死翻页（BIZ-DIFF-TOTAL-ERR-1，步骤 3 十轮 #1）
+
+**现状**：`server/biz_api.go` 吞掉 `CountBizDiffs` 与 `BizDiffSuggestCloseByTask` 错误，返回 200 + `total:0` / 全 false `suggest_close`，前端 `lastPage=1` 禁用翻页（与 AUDIT-TOTAL-ERR-1 同款）；`db/business_graph.go:BizDiffSuggestCloseByTask` 还吞掉 `rows.Scan` 错误。
+
+**落地**（业务文件 2 个 + 新增护栏 1 个）：两处计数错误 500 上抛；`BizDiffSuggestCloseByTask` 的 Scan/rows.Err 上抛。新增 `server/biz_diff_total_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server ./db` 通过；`go test ./server -run 'TestBizDiffTotalErrorsPropagate|TestStrategyIngestWriteErrorsPropagate|TestBizStopStatsErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 26.791s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.185 — fix(biz)：偏锋 stop 统计读失败不再降级成空字典（BIZ-STOP-STATS-ERR-1，步骤 3 九轮替补）
 
 **现状**：`taskEdgeCoverageHandler` 的 `stop_stats`（`edge_runs.stop_reason` 分布，判据触发率的唯一直接度量）Query/Scan 全吞成 `{}`，与 `report_gen.go` 已按 500 中止的同源查询口径不一致。

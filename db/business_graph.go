@@ -777,9 +777,12 @@ WHERE d.status='pushed' AND d.behavior_ref->>'intent_id' IS NOT NULL AND d.task_
 		var id int64
 		var suggest bool
 		if err := rows.Scan(&id, &suggest); err != nil {
-			continue
+			return nil, err
 		}
 		out[id] = suggest
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
