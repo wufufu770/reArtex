@@ -1,3 +1,11 @@
+## 0.18.143 — test(e2e)：用户视角核心旅程冒烟（步骤 2 回归护栏）
+
+**落地**（新增测试 1 个，无生产代码改动）：`server/user_journey_e2e_test.go` 以真实 HTTP handler + 派生隔离库，按用户操作顺序走：健康检查 → `/api/agents`（含 `binding_counts_error` 可见性字段）→ 创建任务（201）→ 任务列表/详情一致 → 加/列/改目标 → 暂停/恢复 → 发现/${模板}/熔断列表首屏；每步断言 HTTP 状态与关键字段。
+
+**验证**（隔离库）：`gofmt` 无输出；`ARTEX_PG_DSN=<派生库> go test ./server -run '^TestUserJourneyE2ESmoke$' -count=1` → `ok 30.104s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.142 — fix(ui)：执行画像与 PREPARING 状态的运行期诚实提示（EXEC-HONESTY-1）
 
 **现状**：任务详情展示 `execution_depth` / `execution_topology`（含 `resolved_topology`），但这几个字段只在创建期落库、不参与引擎并发/轮次/超时控制，容易被误读为执行约束；控制中心 Supervisor 停在 `PREPARING` 超过数小时时卡片只显示状态徽章，易被误读为「任务正在执行」。
