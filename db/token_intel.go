@@ -16,6 +16,7 @@ package db
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -41,10 +42,11 @@ type TokenIntelResult struct {
 }
 
 // tokenIntelCosts 读单价表并按行配价（无单价 0 计；缺价模型记入 missing）。
-func (d *DB) tokenIntelCosts(rows []TokenIntelRow, keyedByModel bool) []string {
+// PRICE-ERR-SIBLINGS-1：读价失败上抛，绝不返回全 0 成本与空 prices_missing。
+func (d *DB) tokenIntelCosts(rows []TokenIntelRow, keyedByModel bool) ([]string, error) {
 	prices, err := d.ProfilePrices()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("读取模型单价失败（不降级为 0 成本）: %w", err)
 	}
 	byName := map[string]ProfilePrice{}
 	for _, p := range prices {
@@ -72,7 +74,7 @@ func (d *DB) tokenIntelCosts(rows []TokenIntelRow, keyedByModel bool) []string {
 			float64(rows[i].OutputTokens)/1e6*p.PerMOutput +
 			float64(rows[i].CacheReadTokens)/1e6*p.PerMCacheRead
 	}
-	return missing
+	return missing, nil
 }
 
 // UsageByModelTop 全史按模型聚合（input 降序，Top-N；limit<=0 默认 10）。
@@ -105,7 +107,11 @@ LIMIT $1`, limit)
 	if err := rows.Err(); err != nil {
 		return TokenIntelResult{}, err
 	}
-	out.PricesMissing = d.tokenIntelCosts(out.Rows, true)
+	missing, err := d.tokenIntelCosts(out.Rows, true)
+	if err != nil {
+		return TokenIntelResult{}, err
+	}
+	out.PricesMissing = missing
 	return out, nil
 }
 
@@ -142,7 +148,7 @@ LIMIT $1`, limit)
 	if err := rows.Err(); err != nil {
 		return TokenIntelResult{}, err
 	}
-	_ = d.tokenIntelCosts(out.Rows, false) // 按任务档不计价（见 tokenIntelCosts 注释）
+	// 按任务档不计价（见 tokenIntelCosts 注释），无需读单价表。
 	return out, nil
 }
 

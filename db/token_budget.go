@@ -249,7 +249,7 @@ SELECT COALESCE(NULLIF(profile_name,''),'(unknown)'), COALESCE(NULLIF(worker,'')
        COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0),
        COALESCE(to_jsonb(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL AND model <> '')), '[]'::jsonb)
-FROM llm_usage WHERE COALESCE(task_id,'') = $1` + window + `
+FROM llm_usage WHERE COALESCE(task_id,'') = $1`+window+`
 GROUP BY 1, 2
 ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1, 2`, taskID)
 	if err != nil {
@@ -258,7 +258,8 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1, 2`, taskID)
 	defer rows.Close()
 	prices, perr := d.ProfilePrices()
 	if perr != nil {
-		prices = nil
+		// PRICE-ERR-SIBLINGS-1：读价失败不得降级为 0 成本（成本预算告警会永不触发）。
+		return nil, nil, fmt.Errorf("读取模型单价失败（不降级为 0 成本）: %w", perr)
 	}
 	byName := map[string]ProfilePrice{}
 	for _, p := range prices {

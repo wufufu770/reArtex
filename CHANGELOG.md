@@ -1,3 +1,13 @@
+## 0.18.172 — fix(metrics)：读价失败伪 0 成本的其余三处同源点（PRICE-ERR-SIBLINGS-1，步骤 3 五轮 #1）
+
+**现状**：USAGE-LANES-PRICE-ERR-1 / RUN-METRICS-ERR-1 只修了两处，`ProfilePrices()` 错误仍在 `db/token_budget.go:attributionRows`（成本预算告警永不触发）、`db/token_intel.go:tokenIntelCosts`（UsageByModelTop 全 0 成本且 prices_missing 为空）、`server/llm_channels.go:ValidateLLMChannels`（全通道误报 0 成本）被吞成 `prices=nil`。
+
+**落地**（业务文件 3 个 + 新增测试 1 个）：三处均带落点上抛（归因、模型 Top、通道健康视图），删除 `UsageByTaskTop` 对 `tokenIntelCosts` 的无效调用。新增 `db/price_siblings_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db ./server -run 'TestTokenBudget|TestAttribution|TestUsageByModelTop|TestUsageByTaskTop|TestProfilePrices|TestValidateLLMChannels|TestLLMChannel|TestBudget'` → `ok 34.581s / ok 39.557s`；`TestPriceSiblingReadersFailLoudlyOnDBError` → `ok 0.939s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.171 — fix(intercept)：判官写入口确认闸 fail-closed + 清陈旧确认位（JUDGE-CONFIRM-STALE-2，步骤 3 五轮 #3）
 
 **现状**：`interceptSetJudgeConfig` 在 `HasEnabledAskRule()` 读错时 `err == nil && hasAsk` 为假 ⇒ fail-open 放行 allow；判官关停或改 deny 时也不清 `intercept_ask_timeout_allow_confirmed`，下次启用 allow 沿用旧确认绕过显式确认闸。

@@ -83,7 +83,8 @@ func ValidateLLMChannels(d *db.DB, days int) ([]ChannelHealth, []string, error) 
 	}
 	prices, perr := d.ProfilePrices()
 	if perr != nil {
-		prices = nil // 价目读不到按全缺价处理，不拦校验（校验是告警面）
+		// PRICE-ERR-SIBLINGS-1：读价失败上抛，不把「价目表坏了」伪装成全通道缺价/0 成本。
+		return nil, nil, fmt.Errorf("读取模型单价失败：%w", perr)
 	}
 	priceByName := map[string]db.ProfilePrice{}
 	for _, p := range prices {
