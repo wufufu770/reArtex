@@ -1,3 +1,13 @@
+## 0.18.153 — fix(webfuzz)：重放客户端释放空闲连接（WEBFUZZ-CONN-1，步骤 3 审计 #7）
+
+**现状**：`/api/webfuzz/replay` 每次新建 `http.Client` + `http.Transport`，只关 `resp.Body`，未关 idle keep-alive 连接；长时压测每个经本地代理的重放都会遗留一个 TCP 连接到进程退出。
+
+**落地**（业务文件 1 个 + 新增护栏 1 个）：`server/webfuzz_api.go` 加 `defer client.CloseIdleConnections()`；新增 `server/webfuzz_conn_test.go` 静态护栏。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestWebfuzzReplayClosesIdleConnections|^TestWebfuzzReplayScopedEgressHTTP$'` → `ok 27.110s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.152 — fix(agents)：agent 配置热重载失败显式暴露（AGENT-HOTRELOAD-VIS-1，步骤 3 审计 #6）
 
 **现状**：`server/server_mgmt.go` 保存 agent 配置后 `_ = s.applyLLM(cfg)` 静默吞掉 live 重建错误，仍返回 `{"ok":true}`；DB 已写新参数但运行中的 agent 仍用旧配置，需重启才生效且 UI 无告警。

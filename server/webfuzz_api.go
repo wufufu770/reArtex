@@ -152,6 +152,9 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableCompression: true},
 		Timeout:   webfuzzReplayTimeout,
 	}
+	// WEBFUZZ-CONN-1：每次重放新建 Transport，不关空闲连接会为每个经本地代理的
+	// 请求留下一个 keep-alive 连接到进程退出（长时间压测会耗尽 fd）。
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(httpReq.WithContext(r.Context()))
 	if err != nil {
 		// 连接层失败也是一次真实尝试：照实落行（status 0 + 错误说明），历史里
@@ -355,7 +358,7 @@ white-space:pre-wrap;word-break:break-all;}
 			if row.FlowID == "" {
 				return "（手写包）"
 			}
-			return "#"+row.FlowID
+			return "#" + row.FlowID
 		}(), time.Now().Format("2006-01-02 15:04:05"))
 	b.WriteString(`<h2>请求原文</h2><pre>`)
 	b.WriteString(html.EscapeString(row.Request))
