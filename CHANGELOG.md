@@ -1,3 +1,13 @@
+## 0.18.164 — fix(intercept)：清除陈旧 allow 确认位（ASK-TIMEOUT-CONFIRM-STALE-1，步骤 3 二轮 #4）
+
+**现状**：`applyAskTimeoutConfig` 只在显式带 `allow_confirmed` 时写该键；先设置 `action=allow` + 确认，再通过「恢复继承」（clear）或改 deny 清掉档位后，确认位仍为 `1`，下一次启用 allow 会沿用旧确认绕过显式确认闸。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：同事务落库前按「现有设置 + 本次写入」计算最终生效动作（`effectiveAskTimeoutAllows`，含已启用的判官 allow），若未显式传 `allow_confirmed` 且已无任何 allow 档，则一并写入 `allow_confirmed=""`；全局档仍 allow 时保留确认位。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAskTimeoutAllowConfirmedClearedWhenNoAllowRemains|TestAskTimeout|TestApproval2TimeoutPolicy'` → `ok 46.004s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2（仅配置写入面，不改 runtime 裁决）；未 `git push`。
+
 ## 0.18.163 — fix(conn)：三处每请求 Transport 释放空闲连接（TRANSPORT-LEAK-1，步骤 3 二轮 #3）
 
 **现状**：`pgListModels`、`customtool` 的 `httpProxyTransport`、`reconHTTPClient` 每次调用新建 `&http.Transport{}`（`IdleConnTimeout=0` 无上限），只关 `resp.Body`，遗留 keep-alive 连接到进程退出，长时运行耗尽 fd。

@@ -1245,6 +1245,20 @@ func (s *Server) applyAskTimeoutConfig(w http.ResponseWriter, upd *askTimeoutCon
 		writes = append(writes, settingWrite{askTimeoutAllowConfirmedSetting, v})
 	}
 
+	// ASK-TIMEOUT-CONFIRM-STALE-1：按本次写入后的最终生效配置重算 allow 确认位。
+	// 清空/改 deny 且未显式带 allow_confirmed 时，必须清除陈旧的确认标记，
+	// 否则下一次启用 allow 会沿用旧确认绕过显式确认闸。
+	if upd.AllowConfirmed == nil {
+		anyAllow, err := s.effectiveAskTimeoutAllows(pg, writes)
+		if err != nil {
+			writeErr(w, 500, "计算生效超时动作失败（已中止写入）："+err.Error())
+			return
+		}
+		if !anyAllow {
+			writes = append(writes, settingWrite{askTimeoutAllowConfirmedSetting, ""})
+		}
+	}
+
 	// ---- 4) 落库（验完全部之后在单事务内原子写；ASK-TIMEOUT-TX-1） ----
 	txWrites := make([]db.SettingKV, 0, len(writes))
 	for _, wr := range writes {
@@ -1255,6 +1269,48 @@ func (s *Server) applyAskTimeoutConfig(w http.ResponseWriter, upd *askTimeoutCon
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// effectiveAskTimeoutAllows 按「现有设置 + 本次待写 writes」计算最终是否仍有
+// 任一档（含已启用的判官配置）生效动作为 allow。
+func (s *Server) effectiveAskTimeoutAllows(pg *db.DB, writes []settingWrite) (bool, error) {
+	actions := map[string]string{}
+	for _, src := range append([]string{""}, askTimeoutConfigSources...) {
+		_, actKey := askTimeoutLevelKeys(src)
+		v, _, err := pg.GetSetting(actKey)
+		if err != nil {
+			return false, err
+		}
+		actions[actKey] = strings.ToLower(strings.TrimSpace(v))
+	}
+	for _, wr := range writes {
+		if _, ok := actions[wr.key]; ok {
+			actions[wr.key] = strings.ToLower(strings.TrimSpace(wr.value))
+		}
+	}
+	for _, act := range actions {
+		if act == "allow" {
+			return true, nil
+		}
+	}
+	// 已启用的判官配置的 allow 也依赖同一个确认位（server/intercept.go:559），
+	// 不得因为清空某个超时档而误清它的确认标记。
+	// 键名与 intercept/intercept.go 的 settingJudgeEnabled /
+	// settingJudgeAskTimeoutAction 一致（那两个常量在 intercept 包内未导出）。
+	enabled, _, err := pg.GetSetting("llm_judge_enabled")
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(enabled) == "1" {
+		act, _, err := pg.GetSetting("llm_judge_ask_timeout_action")
+		if err != nil {
+			return false, err
+		}
+		if strings.ToLower(strings.TrimSpace(act)) == "allow" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
