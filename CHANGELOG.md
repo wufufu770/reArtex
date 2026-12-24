@@ -1,3 +1,13 @@
+## 0.18.154 — fix(ui)：审批超时设置保存不再物化继承值（ASK-TIMEOUT-INHERIT-1，步骤 3 审计 #1）
+
+**现状**：`AskTimeoutCard.load()` 把 `sources.merged_gate` 的生效值（未配置时继承全局）填进表单，`save()` 无条件提交 `sources.merged_gate`；只要合并闸原本未显式配置，任何保存都会写入该档键，此后修改全局档不再对合并闸生效。
+
+**落地**（前端 1 文件 + 护栏 1 个）：`web/src/app/(main)/system/intercept/page.tsx` 按 `cfg.sources.merged_gate.configured` 决定是否提交 `sources.merged_gate`；`wantsAllow` 同口径只对要写入的档生效；已配置时提供「恢复继承」（`clear: true`）按钮。新增 `web/scripts/test-ask-timeout-inherit.ts` 静态护栏并接入 `npm run test:guards`。
+
+**验证**：`biome check` 新脚本 0 error（页面仅 1 处既有 noNonNullAssertion）；`npm run test:guards` 四支全绿；`npm run build:static` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.153 — fix(webfuzz)：重放客户端释放空闲连接（WEBFUZZ-CONN-1，步骤 3 审计 #7）
 
 **现状**：`/api/webfuzz/replay` 每次新建 `http.Client` + `http.Transport`，只关 `resp.Body`，未关 idle keep-alive 连接；长时压测每个经本地代理的重放都会遗留一个 TCP 连接到进程退出。

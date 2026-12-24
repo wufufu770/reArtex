@@ -499,8 +499,11 @@ function AskTimeoutCard() {
 
   const minSeconds = cfg?.defaults.min_seconds ?? 10;
   const maxSeconds = cfg?.defaults.max_seconds ?? 900;
-  // 任何一个可写档选了「放行」，就必须显式确认 —— 与后端 400 的口径一致。
-  const wantsAllow = globalAction === "allow" || mergedAction === "allow";
+  // ASK-TIMEOUT-INHERIT-1：merged_gate 未显式配置时表单填的是继承的生效值，
+  // 不能当成「已配置」写回，否则保存全局档会物化合并闸覆盖，破坏继承。
+  const mergedConfigured = cfg?.sources.merged_gate?.configured === true;
+  // 任何一个**要写入**的可写档选了「放行」，就必须显式确认 —— 与后端 400 口径一致。
+  const wantsAllow = globalAction === "allow" || (mergedConfigured && mergedAction === "allow");
 
   function readSeconds(raw: string, label: string): number | null {
     const n = Number.parseInt(raw, 10);
@@ -528,7 +531,10 @@ function AskTimeoutCard() {
     try {
       await api.interceptSetAskTimeoutConfig({
         global: { seconds: g, action: globalAction },
-        sources: { merged_gate: { seconds: m, action: mergedAction } },
+        // 只有原配置已显式存在时才提交 merged_gate；未配置时保持继承全局档。
+        ...(mergedConfigured
+          ? { sources: { merged_gate: { seconds: m, action: mergedAction } } }
+          : {}),
         // 改成非 allow 时显式清掉确认标记(形态照判官 fail_action 离开 allow 即清)。
         allow_confirmed: wantsAllow,
         auditor: {
@@ -617,12 +623,34 @@ function AskTimeoutCard() {
                     当前唯一真正读取这些设置的 ask 通路；未配置时继承上面的全局档
                   </p>
                 </div>
-                <Badge
-                  variant={cfg?.sources.merged_gate?.configured ? "secondary" : "outline"}
-                  className="shrink-0 text-[10px]"
-                >
-                  {cfg?.sources.merged_gate?.configured ? "已配置" : "继承全局"}
-                </Badge>
+                <div className="flex shrink-0 items-center gap-2">
+                  <Badge variant={mergedConfigured ? "secondary" : "outline"} className="text-[10px]">
+                    {mergedConfigured ? "已配置" : "继承全局"}
+                  </Badge>
+                  {mergedConfigured && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={saving}
+                      onClick={async () => {
+                        setSaving(true);
+                        try {
+                          await api.interceptSetAskTimeoutConfig({
+                            sources: { merged_gate: { clear: true } },
+                          });
+                          toast.success("已恢复继承全局档");
+                          await load();
+                        } catch (e) {
+                          toast.error(`恢复继承失败: ${(e as Error).message}`);
+                        } finally {
+                          setSaving(false);
+                        }
+                      }}
+                    >
+                      恢复继承
+                    </Button>
+                  )}
+                </div>
               </div>
               <div className="flex items-end gap-3">
                 <Field label="等待超时（秒）">
