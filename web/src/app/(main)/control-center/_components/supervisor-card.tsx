@@ -27,6 +27,13 @@ export function SupervisorCard({ data, error }: { data: ControlCenterSupervisor 
         <Badge variant="outline">{data?.state ?? "—"}</Badge>
       </CardHeader>
       <CardContent className="space-y-3">
+        {/* EXEC-HONESTY-1：PREPARING 是等待首个 plan_round_done 的初始态，
+            长时间停留并不代表任务正在执行中，避免控制中心误导。 */}
+        {data?.state === "PREPARING" && data.stay_seconds > 300 ? (
+          <p className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+            PREPARING 是尚未收到规划轮次事件的初始状态；停留超过 5 分钟说明监督状态机未推进，不代表任务正在执行。
+          </p>
+        ) : null}
         {error ? (
           <p className="text-xs text-destructive">读取降级：{error}</p>
         ) : !data ? (

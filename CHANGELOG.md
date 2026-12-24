@@ -1,3 +1,16 @@
+## 0.18.142 — fix(ui)：执行画像与 PREPARING 状态的运行期诚实提示（EXEC-HONESTY-1）
+
+**现状**：任务详情展示 `execution_depth` / `execution_topology`（含 `resolved_topology`），但这几个字段只在创建期落库、不参与引擎并发/轮次/超时控制，容易被误读为执行约束；控制中心 Supervisor 停在 `PREPARING` 超过数小时时卡片只显示状态徽章，易被误读为「任务正在执行」。
+
+**落地**（业务文件 2 个 + 新增静态护栏 1 个）：
+- `web/src/app/(main)/function/tasks/detail/_tabs/overview-tab.tsx`：在「执行深度与拓扑」下明示「创建期规划画像与自动判定记录，不直接改变引擎并发/轮次/超时上限」。
+- `web/src/app/(main)/control-center/_components/supervisor-card.tsx`：`PREPARING` 且停留 >300s 时显示醒目提示（尚未收到规划轮次事件、状态机未推进、不代表执行中）。
+- 新护栏：`web/scripts/test-exec-honesty.ts`；不改既有测试。
+
+**验证**：`biome check` 两个改动文件 0 error（仅既有 nursery info）；`ts-node scripts/test-exec-honesty.ts` → 通过。
+
+**对齐检查**：版本链四件套一致；纯文案/可见性，无行为变更；全部 Tier-2；未 `git push`。
+
 ## 0.18.141 — fix(agents)：绑定计数失败不再静默全 0（AGENT-BINDING-OBS-1）
 
 **现状**：`/api/agents` 的 `AgentBindingCounts` 任一查询失败（如迁移缺表 42P01）即整体返回 error，`pgListAgents` 吞错不记日志、不暴露，页面把全 0 误读为「没有绑定」，而工具分布却非零。

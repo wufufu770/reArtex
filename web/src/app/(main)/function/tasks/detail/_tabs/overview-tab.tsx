@@ -699,6 +699,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 {task?.auto_fallback ? " · 规则回退" : ""}
               </p>
             ) : null}
+            {/* EXEC-HONESTY-1：画像≠运行时约束，明确告知避免把深度/拓扑误读为并发或轮次上限 */}
+            <p className="text-muted-foreground text-xs">
+              说明：执行深度与拓扑是创建期规划画像与自动判定记录，不直接改变引擎的并发、轮次或超时上限。
+            </p>
           </div>
           <div className="flex flex-col gap-1.5">
             <div className="font-medium text-muted-foreground text-xs">评级</div>
