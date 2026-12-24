@@ -291,13 +291,21 @@ func (s *AssetStore) CandidateAssetsByTokens(tokens []string, limit int) ([]*Ass
 		return nil, fmt.Errorf("cve_match: token 数 %d 超上限 %d", len(uniq), candidateAssetsMaxTokens)
 	}
 
-	merged := make([]*Asset, 0, len(uniq))
-	byID := map[int64]bool{}
-	for _, token := range uniq {
-		if len(merged) >= limit {
-			break // 全局封顶：合并结果已满，不再发后续 token 查询
-		}
-		rows, err := s.db.Query(`
+	// CVE-CAND-SINGLEPASS-1（调研1 #2）：把「每 token 一次服务资产全表扫」
+	// 合并为单次集合查询。对每个资产取首次命中的 token 序 min(ord)，按
+	// (first_ord ASC, last_seen DESC, id DESC) 排序 + 全局 LIMIT —— 与原「按 token
+	// 切片顺序逐 token 排序取前 limit、首见去重、全局封顶」逐字节等价，
+	// 但 DB 往返 T 次→1 次、全表扫 T×A→A。
+	rows, err := s.db.Query(`
+WITH tokens AS (
+  SELECT tok, ord FROM unnest($1::text[]) WITH ORDINALITY AS u(tok, ord)
+), matched AS (
+  SELECT a.*, min(t.ord) AS first_ord
+  FROM assets a
+  JOIN tokens t ON EXISTS (SELECT 1 FROM unnest(a.technologies) AS tech WHERE position(t.tok IN lower(tech)) > 0)
+  WHERE a.type = 'service'
+  GROUP BY a.id
+)
 SELECT id, type, company_id, array_to_json(task_ids)::text,
        COALESCE(domain,''), COALESCE(root_domain,''), COALESCE(ip,''),
        COALESCE(c_segment::text,''), port,
@@ -308,31 +316,14 @@ SELECT id, type, company_id, array_to_json(task_ids)::text,
        COALESCE(favicon_mmh3,''), status_code, content_length,
        COALESCE(page_title,''), array_to_json(technologies)::text, array_to_json(auth)::text,
        COALESCE(method,''), array_to_json(params)::text, extra, last_seen::text
-FROM assets
-WHERE type = 'service'
-  AND EXISTS (SELECT 1 FROM unnest(technologies) AS tech WHERE position($1 IN lower(tech)) > 0)
-ORDER BY last_seen DESC, id DESC
-LIMIT $2`, token, limit)
-		if err != nil {
-			return nil, err
-		}
-		hits, scanErr := scanAssets(rows)
-		_ = rows.Close() // 循环内查询：显式关（scanAssets 不代关，defer 会积压）
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		for _, a := range hits {
-			if byID[a.ID] {
-				continue // 多 token 同资产：去重首见
-			}
-			if len(merged) >= limit {
-				break // 全局封顶：本 token 命中已够，保留顺序先到先得
-			}
-			byID[a.ID] = true
-			merged = append(merged, a)
-		}
+FROM matched
+ORDER BY first_ord ASC, last_seen DESC, id DESC
+LIMIT $2`, uniq, limit)
+	if err != nil {
+		return nil, err
 	}
-	return merged, nil
+	defer rows.Close()
+	return scanAssets(rows)
 }
 
 // ---------------------------------------------------------------------------

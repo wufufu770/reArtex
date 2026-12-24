@@ -1,3 +1,13 @@
+## 0.18.199 — perf(cve)：资产粗筛逐 token 全表扫合并为单次集合查询（CVE-CAND-SINGLEPASS-1，调研1 #2）
+
+**现状**：`CandidateAssetsByTokens` 对最多 32 个 token 逐个发一条 `lower()+position` 服务资产全表扫（GIN 索引不可用），单批 100 CVE 最坏 3200 次全扫。
+
+**落地**（业务文件 1 个）：单次 CTE 查询对每个资产取首次命中的 token 序 `min(ord)`，按 `(first_ord ASC, last_seen DESC, id DESC)` + 全局 `LIMIT` 输出；与原「按 token 序逐条排序取前 limit、首见去重、全局封顶」逐字节等价，DB 往返 T→1、全扫 T×A→A。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestCandidateAssetsByTokens|TestCVE|TestCve'` → `ok 29.772s`（含有序性/去重/上限既有契约）；`go test ./server -run 'TestCVE|TestCve'` → `ok 58.245s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.198 — refactor(llm)：profile→agent.Config 与 provider 装饰链去重（ARCH-CFG-DEDUP-1，调研2 B1）
 
 **现状**：`server/server.go` 三处逐字段复制 `LLMProfile → agent.Config`（11 字段），两处重复 `newThinkingFallbackProvider → llmrec.Wrap → bindSideProvider` 装饰链；后续新增 profile 字段极易漏改一处造成三条路径分叉。
