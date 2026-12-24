@@ -753,28 +753,30 @@ func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools
 		}
 		return rows.Err()
 	}
+	// AGENT-BINDING-OBS-1：每条查询都带表名上下文（含 SQLSTATE），否则任一张表
+	// 迁移缺失时上层只看到一个裸 42P01，无法区分是 MCP、Skill 还是 Tools 失败。
 	if err = byID(`SELECT agent_id, count(DISTINCT resource_id) FROM agent_visibility WHERE resource_kind='mcp' AND enabled GROUP BY agent_id`, mcp); err != nil {
-		return
+		return mcp, skill, tools, fmt.Errorf("查询 MCP 绑定计数失败: %w", err)
 	}
 	if err = byID(`SELECT agent_id, count(*) FROM agent_skill_visibility WHERE enabled GROUP BY agent_id`, skill); err != nil {
-		return
+		return mcp, skill, tools, fmt.Errorf("查询 Skill 绑定计数失败: %w", err)
 	}
 	rows, e := d.Query(`SELECT elem, count(*) FROM tools, jsonb_array_elements_text(agents) AS elem GROUP BY elem`)
 	if e != nil {
-		err = e
-		return
+		return mcp, skill, tools, fmt.Errorf("查询 Tools 绑定计数失败: %w", e)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var k string
 		var n int
 		if e := rows.Scan(&k, &n); e != nil {
-			err = e
-			return
+			return mcp, skill, tools, fmt.Errorf("扫描 Tools 绑定计数失败: %w", e)
 		}
 		tools[k] = n
 	}
-	err = rows.Err()
+	if err = rows.Err(); err != nil {
+		return mcp, skill, tools, fmt.Errorf("遍历 Tools 绑定计数失败: %w", err)
+	}
 	return
 }
 

@@ -1,3 +1,16 @@
+## 0.18.141 — fix(agents)：绑定计数失败不再静默全 0（AGENT-BINDING-OBS-1）
+
+**现状**：`/api/agents` 的 `AgentBindingCounts` 任一查询失败（如迁移缺表 42P01）即整体返回 error，`pgListAgents` 吞错不记日志、不暴露，页面把全 0 误读为「没有绑定」，而工具分布却非零。
+
+**落地**（业务文件 2 个 + 新增测试 2 个）：
+- `db/config.go`：`AgentBindingCounts` 每条查询带表名上下文（MCP / Skill / Tools）与 `%w` 包装，保留底层 SQLSTATE。
+- `server/server_mgmt.go`：查询失败打 `[agents] 绑定计数查询失败` 日志，并在响应里显式返回 `binding_counts_error` 字段（成功为空串），不把降级值伪装成真实计数；计数 overlay 逻辑不变。
+- 新测试：`db/agent_binding_obs_test.go`、`server/agent_binding_obs_test.go`；既有测试未改。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db/ -run 'TestAgentBindingCounts|TestConfig'` → `ok 25.777s`；`go test ./server/ -run 'TestAgentsListExposesBindingCountsErrorField|TestAgent'` → `ok 32.848s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.140 — fix(revive)：准入 CAS 落空同步权威生命周期（REVIVE-RACE-1）
 
 **现状**：内存任务句柄的 `status` 落后于数据库时，`admitTask` 用过期 expected status 做 CAS 必落空（`lifecycle changed before admission (expected status "running")`），监督每轮反复复活失败。

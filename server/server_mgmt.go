@@ -251,15 +251,23 @@ func (s *Server) pgListAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dtos := agentDTOs(ags)
-	// overlay per-agent binding counts (mcp/skill by id, tools by key) — best-effort.
-	if mcp, skill, tools, err := pg.AgentBindingCounts(); err == nil {
+	// overlay per-agent binding counts (mcp/skill by id, tools by key).
+	//
+	// AGENT-BINDING-OBS-1：查询失败不再静默返回全 0（那会被误读成「没有绑定」），
+	// 日志 + 响应字段 binding_counts_error 同时暴露降级原因，供运维/前端展示。
+	out := map[string]any{"agents": dtos, "binding_counts_error": ""}
+	mcp, skill, tools, err := pg.AgentBindingCounts()
+	if err != nil {
+		log.Printf("[agents] 绑定计数查询失败（页面计数为 0 是降级值，非真实绑定数）: %v", err)
+		out["binding_counts_error"] = err.Error()
+	} else {
 		for i := range dtos {
 			dtos[i].McpCount = mcp[ags[i].ID]
 			dtos[i].SkillCount = skill[ags[i].ID]
 			dtos[i].ToolCount = tools[ags[i].Key]
 		}
 	}
-	writeJSON(w, 200, map[string]any{"agents": dtos})
+	writeJSON(w, 200, out)
 }
 
 // pgCreateAgent creates a CUSTOM conversational agent (builtin=false, role
