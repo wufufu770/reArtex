@@ -559,10 +559,19 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.Lock()
 	cfg, on := s.llmCfg, s.llmOn
 	s.cfgMu.Unlock()
+	var reloadErr error
 	if on {
-		_ = s.applyLLM(cfg)
+		reloadErr = s.applyLLM(cfg)
+		if reloadErr != nil {
+			// AGENT-HOTRELOAD-VIS-1：数据库已写入新配置，但热重建失败时运行中的
+			// agent 仍用旧配置；此前静默吞错返回 ok:true，须显式暴露（不回滚 DB）。
+			log.Printf("[agents] %s 配置已保存但热重载失败: %v", a.Key, reloadErr)
+		}
 	}
 	resp := map[string]any{"ok": true}
+	if reloadErr != nil {
+		resp["reload_error"] = reloadErr.Error()
+	}
 	if req.MaxTurns != nil {
 		resp["max_turns"] = *req.MaxTurns
 	}

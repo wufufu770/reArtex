@@ -1,3 +1,13 @@
+## 0.18.152 — fix(agents)：agent 配置热重载失败显式暴露（AGENT-HOTRELOAD-VIS-1，步骤 3 审计 #6）
+
+**现状**：`server/server_mgmt.go` 保存 agent 配置后 `_ = s.applyLLM(cfg)` 静默吞掉 live 重建错误，仍返回 `{"ok":true}`；DB 已写新参数但运行中的 agent 仍用旧配置，需重启才生效且 UI 无告警。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：捕获 `applyLLM` 错误，打 `[agents] … 热重载失败` 日志并在响应追加 `reload_error` 字段（不回滚已写入的 DB 配置，保留 `ok:true` 的保存语义）；新测试 `server/agent_hotreload_vis_test.go` 注入空 `agent.Config` 钉住该字段。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAgentConfigSurfacesHotReloadFailure|^TestUserJourneyE2ESmoke$'` → `ok 29.637s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.151 — fix(metrics)：度量与监督快照不再把 SQL 错误伪装成 0（METRICS-ERR-VIS-1，步骤 3 审计 #2）
 
 **现状**：`metrics_view.go` 与 `supervision.go` 大量 `_ = QueryRow(...).Scan(...)` 静默吞错；表缺失/连接抖动时 `/api/llm/records/stats` 与 `/api/metrics/loop` 返回 200 全 0，监督快照更会把「0 事实 / 0 finding / 0 cap 触发」喂给监督 LLM，可能据此错误暂停任务或放宽 cap。
