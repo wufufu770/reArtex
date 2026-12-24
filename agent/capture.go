@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -118,7 +120,8 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				out = sensitiveResultMetadata(toolName, out)
 			}
 			rec(db.Activity{Kind: "tool_result", Tool: toolName, ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
+				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out,
+				Metadata: webFetchResultMeta(toolName, out, ev.ToolResult.IsError)})
 		case harness.KindText:
 			addDelta("text", ev.Text)
 		case harness.KindThinking:
@@ -192,6 +195,84 @@ func blocksText(blocks []llm.ContentBlock) string {
 		}
 	}
 	return b.String()
+}
+
+// wfMetaPrefix marks the machine-readable trailer WebFetch appends to results.
+const wfMetaPrefix = "[WF_META] "
+
+// reReasonCode pulls reason_code=<code> out of SoD block messages.
+var reReasonCode = regexp.MustCompile(`reason_code=([A-Za-z0-9_]+)`)
+
+// webFetchResultMeta extracts structured health metadata for a tool result.
+//
+// Primary source: the [WF_META] JSON trailer WebFetch appends. When it is
+// absent or malformed, an error result is classified from its text instead
+// (harness/sod/permission/hook failures reach this layer as prose), so a
+// broken meta line never hides the failure. Successful results without meta
+// carry no metadata.
+func webFetchResultMeta(toolName, out string, isErr bool) json.RawMessage {
+	if meta, ok := parseWFMetaLine(out); ok {
+		return meta
+	}
+	if !isErr {
+		return nil
+	}
+	b, err := json.Marshal(map[string]string{
+		"class":  classifyToolResultText(out),
+		"tool":   toolName,
+		"source": "text",
+	})
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// parseWFMetaLine finds and validates the [WF_META] trailer. Bad JSON (or a
+// missing class) is tolerated as "no meta": the caller falls back to text.
+func parseWFMetaLine(out string) (json.RawMessage, bool) {
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), wfMetaPrefix)
+		if !ok {
+			continue
+		}
+		var probe map[string]any
+		if err := json.Unmarshal([]byte(rest), &probe); err != nil {
+			return nil, false
+		}
+		if _, ok := probe["class"].(string); !ok {
+			return nil, false
+		}
+		return json.RawMessage(rest), true
+	}
+	return nil, false
+}
+
+// classifyToolResultText buckets prose-only error results into stable classes.
+// SoD is checked first: its message is structured and may mention permissions.
+func classifyToolResultText(out string) string {
+	if m := reReasonCode.FindStringSubmatch(out); m != nil {
+		return "sod_" + m[1]
+	}
+	s := strings.ToLower(out)
+	switch {
+	case strings.Contains(s, "[sod]") || strings.Contains(s, "判定面：平台确定性"):
+		return "sod_unclassified"
+	case strings.Contains(s, "permission denied"), strings.Contains(s, "denied by user"),
+		strings.Contains(s, "permission") && strings.Contains(s, "denied"):
+		return "permission_denied"
+	case strings.Contains(s, "hook") && (strings.Contains(s, "block") || strings.Contains(s, "拦截")):
+		return "hook_blocked"
+	case strings.Contains(s, "unknown tool"), strings.Contains(s, "no such tool"),
+		strings.Contains(s, "tool not found"), strings.Contains(s, "unrecognized tool"):
+		return "harness_unknown_tool"
+	case strings.Contains(s, "invalid input"), strings.Contains(s, "invalid argument"),
+		strings.Contains(s, "cannot unmarshal"), strings.Contains(s, "invalid json"),
+		strings.Contains(s, "bad request"):
+		return "harness_bad_input"
+	default:
+		return "unclassified"
+	}
 }
 
 // firstLine returns a single-line, rune-capped preview for the summary column.

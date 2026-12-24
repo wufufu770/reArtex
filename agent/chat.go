@@ -224,6 +224,13 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		}
 		c.auditTriggerGate(agentKey, hit)
 	}
+	// 会话的任务身份决定 WebFetch 是否可用：没有任务身份时录制代理会按
+	// 「未归属」拒绝（A-01 翻转），装上也只会得到 403 噪声；直接关掉并留一行日志。
+	taskID := egressTaskID(ctx, 0)
+	webFetchOK := webFetchAvailable(taskID)
+	if !webFetchOK {
+		log.Printf("[chat] WebFetch 关闭：会话无任务身份（proxy=%q）", c.proxyAddr)
+	}
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SystemPrompt:    system,
@@ -232,12 +239,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		// egressTaskID(ctx,0)：会话未绑定任务 ⇒ 无任务身份。A-01 翻转后这样的
-		// WebFetch 会被代理按「未携带任务身份」拒绝（例外只有启动期平台通道白
-		// 名单，且 WebFetch 是 agent 发起的、不属于平台通道）——要联网就把会话
-		// 绑定任务（egressTaskID 取绑定的任务号）。
-		WebFetchProxy:  egressProxyURL(c.proxyAddr, egressTaskID(ctx, 0)),
+		EnableWebFetch:  webFetchOK, // 有任务身份才装：无身份的出网在代理侧必被拒
+		// WebFetchProxy 带任务身份令牌（egressProxyURL）：代理靠 Proxy-Authorization
+		// 识别归属，没有令牌 ⇒ 请求被判「未归属」⇒ 不受任务范围校验。
+		WebFetchProxy:  egressProxyURL(c.proxyAddr, taskID),
 		WebFetchCACert: c.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// R1（A-15B 收口）：与 planner/worker/mainagent 同口径——独立出口代理缺失
@@ -255,7 +260,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		// A-01 翻转后这类请求在代理侧被拒绝并留 traffic 记录（平台通道白名单是
 		// 唯一例外，WebFetch/Bash 属 agent 发起、不在白名单语义内）——要联网就把
 		// 会话绑定任务，而不是伪装成有任务范围。
-		BashEnv:     proxyEnv(c.proxyAddr, c.proxyCACert, egressTaskID(ctx, 0)), // Bash 子命令默认走代理+信任 CA
+		BashEnv:     proxyEnv(c.proxyAddr, c.proxyCACert, taskID), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:  sessionWorkDir,
 		MaxTurns:    maxTurns,
 		MaxDuration: maxDuration,
@@ -378,6 +383,11 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	c.saveAutoSnapshot(sessionID, s.Messages(), def.Unlock)
 	return text, err
 }
+
+// webFetchAvailable reports whether WebFetch may be enabled for a run: it is
+// only meaningful when the request carries a task identity (the recording
+// proxy rejects unattributed egress, A-01).
+func webFetchAvailable(taskID int64) bool { return taskID > 0 }
 
 // saveAutoSnapshot 写本轮自动快照（H-12）。快照只增不改；失败不影响对话。
 func (c *ChatAgent) saveAutoSnapshot(sessionID string, msgs []llm.Message, unlock *actool.UnlockSet) {

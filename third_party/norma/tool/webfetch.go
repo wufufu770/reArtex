@@ -5,13 +5,18 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/norma/permission"
@@ -68,13 +73,42 @@ func NewWebFetch(cfg WebFetchConfig) CoreTool {
 const maxFetchBytes = 2 << 20 // 2 MiB
 
 // newFetchClient returns an HTTP client honoring the proxy / TLS config.
+//
+// Configuration failures are not fatal here: WebSearch shares this constructor
+// and keeps its historical best-effort behavior. WebFetch uses newFetchSetup,
+// which remembers the failure and refuses the call instead of silently going
+// direct.
 func newFetchClient(cfg WebFetchConfig) *http.Client {
+	return newFetchSetup(cfg).client
+}
+
+// fetchSetup is the network configuration of one WebFetch/WebSearch instance.
+//
+// proxyErr / caErr record configuration failures instead of swallowing them:
+// a proxy URL that cannot be parsed must never degrade into a direct
+// connection (that would silently bypass the recording/scope proxy), and an
+// unusable CA file must fail HTTPS loudly instead of falling back to system
+// roots and surfacing as a confusing TLS error.
+type fetchSetup struct {
+	client   *http.Client
+	proxyErr error
+	caErr    error
+}
+
+func newFetchSetup(cfg WebFetchConfig) fetchSetup {
+	s := fetchSetup{client: &http.Client{}}
 	if cfg.Proxy == "" && !cfg.InsecureTLS && cfg.CACert == "" {
-		return &http.Client{}
+		return s
 	}
 	tr := &http.Transport{}
 	if cfg.Proxy != "" {
-		if pu, err := url.Parse(cfg.Proxy); err == nil {
+		pu, err := url.Parse(cfg.Proxy)
+		if err != nil || pu.Scheme == "" || pu.Host == "" {
+			if err == nil {
+				err = errors.New("缺少 scheme 或主机")
+			}
+			s.proxyErr = fmt.Errorf("代理地址 %q 无效: %v", cfg.Proxy, err)
+		} else {
 			tr.Proxy = http.ProxyURL(pu)
 		}
 	}
@@ -84,17 +118,123 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 	case cfg.CACert != "":
 		// Trust the proxy's CA in addition to the system roots, so certs it
 		// re-signs verify while every other connection stays fully checked.
-		if pem, err := os.ReadFile(cfg.CACert); err == nil {
+		pem, err := os.ReadFile(cfg.CACert)
+		if err != nil {
+			s.caErr = fmt.Errorf("CA 证书 %q 读取失败: %v", cfg.CACert, err)
+		} else {
 			pool, _ := x509.SystemCertPool()
 			if pool == nil {
 				pool = x509.NewCertPool()
 			}
-			if pool.AppendCertsFromPEM(pem) {
+			if !pool.AppendCertsFromPEM(pem) {
+				s.caErr = fmt.Errorf("CA 证书 %q 不含可用的 PEM 证书", cfg.CACert)
+			} else {
 				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
 			}
 		}
 	}
-	return &http.Client{Transport: tr}
+	s.client = &http.Client{Transport: tr}
+	return s
+}
+
+// configErrFor reports whether rawURL must be refused because the network
+// configuration is unusable. A proxy failure affects every scheme; a CA
+// failure only matters for HTTPS (plain HTTP never does a TLS handshake).
+func (s fetchSetup) configErrFor(rawURL string) (class string, err error) {
+	if s.proxyErr != nil {
+		return wfProxy, s.proxyErr
+	}
+	if s.caErr != nil && strings.HasPrefix(strings.ToLower(rawURL), "https://") {
+		return wfTLS, s.caErr
+	}
+	return "", nil
+}
+
+// WF_<CLASS> is the stable, machine-readable error taxonomy of WebFetch. The
+// human-readable prefix ("Error fetching URL") stays; the class is appended in
+// brackets so callers can aggregate failures without parsing prose.
+const (
+	wfURLScheme   = "WF_URL_SCHEME"
+	wfStaticAsset = "WF_STATIC_ASSET"
+	wfBadRequest  = "WF_BAD_REQUEST"
+	wfDNS         = "WF_DNS"
+	wfConnect     = "WF_CONNECT"
+	wfTLS         = "WF_TLS"
+	wfProxy       = "WF_PROXY"
+	wfProxyDenied = "WF_PROXY_DENIED"
+	wfEgressDeny  = "WF_EGRESS_DENY"
+	wfTimeout     = "WF_TIMEOUT"
+	wfCanceled    = "WF_CANCELED"
+	wfRedirect    = "WF_REDIRECT"
+	wfHTTPStatus  = "WF_HTTP_STATUS"
+	wfRead        = "WF_READ"
+	wfInternal    = "WF_INTERNAL"
+	wfOK          = "ok"
+)
+
+// wfMeta is the machine-readable trailer every WebFetch result carries. One
+// JSON object per call ⇒ callers can aggregate error classes without parsing
+// prose.
+type wfMeta struct {
+	Class     string `json:"class"`
+	Status    int    `json:"status"`
+	Attempts  int    `json:"attempts"`
+	MS        int64  `json:"ms"`
+	Bytes     int    `json:"bytes"`
+	Truncated bool   `json:"truncated"`
+}
+
+func (m wfMeta) line() string {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return ""
+	}
+	return "\n[WF_META] " + string(b)
+}
+
+const (
+	defaultWebFetchTimeout = 30 * time.Second
+	webFetchTimeoutEnv     = "NORMA_WEBFETCH_TIMEOUT_SEC"
+	minWebFetchTimeoutSec  = 5
+	maxWebFetchTimeoutSec  = 120
+	// webFetchMaxAttempts bounds same-proxy retries: 2 total attempts, never a
+	// direct attempt.
+	webFetchMaxAttempts = 2
+	// webFetchRetryDelay is the base backoff between same-proxy attempts
+	// (jitter is added on top).
+	webFetchRetryDelay = 200 * time.Millisecond
+)
+
+// webFetchTimeout reads NORMA_WEBFETCH_TIMEOUT_SEC (5..120 seconds, default
+// 30). Out-of-range or unparsable values fall back to the default rather than
+// being clamped: a typo should not silently become a 2-minute hang.
+func webFetchTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv(webFetchTimeoutEnv))
+	if raw == "" {
+		return defaultWebFetchTimeout
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < minWebFetchTimeoutSec || n > maxWebFetchTimeoutSec {
+		return defaultWebFetchTimeout
+	}
+	return time.Duration(n) * time.Second
+}
+
+// wfFetchError builds a classified "Error fetching URL" result with its meta
+// trailer. Cause text goes before the URL (see fetchErrCause).
+func wfFetchError(class string, status, attempts, bytesRead int, truncated bool, started time.Time, format string, args ...any) Result {
+	msg := "Error fetching URL [" + class + "]: " + fmt.Sprintf(format, args...)
+	msg += wfMeta{Class: class, Status: status, Attempts: attempts,
+		MS: time.Since(started).Milliseconds(), Bytes: bytesRead, Truncated: truncated}.line()
+	return Errorf(msg)
+}
+
+// wfInputError is wfFetchError for failures before any request is attempted;
+// the historical "Error: " prefix of input validation stays.
+func wfInputError(class string, started time.Time, format string, args ...any) Result {
+	msg := "Error: " + fmt.Sprintf(format, args...)
+	msg += wfMeta{Class: class, MS: time.Since(started).Milliseconds()}.line()
+	return Errorf(msg)
 }
 
 // proxyLikelyErr reports whether a fetch error is the kind a recording/MITM proxy
@@ -156,7 +296,7 @@ func staticAssetExt(rawURL string) string {
 }
 
 func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *ToolContext) (Result, error) {
-	client := newFetchClient(cfg)
+	setup := newFetchSetup(cfg)
 	// direct is the no-proxy fallback used when a proxied fetch fails for a
 	// proxy-caused reason (closed tunnel / failed CONNECT / TLS or HTTP2 mismatch):
 	// it bypasses the configured proxy so a recording/MITM hiccup doesn't fail an
@@ -175,33 +315,42 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		direct = newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS})
 	}
 	return func(ctx context.Context, input json.RawMessage, _ *ToolContext) (Result, error) {
+		started := time.Now()
 		var in struct {
 			URL     string `json:"url"`
 			Extract bool   `json:"extract"`
 		}
 		if err := json.Unmarshal(input, &in); err != nil {
-			return Result{}, err
+			return wfInputError(wfBadRequest, started, "%v", err), nil
 		}
 		if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") {
-			return Errorf("Error: url must start with http:// or https://"), nil
+			return wfInputError(wfURLScheme, started, "url must start with http:// or https://"), nil
 		}
 		if ext := staticAssetExt(in.URL); ext != "" {
-			return Errorf("Error: WebFetch does not fetch static assets (" + ext + " file). It reads HTML pages, documentation, and API responses — not linked resources like scripts, styles, images, or fonts. Fetch the page that references this asset instead."), nil
+			return wfInputError(wfStaticAsset, started, "WebFetch does not fetch static assets (%s file). It reads HTML pages, documentation, and API responses — not linked resources like scripts, styles, images, or fonts. Fetch the page that references this asset instead.", ext), nil
 		}
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		// A broken proxy/CA configuration is reported on every call and never
+		// degrades into a direct connection.
+		if class, cerr := setup.configErrFor(in.URL); cerr != nil {
+			return wfFetchError(class, 0, 0, 0, false, started,
+				"配置错误，拒绝直连: %v (url: %s)", cerr, in.URL), nil
+		}
+		cctx, cancel := context.WithTimeout(ctx, webFetchTimeout())
 		defer cancel()
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil)
 		if err != nil {
-			return Errorf("Error: " + err.Error()), nil
+			return wfFetchError(wfBadRequest, 0, 0, 0, false, started, "%v (url: %s)", err, in.URL), nil
 		}
 		req.Header.Set("user-agent", "norma/0.4")
-		resp, err := client.Do(req)
-		// One direct retry when the proxied attempt failed for a proxy-caused reason.
-		// A non-proxy error (bad host, caller timeout/cancel) is returned as-is — a
-		// direct retry wouldn't fix it. The direct response is NOT captured by the proxy.
-		if err != nil && direct != nil && proxyLikelyErr(err) {
+		resp, attempts, err := doFetchWithRetry(cctx, setup.client, req)
+		// One direct retry when the proxied attempt failed for a proxy-caused
+		// reason. A non-proxy error (bad host, caller timeout/cancel) is returned
+		// as-is — a direct retry wouldn't fix it. The direct response is NOT
+		// captured by the proxy.
+		if err != nil && direct != nil && directFallbackEligible(err) {
 			if r2, e2 := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil); e2 == nil {
 				r2.Header.Set("user-agent", "norma/0.4")
+				attempts++
 				if resp2, err2 := direct.Do(r2); err2 == nil {
 					resp, err = resp2, nil
 				} else {
@@ -210,10 +359,47 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 			}
 		}
 		if err != nil {
-			return Errorf("Error fetching URL: " + err.Error()), nil
+			return wfFetchError(classifyFetchErr(err), 0, attempts, 0, false, started,
+				"%s (url: %s)", fetchErrCause(err), in.URL), nil
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
+
+		// 4xx/5xx are failures, not content. Read a bounded body so the status
+		// page (and any egress-denial marker) stays visible in the result.
+		if resp.StatusCode >= 400 {
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			class := wfHTTPStatus
+			reason := strings.TrimSpace(resp.Header.Get("X-Artex-Egress-Reason"))
+			switch {
+			case resp.StatusCode == http.StatusProxyAuthRequired:
+				class = wfProxyDenied
+			case reason != "" || strings.Contains(string(body), "出网被任务范围拦截"):
+				class = wfEgressDeny
+			}
+			detail := oneLine(string(body), 600)
+			if detail == "" {
+				detail = http.StatusText(resp.StatusCode)
+			}
+			if reason != "" {
+				detail = "reason=" + reason + "; " + detail
+			}
+			if rerr != nil {
+				detail += fmt.Sprintf("（读取正文失败: %v）", rerr)
+			}
+			return wfFetchError(class, resp.StatusCode, attempts, len(body), false, started,
+				"HTTP %d %s: %s (url: %s)", resp.StatusCode, http.StatusText(resp.StatusCode), detail, in.URL), nil
+		}
+
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes+1))
+		byteTruncated := false
+		if len(body) > maxFetchBytes {
+			body = body[:maxFetchBytes]
+			byteTruncated = true
+		}
+		if rerr != nil {
+			return wfFetchError(wfRead, resp.StatusCode, attempts, len(body), byteTruncated, started,
+				"读取正文失败（已读 %d 字节）: %v (url: %s)", len(body), rerr, in.URL), nil
+		}
 
 		header := fmt.Sprintf("[%d %s] %s\n", resp.StatusCode, http.StatusText(resp.StatusCode), in.URL)
 		// Cheap fingerprint signal that HTML→Markdown would otherwise hide.
@@ -240,8 +426,196 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		} else {
 			out = string(body)
 		}
-		return Text(truncate(header+strings.TrimSpace(out), 50000)), nil
+		raw := header + strings.TrimSpace(out)
+		rendered := truncate(raw, 50000)
+		meta := wfMeta{
+			Class:     wfOK,
+			Status:    resp.StatusCode,
+			Attempts:  attempts,
+			MS:        time.Since(started).Milliseconds(),
+			Bytes:     len(body),
+			Truncated: byteTruncated || len(rendered) < len(raw),
+		}
+		return Text(strings.TrimRight(rendered, "\n") + meta.line()), nil
 	}
+}
+
+// doFetchWithRetry runs at most webFetchMaxAttempts GET attempts through the
+// SAME client (same proxy): a proxy hiccup must not silently become a direct
+// connection. Only transient transport failures (EOF/reset) and 502/503/504
+// gateway statuses are retried; a scope denial (403), a timeout or a caller
+// cancellation is final.
+func doFetchWithRetry(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, int, error) {
+	attempts := 0
+	for {
+		attempts++
+		resp, err := client.Do(req)
+		if attempts >= webFetchMaxAttempts || !webFetchRetryable(ctx, req, resp, err) {
+			return resp, attempts, err
+		}
+		if resp != nil && resp.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		}
+		delay := webFetchRetryDelay + time.Duration(rand.Int63n(int64(100*time.Millisecond)))
+		select {
+		case <-ctx.Done():
+			return nil, attempts, ctx.Err()
+		case <-time.After(delay):
+		}
+		// Fresh request per attempt: a sent request carries per-attempt state.
+		next, rerr := http.NewRequestWithContext(ctx, req.Method, req.URL.String(), nil)
+		if rerr != nil {
+			return nil, attempts, rerr
+		}
+		next.Header = req.Header.Clone()
+		req = next
+	}
+}
+
+// webFetchRetryable is the retry predicate: GET only, caller context still
+// live, and either a transient transport error or a 502/503/504 response.
+func webFetchRetryable(ctx context.Context, req *http.Request, resp *http.Response, err error) bool {
+	if ctx.Err() != nil || req.Method != http.MethodGet {
+		return false
+	}
+	if err != nil {
+		return transientTransportErr(err)
+	}
+	if resp == nil {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+// transientTransportErr matches the transport failures a proxy restart
+// produces: EOF / connection reset. Timeouts, DNS and cancellation are
+// excluded (a retry cannot fix them).
+func transientTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "connection reset") || strings.HasSuffix(s, " eof")
+}
+
+// classifyFetchErr maps a transport-level fetch error onto the stable WF_*
+// taxonomy. It prefers errors.Is/As over string matching; the string cases are
+// the finite set Go's HTTP stack leaves untyped.
+func classifyFetchErr(err error) string {
+	if err == nil {
+		return wfInternal
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return wfTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return wfCanceled
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return wfDNS
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return wfTimeout
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return wfTLS
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return wfTLS
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuth) {
+		return wfTLS
+	}
+	var hostnameErr x509.HostnameError
+	if errors.As(err, &hostnameErr) {
+		return wfTLS
+	}
+	var invalidCert x509.CertificateInvalidError
+	if errors.As(err, &invalidCert) {
+		return wfTLS
+	}
+	s := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(s, "proxy authentication"), strings.Contains(s, "407 proxy"),
+		strings.Contains(s, " 407 "):
+		return wfProxyDenied
+	case strings.Contains(s, "proxyconnect"):
+		return wfProxy
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return wfConnect
+	}
+	switch {
+	case strings.Contains(s, "stopped after") && strings.Contains(s, "redirect"):
+		return wfRedirect
+	case strings.Contains(s, "no such host"):
+		return wfDNS
+	case strings.Contains(s, "tls:"), strings.Contains(s, "x509:"):
+		return wfTLS
+	case strings.Contains(s, "connection refused"):
+		return wfConnect
+	case strings.Contains(s, "connection reset"), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return wfConnect
+	case strings.Contains(s, "malformed http"), strings.Contains(s, "protocol error"):
+		return wfProxy
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Op == "parse" {
+		return wfBadRequest
+	}
+	return wfInternal
+}
+
+// fetchErrCause strips Go's `Get "<url>": ` wrapper so the cause comes before
+// the URL in the result line (the URL is appended once, at the end).
+func fetchErrCause(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err.Error()
+	}
+	return err.Error()
+}
+
+// directFallbackEligible reports whether the opt-in no-proxy retry may run.
+// Authentication failures (401/403/407/Forbidden/Proxy Authentication) are
+// never retried directly: the proxy is answering, and bypassing it would turn
+// a scope or credential denial into ungoverned egress.
+func directFallbackEligible(err error) bool {
+	if !proxyLikelyErr(err) {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, n := range []string{"401", "403", "407", "forbidden", "proxy authentication"} {
+		if strings.Contains(s, n) {
+			return false
+		}
+	}
+	return true
 }
 
 var (

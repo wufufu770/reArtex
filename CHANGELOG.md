@@ -1,3 +1,19 @@
+## 0.18.137 — fix(webfetch)：错误分类可观测性 + 同代理有界重试 + 熔断隔离（WEBFETCH-HEALTH-1，A-16 Tier-0 例外）
+
+**现状**：内网实测 WebFetch 1,245 次调用 / 1,097 次错误（88%）；仓库侧既有实现把 HTTP 4xx/5xx 与正文读错当成功、CA/代理配置错误静默吞掉、固定 30s 无同代理重试、无任务会话装配必被 SoD 拒的工具、网络/目标失败计入全局工具熔断。
+
+**落地**（业务文件 5 个 + 新增测试 5 个）：
+- `third_party/norma/tool/webfetch.go`：`[WF_<CLASS>]` 稳定分类（保留 `Error fetching URL` 前缀、cause 在 URL 前）、HTTP ≥400 算错误并带出 `X-Artex-Egress-Reason` / 范围拒绝标记、正文读错不吞、代理/CA 配置错误不静默直连、仅瞬时 EOF/reset/502/503/504 的同代理最多 2 次尝试、`NORMA_WEBFETCH_TIMEOUT_SEC`（5..120，默认 30）、每行结果末尾 `[WF_META]` JSON、直连兜底对 401/403/407 关闭（默认仍关闭）。
+- `traffic/egress.go`：`EgressDecision.ReasonCode` 全拒绝分支 + 审计 payload + 403 响应头 `X-Artex-Egress-Decision/Reason/Task` 与修复提示；**allow/deny 判定逐条不变**。
+- `agent/capture.go`：`webFetchResultMeta` 解析 `[WF_META]`，坏 JSON 容错并按文本兜底分类，写入 `Activity.Metadata`。
+- `internal/sod/chain.go`（Tier-0）：`countsTowardToolCircuit` 让 WebFetch 的网络/目标/治理类失败不再喂全局工具熔断；成功与其它工具行为不变。
+- `agent/chat.go`：无任务身份的独立 chat 不再装配必被拒的 WebFetch（有任务身份的会话不受影响）。
+- 新测试：`third_party/norma/tool/webfetch_health_test.go`、`traffic/egress_reason_test.go`、`agent/capture_webfetch_meta_test.go`、`internal/sod/webfetch_circuit_test.go`、`agent/chat_webfetch_gate_test.go`；既有测试未改。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 通过；`(cd third_party/norma && go test ./tool/ -count=1)` → `ok 3.747s`；隔离库 `go test ./traffic/ ./agent/ ./internal/sod/ -count=1` → `ok 22.393s / ok 445.292s / ok 34.685s`。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未改任何 allow/deny 与放行清单；未 `git push`。
+
 ## 0.18.136 — test(isolation)：修两个既有测试缺陷（TESTISO-1 / ACTIONGATE-TESTFIX-1）
 
 **现状**（全量 `./server` 回归时暴露，单独跑均绿）：

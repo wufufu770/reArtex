@@ -60,6 +60,10 @@ type EgressDecision struct {
 	Method     string `json:"method"`
 	Allowed    bool   `json:"allowed"`
 	Reason     string `json:"reason"`
+	// ReasonCode 是拒绝原因的稳定机器码（reason 是给人看的文案）。
+	// 取值：host_unparsable / unattributed / scope_not_wired / scope_unavailable /
+	// scope_deny / blocked_address / localhost / port_not_allowed。
+	ReasonCode string `json:"reason_code,omitempty"`
 }
 
 // EgressScope 判定「任务可以出网访问哪些目的地主机」，并把被拦下的判定记进审计链。
@@ -88,26 +92,33 @@ func (g DBEgressScope) RecordEgressDecision(ctx context.Context, d EgressDecisio
 	if g.PG == nil {
 		return errors.New("出网判定留痕未接线")
 	}
-	payload, err := json.Marshal(map[string]any{
-		"task_id":    d.TaskID,
-		"attributed": d.Attributed,
-		"host":       d.Host,
-		"url":        d.URL,
-		"method":     d.Method,
-		"allowed":    d.Allowed,
-		"reason":     d.Reason,
-	})
-	if err != nil {
-		payload = []byte("{}")
-	}
-	_, err = g.PG.AppendAuditEvent(db.AuditEvent{
+	_, err := g.PG.AppendAuditEvent(db.AuditEvent{
 		Actor:    "traffic-proxy",
 		ToolName: "egress",
 		Action:   "deny",
 		Reason:   d.Reason,
-		Payload:  payload,
+		Payload:  d.auditPayload(),
 	})
 	return err
+}
+
+// auditPayload 是判定进审计链的 JSON 形态：reason_code 与 reason 并存，
+// 前者供机器聚合、后者给人读。
+func (d EgressDecision) auditPayload() []byte {
+	payload, err := json.Marshal(map[string]any{
+		"task_id":     d.TaskID,
+		"attributed":  d.Attributed,
+		"host":        d.Host,
+		"url":         d.URL,
+		"method":      d.Method,
+		"allowed":     d.Allowed,
+		"reason":      d.Reason,
+		"reason_code": d.ReasonCode,
+	})
+	if err != nil {
+		return []byte("{}")
+	}
+	return payload
 }
 
 // egressScopeHolder 装出网范围判定。用指针容器是为了能原子替换。
@@ -439,6 +450,7 @@ func (t *Traffic) egressDecide(ctx context.Context, req *http.Request, taskID in
 	}
 	if d.Host == "" {
 		d.Reason = "判不出目的地主机，拒绝出网"
+		d.ReasonCode = "host_unparsable"
 		return d
 	}
 	if !attributed {
@@ -463,15 +475,53 @@ func (t *Traffic) egressDecide(ctx context.Context, req *http.Request, taskID in
 			return d
 		}
 		d.Reason = "未携带任务身份，拒绝出网（fail-closed；无任务平台通道须在启动期白名单登记）"
+		d.ReasonCode = "unattributed"
 		return d
 	}
 	if err := t.egressPolicy().CheckHost(withEgressTask(ctx, taskID), d.Host); err != nil {
 		d.Reason = err.Error()
+		d.ReasonCode = egressDenyReasonCode(d.Host, err)
 		return d
 	}
 	d.Allowed = true
 	d.Reason = "在任务范围内"
 	return d
+}
+
+// egressDenyReasonCode 把一次拒绝归类成稳定的机器码（reason 是给人看的文案，
+// 机器码供聚合统计）。
+//
+// 段规则拒绝来自 netguard 的错误文案（该包不在本次改动面内），这里用有限
+// 字符串匹配归类；范围判定的几种失败按顺序区分。
+func egressDenyReasonCode(host string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "不在本任务范围内"):
+		return "scope_deny"
+	case strings.Contains(msg, "未接线"):
+		return "scope_not_wired"
+	case strings.Contains(msg, "范围判定失败"):
+		return "scope_unavailable"
+	case strings.Contains(msg, "缺少目的地主机名"):
+		return "host_unparsable"
+	case strings.Contains(msg, "拒绝访问受限地址"):
+		if netguard.IsLoopbackHost(host) {
+			return "localhost"
+		}
+		return "blocked_address"
+	case strings.Contains(msg, "拒绝访问"):
+		return "localhost"
+	}
+	if net.ParseIP(host) != nil {
+		return "blocked_address"
+	}
+	if netguard.IsLoopbackHost(host) {
+		return "localhost"
+	}
+	return "scope_deny"
 }
 
 // egressGate 是代理的准入闸：目的地不在任务范围内就不许走。
@@ -492,7 +542,7 @@ func (t *Traffic) egressGate(res http.ResponseWriter, req *http.Request) (bool, 
 			taskID, attributed := egressTaskOf(req)
 			d := EgressDecision{TaskID: taskID, Attributed: attributed,
 				Host: egressDestinationHost(req), Method: req.Method,
-				Allowed: false, Reason: reason}
+				Allowed: false, Reason: reason, ReasonCode: "port_not_allowed"}
 			if req.URL != nil {
 				d.URL = req.URL.String()
 			}
@@ -554,8 +604,47 @@ func (t *Traffic) recordEgressDenial(req *http.Request, d EgressDecision) {
 // "superfluous response.WriteHeader" 日志 —— 那是它自己的兜底，不影响我们回的 403。
 func writeEgressDenied(res http.ResponseWriter, d EgressDecision) {
 	res.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	// 机器可读的判定头：客户端（WebFetch 等）据此把拒绝归类，而不是把 403
+	// 当目标站响应。头值只用 ASCII（reason 的完整中文文案在正文里）。
+	res.Header().Set("X-Artex-Egress-Decision", "deny")
+	if d.ReasonCode != "" {
+		res.Header().Set("X-Artex-Egress-Reason", d.ReasonCode)
+	}
+	res.Header().Set("X-Artex-Egress-Task", egressTaskHeader(d.TaskID))
 	res.WriteHeader(http.StatusForbidden)
-	fmt.Fprintf(res, "出网被任务范围拦截：%s\n目标：%s\n任务：%s\n", d.Reason, d.Host, egressTaskLabel(d.TaskID))
+	fmt.Fprintf(res, "出网被任务范围拦截：%s\n目标：%s\n任务：%s\n修复：%s\n",
+		d.Reason, d.Host, egressTaskLabel(d.TaskID), egressRepairHint(d))
+}
+
+// egressTaskHeader 把任务号写成 ASCII 头值（HTTP 头里不放中文标签）。
+func egressTaskHeader(taskID int64) string {
+	if taskID <= 0 {
+		return "unattributed"
+	}
+	return strconv.FormatInt(taskID, 10)
+}
+
+// egressRepairHint 按拒绝原因给出下一步：模型/人拿到 403 时要知道该改什么，
+// 而不是把它当目标站 WAF 反复重试。
+func egressRepairHint(d EgressDecision) string {
+	switch d.ReasonCode {
+	case "unattributed":
+		return "请求未携带任务身份：把会话绑定到任务（或建任务）后重试；无任务的平台通道须在启动期白名单登记。"
+	case "scope_not_wired", "scope_unavailable":
+		return "出网范围判定不可用（平台接线/数据库问题）：先修复平台侧判定再重试；期间一律拒绝。"
+	case "scope_deny":
+		return "目标不在本任务授权范围：在任务上补充该主机/域名的 scope 行后再试。"
+	case "blocked_address":
+		return "目标是受限地址段（链路本地/云元数据等）：换目标，任何开关都不放开这一段。"
+	case "localhost":
+		return "目标是本机地址：如确需访问本机靶场，按平台配置单独放开环回（不要连带放开云元数据）。"
+	case "port_not_allowed":
+		return "CONNECT 目标端口不在白名单：改用 443，或把端口加进 settings 的 egress_allowed_ports。"
+	case "host_unparsable":
+		return "URL 里取不出目标主机：检查 URL 是否完整（scheme://host[:port]/path）。"
+	default:
+		return "检查任务范围与目标地址后重试。"
+	}
 }
 
 // egressTaskLabel 把任务号写成给人看的标签。

@@ -881,13 +881,96 @@ func (c *Chain) PostToolUse(ctx context.Context, name string, input, result []by
 			c.recentDenied.Delete(name + "|" + CanonicalDigest(input))
 		} else {
 			c.noteCredentialOutcome(name, result, isErr)
-			if err := c.deps.DB.RecordToolCallOutcome(name, isErr); err != nil {
-				log.Printf("[sod] 记录工具调用结果失败: tool=%s err=%v", name, err)
+			// WEBFETCH-HEALTH-1：WebFetch 的网络/目标类失败不是工具故障，
+			// 不喂工具健康熔断（见 countsTowardToolCircuit）。
+			if countsTowardToolCircuit(name, result, isErr) {
+				if err := c.deps.DB.RecordToolCallOutcome(name, isErr); err != nil {
+					log.Printf("[sod] 记录工具调用结果失败: tool=%s err=%v", name, err)
+				}
 			}
 		}
 	}
 	if c.inner != nil {
 		c.inner.PostToolUse(ctx, name, input, result, isErr)
+	}
+}
+
+// countsTowardToolCircuit reports whether a finished tool call should feed the
+// tool-health circuit (sod_tool_circuit).
+//
+// WebFetch is special: most of its failures are *network/target* facts, not the
+// tool malfunctioning. A DNS miss, an unreachable host, a TLS/proxy failure, a
+// scope denial, a timeout, an HTTP 4xx/5xx or a truncated read would otherwise
+// open the circuit for WebFetch and silently disable web access for the whole
+// task after a handful of hostile or unreachable targets. The class comes from
+// the [WF_META] trailer; without it we fall back to the text buckets. Successes
+// and every other tool keep the old behaviour (always count).
+func countsTowardToolCircuit(name string, result []byte, isErr bool) bool {
+	if !isErr {
+		return true
+	}
+	if name != "WebFetch" {
+		return true
+	}
+	class := webFetchFailureClass(result)
+	switch class {
+	case "WF_DNS", "WF_CONNECT", "WF_TLS", "WF_PROXY", "WF_PROXY_DENIED",
+		"WF_EGRESS_DENY", "WF_TIMEOUT", "WF_CANCELED", "WF_REDIRECT",
+		"WF_HTTP_STATUS", "WF_READ":
+		return false
+	}
+	if strings.HasPrefix(class, "harness_") || class == "permission_denied" ||
+		class == "hook_blocked" || strings.HasPrefix(class, "sod_") {
+		return false
+	}
+	// WF_INTERNAL / unclassified / input-validation errors: the tool itself is
+	// suspect, keep counting so a genuinely broken WebFetch still trips the
+	// circuit.
+	return true
+}
+
+// reWFReasonCode pulls reason_code=<code> out of SoD block messages.
+var reWFReasonCode = regexp.MustCompile(`reason_code=([A-Za-z0-9_]+)`)
+
+// webFetchFailureClass extracts the failure class from a WebFetch result: the
+// [WF_META] trailer when present, otherwise the same minimal text buckets the
+// agent capture layer uses (kept local to avoid a package cycle).
+func webFetchFailureClass(result []byte) string {
+	out := string(result)
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "[WF_META] ")
+		if !ok {
+			continue
+		}
+		var m struct {
+			Class string `json:"class"`
+		}
+		if err := json.Unmarshal([]byte(rest), &m); err == nil && m.Class != "" {
+			return m.Class
+		}
+		break // 坏 JSON：容错走文本兜底
+	}
+	if m := reWFReasonCode.FindStringSubmatch(out); m != nil {
+		return "sod_" + m[1]
+	}
+	s := strings.ToLower(out)
+	switch {
+	case strings.Contains(s, "[sod]"):
+		return "sod_unclassified"
+	case strings.Contains(s, "permission denied"), strings.Contains(s, "denied by user"),
+		strings.Contains(s, "permission") && strings.Contains(s, "denied"):
+		return "permission_denied"
+	case strings.Contains(s, "hook") && (strings.Contains(s, "block") || strings.Contains(s, "拦截")):
+		return "hook_blocked"
+	case strings.Contains(s, "unknown tool"), strings.Contains(s, "no such tool"),
+		strings.Contains(s, "tool not found"), strings.Contains(s, "unrecognized tool"):
+		return "harness_unknown_tool"
+	case strings.Contains(s, "invalid input"), strings.Contains(s, "invalid argument"),
+		strings.Contains(s, "cannot unmarshal"), strings.Contains(s, "invalid json"),
+		strings.Contains(s, "bad request"):
+		return "harness_bad_input"
+	default:
+		return "unclassified"
 	}
 }
 
