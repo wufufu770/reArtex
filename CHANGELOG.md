@@ -1,3 +1,13 @@
+## 0.18.194 — perf(supervision)：快照无变化确定性跳过（SUPERVISION-SKIP-1，调研3 #6）
+
+**现状**：监督环每 3min 对每个非终态任务跑一次完整 auto Chat 会话，即使确定性快照零变化（等待人工审批/停滞/排队中）也照跑。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`buildSupervisionSnapshotWithDegraded` 回传降级标记；`supervisionShouldSkip` 按快照 SHA-256 与 15min 最长静默心跳做确定性跳过；**降级快照、快照变化、事件直触与软截止审查均不跳过**，治理闸零变化。新增 `server/supervision_skip_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestSupervisionShouldSkipOnlyOnIdenticalHealthySnapshot|TestSupervisionSnapshotMarksDegradedWhenDBDown'` → `ok 1.290s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.193 — perf(engine)：StopTask 补齐 per-task 内存映射清理（ENGINE-STOPCLEAN-1，调研2 B4）
 
 **现状**：`Engine.StopTask` 注释承诺「removes all Engine state for a successfully deleted task」，实际漏清 `quotaPausedOnce`/`drainDoneNotified`/`wakeStat`/`intentOps`/`taskAutoScalers`/`replayFrozen` 与 `stagnationMu` 下的四组状态，长驻进程随任务创建/删除线性增长。

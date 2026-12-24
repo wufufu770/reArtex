@@ -11,6 +11,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"strings"
@@ -30,6 +32,35 @@ const (
 // supervisionState 是监督环的进程内状态（lastTick per task）。
 var supervisionMu sync.Mutex
 var supervisionLast = map[string]time.Time{}
+
+// SUPERVISION-SKIP-1：快照无变化且未降级时的确定性跳过状态。
+var (
+	supervisionLastSnapshot = map[string]string{}
+	supervisionLastRun      = map[string]time.Time{}
+	// 最长静默心跳：即使图完全无变化，也定期跑一次完整监督轮兜底。
+	supervisionMaxSilent = 15 * time.Minute
+)
+
+// supervisionShouldSkip 判断本轮快照是否与上一轮完全一致且无需 LLM。
+// 降级快照（数据读取失败）**永不跳过**，以免掩盖 DB 故障；事件直触与软截止
+// 审查走各自入口，不受此跳过影响。
+func supervisionShouldSkip(taskID, snapshot string, degraded bool, now time.Time) bool {
+	if degraded || snapshot == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(snapshot))
+	key := hex.EncodeToString(sum[:])
+	supervisionMu.Lock()
+	defer supervisionMu.Unlock()
+	prev, seen := supervisionLastSnapshot[taskID]
+	last := supervisionLastRun[taskID]
+	if seen && prev == key && now.Sub(last) < supervisionMaxSilent {
+		return true
+	}
+	supervisionLastSnapshot[taskID] = key
+	supervisionLastRun[taskID] = now
+	return false
+}
 
 // RunSupervisionLoop 是监督环主循环（Server 启动时 go 起一次）。
 func (s *Server) RunSupervisionLoop(ctx context.Context) {
@@ -102,8 +133,13 @@ func (s *Server) fireSupervision(taskID string) {
 			numeric, true, "", "")
 		return
 	}
-	snapshot := s.buildSupervisionSnapshot(taskID)
+	snapshot, degraded := s.buildSupervisionSnapshotWithDegraded(taskID)
 	if snapshot == "" {
+		return
+	}
+	// SUPERVISION-SKIP-1：快照与上一轮完全一致且未降级时跳过无信息增量的
+	// auto 会话（每 15min 最长静默兜底）；降级快照与事件/软截止轮不受影响。
+	if supervisionShouldSkip(taskID, snapshot, degraded, time.Now()) {
 		return
 	}
 	numeric, _ := parseTaskID(taskID)
@@ -186,9 +222,16 @@ func (s *Server) fireSupervisionEvent(taskID, headline string) {
 
 // buildSupervisionSnapshot 确定性组装任务快照（零 LLM）。
 func (s *Server) buildSupervisionSnapshot(taskID string) string {
+	text, _ := s.buildSupervisionSnapshotWithDegraded(taskID)
+	return text
+}
+
+// buildSupervisionSnapshotWithDegraded 同 buildSupervisionSnapshot，同时回传
+// 是否存在统计读取降级（SUPERVISION-SKIP-1：降级快照绝不跳过监督轮）。
+func (s *Server) buildSupervisionSnapshotWithDegraded(taskID string) (string, bool) {
 	t, ok := s.m.Task(taskID)
 	if !ok || t == nil || t.Store == nil {
-		return ""
+		return "", false
 	}
 	var b strings.Builder
 	degraded := false // METRICS-ERR-VIS-1：任一统计读取失败则快照标记降级
@@ -298,7 +341,7 @@ func (s *Server) buildSupervisionSnapshot(taskID string) string {
 	if degraded {
 		b.WriteString("【数据读取降级】本快照部分统计读取失败，上面的 0 不是真实值；不得据此暂停/放宽治理，先检查数据库连接与表结构。\n")
 	}
-	return b.String()
+	return b.String(), degraded
 }
 
 // supervisionPrompt 是监督触发提示词（独立于主持提示词；治理口径 v7 §3）。
