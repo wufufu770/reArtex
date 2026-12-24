@@ -1426,11 +1426,13 @@ func (s *Server) personalTokenSummary(w http.ResponseWriter, r *http.Request) {
 	var totalTokens, cacheRead, cacheWrite, input, output int64
 	totalCost := 0.0
 	prices, perr := pg.ProfilePrices()
+	if perr != nil {
+		writeErr(w, 500, "读取模型单价失败（不降级为 0 成本）: "+perr.Error())
+		return
+	}
 	priceByName := map[string]db.ProfilePrice{}
-	if perr == nil {
-		for _, p := range prices {
-			priceByName[p.ProfileName] = p
-		}
+	for _, p := range prices {
+		priceByName[p.ProfileName] = p
 	}
 	missing := map[string]bool{}
 	for _, p := range byProfile {

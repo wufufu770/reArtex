@@ -272,7 +272,8 @@ FROM llm_usage` + window + ` GROUP BY 1`)
 	defer rows.Close()
 	prices, perr := d.ProfilePrices()
 	if perr != nil {
-		prices = nil
+		// USAGE-LANES-PRICE-ERR-1：读价失败不得降级为全 0 成本 + 伪 prices_missing。
+		return nil, nil, fmt.Errorf("读取模型单价失败（不降级为 0 成本）: %w", perr)
 	}
 	byName := map[string]ProfilePrice{}
 	for _, p := range prices {

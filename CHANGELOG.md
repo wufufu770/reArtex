@@ -1,3 +1,13 @@
+## 0.18.168 — fix(metrics)：UsageLanesByWindow 读价失败不再产出伪 0 成本（USAGE-LANES-PRICE-ERR-1，步骤 3 四轮 #2）
+
+**现状**：`db/metrics.go` 的 `UsageLanesByWindow` 与 `server/personal_api.go` 吞掉 `ProfilePrices()` 错误置 `prices=nil`，产出全 0 成本与伪 `prices_missing`，使 `token_advisor` 成本占比规则永不触发。属 RUN-METRICS-ERR-1 同文件漏掉的调用点。
+
+**落地**（业务文件 2 个 + 新增测试 1 个）：两处读价失败均带落点上抛（个人汇总端点返回 500）；新增 `db/usage_lanes_price_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestUsageLanesByWindowFailsOnDBError|TestRunMetricsSnapshot'` → `ok 1.056s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.167 — fix(control-center)：Tier≤2 未装配动作也如实报错（CC-EXCEPTION-ACTION-VIS-2，步骤 3 四轮 #1）
 
 **现状**：0.18.166 只在三分支 `switch`（pause_task/settle_task/abandon_goal）内调用 `ExecuteAction`；`switch_model`、`revalidate`、`downgrade_to_fact`、`accept_replan` 等其余 Tier≤2 动作不在 switch 内，`actionErr` 恒 nil，仍返回绿色「已处置」。
