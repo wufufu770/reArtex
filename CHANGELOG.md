@@ -1,3 +1,13 @@
+## 0.18.160 — fix(archive)：还原事务中的 EXISTS 查询错误不再静默丢引用（ARCHIVE-RESTORE-ERR-1，步骤 3 二轮 #6）
+
+**现状**：`db/task_archives_restore.go` 的 `rowExists` / `liveTaskExists` 吞掉 `SELECT EXISTS` 的 SQL 错误并返回 `false`；上层据此把 `category_id`/`company_id`/`llm_profile_id` 置 NULL、跳过 `task_scope`/`task_llm_profiles`/`task_relations`/资产重映射，并伪造「已删除」警告，整份还原仍提交成功（静默丢数据）。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：两助手改返回 `(bool, error)` 且带表名/ID 上下文；8 处调用点遇错立即中止并回滚事务。新增 `db/archive_restore_err_test.go` 钉住失效事务下错误上抛。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestArchiveExistsHelpersPropagateSQLErrors|TestTaskArchive'` → `ok 27.261s`；`go test ./db ./server -run 'TestTaskArchive|TestArchive|TestRestore'` → `ok 35.789s / ok 24.656s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.159 — fix(amber)：畸形 URL 不再导致 nil req panic（AMBER-URL-GUARD-1，步骤 3 二轮 #2）
 
 **现状**：`putExternalChannelURL` 只校验 `http(s)://` 前缀；`amber_base_url="http://[::1"` 可写入，之后 `amberWrite`/`amberGet` 丢弃 `http.NewRequest` 的 err 得到 `req=nil` 并立刻 `req.Header.Set` panic；scheduler 中 `go AmberCuratorObserve()` 无 recover，会终止整个进程。

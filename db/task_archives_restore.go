@@ -220,20 +220,38 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	taskRow := taskRows[0]
 	categoryID, _ := jsonInt64(taskRow["category_id"])
-	if categoryID > 0 && !rowExists(tx, "task_categories", categoryID) {
-		taskRow["category_id"] = nil
-		warnings = append(warnings, fmt.Sprintf("任务分类 %d 已删除，已恢复为未分类", categoryID))
+	if categoryID > 0 {
+		ok, err := rowExists(tx, "task_categories", categoryID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			taskRow["category_id"] = nil
+			warnings = append(warnings, fmt.Sprintf("任务分类 %d 已删除，已恢复为未分类", categoryID))
+		}
 	}
 	companyID, _ := jsonInt64(taskRow["company_id"])
-	if companyID > 0 && !rowExists(tx, "companies", companyID) {
-		taskRow["company_id"] = nil
-		warnings = append(warnings, fmt.Sprintf("任务企业 %d 已删除，企业关联已跳过", companyID))
+	if companyID > 0 {
+		ok, err := rowExists(tx, "companies", companyID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			taskRow["company_id"] = nil
+			warnings = append(warnings, fmt.Sprintf("任务企业 %d 已删除，企业关联已跳过", companyID))
+		}
 	}
 	for _, key := range []string{"llm_profile_id", "active_llm_profile_id"} {
 		profileID, _ := jsonInt64(taskRow[key])
-		if profileID > 0 && !rowExists(tx, "llm_profiles", profileID) {
-			taskRow[key] = nil
-			warnings = append(warnings, fmt.Sprintf("LLM 配置 %d 已删除，已从任务配置中移除", profileID))
+		if profileID > 0 {
+			ok, err := rowExists(tx, "llm_profiles", profileID)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				taskRow[key] = nil
+				warnings = append(warnings, fmt.Sprintf("LLM 配置 %d 已删除，已从任务配置中移除", profileID))
+			}
 		}
 	}
 	if err := restoreExplorationStub(tx, snapshot.Tables["explorations"], expID); err != nil {
@@ -386,13 +404,17 @@ func decodeArchiveRows(raw json.RawMessage) ([]map[string]any, error) {
 	return rows, nil
 }
 
-func rowExists(tx *sql.Tx, table string, id int64) bool {
+// ARCHIVE-RESTORE-ERR-1：SELECT EXISTS 的 SQL 错误不得吞成 exists=false，
+// 否则会把「数据库坏了」误判成「引用已删除」，静默清空外键/关联并成功提交还原。
+func rowExists(tx *sql.Tx, table string, id int64) (bool, error) {
 	if table != "task_categories" && table != "llm_profiles" && table != "companies" && table != "tasks" && table != "assets" {
-		return false
+		return false, fmt.Errorf("rowExists 非法表名 %q", table)
 	}
 	var exists bool
-	_ = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM `+table+` WHERE id=$1)`, id).Scan(&exists)
-	return exists
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM `+table+` WHERE id=$1)`, id).Scan(&exists); err != nil {
+		return false, fmt.Errorf("检查 %s 行 %d 是否存在失败: %w", table, id, err)
+	}
+	return exists, nil
 }
 
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
@@ -480,10 +502,16 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 		if !ok || oldID <= 0 {
 			return nil, nil, errors.New("archived asset has invalid id")
 		}
-		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
-			row["company_id"] = nil
-			row["company_source"] = "explicit"
-			warnings = append(warnings, fmt.Sprintf("资产 %d 的企业 %d 已删除，已恢复为未归属", oldID, companyID))
+		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 {
+			exists, err := rowExists(tx, "companies", companyID)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !exists {
+				row["company_id"] = nil
+				row["company_source"] = "explicit"
+				warnings = append(warnings, fmt.Sprintf("资产 %d 的企业 %d 已删除，已恢复为未归属", oldID, companyID))
+			}
 		}
 		if existing, found, err := findArchiveAssetNaturalID(tx, row); err != nil {
 			return nil, nil, err
@@ -495,7 +523,11 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 			continue
 		}
 		candidate := oldID
-		if rowExists(tx, "assets", oldID) {
+		assetExists, err := rowExists(tx, "assets", oldID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if assetExists {
 			if err := tx.QueryRow(`SELECT nextval(pg_get_serial_sequence('assets','id'))`).Scan(&candidate); err != nil {
 				return nil, nil, err
 			}
@@ -646,7 +678,15 @@ func restoreTaskRelations(tx *sql.Tx, taskID int64, raw json.RawMessage) ([]stri
 	warnings := []string{}
 	for _, row := range rows {
 		sourceID, ok := jsonInt64(row["source_task_id"])
-		if !ok || !liveTaskExists(tx, sourceID) {
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("来源任务 %d 不可用，继承关系已跳过", sourceID))
+			continue
+		}
+		alive, err := liveTaskExists(tx, sourceID)
+		if err != nil {
+			return nil, err
+		}
+		if !alive {
 			warnings = append(warnings, fmt.Sprintf("来源任务 %d 不可用，继承关系已跳过", sourceID))
 			continue
 		}
@@ -666,9 +706,15 @@ func restoreTaskScopes(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	warnings := []string{}
 	kept := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
-			warnings = append(warnings, fmt.Sprintf("企业 %d 已删除，关联范围已跳过", companyID))
-			continue
+		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 {
+			exists, err := rowExists(tx, "companies", companyID)
+			if err != nil {
+				return nil, err
+			}
+			if !exists {
+				warnings = append(warnings, fmt.Sprintf("企业 %d 已删除，关联范围已跳过", companyID))
+				continue
+			}
 		}
 		kept = append(kept, row)
 	}
@@ -689,7 +735,15 @@ func restoreTaskLLMProfiles(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	position := 0
 	for _, row := range rows {
 		profileID, ok := jsonInt64(row["profile_id"])
-		if !ok || !rowExists(tx, "llm_profiles", profileID) {
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("LLM 配置 %d 已删除，配置链项已跳过", profileID))
+			continue
+		}
+		exists, err := rowExists(tx, "llm_profiles", profileID)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
 			warnings = append(warnings, fmt.Sprintf("LLM 配置 %d 已删除，配置链项已跳过", profileID))
 			continue
 		}
@@ -754,10 +808,12 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 	return err
 }
 
-func liveTaskExists(tx *sql.Tx, id int64) bool {
+func liveTaskExists(tx *sql.Tx, id int64) (bool, error) {
 	var exists bool
-	_ = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, id).Scan(&exists)
-	return exists
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, id).Scan(&exists); err != nil {
+		return false, fmt.Errorf("检查存活任务 %d 失败: %w", id, err)
+	}
+	return exists, nil
 }
 
 func nilIfEmptyString(value string) any {
