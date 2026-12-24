@@ -168,13 +168,19 @@ func (s *Server) PublishTask(req PublishTaskRequest) (taskID int64, groupID int6
 	taskID = task.ID
 
 	// 回滚用的 id 单独存一份：出错时命名返回值会被置 0，defer 读不到真身。
+	// TASK-HALL-ROLLBACK-1：大厅会话与每个成员会话也要回滚（DeleteChatGroup
+	// 不级联删 conversations），否则步骤 5/6 失败会残留孤立 hall 会话。
 	rollbackTaskID, rollbackGroupID := taskID, int64(0)
+	var rollbackConvIDs []int64
 	defer func() {
 		if err == nil {
 			return
 		}
 		if rollbackGroupID > 0 {
 			_ = pg.DeleteChatGroup(rollbackGroupID)
+		}
+		for _, cid := range rollbackConvIDs {
+			_ = pg.DeleteConversation(cid)
 		}
 		if createdTask {
 			_ = pg.DeleteTask(rollbackTaskID)
@@ -209,6 +215,7 @@ func (s *Server) PublishTask(req PublishTaskRequest) (taskID int64, groupID int6
 	if err != nil {
 		return 0, 0, fmt.Errorf("建大厅会话失败: %w", err)
 	}
+	rollbackConvIDs = append(rollbackConvIDs, hall.ID)
 	limit := req.ConcurrencyLimit
 	if limit <= 0 {
 		limit = taskHallDefaultConcurrency
@@ -237,6 +244,7 @@ func (s *Server) PublishTask(req PublishTaskRequest) (taskID int64, groupID int6
 		if err != nil {
 			return 0, 0, fmt.Errorf("建成员会话失败(%s): %w", key, err)
 		}
+		rollbackConvIDs = append(rollbackConvIDs, conv.ID)
 		if err = pg.AddChatGroupMember(groupID, key, &conv.ID, "member"); err != nil {
 			return 0, 0, fmt.Errorf("加群成员失败(%s): %w", key, err)
 		}

@@ -1,3 +1,13 @@
+## 0.18.156 — fix(task_hall)：发布失败回滚大厅与成员会话（TASK-HALL-ROLLBACK-1，步骤 3 审计 #4）
+
+**现状**：`PublishTask` 的 defer 只回滚 `chat_groups` 与新建任务；`CreateConversationOf` 建出的大厅会话与每个成员会话（`origin='hall'`）不在回滚列表内，`DeleteChatGroup` 也不级联删 `conversations`，步骤 5/6 失败会残留孤立会话。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`server/task_hall.go` 收集 `rollbackConvIDs`（大厅 + 每个成员会话），失败 defer 在删群组后逐个 `DeleteConversation`。新测试 `server/task_hall_rollback_test.go` 临时移走 `group_quotas` 触发步骤 6 失败，断言 0 条残留 hall 会话。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestPublishTaskHallRollsBackConversations|TestPublishTaskDeclaresAssetScopeAndCreatesGroup'` → `ok 31.063s`。
+
+**对齐检查**：版本链四件套一致；未改成功路径；全部 Tier-2；未 `git push`。
+
 ## 0.18.155 — fix(ui)：更新进度 SSE 瞬时断连不再永久卡死（UPDATE-SSE-RECOVER-1，步骤 3 审计 #5）
 
 **现状**：`update-card.tsx` 的 `es.onerror` 无条件 `es.close()`；更新下载/解压期间任一网络抖动都会永久关掉进度流，`busy` 无法通过正常路径清除（卡在「更新中」）。
