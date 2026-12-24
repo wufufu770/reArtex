@@ -48,7 +48,7 @@ export function BizTab({ taskId }: { taskId: string }) {
     criterion_progress: number;
     stop_stats: Record<string, number>;
   } | null>(null);
-  const [hostTargets, _setHostTargets] = React.useState<string[]>([]);
+  const [hostTargets, setHostTargets] = React.useState<string[]>([]);
   const [hostInput, setHostInput] = React.useState("");
   const [hostDirty, setHostDirty] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
@@ -71,7 +71,12 @@ export function BizTab({ taskId }: { taskId: string }) {
       api.intentConflicts(taskId).catch(() => null),
       api.coverageGaps(taskId).catch(() => null),
     ])
-      .then(([g, ds, ec, _ht, cf, gp]) => {
+      .then(([g, ds, ec, ht, cf, gp]) => {
+        // HOST-TARGETS-GET-1：回显服务端已保存的宿主授权集合，并同步编辑框。
+        const targets = ht?.targets ?? [];
+        setHostTargets(targets);
+        setHostInput(targets.join(", "));
+        setHostDirty(false);
         if (g) {
           setSummary(g.summary);
           setNodes(

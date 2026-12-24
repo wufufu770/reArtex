@@ -1,3 +1,16 @@
+## 0.18.162 — fix(ui/api)：宿主授权集合 GET 回显闭环（HOST-TARGETS-GET-1，步骤 3 二轮 #1）
+
+**现状**：`server/miniprogram_api.go` 只注册 `PUT /api/tasks/{id}/host-targets`，前端「业务图」页签每次加载调用 `GET` 得 405 并被 `.catch(() => ({targets:[]}))` 吞掉，`_ht` 被丢弃、`setHostTargets` 从未调用，保存后重进页面恒空。
+
+**落地**（业务文件 2 个 + 新增测试 1 个）：
+- `server/miniprogram_api.go` 新增 `taskHostTargetsGetHandler`，复用 `db.TaskHostTargets`，任务不存在 404、非法 id 400、正常 200 `{"targets":[...]}`。
+- `web/src/app/(main)/function/tasks/detail/_tabs/biz-tab.tsx` 接收 `ht`，`setHostTargets` + 同步逗号分隔编辑框 + 清 dirty。
+- 新测试 `server/host_targets_get_test.go` 钉住 PUT→GET 回显与 404。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`、`biome check` 0 error；`go test ./server -run 'TestTaskHostTargetsGetRoundTrip|^TestRouteRegistrationsAreUnique$'` → `ok 27.186s`；`npm run build:static` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.161 — fix(metrics)：RunMetricsSnapshot 不再吞 SQL 错误返回伪 0（RUN-METRICS-ERR-1，步骤 3 二轮 #5）
 
 **现状**：`db/metrics.go` 的 `RunMetricsSnapshot` 吞掉 4 处 SQL 错误（exploration_id、`ProfilePrices`、blocked 计数、meter 查询），让 `/api/metrics/run` 在 DB 故障时仍 200 返回 `cost_total=0`/`prices_missing=[]`/`blocked_intents=0`；同文件 `ProfilePrices()` 错误在 `/api/metrics/prices` 是 500，口径不一致。

@@ -179,6 +179,7 @@ func (s *Server) mpRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/miniprogram/tokens/{id}", s.mpTokenDeleteHandler)
 	mux.HandleFunc("GET /api/miniprogram/artifacts", s.mpArtifactsHandler)
 	mux.HandleFunc("GET /api/miniprogram/encryption", s.mpEncryptionHandler)
+	mux.HandleFunc("GET /api/tasks/{id}/host-targets", s.taskHostTargetsGetHandler)
 	mux.HandleFunc("PUT /api/tasks/{id}/host-targets", s.taskHostTargetsHandler)
 	mux.HandleFunc("GET /api/miniprogram/runtime", s.mpRuntimeGetHandler)
 	mux.HandleFunc("PUT /api/miniprogram/runtime", s.mpRuntimeSetHandler)
@@ -218,6 +219,30 @@ func (s *Server) mpRuntimeSetHandler(w http.ResponseWriter, r *http.Request) {
 
 // taskHostTargetsHandler 处理 PUT /api/tasks/{id}/host-targets：任务级宿主授权
 // 集合（桌面控制闸门第五分支的判定依据，D9）。空数组=关闭授权。动作写审计链。
+// taskHostTargetsGetHandler GET /api/tasks/{id}/host-targets —— 回显宿主授权集合
+// （HOST-TARGETS-GET-1：此前只注册 PUT，业务图页签每次加载都 405 并被前端吞成空）。
+func (s *Server) taskHostTargetsGetHandler(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeErr(w, 400, "task id 非法")
+		return
+	}
+	targets, found, err := pg.TaskHostTargets(taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "任务不存在")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"targets": targets})
+}
+
 func (s *Server) taskHostTargetsHandler(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
