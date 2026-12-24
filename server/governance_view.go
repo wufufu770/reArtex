@@ -39,27 +39,40 @@ SELECT id, to_char(created_at,'HH24:MI:SS'), COALESCE(source_agent,''), tool_nam
        COALESCE(reason_code,''), COALESCE(left(note,160),''),
        COALESCE(checks->>'manual_override',''), COALESCE(checks->>'category','')
 FROM sod_decisions WHERE task_id=$1 ORDER BY id DESC LIMIT 100`, id)
-	if err == nil {
-		defer decRows.Close()
+	// GOV-VIEW-ERR-1：SoD 裁决/人工改判/系统事件是治理凭据，读取失败不得
+	// 渲染成「暂无裁决 / 无改判」，与同文件 auditEvents 的 500 口径一致。
+	if err != nil {
+		writeErr(w, 500, "读取 SoD 裁决失败: "+err.Error())
+		return
 	}
-	for decRows != nil && decRows.Next() {
+	defer decRows.Close()
+	for decRows.Next() {
 		var rid int64
 		var ts, agent, tool, verdict, reason, note, overridden, category string
-		if decRows.Scan(&rid, &ts, &agent, &tool, &verdict, &reason, &note, &overridden, &category) == nil {
-			out.Decisions = append(out.Decisions, map[string]any{
-				"id": rid, "ts": ts, "agent": agent, "tool": tool, "verdict": verdict,
-				"reason_code": reason, "note": note, "overridden": overridden, "category": category,
-			})
+		if err := decRows.Scan(&rid, &ts, &agent, &tool, &verdict, &reason, &note, &overridden, &category); err != nil {
+			writeErr(w, 500, "扫描 SoD 裁决失败: "+err.Error())
+			return
 		}
+		out.Decisions = append(out.Decisions, map[string]any{
+			"id": rid, "ts": ts, "agent": agent, "tool": tool, "verdict": verdict,
+			"reason_code": reason, "note": note, "overridden": overridden, "category": category,
+		})
+	}
+	if err := decRows.Err(); err != nil {
+		writeErr(w, 500, "遍历 SoD 裁决失败: "+err.Error())
+		return
 	}
 
-	if ovs, oerr := pg.ListSodManualOverrides(id, 100); oerr == nil {
-		for _, o := range ovs {
-			out.Overrides = append(out.Overrides, map[string]any{
-				"id": o.ID, "tool": o.ToolKey, "scope": o.Scope, "reason": o.Reason,
-				"created_by": o.CreatedBy, "payload_digest": o.PayloadDigest,
-			})
-		}
+	ovs, oerr := pg.ListSodManualOverrides(id, 100)
+	if oerr != nil {
+		writeErr(w, 500, "读取人工改判失败: "+oerr.Error())
+		return
+	}
+	for _, o := range ovs {
+		out.Overrides = append(out.Overrides, map[string]any{
+			"id": o.ID, "tool": o.ToolKey, "scope": o.Scope, "reason": o.Reason,
+			"created_by": o.CreatedBy, "payload_digest": o.PayloadDigest,
+		})
 	}
 
 	if t, exists := s.m.Task(tid); exists && t != nil && t.Store != nil {
@@ -68,16 +81,24 @@ SELECT to_char(created_at,'HH24:MI:SS'), worker, kind, COALESCE(left(summary,200
 FROM activity
 WHERE exploration_id=$1 AND (worker='system' OR kind IN ('llm_switch','llm_failover','llm_paused'))
 ORDER BY id DESC LIMIT 100`, t.ExpID)
-		if aerr == nil {
-			defer actRows.Close()
+		if aerr != nil {
+			writeErr(w, 500, "读取系统事件失败: "+aerr.Error())
+			return
 		}
-		for actRows != nil && actRows.Next() {
+		defer actRows.Close()
+		for actRows.Next() {
 			var ts, worker, kind, summary string
-			if actRows.Scan(&ts, &worker, &kind, &summary) == nil {
-				out.SystemEvents = append(out.SystemEvents, map[string]any{
-					"ts": ts, "worker": worker, "kind": kind, "summary": summary,
-				})
+			if err := actRows.Scan(&ts, &worker, &kind, &summary); err != nil {
+				writeErr(w, 500, "扫描系统事件失败: "+err.Error())
+				return
 			}
+			out.SystemEvents = append(out.SystemEvents, map[string]any{
+				"ts": ts, "worker": worker, "kind": kind, "summary": summary,
+			})
+		}
+		if err := actRows.Err(); err != nil {
+			writeErr(w, 500, "遍历系统事件失败: "+err.Error())
+			return
 		}
 	}
 

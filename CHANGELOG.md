@@ -1,3 +1,13 @@
+## 0.18.178 — fix(governance)：任务治理视图吞错隐藏裁决与改判（GOV-VIEW-ERR-1，步骤 3 七轮 #2）
+
+**现状**：`GET /api/tasks/{id}/governance` 对 `sod_decisions`、`activity`、`ListSodManualOverrides` 的 Query/Scan/Err 全部吞错，DB 故障时返回 200 + 空 `decisions/overrides/system_events`，前端渲染成「暂无裁决 / 无改判」。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`server/governance_view.go` 对这三条核心治理凭据改为 500 带落点（保留 gaps/contradictions 增值面降级的既有注释口径）；新增 `server/gov_view_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestTaskGovernanceErrorsPropagate|TestAuditEventsTotalErrorReturns500|^TestUserJourneyE2ESmoke$'` → `ok 28.152s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.177 — fix(sod_feed)：大屏安全计数读失败不再伪装成 0（SOD-FEED-ERR-1，A-16 Tier-0 例外，步骤 3 七轮 #1）
 
 **现状**：`GET /api/sod/feed` 的 `recent`/`pending` 查询失败已 500，但紧接着 6 条 `count(*)` 写成 `if ...Scan(&n) == nil`，失败即返回 200 + 全 0（`auditor_deny_1h`/`hard_deny_1h`/`override_1h` 归零，大屏显示「没有意图被挡」）。
