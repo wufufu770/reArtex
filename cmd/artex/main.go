@@ -197,6 +197,10 @@ func run() int {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	// ARCH-SHUTDOWN-ORDER-1：defer 注册顺序按 LIFO 会先 mgr.Close()（关 PG 池）
+	// 再 shutdown(ctx)（取消后台循环），存在循环在池已关闭后继续写库的窗口。
+	// 这里显式先取消 ctx（CancelCauseFunc 幂等），再让 defer mgr.Close 收池。
+	shutdown(agent.AbortShutdown)
 	return code
 }
 

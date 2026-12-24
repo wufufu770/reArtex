@@ -1,3 +1,13 @@
+## 0.18.188 — fix(shutdown)：ctx 取消早于 PG 池关闭（ARCH-SHUTDOWN-ORDER-1，调研2 A1）
+
+**现状**：`cmd/artex/main.go` 的 `defer shutdown(ctx)` 先于 `defer mgr.Close()` 注册，LIFO 实际先关 PG 池、后取消 `ctx`，而 `Server.New` 内约 13 个后台循环由 `ctx` 驱动，存在关闭期写已关闭连接池的竞态。
+
+**落地**（业务文件 1 个 + 新增护栏 1 个）：`httpSrv.Shutdown` 后显式调用幂等的 `shutdown(agent.AbortShutdown)`，保证取消先于 `defer mgr.Close`；不改启动顺序、退出码协议与任何业务路径。新增 `cmd/artex/shutdown_order_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./cmd/artex`、`go test ./cmd/artex` → `ok 0.268s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.187 — fix(strategy)：策略摄入写入失败不再谎报成功（STRATEGY-LEARN-ERR-1，步骤 3 十轮 #2）
 
 **现状**：`server/strategy_learn.go` 吞掉 `CreateStrategyProposal` 的错误，仍写审计并 `200 {"ok":true,"proposals":0}`，操作者误判摄入成功且审计账本与事实不符。
