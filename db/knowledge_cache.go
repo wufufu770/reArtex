@@ -123,14 +123,20 @@ type KnowledgeCacheEntry struct {
 }
 
 // KnowledgeCacheGet 取一条未过期的缓存结果；miss = (nil, nil)。命中即
-// hit_count+1（观测口径：卡面验收「第二次命中缓存 hit_count=1」）。
+// hit_count+1（观测口径：卡面验收「第二次命中缓存 hit_count=1」——RETURNING
+// hit_count-1 精确保留递增前的值）。
+//
+// KNOW-CACHE-1RTT-1：原「SELECT 命中后再 UPDATE」两次往返合并为单条原子
+// UPDATE ... RETURNING（省 1 RTT + 1 次索引查找，且不再吞掉命中计数更新错误）。
 func (d *DB) KnowledgeCacheGet(key string) (*KnowledgeCacheEntry, error) {
 	if err := d.EnsureKnowledgeCacheSchema(); err != nil {
 		return nil, err
 	}
 	var e KnowledgeCacheEntry
-	err := d.QueryRow(`SELECT cache_key, scope, result, hit_count
-		FROM knowledge_cache WHERE cache_key=$1 AND expires_at > now()`, key).
+	err := d.QueryRow(`UPDATE knowledge_cache
+		SET hit_count=hit_count+1, last_hit_at=now()
+		WHERE cache_key=$1 AND expires_at > now()
+		RETURNING cache_key, scope, result, hit_count-1`, key).
 		Scan(&e.CacheKey, &e.Scope, &e.Result, &e.HitCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -138,7 +144,6 @@ func (d *DB) KnowledgeCacheGet(key string) (*KnowledgeCacheEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, _ = d.Exec(`UPDATE knowledge_cache SET hit_count=hit_count+1, last_hit_at=now() WHERE cache_key=$1`, key)
 	return &e, nil
 }
 

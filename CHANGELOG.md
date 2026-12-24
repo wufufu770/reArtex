@@ -1,3 +1,13 @@
+## 0.18.189 — perf(db)：知识缓存命中 2 RTT → 单条原子 UPDATE RETURNING（KNOW-CACHE-1RTT-1，调研1 #6）
+
+**现状**：`KnowledgeCacheGet` 命中需先 `SELECT` 再 `UPDATE` 两次 DB 往返，且吞掉 `UPDATE` 错误。
+
+**落地**（业务文件 1 个）：合并为单条 `UPDATE ... WHERE cache_key=$1 AND expires_at > now() RETURNING cache_key, scope, result, hit_count-1`，精确保留「返回递增前 hit_count」口径，命中计数更新错误不再静默。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestKnowledgeCache|TestKnowledge'` → `ok 23.247s`（TTL/命中计数既有契约全绿）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.188 — fix(shutdown)：ctx 取消早于 PG 池关闭（ARCH-SHUTDOWN-ORDER-1，调研2 A1）
 
 **现状**：`cmd/artex/main.go` 的 `defer shutdown(ctx)` 先于 `defer mgr.Close()` 注册，LIFO 实际先关 PG 池、后取消 `ctx`，而 `Server.New` 内约 13 个后台循环由 `ctx` 驱动，存在关闭期写已关闭连接池的竞态。
