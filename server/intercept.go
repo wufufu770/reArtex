@@ -1301,7 +1301,10 @@ func (s *Server) effectiveAskTimeoutAllows(pg *db.DB, writes []settingWrite) (bo
 	if err != nil {
 		return false, err
 	}
-	if strings.TrimSpace(enabled) == "1" {
+	// SetBool 落库 "true"/"false"（db/settings.go），历史也有 "1" 形态；两者都认，
+	// 避免判官已启用时误把 allow 确认位清掉。
+	v := strings.TrimSpace(enabled)
+	if v == "1" || strings.EqualFold(v, "true") {
 		act, _, err := pg.GetSetting("llm_judge_ask_timeout_action")
 		if err != nil {
 			return false, err

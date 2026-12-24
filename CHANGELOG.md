@@ -1,3 +1,13 @@
+## 0.18.165 — fix(intercept)：判官启用布尔值兼容 `"true"`（ASK-TIMEOUT-JUDGE-BOOL-1，步骤 3 三轮 #1）
+
+**现状**：0.18.164 的 `effectiveAskTimeoutAllows` 用 `enabled == "1"` 判断判官是否启用，但 `SetBool("llm_judge_enabled", true)` 落库为 `"true"`，导致该分支成为死代码；判官 ask allow 已启用时清空某个超时档会误清 `allow_confirmed`。
+
+**落地**（业务文件 1 个 + 用例补充）：`server/intercept.go` 兼容 `"1"` 与大小写无关的 `"true"`（保留 `err != nil` 上抛）；`server/ask_timeout_confirm_stale_test.go` 补 `llm_judge_enabled=true` + judge allow 场景断言确认位不被误清。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAskTimeoutAllowConfirmedClearedWhenNoAllowRemains'` → `ok 29.477s`（与新增 CC 用例同批）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.164 — fix(intercept)：清除陈旧 allow 确认位（ASK-TIMEOUT-CONFIRM-STALE-1，步骤 3 二轮 #4）
 
 **现状**：`applyAskTimeoutConfig` 只在显式带 `allow_confirmed` 时写该键；先设置 `action=allow` + 确认，再通过「恢复继承」（clear）或改 deny 清掉档位后，确认位仍为 `1`，下一次启用 allow 会沿用旧确认绕过显式确认闸。

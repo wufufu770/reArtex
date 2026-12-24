@@ -53,4 +53,17 @@ func TestAskTimeoutAllowConfirmedClearedWhenNoAllowRemains(t *testing.T) {
 	if !m.pg.GetBool(askTimeoutAllowConfirmedSetting, false) {
 		t.Fatal("全局档仍 allow 时不得误清确认位")
 	}
+
+	// 判官启用（SetBool 落库 "true"）+ judge ask allow：清某个超时档不得误清确认位。
+	put(`{"ask_timeout_config":{"global":{"clear":true},"allow_confirmed":true}}`)
+	if err := m.pg.SetBool("llm_judge_enabled", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetSetting("llm_judge_ask_timeout_action", "allow"); err != nil {
+		t.Fatal(err)
+	}
+	put(`{"ask_timeout_config":{"sources":{"merged_gate":{"clear":true}}}}`)
+	if !m.pg.GetBool(askTimeoutAllowConfirmedSetting, false) {
+		t.Fatal("判官 ask allow 已启用（llm_judge_enabled=true）时不得误清确认位")
+	}
 }
