@@ -173,8 +173,13 @@ func (sc *Scheduler) step() {
 	// nuclei_sync.go。
 	sc.dispatchNucleiSyncs()
 	// Amber curator 观察模式（0.15.40，批次 J2）：每小时水位闸内扫隔离区产
-	// 拟晋升清单——观察态不落写；amber 关闭时函数内直接返回（零开销）。
-	go sc.s.AmberCuratorObserve()
+	// 拟晋升清单——观察态不落写。
+	// SCHED-AMBER-GATE-1：每 5s tick 无条件起 goroutine + 2 次 DB 查询（约
+	// 17,280 次/天空转）收敛为廉价前置门控；水位写仍只在 AmberCuratorObserve
+	// 内完成，语义/审计不变。
+	if sc.s.amberEnabled() && sc.amberCuratorDue() {
+		go sc.s.AmberCuratorObserve()
+	}
 	// 偏锋轮转唤醒（EDGE E7）：放在 triggers 提前返回之前——edge_exec 是内置
 	// agent，不能配 agent_triggers（HTTP 面对内置 400），它的轮间接力走这里。
 	schedCounters.tickTotal.Add(1)
@@ -198,6 +203,20 @@ func (sc *Scheduler) step() {
 	sc.fireTaskTimeouts(triggers)
 	sc.fireToolCalls(triggers)
 	sc.fireTaskCreates(triggers)
+}
+
+// amberCuratorDue 前置水位判断（与 AmberCuratorObserve 内的水位同键同间隔）。
+// 读错时返回 true，由函数内水位逻辑再判，不改变 fail 语义。
+func (sc *Scheduler) amberCuratorDue() bool {
+	raw := sc.mustState(schedKeyAmberCurator)
+	if raw == "" {
+		return true
+	}
+	last, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return true
+	}
+	return time.Since(time.Unix(last, 0)) >= amberCuratorInterval
 }
 
 // dispatchStrategyCurator 判定是否该跑 curator，并在**独立 goroutine** 里跑。

@@ -1,3 +1,13 @@
+## 0.18.191 — perf(scheduler)：Amber curator 5s tick 前置水位门控（SCHED-AMBER-GATE-1，调研1 #8 / 调研2 A3）
+
+**现状**：`Scheduler.step()` 每 5s 无条件 `go AmberCuratorObserve()`，而该函数内部按 1h 水位早退（amber 关闭时先查一次 DB 再退）⇒ 约 17,280 次/天空转 goroutine + 大量无谓 SQL。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`step()` 增加 `amberEnabled() && amberCuratorDue()` 前置门控；水位写仍只在 `AmberCuratorObserve` 内完成（单一写点），水位键与 1h 间隔、审计输出逐字不变。新增 `server/scheduler_amber_gate_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAmberCuratorDueWatermark|TestAmber'` → `ok 43.361s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.190 — perf(egress)：资产入范围后主动失效允许集缓存（EGRESS-CACHE-INVALIDATE-1，调研3 #2）
 
 **现状**：出网允许集缓存 TTL 10s；`insert_assets` 或意图锚点资产 `AddAutoScope` 成功后，紧接着访问新登记资产仍可能命中旧允许集被 `scope_deny`，带来假拒绝与重试/规划轮。
