@@ -1463,6 +1463,16 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const action = b.action === "resume" ? "resume" : "pause";
     return { items: bodyIDs(b.task_ids).map((id) => controlMockTask(id, action)) };
   }
+  if (path === "/tasks/delete/batch" && m === "POST") {
+    return {
+      items: bodyIDs(b.task_ids).map((id) => {
+        const idx = mockTasks.findIndex((t) => t.id === id);
+        if (idx < 0) return { id, ok: false, error: "task not found" };
+        mockTasks.splice(idx, 1);
+        return { id, ok: true, result: { deleted: id } };
+      }),
+    };
+  }
   if (seg[0] === "tasks" && seg[2] === "intents" && seg[4] === "control" && m === "POST") {
     const id = seg[3];
     if (b.action === "cancel") {

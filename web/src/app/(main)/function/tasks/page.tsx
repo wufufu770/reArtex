@@ -383,6 +383,7 @@ export default function TasksPage() {
   const [pageSize, setPageSize] = React.useState(20);
   const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
   const [batchControlling, setBatchControlling] = React.useState<"pause" | "resume" | null>(null);
+  const [batchDeleting, setBatchDeleting] = React.useState(false);
   const [movingCategory, setMovingCategory] = React.useState(false);
 
   React.useEffect(() => {
@@ -850,6 +851,39 @@ export default function TasksPage() {
     [batchControlling, load],
   );
 
+  // BATCH-DELETE-1：批量删除走与单删同一后端流水线，逐项汇报成功/失败。
+  const deleteSelectedTasks = React.useCallback(async () => {
+    const ids = [...selectedIds];
+    if (ids.length === 0 || batchDeleting) return;
+    if (ids.length > 100) {
+      toast.error("一次最多删除 100 个任务");
+      return;
+    }
+    setBatchDeleting(true);
+    try {
+      const result = await api.deleteTasksBatch(ids);
+      const succeeded = result.items.filter((item) => item.ok);
+      const failed = result.items.filter((item) => !item.ok);
+      if (succeeded.length > 0) {
+        toast.success(`已删除 ${succeeded.length} 个任务`);
+        setSelectedIds(new Set());
+      }
+      if (failed.length > 0) {
+        const details = failed
+          .slice(0, 3)
+          .map((item) => `#${item.id}（${item.error || "状态已变化"}）`)
+          .join("；");
+        toast.error(`${failed.length} 个任务删除失败：${details}${failed.length > 3 ? " 等" : ""}`);
+      }
+      lastRef.current = "";
+      load();
+    } catch (error) {
+      toast.error(`批量删除失败：${(error as Error).message}`);
+    } finally {
+      setBatchDeleting(false);
+    }
+  }, [batchDeleting, load, selectedIds]);
+
   // 后端把整批分类写入放在一个事务里，所以失败项只可能是勾选后又被删掉的任务。
   const moveSelectedTasksCategory = React.useCallback(
     async (categoryID?: number) => {
@@ -1078,6 +1112,16 @@ export default function TasksPage() {
                         继续 {resumableTaskIDs.length}
                       </Button>
                     )}
+                    <DeleteTasksConfirmDialog
+                      count={selectedIds.size}
+                      onConfirm={deleteSelectedTasks}
+                      trigger={
+                        <Button size="sm" variant="destructive" disabled={batchDeleting}>
+                          <Trash2Icon data-icon="inline-start" />
+                          删除 {selectedIds.size}
+                        </Button>
+                      }
+                    />
                     {archivableTaskIDs.length > 0 && (
                       <ArchiveConfirmDialog
                         count={archivableTaskIDs.length}
@@ -1695,6 +1739,51 @@ function archiveBlockReason(task: Task): string {
     return `任务被未归档任务 #${task.archive_blocked_by_task_id} 直接继承，请先归档依赖任务`;
   }
   return "";
+}
+
+function DeleteTasksConfirmDialog({
+  count,
+  trigger,
+  onConfirm,
+}: {
+  count: number;
+  trigger: React.ReactNode;
+  onConfirm: () => Promise<void>;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const [pending, setPending] = React.useState(false);
+  return (
+    <AlertDialog open={open} onOpenChange={(next) => !pending && setOpen(next)}>
+      <AlertDialogTrigger asChild>{trigger}</AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>删除 {count} 个任务？</AlertDialogTitle>
+          <AlertDialogDescription className="[overflow-wrap:anywhere]">
+            删除不可恢复：会停止任务运行，并级联清理关联图谱、发现、流量与本地文件。逐项执行，单项失败不影响其余任务。
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={pending}>取消</AlertDialogCancel>
+          <AlertDialogAction
+            disabled={pending}
+            onClick={async (event) => {
+              event.preventDefault();
+              setPending(true);
+              try {
+                await onConfirm();
+                setOpen(false);
+              } finally {
+                setPending(false);
+              }
+            }}
+          >
+            {pending && <Spinner data-icon="inline-start" />}
+            确认删除
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
 }
 
 function ArchiveConfirmDialog({

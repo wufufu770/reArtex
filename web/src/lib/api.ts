@@ -468,6 +468,11 @@ export const api = {
     ),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
+  deleteTasksBatch: (taskIds: string[], options?: Partial<DeleteTaskOptions>) =>
+    post<{ items: { id: string; ok: boolean; error?: string; result?: DeleteTaskResult }[] }>("/tasks/delete/batch", {
+      task_ids: taskIds,
+      ...(options ?? {}),
+    }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
     const query = new URLSearchParams();
     query.set("page", String(input?.page ?? 1));

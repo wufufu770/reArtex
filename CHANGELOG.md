@@ -1,3 +1,11 @@
+## 0.18.148 — feat(ui)：任务列表批量删除确认与结果反馈（BATCH-DELETE-1 前端收口）
+
+**落地**（3 个前端文件）：`web/src/lib/api.ts` 新增 `deleteTasksBatch`；`web/src/app/(main)/function/tasks/page.tsx` 新增删除状态、逐项结果 toast（成功/失败分别汇总，最多 100 个）与 `DeleteTasksConfirmDialog` 二次确认；`web/src/lib/mock/handler.ts` 补 mock 分支保持离线开发口径一致。
+
+**验证**：`biome check` 3 文件 0 error；`npm run build:static` 静态全页构建通过；`go test -race ./server -run '^TestUserJourneyE2ESmoke$|^TestConcurrentUserHTTPStress$|^TestBatchDeleteTasksPartialSuccess$'` → `ok 55.026s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.147 — feat(tasks)：批量删除任务端点（BATCH-DELETE-1）
 
 **落地**（业务文件 2 个 + 新增测试 1 个）：
