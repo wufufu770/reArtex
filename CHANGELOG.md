@@ -1,3 +1,13 @@
+## 0.18.192 — perf(auditor)：裁决缓存满时确定性 FIFO 淘汰（AUDIT-CACHE-FIFO-1，调研3 #3 / 调研1 附项）
+
+**现状**：`auditorCache.put` 满额时随机删一个 map 遍历项（非确定性、提高系统熵值、命中率波动）。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`auditorCache` 增有序 `order` 队列，满额按插入序 FIFO 淘汰最旧项，并对 TTL 删除留下的序项做有界修剪；缓存 key、TTL 30min、上限 4096、裁决 prompt 与判定语义逐字不变。新增 `server/auditor_cache_fifo_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAuditorCacheEvictsDeterministicFIFO|TestAuditor'` → `ok 0.603s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.191 — perf(scheduler)：Amber curator 5s tick 前置水位门控（SCHED-AMBER-GATE-1，调研1 #8 / 调研2 A3）
 
 **现状**：`Scheduler.step()` 每 5s 无条件 `go AmberCuratorObserve()`，而该函数内部按 1h 水位早退（amber 关闭时先查一次 DB 再退）⇒ 约 17,280 次/天空转 goroutine + 大量无谓 SQL。

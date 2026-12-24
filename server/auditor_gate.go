@@ -193,12 +193,15 @@ type auditorCacheEntry struct {
 type auditorCache struct {
 	mu      sync.Mutex
 	entries map[string]auditorCacheEntry
+	// AUDIT-CACHE-FIFO-1：确定性 FIFO 淘汰序（替代随机 map 遍历删除），
+	// 不增熵、命中率稳定；仅用于容量满时老化，裁决语义与 key/TTL 逐字不变。
+	order []string
 }
 
 const auditorCacheMax = 4096
 
 func newAuditorCache() *auditorCache {
-	return &auditorCache{entries: map[string]auditorCacheEntry{}}
+	return &auditorCache{entries: map[string]auditorCacheEntry{}, order: make([]string, 0, 64)}
 }
 
 func (c *auditorCache) key(req sod.AuditorRequest) string {
@@ -224,14 +227,23 @@ func (c *auditorCache) get(k string) (sod.AuditorVerdict, bool) {
 func (c *auditorCache) put(k string, v sod.AuditorVerdict) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) >= auditorCacheMax {
-		// 简单老化：随机删一个（map 遍历序）；缓存是纯优化，语义无损。
-		for kk := range c.entries {
-			delete(c.entries, kk)
-			break
-		}
+	if _, exists := c.entries[k]; !exists {
+		c.order = append(c.order, k)
 	}
 	c.entries[k] = auditorCacheEntry{verdict: v, at: time.Now()}
+	// 容量满时按插入序淘汰最旧项；TTL 已删除的占位序项直接跳过。
+	for len(c.entries) > auditorCacheMax && len(c.order) > 0 {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		if _, ok := c.entries[oldest]; ok {
+			delete(c.entries, oldest)
+		}
+	}
+	// 防止长期 TTL 删除导致 order 无界增长。
+	if len(c.order) > auditorCacheMax*2 {
+		kept := c.order[len(c.order)-auditorCacheMax:]
+		c.order = append(make([]string, 0, auditorCacheMax), kept...)
+	}
 }
 
 // ---------- 裁决岗 ----------
