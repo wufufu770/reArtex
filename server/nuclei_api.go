@@ -66,7 +66,12 @@ func (s *Server) nucleiSearchHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	total, _ := pg.CountNucleiTemplates(0)
+	// NUCLEI-TOTAL-ERR-1：总数读失败不得返回 200 total:0（前端会渲染「共 0 条」并锁死分页）。
+	total, err := pg.CountNucleiTemplates(0)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "统计模板总数失败: "+err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"templates": templates, "total": total})
 }
 
@@ -132,7 +137,12 @@ func (s *Server) nucleiListSourcesHandler(w http.ResponseWriter, r *http.Request
 	rows := []sourceRow{}
 	for _, sub := range subs {
 		row := sourceRow{NucleiSubscription: sub}
-		row.Templates, _ = pg.CountNucleiTemplates(sub.ID)
+		n, err := pg.CountNucleiTemplates(sub.ID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "统计订阅模板数失败: "+err.Error())
+			return
+		}
+		row.Templates = n
 		if runs, rerr := pg.ListNucleiSyncRuns(sub.ID, 1); rerr == nil && len(runs) > 0 {
 			row.LastRun = &runs[0]
 		}

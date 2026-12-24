@@ -1,3 +1,13 @@
+## 0.18.203 — fix(nuclei)：模板总数读失败不再伪装成 0（NUCLEI-TOTAL-ERR-1，最终审计 #2）
+
+**现状**：`GET /api/nuclei/templates` 的 `CountNucleiTemplates(0)` 与订阅列表每源 `CountNucleiTemplates(sub.ID)` 错误被吞，返回 200 + 非空列表 + `total:0`，前端渲染「共 0 条」并锁死分页（与 AUDIT-TOTAL-ERR-1 / BIZ-DIFF-TOTAL-ERR-1 同款）。
+
+**落地**（业务文件 1 个 + 新增护栏 1 个）：两处计数错误均 500 带落点；新增 `server/nuclei_total_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestNucleiTotalErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 27.877s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.202 — fix(arbitration)：仲裁落笔失败回滚且不谎报成功（ARB-RESOLVE-ERR-1，最终审计 #1）
 
 **现状**：`resolveIntentConflict` 吞掉冲突对查询与 `SuppressIntentForArbitration` 错误，向 arbiter 报「仲裁落笔完成」，败方仍为 `open` ⇒ 冲突双方可同时执行（fail-open）；宿主规则直裁路径同样吞压制失败。
