@@ -1,3 +1,13 @@
+## 0.18.158 — perf(db)：审计链补 action/tool_name 复合索引（AUDIT-INDEX-1，步骤 3 审计 #8）
+
+**现状**：`audit_events` 只有 `UNIQUE(seq)` 索引，而度量/诊断大量按 `action`、`tool_name` 计数与筛选，数据量大后全部退化为全表顺序扫描。
+
+**落地**（schema 1 处 + 新增测试 1 个）：`db/schema.sql` 幂等补 `idx_audit_events_action_seq (action, seq DESC)` 与 `idx_audit_events_tool_action_seq (tool_name, action, seq DESC)`；表体与 digest 语义零改动。新增 `db/audit_index_test.go` 断言两索引存在。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestAuditEventsActionIndexesExist|TestAudit|TestVerifyAuditChain'` → `ok 36.195s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.157 — fix(intercept)：审批超时多键写入改为单事务（ASK-TIMEOUT-TX-1，步骤 3 审计 #3）
 
 **现状**：`applyAskTimeoutConfig` 全量校验后逐条 `pg.SetSetting`，无事务包裹；任一条写入失败即留下「动作已放行但 `allow_confirmed` 未写」等半套配置。

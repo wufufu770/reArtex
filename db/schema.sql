@@ -1516,6 +1516,10 @@ CREATE TABLE IF NOT EXISTS audit_events (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_events_seq ON audit_events(seq);
+-- AUDIT-INDEX-1：按 action / tool_name 的审计计数与诊断此前只能全表顺序扫描；
+-- 补两条复合索引（seq DESC 便于按链序倒查最近条目），不改审计链表体与 digest。
+CREATE INDEX IF NOT EXISTS idx_audit_events_action_seq ON audit_events(action, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_tool_action_seq ON audit_events(tool_name, action, seq DESC);
 ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
 -- A-05（0.15.89）：行口径标记——''=旧无密钥 SHA-256（存量行），'hmac-v1'=HMAC 行
 --（source 纳入摘要）。逐行选口径复算，新旧行在边界处自然衔接。
