@@ -1,3 +1,13 @@
+## 0.18.176 — fix(personal)：剩余吞错与唯一性检查 fail-open 收口（PERSONAL-RESIDUAL-ERR-1，步骤 3 六轮 #1）
+
+**现状**：同文件仍有 `personalProjectAgg`（项目 0 活动）、`listAllDelegationsFiltered`（空委派列表，且让「一任务一存活委派」唯一性检查 fail-open 建重复委派）、`personalGetDelegation` 四路查询（findings/retests/events/task brief 全空）吞错返回 200。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：三 helper 改返回 error（`sql.ErrNoRows` 仍按已删任务/空集），6 处调用点按 0.18.173 口径 500；`personalGetDelegation` 四路查询逐条检查 error / Scan / rows.Err。新增 `server/personal_residual_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestPersonalResidualHelpersFailLoudly|TestPersonal'` → `ok 59.319s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.175 — fix(ui)：个人页发现统计失败显示「读取失败」而非 0（PERSONAL-FE-STATS-ERR-1，步骤 3 六轮 #2）
 
 **现状**：`web/src/app/(main)/function/personal/page.tsx` 用 `.catch(() => ({}))` 吞掉 `/exploration/findings/stats` 的 500/网络失败，将「待复核发现」显示成 0，与后端诚实报错口径相反，运维会误判无高危待复核发现。

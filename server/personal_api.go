@@ -100,7 +100,8 @@ type personalTaskSummary struct {
 
 // personalProjectAgg 聚一个项目的委派/任务聚合（delegations 是事实记录，
 // task 侧一律 JOIN 活任务；无活任务时计数为 0、闲置按项目自身 updated_at 兜底）。
-func personalProjectAgg(pg *db.DB, projectID int64, projUpdatedAt time.Time) personalProjectStats {
+// PERSONAL-RESIDUAL-ERR-1：读失败必须上抛，不能把 DB 抖动渲染成「0 运行中 / 0 阻塞」。
+func personalProjectAgg(pg *db.DB, projectID int64, projUpdatedAt time.Time) (personalProjectStats, error) {
 	var (
 		running, blocked sql.NullInt64
 		lastAct          sql.NullTime
@@ -114,8 +115,7 @@ FROM delegations d
 LEFT JOIN tasks t ON t.id=d.task_id AND t.deleted_at IS NULL
 WHERE d.project_id=$1`, projectID).Scan(&running, &blocked, &lastAct)
 	if err != nil {
-		// 读失败按零活动处理（聚合是展示位不是边界），但要留痕。
-		log.Printf("[personal] 项目 %d 聚合读取失败: %v", projectID, err)
+		return personalProjectStats{}, fmt.Errorf("统计项目 %d 委派聚合失败: %w", projectID, err)
 	}
 	stats := personalProjectStats{
 		RunningTasks: running.Int64,
@@ -130,7 +130,7 @@ WHERE d.project_id=$1`, projectID).Scan(&running, &blocked, &lastAct)
 	if stats.IdleDays < 0 {
 		stats.IdleDays = 0
 	}
-	return stats
+	return stats, nil
 }
 
 // personalProjectTaskSummaries 列项目关联的活任务摘要（详情页 + met 判定共用）。
@@ -211,7 +211,12 @@ func (s *Server) personalListProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]projectRow, 0, len(projects))
 	for _, p := range projects {
-		row := projectRow{PersonalProject: p, Stats: personalProjectAgg(pg, p.ID, p.UpdatedAt)}
+		stats, err := personalProjectAgg(pg, p.ID, p.UpdatedAt)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		row := projectRow{PersonalProject: p, Stats: stats}
 		if err := pg.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE status='met') FROM objectives WHERE project_id=$1`, p.ID).
 			Scan(&row.ObjectivesTotal, &row.ObjectivesMet); err != nil {
 			writeErr(w, 500, "统计项目目标失败: "+err.Error())
@@ -252,11 +257,16 @@ func (s *Server) personalGetProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	stats, err := personalProjectAgg(pg, id, p.UpdatedAt)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{
 		"project":    p,
 		"objectives": objectives,
 		"tasks":      tasks,
-		"stats":      personalProjectAgg(pg, id, p.UpdatedAt),
+		"stats":      stats,
 	})
 }
 
@@ -738,14 +748,20 @@ type delegationTaskBrief struct {
 }
 
 // delegationTaskBrief 读委派任务的活行快照（任务删除后零值 + ok=false）。
-func delegationTaskSnapshot(pg *db.DB, taskID int64) (delegationTaskBrief, bool) {
+func delegationTaskSnapshot(pg *db.DB, taskID int64) (delegationTaskBrief, bool, error) {
 	var b delegationTaskBrief
 	if taskID <= 0 {
-		return b, false
+		return b, false, nil
 	}
 	err := pg.QueryRow(`SELECT id, COALESCE(name,''), status FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
 		taskID).Scan(&b.ID, &b.Name, &b.Status)
-	return b, err == nil
+	if errors.Is(err, sql.ErrNoRows) {
+		return b, false, nil // 任务已删：详情留空任务，不报错
+	}
+	if err != nil {
+		return b, false, err
+	}
+	return b, true, nil
 }
 
 // personalDelegationRow 是委派列表/详情的输出行。
@@ -776,7 +792,12 @@ func (s *Server) personalListDelegations(w http.ResponseWriter, r *http.Request)
 		}
 		row := personalDelegationRow{Delegation: g}
 		if g.TaskID != nil {
-			if b, ok := delegationTaskSnapshot(pg, *g.TaskID); ok {
+			b, ok, err := delegationTaskSnapshot(pg, *g.TaskID)
+			if err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+			if ok {
 				row.Task = b
 			}
 		}
@@ -821,7 +842,12 @@ func (s *Server) personalCreateDelegation(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// 一任务一存活委派（failed/reported 之后的重新委派是新事实，允许）。
-	for _, g := range listAllDelegations(pg) {
+	delegations, err := listAllDelegations(pg)
+	if err != nil {
+		writeErr(w, 500, "读取委派列表失败（唯一性检查未通过，已中止创建）："+err.Error())
+		return
+	}
+	for _, g := range delegations {
 		if g.TaskID != nil && *g.TaskID == req.TaskID && g.State != "failed" && g.State != "reported" {
 			writeErr(w, 409, fmt.Sprintf("任务已有存活委派（id=%d state=%s）——先了结再重新委派", g.ID, g.State))
 			return
@@ -861,19 +887,15 @@ func (s *Server) personalCreateDelegation(w http.ResponseWriter, r *http.Request
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
-// listAllDelegationsFiltered 列委派（projID≤0 = 全部项目；错误按空表处理——
-// 列表是展示位，读失败时让上层以空集呈现但详情端点会 fail-closed）。
-func listAllDelegationsFiltered(pg *db.DB, projID int64) []*db.Delegation {
-	list, err := pg.ListDelegations(projID)
-	if err != nil {
-		log.Printf("[personal] 委派列表读取失败: %v", err)
-		return nil
-	}
-	return list
+// listAllDelegationsFiltered 列委派（projID≤0 = 全部项目）。
+// PERSONAL-RESIDUAL-ERR-1：读失败必须上抛——展示位不得伪装成空列表，
+// 「一任务一存活委派」唯一性检查更不能因读失败 fail-open 建出重复委派。
+func listAllDelegationsFiltered(pg *db.DB, projID int64) ([]*db.Delegation, error) {
+	return pg.ListDelegations(projID)
 }
 
 // listAllDelegations 是 ListDelegations(0) 的语义化别名（全部项目）。
-func listAllDelegations(pg *db.DB) []*db.Delegation {
+func listAllDelegations(pg *db.DB) ([]*db.Delegation, error) {
 	return listAllDelegationsFiltered(pg, 0)
 }
 
@@ -980,7 +1002,12 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 	}
 	row := personalDelegationRow{Delegation: g}
 	if g.TaskID != nil {
-		if b, ok := delegationTaskSnapshot(pg, *g.TaskID); ok {
+		b, ok, err := delegationTaskSnapshot(pg, *g.TaskID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if ok {
 			row.Task = b
 		}
 	}
@@ -997,15 +1024,25 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 		frows := []findingRow{}
 		fk, err := pg.Query(`SELECT id, COALESCE(summary,''), COALESCE(severity,''), COALESCE(status,'')
 			FROM findings WHERE task_id=$1 ORDER BY id DESC LIMIT 20`, taskID)
-		if err == nil {
-			for fk.Next() {
-				var f findingRow
-				if err := fk.Scan(&f.ID, &f.Summary, &f.Severity, &f.Status); err == nil {
-					frows = append(frows, f)
-				}
-			}
-			fk.Close()
+		if err != nil {
+			writeErr(w, 500, "读取委派发现列表失败: "+err.Error())
+			return
 		}
+		for fk.Next() {
+			var f findingRow
+			if err := fk.Scan(&f.ID, &f.Summary, &f.Severity, &f.Status); err != nil {
+				fk.Close()
+				writeErr(w, 500, "扫描委派发现失败: "+err.Error())
+				return
+			}
+			frows = append(frows, f)
+		}
+		if err := fk.Err(); err != nil {
+			fk.Close()
+			writeErr(w, 500, "遍历委派发现失败: "+err.Error())
+			return
+		}
+		fk.Close()
 		out["findings"] = frows
 		// ③ 复测结论（reproduced 三态口径，verified 门的同一数据源）。
 		type retestRow struct {
@@ -1022,26 +1059,38 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 			fr.reproduced, fr.finished_at
 			FROM finding_retests fr JOIN findings f ON f.id=fr.finding_id
 			WHERE f.task_id=$1 ORDER BY fr.id DESC LIMIT 20`, taskID)
-		if err == nil {
-			for rk.Next() {
-				var t retestRow
-				var fin sql.NullTime
-				if err := rk.Scan(&t.ID, &t.FindingID, &t.Status, &t.Verdict, &t.Summary, &t.Reproduced, &fin); err == nil {
-					if fin.Valid {
-						s := fin.Time.UTC().Format(time.RFC3339)
-						t.FinishedAt = &s
-					}
-					rrows = append(rrows, t)
-				}
-			}
-			rk.Close()
+		if err != nil {
+			writeErr(w, 500, "读取委派复测列表失败: "+err.Error())
+			return
 		}
+		for rk.Next() {
+			var t retestRow
+			var fin sql.NullTime
+			if err := rk.Scan(&t.ID, &t.FindingID, &t.Status, &t.Verdict, &t.Summary, &t.Reproduced, &fin); err != nil {
+				rk.Close()
+				writeErr(w, 500, "扫描委派复测失败: "+err.Error())
+				return
+			}
+			if fin.Valid {
+				s := fin.Time.UTC().Format(time.RFC3339)
+				t.FinishedAt = &s
+			}
+			rrows = append(rrows, t)
+		}
+		if err := rk.Err(); err != nil {
+			rk.Close()
+			writeErr(w, 500, "遍历委派复测失败: "+err.Error())
+			return
+		}
+		rk.Close()
 		out["retests"] = rrows
 		// ④ 事件流（委派时间线同源，含未处理位）。
 		events, err := pg.ListPersonalEvents(db.PersonalEventQuery{TaskID: taskID, Limit: 100})
-		if err == nil {
-			out["events"] = events
+		if err != nil {
+			writeErr(w, 500, "读取委派事件流失败: "+err.Error())
+			return
 		}
+		out["events"] = events
 	}
 	writeJSON(w, 200, out)
 }
@@ -1366,7 +1415,12 @@ func (s *Server) personalListSummaries(w http.ResponseWriter, r *http.Request) {
 	projID := parseQueryInt(r.URL.Query().Get("project_id"))
 	rows := []personalTaskSummaryRow{}
 	seen := map[int64]bool{}
-	for _, g := range listAllDelegationsFiltered(pg, projID) {
+	delegations, err := listAllDelegationsFiltered(pg, projID)
+	if err != nil {
+		writeErr(w, 500, "读取委派列表失败: "+err.Error())
+		return
+	}
+	for _, g := range delegations {
 		if g.TaskID == nil || seen[*g.TaskID] {
 			continue
 		}
