@@ -1,3 +1,13 @@
+## 0.18.170 — fix(ui)：宿主授权集合保存后即时刷新徽标（HOST-TARGETS-SYNC-1，步骤 3 四轮 #4）
+
+**现状**：`biz-tab.tsx` 保存 `PUT /api/tasks/{id}/host-targets` 成功后只 `setHostDirty(false)`，未更新 `hostTargets`，「已授权宿主」徽标仍是旧集合直到刷新页面。
+
+**落地**（前端 1 文件 + 护栏 1 个）：抽出 `parsed`，PUT 成功后同步 `setHostTargets(parsed)`；新增 `web/scripts/test-host-targets-sync.ts` 并接入 `npm run test:guards`（现 6 支护栏）。
+
+**验证**：`biome check` 0 error；`npm run test:guards` 6 支全绿；`npm run build:static` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.169 — fix(amber)：200 非法响应不再报成写入成功（AMBER-WRITE-HONEST-1，步骤 3 四轮 #3）
 
 **现状**：`amberWrite` 吞掉 `json.NewDecoder(...).Decode` 的错误；Amber `/mcp` 返回 HTTP 200 HTML/截断/空体时 `out.Err==nil`，函数返回 `"", nil`，不落 `write_failed` 审计，上游仍打印「经验已写入隔离区」。

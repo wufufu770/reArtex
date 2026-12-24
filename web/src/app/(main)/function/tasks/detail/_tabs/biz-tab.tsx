@@ -368,14 +368,14 @@ export function BizTab({ taskId }: { taskId: string }) {
             className="h-8 text-xs"
             disabled={!hostDirty}
             onClick={async () => {
+              const parsed = hostInput
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
               try {
-                await api.taskSetHostTargets(
-                  taskId,
-                  hostInput
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                );
+                await api.taskSetHostTargets(taskId, parsed);
+                // HOST-TARGETS-GET-1：保存后即时刷新徽标，不等页面重载。
+                setHostTargets(parsed);
                 toast.success("宿主授权集合已更新（动作进审计链）");
                 setHostDirty(false);
               } catch (err) {
