@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"regexp"
 	"sort"
 	"strconv"
@@ -810,13 +809,15 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
 	}
-	// JSONB-B2（0.18.130）：metadata 清洗失败降级 {}（审计活动仍落，不因附属元数据丢记录）。
-	if cleaned, err := CleanJSONB(metadata); err == nil {
-		metadata = cleaned
-	} else {
-		log.Printf("[activity] metadata 不可写，降级为空对象: %v", err)
-		metadata = json.RawMessage(`{}`)
+	// JSONB-B2（0.18.130）：AppendActivity 等独立事件流写点在清洗失败时降级 {}
+	//（审计活动本身仍落）。但本函数是「图节点 + 锚点 + 边 + 审计」的原子事务，
+	// 已有契约要求非法 metadata 让整笔事务回滚（不能留下无审计的悬空意图），
+	// 因此这里 fail-closed 拒绝而非降级。
+	cleaned, err := CleanJSONB(metadata)
+	if err != nil {
+		return 0, Activity{}, fmt.Errorf("跟进意图审计 metadata 清洗失败: %w", err)
 	}
+	metadata = cleaned
 	if err := tx.QueryRow(`
 INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13,$14)

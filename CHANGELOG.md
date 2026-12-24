@@ -1,3 +1,13 @@
+## 0.18.150 — fix(jsonb)：跟进意图原子事务的 metadata 清洗失败改为拒绝（JSONB-B2-ATOMIC-1，步骤 2）
+
+**现状**（全量 `db` 回归发现的确定性失败 `TestAddFindingFollowUpIntent`）：0.18.130 的 JSONB-B2 把「活动 metadata 清洗失败降级 `{}`」误用到了 `AddFindingFollowUpIntent` —— 那是「图节点 + 锚点 + 边 + 审计」的原子事务，降级会留下无有效审计的悬空意图并违反既有回滚契约。
+
+**落地**（业务文件 1 个：`db/findings.go`）：在该函数内 `CleanJSONB(metadata)` 失败即返回带落点错误、触发 `tx.Rollback()`；`AppendActivity` 等独立事件流的降级语义不变。
+
+**验证**（派生隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run '^TestAddFindingFollowUpIntent$|^TestJSONBB2|^TestActivity'` → `ok 28.367s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.149 — test(web)：前端静态护栏统一入口（WEB-GUARDS-1，步骤 2/3）
 
 **落地**：`web/package.json` 新增 `npm run test:guards`，串起 `test:mentions`、`test-finding-detail-url.ts`（禁止节点 id 详情 URL 回退）与 `test-exec-honesty.ts`（执行画像与 PREPARING 诚实提示），让回归护栏可一键执行。
