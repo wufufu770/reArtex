@@ -1,3 +1,13 @@
+## 0.18.201 — perf(auditor)：稳定 session id 复用前缀缓存（AUDITOR-SESSION-CACHE-1，调研3 #3，A-16 Tier-0 例外）
+
+**现状**：auditor 裁决走裸 `Complete`，无稳定 session id，支持前缀缓存的网关无法复用固定 system/category_table 输入，judge lane 重复消耗 token（对应 token_advisor 规则 5）。
+
+**落地**（业务文件 1 个 + 新增护栏 1 个，A-16 留痕）：`sodAuditorAdjudicator` 注入 `transcript.WithSessionID(ctx, "auditor")`（与 cold_digest 既有做法同源）；裁决 prompt、缓存 key/TTL 与 pass/deny/ask 逻辑逐字不变。新增 `server/auditor_session_cache_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAuditorUsesStableSessionID|TestAuditorCacheEvictsDeterministicFIFO'` → `ok 0.618s`。
+
+**对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.200 — perf(sod)：CanonicalDigest 有界确定性记忆化（CANON-DIGEST-MEMO-1，调研1 #4，A-16 Tier-0 例外）
 
 **现状**：`CanonicalDigest` 是纯函数，但单次工具调用内相同入参会被重复规范化+SHA-256 2–3 次（PreToolUse / deniedRecently / PostToolUse），大载荷（Write/Edit）CPU 与分配开销显著。

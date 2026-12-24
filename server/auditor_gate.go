@@ -30,6 +30,7 @@ import (
 	"github.com/Autumn-27/artex/internal/sod"
 	"github.com/Autumn-27/artex/internal/sodpolicy"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 // ---------- 并发闸（形态照抄 normalizerSema）----------
@@ -382,7 +383,10 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 		Temperature: &temp,
 		// 同 normalizer（v9-batch1e）：不强制 disabled，避免网关禁思考空响应。
 	}
-	out, err := runAuditorAttempts(ctx, pol, func(actx context.Context, attempt int) (sod.AuditorVerdict, auditorFailureKind, error) {
+	// AUDITOR-SESSION-CACHE-1（调研3 #3）：固定 session id 让支持前缀缓存的网关
+	// 复用 auditor 稳定 system/category_table 输入；裁决 prompt 与判定语义零变化。
+	auditCtx := transcript.WithSessionID(ctx, "auditor")
+	out, err := runAuditorAttempts(auditCtx, pol, func(actx context.Context, attempt int) (sod.AuditorVerdict, auditorFailureKind, error) {
 		return s.auditorAttempt(actx, prov, req, llmReq, pol, attempt)
 	})
 	if err != nil {
