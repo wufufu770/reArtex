@@ -1,3 +1,13 @@
+## 0.18.157 — fix(intercept)：审批超时多键写入改为单事务（ASK-TIMEOUT-TX-1，步骤 3 审计 #3）
+
+**现状**：`applyAskTimeoutConfig` 全量校验后逐条 `pg.SetSetting`，无事务包裹；任一条写入失败即留下「动作已放行但 `allow_confirmed` 未写」等半套配置。
+
+**落地**（业务文件 2 个 + 新增测试 1 个）：`db/settings.go` 新增 `SettingKV` 与 `SetSettingsTx`；`server/intercept.go` 改为一次事务原子提交全部 `writes`，失败返回「已整体回滚」。新测试 `db/settings_tx_test.go` 用 NUL 触发第二条失败并断言第一条回滚。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run TestSetSettingsTxAtomic` → `ok 22.250s`；`go test ./server -run 'TestAskTimeout|TestApproval2TimeoutPolicy|TestIntercept'` → `ok 63.947s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.156 — fix(task_hall)：发布失败回滚大厅与成员会话（TASK-HALL-ROLLBACK-1，步骤 3 审计 #4）
 
 **现状**：`PublishTask` 的 defer 只回滚 `chat_groups` 与新建任务；`CreateConversationOf` 建出的大厅会话与每个成员会话（`origin='hall'`）不在回滚列表内，`DeleteChatGroup` 也不级联删 `conversations`，步骤 5/6 失败会残留孤立会话。

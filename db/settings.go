@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -27,6 +28,33 @@ func (d *DB) SetSetting(key, value string) error {
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, value)
 	return err
+}
+
+// SettingKV 是单条设置写入。
+type SettingKV struct {
+	Key   string
+	Value string
+}
+
+// SetSettingsTx 在一个事务里按给定顺序原子写入多组设置（ASK-TIMEOUT-TX-1）。
+// 任一条失败整体回滚，避免审批超时配置留下「动作已放行但确认标记未写」半套状态。
+func (d *DB) SetSettingsTx(items []SettingKV) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, it := range items {
+		if _, err := tx.Exec(`
+INSERT INTO settings(key, value) VALUES ($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, it.Key, it.Value); err != nil {
+			return fmt.Errorf("写入设置 %s 失败: %w", it.Key, err)
+		}
+	}
+	return tx.Commit()
 }
 
 // InsertSettingIfAbsent 只在 key 尚未存在时写入，已存在则原样保留并返回 inserted=false。

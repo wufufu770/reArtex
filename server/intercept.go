@@ -1245,12 +1245,14 @@ func (s *Server) applyAskTimeoutConfig(w http.ResponseWriter, upd *askTimeoutCon
 		writes = append(writes, settingWrite{askTimeoutAllowConfirmedSetting, v})
 	}
 
-	// ---- 4) 落库（验完全部之后才开始写） ----
+	// ---- 4) 落库（验完全部之后在单事务内原子写；ASK-TIMEOUT-TX-1） ----
+	txWrites := make([]db.SettingKV, 0, len(writes))
 	for _, wr := range writes {
-		if err := pg.SetSetting(wr.key, wr.value); err != nil {
-			writeErr(w, 500, fmt.Sprintf("写入 %s 失败：%v", wr.key, err))
-			return
-		}
+		txWrites = append(txWrites, db.SettingKV{Key: wr.key, Value: wr.value})
+	}
+	if err := pg.SetSettingsTx(txWrites); err != nil {
+		writeErr(w, 500, "写入审批超时配置失败（已整体回滚）："+err.Error())
+		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
