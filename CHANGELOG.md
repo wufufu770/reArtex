@@ -1,3 +1,18 @@
+## 0.18.146 — test(pool/race)：修测试连接池泄漏 + lifecycle 数据竞争（DB-TESTPOOL-1，步骤 2）
+
+**现状**（全量回归与 `-race` 压力实测发现）：
+1. `db/llmkey_test.go` 的 `openTestDB(t)` 每次 `db.Open` 建运行池 + admin 池（各最多 32 空闲连接）却不关闭，几十个用例后耗尽 PG `max_connections`（`FATAL: 53300`），随后 schema 应用失败引发大量 `42P01` 级联伪失败；`server/mgmt_test.go` 也漏了 `m.Close()`。
+2. `-race` 并发 HTTP 压测抓到真实数据竞争：`seedScopeFailed` 无锁直读 `t.CompanyIDs`，与 `forgetTask` 内 `updateLifecycle` 写竞争。
+
+**落地**（业务文件 1 个 + 测试助手 2 个 + 新增测试 1 个）：
+- `db/llmkey_test.go`：`openTestDB` 注册 `t.Cleanup` 关闭连接池；`server/mgmt_test.go` 补 `m.Close()`。
+- `server/server.go`：`seedScopeFailed` 改用 `t.lifecycleSnapshot().CompanyIDs` 快照读。
+- 新测试 `db/testpool_cleanup_test.go`：连续 12 轮开/关 `openTestDB` 并观测 `pg_stat_activity` 连接数有界。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 通过；`go test ./db -run '^TestOpenTestDBClosesPools$'` → `ok 44.639s`；`go test -race ./server -run '^TestConcurrentUserHTTPStress$' -count=1` 连续 3 次全绿（此前同命令抓到 DATA RACE 与 40P01）；`go test -v ./server -run '^TestConcurrentUserHTTPStress$'` → `ok 40.000s`。
+
+**对齐检查**：版本链四件套一致；未改任何生产业务语义（仅并发读改为锁保护）；全部 Tier-2；未 `git push`。
+
 ## 0.18.145 — refactor(routes)：清理死代码 registerTrustRuleRoutes + 路由唯一性护栏（DEAD-ROUTE-1，步骤 3）
 
 **现状**：`server/trust_rules.go` 的 `registerTrustRuleRoutes` 全仓零调用，且其 3 条路由已在 `server/server.go:1577-1579` 注册；一旦被误调用，`http.ServeMux.HandleFunc` 会因重复 pattern 直接 panic。

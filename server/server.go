@@ -2685,7 +2685,9 @@ func (s *Server) seed(t *Task, text string) {
 // 任务创建时已带 company scope 的不算失败——scope 已经配置，横幅只会误导。
 func (s *Server) seedScopeFailed(t *Task, reason string) {
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	if len(t.CompanyIDs) > 0 {
+	// TESTPOOL-2 / 步骤 2 -race：lifecycle 字段由 lifecycleMu 保护，forgetTask
+	// 等路径会并发改写 CompanyIDs；必须走快照读，不能裸读结构体字段。
+	if len(t.lifecycleSnapshot().CompanyIDs) > 0 {
 		return // company scope 已配，seed 失败不影响范围
 	}
 	if s.m != nil && s.m.pg != nil && taskID > 0 {

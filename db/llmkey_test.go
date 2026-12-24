@@ -22,6 +22,10 @@ func openTestDB(t *testing.T) *DB {
 	if err != nil {
 		t.Skipf("打开测试库失败: %v", err)
 	}
+	// DB-TESTPOOL-1：Open 会建运行池 + admin 池（各最多 32 空闲连接），
+	// 不关闭会让 db.test 在几十个用例后耗尽 PG max_connections（53300），
+	// 随后 schema 应用失败引发 42P01 雪崩。每个用例结束必须归还连接。
+	t.Cleanup(func() { _ = d.Close() })
 	return d
 }
 
