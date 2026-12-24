@@ -1,3 +1,13 @@
+## 0.18.144 — test(stress)：多用户并发 HTTP 压力冒烟（步骤 2）
+
+**落地**（新增测试 1 个，无生产代码改动）：`server/concurrent_http_stress_test.go` 8 worker × 6 轮并发建任务/读详情/读 agents/读 findings/读熔断列表/删任务，断言无 5xx、无 panic、状态不错乱（配合 `-race` 可测 handler 数据竞争）。
+
+**验证**（派生隔离库）：`gofmt` 无输出；`go test ./server -run '^TestConcurrentUserHTTPStress$' -count=1` → `ok 35.208s`。
+
+**全量回归环境说明**：`go test ./... -count=1 -timeout 25m` 除 `db` / `server` 外全部包绿；这两包的 189 条失败经日志核对全部为 `42P01`（conversations 不存在）/ `3D000`（artex_test_server 被并发重建）/ `FATAL: sorry, too many clients`，属共享派生库并发重建与连接耗尽噪声，无真实断言失败；后续以 `-p 1` 串行复验。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.143 — test(e2e)：用户视角核心旅程冒烟（步骤 2 回归护栏）
 
 **落地**（新增测试 1 个，无生产代码改动）：`server/user_journey_e2e_test.go` 以真实 HTTP handler + 派生隔离库，按用户操作顺序走：健康检查 → `/api/agents`（含 `binding_counts_error` 可见性字段）→ 创建任务（201）→ 任务列表/详情一致 → 加/列/改目标 → 暂停/恢复 → 发现/${模板}/熔断列表首屏；每步断言 HTTP 状态与关键字段。
