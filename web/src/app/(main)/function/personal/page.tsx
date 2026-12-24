@@ -93,20 +93,36 @@ function normalizeProject(raw: unknown): PersonalProjectRow | null {
 
 export default function PersonalAgentPage() {
   const [projects, setProjects] = React.useState<PersonalProjectRow[]>([]);
-  const [pendingFindings, setPendingFindings] = React.useState(0);
+  const [pendingFindings, setPendingFindings] = React.useState<number | null>(null);
+  const [statsError, setStatsError] = React.useState("");
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
 
   const load = React.useCallback(async () => {
     setLoading(true);
     setError("");
+    setStatsError("");
     try {
-      const [projRes, statsRes] = await Promise.all([
+      // PERSONAL-FE-STATS-ERR-1：发现统计独立捕获，失败显示「读取失败」而非 0
+      // （后端已诚实 500，前端不得再把请求失败伪装成「无待复核发现」）。
+      const [projRes, statsResult] = await Promise.all([
         http<{ projects: unknown[] }>("/personal/projects"),
-        http<Partial<FindingStats>>("/exploration/findings/stats").catch(() => ({}) as FindingStats),
+        http<Partial<FindingStats>>("/exploration/findings/stats").then(
+          (s) => ({ ok: true as const, stats: s }),
+          (e: unknown) => ({ ok: false as const, err: e }),
+        ),
       ]);
       setProjects(projRes.projects.map(normalizeProject).filter((p): p is PersonalProjectRow => p !== null));
-      setPendingFindings(typeof statsRes.pending === "number" ? statsRes.pending : 0);
+      if (statsResult.ok) {
+        setPendingFindings(typeof statsResult.stats.pending === "number" ? statsResult.stats.pending : null);
+      } else {
+        const msg =
+          statsResult.err instanceof ApiError
+            ? `HTTP ${statsResult.err.status}：${statsResult.err.message}`
+            : (statsResult.err as Error).message;
+        setStatsError(msg);
+        setPendingFindings(null);
+      }
     } catch (e) {
       const msg =
         e instanceof ApiError ? `加载失败（HTTP ${e.status}）：${e.message}` : `加载失败：${(e as Error).message}`;
@@ -241,11 +257,17 @@ export default function PersonalAgentPage() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className={cn("font-semibold text-2xl", pendingFindings > 0 && "text-destructive")}>
-              {pendingFindings}
+            <div
+              className={cn(
+                "font-semibold text-2xl",
+                statsError && "text-destructive",
+                (pendingFindings ?? 0) > 0 && "text-destructive",
+              )}
+            >
+              {statsError ? "读取失败" : pendingFindings}
             </div>
             <div className="text-muted-foreground text-xs">
-              模型已报、人工未确认（status=pending） ·{" "}
+              {statsError ? `待复核发现统计不可用：${statsError}` : "模型已报、人工未确认（status=pending） ·"}{" "}
               <Link className="underline" href="/function/findings">
                 发现面板
               </Link>

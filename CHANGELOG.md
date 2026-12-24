@@ -1,3 +1,13 @@
+## 0.18.175 — fix(ui)：个人页发现统计失败显示「读取失败」而非 0（PERSONAL-FE-STATS-ERR-1，步骤 3 六轮 #2）
+
+**现状**：`web/src/app/(main)/function/personal/page.tsx` 用 `.catch(() => ({}))` 吞掉 `/exploration/findings/stats` 的 500/网络失败，将「待复核发现」显示成 0，与后端诚实报错口径相反，运维会误判无高危待复核发现。
+
+**落地**（前端 1 文件 + 护栏 1 个）：发现统计独立捕获，失败时 `statsError` 展示红色「读取失败」及原因，不牵连项目面板；新增 `web/scripts/test-personal-stats.ts` 接入 `npm run test:guards`（7 支护栏）。
+
+**验证**：`biome check` 0 error；`npm run test:guards` 7 支全绿；`npm run build:static` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.174 — fix(audit)：审计明细分页 total 读失败不再锁死翻页（AUDIT-TOTAL-ERR-1，步骤 3 六轮 #3）
 
 **现状**：`server/governance_view.go` 的 `auditEvents` 吞掉 `SELECT count(*)` 错误返回 `total=0` 与非空 `items`，前端算出 `lastPage=1` 禁用「下一页」；`rows.Scan` 错误也被吞掉。
