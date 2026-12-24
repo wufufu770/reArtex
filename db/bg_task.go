@@ -18,10 +18,15 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 )
+
+// ErrBgTaskStateChanged 表示账本行已不在 running（被别的回收者或进程收尾）。
+// BG-RECLAIM-1：CAS 失败不是异常，调用方据此跳过杀进程与终态覆写。
+var ErrBgTaskStateChanged = errors.New("后台命令已离开 running")
 
 //go:embed schema_bg_task.sql
 var bgTaskSchemaSQL string
@@ -138,7 +143,7 @@ ON CONFLICT (session_id, sdk_task_id) DO UPDATE
        command = EXCLUDED.command,
        output_path = EXCLUDED.output_path,
        pid = EXCLUDED.pid,
-       state = EXCLUDED.state,
+       state = CASE WHEN bg_task.state = 'running' THEN EXCLUDED.state ELSE bg_task.state END,
        notice = EXCLUDED.notice,
        deadline_unix = EXCLUDED.deadline_unix,
        ttl_seconds = EXCLUDED.ttl_seconds,
@@ -155,6 +160,10 @@ RETURNING id`,
 
 // UpdateBgTaskState 把一行账本收尾成终态（done / failed / lost）。
 //
+// BG-RECLAIM-1：WHERE 带 state='running' CAS 并检查 RowsAffected —— 已被回收者
+// 或其它进程收尾的行不得再被覆写（否则 lost 会被 OnFinished 盖回 failed，
+// 且多实例回收会重复杀同一 PID）。行已离开 running 时返回 ErrBgTaskStateChanged。
+//
 // notified 决定要不要同时盖上提醒投递时间（完成提醒投出去了没有）。
 func (d *DB) UpdateBgTaskState(ctx context.Context, id int64, state string, exitCode *int, notice string, endedAt time.Time, notified bool) error {
 	if err := d.ensureBgTaskSchema(); err != nil {
@@ -168,7 +177,7 @@ func (d *DB) UpdateBgTaskState(ctx context.Context, id int64, state string, exit
 	if !endedAt.IsZero() {
 		ended = endedAt
 	}
-	_, err := d.ExecContext(ctx, `
+	res, err := d.ExecContext(ctx, `
 UPDATE bg_task
    SET state = $2,
        exit_code = $3,
@@ -176,10 +185,17 @@ UPDATE bg_task
        ended_at = COALESCE($5, ended_at, now()),
        notified_at = CASE WHEN $6 THEN now() ELSE notified_at END,
        updated_at = now()
- WHERE id = $1`,
+ WHERE id = $1 AND state = 'running'`,
 		id, state, code, notice, ended, notified)
 	if err != nil {
 		return fmt.Errorf("更新后台任务状态失败: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查后台任务更新行数失败: %w", err)
+	}
+	if n == 0 {
+		return ErrBgTaskStateChanged
 	}
 	return nil
 }

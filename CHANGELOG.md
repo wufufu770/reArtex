@@ -1,3 +1,16 @@
+## 0.18.138 — fix(bg_task)：回收先 CAS 关账后杀进程 + 错误明细不再被吞（BG-RECLAIM-1）
+
+**现状**：内网持续 11+ 分钟「回收 0 条，杀进程 5 个，错误 5 条」。根因：回收器先杀进程再 `UPDATE`，DB 更新失败后行永远留在 running，janitor 每分重扫、ESRCH 被吞成「杀成功」，且日志只打印 `len(res.Errors)` 把底层 SQLSTATE 全丢弃。
+
+**落地**（业务文件 2 个 + 新增测试 2 个）：
+- `agent/bg_task.go`：`Reap` 改为先 CAS 关账、后杀进程（关账失败则 0 次 kill；`ErrBgTaskStateChanged` 静默跳过）；新增 `logBgReapResult` 逐条打印错误明细，零回收有错单独告警；`OnFinished` 对 `ErrBgTaskStateChanged` 静默返回，不把 `lost` 覆写回 `failed`。
+- `db/bg_task.go`：导出 `ErrBgTaskStateChanged`；`UpdateBgTaskState` 加 `WHERE id=$1 AND state='running'` 与 `RowsAffected` 检查；`InsertBgTask` 的 `ON CONFLICT` 不再把终态行复活成 running。
+- 新测试：`agent/bg_task_reap_guard_test.go`、`db/bg_task_cas_test.go`；既有测试未改。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./db` 通过；`go test ./agent/ -run 'TestBgTask|TestReap|TestOnFinished|TestLogBgReapResult'` → `ok 1.728s`；`go test ./db/ -run 'TestUpdateBgTaskState|TestInsertBgTask|TestListRunningBgTasks|TestSchemaReady'` → `ok 32.116s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.137 — fix(webfetch)：错误分类可观测性 + 同代理有界重试 + 熔断隔离（WEBFETCH-HEALTH-1，A-16 Tier-0 例外）
 
 **现状**：内网实测 WebFetch 1,245 次调用 / 1,097 次错误（88%）；仓库侧既有实现把 HTTP 4xx/5xx 与正文读错当成功、CA/代理配置错误静默吞掉、固定 30s 无同代理重试、无任务会话装配必被 SoD 拒的工具、网络/目标失败计入全局工具熔断。

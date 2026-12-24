@@ -373,6 +373,9 @@ func (r *BgTaskRegistry) OnFinished(ctx context.Context, info actool.TaskInfo) {
 	}
 	code := info.ExitCode
 	if err := store.UpdateBgTaskState(ctx, row.ID, state, &code, notice, r.now(), notified); err != nil {
+		if errors.Is(err, db.ErrBgTaskStateChanged) {
+			return // 已被回收器闭合为 lost：不再覆写，也不报错误日志
+		}
 		log.Printf("[bg_task] 收尾后台命令 %s 失败: %v", info.ID, err)
 	}
 }
@@ -442,6 +445,11 @@ type BgReapResult struct {
 // 回收的动作是：按**进程组**杀掉进程（跨进程也成立，因为账本里存着 pid），然后把
 // 那一行标成 lost —— 不是 failed：「它被回收了」和「它失败了」是两件事，agent 读到
 // 这两个字时的下一步动作不一样。
+//
+// BG-RECLAIM-1：**先 CAS 关账、后杀进程**。此前先杀再改状态，DB 更新一失败，行就
+// 永远留在 running：janitor 每分重扫、ESRCH 被吞成「杀成功」，于是日志一直刷
+// 「回收 0 条，杀进程 5 个，错误 5 条」，还有复用 PID 误杀的风险。现在账本关不闭
+// 就不发 kill；已离开 running 的行直接跳过（不杀、不报错、不覆写终态）。
 func (r *BgTaskRegistry) Reap(ctx context.Context) (BgReapResult, error) {
 	var result BgReapResult
 	if r.store == nil {
@@ -461,24 +469,26 @@ func (r *BgTaskRegistry) Reap(ctx context.Context) (BgReapResult, error) {
 			continue
 		}
 		result.Examined++
+		notice := fmt.Sprintf("后台命令被回收（%s）：%s\n输出文件：%s\n"+
+			"（它被回收了，不是自己失败的；输出可能是残缺的。）", reason, bgShortCommand(row.Command), row.OutputPath)
+		if err := r.store.UpdateBgTaskState(ctx, row.ID, db.BgTaskStateLost, nil, notice, now, false); err != nil {
+			if errors.Is(err, db.ErrBgTaskStateChanged) {
+				continue // 别的回收者/进程已收尾：跳过，不杀、不报错
+			}
+			result.Errors = append(result.Errors,
+				fmt.Sprintf("标记后台命令 %d 为 lost 失败（未杀进程 %d）: %v", row.ID, row.PID, err))
+			continue
+		}
+		result.Reaped++
 		if row.PID > 0 && r.kill != nil {
 			if err := r.kill(row.PID); err != nil {
-				// 杀不掉也要把账本闭合：这一行留在 running 会被每一轮重复扫，
-				// 而它已经过了保留期。错误被记进结果里，运维看得见。
+				// 账本已闭合，杀不掉也不会被每轮重复扫；错误照记，运维看得见。
 				result.Errors = append(result.Errors,
 					fmt.Sprintf("杀后台进程 %d 失败（%s）: %v", row.PID, row.SdkTaskID, err))
 			} else {
 				result.Killed++
 			}
 		}
-		notice := fmt.Sprintf("后台命令被回收（%s）：%s\n输出文件：%s\n"+
-			"（它被回收了，不是自己失败的；输出可能是残缺的。）", reason, bgShortCommand(row.Command), row.OutputPath)
-		if err := r.store.UpdateBgTaskState(ctx, row.ID, db.BgTaskStateLost, nil, notice, now, false); err != nil {
-			result.Errors = append(result.Errors,
-				fmt.Sprintf("标记后台命令 %d 为 lost 失败: %v", row.ID, err))
-			continue
-		}
-		result.Reaped++
 	}
 	return result, nil
 }
@@ -536,14 +546,32 @@ func (r *BgTaskRegistry) StartJanitor(ctx context.Context) {
 						log.Printf("[bg_task] 回收失败: %v", err)
 						continue
 					}
-					if res.Reaped > 0 || len(res.Errors) > 0 {
-						log.Printf("[bg_task] 回收：扫描 %d 条 running，回收 %d 条，杀进程 %d 个，错误 %d 条",
-							res.Examined, res.Reaped, res.Killed, len(res.Errors))
-					}
+					logBgReapResult(res)
 				}
 			}
 		}()
 	})
+}
+
+// logBgReapResult 打印回收汇总及每一条错误明细。
+//
+// BG-RECLAIM-1：此前只打「错误 N 条」却把 res.Errors 全丢掉，现网连续 11 分钟
+// 「回收 0 条，杀进程 5 个，错误 5 条」根本无法定位底层 SQLSTATE；现在每条根因
+// 都进日志，且 0 回收 + 有错单独告警。
+func logBgReapResult(res BgReapResult) {
+	if res.Reaped == 0 && len(res.Errors) == 0 {
+		return
+	}
+	if res.Reaped == 0 && len(res.Errors) > 0 {
+		log.Printf("[bg_task] 回收告警：到期 %d 条，0 条闭合，错误 %d 条（账本仍留在 running）",
+			res.Examined, len(res.Errors))
+	} else {
+		log.Printf("[bg_task] 回收：扫描 %d 条 running，回收 %d 条，杀进程 %d 个，错误 %d 条",
+			res.Examined, res.Reaped, res.Killed, len(res.Errors))
+	}
+	for _, e := range res.Errors {
+		log.Printf("[bg_task] 回收错误明细: %s", e)
+	}
 }
 
 // ---------- 完成提醒的投递 ----------
