@@ -1,3 +1,13 @@
+## 0.18.155 — fix(ui)：更新进度 SSE 瞬时断连不再永久卡死（UPDATE-SSE-RECOVER-1，步骤 3 审计 #5）
+
+**现状**：`update-card.tsx` 的 `es.onerror` 无条件 `es.close()`；更新下载/解压期间任一网络抖动都会永久关掉进度流，`busy` 无法通过正常路径清除（卡在「更新中」）。
+
+**落地**（前端 1 文件 + 护栏 1 个）：`onerror` 不再立即关闭（允许 EventSource 自动重连）；仅当连续失联超过 8s 宽限期才关闭、释放 `busy` 并转交 `waitForNewVersion` 版本轮询；收到任何消息即重置失联计时。新增 `web/scripts/test-update-sse.ts` 静态护栏并接入 `npm run test:guards`。
+
+**验证**：`biome check` 两文件 0 error；`npm run test:guards` 五支全绿；`npm run build:static` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.154 — fix(ui)：审批超时设置保存不再物化继承值（ASK-TIMEOUT-INHERIT-1，步骤 3 审计 #1）
 
 **现状**：`AskTimeoutCard.load()` 把 `sources.merged_gate` 的生效值（未配置时继承全局）填进表单，`save()` 无条件提交 `sources.merged_gate`；只要合并闸原本未显式配置，任何保存都会写入该档键，此后修改全局档不再对合并闸生效。

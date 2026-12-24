@@ -101,7 +101,17 @@ export function UpdateCard() {
   const openStream = React.useCallback(
     (fromVersion: string) => {
       const es = new EventSource(sseUrl("/api/update/stream"));
+      let disconnectedAt: number | null = null;
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      const stopFallback = () => {
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        disconnectedAt = null;
+      };
       es.onmessage = (ev) => {
+        stopFallback();
         let p: UpdateProgress;
         try {
           p = JSON.parse(ev.data) as UpdateProgress;
@@ -121,9 +131,16 @@ export function UpdateCard() {
         }
       };
       es.onerror = () => {
-        // 进程退出时 SSE 必然断开。如果已经进入等待重启，这属于正常现象，
-        // 交给 /api/health 轮询继续判定即可。
-        es.close();
+        // UPDATE-SSE-RECOVER-1：此前无条件 es.close()，下载/解压期间任意一次瞬时
+        // 断连都会永久关闭进度流且 busy 卡死。让 EventSource 自动重连；仅当持续
+        // 失联超过宽限期（进程已退出/重启）才收尾并转交 /api/health 版本轮询。
+        if (disconnectedAt !== null) return;
+        disconnectedAt = Date.now();
+        fallbackTimer = setTimeout(() => {
+          es.close();
+          setBusy(false);
+          void waitForNewVersion(fromVersion);
+        }, 8000);
       };
       return es;
     },
