@@ -1,3 +1,13 @@
+## 0.18.161 — fix(metrics)：RunMetricsSnapshot 不再吞 SQL 错误返回伪 0（RUN-METRICS-ERR-1，步骤 3 二轮 #5）
+
+**现状**：`db/metrics.go` 的 `RunMetricsSnapshot` 吞掉 4 处 SQL 错误（exploration_id、`ProfilePrices`、blocked 计数、meter 查询），让 `/api/metrics/run` 在 DB 故障时仍 200 返回 `cost_total=0`/`prices_missing=[]`/`blocked_intents=0`；同文件 `ProfilePrices()` 错误在 `/api/metrics/prices` 是 500，口径不一致。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：四处错误除 `sql.ErrNoRows`（任务不存在 / 无 meter 埋点属正常）外均带落点上抛，绝不降级为 0。新测试 `db/run_metrics_err_test.go` 钉住关闭 DB 时返回错误。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestRunMetricsSnapshot|TestMetrics'` → `ok 0.907s`；`go test ./server -run 'TestMetrics|TestLLMMetrics|TestRunMetrics|TestUserJourneyE2ESmoke'` → `ok 27.506s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.160 — fix(archive)：还原事务中的 EXISTS 查询错误不再静默丢引用（ARCHIVE-RESTORE-ERR-1，步骤 3 二轮 #6）
 
 **现状**：`db/task_archives_restore.go` 的 `rowExists` / `liveTaskExists` 吞掉 `SELECT EXISTS` 的 SQL 错误并返回 `false`；上层据此把 `category_id`/`company_id`/`llm_profile_id` 置 NULL、跳过 `task_scope`/`task_llm_profiles`/`task_relations`/资产重映射，并伪造「已删除」警告，整份还原仍提交成功（静默丢数据）。

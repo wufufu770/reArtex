@@ -15,8 +15,10 @@ package db
 // 误报率不进本快照（人工流程另行记录）。
 
 import (
+	"database/sql"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -140,7 +142,11 @@ func (d *DB) RunMetricsSnapshot(taskID int64) (*RunMetricsSnapshot, error) {
 		return nil, err
 	}
 	// exploration id（meter 事件与 blocked 计数都挂探索图）。
-	_ = d.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&snap.ExplorationID)
+	// RUN-METRICS-ERR-1：只容忍「任务不存在」的空行，DB 报错必须上抛，
+	// 否则会静默产出 cost=0 / blocked=0 的伪快照。
+	if err := d.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&snap.ExplorationID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("读取任务探索图 id 失败: %w", err)
+	}
 
 	// 1) tokens by lane（llm_usage.task_id 是 TEXT）。models 列必须走 to_jsonb：
 	// pgx stdlib 对裸 text[] 返回的是 PG 数组字面量（"{a,b}"）而非 JSON，
@@ -156,7 +162,7 @@ FROM llm_usage WHERE task_id=$1 GROUP BY 1 ORDER BY 1`, fmt.Sprint(taskID))
 	defer rows.Close()
 	prices, perr := d.ProfilePrices()
 	if perr != nil {
-		prices = nil
+		return nil, fmt.Errorf("读取模型单价失败（不降级为 0 成本）: %w", perr)
 	}
 	byName := map[string]ProfilePrice{}
 	for _, p := range prices {
@@ -187,9 +193,11 @@ FROM llm_usage WHERE task_id=$1 GROUP BY 1 ORDER BY 1`, fmt.Sprint(taskID))
 
 	// 2) blocked 意图数（当前态）。
 	if snap.ExplorationID > 0 {
-		_ = d.QueryRow(`SELECT count(*) FROM exploration_nodes
+		if err := d.QueryRow(`SELECT count(*) FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`,
-			snap.ExplorationID).Scan(&snap.BlockedIntents)
+			snap.ExplorationID).Scan(&snap.BlockedIntents); err != nil {
+			return nil, fmt.Errorf("统计 blocked 意图失败: %w", err)
+		}
 
 		// 3) planner 扫描构成：最新一条 meter 活动（agent/scanmeter.go 埋点）。
 		var meta []byte
@@ -197,6 +205,9 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`,
 		err = d.QueryRow(`SELECT metadata, created_at FROM activity
 WHERE exploration_id=$1 AND kind='meter' AND COALESCE(worker,'')='planner'
 ORDER BY id DESC LIMIT 1`, snap.ExplorationID).Scan(&meta, &cat)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("读取 planner 扫描埋点失败: %w", err)
+		}
 		if err == nil {
 			buckets := map[string]float64{}
 			if json.Unmarshal(meta, &buckets) == nil {
