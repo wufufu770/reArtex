@@ -35,12 +35,6 @@ const trustRulePrefix = "[信任]"
 // maxTrustRules 是信任规则上限（防信任面无界膨胀）。
 const maxTrustRules = 50
 
-func (s *Server) registerTrustRuleRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/intercept/trust-rules", s.trustRuleList)
-	mux.HandleFunc("POST /api/intercept/trust-rules", s.trustRuleCreate)
-	mux.HandleFunc("POST /api/intercept/trust-rules/preview", s.trustRulePreview)
-}
-
 // trustRuleList 列信任规则（allow 且带 [信任] 前缀的全局规则）+ 任务级 allow 规则。
 func (s *Server) trustRuleList(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)

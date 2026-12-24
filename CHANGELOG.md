@@ -1,3 +1,13 @@
+## 0.18.145 — refactor(routes)：清理死代码 registerTrustRuleRoutes + 路由唯一性护栏（DEAD-ROUTE-1，步骤 3）
+
+**现状**：`server/trust_rules.go` 的 `registerTrustRuleRoutes` 全仓零调用，且其 3 条路由已在 `server/server.go:1577-1579` 注册；一旦被误调用，`http.ServeMux.HandleFunc` 会因重复 pattern 直接 panic。
+
+**落地**：删除死函数；新增 `server/route_no_dup_test.go` 静态扫描 `server/*.go` 全部 `HandleFunc` pattern，重复即失败（553 条路由中 3 条曾重复，现 0）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`、`go test ./server -run '^TestRouteRegistrationsAreUnique$'` → `ok 0.474s`。
+
+**对齐检查**：版本链四件套一致；未改任何路由行为；全部 Tier-2；未 `git push`。
+
 ## 0.18.144 — test(stress)：多用户并发 HTTP 压力冒烟（步骤 2）
 
 **落地**（新增测试 1 个，无生产代码改动）：`server/concurrent_http_stress_test.go` 8 worker × 6 轮并发建任务/读详情/读 agents/读 findings/读熔断列表/删任务，断言无 5xx、无 panic、状态不错乱（配合 `-race` 可测 handler 数据竞争）。
