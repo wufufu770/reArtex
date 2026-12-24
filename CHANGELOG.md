@@ -1,3 +1,13 @@
+## 0.18.200 — perf(sod)：CanonicalDigest 有界确定性记忆化（CANON-DIGEST-MEMO-1，调研1 #4，A-16 Tier-0 例外）
+
+**现状**：`CanonicalDigest` 是纯函数，但单次工具调用内相同入参会被重复规范化+SHA-256 2–3 次（PreToolUse / deniedRecently / PostToolUse），大载荷（Write/Edit）CPU 与分配开销显著。
+
+**落地**（业务文件 1 个 + 新增测试 1 个，A-16 留痕）：精确字节串做有界确定性 FIFO 记忆化（256 项 × ≤64KiB ≤16MiB，超大载荷直接算），无缓存核心抽为 `canonicalDigestUncached`；摘要算法、规范化口径与审计 `payload_digest` 逐字节不变。新增 `internal/sod/digest_memo_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod`、`go test -race ./internal/sod` → `ok 2.137s`（记忆化/无缓存等价、超大载荷、上界收敛全绿）。
+
+**对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.199 — perf(cve)：资产粗筛逐 token 全表扫合并为单次集合查询（CVE-CAND-SINGLEPASS-1，调研1 #2）
 
 **现状**：`CandidateAssetsByTokens` 对最多 32 个 token 逐个发一条 `lower()+position` 服务资产全表扫（GIN 索引不可用），单批 100 CVE 最坏 3200 次全扫。

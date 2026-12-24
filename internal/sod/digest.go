@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"sync"
 )
 
 // CanonicalDigest 返回入参的规范化摘要。
@@ -19,6 +20,50 @@ import (
 // ⚠️ 这个摘要同时是审计里 payload_digest 的来源：**原始载荷只以摘要 + 脱敏
 // 预览入库，绝不存原文**（见 redact.go）。
 func CanonicalDigest(payload []byte) string {
+	// CANON-DIGEST-MEMO-1（调研1 #4）：对精确字节串做有界确定性 FIFO 记忆化。
+	// 单次工具调用内相同入参会被重复摘要 2~3 次（PreToolUse / deniedRecently /
+	// PostToolUse）；规范化摘要是纯函数，同字节必得同摘要，缓存不改任何审计语义。
+	// 上界 256 项 × 64KiB ≤ 16MiB，超大载荷直接算不缓存，不存原文到磁盘。
+	if len(payload) <= canonMemoMaxBytes {
+		key := string(payload)
+		canonMemoMu.Lock()
+		if v, ok := canonMemo[key]; ok {
+			canonMemoMu.Unlock()
+			return v
+		}
+		canonMemoMu.Unlock()
+
+		v := canonicalDigestUncached(payload)
+
+		canonMemoMu.Lock()
+		if len(canonMemo) >= canonMemoMaxEntries && len(canonMemoOrder) > 0 {
+			oldest := canonMemoOrder[0]
+			canonMemoOrder = canonMemoOrder[1:]
+			delete(canonMemo, oldest)
+		}
+		if _, exists := canonMemo[key]; !exists {
+			canonMemoOrder = append(canonMemoOrder, key)
+		}
+		canonMemo[key] = v
+		canonMemoMu.Unlock()
+		return v
+	}
+	return canonicalDigestUncached(payload)
+}
+
+const (
+	canonMemoMaxEntries = 256
+	canonMemoMaxBytes   = 64 << 10
+)
+
+var (
+	canonMemoMu    sync.Mutex
+	canonMemo      = make(map[string]string, canonMemoMaxEntries)
+	canonMemoOrder = make([]string, 0, canonMemoMaxEntries)
+)
+
+// canonicalDigestUncached 是规范化+SHA-256 的无缓存核心（唯一计算实现）。
+func canonicalDigestUncached(payload []byte) string {
 	var v any
 	if err := json.Unmarshal(payload, &v); err == nil {
 		if canonical, err := json.Marshal(v); err == nil {
