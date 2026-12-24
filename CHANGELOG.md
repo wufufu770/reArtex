@@ -1,3 +1,13 @@
+## 0.18.193 — perf(engine)：StopTask 补齐 per-task 内存映射清理（ENGINE-STOPCLEAN-1，调研2 B4）
+
+**现状**：`Engine.StopTask` 注释承诺「removes all Engine state for a successfully deleted task」，实际漏清 `quotaPausedOnce`/`drainDoneNotified`/`wakeStat`/`intentOps`/`taskAutoScalers`/`replayFrozen` 与 `stagnationMu` 下的四组状态，长驻进程随任务创建/删除线性增长。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`StopTask` 在 `rt.wg.Wait()` 后集中删除上述键，并按 `taskID+":"` 前缀清理 `intentExtends`（不影响其它任务）。新增 `server/engine_stopclean_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run TestStopTaskCleansAllPerTaskMaps` → PASS（`ok 1.073s`）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.192 — perf(auditor)：裁决缓存满时确定性 FIFO 淘汰（AUDIT-CACHE-FIFO-1，调研3 #3 / 调研1 附项）
 
 **现状**：`auditorCache.put` 满额时随机删一个 map 遍历项（非确定性、提高系统熵值、命中率波动）。

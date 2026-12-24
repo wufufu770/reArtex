@@ -471,6 +471,24 @@ func (e *Engine) StopTask(taskID string) {
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+	// ENGINE-STOPCLEAN-1：补齐其余可按 taskID 定位的进程内映射，避免长驻进程
+	// 随「创建→删除」任务数线性泄漏（StopTask 注释承诺清理全部 Engine 状态）。
+	e.quotaPausedOnce.Delete(taskID)
+	e.drainDoneNotified.Delete(taskID)
+	e.wakeStat.Delete(taskID)
+	e.intentOps.Delete(taskID)
+	e.taskAutoScalers.Delete(taskID)
+	e.replayFrozen.Delete(taskID)
+	e.stagnationMu.Lock()
+	delete(e.lastConclusionAt, taskID)
+	delete(e.drained, taskID)
+	delete(e.stagnation, taskID)
+	for key := range e.intentExtends {
+		if strings.HasPrefix(key, taskID+":") {
+			delete(e.intentExtends, key)
+		}
+	}
+	e.stagnationMu.Unlock()
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
