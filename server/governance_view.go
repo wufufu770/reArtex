@@ -134,7 +134,12 @@ func (s *Server) auditEvents(w http.ResponseWriter, r *http.Request) {
 		size = 50
 	}
 	var total int
-	_ = pg.QueryRow(`SELECT count(*) FROM audit_events`).Scan(&total)
+	// AUDIT-TOTAL-ERR-1：total 读失败不得返回 0（会让审计链页算出 lastPage=1、
+	// 禁用「下一页」），与同函数明细查询的 500 口径一致。
+	if err := pg.QueryRow(`SELECT count(*) FROM audit_events`).Scan(&total); err != nil {
+		writeErr(w, 500, "统计审计事件失败: "+err.Error())
+		return
+	}
 	rows, err := pg.Query(`
 SELECT id, seq, actor, tool_name, action, COALESCE(reason,''), COALESCE(left(payload,240),''),
        digest, prev_digest, to_char(created_at,'MM-DD HH24:MI:SS')
@@ -148,12 +153,18 @@ FROM audit_events ORDER BY seq DESC LIMIT $1 OFFSET $2`, size, (page-1)*size)
 	for rows.Next() {
 		var id, seq int64
 		var actor, tool, action, reason, payload, digest, prev, ts string
-		if rows.Scan(&id, &seq, &actor, &tool, &action, &reason, &payload, &digest, &prev, &ts) == nil {
-			items = append(items, map[string]any{
-				"id": id, "seq": seq, "actor": actor, "tool": tool, "action": action,
-				"reason": reason, "payload": payload, "digest": digest, "prev_digest": prev, "ts": ts,
-			})
+		if err := rows.Scan(&id, &seq, &actor, &tool, &action, &reason, &payload, &digest, &prev, &ts); err != nil {
+			writeErr(w, 500, "扫描审计事件失败: "+err.Error())
+			return
 		}
+		items = append(items, map[string]any{
+			"id": id, "seq": seq, "actor": actor, "tool": tool, "action": action,
+			"reason": reason, "payload": payload, "digest": digest, "prev_digest": prev, "ts": ts,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, 500, "遍历审计事件失败: "+err.Error())
+		return
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "size": size})
 }

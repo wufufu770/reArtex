@@ -1,3 +1,13 @@
+## 0.18.174 — fix(audit)：审计明细分页 total 读失败不再锁死翻页（AUDIT-TOTAL-ERR-1，步骤 3 六轮 #3）
+
+**现状**：`server/governance_view.go` 的 `auditEvents` 吞掉 `SELECT count(*)` 错误返回 `total=0` 与非空 `items`，前端算出 `lastPage=1` 禁用「下一页」；`rows.Scan` 错误也被吞掉。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：total / Scan / rows.Err 三处失败均 500 带落点，与同函数明细查询口径一致；新增 `server/audit_total_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAuditEventsTotalErrorReturns500|^TestUserJourneyE2ESmoke$'` → `ok 27.008s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.173 — fix(personal)：任务摘要计数 SQL 错误不再伪装成 0（PERSONAL-SUMMARY-ERR-1，步骤 3 五轮 #2）
 
 **现状**：`personalSummaryRow` 三条 `_ = QueryRow(...).Scan(...)` 吞错，以及 `personalListProjects` 的 objectives 计数吞错；DB 抖动时 `/api/personal/summaries` 仍 200 返回 0 目标/0 发现/0 复测，前端误显示「空任务」。
