@@ -63,6 +63,7 @@ export interface Task {
   retest_scope?: string; // 建议复测的严重度范围；不自动派发
   require_oracle?: boolean; // 只标注是否希望程序化验证，不阻断人工复测
   unmet_goals?: UnmetGoal[]; // 还没 met / abandoned 的目标；空数组表示没有
+  unmet_goals_error?: string; // 未达成目标读取失败：不得显示成「无未达成目标」
 }
 
 // 收尾闸门用的未达成目标。reason 是固定原因，不由模型写。

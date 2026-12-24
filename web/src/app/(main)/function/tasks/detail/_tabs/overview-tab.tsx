@@ -743,6 +743,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       {/* 运行档位（D-03-W3）：治理裁决档 L1/L2/L3——动作自动/升级人工/直接拒绝的口径 */}
       <RunProfileCard taskId={taskId} />
       <ResourceModeCard taskId={taskId} />
+      {task?.unmet_goals_error ? (
+        <Card className="border-destructive/40">
+          <CardContent className="p-3 text-xs text-destructive">
+            未达成目标读取失败：{task.unmet_goals_error}（不得据此认定任务已全部完成）
+          </CardContent>
+        </Card>
+      ) : null}
       {Array.isArray(task?.unmet_goals) && (
         <Card>
           <CardHeader>

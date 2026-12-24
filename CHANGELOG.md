@@ -1,3 +1,13 @@
+## 0.18.182 — fix(tasks)：未达成目标读失败不再渲染成「全部达成」（UNMET-GOALS-ERR-1，步骤 3 九轮 #1）
+
+**现状**：`unmetGoalsForTask` 在 `UnmetGoalsByTask` 报错时返回空切片，任务详情两条路径塞入 `unmet_goals: []`，前端显示「无未达成目标（收尾不会记为完成）」，与 `manager.go:1757` 的 fail-closed 终态闸与 `report_gen.go` 的诚实文案矛盾。
+
+**落地**（业务文件 3 个 + 测试/护栏各 1 个）：`server/goal_unmet_api.go` 改返回 `([]db.UnmetGoal, error)`；`server/server.go` 两处调用点失败时只写 `unmet_goals_error`、省略 `unmet_goals`；前端 `overview-tab.tsx` 红字提示读取失败且「不得据此认定任务已全部完成」，`types.ts` 补字段；新增 `server/unmet_goals_err_test.go` 与 `web/scripts/test-unmet-goals.ts`（护栏 8 支）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`、`biome check` 0 error；`go test ./server -run 'TestUnmetGoalsForTaskPropagatesError|^TestUserJourneyE2ESmoke$'` → `ok 31.498s`；`npm run test:guards` 8 支全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.181 — fix(audit)：终态操作审计摘要读失败标记降级（AUDIT-REPORT-DEGRADED-1，步骤 3 八轮 #2）
 
 **现状**：`emitAuditSummary` 的 4 条 SoD 计数与 `BlockedIntentIDs` 全部吞错，任务终态时向活动流与绑定会话播报「硬拦 0 条 / blocked 残留 0 个意图」，把 DB 读失败伪装成安全事实（与 `【数据读取降级】` 口径相反）。

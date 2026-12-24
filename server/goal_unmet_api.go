@@ -7,16 +7,17 @@ import (
 )
 
 // unmetGoalsForTask 返回这个任务还没了结的目标。
-// 读取失败时记日志并返回空切片，不把整份任务详情打成 500。
-// 空切片不是 nil，JSON 是 []，避免前端把「没有」和「没返回」混在一起。
-func unmetGoalsForTask(pg *db.DB, taskID int64) []db.UnmetGoal {
+// UNMET-GOALS-ERR-1：读取失败必须上抛，由调用方省略 unmet_goals 并附
+// unmet_goals_error；绝不返回空切片让前端谎称「无未达成目标（可记为完成）」
+// （与 manager.go 的 fail-closed 终态闸门及 report_gen 的诚实文案同口径）。
+func unmetGoalsForTask(pg *db.DB, taskID int64) ([]db.UnmetGoal, error) {
 	if pg == nil || taskID <= 0 {
-		return []db.UnmetGoal{}
+		return []db.UnmetGoal{}, nil
 	}
 	goals, err := pg.UnmetGoalsByTask(taskID)
 	if err != nil {
 		log.Printf("[task] 读取未达成目标失败 task=%d: %v", taskID, err)
-		return []db.UnmetGoal{}
+		return nil, err
 	}
-	return goals
+	return goals, nil
 }
