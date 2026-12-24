@@ -1,3 +1,13 @@
+## 0.18.167 — fix(control-center)：Tier≤2 未装配动作也如实报错（CC-EXCEPTION-ACTION-VIS-2，步骤 3 四轮 #1）
+
+**现状**：0.18.166 只在三分支 `switch`（pause_task/settle_task/abandon_goal）内调用 `ExecuteAction`；`switch_model`、`revalidate`、`downgrade_to_fact`、`accept_replan` 等其余 Tier≤2 动作不在 switch 内，`actionErr` 恒 nil，仍返回绿色「已处置」。
+
+**落地**（业务文件 1 个）：`server/control_center_api.go` 对全部 `matched.Tier <= 2` 动作直接调用 `ExecuteAction`，未装配自动执行面的动作返回 `action_error`。测试补 `switch_model` 用例。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestControlCenterExceptionActionFailureVisible'` → `ok 25.870s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.166 — fix(control-center)：异常处置动作失败不再谎报成功（CC-EXCEPTION-ACTION-VIS-1，步骤 3 三轮 #2）
 
 **现状**：`POST /api/control-center/tasks/{id}/exceptions/{eid}/resolve` 对 Tier≤2 异常 `_ = ExecuteAction(...)` 静默吞错，仍回 `200 {"ok":true,"audit_recorded":true}`，前端显示绿色「已处置」，而 `pause_task`/`settle_task`/`abandon_goal` 实际未执行。

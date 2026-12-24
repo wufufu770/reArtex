@@ -870,10 +870,10 @@ func (s *Server) controlCenterResolveException(w http.ResponseWriter, r *http.Re
 	}
 	var actionErr error
 	if matched.Tier <= 2 {
-		switch req.Action {
-		case "pause_task", "settle_task", "abandon_goal":
-			actionErr = s.exceptionCenter().ExecuteAction(t, ex.Kind, req.Action)
-		}
+		// CC-EXCEPTION-ACTION-VIS-2：所有 Tier≤2 动作都交给 ExecuteAction，
+		// 不再只对三个 case 调用；未装配自动执行面的动作必须如实返回 action_error，
+		// 不能因不在 switch 内而静默报「已处置」。
+		actionErr = s.exceptionCenter().ExecuteAction(t, ex.Kind, req.Action)
 	}
 	actionErrMsg := ""
 	if actionErr != nil {

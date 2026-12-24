@@ -61,4 +61,23 @@ func TestControlCenterExceptionActionFailureVisible(t *testing.T) {
 	if out.ActionError == "" {
 		t.Fatalf("动作失败必须回显 action_error，不得谎报成功: %s", rec.Body.String())
 	}
+
+	// Tier≤2 但不在旧三分支 switch 内的动作（switch_model）同样不得谎报成功。
+	eid2, err := m.pg.RaiseException(task.ExpID, db.ExceptionEnvFailure, json.RawMessage(`{"detail":"y"}`), "system")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path2 := "/api/control-center/tasks/" + task.ID + "/exceptions/" + strconv.FormatInt(eid2, 10) + "/resolve"
+	r2 := httptest.NewRequest(http.MethodPost, path2, bytes.NewReader([]byte(`{"action":"switch_model"}`)))
+	r2.Header.Set("Content-Type", "application/json")
+	r2.Header.Set("Authorization", "Bearer "+tok)
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, r2)
+	var out2 ccExceptionResolveReceipt
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil {
+		t.Fatal(err)
+	}
+	if out2.ActionError == "" {
+		t.Fatalf("Tier≤2 未装配动作 switch_model 必须回显 action_error: %s", rec2.Body.String())
+	}
 }
