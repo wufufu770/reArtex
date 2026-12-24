@@ -1,3 +1,16 @@
+## 0.18.140 — fix(revive)：准入 CAS 落空同步权威生命周期（REVIVE-RACE-1）
+
+**现状**：内存任务句柄的 `status` 落后于数据库时，`admitTask` 用过期 expected status 做 CAS 必落空（`lifecycle changed before admission (expected status "running")`），监督每轮反复复活失败。
+
+**落地**（业务文件 2 个 + 新增测试 1 个）：
+- `server/manager.go`：导出 `ErrLifecycleChangedBeforeAdmission`；新增 `RefreshLifecycle(id)`，在 `taskStateMu` 下读 DB 权威 status/paused/queued/queue_mode/时间戳并刷新内存句柄（不改库、不放宽 CAS）。
+- `server/goals.go`：`admitTask` 在该 CAS 落空时同步权威状态并记录日志；`reviveTask` 复活前先同步一次，避免持续用过期 expected status 撞 CAS。
+- 新测试：`server/revive_race_test.go`（过期 CAS → 同步 → 下一轮 revive 成功；queued/paused/queue_mode 字段同步）；既有准入测试全绿。
+
+**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestRefreshLifecycle|TestAdmit|TestDeepenFindingCreatesAuditedIntentAndRevivesTask|TestTaskAdmission'` → `ok 41.724s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；并发终态写仍由 CAS 胜出（未放松）；未 `git push`。
+
 ## 0.18.139 — fix(findings)：详情兼容节点 id + 前端不再拼节点 id URL（FINDING-ID-CONSISTENCY-1）
 
 **现状**：任务内列表 `GET /api/exploration/findings?task=` 的 `id` 是 `exploration_nodes.id`，而详情 `GET /api/exploration/findings/{id}` 只认 `findings.id`，两套 BIGSERIAL 主键空间混用导致列表 id 直接打开详情 404；`retests-tab` 是仓内唯一把 `selected.id` 当详情 id 回退的入口。

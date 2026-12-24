@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -210,6 +211,14 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		status = "running"
 	}
 	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
+		if errors.Is(err, ErrLifecycleChangedBeforeAdmission) {
+			// REVIVE-RACE-1：内存快照落后于 DB（或并发终态提交已赢）。同步权威状态，
+			// 下一轮 revive 用真实 expected status，不再每 10 分钟重复撞同一个 CAS。
+			if fresh, rerr := s.m.RefreshLifecycle(t.ID); rerr == nil {
+				log.Printf("[revive] task %s 准入 CAS 落空（内存 expected=%q，DB 权威=%q）；已同步内存句柄",
+					t.ID, lifecycle.Status, fresh.Status)
+			}
+		}
 		if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
 		}
@@ -387,6 +396,10 @@ func (s *Server) reconcileConcurrency() {
 func (s *Server) reviveTask(t *Task) {
 	if t == nil {
 		return
+	}
+	// REVIVE-RACE-1：复活前先同步 DB 权威状态，避免用过期内存快照做 expected-status CAS。
+	if _, err := s.m.RefreshLifecycle(t.ID); err != nil {
+		log.Printf("[revive] task %s 同步生命周期失败: %v", t.ID, err)
 	}
 	if _, err := s.admitTask(t, "resume"); err != nil {
 		log.Printf("[revive] task %s 恢复失败: %v", t.ID, err)

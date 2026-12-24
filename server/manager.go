@@ -1309,6 +1309,64 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 	return nil
 }
 
+// ErrLifecycleChangedBeforeAdmission 标记准入 CAS 落空：内存快照的 status 与数据库
+// 权威值不一致（REVIVE-RACE-1）。调用方据此同步内存句柄，避免每轮 revive 反复
+// 用过期 expected status 撞 CAS。
+var ErrLifecycleChangedBeforeAdmission = errors.New("lifecycle changed before admission")
+
+// RefreshLifecycle 从数据库权威值重新同步进程内任务句柄的状态字段。
+//
+// REVIVE-RACE-1：内存 handle 的 Status 可能被另一条写路径改过（或落后于 DB），
+// admitTask 拿着过期 expected status 做 CAS 会每 10 分钟重复失败。本函数在
+// taskStateMu 下读取权威行并刷新内存，绝不改数据库，也不放松 CAS。
+func (m *Manager) RefreshLifecycle(id string) (taskLifecycleState, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return taskLifecycleState{}, err
+	}
+	var st taskLifecycleState
+	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
+	err = m.pg.QueryRow(`SELECT status, paused, queued, COALESCE(queue_mode,''),
+		queued_at, completed_at, first_run_at, deadline_at
+		FROM tasks WHERE id=$1 AND deleted_at IS NULL`, n).
+		Scan(&st.Status, &st.Paused, &st.Queued, &st.QueueMode, &queuedAt, &completedAt, &firstRunAt, &deadlineAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return st, nil // 行已删除：不动内存句柄
+	}
+	if err != nil {
+		return st, err
+	}
+	if queuedAt.Valid {
+		st.QueuedAt = queuedAt.Time.UnixNano()
+	}
+	if completedAt.Valid {
+		st.CompletedAt = completedAt.Time.Unix()
+	}
+	if firstRunAt.Valid {
+		st.FirstRunAt = firstRunAt.Time.Unix()
+	}
+	if deadlineAt.Valid {
+		st.DeadlineAt = deadlineAt.Time.Unix()
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(cur *taskLifecycleState) {
+			cur.Status = st.Status
+			cur.Paused = st.Paused
+			cur.Queued = st.Queued
+			cur.QueueMode = st.QueueMode
+			cur.QueuedAt = st.QueuedAt
+			cur.CompletedAt = st.CompletedAt
+			cur.FirstRunAt = st.FirstRunAt
+			cur.DeadlineAt = st.DeadlineAt
+		})
+	}
+	m.mu.Unlock()
+	return st, nil
+}
+
 // ApplyTaskAdmission atomically commits the lifecycle fields controlled by the
 // concurrency scheduler. Keeping status, paused and queue metadata in one UPDATE
 // prevents a failed resume from leaving a task half-revived (for example running
@@ -1364,7 +1422,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
 		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
+		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q): %w", id, expectedStatus, ErrLifecycleChangedBeforeAdmission)
 	}
 	if err != nil {
 		return err
