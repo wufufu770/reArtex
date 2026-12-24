@@ -1,3 +1,13 @@
+## 0.18.197 — fix(engine)：StopTask 按真实 int64 键删除 taskAutoScalers（ENGINE-STOPCLEAN-KEY-1，优化卡回归审计）
+
+**现状**（0.18.193 漏点）：`taskAutoScalers` 唯一生产写入点 `autoScalerFor(taskID int64)` 用 **int64** 键，而 `StopTask(taskID string)` 只按 string 键删除，导致 `auto_scaling=true` 时每个删除任务仍泄漏一个 AutoScaler；原测试夹具误用 string 键自证通过。
+
+**落地**（业务文件 1 个 + 测试夹具修正）：`StopTask` 先用 `parseTaskID` 按 int64 键删，再保留 string 键兼容；测试同时覆盖 int64（生产真实键型）与 string 两型。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run TestStopTaskCleansAllPerTaskMaps` → PASS。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.196 — perf(scheduler)：在途扫描传递 Run(ctx) 生命周期（SCHED-CTX-1，调研2 A3）
 
 **现状**：`Scheduler.Run(ctx)` 未向 `step` 传递 ctx，`SweepTimeouts` 与 `RunCVEMatchBatch` 写死 `context.Background()`，关闭时在途扫描无法取消。

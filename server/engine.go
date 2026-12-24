@@ -477,7 +477,11 @@ func (e *Engine) StopTask(taskID string) {
 	e.drainDoneNotified.Delete(taskID)
 	e.wakeStat.Delete(taskID)
 	e.intentOps.Delete(taskID)
-	e.taskAutoScalers.Delete(taskID)
+	// taskAutoScalers 的写入键是 int64（autoScalerFor），必须按数值键删一次。
+	if numeric, err := parseTaskID(taskID); err == nil {
+		e.taskAutoScalers.Delete(numeric)
+	}
+	e.taskAutoScalers.Delete(taskID) // 兼容旧测试/潜在的 string 键写入
 	e.replayFrozen.Delete(taskID)
 	e.stagnationMu.Lock()
 	delete(e.lastConclusionAt, taskID)

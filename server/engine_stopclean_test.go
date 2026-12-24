@@ -20,7 +20,9 @@ func TestStopTaskCleansAllPerTaskMaps(t *testing.T) {
 	e.drainDoneNotified.Store("7", true)
 	e.wakeStat.Store("7", &wakeCounter{counts: map[string]int64{}})
 	e.intentOps.Store("7", &sync.Mutex{})
-	e.taskAutoScalers.Store("7", nil)
+	// 生产 autoScalerFor 以 int64 写入，测试必须覆盖该真实键型。
+	e.taskAutoScalers.Store(int64(7), &struct{}{})
+	e.taskAutoScalers.Store("7", &struct{}{})
 	e.replayFrozen.Store("7", true)
 	e.stagnationMu.Lock()
 	e.lastConclusionAt["7"] = time.Now()
@@ -39,6 +41,9 @@ func TestStopTaskCleansAllPerTaskMaps(t *testing.T) {
 		if _, ok := m.Load("7"); ok {
 			t.Fatalf("%s 未清理 task 7", name)
 		}
+	}
+	if _, ok := e.taskAutoScalers.Load(int64(7)); ok {
+		t.Fatal("taskAutoScalers 的 int64 键未清理（生产写入键型）")
 	}
 	e.stagnationMu.Lock()
 	defer e.stagnationMu.Unlock()
