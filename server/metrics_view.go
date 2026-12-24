@@ -10,12 +10,22 @@ package server
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 	"sync"
 
 	"github.com/Autumn-27/artex/db"
 )
+
+// METRICS-ERR-VIS-1：度量 SQL 失败不得吞成全 0（那会把「库坏了」伪装成
+// 「没有调用 / 缓存命中率 0 / 全无意图」），必须打日志并在响应里可见。
+func logMetricError(what string, err error) error {
+	if err != nil {
+		log.Printf("[metrics] %s 失败（不降级为 0）: %v", what, err)
+	}
+	return err
+}
 
 // wakeCounter 是单任务的唤醒计次（进程内；重启归零——观测面，非裁决面）。
 type wakeCounter struct {
@@ -59,17 +69,23 @@ func (s *Server) llmStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var total, inputSum, outputSum, cacheRead, cacheWrite, errN int64
-	_ = pg.QueryRow(`
+	if err := logMetricError("llmStats 总量", pg.QueryRow(`
 SELECT count(*),
        COALESCE(sum(input_tokens),0), COALESCE(sum(output_tokens),0),
        COALESCE(sum(cache_read),0), COALESCE(sum(cache_write),0),
        count(*) FILTER (WHERE status='error')
-FROM llm_usage`).Scan(&total, &inputSum, &outputSum, &cacheRead, &cacheWrite, &errN)
+FROM llm_usage`).Scan(&total, &inputSum, &outputSum, &cacheRead, &cacheWrite, &errN)); err != nil {
+		writeErr(w, 500, "LLM 用量聚合失败: "+err.Error())
+		return
+	}
 	var p50, p95 int64
-	_ = pg.QueryRow(`
+	if err := logMetricError("llmStats 分位延迟", pg.QueryRow(`
 SELECT COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0),
        COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)
-FROM llm_usage WHERE latency_ms > 0`).Scan(&p50, &p95)
+FROM llm_usage WHERE latency_ms > 0`).Scan(&p50, &p95)); err != nil {
+		writeErr(w, 500, "LLM 延迟分位聚合失败: "+err.Error())
+		return
+	}
 	byWorker := []map[string]any{}
 	rows, err := pg.Query(`
 SELECT COALESCE(worker,''), count(*),
@@ -77,24 +93,32 @@ SELECT COALESCE(worker,''), count(*),
        COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0),
        COALESCE(sum(input_tokens),0), COALESCE(sum(cache_read),0)
 FROM llm_usage WHERE latency_ms > 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var w string
-			var n, a, b, inTok, rdTok int64
-			if rows.Scan(&w, &n, &a, &b, &inTok, &rdTok) == nil {
-				// 0.15.12：分 worker 命中率——「哪里在漏」从猜测变成可见（口径同
-				// 全局：input 已含缓存，命中率 = cache_read / input）。
-				hit := 0.0
-				if inTok > 0 {
-					hit = float64(rdTok) / float64(inTok)
-				}
-				byWorker = append(byWorker, map[string]any{
-					"worker": w, "calls": n, "p50_ms": a, "p95_ms": b,
-					"input_tokens": inTok, "cache_read": rdTok, "cache_hit_rate": hit,
-				})
-			}
+	if err != nil {
+		writeErr(w, 500, "LLM 分 worker 聚合失败: "+logMetricError("llmStats by_worker", err).Error())
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var worker string
+		var n, a, b, inTok, rdTok int64
+		if err := rows.Scan(&worker, &n, &a, &b, &inTok, &rdTok); err != nil {
+			writeErr(w, 500, "LLM 分 worker 扫描失败: "+logMetricError("llmStats by_worker scan", err).Error())
+			return
 		}
+		// 0.15.12：分 worker 命中率——「哪里在漏」从猜测变成可见（口径同
+		// 全局：input 已含缓存，命中率 = cache_read / input）。
+		hit := 0.0
+		if inTok > 0 {
+			hit = float64(rdTok) / float64(inTok)
+		}
+		byWorker = append(byWorker, map[string]any{
+			"worker": worker, "calls": n, "p50_ms": a, "p95_ms": b,
+			"input_tokens": inTok, "cache_read": rdTok, "cache_hit_rate": hit,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, 500, "LLM 分 worker 遍历失败: "+logMetricError("llmStats by_worker rows", err).Error())
+		return
 	}
 	hitRate := 0.0
 	sharedRatio := 0.0
@@ -118,7 +142,7 @@ FROM llm_usage WHERE latency_ms > 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
 			return 0
 		}(),
 		"shared_read_ratio": sharedRatio,
-		"latency_p50_ms": p50, "latency_p95_ms": p95,
+		"latency_p50_ms":    p50, "latency_p95_ms": p95,
 		"by_worker": byWorker,
 		"source":    "llm_usage（常开账本，成功失败都记）",
 		"note":      "total=input+output；cache_read/write⊆input，只做比率不参与求和（方案 v10 §6 W9 口径）；llm_records 仅调试录制，不用于度量（G-01）",
@@ -144,7 +168,7 @@ func (s *Server) loopMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var total, withPrediction, exhausted, blocked, done int
-	_ = pg.QueryRow(`
+	if err := logMetricError("loopMetrics 意图统计", pg.QueryRow(`
 SELECT count(*),
        count(*) FILTER (WHERE n.payload ? 'predicted_vulnclass' OR n.payload ? 'predicted_actions'),
        count(*) FILTER (WHERE n.state='exhausted'),
@@ -152,12 +176,18 @@ SELECT count(*),
        count(*) FILTER (WHERE n.state='done')
 FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id
 WHERE n.kind='intent' AND t.deleted_at IS NULL`+taskFilter, args...).
-		Scan(&total, &withPrediction, &exhausted, &blocked, &done)
+		Scan(&total, &withPrediction, &exhausted, &blocked, &done)); err != nil {
+		writeErr(w, 500, "循环意图统计失败: "+err.Error())
+		return
+	}
 	// 策略复用（全局口径——策略库跨任务共享）：usage_count 与 hit/miss 由归因链写。
 	var sTotal int64
 	var sUsage, sHit, sMiss int64
-	_ = pg.QueryRow(`SELECT count(*), COALESCE(sum(usage_count),0), COALESCE(sum(hit_count),0), COALESCE(sum(miss_count),0)
-FROM strategies WHERE state='active'`).Scan(&sTotal, &sUsage, &sHit, &sMiss)
+	if err := logMetricError("loopMetrics 策略统计", pg.QueryRow(`SELECT count(*), COALESCE(sum(usage_count),0), COALESCE(sum(hit_count),0), COALESCE(sum(miss_count),0)
+FROM strategies WHERE state='active'`).Scan(&sTotal, &sUsage, &sHit, &sMiss)); err != nil {
+		writeErr(w, 500, "策略复用统计失败: "+err.Error())
+		return
+	}
 	out := map[string]any{
 		"wish_coverage":        ratio(withPrediction, total),
 		"wish_total":           total,
@@ -198,8 +228,10 @@ func taskIntentCounts(pg *db.DB, taskID int64) map[string]any {
 	}
 	var attempts int64
 	var outcomes json.RawMessage
-	_ = pg.QueryRow(`
+	if err := logMetricError("taskIntentCounts", pg.QueryRow(`
 SELECT COALESCE(sum(COALESCE(attempts,0)),0), COALESCE(jsonb_agg(outcomes) FILTER (WHERE outcomes IS NOT NULL),'[]'::jsonb)
-FROM exploration_nodes WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1) AND kind='intent'`, taskID).Scan(&attempts, &outcomes)
+FROM exploration_nodes WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1) AND kind='intent'`, taskID).Scan(&attempts, &outcomes)); err != nil {
+		return map[string]any{"attempts_total": 0, "outcomes": json.RawMessage(`[]`), "error": err.Error()}
+	}
 	return map[string]any{"attempts_total": attempts, "outcomes": outcomes}
 }

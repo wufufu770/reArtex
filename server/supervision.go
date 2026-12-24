@@ -191,10 +191,14 @@ func (s *Server) buildSupervisionSnapshot(taskID string) string {
 		return ""
 	}
 	var b strings.Builder
+	degraded := false // METRICS-ERR-VIS-1：任一统计读取失败则快照标记降级
 	fmt.Fprintf(&b, "任务 #%s（%s）\n目标：%s\n", t.ID, t.CategoryName, trunc(t.Goal, 150))
 
 	// 意图状态分布。
-	dist, _ := s.m.pg.Query(`SELECT state, count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' GROUP BY state ORDER BY count(*) DESC`, t.ExpID)
+	dist, derr := s.m.pg.Query(`SELECT state, count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' GROUP BY state ORDER BY count(*) DESC`, t.ExpID)
+	if derr != nil {
+		log.Printf("[supervision] 任务 %s 意图分布读取失败（快照标记降级）: %v", taskID, derr)
+	}
 	defer func() {
 		if dist != nil {
 			dist.Close()
@@ -205,26 +209,47 @@ func (s *Server) buildSupervisionSnapshot(taskID string) string {
 	for dist != nil && dist.Next() {
 		var state string
 		var n int
-		if dist.Scan(&state, &n) == nil {
-			if !first {
-				b.WriteString("、")
-			}
-			fmt.Fprintf(&b, "%s=%d", state, n)
-			first = false
+		if err := dist.Scan(&state, &n); err != nil {
+			log.Printf("[supervision] 任务 %s 意图分布扫描失败（快照标记降级）: %v", taskID, err)
+			degraded = true
+			break
 		}
+		if !first {
+			b.WriteString("、")
+		}
+		fmt.Fprintf(&b, "%s=%d", state, n)
+		first = false
+	}
+	if dist != nil {
+		if err := dist.Err(); err != nil {
+			log.Printf("[supervision] 任务 %s 意图分布遍历失败（快照标记降级）: %v", taskID, err)
+			degraded = true
+		}
+	}
+	if derr != nil {
+		degraded = true
 	}
 	if first {
 		b.WriteString("（无）")
 	}
 	b.WriteString("\n")
 
+	// METRICS-ERR-VIS-1：任一统计读取失败都要标记快照降级，绝不把 DB 错误
+	// 伪装成「0 事实 / 0 finding / 0 cap 触发」喂给监督 LLM（会误导暂停/放宽 cap）。
+	countMetric := func(what, q string, args ...any) int {
+		var n int
+		if err := s.m.pg.QueryRow(q, args...).Scan(&n); err != nil {
+			log.Printf("[supervision] 任务 %s %s 读取失败（快照标记降级）: %v", taskID, what, err)
+			degraded = true
+		}
+		return n
+	}
 	// 近 1h 裁决统计 + cap 触发。
-	var autoPass, audDeny, human, hardDeny, capHits int
-	_ = s.m.pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE verdict='approve' AND created_at>now()-interval '1 hour'`).Scan(&autoPass)
-	_ = s.m.pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE verdict='deny' AND reason_code='auditor_deny' AND created_at>now()-interval '1 hour'`).Scan(&audDeny)
-	_ = s.m.pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE checks->>'elevated_ask' IS NOT NULL AND created_at>now()-interval '1 hour'`).Scan(&human)
-	_ = s.m.pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE verdict='deny' AND reason_code IN ('destructive_action','platform_baseline','category_deny') AND created_at>now()-interval '1 hour'`).Scan(&hardDeny)
-	_ = s.m.pg.QueryRow(`SELECT count(*) FROM sod_decisions WHERE reason_code='category_cap_exceeded' AND created_at>now()-interval '1 hour'`).Scan(&capHits)
+	autoPass := countMetric("自动放行", `SELECT count(*) FROM sod_decisions WHERE verdict='approve' AND created_at>now()-interval '1 hour'`)
+	audDeny := countMetric("auditor 拒", `SELECT count(*) FROM sod_decisions WHERE verdict='deny' AND reason_code='auditor_deny' AND created_at>now()-interval '1 hour'`)
+	human := countMetric("转人工", `SELECT count(*) FROM sod_decisions WHERE checks->>'elevated_ask' IS NOT NULL AND created_at>now()-interval '1 hour'`)
+	hardDeny := countMetric("硬拦", `SELECT count(*) FROM sod_decisions WHERE verdict='deny' AND reason_code IN ('destructive_action','platform_baseline','category_deny') AND created_at>now()-interval '1 hour'`)
+	capHits := countMetric("cap 触发", `SELECT count(*) FROM sod_decisions WHERE reason_code='category_cap_exceeded' AND created_at>now()-interval '1 hour'`)
 	fmt.Fprintf(&b, "近1h裁决：自动放行 %d · auditor 拒 %d · 转人工 %d · 硬拦 %d · cap 触发 %d\n", autoPass, audDeny, human, hardDeny, capHits)
 
 	// 产出增量（自上次监督以来新入账）。
@@ -234,13 +259,16 @@ func (s *Server) buildSupervisionSnapshot(taskID string) string {
 	if !tracked {
 		lastAt = time.Now().Add(-supervisionInterval)
 	}
-	var newFacts, newFindings int
-	_ = s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND created_at>$2`, t.ExpID, lastAt).Scan(&newFacts)
-	_ = s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='finding' AND created_at>$2`, t.ExpID, lastAt).Scan(&newFindings)
+	newFacts := countMetric("新增事实", `SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND created_at>$2`, t.ExpID, lastAt)
+	newFindings := countMetric("新增 finding", `SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='finding' AND created_at>$2`, t.ExpID, lastAt)
 	fmt.Fprintf(&b, "上次监督以来新增：事实 %d · finding %d\n", newFacts, newFindings)
 
 	// blocked 样本（前 3 条理由）。
-	blocked, _ := s.m.pg.Query(`SELECT COALESCE(left(blocked_reason,60),'') FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state='blocked' ORDER BY id DESC LIMIT 3`, t.ExpID)
+	blocked, berr := s.m.pg.Query(`SELECT COALESCE(left(blocked_reason,60),'') FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state='blocked' ORDER BY id DESC LIMIT 3`, t.ExpID)
+	if berr != nil {
+		log.Printf("[supervision] 任务 %s blocked 样本读取失败（快照标记降级）: %v", taskID, berr)
+		degraded = true
+	}
 	defer func() {
 		if blocked != nil {
 			blocked.Close()
@@ -249,16 +277,27 @@ func (s *Server) buildSupervisionSnapshot(taskID string) string {
 	n := 0
 	for blocked != nil && blocked.Next() {
 		var r string
-		if blocked.Scan(&r) == nil {
-			fmt.Fprintf(&b, "blocked 样本：%s\n", r)
-			n++
+		if err := blocked.Scan(&r); err != nil {
+			log.Printf("[supervision] 任务 %s blocked 扫描失败（快照标记降级）: %v", taskID, err)
+			degraded = true
+			break
+		}
+		fmt.Fprintf(&b, "blocked 样本：%s\n", r)
+		n++
+	}
+	if blocked != nil {
+		if err := blocked.Err(); err != nil {
+			log.Printf("[supervision] 任务 %s blocked 遍历失败（快照标记降级）: %v", taskID, err)
+			degraded = true
 		}
 	}
 
 	// 预算燃烧（轮次/时长粗口径）。
-	var rounds int
-	_ = s.m.pg.QueryRow(`SELECT count(*) FROM activity a WHERE a.exploration_id=$1 AND a.kind='round' AND a.created_at>now()-interval '24 hours'`, t.ExpID).Scan(&rounds)
+	rounds := countMetric("近24h规划轮次", `SELECT count(*) FROM activity a WHERE a.exploration_id=$1 AND a.kind='round' AND a.created_at>now()-interval '24 hours'`, t.ExpID)
 	fmt.Fprintf(&b, "近24h规划轮次：%d\n", rounds)
+	if degraded {
+		b.WriteString("【数据读取降级】本快照部分统计读取失败，上面的 0 不是真实值；不得据此暂停/放宽治理，先检查数据库连接与表结构。\n")
+	}
 	return b.String()
 }
 

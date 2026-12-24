@@ -1,3 +1,16 @@
+## 0.18.151 — fix(metrics)：度量与监督快照不再把 SQL 错误伪装成 0（METRICS-ERR-VIS-1，步骤 3 审计 #2）
+
+**现状**：`metrics_view.go` 与 `supervision.go` 大量 `_ = QueryRow(...).Scan(...)` 静默吞错；表缺失/连接抖动时 `/api/llm/records/stats` 与 `/api/metrics/loop` 返回 200 全 0，监督快照更会把「0 事实 / 0 finding / 0 cap 触发」喂给监督 LLM，可能据此错误暂停任务或放宽 cap。
+
+**落地**（业务文件 2 个 + 新增测试 1 个）：
+- `server/metrics_view.go`：新增 `logMetricError`；`llmStats` 与 `loopMetrics` 的每条核心 SQL 失败即打日志并返回 500 带具体原因；`taskIntentCounts` 附加 `error` 字段。
+- `server/supervision.go`：意图分布/近 1h 裁决/产出增量/blocked 样本/近 24h 轮次的每次读取失败均记日志并置 `degraded`，快照末尾输出「【数据读取降级】…0 不是真实值；不得据此暂停/放宽治理」。
+- 新测试 `server/metrics_error_visibility_test.go`：关闭的 `*db.DB` 下两个度量端点均 500、监督快照含降级标记；正常 e2e 回归全绿。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestLLMMetricsFailLoudlyWhenDBDown|TestSupervisionSnapshotMarksDegradedWhenDBDown|^TestUserJourneyE2ESmoke$'` → `ok 29.744s`。
+
+**对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
+
 ## 0.18.150 — fix(jsonb)：跟进意图原子事务的 metadata 清洗失败改为拒绝（JSONB-B2-ATOMIC-1，步骤 2）
 
 **现状**（全量 `db` 回归发现的确定性失败 `TestAddFindingFollowUpIntent`）：0.18.130 的 JSONB-B2 把「活动 metadata 清洗失败降级 `{}`」误用到了 `AddFindingFollowUpIntent` —— 那是「图节点 + 锚点 + 边 + 审计」的原子事务，降级会留下无有效审计的悬空意图并违反既有回滚契约。
