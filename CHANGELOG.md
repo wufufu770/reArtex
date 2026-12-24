@@ -1,3 +1,13 @@
+## 0.18.204 — fix(arbitration)：defer_both 保持 open 使连续 defer 冻结可达（ARB-DEFER-OPEN-1，收敛复核）
+
+**现状**：`resolveIntentConflict` 对 `defer_both` 仍调用 `ResolveConflict` 置 `adjudicated` 且不压制任一方 ⇒ 调度不再唤醒（只扫 `open`）、连续 defer 无法累积、`FreezeConflict(open→frozen)` 必然 0 行，唯一进人路径不可达。
+
+**落地**（业务文件 1 个 + 新增真实库测试 1 个）：`defer_both` 不改冲突状态、仅写 `arbiter-resolve` 审计并累加 `arbiter_defer:{id}`；达阈值时先 `FreezeConflict` 成功再清零计数并写冻结审计（冻结失败不清零）。`proceed_*` 路径与失败回滚语义不变。新增 `server/arb_defer_open_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run 'TestArbiterDeferBothKeepsOpenUntilFrozen|TestArbiterResolveErrorsPropagate'` → 两用例 PASS（`ok 27.558s`）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.203 — fix(nuclei)：模板总数读失败不再伪装成 0（NUCLEI-TOTAL-ERR-1，最终审计 #2）
 
 **现状**：`GET /api/nuclei/templates` 的 `CountNucleiTemplates(0)` 与订阅列表每源 `CountNucleiTemplates(sub.ID)` 错误被吞，返回 200 + 非空列表 + `total:0`，前端渲染「共 0 条」并锁死分页（与 AUDIT-TOTAL-ERR-1 / BIZ-DIFF-TOTAL-ERR-1 同款）。

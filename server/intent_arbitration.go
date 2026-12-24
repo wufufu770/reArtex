@@ -188,50 +188,64 @@ func arbiterDeferKey(conflictID int64) string {
 // defer_both 计数连续达阈值即冻结（等人兜底，唯一进人路径）。
 func (s *Server) resolveIntentConflict(conflictID int64, verdict, reason string) error {
 	pg := s.m.pg
-	// ARB-RESOLVE-ERR-1：先读冲突对再落裁决；读失败即中止，不产生「已裁决但败方未压制」。
-	var aNode, bNode int64
-	needSuppress := verdict == "proceed_a" || verdict == "proceed_b"
-	if needSuppress {
-		if err := pg.QueryRow(`SELECT a_node_id, b_node_id FROM intent_conflicts WHERE id=$1`, conflictID).Scan(&aNode, &bNode); err != nil {
-			return fmt.Errorf("读取冲突意图对失败（仲裁已中止）: %w", err)
-		}
+	switch verdict {
+	case "proceed_a", "proceed_b", "defer_both":
+	default:
+		return fmt.Errorf("verdict 只接受 proceed_a|proceed_b|defer_both")
 	}
-	if err := pg.ResolveConflict(conflictID, verdict, reason, "arbiter"); err != nil {
-		return err
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("裁决理由必填（写审计链）")
 	}
-	if needSuppress {
-		loser := bNode
-		if verdict == "proceed_b" {
-			loser = aNode
-		}
-		if err := pg.SuppressIntentForArbitration(loser); err != nil {
-			// 压制失败必须回滚裁决并报错，不能让冲突双方同时执行，也不能谎报落笔完成。
-			_ = pg.ReopenConflict(conflictID)
-			return fmt.Errorf("败方意图 %d 压制失败（已回滚仲裁裁决）: %w", loser, err)
-		}
-	}
-	s.appendArbitrationAudit("intent-arbitration", "arbiter-resolve",
-		fmt.Sprintf("conflict=%d verdict=%s", conflictID, verdict),
-		map[string]any{"conflict_id": conflictID, "verdict": verdict, "resolved_by": "arbiter", "reason": reason})
+
+	// ARB-DEFER-OPEN-1：defer_both 是「暂不裁决」，必须让冲突行保持 open：
+	// 否则 listOpenConflictsForArbitration 不再唤醒，连续 defer 计数无法累积，
+	// 且 FreezeConflict(open→frozen) 必然 0 行，唯一进人路径不可达。
 	if verdict == "defer_both" {
+		s.appendArbitrationAudit("intent-arbitration", "arbiter-resolve",
+			fmt.Sprintf("conflict=%d verdict=%s", conflictID, verdict),
+			map[string]any{"conflict_id": conflictID, "verdict": verdict, "resolved_by": "arbiter", "reason": reason})
 		n := 0
 		if raw, _, _ := pg.GetSetting(arbiterDeferKey(conflictID)); raw != "" {
 			n, _ = strconv.Atoi(raw)
 		}
 		n++
 		if n >= arbiterDeferLimit {
-			_ = pg.SetSetting(arbiterDeferKey(conflictID), "0")
+			// 先冻结成功再清零计数，避免冻结失败却丢掉累计次数。
 			if err := pg.FreezeConflict(conflictID); err != nil {
 				return err
 			}
+			_ = pg.SetSetting(arbiterDeferKey(conflictID), "0")
 			s.appendArbitrationAudit("intent-arbitration", "arbiter-frozen",
 				fmt.Sprintf("conflict=%d 连续 %d 次 defer_both，冻结等人", conflictID, n),
 				map[string]any{"conflict_id": conflictID, "defers": n})
 			return nil
 		}
-		_ = pg.SetSetting(arbiterDeferKey(conflictID), strconv.Itoa(n))
+		if err := pg.SetSetting(arbiterDeferKey(conflictID), strconv.Itoa(n)); err != nil {
+			return err
+		}
 		return nil
 	}
+
+	// ARB-RESOLVE-ERR-1：先读冲突对再落裁决；读失败即中止，不产生「已裁决但败方未压制」。
+	var aNode, bNode int64
+	if err := pg.QueryRow(`SELECT a_node_id, b_node_id FROM intent_conflicts WHERE id=$1`, conflictID).Scan(&aNode, &bNode); err != nil {
+		return fmt.Errorf("读取冲突意图对失败（仲裁已中止）: %w", err)
+	}
+	if err := pg.ResolveConflict(conflictID, verdict, reason, "arbiter"); err != nil {
+		return err
+	}
+	loser := bNode
+	if verdict == "proceed_b" {
+		loser = aNode
+	}
+	if err := pg.SuppressIntentForArbitration(loser); err != nil {
+		// 压制失败必须回滚裁决并报错，不能让冲突双方同时执行，也不能谎报落笔完成。
+		_ = pg.ReopenConflict(conflictID)
+		return fmt.Errorf("败方意图 %d 压制失败（已回滚仲裁裁决）: %w", loser, err)
+	}
+	s.appendArbitrationAudit("intent-arbitration", "arbiter-resolve",
+		fmt.Sprintf("conflict=%d verdict=%s", conflictID, verdict),
+		map[string]any{"conflict_id": conflictID, "verdict": verdict, "resolved_by": "arbiter", "reason": reason})
 	_ = pg.SetSetting(arbiterDeferKey(conflictID), "0")
 	return nil
 }
