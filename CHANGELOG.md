@@ -1,3 +1,13 @@
+## 0.18.180 — fix(governance)：修 0.18.178 治理视图列名回归（GOV-VIEW-COLUMN-1，步骤 3 八轮 #1）
+
+**现状**（0.18.178 引入的确定性回归）：`GET /api/tasks/{id}/governance` 的 `sod_decisions` 查询仍引用不存在的 `note` 列（真实列名 `anomaly_reason`，`db/schema_sod.sql:15-37`）；此前被吞错掩盖，改为 500 上抛后变成所有任务的治理 tab 恒 500。
+
+**落地**（业务文件 1 个 + 测试补强）：`server/governance_view.go` 改用 `COALESCE(left(anomaly_reason,160),'')`，响应 JSON 键 `note` 不变；`server/gov_view_err_test.go` 新增 `TestTaskGovernanceSucceedsOnHealthyDB` 真实库回归。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run 'TestTaskGovernanceSucceedsOnHealthyDB|TestTaskGovernanceErrorsPropagate'` → 两用例全 PASS（`ok 26.689s`）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.179 — fix(report)：报告生成事实数据读失败不再落半残报告（REPORT-GEN-ERR-1，步骤 3 七轮 #3）
 
 **现状**：`POST /api/reports/generate` 吞掉发现清单、biz 差异、覆盖缺口、偏锋 stop_reason、审计摘要五路查询错误，DB 故障时仍 `CreateReport` 落库「发现 0 条 / 差异 0 条 / 缺口 0 条」并 200 `ok:true`，与同函数 `UnmetGoalsByTask` 的诚实写「读取失败」自相矛盾。

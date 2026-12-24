@@ -36,7 +36,7 @@ func (s *Server) taskGovernance(w http.ResponseWriter, r *http.Request) {
 
 	decRows, err := pg.Query(`
 SELECT id, to_char(created_at,'HH24:MI:SS'), COALESCE(source_agent,''), tool_name, verdict,
-       COALESCE(reason_code,''), COALESCE(left(note,160),''),
+       COALESCE(reason_code,''), COALESCE(left(anomaly_reason,160),''),
        COALESCE(checks->>'manual_override',''), COALESCE(checks->>'category','')
 FROM sod_decisions WHERE task_id=$1 ORDER BY id DESC LIMIT 100`, id)
 	// GOV-VIEW-ERR-1：SoD 裁决/人工改判/系统事件是治理凭据，读取失败不得
