@@ -1,3 +1,13 @@
+## 0.18.171 — fix(intercept)：判官写入口确认闸 fail-closed + 清陈旧确认位（JUDGE-CONFIRM-STALE-2，步骤 3 五轮 #3）
+
+**现状**：`interceptSetJudgeConfig` 在 `HasEnabledAskRule()` 读错时 `err == nil && hasAsk` 为假 ⇒ fail-open 放行 allow；判官关停或改 deny 时也不清 `intercept_ask_timeout_allow_confirmed`，下次启用 allow 沿用旧确认绕过显式确认闸。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`server/intercept.go` 读 ask 规则失败即 500 中止写入；`SetJudgeConfig` 成功后复用 `effectiveAskTimeoutAllows` 按最终库态重算，无 allow 则清确认位。新测试 `server/judge_confirm_stale_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestJudgeConfigClearsStaleAllowConfirmation|TestAskTimeout|TestApproval2TimeoutPolicy|TestInterceptSetJudgeConfigClampsAskTimeout'` → `ok 56.156s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.170 — fix(ui)：宿主授权集合保存后即时刷新徽标（HOST-TARGETS-SYNC-1，步骤 3 四轮 #4）
 
 **现状**：`biz-tab.tsx` 保存 `PUT /api/tasks/{id}/host-targets` 成功后只 `setHostDirty(false)`，未更新 `hostTargets`，「已授权宿主」徽标仍是旧集合直到刷新页面。

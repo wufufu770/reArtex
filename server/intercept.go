@@ -557,7 +557,14 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		cfg.AskTimeoutAction = "deny"
 	} else if cfg.AskTimeoutAction == "allow" {
 		if !s.m.pg.GetBool(askTimeoutAllowConfirmedSetting, false) {
-			if hasAsk, err := s.m.pg.HasEnabledAskRule(); err == nil && hasAsk {
+			// JUDGE-CONFIRM-STALE-2：读 ask 规则失败必须 fail-closed 中止写入，
+			// 不能把读错当成「没有 ask 规则」绕过显式确认闸。
+			hasAsk, err := s.m.pg.HasEnabledAskRule()
+			if err != nil {
+				writeErr(w, 500, "读取 ask 规则失败（已中止写入）："+err.Error())
+				return
+			}
+			if hasAsk {
 				writeErr(w, 400, "存在 ask 规则时启用超时放行（allow）必须先确认 "+askTimeoutAllowConfirmedSetting)
 				return
 			}
@@ -571,6 +578,19 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		}
 		writeErr(w, 500, err.Error())
 		return
+	}
+	// JUDGE-CONFIRM-STALE-2：判官关停或改 deny 后，按最终库态清掉陈旧确认位，
+	// 与 applyAskTimeoutConfig 的清理口径一致（无 allow ⇒ 确认位必须为空）。
+	anyAllow, err := s.effectiveAskTimeoutAllows(s.m.pg, nil)
+	if err != nil {
+		writeErr(w, 500, "计算生效超时动作失败（判官配置已写入）："+err.Error())
+		return
+	}
+	if !anyAllow {
+		if err := s.m.pg.SetSetting(askTimeoutAllowConfirmedSetting, ""); err != nil {
+			writeErr(w, 500, "清理陈旧 allow 确认位失败："+err.Error())
+			return
+		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
