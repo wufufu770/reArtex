@@ -1,3 +1,13 @@
+## 0.18.195 — perf(db)：节点/业务锚点逐条插入改批量 unnest（ANCHOR-BATCH-1，调研1 #7）
+
+**现状**：`db/exploration.go:insertNodeTx` 与 `db/business_graph.go:UpsertBizNodeInScope` 对每个 anchor 单独 `Exec INSERT ... ON CONFLICT DO NOTHING`，K 个锚点 K 次往返。
+
+**落地**（业务文件 2 个 + 新增测试 1 个）：合并为单条 `INSERT INTO ... SELECT $1, unnest($2::bigint[]) ON CONFLICT DO NOTHING`（空锚点跳过）；同事务与幂等语义逐字不变。新增 `db/anchor_batch_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestAddNodeBatchAnchorsIdempotent|TestAddFindingFollowUpIntent'` → `ok 29.985s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.194 — perf(supervision)：快照无变化确定性跳过（SUPERVISION-SKIP-1，调研3 #6）
 
 **现状**：监督环每 3min 对每个非终态任务跑一次完整 auto Chat 会话，即使确定性快照零变化（等待人工审批/停滞/排队中）也照跑。

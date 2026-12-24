@@ -237,8 +237,11 @@ RETURNING id`,
 	if err != nil {
 		return 0, fmt.Errorf("upsert biz node: %w", err)
 	}
-	for _, aid := range in.Anchors {
-		if _, err := d.Exec(`INSERT INTO biz_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, id, aid); err != nil {
+	// ANCHOR-BATCH-1：多条锚点合并为单条 INSERT ... SELECT unnest，
+	// 保持 ON CONFLICT DO NOTHING 幂等语义，减少节点写入往返。
+	if len(in.Anchors) > 0 {
+		if _, err := d.Exec(`INSERT INTO biz_anchors(node_id, asset_id)
+			SELECT $1, unnest($2::bigint[]) ON CONFLICT DO NOTHING`, id, in.Anchors); err != nil {
 			return 0, fmt.Errorf("biz anchor: %w", err)
 		}
 	}

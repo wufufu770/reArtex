@@ -343,8 +343,11 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 		s.expID, kind, string(raw), priority, state, origin).Scan(&id); err != nil {
 		return 0, err
 	}
-	for _, a := range anchors {
-		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, id, a); err != nil {
+	// ANCHOR-BATCH-1：多条锚点合并为单条 INSERT ... SELECT unnest（同事务内），
+	// ON CONFLICT DO NOTHING 幂等语义逐字不变。
+	if len(anchors) > 0 {
+		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id)
+			SELECT $1, unnest($2::bigint[]) ON CONFLICT DO NOTHING`, id, anchors); err != nil {
 			return 0, err
 		}
 	}
