@@ -1,3 +1,13 @@
+## 0.18.185 — fix(biz)：偏锋 stop 统计读失败不再降级成空字典（BIZ-STOP-STATS-ERR-1，步骤 3 九轮替补）
+
+**现状**：`taskEdgeCoverageHandler` 的 `stop_stats`（`edge_runs.stop_reason` 分布，判据触发率的唯一直接度量）Query/Scan 全吞成 `{}`，与 `report_gen.go` 已按 500 中止的同源查询口径不一致。
+
+**落地**（业务文件 1 个 + 新增护栏 1 个）：`server/biz_api.go` 对 Query/Scan/rows.Err 全部 500 上抛；新增 `server/biz_stop_stats_err_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestBizStopStatsErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 28.908s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.184 — fix(ui)：宿主授权集合 GET 失败不再伪造空授权（HOST-TARGETS-ERR-UI-1，步骤 3 九轮 #3）
 
 **现状**：`biz-tab.tsx` 仍用 `.catch(() => ({ targets: [] }))` 吞掉 GET 失败，把 `hostTargets`/`hostInput` 置空并清 dirty，页面显示「空=拒绝」且允许保存，可能覆盖服务端已有宿主授权集合。

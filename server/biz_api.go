@@ -254,18 +254,30 @@ func (s *Server) taskEdgeCoverageHandler(w http.ResponseWriter, r *http.Request)
 	edgeMode, methodologyID, _ := pg.TaskEdgeFields(taskID)
 	// stop 统计（M8）：本任务全部运行的 stop_reason 分布——判据触发率
 	//（doctrine_complete 占比）是自主终止是否真实发生的唯一直接度量。
+	// BIZ-STOP-STATS-ERR-1：stop_reason 分布是判据触发率（自主终止）的唯一直接度量，
+	// 与 report_gen.go 同口径，读失败必须 500 而非返回空字典 {}。
 	stopStats := map[string]int{}
 	rows, err := pg.Query(`SELECT stop_reason, COUNT(*) FROM edge_runs WHERE task_id=$1 GROUP BY stop_reason`, taskID)
-	if err == nil {
-		for rows.Next() {
-			var reason string
-			var n int
-			if err := rows.Scan(&reason, &n); err == nil {
-				stopStats[reason] = n
-			}
-		}
-		rows.Close()
+	if err != nil {
+		writeErr(w, 500, "读取偏锋 stop 统计失败: "+err.Error())
+		return
 	}
+	for rows.Next() {
+		var reason string
+		var n int
+		if err := rows.Scan(&reason, &n); err != nil {
+			rows.Close()
+			writeErr(w, 500, "扫描偏锋 stop 统计失败: "+err.Error())
+			return
+		}
+		stopStats[reason] = n
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		writeErr(w, 500, "遍历偏锋 stop 统计失败: "+err.Error())
+		return
+	}
+	rows.Close()
 	writeJSON(w, 200, map[string]any{
 		"task_id": taskID, "edge_mode": edgeMode, "methodology_id": methodologyID,
 		"cells": cells, "open_run": run, "stop_stats": stopStats,
