@@ -1,3 +1,13 @@
+## 0.18.190 — perf(egress)：资产入范围后主动失效允许集缓存（EGRESS-CACHE-INVALIDATE-1，调研3 #2）
+
+**现状**：出网允许集缓存 TTL 10s；`insert_assets` 或意图锚点资产 `AddAutoScope` 成功后，紧接着访问新登记资产仍可能命中旧允许集被 `scope_deny`，带来假拒绝与重试/规划轮。
+
+**落地**（业务文件 4 个 + 新增测试 1 个）：`traffic` 增 `InvalidateEgressHosts(taskID)` 与 Open/Close 成对注册注销的失效注册表；`agent/tools_insert.go` 与 `agent/worker.go` 在 `AddAutoScope` 成功后调用。**只清缓存，不改任何 allow/deny 判定、不扩范围**，下线只需移除调用。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./traffic ./agent` 通过；`go test ./traffic -run 'TestInvalidateEgressHostsRefreshesScopeWithoutWeakeningDeny|^TestEgress'` → `ok 2.418s`（含范围外主机仍被拒断言）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.189 — perf(db)：知识缓存命中 2 RTT → 单条原子 UPDATE RETURNING（KNOW-CACHE-1RTT-1，调研1 #6）
 
 **现状**：`KnowledgeCacheGet` 命中需先 `SELECT` 再 `UPDATE` 两次 DB 往返，且吞掉 `UPDATE` 错误。

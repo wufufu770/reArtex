@@ -632,7 +632,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// 扩进本任务范围（否则「意图里写个范围外 id」就是一条免审的扩权通道）。
 				if coverageEnabled {
 					for _, a := range assets {
-						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
+						if err := as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP); err == nil {
+							// EGRESS-CACHE-INVALIDATE-1：同步失效出网允许集缓存，避免 10s 假拒绝。
+							traffic.InvalidateEgressHosts(taskID)
+						}
 					}
 				}
 			}

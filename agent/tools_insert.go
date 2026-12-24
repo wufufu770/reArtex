@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/ingestsanitize"
+	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -439,7 +440,11 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					if svcIP == "" {
 						svcIP = item.IP
 					}
-					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+					if err := t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP); err == nil {
+						// EGRESS-CACHE-INVALIDATE-1：资产已入范围 ⇒ 立刻清出网允许集缓存，
+						// 不等 10s TTL，避免紧接着访问新资产被假 scope_deny。
+						traffic.InvalidateEgressHosts(taskID)
+					}
 				}
 				t.anchorOwner(id)
 				if taskID > 0 {

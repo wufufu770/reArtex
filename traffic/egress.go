@@ -176,6 +176,37 @@ func (c *egressHostsCache) put(taskID int64, hosts []string) {
 	c.entries[taskID] = egressHostsEntry{hosts: hosts, expireAt: time.Now().Add(egressHostsCacheTTL)}
 }
 
+func (c *egressHostsCache) invalidate(taskID int64) {
+	c.mu.Lock()
+	delete(c.entries, taskID)
+	c.mu.Unlock()
+}
+
+// 运行中的录制代理实例 → 允许集失效回调（Open 注册、Close 注销）。
+var egressInvalidators sync.Map
+
+func registerEgressInvalidator(t *Traffic) {
+	egressInvalidators.Store(t, func(taskID int64) { t.egressCache.invalidate(taskID) })
+}
+
+func unregisterEgressInvalidator(t *Traffic) {
+	egressInvalidators.Delete(t)
+}
+
+// InvalidateEgressHosts 在任务范围/资产刚被写入后主动清空该任务的允许集缓存。
+//
+// EGRESS-CACHE-INVALIDATE-1：只清缓存、不改任何 allow/deny 判定——下一次出网
+// 仍按 ScopeFragmentFor 重新计算；消除 insert_assets 后 10s 内的假 scope_deny。
+func InvalidateEgressHosts(taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	egressInvalidators.Range(func(_, fn any) bool {
+		fn.(func(int64))(taskID)
+		return true
+	})
+}
+
 // egressSecret 是签发出网身份令牌的进程内密钥。
 //
 // 为什么用签名令牌而不是把任务号直接写进代理 URL：直接写任务号的话，agent 可以

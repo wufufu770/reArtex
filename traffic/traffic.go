@@ -306,6 +306,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	p.SetAuthProxy(t.egressGate)
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
+	registerEgressInvalidator(t)
 	return t, nil
 }
 
@@ -481,6 +482,7 @@ func (t *Traffic) Start() error { return t.proxy.Start() }
 // it holds a whole minutes-long budget, and finishing it is never worth delaying
 // shutdown for — the next deletion resumes it.
 func (t *Traffic) Close() error {
+	unregisterEgressInvalidator(t)
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
