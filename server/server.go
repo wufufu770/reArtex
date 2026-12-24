@@ -625,18 +625,8 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 		return agent.Config{}, false
 	}
 	log.Printf("[boot] llm: active profile loaded (id=%d)", p.ID)
-	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
-	cfg.Models = p.Models // E1：模型列表随配置走（模型变体校验/前端回显都要用）
-	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
-	cfg.ContextWindowK = p.ContextWindowK
-	cfg.ThinkingType = p.ThinkingType
-	cfg.ReasoningEffort = p.ReasoningEffort
-	cfg.Stream = p.Streaming
-	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
-	cfg.SessionHeaderKey = p.SessionHeaderKey
-	s.applyProfileRetry(&cfg, p)
-	s.applyCacheMessages(&cfg)
-	if cfg.APIKey == "" {
+	cfg, ok := s.configFromProfile(p, p.BaseURL)
+	if !ok {
 		return cfg, false
 	}
 	s.cfgMu.Lock()
@@ -845,7 +835,14 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	if err != nil || p == nil {
 		return agent.Config{}, false
 	}
-	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	return s.configFromProfile(p, p.BaseURL)
+}
+
+// configFromProfile 把 LLMProfile 逐字段映射成 agent.Config（调研2 B1）：
+// 三条装配路径（全局激活、profile 绑定、T4 端点候选）共用唯一映射，
+// 避免新增 profile 字段时漏改其中一处导致能力分叉。
+func (s *Server) configFromProfile(p *db.LLMProfile, baseURL string) (agent.Config, bool) {
+	cfg := agent.ConfigFrom(p.Format, p.Model, baseURL, p.APIKey, p.Proxy)
 	cfg.Models = p.Models // E1：模型列表随配置走（模型变体校验/前端回显都要用）
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
@@ -856,10 +853,15 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	s.applyProfileRetry(&cfg, p)
 	s.applyCacheMessages(&cfg)
-	if cfg.APIKey == "" {
-		return cfg, false
-	}
-	return cfg, true
+	return cfg, cfg.APIKey != ""
+}
+
+// wrapProfileProvider 统一 profile provider 的剥参 fallback / 录制 / 配额 / 侧车绑定
+// 装饰链（调研2 B1）：多处调用顺序与参数逐字不变。
+func (s *Server) wrapProfileProvider(prov llm.Provider, cfg agent.Config, id int64, p *db.LLMProfile) llm.Provider {
+	prov = newThinkingFallbackProvider(prov, s.m.PG(), p.Name, cfg.BaseURL, cfg.Model)
+	prov = llmrec.Wrap(installQuotaGate(prov, s.sharedQuotaGate()), s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+	return bindSideProvider(prov, cfg, id, p.Name)
 }
 
 // effectiveProfileForAgent resolves the LLM profile id an agent should run on, by
@@ -1015,9 +1017,7 @@ func (s *Server) providerForProfileModelRaw(id int64, model string) (llm.Provide
 		// H-06（0.15.202）：剥参 fallback 内层包装（Pool 成员同源生效——本函数是
 		// Pool 成员构建专用入口；池路径的宽判定剥参重试仍在外层，两层并存不重复请求：
 		// 本层剥参后池的 stripThinkingParams 判无可剥不重试）。
-		prov = newThinkingFallbackProvider(prov, s.m.PG(), p.Name, cfg.BaseURL, cfg.Model)
-		prov = llmrec.Wrap(installQuotaGate(prov, s.sharedQuotaGate()), s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
-		prov = bindSideProvider(prov, cfg, id, p.Name)
+		prov = s.wrapProfileProvider(prov, cfg, id, p)
 		// T4（方案 v10 §6 / X8）：profile 配置了多个 base_urls 时装配端点切换
 		// （endpoint_failover.go）——唯一构建源一处包装，全部下游通道生效。
 		// 单 base_url 时原样返回，行为零变化。
@@ -1066,18 +1066,8 @@ func (s *Server) providerForProfileBareURL(id int64, baseURL string) (llm.Provid
 	if baseURL != "" {
 		probe = baseURL
 	}
-	cfg := agent.ConfigFrom(p.Format, p.Model, probe, p.APIKey, p.Proxy)
-	cfg.Models = p.Models
-	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
-	cfg.ContextWindowK = p.ContextWindowK
-	cfg.ThinkingType = p.ThinkingType
-	cfg.ReasoningEffort = p.ReasoningEffort
-	cfg.Stream = p.Streaming
-	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
-	cfg.SessionHeaderKey = p.SessionHeaderKey
-	s.applyProfileRetry(&cfg, p)
-	s.applyCacheMessages(&cfg)
-	if cfg.APIKey == "" {
+	cfg, ok := s.configFromProfile(p, probe)
+	if !ok {
 		return nil, agent.Config{}, false
 	}
 	cfg.SharedRateLimit = s.sharedRateLimitFor(id, cfg)
@@ -1086,9 +1076,7 @@ func (s *Server) providerForProfileBareURL(id int64, baseURL string) (llm.Provid
 		return nil, agent.Config{}, false
 	}
 	// H-06（0.15.202）：剥参 fallback 内层包装（同 providerForProfileModelRaw）。
-	prov = newThinkingFallbackProvider(prov, s.m.PG(), p.Name, cfg.BaseURL, cfg.Model)
-	prov = llmrec.Wrap(installQuotaGate(prov, s.sharedQuotaGate()), s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
-	prov = bindSideProvider(prov, cfg, id, p.Name)
+	prov = s.wrapProfileProvider(prov, cfg, id, p)
 	return prov, cfg, true
 }
 

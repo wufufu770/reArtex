@@ -1,3 +1,13 @@
+## 0.18.198 — refactor(llm)：profile→agent.Config 与 provider 装饰链去重（ARCH-CFG-DEDUP-1，调研2 B1）
+
+**现状**：`server/server.go` 三处逐字段复制 `LLMProfile → agent.Config`（11 字段），两处重复 `newThinkingFallbackProvider → llmrec.Wrap → bindSideProvider` 装饰链；后续新增 profile 字段极易漏改一处造成三条路径分叉。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：抽 `configFromProfile(p, baseURL)` 与 `wrapProfileProvider(prov, cfg, id, p)` 两个薄 helper，三处调用与原有包装顺序、参数逐字等价。新增 `server/config_from_profile_test.go` 钉住全字段映射。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestConfigFromProfileMapsAllFields|TestLLM|TestProfile|TestEndpointFailover'` → `ok 53.882s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.197 — fix(engine)：StopTask 按真实 int64 键删除 taskAutoScalers（ENGINE-STOPCLEAN-KEY-1，优化卡回归审计）
 
 **现状**（0.18.193 漏点）：`taskAutoScalers` 唯一生产写入点 `autoScalerFor(taskID int64)` 用 **int64** 键，而 `StopTask(taskID string)` 只按 string 键删除，导致 `auto_scaling=true` 时每个删除任务仍泄漏一个 AutoScaler；原测试夹具误用 string 键自证通过。
