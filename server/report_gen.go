@@ -145,7 +145,9 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 
 	// ---- 审计摘要（本任务相关动作尾部 10 条）----
 	auditLines := []string{}
-	ar, err := pg.Query(`SELECT action, reason, created_at FROM audit_events WHERE payload::text LIKE '%"task_id":' || $1::text || ',%' OR reason LIKE 'task=' || $1::text || ' %' ORDER BY seq DESC LIMIT 10`, req.TaskID)
+	// 传文本形态的 task id：PG 把 $1 推断为 TEXT（OID 25），pgx 不能把 int64 编成文本。
+	ar, err := pg.Query(`SELECT action, reason, created_at FROM audit_events WHERE payload::text LIKE '%"task_id":' || $1 || ',%' OR reason LIKE 'task=' || $1 || ' %' ORDER BY seq DESC LIMIT 10`,
+		strconv.FormatInt(req.TaskID, 10))
 	if err != nil {
 		writeErr(w, 500, "读取报告审计摘要失败: "+err.Error())
 		return

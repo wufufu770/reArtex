@@ -1,3 +1,13 @@
+## 0.18.205 — fix(report)：审计摘要查询改为文本参数（REPORT-GEN-AUDIT-PARAM-1，全量回归）
+
+**现状**（0.18.179 错误上抛后暴露）：`report_gen.go` 审计摘要 SQL 把 int64 `req.TaskID` 传给被 PG 推断为 TEXT 的 `$1`，pgx 报 `unable to encode 1 into text format for text (OID 25)`，`TestUnmetGoalsOnTaskAndReport` 独立复跑必红。
+
+**落地**（业务文件 1 个）：改用 `strconv.FormatInt(req.TaskID, 10)` 作为文本参数，去掉 `$1::text` 转换；审计摘要语义不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run '^TestUnmetGoalsOnTaskAndReport$|^TestReportGenerateAbortsWhenFindingsUnreadable$'` → `ok 31.747s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.204 — fix(arbitration)：defer_both 保持 open 使连续 defer 冻结可达（ARB-DEFER-OPEN-1，收敛复核）
 
 **现状**：`resolveIntentConflict` 对 `defer_both` 仍调用 `ResolveConflict` 置 `adjudicated` 且不压制任一方 ⇒ 调度不再唤醒（只扫 `open`）、连续 defer 无法累积、`FreezeConflict(open→frozen)` 必然 0 行，唯一进人路径不可达。
