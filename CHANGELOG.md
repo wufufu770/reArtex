@@ -1,3 +1,13 @@
+## 0.18.219 — feat(db)：结构化复现配方 findings.reproduction 底座（REPRO-SCHEMA-1，报告中心+流量专项 P0-1）
+
+**现状**：复现步骤只存在于 `findings.report` Markdown 自由文本，报告中心与流量页无法按步骤组装/核对。
+
+**落地**（DDL 1 个 + 业务文件 3 个 + 测试 1 个）：新增幂等 `db/schema_reproduction.sql` 与 `db/EnsureFindingReproductionSchema`（启动期接入、存量行 NULL）；`db/finding_reproduction.go` 定义 `Reproduction/ReproStep` 与 `ValidateReproduction`（拒绝未知字段、steps≤50、request/response≤64KiB、整段≤512KiB 等确定性上限）及 `SetFindingReproduction`；`DBFinding.Reproduction` 仅由详情/导出查询填充（列表不膨胀）。不参与任何门控/SoD/验证态判定。
+
+**验证**：`gofmt` 无输出、`go build ./...` 通过；隔离库 `go test ./db -run 'TestValidateReproductionBoundsAndUnknownFields|TestEnsureFindingReproductionSchemaIdempotent'` → `ok 22.690s`（含幂等 DDL、存量 NULL、详情回读、超界/未知字段拒绝）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.218 — feat(agent)：只读 finding_preflight 一次性列全门拒绝项（PREFLIGHT-FINDING-1，预检降返工 #1）
 
 **现状**：`report_finding` 的确定性门短路返回首个拒绝原因，模型补齐一项后再次整段 evidence 重报又被下一项拒，反复返工烧 token。

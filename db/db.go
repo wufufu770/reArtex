@@ -669,6 +669,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureFindingLevelsSchema(); err != nil {
 			return fmt.Errorf("apply finding levels schema: %w", err)
 		}
+		// REPRO-SCHEMA-1：findings.reproduction（结构化复现配方）。
+		// GetFinding / ListFindingsForExport 直接 SELECT 该列，漏接启动期会让详情读报 42703。
+		if err := schemaDB.EnsureFindingReproductionSchema(); err != nil {
+			return fmt.Errorf("apply finding reproduction schema: %w", err)
+		}
 		// D-01B/D-02/D-05（0.15.126-128）：Plan DAG 三表 + Supervisor 落库列 +
 		// exploration_nodes.lease_expires_at。认领路径（ClaimIntent 与
 		// claimIntentInTx）与 planning 镜像都引用这些列/表——漏接启动期会让

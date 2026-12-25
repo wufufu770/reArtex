@@ -49,6 +49,9 @@ type DBFinding struct {
 	EvidenceLevel          int    `json:"evidence_level"`
 	EvidenceLevelRequested int    `json:"evidence_level_requested"`
 	EvidenceLevelReason    string `json:"evidence_level_reason"`
+
+	// REPRO-SCHEMA-1：结构化复现配方，仅详情/导出查询填充（列表查询不带）。
+	Reproduction json.RawMessage `json:"reproduction,omitempty"`
 }
 
 // Finding triage states (findings.status).
@@ -421,8 +424,9 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
  f.impact_level, f.evidence_level, f.evidence_level_requested, COALESCE(f.evidence_level_reason, '')`
 
-// scanFindingRow 按 findingSelectCols 的顺序读一行。withReport 为真时再读末尾的 report。
-func scanFindingRow(scanner interface{ Scan(...any) error }, withReport bool) (*DBFinding, error) {
+// scanFindingRow 按 findingSelectCols 的顺序读一行。withReport 为真时再读 report，
+// withReproduction 为真时最后读 reproduction（仅详情/导出查询）。
+func scanFindingRow(scanner interface{ Scan(...any) error }, withReport, withReproduction bool) (*DBFinding, error) {
 	f := &DBFinding{}
 	var aidsJSON string
 	dest := []any{
@@ -434,6 +438,9 @@ func scanFindingRow(scanner interface{ Scan(...any) error }, withReport bool) (*
 	}
 	if withReport {
 		dest = append(dest, &f.Report)
+	}
+	if withReproduction {
+		dest = append(dest, &f.Reproduction)
 	}
 	if err := scanner.Scan(dest...); err != nil {
 		return nil, err
@@ -450,7 +457,7 @@ func scanFindings(rows interface {
 }) ([]*DBFinding, error) {
 	var out []*DBFinding
 	for rows.Next() {
-		f, err := scanFindingRow(rows, false)
+		f, err := scanFindingRow(rows, false, false)
 		if err != nil {
 			return nil, err
 		}
@@ -841,8 +848,11 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	if err := d.EnsureFindingLevelsSchema(); err != nil {
 		return nil, err
 	}
+	if err := d.EnsureFindingReproductionSchema(); err != nil {
+		return nil, err
+	}
 	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 WHEN 'info' THEN 0 ELSE 0 END DESC, f.created_at DESC`
-	cols := findingSelectCols + `, COALESCE(f.report, '')`
+	cols := findingSelectCols + `, COALESCE(f.report, ''), f.reproduction`
 
 	var q string
 	var args []any
@@ -878,7 +888,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 
 	var out []*DBFinding
 	for rows.Next() {
-		f, err := scanFindingRow(rows, true)
+		f, err := scanFindingRow(rows, true, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1003,11 +1013,14 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	if err := d.EnsureFindingLevelsSchema(); err != nil {
 		return nil, err
 	}
-	row := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
+	if err := d.EnsureFindingReproductionSchema(); err != nil {
+		return nil, err
+	}
+	row := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''), f.reproduction
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id)
-	f, err := scanFindingRow(row, true)
+	f, err := scanFindingRow(row, true, true)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
