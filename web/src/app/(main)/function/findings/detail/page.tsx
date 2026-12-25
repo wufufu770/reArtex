@@ -10,6 +10,7 @@ import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
 import { FindingLevelBadges } from "@/components/finding-level-badge";
+import { FindingReproductionSection, type ReproRecipe } from "@/components/finding-reproduction-section";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
 import { Markdown } from "@/components/markdown";
@@ -178,6 +179,12 @@ function FindingDetailInner() {
                 </CardContent>
               </Card>
               <FindingRetestPanel key={detailId} findingId={detailId} readOnly={finding.inherited} onCompleted={load} />
+              <FindingReproductionSection
+                key={detailId}
+                findingId={detailId}
+                reproduction={(finding as Finding & { reproduction?: ReproRecipe | null }).reproduction}
+                contextTask={contextTaskId || undefined}
+              />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">证据 / PoC</CardTitle>

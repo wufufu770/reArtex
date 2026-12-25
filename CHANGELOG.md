@@ -1,3 +1,13 @@
+## 0.18.228 — feat(findings)：漏洞详情「复现过程」分步区（REPRO-UI-1，报告中心+流量专项）
+
+**现状**：详情概览只有纯文本 `evidence` `<pre>`，无法按入口/前置/步骤核对复现过程与绑定。
+
+**落地**（前端 2 文件）：新增 `finding-reproduction-section.tsx`，有 `reproduction` 时按入口点/前置条件/步骤 1..N 渲染，逐字 request/response 复用 `HttpCodeBlock`，挂 `repro_binding_checks` 的 `matched|mismatch|na` 只读徽章（明确「不代表已验证」）并复用 `TrafficEvidenceViewer` 打开绑定流量；复用现有详情页概览 Tab，无 reproduction 时不渲染、旧 UI 逐像素不变，不新增侧边栏。
+
+**验证**：`npm run test:guards`、`npx tsc --noEmit`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.227 — fix(agent)：并行块摘要补送历史原文（COMPACT-MSGS-PASS-1）
 
 **现状**：全景架构审计发现 `agent/compact.go` 的 `summarizeBlock` 接收 `msgs` 却未放进 `req.Messages`，只发「概括块 B1」指令，模型看不到历史导致摘要空洞，并被快照机制掩盖为成功。
