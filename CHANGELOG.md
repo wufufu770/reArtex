@@ -1,3 +1,17 @@
+## 0.18.261 — feat(evidence)：证据包 Merkle/签名离线验真 PoC（D 组 FEAS-BUNDLE-1）
+
+**现状**：内容寻址只保证「blob 内容 = 其 hash」，不保证「证据包由平台封签、未被整体替换」。
+
+**落地**（纯新增 `evidencebundle/` + 离线 CLI，不改 `db/audit_chain.go`/`internal/sod/*`、零出网零子进程）：
+- `bundle.go`：Manifest 列全包文件路径/SHA-256/长度，确定性 Merkle 树 + 逐叶包含证明；域分离 HMAC-SHA256 按 PAE 精确绑定 `manifest.json` 原始字节；路径校验拒绝穿越/绝对路径/反斜杠/NUL/保留名，写入 `O_EXCL` 拒符号链接；明确 TCB 边界（同 UID 持钥者可签假包，仅保证「篡改可检测」）。
+- `verify.go`：离线只读验真，重算逐文件 hash、Merkle 包含与全树根、核对签名，失败恒返回 `ErrTampered`。
+- `replay.go`：fail-closed replay 契约（出网判定/谓词结论/finding_id/CAS blob 路径与 hash/验签全通过），缺证据一律 `ErrNotReplayable`，绝不算 pass。
+- `bundle_test.go` 7 类篡改负测 + 正常验真 + Merkle 确定性；`cmd/evidence-bundle` 离线 `-verify` CLI 不回显密钥、不接任务/凭据/工具。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./evidencebundle ./cmd/evidence-bundle`、`go test ./evidencebundle -count=1` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.260 — feat(capability)：模型能力契约表与跨模型确定性门禁（D 组 4A/4B/5C）
 
 **现状**：`llm_capability_flags` CHECK 仅允许一个 flag，跨模型切换无安全面漂移门禁；按用户裁定不含靶场/LLM 评分基准。
