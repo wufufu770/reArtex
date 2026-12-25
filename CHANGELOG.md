@@ -1,3 +1,16 @@
+## 0.18.257 — refactor(di)：显式 RuntimeDeps 容器与 Tier-0 冻结自检（D 组 2A/2B）
+
+**现状**：`server.New` 以 >25 个包级全局 setter 作 DI 总线，单进程内无法隔离两套依赖，Tier-0 钩子缺统一装配自检。
+
+**落地**：
+- 新增 `server/runtime_deps.go`：`RuntimeDeps` 聚合 15 项非 Tier-0 依赖与 `installRuntimeDeps` 显式入口；默认 `compat` 双写保留旧 setter，开关 `ARTEX_RUNTIME_DEPS_MODE=explicit` 仅走显式容器（过渡期口径）。
+- 新增 `server/tier0_freeze.go`：冻结清单登记 5 个「只登记不迁移」的 Tier-0 全局钩子；`checkTier0HooksInstalled()` 用见证上下文/HookRunner/只读路径探针实测（不依赖自报标志），缺项即 `log.Fatalf` fail-closed；只读幂等 `installTier0SecretConfigPath()` 与 main 同口径，保嵌入式/`New()` 直构路径通过自检。
+- `server/server.go`：既有装配行保留为 `keepLegacyWiring` forwarding 并同步登记 deps；不删任何 Tier-0 钩子。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `TestRuntimeDeps|TestTier0Freeze|TestSoDChainConnectedToWorkerHook|TestSoDWiringChainInstalledOnServerStartup` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2（Tier-0 仅只读冻结清单，无判定改动）；未 `git push`。
+
 ## 0.18.256 — perf(cost)：成本归因校口与前缀净成本账本（D 组 1A+5A）
 
 **现状**：`db/metrics.go priceOf` 用 model 名查 `profile_name` 价表致 profile≠model 时按 0 计；`db/token_budget.go AttributionByTask` 漏 `CacheWrite`；多模型 failover lane 近似计价。此前所有「降本/跨模型」验收缺可信尺子。
