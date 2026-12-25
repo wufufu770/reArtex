@@ -6,6 +6,7 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { api, extractBlobHash, replaceTruncatedBody } from "@/lib/api";
 import { cn, copyText } from "@/lib/utils";
 
 // 超过 512 KiB 的正文默认不自动叠加 <mark>（避免生成上万个高亮节点卡死渲染），
@@ -226,12 +227,17 @@ export function HttpCodeBlock({
   searchTerm = "",
   onSearchTermChange,
   onDownload,
+  blobSource,
+  onFullBody,
   className,
 }: {
   raw: string;
   searchTerm?: string;
   onSearchTermChange?: (term: string) => void;
   onDownload?: () => void;
+  // 超限正文的 blob 句柄：仅内联 8 KiB 预览时据此取回完整正文。
+  blobSource?: { id: string; side: "request" | "response" };
+  onFullBody?: (side: "request" | "response", fullRaw: string) => void;
   className?: string;
 }) {
   const [wrapLines, setWrapLines] = React.useState(true);
@@ -240,6 +246,9 @@ export function HttpCodeBlock({
   // 手动高亮/展开开关与当前报文绑定：切到另一条报文时自动恢复默认状态。
   const [forceFor, setForceFor] = React.useState<string | null>(null);
   const [expandedFor, setExpandedFor] = React.useState<string | null>(null);
+  const [fullRawFor, setFullRawFor] = React.useState<{ raw: string; full: string } | null>(null);
+  const [blobBusy, setBlobBusy] = React.useState(false);
+  const [blobErrorFor, setBlobErrorFor] = React.useState<{ raw: string; message: string } | null>(null);
   const controlled = onSearchTermChange !== undefined;
   const query = controlled ? searchTerm : internalQuery;
 
@@ -247,7 +256,10 @@ export function HttpCodeBlock({
     if (!controlled) setInternalQuery(searchTerm);
   }, [searchTerm, controlled]);
 
-  const value = raw || "（空）";
+  const truncatedHash = React.useMemo(() => extractBlobHash(raw), [raw]);
+  const blobError = blobErrorFor?.raw === raw ? blobErrorFor.message : "";
+  const fullRaw = fullRawFor?.raw === raw ? fullRawFor.full : null;
+  const value = fullRaw ?? (raw || "（空）");
   const forceHighlight = forceFor === raw;
   const showAllLines = expandedFor === raw;
   const lines = value.replaceAll("\r\n", "\n").split("\n");
@@ -276,12 +288,46 @@ export function HttpCodeBlock({
     toast.error("复制失败，请使用 Ctrl/Cmd+A 后复制");
   };
 
-  const downloadPacket = () => {
+  // 有 @blob 指针时从 blob 端点取回完整正文；取回失败/超限明确报错，不落截断预览。
+  const loadFullBody = React.useCallback(async (): Promise<string | null> => {
+    if (!blobSource || !truncatedHash) {
+      const msg = "正文含 @blob 截断标记但缺少流量来源，无法取回完整正文";
+      setBlobErrorFor({ raw, message: msg });
+      toast.error(msg);
+      return null;
+    }
+    setBlobBusy(true);
+    setBlobErrorFor(null);
+    try {
+      const { blob } = await api.trafficBlob(blobSource.id, blobSource.side);
+      const full = replaceTruncatedBody(raw, await blob.text());
+      if (extractBlobHash(full)) throw new Error("取回的正文仍含截断标记");
+      setFullRawFor({ raw, full });
+      onFullBody?.(blobSource.side, full);
+      toast.success(`已取回完整正文（${(blob.size / 1024).toFixed(1)} KiB）`);
+      return full;
+    } catch (e) {
+      const msg = `完整正文取回失败：${(e as Error).message || "未知错误"}`;
+      setBlobErrorFor({ raw, message: msg });
+      toast.error(msg);
+      return null;
+    } finally {
+      setBlobBusy(false);
+    }
+  }, [blobSource, truncatedHash, raw, onFullBody]);
+
+  const downloadPacket = async () => {
     if (onDownload) {
       onDownload();
       return;
     }
-    const url = URL.createObjectURL(new Blob([value], { type: "text/plain;charset=utf-8" }));
+    let content = fullRaw ?? value;
+    if (truncatedHash) {
+      const full = fullRaw ?? (await loadFullBody());
+      if (full === null) return;
+      content = full;
+    }
+    const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
     const a = document.createElement("a");
     a.href = url;
     a.download = "packet.txt";
@@ -413,6 +459,52 @@ export function HttpCodeBlock({
           正文超过 512 KiB，为避免渲染卡顿默认不自动高亮；仍可查看命中计数或手动开启高亮。
         </div>
       )}
+      {truncatedHash && !fullRaw && (
+        <div className="flex flex-wrap items-center gap-2 border-t bg-amber-500/10 px-2 py-1 text-amber-700 text-xs dark:text-amber-400">
+          <span className="font-mono">
+            正文仅内联前 8 KiB 预览（@blob sha256:{truncatedHash.slice(0, 12)}…），完整正文需从 blob 取回。
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-xs"
+            disabled={blobBusy || !blobSource}
+            onClick={() => void loadFullBody()}
+          >
+            {blobBusy ? "取回中…" : "取回完整正文"}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-xs"
+            disabled={blobBusy || !blobSource}
+            onClick={() => void downloadPacket()}
+          >
+            下载完整正文
+          </Button>
+        </div>
+      )}
+      {fullRaw && truncatedHash && (
+        <div className="flex flex-wrap items-center gap-2 border-t bg-emerald-500/10 px-2 py-1 text-emerald-700 text-xs dark:text-emerald-400">
+          <span>已取回完整正文（sha256:{truncatedHash.slice(0, 12)}…）。</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-xs"
+            onClick={() => void downloadPacket()}
+          >
+            下载完整正文
+          </Button>
+        </div>
+      )}
+      {blobError && (
+        <div className="border-t bg-destructive/10 px-2 py-1 text-destructive text-xs" role="alert">
+          {blobError}
+        </div>
+      )}
       {hiddenLines > 0 && (
         <div className="flex flex-wrap items-center gap-2 border-t bg-amber-500/10 px-2 py-1 text-amber-700 text-xs dark:text-amber-400">
           <span>
@@ -432,7 +524,7 @@ export function HttpCodeBlock({
             variant="ghost"
             size="sm"
             className="h-6 shrink-0 px-2 text-xs"
-            onClick={downloadPacket}
+            onClick={() => void downloadPacket()}
           >
             下载完整正文
           </Button>

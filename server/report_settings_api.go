@@ -9,7 +9,8 @@ package server
 //     比对 + O_NOFOLLOW 写盘，拒绝任何符号链接逃逸；
 //  3. 拒绝控制面秘密路径（.env / jwt.key / secrets/ / config.json / .ssh 等），
 //     包括符号链接指向这些路径的情形；
-//  4. 扩展名白名单 png/jpg/jpeg/svg/webp + 8MB 上限 + nosniff 响应头。
+//  4. 上传仅收 PNG（DOCX 封面只嵌 PNG，杜绝非 PNG 静默不嵌入）+ 8MB 上限 +
+//     nosniff 响应头；历史 jpg/jpeg/svg/webp 仍可按 MIME 展示。
 
 import (
 	"crypto/sha256"
@@ -328,8 +329,12 @@ func (s *Server) reportSettingsLogoUpload(w http.ResponseWriter, r *http.Request
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(base))
+	if ext != ".png" {
+		writeErr(w, 400, "仅支持 PNG 格式 Logo：DOCX 封面只嵌入 PNG，非 PNG 不会静默丢失；请转换后重新上传")
+		return
+	}
 	if _, ok := reportLogoMIME[ext]; !ok {
-		writeErr(w, 400, "仅支持 png / jpg / jpeg / svg / webp")
+		writeErr(w, 400, "仅支持 PNG 格式 Logo")
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(f, reportLogoMaxBytes+1))
@@ -432,11 +437,32 @@ func (s *Server) reportSettingsLogoShow(w http.ResponseWriter, r *http.Request) 
 	if ext == ".svg" {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 	}
-	w.Header().Set("Cache-Control", "private, max-age=60")
+	// 刷新后立即看到新 Logo（旧 60s 缓存会让用户误以为上传/清除未生效）。
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(data)
 }
 
-// reportSettingsLogoClear DELETE /api/report-settings/logo —— 清除引用并尽力删文件。
+// reportLogoReferencedByTemplate 检查模板是否仍通过 logo_path 共享该 Logo 文件。
+// 查询失败一律按「仍被引用」处理（fail-closed：宁可留孤儿文件也不误删共享件）。
+func reportLogoReferencedByTemplate(pg *db.DB, rel string) bool {
+	rel = strings.TrimSpace(rel)
+	if rel == "" {
+		return false
+	}
+	if err := pg.EnsureReportTemplatesSchema(); err != nil {
+		log.Printf("[report-settings] 检查模板 Logo 引用失败: %v", err)
+		return true
+	}
+	var n int
+	if err := pg.QueryRow(`SELECT count(*) FROM report_templates WHERE logo_path = $1`, rel).Scan(&n); err != nil {
+		log.Printf("[report-settings] 检查模板 Logo 引用失败: %v", err)
+		return true
+	}
+	return n > 0
+}
+
+// reportSettingsLogoClear DELETE /api/report-settings/logo —— 清除单例引用；
+// 仅当没有模板共享该 Logo 文件时才删物理文件，否则保留共享件。
 func (s *Server) reportSettingsLogoClear(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -448,7 +474,8 @@ func (s *Server) reportSettingsLogoClear(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	old := strings.TrimSpace(rs.LogoPath)
-	// 条件 UPDATE（CAS）：先复核 logo_path 仍等于旧值，再清除引用并删文件，
+	shared := reportLogoReferencedByTemplate(pg, old)
+	// 条件 UPDATE（CAS）：先复核 logo_path 仍等于旧值，再清除单例引用并按需删文件，
 	// 避免并发上传期间误删新 Logo。
 	tag, err := pg.Exec(`UPDATE report_settings SET logo_path='', updated_at=now() WHERE id=1 AND logo_path=$1`, old)
 	if err != nil {
@@ -464,15 +491,18 @@ func (s *Server) reportSettingsLogoClear(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 409, "Logo 已被其他操作变更，请重试")
 		return
 	}
-	if old != "" {
+	fileDeleted := false
+	if old != "" && !shared {
 		if abs, _, ok := s.resolveReportControlledPath(old, reportLogoDirRel); ok {
 			if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
 				// 文件删除失败不影响 DB 引用已清除（fail-visible 日志）。
 				log.Printf("[report-settings] 清理旧 Logo 失败 %s: %v", old, err)
+			} else {
+				fileDeleted = true
 			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	writeJSON(w, 200, map[string]any{"ok": true, "file_deleted": fileDeleted, "shared_with_templates": shared})
 }
 
 // reportLogoPNGForDocx 仅当已设 Logo 为受控 PNG 且尺寸可解析时返回 PNG 字节，

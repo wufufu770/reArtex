@@ -54,6 +54,9 @@ WORKDIR /app
 # 被静默装了进去。
 ARG ARTEX_BINARY_VERSION=""
 COPY dist/artex-linux-${TARGETARCH}/artex /app/artex
+# SARIF driver 版本从 VERSION 读取（report/findings_txt_sarif_html.go），
+# 缺此文件容器导出会回退旧版本号 0.15.36。
+COPY VERSION /app/VERSION
 # 守护启动脚本：进程退出后按退出码决定是否重新拉起，页面一键更新靠它完成换装。
 # 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
 # 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。

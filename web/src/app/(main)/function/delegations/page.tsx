@@ -207,6 +207,26 @@ export default function DelegationsPage() {
     }
   };
 
+  // 确定性推荐中的推进/报告动作：走 PATCH /personal/delegations/{id} 的确定性迁移表
+  // （completed→verified 受 reproduced=true 复测证据门约束；verified→reported）。
+  const patchState = async (id: number, state: string, reason: string) => {
+    setBusy(true);
+    try {
+      await http(`/personal/delegations/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state, reason }),
+      });
+      toast.success(`已推进至 ${DELEG_STATE_META[state]?.label ?? state}`);
+      await Promise.all([load(), openDetail(id)]);
+    } catch (e) {
+      const msg =
+        e instanceof ApiError ? `推进失败（HTTP ${e.status}）：${e.message}` : `推进失败：${(e as Error).message}`;
+      toast.error(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const filtered = rows.filter((g) => !stateFilter || g.state === stateFilter);
   const firstLoad = loading && !error && rows.length === 0;
   const state = detail?.delegation.state ?? "";
@@ -410,8 +430,67 @@ export default function DelegationsPage() {
                       </>
                     )}
                   </div>
-                  <div className="mt-1 text-muted-foreground text-xs">
-                    只读建议，不自动执行；操作仍由上方既有按钮经人工点击、状态机把关。
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    {detail.recommendation.action === "advance_verified" && (
+                      <Button
+                        size="sm"
+                        disabled={busy || state !== "completed"}
+                        onClick={() =>
+                          detail.delegation.id &&
+                          void patchState(
+                            detail.delegation.id,
+                            "verified",
+                            detail.recommendation?.reason || "按确定性推荐人工确认推进 verified",
+                          )
+                        }
+                      >
+                        推进 verified
+                      </Button>
+                    )}
+                    {detail.recommendation.action === "report" && (
+                      <Button
+                        size="sm"
+                        disabled={busy || state !== "verified"}
+                        onClick={() =>
+                          detail.delegation.id &&
+                          void patchState(
+                            detail.delegation.id,
+                            "reported",
+                            detail.recommendation?.reason || "按确定性推荐人工确认进入报告",
+                          )
+                        }
+                      >
+                        确认进入报告
+                      </Button>
+                    )}
+                    {detail.recommendation.action === "resume" && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy || state !== "blocked"}
+                        onClick={() => detail.delegation.id && void act(detail.delegation.id, "resume")}
+                      >
+                        按推荐恢复
+                      </Button>
+                    )}
+                    {detail.recommendation.action === "flag" && (
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        disabled={busy || state === "reported" || state === "failed"}
+                        onClick={() =>
+                          detail.delegation.id &&
+                          void act(detail.delegation.id, "flag", {
+                            reason: flagReason.trim() || detail.recommendation?.reason || "按推荐标记异常",
+                          })
+                        }
+                      >
+                        按推荐标记异常
+                      </Button>
+                    )}
+                    <span className="text-muted-foreground text-xs">
+                      不自动执行；人工点击后由后端状态机与证据门把关（PATCH /personal/delegations/id）。
+                    </span>
                   </div>
                 </div>
               )}

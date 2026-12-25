@@ -131,10 +131,16 @@ func TestReportTemplateClearFallbackAndSameNamePOST(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("重设元数据应 200: %d %s", rec.Code, rec.Body.String())
 	}
+	// 同名 POST 默认拒绝静默覆盖（409），显式 overwrite=true 才允许。
 	rec = fixDo(t, s.reportTemplatesCreate, http.MethodPost, "/api/report-templates",
 		`{"name":"`+tplName+`","description":"同名覆盖","body":"# 新正文"}`, "")
+	if rec.Code != 409 {
+		t.Fatalf("同名 POST 默认应 409: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = fixDo(t, s.reportTemplatesCreate, http.MethodPost, "/api/report-templates",
+		`{"name":"`+tplName+`","description":"同名覆盖","body":"# 新正文","overwrite":true}`, "")
 	if rec.Code != 200 {
-		t.Fatalf("同名 POST 应 200: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("显式 overwrite 同名 POST 应 200: %d %s", rec.Code, rec.Body.String())
 	}
 	tpl, err = getReportTemplateFull(pg, created.ID)
 	if err != nil || tpl == nil {

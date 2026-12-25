@@ -1182,9 +1182,36 @@ func (s *Server) personalPatchDelegation(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// delegationTransitionAllowed 在触碰 engine 之前先按确定性迁移表校验干预是否合法，
+// 避免 409/非法迁移路径已经StopTask / pause / resume 产生任务状态副作用。
+func delegationTransitionAllowed(from, to string) bool {
+	for _, nxt := range delegationTransitions[from] {
+		if nxt == to {
+			return true
+		}
+	}
+	return false
+}
+
+// auditDelegationActionRejected 记录干预被前置校验拒绝的事实（与 TransitionDelegation
+// 的拒绝审计同口径，便于排障时区分「没动过 engine」与「engine 已动但迁移失败」）。
+func auditDelegationActionRejected(pg *db.DB, id int64, action, from, to, reason string) {
+	_, _ = pg.AppendAuditEvent(db.AuditEvent{
+		Actor:    "owner",
+		ToolName: "personal_delegation",
+		Action:   "delegation_transition_rejected",
+		Reason:   reason,
+		Source:   "personal",
+		Payload: mustJSONValue(map[string]any{
+			"delegation_id": id, "action": action, "from": from, "to": to, "engine_touched": false,
+		}),
+	})
+}
+
 // delegationEngineAction 是 pause/resume/cancel 三个干预端点的公共骨架：
-// 找到委派 → 找到活任务 → engine 控制走现有通道（applyTaskControl / StopTask，
-// 不另造取消/暂停逻辑）→ 委派状态按迁移表走确定性一步。
+// 找到委派 → 先按迁移表前置校验终态/迁移合法性（拒绝时零 engine 副作用 + 落审计）
+// → engine 控制走现有通道（applyTaskControl / StopTask，不另造取消/暂停逻辑）
+// → 委派状态按迁移表走确定性一步；若并发迁移使落库失败则尽力回滚 engine 控制。
 func (s *Server) delegationEngineAction(w http.ResponseWriter, r *http.Request, action string) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1204,52 +1231,64 @@ func (s *Server) delegationEngineAction(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, 404, "委派不存在")
 		return
 	}
+	var target, reason string
+	switch action {
+	case "pause":
+		target, reason = "blocked", "人工暂停（engine 暂停通道）"
+	case "resume":
+		target, reason = "running", "人工恢复（engine 恢复通道）"
+	case "cancel":
+		target, reason = "failed", "人工取消"
+	default:
+		writeErr(w, 400, "unknown action")
+		return
+	}
+	// 前置门：终态/非法迁移一律在 engine 动作之前拒绝，不产生任何任务状态副作用。
+	if !delegationTransitionAllowed(g.State, target) {
+		msg := fmt.Sprintf("非法状态迁移 %s -> %s（迁移表外一律拒绝）", g.State, target)
+		if g.State == "failed" || g.State == "reported" {
+			msg = "终态委派不可干预（" + action + "）"
+		}
+		auditDelegationActionRejected(pg, id, action, g.State, target, msg)
+		writeErr(w, 409, msg)
+		return
+	}
 	if g.TaskID == nil {
 		writeErr(w, 409, "委派没有关联任务，无 engine 动作可做")
 		return
 	}
 	t, live := s.m.Task(strconv.FormatInt(*g.TaskID, 10))
+	if action != "cancel" && !live {
+		writeErr(w, 409, "任务不在运行缓存（未启动或已收尾），无需"+map[string]string{"pause": "暂停", "resume": "恢复"}[action])
+		return
+	}
+	// 只有前置校验通过才触达 engine；取消走现有 StopTask 通道。
+	engineDone := false
+	compensate := func() {
+		if !engineDone || action == "cancel" || t == nil {
+			return
+		}
+		undo := map[string]string{"pause": "resume", "resume": "pause"}[action]
+		if _, uerr := s.applyTaskControl(t, undo); uerr != nil {
+			log.Printf("[personal] 委派 %d %s 迁移失败后 engine 补偿 %s 失败: %v", id, action, undo, uerr)
+		}
+	}
 	switch action {
-	case "pause":
-		if !live {
-			writeErr(w, 409, "任务不在运行缓存（未启动或已收尾），无需暂停")
-			return
-		}
-		if _, err := s.applyTaskControl(t, "pause"); err != nil {
+	case "pause", "resume":
+		if _, err := s.applyTaskControl(t, action); err != nil {
 			writeErr(w, 409, err.Error())
 			return
 		}
-		if err := TransitionDelegation(pg, id, "blocked", "人工暂停（engine 暂停通道）"); err != nil {
-			writeErr(w, 409, err.Error())
-			return
-		}
-	case "resume":
-		if !live {
-			writeErr(w, 409, "任务不在运行缓存（未启动或已收尾），无需恢复")
-			return
-		}
-		if _, err := s.applyTaskControl(t, "resume"); err != nil {
-			writeErr(w, 409, err.Error())
-			return
-		}
-		if err := TransitionDelegation(pg, id, "running", "人工恢复（engine 恢复通道）"); err != nil {
-			writeErr(w, 409, err.Error())
-			return
-		}
+		engineDone = true
 	case "cancel":
-		// 取消走现有任务取消路径（engine StopTask——与控制中心人工中止同一通道）。
 		if live && s.engine != nil {
 			s.engine.StopTask(t.ID)
 		}
-		reason := "人工取消"
-		if g.State == "failed" || g.State == "reported" {
-			writeErr(w, 409, "终态委派不可取消")
-			return
-		}
-		if err := TransitionDelegation(pg, id, "failed", reason); err != nil {
-			writeErr(w, 409, err.Error())
-			return
-		}
+	}
+	if err := TransitionDelegation(pg, id, target, reason); err != nil {
+		compensate()
+		writeErr(w, 409, err.Error())
+		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "action": action})
 }
@@ -1858,11 +1897,33 @@ func (s *Server) personalPutControls(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "controls": view})
 }
 
-// personalGetBrief 处理 GET /api/personal/brief：纯确定性 BuildDailyBrief，
-// SQL 失败上抛 500，不伪 0 空 Brief；返回与落库事件共用的脱敏 Brief。
+// personalGetBrief 处理 GET /api/personal/brief：先读 brief_enabled 开关（与
+// controls / 调度器同口径），关闭时不构建任何内容，返回空 Brief + enabled:false；
+// 开启时纯确定性 BuildDailyBrief，SQL 失败上抛 500，不伪 0 空 Brief。
 func (s *Server) personalGetBrief(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
+		return
+	}
+	enabled, err := personalSettingBool(pg, settingBriefEnabled, true)
+	if err != nil {
+		writeErr(w, 500, "读取每日 Brief 开关失败: "+err.Error())
+		return
+	}
+	if !enabled {
+		writeJSON(w, 200, map[string]any{
+			"enabled": false,
+			"brief": &DailyBrief{
+				GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+				Sections: DailyBriefSections{
+					NeedsDecision:       []DailyBriefItem{},
+					Waitable:            []DailyBriefItem{},
+					DraftsPendingReview: []DailyBriefItem{},
+				},
+				Items:  []DailyBriefItem{},
+				Counts: map[string]int{},
+			},
+		})
 		return
 	}
 	brief, err := BuildDailyBrief(pg, time.Now())
@@ -1870,7 +1931,7 @@ func (s *Server) personalGetBrief(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "每日 Brief 构建失败: "+err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"brief": brief})
+	writeJSON(w, 200, map[string]any{"enabled": true, "brief": brief})
 }
 
 // ── PA-DUET-3：Routines CRUD / 启停（5 条，并入 registerPersonalControlsRoutes）──

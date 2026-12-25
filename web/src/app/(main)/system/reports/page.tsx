@@ -67,6 +67,23 @@ function findingKey(f: Finding): string {
 function isConfirmed(f: Finding): boolean {
   return f.status === "confirmed";
 }
+// GET /api/exploration/findings?task= 会追加继承来源任务的发现，其 finding_id 属于源任务；
+// reportGenerate 的 finding_ids 只认 findings.task_id = 当前任务，继承发现绝不参与本报告。
+function isInherited(f: Finding): boolean {
+  return f.inherited === true;
+}
+function isOwnTaskFinding(f: Finding, task: string): boolean {
+  if (isInherited(f)) return false;
+  return !f.task_id || String(f.task_id) === String(task);
+}
+// F-05：只有平台生成初稿带 reartex:report 系统标签才允许合并导出（后端 409 fail-closed）。
+const REPORT_SYSTEM_TAG = "reartex:report";
+function hasSystemTag(r: ReportMeta): boolean {
+  return (r.tags ?? "")
+    .split(",")
+    .map((t) => t.trim())
+    .includes(REPORT_SYSTEM_TAG);
+}
 
 // ReportsPage 是报告中心：最终报告统一管理——点击直接展示、实时编辑、下载导出。
 // 正文存库（不占工作空间）；下载从库出（与工作空间下载同体验，.md 附件）。
@@ -148,13 +165,18 @@ export default function ReportsPage() {
   // 离页清理轮询 timer，避免在别的页面弹出生成结果。
   React.useEffect(() => () => stopPoll(), [stopPoll]);
 
+  // selectableFindings 含继承发现用于展示与标注；ownFindings 才是可提交本报告的范围。
   const selectableFindings = React.useMemo(() => taskFindings.filter((f) => Boolean(f.finding_id)), [taskFindings]);
-  const allFindingIDs = React.useMemo(() => selectableFindings.map(findingKey), [selectableFindings]);
+  const ownFindings = React.useMemo(
+    () => selectableFindings.filter((f) => isOwnTaskFinding(f, selTask)),
+    [selectableFindings, selTask],
+  );
+  const allFindingIDs = React.useMemo(() => ownFindings.map(findingKey), [ownFindings]);
   const visibleFindings = React.useMemo(
     () => (showAllFindings ? selectableFindings : selectableFindings.filter(isConfirmed)),
     [selectableFindings, showAllFindings],
   );
-  const confirmedCount = React.useMemo(() => selectableFindings.filter(isConfirmed).length, [selectableFindings]);
+  const confirmedCount = React.useMemo(() => ownFindings.filter(isConfirmed).length, [ownFindings]);
 
   function openGenDialog() {
     setSelTask("");
@@ -189,7 +211,11 @@ export default function ReportsPage() {
       .then((fs) => {
         if (!active) return;
         setTaskFindings(fs);
-        setSelFindings(new Set(fs.filter((f) => Boolean(f.finding_id) && isConfirmed(f)).map(findingKey)));
+        setSelFindings(
+          new Set(
+            fs.filter((f) => Boolean(f.finding_id) && isOwnTaskFinding(f, selTask) && isConfirmed(f)).map(findingKey),
+          ),
+        );
       })
       .catch((e) => {
         if (!active) return;
@@ -206,6 +232,7 @@ export default function ReportsPage() {
   }, [genOpen, selTask]);
 
   function toggleFinding(key: string) {
+    if (selectableFindings.some((f) => findingKey(f) === key && isInherited(f))) return;
     setSelFindings((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
@@ -250,7 +277,7 @@ export default function ReportsPage() {
 
   function doGenerate() {
     if (!selTask || generating) return;
-    const selectedIDs = allFindingIDs.filter((id) => selFindings.has(id));
+    const selectedIDs = ownFindings.filter((f) => selFindings.has(findingKey(f))).map(findingKey);
     // 严格子集才传 finding_ids；空/全选一律省略（后端按任务全量口径）。
     const isSubset = selectedIDs.length > 0 && selectedIDs.length < allFindingIDs.length;
     const token = ++generationTokenRef.current;
@@ -560,13 +587,22 @@ export default function ReportsPage() {
     setSelected((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
   }
 
-  // F-04/F-07：勾选 ≥2 份 → 合并导出 ZIP（每份 .md + docx 成员 + manifest SHA-256）。
+  // F-05：只有带 reartex:report 系统标签的报告可合并；手工/导入件混入会被后端 409 全单拒绝。
+  const combinableSelected = React.useMemo(
+    () => selected.filter((id) => reports.some((r) => r.id === id && hasSystemTag(r))),
+    [selected, reports],
+  );
+  const nonCombinableCount = selected.length - combinableSelected.length;
+  const canCombine = combinableSelected.length >= 2 && nonCombinableCount === 0;
+
+  // F-04/F-07：勾选 ≥2 份且全部带系统标签 → 合并导出 ZIP（.md + docx + manifest SHA-256）。
   function combineSelected() {
-    if (selected.length < 2 || combining) return;
+    if (!canCombine || combining) return;
+    const ids = [...combinableSelected];
     setCombining(true);
     api
-      .reportsCombineZip(selected, includeDiag)
-      .then(() => toast.success(`已合并导出 ${selected.length} 份报告（ZIP + manifest）`))
+      .reportsCombineZip(ids, includeDiag)
+      .then(() => toast.success(`已合并导出 ${ids.length} 份报告（ZIP + manifest）`))
       .catch((e) => toast.error((e as Error).message))
       .finally(() => setCombining(false));
   }
@@ -698,6 +734,7 @@ export default function ReportsPage() {
                   <Checkbox
                     aria-label={`选中 ${r.title}`}
                     checked={selected.includes(r.id)}
+                    title={hasSystemTag(r) ? undefined : `未带 ${REPORT_SYSTEM_TAG} 系统标签，不可参与合并导出`}
                     onCheckedChange={() => toggleSelect(r.id)}
                   />
                 </TableCell>
@@ -941,8 +978,13 @@ export default function ReportsPage() {
             <CardTitle className="text-base">
               {showArchived ? `归档视图（${reports.length}）` : `全部报告（${reports.length}）`}
             </CardTitle>
-            {/* F-04/F-07：勾选 ≥2 份合并导出 ZIP（每份 .md + docx 成员 + manifest SHA-256 + 可选诊断包） */}
-            <div className="flex items-center gap-2">
+            {/* F-04/F-07/F-05：勾选 ≥2 份且全部带 reartex:report 系统标签方可合并导出 */}
+            <div className="flex flex-wrap items-center gap-2">
+              {nonCombinableCount > 0 && (
+                <span className="text-amber-600 text-xs" role="status">
+                  已选中有 {nonCombinableCount} 份未带 {REPORT_SYSTEM_TAG} 系统标签的手工/导入报告，不可参与合并
+                </span>
+              )}
               <label htmlFor="combine-diag" className="flex items-center gap-1.5 text-muted-foreground text-xs">
                 <Checkbox id="combine-diag" checked={includeDiag} onCheckedChange={(v) => setIncludeDiag(v === true)} />
                 附脱敏诊断包
@@ -950,14 +992,20 @@ export default function ReportsPage() {
               <Button
                 variant="outline"
                 className="h-8 text-xs"
-                disabled={selected.length < 2 || combining}
+                disabled={!canCombine || combining}
                 title={
-                  selected.length < 2 ? "勾选至少 2 份报告" : "合并导出 ZIP（含每份 .md + docx + manifest SHA-256）"
+                  selected.length < 2
+                    ? "勾选至少 2 份报告"
+                    : nonCombinableCount > 0
+                      ? `已选中 ${nonCombinableCount} 份无 ${REPORT_SYSTEM_TAG} 标签的手工/导入报告，后端将拒绝合并`
+                      : combinableSelected.length < 2
+                        ? `至少勾选 2 份带 ${REPORT_SYSTEM_TAG} 标签的生成报告`
+                        : "合并导出 ZIP（含每份 .md + docx + manifest SHA-256）"
                 }
                 onClick={combineSelected}
               >
                 <DownloadIcon />
-                {combining ? "打包中…" : `合并导出 ZIP（${selected.length}）`}
+                {combining ? "打包中…" : `合并导出 ZIP（${combinableSelected.length}）`}
               </Button>
             </div>
           </div>
@@ -1146,7 +1194,8 @@ export default function ReportsPage() {
           <SheetHeader>
             <SheetTitle>从工作空间导入报告</SheetTitle>
             <SheetDescription>
-              扫描工作空间里的 .md / .txt / .html——点文件即拷贝正文入库（原文件留在原地不动）
+              扫描工作空间里的 .md / .txt / .html——点文件即拷贝正文入库（原文件留在原地不动）；导入件不带{" "}
+              {REPORT_SYSTEM_TAG} 系统标签，不可参与合并导出
             </SheetDescription>
           </SheetHeader>
           <div className="min-h-0 flex-1 overflow-y-auto p-4">{renderImportList()}</div>
@@ -1280,7 +1329,11 @@ export default function ReportsPage() {
                       variant="ghost"
                       size="sm"
                       className="h-6 px-1.5 text-xs"
-                      onClick={() => setSelFindings(new Set(visibleFindings.map(findingKey)))}
+                      onClick={() =>
+                        setSelFindings(
+                          new Set(visibleFindings.filter((f) => isOwnTaskFinding(f, selTask)).map(findingKey)),
+                        )
+                      }
                     >
                       全选
                     </Button>
@@ -1303,7 +1356,11 @@ export default function ReportsPage() {
                         setShowAllFindings(next);
                         // 切回「仅已确认」时恢复全选已确认，保持默认交付口径。
                         setSelFindings(
-                          new Set(selectableFindings.filter((f) => !next || isConfirmed(f)).map(findingKey)),
+                          new Set(
+                            selectableFindings
+                              .filter((f) => isOwnTaskFinding(f, selTask) && (!next || isConfirmed(f)))
+                              .map(findingKey),
+                          ),
                         );
                       }}
                     >
@@ -1326,18 +1383,29 @@ export default function ReportsPage() {
                         仅列已确认 {confirmedCount} 条（共 {selectableFindings.length} 条发现）。
                       </p>
                     )}
+                    {selectableFindings.length > ownFindings.length && (
+                      <p className="text-[11px] text-muted-foreground">
+                        含 {selectableFindings.length - ownFindings.length} 条来源任务继承发现，已标注且不参与本报告。
+                      </p>
+                    )}
                     <div className="max-h-56 divide-y overflow-y-auto rounded-md border">
                       {visibleFindings.map((f) => {
                         const key = findingKey(f);
+                        const inherited = isInherited(f);
                         return (
                           <label
                             key={key}
                             htmlFor={`gen-finding-${key}`}
-                            className="flex cursor-pointer items-center gap-2.5 px-3 py-1.5 text-sm hover:bg-muted/40"
+                            className={
+                              inherited
+                                ? "flex items-center gap-2.5 bg-muted/30 px-3 py-1.5 text-sm text-muted-foreground"
+                                : "flex cursor-pointer items-center gap-2.5 px-3 py-1.5 text-sm hover:bg-muted/40"
+                            }
                           >
                             <Checkbox
                               id={`gen-finding-${key}`}
-                              checked={selFindings.has(key)}
+                              checked={!inherited && selFindings.has(key)}
+                              disabled={inherited}
                               onCheckedChange={() => toggleFinding(key)}
                             />
                             <Badge variant="outline" className="shrink-0 font-mono text-[10px] uppercase">
@@ -1346,6 +1414,11 @@ export default function ReportsPage() {
                             <span className="min-w-0 flex-1 truncate" title={f.name || f.vulnclass || f.summary}>
                               {f.name || f.vulnclass || f.summary}
                             </span>
+                            {inherited && (
+                              <Badge variant="secondary" className="shrink-0 text-[10px]">
+                                继承，不参与本报告
+                              </Badge>
+                            )}
                             <span className="shrink-0 text-muted-foreground text-xs">{f.status}</span>
                           </label>
                         );

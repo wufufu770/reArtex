@@ -374,7 +374,9 @@ ORDER BY updated_at DESC, id ASC`)
 		if err := rows.Scan(&id, &proj, &task, &updated); err != nil {
 			return nil, fmt.Errorf("每日 Brief 读取阻塞委派失败: %w", err)
 		}
-		link := "/function/delegations"
+		// 有 DelegationID 时深链直达委派抽屉（/function/delegations?id=<id>），
+		// 否则前端只能落到列表页，无法定位这一条阻塞委派。
+		link := "/function/delegations?id=" + strconv.FormatInt(id, 10)
 		if task != nil && *task > 0 {
 			link = briefTaskLink(*task)
 		}

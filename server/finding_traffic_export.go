@@ -96,7 +96,15 @@ var replayQuerySecretParamRe = regexp.MustCompile(`(?i)(^|[&;])(access[_-]?token
 func redactReplayQueryLiteral(rawQuery string) string {
 	return replayQuerySecretParamRe.ReplaceAllStringFunc(rawQuery, func(m string) string {
 		eq := strings.IndexByte(m, '=')
-		sep, name := m[:1], strings.TrimLeft(m[:eq], "&;")
+		if eq < 0 {
+			return m
+		}
+		// 命中 ^ 分支时 m 以参数名首字母开头，不存在前导 &/;；不能把首字母当分隔符。
+		sep := ""
+		if m[0] == '&' || m[0] == ';' {
+			sep = m[:1]
+		}
+		name := strings.TrimLeft(m[:eq], "&;")
 		return sep + name + "={{" + name + "}}"
 	})
 }
@@ -105,6 +113,13 @@ func isReplaySensitiveQueryParam(k string) bool {
 	lower := strings.ToLower(k)
 	for _, sensitive := range evidenceReplayQueryParams {
 		if lower == sensitive {
+			return true
+		}
+	}
+	// 带前缀的参数（user_token/client_secret/x-api-key/db_password）同样敏感，
+	// 但仅匹配 `_`/`-` 分隔的后缀词，避免 author/keyword 等普通参数被过度脱敏。
+	for _, suffix := range []string{"_token", "-token", "_key", "-key", "_secret", "-secret", "_password", "-password", "_auth", "-auth", "_signature", "-signature"} {
+		if strings.HasSuffix(lower, suffix) {
 			return true
 		}
 	}
@@ -321,7 +336,7 @@ func buildEvidenceReplayTemplate(raw []byte) []byte {
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
 	if len(lines) > 0 {
-		lines[0] = redactReplayQuery(redactReplayRequestTarget(lines[0]))
+		lines[0] = redactReplayRequestLine(lines[0])
 	}
 	bodyStart := len(lines)
 	prevSensitive := false
@@ -366,6 +381,38 @@ func buildEvidenceReplayTemplate(raw []byte) []byte {
 func redactReplayBodyCredential(body string) string {
 	safe, _ := credentialRedact(body)
 	return safe
+}
+
+// replayRequestProtoRe 匹配请求行尾部的 HTTP 版本（HTTP/1.0、HTTP/1.1、HTTP/2 等）。
+var replayRequestProtoRe = regexp.MustCompile(`[ \t]+HTTP/[0-9]+\.[0-9]+$`)
+
+// splitReplayRequestLine 把请求行拆成「方法段（含尾部空白）」「target」「协议尾缀」，
+// 使查询串脱敏只作用于 target，不会把尾部 " HTTP/1.1" 混进 rawQuery 再被 q.Encode()
+// 编码成 "1+HTTP%2F1.1" 这类畸形参数。
+func splitReplayRequestLine(requestLine string) (methodPart, target, proto string) {
+	trimmed := strings.TrimRight(requestLine, "\r")
+	if loc := replayRequestProtoRe.FindStringIndex(trimmed); loc != nil {
+		proto, trimmed = trimmed[loc[0]:], trimmed[:loc[0]]
+	}
+	i := strings.IndexAny(trimmed, " \t")
+	if i < 0 {
+		return "", trimmed, proto
+	}
+	j := i
+	for j < len(trimmed) && (trimmed[j] == ' ' || trimmed[j] == '\t') {
+		j++
+	}
+	return trimmed[:j], trimmed[j:], proto
+}
+
+// redactReplayRequestLine 先拆出请求行尾部 HTTP/x.y，只对 target 做查询串脱敏，
+// 再拼回并由 redactReplayRequestTarget 处理绝对形态 authority。
+func redactReplayRequestLine(requestLine string) string {
+	methodPart, target, proto := splitReplayRequestLine(requestLine)
+	if methodPart == "" {
+		return requestLine
+	}
+	return redactReplayRequestTarget(methodPart + redactReplayQuery(target) + proto)
 }
 
 // redactReplayRequestTarget 仅处理绝对形态请求行（METHOD scheme://host/path HTTP/x.y），

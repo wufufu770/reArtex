@@ -324,15 +324,16 @@ type FindingDTO struct {
 	ReportStale           bool                       `json:"report_stale"`
 	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
 
-	ID        string `json:"id"`
-	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
-	VulnClass string `json:"vulnclass"`
-	Name      string `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
-	Severity  string `json:"severity"`       // critical | high | medium | low
-	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
-	Summary   string `json:"summary"`
-	Evidence  string `json:"evidence"`
-	Report    string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	ID           string          `json:"id"`
+	FindingID    string          `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
+	VulnClass    string          `json:"vulnclass"`
+	Name         string          `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
+	Severity     string          `json:"severity"`       // critical | high | medium | low
+	Status       string          `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
+	Summary      string          `json:"summary"`
+	Evidence     string          `json:"evidence"`
+	Report       string          `json:"report,omitempty"`       // 详细报告(Markdown);仅详情接口返回,列表为空
+	Reproduction json.RawMessage `json:"reproduction,omitempty"` // 分步复现配方(REPRO-TOOL-1);仅详情/导出查询 SELECT 该列,列表为 nil
 	// 证据交叉验证态与同根因标记（0.15.35）：verified=证据行命中真实工具输出；
 	// unverified=活动流有输出但无一命中（claimed 输出没发生过）；na=无任务上下文。
 	// root_cause_key 相同的 findings 为「疑似同根因」组（合并走人工）。
@@ -490,6 +491,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Summary:                f.Summary,
 		Evidence:               f.Evidence,
 		Report:                 f.Report,
+		Reproduction:           f.Reproduction,
 		EvidenceStatus:         f.EvidenceStatus,
 		RootCauseKey:           f.RootCauseKey,
 		ImpactLevel:            f.ImpactLevel,

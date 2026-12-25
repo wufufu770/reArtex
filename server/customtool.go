@@ -237,9 +237,15 @@ type httpExec struct {
 	UseRecordingProxy bool              `json:"use_recording_proxy"`
 }
 
+// maxCustomToolTimeoutMS 与前端 system/tools/page.tsx 的上限一致（10 分钟）。
+const maxCustomToolTimeoutMS = 600000
+
 func timeoutOr(ms, def int) time.Duration {
 	if ms <= 0 {
 		return time.Duration(def) * time.Millisecond
+	}
+	if ms > maxCustomToolTimeoutMS {
+		ms = maxCustomToolTimeoutMS
 	}
 	return time.Duration(ms) * time.Millisecond
 }

@@ -31,7 +31,11 @@ function errText(e: unknown): string {
   return e instanceof ApiError ? `HTTP ${e.status}：${e.message}` : (e as Error).message;
 }
 
-export function ProactiveControls() {
+export function ProactiveControls({
+  onControlsChange,
+}: {
+  onControlsChange?: (controls: PersonalControls) => void;
+} = {}) {
   const [controls, setControls] = React.useState<PersonalControls | null>(null);
   const [loadError, setLoadError] = React.useState("");
   const [saveError, setSaveError] = React.useState("");
@@ -50,38 +54,43 @@ export function ProactiveControls() {
       const r = await http<PersonalControls>("/personal/controls");
       if (!mountedRef.current) return;
       setControls(r);
+      onControlsChange?.(r);
       setLoadError("");
     } catch (e) {
       if (!mountedRef.current) return;
       setControls(null);
       setLoadError(errText(e));
     }
-  }, []);
+  }, [onControlsChange]);
 
   React.useEffect(() => {
     void load();
   }, [load]);
 
-  const update = React.useCallback(async (patch: Partial<PersonalControls>) => {
-    setSaving(true);
-    try {
-      const r = await http<{ ok: boolean; controls: PersonalControls }>("/personal/controls", {
-        method: "PUT",
-        body: JSON.stringify(patch),
-      });
-      if (!mountedRef.current) return;
-      setControls(r.controls);
-      setSaveError("");
-      toast.success("主动工作控制已保存");
-    } catch (e) {
-      const msg = errText(e);
-      if (!mountedRef.current) return;
-      setSaveError(msg);
-      toast.error(`保存失败：${msg}`);
-    } finally {
-      if (mountedRef.current) setSaving(false);
-    }
-  }, []);
+  const update = React.useCallback(
+    async (patch: Partial<PersonalControls>) => {
+      setSaving(true);
+      try {
+        const r = await http<{ ok: boolean; controls: PersonalControls }>("/personal/controls", {
+          method: "PUT",
+          body: JSON.stringify(patch),
+        });
+        if (!mountedRef.current) return;
+        setControls(r.controls);
+        onControlsChange?.(r.controls);
+        setSaveError("");
+        toast.success("主动工作控制已保存");
+      } catch (e) {
+        const msg = errText(e);
+        if (!mountedRef.current) return;
+        setSaveError(msg);
+        toast.error(`保存失败：${msg}`);
+      } finally {
+        if (mountedRef.current) setSaving(false);
+      }
+    },
+    [onControlsChange],
+  );
 
   const effectivePaused = controls ? controls.proactive_paused || controls.budget_paused : false;
 
@@ -126,7 +135,12 @@ export function ProactiveControls() {
 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="font-medium">每日 Brief 开关</div>
+                <div className="flex items-center gap-2 font-medium">
+                  每日 Brief 开关
+                  <Badge variant={controls.brief_enabled ? "outline" : "secondary"}>
+                    {controls.brief_enabled ? "今日视图展示" : "已关闭 · 今日视图不展示"}
+                  </Badge>
+                </div>
                 <div className="text-muted-foreground text-xs">确定性每日简报（按 priority_policy 排序，零 LLM）</div>
               </div>
               <Switch

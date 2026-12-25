@@ -123,6 +123,7 @@ type reportTemplateReq struct {
 	Name          string  `json:"name"`
 	Description   string  `json:"description"`
 	Body          string  `json:"body"`
+	Overwrite     bool    `json:"overwrite"` // 仅在显式为 true 时允许同名 POST 覆盖
 	CompanyName   *string `json:"company_name"`
 	CompanyNameEN *string `json:"company_name_en"`
 	LogoPath      *string `json:"logo_path"`
@@ -131,8 +132,9 @@ type reportTemplateReq struct {
 	Locale        *string `json:"locale"`
 }
 
-// reportTemplatesCreate POST /api/report-templates —— 新建（同名覆盖更新，
-// UNIQUE(name) ON CONFLICT 语义：模板名是操作者的引用键）。
+// reportTemplatesCreate POST /api/report-templates —— 新建；同名默认返回 409
+// （避免静默抹掉已有正文与 RC-2 元数据），提示改用 PUT 更新，或显式传
+// overwrite=true 才执行覆盖（此时同步重置全部元数据，避免旧值残留）。
 func (s *Server) reportTemplatesCreate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -157,11 +159,19 @@ func (s *Server) reportTemplatesCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "模板正文不能为空")
 		return
 	}
-	// 同名 POST 覆盖：一条 UPSERT 同时重置正文与全部 RC-2 元数据（缺席 ⇒ NULL），
-	// 杜绝「旧模板元数据残留、回退单例不可达」。
+	if err := pg.EnsureReportTemplatesSchema(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	meta := reportTemplateMetaArgs(req.CompanyName, req.CompanyNameEN, req.LogoPath, req.PersonnelJSON, req.CVSSVersion, req.Locale, true)
-	var id int64
-	err := pg.QueryRow(`INSERT INTO report_templates
+	query := `INSERT INTO report_templates
+(name, description, body, created_by, company_name, company_name_en, logo_path, personnel_json, cvss_version, locale)
+VALUES ($1, $2, $3, 'operator', $4, $5, $6, $7, $8, $9)
+ON CONFLICT (name) DO NOTHING RETURNING id`
+	if req.Overwrite {
+		// 显式覆盖：一条 UPSERT 同时重置正文与全部 RC-2 元数据（缺席 ⇒ NULL），
+		// 杜绝「旧模板元数据残留、回退单例不可达」。
+		query = `INSERT INTO report_templates
 (name, description, body, created_by, company_name, company_name_en, logo_path, personnel_json, cvss_version, locale)
 VALUES ($1, $2, $3, 'operator', $4, $5, $6, $7, $8, $9)
 ON CONFLICT (name) DO UPDATE SET
@@ -169,7 +179,14 @@ description = EXCLUDED.description, body = EXCLUDED.body, updated_at = now(),
 company_name = EXCLUDED.company_name, company_name_en = EXCLUDED.company_name_en,
 logo_path = EXCLUDED.logo_path, personnel_json = EXCLUDED.personnel_json,
 cvss_version = EXCLUDED.cvss_version, locale = EXCLUDED.locale
-RETURNING id`, name, req.Description, body, meta[0], meta[1], meta[2], meta[3], meta[4], meta[5]).Scan(&id)
+RETURNING id`
+	}
+	var id int64
+	err := pg.QueryRow(query, name, req.Description, body, meta[0], meta[1], meta[2], meta[3], meta[4], meta[5]).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 409, "同名模板已存在：请改用 PUT /api/report-templates/{id} 更新，或显式传 overwrite=true 覆盖")
+		return
+	}
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return

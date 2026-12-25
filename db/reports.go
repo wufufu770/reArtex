@@ -61,6 +61,10 @@ type ReportMeta struct {
 // ReportSystemTag 是报告中心的系统标签（forward-only：人工更新不可移除）。
 const ReportSystemTag = "reartex:report"
 
+// ErrReportNotFound 表示 UpdateReport 目标报告不存在；API 层据此映射 404
+// （而非把 sql.ErrNoRows 当 400 露给前端）。
+var ErrReportNotFound = errors.New("报告不存在")
+
 // CreateReport 新建一份报告；content 为空时给标题做占位正文；tags 逗号分隔。
 func (d *DB) CreateReport(title, content, createdBy string, taskID *int64, sourcePath, tags string) (int64, error) {
 	if err := d.ensureReportsSchema(); err != nil {
@@ -220,6 +224,9 @@ func (d *DB) UpdateReport(id int64, title, content, tags *string) (int64, error)
 	// 系统标签 forward-only：读原 tags，含系统标签则并入新集合。
 	var oldTags string
 	if err := d.QueryRow(`SELECT COALESCE(tags,'') FROM reports WHERE id=$1`, id).Scan(&oldTags); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrReportNotFound
+		}
 		return 0, err
 	}
 	if tags != nil {
@@ -239,6 +246,9 @@ UPDATE reports SET
   updated_at = now()
 WHERE id=$1 RETURNING id`,
 		id, derefOrEmpty(title), content, tags).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrReportNotFound
+	}
 	return n, err
 }
 

@@ -163,6 +163,10 @@ func (s *Server) reportsUpdate(w http.ResponseWriter, r *http.Request) {
 		_ = pg.QueryRow(`SELECT COALESCE(artifact_path,'') FROM reports WHERE id=$1`, id).Scan(&oldArtifact)
 	}
 	if _, err := pg.UpdateReport(id, req.Title, req.Content, req.Tags); err != nil {
+		if errors.Is(err, db.ErrReportNotFound) {
+			writeErr(w, 404, "报告不存在")
+			return
+		}
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -414,9 +418,11 @@ func (s *Server) reportsImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "路径命中控制面秘密策略，禁止导入为报告")
 		return
 	}
+	// 与 reportsDiscover 收录口径一致：.html 按纯文本安全导入（仍过受控 fd 读、
+	// 20MB 上限与控制面秘密校验），不解析/执行其中任何标记或脚本。
 	ext := strings.ToLower(filepath.Ext(realAbs))
-	if ext != ".md" && ext != ".txt" && ext != ".docx" {
-		writeErr(w, 400, "仅支持导入 md / txt / docx 报告")
+	if ext != ".md" && ext != ".txt" && ext != ".html" && ext != ".docx" {
+		writeErr(w, 400, "仅支持导入 md / txt / html / docx 报告")
 		return
 	}
 	// openReportControlledFile：fd 级 O_NOFOLLOW + Stat 常规文件 + 20MB 上限；

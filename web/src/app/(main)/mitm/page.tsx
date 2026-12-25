@@ -7,7 +7,16 @@
 
 import * as React from "react";
 
-import { DownloadIcon, PlayIcon, RefreshCwIcon, SendIcon, SquareIcon, WaypointsIcon } from "lucide-react";
+import {
+  CheckIcon,
+  CopyIcon,
+  DownloadIcon,
+  PlayIcon,
+  RefreshCwIcon,
+  SendIcon,
+  SquareIcon,
+  WaypointsIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
@@ -16,16 +25,26 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { api, sseUrl } from "@/lib/api";
+import { ApiError, api, sseUrl } from "@/lib/api";
 import type { MitmFlow, MitmStatus } from "@/lib/types";
+import { copyText } from "@/lib/utils";
 
 import { TrafficNav } from "../function/traffic/_components/traffic-nav";
 
 type ProjectRow = { id: number; name: string; status: string };
 
+// /flows 分页 size 与 SSE 实时追加上限统一，避免 10s 轮询只取 50 条截断 SSE 累积。
+const MITM_FLOW_LIMIT = 50;
+
 function fmtTime(unix?: number): string {
   if (!unix) return "";
   return new Date(unix * 1000).toLocaleTimeString();
+}
+
+function maskToken(token: string): string {
+  if (!token) return "";
+  if (token.length <= 8) return `${token.slice(0, 2)}••••`;
+  return `${token.slice(0, 6)}••••${token.slice(-4)}`;
 }
 
 export default function MitmPage() {
@@ -35,6 +54,7 @@ export default function MitmPage() {
   const [flows, setFlows] = React.useState<MitmFlow[]>([]);
   const [hostFilter, setHostFilter] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [copiedTaskID, setCopiedTaskID] = React.useState<number | null>(null);
   const [detail, setDetail] = React.useState<{ flow: MitmFlow; req: string; resp: string } | null>(null);
   const statusSeqRef = React.useRef(0);
   const flowsSeqRef = React.useRef(0);
@@ -58,31 +78,45 @@ export default function MitmPage() {
       .catch((e) => toast.error(`读取项目列表失败：${(e as Error).message}`));
   }, []);
 
-  const loadStatus = React.useCallback((pid: number) => {
-    if (!pid) return;
-    const seq = ++statusSeqRef.current;
-    api
-      .mitmStatus(pid)
-      .then((s) => {
-        if (seq === statusSeqRef.current) setStatus(s);
-      })
-      .catch((e) => {
-        if (seq === statusSeqRef.current) toast.error(`读取代理状态失败：${(e as Error).message}`);
-      });
-  }, []);
-
   const loadFlows = React.useCallback((pid: number, host: string) => {
     if (!pid) return;
     const seq = ++flowsSeqRef.current;
     api
-      .mitmFlows(pid, host, 0, 50)
+      .mitmFlows(pid, host, 0, MITM_FLOW_LIMIT)
       .then((r) => {
         if (seq === flowsSeqRef.current) setFlows(r.items);
       })
       .catch((e) => {
-        if (seq === flowsSeqRef.current) toast.error(`读取流量失败：${(e as Error).message}`);
+        if (seq !== flowsSeqRef.current) return;
+        // 代理停止时 /flows 返回 404 是预期时序事实，不弹报错与「启动代理后…」空态矛盾。
+        if (e instanceof ApiError && e.status === 404) {
+          setFlows([]);
+          setStatus((s) => (s ? { ...s, running: false } : s));
+          return;
+        }
+        toast.error(`读取流量失败：${(e as Error).message}`);
       });
   }, []);
+
+  const loadStatus = React.useCallback(
+    (pid: number) => {
+      if (!pid) return;
+      const seq = ++statusSeqRef.current;
+      api
+        .mitmStatus(pid)
+        .then((s) => {
+          if (seq !== statusSeqRef.current || pid !== projectIDRef.current) return;
+          setStatus(s);
+          // 只有代理在跑才读 /flows；未运行时维持空态，不触发 404 toast。
+          if (s.running) loadFlows(pid, hostFilterRef.current);
+          else setFlows([]);
+        })
+        .catch((e) => {
+          if (seq === statusSeqRef.current) toast.error(`读取代理状态失败：${(e as Error).message}`);
+        });
+    },
+    [loadFlows],
+  );
 
   React.useEffect(() => {
     loadProjects();
@@ -90,17 +124,19 @@ export default function MitmPage() {
 
   React.useEffect(() => {
     // 切项目时立即作废旧序号并清空上一个项目的状态：否则 A 的迟到状态会覆盖 B，
-    // 甚至据 A 的 running 给 B 建错 SSE。
+    // 甚至据 A 的 running 给 B 建错 SSE；host 过滤与令牌复制态也一并复位。
     statusSeqRef.current += 1;
     flowsSeqRef.current += 1;
     detailSeqRef.current += 1;
     setStatus(null);
     setFlows([]);
     setDetail(null);
+    setCopiedTaskID(null);
+    setHostFilter("");
+    hostFilterRef.current = "";
     if (!projectID) return;
     loadStatus(projectID);
-    loadFlows(projectID, hostFilterRef.current);
-  }, [projectID, loadStatus, loadFlows]);
+  }, [projectID, loadStatus]);
 
   // 代理运行中：SSE 实时追加新流量 + 10s 兜底轮询（SSE 断链也不丢列表）。
   const running = !!status?.running;
@@ -113,18 +149,30 @@ export default function MitmPage() {
         // 与后端 /flows?host= 的精确匹配口径一致：过滤后不追加其它 host 的实时流量。
         const host = hostFilter.trim();
         if (host && m.host !== host) return;
-        setFlows((rows) => (rows.some((r) => r.id === m.id) ? rows : [m, ...rows].slice(0, 200)));
+        setFlows((rows) => (rows.some((r) => r.id === m.id) ? rows : [m, ...rows].slice(0, MITM_FLOW_LIMIT)));
       } catch {
         /* 心跳/半行忽略 */
       }
     };
-    es.onerror = () => es.close();
+    // 不在 onerror 里 close()：保留 EventSource 自带退避重连，另有 10s 轮询兜底。
+    es.onerror = () => undefined;
+    loadFlows(projectID, hostFilter);
     const timer = window.setInterval(() => loadFlows(projectID, hostFilter), 10_000);
     return () => {
       es.close();
       window.clearInterval(timer);
     };
   }, [projectID, running, hostFilter, loadFlows]);
+
+  async function copyTaskToken(taskID: number, token: string) {
+    if (!(await copyText(token))) {
+      toast.error("复制失败，请手动选择令牌");
+      return;
+    }
+    setCopiedTaskID(taskID);
+    toast.success(`已复制任务 ${taskID} 令牌`);
+    window.setTimeout(() => setCopiedTaskID((cur) => (cur === taskID ? null : cur)), 1500);
+  }
 
   async function toggleProxy() {
     if (!projectID) return;
@@ -200,7 +248,7 @@ export default function MitmPage() {
               loadProjects();
               if (projectID) {
                 loadStatus(projectID);
-                loadFlows(projectID, hostFilter);
+                if (running) loadFlows(projectID, hostFilter);
               }
             }}
           >
@@ -254,9 +302,25 @@ export default function MitmPage() {
               {(status.tasks ?? []).length === 0
                 ? " 无（先到项目里委派任务，否则抓包只能看、走不出去）"
                 : (status.tasks ?? []).map((t) => (
-                    <Badge key={t.task_id} variant="outline" className="ml-1 font-mono">
-                      task {t.task_id}
-                    </Badge>
+                    <span key={t.task_id} className="mr-2 inline-flex items-center gap-1 align-middle">
+                      <Badge variant="outline" className="font-mono">
+                        task {t.task_id} · token {maskToken(t.token)}
+                      </Badge>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 px-1.5 text-xs"
+                        aria-label={`复制任务 ${t.task_id} 令牌`}
+                        onClick={() => void copyTaskToken(t.task_id, t.token)}
+                      >
+                        {copiedTaskID === t.task_id ? (
+                          <CheckIcon className="size-3" />
+                        ) : (
+                          <CopyIcon className="size-3" />
+                        )}
+                        {copiedTaskID === t.task_id ? "已复制" : "复制"}
+                      </Button>
+                    </span>
                   ))}
             </div>
           </CardContent>
@@ -298,7 +362,7 @@ export default function MitmPage() {
               <p className="py-8 text-center text-muted-foreground text-sm">
                 {running
                   ? "还没有流量——把浏览器代理指到上面的地址访问目标，或在工作台重放一条。"
-                  : "启动代理后这里实时出现流经的请求。"}
+                  : "代理未运行；启动代理后这里会实时出现流经的请求。"}
               </p>
             )}
             {flows.map((f) => (

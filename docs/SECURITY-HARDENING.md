@@ -338,7 +338,7 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-18 | 0.18.67（本地提交未推送） | internal/sod/chain.go（taskInternalWriteTools 新增 list_task_worker_traces / search_task_worker_traces 两行只读条目及安全前提注释，含相邻两行 gofmt 空白对齐）、internal/sod/task_internal_host_tools_test.go（新增；internal/sod/ 是整目录 Tier-0，测试文件不豁免）及本登记行 | A-16 Tier-0 例外（0.18.67）：reporter 已绑定且其种子提示词第 3 步要求调用的两个跨任务只读 host 工具 list_task_worker_traces / search_task_worker_traces 未登记在 internal/sod/chain.go 的 taskInternalWriteTools，落到意图规整后按「无可判定目标」fail-closed 误拒；本卡仅向该任务内表加两行只读条目（跳过 LLM 规整、scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑，不改 sodpolicy.NotGatedTools、不改任何既有测试文件 | 用户 2026-12-18 明确授权本 Tier-0 卡按 A-16 流程修改（卡面「已获用户 A-16 授权」）；影响面：仅跳过 LLM 意图规整（scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑；工具仍进 SoD 链（GatedTool=true）且不在 sodpolicy.NotGatedTools；未改任何既有测试文件；回滚 = 单提交 revert |
 
 **0.18.68–0.18.245 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
-0.18.245 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.244 追加登记
+0.18.246–0.18.248 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.248 追加登记
 （append-only）」表中（含 0.18.68、0.18.69、0.18.71…0.18.243、0.18.244；当前
 0.18.245 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
 行，不删除、不改写任何历史行。
@@ -410,7 +410,7 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 **未推送：** 本卡只留本地提交，未推送、未触碰任何远端。
 
 
-### 0.18.50–0.18.244 追加登记（append-only，含格式补记行）
+### 0.18.50–0.18.248 追加登记（append-only，含格式补记行）
 
 > 以下逐行沿用主表五列格式；原 0.18.50 行曾以 `- ` 列表前缀破坏表格格式，此处仅补 `| ` 归位，行内容不改（另有独立格式补记行）。
 
@@ -454,3 +454,4 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-25 | 0.18.243（本地提交未推送） | internal/evolution/apiroutes.go、internal/evolution/apiroutes_test.go（删除 9 条零注册零引用的 /api/evolution/* 孤儿路由合同与同义反复自检，保留特权矩阵与 PromoteGate），及本登记行 | AUDIT-DEAD-ROUTES-1：删除 internal/evolution 9 条零注册零引用的孤儿路由合同与同义反复自检，保留特权矩阵与 PromoteGate 不变，仅删死代码——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：仅删从未在 HTTP mux 注册、前端 0 引用的常量表与对应自检断言，不改任何 SoD/ActionGate/egressGate/pathguard 判定或 phase4 晋升矩阵；回滚 = 单提交 revert |
 | 2026-12-25 | 0.18.244（本地提交未推送） | scripts/rsi_guard.py（parse_name_status + strictest_tier，Tier-0 硬锁覆盖 D/R/C 与 -z 非 ASCII 路径），scripts/rsi_guard_bypass_test.py（新增 8 条绕过单测），docs/安全不变量清单.md、docs/RSI修改标准.md、docs/SECURITY-HARDENING.md（同步 13 前缀/29 单文件/自保护单文件口径），及本登记行 | P0-5 rsi_guard 删除与重命名绕过修复：Tier-0 硬锁覆盖 D/R/C 与 -z 路径（A-16 Tier-0 例外）——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：只收紧 diff 路径分类（拦 Tier-0 删除/重命名绕过）并同步文档口径，不改任何 SoD/ActionGate/egressGate/pathguard 判定逻辑、不放宽任何放行面；回滚 = 单提交 revert |
 | 2026-12-25 | 0.18.247（本地提交未推送） | guard/testmain_test.go、intercept/testmain_test.go、internal/sod/testmain_test.go（显式 DSN 下 TestMain 失败即 exit 1，消除 CI 假绿）、internal/evolution/nochange.go（删 4 个零引用死常量）、docs/RSI修改标准.md（现行 `--enforce --tier 2`/独立 rsi-guard job/13 前缀口径），及本登记行 | A-16 Tier-0 例外（0.18.247）：历史假通过测试门/CI 门与文档漂移修复——5 个 Tier-0 文件仅补 TestMain fail-closed、删零引用死常量与标准口径对齐，不放宽任何安全判定——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：仅让显式提供 ARTEX_PG_DSN 的测试在库不可达时 fail-closed，以及文档口径与 rsi_guard.py 同步；不改任何 SoD/ActionGate/egressGate/pathguard 判定逻辑；回滚 = 单提交 revert |
+| 2026-12-26 | 0.18.248（本地提交未推送） | docs/RSI修改标准.md、docs/SECURITY-HARDENING.md、docs/安全不变量清单.md（同步现行口径/行号/追加登记标题，仅文档校准），及本登记行 | AUDIT-DOC-CALIBRATION-1：同步 Tier-0 文档行号/标题/现行口径与代码一致，仅文档校准不放宽任何安全判定——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：仅文档口径校准，不改任何 SoD/ActionGate/egressGate/pathguard 判定或脚本规则；回滚 = 单提交 revert |

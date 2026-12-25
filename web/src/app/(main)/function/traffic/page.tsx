@@ -160,6 +160,8 @@ export default function TrafficPage() {
 
   const [traffic, setTraffic] = React.useState<TrafficListResp | null>(null);
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
+  // 超过 256 KiB 的正文只有 8 KiB 内联预览；经 /api/traffic/blob 取回的完整正文在此缓存。
+  const [fullBodies, setFullBodies] = React.useState<{ id: string; req: string; resp: string } | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [shotOpen, setShotOpen] = React.useState(false);
@@ -451,6 +453,7 @@ export default function TrafficPage() {
     let alive = true;
     setDetailLoading(true);
     setDetail(null);
+    setFullBodies(null);
     api
       .trafficExchange(selected.id)
       .then((d) => {
@@ -466,6 +469,18 @@ export default function TrafficPage() {
       alive = false;
     };
   }, [selected]);
+
+  const onFullBody = React.useCallback(
+    (side: "request" | "response", fullRaw: string) => {
+      const id = selected?.id;
+      if (!id) return;
+      setFullBodies((cur) => {
+        const base = cur?.id === id ? cur : { id, req: "", resp: "" };
+        return side === "request" ? { ...base, req: fullRaw } : { ...base, resp: fullRaw };
+      });
+    },
+    [selected?.id],
+  );
 
   // Toggle direction when re-clicking the active column, else sort the new column
   // newest/largest-first.
@@ -1046,9 +1061,15 @@ export default function TrafficPage() {
                       </div>
                     ) : (
                       <HttpCodeBlock
-                        raw={requestWithHost(detail?.req ?? "", selected)}
+                        raw={
+                          fullBodies?.id === selected.id && fullBodies.req
+                            ? fullBodies.req
+                            : requestWithHost(detail?.req ?? "", selected)
+                        }
                         searchTerm={packetQuery}
                         onSearchTermChange={setPacketQuery}
+                        blobSource={{ id: selected.id, side: "request" }}
+                        onFullBody={onFullBody}
                         className="mx-0 my-0 h-full max-h-none rounded-none border-0 shadow-none"
                       />
                     )}
@@ -1064,9 +1085,11 @@ export default function TrafficPage() {
                       </div>
                     ) : (
                       <HttpCodeBlock
-                        raw={detail?.resp ?? ""}
+                        raw={fullBodies?.id === selected.id && fullBodies.resp ? fullBodies.resp : (detail?.resp ?? "")}
                         searchTerm={packetQuery}
                         onSearchTermChange={setPacketQuery}
+                        blobSource={{ id: selected.id, side: "response" }}
+                        onFullBody={onFullBody}
                         className="mx-0 my-0 h-full max-h-none rounded-none border-0 shadow-none"
                       />
                     )}
@@ -1086,8 +1109,10 @@ export default function TrafficPage() {
             host: selected.host,
             url: selected.url,
           }}
-          req={requestWithHost(detail.req, selected)}
-          resp={detail.resp}
+          req={
+            fullBodies?.id === selected.id && fullBodies.req ? fullBodies.req : requestWithHost(detail.req, selected)
+          }
+          resp={fullBodies?.id === selected.id && fullBodies.resp ? fullBodies.resp : detail.resp}
           searchTerm={packetQuery}
           onSearchTermChange={setPacketQuery}
           onClose={() => setShotOpen(false)}

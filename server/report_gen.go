@@ -579,7 +579,7 @@ func (m reportIssuerMeta) company(locale string) string {
 	return strings.TrimSpace(m.CompanyName)
 }
 
-func (m reportIssuerMeta) personnel() []string {
+func (m reportIssuerMeta) personnel(locale string) []string {
 	var people []struct {
 		Name    string `json:"name"`
 		Role    string `json:"role"`
@@ -588,11 +588,13 @@ func (m reportIssuerMeta) personnel() []string {
 	if err := json.Unmarshal([]byte(m.PersonnelJSON), &people); err != nil {
 		return nil
 	}
+	// 职务括号按 locale 取辞典（中文全角「（职务）」，英文半角 " (Role)"）。
+	roleFmt := report.DocxLabel(locale, "format.personnel_role")
 	out := make([]string, 0, len(people))
 	for _, p := range people {
 		s := strings.TrimSpace(p.Name)
 		if r := strings.TrimSpace(p.Role); r != "" {
-			s += "（" + r + "）"
+			s += fmt.Sprintf(roleFmt, r)
 		}
 		if c := strings.TrimSpace(p.Contact); c != "" {
 			s += " " + c
@@ -632,10 +634,14 @@ func buildReportDocx(s *Server, in reportDocxInput) ([]byte, error) {
 	b := newDocxBuilder().withLocale(loc)
 	company := in.Meta.company(loc)
 
-	// 安全 Logo 仅在为受控 PNG 且尺寸合法时嵌入封面（非 PNG 不引入转换依赖）。
+	// 安全 Logo 仅在为受控 PNG 且尺寸合法时嵌入封面（非 PNG 不引入转换依赖）；
+	// 已配置却无法嵌入时显式记日志，避免静默丢图。
 	if png, ok := s.reportLogoPNGForDocx(in.Meta.LogoPath); ok {
 		b.image(png, "")
+	} else if strings.TrimSpace(in.Meta.LogoPath) != "" {
+		log.Printf("[report-gen] task=%d Logo %q 非有效 PNG，DOCX 封面未嵌入（请重新上传 PNG）", in.TaskID, in.Meta.LogoPath)
 	}
+	sep := L("meta.separator")
 	metaRows := [][2]string{
 		{L("meta.issuer"), company},
 		{L("meta.task"), fmt.Sprintf("#%d · %s", in.TaskID, in.TaskStatus)},
@@ -646,7 +652,7 @@ func buildReportDocx(s *Server, in reportDocxInput) ([]byte, error) {
 	if in.Client != "" {
 		metaRows = append(metaRows, [2]string{L("meta.client"), in.Client})
 	}
-	if people := in.Meta.personnel(); len(people) > 0 {
+	if people := in.Meta.personnel(loc); len(people) > 0 {
 		metaRows = append(metaRows, [2]string{L("meta.personnel"), strings.Join(people, ", ")})
 	}
 	sevCount := map[string]int{}
@@ -659,10 +665,10 @@ func buildReportDocx(s *Server, in reportDocxInput) ([]byte, error) {
 
 	// 章节一：执行概览
 	b.heading(1, L("chapter.overview"), "")
-	b.para(L("meta.task") + b.metaSep() + fmt.Sprintf("#%d", in.TaskID))
-	b.para(L("meta.task_status") + b.metaSep() + in.TaskStatus)
-	b.para(L("meta.goal") + b.metaSep() + oneLine(in.Goal))
-	b.para(L("meta.scope") + b.metaSep() + oneLine(in.Description))
+	b.para(L("meta.task") + sep + fmt.Sprintf("#%d", in.TaskID))
+	b.para(L("meta.task_status") + sep + in.TaskStatus)
+	b.para(L("meta.goal") + sep + oneLine(in.Goal))
+	b.para(L("meta.scope") + sep + oneLine(in.Description))
 	b.para(fmt.Sprintf("%s: %d (critical %d / high %d / medium %d / low %d)",
 		L("chapter.findings"), len(in.Findings), sevCount["critical"], sevCount["high"], sevCount["medium"], sevCount["low"]))
 
@@ -681,8 +687,8 @@ func buildReportDocx(s *Server, in reportDocxInput) ([]byte, error) {
 				criteria = L("note.no_criteria")
 			}
 			b.para("- " + text)
-			b.para("  " + L("table.value") + b.metaSep() + criteria)
-			b.para("  " + L("table.reason") + b.metaSep() + oneLine(g.Reason))
+			b.para("  " + L("table.value") + sep + criteria)
+			b.para("  " + L("table.reason") + sep + oneLine(g.Reason))
 		}
 	} else {
 		b.para(L("note.no_unmet"))
@@ -697,7 +703,7 @@ func buildReportDocx(s *Server, in reportDocxInput) ([]byte, error) {
 		for _, k := range keys {
 			parts = append(parts, fmt.Sprintf("%s×%d", k, in.EdgeRuns[k]))
 		}
-		b.para(L("meta.edge_runs") + b.metaSep() + strings.Join(parts, ", "))
+		b.para(L("meta.edge_runs") + sep + strings.Join(parts, ", "))
 	}
 
 	// 章节二：发现清单（严重度标签本地化，摘要保留源语言）
@@ -764,22 +770,15 @@ func buildReportDocx(s *Server, in reportDocxInput) ([]byte, error) {
 		}
 	}
 
-	// 交付说明：明确「只翻译确定性标签与骨架，中文正文不机翻」的边界。
+	// 交付说明与复现边界均按 locale 取辞典（简体值与旧版逐字节一致）。
 	b.heading(2, L("chapter.editorial_note"), "")
 	b.para(L("note.translation_boundary"))
-	b.para("复现步骤以 findings.reproduction 结构化字段为准；模型只补描述/影响/修复，不重建复现。")
+	b.para(L("note.repro_boundary"))
 	return b.build()
 }
 
 func reproDocxHeading(locale string) string {
-	switch normalizeReportLocale(locale) {
-	case report.LocaleENUS:
-		return "Reproduction Steps (Structured Fields)"
-	case report.LocaleZHTW:
-		return "重現步驟（結構化欄位）"
-	default:
-		return "复现步骤（结构化字段）"
-	}
+	return report.DocxLabel(locale, "chapter.repro")
 }
 
 // reportFindingRow 是报告正文发现清单的唯一事实行（与 findings WHERE task_id=$1 同口径）。

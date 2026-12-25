@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { api } from "@/lib/api";
+import { api, extractBlobHash, replaceTruncatedBody } from "@/lib/api";
 import type { ReplayFlow } from "@/lib/types";
 
 import { TrafficNav } from "../../function/traffic/_components/traffic-nav";
@@ -29,6 +29,8 @@ function statusTone(code: number): "default" | "destructive" | "secondary" | "ou
 export default function WebfuzzPage() {
   const [projects, setProjects] = React.useState<{ id: number; name: string }[]>([]);
   const [projectID, setProjectID] = React.useState<number>(0);
+  // 来源流量 id（MITM 行「发到 WebFuzz」的 ?flow=）：重放必须回传，后端据此取来源协议。
+  const [flowId, setFlowId] = React.useState<string>("");
   const [request, setRequest] = React.useState("");
   const [replaying, setReplaying] = React.useState(false);
   const [lastResult, setLastResult] = React.useState<{
@@ -61,17 +63,39 @@ export default function WebfuzzPage() {
       .catch((e) => toast.error(`读取重放历史失败：${(e as Error).message}`));
   }, []);
 
-  // 带来源流量进入：拉取该条流量的原文做改包底稿。
+  // 来源正文若含 @blob 指针，必须从项目 blob 端点取完整正文；
+  // 绝不能把 "…[truncated] @blob sha256:..." 当真实请求体发出去。
+  const resolveFullRequest = React.useCallback(async (pid: number, raw: string): Promise<string | null> => {
+    const hash = extractBlobHash(raw);
+    if (!hash) return raw;
+    try {
+      const blob = await api.mitmFlowBlob(pid, hash);
+      const full = replaceTruncatedBody(raw, await blob.text());
+      if (extractBlobHash(full)) throw new Error("取回的正文仍含截断指针");
+      toast.info("来源请求正文超过内联阈值，已从 blob 取回完整正文");
+      return full;
+    } catch (e) {
+      toast.error(`完整正文取回失败（已阻止发送 @blob 截断标记）：${(e as Error).message}`);
+      return null;
+    }
+  }, []);
+
+  // 带来源流量进入：拉取该条流量的原文做改包底稿，并记住 flow_id 供重放还原协议。
   React.useEffect(() => {
     const sp = new URLSearchParams(window.location.search);
     const pid = Number(sp.get("project")) || 0;
     const flow = sp.get("flow") ?? "";
-    if (!pid || !flow) return;
+    if (!flow) return;
+    setFlowId(flow);
+    if (!pid) return;
     api
       .mitmFlowDetail(pid, flow)
-      .then((d) => setRequest(d.req))
+      .then(async (d) => {
+        const full = await resolveFullRequest(pid, d.req);
+        if (full !== null) setRequest(full);
+      })
       .catch((e) => toast.error(`读取来源流量失败：${(e as Error).message}`));
-  }, []);
+  }, [resolveFullRequest]);
 
   React.useEffect(() => {
     loadProjects();
@@ -90,10 +114,18 @@ export default function WebfuzzPage() {
       toast.error("请求原文为空——填入要发的包（方法 + 路径 + Host 头 + 体）");
       return;
     }
+    // 禁止把截断预览 / @blob 标记当作真实 payload 发送：先尝试取回完整正文。
+    const payload = await resolveFullRequest(projectID, request);
+    if (payload === null) return;
+    if (extractBlobHash(payload)) {
+      toast.error("请求原文仍含 @blob 截断标记，已阻止发送");
+      return;
+    }
+    setRequest(payload);
     setReplaying(true);
     setLastResult(null);
     try {
-      const r = await api.webfuzzReplay(projectID, request);
+      const r = await api.webfuzzReplay(projectID, payload, flowId || undefined);
       setLastResult(r);
       if (r.error) {
         toast.error(`发包失败（已记录尝试）：${r.error}`);
@@ -140,7 +172,12 @@ export default function WebfuzzPage() {
             aria-label="选择项目"
             className="h-9 rounded-md border border-input bg-background px-3 text-sm"
             value={projectID || ""}
-            onChange={(e) => setProjectID(Number(e.target.value))}
+            onChange={(e) => {
+              setProjectID(Number(e.target.value));
+              setFlowId("");
+              setRequest("");
+              setLastResult(null);
+            }}
           >
             {projects.length === 0 && <option value="">（暂无项目）</option>}
             {projects.map((p) => (
@@ -157,7 +194,14 @@ export default function WebfuzzPage() {
 
       <Card className="gap-3">
         <CardHeader>
-          <CardTitle className="text-base">改包编辑器</CardTitle>
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            改包编辑器
+            {flowId && (
+              <Badge variant="outline" className="font-mono text-[11px]">
+                来源流量 {flowId}（按来源协议重放）
+              </Badge>
+            )}
+          </CardTitle>
         </CardHeader>
         <CardContent className="grid gap-3">
           <div className="grid gap-2">

@@ -240,6 +240,40 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   return r.json();
 }
 
+// 超限正文在 /api/traffic/exchange 与项目 flow 详情里只留 8 KiB 预览，
+// 末尾附 "…[truncated] @blob sha256:<hash> (len=...)"。完整正文需凭 hash 走 blob 端点。
+const BLOB_MARKER_RE = /@blob sha256:([0-9a-f]{64})/i;
+// 浏览器单次完整取回上限：避免把几十 MiB 的 blob 一次性塞进 DOM 或内存。
+export const BLOB_FETCH_LIMIT = 64 * 1024 * 1024;
+
+export function extractBlobHash(raw: string | null | undefined): string | null {
+  const m = BLOB_MARKER_RE.exec(raw ?? "");
+  return m ? m[1] : null;
+}
+
+// 把「首行 + 头 + 空行 + 预览正文 + @blob 指针」的截断报文还原成「头 + 完整正文」。
+export function replaceTruncatedBody(raw: string, fullBody: string): string {
+  const nl = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.split(/\r?\n/);
+  const separator = lines.indexOf("");
+  const head = separator >= 0 ? `${lines.slice(0, separator + 1).join(nl)}${nl}` : "";
+  return `${head}${fullBody}`;
+}
+
+async function fetchBlob(path: string, hash: string): Promise<Blob> {
+  const r = await httpRequest(`${path}?hash=${encodeURIComponent(hash)}`);
+  const declared = Number(r.headers.get("Content-Length"));
+  const limitMiB = BLOB_FETCH_LIMIT / 1024 / 1024;
+  if (Number.isFinite(declared) && declared > BLOB_FETCH_LIMIT) {
+    throw new Error(`完整正文 ${(declared / 1024 / 1024).toFixed(1)} MiB 超过浏览器 ${limitMiB} MiB 上限`);
+  }
+  const blob = await r.blob();
+  if (blob.size > BLOB_FETCH_LIMIT) {
+    throw new Error(`完整正文 ${(blob.size / 1024 / 1024).toFixed(1)} MiB 超过浏览器 ${limitMiB} MiB 上限`);
+  }
+  return blob;
+}
+
 // sseUrl builds a URL for Server-Sent Events streams.
 //
 // Production (static export / Docker): the Go backend serves the web UI *and* the
@@ -1179,7 +1213,7 @@ export const api = {
     id: string,
     bindingId: string,
     version: number,
-    fields: { role: TrafficEvidenceRole; note: string },
+    fields: { role: TrafficEvidenceRole; note: string; step_index?: number },
     contextTask?: string,
   ) =>
     patch<FindingTraffic>(
@@ -1378,6 +1412,15 @@ export const api = {
         (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
     ),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
+  // 溢出正文完整取回：从 exchange 对应侧读 @blob 指针，再走 GET /api/traffic/blob?hash=。
+  // side 决定解析 req 还是 resp；返回原始字节 Blob，调用方按需 text() 或直接下载。
+  trafficBlob: async (id: string, side: "request" | "response"): Promise<{ hash: string; blob: Blob }> => {
+    const detail = await get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`);
+    const hash = extractBlobHash(side === "request" ? detail.req : detail.resp);
+    if (!hash) throw new Error("该侧正文没有 @blob 指针，无需取回完整正文");
+    const blob = await fetchBlob("/traffic/blob", hash);
+    return { hash, blob };
+  },
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
   trafficDeleteHosts: (hosts: string[]) => del<{ deleted: number }>(`/traffic/hosts`, { hosts }),
@@ -1496,6 +1539,8 @@ export const api = {
   },
   mitmFlowDetail: (projectId: number, id: string) =>
     get<{ req: string; resp: string }>(`/mitm/projects/${projectId}/flow?id=${encodeURIComponent(id)}`),
+  // 项目级 blob 取回（口径同 GET /api/traffic/blob，绑定同一项目代理的流量库）。
+  mitmFlowBlob: (projectId: number, hash: string) => fetchBlob(`/mitm/projects/${projectId}/blob`, hash),
   // CA 证书下载（只有公钥；私钥没有对应端点）：fetch+blob 触发浏览器保存。
   mitmDownloadCA: async (projectId: number) => {
     const token = getToken();
@@ -1513,8 +1558,14 @@ export const api = {
     a.remove();
     URL.revokeObjectURL(objUrl);
   },
-  webfuzzReplay: (projectId: number, request: string, flowId = "") =>
-    post<WebfuzzReplayResult>("/webfuzz/replay", { project_id: projectId, flow_id: flowId, request }),
+  // flowId 是来源流量 exchanges.id：后端据此还原来源协议（https→CONNECT/CA），
+  // 纯手写包留空。必须从 MITM「发到 WebFuzz」携带并原样回传，否则 HTTPS 会按 http 重放。
+  webfuzzReplay: (projectId: number, request: string, flowId?: string) =>
+    post<WebfuzzReplayResult>("/webfuzz/replay", {
+      project_id: projectId,
+      flow_id: flowId ?? "",
+      request,
+    }),
   webfuzzReplays: (projectId: number) =>
     get<{ items: ReplayFlow[] }>(`/webfuzz/replays?project_id=${projectId}`).then((r) => ({
       items: arr(r.items),

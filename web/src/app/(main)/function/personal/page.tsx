@@ -32,7 +32,7 @@ import { cn } from "@/lib/utils";
 
 import { OwnerSettings } from "./_components/owner-settings";
 import { PersonalNav } from "./_components/personal-nav";
-import { ProactiveControls } from "./_components/proactive-controls";
+import { type PersonalControls, ProactiveControls } from "./_components/proactive-controls";
 import { PSAdapt } from "./_components/ps-adapt";
 import { PersonalRoutines } from "./_components/routines";
 
@@ -152,6 +152,7 @@ type DailyBriefItem = {
 };
 
 type DailyBrief = {
+  enabled?: boolean;
   policy: string;
   generated_at: string;
   sections: {
@@ -358,6 +359,11 @@ export default function PersonalAgentPage() {
   // PA-DUET-2：确定性每日 Brief（失败独立显示「读取失败」，不伪装成空简报）。
   const [brief, setBrief] = React.useState<DailyBrief | null>(null);
   const [briefError, setBriefError] = React.useState("");
+  // 控制面 brief_enabled 是今日视图是否渲染 Brief 的唯一开关（后端 /personal/brief 也回显 enabled）。
+  const [briefEnabled, setBriefEnabled] = React.useState<boolean | null>(null);
+  const onControlsChange = React.useCallback((c: PersonalControls) => {
+    setBriefEnabled(c.brief_enabled !== false);
+  }, []);
 
   // 加载序号 / 卸载守卫 / 在途锁：并发刷新与重试不得让旧响应覆盖最新结果。
   const loadSeqRef = React.useRef(0);
@@ -372,13 +378,14 @@ export default function PersonalAgentPage() {
 
   // 每个端点独立捕获，互不拖累；读失败只置对应错误位并清空该位数据。
   const loadOrphanViews = React.useCallback(async (seq: number) => {
-    const [sumRes, remRes, tokSumRes, tokDailyRes, tokBudgetRes, briefRes] = await Promise.allSettled([
+    const [sumRes, remRes, tokSumRes, tokDailyRes, tokBudgetRes, briefRes, controlsRes] = await Promise.allSettled([
       http<{ summaries: unknown[] }>("/personal/summaries"),
       http<{ reminders: unknown[] }>("/personal/reminders"),
       http<{ total: TokenTotal }>("/personal/token/summary"),
       http<{ days: number; daily: unknown[] }>("/personal/token/daily"),
       http<{ budgets: unknown[] }>("/personal/token/budget"),
       http<{ brief: unknown }>("/personal/brief"),
+      http<{ brief_enabled: boolean }>("/personal/controls"),
     ]);
     if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
@@ -421,11 +428,16 @@ export default function PersonalAgentPage() {
       setTokenBudgets(null);
       setTokenBudgetError(errText(tokBudgetRes.reason));
     }
+    if (controlsRes.status === "fulfilled") {
+      setBriefEnabled(controlsRes.value.brief_enabled !== false);
+    }
     if (briefRes.status === "fulfilled") {
       const raw = (briefRes.value.brief ?? {}) as Partial<DailyBrief>;
       const norm = (arr: unknown[]) => arr.map(normalizeBriefItem).filter((x): x is DailyBriefItem => x !== null);
       const sections = (raw.sections ?? {}) as Partial<DailyBrief["sections"]>;
+      if (raw.enabled === false) setBriefEnabled(false);
       setBrief({
+        enabled: raw.enabled,
         policy: typeof raw.policy === "string" ? raw.policy : "deadline_first",
         generated_at: typeof raw.generated_at === "string" ? raw.generated_at : "",
         sections: {
@@ -615,73 +627,75 @@ export default function PersonalAgentPage() {
         </Card>
       )}
 
-      {/* PA-DUET-2：确定性每日 Brief（需你决策 / 可等待 / 草稿待审三段）。 */}
-      <Card className="mb-4">
-        <CardHeader className="pb-2">
-          <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
-            <span>每日 Brief · 确定性优先级</span>
-            <Badge variant="outline" className="font-mono text-[11px]">
-              {briefBadge}
-            </Badge>
-          </CardTitle>
-          <p className="text-muted-foreground text-xs">
-            全部条目来自确定性事实与深链证据，零 LLM；排序由 priority_policy 决定。
-          </p>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          {briefError ? (
-            <div className="text-destructive">读取失败：{briefError}</div>
-          ) : brief === null ? (
-            <div className="text-muted-foreground text-sm">加载中…</div>
-          ) : (
-            BRIEF_SECTIONS.map((sec) => {
-              const items = brief.sections[sec.key];
-              return (
-                <div key={sec.key} className="flex flex-col gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <span className="font-medium">{sec.label}</span>
-                    <Badge variant="outline">{items.length}</Badge>
-                    <span className="text-muted-foreground text-xs">{sec.hint}</span>
-                  </div>
-                  {items.length === 0 ? (
-                    <div className="text-muted-foreground text-xs">暂无条目</div>
-                  ) : (
-                    items.map((item) => (
-                      <div
-                        key={`${item.bucket}-${item.priority}-${item.title}`}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Badge variant="outline">{BRIEF_BUCKET_LABELS[item.bucket] ?? item.bucket}</Badge>
-                            <span className="font-medium">{item.title}</span>
-                            {item.severity && <Badge variant="secondary">{item.severity}</Badge>}
+      {/* PA-DUET-2：确定性每日 Brief（需你决策 / 可等待 / 草稿待审三段）；brief_enabled 关闭时不渲染。 */}
+      {briefEnabled === true && brief?.enabled !== false && (
+        <Card className="mb-4">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
+              <span>每日 Brief · 确定性优先级</span>
+              <Badge variant="outline" className="font-mono text-[11px]">
+                {briefBadge}
+              </Badge>
+            </CardTitle>
+            <p className="text-muted-foreground text-xs">
+              全部条目来自确定性事实与深链证据，零 LLM；排序由 priority_policy 决定。
+            </p>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            {briefError ? (
+              <div className="text-destructive">读取失败：{briefError}</div>
+            ) : brief === null ? (
+              <div className="text-muted-foreground text-sm">加载中…</div>
+            ) : (
+              BRIEF_SECTIONS.map((sec) => {
+                const items = brief.sections[sec.key];
+                return (
+                  <div key={sec.key} className="flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <span className="font-medium">{sec.label}</span>
+                      <Badge variant="outline">{items.length}</Badge>
+                      <span className="text-muted-foreground text-xs">{sec.hint}</span>
+                    </div>
+                    {items.length === 0 ? (
+                      <div className="text-muted-foreground text-xs">暂无条目</div>
+                    ) : (
+                      items.map((item) => (
+                        <div
+                          key={`${item.bucket}-${item.priority}-${item.title}`}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge variant="outline">{BRIEF_BUCKET_LABELS[item.bucket] ?? item.bucket}</Badge>
+                              <span className="font-medium">{item.title}</span>
+                              {item.severity && <Badge variant="secondary">{item.severity}</Badge>}
+                            </div>
+                            {item.body && <div className="text-muted-foreground text-xs">{item.body}</div>}
+                            <div className="text-muted-foreground text-xs">
+                              证据：
+                              {[
+                                item.project_id !== null ? `project=${item.project_id}` : null,
+                                item.task_id !== null ? `task=${item.task_id}` : null,
+                                item.finding_id !== null ? `finding=${item.finding_id}` : null,
+                                item.delegation_id !== null ? `delegation=${item.delegation_id}` : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ") || "全局"}
+                            </div>
                           </div>
-                          {item.body && <div className="text-muted-foreground text-xs">{item.body}</div>}
-                          <div className="text-muted-foreground text-xs">
-                            证据：
-                            {[
-                              item.project_id !== null ? `project=${item.project_id}` : null,
-                              item.task_id !== null ? `task=${item.task_id}` : null,
-                              item.finding_id !== null ? `finding=${item.finding_id}` : null,
-                              item.delegation_id !== null ? `delegation=${item.delegation_id}` : null,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ") || "全局"}
-                          </div>
+                          <Link className="shrink-0 text-xs underline" href={item.deep_link}>
+                            查看
+                          </Link>
                         </div>
-                        <Link className="shrink-0 text-xs underline" href={item.deep_link}>
-                          查看
-                        </Link>
-                      </div>
-                    ))
-                  )}
-                </div>
-              );
-            })
-          )}
-        </CardContent>
-      </Card>
+                      ))
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         <Card>
@@ -980,7 +994,7 @@ export default function PersonalAgentPage() {
       </div>
 
       {/* PA-DUET-6：主动工作暂停开关与预算联动（并入今日视图，不新增导航项）。 */}
-      <ProactiveControls />
+      <ProactiveControls onControlsChange={onControlsChange} />
 
       {/* PA-DUET-3：例行巡检 CRUD/启停（并入今日视图，不新增导航项）。 */}
       <PersonalRoutines />

@@ -1,3 +1,17 @@
+## 0.18.248 — fix(contract)：用户路径模拟走查 P0/P1 闭环（AUDIT-LOOP-WAVE-5）
+
+**背景**：步骤 3 真实用户路径模拟走查抓出两处阻断核心闭环的 P0 与多项 P1/P2。
+
+**落地**：
+- **P0-1**：`FindingDTO` 补 `reproduction` 并由 `findingFromDB` 赋值（详情接口输出、列表 omitempty 不膨胀），使复现过程分步区、步骤绑定、一致性徽章与确定性图注整条链真正可达。
+- **P0-2**：MITM→WebFuzz 透传 `flow_id`；后端按「来源流量 > 原文绝对形态 > http」还原 HTTPS 协议，CONNECT 令牌按 egress user 位传递（删除内层 `Proxy-Authorization` 防目标泄漏），并仅从项目受控目录加载 MITM CA 到 `RootCAs`（加载失败 409 fail-closed）。
+- **P1**：委派推荐补 `advance_verified`/`report` 可执行按钮且干预先校验迁移合法性再动 engine（409 零副作用+审计）；`replay.http` 先剥离 ` HTTP/x.y` 再脱敏查询串并修字面兜底首字母重复；`FindingDTO`/`api.ts` 补 `step_index`、`@blob` 全文取回（禁止把截断标记发成 payload）；报告中心过滤继承发现、按系统标签判定合并资格、`.html` 导入放开；登录错误分状态码、Brief 开关作用 GET 面与视图、深链带 `?id=`。
+- **P2**：删死路由清理残留 `chat_group_state_test.go`（CI 发版门必红）；模板同名 409（显式 overwrite 才覆盖）；Logo 仅 PNG + `no-store` + 模板引用保护；合并 ZIP 复用落盘 docx 产物；三语交付标签走辞典；`ErrReportNotFound`→404；`timeoutOr` 后端 10 分钟钳位；`Dockerfile` 补 `COPY VERSION`；replay 查询串后缀词脱敏；Tier-0 文档行号/口径校准（A-16）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`stall_lint.py`、8 条 rsi_guard 绕过单测、隔离库 `server` 定向回归、12 项前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿；随后跑最终干净全量 `-p 1 ./...` 与 e2e。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.247 — fix(audit)：四轮收敛审计 P0/P1/P2 闭环（AUDIT-LOOP-WAVE-4）
 
 **背景**：步骤 3 三轮「剩余死代码与入口」审计共确认 1 处 P0 并发崩溃（已单独提交 `0.18.246`）、多项 P1/P2。

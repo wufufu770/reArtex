@@ -18,7 +18,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -112,6 +115,7 @@ func setDownloadHeaders(w http.ResponseWriter, contentType, filename string, siz
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.Header().Set("Content-Length", strconv.Itoa(size))
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 // reportsCombineSingle 单文档合并：md（合并 Markdown）| docx（pro 版式）。
@@ -254,6 +258,21 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 		writeErr(w, 400, "zip 成员 format 支持 md|docx")
 		return
 	}
+	// docx 成员优先复用单份下载已落盘产物（与 /api/reports/{id}/download 同一身份）；
+	// 加载产物元数据仅在需要 docx 成员且 DB 可用时进行。
+	var metas map[int64]reportArtifactMeta
+	if format == "docx" && s.m != nil && s.m.pg != nil {
+		ids := make([]int64, 0, len(rps))
+		for _, rp := range rps {
+			ids = append(ids, rp.ID)
+		}
+		var merr error
+		metas, merr = loadReportArtifactMetas(s.m.pg, ids)
+		if merr != nil {
+			writeErr(w, 500, "读取报告产物元数据失败: "+merr.Error())
+			return
+		}
+	}
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	entries := make([]exportManifestEntry, 0, len(rps)*2+2)
@@ -283,7 +302,7 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 			return
 		}
 		if format == "docx" {
-			body, err := renderDocx(rp.Content)
+			body, err := s.reportZipDocxMember(rp, metas[rp.ID])
 			if err != nil {
 				writeErr(w, 500, err.Error())
 				return
@@ -315,4 +334,37 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 	}
 	setDownloadHeaders(w, "application/zip", "reports-combine-"+reportsCombineStamp(now)+".zip", buf.Len())
 	_, _ = w.Write(buf.Bytes())
+}
+
+// reportZipDocxMember 合并 ZIP 的 docx 成员与单份下载保持同一产物身份：
+// 报告已有受控落盘 docx 且体积/SHA-256 均与记录一致时直接复用逐字节产物；
+// 无产物或校验失败才回退朴素 renderDocx（fail-visible 记日志）。
+func (s *Server) reportZipDocxMember(rp *db.Report, meta reportArtifactMeta) ([]byte, error) {
+	if rp != nil && meta.ArtifactPath != "" && meta.Format == "docx" && meta.ArtifactSHA256 != "" &&
+		strings.HasSuffix(strings.ToLower(meta.ArtifactPath), ".docx") {
+		wantName, ok := reportSafeFilename(rp.ID, "docx", meta.Locale)
+		switch {
+		case !ok || filepath.Base(meta.ArtifactPath) != wantName:
+			log.Printf("[reports-combine] 报告 %d 产物文件名不在白名单，回退渲染", rp.ID)
+		default:
+			_, real, ok := s.resolveReportControlledPath(meta.ArtifactPath, reportArtifactDirRel)
+			if !ok {
+				log.Printf("[reports-combine] 报告 %d 产物路径被安全策略拒绝，回退渲染", rp.ID)
+			} else if f, err := openReportControlledFile(real, 0); err != nil {
+				log.Printf("[reports-combine] 报告 %d 产物读取失败（%v），回退渲染", rp.ID, err)
+			} else {
+				data, rerr := io.ReadAll(f)
+				_ = f.Close()
+				if rerr != nil {
+					log.Printf("[reports-combine] 报告 %d 产物读取失败（%v），回退渲染", rp.ID, rerr)
+				} else if (meta.ArtifactSize <= 0 || int64(len(data)) == meta.ArtifactSize) &&
+					sha256Hex(data) == meta.ArtifactSHA256 {
+					return data, nil
+				} else {
+					log.Printf("[reports-combine] 报告 %d 产物体积/SHA-256 校验失败，回退渲染", rp.ID)
+				}
+			}
+		}
+	}
+	return renderDocx(rp.Content)
 }

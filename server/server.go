@@ -3222,6 +3222,8 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	setDownload := func(contentType, filename string) {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		// 导出内容由 findings 事实确定，禁止条件请求命中 Last-Modified 返回旧包。
+		w.Header().Set("Cache-Control", "no-store")
 	}
 
 	switch format {

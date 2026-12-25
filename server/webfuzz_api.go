@@ -25,7 +25,8 @@ package server
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,14 +98,23 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求原文解析失败: "+err.Error())
 		return
 	}
-	scheme := "http"
+	// 协议来源：来源流量（有 FlowID 时，含 HTTPS）> 改包原文的绝对形态 > 默认 http。
+	// 不能再无条件覆盖成 http，否则 HTTPS 来源流量会走明文/错误的 CONNECT 路径。
+	scheme := strings.ToLower(httpReq.URL.Scheme)
 	if strings.TrimSpace(req.FlowID) != "" {
 		if srcScheme, err := webfuzzFlowScheme(r.Context(), run, req.FlowID); err != nil {
 			writeErr(w, 404, "来源流量不存在: "+req.FlowID)
 			return
-		} else if srcScheme != "" {
+		} else if srcScheme = strings.ToLower(strings.TrimSpace(srcScheme)); srcScheme != "" {
 			scheme = srcScheme
 		}
+	}
+	if scheme == "" {
+		scheme = "http"
+	}
+	if scheme != "http" && scheme != "https" {
+		writeErr(w, 400, "不支持的重放协议: "+scheme)
+		return
 	}
 	if httpReq.Host == "" {
 		writeErr(w, 400, "请求原文缺 Host 头（重放目标判不出）")
@@ -142,14 +154,26 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 出包：Proxy-Authorization 带任务令牌（traffic.SignEgressTaskToken 的
-	// userinfo 等价形式），代理侧 egress 闸按该任务范围做最终裁决与留痕。
+	// 出包：任务令牌放在 proxyURL.User（userinfo 的用户位、空口令），Go 会为
+	// 普通 HTTP 请求与 HTTPS CONNECT 隧道都生成 Proxy-Authorization: Basic base64("令牌:")，
+	// 与 traffic/egress.go 的 parseProxyAuthTask 口径一致。不写内层请求头，避免
+	// CONNECT 隧道把能力凭据透传给目标站。
 	token := traffic.SignEgressTaskToken(chosenTask)
-	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(token+":"))
-	httpReq.Header.Set("Proxy-Authorization", auth)
-	proxyURL := &url.URL{Scheme: "http", Host: run.addr}
+	httpReq.Header.Del("Proxy-Authorization")
+	proxyURL := &url.URL{Scheme: "http", Host: run.addr, User: url.UserPassword(token, "")}
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableCompression: true}
+	if scheme == "https" {
+		// HTTPS 重放经项目 MITM 代理时，目标站证书由项目 CA 签发；必须信任该 CA。
+		// CA 加载失败一律 fail-closed（绝不 InsecureSkipVerify 或退回系统根静默放行）。
+		pool, err := webfuzzMITMCAPool(s, req.ProjectID, run)
+		if err != nil {
+			writeErr(w, 409, "项目 MITM CA 不可用，HTTPS 重放已拒绝: "+err.Error())
+			return
+		}
+		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	}
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableCompression: true},
+		Transport: transport,
 		Timeout:   webfuzzReplayTimeout,
 	}
 	// WEBFUZZ-CONN-1：每次重放新建 Transport，不关空闲连接会为每个经本地代理的
@@ -193,6 +217,27 @@ func hostInList(hosts []string, host string) bool {
 		}
 	}
 	return false
+}
+
+// webfuzzMITMCAPool 从项目代理的受控数据目录加载 MITM CA 公钥证书。
+// 路径只由项目 id 派生（traffic.CACertPath → Manager.MitmProjectDir），不接受
+// 请求中的任意路径；越出项目目录、证书缺失或 PEM 无效一律报错，由调用方 fail-closed。
+func webfuzzMITMCAPool(s *Server, projectID int64, run *mitmRun) (*x509.CertPool, error) {
+	certPath := run.tr.CACertPath()
+	base := filepath.Clean(s.m.MitmProjectDir(projectID))
+	rel, err := filepath.Rel(base, filepath.Clean(certPath))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("CA 证书路径越出项目数据目录")
+	}
+	pemBytes, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, fmt.Errorf("读取 CA 证书失败: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("CA 证书 PEM 无效")
+	}
+	return pool, nil
 }
 
 // webfuzzFlowScheme 取来源流量的 scheme（https 与否决定重放走不走 CONNECT）。

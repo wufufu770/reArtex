@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { CheckIcon, CopyIcon, FileTextIcon } from "lucide-react";
+import { CheckIcon, CircleAlertIcon, CopyIcon, FileTextIcon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Markdown } from "@/components/markdown";
@@ -14,26 +14,39 @@ import { copyText } from "@/lib/utils";
 export function ReportTab({ taskId }: { taskId: string }) {
   const [report, setReport] = React.useState<string>("");
   const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string>("");
   const [copied, setCopied] = React.useState(false);
+  const seqRef = React.useRef(0);
 
-  React.useEffect(() => {
-    let active = true;
+  const load = React.useCallback((id: string) => {
+    const seq = ++seqRef.current;
     setLoading(true);
+    setError("");
     api
-      .report(taskId)
+      .report(id)
       .then((text) => {
-        if (active) setReport(text);
+        if (seq === seqRef.current) {
+          setReport(text);
+          setError("");
+        }
       })
-      .catch(() => {
-        if (active) setReport("");
+      .catch((e: unknown) => {
+        if (seq === seqRef.current) {
+          setReport("");
+          setError(e instanceof Error ? e.message : "读取报告失败");
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (seq === seqRef.current) setLoading(false);
       });
+  }, []);
+
+  React.useEffect(() => {
+    load(taskId);
     return () => {
-      active = false;
+      seqRef.current += 1;
     };
-  }, [taskId]);
+  }, [taskId, load]);
 
   async function copy() {
     if (!report) return;
@@ -53,6 +66,20 @@ export function ReportTab({ taskId }: { taskId: string }) {
       <div className="flex flex-col items-center justify-center gap-2 rounded-md border border-dashed py-16 text-muted-foreground text-sm">
         <FileTextIcon className="size-8 opacity-40" />
         加载中…
+      </div>
+    );
+  } else if (error) {
+    content = (
+      <div
+        role="alert"
+        className="flex flex-col items-center justify-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 py-16 text-sm"
+      >
+        <CircleAlertIcon className="size-8 text-destructive/70" />
+        <p className="font-medium text-destructive">报告加载失败</p>
+        <p className="max-w-md text-center text-muted-foreground text-xs">{error}</p>
+        <Button size="sm" variant="outline" onClick={() => load(taskId)}>
+          <RefreshCwIcon /> 重试
+        </Button>
       </div>
     );
   } else if (report) {

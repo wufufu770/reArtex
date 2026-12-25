@@ -11,7 +11,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
 export default function LoginPage() {
@@ -72,8 +72,18 @@ export default function LoginPage() {
       const { token } = await api.login("ARTEX", password);
       auth.setToken(token);
       window.location.replace("/chat");
-    } catch {
-      setError("用户名或密码错误");
+    } catch (e) {
+      // 后端按 HTTP 状态区分原因：401=凭据错，403=密码未初始化，503=数据源不可用，400=请求格式错。
+      // 全部吞成「用户名或密码错误」会误导排障。
+      if (e instanceof ApiError) {
+        if (e.status === 401) setError("用户名或密码错误");
+        else if (e.status === 403) setError(e.message || "密码未初始化，请先完成初始化设置密码");
+        else if (e.status === 503) setError("服务不可用（后端数据源异常），请稍后重试");
+        else if (e.status === 400) setError("请求格式错误，请刷新后重试");
+        else setError(`登录失败（HTTP ${e.status}）：${e.message}`);
+      } else {
+        setError("无法连接到后端服务，请检查服务是否运行");
+      }
     } finally {
       setLoading(false);
     }
