@@ -26,6 +26,32 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
+//go:embed schema_report_settings.sql
+var reportSettingsSchemaSQL string
+
+// reportSettingsDDLApplied 按连接池记出具方设置 DDL 已应用（不叫 *Ready 以免
+// 触碰 db/role.go 的 markRuntimeSchemasReady 登记不变量；该不变量由
+// db/schema_ready_test.go 机器核对，role.go 不在本单元允许清单内）。
+var reportSettingsDDLApplied sync.Map
+
+// EnsureReportSettingsSchema 应用 RC-2 出具方设置单例表与 RC-3 报告产物元数据列
+// （幂等）。启动期必须在 EnsureReportsSchema 之后调用（本文件含 ALTER TABLE reports）；
+// 运行期池由 markRuntimeSchemasReady 打上 reportSettingsDDLApplied 标记 ⇒ 空跑，
+// 受限角色不会在运行期尝试 DDL（42501）。
+func (d *DB) EnsureReportSettingsSchema() error {
+	if d == nil || d.DB == nil {
+		return errors.New("数据库未装配")
+	}
+	if _, ok := reportSettingsDDLApplied.Load(d.DB); ok {
+		return nil
+	}
+	if _, err := d.Exec(reportSettingsSchemaSQL); err != nil {
+		return fmt.Errorf("应用出具方设置 schema 失败: %w", err)
+	}
+	reportSettingsDDLApplied.Store(d.DB, struct{}{})
+	return nil
+}
+
 const schemaMigrationLockKey int64 = 7337741001
 
 // schemaMigrationLockTimeout 是等待 schema 迁移锁的上限。
@@ -759,6 +785,11 @@ func Open(dsn string) (*DB, error) {
 		// 连接建好（与上方各 Ensure*Schema 同理，受限运行角色建不了表）。
 		if err := schemaDB.EnsureReportsSchema(); err != nil {
 			return fmt.Errorf("apply reports schema: %w", err)
+		}
+		// RC-2/RC-3：出具方设置单例表 + 报告产物元数据列（db/schema_report_settings.sql）。
+		// 含 ALTER TABLE reports，必须排在 EnsureReportsSchema 之后。
+		if err := schemaDB.EnsureReportSettingsSchema(); err != nil {
+			return fmt.Errorf("apply report settings schema: %w", err)
 		}
 		// 后台命令（bg_task，db/bg_task.go）：memo 名单里有但启动序列漏接的第三例
 		//（reports 之后）——主控 bg 命令登记/查询在受限角色下 42P01。同款修法。

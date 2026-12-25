@@ -1,3 +1,13 @@
+## 0.18.230 — feat(report)：出具方设置 + 命名预设模板（RC-2）
+
+**现状**：报告中心只有模板 Markdown body，无组织级出具方/Logo/人员/CVSS 配置与可复用预设。
+
+**落地**（业务 6 文件 + 测试 1 个）：`db/schema_report_settings.sql` 单例表 + 模板元数据可空列；`EnsureReportSettingsSchema` 排在 `EnsureReportsSchema` 之后（含 `ALTER TABLE reports`）并在 `db/role.go` 登记运行期就绪；`registerReportSettingsRoutes` 已接 `server/server.go`。Logo 上传走扩展名白名单/8MB/内容哈希命名/`wsResolve` + `EvalSymlinks` + `O_NOFOLLOW` + 控制面秘密字符串拒绝，首次上传受控目录不存在时回溯最近存在祖先做 realpath 校验（修复 400 误拒）；模板 CRUD 支持新元数据与默认 locale，保持旧 body 渲染不回归。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet`；隔离库 `TestReportSettingsSingletonAndLogoEscape`、`TestSchemaReadyMemoRegistered`、`TestEnsureFunctionsStartupWired` 全绿；前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.229 — feat(traffic)：步骤↔绑定显式映射与确定性图注（REPRO-BIND-1/TF-3 + REPRO-CAPTION-1）
 
 **现状**：绑定仅有隐式 `position`，人工填写证据图注；AntiFox 式按时间窗猜包与 reArtex 反猜测纪律冲突。

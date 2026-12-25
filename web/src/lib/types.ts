@@ -2753,6 +2753,12 @@ export interface ReportMeta {
   updated_at: string;
   /** 0.15.182 F-07：归档时间（缺省 = 未归档，默认列表只列未归档） */
   archived_at?: string | null;
+  /** RC-3：落盘产物格式（旧行默认 md） */
+  format?: "md" | "docx" | string;
+  /** RC-3：确定性骨架语言（旧行默认 zh-CN） */
+  locale?: string;
+  artifact_size?: number;
+  artifact_sha256?: string;
 }
 
 // ReportFull 是整篇（编辑器/查看用）。
@@ -2767,10 +2773,15 @@ export interface ReportFull {
   created_at: string;
   updated_at: string;
   archived_at?: string | null;
+  format?: "md" | "docx" | string;
+  locale?: string;
+  artifact_size?: number;
+  artifact_sha256?: string;
 }
 
 // ReportTemplate 是报告模板（0.15.182 F-07）：Markdown + {{变量}} 占位，
 // 生成初稿指定 template_id 时按模板渲染（失败回退默认拼装）。
+// RC-2：可空出具方元数据（非空时覆盖单例出具方设置）。
 export interface ReportTemplate {
   id: number;
   name: string;
@@ -2779,6 +2790,28 @@ export interface ReportTemplate {
   created_by: string;
   created_at: string;
   updated_at: string;
+  company_name?: string | null;
+  company_name_en?: string | null;
+  logo_path?: string | null;
+  personnel_json?: string | null;
+  cvss_version?: string | null;
+  locale?: string | null;
+}
+
+/** RC-2 出具方设置（单例 report_settings） */
+export interface ReportSettings {
+  company_name: string;
+  company_name_en: string;
+  logo_path: string;
+  personnel: ReportPersonnel[];
+  cvss_version: string;
+  updated_at: string;
+}
+
+export interface ReportPersonnel {
+  name: string;
+  role?: string;
+  contact?: string;
 }
 
 // ReportCandidate 是「从工作空间导入」的候选文件/目录一行。

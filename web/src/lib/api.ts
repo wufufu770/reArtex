@@ -111,6 +111,7 @@ import type {
   ReportCandidate,
   ReportFull,
   ReportMeta,
+  ReportSettings,
   ReportTemplate,
   RerateCandidate,
   RoleModelView,
@@ -720,6 +721,9 @@ export const api = {
       findings: number;
       diffs: number;
       template_rendered?: boolean;
+      format?: string;
+      locale?: string;
+      artifact_sha256?: string;
     }>("/reports/generate", {
       task_id: taskId,
       title: o.title ?? "",
@@ -932,16 +936,76 @@ export const api = {
     a.remove();
     URL.revokeObjectURL(objUrl);
   },
-  // 报告模板（F-07）：Markdown 模板 + {{变量}} 占位。
+  // RC-2：出具方设置（单例）+ Logo 上传/展示/清除。
+  reportSettings: () => get<ReportSettings>("/report-settings"),
+  saveReportSettings: (patch: {
+    company_name?: string;
+    company_name_en?: string;
+    personnel?: unknown[];
+    cvss_version?: string;
+  }) => put<{ ok: boolean; settings: ReportSettings }>("/report-settings", patch),
+  uploadReportLogo: async (file: File) => {
+    const token = getToken();
+    const form = new FormData();
+    form.append("file", file);
+    const r = await fetch("/api/report-settings/logo", {
+      method: "POST",
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: form,
+    });
+    if (!r.ok) {
+      let msg = `Logo 上传失败: ${r.status}`;
+      try {
+        msg = (await r.json())?.error ?? msg;
+      } catch {
+        // 非 JSON 错误体直接用状态码
+      }
+      throw new Error(msg);
+    }
+    return r.json() as Promise<{ ok: boolean; logo_path: string; url: string }>;
+  },
+  clearReportLogo: () => del<{ ok: boolean }>("/report-settings/logo"),
+  reportLogoUrl: () => "/api/report-settings/logo",
+
+  // 报告模板（F-07）：Markdown 模板 + {{变量}} 占位；RC-2 可空出具方元数据。
   reportTemplates: () =>
     get<{ templates: ReportTemplate[]; count: number }>("/report-templates").then((r) => r.templates ?? []),
-  saveReportTemplate: (name: string, description: string, body: string) =>
-    post<{ id: number }>("/report-templates", { name, description, body }),
+  saveReportTemplate: (
+    name: string,
+    description: string,
+    body: string,
+    meta?: {
+      company_name?: string;
+      company_name_en?: string;
+      logo_path?: string;
+      personnel_json?: string;
+      cvss_version?: string;
+      locale?: string;
+    },
+  ) => post<{ id: number }>("/report-templates", { name, description, body, ...(meta ?? {}) }),
+  updateReportTemplate: (
+    id: number,
+    patch: Partial<
+      Pick<
+        ReportTemplate,
+        | "name"
+        | "description"
+        | "body"
+        | "company_name"
+        | "company_name_en"
+        | "logo_path"
+        | "personnel_json"
+        | "cvss_version"
+        | "locale"
+      >
+    >,
+  ) => put<{ ok: boolean }>(`/report-templates/${id}`, patch),
   deleteReportTemplate: (id: number) => del<{ ok: boolean }>(`/report-templates/${id}`),
   reportsDiscover: () =>
     get<{ items: ReportCandidate[]; count: number }>("/reports/discover").then((r) => r.items ?? []),
   importReport: (path: string) => post<{ id: number; title: string }>("/reports/import", { path }),
-  reportDownload: async (id: number, title: string) => {
+  // RC-3：按报告记录的格式返回 .md / .docx（服务端校验产物 SHA-256 与 MIME）。
+  reportDownload: async (id: number, title: string, format?: string) => {
     const token = getToken();
     const r = await fetch(`/api/reports/${id}/download`, {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -951,7 +1015,7 @@ export const api = {
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = objUrl;
-    a.download = `${title || "report"}.md`;
+    a.download = `${title || "report"}.${format === "docx" ? "docx" : "md"}`;
     document.body.appendChild(a);
     a.click();
     a.remove();

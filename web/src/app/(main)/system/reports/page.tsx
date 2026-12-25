@@ -7,10 +7,14 @@ import {
   ArchiveRestoreIcon,
   DownloadIcon,
   FileTextIcon,
+  ImageIcon,
   PencilIcon,
   PlusIcon,
+  SaveIcon,
+  SettingsIcon,
   SparklesIcon,
   Trash2Icon,
+  UploadIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -33,7 +37,15 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { Finding, ReportCandidate, ReportFull, ReportMeta, ReportTemplate, Task } from "@/lib/types";
+import type {
+  Finding,
+  ReportCandidate,
+  ReportFull,
+  ReportMeta,
+  ReportSettings,
+  ReportTemplate,
+  Task,
+} from "@/lib/types";
 
 // fmtBytes 报告体积的人话（列表列）。
 function fmtBytes(n: number): string {
@@ -94,6 +106,26 @@ export default function ReportsPage() {
   const [genStatus, setGenStatus] = React.useState("");
   const [genResult, setGenResult] = React.useState<ReportFull | null>(null);
   const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // RC-2 出具方设置（单例）与命名预设模板 CRUD。
+  const [settings, setSettings] = React.useState<ReportSettings | null>(null);
+  const [setCompany, setSetCompany] = React.useState("");
+  const [setCompanyEN, setSetCompanyEN] = React.useState("");
+  const [setPersonnel, setSetPersonnel] = React.useState("[]");
+  const [setCVSS, setSetCVSS] = React.useState("3.1");
+  const [logoVersion, setLogoVersion] = React.useState(0);
+  const [savingSettings, setSavingSettings] = React.useState(false);
+  const [uploadingLogo, setUploadingLogo] = React.useState(false);
+  const [tplOpen, setTplOpen] = React.useState(false);
+  const [tplEditing, setTplEditing] = React.useState<ReportTemplate | null>(null);
+  const [tplName, setTplName] = React.useState("");
+  const [tplDesc, setTplDesc] = React.useState("");
+  const [tplBody, setTplBody] = React.useState("");
+  const [tplCompany, setTplCompany] = React.useState("");
+  const [tplCompanyEN, setTplCompanyEN] = React.useState("");
+  const [tplCVSS, setTplCVSS] = React.useState("");
+  const [tplLocale, setTplLocale] = React.useState("");
+  const [tplSaving, setTplSaving] = React.useState(false);
 
   const stopPoll = React.useCallback(() => {
     if (pollRef.current) {
@@ -252,13 +284,145 @@ export default function ReportsPage() {
     load();
   }, [load]);
 
-  // 模板列表（生成初稿的下拉）——一次性拉，失败静默（模板是可选件）。
-  React.useEffect(() => {
+  // 模板列表（生成初稿的下拉 + 模板管理卡）。
+  const loadTemplates = React.useCallback(() => {
     api
       .reportTemplates()
       .then(setTemplates)
       .catch(() => undefined);
   }, []);
+  React.useEffect(() => {
+    loadTemplates();
+  }, [loadTemplates]);
+
+  // RC-2 出具方设置读取。
+  const loadSettings = React.useCallback(() => {
+    api
+      .reportSettings()
+      .then((s) => {
+        setSettings(s);
+        setSetCompany(s.company_name ?? "");
+        setSetCompanyEN(s.company_name_en ?? "");
+        setSetPersonnel(JSON.stringify(s.personnel ?? [], null, 2));
+        setSetCVSS(s.cvss_version || "3.1");
+      })
+      .catch((e) => toast.error(`读取出具方设置失败：${(e as Error).message}`));
+  }, []);
+  React.useEffect(() => {
+    loadSettings();
+  }, [loadSettings]);
+
+  function saveSettings() {
+    let personnel: unknown[];
+    try {
+      const parsed = JSON.parse(setPersonnel || "[]");
+      if (!Array.isArray(parsed)) throw new Error("必须是数组");
+      personnel = parsed;
+    } catch {
+      toast.error("出具人员必须是合法 JSON 数组");
+      return;
+    }
+    setSavingSettings(true);
+    api
+      .saveReportSettings({
+        company_name: setCompany.trim(),
+        company_name_en: setCompanyEN.trim(),
+        personnel,
+        cvss_version: setCVSS.trim() || "3.1",
+      })
+      .then(() => {
+        toast.success("出具方设置已保存");
+        loadSettings();
+      })
+      .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
+      .finally(() => setSavingSettings(false));
+  }
+
+  function uploadLogo(file: File | undefined) {
+    if (!file) return;
+    if (!/\.(png|jpe?g|svg|webp)$/i.test(file.name)) {
+      toast.error("Logo 仅支持 png / jpg / svg / webp");
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      toast.error("Logo 不得超过 8MB");
+      return;
+    }
+    setUploadingLogo(true);
+    api
+      .uploadReportLogo(file)
+      .then(() => {
+        setLogoVersion((v) => v + 1);
+        loadSettings();
+        toast.success("Logo 已上传");
+      })
+      .catch((e) => toast.error(`Logo 上传失败：${(e as Error).message}`))
+      .finally(() => setUploadingLogo(false));
+  }
+
+  function clearLogo() {
+    api
+      .clearReportLogo()
+      .then(() => {
+        setLogoVersion((v) => v + 1);
+        loadSettings();
+        toast.success("Logo 已清除");
+      })
+      .catch((e) => toast.error(`清除失败：${(e as Error).message}`));
+  }
+
+  function openTplDialog(t?: ReportTemplate) {
+    setTplEditing(t ?? null);
+    setTplName(t?.name ?? "");
+    setTplDesc(t?.description ?? "");
+    setTplBody(t?.body ?? "# {{title}}\n\n{{goal}}\n\n{{findings}}\n");
+    setTplCompany(t?.company_name ?? "");
+    setTplCompanyEN(t?.company_name_en ?? "");
+    setTplCVSS(t?.cvss_version ?? "");
+    setTplLocale(t?.locale ?? "");
+    setTplOpen(true);
+  }
+
+  function saveTemplate() {
+    if (!tplName.trim() || !tplBody.trim() || tplSaving) return;
+    const meta = {
+      company_name: tplCompany.trim() || undefined,
+      company_name_en: tplCompanyEN.trim() || undefined,
+      cvss_version: tplCVSS.trim() || undefined,
+      locale: tplLocale || undefined,
+    };
+    setTplSaving(true);
+    const req = tplEditing
+      ? api.updateReportTemplate(tplEditing.id, { name: tplName.trim(), description: tplDesc, body: tplBody, ...meta })
+      : api.saveReportTemplate(tplName.trim(), tplDesc, tplBody, meta);
+    req
+      .then(() => {
+        toast.success(tplEditing ? "模板已更新" : "模板已保存");
+        setTplOpen(false);
+        loadTemplates();
+      })
+      .catch((e) => toast.error(`模板保存失败：${(e as Error).message}`))
+      .finally(() => setTplSaving(false));
+  }
+
+  function deleteTemplate(t: ReportTemplate) {
+    if (!window.confirm(`删除命名模板「${t.name}」？已生成的报告不受影响。`)) return;
+    api
+      .deleteReportTemplate(t.id)
+      .then(() => {
+        toast.success("模板已删除");
+        if (genTemplateID === String(t.id)) setGenTemplateID("");
+        loadTemplates();
+      })
+      .catch((e) => toast.error(`删除失败：${(e as Error).message}`));
+  }
+
+  // 选模板自动预填 locale（模板 > 单例设置；显式语言选择仍可覆盖）。
+  function onGenTemplateChange(id: string) {
+    setGenTemplateID(id);
+    const t = templates.find((x) => String(x.id) === id);
+    if (t?.locale) setGenLocale(t.locale);
+  }
 
   function openEditor(full: ReportFull) {
     setEditing(full);
@@ -302,7 +466,7 @@ export default function ReportsPage() {
   }
 
   function download(r: ReportMeta) {
-    api.reportDownload(r.id, r.title).catch((e) => toast.error((e as Error).message));
+    api.reportDownload(r.id, r.title, r.format).catch((e) => toast.error((e as Error).message));
   }
 
   function remove(r: ReportMeta) {
@@ -441,6 +605,8 @@ export default function ReportsPage() {
                 />
               </TableHead>
               <TableHead>名称</TableHead>
+              <TableHead className="w-20">格式</TableHead>
+              <TableHead className="w-20">语言</TableHead>
               <TableHead className="w-24">大小</TableHead>
               <TableHead className="w-36">标签</TableHead>
               <TableHead className="hidden w-56 md:table-cell">来源</TableHead>
@@ -468,7 +634,15 @@ export default function ReportsPage() {
                     {r.title}
                   </span>
                 </TableCell>
-                <TableCell className="text-muted-foreground tabular-nums">{fmtBytes(r.size)}</TableCell>
+                <TableCell>
+                  <Badge variant="outline" className="font-mono text-[10px] uppercase">
+                    {r.format || "md"}
+                  </Badge>
+                </TableCell>
+                <TableCell className="text-muted-foreground font-mono text-xs">{r.locale || "zh-CN"}</TableCell>
+                <TableCell className="text-muted-foreground tabular-nums">
+                  {fmtBytes(r.artifact_size || r.size)}
+                </TableCell>
                 <TableCell>
                   <span className="flex flex-wrap items-center gap-1">
                     {(r.tags ?? "")
@@ -506,7 +680,13 @@ export default function ReportsPage() {
                     <Button size="icon" variant="ghost" className="size-7" title="编辑" onClick={() => openRow(r)}>
                       <PencilIcon className="size-3.5" />
                     </Button>
-                    <Button size="icon" variant="ghost" className="size-7" title="下载 .md" onClick={() => download(r)}>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="size-7"
+                      title={r.format === "docx" ? "下载 .docx" : "下载 .md"}
+                      onClick={() => download(r)}
+                    >
                       <DownloadIcon className="size-3.5" />
                     </Button>
                     {r.archived_at ? (
@@ -550,7 +730,7 @@ export default function ReportsPage() {
         <div>
           <h1 className="font-semibold text-xl tracking-tight">报告中心</h1>
           <p className="text-muted-foreground text-sm">
-            最终报告统一管理 · 点击直接展示、实时编辑 · 下载导出为 .md（与工作空间下载同体验）
+            最终报告统一管理 · 确定性生成 .md / .docx · 出具方设置与命名模板均在下方卡片维护
           </p>
         </div>
         <Input
@@ -635,6 +815,166 @@ export default function ReportsPage() {
         <CardContent>{renderListBody()}</CardContent>
       </Card>
 
+      {/* RC-2：出具方设置（单例 CHECK(id=1)）+ Logo 上传/展示/清除 */}
+      <Card>
+        <CardHeader className="gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <SettingsIcon className="size-4" /> 出具方设置
+            </CardTitle>
+            <Button className="h-8 text-xs" disabled={savingSettings} onClick={saveSettings}>
+              <SaveIcon className="size-3.5" /> {savingSettings ? "保存中…" : "保存设置"}
+            </Button>
+          </div>
+          <CardDescription>
+            全局单例；命名模板留空的字段回退这里 · Logo 仅允许 png/jpg/svg/webp，≤8MB，服务端做 realpath 逃逸校验
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-4 md:grid-cols-3">
+          <div className="space-y-2">
+            <Label htmlFor="set-company">出具方（中文）</Label>
+            <Input id="set-company" value={setCompany} onChange={(e) => setSetCompany(e.target.value)} />
+            <Label htmlFor="set-company-en">出具方（English）</Label>
+            <Input
+              id="set-company-en"
+              value={setCompanyEN}
+              onChange={(e) => setSetCompanyEN(e.target.value)}
+              placeholder="Used for en-US cover metadata"
+            />
+            <Label htmlFor="set-cvss">CVSS 版本</Label>
+            <NativeSelect
+              id="set-cvss"
+              className="w-full text-xs"
+              value={setCVSS}
+              onChange={(e) => setSetCVSS(e.target.value)}
+            >
+              <option value="3.1">3.1</option>
+              <option value="4.0">4.0</option>
+              <option value="3.0">3.0</option>
+              <option value="2.0">2.0</option>
+            </NativeSelect>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="set-personnel">出具人员（JSON 数组）</Label>
+            <Textarea
+              id="set-personnel"
+              className="min-h-36 font-mono text-xs"
+              value={setPersonnel}
+              onChange={(e) => setSetPersonnel(e.target.value)}
+              placeholder='[{"name":"张三","role":"渗透测试工程师","contact":"zhangsan@example.com"}]'
+            />
+          </div>
+          <div className="space-y-2">
+            <Label className="flex items-center gap-1.5">
+              <ImageIcon className="size-3.5" /> 报告 Logo
+            </Label>
+            <div className="flex min-h-24 items-center justify-center rounded-md border bg-muted/20 p-3">
+              {settings?.logo_path ? (
+                // 受控相对路径 /api/report-settings/logo，带 Cache-Buster 刷新上传结果。
+                // biome-ignore lint/performance/noImgElement: 动态上传图片由后端鉴权路径提供
+                <img
+                  src={`${api.reportLogoUrl()}?v=${logoVersion}`}
+                  alt="报告出具方 Logo"
+                  className="max-h-20 max-w-full object-contain"
+                />
+              ) : (
+                <span className="text-xs text-muted-foreground">未上传 Logo</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs hover:bg-muted/50">
+                <UploadIcon className="size-3.5" /> {uploadingLogo ? "上传中…" : "上传 Logo"}
+                <input
+                  type="file"
+                  accept=".png,.jpg,.jpeg,.svg,.webp"
+                  className="hidden"
+                  disabled={uploadingLogo}
+                  onChange={(e) => {
+                    uploadLogo(e.target.files?.[0]);
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+              {settings?.logo_path && (
+                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={clearLogo}>
+                  清除
+                </Button>
+              )}
+            </div>
+            <p className="text-[11px] text-muted-foreground">目前记录：{settings?.logo_path || "（无）"}</p>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* RC-2：命名预设模板（出具方元数据 + 默认语言），生成时优先级「模板 > 单例设置」 */}
+      <Card>
+        <CardHeader className="gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-base">命名预设模板（{templates.length}）</CardTitle>
+            <Button variant="outline" className="h-8 text-xs" onClick={() => openTplDialog()}>
+              <PlusIcon className="size-3.5" /> 新建模板
+            </Button>
+          </div>
+          <CardDescription>
+            Markdown 模板含 {"{{title}} {{goal}} {{generated_at}} {{findings}}"} 等占位；
+            选用模板时自动预填默认语言，元数据优先于单例出具方设置
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {templates.length === 0 ? (
+            <p className="py-4 text-center text-sm text-muted-foreground">暂无命名模板；可新建带出具方预设的模板。</p>
+          ) : (
+            <div className="max-h-72 overflow-y-auto rounded-md border">
+              <Table>
+                <TableHeader className="sticky top-0 z-10 bg-card">
+                  <TableRow>
+                    <TableHead>名称</TableHead>
+                    <TableHead className="w-24">语言</TableHead>
+                    <TableHead>出具方覆盖</TableHead>
+                    <TableHead className="w-20">CVSS</TableHead>
+                    <TableHead>说明</TableHead>
+                    <TableHead className="w-24 text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {templates.map((t) => (
+                    <TableRow key={t.id}>
+                      <TableCell className="font-medium">{t.name}</TableCell>
+                      <TableCell className="font-mono text-xs">{t.locale || "（跟随单例）"}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {t.company_name || t.company_name_en || "（跟随单例）"}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{t.cvss_version || "—"}</TableCell>
+                      <TableCell className="max-w-64 truncate text-xs text-muted-foreground">{t.description}</TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className="size-7"
+                          title="编辑模板"
+                          onClick={() => openTplDialog(t)}
+                        >
+                          <PencilIcon className="size-3.5" />
+                        </Button>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className="size-7"
+                          title="删除模板"
+                          onClick={() => deleteTemplate(t)}
+                        >
+                          <Trash2Icon className="size-3.5 text-destructive" />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* 编辑/查看：标题 + 正文实时编辑，保存落库 */}
       <Sheet open={!!editing} onOpenChange={(o) => !o && setEditing(null)}>
         <SheetContent side="right" className="flex w-full flex-col gap-0 data-[side=right]:sm:max-w-3xl">
@@ -671,8 +1011,11 @@ export default function ReportsPage() {
               <span className="text-muted-foreground text-xs tabular-nums">{draftContent.length} 字符</span>
               <div className="flex gap-2">
                 {editing && (
-                  <Button variant="outline" onClick={() => api.reportDownload(editing.id, draftTitle || editing.title)}>
-                    <DownloadIcon /> 下载 .md
+                  <Button
+                    variant="outline"
+                    onClick={() => api.reportDownload(editing.id, draftTitle || editing.title, editing.format)}
+                  >
+                    <DownloadIcon /> 下载 {editing.format === "docx" ? ".docx" : ".md"}
                   </Button>
                 )}
                 <Button onClick={saveEdit} disabled={saving || !draftTitle.trim()}>
@@ -739,12 +1082,13 @@ export default function ReportsPage() {
                   id="gen-template"
                   className="w-full text-xs"
                   value={genTemplateID}
-                  onChange={(e) => setGenTemplateID(e.target.value)}
+                  onChange={(e) => onGenTemplateChange(e.target.value)}
                 >
                   <option value="">默认确定性拼装</option>
                   {templates.map((t) => (
                     <option key={t.id} value={String(t.id)}>
                       模板：{t.name}
+                      {t.locale ? `（${t.locale}）` : ""}
                     </option>
                   ))}
                 </NativeSelect>
@@ -793,6 +1137,14 @@ export default function ReportsPage() {
                 />
               </div>
             </div>
+
+            {genFormat === "docx" && (
+              <p className="rounded-md border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+                Word 输出只本地化确定性章节、表头、严重度/CVSS 标签与页眉页脚（zh-CN / zh-TW / en-US，含 PAGE + NUMPAGES
+                域）； 中文 <code className="font-mono">findings.report</code>{" "}
+                与漏洞摘要正文保留源语言，不做机器翻译，结论以人工复核为准。
+              </p>
+            )}
 
             {selTask && (
               <div className="min-w-0 space-y-1.5">
@@ -920,6 +1272,88 @@ export default function ReportsPage() {
               disabled={!selTask || generating || (allFindingIDs.length > 0 && selFindings.size === 0)}
             >
               <SparklesIcon /> {generating ? "生成中…" : "生成"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* RC-2：命名模板 CRUD Dialog（出具方元数据与默认语言） */}
+      <Dialog open={tplOpen} onOpenChange={setTplOpen}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{tplEditing ? "编辑命名模板" : "新建命名模板"}</DialogTitle>
+            <DialogDescription>
+              模板正文为 Markdown，支持{" "}
+              {
+                "{{title}} {{goal}} {{generated_at}} {{task_status}} {{severity_counts}} {{findings}} {{findings_count}} {{diffs_count}} {{gaps_count}}"
+              }{" "}
+              占位；留空的元数据回退出具方单例设置。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-3 py-1">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="tpl-name">模板名（唯一）</Label>
+                <Input id="tpl-name" value={tplName} onChange={(e) => setTplName(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="tpl-locale">默认语言</Label>
+                <NativeSelect
+                  id="tpl-locale"
+                  className="w-full text-xs"
+                  value={tplLocale}
+                  onChange={(e) => setTplLocale(e.target.value)}
+                >
+                  <option value="">跟随单例 / 用户选择</option>
+                  <option value="zh-CN">简体中文 (zh-CN)</option>
+                  <option value="zh-TW">繁體中文 (zh-TW)</option>
+                  <option value="en-US">English (en-US)</option>
+                </NativeSelect>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="tpl-company">出具方（中文，可选覆盖）</Label>
+                <Input id="tpl-company" value={tplCompany} onChange={(e) => setTplCompany(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="tpl-company-en">出具方（English，可选覆盖）</Label>
+                <Input id="tpl-company-en" value={tplCompanyEN} onChange={(e) => setTplCompanyEN(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="tpl-cvss">CVSS 版本（可选覆盖）</Label>
+                <NativeSelect
+                  id="tpl-cvss"
+                  className="w-full text-xs"
+                  value={tplCVSS}
+                  onChange={(e) => setTplCVSS(e.target.value)}
+                >
+                  <option value="">跟随单例</option>
+                  <option value="3.1">3.1</option>
+                  <option value="4.0">4.0</option>
+                  <option value="3.0">3.0</option>
+                  <option value="2.0">2.0</option>
+                </NativeSelect>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="tpl-desc">说明</Label>
+                <Input id="tpl-desc" value={tplDesc} onChange={(e) => setTplDesc(e.target.value)} />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="tpl-body">模板正文（Markdown）</Label>
+              <Textarea
+                id="tpl-body"
+                className="min-h-52 font-mono text-xs"
+                value={tplBody}
+                onChange={(e) => setTplBody(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setTplOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={saveTemplate} disabled={!tplName.trim() || !tplBody.trim() || tplSaving}>
+              {tplSaving ? "保存中…" : "保存模板"}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -297,6 +297,8 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	loopTrackSchemaReady.Store(pool, struct{}{})
 	// 报告中心（db/reports.go）：同上，启动期由迁移连接应用，运行期免建表。
 	reportsSchemaReady.Store(pool, struct{}{})
+	// RC-2/RC-3：report_settings + reports 产物元数据列已在启动期应用。
+	reportSettingsDDLApplied.Store(pool, struct{}{})
 	// Task Intelligence 统一领域对象（db/task_intelligence.go）：同上——TI 层
 	// 的 DDL 启动期已由迁移连接应用，运行期免建表。
 	tiSchemaReady.Store(pool, struct{}{})
@@ -330,6 +332,8 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	taskGradeSchemaReady.Store(pool, struct{}{})
 	// C-04A：findings 的影响层级与证据等级（db/findings.go）——启动期已应用，运行期免 DDL。
 	findingLevelsSchemaReady.Store(pool, struct{}{})
+	// REPRO-SCHEMA-1：findings.reproduction（db/finding_reproduction.go）——启动期已应用。
+	reproductionSchemaReady.Store(pool, struct{}{})
 	// ── 0.17.83 一次性补齐剩余各层（名单与 memo 变量一一对应）────────────
 	// 0.17.82 部署实测：rsiMerges / nuclei / findingValidationQueue 三个漏登记
 	// 的 memo 让后台循环（RSI 触发器 / nuclei 订阅源扫描 / 验证队列）每轮都拿

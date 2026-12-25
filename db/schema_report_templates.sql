@@ -14,3 +14,12 @@ CREATE TABLE IF NOT EXISTS report_templates (
 	updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
 	UNIQUE (name)
 );
+
+-- RC-2：命名模板的出具方元数据（可空；非空时覆盖单例出具方设置）。
+-- 可空列保证旧模板 body 渲染不回归——旧行未填元数据时全部回退 report_settings 单例。
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS company_name    TEXT;
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS company_name_en TEXT;
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS logo_path       TEXT;
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS personnel_json  TEXT;
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS cvss_version    TEXT;
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS locale          TEXT;
