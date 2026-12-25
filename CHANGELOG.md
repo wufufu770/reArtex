@@ -1,3 +1,13 @@
+## 0.18.253 — perf(mcp)：MCP 会话关闭有界超时与连接回收（MCP-CLOSE-BOUND-1）
+
+**现状**：`mcphttp/client.go` 的 `Close()` 用无 ctx `http.NewRequest`，仅靠 120s client 超时，黑洞 MCP 服务会将装配释放拖至 120s。
+
+**落地**：新增 `closeTimeout=3s`，`Close()` 改 `context.WithTimeout` + `http.NewRequestWithContext`，成功后立即 `cancel()` 并关响应体，错误只记日志不阻断，统一 `closeIdleConns()` 回收空闲连接/goroutine（legacySSE 与空会话分支同样清理）；新增 `mcphttp/close_bound_test.go` 覆盖黑洞服务、挂住响应体、正常 DELETE 与空会话。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./mcphttp`；隔离库 `./mcphttp` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.252 — perf(bridge)：Python 桥接去重缓存有界与原子落盘（BRIDGE-CACHE-BOUND-1）
 
 **现状**：`feishu-bridge/bridge/approval_coordinator.py` 的 `_recipients`/`_resolved` 与 `email-intake/intake.py` 的 `seen` 无 TTL/容量上界，且 `seen` 每次轮询 `json.dumps(sorted(...))` 非原子写，崩溃可致重复建任务。

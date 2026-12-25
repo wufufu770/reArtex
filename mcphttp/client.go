@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -55,6 +56,11 @@ var egressPolicy = netguard.Policy{
 // 后生效，卡死不返回就永远轮不到冷却，worker 领取队列会被堵死——外部审查实锤）。
 // 包级变量而非 const：测试把预算调短以验证看门狗（真实语义不变）。
 var handshakeTimeout = 30 * time.Second
+
+// closeTimeout 是 Close() 发送 DELETE 终止会话的预算。关闭只是 best-effort 清理，
+// 不能让黑洞 MCP 服务把装配释放 / run 收尾拖到 120s Client.Timeout。
+// 包级变量而非 const：测试把预算调短验证有界性（生产语义不变）。
+var closeTimeout = 3 * time.Second
 
 // newHTTPClient 造一个受 netguard 保护的 HTTP 客户端。
 //
@@ -577,16 +583,24 @@ func (c *Client) Close() error {
 		case <-c.streamDone:
 		case <-time.After(time.Second):
 		}
+		c.closeIdleConns()
 		return nil
 	}
 	c.mu.Lock()
 	sid := c.sessionID
 	c.mu.Unlock()
 	if sid == "" {
+		c.closeIdleConns()
 		return nil
 	}
-	req, err := http.NewRequest(http.MethodDelete, c.url, nil)
+	// MCP-CLOSE-BOUND-1：显式有界 ctx，不再依赖 120s Client.Timeout；
+	// 到期取消会中止请求与底层连接 goroutine，错误只记日志不阻断关闭。
+	closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(closeCtx, http.MethodDelete, c.url, nil)
 	if err != nil {
+		log.Printf("[mcphttp] 构造关闭会话请求失败（忽略）: server=%s err=%v", c.server, err)
+		c.closeIdleConns()
 		return nil
 	}
 	req.Header.Set("Mcp-Session-Id", sid)
@@ -594,9 +608,20 @@ func (c *Client) Close() error {
 		req.Header.Set(k, v)
 	}
 	if resp, err := doRequest(c.http, req); err == nil {
-		resp.Body.Close()
+		// 立即 cancel：即使服务端响应体挂住，Body.Close 也不会拖过预算。
+		cancel()
+		_ = resp.Body.Close()
+	} else {
+		log.Printf("[mcphttp] 关闭会话失败（忽略）: server=%s err=%v", c.server, err)
 	}
+	c.closeIdleConns()
 	return nil
+}
+
+func (c *Client) closeIdleConns() {
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
 }
 
 // --- JSON-RPC over Streamable HTTP ---
