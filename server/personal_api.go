@@ -591,7 +591,8 @@ func personalPrefSchema() map[string]any {
 		"scopes": personalScopeCatalog,
 		"notes_policy": "profile.notes 仅作 Owner 档案存档，绝不进入 planner 系统提示词或 ownerContextBlock；" +
 			"偏好只接受白名单键且值须为枚举/短值，凭据形状值一律拒绝并落审计链（HTTP 400）；" +
-			"常驻规则仅管通知/晨报频率与摘要模式，不做自动放行或永久免审",
+			"每日 Brief 开关与签到间隔统一由 /api/personal/controls 的 settings 管理，" +
+			"常驻规则仅管通知/晨报频率，不做自动放行或永久免审",
 	}
 }
 
@@ -1049,8 +1050,9 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 		}
 		frows := []findingRow{}
 		findingFacts := []DelegationFindingFact{}
+		// 展示列表截前 20 条；推荐投影消费全部发现事实（避免 LIMIT 20 漏判未确认发现）。
 		fk, err := pg.Query(`SELECT id, COALESCE(summary,''), COALESCE(severity,''), COALESCE(status,'')
-			FROM findings WHERE task_id=$1 ORDER BY id DESC LIMIT 20`, taskID)
+			FROM findings WHERE task_id=$1 ORDER BY id DESC LIMIT 500`, taskID)
 		if err != nil {
 			writeErr(w, 500, "读取委派发现列表失败: "+err.Error())
 			return
@@ -1062,7 +1064,9 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 500, "扫描委派发现失败: "+err.Error())
 				return
 			}
-			frows = append(frows, f)
+			if len(frows) < 20 {
+				frows = append(frows, f)
+			}
 			findingFacts = append(findingFacts, DelegationFindingFact{ID: f.ID, Status: f.Status})
 		}
 		if err := fk.Err(); err != nil {
@@ -1084,10 +1088,11 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 		}
 		rrows := []retestRow{}
 		retestFacts := []DelegationRetestFact{}
+		// 同理：展示截前 20 条，复测证据事实覆盖全部记录。
 		rk, err := pg.Query(`SELECT fr.id, fr.finding_id, fr.status, COALESCE(fr.verdict,''), COALESCE(fr.summary,''),
 			fr.reproduced, fr.finished_at
 			FROM finding_retests fr JOIN findings f ON f.id=fr.finding_id
-			WHERE f.task_id=$1 ORDER BY fr.id DESC LIMIT 20`, taskID)
+			WHERE f.task_id=$1 ORDER BY fr.id DESC LIMIT 500`, taskID)
 		if err != nil {
 			writeErr(w, 500, "读取委派复测列表失败: "+err.Error())
 			return
@@ -1104,7 +1109,9 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 				s := fin.Time.UTC().Format(time.RFC3339)
 				t.FinishedAt = &s
 			}
-			rrows = append(rrows, t)
+			if len(rrows) < 20 {
+				rrows = append(rrows, t)
+			}
 			retestFacts = append(retestFacts, DelegationRetestFact{
 				ID: t.ID, FindingID: t.FindingID, Reproduced: t.Reproduced != nil && *t.Reproduced,
 			})
@@ -1753,7 +1760,8 @@ func (s *Server) personalGetControls(w http.ResponseWriter, r *http.Request) {
 }
 
 // personalPutControls 处理 PUT /api/personal/controls：仅接受三个白名单控制字段，
-// 原子写 settings + 落审计链。非法字段/值 400，写库或审计失败 500。
+// 原子写 settings + 落审计链。非法字段/值 400，写库或审计失败 500；审计失败时
+// 补偿回滚已写 settings，补偿亦失败则明确 fail-visible（不静默半套状态）。
 func (s *Server) personalPutControls(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1764,14 +1772,14 @@ func (s *Server) personalPutControls(w http.ResponseWriter, r *http.Request) {
 		BriefEnabled         *bool  `json:"brief_enabled"`
 		CheckinIntervalHours *int64 `json:"checkin_interval_hours"`
 	}
-	dec := json.NewDecoder(r.Body)
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
-	if req.CheckinIntervalHours != nil && (*req.CheckinIntervalHours < 1 || *req.CheckinIntervalHours > 168) {
-		writeErr(w, 400, "checkin_interval_hours 须在 1..168 之间")
+	if req.CheckinIntervalHours != nil && !settingCheckinHoursAllowed(*req.CheckinIntervalHours) {
+		writeErr(w, 400, "checkin_interval_hours 仅支持 2/4/8/12/24")
 		return
 	}
 	items := []db.SettingKV{}
@@ -1789,6 +1797,21 @@ func (s *Server) personalPutControls(w http.ResponseWriter, r *http.Request) {
 		changed[settingCheckinIntervalHours] = *req.CheckinIntervalHours
 	}
 	if len(items) > 0 {
+		// 先留存写前值，供审计失败时补偿回滚（settings 与 audit_events 无共事务接口）。
+		type priorSetting struct {
+			key string
+			val string
+			had bool
+		}
+		prior := make([]priorSetting, 0, len(items))
+		for _, it := range items {
+			old, had, err := pg.GetSetting(it.Key)
+			if err != nil {
+				writeErr(w, 500, "读取控制位写前值失败: "+err.Error())
+				return
+			}
+			prior = append(prior, priorSetting{key: it.Key, val: old, had: had})
+		}
 		if err := pg.SetSettingsTx(items); err != nil {
 			writeErr(w, 500, "控制位写入失败: "+err.Error())
 			return
@@ -1800,7 +1823,30 @@ func (s *Server) personalPutControls(w http.ResponseWriter, r *http.Request) {
 			Source:   "personal",
 			Payload:  mustJSONValue(map[string]any{"changed": changed}),
 		}); err != nil {
-			writeErr(w, 500, "控制变更审计落链失败: "+err.Error())
+			restore := []db.SettingKV{}
+			absent := []string{}
+			for _, p := range prior {
+				if p.had {
+					restore = append(restore, db.SettingKV{Key: p.key, Value: p.val})
+				} else {
+					absent = append(absent, p.key)
+				}
+			}
+			var rbErr error
+			if err2 := pg.SetSettingsTx(restore); err2 != nil {
+				rbErr = err2
+			}
+			for _, key := range absent {
+				if _, err2 := pg.Exec(`DELETE FROM settings WHERE key=$1`, key); err2 != nil && rbErr == nil {
+					rbErr = err2
+				}
+			}
+			if rbErr != nil {
+				writeErr(w, 500, "控制变更审计落链失败且补偿回滚失败，控制位可能已变更（fail-visible，需人工核查）: "+
+					err.Error()+"; "+rbErr.Error())
+			} else {
+				writeErr(w, 500, "控制变更审计落链失败，已补偿回滚控制位: "+err.Error())
+			}
 			return
 		}
 	}
@@ -1813,13 +1859,13 @@ func (s *Server) personalPutControls(w http.ResponseWriter, r *http.Request) {
 }
 
 // personalGetBrief 处理 GET /api/personal/brief：纯确定性 BuildDailyBrief，
-// SQL 失败上抛 500，不伪 0 空 Brief。
+// SQL 失败上抛 500，不伪 0 空 Brief；返回与落库事件共用的脱敏 Brief。
 func (s *Server) personalGetBrief(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	brief, err := BuildDailyBrief(pg)
+	brief, err := BuildDailyBrief(pg, time.Now())
 	if err != nil {
 		writeErr(w, 500, "每日 Brief 构建失败: "+err.Error())
 		return

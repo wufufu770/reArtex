@@ -15,6 +15,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { FindingTrafficDetail, TrafficDetail, TrafficEvidenceSnapshot } from "@/lib/types";
 
+// 加载更多正文的单侧总量上限（1 MiB）：防止无限追加 8 KiB 块撑爆内存与 DOM。
+const BODY_PREVIEW_LIMIT = 1024 * 1024;
+
 function fmtCaptureTime(n: number): string {
   if (!n) return "";
   const ms = n > 1e15 ? n / 1e6 : n > 1e11 ? n : n * 1000;
@@ -97,20 +100,28 @@ export function TrafficEvidenceViewer({
   }, [findingId, bindingId, contextTask]);
 
   async function more(side: "request" | "response") {
-    if (!detail || !bindingId) return;
+    if (!detail || !bindingId || detail[side].content.length >= BODY_PREVIEW_LIMIT) return;
     setBusy(true);
     try {
       const next = await api.findingTrafficBody(findingId, bindingId, side, detail[side].next_offset, contextTask);
-      setDetail((current) =>
-        current?.binding.id === bindingId
-          ? { ...current, [side]: { ...next, content: current[side].content + next.content } }
-          : current,
-      );
+      setDetail((current) => {
+        if (current?.binding.id !== bindingId) return current;
+        const combined = current[side].content + next.content;
+        const content = combined.length > BODY_PREVIEW_LIMIT ? combined.slice(0, BODY_PREVIEW_LIMIT) : combined;
+        return { ...current, [side]: { ...next, content } };
+      });
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
       setBusy(false);
     }
+  }
+
+  function downloadSide(side: "request" | "response") {
+    if (!detail) return;
+    void api
+      .downloadFindingTrafficBody(findingId, detail.binding.id, side, contextTask)
+      .catch((e: Error) => toast.error(e.message));
   }
 
   const rawOf = (side: "request" | "response") =>
@@ -153,25 +164,32 @@ export function TrafficEvidenceViewer({
                       <Button variant="outline" size="sm" onClick={() => setShotOpen(true)}>
                         <Maximize2Icon className="size-3.5" /> 全屏截图模式
                       </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() =>
-                          void api
-                            .downloadFindingTrafficBody(findingId, detail.binding.id, side, contextTask)
-                            .catch((e: Error) => toast.error(e.message))
-                        }
-                      >
+                      <Button variant="outline" size="sm" onClick={() => downloadSide(side)}>
                         下载完整{side === "request" ? "请求" : "响应"}正文
                       </Button>
                     </div>
                   </div>
-                  <HttpCodeBlock raw={rawOf(side)} searchTerm={packetQuery} onSearchTermChange={setPacketQuery} />
-                  {detail[side].truncated && !detail[side].binary ? (
-                    <Button variant="outline" size="sm" disabled={busy} onClick={() => void more(side)}>
-                      加载更多正文
-                    </Button>
-                  ) : null}
+                  <HttpCodeBlock
+                    raw={rawOf(side)}
+                    searchTerm={packetQuery}
+                    onSearchTermChange={setPacketQuery}
+                    onDownload={() => downloadSide(side)}
+                  />
+                  {detail[side].truncated &&
+                    !detail[side].binary &&
+                    detail[side].content.length >= BODY_PREVIEW_LIMIT && (
+                      <span className="text-amber-600 text-xs dark:text-amber-400">
+                        正文预览已达 1 MiB 上限，请点击「下载完整{side === "request" ? "请求" : "响应"}
+                        正文」获取全部内容
+                      </span>
+                    )}
+                  {detail[side].truncated &&
+                    !detail[side].binary &&
+                    detail[side].content.length < BODY_PREVIEW_LIMIT && (
+                      <Button variant="outline" size="sm" disabled={busy} onClick={() => void more(side)}>
+                        加载更多正文
+                      </Button>
+                    )}
                 </TabsContent>
               ))}
             </Tabs>

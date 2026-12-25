@@ -5,12 +5,96 @@ import (
 	"io"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
+
+const (
+	// defaultLogRetentionDays 是 server_logs 的默认留存天数；
+	// 环境变量 ARTEX_LOG_RETENTION_DAYS（正整数）可按部署覆盖。
+	defaultLogRetentionDays = 30
+	// logRetentionSweepInterval 是保留清扫周期：每小时一轮。
+	logRetentionSweepInterval = time.Hour
+	// logRetentionSweepBatch 是单轮删除上限；积压较多时分批追平，避免长事务持锁。
+	logRetentionSweepBatch = 5000
+)
+
+// logRetentionDays 返回配置的留存天数；缺省或非法值回落到 30 天。
+func logRetentionDays() int {
+	v := strings.TrimSpace(os.Getenv("ARTEX_LOG_RETENTION_DAYS"))
+	if v == "" {
+		return defaultLogRetentionDays
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		log.Printf("[log-retention] ARTEX_LOG_RETENTION_DAYS=%q 无效，沿用默认 %d 天", v, defaultLogRetentionDays)
+		return defaultLogRetentionDays
+	}
+	return n
+}
+
+// logRetentionCutoff 计算留存截止时刻：days 天前的同一时刻（DST 无关）。
+func logRetentionCutoff(now time.Time, days int) time.Time {
+	return now.Add(-time.Duration(days) * 24 * time.Hour)
+}
+
+// ensureLogRetentionIndex 幂等补建 created_at 索引（schema.sql 原本只有 id 索引）。
+// 受限运行角色无 DDL 权限时只记告警、不阻断启动或清扫。
+func ensureLogRetentionIndex(ctx context.Context, pg *db.DB) {
+	if pg == nil || ctx == nil {
+		return
+	}
+	if err := pg.EnsureLogsRetentionIndex(ctx); err != nil {
+		log.Printf("[log-retention] created_at 索引补建失败（不影响服务）: %v", err)
+	}
+}
+
+// RunLogRetentionSweeper 周期删除 server_logs 中超过留存期的旧行，ctx 退出即停。
+// 形态沿用 server/pending_sweeper.go：启动先跑一轮（不等第一个 ticker），
+// 失败只记日志、等下一轮重试。父会话在 server.New 的 sweeper 启动段接线。
+func RunLogRetentionSweeper(ctx context.Context, pg *db.DB) {
+	if pg == nil {
+		log.Printf("[log-retention] 日志保留清扫未启动：数据库未装配")
+		return
+	}
+	if ctx == nil {
+		log.Printf("[log-retention] 日志保留清扫未启动：上下文为空")
+		return
+	}
+	ensureLogRetentionIndex(ctx, pg)
+	ticker := time.NewTicker(logRetentionSweepInterval)
+	defer ticker.Stop()
+	for {
+		sweepLogRetention(ctx, pg) //nolint:errcheck
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// sweepLogRetention 跑一轮清扫，记录本轮删除行数；出错只记日志。
+func sweepLogRetention(ctx context.Context, pg *db.DB) (int64, error) {
+	if pg == nil || ctx == nil {
+		return 0, nil
+	}
+	days := logRetentionDays()
+	cutoff := logRetentionCutoff(time.Now(), days)
+	deleted, err := pg.DeleteLogsBefore(ctx, cutoff, logRetentionSweepBatch)
+	if err != nil {
+		log.Printf("[log-retention] 清扫 %d 天前的日志失败（下轮重试）: %v", days, err)
+		return 0, err
+	}
+	if deleted > 0 {
+		log.Printf("[log-retention] 已删除 %d 条 %d 天前的日志", deleted, days)
+	}
+	return deleted, nil
+}
 
 // LogLine is one captured backend log entry exposed by the /api/logs endpoints.
 type LogLine struct {
@@ -58,6 +142,8 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		return
 	}
 	s.dbOnce.Do(func() {
+		// 启动期幂等补建 created_at 索引，供保留清扫与按时间查询使用。
+		ensureLogRetentionIndex(ctx, pg)
 		ch := make(chan dbWriteReq, 2000)
 		s.mu.Lock()
 		s.dbCh = ch

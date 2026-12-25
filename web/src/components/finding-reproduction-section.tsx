@@ -8,36 +8,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
-import type { FindingTraffic, FindingTrafficBinding } from "@/lib/types";
+import type { FindingTraffic, FindingTrafficBinding, ReproBindingCheck, ReproRecipe, ReproStep } from "@/lib/types";
 
-// 本地线协议类型：与 db/finding_reproduction.go / db/finding_traffic.go 对齐，不改 lib/types.ts。
-export type ReproStep = {
-  request?: string;
-  response?: string;
-  expected?: string;
-  proves?: string;
-};
-
-export type ReproRecipe = {
-  entry_point?: string;
-  prerequisites?: string[];
-  steps?: ReproStep[];
-  provenance?: string;
-};
-
-type ReproBindingCheck = {
-  step_index: number;
-  binding_id: string;
-  code: "matched" | "mismatch" | "na";
-  reason: string;
-};
-
-type StepIndexedBinding = FindingTrafficBinding & { step_index?: number };
-
-type StepIndexedTraffic = Omit<FindingTraffic, "bindings"> & {
-  bindings: StepIndexedBinding[];
-  repro_binding_checks?: ReproBindingCheck[];
-};
+// 复现配方类型由 lib/types.ts 统一定义，此处保留再导出以兼容既有调用方。
+export type { ReproRecipe, ReproStep };
 
 function checkBadge(c: ReproBindingCheck): { variant: "secondary" | "destructive" | "outline"; text: string } {
   if (c.code === "matched") return { variant: "secondary", text: `一致 · 绑定 #${c.binding_id}` };
@@ -54,24 +28,32 @@ export function FindingReproductionSection({
   reproduction?: ReproRecipe | null;
   contextTask?: string;
 }) {
-  const [traffic, setTraffic] = React.useState<StepIndexedTraffic | null>(null);
+  const [traffic, setTraffic] = React.useState<FindingTraffic | null>(null);
+  const [bindingError, setBindingError] = React.useState("");
+  const [reload, setReload] = React.useState(0);
   const [preview, setPreview] = React.useState<string | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload is an explicit retry token.
   React.useEffect(() => {
+    if (!reproduction) return;
     let active = true;
     setTraffic(null);
+    setBindingError("");
     api
       .findingTraffic(findingId, contextTask)
       .then((value) => {
-        if (active) setTraffic(value as StepIndexedTraffic);
+        if (active) setTraffic(value);
       })
-      .catch(() => {
-        if (active) setTraffic(null);
+      .catch((e: Error) => {
+        if (active) {
+          setTraffic(null);
+          setBindingError(e.message || "读取失败");
+        }
       });
     return () => {
       active = false;
     };
-  }, [findingId, contextTask]);
+  }, [findingId, contextTask, reproduction, reload]);
 
   if (!reproduction) return null;
   const prerequisites = reproduction.prerequisites ?? [];
@@ -81,7 +63,7 @@ export function FindingReproductionSection({
   const bindings = traffic?.bindings ?? [];
   const checks = traffic?.repro_binding_checks ?? [];
 
-  function stepBindings(stepNumber: number, stepIdx: number): StepIndexedBinding[] {
+  function stepBindings(stepNumber: number, stepIdx: number): FindingTrafficBinding[] {
     const mapped = bindings.filter((b) => (b.step_index ?? 0) === stepNumber);
     if (mapped.length > 0) return mapped;
     // 存量 step_index=0 兼容：按只读一致性提示提供打开入口（matched 仅作提示，非验证通过）。
@@ -98,6 +80,14 @@ export function FindingReproductionSection({
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        {bindingError && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs">
+            <span className="text-destructive">读取绑定失败：{bindingError}</span>
+            <Button size="sm" variant="outline" className="h-6" onClick={() => setReload((n) => n + 1)}>
+              重试
+            </Button>
+          </div>
+        )}
         {reproduction.entry_point ? (
           <div className="flex flex-col gap-1">
             <span className="text-xs text-muted-foreground">入口点</span>

@@ -117,7 +117,13 @@ func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage str
 }
 
 func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
+	// now 入参保留兼容；导出时间由 findings 最大 CreatedAt 派生，不引入墙钟时间。
+	now = report.ExportGeneratedAt(findings)
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
+	// 所有 ZIP 成员修改时间置零，保证同批 findings 两次打包字节一致。
+	createEntry := func(name string) (io.Writer, error) {
+		return zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Time{}})
+	}
 	used := map[string]int{}
 	for _, f := range findings {
 		base := report.FindingFilename(f)
@@ -126,7 +132,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 			name = fmt.Sprintf("%s-%d.md", strings.TrimSuffix(base, ".md"), n+1)
 		}
 		used[base]++
-		w, err := zw.Create(name)
+		w, err := createEntry(name)
 		if err != nil {
 			return err
 		}
@@ -173,7 +179,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 				hashes[strings.TrimPrefix(m.name, prefix)] = sha256Hex(m.data)
 			}
 			manifest := findingEvidenceManifest{FindingTrafficBinding: b, SHA256: hashes}
-			w, err := zw.Create(prefix + "manifest.json")
+			w, err := createEntry(prefix + "manifest.json")
 			if err != nil {
 				return err
 			}
@@ -181,7 +187,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 				return err
 			}
 			for _, m := range members {
-				w, err := zw.Create(m.name)
+				w, err := createEntry(m.name)
 				if err != nil {
 					return err
 				}

@@ -43,9 +43,9 @@ const (
 )
 
 // PA-DUET-6 主动工作刹车 settings 键与 scheduler_state 水位键。
-// PA-DUET-4 口径：常驻规则仅管通知/晨报频率（白名单枚举偏好 + 以下 settings 键），
-// 不参与审批放行、不构成永久免审；审批/放行策略始终在既有 trust_rules /
-// approval_policy / toolpolicy，本面不碰。
+// PA-DUET-4 口径：常驻规则仅管通知/晨报频率（统一由以下 settings controls 管理，
+// 与偏好白名单无关），不参与审批放行、不构成永久免审；审批/放行策略始终在既有
+// trust_rules / approval_policy / toolpolicy，本面不碰。
 const (
 	settingProactivePaused      = "personal_proactive_paused"
 	settingBriefEnabled         = "personal_brief_enabled"
@@ -70,6 +70,15 @@ func personalSettingBool(pg *db.DB, key string, def bool) (bool, error) {
 	return v, nil
 }
 
+// settingCheckinHoursAllowed 与前端 CHECKIN_OPTIONS 保持单一枚举口径。
+func settingCheckinHoursAllowed(n int64) bool {
+	switch n {
+	case 2, 4, 8, 12, 24:
+		return true
+	}
+	return false
+}
+
 // settingCheckinHoursOr 读 check-in 间隔 settings 键（缺省/非法回落默认）。
 func settingCheckinHoursOr(pg *db.DB) (int64, error) {
 	raw, ok, err := pg.GetSetting(settingCheckinIntervalHours)
@@ -80,8 +89,8 @@ func settingCheckinHoursOr(pg *db.DB) (int64, error) {
 		return defaultCheckinIntervalHours, nil
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || n <= 0 || n > 168 {
-		return 0, fmt.Errorf("非法 check-in 间隔 settings 值 %q（须为 1..168）", raw)
+	if err != nil || !settingCheckinHoursAllowed(n) {
+		return 0, fmt.Errorf("非法 check-in 间隔 settings 值 %q（须为 2/4/8/12/24）", raw)
 	}
 	return n, nil
 }
@@ -233,14 +242,15 @@ func (sc *Scheduler) dispatchPersonalReminders() {
 	sc.dispatchPersonalRoutines()
 }
 
-// briefRecent 报告 24h 内是否已落过每日 Brief 事件（去重兜底；读失败按已发处理）。
-func briefRecent(pg *db.DB) (bool, error) {
+// briefRecent 报告 now 之前 24h 内是否已落过每日 Brief 事件（去重兜底；读失败按已发处理）。
+// 窗口上界由注入时钟给出，与 dispatchDailyBrief 同口径，避免注入时钟与 PG now() 漂移。
+func briefRecent(pg *db.DB, now time.Time) (bool, error) {
 	var exists bool
 	err := pg.QueryRow(`
 SELECT EXISTS(
   SELECT 1 FROM events
-  WHERE event_type=$1 AND created_at > now() - make_interval(secs => $2::int)
-)`, briefEventType, int(reminderDedupWindow/time.Second)).Scan(&exists)
+  WHERE event_type=$1 AND created_at > $2
+)`, briefEventType, now.Add(-reminderDedupWindow)).Scan(&exists)
 	if err != nil {
 		return true, err
 	}
@@ -274,16 +284,18 @@ func (sc *Scheduler) dispatchDailyBrief() {
 	if last == day {
 		return
 	}
-	recent, err := briefRecent(sc.pg)
+	recent, err := briefRecent(sc.pg, nowFn())
 	if err != nil {
 		log.Printf("[personal] 每日 Brief 去重查询失败: %v", err)
 		return
 	}
 	if recent {
-		_ = sc.pg.SetSchedState(schedStateDailyBriefDay, day)
+		// 24h 去重窗口内已发过（例如 D 日 23:55 发过、D+1 日 00:00 首个 tick）：
+		// 不推进日期水位，否则次日 Brief 会被永久吞掉；等窗口过期后照常发当日 Brief。
 		return
 	}
-	brief, err := BuildDailyBrief(sc.pg)
+	now := nowFn()
+	brief, err := BuildDailyBrief(sc.pg, now)
 	if err != nil {
 		// SQL 失败不写水位、不伪 0 空 Brief；下一 tick 重试。
 		log.Printf("[personal] 每日 Brief 构建失败（不落空事件）: %v", err)
@@ -293,8 +305,8 @@ func (sc *Scheduler) dispatchDailyBrief() {
 		log.Printf("[personal] 每日 Brief 事件落库失败: %v", err)
 		return
 	}
-	// 水印写在事件成功之后；写失败时下 tick 由 briefRecent 去重兜住。
-	if err := sc.pg.SetSchedState(schedStateDailyBriefDay, day); err != nil {
+	// 水印按实际发送日（注入时钟的 UTC 日期）写在事件成功之后；写失败时下 tick 由 briefRecent 去重兜住。
+	if err := sc.pg.SetSchedState(schedStateDailyBriefDay, now.UTC().Format("2006-01-02")); err != nil {
 		log.Printf("[personal] 每日 Brief 水位写入失败: %v", err)
 	}
 }

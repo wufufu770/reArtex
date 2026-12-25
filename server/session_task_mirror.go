@@ -66,6 +66,44 @@ func newTaskSessionMirror() *taskSessionMirror {
 	}
 }
 
+// setLastSayLocked 写入节流时间戳，并顺带按 TTL 清扫过期键（调用方须持 mu）。
+// lastSay 的键是 "kind:worker"（不含 taskID），任务/会话被删除后不会再来播报，
+// 因此必须靠 TTL 淘汰，否则随 worker/凭据组合无界增长。
+func (m *taskSessionMirror) setLastSayLocked(key string, now time.Time) {
+	ttl := 2 * mirrorThrottleWindow
+	for k, ts := range m.lastSay {
+		if now.Sub(ts) > ttl {
+			delete(m.lastSay, k)
+		}
+	}
+	m.lastSay[key] = now
+}
+
+// forgetTask 删除任务→会话路由缓存（任务/会话删除路径调用），
+// 避免 bindings 随已删除任务只增不减。
+func (s *Server) forgetTask(taskID int64) {
+	if s == nil || s.mirror == nil || taskID <= 0 {
+		return
+	}
+	s.mirror.mu.Lock()
+	delete(s.mirror.bindings, taskID)
+	s.mirror.mu.Unlock()
+}
+
+// forgetSession 删除所有指向该会话的路由缓存（会话删除路径调用）。
+func (s *Server) forgetSession(sessionID int64) {
+	if s == nil || s.mirror == nil || sessionID <= 0 {
+		return
+	}
+	s.mirror.mu.Lock()
+	for taskID, sid := range s.mirror.bindings {
+		if sid == sessionID {
+			delete(s.mirror.bindings, taskID)
+		}
+	}
+	s.mirror.mu.Unlock()
+}
+
 // loadTaskSessionBindings 启动时从库加载已绑定的会话（sessions.task_id 非空）。
 func (s *Server) loadTaskSessionBindings() {
 	rows, err := s.m.pg.Query(`SELECT id, task_id FROM sessions WHERE task_id IS NOT NULL`)
@@ -195,7 +233,7 @@ func (s *Server) onEngineTaskActivity(taskIDStr string, r db.Activity) {
 		s.mirror.mu.Unlock()
 		return
 	}
-	s.mirror.lastSay[key] = now
+	s.mirror.setLastSayLocked(key, now)
 	s.mirror.mu.Unlock()
 	s.say(sessID, taskID, r.Worker, r.Worker, body)
 }
@@ -209,7 +247,10 @@ func (s *Server) flushMirrorPending(key string, sessID, taskID int64, worker str
 		return
 	}
 	delete(s.mirror.pending, key)
-	s.mirror.lastSay[key] = time.Now()
+	if entry.timer != nil {
+		entry.timer.Stop()
+	}
+	s.mirror.setLastSayLocked(key, time.Now())
 	bodies := entry.bodies
 	s.mirror.mu.Unlock()
 	// 去重 + 保序合并，总长封顶。

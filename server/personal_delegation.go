@@ -329,16 +329,21 @@ func RecommendDelegation(g *db.Delegation, now time.Time, findings []DelegationF
 			rec.Reason = "阻塞未超过 24 小时，等待审批或人工处理"
 		}
 	case "completed":
-		if len(findings) > 0 && unconfirmed == 0 {
+		rec.EvidenceIDs = append(rec.EvidenceIDs, findingIDs...)
+		rec.EvidenceIDs = append(rec.EvidenceIDs, passedRetestIDs...)
+		switch {
+		case len(findings) > 0 && unconfirmed == 0 && len(passedRetestIDs) > 0:
+			// 与 TransitionDelegation 证据门同口径：无 reproduced=true 的复测结论
+			// 点击推进必被拒，不得给出 advance_verified 推荐。
 			rec.Action, rec.Label = "advance_verified", "建议推进 verified"
-			rec.Reason = "关联 " + strconv.Itoa(confirmed) + " 条发现全部 confirmed，建议人工推进 verified（复测证据门由服务端把关）"
-			rec.EvidenceIDs = append(rec.EvidenceIDs, findingIDs...)
-			rec.EvidenceIDs = append(rec.EvidenceIDs, passedRetestIDs...)
-		} else {
+			rec.Reason = "关联 " + strconv.Itoa(confirmed) + " 条发现全部 confirmed 且有 " +
+				strconv.Itoa(len(passedRetestIDs)) + " 条通过的复测结论，建议人工推进 verified"
+		case unconfirmed > 0:
 			rec.Action, rec.Label = "observe", "先复核发现"
 			rec.Reason = "仍有 " + strconv.Itoa(unconfirmed) + " 条未确认发现，先人工复核再推进 verified"
-			rec.EvidenceIDs = append(rec.EvidenceIDs, findingIDs...)
-			rec.EvidenceIDs = append(rec.EvidenceIDs, passedRetestIDs...)
+		default:
+			rec.Action, rec.Label = "observe", "等待复测证据"
+			rec.Reason = "关联发现已确认，但缺少 reproduced=true 的复测结论，先完成复测再推进 verified"
 		}
 	case "verified":
 		rec.Action, rec.Label = "report", "建议进入报告"

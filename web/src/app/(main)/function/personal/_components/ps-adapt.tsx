@@ -51,6 +51,8 @@ export function PSAdapt() {
   const [error, setError] = React.useState("");
   const [validating, setValidating] = React.useState(false);
   const [confirmed, setConfirmed] = React.useState<Record<number, boolean>>({});
+  const [confirming, setConfirming] = React.useState<Record<number, boolean>>({});
+  const confirmingRef = React.useRef<Record<number, boolean>>({});
   const [projects, setProjects] = React.useState<ProjectOption[]>([]);
   const [projectId, setProjectId] = React.useState("");
 
@@ -80,6 +82,8 @@ export function PSAdapt() {
       });
       setReport(r);
       setConfirmed({});
+      setConfirming({});
+      confirmingRef.current = {};
     } catch (e) {
       setReport(null);
       setError(errText(e));
@@ -89,11 +93,15 @@ export function PSAdapt() {
   };
 
   const confirmItem = async (idx: number, item: PSAdaptItem) => {
+    if (confirming[idx] || confirmed[idx]) return;
+    if (confirmingRef.current[idx]) return;
     if (!item.endpoint || !item.payload) return;
     if (item.kind === "objective_criterion" && !projectId) {
       toast.error("请先选择要挂靠的渗透测试项目");
       return;
     }
+    setConfirming((prev) => ({ ...prev, [idx]: true }));
+    confirmingRef.current = { ...confirmingRef.current, [idx]: true };
     try {
       if (item.endpoint === "/api/personal/preferences") {
         await http("/personal/preferences", {
@@ -122,6 +130,11 @@ export function PSAdapt() {
       toast.success("已通过既有受控端点写入并落审计链");
     } catch (e) {
       toast.error(`写入失败：${errText(e)}`);
+    } finally {
+      setConfirming((prev) => ({ ...prev, [idx]: false }));
+      const next = { ...confirmingRef.current };
+      delete next[idx];
+      confirmingRef.current = next;
     }
   };
 
@@ -193,6 +206,7 @@ export function PSAdapt() {
                         <Badge variant="outline" className="font-mono text-[11px]">
                           {item.target}
                         </Badge>
+                        {confirming[idx] && <Badge variant="outline">写入中…</Badge>}
                         {confirmed[idx] && <Badge>已确认写入</Badge>}
                       </div>
                       <div className="text-muted-foreground text-xs">{item.reason}</div>
@@ -205,10 +219,10 @@ export function PSAdapt() {
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={confirmed[idx] || !item.endpoint}
+                      disabled={confirming[idx] || confirmed[idx] || !item.endpoint}
                       onClick={() => void confirmItem(idx, item)}
                     >
-                      确认写入
+                      {confirming[idx] ? "写入中…" : "确认写入"}
                     </Button>
                   </div>
                 ))}

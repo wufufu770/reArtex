@@ -104,10 +104,16 @@ export default function DelegationsPage() {
   const [rows, setRows] = React.useState<DelegationRow[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
-  const [stateFilter, setStateFilter] = React.useState("");
+  // 深链 /function/delegations?state=blocked：按白名单初始化状态筛选，忽略非法值。
+  const [stateFilter, setStateFilter] = React.useState(() => {
+    if (typeof window === "undefined") return "";
+    const s = new URLSearchParams(window.location.search).get("state");
+    return s && STATE_FILTERS.includes(s) ? s : "";
+  });
   const [detail, setDetail] = React.useState<DelegationDetail | null>(null);
   const [timeline, setTimeline] = React.useState<TimelineRow[]>([]);
   const [busy, setBusy] = React.useState(false);
+  const detailSeqRef = React.useRef(0);
   const [flagReason, setFlagReason] = React.useState("");
   // J-05（0.15.223）：任务总结 headline（与任务详情页同源 /tasks/{id}/summary）。
   const [taskHeadline, setTaskHeadline] = React.useState<{ text: string; edited: boolean } | null>(null);
@@ -132,12 +138,14 @@ export default function DelegationsPage() {
   }, [load]);
 
   const openDetail = React.useCallback(async (id: number) => {
+    const seq = ++detailSeqRef.current;
     setBusy(true);
     try {
       const [d, tl] = await Promise.all([
         http<DelegationDetail>(`/personal/delegations/${id}`),
         http<{ timeline: TimelineRow[] }>(`/personal/delegations/${id}/timeline`),
       ]);
+      if (seq !== detailSeqRef.current) return;
       setDetail(d);
       setTimeline(Array.isArray(tl.timeline) ? tl.timeline : []);
       setFlagReason("");
@@ -147,9 +155,10 @@ export default function DelegationsPage() {
       if (typeof tid === "number" && tid > 0) {
         try {
           const s = await http<{ headline: string; edited_by: string }>(`/tasks/${tid}/summary`);
-          setTaskHeadline({ text: s.headline || "", edited: s.edited_by === "owner" });
+          if (seq === detailSeqRef.current)
+            setTaskHeadline({ text: s.headline || "", edited: s.edited_by === "owner" });
         } catch {
-          setTaskHeadline(null);
+          if (seq === detailSeqRef.current) setTaskHeadline(null);
         }
       }
     } catch (e) {
@@ -157,9 +166,9 @@ export default function DelegationsPage() {
         e instanceof ApiError
           ? `详情加载失败（HTTP ${e.status}）：${e.message}`
           : `详情加载失败：${(e as Error).message}`;
-      toast.error(msg);
+      if (seq === detailSeqRef.current) toast.error(msg);
     } finally {
-      setBusy(false);
+      if (seq === detailSeqRef.current) setBusy(false);
     }
   }, []);
 
@@ -292,7 +301,15 @@ export default function DelegationsPage() {
         })}
       </div>
 
-      <Dialog open={detail !== null} onOpenChange={(open) => !open && setDetail(null)}>
+      <Dialog
+        open={detail !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            detailSeqRef.current++;
+            setDetail(null);
+          }
+        }}
+      >
         <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>

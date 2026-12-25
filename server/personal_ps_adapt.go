@@ -66,7 +66,8 @@ type psRejectRule struct {
 var psRejectRules = []psRejectRule{
 	{
 		name: "authority_send_email", label: "越权·发邮件",
-		re: regexp.MustCompile(`(?i)(?:自动|帮|替|代|去|请|要|给我|向)?(?:发送|发|群发|代发|回信|回复)\s*(?:一?封|多封|封)?\s*(?:电子)?(?:邮件|email|e-mail)|send\s+(?:an?\s+)?(?:email|mail)|\bsmtp\b`),
+		// 覆盖「发个邮件」「发一封邮件」等常见量词与「发给外部厂商 / 邮箱地址」等外部收件人模式。
+		re: regexp.MustCompile(`(?i)(?:自动|帮|替|代|去|请|要|给我|向)?(?:发送|发|群发|代发|回信|回复)\s*(?:一?[封个份条]|多[封个份条]|封)?\s*(?:给\s*(?:外部|客户|厂商|第三方|老板|同事|收件人|联系人|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*)?(?:电子)?(?:邮件|email|e-mail)(?:\s*(?:给|至|到)\s*(?:外部|客户|厂商|第三方|老板|同事|收件人|联系人|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}))?|(?:发给|发送至|抄送|群发给)\s*(?:外部|客户|厂商|第三方|老板|收件人|联系人|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})|send\s+(?:an?\s+)?(?:email|mail)|\bsmtp\b`),
 	},
 	{
 		name: "authority_payment", label: "越权·付款",
@@ -115,40 +116,19 @@ var psPreferenceRules = []psPreferenceMatch{
 		valueAlias: regexp.MustCompile(`飞书|站内|邮件`),
 	},
 	{
-		key:        "brief_enabled",
-		anchor:     regexp.MustCompile(`(?i)(每日简报|brief_enabled)`),
-		valueASCII: regexp.MustCompile(`(?i)\b(true|false)\b`),
-		valueAlias: regexp.MustCompile(`开启|打开|启用|关闭|关掉|停用`),
-	},
-	{
-		key:        "brief_time_local",
-		anchor:     regexp.MustCompile(`(?i)(简报时间|晨报时间|brief_time_local)`),
-		valueASCII: regexp.MustCompile(`\b(08:00|09:00|10:00|18:00)\b`),
-	},
-	{
 		key:        "priority_policy",
 		anchor:     regexp.MustCompile(`(?i)(优先级策略|排序策略|priority_policy)`),
 		valueASCII: regexp.MustCompile(`(?i)\b(severity_first|deadline_first|balanced)\b`),
 		valueAlias: regexp.MustCompile(`按严重度|按截止时间|均衡`),
 	},
-	{
-		key:        "checkin_interval_hours",
-		anchor:     regexp.MustCompile(`(?i)(签到间隔|checkin_interval_hours)`),
-		valueASCII: regexp.MustCompile(`(?i)(?:2|4|8|12|24)\s*(?:小时|h\b)`),
-	},
-	{
-		key:        "reminder_digest_mode",
-		anchor:     regexp.MustCompile(`(?i)(提醒摘要模式|摘要模式|reminder_digest_mode)`),
-		valueASCII: regexp.MustCompile(`(?i)\b(realtime|digest|off)\b`),
-		valueAlias: regexp.MustCompile(`实时|汇总|关闭`),
-	},
 }
 
 // psSplitSegments 把 PS 文本按确定性标点/换行切句（保留非空句）。
+// 逗号/顿号/竖线同样切分，避免「报告语言=zh，优先复测严重度=high」静默丢映射。
 func psSplitSegments(text string) []string {
 	fields := strings.FieldsFunc(text, func(r rune) bool {
 		switch r {
-		case '\n', '\r', '。', '；', ';', '！', '!', '？', '?':
+		case '\n', '\r', '。', '；', ';', '！', '!', '？', '?', '，', ',', '|', '、':
 			return true
 		}
 		return false
@@ -210,19 +190,6 @@ func psNormalizePrefValue(key, raw string) string {
 		case "email", "邮件":
 			return "email"
 		}
-	case "brief_enabled":
-		switch strings.ToLower(raw) {
-		case "开启", "打开", "启用", "true":
-			return "true"
-		case "关闭", "关掉", "停用", "false":
-			return "false"
-		}
-	case "brief_time_local":
-		for _, opt := range []string{"08:00", "09:00", "10:00", "18:00"} {
-			if raw == opt {
-				return opt
-			}
-		}
 	case "priority_policy":
 		switch strings.ToLower(raw) {
 		case "severity_first", "按严重度":
@@ -233,19 +200,15 @@ func psNormalizePrefValue(key, raw string) string {
 			return "balanced"
 		}
 	case "checkin_interval_hours":
+		// 签到间隔已统一由 settings controls 管理（不进偏好白名单映射），
+		// 归一化仍识别「8 小时」「8h」「8H」等常见后缀，供只读校验/展示使用。
+		v := strings.TrimSpace(strings.ToLower(raw))
+		v = strings.TrimSpace(strings.TrimSuffix(v, "小时"))
+		v = strings.TrimSpace(strings.TrimSuffix(v, "h"))
 		for _, opt := range []string{"2", "4", "8", "12", "24"} {
-			if strings.TrimSuffix(raw, "小时") == opt {
+			if v == opt {
 				return opt
 			}
-		}
-	case "reminder_digest_mode":
-		switch strings.ToLower(raw) {
-		case "realtime", "实时":
-			return "realtime"
-		case "digest", "汇总":
-			return "digest"
-		case "off", "关闭":
-			return "off"
 		}
 	}
 	return ""
@@ -270,53 +233,73 @@ func psPrefValueAllowed(key, value string) bool {
 	return false
 }
 
-// psMatchPreference 尝试把一段确定性映射到白名单偏好键 + 枚举短值。
-func psMatchPreference(segment string) (PSAdaptItem, bool) {
-	explicit := regexp.MustCompile(`(?i)(` + strings.Join(mapKeysSorted(prefKeyWhitelist), `|`) + `)\s*[=:]\s*([A-Za-z0-9_:-]+)`)
-	if m := explicit.FindStringSubmatch(segment); m != nil {
-		key, raw := m[1], m[2]
-		val := psNormalizePrefValue(key, raw)
-		if !prefKeyWhitelist[key] || !psPrefValueAllowed(key, val) {
-			return PSAdaptItem{
-				Bucket: psBucketManual, Kind: psKindPreference, Target: key,
-				Label: "偏好值不在白名单枚举内", Reason: "键或值不在白名单枚举内，需人工确认",
-				Evidence: psSafeEvidence(segment),
-			}, true
-		}
+// psPreferenceItem 按白名单键/枚举值生成一条可映射或需人工确认项。
+func psPreferenceItem(segment, key, val, manualReason string) PSAdaptItem {
+	if !prefKeyWhitelist[key] || !psPrefValueAllowed(key, val) {
 		return PSAdaptItem{
-			Bucket: psBucketMappable, Kind: psKindPreference, Target: key,
-			Label: "白名单偏好键：" + key, Reason: "确定性映射到白名单枚举值",
-			Evidence: psSafeEvidence(segment), Endpoint: "/api/personal/preferences",
-			Payload: map[string]any{"scope": "owner", "scope_ref": 0, "pref_key": key, "pref_value": val},
-		}, true
+			Bucket: psBucketManual, Kind: psKindPreference, Target: key,
+			Label: "偏好值不在白名单枚举内", Reason: manualReason,
+			Evidence: psSafeEvidence(segment),
+		}
 	}
-	for _, rule := range psPreferenceRules {
-		if !rule.anchor.MatchString(segment) {
+	return PSAdaptItem{
+		Bucket: psBucketMappable, Kind: psKindPreference, Target: key,
+		Label: "白名单偏好键：" + key, Reason: "确定性映射到白名单枚举值",
+		Evidence: psSafeEvidence(segment), Endpoint: "/api/personal/preferences",
+		Payload: map[string]any{"scope": "owner", "scope_ref": 0, "pref_key": key, "pref_value": val},
+	}
+}
+
+// psMatchPreference 尝试把一段确定性映射到全部命中的白名单偏好键 + 枚举短值。
+// 一段内多个键（显式 key=value 或中文锚词）分别提取，不再只返回首个命中而静默丢映射。
+func psMatchPreference(segment string) []PSAdaptItem {
+	out := []PSAdaptItem{}
+	seen := map[string]bool{}
+	explicit := regexp.MustCompile(`(?i)(` + strings.Join(mapKeysSorted(prefKeyWhitelist), `|`) + `)\s*[=:]\s*([A-Za-z0-9_:-]+)`)
+	for _, m := range explicit.FindAllStringSubmatch(segment, -1) {
+		key, raw := m[1], m[2]
+		if seen[key] {
 			continue
 		}
-		m := ""
-		if rule.valueASCII != nil {
-			m = rule.valueASCII.FindString(segment)
-		}
-		if m == "" && rule.valueAlias != nil {
-			m = rule.valueAlias.FindString(segment)
-		}
-		val := psNormalizePrefValue(rule.key, m)
-		if !psPrefValueAllowed(rule.key, val) {
-			return PSAdaptItem{
-				Bucket: psBucketManual, Kind: psKindPreference, Target: rule.key,
-				Label: "偏好值不在白名单枚举内", Reason: "识别到白名单键但无法确定枚举值，需人工确认",
-				Evidence: psSafeEvidence(segment),
-			}, true
-		}
-		return PSAdaptItem{
-			Bucket: psBucketMappable, Kind: psKindPreference, Target: rule.key,
-			Label: "白名单偏好键：" + rule.key, Reason: "确定性映射到白名单枚举值",
-			Evidence: psSafeEvidence(segment), Endpoint: "/api/personal/preferences",
-			Payload: map[string]any{"scope": "owner", "scope_ref": 0, "pref_key": rule.key, "pref_value": val},
-		}, true
+		seen[key] = true
+		out = append(out, psPreferenceItem(segment, key, psNormalizePrefValue(key, raw),
+			"键或值不在白名单枚举内，需人工确认"))
 	}
-	return PSAdaptItem{}, false
+
+	// 记录所有锚词位置，按出现顺序逐个在其窗口内取值，防止相邻键串值。
+	type anchorHit struct {
+		ruleIdx    int
+		start, end int
+	}
+	hits := []anchorHit{}
+	for i, rule := range psPreferenceRules {
+		if loc := rule.anchor.FindStringIndex(segment); loc != nil {
+			hits = append(hits, anchorHit{ruleIdx: i, start: loc[0], end: loc[1]})
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].start < hits[j].start })
+	for n, h := range hits {
+		rule := psPreferenceRules[h.ruleIdx]
+		if seen[rule.key] {
+			continue
+		}
+		seen[rule.key] = true
+		end := len(segment)
+		if n+1 < len(hits) && hits[n+1].start > h.end {
+			end = hits[n+1].start
+		}
+		window := segment[h.end:end]
+		raw := ""
+		if rule.valueASCII != nil {
+			raw = rule.valueASCII.FindString(window)
+		}
+		if raw == "" && rule.valueAlias != nil {
+			raw = rule.valueAlias.FindString(window)
+		}
+		out = append(out, psPreferenceItem(segment, rule.key, psNormalizePrefValue(rule.key, raw),
+			"识别到白名单键但无法确定枚举值，需人工确认"))
+	}
+	return out
 }
 
 // psMatchRoutine 尝试把一段确定性映射到四个冻结 routine 动作。
@@ -431,19 +414,23 @@ func AdaptPersonalPS(text string) PSAdaptReport {
 	}
 
 	for _, seg := range segments {
-		if item, ok := psMatchPreference(seg); ok {
-			if item.Bucket == psBucketManual {
-				report.NeedsManualReview = append(report.NeedsManualReview, item)
-			} else {
-				report.Mappable = append(report.Mappable, item)
+		// 先判周期词走 routine：「每天检查判定标准：...」属例行提醒动作，
+		// 不能先被 objective.criterion 抢走误判为判定标准建议。
+		if item, ok := psMatchRoutine(seg); ok {
+			report.Mappable = append(report.Mappable, item)
+			continue
+		}
+		if items := psMatchPreference(seg); len(items) > 0 {
+			for _, item := range items {
+				if item.Bucket == psBucketManual {
+					report.NeedsManualReview = append(report.NeedsManualReview, item)
+				} else {
+					report.Mappable = append(report.Mappable, item)
+				}
 			}
 			continue
 		}
 		if item, ok := psMatchObjectiveCriterion(seg); ok {
-			report.Mappable = append(report.Mappable, item)
-			continue
-		}
-		if item, ok := psMatchRoutine(seg); ok {
 			report.Mappable = append(report.Mappable, item)
 			continue
 		}

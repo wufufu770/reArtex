@@ -196,8 +196,9 @@ export class ApiError extends Error {
   }
 }
 
-export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+// httpRequest 统一 /api/* 的鉴权与错误解析（401 跳登录、非 2xx 抛 ApiError 带后端 error 文案）。
+// http() 与非 JSON 响应下载（如 reportDownload）共用这条链，避免各自手写 fetch 漏鉴权/吞错误。
+export async function httpRequest(path: string, init?: RequestInit): Promise<Response> {
   const token = getToken();
   const r = await fetch(`/api${path}`, {
     ...init,
@@ -229,6 +230,12 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(r.status, message);
   }
+  return r;
+}
+
+export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  const r = await httpRequest(path, init);
   if (r.status === 204) return undefined as T;
   return r.json();
 }
@@ -1005,13 +1012,15 @@ export const api = {
     get<{ items: ReportCandidate[]; count: number }>("/reports/discover").then((r) => r.items ?? []),
   importReport: (path: string) => post<{ id: number; title: string }>("/reports/import", { path }),
   // RC-3：按报告记录的格式返回 .md / .docx（服务端校验产物 SHA-256 与 MIME）。
+  // 复用 http() 的鉴权与错误信息链（httpRequest），失败可见后端 error 文案。
   reportDownload: async (id: number, title: string, format?: string) => {
-    const token = getToken();
-    const r = await fetch(`/api/reports/${id}/download`, {
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    });
-    if (!r.ok) throw new Error(`下载失败: ${r.status}`);
-    const blob = await r.blob();
+    let blob: Blob;
+    if (MOCK) {
+      blob = new Blob([`（demo）报告 #${id} 的下载示例。`], { type: "text/markdown; charset=utf-8" });
+    } else {
+      const r = await httpRequest(`/reports/${id}/download`);
+      blob = await r.blob();
+    }
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = objUrl;

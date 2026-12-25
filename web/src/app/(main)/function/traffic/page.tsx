@@ -168,6 +168,8 @@ export default function TrafficPage() {
   const [deleteMode, setDeleteMode] = React.useState<"filter" | "selected" | "all" | null>(null); // null = dialog closed
   const [deleting, setDeleting] = React.useState(false);
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
+  const [refreshError, setRefreshError] = React.useState("");
+  const reqSeqRef = React.useRef(0);
 
   // K-08 索引库回收状态（流量停用或接口不可达时为 null，整条状态栏随之隐藏）。
   const [storage, setStorage] = React.useState<TrafficStorageStatus | null>(null);
@@ -258,6 +260,7 @@ export default function TrafficPage() {
   React.useEffect(() => {
     let alive = true;
     const load = () => {
+      const seq = ++reqSeqRef.current;
       const params = new URLSearchParams();
       params.set("page", String(page));
       params.set("size", String(size));
@@ -274,15 +277,21 @@ export default function TrafficPage() {
       if (taskFilter !== "all") params.set("task", taskFilter);
       http<TrafficListResp>(`/traffic?${params.toString()}`)
         .then((r) => {
-          if (alive) setTraffic(r);
+          // Only the newest request may paint the list/header; stale 5s polls are dropped.
+          if (alive && seq === reqSeqRef.current) {
+            setTraffic(r);
+            setRefreshError("");
+          }
         })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
+        .catch((e: Error) => {
+          // Keep the last successful snapshot for the table, but surface the failed
+          // refresh explicitly (never show a stale "录制中" status as healthy).
+          if (alive && seq === reqSeqRef.current) setRefreshError(e.message || "请求失败");
         });
       api
         .trafficHosts()
         .then((r) => {
-          if (alive) setHosts(r.hosts ?? []);
+          if (alive && seq === reqSeqRef.current) setHosts(r.hosts ?? []);
         })
         .catch(() => {
           // Keep the last successful host list during transient refresh failures.
@@ -372,6 +381,7 @@ export default function TrafficPage() {
         setDeleteMode(null);
         setSelected(null);
         setDetail(null);
+        setSelectedFlows(new Set());
         if (mode !== "filter") {
           setSelectedHosts([]);
           setPickerOpen(false);
@@ -443,18 +453,39 @@ export default function TrafficPage() {
           <p className="text-muted-foreground text-sm">全局录制代理 · 所有 HTTP 往来</p>
         </div>
         <div className="flex items-center gap-4 text-sm">
-          <span
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-medium text-xs",
-              traffic?.enabled
-                ? "border-emerald-500/20 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                : "border-transparent bg-muted text-muted-foreground",
-            )}
-          >
-            <RadioTowerIcon className="size-3.5" />
-            {traffic?.enabled ? "录制中" : "已停用"}
-          </span>
-          {traffic?.proxy && <span className="font-mono text-muted-foreground text-xs">{traffic.proxy}</span>}
+          {refreshError ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-0.5 font-medium text-destructive text-xs">
+                刷新失败
+              </span>
+              <span className="text-destructive text-xs" title={refreshError}>
+                {refreshError}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-xs"
+                onClick={() => setReloadTick((t) => t + 1)}
+              >
+                重试
+              </Button>
+            </>
+          ) : (
+            <span
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-medium text-xs",
+                traffic?.enabled
+                  ? "border-emerald-500/20 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                  : "border-transparent bg-muted text-muted-foreground",
+              )}
+            >
+              <RadioTowerIcon className="size-3.5" />
+              {traffic?.enabled ? "录制中" : "已停用"}
+            </span>
+          )}
+          {traffic?.proxy && !refreshError && (
+            <span className="font-mono text-muted-foreground text-xs">{traffic.proxy}</span>
+          )}
           <span className="text-muted-foreground text-xs">
             共 <span className="tabular-nums">{traffic?.count ?? 0}</span> 条
           </span>

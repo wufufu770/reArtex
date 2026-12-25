@@ -287,6 +287,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 翻面、与断言互相踩；与上面三个扫描同款口径。
 	if !testing.Testing() {
 		go s.RunPendingSweeper(s.ctx)
+		go RunLogRetentionSweeper(s.ctx, m.pg)
 	}
 	// E-05：自动验证队列执行器（带租约的轮询；D-06 事件驱动落地后可改 Notify 唤醒）。
 	// go test 下不启动：一次测试进程里多个 New() 各拉一个 worker，对着共享测试库
@@ -3220,7 +3221,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		evidenceError(w, err)
 		return
 	}
-	now := time.Now()
+	now := report.ExportGeneratedAt(fs)
 	stamp := now.Format("20060102-150405")
 	setDownload := func(contentType, filename string) {
 		w.Header().Set("Content-Type", contentType)
@@ -4251,30 +4252,41 @@ type trafficListDTO struct {
 	MatchSnippet string `json:"match_snippet"`
 }
 
+var errInvalidTrafficTask = errors.New("非法 task 参数")
+
 // trafficTaskScope resolves the operator page's optional `task` filter: exact
 // egress_task_id attribution first, falling back to the task's asset hosts plus
 // its [first_run_at, completed_at/now] activity window for legacy traffic.
 // Agent tools keep their own ScopeGate — this view filter never widens it.
-func (s *Server) trafficTaskScope(tr *traffic.Traffic, raw string) (traffic.TaskScope, int64) {
-	taskID, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+// Any invalid parameter or failed lookup is returned as an error: a zero-value
+// TaskScope must never silently widen the view to global traffic.
+func (s *Server) trafficTaskScope(tr *traffic.Traffic, raw string) (traffic.TaskScope, int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return traffic.TaskScope{}, 0, nil
+	}
+	taskID, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || taskID <= 0 {
-		return traffic.TaskScope{}, 0
+		return traffic.TaskScope{}, 0, errInvalidTrafficTask
 	}
-	var tsMin, tsMax int64
-	if s.m.pg != nil {
-		var firstRun, completed sql.NullInt64
-		_ = s.m.pg.QueryRow(`SELECT COALESCE(EXTRACT(EPOCH FROM first_run_at)::bigint,0),
+	if tr == nil || s.m == nil || s.m.pg == nil {
+		return traffic.TaskScope{}, 0, errors.New("任务范围数据源不可用")
+	}
+	var firstRun, completed sql.NullInt64
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(EXTRACT(EPOCH FROM first_run_at)::bigint,0),
 COALESCE(EXTRACT(EPOCH FROM completed_at)::bigint,0)
-FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&firstRun, &completed)
-		tsMin = firstRun.Int64
-		tsMax = completed.Int64
-		if tsMax == 0 {
-			tsMax = time.Now().Unix()
-		}
-		hosts, _ := s.m.pg.TrafficScopeHosts(taskID)
-		return tr.ResolveTaskScope(taskID, hosts, tsMin, tsMax), taskID
+FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&firstRun, &completed); err != nil {
+		return traffic.TaskScope{}, 0, fmt.Errorf("读取任务时间窗: %w", err)
 	}
-	return traffic.TaskScope{}, 0
+	tsMin, tsMax := firstRun.Int64, completed.Int64
+	if tsMax == 0 {
+		tsMax = time.Now().Unix()
+	}
+	hosts, err := s.m.pg.TrafficScopeHosts(taskID)
+	if err != nil {
+		return traffic.TaskScope{}, 0, fmt.Errorf("读取任务范围 host: %w", err)
+	}
+	return tr.ResolveTaskScope(taskID, hosts, tsMin, tsMax), taskID, nil
 }
 
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
@@ -4286,8 +4298,17 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
-	taskScope, taskID := s.trafficTaskScope(tr, q.Get("task"))
-	ex, matched, _ := tr.Page(traffic.PageQuery{
+	taskScope, taskID, err := s.trafficTaskScope(tr, q.Get("task"))
+	if err != nil {
+		if errors.Is(err, errInvalidTrafficTask) {
+			writeErr(w, 400, "invalid task")
+		} else {
+			log.Printf("[traffic] 任务范围解析失败：%v", err)
+			writeErr(w, 500, "读取流量任务范围失败")
+		}
+		return
+	}
+	ex, matched, err := tr.Page(traffic.PageQuery{
 		Host:    q.Get("host"),
 		Method:  q.Get("method"),
 		Query:   q.Get("q"),
@@ -4300,13 +4321,28 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Order:   q.Get("order"),
 		Task:    taskScope,
 	}, page, size)
-	count, _ := tr.Count() // global total, for the stat card
+	if err != nil {
+		log.Printf("[traffic] 分页查询失败：%v", err)
+		writeErr(w, 500, "读取流量失败")
+		return
+	}
+	count, err := tr.Count() // global total, for the stat card
+	if err != nil {
+		log.Printf("[traffic] 计数查询失败：%v", err)
+		writeErr(w, 500, "读取流量计数失败")
+		return
+	}
 	if taskID > 0 {
 		count = matched // task view's stat card shows the task's own total
 	}
 	// Full-store distribution over the same task scope, never sampled from the
 	// current page (otherwise pagination would distort the status hint).
-	buckets, _ := tr.StatusCounts(taskScope)
+	buckets, err := tr.StatusCounts(taskScope)
+	if err != nil {
+		log.Printf("[traffic] 状态分布查询失败：%v", err)
+		writeErr(w, 500, "读取流量状态分布失败")
+		return
+	}
 	base := trafficDTOs(ex)
 	dtos := make([]trafficListDTO, 0, len(base))
 	ids := make([]string, len(base))
@@ -5185,8 +5221,10 @@ func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 // gc is a no-op stub (GC not yet implemented in the new asset store).
+// /api/gc 历史上是返回 {"removed":0} 的空桩；未实现真实 GC 前诚实返回 501，
+// 不再伪报清理成功（真实证据回收走 evidence.Store.Collect / RunGC）。
 func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"removed": 0})
+	writeErr(w, 501, "通用 GC 尚未实现；证据回收请用 evidence GC/致密化入口")
 }
 
 // --- utils ---

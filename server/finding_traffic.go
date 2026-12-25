@@ -120,12 +120,14 @@ func (s *Server) suggestFindingTraffic(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var ownerTask int64
+	// findings.task_id 可为 NULL（ON DELETE SET NULL）：孤儿 finding 没有任务归属，
+	// 必须走下面的 fail-closed 403，不能因 NULL 扫描失败伪成 422/500。
+	var ownerTask sql.NullInt64
 	if err := s.m.pg.QueryRow(`SELECT task_id FROM findings WHERE id=$1`, id).Scan(&ownerTask); err != nil {
 		evidenceError(w, err)
 		return
 	}
-	scopeTask := ownerTask
+	scopeTask := ownerTask.Int64
 	if raw := strings.TrimSpace(r.URL.Query().Get("context_task")); raw != "" {
 		task := s.m.ResolveTask(raw)
 		if task == nil {
@@ -144,14 +146,24 @@ func (s *Server) suggestFindingTraffic(w http.ResponseWriter, r *http.Request) {
 	gate := trafficScopeGate{pg: s.m.pg}
 	allowed, err := gate.AllowedHosts(agent.WithRunInfo(r.Context(), agent.RunInfo{TaskID: scopeTask}))
 	if err != nil {
-		writeErr(w, 403, err.Error())
+		if strings.Contains(err.Error(), "缺少任务上下文") {
+			writeErr(w, 403, "缺少任务范围上下文，无法给出只读候选")
+			return
+		}
+		log.Printf("[finding-traffic] 范围门数据源故障（finding=%d task=%d）：%v", id, scopeTask, err)
+		writeErr(w, 500, "范围判定数据源不可用")
 		return
 	}
 	tr := s.m.Traffic()
 	ids := []string{}
 	var repro []byte
 	if tr != nil && len(allowed) > 0 {
-		sc, _ := s.trafficTaskScope(tr, strconv.FormatInt(scopeTask, 10))
+		sc, _, err := s.trafficTaskScope(tr, strconv.FormatInt(scopeTask, 10))
+		if err != nil {
+			log.Printf("[finding-traffic] 任务范围解析失败（finding=%d task=%d）：%v", id, scopeTask, err)
+			writeErr(w, 500, "任务范围数据源不可用")
+			return
+		}
 		rows, _, err := tr.Page(traffic.PageQuery{Task: sc}, 0, suggestRouteCandidateLimit)
 		if err != nil {
 			evidenceError(w, err)

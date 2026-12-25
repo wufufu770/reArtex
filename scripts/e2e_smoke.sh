@@ -18,7 +18,6 @@ trap 'kill "${SRV:-0}" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 export ARTEX_DATA_DIR="$TMP/data"
 export ARTEX_ADDR="127.0.0.1:${PORT}"
-if [ -n "${ARTEX_PG_DSN:-}" ]; then :; fi
 # DSN 由调用方供给（CI：service 容器；本地：既有环境）。
 
 echo "── 起服务：$BIN (:$PORT)"
@@ -63,7 +62,8 @@ done
 [ "$FAIL" = "0" ] && echo "   ${#ROUTES[@]} 页全部 200 ✓"
 
 echo "── 关键内容检查"
-grep -q "ARTEX" "$TMP/data" 2>/dev/null || true
+# 登录页正文必须含平台标识（此前对 $TMP/data 目录做的 grep -q ... || true 是
+# 恒被吞掉的无操作检查，已移除，只保留下面对真实响应的断言）。
 BODY=$(curl -s -m 5 "$BASE/login")
 echo "$BODY" | grep -q "ARTEX" || { echo "   ✗ 登录页缺平台标识"; FAIL=1; }
 # 尾斜杠与 legacy 兼容链（0.15.1 语义：pianfeng 真页面 200（无斜杠/尾斜杠同内容），

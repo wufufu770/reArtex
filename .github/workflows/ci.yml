@@ -110,8 +110,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
-      - name: 纯逻辑测试（mention 触发与 token 分流）
-        run: npm run test:mentions
+      - name: 前端回归护栏（10 项历史事故防线，含 mention 触发与 token 分流）
+        run: npm run test:guards
         working-directory: web
       - run: npm run build:static
         working-directory: web
@@ -273,7 +273,7 @@ jobs:
           python3 scripts/rsi_guard.py --base "$BASE" --enforce --tier 2
           fi
 
-  # e2e 冒烟（0.14.9 H1）：内嵌前端（embedui）起真服务——45 条路由 HTTP 200 +
+  # e2e 冒烟（0.14.9 H1）：内嵌前端（embedui）起真服务——62 条路由 HTTP 200 +
   # 尾斜杠 200 serve + legacy 308 链 + 登录页平台标识。需要前端产物（frontend
   # job 的 web-dist）与真实 PG（service；应用起库即跑迁移）。
   e2e-smoke:
@@ -305,7 +305,7 @@ jobs:
         with:
           name: web-dist
           path: server/webui/dist
-      - name: e2e smoke（45 路由 + URL 语义 + 平台标识）
+      - name: e2e smoke（62 路由 + URL 语义 + 平台标识）
         run: |
           go build -tags embedui -o /tmp/artex-e2e ./cmd/artex
           ./scripts/e2e_smoke.sh /tmp/artex-e2e 8791

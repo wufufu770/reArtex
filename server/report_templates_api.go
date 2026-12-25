@@ -8,8 +8,10 @@ package server
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -56,15 +58,23 @@ func getReportTemplateFull(pg *db.DB, id int64) (*reportTemplateFull, error) {
 }
 
 func validateTemplateMeta(s *Server, companyName, companyNameEN, logoPath, personnelJSON, cvssVersion, locale *string) error {
+	if companyName != nil && utf8.RuneCountInString(strings.TrimSpace(*companyName)) > reportCompanyNameMaxRunes {
+		return fmt.Errorf("company_name 不得超过 %d 字符", reportCompanyNameMaxRunes)
+	}
+	if companyNameEN != nil && utf8.RuneCountInString(strings.TrimSpace(*companyNameEN)) > reportCompanyNameMaxRunes {
+		return fmt.Errorf("company_name_en 不得超过 %d 字符", reportCompanyNameMaxRunes)
+	}
 	if personnelJSON != nil && !validPersonnelJSON(*personnelJSON) {
 		return errors.New("personnel_json 必须是合法 JSON 数组（≤64KB）")
 	}
 	if cvssVersion != nil && !validCVSSVersion(*cvssVersion) {
 		return errors.New("cvss_version 仅支持 2.0 / 3.0 / 3.1 / 4.0")
 	}
-	if locale != nil && strings.TrimSpace(*locale) != "" {
-		switch normalizeReportLocale(*locale) {
-		case "zh-CN", "zh-TW", "en-US":
+	// 校验原值属于白名单枚举，不能经 normalizeReportLocale 静默归一成 zh-CN；
+	// 空串表示显式清空模板覆盖（回退单例设置）。
+	if locale != nil {
+		switch strings.TrimSpace(*locale) {
+		case "", "zh-CN", "zh-TW", "en-US":
 		default:
 			return errors.New("locale 仅支持 zh-CN / zh-TW / en-US")
 		}
@@ -137,50 +147,74 @@ func (s *Server) reportTemplatesCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	id, err := pg.CreateReportTemplate(req.Name, req.Description, req.Body, "operator")
-	if err != nil {
-		writeErr(w, 400, err.Error())
+	name := strings.TrimSpace(req.Name)
+	body := strings.TrimSpace(req.Body)
+	if name == "" {
+		writeErr(w, 400, "模板名不能为空")
 		return
 	}
-	if _, err := updateReportTemplateMeta(pg, id, req.CompanyName, req.CompanyNameEN, req.LogoPath, req.PersonnelJSON, req.CVSSVersion, req.Locale); err != nil {
+	if body == "" {
+		writeErr(w, 400, "模板正文不能为空")
+		return
+	}
+	// 同名 POST 覆盖：一条 UPSERT 同时重置正文与全部 RC-2 元数据（缺席 ⇒ NULL），
+	// 杜绝「旧模板元数据残留、回退单例不可达」。
+	meta := reportTemplateMetaArgs(req.CompanyName, req.CompanyNameEN, req.LogoPath, req.PersonnelJSON, req.CVSSVersion, req.Locale, true)
+	var id int64
+	err := pg.QueryRow(`INSERT INTO report_templates
+(name, description, body, created_by, company_name, company_name_en, logo_path, personnel_json, cvss_version, locale)
+VALUES ($1, $2, $3, 'operator', $4, $5, $6, $7, $8, $9)
+ON CONFLICT (name) DO UPDATE SET
+description = EXCLUDED.description, body = EXCLUDED.body, updated_at = now(),
+company_name = EXCLUDED.company_name, company_name_en = EXCLUDED.company_name_en,
+logo_path = EXCLUDED.logo_path, personnel_json = EXCLUDED.personnel_json,
+cvss_version = EXCLUDED.cvss_version, locale = EXCLUDED.locale
+RETURNING id`, name, req.Description, body, meta[0], meta[1], meta[2], meta[3], meta[4], meta[5]).Scan(&id)
+	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
-// updateReportTemplateMeta 写 RC-2 可空预设列（NULL = 回退单例设置）。
-func updateReportTemplateMeta(pg *db.DB, id int64, companyName, companyNameEN, logoPath, personnelJSON, cvssVersion, locale *string) (bool, error) {
-	if companyName == nil && companyNameEN == nil && logoPath == nil && personnelJSON == nil && cvssVersion == nil && locale == nil {
-		return true, nil
+// reportTemplateMetaSetSQL 生成 6 个可空预设列的 CASE WHEN 赋值子句：
+// NULL = 不改（PUT）；空串 = 显式清空为 NULL（回退单例设置）；其余 = 写入新值。
+// 这样 COALESCE 无法区分的「缺席」与「显式清空」在 SQL 层彻底分开。
+func reportTemplateMetaSetSQL(startParam int) string {
+	cols := []string{"company_name", "company_name_en", "logo_path", "personnel_json", "cvss_version", "locale"}
+	parts := make([]string, 0, len(cols))
+	for i, col := range cols {
+		p := startParam + i
+		parts = append(parts, fmt.Sprintf("%s = CASE WHEN $%d::text IS NULL THEN %s WHEN $%d = '' THEN NULL ELSE $%d END",
+			col, p, col, p, p))
 	}
-	loc := (*string)(nil)
-	if locale != nil {
-		v := normalizeReportLocale(*locale)
-		loc = &v
-	}
-	tag, err := pg.Exec(`UPDATE report_templates SET
-company_name = COALESCE($2, company_name),
-company_name_en = COALESCE($3, company_name_en),
-logo_path = COALESCE($4, logo_path),
-personnel_json = COALESCE($5, personnel_json),
-cvss_version = COALESCE($6, cvss_version),
-locale = COALESCE($7, locale),
-updated_at = now()
-WHERE id=$1`, id, nilIfEmpty(companyName), nilIfEmpty(companyNameEN), nilIfEmpty(logoPath), nilIfEmpty(personnelJSON), nilIfEmpty(cvssVersion), loc)
-	if err != nil {
-		return false, err
-	}
-	n, _ := tag.RowsAffected()
-	return n > 0, nil
+	return strings.Join(parts, ",\n")
 }
 
-func nilIfEmpty(s *string) *string {
-	if s == nil || strings.TrimSpace(*s) == "" {
-		return nil
+// reportTemplateMetaArgs 归一化 RC-2 元数据为 SQL 参数：
+//   - PUT：nil ⇒ SQL NULL（CASE 视为「不改」）；显式空串 ⇒ SQL ”（CASE 清空为 NULL）；
+//   - POST（postMode）：nil / 空串一律 ⇒ SQL NULL（同名覆盖重置元数据、新模板回退单例）。
+func reportTemplateMetaArgs(companyName, companyNameEN, logoPath, personnelJSON, cvssVersion, locale *string, postMode bool) [6]any {
+	arg := func(v *string, norm func(string) string) any {
+		if v == nil {
+			return nil
+		}
+		s := strings.TrimSpace(*v)
+		if s == "" {
+			if postMode {
+				return nil
+			}
+			return ""
+		}
+		if norm != nil {
+			s = norm(s)
+		}
+		return s
 	}
-	v := strings.TrimSpace(*s)
-	return &v
+	return [6]any{
+		arg(companyName, nil), arg(companyNameEN, nil), arg(logoPath, nil),
+		arg(personnelJSON, nil), arg(cvssVersion, nil), arg(locale, normalizeReportLocale),
+	}
 }
 
 // reportTemplatesUpdate PUT /api/report-templates/{id} —— 改（可空 = 不改）。
@@ -213,28 +247,44 @@ func (s *Server) reportTemplatesUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// 先确认存在：可能只改元数据，pg.UpdateReportTemplate 会因基础列全空而返回 false。
 	if err := pg.EnsureReportTemplatesSchema(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	var exists int
-	if err := pg.QueryRow(`SELECT 1 FROM report_templates WHERE id=$1`, id).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, 404, "模板不存在")
+	var name *string
+	if req.Name != nil {
+		v := strings.TrimSpace(*req.Name)
+		if v == "" {
+			writeErr(w, 400, "模板名不能为空")
 			return
 		}
+		name = &v
+	}
+	if req.Body != nil && strings.TrimSpace(*req.Body) == "" {
+		writeErr(w, 400, "模板正文不能为空")
+		return
+	}
+	// 单条 UPDATE 合并基础列与 RC-2 元数据：非事务两步 UPDATE 的 lost update /
+	// 半更新窗口消失；最终 RowsAffected=0 即 404。
+	meta := reportTemplateMetaArgs(req.CompanyName, req.CompanyNameEN, req.LogoPath, req.PersonnelJSON, req.CVSSVersion, req.Locale, false)
+	tag, err := pg.Exec(`UPDATE report_templates SET
+name = CASE WHEN $2::text IS NULL THEN name ELSE $2 END,
+description = CASE WHEN $3::text IS NULL THEN description ELSE $3 END,
+body = CASE WHEN $4::text IS NULL THEN body ELSE $4 END,
+`+reportTemplateMetaSetSQL(5)+`,
+updated_at = now()
+WHERE id=$1`, id, name, req.Description, req.Body, meta[0], meta[1], meta[2], meta[3], meta[4], meta[5])
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	n, err := tag.RowsAffected()
+	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if req.Name != nil || req.Description != nil || req.Body != nil {
-		if _, err := pg.UpdateReportTemplate(id, req.Name, req.Description, req.Body); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-	}
-	if _, err := updateReportTemplateMeta(pg, id, req.CompanyName, req.CompanyNameEN, req.LogoPath, req.PersonnelJSON, req.CVSSVersion, req.Locale); err != nil {
-		writeErr(w, 400, err.Error())
+	if n == 0 {
+		writeErr(w, 404, "模板不存在")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

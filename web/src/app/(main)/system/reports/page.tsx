@@ -106,6 +106,10 @@ export default function ReportsPage() {
   const [genStatus, setGenStatus] = React.useState("");
   const [genResult, setGenResult] = React.useState<ReportFull | null>(null);
   const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  // 生成/轮询令牌：超时或关弹窗后使在途请求失效，不再回写状态。
+  const generationTokenRef = React.useRef(0);
+  // 列表加载序号：丢弃迟到的旧响应，避免覆盖最新筛选结果。
+  const loadSeqRef = React.useRef(0);
 
   // RC-2 出具方设置（单例）与命名预设模板 CRUD。
   const [settings, setSettings] = React.useState<ReportSettings | null>(null);
@@ -126,13 +130,20 @@ export default function ReportsPage() {
   const [tplCVSS, setTplCVSS] = React.useState("");
   const [tplLocale, setTplLocale] = React.useState("");
   const [tplSaving, setTplSaving] = React.useState(false);
+  const [templatesError, setTemplatesError] = React.useState("");
+  // 破坏性操作的全局 busy 守卫（清除 Logo / 删模板 / 删报告 / 归档 / 还原）。
+  const [destructiveBusy, setDestructiveBusy] = React.useState("");
 
-  const stopPoll = React.useCallback(() => {
+  const clearPollTimer = React.useCallback(() => {
     if (pollRef.current) {
       clearInterval(pollRef.current);
       pollRef.current = null;
     }
   }, []);
+  const stopPoll = React.useCallback(() => {
+    clearPollTimer();
+    generationTokenRef.current += 1;
+  }, [clearPollTimer]);
   // 离页清理轮询 timer，避免在别的页面弹出生成结果。
   React.useEffect(() => () => stopPoll(), [stopPoll]);
 
@@ -202,11 +213,15 @@ export default function ReportsPage() {
     });
   }
 
-  function pollReport(reportId: number) {
-    stopPoll();
+  function pollReport(reportId: number, token: number) {
+    clearPollTimer();
     let n = 0;
     setGenStatus("生成中：等待报告落库…");
     pollRef.current = setInterval(() => {
+      if (generationTokenRef.current !== token) {
+        stopPoll();
+        return;
+      }
       n += 1;
       if (n > 20) {
         stopPoll();
@@ -218,6 +233,7 @@ export default function ReportsPage() {
       api
         .reportGet(reportId)
         .then((full) => {
+          if (generationTokenRef.current !== token) return;
           stopPoll();
           setGenerating(false);
           setGenStatus("已生成");
@@ -226,7 +242,7 @@ export default function ReportsPage() {
           load();
         })
         .catch(() => {
-          // 报告尚未可见，继续轮询
+          // 报告尚未可见，继续轮询；令牌校验在下一轮开头
         });
     }, 800);
   }
@@ -236,6 +252,7 @@ export default function ReportsPage() {
     const selectedIDs = allFindingIDs.filter((id) => selFindings.has(id));
     // 严格子集才传 finding_ids；空/全选一律省略（后端按任务全量口径）。
     const isSubset = selectedIDs.length > 0 && selectedIDs.length < allFindingIDs.length;
+    const token = ++generationTokenRef.current;
     setGenerating(true);
     setGenResult(null);
     api
@@ -249,10 +266,12 @@ export default function ReportsPage() {
         findingIds: isSubset ? selectedIDs.map(Number) : undefined,
       })
       .then((r) => {
+        if (generationTokenRef.current !== token) return;
         toast.success(`已提交生成（${r.findings} 条发现）`);
-        pollReport(r.report_id);
+        pollReport(r.report_id, token);
       })
       .catch((e) => {
+        if (generationTokenRef.current !== token) return;
         setGenerating(false);
         setGenStatus("");
         toast.error(`生成失败：${(e as Error).message}`);
@@ -270,26 +289,40 @@ export default function ReportsPage() {
   const [combining, setCombining] = React.useState(false);
 
   const load = React.useCallback(() => {
+    const seq = ++loadSeqRef.current;
     api
       .reports({ tag: tagFilter, q: searchQ, archived: showArchived })
       .then((items) => {
+        if (seq !== loadSeqRef.current) return;
         setReports(items);
         setSelected((cur) => cur.filter((id) => items.some((r) => r.id === id)));
       })
-      .catch((e) => toast.error(`读取报告列表失败：${(e as Error).message}`))
-      .finally(() => setLoaded(true));
+      .catch((e) => {
+        if (seq !== loadSeqRef.current) return;
+        toast.error(`读取报告列表失败：${(e as Error).message}`);
+      })
+      .finally(() => {
+        if (seq === loadSeqRef.current) setLoaded(true);
+      });
   }, [tagFilter, searchQ, showArchived]);
 
   React.useEffect(() => {
     load();
   }, [load]);
 
-  // 模板列表（生成初稿的下拉 + 模板管理卡）。
+  // 模板列表（生成初稿的下拉 + 模板管理卡）：失败可见，不伪装成「暂无命名模板」。
   const loadTemplates = React.useCallback(() => {
     api
       .reportTemplates()
-      .then(setTemplates)
-      .catch(() => undefined);
+      .then((list) => {
+        setTemplates(list);
+        setTemplatesError("");
+      })
+      .catch((e) => {
+        const msg = (e as Error).message || "读取命名模板失败";
+        setTemplatesError(msg);
+        toast.error(`读取命名模板失败：${msg}`);
+      });
   }, []);
   React.useEffect(() => {
     loadTemplates();
@@ -361,6 +394,8 @@ export default function ReportsPage() {
   }
 
   function clearLogo() {
+    if (destructiveBusy || uploadingLogo || savingSettings) return;
+    setDestructiveBusy("clear-logo");
     api
       .clearReportLogo()
       .then(() => {
@@ -368,7 +403,8 @@ export default function ReportsPage() {
         loadSettings();
         toast.success("Logo 已清除");
       })
-      .catch((e) => toast.error(`清除失败：${(e as Error).message}`));
+      .catch((e) => toast.error(`清除失败：${(e as Error).message}`))
+      .finally(() => setDestructiveBusy(""));
   }
 
   function openTplDialog(t?: ReportTemplate) {
@@ -385,11 +421,12 @@ export default function ReportsPage() {
 
   function saveTemplate() {
     if (!tplName.trim() || !tplBody.trim() || tplSaving) return;
+    // 编辑时显式发送空串表达「清空该覆盖、回退单例设置」；省略字段会被后端当成「不改」。
     const meta = {
-      company_name: tplCompany.trim() || undefined,
-      company_name_en: tplCompanyEN.trim() || undefined,
-      cvss_version: tplCVSS.trim() || undefined,
-      locale: tplLocale || undefined,
+      company_name: tplCompany.trim(),
+      company_name_en: tplCompanyEN.trim(),
+      cvss_version: tplCVSS.trim(),
+      locale: tplLocale,
     };
     setTplSaving(true);
     const req = tplEditing
@@ -406,7 +443,9 @@ export default function ReportsPage() {
   }
 
   function deleteTemplate(t: ReportTemplate) {
+    if (destructiveBusy || tplSaving) return;
     if (!window.confirm(`删除命名模板「${t.name}」？已生成的报告不受影响。`)) return;
+    setDestructiveBusy(`tpl-delete-${t.id}`);
     api
       .deleteReportTemplate(t.id)
       .then(() => {
@@ -414,7 +453,8 @@ export default function ReportsPage() {
         if (genTemplateID === String(t.id)) setGenTemplateID("");
         loadTemplates();
       })
-      .catch((e) => toast.error(`删除失败：${(e as Error).message}`));
+      .catch((e) => toast.error(`删除失败：${(e as Error).message}`))
+      .finally(() => setDestructiveBusy(""));
   }
 
   // 选模板自动预填 locale（模板 > 单例设置；显式语言选择仍可覆盖）。
@@ -470,35 +510,44 @@ export default function ReportsPage() {
   }
 
   function remove(r: ReportMeta) {
+    if (destructiveBusy) return;
     if (!window.confirm(`删除报告「${r.title}」？工作空间里的原始文件不受影响。`)) return;
+    setDestructiveBusy(`report-remove-${r.id}`);
     api
       .deleteReport(r.id)
       .then(() => {
         toast.success("已删除");
         load();
       })
-      .catch((e) => toast.error(`删除失败：${(e as Error).message}`));
+      .catch((e) => toast.error(`删除失败：${(e as Error).message}`))
+      .finally(() => setDestructiveBusy(""));
   }
 
   // F-07：归档/还原（状态变更不删数据，归档视图 ?archived=1 可查）。
   function archiveRow(r: ReportMeta) {
+    if (destructiveBusy) return;
+    setDestructiveBusy(`report-archive-${r.id}`);
     api
       .archiveReport(r.id)
       .then(() => {
         toast.success("已归档（归档视图可查）");
         load();
       })
-      .catch((e) => toast.error(`归档失败：${(e as Error).message}`));
+      .catch((e) => toast.error(`归档失败：${(e as Error).message}`))
+      .finally(() => setDestructiveBusy(""));
   }
 
   function unarchiveRow(r: ReportMeta) {
+    if (destructiveBusy) return;
+    setDestructiveBusy(`report-unarchive-${r.id}`);
     api
       .unarchiveReport(r.id)
       .then(() => {
         toast.success("已还原");
         load();
       })
-      .catch((e) => toast.error(`还原失败：${(e as Error).message}`));
+      .catch((e) => toast.error(`还原失败：${(e as Error).message}`))
+      .finally(() => setDestructiveBusy(""));
   }
 
   function toggleSelect(id: number) {
@@ -695,6 +744,7 @@ export default function ReportsPage() {
                         variant="ghost"
                         className="size-7"
                         title="还原到默认列表"
+                        disabled={Boolean(destructiveBusy)}
                         onClick={() => unarchiveRow(r)}
                       >
                         <ArchiveRestoreIcon className="size-3.5" />
@@ -705,12 +755,20 @@ export default function ReportsPage() {
                         variant="ghost"
                         className="size-7"
                         title="归档（默认列表隐藏，归档视图可查，不删数据）"
+                        disabled={Boolean(destructiveBusy)}
                         onClick={() => archiveRow(r)}
                       >
                         <ArchiveIcon className="size-3.5" />
                       </Button>
                     )}
-                    <Button size="icon" variant="ghost" className="size-7" title="删除" onClick={() => remove(r)}>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="size-7"
+                      title="删除"
+                      disabled={Boolean(destructiveBusy)}
+                      onClick={() => remove(r)}
+                    >
                       <Trash2Icon className="size-3.5 text-destructive" />
                     </Button>
                   </span>
@@ -720,6 +778,73 @@ export default function ReportsPage() {
           </TableBody>
         </Table>
         );
+      </div>
+    );
+  }
+
+  // renderTemplatesBody 渲染模板列表（避开嵌套三元 lint：失败 / 空 / 有数据三分支各走各的 return）。
+  function renderTemplatesBody(): React.ReactNode {
+    if (templatesError) {
+      return (
+        <div className="flex flex-wrap items-center justify-center gap-2 py-4 text-destructive text-sm">
+          <span>读取命名模板失败：{templatesError}</span>
+          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={loadTemplates}>
+            重试
+          </Button>
+        </div>
+      );
+    }
+    if (templates.length === 0) {
+      return <p className="py-4 text-center text-sm text-muted-foreground">暂无命名模板；可新建带出具方预设的模板。</p>;
+    }
+    return (
+      <div className="max-h-72 overflow-y-auto rounded-md border">
+        <Table>
+          <TableHeader className="sticky top-0 z-10 bg-card">
+            <TableRow>
+              <TableHead>名称</TableHead>
+              <TableHead className="w-24">语言</TableHead>
+              <TableHead>出具方覆盖</TableHead>
+              <TableHead className="w-20">CVSS</TableHead>
+              <TableHead>说明</TableHead>
+              <TableHead className="w-24 text-right">操作</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {templates.map((t) => (
+              <TableRow key={t.id}>
+                <TableCell className="font-medium">{t.name}</TableCell>
+                <TableCell className="font-mono text-xs">{t.locale || "（跟随单例）"}</TableCell>
+                <TableCell className="text-xs text-muted-foreground">
+                  {t.company_name || t.company_name_en || "（跟随单例）"}
+                </TableCell>
+                <TableCell className="font-mono text-xs">{t.cvss_version || "—"}</TableCell>
+                <TableCell className="max-w-64 truncate text-xs text-muted-foreground">{t.description}</TableCell>
+                <TableCell className="text-right">
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="size-7"
+                    title="编辑模板"
+                    onClick={() => openTplDialog(t)}
+                  >
+                    <PencilIcon className="size-3.5" />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="size-7"
+                    title="删除模板"
+                    disabled={Boolean(destructiveBusy) || tplSaving}
+                    onClick={() => deleteTemplate(t)}
+                  >
+                    <Trash2Icon className="size-3.5 text-destructive" />
+                  </Button>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
       </div>
     );
   }
@@ -896,7 +1021,13 @@ export default function ReportsPage() {
                 />
               </label>
               {settings?.logo_path && (
-                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={clearLogo}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs"
+                  disabled={Boolean(destructiveBusy) || uploadingLogo || savingSettings}
+                  onClick={clearLogo}
+                >
                   清除
                 </Button>
               )}
@@ -920,59 +1051,7 @@ export default function ReportsPage() {
             选用模板时自动预填默认语言，元数据优先于单例出具方设置
           </CardDescription>
         </CardHeader>
-        <CardContent>
-          {templates.length === 0 ? (
-            <p className="py-4 text-center text-sm text-muted-foreground">暂无命名模板；可新建带出具方预设的模板。</p>
-          ) : (
-            <div className="max-h-72 overflow-y-auto rounded-md border">
-              <Table>
-                <TableHeader className="sticky top-0 z-10 bg-card">
-                  <TableRow>
-                    <TableHead>名称</TableHead>
-                    <TableHead className="w-24">语言</TableHead>
-                    <TableHead>出具方覆盖</TableHead>
-                    <TableHead className="w-20">CVSS</TableHead>
-                    <TableHead>说明</TableHead>
-                    <TableHead className="w-24 text-right">操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {templates.map((t) => (
-                    <TableRow key={t.id}>
-                      <TableCell className="font-medium">{t.name}</TableCell>
-                      <TableCell className="font-mono text-xs">{t.locale || "（跟随单例）"}</TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {t.company_name || t.company_name_en || "（跟随单例）"}
-                      </TableCell>
-                      <TableCell className="font-mono text-xs">{t.cvss_version || "—"}</TableCell>
-                      <TableCell className="max-w-64 truncate text-xs text-muted-foreground">{t.description}</TableCell>
-                      <TableCell className="text-right">
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="size-7"
-                          title="编辑模板"
-                          onClick={() => openTplDialog(t)}
-                        >
-                          <PencilIcon className="size-3.5" />
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="size-7"
-                          title="删除模板"
-                          onClick={() => deleteTemplate(t)}
-                        >
-                          <Trash2Icon className="size-3.5 text-destructive" />
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-          )}
-        </CardContent>
+        <CardContent>{renderTemplatesBody()}</CardContent>
       </Card>
 
       {/* 编辑/查看：标题 + 正文实时编辑，保存落库 */}
@@ -1013,7 +1092,11 @@ export default function ReportsPage() {
                 {editing && (
                   <Button
                     variant="outline"
-                    onClick={() => api.reportDownload(editing.id, draftTitle || editing.title, editing.format)}
+                    onClick={() =>
+                      api
+                        .reportDownload(editing.id, draftTitle || editing.title, editing.format)
+                        .catch((e) => toast.error((e as Error).message))
+                    }
                   >
                     <DownloadIcon /> 下载 {editing.format === "docx" ? ".docx" : ".md"}
                   </Button>
@@ -1139,11 +1222,19 @@ export default function ReportsPage() {
             </div>
 
             {genFormat === "docx" && (
-              <p className="rounded-md border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
-                Word 输出只本地化确定性章节、表头、严重度/CVSS 标签与页眉页脚（zh-CN / zh-TW / en-US，含 PAGE + NUMPAGES
-                域）； 中文 <code className="font-mono">findings.report</code>{" "}
-                与漏洞摘要正文保留源语言，不做机器翻译，结论以人工复核为准。
-              </p>
+              <div className="flex flex-col gap-1 rounded-md border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+                <p>
+                  Word 输出只本地化确定性章节、表头、严重度/CVSS 标签与页眉页脚（zh-CN / zh-TW / en-US，含 PAGE +
+                  NUMPAGES 域）； 中文 <code className="font-mono">findings.report</code>{" "}
+                  与漏洞摘要正文保留源语言，不做机器翻译，结论以人工复核为准。
+                </p>
+                {genTemplateID && (
+                  <p>
+                    已选命名模板：模板正文仅用于 Markdown 正文与库内存储；Word (.docx)
+                    产物按确定性本地化骨架生成，模板的出具方元数据与默认语言仍生效。
+                  </p>
+                )}
+              </div>
             )}
 
             {selTask && (
@@ -1285,7 +1376,7 @@ export default function ReportsPage() {
             <DialogDescription>
               模板正文为 Markdown，支持{" "}
               {
-                "{{title}} {{goal}} {{generated_at}} {{task_status}} {{severity_counts}} {{findings}} {{findings_count}} {{diffs_count}} {{gaps_count}}"
+                "{{title}} {{goal}} {{generated_at}} {{task_status}} {{severity_counts}} {{findings}} {{findings_count}} {{diffs_count}} {{gaps_count}} {{reproduction}}"
               }{" "}
               占位；留空的元数据回退出具方单例设置。
             </DialogDescription>

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/report"
 )
 
 // exportManifestEntry manifest.json 成员行（卡面五键）。findings 模式下
@@ -92,6 +93,7 @@ func collapseForDocx(fs []*db.DBFinding) ([]docxKeep, int) {
 
 // renderFindingsDocx 合并单文档 pro docx（format=docx）。
 func (s *Server) renderFindingsDocx(fs []*db.DBFinding, now time.Time) ([]byte, error) {
+	now = report.ExportGeneratedAt(fs)
 	kept, collapsed := collapseForDocx(fs)
 
 	// 封面素材：严重度计数 + 任务列表。
@@ -304,11 +306,13 @@ func findingDocxBasename(f *db.DBFinding) string {
 // buildFindingsDocxZip 一漏洞一 docx 批量（format=docx-zip）：duplicate 状态
 // 行不出单独文件（已折进父章/父文件），其余每条一份单漏洞 pro docx + manifest。
 func (s *Server) buildFindingsDocxZip(fs []*db.DBFinding, now time.Time) ([]byte, error) {
+	now = report.ExportGeneratedAt(fs)
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	entries := make([]exportManifestEntry, 0, len(fs)+1)
 	add := func(name string, data []byte, format string, sourceIDs []int64) error {
-		h := &zip.FileHeader{Name: name, Modified: now.UTC()}
+		// ZIP 成员修改时间固定零值，避免导出时刻污染字节流。
+		h := &zip.FileHeader{Name: name, Modified: time.Time{}}
 		fw, err := zw.CreateHeader(h)
 		if err != nil {
 			return err

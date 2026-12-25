@@ -15,8 +15,10 @@ package server
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -71,8 +73,9 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 		Format        *string `json:"format"`
 		Client        string  `json:"client"`
 	}
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
 	}
 	if req.TaskID <= 0 {
 		writeErr(w, 400, "task_id 必填")
@@ -93,7 +96,11 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 	err := pg.QueryRow(`SELECT name, goal, description, status, completed_at, created_at FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
 		req.TaskID).Scan(&name, &goal, &desc, &status, &completedAt, &createdAt)
 	if err != nil {
-		writeErr(w, 404, "任务不存在")
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, "任务不存在")
+			return
+		}
+		writeErr(w, 500, "读取生成任务失败: "+err.Error())
 		return
 	}
 	done := ""
@@ -402,16 +409,14 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 		}
 	}
 
+	// RC-3：产物落库原子性——先确定产物字节，再在单事务内分配 ID 并「一条带产物元数据
+	// 的 INSERT」落报告行，写临时文件后 os.Rename 原子替换受控产物；任一步失败显式
+	// os.Remove 临时文件，提交后 rename 失败则补偿 DELETE 并核对错误（fail-visible 记日志）。
 	var taskPtr = &req.TaskID
-	// 0.15.43 #8：任务生成初稿自动打系统标签 reartex:report（forward-only，
-	// 人工更新不可移除——db 层强制保留）。
-	id, err := pg.CreateReport(title, body, "report-gen", taskPtr, "", db.ReportSystemTag)
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	if err := pg.EnsureReportsSchema(); err != nil {
+		writeErr(w, 500, "报告表不可用: "+err.Error())
 		return
 	}
-	// RC-3：按格式落产物到受控目录并记录 SHA-256；任一步失败则回滚报告行，
-	// 不留「报告已落库但下载缺失」的半份产物。
 	var artifactBytes []byte
 	if format == "docx" {
 		artifactBytes, err = buildReportDocx(s, reportDocxInput{
@@ -434,7 +439,6 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 			ReproductionLines: reproLinesFromTranscript(reproTranscript.Text),
 		})
 		if err != nil {
-			_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
 			writeErr(w, 500, "生成 DOCX 失败: "+err.Error())
 			return
 		}
@@ -443,35 +447,85 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 	}
 	sum := sha256.Sum256(artifactBytes)
 	sha := hex.EncodeToString(sum[:])
+
+	tx, err := pg.Begin()
+	if err != nil {
+		writeErr(w, 500, "开启报告落库事务失败: "+err.Error())
+		return
+	}
+	committed := false
+	var tmpPath string
+	rollbackAndCleanup := func() {
+		if tmpPath != "" {
+			if rerr := os.Remove(tmpPath); rerr != nil && !os.IsNotExist(rerr) {
+				log.Printf("[report-gen] task=%d 清理临时产物 %s 失败: %v", req.TaskID, tmpPath, rerr)
+			}
+			tmpPath = ""
+		}
+		if !committed {
+			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+				log.Printf("[report-gen] task=%d 回滚报告落库事务失败: %v", req.TaskID, rerr)
+			}
+		}
+	}
+	var id int64
+	if err := tx.QueryRow(`SELECT nextval(pg_get_serial_sequence('reports','id'))::bigint`).Scan(&id); err != nil {
+		rollbackAndCleanup()
+		writeErr(w, 500, "分配报告 ID 失败: "+err.Error())
+		return
+	}
 	name, ok := reportSafeFilename(id, format, locale)
 	if !ok {
-		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+		rollbackAndCleanup()
 		writeErr(w, 500, "报告产物文件名不合法")
 		return
 	}
 	rel := reportArtifactDirRel + "/" + name
 	abs, _, ok := s.resolveReportControlledPath(rel, reportArtifactDirRel)
 	if !ok {
-		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+		rollbackAndCleanup()
 		writeErr(w, 500, "报告产物路径被安全策略拒绝")
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
-		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+		rollbackAndCleanup()
 		writeErr(w, 500, "建报告产物目录失败: "+err.Error())
 		return
 	}
-	if err := writeReportArtifact(abs, artifactBytes); err != nil {
-		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+	tmpPath, err = writeReportArtifactTemp(filepath.Dir(abs), artifactBytes)
+	if err != nil {
+		tmpPath = ""
+		rollbackAndCleanup()
 		writeErr(w, 500, "写报告产物失败: "+err.Error())
 		return
 	}
-	if _, err := pg.Exec(`UPDATE reports SET format=$2, locale=$3, artifact_path=$4, artifact_size=$5, artifact_sha256=$6 WHERE id=$1`,
-		id, format, locale, rel, len(artifactBytes), sha); err != nil {
-		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
-		writeErr(w, 500, "保存报告产物元数据失败: "+err.Error())
+	// 0.15.43 #8：任务生成初稿自动打系统标签 reartex:report（forward-only，
+	// 人工更新不可移除——db 层强制保留）。
+	_, err = tx.Exec(`INSERT INTO reports
+(id, title, task_id, source_path, content, created_by, tags, format, locale, artifact_path, artifact_size, artifact_sha256)
+VALUES ($1, $2, $3, NULL, $4, 'report-gen', $5, $6, $7, $8, $9, $10)`,
+		id, title, taskPtr, body, db.ReportSystemTag, format, locale, rel, len(artifactBytes), sha)
+	if err != nil {
+		rollbackAndCleanup()
+		writeErr(w, 500, err.Error())
 		return
 	}
+	if err := tx.Commit(); err != nil {
+		rollbackAndCleanup()
+		writeErr(w, 500, "提交报告落库事务失败: "+err.Error())
+		return
+	}
+	committed = true
+	if err := os.Rename(tmpPath, abs); err != nil {
+		rollbackAndCleanup()
+		if _, derr := pg.Exec(`DELETE FROM reports WHERE id=$1`, id); derr != nil {
+			log.Printf("[report-gen] task=%d 产物 rename 失败且补偿删除报告 %d 失败: %v (rename: %v)",
+				req.TaskID, id, derr, err)
+		}
+		writeErr(w, 500, "原子替换报告产物失败: "+err.Error())
+		return
+	}
+	tmpPath = ""
 	log.Printf("[report-gen] task=%d 生成初稿 report=%d（findings=%d diffs=%d template_rendered=%t locale=%q format=%q sha256=%s）",
 		req.TaskID, id, len(fRows), len(diffs), templateRendered, locale, format, sha)
 	writeJSON(w, 200, map[string]any{"ok": true, "report_id": id, "title": title,
@@ -479,17 +533,34 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 		"format": format, "locale": locale, "artifact_sha256": sha})
 }
 
-// writeReportArtifact 以 O_NOFOLLOW 写受控产物，避免符号链接换名写入。
-func writeReportArtifact(abs string, data []byte) error {
-	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|openNoFollow, 0o640)
+// writeReportArtifactTemp 在同目录以 O_EXCL 建唯一临时产物（避免符号链接跟随），
+// 供后续 os.Rename 原子替换目标产物；失败时自行清理临时文件。
+func writeReportArtifactTemp(dir string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, ".report-artifact-*.tmp")
 	if err != nil {
-		return err
+		return "", err
+	}
+	tmp := f.Name()
+	cleanup := func(ferr error) (string, error) {
+		_ = f.Close()
+		if rerr := os.Remove(tmp); rerr != nil && !os.IsNotExist(rerr) {
+			log.Printf("[report-gen] 清理临时产物 %s 失败: %v", tmp, rerr)
+		}
+		return "", ferr
+	}
+	if err := f.Chmod(0o640); err != nil {
+		return cleanup(err)
 	}
 	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
+		return cleanup(err)
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		if rerr := os.Remove(tmp); rerr != nil && !os.IsNotExist(rerr) {
+			log.Printf("[report-gen] 清理临时产物 %s 失败: %v", tmp, rerr)
+		}
+		return "", err
+	}
+	return tmp, nil
 }
 
 // reportIssuerMeta 是按「模板 > 单例设置」解析出的出具方元数据。
@@ -948,11 +1019,20 @@ func filterReportFindings(rows []reportFindingRow, ids []int64, confirmedOnly bo
 // renderReportTemplate 按模板渲染：{{变量}} 占位整体替换；未提供的变量保留
 // 原样——不静默吞掉，模板作者能看到哪里写错了（fail-visible）。
 func renderReportTemplate(tpl string, vars map[string]string) string {
-	out := tpl
-	for k, v := range vars {
-		out = strings.ReplaceAll(out, "{{"+k+"}}", v)
+	if len(vars) == 0 {
+		return tpl
 	}
-	return out
+	// 固定键序 + NewReplacer 单次扫描：杜绝 map 迭代随机顺序与替换值被二次替换。
+	keys := make([]string, 0, len(vars))
+	for k := range vars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys)*2)
+	for _, k := range keys {
+		pairs = append(pairs, "{{"+k+"}}", vars[k])
+	}
+	return strings.NewReplacer(pairs...).Replace(tpl)
 }
 
 // oneLine 取多行文本的首行（表格/概览里的单行化）。

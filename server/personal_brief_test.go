@@ -263,11 +263,11 @@ func TestDailyBriefBuildDeterministic(t *testing.T) {
 	personalBriefSaveState(t, pg)
 	f := personalBriefFixtureData(t, pg)
 
-	b1, err := BuildDailyBrief(pg)
+	b1, err := BuildDailyBrief(pg, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	b2, err := BuildDailyBrief(pg)
+	b2, err := BuildDailyBrief(pg, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestDailyBriefBuildDeterministic(t *testing.T) {
 		if err := pg.SetPreference("owner", 0, "priority_policy", tc.policy); err != nil {
 			t.Fatal(err)
 		}
-		b, err := BuildDailyBrief(pg)
+		b, err := BuildDailyBrief(pg, time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -382,7 +382,7 @@ func TestDailyBriefSQLErrorFailsLoudly(t *testing.T) {
 	}
 	_ = raw.Close()
 	closed := &db.DB{DB: raw}
-	if _, err := BuildDailyBrief(closed); err == nil {
+	if _, err := BuildDailyBrief(closed, time.Now()); err == nil {
 		t.Fatal("BuildDailyBrief 不得吞掉 SQL 失败伪 0")
 	}
 	s := &Server{m: &Manager{pg: closed}}
@@ -511,5 +511,143 @@ func TestPersonalControlsPauseBudgetAndDedup(t *testing.T) {
 	var llmRows int
 	if err := pg.QueryRow(`SELECT count(*) FROM llm_usage WHERE worker IN ('reminder','daily_brief')`).Scan(&llmRows); err != nil || llmRows != 0 {
 		t.Fatalf("主动面不得写 llm_usage: %d %v", llmRows, err)
+	}
+}
+
+// TestDailyBriefCredentialRedaction 验 P1：tasks.name / findings.summary 中的凭据
+// 在 BuildDailyBrief 产出条目时即被 credentialRedact 占位脱敏，落 events.payload
+// 与 GET /api/personal/brief 响应共用同一脱敏结果，绝不外泄原文。
+func TestDailyBriefCredentialRedaction(t *testing.T) {
+	s, pg, sc := personalBriefTestDB(t)
+	personalBriefSaveState(t, pg)
+
+	const taskSecret = "password=SuperSecret123!"
+	const findingSecret = "token=ghp_1234567890abcdefghij"
+	task := personalFixtureTask(t, pg, "脱敏夹具 "+taskSecret)
+	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
+	if _, err := pg.Exec(`UPDATE tasks SET name=$1, deadline_at = now() - interval '1 hour' WHERE id=$2`,
+		"脱敏夹具 "+taskSecret, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	findingID, err := pg.AddFinding(task.ID, 0, "", "", "critical", findingSecret+" 复核", "证据", "pa_duet_redact", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM findings WHERE id=$1`, findingID) })
+	if _, err := pg.Exec(`UPDATE findings SET created_at = now() - interval '30 hours' WHERE id=$1`, findingID); err != nil {
+		t.Fatal(err)
+	}
+
+	fixedNow := time.Date(2026, 12, 25, 9, 30, 0, 0, time.UTC)
+	b, err := BuildDailyBrief(pg, fixedNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.GeneratedAt != fixedNow.Format(time.RFC3339) {
+		t.Fatalf("GeneratedAt 未使用注入时钟: %q", b.GeneratedAt)
+	}
+	deadlineHit, findingHit := false, false
+	for _, it := range b.Items {
+		joined := it.Title + " " + it.Body
+		if strings.Contains(joined, taskSecret) || strings.Contains(joined, findingSecret) ||
+			strings.Contains(joined, "SuperSecret123!") || strings.Contains(joined, "ghp_1234567890abcdefghij") {
+			t.Fatalf("Brief 条目含凭据原文: %+v", it)
+		}
+		if derefOrZero(it.TaskID) == task.ID && it.Bucket == briefBucketDeadline {
+			deadlineHit = true
+			if !strings.Contains(joined, credentialRedactionPlaceholder) {
+				t.Fatalf("临近截止条目未占位脱敏: %+v", it)
+			}
+		}
+		if derefOrZero(it.FindingID) == findingID && it.Bucket == briefBucketFinding {
+			findingHit = true
+			if !strings.Contains(joined, credentialRedactionPlaceholder) {
+				t.Fatalf("发现条目未占位脱敏: %+v", it)
+			}
+		}
+	}
+	if !deadlineHit || !findingHit {
+		t.Fatalf("未覆盖脱敏夹具条目: deadline=%v finding=%v", deadlineHit, findingHit)
+	}
+	if raw := string(briefPayload(b)); strings.Contains(raw, taskSecret) || strings.Contains(raw, findingSecret) ||
+		!strings.Contains(raw, credentialRedactionPlaceholder) {
+		t.Fatalf("事件 payload 未脱敏: %s", raw)
+	}
+
+	// HTTP 读面共用脱敏结果。
+	code, body := personalControlsDo(t, s, http.MethodGet, "/api/personal/brief", nil)
+	if code != 200 {
+		t.Fatalf("GET /api/personal/brief 应 200，实际 %d %v", code, body)
+	}
+	respBytes, _ := json.Marshal(body)
+	if strings.Contains(string(respBytes), "SuperSecret123!") || strings.Contains(string(respBytes), "ghp_1234567890abcdefghij") {
+		t.Fatalf("GET /api/personal/brief 响应含凭据原文: %s", respBytes)
+	}
+	if !strings.Contains(string(respBytes), credentialRedactionPlaceholder) {
+		t.Fatalf("GET /api/personal/brief 响应缺脱敏占位: %s", respBytes)
+	}
+
+	// 调度器落 events.payload 同样脱敏且遵循注入时钟。
+	_, _ = pg.Exec(`DELETE FROM events WHERE event_type=$1`, briefEventType)
+	_, _ = pg.Exec(`DELETE FROM scheduler_state WHERE key=$1`, schedStateDailyBriefDay)
+	sc.now = func() time.Time { return fixedNow }
+	sc.dispatchDailyBrief()
+	var payload string
+	if err := pg.QueryRow(`SELECT payload::text FROM events WHERE event_type=$1 ORDER BY id DESC LIMIT 1`,
+		briefEventType).Scan(&payload); err != nil {
+		t.Fatalf("读取每日 Brief 事件失败: %v", err)
+	}
+	if strings.Contains(payload, "SuperSecret123!") || strings.Contains(payload, "ghp_1234567890abcdefghij") ||
+		!strings.Contains(payload, credentialRedactionPlaceholder) {
+		t.Fatalf("落库 events.payload 未脱敏: %s", payload)
+	}
+	if !strings.Contains(payload, fixedNow.Format(time.RFC3339)) {
+		t.Fatalf("落库 Brief 未使用注入时钟: %s", payload)
+	}
+}
+
+// TestDailyBriefWatermarkNotSwallowedByRecentDedup 验 P2：D 日 23:55 发过 Brief，
+// D+1 日 00:00 首个 tick 不因 24h 去重而推进水位、吞掉次日 Brief。
+func TestDailyBriefWatermarkNotSwallowedByRecentDedup(t *testing.T) {
+	_, pg, sc := personalBriefTestDB(t)
+	personalBriefSaveState(t, pg)
+	_, _ = pg.Exec(`DELETE FROM events WHERE event_type=$1`, briefEventType)
+	_, _ = pg.Exec(`DELETE FROM scheduler_state WHERE key=$1`, schedStateDailyBriefDay)
+
+	d := time.Date(2026, 12, 25, 23, 55, 0, 0, time.UTC)
+	sc.now = func() time.Time { return d }
+	sc.dispatchDailyBrief()
+	if n := countPersonalEvents(t, pg, briefEventType, 0, 0); n != 1 {
+		t.Fatalf("D 日 23:55 应发 1 条 Brief: %d", n)
+	}
+	// 对齐事件落库时间与注入时钟（PG now() 为真实墙钟）。
+	if _, err := pg.Exec(`UPDATE events SET created_at=$1 WHERE event_type=$2`, d, briefEventType); err != nil {
+		t.Fatal(err)
+	}
+	watermark, err := pg.GetSchedState(schedStateDailyBriefDay)
+	if err != nil || watermark != "2026-12-25" {
+		t.Fatalf("D 日水位应为 2026-12-25: %q %v", watermark, err)
+	}
+
+	// D+1 00:00：仍在 24h 去重窗口内，不得推进水位到 12-26。
+	sc.now = func() time.Time { return d.Add(5 * time.Minute) }
+	sc.dispatchDailyBrief()
+	watermark, err = pg.GetSchedState(schedStateDailyBriefDay)
+	if err != nil || watermark != "2026-12-25" {
+		t.Fatalf("去重命中不得推进次日水位（否则次日 Brief 被吞）: %q %v", watermark, err)
+	}
+	if n := countPersonalEvents(t, pg, briefEventType, 0, 0); n != 1 {
+		t.Fatalf("24h 窗口内不得重复发 Brief: %d", n)
+	}
+
+	// D+1 23:56：窗口过期，次日 Brief 正常发出并推进水位。
+	sc.now = func() time.Time { return d.Add(24*time.Hour + time.Minute) }
+	sc.dispatchDailyBrief()
+	watermark, err = pg.GetSchedState(schedStateDailyBriefDay)
+	if err != nil || watermark != "2026-12-26" {
+		t.Fatalf("次日 Brief 发出后水位应为 2026-12-26: %q %v", watermark, err)
+	}
+	if n := countPersonalEvents(t, pg, briefEventType, 0, 0); n != 2 {
+		t.Fatalf("次日 Brief 不应被吞掉，累计应 2 条: %d", n)
 	}
 }

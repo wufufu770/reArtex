@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -54,7 +55,12 @@ func (s *Server) reportsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	metas, err := loadReportArtifactMetas(pg)
+	ids := make([]int64, 0, len(items))
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	// 按本次返回行的 ID 批量取产物元数据，与过滤集严格一致（不再取全表最新 200 行）。
+	metas, err := loadReportArtifactMetas(pg, ids)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -254,7 +260,13 @@ func (s *Server) reportsDownload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 403, "报告产物文件名不在白名单")
 			return
 		}
-		data, err := os.ReadFile(real)
+		f, err := openReportControlledFile(real, 0)
+		if err != nil {
+			writeErr(w, 500, "读取报告产物失败: "+err.Error())
+			return
+		}
+		data, err := io.ReadAll(f)
+		_ = f.Close()
 		if err != nil {
 			writeErr(w, 500, "读取报告产物失败: "+err.Error())
 			return
@@ -442,13 +454,16 @@ func loadReportArtifactMeta(pg *db.DB, id int64) (reportArtifactMeta, error) {
 	return m, err
 }
 
-func loadReportArtifactMetas(pg *db.DB) (map[int64]reportArtifactMeta, error) {
-	rows, err := pg.Query(`SELECT id, format, locale, artifact_path, artifact_size, artifact_sha256 FROM reports ORDER BY updated_at DESC, id DESC LIMIT 200`)
+func loadReportArtifactMetas(pg *db.DB, ids []int64) (map[int64]reportArtifactMeta, error) {
+	out := make(map[int64]reportArtifactMeta, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := pg.Query(`SELECT id, format, locale, artifact_path, artifact_size, artifact_sha256 FROM reports WHERE id = ANY($1::bigint[])`, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[int64]reportArtifactMeta, 128)
 	for rows.Next() {
 		var id int64
 		var m reportArtifactMeta

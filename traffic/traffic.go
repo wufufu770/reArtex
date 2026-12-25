@@ -1098,7 +1098,9 @@ func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
 	if !t.fts || utf8.RuneCountInString(term) < minTrigram {
 		return "", nil, false
 	}
-	return `rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
+	// Qualify rowid with ex_fts: callers either join ex_fts or select from it,
+	// and a bare rowid is ambiguous in a join with exchanges.
+	return `ex_fts.rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
 }
 
 // ftsQuote wraps a term as an FTS5 string literal so that punctuation and query
@@ -1224,6 +1226,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		page = 0
 	}
 	where := ""
+	ftsJoin := ""
 	var args []any
 	add := func(cond string, vs ...any) {
 		if where == "" {
@@ -1261,6 +1264,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		// Metadata match OR full-text match: one search box, widest recall. Terms
 		// too short for trigram silently fall back to metadata only.
 		if cond, arg, ok := t.ftsFilter(s); ok {
+			ftsJoin = ` JOIN ex_fts ON ex_fts.rowid = exchanges.rowid`
 			add("(("+meta+") OR "+cond+")", like, like, like, like, like, like, arg)
 		} else {
 			add("("+meta+")", like, like, like, like, like, like)
@@ -1272,10 +1276,11 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	// rather than guessed at — the UI hints at the three-character minimum.
 	if b := strings.TrimSpace(f.Body); b != "" {
 		if cond, arg, ok := t.ftsFilter(b); ok {
+			ftsJoin = ` JOIN ex_fts ON ex_fts.rowid = exchanges.rowid`
 			add(cond, arg)
 		}
 	}
-	if err = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&total); err != nil {
+	if err = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+ftsJoin+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	col := sortColumns[strings.ToLower(strings.TrimSpace(f.Sort))]
@@ -1289,7 +1294,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
 	// total and pagination stable even when the sort column has many ties.
 	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
-		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
+		ftsJoin + where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
 	qargs := append(append([]any{}, args...), size, page*size)
 	rs, err := t.db.Query(sel, qargs...)
 	if err != nil {
@@ -1393,6 +1398,7 @@ func (t *Traffic) BodyMatchSnippets(ids []string, keyword string) map[string]str
 		rows, err := t.db.Query(`SELECT e.id FROM ex_fts JOIN exchanges e ON e.rowid = ex_fts.rowid
 WHERE ex_fts MATCH ? AND e.id IN (`+strings.Join(ph, ",")+`)`, args...)
 		if err != nil {
+			log.Printf("[traffic] 正文片段 FTS 查询失败（keyword=%q）：%v", kw, err)
 			return out
 		}
 		candidates = nil
@@ -2523,7 +2529,23 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	if page < 0 {
 		page = 0
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
+	var bodyCond string
+	var bodyArg any
+	if b := strings.TrimSpace(bodyContains); b != "" {
+		cond, arg, ok := t.ftsFilter(b)
+		if !ok {
+			if !t.fts {
+				return nil, fmt.Errorf("当前实例未启用全文索引，无法按正文搜索")
+			}
+			return nil, fmt.Errorf("正文搜索关键词至少需要 %d 个字符（当前 %d 个）", minTrigram, utf8.RuneCountInString(b))
+		}
+		bodyCond, bodyArg = cond, arg
+	}
+	join := ""
+	if bodyCond != "" {
+		join = ` JOIN ex_fts ON ex_fts.rowid = exchanges.rowid`
+	}
+	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` + join + ` WHERE 1=1`
 	args := []any{}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
@@ -2549,16 +2571,9 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		q += ` AND (url LIKE ? OR url_template LIKE ?)`
 		args = append(args, "%"+contains+"%", "%"+contains+"%")
 	}
-	if b := strings.TrimSpace(bodyContains); b != "" {
-		cond, arg, ok := t.ftsFilter(b)
-		if !ok {
-			if !t.fts {
-				return nil, fmt.Errorf("当前实例未启用全文索引，无法按正文搜索")
-			}
-			return nil, fmt.Errorf("正文搜索关键词至少需要 %d 个字符（当前 %d 个）", minTrigram, utf8.RuneCountInString(b))
-		}
-		q += ` AND ` + cond
-		args = append(args, arg)
+	if bodyCond != "" {
+		q += ` AND ` + bodyCond
+		args = append(args, bodyArg)
 	}
 	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, page*limit)
@@ -3069,7 +3084,11 @@ func suggestTerms(path, query, expected, proves string) []string {
 // curl/残缺行判非 HTTP，与 REPRO-VERIFY-1 口径一致，不猜测。
 func suggestParseHTTPRequest(raw string) (method, path, query string, ok bool) {
 	for _, line := range strings.Split(raw, "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue // 与 parseReproHTTPRequest 一致：跳过前置空行
+		}
+		fields := strings.Fields(line)
 		if len(fields) < 3 || !strings.HasPrefix(strings.ToUpper(fields[2]), "HTTP/") {
 			return "", "", "", false
 		}
@@ -3264,13 +3283,14 @@ func selectStepSuggestions(targets []suggestTarget, metas []ExchangeMeta, fts ma
 }
 
 // ftsHitsForTerm 只查 contentless FTS5 索引的 rowid 与 exchanges.id，不读正文。
-func (t *Traffic) ftsHitsForTerm(ids []string, term string) map[string]bool {
+// 查询/扫描失败向上传播，绝不静默当作「零命中」。
+func (t *Traffic) ftsHitsForTerm(ids []string, term string) (map[string]bool, error) {
 	if t == nil || t.db == nil || len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	cond, arg, ok := t.ftsFilter(term)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	ph := make([]string, len(ids))
 	args := make([]any, 0, len(ids)+1)
@@ -3281,25 +3301,30 @@ func (t *Traffic) ftsHitsForTerm(ids []string, term string) map[string]bool {
 	}
 	rows, err := t.db.Query(`SELECT e.id FROM ex_fts JOIN exchanges e ON e.rowid=ex_fts.rowid WHERE `+cond+` AND e.id IN (`+strings.Join(ph, ",")+`)`, args...)
 	if err != nil {
-		return nil
+		log.Printf("[traffic] FTS 候选查询失败（term=%q）：%v", term, err)
+		return nil, fmt.Errorf("FTS 候选查询失败: %w", err)
 	}
 	defer rows.Close()
 	hits := map[string]bool{}
 	for rows.Next() {
 		var id string
-		if rows.Scan(&id) == nil {
-			hits[id] = true
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("FTS 候选扫描失败: %w", err)
 		}
+		hits[id] = true
 	}
-	return hits
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("FTS 候选迭代失败: %w", err)
+	}
+	return hits, nil
 }
 
 // progressiveFTSHits 对每个结构化步骤按「路径段 → 参数 → 说明词」的顺序渐进缩小
 // 候选集：命中即交集收窄，未命中则跳到下一个词，绝不把未命中当作证据。
-func (t *Traffic) progressiveFTSHits(ids []string, targets []suggestTarget) map[int]map[string]bool {
+func (t *Traffic) progressiveFTSHits(ids []string, targets []suggestTarget) (map[int]map[string]bool, error) {
 	out := map[int]map[string]bool{}
 	if t == nil || !t.fts {
-		return out
+		return out, nil
 	}
 	for i, st := range targets {
 		shortlist := ids
@@ -3307,7 +3332,10 @@ func (t *Traffic) progressiveFTSHits(ids []string, targets []suggestTarget) map[
 			if len(shortlist) <= 1 {
 				break
 			}
-			hits := t.ftsHitsForTerm(shortlist, term)
+			hits, err := t.ftsHitsForTerm(shortlist, term)
+			if err != nil {
+				return nil, err
+			}
 			if len(hits) == 0 {
 				continue
 			}
@@ -3324,7 +3352,7 @@ func (t *Traffic) progressiveFTSHits(ids []string, targets []suggestTarget) map[
 			shortlist = next
 		}
 	}
-	return out
+	return out, nil
 }
 
 // SuggestSteps 返回结构化 reproduction 对应的只读候选 exchange（top-N）。
@@ -3361,6 +3389,9 @@ func (t *Traffic) SuggestSteps(ids []string, repro json.RawMessage, limit int) (
 	if err != nil {
 		return nil, err
 	}
-	fts := t.progressiveFTSHits(clean, targets) // 只读 FTS 索引
+	fts, err := t.progressiveFTSHits(clean, targets) // 只读 FTS 索引
+	if err != nil {
+		return nil, err
+	}
 	return selectStepSuggestions(targets, metas, fts, limit), nil
 }

@@ -214,6 +214,9 @@ func (s *Server) deleteTaskPipeline(ctx context.Context, id string, opts DeleteT
 	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
 	// lifecycle maps before releasing the delete barrier.
 	s.engine.StopTask(id)
+	if tid, err := strconv.ParseInt(id, 10, 64); err == nil {
+		s.forgetTask(tid)
+	}
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()

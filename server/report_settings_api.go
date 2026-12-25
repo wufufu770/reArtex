@@ -15,24 +15,31 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/renderstore"
 )
 
 const (
-	reportSettingsTable  = "report_settings"
-	reportLogoMaxBytes   = 8 << 20
-	reportLogoDirRel     = "report-settings/logo"
-	reportArtifactDirRel = "reports/artifacts"
+	reportSettingsTable       = "report_settings"
+	reportLogoMaxBytes        = 8 << 20
+	reportCompanyNameMaxRunes = 256
+	reportLogoDirRel          = "report-settings/logo"
+	reportArtifactDirRel      = "reports/artifacts"
 )
+
+// errReportFileTooLarge 标记受控文件在 openReportControlledFile 的 fd Stat 上超限。
+var errReportFileTooLarge = errors.New("受控文件超过大小上限")
 
 var reportLogoMIME = map[string]string{
 	".png":  "image/png",
@@ -139,38 +146,78 @@ func (s *Server) reportSettingsPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "cvss_version 仅支持 2.0 / 3.0 / 3.1 / 4.0")
 		return
 	}
-	cur, err := loadReportSettings(pg)
-	if err != nil {
-		writeErr(w, 500, "读取出具方设置失败: "+err.Error())
-		return
-	}
+	var companyName, companyNameEN, personnel, cvssVersion *string
 	if req.CompanyName != nil {
-		cur.CompanyName = strings.TrimSpace(*req.CompanyName)
+		v := strings.TrimSpace(*req.CompanyName)
+		if utf8.RuneCountInString(v) > reportCompanyNameMaxRunes {
+			writeErr(w, 400, fmt.Sprintf("company_name 不得超过 %d 字符", reportCompanyNameMaxRunes))
+			return
+		}
+		companyName = &v
 	}
 	if req.CompanyNameEN != nil {
-		cur.CompanyNameEN = strings.TrimSpace(*req.CompanyNameEN)
+		v := strings.TrimSpace(*req.CompanyNameEN)
+		if utf8.RuneCountInString(v) > reportCompanyNameMaxRunes {
+			writeErr(w, 400, fmt.Sprintf("company_name_en 不得超过 %d 字符", reportCompanyNameMaxRunes))
+			return
+		}
+		companyNameEN = &v
 	}
 	if req.Personnel != nil {
 		p := strings.TrimSpace(string(req.Personnel))
 		if p == "" {
 			p = "[]"
 		}
-		cur.Personnel = json.RawMessage(p)
+		personnel = &p
 	}
 	if req.CVSSVersion != nil {
-		cur.CVSSVersion = strings.TrimSpace(*req.CVSSVersion)
-		if cur.CVSSVersion == "" {
-			cur.CVSSVersion = "3.1"
+		v := strings.TrimSpace(*req.CVSSVersion)
+		if v == "" {
+			v = "3.1"
 		}
+		cvssVersion = &v
 	}
-	_, err = pg.Exec(`UPDATE report_settings SET
-company_name=$1, company_name_en=$2, personnel_json=$3, cvss_version=$4, updated_at=now()
-WHERE id=1`, cur.CompanyName, cur.CompanyNameEN, string(cur.Personnel), cur.CVSSVersion)
+	// 单条 CASE WHEN UPDATE：只写请求显式提供的列，避免「整行读覆盖」的 lost update。
+	_, err := pg.Exec(`UPDATE report_settings SET
+company_name = CASE WHEN $1::text IS NULL THEN company_name ELSE $1 END,
+company_name_en = CASE WHEN $2::text IS NULL THEN company_name_en ELSE $2 END,
+personnel_json = CASE WHEN $3::text IS NULL THEN personnel_json ELSE $3 END,
+cvss_version = CASE WHEN $4::text IS NULL THEN cvss_version ELSE $4 END,
+updated_at = now()
+WHERE id=1`, companyName, companyNameEN, personnel, cvssVersion)
 	if err != nil {
 		writeErr(w, 500, "保存出具方设置失败: "+err.Error())
 		return
 	}
+	cur, err := loadReportSettings(pg)
+	if err != nil {
+		writeErr(w, 500, "读取出具方设置失败: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "settings": cur})
+}
+
+// openReportControlledFile 以 O_NOFOLLOW 打开已做 realpath 校验的文件，并在 fd 上
+// Stat / 读取，消除 EvalSymlinks 与后续 Stat/ReadFile 之间的 TOCTOU 换链窗口。
+func openReportControlledFile(real string, maxBytes int64) (*os.File, error) {
+	f, err := os.OpenFile(real, os.O_RDONLY|openNoFollow, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errors.New("受控文件不是常规文件")
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		_ = f.Close()
+		return nil, errReportFileTooLarge
+	}
+	return f, nil
 }
 
 // ── 受控路径与秘密路径防线（Logo / 报告产物共用）───────────────────────────
@@ -322,6 +369,16 @@ func (s *Server) reportSettingsLogoUpload(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if _, err := pg.Exec(`UPDATE report_settings SET logo_path=$1, updated_at=now() WHERE id=1`, rel); err != nil {
+		// 写盘成功而 DB 更新失败：清理孤儿文件（若该内容哈希文件已被当前单例引用则保留）。
+		referenced := false
+		if cur, rerr := loadReportSettings(pg); rerr == nil && cur.LogoPath == rel {
+			referenced = true
+		}
+		if !referenced {
+			if rerr := os.Remove(abs); rerr != nil && !os.IsNotExist(rerr) {
+				log.Printf("[report-settings] 清理孤儿 Logo %s 失败: %v", rel, rerr)
+			}
+		}
 		writeErr(w, 500, "保存 Logo 路径失败: "+err.Error())
 		return
 	}
@@ -348,18 +405,24 @@ func (s *Server) reportSettingsLogoShow(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 403, "Logo 路径被安全策略拒绝")
 		return
 	}
-	info, err := os.Stat(real)
-	if err != nil || info.Size() > reportLogoMaxBytes {
-		writeErr(w, 404, "Logo 文件不存在或超限")
+	f, err := openReportControlledFile(real, reportLogoMaxBytes)
+	if err != nil {
+		if os.IsNotExist(err) || errors.Is(err, errReportFileTooLarge) {
+			writeErr(w, 404, "Logo 文件不存在或超限")
+			return
+		}
+		writeErr(w, 500, "读取 Logo 失败: "+err.Error())
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(real))
 	ct, ok := reportLogoMIME[ext]
 	if !ok {
+		_ = f.Close()
 		writeErr(w, 403, "Logo 扩展名不在白名单")
 		return
 	}
-	data, err := os.ReadFile(real)
+	data, err := io.ReadAll(f)
+	_ = f.Close()
 	if err != nil {
 		writeErr(w, 500, "读取 Logo 失败: "+err.Error())
 		return
@@ -385,15 +448,27 @@ func (s *Server) reportSettingsLogoClear(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	old := strings.TrimSpace(rs.LogoPath)
-	if _, err := pg.Exec(`UPDATE report_settings SET logo_path='', updated_at=now() WHERE id=1`); err != nil {
+	// 条件 UPDATE（CAS）：先复核 logo_path 仍等于旧值，再清除引用并删文件，
+	// 避免并发上传期间误删新 Logo。
+	tag, err := pg.Exec(`UPDATE report_settings SET logo_path='', updated_at=now() WHERE id=1 AND logo_path=$1`, old)
+	if err != nil {
 		writeErr(w, 500, "清除 Logo 失败: "+err.Error())
+		return
+	}
+	n, err := tag.RowsAffected()
+	if err != nil {
+		writeErr(w, 500, "清除 Logo 失败: "+err.Error())
+		return
+	}
+	if n == 0 {
+		writeErr(w, 409, "Logo 已被其他操作变更，请重试")
 		return
 	}
 	if old != "" {
 		if abs, _, ok := s.resolveReportControlledPath(old, reportLogoDirRel); ok {
 			if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
 				// 文件删除失败不影响 DB 引用已清除（fail-visible 日志）。
-				fmt.Printf("[report-settings] 清理旧 Logo 失败 %s: %v\n", old, err)
+				log.Printf("[report-settings] 清理旧 Logo 失败 %s: %v", old, err)
 			}
 		}
 	}
@@ -411,11 +486,12 @@ func (s *Server) reportLogoPNGForDocx(rel string) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	info, err := os.Stat(real)
-	if err != nil || info.Size() > reportLogoMaxBytes {
+	f, err := openReportControlledFile(real, reportLogoMaxBytes)
+	if err != nil {
 		return nil, false
 	}
-	data, err := os.ReadFile(real)
+	data, err := io.ReadAll(f)
+	_ = f.Close()
 	if err != nil {
 		return nil, false
 	}

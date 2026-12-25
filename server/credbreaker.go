@@ -5,6 +5,7 @@ package server
 // （审计/activity 留痕在后续版本接 onOpen，见 A-13 第二批）。
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"time"
@@ -12,6 +13,111 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/credbreaker"
 )
+
+const (
+	// credBreakerMirrorQueueSize 是镜像写的待决队列上限（有界内存）。
+	credBreakerMirrorQueueSize = 64
+	// credBreakerMirrorOpTimeout 是单条镜像写的可取消超时。
+	credBreakerMirrorOpTimeout = 5 * time.Second
+)
+
+// credBreakerMirrorJob 是一条熔断状态的持久化/清除操作。
+type credBreakerMirrorJob struct {
+	kind      string // "save" | "clear"
+	state     db.CredBreakerState
+	profileID int64
+	host      string
+}
+
+// credBreakerMirror 用单条串行 worker 承接 DB 镜像写：并发恒为 1、待决队列
+// 有界，替代原先每个回调 detach 一个无上限 goroutine（DB 慢/挂起时会堆积）。
+// ctx 可取消耗 worker；队列满时淘汰最旧未决项，优先保留最新状态。
+type credBreakerMirror struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	pg     *db.DB
+	jobs   chan credBreakerMirrorJob
+}
+
+func newCredBreakerMirror(pg *db.DB) *credBreakerMirror {
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &credBreakerMirror{
+		ctx:    ctx,
+		cancel: cancel,
+		pg:     pg,
+		jobs:   make(chan credBreakerMirrorJob, credBreakerMirrorQueueSize),
+	}
+	go m.run()
+	return m
+}
+
+// Close 通过 ctx 取消 worker。进程级注册器随 Server 生命周期存活，未显式
+// Close 时也只保留这一条常驻 goroutine。
+func (m *credBreakerMirror) Close() { m.cancel() }
+
+func (m *credBreakerMirror) enqueue(job credBreakerMirrorJob) {
+	select {
+	case <-m.ctx.Done():
+		return
+	default:
+	}
+	select {
+	case m.jobs <- job:
+		return
+	default:
+	}
+	// 队列满：丢弃最旧未决项，让最新状态入队。
+	select {
+	case <-m.jobs:
+	default:
+	}
+	select {
+	case m.jobs <- job:
+	default:
+		log.Printf("[credbreaker] 状态镜像队列满，丢弃新操作: %s", job.kind)
+	}
+}
+
+func (m *credBreakerMirror) run() {
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case job := <-m.jobs:
+			m.apply(job)
+		}
+	}
+}
+
+// apply 在带超时的 ctx 下同步执行单条 DB 操作。DB 方法不接收 ctx，用
+// goroutine + select 限定时长；串行 worker 保证在飞 goroutine 至多 1 个。
+func (m *credBreakerMirror) apply(job credBreakerMirrorJob) {
+	label := "落库"
+	if job.kind == "clear" {
+		label = "清除"
+	}
+	opCtx, cancel := context.WithTimeout(m.ctx, credBreakerMirrorOpTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		switch job.kind {
+		case "save":
+			done <- m.pg.SaveCredBreakerState(job.state)
+		case "clear":
+			done <- m.pg.ClearCredBreakerState(job.profileID, job.host)
+		default:
+			done <- nil
+		}
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			log.Printf("[credbreaker] 状态%s失败: %v", label, err)
+		}
+	case <-opCtx.Done():
+		log.Printf("[credbreaker] 状态%s超时/取消: %v", label, opCtx.Err())
+	}
+}
 
 // newCredBreakerRegistry builds the process-wide credential breaker with DB
 // mirroring. pg 为 nil 时退化为纯内存模式（测试/无库环境）。断路/恢复各记一条
@@ -21,6 +127,7 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 	if pg == nil {
 		return credbreaker.New(nil, nil, nil)
 	}
+	mirror := newCredBreakerMirror(pg)
 	persist := func(k credbreaker.Key, st credbreaker.State) {
 		s := db.CredBreakerState{ProfileID: k.ProfileID, Host: k.Host,
 			Consecutive: st.Consecutive, LastReason: st.LastReason, LastAt: st.LastAt}
@@ -28,18 +135,10 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 			t := st.OpenUntil
 			s.OpenUntil = &t
 		}
-		go func() {
-			if err := pg.SaveCredBreakerState(s); err != nil {
-				log.Printf("[credbreaker] 状态落库失败: %v", err)
-			}
-		}()
+		mirror.enqueue(credBreakerMirrorJob{kind: "save", state: s})
 	}
 	forget := func(k credbreaker.Key) {
-		go func() {
-			if err := pg.ClearCredBreakerState(k.ProfileID, k.Host); err != nil {
-				log.Printf("[credbreaker] 状态清除失败: %v", err)
-			}
-		}()
+		mirror.enqueue(credBreakerMirrorJob{kind: "clear", profileID: k.ProfileID, host: k.Host})
 	}
 	record := func(action, status, msg string, k credbreaker.Key, st credbreaker.State) {
 		payload := mustJSONValue(map[string]any{

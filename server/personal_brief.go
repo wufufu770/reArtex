@@ -184,7 +184,9 @@ func briefPolicy(pg *db.DB) (string, error) {
 }
 
 // BuildDailyBrief 纯确定性构建每日 Brief：所有 SQL 失败直接上抛，由调用方回 500。
-func BuildDailyBrief(pg *db.DB) (*DailyBrief, error) {
+// now 由调用方注入（调度器传注入时钟，HTTP 读面传 time.Now）；Title/Body 统一
+// 经 credentialRedact 占位脱敏，落 events.payload 与 HTTP 响应共用同一脱敏结果。
+func BuildDailyBrief(pg *db.DB, now time.Time) (*DailyBrief, error) {
 	if pg == nil {
 		return nil, fmt.Errorf("管理后台数据源未连接")
 	}
@@ -195,7 +197,7 @@ func BuildDailyBrief(pg *db.DB) (*DailyBrief, error) {
 	order := briefBucketOrderByPolicy[policy]
 	entries := []briefEntry{}
 
-	deadlineEntries, err := briefDeadlineBucket(pg)
+	deadlineEntries, err := briefDeadlineBucket(pg, now)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +257,7 @@ func BuildDailyBrief(pg *db.DB) (*DailyBrief, error) {
 
 	out := &DailyBrief{
 		Policy:      policy,
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		GeneratedAt: now.UTC().Format(time.RFC3339),
 		Sections: DailyBriefSections{
 			NeedsDecision:       []DailyBriefItem{},
 			Waitable:            []DailyBriefItem{},
@@ -268,6 +270,10 @@ func BuildDailyBrief(pg *db.DB) (*DailyBrief, error) {
 		item := e.item
 		item.Priority = i
 		item.Section = briefBucketSection[item.Bucket]
+		// 凭据脱敏在产出每条 DailyBriefItem 时统一完成：事件快照与 HTTP 读面
+		// 共用脱敏后的 Brief，绝不让 tasks.name / findings.summary 中的凭据原文外泄。
+		item.Title, _ = credentialRedact(item.Title)
+		item.Body, _ = credentialRedact(item.Body)
 		out.Items = append(out.Items, item)
 		out.Counts[item.Bucket]++
 		switch item.Section {
@@ -283,7 +289,7 @@ func BuildDailyBrief(pg *db.DB) (*DailyBrief, error) {
 }
 
 // briefDeadlineBucket：48h 内临近或已逾期的活任务截止时间。
-func briefDeadlineBucket(pg *db.DB) ([]briefEntry, error) {
+func briefDeadlineBucket(pg *db.DB, now time.Time) ([]briefEntry, error) {
 	rows, err := pg.Query(`
 SELECT t.id, COALESCE(NULLIF(t.name,''), '任务 '||t.id::text), t.status, t.deadline_at,
        d.id, d.project_id
@@ -314,7 +320,7 @@ ORDER BY t.deadline_at ASC, t.id ASC, d.id ASC`, briefDeadlineSoonHours)
 			continue
 		}
 		seen[tid] = true
-		overdue := deadline.Before(time.Now())
+		overdue := deadline.Before(now)
 		title := "临近截止"
 		if overdue {
 			title = "已逾期"

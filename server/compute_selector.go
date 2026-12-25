@@ -34,6 +34,9 @@ const (
 	DefaultScalingCooldown = 2 * time.Minute
 	// ScalingTokenRatioThreshold 触发降档的预算消耗近似比例（80%）。
 	ScalingTokenRatioThreshold = 0.80
+	// computeScaleCooldownTTL 是每任务 lastScaleAt 条目的存活时长：
+	// 远超冷却窗，已结束任务的水位靠它淘汰，避免 map 无界增长。
+	computeScaleCooldownTTL = time.Hour
 )
 
 // ScalingAction 是扩缩决策方向。
@@ -172,6 +175,15 @@ func (c *ComputeSelector) now() time.Time {
 	return time.Now()
 }
 
+// pruneLastScaleAtLocked 按 TTL 清扫过期的每任务扩缩水位（调用方须持 c.mu）。
+func (c *ComputeSelector) pruneLastScaleAtLocked(now time.Time) {
+	for id, at := range c.lastScaleAt {
+		if now.Sub(at) > computeScaleCooldownTTL {
+			delete(c.lastScaleAt, id)
+		}
+	}
+}
+
 // EvaluateAndApply 评估单任务信号并在触发升/降档时通过既有 tasks.execution_mode
 // 通道落库、写 compute.scaled 审计并 Notify。绝不触碰 scope 与策略包。
 func (c *ComputeSelector) EvaluateAndApply(_ context.Context, t *Task, cur agent.ExecutionMode, sig ScalingSignals) (ScalingDecision, error) {
@@ -180,6 +192,7 @@ func (c *ComputeSelector) EvaluateAndApply(_ context.Context, t *Task, cur agent
 	}
 	now := c.now()
 	c.mu.Lock()
+	c.pruneLastScaleAtLocked(now)
 	last := c.lastScaleAt[t.ID]
 	c.mu.Unlock()
 
@@ -216,6 +229,7 @@ func (c *ComputeSelector) EvaluateAndApply(_ context.Context, t *Task, cur agent
 	}
 
 	c.mu.Lock()
+	c.pruneLastScaleAtLocked(now)
 	c.lastScaleAt[t.ID] = now
 	c.mu.Unlock()
 	t.Notify()

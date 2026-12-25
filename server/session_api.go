@@ -544,6 +544,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "删会话失败: "+err.Error())
 		return
 	}
+	s.forgetSession(id)
 	writeJSON(w, 200, map[string]any{"ok": true, "deleted": id, "id": id})
 }
 

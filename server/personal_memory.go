@@ -47,18 +47,16 @@ func (s MemoryScope) needsRef() bool {
 	return s == ScopeProject || s == ScopeChat
 }
 
-// prefKeyWhitelist 是偏好键白名单（J-01 三例起步；PA-DUET-1 受控扩 5 个 Owner
-// 设定键——只收枚举/短值，不做运行期自由扩键。偏好面仍是冻结面，防「往记忆里
-// 塞任意语义」；profile.notes 不在此面，绝不进 planner 系统提示词/ownerContextBlock）。
+// prefKeyWhitelist 是偏好键白名单（J-01 三例起步；PA-DUET-1 受控扩键后仅保留
+// 实际被消费的 priority_policy，其余 4 个未实现键已移除——只收枚举/短值，不做
+// 运行期自由扩键。偏好面仍是冻结面，防「往记忆里塞任意语义」；profile.notes 不在
+// 此面，绝不进 planner 系统提示词/ownerContextBlock。每日 Brief 开关与签到间隔
+// 由 settings controls 单一数据源管理，不在此白名单双源并存）。
 var prefKeyWhitelist = map[string]bool{
-	"report_language":        true, // 报告语言（如 zh/en）
-	"retest_first_severity":  true, // 该严重度及以上的发现必须先复测（如 critical）
-	"notify_channel":         true, // 提醒投递渠道（J-04 消费）
-	"brief_enabled":          true, // Owner 每日简报开关（true/false）
-	"brief_time_local":       true, // 简报本地时间（HH:MM 短值）
-	"priority_policy":        true, // 优先级策略（枚举）
-	"checkin_interval_hours": true, // 签到间隔小时数（短数字值）
-	"reminder_digest_mode":   true, // 提醒摘要模式（枚举）
+	"report_language":       true, // 报告语言（如 zh/en）
+	"retest_first_severity": true, // 该严重度及以上的发现必须先复测（如 critical）
+	"notify_channel":        true, // 提醒投递渠道（J-04 消费）
+	"priority_policy":       true, // 优先级策略（枚举，BuildDailyBrief 消费）
 }
 
 // taskContextPrefKeys 是 ResolveForTask 注入 planner 态势的渗透确定性键子集。
@@ -99,29 +97,9 @@ var personalPrefCatalog = []personalPrefMeta{
 		Options:     []string{"web", "feishu", "email"}, InjectsTask: true,
 	},
 	{
-		Key: "brief_enabled", Label: "每日简报开关",
-		Description: "Owner 每日简报是否启用（枚举短值，不进 planner 态势）",
-		Options:     []string{"true", "false"},
-	},
-	{
-		Key: "brief_time_local", Label: "简报本地时间",
-		Description: "每日简报的本地触发时刻（HH:MM 短值，不进 planner 态势）",
-		Options:     []string{"08:00", "09:00", "10:00", "18:00"},
-	},
-	{
 		Key: "priority_policy", Label: "优先级策略",
-		Description: "任务/发现排序策略（枚举，不进 planner 态势）",
+		Description: "任务/发现排序策略（枚举，BuildDailyBrief 消费，不进 planner 态势）",
 		Options:     []string{"severity_first", "deadline_first", "balanced"},
-	},
-	{
-		Key: "checkin_interval_hours", Label: "签到间隔（小时）",
-		Description: "Owner 签到间隔小时数（短数字值，不进 planner 态势）",
-		Options:     []string{"2", "4", "8", "12", "24"},
-	},
-	{
-		Key: "reminder_digest_mode", Label: "提醒摘要模式",
-		Description: "提醒投递的汇总方式（枚举，不进 planner 态势）",
-		Options:     []string{"realtime", "digest", "off"},
 	},
 }
 

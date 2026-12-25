@@ -122,6 +122,17 @@ func TestPaduetRecommendationDeterministic(t *testing.T) {
 	if rc2.Action != "observe" {
 		t.Fatalf("含未确认发现不得建议推进 verified: %+v", rc2)
 	}
+	// 全 confirmed 但无 reproduced=true 复测结论：点击必被 TransitionDelegation 复测证据门拒，
+	// 推荐不得给 advance_verified。
+	for _, noPass := range [][]DelegationRetestFact{
+		nil,
+		{{ID: 202, FindingID: 101, Reproduced: false}},
+	} {
+		r := RecommendDelegation(gc, now, findings, noPass, nil)
+		if r.Action == "advance_verified" {
+			t.Fatalf("无通过复测结论不得推荐 advance_verified: %+v", r)
+		}
+	}
 	if r := RecommendDelegation(&db.Delegation{ID: 8, State: "verified"}, now, findings, retests, nil); r.Action != "report" {
 		t.Fatalf("verified 应建议报告: %+v", r)
 	}
@@ -266,5 +277,96 @@ func TestPaduetPSAdaptRejectsUnsafeText100Percent(t *testing.T) {
 		if strings.Contains(rep.NeedsManualReview[0].Evidence, "AKIAIOSFODNN7EXAMPLE") {
 			t.Fatal("拒绝桶证据不得回显凭据原文")
 		}
+	}
+	// 「发个邮件」等常见量词与外部收件人模式同样 100% 进拒绝桶。
+	for _, text := range []string{
+		"发个邮件给外部厂商。报告语言=zh。",
+		"帮我发一封邮件到 security@example.com。提醒渠道为飞书。",
+		"把结果发给外部客户。优先级策略均衡。",
+	} {
+		rep := AdaptPersonalPS(text)
+		if len(rep.Mappable) != 0 || !rep.RequiresManual {
+			t.Fatalf("越权发邮件文本未被拒绝: %q -> %+v", text, rep.Buckets)
+		}
+	}
+}
+
+// TestPaduetPSAdaptCommaMultiPreference 验 P1：逗号/顿号/竖线切分与一段多键分别提取，
+// 不再静默丢映射。
+func TestPaduetPSAdaptCommaMultiPreference(t *testing.T) {
+	rep := AdaptPersonalPS("报告语言=zh，优先复测严重度=high。")
+	if len(rep.Mappable) != 2 || len(rep.Unmappable) != 0 || len(rep.NeedsManualReview) != 0 {
+		t.Fatalf("逗号分隔双偏好应产生两条 mappable: %+v", rep)
+	}
+	prefs := map[string]string{}
+	for _, item := range rep.Mappable {
+		if item.Kind != psKindPreference || item.Endpoint != "/api/personal/preferences" {
+			t.Fatalf("映射项类型不符: %+v", item)
+		}
+		prefs[item.Target] = item.Payload["pref_value"].(string)
+	}
+	if prefs["report_language"] != "zh" || prefs["retest_first_severity"] != "high" {
+		t.Fatalf("双偏好映射值不符: %v", prefs)
+	}
+
+	// 单段多键（无标点）与顿号/竖线同样逐键提取。
+	rep2 := AdaptPersonalPS("报告语言中文 复测严重度高危|提醒渠道飞书")
+	prefs2 := map[string]string{}
+	for _, item := range rep2.Mappable {
+		if item.Kind == psKindPreference {
+			prefs2[item.Target] = item.Payload["pref_value"].(string)
+		}
+	}
+	if len(rep2.Mappable) != 3 || prefs2["report_language"] != "zh" ||
+		prefs2["retest_first_severity"] != "high" || prefs2["notify_channel"] != "feishu" {
+		t.Fatalf("单段多键/分隔符映射不全: mappable=%+v prefs=%v", rep2.Mappable, prefs2)
+	}
+
+	// 四个未实现偏好键已从白名单与 PS 适配映射移除。
+	for _, dead := range []string{"brief_enabled", "brief_time_local", "checkin_interval_hours", "reminder_digest_mode"} {
+		if prefKeyWhitelist[dead] {
+			t.Fatalf("死偏好键 %q 不应仍在白名单内", dead)
+		}
+		for _, item := range rep.Mappable {
+			if item.Target == dead {
+				t.Fatalf("死偏好键 %q 不应被 PS 适配映射", dead)
+			}
+		}
+	}
+	if len(prefKeyWhitelist) != 4 || len(personalPrefCatalog) != 4 {
+		t.Fatalf("白名单/目录应仅保留 4 键: whitelist=%v catalog=%d", mapKeysSorted(prefKeyWhitelist), len(personalPrefCatalog))
+	}
+}
+
+func TestPaduetPSAdaptNormAndRoutinePriority(t *testing.T) {
+	// 8h 后缀与 settings check-in 枚举收敛。
+	for _, tc := range []struct{ raw, want string }{
+		{"8h", "8"}, {"8H", "8"}, {"8 小时", "8"}, {"12h", "12"}, {"24小时", "24"}, {"7h", ""},
+	} {
+		if got := psNormalizePrefValue("checkin_interval_hours", tc.raw); got != tc.want {
+			t.Fatalf("checkin 归一化 %q = %q，期望 %q", tc.raw, got, tc.want)
+		}
+	}
+	for _, ok := range []int64{2, 4, 8, 12, 24} {
+		if !settingCheckinHoursAllowed(ok) {
+			t.Fatalf("枚举值 %d 应被允许", ok)
+		}
+	}
+	for _, bad := range []int64{0, 1, 3, 7, 168} {
+		if settingCheckinHoursAllowed(bad) {
+			t.Fatalf("非枚举值 %d 应被拒绝", bad)
+		}
+	}
+
+	// 周期词优先走 routine，避免「每天检查判定标准：...」被 objective.criterion 误判。
+	rep := AdaptPersonalPS("每天检查判定标准：所有验证目标 met 且复测通过。")
+	if len(rep.Mappable) != 1 || rep.Mappable[0].Kind != psKindRoutine ||
+		rep.Mappable[0].Target != routineRemindObjectiveCrit {
+		t.Fatalf("周期词应优先映射为 routine: %+v", rep)
+	}
+	// 无周期词时仍走 objective.criterion 建议。
+	rep2 := AdaptPersonalPS("目标判定标准：所有验证目标 met 且复测通过。")
+	if len(rep2.Mappable) != 1 || rep2.Mappable[0].Kind != psKindObjectiveCrit {
+		t.Fatalf("无周期词应映射为 objective.criterion: %+v", rep2)
 	}
 }

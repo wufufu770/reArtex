@@ -853,7 +853,8 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	if err := d.EnsureFindingReproductionSchema(); err != nil {
 		return nil, err
 	}
-	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 WHEN 'info' THEN 0 ELSE 0 END DESC, f.created_at DESC`
+	// 同事务批量写入的 created_at 可能完全相同，末尾以 f.id DESC 兜底保证行序确定。
+	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 WHEN 'info' THEN 0 ELSE 0 END DESC, f.created_at DESC, f.id DESC`
 	cols := findingSelectCols + `, COALESCE(f.report, ''), f.reproduction`
 
 	var q string

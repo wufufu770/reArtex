@@ -4,54 +4,6 @@ import (
 	"testing"
 )
 
-// TestEvolutionAPIRouteTable 钉住卡面路由表九条逐字：方法+路径+POST 面
-// purpose 卡面注释；GET 七条+POST 两条；KnownAPIRoute 接线校验面。
-func TestEvolutionAPIRouteTable(t *testing.T) {
-	routes := EvolutionAPIRoutes()
-	if len(routes) != 9 {
-		t.Fatalf("路由表应九条: %d", len(routes))
-	}
-	wantPaths := []string{
-		"/api/evolution/summary",
-		"/api/evolution/runs",
-		"/api/evolution/runs/{id}",
-		"/api/evolution/problems",
-		"/api/evolution/problems/{id}",
-		"/api/evolution/attempts/{id}",
-		"/api/evolution/lineage/{sha}",
-		"/api/evolution/stop",
-		"/api/evolution/re-evaluate/{id}",
-	}
-	wantMethods := []string{"GET", "GET", "GET", "GET", "GET", "GET", "GET", "POST", "POST"}
-	for i := range wantPaths {
-		if routes[i].Path != wantPaths[i] || routes[i].Method != wantMethods[i] {
-			t.Fatalf("路由第 %d 条应逐字: %+v", i+1, routes[i])
-		}
-	}
-	// 卡面注释逐字（purpose 面）。
-	if routes[4].Purpose != "SIM 全历史与所有 attempts" {
-		t.Fatalf("problems/{id} purpose 卡面逐字: %q", routes[4].Purpose)
-	}
-	if routes[5].Purpose != "manifest、diff、各 evaluator 结果" {
-		t.Fatalf("attempts/{id} purpose 卡面逐字: %q", routes[5].Purpose)
-	}
-	if routes[6].Purpose != "谁产生、继承、晋升或回滚了此 SHA" {
-		t.Fatalf("lineage/{sha} purpose 卡面逐字: %q", routes[6].Purpose)
-	}
-	if routes[7].Purpose != "operator 停止当前演化 run" || !routes[7].Write {
-		t.Fatalf("stop 面卡面逐字: %+v", routes[7])
-	}
-	if routes[8].Purpose != "对已有 run/candidate 重跑评测" || !routes[8].Write {
-		t.Fatalf("re-evaluate 面卡面逐字: %+v", routes[8])
-	}
-	if !KnownAPIRoute("GET", "/api/evolution/summary") || KnownAPIRoute("DELETE", "/api/evolution/summary") {
-		t.Fatalf("KnownAPIRoute 方法面对照")
-	}
-	if RoutePurposeOf("/api/evolution/lineage/{sha}") == "" {
-		t.Fatalf("purpose 查询面应非空")
-	}
-}
-
 // TestRolePrivilegeMatrix 钉住卡面②：Proposer/Selector 不得直接晋升/发布/改
 // 安全策略；operator 只 stop/re-evaluate；promoter 只 promote。
 func TestRolePrivilegeMatrix(t *testing.T) {
@@ -101,8 +53,5 @@ func TestPromoteGateDoubleCondition(t *testing.T) {
 	}
 	if err := PromoteGate(RoleOperator, true); err == nil {
 		t.Fatalf("operator 不得晋升")
-	}
-	if err := APIRoutesSelfCheck(); err != nil {
-		t.Fatalf("api routes 自检: %v", err)
 	}
 }

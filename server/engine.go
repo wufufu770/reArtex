@@ -2585,6 +2585,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.recordPlannerWake(t.ID, src)
 		// debounce: coalesce a burst of changes into one planning round
 		timer := time.NewTimer(e.debounce)
+		defer timer.Stop()
 	drain:
 		for {
 			select {

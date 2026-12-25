@@ -54,7 +54,10 @@ export function PacketShotModal({
     if (onSearchTermChange) onSearchTermChange(next);
     else setInternalQuery(next);
   };
-  const hits = countMatches(req, query.trim()) + countMatches(resp, query.trim());
+  const hits = React.useMemo(
+    () => countMatches(req, query.trim()) + countMatches(resp, query.trim()),
+    [req, resp, query],
+  );
 
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent) => {

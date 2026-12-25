@@ -45,7 +45,7 @@ func (s *Server) findingReportDocx(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "该漏洞还没有报告（reporter 未写入或报告为空）")
 		return
 	}
-	body, err := s.buildFindingDocx(f, time.Now())
+	body, err := s.buildFindingDocx(f, report.ExportGeneratedAt([]*db.DBFinding{f}))
 	if err != nil {
 		writeErr(w, 500, "docx 渲染失败: "+err.Error())
 		return
@@ -60,6 +60,8 @@ func (s *Server) findingReportDocx(w http.ResponseWriter, r *http.Request) {
 // buildFindingDocx 单漏洞 pro docx 装配：handler 与 F-04「一漏洞一 docx」批量
 // 导出共用这一份（单源）。
 func (s *Server) buildFindingDocx(f *db.DBFinding, now time.Time) ([]byte, error) {
+	// now 入参保留兼容；导出时间由 finding 的 CreatedAt 派生，避免墙钟时间破坏字节可复现。
+	now = report.ExportGeneratedAt([]*db.DBFinding{f})
 	id := f.ID
 	title := strings.TrimSpace(f.Name)
 	if title == "" {

@@ -33,17 +33,28 @@ function errText(e: unknown): string {
 
 export function ProactiveControls() {
   const [controls, setControls] = React.useState<PersonalControls | null>(null);
-  const [error, setError] = React.useState("");
+  const [loadError, setLoadError] = React.useState("");
+  const [saveError, setSaveError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
     try {
       const r = await http<PersonalControls>("/personal/controls");
+      if (!mountedRef.current) return;
       setControls(r);
-      setError("");
+      setLoadError("");
     } catch (e) {
+      if (!mountedRef.current) return;
       setControls(null);
-      setError(errText(e));
+      setLoadError(errText(e));
     }
   }, []);
 
@@ -58,15 +69,17 @@ export function ProactiveControls() {
         method: "PUT",
         body: JSON.stringify(patch),
       });
+      if (!mountedRef.current) return;
       setControls(r.controls);
-      setError("");
+      setSaveError("");
       toast.success("主动工作控制已保存");
     } catch (e) {
       const msg = errText(e);
-      setError(msg);
+      if (!mountedRef.current) return;
+      setSaveError(msg);
       toast.error(`保存失败：${msg}`);
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }, []);
 
@@ -86,8 +99,9 @@ export function ProactiveControls() {
         </Button>
       </CardHeader>
       <CardContent className="flex flex-col gap-3 text-sm">
-        {error && <div className="text-destructive">读取失败：{error}</div>}
-        {!error && controls === null && <div className="text-muted-foreground">加载中…</div>}
+        {loadError && <div className="text-destructive">读取失败：{loadError}</div>}
+        {saveError && <div className="text-destructive">保存失败，当前为未保存旧值：{saveError}</div>}
+        {!loadError && controls === null && <div className="text-muted-foreground">加载中…</div>}
         {controls && (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2">

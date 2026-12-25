@@ -1,4 +1,4 @@
-import { type StatusDomain, statusMeta, type Tone, toneClasses, toneDot } from "@/lib/status";
+import { type StatusDomain, statusMeta, toneClasses, toneDot } from "@/lib/status";
 import { cn } from "@/lib/utils";
 
 export function StatusBadge({
@@ -25,8 +25,4 @@ export function StatusBadge({
       {meta.label}
     </span>
   );
-}
-
-export function ToneDot({ tone }: { tone: Tone }) {
-  return <span className={cn("size-2 rounded-full", toneDot[tone])} />;
 }

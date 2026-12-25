@@ -67,15 +67,21 @@ export function OwnerSettings() {
   const [profileError, setProfileError] = React.useState("");
   const [prefsError, setPrefsError] = React.useState("");
   const [loading, setLoading] = React.useState(false);
+  const [loaded, setLoaded] = React.useState(false);
   const [open, setOpen] = React.useState(false);
+  const abortRef = React.useRef<AbortController | null>(null);
 
   const load = React.useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
     // 两路独立捕获：任一端点失败都显示「读取失败」，不伪装成空配置/未设置。
     const [p, pref] = await Promise.allSettled([
-      http<ProfileResponse>("/personal/profile"),
-      http<PreferencesResponse>("/personal/preferences"),
+      http<ProfileResponse>("/personal/profile", { signal: controller.signal }),
+      http<PreferencesResponse>("/personal/preferences", { signal: controller.signal }),
     ]);
+    if (controller.signal.aborted) return;
     if (p.status === "fulfilled") {
       setProfile(p.value);
       setProfileError("");
@@ -90,12 +96,14 @@ export function OwnerSettings() {
       setPrefs(null);
       setPrefsError(formatError(pref.reason));
     }
+    setLoaded(true);
     setLoading(false);
   }, []);
 
   // 折叠面板展开时才拉取（避免今日视图首屏多余请求）；失败可通过重试再读。
   React.useEffect(() => {
     if (open) void load();
+    return () => abortRef.current?.abort();
   }, [open, load]);
 
   const schema = profile?.pref_schema ?? prefs?.pref_schema ?? null;
@@ -147,7 +155,7 @@ export function OwnerSettings() {
             </div>
           )}
 
-          {schema === null && !profileError && !prefsError && (
+          {!loading && loaded && schema === null && !profileError && !prefsError && (
             <div className="text-muted-foreground text-sm">白名单元数据读取失败</div>
           )}
 

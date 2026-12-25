@@ -243,12 +243,6 @@ export interface TaskAssetItem extends AssetNode {
   params?: TaskAssetRef[];
 }
 
-export interface TaskAssetView {
-  counts: Record<string, number>;
-  total: number;
-  items: TaskAssetItem[];
-}
-
 // ---- New unified asset model (new backend) ----
 export type NewAssetType = "root_domain" | "ip" | "subdomain" | "app" | "service" | "endpoint";
 
@@ -522,6 +516,22 @@ export interface FindingAsset {
   label: string;
 }
 
+// 结构化复现配方（findings.reproduction；仅详情/导出返回，只读消费，不参与门控）。
+export interface ReproStep {
+  request?: string;
+  response?: string;
+  expected?: string;
+  proves?: string;
+  binding_ids?: string[]; // 可选：只读步骤↔绑定引用完整性校验输入
+}
+
+export interface ReproRecipe {
+  entry_point?: string;
+  prerequisites?: string[];
+  steps?: ReproStep[];
+  provenance?: string;
+}
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;
@@ -536,6 +546,7 @@ export interface Finding {
   summary: string;
   evidence: string;
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
+  reproduction?: ReproRecipe | null; // 结构化复现配方;仅详情接口返回,列表为空
   // 证据交叉验证与同根因标记（0.15.35）：
   evidence_status?: "verified" | "unverified" | "na";
   root_cause_key?: string; // 相同键 = 疑似同根因组（合并走人工）
@@ -2128,6 +2139,7 @@ export interface TrafficEvidenceRef {
   traffic_id: string;
   role?: TrafficEvidenceRole;
   note?: string;
+  step_index?: number; // 1 基复现步骤号；0/缺省=不指定（存量兼容）
 }
 export interface TrafficEvidenceSnapshot {
   id: string;
@@ -2151,14 +2163,25 @@ export interface FindingTrafficBinding {
   role: TrafficEvidenceRole;
   note: string;
   position: number;
+  step_index?: number; // 1 基复现步骤号；0/缺省=未映射（存量兼容）
   created_at: string;
   snapshot: TrafficEvidenceSnapshot;
 }
+
+// 只读步骤↔绑定一致性标注（GET /exploration/findings/{id}/traffic；不改状态、不作门控）。
+export interface ReproBindingCheck {
+  step_index: number;
+  binding_id: string;
+  code: "matched" | "mismatch" | "na";
+  reason: string;
+}
+
 export interface FindingTraffic {
   finding_id: string;
   version: number;
   report_version: number;
   bindings: FindingTrafficBinding[];
+  repro_binding_checks?: ReproBindingCheck[];
 }
 export interface EvidenceBodyPreview {
   content: string;

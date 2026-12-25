@@ -35,6 +35,13 @@ import (
 // peakSearchUIHeader 是人工界面的显式标识头。
 const peakSearchUIHeader = "X-Peak-Search-UI"
 
+const (
+	// peakMaxPendingProposals 待审提议池容量上限（超出后淘汰最旧未决项）。
+	peakMaxPendingProposals = 64
+	// peakProposalTTL 未决提议的存活时限（超时淘汰，防止长期无人审批堆积）。
+	peakProposalTTL = 24 * time.Hour
+)
+
 // peakProposal 是一次蒸馏提议（批准前不落库）。
 type peakProposal struct {
 	ID       string                      `json:"id"`
@@ -48,6 +55,7 @@ type peakProposal struct {
 		Repo  string `json:"repo"` // strategy | legacy
 	} `json:"draft"`
 	CreatedAt string `json:"created_at"`
+	order     int64  `json:"-"` // 入队序号，供容量上限淘汰最旧未决项
 }
 
 type peakSearchState struct {
@@ -57,6 +65,28 @@ type peakSearchState struct {
 }
 
 var peakState = &peakSearchState{proposals: map[string]*peakProposal{}}
+
+// peakPruneProposalsLocked 先按 TTL 清过期，再按入队序淘汰最旧未决项，
+// 保证提议池内存有界（调用方须持 peakState.mu）。
+func peakPruneProposalsLocked(now time.Time) {
+	for id, p := range peakState.proposals {
+		if created, err := time.Parse(time.RFC3339, p.CreatedAt); err == nil && now.Sub(created) > peakProposalTTL {
+			delete(peakState.proposals, id)
+		}
+	}
+	for len(peakState.proposals) >= peakMaxPendingProposals {
+		oldestID, oldestOrder := "", int64(0)
+		for id, p := range peakState.proposals {
+			if oldestID == "" || p.order < oldestOrder {
+				oldestID, oldestOrder = id, p.order
+			}
+		}
+		if oldestID == "" {
+			return
+		}
+		delete(peakState.proposals, oldestID)
+	}
+}
 
 // peakResetForTest 清空提议池（测试隔离；生产不调用）。
 func peakResetForTest() {
@@ -131,15 +161,17 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 	// ③ 写前重叠检测（I-04 增量②）：目标库已有高度相似条目 ⇒ 提议带「建议合并」。
 	overlaps := s.peakOverlaps(repo, draft.Title, draft.Body)
 
-	// ④ 提议入队。
+	// ④ 提议入队（先做 TTL/容量淘汰，保证待审池有界）。
 	peakState.mu.Lock()
 	defer peakState.mu.Unlock()
+	peakPruneProposalsLocked(time.Now())
 	peakState.seq++
 	p := &peakProposal{
-		ID:      fmt.Sprintf("peak-%d-%d", timeNowUnix(), peakState.seq),
-		Query:   req.Query, Pathway: pathway, Sources: docs,
-		Overlaps: overlaps,
+		ID:    fmt.Sprintf("peak-%d-%d", timeNowUnix(), peakState.seq),
+		Query: req.Query, Pathway: pathway, Sources: docs,
+		Overlaps:  overlaps,
 		CreatedAt: timeNowRFC3339(),
+		order:     int64(peakState.seq),
 	}
 	p.Draft = draft
 	peakState.proposals[p.ID] = p
@@ -263,7 +295,7 @@ type peakOverlapHit struct {
 }
 
 // peakOverlaps 写前重叠检测（I-04 增量②）：对目标库做标题词 ILIKE 前置检索
-//（knowledge_entries + strategies/legacy_nodes 同库对照；PG FTS 索引不建——
+// （knowledge_entries + strategies/legacy_nodes 同库对照；PG FTS 索引不建——
 // 量小不值，差异登记）。命中即给「建议合并到 <slug>」提示；最终合并与否仍是
 // 人工裁决。
 func (s *Server) peakOverlaps(repo, title, body string) []peakOverlapHit {
@@ -285,7 +317,7 @@ func (s *Server) peakOverlaps(repo, title, body string) []peakOverlapHit {
 		return "(" + strings.Join(conds, " OR ") + ")"
 	}
 	// 知识条目索引（主本文件的去重面）。
-	rows, err := pg.Query(`SELECT slug, title, repo FROM knowledge_entries WHERE `+like("title")+` ORDER BY updated_at DESC LIMIT 5`)
+	rows, err := pg.Query(`SELECT slug, title, repo FROM knowledge_entries WHERE ` + like("title") + ` ORDER BY updated_at DESC LIMIT 5`)
 	if err == nil {
 		for rows.Next() {
 			var h peakOverlapHit
@@ -298,7 +330,7 @@ func (s *Server) peakOverlaps(repo, title, body string) []peakOverlapHit {
 	}
 	// 策略库（repo=strategy 的对照面）：同名/同摘要 ⇒ 打法已在，不必新建。
 	if rows, err := pg.Query(`SELECT name, COALESCE(summary,'') FROM strategies
-WHERE state IN ('active','quarantined') AND `+like("name")+` LIMIT 5`); err == nil {
+WHERE state IN ('active','quarantined') AND ` + like("name") + ` LIMIT 5`); err == nil {
 		for rows.Next() {
 			var name, summary string
 			if rows.Scan(&name, &summary) == nil {
@@ -310,7 +342,7 @@ WHERE state IN ('active','quarantined') AND `+like("name")+` LIMIT 5`); err == n
 	}
 	// 遗留知识库（repo=legacy 的对照面）。
 	if rows, err := pg.Query(`SELECT COALESCE(title,''), COALESCE(summary,'') FROM legacy_nodes
-WHERE `+like("title")+` LIMIT 5`); err == nil {
+WHERE ` + like("title") + ` LIMIT 5`); err == nil {
 		for rows.Next() {
 			var title2, summary string
 			if rows.Scan(&title2, &summary) == nil {
@@ -367,7 +399,7 @@ func peakSourceURLs(docs []peaksearch.SourceDocument) []string {
 }
 
 // peakAudit 审计留痕（I-04 增量③）：audit_events 哈希链，Actor 标人工面
-//（单用户 JWT 模型无 caller 区分——差异登记），payload 只含摘要与哈希不含正文。
+// （单用户 JWT 模型无 caller 区分——差异登记），payload 只含摘要与哈希不含正文。
 func (s *Server) peakAudit(action string, detail map[string]any) {
 	pg := s.m.pg
 	if pg == nil {
@@ -414,6 +446,7 @@ func (s *Server) peakProposalsGet(w http.ResponseWriter, r *http.Request) {
 	}
 	peakState.mu.Lock()
 	defer peakState.mu.Unlock()
+	peakPruneProposalsLocked(time.Now())
 	out := make([]*peakProposal, 0, len(peakState.proposals))
 	for _, p := range peakState.proposals {
 		out = append(out, p)
@@ -554,7 +587,8 @@ func (s *Server) mergeKnowledgeEntry(repo, slug, title, body string) error {
 }
 
 // peakSlug 标题 → 文件名安全 slug。
-func peakSlug(title string) string {	s := strings.TrimSpace(title)
+func peakSlug(title string) string {
+	s := strings.TrimSpace(title)
 	s = strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-':

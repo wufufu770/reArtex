@@ -11,6 +11,10 @@ import { cn, copyText } from "@/lib/utils";
 // 超过 512 KiB 的正文默认不自动叠加 <mark>（避免生成上万个高亮节点卡死渲染），
 // 仍可计数，并给「仍要高亮」手动开关。
 const HIGHLIGHT_LIMIT = 512 * 1024;
+// 单行超过 8 KiB 跳过语法 token 化，直接纯文本/<Hl> 渲染，防止长行回溯与节点风暴。
+const SYNTAX_LINE_LIMIT = 8 * 1024;
+// 单块最多渲染 2000 行 DOM，其余通过「展开全部行 / 下载完整正文」访问。
+const MAX_RENDER_LINES = 2000;
 
 export function statusTone(status: number) {
   if (status >= 500) return "text-red-500";
@@ -137,18 +141,69 @@ function JsonBody({ body }: { body: string }) {
   return <>{parts}</>;
 }
 
-function MarkupBody({ body }: { body: string }) {
-  const parts: React.ReactNode[] = [];
-  const tags = /<\/?[A-Za-z][^>]*>|<!--[\s\S]*?-->/g;
+export interface MarkupToken {
+  text: string;
+  isTag: boolean;
+}
+
+// 线性扫描 <...> 与 <!--...-->，替代 /<\/?[A-Za-z][^>]*>|<!--[\s\S]*?-->/g：
+// 对 200 KB 连续 '<a'（无 '>'）旧正则会平方级回溯并卡死主线程；
+// indexOf 单趟推进，未闭合标签/注释直接把余下全文作为纯文本，绝不回溯。
+export function tokenizeMarkup(body: string): MarkupToken[] {
+  if (body.length > SYNTAX_LINE_LIMIT) return [{ text: body, isTag: false }];
+  const tokens: MarkupToken[] = [];
+  const pushText = (text: string) => {
+    if (!text) return;
+    const last = tokens[tokens.length - 1];
+    if (last && !last.isTag) last.text += text;
+    else tokens.push({ text, isTag: false });
+  };
   let cursor = 0;
-  for (const match of body.matchAll(tags)) {
-    const index = match.index ?? 0;
-    if (index > cursor) parts.push(<Hl key={`t${cursor}`} text={body.slice(cursor, index)} />);
-    parts.push(<Hl key={`${index}-${match[0].length}`} text={match[0]} className="text-primary" />);
-    cursor = index + match[0].length;
+  while (cursor < body.length) {
+    const open = body.indexOf("<", cursor);
+    if (open < 0) break;
+    if (body.startsWith("<!--", open)) {
+      const close = body.indexOf("-->", open + 4);
+      if (close < 0) break;
+      const end = close + 3;
+      pushText(body.slice(cursor, open));
+      tokens.push({ text: body.slice(open, end), isTag: true });
+      cursor = end;
+      continue;
+    }
+    let p = open + 1;
+    if (body[p] === "/") p++;
+    const first = body[p];
+    if (!first || !/[A-Za-z]/.test(first)) {
+      // 非标签的 '<'（如 "a < b"）：把至此的纯文本输出后继续线性扫描。
+      pushText(body.slice(cursor, open + 1));
+      cursor = open + 1;
+      continue;
+    }
+    const close = body.indexOf(">", p + 1);
+    if (close < 0) break;
+    const end = close + 1;
+    pushText(body.slice(cursor, open));
+    tokens.push({ text: body.slice(open, end), isTag: true });
+    cursor = end;
   }
-  if (cursor < body.length) parts.push(<Hl key={`e${cursor}`} text={body.slice(cursor)} />);
-  return <>{parts}</>;
+  pushText(body.slice(cursor));
+  return tokens;
+}
+
+function MarkupBody({ body }: { body: string }) {
+  if (body.length > SYNTAX_LINE_LIMIT) return <Hl text={body} />;
+  const tokens = tokenizeMarkup(body);
+  let offset = 0;
+  return (
+    <>
+      {tokens.map((tok) => {
+        const key = `${tok.isTag ? "t" : "x"}-${offset}`;
+        offset += tok.text.length;
+        return <Hl key={key} text={tok.text} className={tok.isTag ? "text-primary" : undefined} />;
+      })}
+    </>
+  );
 }
 
 type BodyFormat = "json" | "markup" | "plain";
@@ -170,18 +225,21 @@ export function HttpCodeBlock({
   raw,
   searchTerm = "",
   onSearchTermChange,
+  onDownload,
   className,
 }: {
   raw: string;
   searchTerm?: string;
   onSearchTermChange?: (term: string) => void;
+  onDownload?: () => void;
   className?: string;
 }) {
   const [wrapLines, setWrapLines] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
   const [internalQuery, setInternalQuery] = React.useState(searchTerm);
-  // 手动高亮开关与当前报文绑定：切到另一条报文时自动恢复默认不高亮。
+  // 手动高亮/展开开关与当前报文绑定：切到另一条报文时自动恢复默认状态。
   const [forceFor, setForceFor] = React.useState<string | null>(null);
+  const [expandedFor, setExpandedFor] = React.useState<string | null>(null);
   const controlled = onSearchTermChange !== undefined;
   const query = controlled ? searchTerm : internalQuery;
 
@@ -191,7 +249,10 @@ export function HttpCodeBlock({
 
   const value = raw || "（空）";
   const forceHighlight = forceFor === raw;
+  const showAllLines = expandedFor === raw;
   const lines = value.replaceAll("\r\n", "\n").split("\n");
+  const visibleLines = showAllLines ? lines : lines.slice(0, MAX_RENDER_LINES);
+  const hiddenLines = lines.length - visibleLines.length;
   const separator = lines.indexOf("");
   const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
   const bodyFormat = detectBodyFormat(body);
@@ -215,7 +276,22 @@ export function HttpCodeBlock({
     toast.error("复制失败，请使用 Ctrl/Cmd+A 后复制");
   };
 
+  const downloadPacket = () => {
+    if (onDownload) {
+      onDownload();
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([value], { type: "text/plain;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "packet.txt";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const renderLine = (line: string, index: number) => {
+    // 超长单行跳过所有语法正则/token 化，避免平方回溯与海量 React 节点。
+    if (line.length > SYNTAX_LINE_LIMIT) return <Hl text={line} />;
     if (index === 0) return <StartLine line={line} />;
     if (separator < 0 || index < separator) return <HeaderLine line={line} />;
     if (index === separator) return null;
@@ -280,9 +356,9 @@ export function HttpCodeBlock({
         }}
       >
         <HlCtx.Provider value={activeTerm}>
-          {lines.map((line, index) => (
+          {visibleLines.map((line, index) => (
             <div
-              key={`${index}-${line}`}
+              key={index}
               data-line={index + 1}
               className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
             >
@@ -335,6 +411,45 @@ export function HttpCodeBlock({
       {largeBody && term && !forceHighlight && (
         <div className="border-t bg-amber-500/10 px-2 py-1 text-xs text-amber-700 dark:text-amber-400">
           正文超过 512 KiB，为避免渲染卡顿默认不自动高亮；仍可查看命中计数或手动开启高亮。
+        </div>
+      )}
+      {hiddenLines > 0 && (
+        <div className="flex flex-wrap items-center gap-2 border-t bg-amber-500/10 px-2 py-1 text-amber-700 text-xs dark:text-amber-400">
+          <span>
+            为避免 DOM 过大仅渲染前 {MAX_RENDER_LINES} 行（共 {lines.length} 行，余 {hiddenLines} 行未显示）。
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-xs"
+            onClick={() => setExpandedFor(raw)}
+          >
+            展开全部行
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-xs"
+            onClick={downloadPacket}
+          >
+            下载完整正文
+          </Button>
+        </div>
+      )}
+      {showAllLines && lines.length > MAX_RENDER_LINES && (
+        <div className="flex flex-wrap items-center gap-2 border-t bg-amber-500/10 px-2 py-1 text-amber-700 text-xs dark:text-amber-400">
+          <span>已展开全部 {lines.length} 行，大量行可能影响渲染性能。</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-xs"
+            onClick={() => setExpandedFor(null)}
+          >
+            收起至前 {MAX_RENDER_LINES} 行
+          </Button>
         </div>
       )}
     </div>

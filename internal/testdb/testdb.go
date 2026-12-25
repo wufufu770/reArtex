@@ -10,6 +10,7 @@
 package testdb
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
@@ -70,14 +71,25 @@ func Setup(pkg string) (dsn string, release func(), err error) {
 	if err != nil {
 		return "", func() {}, err
 	}
-	if err := rebuild(conn, name); err != nil {
+	// advisory lock 是【会话级】的：必须钉住同一条 *sql.Conn 来完成
+	// lock → DROP → CREATE → unlock，否则 database/sql 连接池会把这几步分派到
+	// 不同后端连接，锁落在 A 连接上、破坏性 DDL 却跑在没持锁的 B 连接上，
+	// 并发 Setup 依旧会互相拆库（42P04 / 57P01）。
+	pinned, err := conn.Conn(context.Background())
+	if err != nil {
+		conn.Close()
+		return "", func() {}, err
+	}
+	if err := rebuild(pinned, name); err != nil {
+		pinned.Close()
 		conn.Close()
 		return "", func() {}, err
 	}
 
 	u.Path = "/" + name
 	return u.String(), func() {
-		drop(conn, name) //nolint:errcheck
+		drop(pinned, name) //nolint:errcheck
+		pinned.Close()
 		conn.Close()
 	}, nil
 }
@@ -100,29 +112,46 @@ func validateDerivedDBName(name string) error {
 	return nil
 }
 
-// rebuild 在集群锁下把目标库重建为空库。
-func rebuild(conn *sql.DB, name string) error {
-	if err := drop(conn, name); err != nil {
+// withAdvisoryLock 在同一条钉住的会话连接上持锁执行 fn。
+// DROP 与 CREATE 必须在**同一把锁**内完成：旧版只在 drop() 里加锁、释放后
+// 才在锁外 CREATE DATABASE，两个并发 Setup 仍可互相拆库（42P04 / 57P01）。
+func withAdvisoryLock(ctx context.Context, conn *sql.Conn, fn func() error) error {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SELECT pg_advisory_lock(%d)", advisoryLockID)); err != nil {
 		return err
 	}
-	if _, err := conn.Exec(fmt.Sprintf(`CREATE DATABASE %q`, name)); err != nil {
-		return err
-	}
-	return nil
+	defer conn.ExecContext(ctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", advisoryLockID)) //nolint:errcheck
+	return fn()
 }
 
-// drop 在集群锁下删掉目标库。
+// rebuild 在同一把集群锁下把目标库 DROP + CREATE 重建为空库。
+func rebuild(conn *sql.Conn, name string) error {
+	ctx := context.Background()
+	return withAdvisoryLock(ctx, conn, func() error {
+		if err := dropLocked(ctx, conn, name); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`CREATE DATABASE %q`, name)); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+// drop 在同一把集群锁下删掉目标库。
 //
 // 删库和建库必须分两步：收尾时只要「删掉」，如果顺手又建一个空库，测完
 // 会在 postgres 里留下一堆 artex_test_* 空壳。
-func drop(conn *sql.DB, name string) error {
-	if _, err := conn.Exec(fmt.Sprintf("SELECT pg_advisory_lock(%d)", advisoryLockID)); err != nil {
-		return err
-	}
-	defer conn.Exec(fmt.Sprintf("SELECT pg_advisory_unlock(%d)", advisoryLockID)) //nolint:errcheck
+func drop(conn *sql.Conn, name string) error {
+	ctx := context.Background()
+	return withAdvisoryLock(ctx, conn, func() error {
+		return dropLocked(ctx, conn, name)
+	})
+}
 
-	// WITH (FORCE) 踢掉残留连接：上一次运行可能还有连接挂在库上。
-	if _, err := conn.Exec(fmt.Sprintf(`DROP DATABASE IF EXISTS %q WITH (FORCE)`, name)); err != nil {
+// dropLocked 假定调用方已持有 advisoryLockID。
+// WITH (FORCE) 踢掉残留连接：上一次运行可能还有连接挂在库上。
+func dropLocked(ctx context.Context, conn *sql.Conn, name string) error {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`DROP DATABASE IF EXISTS %q WITH (FORCE)`, name)); err != nil {
 		return err
 	}
 	return nil

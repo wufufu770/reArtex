@@ -43,8 +43,9 @@ else
   ARTEX_PG_DSN="$PG_DSN" $GO_BIN test ./... -timeout 30m
 fi
 
-echo "── [5/6] 前端 tsc"
+echo "── [5/6] 前端 tsc + 回归护栏（10 项历史事故防线）"
 (cd web && npx tsc --noEmit)
+(cd web && npm run test:guards)
 
 echo "── [6/6] 前端 biome（相对基线改动的文件）"
 CHANGED=$(git diff --name-only HEAD -- web 2>/dev/null | sed 's|^web/||' | grep -E '\.(ts|tsx|js|jsx)$' || true)

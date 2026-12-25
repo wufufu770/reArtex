@@ -16,14 +16,34 @@ import (
 // 发现页「导出」用的渲染:把一批 findings 表行渲染成汇总 Markdown、单条 Markdown、
 // 或 CSV。JSON 由 server 层直接用 DTO 序列化,不在此处。
 
-// sortFindingsForExport 按严重等级降序、再按时间倒序排,与汇总报告的分组一致。
+// ExportGeneratedAt 由一批 findings 的最大 CreatedAt 确定性派生导出时间（UTC）。
+// 同批 findings 无论何时触发导出都得到同一时间；空集合返回固定零值。
+// 导出链的 generatedAt/now 入参保留以兼容既有调用方，但不再采用外部墙钟时间。
+func ExportGeneratedAt(fs []*db.DBFinding) time.Time {
+	var maxAt time.Time
+	for _, f := range fs {
+		if f == nil {
+			continue
+		}
+		if f.CreatedAt.After(maxAt) {
+			maxAt = f.CreatedAt
+		}
+	}
+	return maxAt.UTC()
+}
+
+// sortFindingsForExport 按严重等级降序、再按时间倒序排,与汇总报告的分组一致；
+// 同等级同 created_at（同事务批量写入）时用 ID 倒序兜底，保证字节可复现。
 func sortFindingsForExport(fs []*db.DBFinding) {
 	sort.SliceStable(fs, func(i, j int) bool {
 		ri, rj := sevRank[fs[i].Severity], sevRank[fs[j].Severity]
 		if ri != rj {
 			return ri < rj // sevRank 越小越严重
 		}
-		return fs[i].CreatedAt.After(fs[j].CreatedAt)
+		if !fs[i].CreatedAt.Equal(fs[j].CreatedAt) {
+			return fs[i].CreatedAt.After(fs[j].CreatedAt)
+		}
+		return fs[i].ID > fs[j].ID
 	})
 }
 
@@ -35,6 +55,7 @@ func findingTitle(f *db.DBFinding) string {
 // FindingsMarkdown 把一批 findings 整合成一份汇总报告(摘要 + 按严重等级分组,
 // 每条含类别/状态/所属任务/证据/详细报告)。
 func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
+	generatedAt = ExportGeneratedAt(fs)
 	items := append([]*db.DBFinding(nil), fs...)
 	sortFindingsForExport(items)
 
@@ -99,6 +120,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 
 // SingleFindingMarkdown 渲染单条漏洞为一份独立 Markdown(用于「一漏洞一文件」打包)。
 func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
+	generatedAt = ExportGeneratedAt([]*db.DBFinding{f})
 	var b strings.Builder
 	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
 	if f.VulnClass != "" {

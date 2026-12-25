@@ -7,6 +7,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 // FindingsTXT 输出结构化纯文本（分节分隔线 + 折行）——邮件/工单/CLI 审阅形态。
 func FindingsTXT(fs []*db.DBFinding, generatedAt time.Time) []byte {
+	generatedAt = ExportGeneratedAt(fs)
 	var b strings.Builder
 	fmt.Fprintf(&b, "reArtex 渗透测试发现报告\n生成时间：%s\n发现数：%d\n", generatedAt.Format("2006-01-02 15:04:05"), len(fs))
 	b.WriteString(strings.Repeat("=", 64) + "\n\n")
@@ -59,11 +61,14 @@ func sarifLevel(severity string) string {
 // FindingsSARIF 输出 OASIS SARIF 2.1.0（GitHub Code Scanning / VS Code 兼容）。
 // vulnclass 作为 ruleId；summary 作为 message；资产/任务上下文进 properties。
 func FindingsSARIF(fs []*db.DBFinding, generatedAt time.Time) ([]byte, error) {
+	generatedAt = ExportGeneratedAt(fs)
 	rules := map[string]bool{}
+	var ruleIDs []string
 	var results []map[string]any
 	for _, f := range fs {
 		if !rules[f.VulnClass] {
 			rules[f.VulnClass] = true
+			ruleIDs = append(ruleIDs, f.VulnClass)
 		}
 		loc := map[string]any{}
 		if len(f.AssetIDs) > 0 {
@@ -88,8 +93,10 @@ func FindingsSARIF(fs []*db.DBFinding, generatedAt time.Time) ([]byte, error) {
 			},
 		})
 	}
-	var ruleList []map[string]any
-	for id := range rules {
+	// map 迭代顺序随机：维护有序 ruleIDs（首次出现顺序 + 排序）后再构造规则表。
+	sort.Strings(ruleIDs)
+	ruleList := make([]map[string]any, 0, len(ruleIDs))
+	for _, id := range ruleIDs {
 		ruleList = append(ruleList, map[string]any{
 			"id":      id,
 			"name":    id,
@@ -117,6 +124,7 @@ func FindingsSARIF(fs []*db.DBFinding, generatedAt time.Time) ([]byte, error) {
 
 // FindingsHTML 输出自包含 HTML（内联 CSS 零外链，可直接浏览器打开/打印为 PDF）。
 func FindingsHTML(fs []*db.DBFinding, generatedAt time.Time) []byte {
+	generatedAt = ExportGeneratedAt(fs)
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>reArtex 渗透测试发现报告</title><style>
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#1a1a1a}

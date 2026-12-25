@@ -1,3 +1,18 @@
+## 0.18.243 — fix(audit)：步骤 3 并发审计修复波（AUDIT-LOOP-WAVE-1）
+
+**背景**：三路并发只读审计（新卡契约、死代码/入口、安全/渲染）确认数十项 P1/P2 真问题；本卡一次性合流 7 路修复并统一接线。
+
+**落地**：
+- TF-5/流量：`ftsFilter` 限定 `ex_fts.rowid` 修复 FTS5 渐进收敛 `ambiguous column name: rowid` 与吞错；孤儿 finding `sql.NullInt64`；`?task` 非法 400 / DB 错 500，不再 fail-open；范围门错误不回显；`suggestParseHTTPRequest` 跳前置空行；导出时间改 `report.ExportGeneratedAt`。
+- PA：`BuildDailyBrief` 对 Title/Body 做 `credentialRedact` 并支持注入时钟；收敛 4 个死偏好键（仅留 `priority_policy` + 原 3 键）与 controls 间隔白名单；PS 逗号分隔多映射、`8h`/「发个邮件」/周期优先判定补全；每日 Brief 水位与 `advance_verified` 推荐证据门修正；`/personal/controls` 加 64KiB 上限。
+- 报告链：产物单事务原子落库 + 临时文件清理；`decode` fail-open 与 DB 错 404 伪装修正；模板元数据三态清空回退与非法 locale 400；`strings.NewReplacer` 单次扫描；按返回 ID 查元数据；设置 `CASE WHEN` 防 lost update 与 `openNoFollow` 消 TOCTOU；前端轮询/防重/失败可见。
+- 确定性/渲染：SARIF `rules` 有序、findings 导出 `f.id DESC` tiebreaker、8 种导出字节可复现；`HttpCodeBlock` 线性扫描替贪婪正则、2000 行/1MiB DOM 上限、`useMemo` 命中计数；新增 200KB `<a` 性能护栏并入 `test:guards`。
+- 卫生/CI/留存：测试库 advisory lock 覆盖 DROP+CREATE 并钉住连接；10+1 项前端护栏入 CI/precommit；`server_logs` 30 天留存 sweeper + 索引；`/api/gc` 空桩诚实 501；`taskSessionMirror` TTL + `forgetTask/forgetSession` 接线；debounce/credbreaker/peakSearch/computeSelector 有界；删 2 个 Go + 9 个 TS 死物与 9 条孤儿路由合同；`schema_ready_test.go` 改 AST 函数体范围断言。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet` 全绿；各修复波定向隔离库回归与 11 项前端 `test:guards`/`tsc --noEmit` 全绿；随后跑最终干净全量 `-p 1 ./...` 与 e2e。
+
+**对齐检查**：版本链四件套一致；全部 Tier-1/2（本卡未触 Tier-0）；未 `git push`。
+
 ## 0.18.242 — fix(security)：报告导入路径防线、凭据审计脱敏、replay 模板与 Tier-0 口径（AUDIT-SEC-1）
 
 **现状**（步骤 3 审计）：①`/api/reports/import` 只做工作区 realpath 校验，可把 `.env`/`jwt.key`/CA 私钥导入报告并下载；②PA 凭据拒绝路径 `credentialHit` 把命中原文写进审计链与 400 响应；③`replay.http` 只脱敏 4 个头，其余认证头/敏感查询串/凭据形状残留；④`internal/shellcmd` 被 6 个 Tier-0 判定面依赖却未锁，三份文档仍写 8 前缀旧口径。

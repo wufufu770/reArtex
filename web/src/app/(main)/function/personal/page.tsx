@@ -131,6 +131,7 @@ const REMINDER_LABELS: Record<string, string> = {
   project_idle: "项目闲置",
   delegation_transition: "委派迁移",
   delegation_created: "新委派",
+  personal_routine: "例行巡检草稿",
 };
 
 // DailyBriefItem 对齐 GET /personal/brief 的确定性事实条目（附证据与深链）。
@@ -437,29 +438,25 @@ export default function PersonalAgentPage() {
     try {
       // PERSONAL-FE-STATS-ERR-1：发现统计独立捕获，失败显示「读取失败」而非 0
       // （后端已诚实 500，前端不得再把请求失败伪装成「无待复核发现」）。
-      const [projRes, statsResult] = await Promise.all([
+      // 所有端点并发且逐路 allSettled：/personal/projects 失败不再阻断 6 张孤儿卡。
+      const [projRes, statsResult] = await Promise.allSettled([
         http<{ projects: unknown[] }>("/personal/projects"),
-        http<Partial<FindingStats>>("/exploration/findings/stats").then(
-          (s) => ({ ok: true as const, stats: s }),
-          (e: unknown) => ({ ok: false as const, err: e }),
-        ),
+        http<Partial<FindingStats>>("/exploration/findings/stats"),
+        loadOrphanViews(),
       ]);
-      setProjects(projRes.projects.map(normalizeProject).filter((p): p is PersonalProjectRow => p !== null));
-      if (statsResult.ok) {
-        setPendingFindings(typeof statsResult.stats.pending === "number" ? statsResult.stats.pending : null);
+      if (projRes.status === "fulfilled") {
+        setProjects(projRes.value.projects.map(normalizeProject).filter((p): p is PersonalProjectRow => p !== null));
       } else {
-        const msg =
-          statsResult.err instanceof ApiError
-            ? `HTTP ${statsResult.err.status}：${statsResult.err.message}`
-            : (statsResult.err as Error).message;
+        const msg = errText(projRes.reason);
+        setError(`加载失败：${msg}`);
+      }
+      if (statsResult.status === "fulfilled") {
+        setPendingFindings(typeof statsResult.value.pending === "number" ? statsResult.value.pending : null);
+      } else {
+        const msg = errText(statsResult.reason);
         setStatsError(msg);
         setPendingFindings(null);
       }
-      await loadOrphanViews();
-    } catch (e) {
-      const msg =
-        e instanceof ApiError ? `加载失败（HTTP ${e.status}）：${e.message}` : `加载失败：${(e as Error).message}`;
-      setError(msg);
     } finally {
       setLoading(false);
     }
@@ -477,14 +474,18 @@ export default function PersonalAgentPage() {
   //    逐条确认（ack → handled=true，不再重复展示）。复用 events 面板，不做
   //    独立提醒中心页（卡面口径）。
   const [reminders, setReminders] = React.useState<ReminderItem[]>([]);
+  const [remindersError, setRemindersError] = React.useState("");
+  const [ackingIds, setAckingIds] = React.useState<Record<number, boolean>>({});
+  const ackingRef = React.useRef<Record<number, boolean>>({});
 
   const loadReminders = React.useCallback(async () => {
     try {
       const r = await http<{ events: unknown[] }>("/personal/events?unhandled=1");
       setReminders(r.events.map(normalizeReminder).filter((x): x is ReminderItem => x !== null));
-    } catch {
-      // 提醒摘要读失败不打断今日视图主面（主面有自己的错误呈现）。
-      setReminders([]);
+      setRemindersError("");
+    } catch (e) {
+      // 提醒摘要读失败不打断今日视图主面，但必须明确报「读取失败」，不得伪装成空列表。
+      setRemindersError(errText(e));
     }
   }, []);
 
@@ -493,6 +494,9 @@ export default function PersonalAgentPage() {
   }, [loadReminders]);
 
   const ackReminder = async (id: number) => {
+    if (ackingIds[id] || ackingRef.current[id]) return;
+    setAckingIds((prev) => ({ ...prev, [id]: true }));
+    ackingRef.current = { ...ackingRef.current, [id]: true };
     try {
       await http(`/personal/events/${id}/ack`, { method: "POST" });
       setReminders((rs) => rs.filter((x) => x.id !== id));
@@ -501,6 +505,11 @@ export default function PersonalAgentPage() {
       const msg =
         e instanceof ApiError ? `确认失败（HTTP ${e.status}）：${e.message}` : `确认失败：${(e as Error).message}`;
       toast.error(msg);
+    } finally {
+      setAckingIds((prev) => ({ ...prev, [id]: false }));
+      const next = { ...ackingRef.current };
+      delete next[id];
+      ackingRef.current = next;
     }
   };
 
@@ -535,6 +544,16 @@ export default function PersonalAgentPage() {
       )}
 
       {/* J-04 顶部提醒摘要：调度器主动提醒（出事才响），逐条确认后不再展示。 */}
+      {remindersError && (
+        <Card className="mb-4 border-destructive/40">
+          <CardContent className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
+            <span className="text-destructive">提醒读取失败：{remindersError}</span>
+            <Button size="sm" variant="outline" onClick={() => void loadReminders()}>
+              重试
+            </Button>
+          </CardContent>
+        </Card>
+      )}
       {reminders.length > 0 && (
         <Card className="mb-4 border-amber-500/40">
           <CardHeader className="pb-2">
@@ -553,8 +572,8 @@ export default function PersonalAgentPage() {
                   </div>
                   {r.payload?.body && <div className="text-muted-foreground text-xs">{r.payload.body}</div>}
                 </div>
-                <Button size="sm" variant="outline" onClick={() => void ackReminder(r.id)}>
-                  确认
+                <Button size="sm" variant="outline" disabled={ackingIds[r.id]} onClick={() => void ackReminder(r.id)}>
+                  {ackingIds[r.id] ? "确认中…" : "确认"}
                 </Button>
               </div>
             ))}
@@ -807,8 +826,13 @@ export default function PersonalAgentPage() {
                     {r.payload?.body && <div className="text-muted-foreground text-xs">{r.payload.body}</div>}
                     {r.age && <div className="text-muted-foreground text-xs">已等待 {r.age}</div>}
                   </div>
-                  <Button size="sm" variant="outline" onClick={() => void ackReminder(r.event_id)}>
-                    确认
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={ackingIds[r.event_id]}
+                    onClick={() => void ackReminder(r.event_id)}
+                  >
+                    {ackingIds[r.event_id] ? "确认中…" : "确认"}
                   </Button>
                 </div>
               ))
