@@ -1,3 +1,16 @@
+## 0.18.265 — ops(db)：非审计表按月分区只读规划与默认 dry-run 迁移脚本（D 组 3C）
+
+**现状**：`llm_usage`/`llm_records`/`activity` 高增长但现役主键 `PRIMARY KEY (id)` 与 RANGE 分区规则不兼容，直接在线重建存在长锁与可用性风险。
+
+**落地**（零 DDL、零自动重建、审计链零触碰）：
+- `db/partition_report.go`：`PartitionPlan` 纯只读盘点三表行数/NULL ts/逐月分布、组合主键与外键/授权检查、建议 UTC 自然月 RANGE 分区与剪枝谓词、影子表 + `CREATE INDEX ON ONLY` + 逐分区 `CONCURRENTLY` + `ATTACH PARTITION` 校验及 `DETACH PARTITION CONCURRENTLY` 回滚清单；显式禁止 `audit_events`/`audit_anchors` 分区或删除。
+- `scripts/migrate-llm-usage-partition.sh`：默认 `DRY_RUN=1` 离线打印操作清单不连库；仅 `APPLY_PARTITION=1` + `DRY_RUN=0` + `ARTEX_PG_DSN` 指向 `artex_test_*` 派生测试库时演练影子表，不硬编码现役 DSN。
+- `db/partition_report_test.go` 5 个纯函数/静态用例覆盖月份计算、剪枝谓词、审计表排除、DSN 闸门、回滚与默认 dry-run。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db`、`go test ./db -run 'TestPartitionPlan'`、`bash -n scripts/migrate-llm-usage-partition.sh` 全绿；脚本默认 dry-run 与三道 APPLY 闸门实测。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.264 — feat(durable)：DB 原生幂等步骤账与自愈 requeue 首条接线（D 组 2C）
 
 **现状**：任务步骤重试缺数据库原生幂等键，自愈 requeue 重复入队无法在存储层去重。
