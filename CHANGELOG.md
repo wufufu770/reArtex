@@ -1,3 +1,16 @@
+## 0.18.258 — ops(evidence)：留存只读盘点与 CAS 索引可重建（D 组 3A/3B）
+
+**现状**：`server_logs`/`activity`/`llm_usage`/`llm_records`/`traffic_evidence_snapshots`/`context_snapshots` 缺全局留存视图；内容寻址 blob 与检索索引无独立验真/重建入口。
+
+**落地**（零 DDL、零删除、零出网、审计链不动）：
+- `evidence/retention_report.go`：`RetentionReport` 纯只读 SELECT 汇总各表行数/时间边界/引用与默认留存 dry-run；`audit_events`/`audit_anchors` 明确标注哈希链不可删、仅冷备+外部锚点归档。
+- `evidence/rebuild.go` + `cmd/evidence-rebuild/main.go`：`VerifyAndRebuildIndex` 扫描 `blobs/<hash[:2]>/<hash>.bin` 逐文件重算 SHA-256 与长度、比对 DB 引用（`db/blob_refs.go` 只读查询），默认 dry-run 只报告；非 dry-run 仅补校验通过的缺失 `blobs/index.jsonl` 条目，绝不删 blob、绝不覆盖已有有效行，跳过符号链接不跟随；CLI `-root` 必填、`-dry-run` 默认 true、`-dsn` 可选且错误不回显 DSN、不接任务/凭据/工具执行。
+- 新增 `evidence/rebuild_test.go` 覆盖篡改/长度不符/孤儿/缺失/dry-run 零写入/重建幂等。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./evidence ./cmd/evidence-rebuild`；`go test ./llmrec ./evidence` 与 CLI 端到端全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.257 — refactor(di)：显式 RuntimeDeps 容器与 Tier-0 冻结自检（D 组 2A/2B）
 
 **现状**：`server.New` 以 >25 个包级全局 setter 作 DI 总线，单进程内无法隔离两套依赖，Tier-0 钩子缺统一装配自检。
