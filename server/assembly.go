@@ -495,8 +495,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// 只注册「有无快照」这个判定，工具表本身由 db 层按**当前这个库**读取 ——
 	// 若把 pg 捕获进钩子，测试里前一个用例关库后钩子就会指向已关闭的库。
 	pg.SetToolTableFallback(func() bool {
-		cached, _ := lastGoodToolRows.Load().([]*db.Tool)
-		return cached != nil
+		return lastGoodToolSnapshot() != nil
 	})
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
@@ -527,16 +526,16 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		rows, err := pg.ListTools()
 		degraded := false
 		if err != nil {
-			cached, _ := lastGoodToolRows.Load().([]*db.Tool)
+			cached := lastGoodToolSnapshot()
 			if cached == nil {
 				degraded = true
-				log.Printf("[tools] 读取工具表失败且无可用快照（冷启动），降级为最小工具面: %v", err)
+				log.Printf("[tools] 读取工具表失败且无可用快照（冷启动或快照已过期），降级为最小工具面: %v", err)
 			} else {
 				log.Printf("[tools] 读取工具表失败，沿用上一份已验证快照（%d 行）: %v", len(cached), err)
 				rows = cached
 			}
 		} else {
-			lastGoodToolRows.Store(rows)
+			lastGoodToolRows.Store(lastGoodToolSnapshotValue{rows: rows, at: time.Now()})
 		}
 		if degraded {
 			// rows 为空则 byKey 空、全部工具走 !known 分支原样放行，故此处不能 return tools。
@@ -699,7 +698,23 @@ func jsonStrMap(raw json.RawMessage) map[string]string {
 // lastGoodToolRows 保存最后一次成功读取的工具表。ListTools 失败时沿用它而非
 // 全量放行：放行意味着 DB 一抖动，所有 agent 就拿到完整工具面（含本该被
 // 白名单挡住的），且无任何告警可见性。
+// MEM-MAP-BOUND-1：快照带时间戳与 TTL，过期后不再沿用（退回最小工具面）。
+type lastGoodToolSnapshotValue struct {
+	rows []*db.Tool
+	at   time.Time
+}
+
+const lastGoodToolRowsTTL = 24 * time.Hour
+
 var lastGoodToolRows atomic.Value
+
+func lastGoodToolSnapshot() []*db.Tool {
+	v, ok := lastGoodToolRows.Load().(lastGoodToolSnapshotValue)
+	if !ok || v.rows == nil || time.Since(v.at) > lastGoodToolRowsTTL {
+		return nil
+	}
+	return v.rows
+}
 
 // degradedToolAllow 是工具表不可读且无快照时仅放行的 SDK 基础件。
 // 平台/MCP/领域/自定义工具一律不在此列：它们的效果依赖 DB 绑定关系，
@@ -721,13 +736,56 @@ type cachedSingleLoop struct {
 	at  time.Time
 }
 
-const singleLoopCacheTTL = 30 * time.Second
+const (
+	singleLoopCacheTTL = 30 * time.Second
+	singleLoopMaxKeys  = memMapMaxTrackedKey
+)
+
+// singleLoopCacheSize 是近似条数（Store 递增、sweep 校准）：
+// singleloop_api.go 也会直接 Delete，故不依赖精确计数，只用来触发清扫。
+var singleLoopCacheSize atomic.Int64
+var singleLoopSweptAt atomic.Int64
+
+// sweepSingleLoopCache 淘汰过期/超上限的 convID 缓存条目，避免 sync.Map 随会话数
+// 单调增长；命中语义（30s TTL）不变。
+func sweepSingleLoopCache(now time.Time) {
+	last := time.Unix(0, singleLoopSweptAt.Load())
+	if now.Sub(last) < singleLoopCacheTTL && singleLoopCacheSize.Load() < singleLoopMaxKeys {
+		return
+	}
+	singleLoopSweptAt.Store(now.UnixNano())
+	type entry struct {
+		key int64
+		at  time.Time
+	}
+	var live []entry
+	singleLoopCache.Range(func(k, v any) bool {
+		c, ok := v.(cachedSingleLoop)
+		id, okID := k.(int64)
+		if !ok || !okID || now.Sub(c.at) >= singleLoopCacheTTL {
+			singleLoopCache.Delete(k)
+		} else {
+			live = append(live, entry{key: id, at: c.at})
+		}
+		return true
+	})
+	if len(live) >= singleLoopMaxKeys {
+		sort.Slice(live, func(i, j int) bool { return live[i].at.Before(live[j].at) })
+		cut := len(live) - (singleLoopMaxKeys - 1)
+		for _, e := range live[:cut] {
+			singleLoopCache.Delete(e.key)
+		}
+		live = live[cut:]
+	}
+	singleLoopCacheSize.Store(int64(len(live)))
+}
 
 func singleLoopSessionLocked(pg *db.DB, sessionID string) bool {
 	convID, err := strconv.ParseInt(strings.TrimPrefix(sessionID, "conv-"), 10, 64)
 	if err != nil || convID <= 0 {
 		return false
 	}
+	sweepSingleLoopCache(time.Now())
 	if v, ok := singleLoopCache.Load(convID); ok {
 		if c, ok2 := v.(cachedSingleLoop); ok2 && time.Since(c.at) < singleLoopCacheTTL {
 			return c.val
@@ -735,5 +793,6 @@ func singleLoopSessionLocked(pg *db.DB, sessionID string) bool {
 	}
 	val := pg.ConversationSingleLoop(convID)
 	singleLoopCache.Store(convID, cachedSingleLoop{val: val, at: time.Now()})
+	singleLoopCacheSize.Add(1)
 	return val
 }

@@ -29,8 +29,48 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// legacyDistilled 记一次任务的蒸馏已完成（一次性可重入，照 replayFrozen 范式）。
+// legacyDistillStamp 记一次任务的蒸馏已完成时间（一次性可重入，照 replayFrozen
+// 范式；附时间戳供 TTL/容量清扫，MEM-MAP-BOUND-1）。
+type legacyDistillStamp struct {
+	at time.Time
+}
+
 var legacyDistilled sync.Map
+
+// sweepLegacyDistilled 淘汰超过 memMapStateTTL 未写的蒸馏标记；超
+// memMapMaxTrackedKey 时按时间戳裁剪最旧项。LoadOrStore 前调用，无需额外锁。
+func sweepLegacyDistilled(now time.Time) {
+	type entry struct {
+		key string
+		at  time.Time
+	}
+	var live []entry
+	legacyDistilled.Range(func(k, v any) bool {
+		at := time.Time{}
+		if stamp, ok := v.(legacyDistillStamp); ok {
+			at = stamp.at
+		}
+		if now.Sub(at) > memMapStateTTL {
+			legacyDistilled.Delete(k)
+		} else if key, ok := k.(string); ok {
+			live = append(live, entry{key: key, at: at})
+		} else {
+			legacyDistilled.Delete(k)
+		}
+		return true
+	})
+	if len(live) >= memMapMaxTrackedKey {
+		sort.Slice(live, func(i, j int) bool { return live[i].at.Before(live[j].at) })
+		for _, e := range live[:len(live)-(memMapMaxTrackedKey-1)] {
+			legacyDistilled.Delete(e.key)
+		}
+	}
+}
+
+// forgetLegacyTask 在任务终态立即清掉该任务的蒸馏标记。
+func forgetLegacyTask(taskID string) {
+	legacyDistilled.Delete(taskID)
+}
 
 // DistillLegacyExperience 在任务终局点调用：用 mainagent lane 跑一次轻量蒸馏，
 // 产出经验节点（draft）。异步执行——终态落库不被蒸馏延迟。
@@ -44,7 +84,8 @@ func (s *Server) DistillLegacyExperience(t *Task) {
 	if err != nil || numeric <= 0 {
 		return
 	}
-	if _, loaded := legacyDistilled.LoadOrStore(t.ID, struct{}{}); loaded {
+	sweepLegacyDistilled(time.Now())
+	if _, loaded := legacyDistilled.LoadOrStore(t.ID, legacyDistillStamp{at: time.Now()}); loaded {
 		return // 已蒸馏过
 	}
 	go func() {

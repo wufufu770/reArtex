@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,16 +45,21 @@ type Engine struct {
 	resolv *dnsx.DNSX
 	client *http.Client
 
-	jobs   chan job
-	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
-	once   sync.Once
-	closed chan struct{}
+	jobs        chan job
+	coolMu      sync.Mutex
+	cool        map[string]time.Time // dedup/cooldown: "kind:id" -> time.Time (last run)
+	coolSweptAt time.Time
+	once        sync.Once
+	closed      chan struct{}
 }
 
 const (
 	cooldown    = 5 * time.Minute
 	httpTimeout = 12 * time.Second
 	queueSize   = 1024
+	// coolMaxEntries bounds the cooldown map in long-running processes: assets
+	// come and go, but expired entries were never deleted before.
+	coolMaxEntries = 4096
 )
 
 // New builds the engine. proxy() returns the recording-proxy address to route HTTP
@@ -79,6 +85,7 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		resolv: resolv,
 		client: buildClient(proxy),
 		jobs:   make(chan job, queueSize),
+		cool:   map[string]time.Time{},
 		closed: make(chan struct{}),
 	}
 	for i := 0; i < workers; i++ {
@@ -162,15 +169,51 @@ func (e *Engine) worker() {
 }
 
 // onCooldown returns true (skip) if this (kind,id) ran within the cooldown window.
+// Expired entries are swept on write and the map is hard-capped at coolMaxEntries,
+// so long-running engines cannot accumulate one key per asset ever created.
 func (e *Engine) onCooldown(j job) bool {
 	key := string(rune(j.kind)) + ":" + itoa(j.id)
-	if v, ok := e.cool.Load(key); ok {
-		if t, ok := v.(time.Time); ok && time.Since(t) < cooldown {
-			return true
-		}
+	now := time.Now()
+	e.coolMu.Lock()
+	defer e.coolMu.Unlock()
+	if e.cool == nil {
+		e.cool = map[string]time.Time{}
 	}
-	e.cool.Store(key, time.Now())
+	if t, ok := e.cool[key]; ok && now.Sub(t) < cooldown {
+		return true
+	}
+	e.sweepCoolLocked(now)
+	e.cool[key] = now
 	return false
+}
+
+// sweepCoolLocked removes entries past the cooldown window (TTL) and, if still
+// over capacity, evicts the oldest ones. Caller must hold e.coolMu.
+func (e *Engine) sweepCoolLocked(now time.Time) {
+	if now.Sub(e.coolSweptAt) >= cooldown || len(e.cool) >= coolMaxEntries {
+		for k, t := range e.cool {
+			if now.Sub(t) >= cooldown {
+				delete(e.cool, k)
+			}
+		}
+		e.coolSweptAt = now
+	}
+	if len(e.cool) < coolMaxEntries {
+		return
+	}
+	type entry struct {
+		key string
+		at  time.Time
+	}
+	entries := make([]entry, 0, len(e.cool))
+	for k, t := range e.cool {
+		entries = append(entries, entry{key: k, at: t})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].at.Before(entries[j].at) })
+	cut := len(entries) - (coolMaxEntries - 1)
+	for _, item := range entries[:cut] {
+		delete(e.cool, item.key)
+	}
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

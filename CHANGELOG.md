@@ -1,3 +1,13 @@
+## 0.18.254 — perf(memory)：长运行进程内 map/句柄有界收敛（MEM-MAP-BOUND-1，A-16 Tier-0 例外）
+
+**现状**：全景架构审计指出多组按任务/会话/指纹键控的进程内 map 只增不删，长运行实例内存单调增长；Tier-0 SoD 侧亦有同类缓存。
+
+**落地**：统一 `memMapStateTTL=24h`、`memMapMaxTrackedKey=4096`，在 `supervision.go`（5 个 taskID map）、`role_policy.go`、`edge_tools.go`、`legacy.go`、`side_questions.go`、`assembly.go`（`lastGoodToolRows`/`singleLoopCache`）、`endpoint_failover.go`（含停旧探测 goroutine）、`enrich/enrich.go` 加 TTL/容量清扫，并在 `engine.go` 的 `StopTask` 末尾调用 `forgetTaskStates(taskID)` 立即释放；Tier-0 侧 `internal/sod/chain.go`/`mergedgate.go`/`categories.go` 加 512 项/1h FIFO+TTL（A-16 留痕），五道闸顺序、fail-closed、一次性凭证四元组核销与「缓存只存规整线索不存裁决」零改动；新增 `server/memory_map_bound_test.go`、`internal/sod/memory_bound_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `./server`（MemMap/Supervision/RoleLane/SideQuestion/SelfLoop/EngineStopClean + `-race` 定向）、`./internal/sod`、`./mcphttp` 全绿。
+
+**对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.253 — perf(mcp)：MCP 会话关闭有界超时与连接回收（MCP-CLOSE-BOUND-1）
 
 **现状**：`mcphttp/client.go` 的 `Close()` 用无 ctx `http.NewRequest`，仅靠 120s client 超时，黑洞 MCP 服务会将装配释放拖至 120s。

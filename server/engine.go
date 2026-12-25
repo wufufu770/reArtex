@@ -496,6 +496,9 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
+	// MEM-MAP-BOUND-1：终态立即释放监督/角色/偏锋/传承/缓存等进程内按任务键状态，
+	// 不等 24h TTL（同 StopTask 既有清理口径）。
+	forgetTaskStates(taskID)
 }
 
 // cancelExec cancels a task's current per-task exec context (any in-flight

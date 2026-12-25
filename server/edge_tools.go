@@ -47,12 +47,31 @@ import (
 // 的 JSON 键承载（fireEdgeWake 每轮读写）。重启清零的语义是「重启即人工已介入」，
 // 与 role_policy lane 游标的 restart-reset 是同一取舍（文档如实声明）。
 
+// degenerateTrackerEntry 给连续退化计数器附最近更新时间（MEM-MAP-BOUND-1）。
+type degenerateTrackerEntry struct {
+	tracker *edge.DegenerateTracker
+	at      time.Time
+}
+
 var (
 	edgeBreakerMu sync.Mutex
-	// degenerateTrackers[taskID] 连续假设退化计数（T1：连续 ≥3 条退化 ⇒ 熔断）。
-	degenerateTrackers = map[int64]*edge.DegenerateTracker{}
+	// degenerateTrackers[taskID] 连续假设退化计数（T1：连续 ≥3 条退化 ⇒ 熔断），
+	// 带 TTL/容量上界，避免长驻进程随任务数无界增长。
+	degenerateTrackers = map[int64]degenerateTrackerEntry{}
 	// cellDispatchTrackers 不需要：attempts 持久在 edge_cells.attempts。
 )
+
+func sweepDegenerateTrackersLocked(now time.Time) {
+	sweepStateMapLocked(degenerateTrackers, now, memMapStateTTL, memMapMaxTrackedKey,
+		func(e degenerateTrackerEntry) time.Time { return e.at })
+}
+
+// forgetEdgeTask 在任务终态立即清掉该任务的退化计数器。
+func forgetEdgeTask(taskID int64) {
+	edgeBreakerMu.Lock()
+	delete(degenerateTrackers, taskID)
+	edgeBreakerMu.Unlock()
+}
 
 // edgeBreakerState 是 scheduler_state 里持久化的熔断状态（键 edge_breaker:<taskID>）。
 type edgeBreakerState struct {
@@ -494,13 +513,15 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 			refuted, _ := s.m.pg.RefutedFactSummaries(50)
 			if edge.JudgeAbduction(a.ObservationBasis, a.Prediction, a.Falsifier, refuted) == edge.AbductionDegenerate {
 				edgeBreakerMu.Lock()
-				tr := degenerateTrackers[a.TaskID]
-				if tr == nil {
-					tr = &edge.DegenerateTracker{}
-					degenerateTrackers[a.TaskID] = tr
+				sweepDegenerateTrackersLocked(time.Now())
+				entry, ok := degenerateTrackers[a.TaskID]
+				if !ok || entry.tracker == nil {
+					entry = degenerateTrackerEntry{tracker: &edge.DegenerateTracker{}}
 				}
-				n := tr.Record(edge.AbductionDegenerate)
-				tripped := tr.Tripped()
+				n := entry.tracker.Record(edge.AbductionDegenerate)
+				entry.at = time.Now()
+				degenerateTrackers[a.TaskID] = entry
+				tripped := entry.tracker.Tripped()
 				edgeBreakerMu.Unlock()
 				if tripped {
 					// 熔断①：终止运行，转人工确认分支。
@@ -517,8 +538,10 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 				return actool.Errorf(fmt.Sprintf("假设未通过溯因门禁（第 %d/%d 条退化）：observation_basis 不能为空、prediction/falsifier 必须可判定、不得撞证伪池。补齐依据后重发。", n, edge.DegenerateThreshold)), nil
 			}
 			edgeBreakerMu.Lock()
-			if tr := degenerateTrackers[a.TaskID]; tr != nil {
-				tr.Record(edge.AbductionOK)
+			if entry, ok := degenerateTrackers[a.TaskID]; ok && entry.tracker != nil {
+				entry.tracker.Record(edge.AbductionOK)
+				entry.at = time.Now()
+				degenerateTrackers[a.TaskID] = entry
 			}
 			edgeBreakerMu.Unlock()
 			// ② 去重（与 planner 同源闸门）。回执如实：不改判格点——重复下发只是

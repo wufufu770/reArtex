@@ -196,9 +196,13 @@ type Chain struct {
 	// ⇒ deny 又加速熔断 ⇒ 正常工具被整只拉黑（v0.11.0 E2E 实证的恶性循环）。
 	// 治理拒绝只审计、不计熔断；真正执行了且执行层出错才计数。
 	recentDenied sync.Map // map[string]time.Time
+	// recentDeniedSweep 是 recentDenied 的有界键账（MEM-MAP-BOUND-1）。
+	recentDeniedSweep boundedMapJanitor[string]
 	// credCircuit 是凭据级熔断状态（0.15.44 #6）：tool → *credCircuitState。
 	// 进程内存态——重启清零 = 冷却后重新探测一次，方向正确，不需落库。
 	credCircuit sync.Map
+	// credCircuitSweep 是 credCircuit 的有界键账（MEM-MAP-BOUND-1）。
+	credCircuitSweep boundedMapJanitor[string]
 	// credToolsCache 是凭据面注册表缓存（0.15.47 收窄）：settings 键
 	// sod_credential_tools（逗号分隔精确工具名）。只有注册进来的平台凭据
 	// 承载面才进凭据熔断；默认空 = 熔断完全休眠——真实渗透里目标返回的
@@ -216,12 +220,84 @@ type credCircuitState struct {
 	openedAt time.Time
 }
 
+// MEM-MAP-BOUND-1：进程内按任务/指纹/工具键控的 sync.Map 此前只增不删，
+// 长驻进程里会随不同任务与载荷摘要无限增长。这里给它们配同一套有界键账：
+// 按最近一次 note 排序，超 max 或超 ttl 时从最老键开始 delete。
+//
+// 纪律照 digest.go:23-57（256×64KiB FIFO）：固定上界 + 确定性 FIFO + TTL；
+// 只做清理，不触碰任何业务判定（Load / CAS / 过期折算都在原调用点）。
+// 默认 512 项 / 1h：TTL 大于 recentDenied 的 2 分钟窗口与 credCircuit 的
+// 30 分钟开路窗，故清扫不会提前抹掉仍在有效期的拒绝标记或开路熔断。
+const (
+	boundedMapMaxEntries = 512
+	boundedMapTTL        = time.Hour
+)
+
+type boundedMapKey[K comparable] struct {
+	key K
+	at  time.Time
+}
+
+// boundedMapJanitor 是 sync.Map 的清理辅助，零值可用（Chain 直构单测不初始化）。
+type boundedMapJanitor[K comparable] struct {
+	mu    sync.Mutex
+	max   int
+	ttl   time.Duration
+	order []boundedMapKey[K]
+}
+
+// note 在调用方 Store/LoadOrStore 之后登记 key，并顺带 TTL 清扫 + FIFO 淘汰。
+func (j *boundedMapJanitor[K]) note(m *sync.Map, key K) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	max := j.max
+	if max <= 0 {
+		max = boundedMapMaxEntries
+	}
+	ttl := j.ttl
+	if ttl <= 0 {
+		ttl = boundedMapTTL
+	}
+	now := time.Now()
+	// 去重并按最近使用刷新顺序（也兼容外部直接 Delete 后重新 LoadOrStore）。
+	kept := j.order[:0]
+	for _, e := range j.order {
+		if e.key != key {
+			kept = append(kept, e)
+		}
+	}
+	j.order = kept
+	// TTL 过期与超容量都从队首淘汰；队首即最老键。
+	over := len(j.order) + 1 - max
+	kept = j.order[:0]
+	for _, e := range j.order {
+		if now.Sub(e.at) >= ttl || over > 0 {
+			m.Delete(e.key)
+			if over > 0 {
+				over--
+			}
+			continue
+		}
+		kept = append(kept, e)
+	}
+	j.order = append(kept, boundedMapKey[K]{key: key, at: now})
+}
+
+// len 只用于诊断与定向单测断言上界。
+func (j *boundedMapJanitor[K]) len() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return len(j.order)
+}
+
 // noteDeniedByName 标记「这次调用被链拒绝了」（2 分钟窗口，足够覆盖 SDK 回调）。
 func (c *Chain) noteDeniedByName(tool, payloadDigest string) {
 	if payloadDigest == "" {
 		return
 	}
-	c.recentDenied.Store(tool+"|"+payloadDigest, time.Now().Add(2*time.Minute))
+	key := tool + "|" + payloadDigest
+	c.recentDenied.Store(key, time.Now().Add(2*time.Minute))
+	c.recentDeniedSweep.note(&c.recentDenied, key)
 }
 
 // credAuthFailRe 匹配工具结果里的 401/403 鉴权失败形态（HTTP 状态行 / SDK
@@ -264,6 +340,7 @@ func (c *Chain) noteCredentialOutcome(tool string, result []byte, isErr bool) {
 	v, ok := c.credCircuit.Load(tool)
 	if !ok {
 		v, _ = c.credCircuit.LoadOrStore(tool, &credCircuitState{})
+		c.credCircuitSweep.note(&c.credCircuit, tool)
 	}
 	s, ok2 := v.(*credCircuitState)
 	if !ok2 {

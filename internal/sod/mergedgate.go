@@ -382,10 +382,16 @@ type lowRiskPassCounter struct{ n atomic.Int64 }
 
 // lowRiskPassBudget 是「任务 → 已放行次数」的内存账：形态照 Chain.recentDenied /
 // credCircuit 的 sync.Map 先例（进程态、无全局锁、重启清零）。
-var lowRiskPassBudget sync.Map
+// MEM-MAP-BOUND-1：配 boundedMapJanitor 做 512 项 / 1h 上界清扫（与
+// digest.go 的 FIFO 纪律同款），只清理不触碰预算 CAS 与四元组核销判定。
+var (
+	lowRiskPassBudget      sync.Map
+	lowRiskPassBudgetSweep boundedMapJanitor[int64]
+)
 
 func lowRiskCounter(taskID int64) *lowRiskPassCounter {
 	v, _ := lowRiskPassBudget.LoadOrStore(taskID, &lowRiskPassCounter{})
+	lowRiskPassBudgetSweep.note(&lowRiskPassBudget, taskID)
 	return v.(*lowRiskPassCounter)
 }
 

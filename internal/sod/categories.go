@@ -73,8 +73,16 @@ type ShadowDiff struct {
 
 // ---------- 匹配引擎 ----------
 
-var matcherMu sync.Mutex
-var matcherCache = map[string]*regexp.Regexp{}
+// MEM-MAP-BOUND-1：有界确定性 FIFO 缓存（与 digest.go:23-57 同款纪律，
+// 512 条规则模式足以覆盖管理员可写得来的自定义种类）。只清理，不改匹配语义：
+// 命中/未命中/坏正则缓存为 nil 的行为逐字保留。
+const matcherCacheMaxEntries = 512
+
+var (
+	matcherMu    sync.Mutex
+	matcherCache = make(map[string]*regexp.Regexp, matcherCacheMaxEntries)
+	matcherOrder = make([]string, 0, matcherCacheMaxEntries)
+)
 
 func compiledPattern(pattern string) *regexp.Regexp {
 	matcherMu.Lock()
@@ -82,12 +90,17 @@ func compiledPattern(pattern string) *regexp.Regexp {
 	if re, ok := matcherCache[pattern]; ok {
 		return re
 	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		matcherCache[pattern] = nil // 坏正则缓存为 nil：永远不命中（不 panic 不放行）
-		return nil
+	var re *regexp.Regexp
+	if compiled, err := regexp.Compile(pattern); err == nil {
+		re = compiled
 	}
-	matcherCache[pattern] = re
+	if len(matcherCache) >= matcherCacheMaxEntries && len(matcherOrder) > 0 {
+		oldest := matcherOrder[0]
+		matcherOrder = matcherOrder[1:]
+		delete(matcherCache, oldest)
+	}
+	matcherCache[pattern] = re // 坏正则缓存为 nil：永远不命中（不 panic 不放行）
+	matcherOrder = append(matcherOrder, pattern)
 	return re
 }
 

@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +28,40 @@ const (
 	supervisionInterval = 3 * time.Minute
 	// supervisionAgent 是监督执行者。
 	supervisionAgent = "auto"
+	// MEM-MAP-BOUND-1：按任务键控的进程内状态必须有 TTL 与条数上界，
+	// 避免长驻进程随「创建→删除」任务数线性泄漏。
+	memMapStateTTL      = 24 * time.Hour
+	memMapMaxTrackedKey = 4096
 )
+
+// sweepStateMapLocked 淘汰超过 ttl 未更新的项；超上限时按时间戳裁剪最旧项。
+// 调用方须持对应锁；m == nil 时直接返回。
+func sweepStateMapLocked[K comparable, V any](m map[K]V, now time.Time, ttl time.Duration, max int, atOf func(V) time.Time) {
+	if len(m) == 0 {
+		return
+	}
+	for k, v := range m {
+		if now.Sub(atOf(v)) > ttl {
+			delete(m, k)
+		}
+	}
+	// 清扫在写入前调用：提前留出 1 个槽位，保证本次写入后总数不超过 max。
+	if len(m) < max {
+		return
+	}
+	type entry struct {
+		key K
+		at  time.Time
+	}
+	items := make([]entry, 0, len(m))
+	for k, v := range m {
+		items = append(items, entry{key: k, at: atOf(v)})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
+	for _, it := range items[:len(items)-(max-1)] {
+		delete(m, it.key)
+	}
+}
 
 // supervisionState 是监督环的进程内状态（lastTick per task）。
 var supervisionMu sync.Mutex
@@ -41,6 +75,56 @@ var (
 	supervisionMaxSilent = 15 * time.Minute
 )
 
+// supervisionSweepLocked 清扫监督环 5 个按 taskID 键控的进程内 map（调用方须持
+// supervisionMu）：超 24h 未更新或超总条数上限的项一律淘汰；快照 hash 与它的
+// 时间戳同生命周期，避免快照 map 单独残留。
+func supervisionSweepLocked(now time.Time) {
+	identity := func(ts time.Time) time.Time { return ts }
+	sweepStateMapLocked(supervisionLast, now, memMapStateTTL, memMapMaxTrackedKey, identity)
+	sweepStateMapLocked(supervisionLastRun, now, memMapStateTTL, memMapMaxTrackedKey, identity)
+	sweepStateMapLocked(drainedReviewLast, now, memMapStateTTL, memMapMaxTrackedKey, identity)
+	sweepStateMapLocked(eventSupervisionLast, now, memMapStateTTL, memMapMaxTrackedKey, identity)
+	for k := range supervisionLastSnapshot {
+		ts, ok := supervisionLastRun[k]
+		if !ok || now.Sub(ts) > memMapStateTTL {
+			delete(supervisionLastSnapshot, k)
+		}
+	}
+}
+
+func supervisionSweep(now time.Time) {
+	supervisionMu.Lock()
+	defer supervisionMu.Unlock()
+	supervisionSweepLocked(now)
+}
+
+// forgetTaskStates 是任务终态清理入口（对齐 engine.go StopTask 清理口径）：
+// TTL 清扫已保证各 map 有界，本函数在任务停止/删除时立即释放对应条目，
+// 不必等 24h TTL。父会话可在 StopTask 末尾单行接线，也可择机接在删除路径。
+func forgetTaskStates(taskID string) {
+	supervisionMu.Lock()
+	delete(supervisionLast, taskID)
+	delete(supervisionLastSnapshot, taskID)
+	delete(supervisionLastRun, taskID)
+	delete(drainedReviewLast, taskID)
+	delete(eventSupervisionLast, taskID)
+	supervisionMu.Unlock()
+	forgetRolePolicyTask(taskID)
+	if numeric, err := parseTaskID(taskID); err == nil {
+		forgetEdgeTask(numeric)
+	}
+	forgetLegacyTask(taskID)
+}
+
+// forgetTaskMemMaps 与 session_task_mirror.go 的 forgetTask(int64) 区分命名，
+// 供 Server 侧终态路径调用（与 forgetTaskStates 同一清理集合，另含侧问状态）。
+func (s *Server) forgetTaskMemMaps(taskID string) {
+	forgetTaskStates(taskID)
+	if s != nil {
+		s.forgetSideTask(taskID)
+	}
+}
+
 // supervisionShouldSkip 判断本轮快照是否与上一轮完全一致且无需 LLM。
 // 降级快照（数据读取失败）**永不跳过**，以免掩盖 DB 故障；事件直触与软截止
 // 审查走各自入口，不受此跳过影响。
@@ -52,6 +136,7 @@ func supervisionShouldSkip(taskID, snapshot string, degraded bool, now time.Time
 	key := hex.EncodeToString(sum[:])
 	supervisionMu.Lock()
 	defer supervisionMu.Unlock()
+	supervisionSweepLocked(now)
 	prev, seen := supervisionLastSnapshot[taskID]
 	last := supervisionLastRun[taskID]
 	if seen && prev == key && now.Sub(last) < supervisionMaxSilent {
@@ -76,6 +161,8 @@ func (s *Server) RunSupervisionLoop(ctx context.Context) {
 		// W10 异常路径回收，幂等 best-effort：进程崩在 dispatch 与 settle 之间留下的
 		// held 态预扣按 TTL 收回（dispatched=true 按输入估算结算 / false 整块释放）。
 		// 失败只记日志不阻断监督环；幂等（已结算/已释放的不再被选中）。
+		// MEM-MAP-BOUND-1：无论有无活跃任务，每 tick 清扫一次监督环进程内状态。
+		supervisionSweep(time.Now())
 		ticks++
 		if ticks%2 == 0 && s.m != nil && s.m.pg != nil {
 			if n, err := s.m.pg.SweepExpiredQuotaReservations(time.Now(), 100); err != nil {
@@ -100,12 +187,12 @@ func (s *Server) supervisionPass() {
 	now := time.Now()
 	for _, id := range tasks {
 		supervisionMu.Lock()
+		supervisionSweepLocked(now)
 		last, ok := supervisionLast[id]
-		supervisionMu.Unlock()
 		if ok && now.Sub(last) < supervisionInterval {
+			supervisionMu.Unlock()
 			continue
 		}
-		supervisionMu.Lock()
 		supervisionLast[id] = now
 		supervisionMu.Unlock()
 		s.fireSupervision(id)
@@ -161,6 +248,7 @@ var drainedReviewLast = map[string]time.Time{}
 func drainedReviewDue(taskID string, now time.Time) bool {
 	supervisionMu.Lock()
 	defer supervisionMu.Unlock()
+	supervisionSweepLocked(now)
 	if last, ok := drainedReviewLast[taskID]; ok && now.Sub(last) < drainedReviewInterval {
 		return false
 	}
@@ -201,8 +289,9 @@ func (s *Server) fireSupervisionEvent(taskID, headline string) {
 		// 解除线索由轮询环的降频审查兜底（drainedReviewInterval，0.15.42 A1）
 	}
 	supervisionMu.Lock()
-	last, ok := eventSupervisionLast[taskID]
 	now := time.Now()
+	supervisionSweepLocked(now)
+	last, ok := eventSupervisionLast[taskID]
 	if ok && now.Sub(last) < eventSupervisionInterval {
 		supervisionMu.Unlock()
 		return
@@ -297,6 +386,7 @@ func (s *Server) buildSupervisionSnapshotWithDegraded(taskID string) (string, bo
 
 	// 产出增量（自上次监督以来新入账）。
 	supervisionMu.Lock()
+	supervisionSweepLocked(time.Now())
 	lastAt, tracked := supervisionLast[taskID]
 	supervisionMu.Unlock()
 	if !tracked {

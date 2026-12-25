@@ -37,8 +37,72 @@ type sideQuestionState struct {
 	fails        map[string]int // checkpoint 持久化失败计数（毒丸判定用，0.15.5）
 	seen         map[string][2]int64
 	runs         map[string]sideRun
+	keyAt        map[string]time.Time // parent key -> 最近活动时刻（TTL/容量清扫用）
+	keyTask      map[string]int64     // parent key -> TaskID（终态按任务清理用）
+	sweptAt      time.Time
 	done         chan struct{}
 	outputTokens int
+}
+
+const (
+	sideStateSweepGap = time.Minute
+	sideStateSweepTTL = memMapStateTTL
+	sideStateMaxKeys  = memMapMaxTrackedKey
+)
+
+// sweepKeysLocked 按 parent key 淘汰超 24h 无活动的 latest/fails/seen 缓存，
+// 并按总条数上限裁剪最旧键；在飞 run 的键保活。调用方须持 s.side.mu。
+func (st *sideQuestionState) sweepKeysLocked(now time.Time) {
+	if now.Sub(st.sweptAt) < sideStateSweepGap && len(st.keyAt) < sideStateMaxKeys {
+		return
+	}
+	st.sweptAt = now
+	for _, run := range st.runs {
+		if _, ok := st.keyAt[run.key]; ok {
+			st.keyAt[run.key] = now
+		}
+	}
+	identity := func(ts time.Time) time.Time { return ts }
+	sweepStateMapLocked(st.keyAt, now, sideStateSweepTTL, sideStateMaxKeys, identity)
+	for k := range st.latest {
+		if _, ok := st.keyAt[k]; !ok {
+			delete(st.latest, k)
+		}
+	}
+	for k := range st.fails {
+		if _, ok := st.keyAt[k]; !ok {
+			delete(st.fails, k)
+		}
+	}
+	for k := range st.seen {
+		if _, ok := st.keyAt[k]; !ok {
+			delete(st.seen, k)
+		}
+	}
+}
+
+// forgetSideTask 在任务终态清掉该任务所有 parent key 的进程内侧问状态。
+func (s *Server) forgetSideTask(taskID string) {
+	if s == nil || s.side == nil {
+		return
+	}
+	numeric, err := parseTaskID(taskID)
+	if err != nil {
+		return
+	}
+	s.side.mu.Lock()
+	defer s.side.mu.Unlock()
+	for key, tid := range s.side.keyTask {
+		if tid != numeric {
+			continue
+		}
+		delete(s.side.keyTask, key)
+		delete(s.side.keyAt, key)
+		delete(s.side.latest, key)
+		delete(s.side.fails, key)
+		delete(s.side.seen, key)
+		// pending 留给 flushSideSnapshots 正常落库/毒丸出队，避免终态清理丢检查点。
+	}
 }
 
 func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
@@ -52,7 +116,11 @@ func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) l
 }
 
 func (s *Server) initSideQuestions() {
-	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, fails: map[string]int{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{})}
+	s.side = &sideQuestionState{
+		pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{},
+		fails: map[string]int{}, seen: map[string][2]int64{}, runs: map[string]sideRun{},
+		keyAt: map[string]time.Time{}, keyTask: map[string]int64{}, done: make(chan struct{}),
+	}
 	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
 		s.side.outputTokens = n
 	}
@@ -67,6 +135,10 @@ func (s *Server) initSideQuestions() {
 		s.side.mu.Lock()
 		defer s.side.mu.Unlock()
 		key := snap.Parent.Key()
+		s.side.sweepKeysLocked(time.Now())
+		now := time.Now()
+		s.side.keyAt[key] = now
+		s.side.keyTask[key] = snap.Parent.TaskID
 		old, ok := s.side.seen[key]
 		if ok && (old[0] > snap.RunID || old[0] == snap.RunID && old[1] >= snap.Version) {
 			return
@@ -98,6 +170,7 @@ func (s *Server) flushSideSnapshots() {
 	s.side.commands.Lock()
 	defer s.side.commands.Unlock()
 	s.side.mu.Lock()
+	s.side.sweepKeysLocked(time.Now())
 	pending := s.side.pending
 	s.side.pending = map[string]sidequestion.Snapshot{}
 	s.side.mu.Unlock()

@@ -55,6 +55,59 @@ type endpointFailover struct {
 	// laneRedeployClass.capOf——与 role lane 同一份常量）。
 	quotaRedeploys int
 	authRedeploys  int
+	// MEM-MAP-BOUND-1：按 profile 登记实例并给它 TTL/替换清理，避免配置编辑
+	// 反复重建时旧实例与探测 goroutine 无界堆积。
+	lastUsed    time.Time
+	stopProbing chan struct{}
+	stopOnce    sync.Once
+}
+
+var (
+	endpointFailoverMu sync.Mutex
+	endpointFailovers  = map[int64]*endpointFailover{} // profileID -> 当前生效实例
+	endpointSweptAt    time.Time
+)
+
+const (
+	endpointFailoverTTL      = 24 * time.Hour
+	endpointFailoverMaxKeys  = 1024
+	endpointFailoverSweepGap = time.Hour
+)
+
+// registerEndpointFailover 按 profile 登记新实例：替换旧实例并停掉其探测 goroutine，
+// 同时按 TTL/条数上限清扫长期无请求的 profile 实例。
+func registerEndpointFailover(f *endpointFailover) {
+	endpointFailoverMu.Lock()
+	defer endpointFailoverMu.Unlock()
+	now := time.Now()
+	if prev := endpointFailovers[f.profileID]; prev != nil && prev != f {
+		prev.stopProbingNow()
+	}
+	endpointFailovers[f.profileID] = f
+	if now.Sub(endpointSweptAt) < endpointFailoverSweepGap && len(endpointFailovers) <= endpointFailoverMaxKeys {
+		return
+	}
+	endpointSweptAt = now
+	for id, old := range endpointFailovers {
+		old.mu.Lock()
+		lastUsed := old.lastUsed
+		old.mu.Unlock()
+		if now.Sub(lastUsed) > endpointFailoverTTL {
+			delete(endpointFailovers, id)
+			old.stopProbingNow()
+		}
+	}
+	for len(endpointFailovers) > endpointFailoverMaxKeys {
+		for id, old := range endpointFailovers {
+			delete(endpointFailovers, id)
+			old.stopProbingNow()
+			break
+		}
+	}
+}
+
+func (f *endpointFailover) stopProbingNow() {
+	f.stopOnce.Do(func() { close(f.stopProbing) })
 }
 
 // buildEndpointProviders 为 profile 的每个候选 URL 构建独立 provider
@@ -87,7 +140,10 @@ func newEndpointFailover(profileID int64, profileName string, urls []string, pro
 	if len(urls) < 2 || alive < 2 {
 		return nil
 	}
-	f := &endpointFailover{profileID: profileID, profileName: profileName, endpoints: urls, provs: provs, cur: 0, onSwitch: onSwitch}
+	f := &endpointFailover{
+		profileID: profileID, profileName: profileName, endpoints: urls, provs: provs, cur: 0, onSwitch: onSwitch,
+		lastUsed: time.Now(), stopProbing: make(chan struct{}),
+	}
 	f.onSwitch = func(from, to, cause string) {
 		log.Printf("[llm-failover] profile %d（%s）端点切换：%s → %s（%s）", profileID, profileName, from, to, cause)
 		if onSwitch != nil {
@@ -105,6 +161,7 @@ func trimEndpoint(u string) string {
 func (f *endpointFailover) current() (llm.Provider, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastUsed = time.Now()
 	n := len(f.provs)
 	for step := 0; step < n; step++ {
 		i := (f.cur + step) % n
@@ -342,6 +399,8 @@ func (f *endpointFailover) StartEndpointProbing(stop <-chan struct{}) {
 			select {
 			case <-stop:
 				return
+			case <-f.stopProbing:
+				return
 			case <-ticker.C:
 			}
 			f.mu.Lock()
@@ -443,6 +502,7 @@ func (s *Server) endpointFailoverFor(id int64, p *db.LLMProfile, prov llm.Provid
 		id, p.Name, len(urls), LaneQuotaRedeployMax, LaneAuthRedeployMax)
 	// 主地址恢复回切探测：60s 周期，随服务 ctx 终止（配置编辑会重建整个实例，
 	// 旧实例的探测 goroutine 最迟活到停机——60s 一次 TCP 探测，代价可忽略）。
+	registerEndpointFailover(f)
 	f.StartEndpointProbing(s.ctx.Done())
 	return f
 }

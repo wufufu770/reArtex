@@ -33,6 +33,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -145,28 +146,49 @@ func isAuthError(err error) bool {
 
 // ---------- 重派计数（内存态；重启归零——与 lane 游标同一简化口径）----------
 
+// laneRedeployEntry 带最近一次更新时间，供 TTL/容量清扫使用。
+type laneRedeployEntry struct {
+	counts map[laneRedeployClass]int
+	at     time.Time
+}
+
 var (
 	laneRedeployMu     sync.Mutex
-	laneRedeployCounts = map[roleLaneStageKey]map[laneRedeployClass]int{}
+	laneRedeployCounts = map[roleLaneStageKey]laneRedeployEntry{}
 )
+
+func sweepLaneRedeployLocked(now time.Time) {
+	sweepStateMapLocked(laneRedeployCounts, now, memMapStateTTL, memMapMaxTrackedKey,
+		func(e laneRedeployEntry) time.Time { return e.at })
+}
 
 // laneRedeploysOf 读该 (task, lane) 在某分类上已用的重派次数。
 func laneRedeploysOf(taskID, lane string, class laneRedeployClass) int {
 	laneRedeployMu.Lock()
 	defer laneRedeployMu.Unlock()
-	return laneRedeployCounts[roleLaneStageKey{taskID, lane}][class]
+	sweepLaneRedeployLocked(time.Now())
+	e, ok := laneRedeployCounts[roleLaneStageKey{taskID, lane}]
+	if !ok || e.counts == nil {
+		return 0
+	}
+	return e.counts[class]
 }
 
 // bumpLaneRedeploys 记一次重派并返回累计值。
 func bumpLaneRedeploys(taskID, lane string, class laneRedeployClass) int {
 	laneRedeployMu.Lock()
 	defer laneRedeployMu.Unlock()
-	if laneRedeployCounts[roleLaneStageKey{taskID, lane}] == nil {
-		laneRedeployCounts[roleLaneStageKey{taskID, lane}] = map[laneRedeployClass]int{}
+	now := time.Now()
+	sweepLaneRedeployLocked(now)
+	key := roleLaneStageKey{taskID, lane}
+	e, ok := laneRedeployCounts[key]
+	if !ok || e.counts == nil {
+		e = laneRedeployEntry{counts: map[laneRedeployClass]int{}}
 	}
-	m := laneRedeployCounts[roleLaneStageKey{taskID, lane}]
-	m[class]++
-	return m[class]
+	e.counts[class]++
+	e.at = now
+	laneRedeployCounts[key] = e
+	return e.counts[class]
 }
 
 // ParseRolePolicy 解析并校验 settings 值（JSON 字符串）。返回解析错误（形状/引用）。
@@ -228,21 +250,53 @@ type roleLaneStageKey struct {
 	taskID, lane string
 }
 
+// roleLaneStageEntry 带最近一次更新时间，供 TTL/容量清扫使用。
+type roleLaneStageEntry struct {
+	stage int // 0=primary, 1=backup, 2=exhausted(暂停)
+	at    time.Time
+}
+
 var (
 	roleLaneMu    sync.Mutex
-	roleLaneStage = map[roleLaneStageKey]int{} // 0=primary, 1=backup, 2=exhausted(暂停)
+	roleLaneStage = map[roleLaneStageKey]roleLaneStageEntry{}
 )
+
+func sweepRoleLaneStageLocked(now time.Time) {
+	sweepStateMapLocked(roleLaneStage, now, memMapStateTTL, memMapMaxTrackedKey,
+		func(e roleLaneStageEntry) time.Time { return e.at })
+}
 
 func roleLaneStageOf(taskID, lane string) int {
 	roleLaneMu.Lock()
 	defer roleLaneMu.Unlock()
-	return roleLaneStage[roleLaneStageKey{taskID, lane}]
+	sweepRoleLaneStageLocked(time.Now())
+	return roleLaneStage[roleLaneStageKey{taskID, lane}].stage
 }
 
 func setRoleLaneStage(taskID, lane string, stage int) {
 	roleLaneMu.Lock()
 	defer roleLaneMu.Unlock()
-	roleLaneStage[roleLaneStageKey{taskID, lane}] = stage
+	now := time.Now()
+	sweepRoleLaneStageLocked(now)
+	roleLaneStage[roleLaneStageKey{taskID, lane}] = roleLaneStageEntry{stage: stage, at: now}
+}
+
+// forgetRolePolicyTask 在任务终态立即清掉该任务的 lane 游标与重派计数。
+func forgetRolePolicyTask(taskID string) {
+	laneRedeployMu.Lock()
+	for k := range laneRedeployCounts {
+		if k.taskID == taskID {
+			delete(laneRedeployCounts, k)
+		}
+	}
+	laneRedeployMu.Unlock()
+	roleLaneMu.Lock()
+	for k := range roleLaneStage {
+		if k.taskID == taskID {
+			delete(roleLaneStage, k)
+		}
+	}
+	roleLaneMu.Unlock()
 }
 
 // currentRoleLane 解析 role_policy 桂的当前 provider。
