@@ -127,23 +127,27 @@ var personalScopeCatalog = []personalScopeMeta{
 var credentialRes = []*regexp.Regexp{
 	// 键值赋值：允许引号键、全角冒号；跳过已脱敏占位符后仍检查后续真实值；
 	// 值要求以 ASCII 凭据字符起始且不含中文，避免误杀中文提醒正文。
-	regexp.MustCompile(`(?i)(?:["']?\b(?:password|passwd|pwd|token|secret|api[_-]?key|apikey|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?code|session(?:[_-]?token|[_-]?id)?|credential|cookie|csrf|xsrf)\b["']?\s*[=:：]\s*["']?)(?:\[已脱敏凭据\]\s*)*[A-Za-z0-9_~+./=?<>\[\]{}-][^\s"';，。\p{Han}]{3,}`),
-	regexp.MustCompile(`(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|APKA)[0-9A-Z]{16}`),                                                            // AWS key id
-	regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`),                                                                                   // PEM 私钥头行
-	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\r\n \t]*(?:-----END [A-Z0-9 ]*PRIVATE KEY-----)?`),                 // PEM 头行 + base64 正文至 END
-	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?`),                                                      // JWT
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),                                                                                              // GitHub token
-	regexp.MustCompile(`sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}`),                                                                                    // OpenAI / Anthropic 形态
-	regexp.MustCompile(`sk_(?:live|test)_[A-Za-z0-9]{16,}`),                                                                                       // Stripe 可发布/测试密钥
-	regexp.MustCompile(`\bA3T[A-Za-z0-9+/]{37}`),                                                                                                  // AWS secret access key（A3T 前缀）
-	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),                                                                                            // Slack token
-	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]{20,}`),                                                                                        // Bearer 头粘值
-	regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`),                                                                                                   // Google API key
-	regexp.MustCompile(`(?i)\b(?:x-api-key|x-auth-token|authorization)\s*[=:：]\s*\S+`),                                                            // 请求头粘值
+	// 不带 \b 词边界：允许 db_password / user_token 等带前缀的 JSON 键。
+	regexp.MustCompile(`(?i)(?:["']?(?:password|passwd|pwd|token|secret|api[_-]?key|apikey|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?code|session(?:[_-]?token|[_-]?id)?|credential|cookie|csrf|xsrf)["']?\s*[=:：]\s*["']?)(?:\[已脱敏凭据\]\s*)*[A-Za-z0-9_~+./=?<>\[\]{}-][^\s"';，。\p{Han}]{3,}`),
+	regexp.MustCompile(`(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|APKA)[0-9A-Z]{16}`),                                            // AWS key id
+	regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`),                                                                   // PEM 私钥头行
+	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\r\n \t]*(?:-----END [A-Z0-9 ]*PRIVATE KEY-----)?`), // PEM 头行 + base64 正文至 END
+	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?`),                                      // JWT
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),                                                                              // GitHub token
+	regexp.MustCompile(`sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}`),                                                                    // OpenAI / Anthropic 形态
+	regexp.MustCompile(`sk_(?:live|test)_[A-Za-z0-9]{16,}`),                                                                       // Stripe 可发布/测试密钥
+	regexp.MustCompile(`\bA3T[A-Za-z0-9+/]{37}`),                                                                                  // AWS secret access key（A3T 前缀）
+	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),                                                                            // Slack token
+	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]{20,}`),                                                                        // Bearer 头粘值
+	regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`),                                                                                   // Google API key
+	// 头粘值只吃 ASCII 凭据 token：全角冒号 + 中文说明（「authorization：需人工复核」）不得误伤。
+	regexp.MustCompile(`(?i)\b(?:x-api-key|x-auth-token|authorization)\s*[=:：]\s*[A-Za-z0-9_~+./=?-]{8,}`),
 	regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|ftp|sftp|https?)://[^\s:@/]*:[^\s@/]+@`), // 带密码连接串（含空用户名如 redis://:pass@）
 	regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}\b`),                                                                                // Basic 认证头
 	// multipart 敏感字段名行；其独占值行由 credentialRedact 的区间扩展一并覆盖。
-	regexp.MustCompile(`(?i)(?:^|[\r\n])content-disposition\s*:\s*form-data\s*;[^\r\n]*\bname\s*=\s*["']?[A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|auth|session|cookie|credential)[A-Za-z0-9_.-]*["']?`),
+	// multipart 敏感字段名精确匹配（避免 authorization_note / session_id_hint 等普通字段误伤）。
+	// 不吞行尾换行，multipartValueSpan 依赖 loc[1] 定位同字段名行后的值行。
+	regexp.MustCompile(`(?i)(?:^|[\r\n])content-disposition\s*:\s*form-data\s*;[^\r\n]*\bname\s*=\s*["']?(?:password|passwd|pwd|token|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth[_-]?token|authorization|session(?:[_-]?id|[_-]?token)?|cookie|csrf|xsrf|credential)(?:["']|;|$)`),
 }
 
 // credentialShapeNames 与 credentialRes 一一对应，只给形状名、绝不含命中原文。

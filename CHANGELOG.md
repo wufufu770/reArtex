@@ -1,3 +1,18 @@
+## 0.18.245 — fix(audit)：三轮收敛审计尾项闭环（AUDIT-LOOP-WAVE-3）
+
+**背景**：三轮收敛审计确认 P0-1/4/5 与前端/留存/墙钟已闭环，但残留 1 处 P0（逐行脱敏破坏跨行 PEM/multipart 形状）、2 处 P1 与 2 处 P2。
+
+**落地**：
+- `buildEvidenceReplayTemplate` 对空行后的**整个请求体**一次性 `credentialRedact`（替代逐行脱敏），恢复跨行 PEM 私钥块与 multipart 字段名+独占值行的形状覆盖。
+- `credentialRes` 去掉键值规则 `` 词边界（覆盖 `db_password`/`user_token` 带前缀 JSON 键）；头粘值限 ASCII 凭据 token（修全角冒号+中文说明误杀）；multipart 敏感字段名改精确匹配（修 `authorization_note` 误伤），且不吞行尾换行以保住 `multipartValueSpan`。
+- `redactReplayQuery` 兜底支持分号/矩阵参数、成功路径还原 `{{VAR}}` 不被百分号编码、普通查询参数不再过度脱敏。
+- `server/docx.go` 的 DOCX 内部 ZIP `Modified` 固定合法 DOS 时间 `1980-01-01`（修 `time.Time{}` 写出 1980-00-00），DOCX 单测接入 `assertZipLegalModified`；流量未启用时 `?task` 也查任务存在性（不存在 404、DB 错 500），与启用态口径一致。
+- 新增跨行凭据/带前缀键/中文零误杀/查询参数/DOCX ZIP 回归测试。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`stall_lint.py`、rsi_guard 8 条绕过单测、隔离库 `server` 定向回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.244 — fix(audit)：二轮审计 P0/P1 闭环（AUDIT-LOOP-WAVE-2）
 
 **背景**：步骤 3 二轮审计（含修复波复查）确认 6 处 P0 与多处 P1/P2 真问题。

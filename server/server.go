@@ -4306,6 +4306,22 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	tr := s.m.Traffic()
 	if tr == nil {
+		// 与录制启用时保持同一 ?task 语义：合法但不存在/已删的任务返回 404，
+		// DB 故障返回 500，绝不静默 200 空列表。
+		if rawTask := q.Get("task"); rawTask != "" {
+			tid, _ := strconv.ParseInt(rawTask, 10, 64)
+			var one int
+			err := s.m.pg.QueryRow(`SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL`, tid).Scan(&one)
+			if errors.Is(err, sql.ErrNoRows) {
+				writeErr(w, 404, "task not found")
+				return
+			}
+			if err != nil {
+				log.Printf("[traffic] 任务存在性检查失败：%v", err)
+				writeErr(w, 500, "读取流量任务范围失败")
+				return
+			}
+		}
 		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
 		return
 	}

@@ -562,7 +562,9 @@ func (d *docxBuilder) build() ([]byte, error) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for _, f := range files {
-		w, err := zw.Create(f.name)
+		// 固定合法 DOS 时间（1980-01-01）：time.Time{} 会让 archive/zip 写 1980-00-00，
+		// 严格解压器/Python datetime(*info.date_time) 会拒收，同时保证 DOCX 字节可复现。
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: f.name, Method: zip.Deflate, Modified: exportZipModified})
 		if err != nil {
 			return nil, err
 		}

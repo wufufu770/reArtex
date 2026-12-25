@@ -134,6 +134,7 @@ func TestDocxBuilderProParts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertZipLegalModified(t, body) // DOCX 本身是 ZIP：不得产生 DOS 1980-00-00
 	parts := openDocx(t, body)
 	doc := parts["word/document.xml"]
 
@@ -171,7 +172,7 @@ func TestDocxBuilderProParts(t *testing.T) {
 		`<w:tbl>`,               // 表格
 		`<w:tblHeader/>`,        // 表头跨页重复
 		`<w:br w:type="page"/>`, // 分页
-		`>合并测试报告<`,             // 封面标题
+		`>合并测试报告<`,              // 封面标题
 	} {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("document.xml 缺少 %q", want)
@@ -259,20 +260,20 @@ VALUES ($1,'reproduced','复测复现','同 payload 重放命中','{}')`, fid); 
 	parts := openDocx(t, rec.Body.Bytes())
 	doc := parts["word/document.xml"]
 	for _, want := range []string{
-		">目录<",                          // 目录标题
+		">目录<",                              // 目录标题
 		` TOC \o &quot;1-3&quot; \h \z \u `, // 目录域
-		`w:fill="C00000"`,               // critical 标题红底
-		">严重<",                          // 中文严重度
-		"⚠ 证据状态：未验证",                    // unverified 可见标注（fail-visible）
-		">复测记录<",                        // 复测记录节
-		">复测复现<",                        // 复测摘要进表
-		">复现<",                          // verdict 中文
-		">流量证据引用<",                      // 流量节
-		"（未绑定流量证据）",                     // 无绑定时明说
-		">修复路线图<",                       // 路线图节
-		">P0<",                          // critical → P0
+		`w:fill="C00000"`,                   // critical 标题红底
+		">严重<",                              // 中文严重度
+		"⚠ 证据状态：未验证",                        // unverified 可见标注（fail-visible）
+		">复测记录<",                            // 复测记录节
+		">复测复现<",                            // 复测摘要进表
+		">复现<",                              // verdict 中文
+		">流量证据引用<",                          // 流量节
+		"（未绑定流量证据）",                         // 无绑定时明说
+		">修复路线图<",                           // 路线图节
+		">P0<",                              // critical → P0
 		"24 小时内启动修复",
-		">附录<", // 附录节
+		">附录<",    // 附录节
 		">参数化查询<", // reporter 正文进详细报告
 	} {
 		if !strings.Contains(doc, want) {

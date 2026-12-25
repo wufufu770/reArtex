@@ -74,20 +74,34 @@ var evidenceReplayQueryParams = []string{
 }
 
 // 解析失败兜底：不 fail-open 返回原 target，改按确定性字面正则替换敏感参数值。
-var replayQuerySecretParamRe = regexp.MustCompile(`(?i)(^|&)(access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|session[_-]?id|token|key|sig|signature|session|password|passwd|secret|auth)=[^&#]*`)
+var replayQuerySecretParamRe = regexp.MustCompile(`(?i)(^|[&;])(access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|session[_-]?id|token|key|sig|signature|session|password|passwd|secret|auth)=[^&#;]*`)
 
 func redactReplayQueryLiteral(rawQuery string) string {
 	return replayQuerySecretParamRe.ReplaceAllStringFunc(rawQuery, func(m string) string {
 		eq := strings.IndexByte(m, '=')
-		sep, name := m[:1], strings.TrimLeft(m[:eq], "&")
+		sep, name := m[:1], strings.TrimLeft(m[:eq], "&;")
 		return sep + name + "={{" + name + "}}"
 	})
+}
+
+func isReplaySensitiveQueryParam(k string) bool {
+	lower := strings.ToLower(k)
+	for _, sensitive := range evidenceReplayQueryParams {
+		if lower == sensitive {
+			return true
+		}
+	}
+	return false
 }
 
 // redactReplayQuery 对请求行查询串中的敏感参数值做确定性占位。
 func redactReplayQuery(target string) string {
 	idx := strings.IndexByte(target, '?')
 	if idx < 0 {
+		// 矩阵参数（/api;token=SECRET）同样可能带凭据，且不含 '?'。
+		if strings.Contains(target, ";") {
+			return redactReplayQueryLiteral(target)
+		}
 		return target
 	}
 	base, rawQuery := target[:idx], target[idx+1:]
@@ -97,24 +111,26 @@ func redactReplayQuery(target string) string {
 	}
 	changed := false
 	for k, vals := range q {
-		lower := strings.ToLower(k)
-		for _, sensitive := range evidenceReplayQueryParams {
-			if lower == sensitive || strings.Contains(lower, sensitive) {
-				for i := range vals {
-					if vals[i] != "" {
-						vals[i] = "{{" + k + "}}"
-						changed = true
-					}
-				}
-				q[k] = vals
-				break
+		if !isReplaySensitiveQueryParam(k) {
+			continue
+		}
+		for i := range vals {
+			if vals[i] != "" {
+				vals[i] = "{{" + k + "}}"
+				changed = true
 			}
 		}
+		q[k] = vals
 	}
 	if !changed {
 		return target
 	}
-	return base + "?" + q.Encode()
+	encoded := q.Encode()
+	// url.Values.Encode 会把花括号百分号编码，还原 {{VAR}} 声明形态。
+	for k := range q {
+		encoded = strings.ReplaceAll(encoded, url.QueryEscape("{{"+k+"}}"), "{{"+k+"}}")
+	}
+	return base + "?" + encoded
 }
 
 // findingEvidenceManifest 保留 db.FindingTrafficBinding 的全部既有 JSON 字段，
@@ -231,19 +247,12 @@ func buildEvidenceReplayTemplate(raw []byte) []byte {
 	if len(lines) > 0 {
 		lines[0] = redactReplayQuery(redactReplayRequestTarget(lines[0]))
 	}
-	inHead := true
+	bodyStart := len(lines)
 	prevSensitive := false
 	for i := 1; i < len(lines); i++ {
-		if !inHead {
-			// 空行之后到末尾逐行脱敏：多行 JSON/form/multipart/XML 请求体
-			// 非末行凭据同样不得明文外泄。
-			lines[i] = redactReplayBodyCredential(lines[i])
-			continue
-		}
 		if strings.TrimSpace(lines[i]) == "" {
-			inHead = false
-			prevSensitive = false
-			continue
+			bodyStart = i
+			break
 		}
 		if lines[i][0] == ' ' || lines[i][0] == '\t' {
 			// obs-fold 续行继承上一头的敏感判定；非敏感头续行仍过凭据形状脱敏。
@@ -267,6 +276,12 @@ func buildEvidenceReplayTemplate(raw []byte) []byte {
 			prevSensitive = false
 			lines[i] = redactReplayBodyCredential(lines[i])
 		}
+	}
+	// 整个请求体一次性过凭据形状脱敏：跨行 PEM 私钥块与 multipart 字段名+独占值行
+	// 依赖多行上下文，逐行脱敏会让后续 base64/机密值行残留明文。
+	if bodyStart < len(lines) {
+		body := strings.Join(lines[bodyStart:], "\n")
+		lines = append(lines[:bodyStart], strings.Split(redactReplayBodyCredential(body), "\n")...)
 	}
 	return []byte(evidenceReplayDeclaration + strings.Join(lines, "\n") + "\n")
 }

@@ -364,6 +364,8 @@ func TestRedactReplayQueryParseFailureNotFailOpen(t *testing.T) {
 		{"GET /api?token=SECRET%ZZ&page=1 HTTP/1.1", "SECRET"},
 		{"GET /api?a=1&access_token=RAWSECRET%GG&b=2 HTTP/1.1", "RAWSECRET"},
 		{"GET /api?api_key=KEYSECRET;bad HTTP/1.1", "KEYSECRET"},
+		{"GET /api?a=1;token=SECRET HTTP/1.1", "SECRET"},
+		{"GET /api;token=SECRET HTTP/1.1", "SECRET"},
 	}
 	for _, tc := range cases {
 		got := redactReplayQuery(tc.target)
@@ -385,4 +387,33 @@ func keysOfFindingZip(data map[string][]byte) []string {
 		out = append(out, fmt.Sprint(k))
 	}
 	return out
+}
+
+// 三轮审计 P0-R1：跨行 PEM 私钥块与 multipart 字段名+独占值行必须在同一个
+// buildEvidenceReplayTemplate 调用内整体脱敏，逐行脱敏会让后续机密值行残留。
+func TestEvidenceReplayTemplateCrossLineSecrets(t *testing.T) {
+	cases := []struct {
+		name, raw, secret string
+	}{
+		{"multipart_password_value", "POST /upload HTTP/1.1\r\nHost: target\r\nContent-Type: multipart/form-data; boundary=bnd\r\n\r\n" +
+			"--bnd\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nMultiPartSecret123\r\n--bnd--\r\n", "MultiPartSecret123"},
+		{"pem_private_key_body", "POST /key HTTP/1.1\r\nHost: target\r\n\r\n" +
+			"-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nABCDefgh+/123=\n-----END RSA PRIVATE KEY-----\n", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(buildEvidenceReplayTemplate([]byte(tc.raw)))
+			if strings.Contains(got, tc.secret) {
+				t.Fatalf("跨行凭据原文泄露: %s", got)
+			}
+		})
+	}
+	// 成功路径占位符不得被百分号编码。
+	q := redactReplayQuery("GET /api?token=SECRET&page=1 HTTP/1.1")
+	if strings.Contains(q, "%7B%7B") || !strings.Contains(q, "{{token}}") {
+		t.Fatalf("占位符应保持 {{VAR}} 形态: %s", q)
+	}
+	if got := redactReplayQuery("GET /api?author=alice&keyword=foo HTTP/1.1"); got != "GET /api?author=alice&keyword=foo HTTP/1.1" {
+		t.Fatalf("普通查询参数不应过度脱敏: %s", got)
+	}
 }

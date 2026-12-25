@@ -16,6 +16,8 @@ func TestCredentialRedactDeterministicBypassShapes(t *testing.T) {
 		secret string
 	}{
 		{"json_quoted_key", `{"password": "SuperSecret123!"}`, "SuperSecret123!"},
+		{"json_prefixed_key", `{"db_password": "PrefixedSecret99!"}`, "PrefixedSecret99!"},
+		{"json_prefixed_token", `{"user_token": "UserTokenSecret99!"}`, "UserTokenSecret99!"},
 		{"json_compact_key", `{"api_key":"sk-proj-abcdefghijklmnopqrstuvwxyz"}`, "sk-proj-abcdefghijklmnopqrstuvwxyz"},
 		{"fullwidth_colon", "token：FullWidthSecret99", "FullWidthSecret99"},
 		{"placeholder_second_order", "password: [已脱敏凭据] mysecret", "mysecret"},
@@ -66,6 +68,10 @@ func TestCredentialRedactChineseReminderNoFalsePositive(t *testing.T) {
 		"每日 Brief：需你决策 2 条，可等待 1 条，草稿待审 1 条。",
 		"提醒渠道：飞书。优先级策略：按严重度排序。报告语言：中文。",
 		"密码已按要求填写完毕，请人工核对。",
+		"注意：authorization：需人工复核后再放行。",
+		"配置 x-api-key：由运维在受控环境填写。",
+		"multipart 字段名 authorization_note 仅作备注，不含值。",
+		"multipart 字段名 session_id_hint 仅作提示，不含值。",
 	}
 	for _, s := range normal {
 		if hit := credentialHit(s); hit != "" {
