@@ -697,16 +697,17 @@ export default function SkillsPage() {
         const open = expanded.has(key);
         return (
           <div key={node.path}>
-            {/* biome-ignore lint/a11y/noStaticElementInteractions: 树行为行容器（行内有按钮），键盘激活见 onKeyDown */}
+            {/* biome-ignore lint/a11y/useSemanticElements: 树行为行容器（行内有按钮），用原生 <button> 会造成按钮嵌套，键盘激活见 onKeyDown */}
             <div
+              role="button"
+              tabIndex={0}
               className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm hover:bg-muted"
               style={{ paddingLeft: baseIndent }}
               onClick={() => toggleExpanded(key)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  toggleExpanded(key);
-                }
+                if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                e.preventDefault();
+                toggleExpanded(key);
               }}
             >
               <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
@@ -771,9 +772,11 @@ export default function SkillsPage() {
       // file node
       const isSelected = selected?.skill === skill && selected.path === node.path;
       return (
-        /* biome-ignore lint/a11y/noStaticElementInteractions: 行内有删除按钮（无法语义化为 button），键盘激活见 onKeyDown */
+        /* biome-ignore lint/a11y/useSemanticElements: 行内有删除按钮（无法语义化为 button），键盘激活见 onKeyDown */
         <div
           key={node.path}
+          role="button"
+          tabIndex={0}
           className={cn(
             "group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
@@ -781,10 +784,9 @@ export default function SkillsPage() {
           style={{ paddingLeft: baseIndent + 16 }}
           onClick={() => setSelected({ skill, path: node.path })}
           onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              setSelected({ skill, path: node.path });
-            }
+            if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+            e.preventDefault();
+            setSelected({ skill, path: node.path });
           }}
         >
           <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -891,8 +893,10 @@ export default function SkillsPage() {
                 return (
                   <div key={s.name}>
                     {/* skill 根节点 */}
-                    {/* biome-ignore lint/a11y/noStaticElementInteractions: 树行为行容器（行内有操作），键盘激活见 onKeyDown */}
+                    {/* biome-ignore lint/a11y/useSemanticElements: 树行为行容器（行内有操作），用原生 <button> 会造成按钮嵌套，键盘激活见 onKeyDown */}
                     <div
+                      role="button"
+                      tabIndex={0}
                       className={cn(
                         "group relative flex cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-sm",
                         isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
@@ -902,11 +906,10 @@ export default function SkillsPage() {
                         setSelected({ skill: s.name, path: null });
                       }}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          toggleExpanded(s.name);
-                          setSelected({ skill: s.name, path: null });
-                        }
+                        if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                        e.preventDefault();
+                        toggleExpanded(s.name);
+                        setSelected({ skill: s.name, path: null });
                       }}
                     >
                       <ChevronRightIcon

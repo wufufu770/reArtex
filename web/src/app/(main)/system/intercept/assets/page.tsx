@@ -254,12 +254,21 @@ export default function AssetInterceptPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center justify-end gap-0.5">
-                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(rule)}>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          aria-label={`编辑规则 ${rule.note || rule.id}`}
+                          title="编辑规则"
+                          className="h-7 w-7"
+                          onClick={() => openEdit(rule)}
+                        >
                           <PencilIcon className="h-3.5 w-3.5" />
                         </Button>
                         <Button
                           size="icon"
                           variant="ghost"
+                          aria-label={`删除规则 ${rule.note || rule.id}`}
+                          title="删除规则"
                           className="h-7 w-7 text-destructive hover:text-destructive"
                           onClick={() => handleDelete(rule)}
                         >

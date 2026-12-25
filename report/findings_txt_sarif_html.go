@@ -7,6 +7,8 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -58,6 +60,30 @@ func sarifLevel(severity string) string {
 	return "note"
 }
 
+// sarifFallbackVersion 是读不到根 VERSION 时的历史回退常量。
+const sarifFallbackVersion = "0.15.36"
+
+// sarifDriverVersion 从仓库根 VERSION 读取当前版本作为 SARIF driver 版本；
+// 读不到或内容为空时回退常量。只依赖文件内容，不混入墙钟/构建时间，保证确定性。
+func sarifDriverVersion() string {
+	dir, err := os.Getwd()
+	if err == nil {
+		for i := 0; i < 8; i++ {
+			if b, err := os.ReadFile(filepath.Join(dir, "VERSION")); err == nil {
+				if v := strings.TrimSpace(string(b)); v != "" {
+					return v
+				}
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return sarifFallbackVersion
+}
+
 // FindingsSARIF 输出 OASIS SARIF 2.1.0（GitHub Code Scanning / VS Code 兼容）。
 // vulnclass 作为 ruleId；summary 作为 message；资产/任务上下文进 properties。
 func FindingsSARIF(fs []*db.DBFinding, generatedAt time.Time) ([]byte, error) {
@@ -103,14 +129,15 @@ func FindingsSARIF(fs []*db.DBFinding, generatedAt time.Time) ([]byte, error) {
 			"helpUri": "", // 无独立帮助页——留空合法
 		})
 	}
+	driverVersion := sarifDriverVersion()
 	doc := map[string]any{
 		"version": "2.1.0",
 		"$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/sarif-schema-2.1.0.json",
 		"runs": []map[string]any{{
 			"tool": map[string]any{"driver": map[string]any{
 				"name":            "reArtex",
-				"version":         "0.15.36",
-				"semanticVersion": "0.15.36",
+				"version":         driverVersion,
+				"semanticVersion": driverVersion,
 				"rules":           ruleList,
 			}},
 			"results":           results,

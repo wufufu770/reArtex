@@ -229,12 +229,3 @@ func NormalizePair(a, b int64) (int64, int64) {
 	}
 	return b, a
 }
-
-// RuleIDs 返回注册表全部规则 ID（server 侧审计/展示用）。
-func RuleIDs() []string {
-	out := make([]string, 0, len(conflictRules))
-	for _, r := range conflictRules {
-		out = append(out, r.ID)
-	}
-	return out
-}

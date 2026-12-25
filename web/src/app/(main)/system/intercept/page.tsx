@@ -532,9 +532,7 @@ function AskTimeoutCard() {
       await api.interceptSetAskTimeoutConfig({
         global: { seconds: g, action: globalAction },
         // 只有原配置已显式存在时才提交 merged_gate；未配置时保持继承全局档。
-        ...(mergedConfigured
-          ? { sources: { merged_gate: { seconds: m, action: mergedAction } } }
-          : {}),
+        ...(mergedConfigured ? { sources: { merged_gate: { seconds: m, action: mergedAction } } } : {}),
         // 改成非 allow 时显式清掉确认标记(形态照判官 fail_action 离开 allow 即清)。
         allow_confirmed: wantsAllow,
         auditor: {
@@ -895,6 +893,10 @@ export default function InterceptPage() {
       toast.error("正则表达式语法无效");
       return;
     }
+    if (!Number.isInteger(form.priority) || form.priority < 0 || form.priority > 1000) {
+      toast.error("优先级需为 0–1000 的整数");
+      return;
+    }
     setSaving(true);
     try {
       if (editing) {
@@ -1106,10 +1108,7 @@ export default function InterceptPage() {
                             {(rule.tool_scope?.length ?? 0) === 0 ? (
                               <Badge variant="secondary">全局</Badge>
                             ) : (
-                              <span
-                                className="text-muted-foreground text-xs"
-                                title={rule.tool_scope?.join("、")}
-                              >
+                              <span className="text-muted-foreground text-xs" title={rule.tool_scope?.join("、")}>
                                 {rule.tool_scope!.length} 个工具
                               </span>
                             )}
@@ -1122,12 +1121,21 @@ export default function InterceptPage() {
                           </TableCell>
                           <TableCell>
                             <div className="flex items-center justify-end gap-0.5">
-                              <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(rule)}>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                aria-label={`编辑规则 ${rule.name}`}
+                                title="编辑规则"
+                                className="h-7 w-7"
+                                onClick={() => openEdit(rule)}
+                              >
                                 <PencilIcon className="h-3.5 w-3.5" />
                               </Button>
                               <Button
                                 size="icon"
                                 variant="ghost"
+                                aria-label={`删除规则 ${rule.name}`}
+                                title="删除规则"
                                 className="h-7 w-7 text-destructive hover:text-destructive"
                                 onClick={() => handleDelete(rule.id)}
                               >
@@ -1168,9 +1176,13 @@ export default function InterceptPage() {
             <Field label="优先级（数字越大越先匹配）">
               <Input
                 type="number"
+                min={0}
+                max={1000}
+                step={1}
                 value={form.priority}
                 onChange={(e) => set({ priority: parseInt(e.target.value, 10) || 0 })}
               />
+              <p className="text-muted-foreground text-[11px]">范围 0–1000，数字越大越先匹配</p>
             </Field>
 
             <Separator />
@@ -1230,9 +1242,7 @@ export default function InterceptPage() {
                       type="button"
                       onClick={() =>
                         set({
-                          tool_scope: on
-                            ? form.tool_scope.filter((x) => x !== t)
-                            : [...form.tool_scope, t],
+                          tool_scope: on ? form.tool_scope.filter((x) => x !== t) : [...form.tool_scope, t],
                         })
                       }
                       className={`rounded-md border px-2 py-0.5 font-mono text-xs transition-colors ${

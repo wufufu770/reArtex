@@ -1226,43 +1226,6 @@ func (e *Engine) enqueueFollowUp(intentID int64, msg string) error {
 
 // ---------- D-13-W3：barge_in 打断档（cancel 后派新，独占队列）──────────────
 
-// BargeInWork 打断一个运行中的意图：复用既有 ControlWork(ctx, "cancel") 停掉
-// 当前 work（走既有审计），然后把 msg 以 barge_in 模式持久化（append-only hint
-// 节点）并入独占队列，等待下一轮派发消费。容量 bargeInQueueMax，满则明确拒绝。
-func (e *Engine) BargeInWork(ctx context.Context, intentID int64, msg string) error {
-	if strings.TrimSpace(msg) == "" {
-		return fmt.Errorf("打断消息不能为空")
-	}
-	if n := len([]rune(msg)); n > steerMsgMaxRunes {
-		return fmt.Errorf("打断消息过长（%d 字符，上限 %d）", n, steerMsgMaxRunes)
-	}
-	e.workMu.Lock()
-	run := e.work[intentID]
-	e.workMu.Unlock()
-	if run == nil {
-		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
-	}
-	task := run.task
-	e.steerMu.Lock()
-	if len(e.bargeInBox[intentID]) >= bargeInQueueMax {
-		e.steerMu.Unlock()
-		return fmt.Errorf("意图 %d 的打断队列已满（上限 %d 条），请稍后再试", intentID, bargeInQueueMax)
-	}
-	e.steerMu.Unlock()
-	// cancel 走既有 ControlWork（自带审计与冲突语义）。
-	if err := e.ControlWork(ctx, intentID, "cancel"); err != nil {
-		return fmt.Errorf("打断（cancel）失败: %w", err)
-	}
-	// 先落库再入队（与 Steer/FollowUp 同序：崩溃窗口内消息不丢）。
-	if err := e.persistSteerMode(task, intentID, msg, steerModeBargeIn); err != nil {
-		log.Printf("[steer] intent #%d 打断消息落库失败（本次仍会投递）: %v", intentID, err)
-	}
-	e.steerMu.Lock()
-	defer e.steerMu.Unlock()
-	e.bargeInBox[intentID] = append(e.bargeInBox[intentID], msg)
-	return nil
-}
-
 // enqueueBargeIn appends a barge-in message to the in-memory queue of intentID.
 func (e *Engine) enqueueBargeIn(intentID int64, msg string) error {
 	e.steerMu.Lock()
@@ -2164,23 +2127,6 @@ func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worke
 // fully exhausted chain cannot silently bypass its configured boundary.
 func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
 	e.resolvePtr.Store(&agentResolver{fn: fn, authoritative: true})
-}
-
-// SetGroupConcurrencyLimit installs the per-group concurrency cap lookup.
-func (e *Engine) SetGroupConcurrencyLimit(fn func(taskID int64) (int, bool)) {
-	e.GroupConcurrencyLimit = fn
-}
-
-// SetGroupRunningIntents installs the running-intent counter used as the
-// per-group concurrency denominator.
-func (e *Engine) SetGroupRunningIntents(fn func(taskID int64) (int, error)) {
-	e.GroupRunningIntents = fn
-}
-
-// SetGroupDispatcherClaimable installs the dispatcher-fallback lookup: it
-// answers whether the current worker should yield to the dispatcher (auto).
-func (e *Engine) SetGroupDispatcherClaimable(fn func(taskID int64, worker string) bool) {
-	e.GroupDispatcherClaimable = fn
 }
 
 // snapshotFor returns the planner/worker a task should run on, from the task-router

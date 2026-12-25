@@ -9,9 +9,7 @@ package db
 // 安全口径：阈值是代码常量不进 settings（§8 红线：安全阈值不可热改）。
 
 import (
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 )
 
@@ -129,53 +127,8 @@ ON CONFLICT (asset_id) DO UPDATE SET simhash=EXCLUDED.simhash, features=EXCLUDED
 	return nil
 }
 
-// FindSameClusterAssets 返回与给定指纹汉明距离 <= maxDistance 的资产 id 列表
-// （指纹量不大时全表扫 + 汉明比较；量大时再分段索引优化——登记）。
-func (d *DB) FindSameClusterAssets(fingerprint uint64, maxDistance int) ([]int64, error) {
-	if err := d.EnsurePlaybookSchema(); err != nil {
-		return nil, err
-	}
-	rows, err := d.Query(`SELECT asset_id, simhash FROM playbook_asset_fingerprints`)
-	if err != nil {
-		return nil, fmt.Errorf("读资产指纹失败: %w", err)
-	}
-	defer rows.Close()
-	out := []int64{}
-	for rows.Next() {
-		var id int64
-		var fp int64
-		if err := rows.Scan(&id, &fp); err != nil {
-			return nil, fmt.Errorf("扫描资产指纹失败: %w", err)
-		}
-		if SimHashHammingDistance(fingerprint, uint64(fp)) <= maxDistance {
-			out = append(out, id)
-		}
-	}
-	return out, rows.Err()
-}
-
-// AssetFingerprintByID 读单条资产指纹（无行返回 (nil, nil)）。
-func (d *DB) AssetFingerprintByID(assetID int64) (uint64, []string, error) {
-	if err := d.EnsurePlaybookSchema(); err != nil {
-		return 0, nil, err
-	}
-	var fp int64
-	var fj string
-	err := d.QueryRow(`SELECT simhash, features FROM playbook_asset_fingerprints WHERE asset_id=$1`, assetID).
-		Scan(&fp, &fj)
-	if err != nil && errors.Is(err, sql.ErrNoRows) {
-		return 0, nil, nil
-	}
-	if err != nil {
-		return 0, nil, fmt.Errorf("读资产指纹失败: %w", err)
-	}
-	var features []string
-	_ = json.Unmarshal([]byte(fj), &features)
-	return uint64(fp), features, nil
-}
-
 // normalizeFingerprintToken / urlPathStems / splitWords 是特征归一化的小工具
-//（本文件私有；JSONB 序列化在调用方）。
+// （本文件私有；JSONB 序列化在调用方）。
 func normalizeFingerprintToken(s string) string {
 	out := make([]rune, 0, len(s))
 	for _, r := range s {

@@ -773,40 +773,6 @@ func (d *DB) ListMemoryWriteLog(scope MemoryScope, limit int) ([]*MemoryWriteLog
 	return out, nil
 }
 
-// RecordMemoryDreamDiff 记一条「dream 只提 diff」的提议（入账，不落索引）。
-//
-// 为什么单独记一条：dream 提的 diff 是**提议**，模型只提议、确定性层裁决
-// （§8 红线第 2 条）。提议本身必须留痕（谁在什么时候提了什么），但它**不**改
-// 索引 —— 要落索引得走 Append/Supersede。
-func (d *DB) RecordMemoryDreamDiff(scope MemoryScope, actor string, diff json.RawMessage) (int64, error) {
-	if err := d.ensureMemorySchema(); err != nil {
-		return 0, err
-	}
-	if !scope.Valid() {
-		return 0, ErrMemoryScopeRequired
-	}
-	if len(diff) == 0 {
-		diff = json.RawMessage(`{}`)
-	}
-	tx, err := d.Begin()
-	if err != nil {
-		return 0, fmt.Errorf("开启记忆提议事务失败: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	if err := lockMemoryScope(tx, scope); err != nil {
-		return 0, err
-	}
-	id, err := appendMemoryLogID(tx, scope, MemoryOpDreamDiff, actor, nil, json.RawMessage(diff))
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("提交记忆提议事务失败: %w", err)
-	}
-	return id, nil
-}
-
 // ---------- 内部实现 ----------
 
 // appendMemoryVersion 在事务里追加一个主题的新版本。

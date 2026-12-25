@@ -1535,32 +1535,6 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 	return nil
 }
 
-// DequeueTask removes the concurrency hold. clearMode=false is used when a user
-// pauses a queued task so a later resume still knows whether bootstrap is needed.
-func (m *Manager) DequeueTask(id string, clearMode bool) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return err
-	}
-	if err := m.pg.Dequeue(n, clearMode); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.Queued = false
-			state.QueuedAt = 0
-			if clearMode {
-				state.QueueMode = ""
-			}
-		})
-	}
-	m.mu.Unlock()
-	return nil
-}
-
 // TaskStatus returns a task's current in-memory status (empty if unknown).
 func (m *Manager) TaskStatus(id string) string {
 	m.mu.RLock()
@@ -1587,29 +1561,6 @@ func (m *Manager) taskIsTerminal(id string) bool {
 		return true
 	}
 	return pgdb.IsTerminal(pt.Status)
-}
-
-// ReopenStoppedIntent re-opens a stopped intent so it can be claimed again.
-//
-// 与自动重开同一条边界：任务已进终态时不重开（那里没有 worker 会跑，重开只会造
-// 一条死状态）。要连终态任务一起复活，走 UI 的「重跑意图」——那条路会把任务重新
-// admit 回运行态。
-func (s *Server) ReopenStoppedIntent(taskID, intentID int64) (bool, error) {
-	task, ok := s.m.Task(strconv.FormatInt(taskID, 10))
-	if !ok {
-		return false, fmt.Errorf("任务不存在")
-	}
-	if s.m.taskIsTerminal(task.ID) {
-		return false, fmt.Errorf("任务已结束，无法重开意图")
-	}
-	reopened, err := task.Store.ReopenIntent(intentID)
-	if err != nil {
-		return false, fmt.Errorf("重开意图 %d: %w", intentID, err)
-	}
-	if reopened {
-		task.Notify()
-	}
-	return reopened, nil
 }
 
 // StampTaskFirstRun stamps first_run_at + deadline_at on the first real run (idempotent

@@ -17,7 +17,7 @@ compose 把运行期与管理期两份 DSN 以 docker secret 挂进容器：
 
 | secret | 容器内路径 | 来源文件 | 谁写它 |
 |---|---|---|---|
-| pg_dsn | `/run/secrets/pg_dsn`（`ARTEX_PG_DSN_FILE`） | `./secrets/pg_dsn` | `scripts/init-pg-dsn-secret.sh` / `scripts/db-role-bootstrap.sh` |
+| pg_dsn | `/run/secrets/pg_dsn`（`ARTEX_PG_DSN_FILE`） | `./secrets/pg_dsn` | `init-pg-dsn-secret.sh` / `scripts/db-role-bootstrap.sh` |
 | pg_dsn_admin | `/run/secrets/pg_dsn_admin`（`ARTEX_PG_ADMIN_DSN_FILE`） | `./secrets/pg_dsn_admin` | 同上 |
 
 - **为什么分两份**：运行期角色 `artex_app` 只有业务表 DML 权限（无 CREATE、无

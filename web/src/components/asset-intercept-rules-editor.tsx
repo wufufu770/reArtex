@@ -87,6 +87,8 @@ export function AssetInterceptRulesEditor({
               type="button"
               size="icon"
               variant="ghost"
+              aria-label={`删除第 ${i + 1} 条规则`}
+              title="删除规则"
               className="text-destructive hover:text-destructive size-8 shrink-0"
               onClick={() => remove(i)}
             >

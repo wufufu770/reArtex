@@ -310,7 +310,18 @@ function SyncWorkbench() {
     }
     if (dimension === "project") {
       return projects.map((p) => (
-        <TableRow key={p.id} className="cursor-pointer" onClick={() => toggle(p.id)}>
+        <TableRow
+          key={p.id}
+          role="button"
+          tabIndex={0}
+          className="cursor-pointer"
+          onClick={() => toggle(p.id)}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+            e.preventDefault();
+            toggle(p.id);
+          }}
+        >
           <TableCell onClick={(e) => e.stopPropagation()}>
             <Checkbox checked={selected.has(p.id)} onCheckedChange={() => toggle(p.id)} />
           </TableCell>
@@ -321,7 +332,18 @@ function SyncWorkbench() {
       ));
     }
     return tasks.map((t) => (
-      <TableRow key={t.id} className="cursor-pointer" onClick={() => toggle(t.name)}>
+      <TableRow
+        key={t.id}
+        role="button"
+        tabIndex={0}
+        className="cursor-pointer"
+        onClick={() => toggle(t.name)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+          e.preventDefault();
+          toggle(t.name);
+        }}
+      >
         <TableCell onClick={(e) => e.stopPropagation()}>
           <Checkbox checked={selected.has(t.name)} onCheckedChange={() => toggle(t.name)} />
         </TableCell>

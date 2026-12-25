@@ -221,24 +221,6 @@ export interface SessionSection {
   sessions: Session[];
 }
 
-function isPinned(session: Session): boolean {
-  return Boolean(session.pinned_at);
-}
-
-// groupSessions 切成分区：置顶 / 今天 / 更早。
-// 置顶优先（与旧版「置顶块浮在分组上面」一致），置顶项不在下面重复出现。
-export function groupSessions(sessions: Session[]): SessionSection[] {
-  const pinned = sessions.filter(isPinned);
-  const rest = sessions.filter((session) => !isPinned(session));
-  const today = rest.filter((session) => isToday(session.updated_at));
-  const earlier = rest.filter((session) => !isToday(session.updated_at));
-  const sections: SessionSection[] = [];
-  if (pinned.length) sections.push({ key: "pinned", label: "置顶", sessions: pinned });
-  if (today.length) sections.push({ key: "today", label: "今天", sessions: today });
-  if (earlier.length) sections.push({ key: "earlier", label: "更早", sessions: earlier });
-  return sections;
-}
-
 // groupSessionsByKind 是 A3 的形态四分区：总控 / 群聊 / 大厅 / 旧会话。
 // kind 缺省（旧数据）或不认识的值一律归入「旧会话」，不是群聊。这里只给会话分桶：
 // 认领了旧对话的会话照常按 kind 进桶（旧对话挂在会话的「旧对话记录」页签）；没被认领

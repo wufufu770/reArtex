@@ -1173,11 +1173,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerTrafficSuggestRoutes(mux)   // TF-5：只读候选 exchange 建议（严禁自动绑定）
 
 	// 扩展路由（各单元提供注册函数，这里是唯一接线点）：
-	// 群聊组、任务大厅发布、群组预算、出网治理状态。
-	// 顺序无关：各自注册自己的路径前缀。
-	s.RegisterTaskHallGroupRoutes(mux)
-	s.RegisterTaskHallRoutes(mux)
-	s.RegisterTaskHallQuotaRoutes(mux)
+	// 任务大厅已弃用写面已于 AUDIT-HYGIENE 移除；保留出网治理状态。
 	RegisterEgressGovernanceRoutes(mux)
 	// B7：出网横幅随配置收敛——探针读 settings（web_search 独立出口/捕获开关）。
 	egressConfigProbe = func() (string, string, bool) {

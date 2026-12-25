@@ -842,36 +842,6 @@ RETURNING version`,
 	return version, nil
 }
 
-// ListBizModelVersions 列建模快照（不含 snapshot 正文，列表面）。
-func (d *DB) ListBizModelVersions(companyID int64, limit int) ([]*BizModelVersion, error) {
-	if err := d.ensureBizSchema(); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = 50
-	}
-	rows, err := d.Query(`
-SELECT id, company_id, COALESCE(task_id,0), version, '{}'::jsonb, change_summary, created_at
-FROM biz_model_versions WHERE company_id=$1 ORDER BY version DESC LIMIT $2`, companyID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []*BizModelVersion
-	for rows.Next() {
-		v := &BizModelVersion{}
-		if err := rows.Scan(&v.ID, &v.CompanyID, &v.TaskIDVal, &v.Version, &v.Snapshot,
-			&v.ChangeSummary, &v.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	if out == nil {
-		out = []*BizModelVersion{}
-	}
-	return out, nil
-}
-
 // ---------- supersede（宿主侧失效指针）----------
 
 // MarkBizNodeSuperseded 把旧业务节点标失效并指向新节点。宿主侧唯一写入口：
@@ -882,15 +852,6 @@ func (d *DB) MarkBizNodeSuperseded(oldID, newID int64) error {
 		return err
 	}
 	_, err := d.Exec(`UPDATE biz_nodes SET superseded_by=$2 WHERE id=$1 AND superseded_by IS NULL`, oldID, newID)
-	return err
-}
-
-// MarkBizEdgeSuperseded 同上，边的失效指针。
-func (d *DB) MarkBizEdgeSuperseded(oldID, newID int64) error {
-	if err := d.ensureBizSchema(); err != nil {
-		return err
-	}
-	_, err := d.Exec(`UPDATE biz_edges SET superseded_by=$2 WHERE id=$1 AND superseded_by IS NULL`, oldID, newID)
 	return err
 }
 

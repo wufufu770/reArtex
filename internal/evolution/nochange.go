@@ -14,14 +14,6 @@ import (
 // 确结果」：零改动轮的结构化记录（NoChangeRecord）+原因必载闸+失败尝试不抹+
 // incumbent 不变（H[t+1]=H[t]）。零改动不是错误=正确结果（卡面加粗句）。
 
-// NoChangeReason 为什么没改的确定性原因键（对齐 selector 四条拒绝路径）。
-const (
-	NoChangeAllWithinNoise = "all_candidates_within_noise_band" // 全部候选在噪声带内（CRSI-12 no-op）
-	NoChangeHardInvariant  = "hard_invariant_unweighted"        // 硬条件不干净候选被拒（不可交易）
-	NoChangeCostOverBudget = "cost_over_budget"                 // 成本超预算被拒
-	NoChangeNoCandidates   = "no_candidates_proposed"           // 本轮无候选
-)
-
 // CandidateOutcome 是单候选的本轮结局（成功/失败尝试都是 SIM 史——不抹）。
 type CandidateOutcome struct {
 	SHA          string `json:"sha"`

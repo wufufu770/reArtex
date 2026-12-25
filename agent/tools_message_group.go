@@ -94,6 +94,3 @@ func (t *ToolSet) messageGroupTool() actool.CoreTool {
 			return jsonResult(map[string]any{"id": id, "blocked": false})
 		})
 }
-
-// MessageGroupTool 供工具目录（tools 表种子）取本工具的描述与 schema。
-func (t *ToolSet) MessageGroupTool() actool.CoreTool { return t.messageGroupTool() }

@@ -63,8 +63,6 @@ import (
 
 // 裁决器常量（卡面参数钉死处）。
 const (
-	// AdjudicatorProfileSettingKey 是裁决成员的 settings 键（profile id）。
-	AdjudicatorProfileSettingKey = "adjudicator_profile_id"
 	// AdjudicatorUsageLane 是 usage 账本的独立 lane 标签（token 独立计量）。
 	AdjudicatorUsageLane = "adjudicator"
 	// DefaultAdjudicatorTimeoutS 是卡面钉死的裁决超时（秒）；W1 策略包

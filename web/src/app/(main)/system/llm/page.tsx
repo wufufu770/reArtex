@@ -759,6 +759,10 @@ function ProfileSheet({
       toast.error("请填写名称与模型");
       return;
     }
+    if (priority.trim() && (!Number.isInteger(Number(priority)) || Number(priority) < 0 || Number(priority) > 1000)) {
+      toast.error("轮询优先级需为 0–1000 的整数");
+      return;
+    }
     if (saving) return;
     setSaving(true);
     try {
@@ -1042,13 +1046,16 @@ function ProfileSheet({
                   轮询优先级
                 </Label>
                 <p className="text-muted-foreground text-xs">
-                  数字越大越先被选中；激活配置恒为第 1 顺位，与本值无关。顺序也可在「LLM
+                  范围 0–1000，数字越大越先被选中；激活配置恒为第 1 顺位，与本值无关。顺序也可在「LLM
                   轮询」抽屉里直接编辑——那里的保存会按链位覆写本值。
                 </p>
               </div>
               <Input
                 id="p-priority"
                 type="number"
+                min={0}
+                max={1000}
+                step={1}
                 className="w-24 shrink-0"
                 value={priority}
                 onChange={(e) => setPriority(e.target.value)}

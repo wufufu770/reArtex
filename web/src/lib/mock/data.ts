@@ -2752,10 +2752,6 @@ export const activity: Activity[] = [
   },
 ];
 
-export function activityForTask(): Activity[] {
-  return activity;
-}
-
 // ── Token stats ──────────────────────────────────────────────────────────────
 export const tokenWorkers: TokenUsage[] = [
   {

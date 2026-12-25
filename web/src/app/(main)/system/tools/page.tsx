@@ -344,27 +344,25 @@ export default function ToolsPage() {
   const [captureOn, setCaptureOn] = React.useState(false);
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
   const [customEdit, setCustomEdit] = React.useState<Tool | "new" | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [loading, setLoading] = React.useState(true);
 
-  const reload = React.useCallback(() => {
-    api
-      .tools()
-      .then(setTools)
-      .catch(() => setTools([]));
+  const reload = React.useCallback(async () => {
+    setError(null);
+    setLoading(true);
+    const [toolsRes, agentsRes, settingsRes] = await Promise.allSettled([api.tools(), api.agents(), api.settings()]);
+    const errs: string[] = [];
+    if (toolsRes.status === "fulfilled") setTools(toolsRes.value);
+    else errs.push(`工具列表加载失败：${(toolsRes.reason as Error)?.message || "请重试"}`);
+    if (agentsRes.status === "fulfilled") setAgents(agentsRes.value);
+    else errs.push(`Agent 列表加载失败：${(agentsRes.reason as Error)?.message || "请重试"}`);
+    if (settingsRes.status === "fulfilled") setCaptureOn(!!settingsRes.value.traffic_capture);
+    else errs.push(`设置加载失败：${(settingsRes.reason as Error)?.message || "请重试"}`);
+    if (errs.length) setError(errs.join("；"));
+    setLoading(false);
   }, []);
   React.useEffect(() => {
-    reload();
-    api
-      .agents()
-      .then(setAgents)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
-    api
-      .settings()
-      .then((s) => setCaptureOn(!!s.traffic_capture))
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
+    void reload();
   }, [reload]);
 
   const [query, setQuery] = React.useState("");
@@ -388,6 +386,12 @@ export default function ToolsPage() {
   const allCustomCount = tools.filter((t) => !t.system).length;
   // clicking a built-in tool opens the binding drawer; a custom tool opens its full editor.
   const openTool = (t: Tool) => (t.system ? setSelectedKey(t.key) : setCustomEdit(t));
+  const emptyHint = (kind: "system" | "custom") => {
+    if (loading) return "加载中…";
+    if (error) return "加载失败，请点击上方「重试」";
+    if (query.trim()) return `没有匹配的${kind === "system" ? "系统" : "自定义"}工具`;
+    return kind === "system" ? "（暂无系统工具，等待后端 seed）" : "（暂无自定义工具，点击右上角「新建自定义工具」）";
+  };
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -407,6 +411,17 @@ export default function ToolsPage() {
         </div>
       </div>
 
+      {error && (
+        <Card className="border-destructive/40">
+          <CardContent className="flex flex-col items-center gap-3 py-6 text-center">
+            <div className="text-destructive text-sm">{error}</div>
+            <Button size="sm" variant="outline" onClick={() => void reload()}>
+              重试
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
       <Tabs defaultValue="system">
         <TabsList>
           <TabsTrigger value="system">系统工具</TabsTrigger>
@@ -425,9 +440,7 @@ export default function ToolsPage() {
             </CardHeader>
             <CardContent>
               {systemTools.length === 0 ? (
-                <p className="text-muted-foreground py-6 text-center text-sm">
-                  {query.trim() ? "没有匹配的系统工具" : "（暂无系统工具，等待后端 seed）"}
-                </p>
+                <p className="text-muted-foreground py-6 text-center text-sm">{emptyHint("system")}</p>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   {systemTools.map((t) => (
@@ -458,9 +471,7 @@ export default function ToolsPage() {
             </CardHeader>
             <CardContent>
               {customTools.length === 0 ? (
-                <p className="text-muted-foreground py-6 text-center text-sm">
-                  {query.trim() ? "没有匹配的自定义工具" : "（暂无自定义工具，点击右上角「新建自定义工具」）"}
-                </p>
+                <p className="text-muted-foreground py-6 text-center text-sm">{emptyHint("custom")}</p>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   {customTools.map((t) => (
@@ -500,7 +511,7 @@ export default function ToolsPage() {
         onClose={() => setCustomEdit(null)}
         onSaved={() => {
           setCustomEdit(null);
-          reload();
+          void reload();
         }}
       />
     </div>
@@ -607,6 +618,16 @@ function CustomToolDialog({
 
   const toggleAgent = (k: string) => setBound((b) => (b.includes(k) ? b.filter((x) => x !== k) : [...b, k]));
 
+  // 后端超时硬上限 10 分钟（600000 ms），<=0 表示使用各类型默认值；非法值一律在前端拦下。
+  function timeoutError(): string | null {
+    if (kind === "shell" || !ex.timeout_ms.trim()) return null;
+    const ms = Number(ex.timeout_ms);
+    if (!Number.isInteger(ms) || ms < 1 || ms > 600000) {
+      return "超时(ms)需为 1–600000 之间的整数（后端硬上限 10 分钟）";
+    }
+    return null;
+  }
+
   function buildExec(): Record<string, unknown> {
     if (kind === "shell") return {};
     const t = ex.timeout_ms ? Number(ex.timeout_ms) : undefined;
@@ -634,6 +655,11 @@ function CustomToolDialog({
   async function save() {
     if (isNew && !/^[a-z][a-z0-9_]*$/.test(key.trim())) {
       toast.error("key 需小写字母开头，仅含小写字母/数字/下划线");
+      return;
+    }
+    const tErr = timeoutError();
+    if (tErr) {
+      toast.error(tErr);
       return;
     }
     let schema: Record<string, unknown> = {};
@@ -694,6 +720,11 @@ function CustomToolDialog({
   // runTest dry-runs the CURRENT form (unsaved) with the sample params, so a
   // template/script/request can be debugged before saving.
   async function runTest() {
+    const tErr = timeoutError();
+    if (tErr) {
+      toast.error(tErr);
+      return;
+    }
     let params: Record<string, unknown> = {};
     if (paramsText.trim()) {
       try {
@@ -863,10 +894,14 @@ function CustomToolDialog({
                 <Label className="text-xs">超时(ms，空=默认)</Label>
                 <Input
                   type="number"
+                  min={1}
+                  max={600000}
+                  step={1}
                   className="w-32"
                   value={ex.timeout_ms}
                   onChange={(e) => setEx({ ...ex, timeout_ms: e.target.value })}
                 />
+                <p className="text-muted-foreground text-[11px]">范围 1–600000 ms（后端硬上限 10 分钟）；留空用默认</p>
               </div>
             </div>
           )}

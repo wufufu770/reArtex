@@ -901,6 +901,8 @@ function AssetCard({
               <Button
                 variant="outline"
                 size="icon"
+                aria-label="上一页"
+                title="上一页"
                 className="size-7"
                 disabled={page <= 0}
                 onClick={() => onPage((p) => Math.max(0, p - 1))}
@@ -913,6 +915,8 @@ function AssetCard({
               <Button
                 variant="outline"
                 size="icon"
+                aria-label="下一页"
+                title="下一页"
                 className="size-7"
                 disabled={page + 1 >= pageCount}
                 onClick={() => onPage((p) => Math.min(pageCount - 1, p + 1))}

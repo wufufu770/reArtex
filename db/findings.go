@@ -1145,24 +1145,6 @@ func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
 // 变成一个**可区分**的失败。
 var ErrFindingReplayEvidenceMissing = errors.New("该漏洞尚无可重放证据")
 
-// GetFindingReplayEvidenceStrict 读 finding 的重放证据；缺证据时报错。
-//
-// finding 不存在 ⇒ (nil, nil)（与 GetFindingReplayEvidence 一致：调用方按「不适用」
-// 处理）。finding 存在但没有可重放证据 ⇒ ErrFindingReplayEvidenceMissing。
-func (d *DB) GetFindingReplayEvidenceStrict(findingID int64) (*ReplayEvidence, error) {
-	ev, err := d.GetFindingReplayEvidence(findingID)
-	if err != nil {
-		return nil, err
-	}
-	if ev == nil {
-		return nil, nil
-	}
-	if ev.ReplayEvidenceID == "" {
-		return nil, fmt.Errorf("%w: finding %d", ErrFindingReplayEvidenceMissing, findingID)
-	}
-	return ev, nil
-}
-
 // FindingMeta is the standalone-row data (id, triage state, anchored assets) the
 // per-task view grafts onto its exploration-node findings.
 type FindingMeta struct {

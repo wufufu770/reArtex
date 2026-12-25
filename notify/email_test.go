@@ -3,7 +3,7 @@ package notify
 import (
 	"bufio"
 	"context"
-
+	"encoding/binary"
 	"net"
 	"strings"
 	"sync"
@@ -77,6 +77,12 @@ func (f *fakeSMTP) sawCommand(prefix string) bool {
 		}
 	}
 	return false
+}
+
+func (f *fakeSMTP) allCommands() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.commands, "\n")
 }
 
 func (f *fakeSMTP) serve() {
@@ -229,28 +235,124 @@ func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 	}
 }
 
+// dnsAnswerLoopbackA 把本地 UDP DNS 的 A 查询直接回答为 127.0.0.1。
+// 只处理标准（非压缩）单问题报文；不依赖外部 DNS 或 /etc/hosts。
+func dnsAnswerLoopbackA(query []byte) ([]byte, bool) {
+	if len(query) < 12 || binary.BigEndian.Uint16(query[4:6]) != 1 {
+		return nil, false
+	}
+	off := 12
+	for off < len(query) {
+		n := int(query[off])
+		if n == 0 {
+			off++ // 跳过 QNAME 结束的 0 字节
+			break
+		}
+		if n&0xc0 != 0 || off+1+n > len(query) {
+			return nil, false
+		}
+		off += 1 + n
+	}
+	if off >= len(query) || off+4 > len(query) {
+		return nil, false
+	}
+	qtype := binary.BigEndian.Uint16(query[off : off+2])
+	if qtype != 1 && qtype != 28 { // 只处理 A / AAAA
+		return nil, false
+	}
+	questionEnd := off + 4
+	resp := make([]byte, 0, questionEnd+16)
+	resp = append(resp, query[:questionEnd]...)
+	// QR | AA | RA，并保留原 RD 位（RCODE=0）；NSCOUNT/ARCOUNT=0。
+	resp[2] = (query[2] & 0x01) | 0x84
+	resp[3] = 0x80
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+	if qtype == 28 {
+		// AAAA 明确回 NOERROR + 0 条答案；不回包会让 Go resolver 等到超时。
+		binary.BigEndian.PutUint16(resp[6:8], 0)
+		return resp, true
+	}
+	// A 答案：指向问题名的指针 0xC00C，A/IN，TTL 60s，127.0.0.1。
+	binary.BigEndian.PutUint16(resp[6:8], 1)
+	resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 127, 0, 0, 1)
+	return resp, true
+}
+
+// fakeLocalResolver 在本机 UDP 端口起一个最小 DNS 服务并临时替换 net.DefaultResolver，
+// 让任意主机名确定解析到 127.0.0.1。这样 PlainAuth 看到的仍是「非 localhost 主机名」，
+// 而连接确定落在本地 fakeSMTP 上——不靠真实 DNS、不靠 Skip 掩盖。
+func fakeLocalResolver(t *testing.T) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("启动本地假 DNS 失败: %v", err)
+	}
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if resp, ok := dnsAnswerLoopbackA(buf[:n]); ok {
+				_, _ = pc.WriteTo(resp, addr)
+			}
+		}
+	}()
+	orig := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "udp", pc.LocalAddr().String())
+		},
+	}
+	t.Cleanup(func() {
+		net.DefaultResolver = orig
+		_ = pc.Close()
+	})
+}
+
 func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
 	// net/smtp 的 PlainAuth 拒绝在未加密连接上发凭据（除非目标是 localhost）。
-	// 这是**正确**的安全行为，不能被绕过；但要给出能指导用户修复的错误。
-	// 这里用一个非 localhost 的主机名触发它。
+	// 这是**正确**的安全行为，不能被绕过；这里用非 localhost 主机名 + 本地假 DNS
+	// 构造确定性场景，断言「连上假 SMTP、却一个字节凭据都不发」并给出可操作的报错。
+	fakeLocalResolver(t)
 	f := newFakeSMTP(t)
 	f.advertiseAuth = true
 	_, port := f.hostPort(t)
+	const (
+		user = "artex-secret-user"
+		pass = "artex-secret-password"
+	)
 	cfg := map[string]any{
-		"host":     "smtp.example.com", // 非 localhost
+		"host":     "smtp.example.com", // 非 localhost，触发 PlainAuth 的明文拒绝
 		"port":     float64(port),
 		"from":     "a@example.com",
 		"to":       []any{"b@example.com"},
-		"username": "artex",
-		"password": "pw",
+		"username": user,
+		"password": pass,
 	}
 	_, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg())
 	if err == nil {
-		t.Skip("本机 DNS 解析到了本地服务器，跳过（不影响其它用例）")
+		t.Fatal("非 localhost 的明文 SMTP 连接竟然接受了凭据（安全门失效）")
 	}
-	// 连不上 或 被拒发凭据都算通过这条断言；关键是**不能**静默把密码发出去。
-	if !IsPermanent(err) && !strings.Contains(err.Error(), "连接") {
-		t.Logf("错误：%v（非 localhost 下未能连上属预期）", err)
+	if !IsPermanent(err) {
+		t.Fatalf("拒发凭据应判为永久失败（需要用户改配置），得到可重试错误: %v", err)
+	}
+	if !strings.Contains(err.Error(), "拒发凭据") || !strings.Contains(err.Error(), "连接未加密") {
+		t.Fatalf("错误信息应明确指引启用 TLS，得到: %v", err)
+	}
+	cmds := f.allCommands()
+	if !strings.HasPrefix(cmds, "EHLO") {
+		t.Fatalf("未确定连接到本地假 SMTP（不能把建连失败当作拒发凭据通过）：%q", cmds)
+	}
+	if strings.Contains(cmds, "AUTH") || strings.Contains(cmds, user) || strings.Contains(cmds, pass) {
+		t.Fatalf("明文连接上竟发送了 AUTH 或凭据：%q", cmds)
+	}
+	if body := f.body(); body != "" {
+		t.Fatalf("凭据被拒后仍进入 DATA 阶段：%q", body)
 	}
 }
 

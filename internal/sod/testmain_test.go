@@ -1,6 +1,7 @@
 package sod
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -8,6 +9,16 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/testdb"
 )
+
+// failClosedIfExplicitDSN 防止「显式给 PG DSN 的 CI/隔离库场景」下 DB 故障被
+// 静默降级成用例 Skip + exit 0 的假绿门；未配置 DSN 的本机纯单测环境保留原行为。
+func failClosedIfExplicitDSN(what string, err error) {
+	if strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")) == "" && strings.TrimSpace(os.Getenv("ARTEX_PG_DSN_FILE")) == "" {
+		return
+	}
+	fmt.Fprintln(os.Stderr, "[sod] 显式提供 PG DSN 但"+what+"失败（CI/隔离库场景 fail-closed）：", err)
+	os.Exit(1)
+}
 
 // sodTestDB 是本包的测试库连接。
 var sodTestDB *db.DB
@@ -43,11 +54,14 @@ func TestMain(m *testing.M) {
 
 	dsn, release, err := testdb.Setup("sod")
 	if err != nil {
+		failClosedIfExplicitDSN("测试库 Setup", err)
 		os.Exit(m.Run())
 	}
 	_ = os.Setenv("ARTEX_PG_DSN", dsn)
 	d, err := db.Open(dsn)
-	if err == nil {
+	if err != nil {
+		failClosedIfExplicitDSN("测试库连接/Ping", err)
+	} else {
 		sodTestDB = d
 	}
 	code := m.Run()

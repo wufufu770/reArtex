@@ -3,7 +3,6 @@ package server
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 
@@ -22,7 +21,6 @@ import (
 //
 // 路由注册不在本文件：server/server.go 的 mux 注册表是别的单元的文件域（同一
 // worktree 内并行开发）。本单元只提供 handler 与这个一次性注册入口 —— 属主在
-// 注册区调一次 s.RegisterTaskHallRoutes(mux) 即可。
 
 // 发布任务的错误分类。handler 按它挑 HTTP 状态码，调用方按 errors.Is 判定。
 var (
@@ -68,16 +66,6 @@ type PublishTaskRequest struct {
 	// **可见**（而不只是落在 DB 的唯一约束上），发布必须能指着一个已有任务来：
 	// 第一次发布建大厅，第二次发布报冲突。
 	TaskID int64 `json:"task_id,omitempty"`
-}
-
-// RegisterTaskHallRoutes 挂上「发布任务」的路由。
-//
-// 为什么要单独一个注册函数而不是把 mux.HandleFunc 写在 server.go 里：路由表是
-// 别的单元的文件域（同一 worktree 内并行开发），本单元只能提供 handler 与这个
-// 一次性注册入口 —— 属主在注册区调一次即可。
-func (s *Server) RegisterTaskHallRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/task-hall/tasks", s.publishTaskHallTask)
-	mux.HandleFunc("GET /api/task-hall/tasks", s.listTaskHallTasks)
 }
 
 // PublishTask creates the task, declares the selected asset scope, creates the
@@ -263,67 +251,6 @@ func (s *Server) PublishTask(req PublishTaskRequest) (taskID int64, groupID int6
 		s.launchTask(t, taskHallDescription(req)+" "+taskHallGoal(req), false)
 	}
 	return taskID, groupID, nil
-}
-
-// publishTaskHallTask 发布一个任务大厅。
-func (s *Server) publishTaskHallTask(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	var req PublishTaskRequest
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "参数解析失败")
-		return
-	}
-	taskID, groupID, err := s.PublishTask(req)
-	if err != nil {
-		writeErr(w, taskHallErrorStatus(err), err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"task_id": taskID, "group_id": groupID})
-}
-
-// listTaskHallTasks 列已发布的大厅：一个 task 至多一个大厅 ⇒ 每个条目就是一个
-// 已发布的任务。
-func (s *Server) listTaskHallTasks(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	groups, err := pg.ListChatGroups(r.URL.Query().Get("status"))
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	items := make([]map[string]any, 0, len(groups))
-	for _, g := range groups {
-		members, err := pg.ChatGroupMembers(g.ID)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		items = append(items, map[string]any{
-			"task_id": g.TaskID, "group_id": g.ID, "name": g.Name, "status": g.Status,
-			"conversation_id": g.ConversationID, "concurrency_limit": g.ConcurrencyLimit,
-			"budget_tokens": g.BudgetTokens, "members": members, "created_at": g.CreatedAt,
-		})
-	}
-	writeJSON(w, 200, map[string]any{"tasks": items})
-}
-
-// taskHallErrorStatus 把错误分类翻译成 HTTP 状态码。
-func taskHallErrorStatus(err error) int {
-	switch {
-	case errors.Is(err, ErrTaskHallConflict):
-		return 409
-	case errors.Is(err, ErrTaskHallTaskNotFound):
-		return 404
-	case errors.Is(err, ErrTaskHallInvalidRequest):
-		return 400
-	default:
-		return 500
-	}
 }
 
 // taskHallResolveAssetIDs 校验并去重勾选的资产 id。

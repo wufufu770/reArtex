@@ -125,6 +125,11 @@ const SORT_STORAGE_KEY = "traffic-sort";
 // which the backend reads as either an exact code or an "Nxx" class band.
 const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
+// 目标选择器收敛：/api/traffic/hosts 返回全量 host（可达数千），
+// 只渲染搜索命中后的前 HOST_PICKER_LIMIT 项，勾选态用 Set 做 O(1) 查找，
+// 避免全选后的 selectedHosts.includes O(N²) 与大列表渲染卡死。
+const HOST_PICKER_LIMIT = 200;
+
 export default function TrafficPage() {
   const [selectedFlows, setSelectedFlows] = React.useState<Set<string>>(() => new Set());
   const [linking, setLinking] = React.useState(false);
@@ -162,6 +167,7 @@ export default function TrafficPage() {
 
   const [hosts, setHosts] = React.useState<TrafficHost[]>([]); // target picker
   const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]); // checked in picker
+  const [hostPickerQuery, setHostPickerQuery] = React.useState(""); // narrows picker list
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const [hostCountSortDirection, setHostCountSortDirection] = React.useState<HostCountSortDirection>("desc");
 
@@ -343,15 +349,50 @@ export default function TrafficPage() {
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
-  const allSelected = hosts.length > 0 && hosts.every((h) => selectedHosts.includes(h.host));
-  const sortedHosts = React.useMemo(
+  // 勾选态用 Set 查重（全选/渲染均 O(1) 命中），并按搜索关键字收敛到有限列表。
+  const selectedHostSet = React.useMemo(() => new Set(selectedHosts), [selectedHosts]);
+  const matchedHosts = React.useMemo(() => {
+    const needle = hostPickerQuery.trim().toLowerCase();
+    return needle ? hosts.filter((h) => h.host.toLowerCase().includes(needle)) : hosts;
+  }, [hosts, hostPickerQuery]);
+  const visibleHosts = React.useMemo(
     () =>
-      [...hosts].sort((a, b) => {
+      matchedHosts.slice(0, HOST_PICKER_LIMIT).sort((a, b) => {
         const countOrder = hostCountSortDirection === "asc" ? a.count - b.count : b.count - a.count;
         return countOrder || a.host.localeCompare(b.host);
       }),
-    [hosts, hostCountSortDirection],
+    [matchedHosts, hostCountSortDirection],
   );
+  const allVisibleSelected = visibleHosts.length > 0 && visibleHosts.every((h) => selectedHostSet.has(h.host));
+
+  const toggleHost = (hostName: string) => {
+    if (selectedHostSet.has(hostName)) {
+      setSelectedHosts((prev) => prev.filter((x) => x !== hostName));
+      return;
+    }
+    if (selectedHosts.length >= HOST_PICKER_LIMIT) {
+      toast.warning(`最多同时选择 ${HOST_PICKER_LIMIT} 个目标，请先用搜索缩小范围`);
+      return;
+    }
+    setSelectedHosts((prev) => (prev.includes(hostName) ? prev : [...prev, hostName]));
+  };
+
+  const toggleSelectVisibleHosts = () => {
+    if (allVisibleSelected) {
+      const visible = new Set(visibleHosts.map((h) => h.host));
+      setSelectedHosts((prev) => prev.filter((x) => !visible.has(x)));
+      return;
+    }
+    const next = new Set(selectedHosts);
+    for (const h of visibleHosts) {
+      if (next.size >= HOST_PICKER_LIMIT) break;
+      next.add(h.host);
+    }
+    if (visibleHosts.some((h) => !next.has(h.host))) {
+      toast.warning(`最多同时选择 ${HOST_PICKER_LIMIT} 个目标，请先用搜索缩小范围`);
+    }
+    setSelectedHosts([...next]);
+  };
 
   // "清空" for the unfiltered purge, "删除" for the host-scoped ones — the dialog's
   // title and its confirm button both follow from which is in play.
@@ -548,7 +589,7 @@ export default function TrafficPage() {
             <div className="flex items-center justify-between border-b px-3 py-2">
               <span className="font-medium text-muted-foreground text-xs">按目标批量删除</span>
               <div className="flex items-center gap-1">
-                {hosts.length > 0 && (
+                {visibleHosts.length > 0 && (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -567,23 +608,29 @@ export default function TrafficPage() {
                     <TooltipContent>按数据包数量{hostCountSortDirection === "desc" ? "倒序" : "正序"}</TooltipContent>
                   </Tooltip>
                 )}
-                {hosts.length > 0 && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-2 text-xs"
-                    onClick={() => setSelectedHosts(allSelected ? [] : hosts.map((h) => h.host))}
-                  >
-                    {allSelected ? "取消全选" : "全选"}
+                {visibleHosts.length > 0 && (
+                  <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={toggleSelectVisibleHosts}>
+                    {allVisibleSelected ? "取消全选" : "全选"}
                   </Button>
                 )}
               </div>
             </div>
+            <div className="border-b px-2 py-1.5">
+              <Input
+                aria-label="搜索目标"
+                placeholder="搜索目标…"
+                value={hostPickerQuery}
+                onChange={(e) => setHostPickerQuery(e.target.value)}
+                className="h-7 text-xs"
+              />
+            </div>
             <div className="max-h-64 overflow-y-auto">
-              {hosts.length === 0 ? (
-                <div className="px-3 py-6 text-center text-muted-foreground text-xs">暂无流量记录</div>
+              {visibleHosts.length === 0 ? (
+                <div className="px-3 py-6 text-center text-muted-foreground text-xs">
+                  {hosts.length === 0 ? "暂无流量记录" : "无匹配目标"}
+                </div>
               ) : (
-                sortedHosts.map((h, index) => (
+                visibleHosts.map((h, index) => (
                   <label
                     key={h.host}
                     htmlFor={`traffic-host-${index}`}
@@ -591,12 +638,8 @@ export default function TrafficPage() {
                   >
                     <Checkbox
                       id={`traffic-host-${index}`}
-                      checked={selectedHosts.includes(h.host)}
-                      onCheckedChange={() =>
-                        setSelectedHosts((prev) =>
-                          prev.includes(h.host) ? prev.filter((x) => x !== h.host) : [...prev, h.host],
-                        )
-                      }
+                      checked={selectedHostSet.has(h.host)}
+                      onCheckedChange={() => toggleHost(h.host)}
                     />
                     <span className="truncate font-mono">{h.host}</span>
                     <span className="ml-auto shrink-0 text-muted-foreground tabular-nums">{h.count}</span>
@@ -604,6 +647,11 @@ export default function TrafficPage() {
                 ))
               )}
             </div>
+            {matchedHosts.length > visibleHosts.length && (
+              <div className="border-t px-3 py-1.5 text-[11px] text-muted-foreground">
+                仅显示前 {HOST_PICKER_LIMIT} / {matchedHosts.length} 个目标，输入关键字缩小范围
+              </div>
+            )}
             <div className="border-t p-2">
               <Button
                 variant="destructive"

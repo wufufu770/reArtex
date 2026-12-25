@@ -68,15 +68,6 @@ const (
 	RunProfileModeManual = "manual"
 )
 
-// ValidRunProfileMode 报告 s 是否运行档位来源两值（空串不合法）。
-func ValidRunProfileMode(s string) bool {
-	switch s {
-	case RunProfileModeAuto, RunProfileModeManual:
-		return true
-	}
-	return false
-}
-
 // ErrRunProfileVersionConflict 是 Upsert 的乐观锁冲突。
 var ErrRunProfileVersionConflict = errors.New("run profile: version 冲突（已被并发修改，请刷新后重试）")
 

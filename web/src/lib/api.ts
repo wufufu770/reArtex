@@ -799,8 +799,6 @@ export const api = {
   edgeMethodologyPut: (id: string, body: Partial<EdgeMethodology> & { enabled: boolean; priority: number }) =>
     put<{ ok: boolean; source: string }>(`/edge/methodologies/${id}`, { id, ...body }),
   edgeMethodologyDelete: (id: string) => del<{ ok: boolean; restored_default?: boolean }>(`/edge/methodologies/${id}`),
-  edgeMethodologyImport: (methodologies: unknown[]) =>
-    post<{ ok: boolean; applied: string[]; rejected: string[] }>("/edge/methodologies/import", { methodologies }),
   // 全局 llm_usage 聚合（仪表盘新版 token 视图）：按 profile 总量 + 按天分桶。
   usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
   // ---- 目标管理（总览）----
@@ -1056,24 +1054,11 @@ export const api = {
     get<{ count: number; total: number; assets: Asset[] }>(
       `/assets?task_id=${encodeURIComponent(taskId)}&dsl=${encodeURIComponent(dsl)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}`,
     ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
-  attachTaskAssets: (taskId: string, assetIds: number[], sourceSummary: string) =>
-    post<TaskAssetMutation>(`/tasks/${taskId}/assets`, {
-      asset_ids: assetIds,
-      source_summary: sourceSummary,
-    }),
   registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
     post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
   taskIntentAssets: (taskId: string) =>
     get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
-  // 文件导入资产：解析平台工作区内的上传件（uploads/…，表格主机清单），逐条过域名校验
-  // 后 upsert。skipped = 非法域名/写入失败的条数，notes 只留前 5 条原因。
-  assetImportFile: (task_id: string, path: string) =>
-    post<{ ok: boolean; imported: number; skipped: number; notes: string[] }>("/assets/import-file", {
-      task_id,
-      path,
-    }),
-
   // ---- companies (企业 + 资产范围；归属唯一来源) ----
   companies: () => get<Company[]>("/companies").then(arr),
   createCompany: (name: string, scope: CompanyScopeRule[]) =>
@@ -1102,7 +1087,6 @@ export const api = {
     }),
 
   // ---- exploration (per task) ----
-  frontier: (task?: string) => get<TaskNode[]>(`/exploration/frontier${tq(task)}`).then(arr),
   findings: (task?: string) => get<Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
   findingsPage: (q: FindingQuery) => {
     const p = findingFilterParams(q);
@@ -1364,7 +1348,6 @@ export const api = {
     post<{ seq: number; created_at: string; current: number }>(`/exploration/main-session/new${tq(task)}`),
 
   // ---- traffic / audit / report / chat ----
-  audit: (task?: string) => get<Audit>(`/audit${tq(task)}`),
   traffic: (
     page = 0,
     size = 100,
@@ -1591,7 +1574,6 @@ export const api = {
     return r.json() as Promise<{ attachments: ChatAttachment[] }>;
   },
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
-  gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),
 
   // ---- P2 分层经济 / P5 传承图 / P0 度量 ----
   rolePolicy: () => get<{ llm_role_policy: string }>("/settings").then((r) => r.llm_role_policy ?? ""),
@@ -2273,7 +2255,6 @@ export const api = {
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,
     ),
   interceptDetail: (id: number) => get<InterceptDetail>(`/intercept/history/${id}`),
-  interceptHistory: () => get<{ items: InterceptApprovalRow[] }>("/intercept/history").then((r) => arr(r.items)),
   interceptHistoryPage: (page = 1, size = 20, filter: InterceptApprovalFilter = {}) =>
     get<{ items: InterceptApprovalRow[]; total?: number }>(
       `/intercept/history?${interceptPageQuery(page, size, filter)}`,

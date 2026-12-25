@@ -21,9 +21,6 @@ import (
 func TestRoutesRegisteredWiring(t *testing.T) {
 	s, _ := taskHallTestServer(t)
 	mux := http.NewServeMux()
-	s.RegisterTaskHallGroupRoutes(mux)
-	s.RegisterTaskHallRoutes(mux)
-	s.RegisterTaskHallQuotaRoutes(mux)
 	RegisterEgressGovernanceRoutes(mux)
 	s.registerTaskSteerRoutes(mux)        // 0.15.16 三档干预
 	s.registerTaskDrainRoutes(mux)        // 0.15.42 人工软截止面
@@ -36,9 +33,6 @@ func TestRoutesRegisteredWiring(t *testing.T) {
 	cases := []struct {
 		method, path string
 	}{
-		{"GET", "/api/task-hall/groups"},
-		{"POST", "/api/task-hall/tasks"},
-		{"GET", "/api/task-hall/groups/1/quota"},
 		{"GET", "/api/settings/egress-governance"},
 		{"POST", "/api/tasks/1/steer"},
 		{"POST", "/api/tasks/1/drain"}, // 0.15.42 人工软截止面

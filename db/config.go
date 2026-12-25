@@ -1722,16 +1722,6 @@ func (p AdvisoryAgentToolPolicy) Denies(toolKey, toolKind string) bool {
 	return false
 }
 
-// AdvisoryToolBindingAllowed 判断 agentKey 是否允许绑定 toolKey（kind 为 tools.kind）。
-// 不是顾问 agent 一律返回 false：白名单之外的 agent 不碰顾问工具。
-func AdvisoryToolBindingAllowed(agentKey, toolKey, toolKind string) bool {
-	p, ok := AdvisoryAgentToolPolicyFor(agentKey)
-	if !ok {
-		return false
-	}
-	return p.Allows(toolKey, toolKind)
-}
-
 // seedAdvisoryAgentToolBindings 把顾问 agent 的工具绑定策略落实到 tools 表：
 //   - 白名单里的工具若已有行 → 绑上（老库补绑；新库在播种时就已绑好）。
 //   - 违反策略硬拒绝的工具 → 解绑。用户在工具管理页误把 report_finding 绑给

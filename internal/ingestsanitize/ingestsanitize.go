@@ -83,12 +83,6 @@ var refused, warned atomic.Uint64
 func refuse(src string) { refused.Add(1) }
 func warn(src string)   { warned.Add(1) }
 
-// Refused 返回累计丢弃条数（所有来源合计；进程内观测口径）。
-func Refused() uint64 { return refused.Load() }
-
-// Warned 返回累计告警放行条数。
-func Warned() uint64 { return warned.Load() }
-
 // ---------- ② 注入扫描 ----------
 
 // highPatterns 是 HIGH 特征：明确的提示注入/泄漏试探。命中即丢（fail-closed）。

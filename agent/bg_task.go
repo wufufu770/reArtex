@@ -183,15 +183,6 @@ type BgTaskRegistry struct {
 // BgTaskRegistryOption 是注册表的可选项。
 type BgTaskRegistryOption func(*BgTaskRegistry)
 
-// WithBgTaskTTL 设 TTL（默认 1 小时）。
-func WithBgTaskTTL(d time.Duration) BgTaskRegistryOption {
-	return func(r *BgTaskRegistry) {
-		if d > 0 {
-			r.ttl = d
-		}
-	}
-}
-
 // WithBgTaskClock 换时钟（测试用）。
 func WithBgTaskClock(now func() time.Time) BgTaskRegistryOption {
 	return func(r *BgTaskRegistry) {

@@ -279,8 +279,15 @@ export default function DelegationsPage() {
           return (
             <Card
               key={g.id}
+              role="button"
+              tabIndex={0}
               className={cn("cursor-pointer", hot && "border-amber-500/50")}
               onClick={() => void openDetail(g.id)}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                e.preventDefault();
+                void openDetail(g.id);
+              }}
             >
               <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
                 <div className="min-w-0">

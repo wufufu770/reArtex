@@ -38,18 +38,18 @@ func (d *DB) EnsurePlaybookSchema() error {
 
 // PlaybookEntry 是一条成功攻击链快照。
 type PlaybookEntry struct {
-	ID           int64           `json:"id"`
-	PlaybookKey  string          `json:"playbook_key"`
-	Severity     string          `json:"severity"`
-	VulnClass    string          `json:"vulnclass"`
-	ChainSteps   []string        `json:"chain_steps"`
-	AppliesTo    []string        `json:"applies_to"`
-	ValidateMark string          `json:"validate_mark"`
-	Fingerprint  uint64          `json:"fingerprint"`
-	SuccessCount int64           `json:"success_count"`
-	SourceFindingID int64        `json:"source_finding_id"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
+	ID              int64     `json:"id"`
+	PlaybookKey     string    `json:"playbook_key"`
+	Severity        string    `json:"severity"`
+	VulnClass       string    `json:"vulnclass"`
+	ChainSteps      []string  `json:"chain_steps"`
+	AppliesTo       []string  `json:"applies_to"`
+	ValidateMark    string    `json:"validate_mark"`
+	Fingerprint     uint64    `json:"fingerprint"`
+	SuccessCount    int64     `json:"success_count"`
+	SourceFindingID int64     `json:"source_finding_id"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // UpsertPlaybook 按 playbook_key 幂等沉淀：已存在 ⇒ success_count+1（不重复
@@ -165,16 +165,4 @@ func (d *DB) ListPlaybooksByFingerprint(fingerprint uint64, maxDistance, limit i
 		}
 	}
 	return out, nil
-}
-
-// CountPlaybooks 返回 playbooks 总数（测试/观测用）。
-func (d *DB) CountPlaybooks() (int64, error) {
-	if err := d.EnsurePlaybookSchema(); err != nil {
-		return 0, err
-	}
-	var n int64
-	if err := d.QueryRow(`SELECT count(*) FROM playbooks`).Scan(&n); err != nil {
-		return 0, err
-	}
-	return n, nil
 }

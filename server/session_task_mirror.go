@@ -44,10 +44,15 @@ const mirrorBodyMaxRunes = 800
 // 「压住等下一次」的旧法会在活动停了之后把尾巴永远留在 pending 里。
 const mirrorMergeWindow = 10 * time.Second
 
+// mirrorPendingBodyCap 是单个合并窗口条目可暂存的正文条数上限：高频同键活动
+// 不得让 entry.bodies 无界堆积，超限时淘汰最旧未决项、保留最新正文。
+const mirrorPendingBodyCap = 32
+
 // mirrorPending 是合并窗口的 accumulating 条目。
 type mirrorPending struct {
-	bodies []string    // 窗口内到达的正文（去重后合并）
-	timer  *time.Timer // 窗口冲刷
+	bodies  []string    // 窗口内到达的正文（去重后合并）
+	timer   *time.Timer // 窗口冲刷
+	dropped int         // 已因条数上限淘汰的正文数（仅首次淘汰记日志）
 }
 
 type taskSessionMirror struct {
@@ -229,13 +234,28 @@ func (s *Server) onEngineTaskActivity(taskIDStr string, r db.Activity) {
 			key, sessID, taskID := key, sessID, taskID
 			entry.timer = time.AfterFunc(mirrorMergeWindow, func() { s.flushMirrorPending(key, sessID, taskID, r.Worker) })
 		}
-		entry.bodies = append(entry.bodies, body)
+		s.mirror.appendPendingLocked(key, entry, body)
 		s.mirror.mu.Unlock()
 		return
 	}
 	s.mirror.setLastSayLocked(key, now)
 	s.mirror.mu.Unlock()
 	s.say(sessID, taskID, r.Worker, r.Worker, body)
+}
+
+// appendPendingLocked 在合并窗口内累积一条正文；高频同键活动超上限时淘汰
+// 最旧未决项、保留最新正文（调用方须持 mu）。
+func (m *taskSessionMirror) appendPendingLocked(key string, entry *mirrorPending, body string) {
+	if len(entry.bodies) < mirrorPendingBodyCap {
+		entry.bodies = append(entry.bodies, body)
+		return
+	}
+	copy(entry.bodies, entry.bodies[1:])
+	entry.bodies[len(entry.bodies)-1] = body
+	if entry.dropped == 0 {
+		log.Printf("[mirror] 合并窗口正文条数达上限 %d，淘汰最旧项: key=%s", mirrorPendingBodyCap, key)
+	}
+	entry.dropped++
 }
 
 // flushMirrorPending 把合并窗口内的正文一次性播出去（A6 的窗口冲刷）。

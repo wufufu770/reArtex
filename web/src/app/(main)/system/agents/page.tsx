@@ -195,15 +195,22 @@ function CreateAgentDialog({ onCreated }: { onCreated: (key: string) => void }) 
 export default function AgentsPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [editKey, setEditKey] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [loading, setLoading] = React.useState(true);
 
-  const reload = React.useCallback(() => {
-    api
-      .agents()
-      .then(setAgents)
-      .catch(() => setAgents([]));
+  const reload = React.useCallback(async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      setAgents(await api.agents());
+    } catch (e) {
+      setError(`Agent 列表加载失败：${(e as Error)?.message || "请重试"}`);
+    } finally {
+      setLoading(false);
+    }
   }, []);
   React.useEffect(() => {
-    reload();
+    void reload();
   }, [reload]);
 
   const editing = agents.find((a) => a.key === editKey) ?? null;
@@ -218,7 +225,7 @@ export default function AgentsPage() {
         </div>
         <CreateAgentDialog
           onCreated={(key) => {
-            reload();
+            void reload();
             setEditKey(key);
           }}
         />
@@ -230,12 +237,23 @@ export default function AgentsPage() {
           <CardDescription>共 {agents.length} 个</CardDescription>
         </CardHeader>
         <CardContent className="min-h-0 flex-1 overflow-y-auto pr-1">
-          {agents.length === 0 ? (
+          {error ? (
+            <Card className="border-destructive/40">
+              <CardContent className="flex flex-col items-center gap-3 py-12 text-center">
+                <div className="text-destructive text-sm">{error}</div>
+                <Button size="sm" variant="outline" onClick={() => void reload()}>
+                  重试
+                </Button>
+              </CardContent>
+            </Card>
+          ) : loading ? (
+            <p className="text-muted-foreground py-6 text-center text-sm">加载中…</p>
+          ) : agents.length === 0 ? (
             <p className="text-muted-foreground py-6 text-center text-sm">（暂无 Agent）</p>
           ) : (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {agents.map((a) => (
-                <AgentGridCard key={a.key} agent={a} onOpen={() => setEditKey(a.key)} onDeleted={reload} />
+                <AgentGridCard key={a.key} agent={a} onOpen={() => setEditKey(a.key)} onDeleted={() => void reload()} />
               ))}
             </div>
           )}

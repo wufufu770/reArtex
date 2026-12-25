@@ -1,3 +1,18 @@
+## 0.18.247 — fix(audit)：四轮收敛审计 P0/P1/P2 闭环（AUDIT-LOOP-WAVE-4）
+
+**背景**：步骤 3 三轮「剩余死代码与入口」审计共确认 1 处 P0 并发崩溃（已单独提交 `0.18.246`）、多项 P1/P2。
+
+**落地**：
+- **有界资源**：证据 ZIP 导出改 64MiB 有界读 + 流式成员写/边算 SHA-256（移除多副本驻留，保留跨行脱敏与合法 DOS 时间）；`llmpool` detach goroutine 改有界串行 worker；mirror 合并窗口正文条数上限 32；流量页 host 选择 Set + 上限 200；日志页 SSE O(1) Set 去重与 DOM 500 行上限。
+- **真测试门与 CI**：`notify/email_test.go` 移除 Skip 假通过、改本机假 DNS/SMTP 真断言；8 处 `TestMain` 在显式 DSN 失效时 fail-closed；CI/precommit 挂入 `python3 -B scripts/rsi_guard_bypass_test.py`；`test-isolated.sh` 支持环境覆盖且无 DSN 报错；SARIF 版本读 `VERSION`。
+- **死面清理**：删 `server/bridge/` 与 `events/` 两个零外部导入孤岛包、任务大厅 13 条已弃用写面与对应空壳/陈旧测试、session_digest 7 条未接线路由、约 35 处零引用 Go 导出与 10+ 处死 TS 包装/脚本（保留 `WireGroupMailbox`/`WireSessionContext`/`PublishTask` 等在用能力）。
+- **前端 a11y/错误态/表单**：9 类点击行/卡片补键盘可达与 `aria-label`；tools/agents/commands/logs 加载失败改可见错误 + 重试；timeout_ms/priority 补上下界校验。
+- **文档（A-16）**：`docs/RSI修改标准.md`、`docs/开发纪律.md`、`docs/DEPLOY.md`、`docs/安全不变量清单.md`、`docs/SECURITY-HARDENING.md`、`RELEASE_NOTES.md` 口径与现行代码同步。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`stall_lint.py`、8 条 rsi_guard 绕过单测、隔离库 `server`/`db`/`notify`/`report`/`internal/edge` 定向回归、12 项前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.246 — fix(concurrency)：方法论注册表并发硬锁（AUDIT-P0-EDGE-REGISTRY-1）
 
 **现状**：`internal/edge/registry.go` 的包级 `registry`/`builtinRegistered`/`builtinBackup` 无锁；运行期 HTTP 管理面 Upsert/Unregister 与 worker 选型 Get/ListEnabled/ListAll 并发，可触发 Go runtime 不可 recover 的 `concurrent map read and map write` 直接杀掉后端进程。

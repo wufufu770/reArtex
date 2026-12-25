@@ -36,10 +36,9 @@ import (
 type ModelRole string
 
 const (
-	RolePlanner  ModelRole = "planner"
-	RoleWorker   ModelRole = "worker"
-	RoleJudge    ModelRole = "judge"
-	RoleRetester ModelRole = "retester"
+	RolePlanner ModelRole = "planner"
+	RoleWorker  ModelRole = "worker"
+	RoleJudge   ModelRole = "judge"
 )
 
 // ErrNoRouteMember 是 fail-closed 信号：无可用成员可选（卡面④：返回 error，

@@ -194,28 +194,3 @@ func (d *DB) ClaimPersonalRoutineRun(routineID int64, windowKey, action string, 
 	n, _ := res.RowsAffected()
 	return n > 0, nil
 }
-
-// ListPersonalRoutineRuns 列最近落账（只读诊断面，不暴露原文提示词）。
-func (d *DB) ListPersonalRoutineRuns(routineID int64, limit int) ([]*PersonalRoutineRun, error) {
-	if err := d.ensurePersonalRoutinesSchema(); err != nil {
-		return nil, err
-	}
-	if limit <= 0 || limit > 100 {
-		limit = 20
-	}
-	rows, err := d.Query(`SELECT id, routine_id, window_key, action, draft, created_at
-		FROM personal_routine_runs WHERE routine_id=$1 ORDER BY id DESC LIMIT $2`, routineID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []*PersonalRoutineRun{}
-	for rows.Next() {
-		var r PersonalRoutineRun
-		if err := rows.Scan(&r.ID, &r.RoutineID, &r.WindowKey, &r.Action, &r.Draft, &r.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, &r)
-	}
-	return out, rows.Err()
-}

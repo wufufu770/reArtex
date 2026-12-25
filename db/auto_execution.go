@@ -30,25 +30,6 @@ const (
 	TaskResolvedTopologyDelegated = "delegated"
 )
 
-// ValidTaskAutoMode 报告 s 是否为判定来源两值。大小写敏感，不接受空串
-// （列 NOT NULL DEFAULT，无「未设置」态）。
-func ValidTaskAutoMode(s string) bool {
-	switch s {
-	case TaskAutoModeAuto, TaskAutoModeManual:
-		return true
-	}
-	return false
-}
-
-// ValidTaskResolvedTopology 报告 s 是否为解析结果两值。空串不是合法值。
-func ValidTaskResolvedTopology(s string) bool {
-	switch s {
-	case TaskResolvedTopologySingle, TaskResolvedTopologyDelegated:
-		return true
-	}
-	return false
-}
-
 // EnsureAutoExecutionSchema 幂等补上 tasks 的 AUTO 执行档九列 + 五约束 +
 // 拓扑索引。存量任务 difficulty_mode/execution_depth_mode 首次落列标
 // manual（升级不自动改写历史判定），列默认随即翻 auto 供新任务走 AUTO

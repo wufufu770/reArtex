@@ -382,30 +382,6 @@ FROM gaps WHERE task_id=$1 AND status='open' ORDER BY id DESC`, taskID)
 	return out, rows.Err()
 }
 
-// CloseGap 闭合一条 open 空缺（F5）。幂等：只翻 open 行；note 追加进 detail
-// （消账出处可读——「由意图 #N 兑现闭合」这类注释走这里）。
-func (d *DB) CloseGap(gapID, closedByIntent int64, note string) (bool, error) {
-	if err := d.ensureLoopSchema(); err != nil {
-		return false, err
-	}
-	if gapID <= 0 {
-		return false, nil
-	}
-	if closedByIntent <= 0 {
-		closedByIntent = 0
-	}
-	note = truncateRunesLoop(note, 200)
-	res, err := d.Exec(`
-UPDATE gaps SET status='closed', closed_at=now(), closed_by_intent=$2,
-       detail=CASE WHEN $3='' THEN detail ELSE left(detail, 300) || $3 END
-WHERE id=$1 AND status='open'`, gapID, closedByIntent, note)
-	if err != nil {
-		return false, fmt.Errorf("闭合空缺失败: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
-}
-
 // CloseLatestOpenGap 按「本任务该 kind 最新 open 空缺」闭合（F5 的 best-effort
 // 消账：意图与空缺做不到精确关联时，按方案口径闭最新一条并在 detail 注明）。
 func (d *DB) CloseLatestOpenGap(taskID int64, kind string, closedByIntent int64, note string) (bool, error) {

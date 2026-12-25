@@ -9,7 +9,6 @@ package db
 
 import (
 	"sync"
-	"time"
 )
 
 const thinkingFlagSchema = `
@@ -88,19 +87,4 @@ func (d *DB) ClearReasoningFlags(profileName string) error {
 	}
 	_, err := d.DB.Exec(`DELETE FROM llm_capability_flags WHERE profile_name=$1`, profileName)
 	return err
-}
-
-// ThinkingFlagUpdatedAt 返回标志最近更新时间（API 可观测用；无行返回零值）。
-func (d *DB) ThinkingFlagUpdatedAt(profileName, endpoint, model string) (time.Time, error) {
-	if err := d.EnsureThinkingFlagSchema(); err != nil {
-		return time.Time{}, err
-	}
-	var ts time.Time
-	err := d.DB.QueryRow(`SELECT updated_at FROM llm_capability_flags
-		WHERE profile_name=$1 AND endpoint=$2 AND model=$3 AND flag='reasoning_unsupported'`,
-		profileName, endpoint, model).Scan(&ts)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return ts, nil
 }

@@ -29,6 +29,8 @@ if [ -n "${RSI_ALLOW_TIER0:-}" ]; then
   echo "   （Tier-0 例外通道已启用：${RSI_ALLOW_TIER0}）"
 fi
 python3 scripts/rsi_guard.py "${GUARD_ARGS[@]}"
+# 与 CI 的 rsi-guard job 同款：Tier-0 硬锁 D/R/C 绕过单测（8 条，纯 Python 不碰真实 git 历史）。
+python3 -B scripts/rsi_guard_bypass_test.py
 
 echo "── [2/6] go build ./..."
 $GO_BIN build ./...
@@ -43,7 +45,7 @@ else
   ARTEX_PG_DSN="$PG_DSN" $GO_BIN test ./... -timeout 30m
 fi
 
-echo "── [5/6] 前端 tsc + 回归护栏（10 项历史事故防线）"
+echo "── [5/6] 前端 tsc + 回归护栏（12 项历史事故防线）"
 (cd web && npx tsc --noEmit)
 (cd web && npm run test:guards)
 

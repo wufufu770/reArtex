@@ -77,15 +77,6 @@ func DocxFooterParts(locale string) (beforePage, betweenPages, afterPages string
 		after
 }
 
-// DocxDictKeys 返回简体字典的全部键（供三语完整性测试枚举）。
-func DocxDictKeys() []string {
-	out := make([]string, 0, len(zhCNDict))
-	for k := range zhCNDict {
-		out = append(out, k)
-	}
-	return out
-}
-
 // ── 简体中文（默认回退）──────────────────────────────────────────────────────
 
 var zhCNDict = docxDict{

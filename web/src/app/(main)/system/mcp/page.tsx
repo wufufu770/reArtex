@@ -401,7 +401,14 @@ export default function MCPPage() {
         {servers.map((s) => (
           <Card
             key={s.id}
+            role="button"
+            tabIndex={0}
             onClick={() => openEdit(s)}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+              e.preventDefault();
+              openEdit(s);
+            }}
             className="hover:border-primary/60 cursor-pointer gap-2 rounded-lg transition hover:shadow-sm [--card-spacing:--spacing(3)]"
           >
             <CardHeader>

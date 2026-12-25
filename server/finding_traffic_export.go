@@ -13,10 +13,13 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"regexp"
@@ -27,6 +30,20 @@ import (
 	"github.com/Autumn-27/artex/evidence"
 	"github.com/Autumn-27/artex/report"
 )
+
+// maxExportBodyBytes 是证据 ZIP 单侧正文的读取/导出上限（64 MiB）：
+// 与证据写入侧及预览侧（分页 LimitReader / annotateBodyCap）一致的有界读取纪律，
+// 避免导出时把任意大正文整份驻留堆内存（原实现 io.ReadAll 无上限，且 .http/.bin
+// 与 replay 模板同时保留多份副本）。超限正文截断并追加确定性标注。
+const maxExportBodyBytes int64 = 64 << 20
+
+// maxExportEntryBytes 是重读校验 ZIP 成员时的单成员上限（正文上限 + 头部/报告余量）。
+const maxExportEntryBytes int64 = maxExportBodyBytes + (1 << 20)
+
+// exportBodyTruncatedNote 返回确定性的截断标注（与当前导出上限一致）。
+func exportBodyTruncatedNote(capBytes int64) []byte {
+	return []byte(fmt.Sprintf("\n\n[证据正文超过 %d 字节导出上限，已截断；完整正文请查证据库]\n", capBytes))
+}
 
 // exportZipModified 是导出 ZIP 成员的固定合法 DOS 时间戳（1980-01-01 00:00 UTC）：
 // 与 zip.Writer.Create 默认行为一致且逐字节确定；不可用 time.Time{}（会编码出
@@ -140,11 +157,29 @@ type findingEvidenceManifest struct {
 	SHA256 map[string]string `json:"sha256,omitempty"`
 }
 
-type findingZipMember struct {
-	name string
-	data []byte
+// readExportBodyLimit 以 LimitReader 有界读取单侧证据正文；超限则保留前
+// capBytes 字节并追加确定性截断标注（不把整个超大正文读进内存）。
+// 返回 (正文, 是否截断, 错误)。
+func readExportBodyLimit(body io.Reader, length, capBytes int64) ([]byte, bool, error) {
+	limit := capBytes
+	if length <= capBytes {
+		limit = capBytes + 1 // 多读 1 字节，探测元数据未声明的超长正文
+	}
+	data, err := io.ReadAll(io.LimitReader(body, limit))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > capBytes || length > capBytes {
+		if int64(len(data)) > capBytes {
+			data = data[:capBytes]
+		}
+		data = append(data, exportBodyTruncatedNote(capBytes)...)
+		return data, true, nil
+	}
+	return data, false, nil
 }
 
+// writeFindingsEvidenceZip 把 findings 的 Markdown 与绑定证据打成 ZIP。
 func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
 	zw := zip.NewWriter(out)
 	if err := writeFindingsZipEntries(zw, findings, stage, now); err != nil {
@@ -155,12 +190,29 @@ func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage str
 }
 
 func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
+	return writeFindingsZipEntriesWithCap(zw, findings, stage, now, maxExportBodyBytes)
+}
+
+// writeFindingsZipEntriesWithCap 允许测试以小上限走完整导出路径（生产恒用 maxExportBodyBytes）。
+func writeFindingsZipEntriesWithCap(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time, capBytes int64) error {
 	// now 入参保留兼容；导出时间由 findings 最大 CreatedAt 派生，不引入墙钟时间。
 	now = report.ExportGeneratedAt(findings)
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
 	// 所有 ZIP 成员修改时间置零，保证同批 findings 两次打包字节一致。
 	createEntry := func(name string) (io.Writer, error) {
 		return zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: exportZipModified})
+	}
+	// writeMember 流式写成员并边写边算 SHA-256，避免为哈希额外保留整份副本。
+	writeMember := func(name string, write func(io.Writer) error) (string, error) {
+		w, err := createEntry(name)
+		if err != nil {
+			return "", err
+		}
+		h := sha256.New()
+		if err := write(io.MultiWriter(w, h)); err != nil {
+			return "", err
+		}
+		return hex.EncodeToString(h.Sum(nil)), nil
 	}
 	used := map[string]int{}
 	for _, f := range findings {
@@ -179,43 +231,76 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 		}
 		for _, b := range f.TrafficBindings {
 			prefix := fmt.Sprintf("evidence/%d/%d/", f.ID, b.ID)
-			var members []findingZipMember
-			var requestRaw []byte
+			hashes := make(map[string]string, 5)
+			var replayData []byte
 			for _, side := range []string{"request", "response"} {
-				body, _, err := store.OpenBody(b.Snapshot, side)
+				body, length, err := store.OpenBody(b.Snapshot, side)
 				if err != nil {
 					return err
 				}
-				bodyBytes, readErr := io.ReadAll(body)
+				bodyBytes, truncated, readErr := readExportBodyLimit(body, length, capBytes)
 				closeErr := body.Close()
 				if err := errors.Join(readErr, closeErr); err != nil {
 					return err
+				}
+				if truncated {
+					log.Printf("[finding-export] 证据正文超过 %d 字节已截断: finding=%d binding=%d side=%s",
+						capBytes, f.ID, b.ID, side)
 				}
 				head := b.Snapshot.ReqHead
 				if side == "response" {
 					head = b.Snapshot.RespHead
 				}
-				var httpBytes bytes.Buffer
-				httpBytes.WriteString(strings.TrimRight(head, "\r\n") + "\n\n")
-				httpBytes.Write(bodyBytes)
-				raw := httpBytes.Bytes()
-				members = append(members,
-					findingZipMember{name: prefix + side + ".http", data: raw},
-					findingZipMember{name: prefix + side + ".bin", data: bodyBytes},
-				)
+				header := strings.TrimRight(head, "\r\n") + "\n\n"
+				// request 侧只保留一份有界 .http 缓冲作为 replay.http 的单一真值源；
+				// response 侧直接流式拼装 header + bodyBytes，不再多复制一份正文。
+				var httpData []byte
 				if side == "request" {
-					requestRaw = raw
+					buf := bytes.NewBuffer(make([]byte, 0, len(header)+len(bodyBytes)))
+					buf.WriteString(header)
+					buf.Write(bodyBytes)
+					httpData = buf.Bytes()
+				}
+				httpHash, err := writeMember(prefix+side+".http", func(out io.Writer) error {
+					if httpData != nil {
+						_, err := out.Write(httpData)
+						return err
+					}
+					if _, err := io.WriteString(out, header); err != nil {
+						return err
+					}
+					_, err := out.Write(bodyBytes)
+					return err
+				})
+				if err != nil {
+					return err
+				}
+				hashes[side+".http"] = httpHash
+				binHash, err := writeMember(prefix+side+".bin", func(out io.Writer) error {
+					_, err := out.Write(bodyBytes)
+					return err
+				})
+				if err != nil {
+					return err
+				}
+				hashes[side+".bin"] = binHash
+				bodyBytes = nil // .http/.bin 写毕即释放，避免与下一侧正文共存
+				if side == "request" {
+					// TF-6：replay.http 从本绑定刚生成的 request.http 字节脱敏而来。
+					replayData = buildEvidenceReplayTemplate(httpData)
+					httpData = nil
 				}
 			}
-			// TF-6：replay.http 从本绑定刚生成的 request.http 字节脱敏而来，单一真值源。
-			members = append(members, findingZipMember{
-				name: prefix + "replay.http",
-				data: buildEvidenceReplayTemplate(requestRaw),
+			// 保持既有成员顺序：request.http/.bin, response.http/.bin, replay.http。
+			replayHash, err := writeMember(prefix+"replay.http", func(out io.Writer) error {
+				_, err := out.Write(replayData)
+				return err
 			})
-			hashes := make(map[string]string, len(members))
-			for _, m := range members {
-				hashes[strings.TrimPrefix(m.name, prefix)] = sha256Hex(m.data)
+			if err != nil {
+				return err
 			}
+			hashes["replay.http"] = replayHash
+			replayData = nil
 			manifest := findingEvidenceManifest{FindingTrafficBinding: b, SHA256: hashes}
 			w, err := createEntry(prefix + "manifest.json")
 			if err != nil {
@@ -223,15 +308,6 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 			}
 			if err = json.NewEncoder(w).Encode(manifest); err != nil {
 				return err
-			}
-			for _, m := range members {
-				w, err := createEntry(m.name)
-				if err != nil {
-					return err
-				}
-				if _, err = w.Write(m.data); err != nil {
-					return err
-				}
 			}
 		}
 	}
@@ -337,9 +413,12 @@ func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage strin
 		if err != nil {
 			return err
 		}
-		data, readErr := io.ReadAll(r)
+		data, readErr := io.ReadAll(io.LimitReader(r, maxExportEntryBytes+1))
 		if err := errors.Join(readErr, r.Close()); err != nil {
 			return err
+		}
+		if int64(len(data)) != int64(entry.UncompressedSize64) {
+			return fmt.Errorf("ZIP 成员大小校验失败: %s", entry.Name)
 		}
 		if strings.HasSuffix(entry.Name, "/manifest.json") {
 			var m findingEvidenceManifest

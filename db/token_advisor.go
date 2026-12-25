@@ -7,7 +7,6 @@ package db
 
 import (
 	"database/sql"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -150,14 +149,4 @@ func (d *DB) UpdateAdvisorReportStatus(id int64, status string) error {
 		return sql.ErrNoRows
 	}
 	return nil
-}
-
-// CountAdvisorReportsByStatus 按状态计数（管理页角标/测试断言用）。
-func (d *DB) CountAdvisorReportsByStatus(status string) (int64, error) {
-	var n int64
-	err := d.QueryRow(`SELECT count(*) FROM token_advisor_reports WHERE status=$1`, status).Scan(&n)
-	if err != nil && errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	return n, err
 }

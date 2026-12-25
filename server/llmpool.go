@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"time"
@@ -17,41 +18,156 @@ import (
 //   - 链序 = 激活配置 → 其余按 priority DESC,排除 pool_exclude 的;
 //   - 熔断状态进程级共享(s.llmHealth),重建 pool 不清空。
 
+const (
+	// llmHealthMirrorQueueSize 是熔断状态镜像的待决队列上限（有界内存）。
+	llmHealthMirrorQueueSize = 64
+	// llmHealthMirrorOpTimeout 是单条镜像写的可取消超时。
+	llmHealthMirrorOpTimeout = 5 * time.Second
+)
+
+// llmHealthMirrorJob 是一条熔断状态的持久化/清除操作。
+type llmHealthMirrorJob struct {
+	kind      string // "save" | "clear"
+	health    db.LLMHealth
+	profileID int64
+	state     llmpool.State
+	trip      bool // save 后是否补一条 breaker_trip 留痕
+}
+
+// llmHealthMirror 用单条串行 worker 承接 DB 镜像写：并发恒为 1、待决队列
+// 有界，替代原先每个回调 detach 一个无上限 goroutine（DB 慢/挂起时会堆积）。
+// ctx 可取消耗 worker；队列满时淘汰最旧未决项，优先保留最新状态。
+type llmHealthMirror struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	pg     *db.DB
+	jobs   chan llmHealthMirrorJob
+}
+
+func newLLMHealthMirror(pg *db.DB) *llmHealthMirror {
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &llmHealthMirror{
+		ctx:    ctx,
+		cancel: cancel,
+		pg:     pg,
+		jobs:   make(chan llmHealthMirrorJob, llmHealthMirrorQueueSize),
+	}
+	go m.run()
+	return m
+}
+
+// Close 通过 ctx 取消 worker。进程级注册器随 Server 生命周期存活，未显式
+// Close 时也只保留这一条常驻 goroutine。
+func (m *llmHealthMirror) Close() { m.cancel() }
+
+func (m *llmHealthMirror) enqueue(job llmHealthMirrorJob) {
+	select {
+	case <-m.ctx.Done():
+		return
+	default:
+	}
+	select {
+	case m.jobs <- job:
+		return
+	default:
+	}
+	// 队列满：丢弃最旧未决项，让最新状态入队。
+	select {
+	case <-m.jobs:
+	default:
+	}
+	select {
+	case m.jobs <- job:
+	default:
+		log.Printf("[llmpool] 熔断状态镜像队列满，丢弃新操作: %s", job.kind)
+	}
+}
+
+func (m *llmHealthMirror) run() {
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case job := <-m.jobs:
+			m.apply(job)
+		}
+	}
+}
+
+// apply 在带超时的 ctx 下同步执行单条 DB 操作。DB 方法不接收 ctx，用
+// goroutine + select 限定时长；串行 worker 保证在飞 goroutine 至多 1 个。
+func (m *llmHealthMirror) apply(job llmHealthMirrorJob) {
+	if m.pg == nil {
+		return
+	}
+	label := "落库"
+	if job.kind == "clear" {
+		label = "清除"
+	}
+	opCtx, cancel := context.WithTimeout(m.ctx, llmHealthMirrorOpTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		switch job.kind {
+		case "save":
+			saveErr := m.pg.SaveLLMHealth(job.health)
+			// G-10 熔断观测：OpenUntil 非零 = 这次失败触发了熔断（Trip 里
+			// OpenUntil 只在开闸时设置）——记一条 trip 留痕（通道名/失败类别/
+			// 冷却截止）。普通失败计数（未开闸）不逐条留痕：每次失败 persist 都
+			// 会进来，只有开闸才算事件。
+			if job.trip {
+				recordBreakerTrip(m.pg, job.profileID, job.state)
+			}
+			done <- saveErr
+		case "clear":
+			clearErr := m.pg.ClearLLMHealth(job.profileID)
+			// G-10 熔断观测：forget 只在 Pass 清掉一个【非干净】状态时触发
+			//（失败/熔断后重新成功）——记一条恢复留痕。配对 trip 行的 trips
+			// 数说明这次恢复前是否真开过闸（仅失败未开闸的恢复也可见，便于
+			// 对账「抖动」通道）。
+			recordBreakerRecover(m.pg, job.profileID)
+			done <- clearErr
+		default:
+			done <- nil
+		}
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			log.Printf("[llmpool] 熔断状态%s失败: %v", label, err)
+		}
+	case <-opCtx.Done():
+		log.Printf("[llmpool] 熔断状态%s超时/取消: %v", label, opCtx.Err())
+	}
+}
+
 // newLLMHealthRegistry builds the process-wide circuit-breaker registry, mirroring
 // state into PG so a cooling-off window survives a restart. Writes are async and
 // best-effort — the in-memory copy is authoritative.
 func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
+	reg, _ := newLLMHealthRegistryWithMirror(pg)
+	return reg
+}
+
+// newLLMHealthRegistryWithMirror 同时返回镜像 worker，便于测试显式 Close。
+func newLLMHealthRegistryWithMirror(pg *db.DB) (*llmpool.Registry, *llmHealthMirror) {
 	if pg == nil {
-		return llmpool.NewRegistry(nil, nil)
+		return llmpool.NewRegistry(nil, nil), nil
 	}
+	mirror := newLLMHealthMirror(pg)
 	persist := func(id int64, st llmpool.State) {
 		h := db.LLMHealth{ProfileID: id, Fails: st.Fails, Trips: st.Trips, LastError: st.LastError}
 		if !st.OpenUntil.IsZero() {
 			t := st.OpenUntil
 			h.OpenUntil = &t
 		}
-		go func() {
-			if err := pg.SaveLLMHealth(h); err != nil {
-				log.Printf("[llmpool] 熔断状态落库失败: %v", err)
-			}
-			// G-10 熔断观测：OpenUntil 非零 = 这次失败触发了熔断（Trip 里
-			// OpenUntil 只在开闸时设置）——记一条 trip 留痕（通道名/失败类别/
-			// 冷却截止）。普通失败计数（未开闸）不逐条留痕：每次失败 persist 都
-			// 会进来，只有开闸才算事件。
-			if !st.OpenUntil.IsZero() {
-				recordBreakerTrip(pg, id, st)
-			}
-		}()
+		mirror.enqueue(llmHealthMirrorJob{
+			kind: "save", health: h, profileID: id, state: st,
+			trip: !st.OpenUntil.IsZero(),
+		})
 	}
 	forget := func(id int64) {
-		go func() {
-			_ = pg.ClearLLMHealth(id)
-			// G-10 熔断观测：forget 只在 Pass 清掉一个【非干净】状态时触发
-			//（失败/熔断后重新成功）——记一条恢复留痕。配对 trip 行的 trips
-			// 数说明这次恢复前是否真开过闸（仅失败未开闸的恢复也可见，便于
-			// 对账「抖动」通道）。
-			recordBreakerRecover(pg, id)
-		}()
+		mirror.enqueue(llmHealthMirrorJob{kind: "clear", profileID: id})
 	}
 	reg := llmpool.NewRegistry(persist, forget)
 	// Restore only windows that haven't expired (LoadLLMHealth filters), so a
@@ -66,7 +182,7 @@ func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
 			log.Printf("[llmpool] 恢复熔断状态: 配置 #%d 冷却至 %s", h.ProfileID, st.OpenUntil.Format(time.RFC3339))
 		}
 	}
-	return reg
+	return reg, mirror
 }
 
 // poolMember builds one chain member from a profile, reusing the per-profile

@@ -55,6 +55,12 @@ const MOCK_LOGS: LogLine[] = [
   },
 ];
 
+// 长会话护栏：SSE 去重走 Set（O(1)），内存缓冲、DOM 渲染行数均有上限，
+// 并提供「加载更多 / 下载完整日志」入口，避免一次挂载 3000/5000 行卡死渲染。
+const MAX_BUFFER_LINES = 5000;
+const MAX_RENDER_LINES = 500;
+const RENDER_STEP = 500;
+
 const levelTone: Record<LogLine["level"], string> = {
   info: "text-foreground/80",
   warn: "text-amber-600 dark:text-amber-400",
@@ -79,10 +85,13 @@ export default function LogsPage() {
   const [level, setLevel] = React.useState<"all" | LogLine["level"]>("all");
   const [paused, setPaused] = React.useState(false);
   const [loadingHistory, setLoadingHistory] = React.useState(false);
+  const [historyError, setHistoryError] = React.useState("");
   const [hasMore, setHasMore] = React.useState(false);
+  const [visibleCount, setVisibleCount] = React.useState(MAX_RENDER_LINES);
   const bottom = React.useRef<HTMLDivElement>(null);
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
+  const seenSeqRef = React.useRef<Set<number>>(new Set());
   pausedRef.current = paused;
 
   // Minimum db_id seen — used as the cursor for loading older history.
@@ -106,7 +115,15 @@ export default function LogsPage() {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        if (l.seq == null || seenSeqRef.current.has(l.seq)) return;
+        seenSeqRef.current.add(l.seq);
+        setLines((prev) => {
+          const trim = prev.length - MAX_BUFFER_LINES + 1;
+          if (trim > 0) {
+            for (const dropped of prev.slice(0, trim)) seenSeqRef.current.delete(dropped.seq);
+          }
+          return [...prev, l].slice(-MAX_BUFFER_LINES);
+        });
       } catch {
         /* ignore malformed frame */
       }
@@ -122,10 +139,14 @@ export default function LogsPage() {
   async function loadOlderHistory() {
     if (loadingHistory) return;
     setLoadingHistory(true);
+    setHistoryError("");
     try {
       const params = minDbId > 0 ? `?before=${minDbId}&limit=200` : `?limit=200`;
       const res = await fetch(`/api/logs/history${params}`);
-      if (!res.ok) return;
+      if (!res.ok) {
+        setHistoryError(`加载更早日志失败（HTTP ${res.status}）`);
+        return;
+      }
       const data = (await res.json()) as { items: LogLine[]; has_more: boolean };
       if (data.items?.length) {
         // Assign synthetic seq numbers below current minimum to keep dedup working.
@@ -135,19 +156,27 @@ export default function LogsPage() {
             ...l,
             seq: minSeq - data.items.length + i,
           }));
-          // Prepend, dedup by db_id, cap at 5000.
+          // Prepend, dedup by seq + db_id via Set, cap at MAX_BUFFER_LINES.
           const merged = [...older, ...prev];
-          const seen = new Set<number>();
-          const deduped = merged.filter((l) => {
-            if (!l.db_id) return true;
-            if (seen.has(l.db_id)) return false;
-            seen.add(l.db_id);
-            return true;
-          });
-          return deduped.slice(-5000);
+          const seenSeq = new Set<number>();
+          const seenDbId = new Set<number>();
+          const deduped = merged
+            .filter((l) => {
+              if (seenSeq.has(l.seq)) return false;
+              seenSeq.add(l.seq);
+              if (!l.db_id) return true;
+              if (seenDbId.has(l.db_id)) return false;
+              seenDbId.add(l.db_id);
+              return true;
+            })
+            .slice(-MAX_BUFFER_LINES);
+          seenSeqRef.current = new Set(deduped.map((l) => l.seq));
+          return deduped;
         });
       }
       setHasMore(data.has_more ?? false);
+    } catch (e) {
+      setHistoryError(`加载更早日志失败：${(e as Error).message || "网络错误"}`);
     } finally {
       setLoadingHistory(false);
     }
@@ -161,6 +190,19 @@ export default function LogsPage() {
         (!needle || l.text.toLowerCase().includes(needle) || l.tag.toLowerCase().includes(needle)),
     );
   }, [lines, q, level]);
+
+  // 只渲染末尾 MAX_RENDER_LINES 行；点「加载更多」分批放大窗口。
+  const visibleLines = React.useMemo(() => filtered.slice(-visibleCount), [filtered, visibleCount]);
+
+  function downloadLogs() {
+    const text = filtered.map((l) => `${fmtTime(l.ts)}\t${l.level}\t${l.tag ?? ""}\t${l.text}`).join("\n");
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "artex-logs.txt";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: filtered 变化即滚底，故意列在依赖里。
   React.useEffect(() => {
@@ -188,7 +230,10 @@ export default function LogsPage() {
           <Input
             placeholder="过滤(文本 / tag)…"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setVisibleCount(MAX_RENDER_LINES);
+            }}
             className="h-8 max-w-xs"
           />
           <div className="flex gap-1">
@@ -198,7 +243,10 @@ export default function LogsPage() {
                 size="sm"
                 variant={level === lv ? "default" : "outline"}
                 className="h-8"
-                onClick={() => setLevel(lv)}
+                onClick={() => {
+                  setLevel(lv);
+                  setVisibleCount(MAX_RENDER_LINES);
+                }}
               >
                 {lv === "all" ? "全部" : lv}
               </Button>
@@ -212,7 +260,20 @@ export default function LogsPage() {
           >
             {paused ? "已暂停" : "暂停"}
           </Button>
-          <Button size="sm" variant="outline" className="h-8" onClick={() => setLines([])}>
+          <Button size="sm" variant="outline" className="h-8" onClick={downloadLogs}>
+            下载完整日志
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8"
+            onClick={() => {
+              seenSeqRef.current.clear();
+              setHistoryError("");
+              setVisibleCount(MAX_RENDER_LINES);
+              setLines([]);
+            }}
+          >
             清空
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
@@ -228,23 +289,30 @@ export default function LogsPage() {
           }}
           className="h-[calc(100vh-14rem)] overflow-auto rounded-lg border bg-card p-2 font-mono text-xs leading-relaxed"
         >
-          {hasMore && (
-            <div className="flex justify-center py-2">
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7 text-xs"
-                disabled={loadingHistory}
-                onClick={loadOlderHistory}
-              >
-                {loadingHistory ? "加载中…" : "加载更早日志"}
-              </Button>
+          {(hasMore || historyError) && (
+            <div className="flex flex-wrap items-center justify-center gap-2 py-2">
+              {hasMore && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  disabled={loadingHistory}
+                  onClick={loadOlderHistory}
+                >
+                  {loadingHistory ? "加载中…" : "加载更早日志"}
+                </Button>
+              )}
+              {historyError && (
+                <span role="alert" className="text-red-600 text-xs dark:text-red-400">
+                  {historyError}
+                </span>
+              )}
             </div>
           )}
-          {filtered.length === 0 ? (
+          {visibleLines.length === 0 ? (
             <p className="py-10 text-center text-muted-foreground">暂无日志。</p>
           ) : (
-            filtered.map((l) => {
+            visibleLines.map((l) => {
               const body =
                 l.tag && l.text.startsWith("[" + l.tag + "]") ? l.text.slice(l.tag.length + 2).trimStart() : l.text;
               return (
@@ -258,6 +326,18 @@ export default function LogsPage() {
                 </div>
               );
             })
+          )}
+          {filtered.length > visibleCount && (
+            <div className="flex justify-center py-2">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                onClick={() => setVisibleCount((n) => n + RENDER_STEP)}
+              >
+                加载更多（已显示 {visibleLines.length} / {filtered.length} 行）
+              </Button>
+            </div>
           )}
           <div ref={bottom} />
         </div>

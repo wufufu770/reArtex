@@ -520,7 +520,7 @@ export default function NotifyPage() {
             />
             <p className="text-muted-foreground text-xs">
               角色令牌（AMBER_WORKER_TOKEN / AMBER_OWNER_TOKEN）是服务环境变量面
-              {settings?.amber_token_set ? "——已配置" : "——未配置（匿名只写隔离区）"}；外置记忆库仍在测试阶段，后续单独建库。
+              {`${settings?.amber_token_set ? "——已配置" : "——未配置（匿名只写隔离区）"}；外置记忆库仍在测试阶段，后续单独建库。`}
             </p>
           </div>
           <div className="sm:col-span-2 flex items-center gap-3">
@@ -562,7 +562,14 @@ export default function NotifyPage() {
               {channels.map((ch) => (
                 <Card
                   key={ch.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => openEdit(ch)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                    e.preventDefault();
+                    openEdit(ch);
+                  }}
                   className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
                 >
                   <CardHeader>

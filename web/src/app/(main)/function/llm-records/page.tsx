@@ -535,6 +535,8 @@ export default function LLMRecordsPage() {
           <Button
             variant="outline"
             size="icon"
+            aria-label="上一页"
+            title="上一页"
             className="size-8"
             disabled={page <= 0}
             onClick={() => setPage((p) => Math.max(0, p - 1))}
@@ -547,6 +549,8 @@ export default function LLMRecordsPage() {
           <Button
             variant="outline"
             size="icon"
+            aria-label="下一页"
+            title="下一页"
             className="size-8"
             disabled={page + 1 >= totalPages}
             onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
@@ -590,8 +594,15 @@ export default function LLMRecordsPage() {
                   records.map((rec) => (
                     <TableRow
                       key={rec.id}
+                      role="button"
+                      tabIndex={0}
                       className={cn("cursor-pointer", selected?.id === rec.id && "bg-accent hover:bg-accent")}
                       onClick={() => setSelected(rec)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                        e.preventDefault();
+                        setSelected(rec);
+                      }}
                     >
                       <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(rec.ts)}</TableCell>
                       <TableCell className="text-xs font-mono text-muted-foreground">
@@ -681,7 +692,14 @@ export default function LLMRecordsPage() {
               >
                 原文
               </Button>
-              <Button variant="ghost" size="icon" className="size-7 shrink-0" onClick={() => setSelected(null)}>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="关闭详情"
+                title="关闭详情"
+                className="size-7 shrink-0"
+                onClick={() => setSelected(null)}
+              >
                 <XIcon />
               </Button>
             </div>

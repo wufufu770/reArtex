@@ -313,12 +313,3 @@ func (d *DB) ExperienceWeightStats(patternKey string) (stats ExperienceWeight, e
 	}
 	return stats, true, nil
 }
-
-// ExperienceWeightPrior 只读先验（排序面便捷入口）：无卡回落默认 prior。
-func (d *DB) ExperienceWeightPrior(patternKey string) (float64, error) {
-	stats, _, err := d.ExperienceWeightStats(patternKey)
-	if err != nil {
-		return 0, err
-	}
-	return stats.Prior, nil
-}

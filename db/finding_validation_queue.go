@@ -301,12 +301,6 @@ func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64) error 
 	return nil
 }
 
-// FailValidationConflict 两路结论冲突的终态：failed 待人工（与可重试的退避失败
-// 不同源——结论冲突重试无意义，重复跑 oracle/会话只会得到同一个矛盾）。
-func (d *DB) FailValidationConflict(ctx context.Context, id int64, reason string) error {
-	return d.FailValidationConflictWithCode(ctx, id, "validation_conflict", reason)
-}
-
 // FailValidationConflictWithCode 同 FailValidationConflict，额外落机器可读 reason_code。
 func (d *DB) FailValidationConflictWithCode(ctx context.Context, id int64, code, reason string) error {
 	if len(reason) > 2000 {

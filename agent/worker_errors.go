@@ -46,7 +46,6 @@ const (
 
 // Next 是恢复策略令牌（消费方：D-09 恢复策略表；令牌值与卡面一致）。
 const (
-	NextRetrySame       = "retry_same"
 	NextRetryOtherModel = "retry_other_model"
 	NextRetryCheckpoint = "retry_checkpoint"
 	NextVerifyQueue     = "verify_queue" // E-05 未落地前按 fail+标注处置

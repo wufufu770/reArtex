@@ -52,7 +52,6 @@ type AutoDecision struct {
 const (
 	DiffEasy   = "easy"
 	DiffMedium = "medium"
-	DiffHard   = "hard"
 	DiffExpert = "expert"
 
 	DepthQuick      = "quick"

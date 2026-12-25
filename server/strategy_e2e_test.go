@@ -829,7 +829,7 @@ func TestCuratorE2EPinDecisionHasNoModelAndNoAgeInput(t *testing.T) {
 // 第 3 条是「同版本」的硬保证：每轮重算会让 planner 看到的策略集漂移，
 // 与「组内同版本」直接冲突（计划里明确写了快照在任务启动时生成一次并复用）。
 func TestCuratorE2EGroupMembersShareSameStrategyVersion(t *testing.T) {
-	s, pg := taskHallTestServer(t)
+	_, pg := taskHallTestServer(t)
 	sfx := e2eSuffix()
 
 	task := taskHallCreateTask(t, pg, "e2e 组内策略快照")
@@ -864,27 +864,10 @@ func TestCuratorE2EGroupMembersShareSameStrategyVersion(t *testing.T) {
 		t.Fatalf("置为 active: %v", err)
 	}
 
-	// 建群（走真实 API）：一个群 = 一个 task。
-	code, out := taskHallDo(t, s, "POST", "/api/task-hall/groups", map[string]any{
-		"task_id":           task.ID,
-		"name":              "e2e 组内快照",
-		"members":           []string{"pentest", "worker"},
-		"concurrency_limit": 2,
-	})
-	if code != 201 {
-		t.Fatalf("建群: %d (%v)", code, out)
-	}
-	rawMembers, _ := out["members"].([]any)
-	if len(rawMembers) < 2 {
-		t.Fatalf("群里成员不足两个：%v", out)
-	}
-	agentKeys := make([]string, 0, len(rawMembers))
-	for _, raw := range rawMembers {
-		m := raw.(map[string]any)
-		agentKeys = append(agentKeys, m["agent_key"].(string))
-	}
+	// 任务大厅 HTTP 写面已下线；本用例直接以两个成员键验证同任务策略快照共享。
+	agentKeys := []string{"pentest", "worker"}
 	if len(agentKeys) < 2 {
-		t.Fatalf("拿不到两个成员：%v", agentKeys)
+		t.Fatal("成员不足两个")
 	}
 
 	// 成员 A 解析快照。

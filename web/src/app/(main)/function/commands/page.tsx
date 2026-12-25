@@ -71,11 +71,15 @@ export default function CommandsPage() {
   const [commands, setCommands] = React.useState<CommandRecord[]>([]);
   const [total, setTotal] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const [retryTick, setRetryTick] = React.useState(0);
 
   // 各工具调用次数。弹窗打开时才拉取（多一次聚合查询，不必每次翻页都付）。
   const [statsOpen, setStatsOpen] = React.useState(false);
   const [stats, setStats] = React.useState<ToolStat[]>([]);
   const [statsLoading, setStatsLoading] = React.useState(false);
+  const [statsError, setStatsError] = React.useState<string | null>(null);
+  const [statsRetryTick, setStatsRetryTick] = React.useState(0);
 
   // Selected execution is rendered in a right-side detail sheet.
   const [selected, setSelected] = React.useState<CommandRecord | null>(null);
@@ -93,9 +97,11 @@ export default function CommandsPage() {
   }, [queryQ, taskFilter, size, statusFilter]);
 
   // Load data.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retryTick 是刻意的重试代，不参与请求参数。
   React.useEffect(() => {
     let alive = true;
     setLoading(true);
+    setError(null);
     api
       .commands({
         task: taskFilter || undefined,
@@ -109,31 +115,32 @@ export default function CommandsPage() {
         setCommands(r.commands ?? []);
         setTotal(r.total ?? 0);
       })
-      .catch(() => {
+      .catch((e) => {
         if (!alive) return;
-        setCommands([]);
-        setTotal(0);
+        setError(`工具执行记录加载失败：${(e as Error)?.message || "请重试"}`);
       })
       .finally(() => alive && setLoading(false));
     return () => {
       alive = false;
     };
-  }, [page, size, queryQ, taskFilter, statusFilter]);
+  }, [page, size, queryQ, taskFilter, statusFilter, retryTick]);
 
   // 统计跟随筛选条件走，和表格描述的是同一批记录（但不分页）。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: statsRetryTick 是刻意的重试代，不参与请求参数。
   React.useEffect(() => {
     if (!statsOpen) return;
     let alive = true;
     setStatsLoading(true);
+    setStatsError(null);
     api
       .commandStats({ task: taskFilter || undefined, q: queryQ || undefined })
       .then((r) => alive && setStats(r.stats ?? []))
-      .catch(() => alive && setStats([]))
+      .catch((e) => alive && setStatsError(`统计加载失败：${(e as Error)?.message || "请重试"}`))
       .finally(() => alive && setStatsLoading(false));
     return () => {
       alive = false;
     };
-  }, [statsOpen, queryQ, taskFilter]);
+  }, [statsOpen, queryQ, taskFilter, statsRetryTick]);
 
   const statsTotal = stats.reduce((n, s) => n + s.total, 0);
   const statsErrors = stats.reduce((n, s) => n + s.errors, 0);
@@ -208,6 +215,8 @@ export default function CommandsPage() {
           <Button
             variant="outline"
             size="icon"
+            aria-label="上一页"
+            title="上一页"
             className="size-8"
             disabled={page <= 0}
             onClick={() => setPage((p) => Math.max(0, p - 1))}
@@ -220,6 +229,8 @@ export default function CommandsPage() {
           <Button
             variant="outline"
             size="icon"
+            aria-label="下一页"
+            title="下一页"
             className="size-8"
             disabled={page + 1 >= totalPages}
             onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
@@ -246,7 +257,18 @@ export default function CommandsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {loading && commands.length === 0 ? (
+                {error ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="py-12 text-center">
+                      <div className="flex flex-col items-center gap-3">
+                        <div className="text-destructive text-sm">{error}</div>
+                        <Button size="sm" variant="outline" onClick={() => setRetryTick((n) => n + 1)}>
+                          重试
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ) : loading && commands.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={7} className="py-12 text-center">
                       <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
@@ -262,8 +284,15 @@ export default function CommandsPage() {
                   commands.map((cmd) => (
                     <TableRow
                       key={cmd.id}
+                      role="button"
+                      tabIndex={0}
                       className={cn("cursor-pointer", selected?.id === cmd.id && "bg-accent hover:bg-accent")}
                       onClick={() => setSelected(cmd)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                        e.preventDefault();
+                        setSelected(cmd);
+                      }}
                     >
                       <TableCell className="text-muted-foreground text-xs tabular-nums">
                         {fmtTime(cmd.created_at)}
@@ -336,7 +365,14 @@ export default function CommandsPage() {
             </DialogDescription>
           </DialogHeader>
 
-          {statsLoading && stats.length === 0 ? (
+          {statsError ? (
+            <div className="flex flex-col items-center gap-3 py-10 text-center">
+              <div className="text-destructive text-sm">{statsError}</div>
+              <Button size="sm" variant="outline" onClick={() => setStatsRetryTick((n) => n + 1)}>
+                重试
+              </Button>
+            </div>
+          ) : statsLoading && stats.length === 0 ? (
             <div className="py-10 text-center">
               <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
             </div>

@@ -46,18 +46,6 @@ type DeviceRow struct {
 	RegisteredAt time.Time `json:"registered_at"`
 }
 
-// View 返回桥接层传输形态。
-func (r *DeviceRow) View() *device.Device {
-	return &device.Device{
-		ID:        r.ID,
-		Platform:  r.Platform,
-		Rooted:    r.Rooted,
-		Online:    r.Online,
-		Scope:     r.Scope,
-		OSVersion: r.OSVersion,
-	}
-}
-
 // DeviceCapture 是一行抓包会话元数据。
 type DeviceCapture struct {
 	ID        string     `json:"id"`

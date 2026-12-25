@@ -1,39 +1,13 @@
 package server
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
-
-// taskHallPublishDo 发一个请求到「发布任务」路由。
-//
-// 路由注册表在 server/server.go（别的单元的文件域）⇒ 这里自建一个 mux 只挂本单元
-// 的路由，与 chat_group_test.go 的 taskHallDo 同一手法。
-func taskHallPublishDo(t *testing.T, s *Server, method, path string, body any) (int, map[string]any) {
-	t.Helper()
-	mux := http.NewServeMux()
-	s.RegisterTaskHallRoutes(mux)
-	var r *http.Request
-	if body != nil {
-		b, _ := json.Marshal(body)
-		r = httptest.NewRequest(method, path, bytes.NewReader(b))
-	} else {
-		r = httptest.NewRequest(method, path, nil)
-	}
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, r)
-	out := map[string]any{}
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	return rec.Code, out
-}
 
 // taskHallBudget 是测试发布的额度（fail-closed 闸要求 budget_tokens 必填 ——
 // 大厅群组的模型请求没有额度行就一律被拒，这里给足让用例跑到要验证的分支）。
@@ -275,61 +249,5 @@ func TestPublishTaskSecondPublishForSameTaskConflicts(t *testing.T) {
 	}
 	if groups != 1 {
 		t.Fatalf("同一任务下的大厅数 = %d，期望 1", groups)
-	}
-}
-
-// TestPublishTaskHTTPConflictAndRoutes：HTTP 层的发布、冲突与列表。
-func TestPublishTaskHTTPConflictAndRoutes(t *testing.T) {
-	s, pg := taskHallTestServer(t)
-	assetID := taskHallInsertAsset(t, pg, fmt.Sprintf("publish-http-%d.example.test", time.Now().UnixNano()))
-
-	code, out := taskHallPublishDo(t, s, "POST", "/api/task-hall/tasks", map[string]any{
-		"name": "HTTP 大厅", "description": "http 发布", "goal": "拿下资产",
-		"asset_ids": []int64{assetID}, "members": []string{"pentest"},
-		"budget_tokens": 500000,
-	})
-	if code != 200 {
-		t.Fatalf("发布: %d (%v)", code, out)
-	}
-	taskID := int64(out["task_id"].(float64))
-	groupID := int64(out["group_id"].(float64))
-	if taskID <= 0 || groupID <= 0 {
-		t.Fatalf("响应应带 task_id 与 group_id: %v", out)
-	}
-	t.Cleanup(func() { _ = pg.DeleteTask(taskID) })
-
-	// 列表里能看到刚发布的大厅。
-	code, out = taskHallPublishDo(t, s, "GET", "/api/task-hall/tasks", nil)
-	if code != 200 {
-		t.Fatalf("列表: %d (%v)", code, out)
-	}
-	list, _ := out["tasks"].([]any)
-	found := false
-	for _, raw := range list {
-		item := raw.(map[string]any)
-		if int64(item["task_id"].(float64)) == taskID {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("列表里没有刚发布的大厅: %v", out)
-	}
-
-	// 同一个任务再发一次 ⇒ 409 冲突（HTTP 层也要看得见冲突，不能是 500）。
-	code, out = taskHallPublishDo(t, s, "POST", "/api/task-hall/tasks", map[string]any{
-		"task_id": taskID, "name": "HTTP 大厅", "goal": "拿下资产",
-		"asset_ids": []int64{assetID}, "budget_tokens": 500000,
-	})
-	if code != 409 {
-		t.Fatalf("同一任务重复发布应 409, got %d (%v)", code, out)
-	}
-
-	// Phase 3 的建群接口对同一个任务也必须报冲突：一个 task 至多一个大厅是平台级
-	// 不变量，不是某一个接口的私规。
-	code, _ = taskHallDo(t, s, "POST", "/api/task-hall/groups", map[string]any{
-		"task_id": taskID, "name": "再来一个群", "members": []string{"pentest"},
-	})
-	if code != 409 {
-		t.Fatalf("建群接口对已发布任务应 409, got %d", code)
 	}
 }
