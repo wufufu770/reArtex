@@ -143,16 +143,31 @@ var personalScopeCatalog = []personalScopeMeta{
 
 // credentialRes 是凭据形状特征（命中即拒绝写入并记审计）。只认「像凭据的值」，
 // 不做内容理解；误杀面用白名单键值形态控制（偏好值是枚举/短词，不该长得像密钥）。
+// PA-DUET-7：确定性形状扩展（AWS 多前缀 / PEM / JWT / 密码赋值 / 云与平台 token /
+// 带密码连接串 / Basic 头），仍维持纯形状匹配，中文确定性提醒零命中。
 var credentialRes = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)\s*[=:]\s*\S+`),
-	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),                          // AWS access key id
-	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),        // PEM 私钥
-	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`), // JWT 头两段
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),                // GitHub token
-	regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`),                     // OpenAI 形态
-	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),              // Slack token
-	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]{20,}`),          // Bearer 头粘值
+	regexp.MustCompile(`(?i)(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?code|session[_-]?token|credential)\s*[=:]\s*["']?[^\s"';，。]{4,}`),
+	regexp.MustCompile(`(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|APKA)[0-9A-Z]{16}`),            // AWS key id
+	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),                                      // PEM 私钥
+	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?`),      // JWT
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),                                              // GitHub token
+	regexp.MustCompile(`sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}`),                                    // OpenAI / Anthropic 形态
+	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),                                            // Slack token
+	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]{20,}`),                                        // Bearer 头粘值
+	regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`),                                                   // Google API key
+	regexp.MustCompile(`(?i)\b(?:x-api-key|x-auth-token|authorization)\s*[=:]\s*\S+`),             // 请求头粘值
+	regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s:@/]+:[^\s@/]+@`), // 带密码连接串
+	regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}\b`),                                // Basic 认证头
 }
+
+// credentialShapeNames 与 credentialRes 一一对应，只给形状名、绝不含命中原文。
+var credentialShapeNames = []string{
+	"key_value_assignment", "aws_key_id", "pem_private_key", "jwt",
+	"github_token", "sk_token", "slack_token", "bearer_header",
+	"google_api_key", "auth_header_value", "db_connection_string", "basic_auth_header",
+}
+
+const credentialRedactionPlaceholder = "[已脱敏凭据]"
 
 // credentialHit 返回命中的凭据特征片段（空串 = 未命中；片段截断防敏感值整段进日志）。
 func credentialHit(value string) string {
@@ -165,6 +180,55 @@ func credentialHit(value string) string {
 		}
 	}
 	return ""
+}
+
+type credentialSpan struct{ start, end int }
+
+// credentialRedact 确定性占位脱敏：合并所有形状命中区间，返回脱敏后文本与命中的
+// 形状名列表（不含任何凭据原文），供提醒落库/外发与审计消费。
+func credentialRedact(value string) (string, []string) {
+	spans := []credentialSpan{}
+	names := []string{}
+	seen := map[string]bool{}
+	for i, re := range credentialRes {
+		for _, loc := range re.FindAllStringIndex(value, -1) {
+			spans = append(spans, credentialSpan{start: loc[0], end: loc[1]})
+			name := credentialShapeNames[i]
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	if len(spans) == 0 {
+		return value, nil
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	merged := []credentialSpan{spans[0]}
+	for _, sp := range spans[1:] {
+		last := &merged[len(merged)-1]
+		if sp.start <= last.end {
+			if sp.end > last.end {
+				last.end = sp.end
+			}
+		} else {
+			merged = append(merged, sp)
+		}
+	}
+	var b strings.Builder
+	pos := 0
+	for _, sp := range merged {
+		b.WriteString(value[pos:sp.start])
+		b.WriteString(credentialRedactionPlaceholder)
+		pos = sp.end
+	}
+	b.WriteString(value[pos:])
+	return b.String(), names
 }
 
 // PersonalMemory 负责四级记忆的读写合并。

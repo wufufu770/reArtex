@@ -43,6 +43,9 @@ const (
 )
 
 // PA-DUET-6 主动工作刹车 settings 键与 scheduler_state 水位键。
+// PA-DUET-4 口径：常驻规则仅管通知/晨报频率（白名单枚举偏好 + 以下 settings 键），
+// 不参与审批放行、不构成永久免审；审批/放行策略始终在既有 trust_rules /
+// approval_policy / toolpolicy，本面不碰。
 const (
 	settingProactivePaused      = "personal_proactive_paused"
 	settingBriefEnabled         = "personal_brief_enabled"
@@ -160,7 +163,29 @@ SELECT EXISTS(
 
 // emitReminder 落 personal events 行 + notification_events（既有管线接手分派与
 // 重试）。事件写失败只留日志：提醒是尽力面，不阻塞调度器 tick。
+// PA-DUET-7：落 events / notification_events 前对 title/body 过 credentialHit
+// 同族确定性形状匹配，命中即占位脱敏并落审计（只记形状名、不记原文），
+// 绝不外发原文；正常中文提醒零误杀。
 func (sc *Scheduler) emitReminder(eventType string, projectID, taskID *int64, title, body string) {
+	if sc.pg == nil {
+		return
+	}
+	safeTitle, titleShapes := credentialRedact(title)
+	safeBody, bodyShapes := credentialRedact(body)
+	shapes := append(titleShapes, bodyShapes...)
+	if len(shapes) > 0 {
+		title, body = safeTitle, safeBody
+		if _, err := sc.pg.AppendAuditEvent(db.AuditEvent{
+			Actor:    "owner",
+			ToolName: "personal_reminder",
+			Action:   "credential_redacted",
+			Reason:   "提醒文案命中凭据特征，已占位脱敏后落库与投递（未外发原文）",
+			Source:   "personal",
+			Payload:  mustJSONValue(map[string]any{"event_type": eventType, "shapes": shapes}),
+		}); err != nil {
+			log.Printf("[personal] 提醒脱敏审计落链失败 type=%s: %v", eventType, err)
+		}
+	}
 	if _, err := sc.pg.RecordPersonalEvent(eventType, projectID, taskID, mustJSONValue(map[string]any{
 		"title": title, "body": body,
 	})); err != nil {
@@ -203,6 +228,9 @@ func (sc *Scheduler) dispatchPersonalReminders() {
 	// PA-DUET-2：每日 Brief 内联在既有 step() 路径上（由 step() 已调用的
 	// dispatchPersonalReminders 触发），零新 goroutine、零新定时器。
 	sc.dispatchDailyBrief()
+	// PA-DUET-3：例行巡检同样内联在既有 step() 路径上（零新 goroutine / 零 LLM；
+	// 只产 events 与待审草稿，不创建/启动任务、不写任务状态）。
+	sc.dispatchPersonalRoutines()
 }
 
 // briefRecent 报告 24h 内是否已落过每日 Brief 事件（去重兜底；读失败按已发处理）。

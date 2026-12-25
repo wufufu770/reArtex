@@ -1,3 +1,13 @@
+## 0.18.241 — feat(personal)：出站凭据脱敏与「我的 PS」编译校验器（PA-DUET-7/8）
+
+**现状**：PA 主动提醒存在凭据外发风险；用户自有 personal system/prompt 设定无确定性适配入口。
+
+**落地**：`server/personal_memory.go` 的 `credentialRes` 扩至 12 类确定性形状 + `credentialRedact`，`emitReminder` 落事件/通知前脱敏并审计（只含形状名、 Chinese 提醒零误杀）；新增 `server/personal_ps_adapt.go` 纯函数 `AdaptPersonalPS` 三段输出「可映射/不可映射/需人工确认」，越权/凭据/注入文本 100% 进需人工桶，`raw_text_stored=false / writes_performed=0 / llm_used=false`，不落库不喂 planner 不调 LLM；POST `/api/personal/ps/validate` 并入 `registerPersonalControlsRoutes`；今日视图增 PS 适配折叠卡（人工逐条确认后写既有白名单端点）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`；`go test ./server -run 'TestPaduet|TestPersonal|TestDailyBrief'`、前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.240 — feat(personal)：委派决策卡确定性推荐（PA-DUET-4）
 
 **现状**：委派监控只有状态与时间线，缺「下一步该做什么」的确定性建议与证据深链。
