@@ -1,3 +1,12 @@
+## 0.18.213 — test(perf)：0.18.212 同口径压测与关键 SQL EXPLAIN 基线（PERF-BASELINE-212-1，L1-12）
+
+**验证内容**（无生产代码改动）：
+- `scripts/test-isolated.sh ./server -run '^TestConcurrentUserHTTPStress$|^TestUserJourneyE2ESmoke$|^TestBatchDeleteTasksPartialSuccess$|^TestTaskHostTargetsGetRoundTrip$' -count=1` → `ok 38.355s`（8 worker × 6 轮并发建/读/删 + 用户旅程；隔离库无 42P01 伪失败）。
+- 隔离库 `EXPLAIN (ANALYZE, BUFFERS)`：审计链按 action 命中 `idx_audit_events_action_seq`（执行 3.154ms）、SoD 裁决按 task 命中 `idx_sod_decisions_task`（2.533ms）、意图分布命中 `idx_expnodes_part`（2.165ms），均为 Index Scan、无全表顺序扫。
+- 口径边界：空库执行时间不代表真实数据规模 p50/p99；真实库压力样本需在生产同源数据上另测。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.212 — fix(cve)：GHSA 同步接 GHSASyncer + Store sink（GHSA-B02D-SINK-1，L1-8）
 
 **现状**：`reartex-cve-mcp` 的 serve/sync-once 仍绑旧 `store.SyncGHSA`，其 `References []struct{URL}` 与 GitHub Advisory 真实 API（URL 字符串数组）不匹配，每轮必失败并写 stale。
