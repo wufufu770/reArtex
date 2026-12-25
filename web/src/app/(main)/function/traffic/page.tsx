@@ -19,9 +19,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { HttpCodeBlock } from "@/components/http-code-block";
+import { HttpCodeBlock, requestWithHost as requestWithHostRaw } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
 import { PacketShotModal } from "@/components/packet-shot-modal";
+import { SnippetText } from "@/components/snippet-text";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -42,11 +43,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { api, http } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp, TrafficStorageStatus } from "@/lib/types";
+import type { Task, TrafficDetail, TrafficExchange, TrafficHost, TrafficResp, TrafficStorageStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { TrafficNav } from "./_components/traffic-nav";
@@ -94,21 +94,19 @@ function MethodBadge({ method }: { method: string }) {
   return <Badge className="shrink-0 font-mono">{method}</Badge>;
 }
 
-// Older captures may predate Host persistence because net/http keeps Host
-// outside Request.Header. Fill it for display while newly recorded traffic is
-// fixed at the recorder layer as well.
+// Keep the old call signature while reusing the shared Host-header repair.
 function requestWithHost(raw: string, exchange: TrafficExchange): string {
-  if (!raw.trim() || /^host\s*:/im.test(raw)) return raw;
-  let host = exchange.host;
-  try {
-    host = new URL(exchange.url).host || host;
-  } catch {
-    // Relative or legacy URLs fall back to the indexed host.
-  }
-  const newline = raw.includes("\r\n") ? "\r\n" : "\n";
-  const firstLineEnd = raw.indexOf(newline);
-  if (firstLineEnd < 0) return `${raw}${newline}Host: ${host}`;
-  return `${raw.slice(0, firstLineEnd + newline.length)}Host: ${host}${newline}${raw.slice(firstLineEnd + newline.length)}`;
+  return requestWithHostRaw(raw, exchange.host, exchange.url);
+}
+
+// TF-2 / TF-4 extend the traffic list response without changing lib/types.ts
+// (shared with other views): highlighted body hit + full-store status buckets.
+interface TrafficRow extends TrafficExchange {
+  match_snippet?: string;
+}
+interface TrafficListResp extends TrafficResp {
+  exchanges?: TrafficRow[];
+  status_buckets?: Record<string, number>;
 }
 
 // Fixed method set (server filters exact-match); avoids deriving options from a
@@ -151,8 +149,11 @@ export default function TrafficPage() {
   const [respMax, setRespMax] = React.useState("");
   const [respMaxQ, setRespMaxQ] = React.useState("");
   const [sort, setSort] = useStoredSortPreference<SortField>(SORT_STORAGE_KEY, SORT_FIELDS, "ts", "desc");
+  // TF-4：按任务维度过滤（operator 视图；agent 侧 ScopeGate 口径不变）。
+  const [taskFilter, setTaskFilter] = React.useState("all");
+  const [tasks, setTasks] = React.useState<Task[]>([]);
 
-  const [traffic, setTraffic] = React.useState<TrafficResp | null>(null);
+  const [traffic, setTraffic] = React.useState<TrafficListResp | null>(null);
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
@@ -198,7 +199,8 @@ export default function TrafficPage() {
     return () => clearTimeout(t);
   }, [respMax]);
 
-  const hasAdvancedFilter = Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all";
+  const hasAdvancedFilter =
+    Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all" || taskFilter !== "all";
   const resetAdvancedFilters = () => {
     setBody("");
     setBodyQ("");
@@ -209,13 +211,46 @@ export default function TrafficPage() {
     setRespMinQ("");
     setRespMax("");
     setRespMaxQ("");
+    setTaskFilter("all");
   };
+
+  // Task picker options (operator view). Refreshed on manual reload so newly
+  // created tasks become selectable without a full page reload.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
+  React.useEffect(() => {
+    let alive = true;
+    api
+      .tasks()
+      .then((r) => {
+        if (alive) setTasks(r.tasks ?? []);
+      })
+      .catch(() => {
+        // Keep the previous task list if the tasks API is momentarily unavailable.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [reloadTick]);
+
+  // Deep link: ?exchange=<id> opens that exact packet's detail even when it is
+  // not on the current page, then strips the param so refresh doesn't re-open it.
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const id = url.searchParams.get("exchange");
+    if (!id) return;
+    url.searchParams.delete("exchange");
+    window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+    http<TrafficRow>(`/traffic/meta?id=${encodeURIComponent(id)}`)
+      .then((meta) => setSelected(meta))
+      .catch(() => toast.error(`未找到深链指定的流量：${id}`));
+  }, []);
 
   // Any filter/size/sort change resets to the first page.
   // biome-ignore lint/correctness/useExhaustiveDependencies: these values intentionally trigger a page reset.
   React.useEffect(() => {
     setPage(0);
-  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, taskFilter]);
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
   // through history isn't yanked out from under the user.
@@ -223,16 +258,21 @@ export default function TrafficPage() {
   React.useEffect(() => {
     let alive = true;
     const load = () => {
-      api
-        .traffic(page, size, hostQ, method, queryQ, {
-          body: bodyQ,
-          path: pathQ,
-          status: statusFilter,
-          respMin: respMinQ,
-          respMax: respMaxQ,
-          sort: sort.field,
-          order: sort.direction,
-        })
+      const params = new URLSearchParams();
+      params.set("page", String(page));
+      params.set("size", String(size));
+      if (hostQ) params.set("host", hostQ);
+      if (method && method !== "all") params.set("method", method);
+      if (queryQ) params.set("q", queryQ);
+      if (bodyQ) params.set("body", bodyQ);
+      if (pathQ) params.set("path", pathQ);
+      if (statusFilter !== "all") params.set("status", statusFilter);
+      if (respMinQ) params.set("resp_min", respMinQ);
+      if (respMaxQ) params.set("resp_max", respMaxQ);
+      params.set("sort", sort.field);
+      params.set("order", sort.direction);
+      if (taskFilter !== "all") params.set("task", taskFilter);
+      http<TrafficListResp>(`/traffic?${params.toString()}`)
         .then((r) => {
           if (alive) setTraffic(r);
         })
@@ -257,7 +297,7 @@ export default function TrafficPage() {
       alive = false;
       clearInterval(t);
     };
-  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, taskFilter, reloadTick]);
 
   // 索引库回收状态：随手动刷新（reloadTick）与压实后的结果更新；不进 5 秒轮询
   // ——它是库级 PRAGMA+文件 stat，删除后的后台回收计数晚几秒出现没有观察价值。
@@ -643,6 +683,19 @@ export default function TrafficPage() {
       {/* Advanced filters (issue #177): narrow 660k+ exchanges down to the one packet. */}
       <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-2 py-1.5">
         <span className="pl-1 font-medium text-muted-foreground text-xs">高级筛选</span>
+        <Select value={taskFilter} onValueChange={setTaskFilter}>
+          <SelectTrigger size="sm" className="w-44" aria-label="按任务筛选流量">
+            <SelectValue placeholder="按任务筛选" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部任务（全局）</SelectItem>
+            {tasks.map((t) => (
+              <SelectItem key={t.id} value={t.id}>
+                #{t.id} {(t.name || t.description).slice(0, 28)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <div className="relative w-56">
           <Input
             placeholder="响应内容（正文关键词，≥3字）"
@@ -698,6 +751,25 @@ export default function TrafficPage() {
             清除筛选
           </Button>
         ) : null}
+      </div>
+
+      {/* 状态码分布提示：后端 status_buckets 为全量（任务视图内）聚合，不随当前页采样变化；
+          点击桶即可切换状态筛选。 */}
+      <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
+        <span className="pl-1">{taskFilter === "all" ? "全量状态分布" : "该任务状态分布"}（非当前页）：</span>
+        {STATUS_BUCKETS.map((s) => (
+          <button
+            key={s}
+            type="button"
+            onClick={() => setStatusFilter((cur) => (cur === s ? "all" : s))}
+            className={cn(
+              "rounded-md border px-2 py-0.5 font-mono tabular-nums hover:bg-accent",
+              statusFilter === s && "border-foreground/40 bg-accent text-foreground",
+            )}
+          >
+            {s} <span className="font-semibold">{traffic?.status_buckets?.[s[0]] ?? 0}</span>
+          </button>
+        ))}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -794,6 +866,12 @@ export default function TrafficPage() {
                     </TableCell>
                     <TableCell className="max-w-0">
                       <span className="block truncate font-mono text-xs">{e.url}</span>
+                      {e.match_snippet ? (
+                        <SnippetText
+                          snippet={e.match_snippet}
+                          className="mt-0.5 block truncate rounded bg-muted/60 px-1 py-0.5 font-mono text-[11px]"
+                        />
+                      ) : null}
                     </TableCell>
                     <TableCell>
                       <span className={cn("font-mono font-semibold text-xs tabular-nums", statusTone(e.status))}>
@@ -833,7 +911,7 @@ export default function TrafficPage() {
           }
         }}
       >
-        <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
+        <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[92rem]! sm:max-w-[92rem]!">
           {selected && (
             <>
               <SheetHeader className="border-b px-5 py-4">
@@ -857,40 +935,45 @@ export default function TrafficPage() {
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
               </SheetHeader>
-              <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
-                <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
-                  <TabsTrigger value="request">请求 Request</TabsTrigger>
-                  <TabsTrigger value="response">响应 Response</TabsTrigger>
-                </TabsList>
-                <TabsContent value="request" className="min-h-0 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-5 text-muted-foreground text-xs">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      加载报文…
-                    </div>
-                  ) : (
-                    <HttpCodeBlock
-                      raw={requestWithHost(detail?.req ?? "", selected)}
-                      searchTerm={packetQuery}
-                      onSearchTermChange={setPacketQuery}
-                    />
-                  )}
-                </TabsContent>
-                <TabsContent value="response" className="min-h-0 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-5 text-muted-foreground text-xs">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      加载报文…
-                    </div>
-                  ) : (
-                    <HttpCodeBlock
-                      raw={detail?.resp ?? ""}
-                      searchTerm={packetQuery}
-                      onSearchTermChange={setPacketQuery}
-                    />
-                  )}
-                </TabsContent>
-              </Tabs>
+              {/* 请求/响应双栏同屏：两侧共享报文搜索词，截图模式复用 PacketShotModal。 */}
+              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y md:grid-cols-2 md:divide-x md:divide-y-0">
+                <div className="flex min-h-0 flex-col">
+                  <div className="border-b px-5 py-2 font-medium text-muted-foreground text-xs">请求 Request</div>
+                  <div className="min-h-0 flex-1">
+                    {detailLoading ? (
+                      <div className="flex items-center gap-2 p-5 text-muted-foreground text-xs">
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                        加载报文…
+                      </div>
+                    ) : (
+                      <HttpCodeBlock
+                        raw={requestWithHost(detail?.req ?? "", selected)}
+                        searchTerm={packetQuery}
+                        onSearchTermChange={setPacketQuery}
+                        className="mx-0 my-0 h-full max-h-none rounded-none border-0 shadow-none"
+                      />
+                    )}
+                  </div>
+                </div>
+                <div className="flex min-h-0 flex-col">
+                  <div className="border-b px-5 py-2 font-medium text-muted-foreground text-xs">响应 Response</div>
+                  <div className="min-h-0 flex-1">
+                    {detailLoading ? (
+                      <div className="flex items-center gap-2 p-5 text-muted-foreground text-xs">
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                        加载报文…
+                      </div>
+                    ) : (
+                      <HttpCodeBlock
+                        raw={detail?.resp ?? ""}
+                        searchTerm={packetQuery}
+                        onSearchTermChange={setPacketQuery}
+                        className="mx-0 my-0 h-full max-h-none rounded-none border-0 shadow-none"
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>
             </>
           )}
         </SheetContent>

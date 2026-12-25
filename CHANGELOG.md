@@ -1,3 +1,13 @@
+## 0.18.232 — feat(traffic)：正文命中片段/深链/双栏与任务维度过滤（TF-2 + TF-4）
+
+**现状**：流量页只能在结果里搜到「有没有命中」，无命中片段、全量状态分布、深链直达与任务维度圈定。
+
+**落地**（业务 4 文件 + 前端 2 个 + 测试 2 个）：`traffic.BodyMatchSnippets` 用 contentless `ex_fts` 筛候选、从 `exchange_bodies` 取字面命中窗口（≥3 rune、160 rune 上限、不破坏 K-08）；`TaskScope` 优先 `egress_task_id` 精确归属、回退「资产主机集 + 任务时间窗」，空范围返回空不放宽；`GET /api/traffic` 增 `match_snippet`/`status_buckets`（全量分布，非当前页）/ `task` 回显，新增 `GET /api/traffic/meta?id=` 纯元数据深链；前端 `SnippetText` 渲染 `<mark>`、状态分布可点筛选、任务下拉、`?exchange=` 深链并 `replaceState` 抹参、请求/响应双栏同屏 + 截图模式。ScopeGate 与 agent 工具口径分离、未放宽。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./traffic ./server`；隔离库 `./traffic` 与 server 定向（含 `TestTrafficList*`/`TestTrafficOperator*`）全绿；前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.231 — feat(report)：三语确定性 docx 与报告中心下载记录（RC-3）
 
 **现状**：报告中心只能下载 `.md`，`docxBuilder` 文案硬编码简体和 `PAGE` 域，无三语交付记录。

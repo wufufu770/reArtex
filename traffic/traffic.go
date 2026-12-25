@@ -1108,21 +1108,83 @@ func ftsQuote(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
+// TaskScope narrows exchanges to those belonging to one task on the operator
+// traffic page. ExactTaskID > 0 uses exchanges.egress_task_id (exact attribution
+// from the egress gate); otherwise the fallback restricts to Hosts within the
+// [TSMin, TSMax] activity window (Unix seconds, 0 = unbounded). A zero-value
+// scope means "no task filter", leaving queries byte-for-byte as before.
+//
+// This is an operator-side view filter only: agent tool reads still go through
+// ScopeGate and db.TrafficScopeHosts — see server/finding_workflow.go.
+type TaskScope struct {
+	Active      bool // false = no task filter (legacy behavior)
+	ExactTaskID int64
+	Hosts       []string
+	TSMin       int64
+	TSMax       int64
+}
+
+// taskCond builds the shared WHERE fragment for Page and StatusCounts so the
+// status distribution is always aggregated over the exact same task slice as
+// the paged list. When no exact attribution exists, a task with no scope hosts
+// owns no traffic (never widen to every host in the window).
+func taskCond(sc TaskScope) (string, []any) {
+	if !sc.Active {
+		return "", nil
+	}
+	if sc.ExactTaskID > 0 {
+		return "egress_task_id=?", []any{sc.ExactTaskID}
+	}
+	if len(sc.Hosts) == 0 {
+		return "1=0", nil
+	}
+	ph := make([]string, len(sc.Hosts))
+	args := make([]any, 0, len(sc.Hosts)+2)
+	for i, h := range sc.Hosts {
+		ph[i] = "?"
+		args = append(args, strings.ToLower(strings.TrimSpace(h)))
+	}
+	conds := []string{"lower(host) IN (" + strings.Join(ph, ",") + ")"}
+	if sc.TSMin > 0 {
+		conds = append(conds, "ts>=?")
+		args = append(args, sc.TSMin)
+	}
+	if sc.TSMax > 0 {
+		conds = append(conds, "ts<=?")
+		args = append(args, sc.TSMax)
+	}
+	return strings.Join(conds, " AND "), args
+}
+
+// ResolveTaskScope prefers exact egress_task_id attribution (any exchange
+// recorded under taskID) and falls back to the task's asset hosts + activity
+// window when historical traffic has no task id stamped on it.
+func (t *Traffic) ResolveTaskScope(taskID int64, hosts []string, tsMin, tsMax int64) TaskScope {
+	if taskID > 0 {
+		var one int
+		if err := t.db.QueryRow(`SELECT 1 FROM exchanges WHERE egress_task_id=? LIMIT 1`, taskID).Scan(&one); err == nil {
+			return TaskScope{Active: true, ExactTaskID: taskID}
+		}
+	}
+	return TaskScope{Active: true, Hosts: hosts, TSMin: tsMin, TSMax: tsMax}
+}
+
 // PageQuery bundles the optional filters and sort order for Page. Every filter
 // is combined with AND; an empty string skips that filter, and RespMin/RespMax
 // of -1 skip the response-size bounds. An empty Sort/Order defaults to
 // newest-first by timestamp.
 type PageQuery struct {
-	Host    string // host substring
-	Method  string // exact method (case-insensitive)
-	Query   string // broad search box: metadata columns OR captured text
-	Body    string // content box: captured request/response text only (full-text)
-	Path    string // url_template substring — the vulnerability's path
-	Status  string // exact code ("404") or class bucket ("4xx")
-	RespMin int64  // minimum resp_len, or -1 when unset
-	RespMax int64  // maximum resp_len, or -1 when unset
-	Sort    string // ts | status | resp_len (default ts)
-	Order   string // asc | desc (default desc)
+	Host    string    // host substring
+	Method  string    // exact method (case-insensitive)
+	Query   string    // broad search box: metadata columns OR captured text
+	Body    string    // content box: captured request/response text only (full-text)
+	Path    string    // url_template substring — the vulnerability's path
+	Status  string    // exact code ("404") or class bucket ("4xx")
+	RespMin int64     // minimum resp_len, or -1 when unset
+	RespMax int64     // maximum resp_len, or -1 when unset
+	Sort    string    // ts | status | resp_len (default ts)
+	Order   string    // asc | desc (default desc)
+	Task    TaskScope // optional task attribution (exact id or host+window fallback)
 }
 
 // sortColumns whitelists the columns Page may order by, so the caller-supplied
@@ -1171,6 +1233,9 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		}
 		where += cond
 		args = append(args, vs...)
+	}
+	if cond, sargs := taskCond(f.Task); cond != "" {
+		add(cond, sargs...)
 	}
 	if h := strings.TrimSpace(f.Host); h != "" {
 		add("host LIKE ?", "%"+h+"%")
@@ -1239,6 +1304,204 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		rows = append(rows, m)
 	}
 	return rows, total, rs.Err()
+}
+
+// StatusCounts returns exchange counts grouped by status-code class (2/3/4/5 =
+// 2xx/3xx/4xx/5xx) over the WHOLE store — not a single page — optionally scoped
+// to one task via the same TaskScope condition Page uses. An empty scope gives
+// the global distribution; a task scope gives that task's true distribution.
+func (t *Traffic) StatusCounts(sc TaskScope) (map[int]int, error) {
+	cond, args := taskCond(sc)
+	where := ""
+	if cond != "" {
+		where = " WHERE " + cond
+	}
+	rows, err := t.db.Query(`SELECT COALESCE(status,0)/100 AS bucket, COUNT(*) FROM exchanges`+where+` GROUP BY bucket`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int]int{}
+	for rows.Next() {
+		var b, n int
+		if err := rows.Scan(&b, &n); err != nil {
+			return nil, err
+		}
+		out[b] = n
+	}
+	return out, rows.Err()
+}
+
+// MetaByIDs returns lightweight metadata for the requested exchange ids without
+// touching any body column. Used by GET /api/traffic/meta?id= so a deep link can
+// open an exchange that is not on the current traffic page.
+func (t *Traffic) MetaByIDs(ids []string) ([]ExchangeMeta, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExchangeMeta
+	for rows.Next() {
+		var m ExchangeMeta
+		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// Snippet excerpt bounds. A capped window keeps one search-feedback row compact
+// even when a captured body is megabytes long; the \x01/\x02 markers wrap the
+// exact hit so the UI can render <mark> without HTML injection.
+const (
+	snippetContext = 60
+	snippetMaxLen  = 160
+)
+
+// BodyMatchSnippets returns id → highlighted excerpt for exchanges whose
+// captured request/response text contains keyword, showing WHERE the broad or
+// content search hit. Contentless ex_fts is only an index (never a source of
+// text): FTS5 shortlists the candidate ids, and the excerpt is read from
+// exchange_bodies. Empty map when keyword is shorter than the 3-rune trigram
+// minimum, FTS is unavailable, or no body literal match exists.
+func (t *Traffic) BodyMatchSnippets(ids []string, keyword string) map[string]string {
+	out := map[string]string{}
+	kw := strings.TrimSpace(keyword)
+	if len(ids) == 0 || utf8.RuneCountInString(kw) < minTrigram {
+		return out
+	}
+	candidates := ids
+	if t.fts {
+		ph := make([]string, len(ids))
+		args := make([]any, 0, len(ids)+1)
+		args = append(args, ftsQuote(kw))
+		for i, id := range ids {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		rows, err := t.db.Query(`SELECT e.id FROM ex_fts JOIN exchanges e ON e.rowid = ex_fts.rowid
+WHERE ex_fts MATCH ? AND e.id IN (`+strings.Join(ph, ",")+`)`, args...)
+		if err != nil {
+			return out
+		}
+		candidates = nil
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				candidates = append(candidates, id)
+			}
+		}
+		rows.Close()
+		if len(candidates) == 0 {
+			return out
+		}
+	}
+	ph := make([]string, len(candidates))
+	args := make([]any, len(candidates))
+	for i, id := range candidates {
+		ph[i] = "?"
+		args[i] = id
+	}
+	rows, err := t.db.Query(`SELECT b.id,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
+FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, reqHead, respHead string
+		var reqBody, respBody []byte
+		var reqBlob, respBlob sql.NullString
+		var reqLen, respLen int
+		if err := rows.Scan(&id, &reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen); err != nil {
+			continue
+		}
+		snip := snippetWithMark(assembleRaw(reqHead, reqBody, reqBlob, reqLen), kw)
+		if snip == "" {
+			snip = snippetWithMark(assembleRaw(respHead, respBody, respBlob, respLen), kw)
+		}
+		if snip != "" {
+			out[id] = snip
+		}
+	}
+	return out
+}
+
+// snippetWithMark extracts a single-line, length-capped window around the first
+// case-insensitive literal occurrence of kw, bracketing the hit with \x01/\x02.
+// Matching on lowercased runes keeps byte/rune offsets aligned for CJK and
+// Unicode case folding.
+func snippetWithMark(text, kw string) string {
+	lower := []rune(strings.ToLower(text))
+	needle := []rune(strings.ToLower(kw))
+	hit := -1
+	for i := 0; i+len(needle) <= len(lower); i++ {
+		ok := true
+		for j, r := range needle {
+			if lower[i+j] != r {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			hit = i
+			break
+		}
+	}
+	rs := []rune(text)
+	if hit < 0 || hit+len(needle) > len(rs) {
+		return ""
+	}
+	start := hit - snippetContext
+	if start < 0 {
+		start = 0
+	}
+	end := hit + len(needle) + snippetContext
+	if end > len(rs) {
+		end = len(rs)
+	}
+	if end-start > snippetMaxLen {
+		end = start + snippetMaxLen
+		if end > len(rs) {
+			end = len(rs)
+			start = end - snippetMaxLen
+			if start < 0 {
+				start = 0
+			}
+		}
+	}
+	clean := func(rs []rune) string {
+		return strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return ' '
+			}
+			return r
+		}, string(rs))
+	}
+	var b strings.Builder
+	if start > 0 {
+		b.WriteString("…")
+	}
+	b.WriteString(clean(rs[start:hit]))
+	b.WriteString("\x01")
+	b.WriteString(clean(rs[hit : hit+len(needle)]))
+	b.WriteString("\x02")
+	b.WriteString(clean(rs[hit+len(needle) : end]))
+	if end < len(rs) {
+		b.WriteString("…")
+	}
+	return b.String()
 }
 
 // Get returns the full request/response text of one exchange. Bodies come from
