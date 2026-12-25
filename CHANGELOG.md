@@ -1,3 +1,13 @@
+## 0.18.220 — feat(agent)：report_finding 就地落库 reproduction（REPRO-TOOL-1，报告中心+流量专项 P0-2）
+
+**现状**：复现配方无写入口；证据与步骤形状分散在自由文本。
+
+**落地**（业务文件 6 个 + 测试 4 个）：`agent/tools.go` 的 `report_finding` 增可选 `reproduction` 并走 `db.ValidateReproduction`（全部门/查重通过后同事务落库）；`db/finding_traffic.go` / `db/finding_reproduction.go` / `evidence/store.go` 原子写入；`finding_preflight` 增只读 reproduction 检查；`finding_recorder.go` 补就地记录引导。修复 `db/findings.go` 存量行 NULL `reproduction` 扫描错误（改为 `[]byte` 扫描）。reproduction 不参与任何门控、分级或 SoD 判定；未传时输出与旧版逐字节等价。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `db`/`evidence`/`agent` 定向回归全绿，含 `TestEvidenceBindingLifecycle` 与 `TestFindingTrafficAPIAndExport` 无回归。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.219 — feat(db)：结构化复现配方 findings.reproduction 底座（REPRO-SCHEMA-1，报告中心+流量专项 P0-1）
 
 **现状**：复现步骤只存在于 `findings.report` Markdown 自由文本，报告中心与流量页无法按步骤组装/核对。

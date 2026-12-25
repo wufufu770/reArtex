@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -360,6 +361,9 @@ type RecordFindingInput struct {
 	// 空值落库为 na（与既有列默认一致）；非空值必须属于三态之一。随 INSERT 一起
 	// 写入，不再做 INSERT 后的补写 UPDATE（避免崩溃窗口丢列）。
 	EvidenceStatus string
+	// Reproduction 是可选的分步复现配方（REPRO-TOOL-1）。只是证据的形状：
+	// 不参与任何门控/分级/验证队列裁决；校验通过后与 finding 同事务落库。
+	Reproduction json.RawMessage `json:"reproduction,omitempty"`
 }
 
 type RecordedFinding struct {
@@ -372,6 +376,8 @@ type RecordedFinding struct {
 	EvidenceLevelRequested int    `json:"evidence_level_requested"`
 	EvidenceLevelReason    string `json:"evidence_level_reason,omitempty"`
 	EvidenceInsufficient   bool   `json:"evidence_insufficient"`
+	// 规范化后的复现配方；缺省时零值 + omitempty，保持旧版返回逐字节不变。
+	Reproduction json.RawMessage `json:"reproduction,omitempty"`
 }
 
 // replayEvidenceID 解析这条 finding 的「可重放证据」标识。
@@ -407,6 +413,13 @@ func replayEvidenceID(in RecordFindingInput, prepared []PreparedTrafficEvidence)
 // d 是平台句柄：锚点写入前的范围判定要走 AssetStore.ScopedAssetIDs（全平台
 // 唯一的范围判定入口），而判定需要资产库句柄 —— 所以这条路径挂在 *DB 上。
 func (d *DB) RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
+	// 复现配方列在老库上可能缺失；须在事务触碰 findings 之前幂等补列，
+	// 避免事务内持锁时由别的连接跑 DDL 互相等待。
+	if len(bytes.TrimSpace(in.Reproduction)) > 0 {
+		if err := d.EnsureFindingReproductionSchema(); err != nil {
+			return nil, err
+		}
+	}
 	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 		return nil, err
 	}
@@ -444,6 +457,12 @@ func (d *DB) RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingIn
 				return nil, fmt.Errorf("去重闸旁路审计落链失败，拒绝放行（需人工核查）: %w", aerr)
 			}
 		}
+	}
+	// REPRO-TOOL-1：reproduction 在全部既有门（含 DEDUP-1）之后才校验；
+	// 结构不合规仅整单失败回滚，绝不落库，也不影响任何门/分级裁决。
+	normReproduction, err := ValidateReproduction(in.Reproduction)
+	if err != nil {
+		return nil, err
 	}
 	evidenceStatus := strings.TrimSpace(in.EvidenceStatus)
 	if evidenceStatus == "" {
@@ -558,6 +577,13 @@ VALUES($1,'finding',$2,9,'pending',$3) RETURNING id`, in.ExplorationID, string(p
 	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,replay_evidence_id,impact_level,evidence_level,evidence_level_requested,evidence_level_reason,root_cause_key,evidence_status)
 VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), replayID, impact, applied, requested, reason, rootCauseKey, evidenceStatus).Scan(&out.FindingID); err != nil {
 		return nil, err
+	}
+	if normReproduction != nil {
+		saved, err := SetFindingReproductionTx(tx, out.FindingID, normReproduction)
+		if err != nil {
+			return nil, err
+		}
+		out.Reproduction = saved
 	}
 	out.ImpactLevel = impact
 	out.EvidenceLevel = applied

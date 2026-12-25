@@ -2,6 +2,7 @@
 package evidence
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -181,6 +182,14 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 }
 
 func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {
+	// REPRO-TOOL-1：reproduction 与 findings 行由 RecordFindingTx 在同一
+	// WithEvidenceTx 事务内原子落库；任一门/去重拒绝即整体回滚，不留半截。
+	// 列在老库可能缺失，事务开始前幂等补列（避免持锁期间跨连接 DDL 等待）。
+	if len(bytes.TrimSpace(in.Reproduction)) > 0 {
+		if err := s.DB.EnsureFindingReproductionSchema(); err != nil {
+			return nil, err
+		}
+	}
 	var verifyErr error
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {

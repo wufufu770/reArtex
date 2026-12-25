@@ -5,6 +5,7 @@ package agent
 // 「整段证据写完 → 被拒 → 改道 record_fact」造成的返工与 token 浪费。
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 
@@ -40,16 +41,30 @@ func (t *ToolSet) findingPreflight() tool.CoreTool {
 				"summary":   map[string]any{"type": "string", "description": "危害结论陈述"},
 				"vulnclass": map[string]any{"type": "string", "description": "漏洞类别"},
 				"severity":  map[string]any{"type": "string", "description": "critical|high|medium|low|info"},
+				"reproduction": map[string]any{"type": "object", "description": "可选：分步复现配方（与 report_finding 同源校验，只读不落库）",
+					"properties": map[string]any{
+						"entry_point":   map[string]any{"type": "string"},
+						"prerequisites": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"steps": map[string]any{"type": "array", "items": map[string]any{"type": "object",
+							"properties": map[string]any{
+								"request":  map[string]any{"type": "string"},
+								"response": map[string]any{"type": "string"},
+								"expected": map[string]any{"type": "string"},
+								"proves":   map[string]any{"type": "string"},
+							}, "required": []string{"request"}}},
+						"provenance": map[string]any{"type": "string"},
+					}},
 			},
 			"required": []string{"evidence", "name", "summary", "vulnclass", "severity"},
 		},
 		func(_ context.Context, in json.RawMessage) (tool.Result, error) {
 			var a struct {
-				Evidence  string `json:"evidence"`
-				Name      string `json:"name"`
-				Summary   string `json:"summary"`
-				VulnClass string `json:"vulnclass"`
-				Severity  string `json:"severity"`
+				Evidence     string          `json:"evidence"`
+				Name         string          `json:"name"`
+				Summary      string          `json:"summary"`
+				VulnClass    string          `json:"vulnclass"`
+				Severity     string          `json:"severity"`
+				Reproduction json.RawMessage `json:"reproduction"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return tool.Errorf(err.Error()), nil
@@ -76,6 +91,20 @@ func (t *ToolSet) findingPreflight() tool.CoreTool {
 			asCheck("exploit_proof", evaluateExploitProof(a.Evidence, a.Name, a.VulnClass), false)
 			asCheck("authority_identity", evaluateFindingAuthority(a.VulnClass, a.Name, a.Evidence), false)
 			asCheck("naming", evaluateFindingName(a.Name), true)
+			// reproduction 只做只读结构自检，复用 db.ValidateReproduction；
+			// 不计数、不落库、不影响任何闸门指标或等级裁决。
+			if r := bytes.TrimSpace(a.Reproduction); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
+				if _, err := db.ValidateReproduction(a.Reproduction); err != nil {
+					asCheck("reproduction", FindingGateResult{
+						Pass:    false,
+						Code:    "reproduction_invalid",
+						Reason:  err.Error(),
+						Suggest: "按 schema 填写 entry_point/prerequisites/steps/provenance，逐字取自真实执行，request 写标准 HTTP 报文而非 curl",
+					}, false)
+				} else {
+					out.Checks = append(out.Checks, findingPreflightCheck{Name: "reproduction", Pass: true})
+				}
+			}
 			raw, _ := json.Marshal(out)
 			return tool.Text(string(raw)), nil
 		},

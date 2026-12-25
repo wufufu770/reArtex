@@ -2215,6 +2215,18 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
+		"reproduction": obj(map[string]any{
+			"entry_point":   str("可选：复现入口（URL 或命令）"),
+			"prerequisites": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：执行前置条件（账号、配置、环境）"},
+			"steps": map[string]any{"type": "array", "description": "按真实复现顺序逐条填写；每步必须逐字取自真实执行，request 写标准 HTTP 报文（请求行+头+空行+正文）而非 curl 命令；不得补造或猜测未执行过的步骤",
+				"items": obj(map[string]any{
+					"request":  str("该步真实请求的标准 HTTP 报文（非 curl）"),
+					"response": str("可选：该步真实响应报文或真实命令输出"),
+					"expected": str("可选：预期结果"),
+					"proves":   str("可选：该步证明的结论"),
+				}, "request")},
+			"provenance": str("可选：复现来源说明（如执行过的工具/时间/环境）"),
+		}, "steps"),
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
@@ -2224,6 +2236,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
 			ImpactLevel                                  json.RawMessage   `json:"impact_level"`
 			EvidenceLevel                                json.RawMessage   `json:"evidence_level"`
+			Reproduction                                 json.RawMessage   `json:"reproduction"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -2271,7 +2284,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), ImpactLevel: impact, EvidenceLevel: evidenceLevel}
+		// reproduction 只是证据形状：先经上面的门（severity/finding_gate/authority），
+		// 再校验结构；不合规只返回工具错误，绝不进入落库路径。
+		// db.RecordFindingTx 在 DEDUP-1 之后仍会独立校验，任何绕过本入口的调用同样被拒。
+		normReproduction, reproErr := db.ValidateReproduction(a.Reproduction)
+		if reproErr != nil {
+			return actool.Errorf("report_finding 拒绝[reproduction_invalid]：" + reproErr.Error()), nil
+		}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), ImpactLevel: impact, EvidenceLevel: evidenceLevel, Reproduction: normReproduction}
 		// DEDUP-1：key 由调用方前置算好传入 db 层（db 不依赖 evidence）；无 recorder
 		// 的委派回退路径同样带上 key，才能被同一道查重闸覆盖并把 key 写进 INSERT。
 		input.RootCauseKey = evidence.RootCauseKeyFromEvidence(a.VulnClass, a.Evidence)
@@ -2284,6 +2304,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			recorded, err = t.ts.RecordFinding(ctx, input)
 		}
 		if err != nil {
+			if errors.Is(err, db.ErrReproductionInvalid) {
+				return actool.Errorf("report_finding 拒绝[reproduction_invalid]：" + err.Error()), nil
+			}
 			var dup *db.FindingDedupConflictError
 			if errors.As(err, &dup) {
 				return actool.Errorf(findingDuplicateRejectionMessage(dup.ExistingFindingID, dup.ExistingStatus, dup.ExistingNodeState)), nil

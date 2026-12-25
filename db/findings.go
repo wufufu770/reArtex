@@ -439,12 +439,14 @@ func scanFindingRow(scanner interface{ Scan(...any) error }, withReport, withRep
 	if withReport {
 		dest = append(dest, &f.Report)
 	}
+	var repro []byte
 	if withReproduction {
-		dest = append(dest, &f.Reproduction)
+		dest = append(dest, &repro)
 	}
 	if err := scanner.Scan(dest...); err != nil {
 		return nil, err
 	}
+	f.Reproduction = repro // NULL 扫描为 nil，不触发 *json.RawMessage 不支持 NULL 的错误
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 	return f, nil
 }
