@@ -273,6 +273,7 @@ export default function MonitorPage() {
     enabled: true,
   });
   const [repoLoading, setRepoLoading] = React.useState(false);
+  const [repoDetailError, setRepoDetailError] = React.useState("");
   const [repoBusy, setRepoBusy] = React.useState(false);
 
   const load = React.useCallback(async () => {
@@ -403,6 +404,7 @@ export default function MonitorPage() {
     });
     const seq = ++repoEditSeqRef.current;
     setRepoLoading(true);
+    setRepoDetailError("");
     try {
       const detail = await api.monitorRepo(r.id);
       if (seq !== repoEditSeqRef.current) return;
@@ -416,7 +418,11 @@ export default function MonitorPage() {
         enabled: detail.enabled === true,
       }));
     } catch (e) {
-      if (seq === repoEditSeqRef.current) toast.error(`读取仓库配置失败：${(e as Error).message}`);
+      if (seq === repoEditSeqRef.current) {
+        const msg = `读取仓库配置失败：${(e as Error).message}（为避免清空既有凭据引用，已禁用保存）`;
+        setRepoDetailError(msg);
+        toast.error(msg);
+      }
     } finally {
       if (seq === repoEditSeqRef.current) setRepoLoading(false);
     }
@@ -831,7 +837,7 @@ export default function MonitorPage() {
               </DialogClose>
               <Button
                 onClick={() => void saveRepoEdit()}
-                disabled={repoBusy || repoLoading || !repoForm.repo_url.trim() || !repoForm.branch.trim()}
+                disabled={repoBusy || repoLoading || Boolean(repoDetailError) || !repoForm.repo_url.trim() || !repoForm.branch.trim()}
               >
                 {repoBusy && <Loader2Icon className="animate-spin" />}
                 保存

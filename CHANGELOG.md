@@ -1,3 +1,11 @@
+## 0.18.251 — fix(monitor)：仓库编辑详情失败时禁保存防清空 auth_ref（MONITOR-AUTHREF-SAFE-1）
+
+**现状**：监测仓库编辑弹窗 GET 详情失败时 `auth_ref` 表单留空，后端 upsert 无条件覆盖，保存会误清既有凭据引用。
+
+**落地**：`web/src/app/(main)/function/monitor/page.tsx` 增 `repoDetailError`，详情读取失败显示明确提示并禁用「保存」按钮；13 项前端护栏与 `tsc --noEmit` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.250 — fix(audit)：六轮收敛审计 5 处 P1 闭环（AUDIT-LOOP-WAVE-6）
 
 **背景**：步骤 3 第六轮审计确认 P0 为 0、P1 共 5 项（含前后端对齐门假通过与 0.18.249 新增 UI 的两处交互缺陷）。
