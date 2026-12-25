@@ -35,20 +35,23 @@ fi
 echo "   health OK: $(cat "$TMP/health.json")"
 
 echo "── 全部页面 HTTP 冒烟"
+# 与 web/src/app/**/page.tsx 及 (auth)/login|setup 实时对齐（已删的 /task-hall* 移除，
+# 补齐 PA/委派/MITM/CVE/监控等现有页面；别名链在下方单独断言）。
 ROUTES=(
-  / /login /setup /dashboard /chat /function/tasks /function/tasks/detail
-  /task-hall /task-hall/detail /legacy /strategies /strategies/assembled
-  /strategies/detail /strategies/pin-queue /strategies/proposals
+  / /login /setup /dashboard /chat /control-center /legacy /idscan /llm/new
+  /mcp /mitm /mitm/webfuzz /nuclei /worklink
+  /function/tasks /function/tasks/detail /function/findings /function/findings/detail
+  /function/traffic /function/commands /function/llm-records /function/assets
+  /function/business-graph /function/business-graph/diffs /function/miniprogram
+  /function/sync /function/workspace /function/peak-search /function/pianfeng
+  /function/cve-feed /function/delegations /function/monitor /function/objectives
+  /function/personal /function/projects
+  /strategies /strategies/assembled /strategies/detail /strategies/pin-queue /strategies/proposals
   /sod /sod/chain /sod/circuit /sod/review-queue /sod/screen
-  /function/findings /function/findings/detail /function/traffic
-  /function/commands /function/llm-records /function/assets
-  /function/business-graph /function/business-graph/diffs
-  /function/miniprogram /function/sync /function/workspace
-  /function/peak-search
   /system/llm /system/agents /system/agents/detail /system/mcp /system/skills
   /system/tools /system/notify /system/intercept /system/intercept/assets
   /system/intercept/approvals /system/logs /system/reports /system/settings
-  /system/memory /system/self-evolve
+  /system/memory /system/self-evolve /system/devices /system/recon
 )
 FAIL=0
 for p in "${ROUTES[@]}"; do

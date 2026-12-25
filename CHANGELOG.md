@@ -1,3 +1,13 @@
+## 0.18.234 — feat(personal)：确定性每日 Brief 与优先级排序（PA-DUET-2）
+
+**现状**：Duet 晨报/预读/「只报要紧」在 PA 面缺位，今日视图只有静态提醒。
+
+**落地**（业务 1 个新文件 + 前端 1 个 + 测试 1 个 + e2e 对齐）：`BuildDailyBrief(pg)` 按 `priority_policy` 枚举对六桶确定性事实排序（逾期/临近 deadline → blocked 委派 → 超 SLA pending finding → 待确认决策 → 闲置项目 → 草稿待审），每条附证据 ID 与深链、三段分组；SQL 失败上抛 500，零 LLM、不扩 `notify.EventKinds`；挂既有 `Scheduler.step()` 1 天水位 + 24h 去重，受 PA-DUET-6 暂停与预算联动门控。今日视图增三段 Brief 卡（复用四页签，无新侧边栏）。同步修正 `scripts/e2e_smoke.sh`：移除已删 `/task-hall*`，补齐 17 个现有页面，与 `web/src/app/**/page.tsx` 精确对齐（62/62）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`；隔离库 `TestDailyBrief*|TestPersonal*` 全绿；前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿；`bash -n scripts/e2e_smoke.sh` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.233 — feat(personal)：主动工作暂停开关与预算联动（PA-DUET-6）
 
 **现状**：Duet 对标中「暂停所有计划任务」与主动工作计入额度后暂停均缺失。
