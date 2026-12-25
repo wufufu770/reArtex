@@ -1,3 +1,13 @@
+## 0.18.236 — feat(report)：ZIP 步骤号与纯文本重放模板（TF-6 / REPRO-EXPORT-REPLAY-1）
+
+**现状**：证据 ZIP 带 `.http` 原文但无步骤号与可直接人工重放的起点模板。
+
+**落地**：`server/finding_traffic_export.go` 的 ZIP 内 `.md` 携带步骤号与 `.http` 相对路径；对每个绑定确定性脱敏生成 `evidence/<id>/<binding>/replay.http`（Host/Cookie/Authorization/X-CSRF-Token → `{VAR}` 占位 + 「仅授权环境人工重放」声明，请求体逐字保留），纳入 `manifest.json` SHA-256 与 CRC 全量重读。文件内零 `os/exec`、零 HTTP client，与 WebFuzz 重放工作台解耦、不新增出网路径。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./report ./server`；`TestEvidenceReplay|TestFindingsEvidenceZip|TestFindingTrafficExport` 全绿（含零子进程/零 HTTP client 静态断言）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.235 — feat(report)：报告 reproduction 确定性直通（REPRO-REPORT-1 / RC-4）
 
 **现状**：漏洞报告正文仍是自由 Markdown，结构化 `reproduction` 无法直通 Markdown/DOCX/ZIP 交付物。
