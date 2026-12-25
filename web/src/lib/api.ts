@@ -914,6 +914,11 @@ export const api = {
   edgeMethodologyPut: (id: string, body: Partial<EdgeMethodology> & { enabled: boolean; priority: number }) =>
     put<{ ok: boolean; source: string }>(`/edge/methodologies/${id}`, { id, ...body }),
   edgeMethodologyDelete: (id: string) => del<{ ok: boolean; restored_default?: boolean }>(`/edge/methodologies/${id}`),
+  // 方法论配置导出/导入（偏锋方法论页）：导出内置全量+自定义 JSON，导入逐条过注册期校验。
+  edgeMethodologiesExport: () =>
+    get<{ methodologies: EdgeMethodology[]; version: number }>("/edge/methodologies/export"),
+  edgeMethodologiesImport: (methodologies: EdgeMethodology[]) =>
+    post<{ ok: boolean; applied: string[]; rejected: string[] }>("/edge/methodologies/import", { methodologies }),
   // 全局 llm_usage 聚合（仪表盘新版 token 视图）：按 profile 总量 + 按天分桶。
   usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
   // ---- 目标管理（总览）----
@@ -1200,6 +1205,12 @@ export const api = {
       method: "DELETE",
       body: JSON.stringify({ delete_assets: deleteAssets }),
     }),
+  // 按企业资产范围重新计算资产归属（企业管理页「重新归属资产」）。
+  reattributeCompanies: () => post<{ ok: boolean }>("/companies/reattribute", {}),
+
+  // ---- 委派扩范围审批（写入审计链，POST delegations 的审批门读这条记录）----
+  approveDelegationScope: (input: { project_id: number; task_id: number; reason: string }) =>
+    post<{ ok: boolean }>("/personal/delegations/approve-scope", input),
 
   // ---- exploration (per task) ----
   findings: (task?: string) => get<Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
@@ -2246,6 +2257,8 @@ export const api = {
 
   // ---- mcp ----
   mcpServers: () => get<{ servers: MCPServer[] }>("/mcp").then((r) => arr(r.servers)),
+  // 卡面/列表脱敏读面（不回显 env 明文，语义同 ListMCP）。
+  mcpCenterServers: () => get<{ servers: MCPServer[] }>("/mcp/servers").then((r) => arr(r.servers)),
   saveMcpServer: (m: Partial<MCPServer>) => post<{ id: number }>("/mcp", m),
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
   mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),

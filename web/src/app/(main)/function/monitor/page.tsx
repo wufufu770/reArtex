@@ -264,6 +264,7 @@ export default function MonitorPage() {
   const seqRef = React.useRef(0);
   // 仓库配置编辑/启停（B-09C）：只展示 auth_ref 是否已配置，绝不回显引用值。
   const [repoEditTarget, setRepoEditTarget] = React.useState<MonitorRepoView | null>(null);
+  const repoEditSeqRef = React.useRef(0);
   const [repoForm, setRepoForm] = React.useState({
     repo_url: "",
     branch: "",
@@ -400,20 +401,24 @@ export default function MonitorPage() {
       auth_ref: "",
       enabled: r.enabled,
     });
+    const seq = ++repoEditSeqRef.current;
     setRepoLoading(true);
     try {
       const detail = await api.monitorRepo(r.id);
+      if (seq !== repoEditSeqRef.current) return;
       setRepoForm((cur) => ({
         ...cur,
         repo_url: detail.repo_url || cur.repo_url,
         branch: detail.branch || cur.branch,
         github_base_url: detail.github_base_url || "",
+        // GET 回显 auth_ref：编辑其它字段时不得清空已有凭据引用。
+        auth_ref: detail.auth_ref || "",
         enabled: detail.enabled === true,
       }));
     } catch (e) {
-      toast.error(`读取仓库配置失败：${(e as Error).message}`);
+      if (seq === repoEditSeqRef.current) toast.error(`读取仓库配置失败：${(e as Error).message}`);
     } finally {
-      setRepoLoading(false);
+      if (seq === repoEditSeqRef.current) setRepoLoading(false);
     }
   };
 
@@ -571,7 +576,7 @@ export default function MonitorPage() {
                               <Button
                                 size="sm"
                                 variant="outline"
-                                disabled={repoBusy || submitting}
+                                disabled={repoBusy || submitting || repoLoading}
                                 onClick={() => void openRepoEdit(r)}
                               >
                                 编辑

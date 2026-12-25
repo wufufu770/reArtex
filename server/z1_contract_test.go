@@ -471,8 +471,15 @@ func TestZ1FixReportsImportHTML(t *testing.T) {
 func TestZ1FixBriefToggleAndBlockedDeepLink(t *testing.T) {
 	s, pg, _ := personalBriefTestDB(t)
 	personalBriefSaveState(t, pg)
+	// 用真实 task_id 建阻塞委派（personalCreateDelegation 强制 TaskID>0），
+	// 防止用 task_id=NULL 的假数据绕开生产深链路径。
+	task, err := pg.CreateTask("brief-deeplink-fixture", "验证阻塞委派深链", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
 	var delegID int64
-	if err := pg.QueryRow(`INSERT INTO delegations (state) VALUES ('blocked') RETURNING id`).Scan(&delegID); err != nil {
+	if err := pg.QueryRow(`INSERT INTO delegations (task_id, state) VALUES ($1,'blocked') RETURNING id`, task.ID).Scan(&delegID); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM delegations WHERE id=$1`, delegID) })

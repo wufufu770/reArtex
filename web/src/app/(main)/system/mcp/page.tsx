@@ -44,6 +44,8 @@ const emptyForm: FormState = {
 
 export default function MCPPage() {
   const [servers, setServers] = React.useState<MCPServer[]>([]);
+  const [centerServers, setCenterServers] = React.useState<MCPServer[]>([]);
+  const [listLoading, setListLoading] = React.useState(false);
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
 
@@ -56,7 +58,19 @@ export default function MCPPage() {
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
 
+  const loadServerList = React.useCallback(() => {
+    setListLoading(true);
+    api
+      .mcpCenterServers()
+      .then(setCenterServers)
+      .catch(() => {
+        /* 失败忽略：保留现值 */
+      })
+      .finally(() => setListLoading(false));
+  }, []);
+
   const load = React.useCallback(() => {
+    loadServerList();
     api
       .agents()
       .then(setAgents)
@@ -79,7 +93,7 @@ export default function MCPPage() {
       .catch(() => {
         /* 失败忽略：保留现值 */
       });
-  }, []);
+  }, [loadServerList]);
   React.useEffect(() => {
     load();
   }, [load]);
@@ -218,6 +232,15 @@ export default function MCPPage() {
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
     }
+  }
+
+  function editFromList(s: MCPServer) {
+    const full = servers.find((x) => x.id === s.id);
+    if (!full) {
+      toast.error("服务器配置详情未就绪，请稍后重试");
+      return;
+    }
+    openEdit(full);
   }
 
   async function toggleEnabled(s: MCPServer) {
@@ -462,6 +485,51 @@ export default function MCPPage() {
           </Card>
         ))}
       </div>
+
+      {/* 服务器列表：中心脱敏读面（GET /api/mcp/servers，不回显 env 明文） */}
+      <Card>
+        <CardHeader className="flex-row items-center justify-between gap-2 py-3">
+          <div>
+            <CardTitle className="text-sm">服务器列表</CardTitle>
+            <p className="text-muted-foreground text-xs">不回显 env 明文；编辑配置仍走含凭据的完整配置面</p>
+          </div>
+          <Button variant="outline" size="sm" disabled={listLoading} onClick={() => void loadServerList()}>
+            <RefreshCwIcon className={listLoading ? "size-4 animate-spin" : "size-4"} /> 刷新列表
+          </Button>
+        </CardHeader>
+        <CardContent className="flex flex-col divide-y">
+          <div className="flex items-center gap-3 pb-2 text-muted-foreground text-xs">
+            <span className="min-w-32 flex-1">名称</span>
+            <span className="w-16">传输</span>
+            <span className="w-56 truncate">URL</span>
+            <span className="w-16">状态</span>
+            <span className="w-16 text-right">工具</span>
+            <span className="w-16 text-right">操作</span>
+          </div>
+          {centerServers.length === 0 ? (
+            <div className="py-6 text-center text-muted-foreground text-sm">暂无 MCP 服务器</div>
+          ) : (
+            centerServers.map((s) => (
+              <div key={s.id} className="flex items-center gap-3 py-2 text-sm">
+                <span className="min-w-32 flex-1 truncate font-medium">{s.name}</span>
+                <Badge variant="outline" className="w-fit uppercase">
+                  {s.transport}
+                </Badge>
+                <span className="w-56 truncate font-mono text-muted-foreground text-xs" title={s.url || ""}>
+                  {s.url || "—"}
+                </span>
+                <span className="w-16 text-xs">{s.enabled ? "启用" : "停用"}</span>
+                <span className="w-16 text-right text-xs tabular-nums">{s.tools?.length ?? 0}</span>
+                <span className="w-16 text-right">
+                  <Button variant="ghost" size="sm" className="h-6 text-xs" onClick={() => editFromList(s)}>
+                    编辑
+                  </Button>
+                </span>
+              </div>
+            ))
+          )}
+        </CardContent>
+      </Card>
 
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent side="right" className="w-full data-[side=right]:sm:max-w-lg">

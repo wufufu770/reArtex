@@ -238,8 +238,9 @@ export function HttpCodeBlock({
   onDownload?: () => void;
   // 超限正文的 blob 句柄：仅内联 8 KiB 预览时据此取回完整正文。
   blobSource?: { id: string; side: "request" | "response" };
-  // 非流量页（如 MITM 项目详情）改由调用方提供按 side 取全文的实现。
-  onFetchBlob?: (side: "request" | "response", hash: string) => Promise<Blob>;
+  // 非流量页（如 MITM 项目详情）按截断标记中的 hash 直接取全文，
+  // 不传 side，避免响应侧被请求侧 hash 劫持。
+  onFetchBlob?: (hash: string) => Promise<Blob>;
   onFullBody?: (side: "request" | "response", fullRaw: string) => void;
   className?: string;
 }) {
@@ -293,8 +294,8 @@ export function HttpCodeBlock({
 
   // 有 @blob 指针时从 blob 端点取回完整正文；取回失败/超限明确报错，不落截断预览。
   const loadFullBody = React.useCallback(async (): Promise<string | null> => {
-    const side = blobSource?.side ?? (onFetchBlob ? ("request" as const) : null);
-    if ((!blobSource && !onFetchBlob) || !truncatedHash || !side) {
+    const side = blobSource?.side ?? null;
+    if ((!blobSource && !onFetchBlob) || !truncatedHash) {
       const msg = "正文含 @blob 截断标记但缺少流量来源，无法取回完整正文";
       setBlobErrorFor({ raw, message: msg });
       toast.error(msg);
@@ -304,12 +305,12 @@ export function HttpCodeBlock({
     setBlobErrorFor(null);
     try {
       const blob = onFetchBlob
-        ? await onFetchBlob(side, truncatedHash)
-        : (await api.trafficBlob(blobSource!.id, side)).blob;
+        ? await onFetchBlob(truncatedHash)
+        : (await api.trafficBlob(blobSource!.id, side!)).blob;
       const full = replaceTruncatedBody(raw, await blob.text());
       if (extractBlobHash(full)) throw new Error("取回的正文仍含截断标记");
       setFullRawFor({ raw, full });
-      onFullBody?.(side, full);
+      if (side) onFullBody?.(side, full);
       toast.success(`已取回完整正文（${(blob.size / 1024).toFixed(1)} KiB）`);
       return full;
     } catch (e) {

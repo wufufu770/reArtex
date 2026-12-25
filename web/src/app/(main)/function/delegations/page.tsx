@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { ApiError, http } from "@/lib/api";
+import { ApiError, api, http } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 import { PersonalNav } from "../personal/_components/personal-nav";
@@ -113,6 +113,12 @@ export default function DelegationsPage() {
   const [flagReason, setFlagReason] = React.useState("");
   // J-05（0.15.223）：任务总结 headline（与任务详情页同源 /tasks/{id}/summary）。
   const [taskHeadline, setTaskHeadline] = React.useState<{ text: string; edited: boolean } | null>(null);
+  // 扩范围审批记录面（POST /personal/delegations/approve-scope）：审批后落审计链，
+  // 才允许创建公司范围超出项目锚的委派。
+  const [scopeProjectId, setScopeProjectId] = React.useState("");
+  const [scopeTaskId, setScopeTaskId] = React.useState("");
+  const [scopeReason, setScopeReason] = React.useState("");
+  const [approvingScope, setApprovingScope] = React.useState(false);
 
   const load = React.useCallback(async () => {
     setLoading(true);
@@ -160,6 +166,10 @@ export default function DelegationsPage() {
       setTimeline(Array.isArray(tl.timeline) ? tl.timeline : []);
       setFlagReason("");
       setTaskHeadline(null);
+      if (typeof d.delegation.project_id === "number" && d.delegation.project_id > 0)
+        setScopeProjectId(String(d.delegation.project_id));
+      if (typeof d.delegation.task_id === "number" && d.delegation.task_id > 0)
+        setScopeTaskId(String(d.delegation.task_id));
       // 同一份总结（J-05）：任务详情页顶部卡片与这里读同一端点；读失败不拦抽屉。
       const tid = d.delegation.task_id;
       if (typeof tid === "number" && tid > 0) {
@@ -227,6 +237,31 @@ export default function DelegationsPage() {
     }
   };
 
+  const approveScope = async () => {
+    const projectId = Number(scopeProjectId);
+    const taskId = Number(scopeTaskId);
+    if (!Number.isInteger(projectId) || projectId <= 0 || !Number.isInteger(taskId) || taskId <= 0) {
+      toast.error("项目 ID 与任务 ID 必填");
+      return;
+    }
+    if (!scopeReason.trim()) {
+      toast.error("审批理由必填（写入审计链）");
+      return;
+    }
+    setApprovingScope(true);
+    try {
+      await api.approveDelegationScope({ project_id: projectId, task_id: taskId, reason: scopeReason.trim() });
+      toast.success("扩范围审批已记录审计链，可重新创建委派");
+      setScopeReason("");
+    } catch (e) {
+      const msg =
+        e instanceof ApiError ? `审批失败（HTTP ${e.status}）：${e.message}` : `审批失败：${(e as Error).message}`;
+      toast.error(msg);
+    } finally {
+      setApprovingScope(false);
+    }
+  };
+
   const filtered = rows.filter((g) => !stateFilter || g.state === stateFilter);
   const firstLoad = loading && !error && rows.length === 0;
   const state = detail?.delegation.state ?? "";
@@ -262,6 +297,41 @@ export default function DelegationsPage() {
           </Button>
         ))}
       </div>
+
+      <Card>
+        <CardContent className="flex flex-wrap items-center gap-2 py-3">
+          <div className="mr-1">
+            <div className="font-medium text-sm">扩范围审批</div>
+            <div className="text-muted-foreground text-xs">任务公司范围超出项目锚时，先审批落审计链再建委派</div>
+          </div>
+          <Input
+            className="h-8 w-28 text-sm"
+            type="number"
+            min={1}
+            placeholder="项目 ID"
+            value={scopeProjectId}
+            onChange={(e) => setScopeProjectId(e.target.value)}
+          />
+          <Input
+            className="h-8 w-28 text-sm"
+            type="number"
+            min={1}
+            placeholder="任务 ID"
+            value={scopeTaskId}
+            onChange={(e) => setScopeTaskId(e.target.value)}
+          />
+          <Input
+            className="h-8 min-w-48 flex-1 text-sm"
+            placeholder="审批理由（必填，落审计）"
+            value={scopeReason}
+            onChange={(e) => setScopeReason(e.target.value)}
+          />
+          <Button size="sm" disabled={approvingScope} onClick={() => void approveScope()}>
+            {approvingScope && <Loader2Icon className="animate-spin" />}
+            批准扩范围
+          </Button>
+        </CardContent>
+      </Card>
 
       {firstLoad && (
         <Card>

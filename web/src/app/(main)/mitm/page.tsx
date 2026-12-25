@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { ApiError, api, extractBlobHash, sseUrl } from "@/lib/api";
+import { ApiError, api, sseUrl } from "@/lib/api";
 import type { MitmFlow, MitmStatus } from "@/lib/types";
 import { copyText } from "@/lib/utils";
 
@@ -417,10 +417,7 @@ export default function MitmPage() {
               <HttpCodeBlock
                 raw={detail?.req ?? ""}
                 className="mx-0 my-1"
-                onFetchBlob={async (side, hash) => {
-                  const h = extractBlobHash(side === "request" ? detail?.req : detail?.resp) ?? hash;
-                  return api.mitmFlowBlob(projectID, h);
-                }}
+                onFetchBlob={(hash) => api.mitmFlowBlob(projectID, hash)}
               />
             </div>
             <div className="grid gap-1">
@@ -428,10 +425,7 @@ export default function MitmPage() {
               <HttpCodeBlock
                 raw={detail?.resp ?? ""}
                 className="mx-0 my-1"
-                onFetchBlob={async (side, hash) => {
-                  const h = extractBlobHash(side === "request" ? detail?.req : detail?.resp) ?? hash;
-                  return api.mitmFlowBlob(projectID, h);
-                }}
+                onFetchBlob={(hash) => api.mitmFlowBlob(projectID, hash)}
               />
               <p className="text-muted-foreground text-xs">
                 超长正文以「…[truncated] @blob」预览，可点「取回完整正文」走本项目 blob 端点读取。

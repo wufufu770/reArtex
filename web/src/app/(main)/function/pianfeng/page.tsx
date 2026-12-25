@@ -16,7 +16,7 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { ChevronDownIcon, PlusIcon } from "lucide-react";
+import { ChevronDownIcon, DownloadIcon, FileUpIcon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -134,6 +134,11 @@ export default function PianfengPage() {
   // 新增自定义表单。
   const [adding, setAdding] = React.useState(false);
   const [nf, setNf] = React.useState<MethDraft>(EMPTY_DRAFT);
+
+  // 方法论配置导出/导入。
+  const [exporting, setExporting] = React.useState(false);
+  const [importing, setImporting] = React.useState(false);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   const load = React.useCallback(() => {
     void Promise.all([api.edgeMethodologies().catch(() => null), api.edgeTasks().catch(() => null)]).then(
@@ -288,6 +293,47 @@ export default function PianfengPage() {
     }
   };
 
+  const exportMeths = async () => {
+    setExporting(true);
+    try {
+      const r = await api.edgeMethodologiesExport();
+      const blob = new Blob([JSON.stringify(r, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `reartex-edge-methodologies-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success(`已导出 ${r.methodologies?.length ?? 0} 条方法论`);
+    } catch (e) {
+      toast.error(`导出失败：${(e as Error).message}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const importMeths = async (file: File) => {
+    setImporting(true);
+    try {
+      const raw = JSON.parse(await file.text()) as unknown;
+      const list = Array.isArray(raw) ? raw : (raw as { methodologies?: unknown })?.methodologies;
+      if (!Array.isArray(list)) throw new Error("JSON 需为数组或含 methodologies 数组");
+      const r = await api.edgeMethodologiesImport(list as MethRow[]);
+      toast.success(
+        `导入完成：应用 ${r.applied?.length ?? 0} 条` +
+          (r.rejected?.length ? `，拒绝 ${r.rejected.length} 条（${r.rejected.join("、")}）` : ""),
+      );
+      load();
+    } catch (e) {
+      toast.error(`导入失败：${(e as Error).message}`);
+    } finally {
+      setImporting(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
   const stop = async (t: EdgeTaskOverview) => {
     try {
       await api.edgeStop(t.task_id);
@@ -426,7 +472,37 @@ export default function PianfengPage() {
           <Badge variant="outline" className="text-[10px]">
             {meths.length}
           </Badge>
-          <Button variant="outline" size="sm" className="ml-auto h-7 text-xs" onClick={() => setAdding((v) => !v)}>
+          <Button
+            variant="outline"
+            size="sm"
+            className="ml-auto h-7 text-xs"
+            disabled={exporting}
+            onClick={() => void exportMeths()}
+          >
+            <DownloadIcon className="size-3.5" />
+            导出
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs"
+            disabled={importing}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <FileUpIcon className="size-3.5" />
+            导入
+          </Button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void importMeths(file);
+            }}
+          />
+          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setAdding((v) => !v)}>
             <PlusIcon className="size-3.5" />
             新增
           </Button>

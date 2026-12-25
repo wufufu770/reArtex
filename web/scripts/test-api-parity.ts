@@ -97,6 +97,12 @@ function collectBackend(): Set<string> {
   return routes;
 }
 
+// 前端按动作变量拼接的少量路径按后端实际动作集合展开（严格等值断言，不做前缀模糊放行）。
+const DYNAMIC_ACTION_EXPANSION: Record<string, string[]> = {
+  "/api/monitor/findings/{}/{}": ["/ignore", "/rejudge", "/reproduce"],
+  "/api/personal/delegations/{}/{}": ["/cancel", "/flag", "/pause", "/resume"],
+};
+
 const HELPERS = new Set(["ts", "ti", "tr", "to", "tn", "get", "post", "put", "patch", "del", "http", "httpRequest", "fetch", "sseUrl"]);
 
 function exprToPath(expr: ts.Expression): string | null {
@@ -119,6 +125,15 @@ function exprToPath(expr: ts.Expression): string | null {
   return null;
 }
 
+function addFrontendPath(paths: Set<string>, p: string) {
+  const expansions = DYNAMIC_ACTION_EXPANSION[p];
+  if (expansions) {
+    for (const suffix of expansions) paths.add(p.slice(0, -3) + suffix); // 去掉末尾 '/{}'
+  } else {
+    paths.add(p);
+  }
+}
+
 function collectFrontend(): Set<string> {
   const paths = new Set<string>();
   function walk(dir: string) {
@@ -139,12 +154,12 @@ function collectFrontend(): Set<string> {
             const raw = exprToPath(node.arguments[0]);
             if (raw && raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/function") &&
                 !["/login", "/setup", "/dashboard"].includes(raw)) {
-              paths.add(normalize(raw));
+              addFrontendPath(paths, normalize(raw));
             }
           }
         }
-        if (ts.isStringLiteral(node) && node.text.startsWith("/api/")) paths.add(normalize(node.text));
-        if (ts.isNoSubstitutionTemplateLiteral(node) && node.text.startsWith("/api/")) paths.add(normalize(node.text));
+        if (ts.isStringLiteral(node) && node.text.startsWith("/api/")) addFrontendPath(paths, normalize(node.text));
+        if (ts.isNoSubstitutionTemplateLiteral(node) && node.text.startsWith("/api/")) addFrontendPath(paths, normalize(node.text));
         ts.forEachChild(node, visit);
       };
       visit(sf);
@@ -171,21 +186,8 @@ const backend = collectBackend();
 const frontend = collectFrontend();
 const allow = loadAllowlist();
 
-const backendHas = (p: string): boolean => {
-  if (backend.has(p)) return true;
-  // 前端按 `${id}/${action}` 动态拼动作段：若同前缀存在具体后端动作路由即视为对齐。
-  if (p.endsWith("/{}")) {
-    const prefix = p.slice(0, -2);
-    return [...backend].some((b) => b.startsWith(prefix) && b.split("/").length === p.split("/").length);
-  }
-  return false;
-};
-const missingBackend = [...frontend].filter((p) => p !== "/api" && !backendHas(p)).sort();
-// 前端按 `${id}/${action}` 动态拼出的路径同样覆盖对应具体后端动作路由。
-const coveredByDynamicFE = (p: string): boolean =>
-  [...frontend].some((f) => f.endsWith("/{}") && p.startsWith(f.slice(0, -2)) &&
-    p.split("/").length === f.split("/").length);
-const missingFrontend = [...backend].filter((p) => !frontend.has(p) && !coveredByDynamicFE(p) && !allow.has(p)).sort();
+const missingBackend = [...frontend].filter((p) => p !== "/api" && !backend.has(p)).sort();
+const missingFrontend = [...backend].filter((p) => !frontend.has(p) && !allow.has(p)).sort();
 const staleAllow = [...allow.keys()].filter((p) => !backend.has(p)).sort();
 
 if (process.argv.includes("--dump")) {
