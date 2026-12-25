@@ -1,3 +1,13 @@
+## 0.18.210 — perf(db)：偏锋总览 1+3N 查询收敛为 3 条批量 ANY（EDGE-OVERVIEW-BATCH-1，L0-4）
+
+**现状**：`ListEdgeTasksOverview` 对每个 edge 任务发 `ListEdgeCells` + `OpenEdgeRun` + `stop_reason` 统计 = 1+3N 次 SQL。
+
+**落地**（业务文件 1 个 + 新增等价测试 1 个）：改为 3 条 `ANY($1::bigint[])` 批量查询，内存按 taskID 回填；字段/顺序/逐任务口径逐字一致，Scan/rows.Err 错误上抛。新增 `db/edge_overview_batch_test.go` 与逐任务 helper 对照。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test -v ./db -run '^TestListEdgeTasksOverviewBatchEquivalent$'` → PASS（`ok 25.400s`）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.209 — test(web)：补挂 delete-approval 展示口径护栏（WEB-GUARDS-DELETE-APPROVAL-1，L0-2）
 
 **现状**：`web/scripts/test-delete-approval-view.ts` 已存在但未挂进 `test:guards`，长期漏跑。

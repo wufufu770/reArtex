@@ -648,40 +648,97 @@ ORDER BY t.id DESC`)
 	}
 	defer rows.Close()
 	var out []*EdgeTaskOverview
+	ids := []int64{}
+	byID := map[int64]*EdgeTaskOverview{}
 	for rows.Next() {
 		o := &EdgeTaskOverview{StopStats: map[string]int{}}
 		if err := rows.Scan(&o.TaskID, &o.TaskDesc, &o.TaskGoal, &o.Status, &o.Methodology); err != nil {
 			return nil, err
 		}
-		cells, err := d.ListEdgeCells(o.TaskID)
-		if err != nil {
+		out = append(out, o)
+		ids = append(ids, o.TaskID)
+		byID[o.TaskID] = o
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	// EDGE-OVERVIEW-BATCH-1（调研 L0-4）：1+3N 次查询收敛为 3 条 ANY 批量查询；
+	// 字段、顺序与逐任务口径逐字等价。
+	cellRows, err := d.Query(`SELECT task_id, state FROM edge_cells WHERE task_id = ANY($1::bigint[])`, ids)
+	if err != nil {
+		return nil, err
+	}
+	for cellRows.Next() {
+		var tid int64
+		var state string
+		if err := cellRows.Scan(&tid, &state); err != nil {
+			cellRows.Close()
 			return nil, err
 		}
-		o.CellsTotal = len(cells)
-		for _, c := range cells {
-			if c.State == EdgeCellConfirmed || c.State == EdgeCellDisproven || c.State == EdgeCellFolded {
+		if o, ok := byID[tid]; ok {
+			o.CellsTotal++
+			if state == EdgeCellConfirmed || state == EdgeCellDisproven || state == EdgeCellFolded {
 				o.CellsDone++
 			}
 		}
+	}
+	if err := cellRows.Err(); err != nil {
+		cellRows.Close()
+		return nil, err
+	}
+	cellRows.Close()
+	for _, o := range out {
 		if o.CellsTotal > 0 {
 			o.Progress = float64(o.CellsDone) / float64(o.CellsTotal)
 		}
-		if o.OpenRun, err = d.OpenEdgeRun(o.TaskID); err != nil {
-			return nil, err
-		}
-		stopRows, err := d.Query(`SELECT stop_reason, COUNT(*) FROM edge_runs WHERE task_id=$1 GROUP BY stop_reason`, o.TaskID)
-		if err != nil {
-			return nil, err
-		}
-		for stopRows.Next() {
-			var reason string
-			var n int
-			if err := stopRows.Scan(&reason, &n); err == nil {
-				o.StopStats[reason] = n
-			}
-		}
-		stopRows.Close()
-		out = append(out, o)
 	}
+	runRows, err := d.Query(`SELECT DISTINCT ON (task_id)
+		id, task_id, methodology_id, criterion_trace, stop_reason, stop_detail, created_at, updated_at
+		FROM edge_runs WHERE task_id = ANY($1::bigint[]) AND stop_reason=''
+		ORDER BY task_id, id DESC`, ids)
+	if err != nil {
+		return nil, err
+	}
+	for runRows.Next() {
+		run := &EdgeRun{}
+		if err := runRows.Scan(&run.ID, &run.TaskID, &run.MethodologyID, &run.CriterionTrace,
+			&run.StopReason, &run.StopDetail, &run.CreatedAt, &run.UpdatedAt); err != nil {
+			runRows.Close()
+			return nil, err
+		}
+		if o, ok := byID[run.TaskID]; ok {
+			o.OpenRun = run
+		}
+	}
+	if err := runRows.Err(); err != nil {
+		runRows.Close()
+		return nil, err
+	}
+	runRows.Close()
+	stopRows, err := d.Query(`SELECT task_id, stop_reason, COUNT(*) FROM edge_runs
+		WHERE task_id = ANY($1::bigint[]) GROUP BY task_id, stop_reason`, ids)
+	if err != nil {
+		return nil, err
+	}
+	for stopRows.Next() {
+		var tid int64
+		var reason string
+		var n int
+		if err := stopRows.Scan(&tid, &reason, &n); err != nil {
+			stopRows.Close()
+			return nil, err
+		}
+		if o, ok := byID[tid]; ok {
+			o.StopStats[reason] = n
+		}
+	}
+	if err := stopRows.Err(); err != nil {
+		stopRows.Close()
+		return nil, err
+	}
+	stopRows.Close()
 	return out, nil
 }
