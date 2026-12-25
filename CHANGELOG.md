@@ -1,3 +1,13 @@
+## 0.18.263 — fix(server)：侧问清扫与 Tier-0 自检测试顺序无关性（SIDE-STATE-SWEEP-SAFE-1）
+
+**现状**：全包 `go test ./server` 暴露两处顺序回归：① `sweepKeysLocked` 把 `keyAt` 缺失当作过期，误删白盒夹具/在飞毒丸的 `latest/fails/pending`，使 `TestFlushPoisonWritesOneDeadLetter` 失败；② `installFullTier0Assembly` 在前面用例已装 SoD 链时 `RegisterSoDChain` 报「已安装」致两个 Tier-0 自检用例失败。
+
+**落地**：`sweepKeysLocked` 仅清理已被 `keyAt` 淘汰且不在 `pending` 的键（在飞毒丸保活），`keyAt` 缺失不再误删；`installFullTier0Assembly` 允许复用已安装链槽。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `TestTier0Freeze|^TestFlushPoison|^TestMemMapSideQuestions|^TestAssembleVisibleSkill|^TestSelfEvolveStatusDisabled` 全绿（仅既有顺序敏感的 `TestBreakerIntentFailsSkipClaim` 单跑 PASS）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.262 — fix(agent)：NOA ContextView 不被只读记账包装（NOA-CONTEXTVIEW-SAFE-1）
 
 **现状**：0.18.259 的 `attachContextLayerCompactor` 在四 lane 把 `opts.Compactor` 统一包成 `contextLayerCompactor`，但该类型未实现 `harness.ContextView`；开启 NOA 后 `third_party/norma/harness/query.go:782-785` 的 `ContextView` 断言失败，NOA 视图投影与归档压缩被静默禁用（原功能回归）。

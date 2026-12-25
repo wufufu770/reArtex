@@ -317,10 +317,12 @@ func TestRuntimeDepsCompatAndExplicitModesEquivalent(t *testing.T) {
 func installFullTier0Assembly(t *testing.T) {
 	t.Helper()
 	sod.SetContextReader((&Server{}).sodContextReader())
+	// 同进程前面用例（如 SoD 装配回归）可能已安装链槽位；此时复用既有装配，
+	// 保证本测试在全包套件中的顺序无关性（snapshotRuntimeGlobals 会恢复全局）。
 	if err := RegisterSoDChain(sod.ChainDeps{
 		AgentKeyOf: sod.AgentKeyFromContext,
 		Tokens:     sod.NewTokenStore(),
-	}); err != nil {
+	}); err != nil && !strings.Contains(err.Error(), "已安装") {
 		t.Fatalf("装 SoD 链失败: %v", err)
 	}
 	agent.InstallActionGate(agent.ActionGateDeps{})

@@ -64,23 +64,32 @@ func (st *sideQuestionState) sweepKeysLocked(now time.Time) {
 	}
 	identity := func(ts time.Time) time.Time { return ts }
 	sweepStateMapLocked(st.keyAt, now, sideStateSweepTTL, sideStateMaxKeys, identity)
+	// 只清已被 keyAt 淘汰的键；keyAt 缺失不视为过期（白盒夹具/终态竞态下
+	// 不误删在飞毒丸与待落检查点），在飞 pending 键一律保活。
+	dead := func(k string) bool {
+		if _, alive := st.keyAt[k]; alive {
+			return false
+		}
+		_, inflight := st.pending[k]
+		return !inflight
+	}
 	for k := range st.latest {
-		if _, ok := st.keyAt[k]; !ok {
+		if dead(k) {
 			delete(st.latest, k)
 		}
 	}
 	for k := range st.fails {
-		if _, ok := st.keyAt[k]; !ok {
+		if dead(k) {
 			delete(st.fails, k)
 		}
 	}
 	for k := range st.seen {
-		if _, ok := st.keyAt[k]; !ok {
+		if dead(k) {
 			delete(st.seen, k)
 		}
 	}
 	for k := range st.keyTask {
-		if _, ok := st.keyAt[k]; !ok {
+		if dead(k) {
 			delete(st.keyTask, k)
 		}
 	}
