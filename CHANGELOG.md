@@ -1,3 +1,13 @@
+## 0.18.223 — feat(report)：报告中心「已确认发现勾选→生成」入口（RC-1）
+
+**现状**：报告中心只能手填 task_id 生成初稿，工程师需事后逐条挑漏洞。
+
+**落地**（前后端 4 文件）：`server/report_gen.go` 增可选 `finding_ids` / `confirmed_only` / `locale` / `format`，严格校验 finding_id 属本任务（跨任务 400），`confirmed_only` 只收 confirmed；未传新参数输出逐字节等价，5 路事实 fail-closed 与零 LLM 不变。报告中心页内新增生成 Dialog（不新增侧边栏）：默认仅列并全选已确认发现、全选/全不选/仅已确认⇄全部、语言/格式/标题/客户/模板、严格子集才传 ID、轮询状态并清理 timer。新增 `server/report_gen_repro_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go test ./server -run TestReportGen`、`npm run test:guards`、`npx tsc --noEmit` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.222 — feat(traffic)：报文内搜索高亮、命中计数与全屏截图模式（TF-1 / REPRO-PACKET-UI-1）
 
 **现状**：`HttpCodeBlock` 只有行号/语法色/复制，敏感信息定位与截图要切外部代理工具。

@@ -9,6 +9,7 @@ import {
   FileTextIcon,
   PencilIcon,
   PlusIcon,
+  SparklesIcon,
   Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -17,6 +18,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -24,7 +33,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { ReportCandidate, ReportFull, ReportMeta, ReportTemplate } from "@/lib/types";
+import type { Finding, ReportCandidate, ReportFull, ReportMeta, ReportTemplate, Task } from "@/lib/types";
 
 // fmtBytes 报告体积的人话（列表列）。
 function fmtBytes(n: number): string {
@@ -37,6 +46,14 @@ function fmtBytes(n: number): string {
 function fmtTime(s: string): string {
   const d = new Date(s);
   return Number.isNaN(d.getTime()) ? s : d.toLocaleString("zh-CN", { hour12: false });
+}
+
+// RC-1 发现勾选以 findings 表行 id（finding_id）为句柄，与后端 finding_ids 校验同口径。
+function findingKey(f: Finding): string {
+  return f.finding_id ?? "";
+}
+function isConfirmed(f: Finding): boolean {
+  return f.status === "confirmed";
 }
 
 // ReportsPage 是报告中心：最终报告统一管理——点击直接展示、实时编辑、下载导出。
@@ -58,28 +75,157 @@ export default function ReportsPage() {
   const [importLoaded, setImportLoaded] = React.useState(false);
   const [importing, setImporting] = React.useState("");
 
-  // 从任务生成（0.14.5 批次四）：确定性拼装初稿，终审人工。
-  // F-07：可选 Markdown 模板（渲染失败服务端回退默认拼装并记错误）。
-  const [genTaskID, setGenTaskID] = React.useState("");
+  // RC-1 「生成报告」Dialog：任务 → 默认仅已确认发现全选 → 生成。
+  // 确定性拼装初稿，终审人工；F-07 可选 Markdown 模板。
+  const [genOpen, setGenOpen] = React.useState(false);
+  const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [selTask, setSelTask] = React.useState("");
+  const [genTitle, setGenTitle] = React.useState("");
+  const [genClient, setGenClient] = React.useState("");
+  const [genLocale, setGenLocale] = React.useState("zh-CN");
+  const [genFormat, setGenFormat] = React.useState("md");
   const [genTemplateID, setGenTemplateID] = React.useState("");
-  const [genBusy, setGenBusy] = React.useState(false);
   const [templates, setTemplates] = React.useState<ReportTemplate[]>([]);
+  const [taskFindings, setTaskFindings] = React.useState<Finding[]>([]);
+  const [selFindings, setSelFindings] = React.useState<Set<string>>(new Set());
+  const [showAllFindings, setShowAllFindings] = React.useState(false);
+  const [loadingFindings, setLoadingFindings] = React.useState(false);
+  const [generating, setGenerating] = React.useState(false);
+  const [genStatus, setGenStatus] = React.useState("");
+  const [genResult, setGenResult] = React.useState<ReportFull | null>(null);
+  const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const doGenerate = async () => {
-    if (!genTaskID.trim()) return;
-    setGenBusy(true);
-    try {
-      const tplID = Number(genTemplateID) || undefined;
-      const r = await api.reportGenerate(Number(genTaskID), undefined, tplID);
-      toast.success(`初稿已生成：「${r.title}」（报告中心可编辑${r.template_rendered ? " · 按模板渲染" : ""}）`);
-      setGenTaskID("");
-      load();
-    } catch (e) {
-      toast.error(`生成失败：${(e as Error).message}`);
-    } finally {
-      setGenBusy(false);
+  const stopPoll = React.useCallback(() => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
     }
-  };
+  }, []);
+  // 离页清理轮询 timer，避免在别的页面弹出生成结果。
+  React.useEffect(() => () => stopPoll(), [stopPoll]);
+
+  const selectableFindings = React.useMemo(() => taskFindings.filter((f) => Boolean(f.finding_id)), [taskFindings]);
+  const allFindingIDs = React.useMemo(() => selectableFindings.map(findingKey), [selectableFindings]);
+  const visibleFindings = React.useMemo(
+    () => (showAllFindings ? selectableFindings : selectableFindings.filter(isConfirmed)),
+    [selectableFindings, showAllFindings],
+  );
+  const confirmedCount = React.useMemo(() => selectableFindings.filter(isConfirmed).length, [selectableFindings]);
+
+  function openGenDialog() {
+    setSelTask("");
+    setGenTitle("");
+    setGenClient("");
+    setGenLocale("zh-CN");
+    setGenFormat("md");
+    setGenTemplateID("");
+    setTaskFindings([]);
+    setSelFindings(new Set());
+    setShowAllFindings(false);
+    setGenStatus("");
+    setGenResult(null);
+    api
+      .tasks()
+      .then((r) => setTasks(r.tasks))
+      .catch((e) => toast.error(`读取任务列表失败：${(e as Error).message}`));
+    setGenOpen(true);
+  }
+
+  // 选中任务后拉本任务发现：默认只列/全选已确认漏洞。
+  React.useEffect(() => {
+    if (!genOpen || !selTask) {
+      setTaskFindings([]);
+      setSelFindings(new Set());
+      return;
+    }
+    let active = true;
+    setLoadingFindings(true);
+    api
+      .findings(selTask)
+      .then((fs) => {
+        if (!active) return;
+        setTaskFindings(fs);
+        setSelFindings(new Set(fs.filter((f) => Boolean(f.finding_id) && isConfirmed(f)).map(findingKey)));
+      })
+      .catch((e) => {
+        if (!active) return;
+        setTaskFindings([]);
+        setSelFindings(new Set());
+        toast.error(`读取任务发现失败：${(e as Error).message}`);
+      })
+      .finally(() => {
+        if (active) setLoadingFindings(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [genOpen, selTask]);
+
+  function toggleFinding(key: string) {
+    setSelFindings((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function pollReport(reportId: number) {
+    stopPoll();
+    let n = 0;
+    setGenStatus("生成中：等待报告落库…");
+    pollRef.current = setInterval(() => {
+      n += 1;
+      if (n > 20) {
+        stopPoll();
+        setGenerating(false);
+        setGenStatus("等待超时，报告可能已落库，请刷新报告列表查看");
+        load();
+        return;
+      }
+      api
+        .reportGet(reportId)
+        .then((full) => {
+          stopPoll();
+          setGenerating(false);
+          setGenStatus("已生成");
+          setGenResult(full);
+          toast.success(`初稿已生成：「${full.title}」`);
+          load();
+        })
+        .catch(() => {
+          // 报告尚未可见，继续轮询
+        });
+    }, 800);
+  }
+
+  function doGenerate() {
+    if (!selTask || generating) return;
+    const selectedIDs = allFindingIDs.filter((id) => selFindings.has(id));
+    // 严格子集才传 finding_ids；空/全选一律省略（后端按任务全量口径）。
+    const isSubset = selectedIDs.length > 0 && selectedIDs.length < allFindingIDs.length;
+    setGenerating(true);
+    setGenResult(null);
+    api
+      .reportGenerate(Number(selTask), {
+        title: genTitle.trim() || undefined,
+        client: genClient.trim() || undefined,
+        locale: genLocale,
+        format: genFormat,
+        templateId: genTemplateID ? Number(genTemplateID) : undefined,
+        confirmedOnly: !showAllFindings,
+        findingIds: isSubset ? selectedIDs.map(Number) : undefined,
+      })
+      .then((r) => {
+        toast.success(`已提交生成（${r.findings} 条发现）`);
+        pollReport(r.report_id);
+      })
+      .catch((e) => {
+        setGenerating(false);
+        setGenStatus("");
+        toast.error(`生成失败：${(e as Error).message}`);
+      });
+  }
 
   // 标签过滤（0.15.43 #8）：reartex:report 为系统标签（生成初稿自动打标，
   // forward-only——人工编辑不可移除）。
@@ -393,9 +539,9 @@ export default function ReportsPage() {
             ))}
           </TableBody>
         </Table>
-      );
-    </div>
-    )
+        );
+      </div>
+    );
   }
 
   return (
@@ -441,41 +587,14 @@ export default function ReportsPage() {
           {showArchived ? "归档视图" : "归档"}
         </Button>
         <div className="flex gap-2">
-          {/* 从任务生成（0.14.5 批次四）：确定性拼装初稿，终审人工；F-07 可选模板 */}
-          <div className="flex items-center gap-1.5 rounded-md border px-2">
-            <input
-              className="h-8 w-28 bg-transparent text-sm outline-none"
-              placeholder="任务 id"
-              value={genTaskID}
-              onChange={(e) => setGenTaskID(e.target.value)}
-            />
-            <NativeSelect
-              className="h-8 w-36 text-xs"
-              value={genTemplateID}
-              onChange={(e) => setGenTemplateID(e.target.value)}
-              title="可选 Markdown 模板；不选 = 默认确定性拼装"
-            >
-              <option value="">默认拼装</option>
-              {templates.map((t) => (
-                <option key={t.id} value={t.id}>
-                  模板：{t.name}
-                </option>
-              ))}
-            </NativeSelect>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 text-xs"
-              disabled={!genTaskID.trim() || genBusy}
-              onClick={doGenerate}
-            >
-              {genBusy ? "生成中…" : "从任务生成初稿"}
-            </Button>
-          </div>
+          {/* RC-1：任务 → 默认仅已确认发现全选 → 生成（Dialog 内完成，不新增导航项） */}
+          <Button onClick={openGenDialog}>
+            <SparklesIcon /> 生成报告
+          </Button>
           <Button variant="outline" onClick={openImport}>
             <FileTextIcon /> 从工作空间导入
           </Button>
-          <Button onClick={openNew}>
+          <Button variant="outline" onClick={openNew}>
             <PlusIcon /> 新建报告
           </Button>
         </div>
@@ -577,6 +696,234 @@ export default function ReportsPage() {
           <div className="min-h-0 flex-1 overflow-y-auto p-4">{renderImportList()}</div>
         </SheetContent>
       </Sheet>
+
+      {/* RC-1：报告生成入口——任务下拉 + 默认仅已确认发现全选 + 语言/格式/标题/客户/模板 */}
+      <Dialog
+        open={genOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            stopPoll();
+            setGenerating(false);
+          }
+          setGenOpen(open);
+        }}
+      >
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>生成报告</DialogTitle>
+            <DialogDescription>
+              按任务确定性拼装报告初稿；默认只列并全选「已确认」发现，终审仍由人工完成。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-3 py-1">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="gen-task">任务</Label>
+                <NativeSelect
+                  id="gen-task"
+                  className="w-full text-xs"
+                  value={selTask}
+                  onChange={(e) => setSelTask(e.target.value)}
+                >
+                  <option value="">选择任务…</option>
+                  {tasks.map((tk) => (
+                    <option key={tk.id} value={tk.id}>
+                      #{tk.id} · {tk.name || tk.description || "未命名任务"}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </div>
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="gen-template">模板</Label>
+                <NativeSelect
+                  id="gen-template"
+                  className="w-full text-xs"
+                  value={genTemplateID}
+                  onChange={(e) => setGenTemplateID(e.target.value)}
+                >
+                  <option value="">默认确定性拼装</option>
+                  {templates.map((t) => (
+                    <option key={t.id} value={String(t.id)}>
+                      模板：{t.name}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </div>
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="gen-locale">语言</Label>
+                <NativeSelect
+                  id="gen-locale"
+                  className="w-full text-xs"
+                  value={genLocale}
+                  onChange={(e) => setGenLocale(e.target.value)}
+                >
+                  <option value="zh-CN">简体中文</option>
+                  <option value="zh-TW">繁體中文</option>
+                  <option value="en-US">English</option>
+                </NativeSelect>
+              </div>
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="gen-format">格式</Label>
+                <NativeSelect
+                  id="gen-format"
+                  className="w-full text-xs"
+                  value={genFormat}
+                  onChange={(e) => setGenFormat(e.target.value)}
+                >
+                  <option value="md">Markdown</option>
+                  <option value="docx">Word (.docx)</option>
+                </NativeSelect>
+              </div>
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="gen-title">标题（可选）</Label>
+                <Input
+                  id="gen-title"
+                  value={genTitle}
+                  onChange={(e) => setGenTitle(e.target.value)}
+                  placeholder="留空则按任务名自动生成"
+                />
+              </div>
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="gen-client">客户（可选）</Label>
+                <Input
+                  id="gen-client"
+                  value={genClient}
+                  onChange={(e) => setGenClient(e.target.value)}
+                  placeholder="委托方 / 客户名称"
+                />
+              </div>
+            </div>
+
+            {selTask && (
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-sm">纳入的发现</span>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <span className="tabular-nums">
+                      已选 {selFindings.size} / {visibleFindings.length}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-1.5 text-xs"
+                      onClick={() => setSelFindings(new Set(visibleFindings.map(findingKey)))}
+                    >
+                      全选
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-1.5 text-xs"
+                      onClick={() => setSelFindings(new Set())}
+                    >
+                      全不选
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-1.5 text-xs"
+                      onClick={() => {
+                        const next = !showAllFindings;
+                        setShowAllFindings(next);
+                        // 切回「仅已确认」时恢复全选已确认，保持默认交付口径。
+                        setSelFindings(
+                          new Set(selectableFindings.filter((f) => !next || isConfirmed(f)).map(findingKey)),
+                        );
+                      }}
+                    >
+                      {showAllFindings ? "仅已确认" : "显示全部"}
+                    </Button>
+                  </div>
+                </div>
+                {loadingFindings ? (
+                  <p className="py-3 text-sm text-muted-foreground">加载发现中…</p>
+                ) : selectableFindings.length === 0 ? (
+                  <p className="py-3 text-sm text-muted-foreground">该任务暂无已登记漏洞发现。</p>
+                ) : visibleFindings.length === 0 ? (
+                  <p className="rounded-md border border-dashed py-5 text-center text-sm text-muted-foreground">
+                    当前没有「已确认」发现；可点「显示全部」展开其他状态的发现。
+                  </p>
+                ) : (
+                  <>
+                    {!showAllFindings && confirmedCount < selectableFindings.length && (
+                      <p className="text-[11px] text-muted-foreground">
+                        仅列已确认 {confirmedCount} 条（共 {selectableFindings.length} 条发现）。
+                      </p>
+                    )}
+                    <div className="max-h-56 divide-y overflow-y-auto rounded-md border">
+                      {visibleFindings.map((f) => {
+                        const key = findingKey(f);
+                        return (
+                          <label
+                            key={key}
+                            htmlFor={`gen-finding-${key}`}
+                            className="flex cursor-pointer items-center gap-2.5 px-3 py-1.5 text-sm hover:bg-muted/40"
+                          >
+                            <Checkbox
+                              id={`gen-finding-${key}`}
+                              checked={selFindings.has(key)}
+                              onCheckedChange={() => toggleFinding(key)}
+                            />
+                            <Badge variant="outline" className="shrink-0 font-mono text-[10px] uppercase">
+                              {f.severity}
+                            </Badge>
+                            <span className="min-w-0 flex-1 truncate" title={f.name || f.vulnclass || f.summary}>
+                              {f.name || f.vulnclass || f.summary}
+                            </span>
+                            <span className="shrink-0 text-muted-foreground text-xs">{f.status}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+                {taskFindings.length > selectableFindings.length && (
+                  <p className="text-[11px] text-muted-foreground">
+                    有 {taskFindings.length - selectableFindings.length} 条旧节点缺少独立漏洞记录 ID，无法单独勾选。
+                  </p>
+                )}
+              </div>
+            )}
+
+            {genStatus && (
+              <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs">
+                <span className="font-medium">{genStatus}</span>
+                {genResult && (
+                  <span className="ml-2">
+                    「{genResult.title}」· {genResult.content.length} 字符
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="sm"
+                      className="ml-2 h-auto p-0 text-xs"
+                      onClick={() => {
+                        setGenOpen(false);
+                        openEditor(genResult);
+                      }}
+                    >
+                      打开编辑
+                    </Button>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" disabled={generating} onClick={() => setGenOpen(false)}>
+              关闭
+            </Button>
+            <Button
+              onClick={doGenerate}
+              disabled={!selTask || generating || (allFindingIDs.length > 0 && selFindings.size === 0)}
+            >
+              <SparklesIcon /> {generating ? "生成中…" : "生成"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

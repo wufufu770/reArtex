@@ -318,6 +318,17 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   return query.toString();
 }
 
+// RC-1 报告生成选项；findingIds 仅在严格子集时传（空/全选省略）。
+export type ReportGenerateOptions = {
+  title?: string;
+  templateId?: number;
+  findingIds?: number[];
+  confirmedOnly?: boolean;
+  locale?: string;
+  format?: string;
+  client?: string;
+};
+
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
@@ -697,8 +708,12 @@ export const api = {
     post<{ ok: boolean }>(`/tasks/${taskId}/gaps/${gid}/close`, { reason }),
   // 报告生成器（0.14.5 批次四：确定性拼装初稿；终审人工）。
   // F-07（0.15.182）：templateId 指定 Markdown 模板，渲染失败服务端回退默认拼装。
-  reportGenerate: (taskId: number, title?: string, templateId?: number) =>
-    post<{
+  // RC-1：可选 finding_ids / confirmed_only / locale / format（locale/format 仅透传，
+  // 由后端接收但暂不落库）；保留旧版位置参数调用 (taskId, title?, templateId?)。
+  reportGenerate: (taskId: number, options?: string | ReportGenerateOptions, legacyTemplateId?: number) => {
+    const o: ReportGenerateOptions =
+      typeof options === "string" ? { title: options, templateId: legacyTemplateId } : (options ?? {});
+    return post<{
       ok: boolean;
       report_id: number;
       title: string;
@@ -707,9 +722,15 @@ export const api = {
       template_rendered?: boolean;
     }>("/reports/generate", {
       task_id: taskId,
-      title: title ?? "",
-      ...(templateId ? { template_id: templateId } : {}),
-    }),
+      title: o.title ?? "",
+      ...(o.templateId ? { template_id: o.templateId } : {}),
+      ...(o.findingIds?.length ? { finding_ids: o.findingIds } : {}),
+      ...(o.confirmedOnly ? { confirmed_only: true } : {}),
+      ...(o.locale ? { locale: o.locale } : {}),
+      ...(o.format ? { format: o.format } : {}),
+      ...(o.client ? { client: o.client } : {}),
+    });
+  },
   // 存量重评（E1-7：确定性规则出候选；默认 dry-run，apply=true 才落库）。
   findingsRerate: (taskId: number | null, apply: boolean) =>
     post<{ items: RerateCandidate[]; count: number; applied: number; apply: boolean }>("/exploration/findings/rerate", {

@@ -22,20 +22,28 @@ func (s *Server) registerReportGenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/reports/generate", s.reportGenerate)
 }
 
-// reportGenerate POST /api/reports/generate {"task_id":N, "title"?, "template_id"?}。
+// reportGenerate POST /api/reports/generate
+// {"task_id":N, "title"?, "template_id"?, "finding_ids"?, "confirmed_only"?, "locale"?, "format"?}。
 // F-07（0.15.182）：template_id 指定 Markdown 模板（{{title}} {{goal}}
 // {{generated_at}} {{task_status}} {{severity_counts}} {{findings}}
 // {{findings_count}} {{diffs_count}} {{gaps_count}} 占位）时按模板渲染正文；
 // 模板读不到/正文为空 = 渲染失败，回退默认确定性拼装并记错误——不出半份报告。
+// RC-1：finding_ids 必须全部属于本任务（跨任务一律 400）；confirmed_only=true 只收
+// status=confirmed。未传新参数时输出与旧版逐字节等价；locale/format 仅接收，不落库
+// （三语与多格式产物留 RC-3），零 LLM、5 路事实读取失败即 500 的纪律不变。
 func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
 	var req struct {
-		TaskID     int64  `json:"task_id"`
-		Title      string `json:"title"`
-		TemplateID int64  `json:"template_id"`
+		TaskID        int64   `json:"task_id"`
+		Title         string  `json:"title"`
+		TemplateID    int64   `json:"template_id"`
+		FindingIDs    []int64 `json:"finding_ids"`
+		ConfirmedOnly bool    `json:"confirmed_only"`
+		Locale        string  `json:"locale"`
+		Format        string  `json:"format"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -58,15 +66,7 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ---- findings（severity 分组 + 清单）----
-	type fRow struct {
-		id       int64
-		class    string
-		sev      string
-		status   string
-		summary  string
-		assetIDs []byte
-	}
-	fRows := []fRow{}
+	fRows := []reportFindingRow{}
 	// REPORT-GEN-ERR-1：报告正文的 5 路事实数据任一读失败即中止（500，不落半残报告），
 	// 绝不把「库坏了」写成「发现 0 条 / 差异 0 条 / 缺口 0 条」并谎报 ok:true。
 	fr, err := pg.Query(`SELECT id, vulnclass, severity, status, COALESCE(NULLIF(summary,''), NULLIF(name,'')), asset_ids
@@ -76,7 +76,7 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 		return
 	}
 	for fr.Next() {
-		var f fRow
+		var f reportFindingRow
 		if err := fr.Scan(&f.id, &f.class, &f.sev, &f.status, &f.summary, &f.assetIDs); err != nil {
 			fr.Close()
 			writeErr(w, 500, "扫描报告发现清单失败: "+err.Error())
@@ -90,6 +90,14 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 		return
 	}
 	fr.Close()
+
+	// RC-1：按任务内 findings 全集做严格子集校验（跨任务/不存在 ID 一律 400），
+	// 再按勾选与已确认过滤。校验发生在其余 4 路事实读取之前，拒绝越权不落库。
+	fRows, err = filterReportFindings(fRows, req.FindingIDs, req.ConfirmedOnly)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	sevCount := map[string]int{}
 	for _, f := range fRows {
 		sevCount[f.sev]++
@@ -305,10 +313,52 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[report-gen] task=%d 生成初稿 report=%d（findings=%d diffs=%d template_rendered=%t）",
-		req.TaskID, id, len(fRows), len(diffs), templateRendered)
+	log.Printf("[report-gen] task=%d 生成初稿 report=%d（findings=%d diffs=%d template_rendered=%t locale=%q format=%q）",
+		req.TaskID, id, len(fRows), len(diffs), templateRendered, req.Locale, req.Format)
 	writeJSON(w, 200, map[string]any{"ok": true, "report_id": id, "title": title,
 		"findings": len(fRows), "diffs": len(diffs), "template_rendered": templateRendered})
+}
+
+// reportFindingRow 是报告正文发现清单的唯一事实行（与 findings WHERE task_id=$1 同口径）。
+type reportFindingRow struct {
+	id       int64
+	class    string
+	sev      string
+	status   string
+	summary  string
+	assetIDs []byte
+}
+
+// filterReportFindings 校验 finding_ids 全部属于本任务并应用已确认过滤：
+// 未传 finding_ids 时保留全集，顺序沿用原 SQL（severity, id），不做重排。
+func filterReportFindings(rows []reportFindingRow, ids []int64, confirmedOnly bool) ([]reportFindingRow, error) {
+	if len(ids) == 0 && !confirmedOnly {
+		return rows, nil
+	}
+	own := make(map[int64]struct{}, len(rows))
+	for _, f := range rows {
+		own[f.id] = struct{}{}
+	}
+	want := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, ok := own[id]; !ok {
+			return nil, fmt.Errorf("finding_id %d 不属于当前任务", id)
+		}
+		want[id] = struct{}{}
+	}
+	out := make([]reportFindingRow, 0, len(rows))
+	for _, f := range rows {
+		if len(want) > 0 {
+			if _, ok := want[f.id]; !ok {
+				continue
+			}
+		}
+		if confirmedOnly && f.status != "confirmed" {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out, nil
 }
 
 // renderReportTemplate 按模板渲染：{{变量}} 占位整体替换；未提供的变量保留
