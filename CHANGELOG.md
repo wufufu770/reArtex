@@ -1,3 +1,13 @@
+## 0.18.209 — test(web)：补挂 delete-approval 展示口径护栏（WEB-GUARDS-DELETE-APPROVAL-1，L0-2）
+
+**现状**：`web/scripts/test-delete-approval-view.ts` 已存在但未挂进 `test:guards`，长期漏跑。
+
+**落地**（前端 1 文件）：追加至 `test:guards`（现 11 支护栏），不改任何业务代码。
+
+**验证**：`npm run test:guards` 11 支全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.208 — fix(cost)：消除缓存读双重计价 + cache_write 单价前后端闭环（COST-NO-DOUBLECOUNT-1）
 
 **现状**：`Usage.InputTokens` 语义为「含缓存的总输入」，但 `db/metrics.go`、`db/token_intel.go`、`server/personal_api.go`、`server/llm_channels.go` 四处成本公式又把 `CacheReadTokens` 再加一次，且 `CacheWriteTokens` 完全不计价。
