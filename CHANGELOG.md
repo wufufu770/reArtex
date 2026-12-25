@@ -1,3 +1,13 @@
+## 0.18.212 — fix(cve)：GHSA 同步接 GHSASyncer + Store sink（GHSA-B02D-SINK-1，L1-8）
+
+**现状**：`reartex-cve-mcp` 的 serve/sync-once 仍绑旧 `store.SyncGHSA`，其 `References []struct{URL}` 与 GitHub Advisory 真实 API（URL 字符串数组）不匹配，每轮必失败并写 stale。
+
+**落地**（业务文件 2 个 + 新增测试 1 个）：新增 `reartex-cve-mcp/ghsa_sink.go`（`ghsaSink.ApplyGHSA` 字段映射与旧 `syncGHSA` 一致 + `runGHSASync` 统一 serve/sync-once 入口，游标走 `ghsa_cursors`，成败写 `sync_state`）；`main.go` 两处 job 改用 `runGHSASync`；新增 `ghsa_sink_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./... && go vet ./... && go test ./...` 全绿（`ok 2.391s / 0.839s / 0.048s`）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.211 — test(isolation)：固化隔离库回归入口与过期文档口径（TESTISOL-CMD-1，L0-1/3/6/8）
 
 **现状**：并行全量 `go test ./...` 的 42P01/3D000/53300 伪失败常被误判为代码回归；旧基线文档（0.18.18）与 RELEASE_NOTES 已过期。
