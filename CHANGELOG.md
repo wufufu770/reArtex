@@ -1,3 +1,13 @@
+## 0.18.240 — feat(personal)：委派决策卡确定性推荐（PA-DUET-4）
+
+**现状**：委派监控只有状态与时间线，缺「下一步该做什么」的确定性建议与证据深链。
+
+**落地**：`server/personal_delegation.go` 仅追加只读投影 `RecommendDelegation`（blocked>24h 建议恢复或 flag、>72h 建议 flag、关联 findings 全 confirmed 建议推进 verified、verified 建议 report），`TransitionDelegation` 唯一写入点与迁移表零改动；`personalGetDelegation` 增 `recommendation`/`evidence_ids`；委派抽屉展示推荐卡与深链，按钮仍走既有受控端点。常驻规则仅管通知/晨报频率白名单枚举，严禁做成自动放行/永久免审，Tier-0 零触碰。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`、`go test ./server -run 'TestPaduet|TestPersonal'`、前端 `test:guards`/`tsc --noEmit` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.239 — feat(personal)：Owner Routines 与幂等运行台账（PA-DUET-3）
 
 **现状**：Duet Tasks/定时例行任务在 PA 面缺位，且绝不能滑向「PA 自动建/启动渗透任务」。

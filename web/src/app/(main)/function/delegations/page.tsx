@@ -7,6 +7,8 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import { GitBranchIcon, Loader2Icon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -45,11 +47,24 @@ type FindingBrief = { id: number; summary: string; severity: string; status: str
 type RetestBrief = { id: number; finding_id: number; status: string; verdict: string; summary: string };
 type EventBrief = { id: number; event_type: string; handled: boolean; created_at: string };
 
+// PA-DUET-4：确定性推荐投影（只读；不触碰状态机）。
+type DelegationRecommendation = {
+  action: string;
+  label: string;
+  reason: string;
+  deep_link: string;
+  evidence_ids: number[];
+  alternatives?: string[];
+  blocked_hours?: number;
+};
+
 type DelegationDetail = {
   delegation: DelegationRow;
   findings?: FindingBrief[];
   retests?: RetestBrief[];
   events?: EventBrief[];
+  recommendation?: DelegationRecommendation | null;
+  evidence_ids?: number[];
 };
 
 const DELEG_STATE_META: Record<string, { label: string; className: string }> = {
@@ -116,7 +131,7 @@ export default function DelegationsPage() {
     void load();
   }, [load]);
 
-  const openDetail = async (id: number) => {
+  const openDetail = React.useCallback(async (id: number) => {
     setBusy(true);
     try {
       const [d, tl] = await Promise.all([
@@ -146,7 +161,14 @@ export default function DelegationsPage() {
     } finally {
       setBusy(false);
     }
-  };
+  }, []);
+
+  // PA-DUET-4：推荐卡/Brief 深链 /function/delegations?id=<id> 自动打开抽屉。
+  React.useEffect(() => {
+    const raw = new URLSearchParams(window.location.search).get("id");
+    const id = Number(raw);
+    if (raw && Number.isInteger(id) && id > 0) void openDetail(id);
+  }, [openDetail]);
 
   const act = async (id: number, action: string, body?: Record<string, unknown>) => {
     setBusy(true);
@@ -328,6 +350,37 @@ export default function DelegationsPage() {
                   </Button>
                 </div>
               </div>
+
+              {/* PA-DUET-4：确定性推荐卡与证据深链；按钮仍走既有人工干预端点。 */}
+              {detail.recommendation && (
+                <div className="rounded-md border p-3 text-sm">
+                  <div className="mb-1 flex flex-wrap items-center gap-2">
+                    <Badge variant="outline">确定性推荐</Badge>
+                    <span className="font-medium">{detail.recommendation.label}</span>
+                    <Badge variant="secondary" className="font-mono text-[11px]">
+                      {detail.recommendation.action}
+                    </Badge>
+                  </div>
+                  <div className="text-muted-foreground text-xs">{detail.recommendation.reason}</div>
+                  <div className="mt-1 text-muted-foreground text-xs">
+                    证据 ID：{(detail.recommendation.evidence_ids ?? []).join("、") || "无"}
+                    {detail.recommendation.alternatives && detail.recommendation.alternatives.length > 0
+                      ? ` · 备选动作：${detail.recommendation.alternatives.join(" / ")}`
+                      : ""}
+                    {detail.recommendation.deep_link && (
+                      <>
+                        {" · "}
+                        <Link className="underline" href={detail.recommendation.deep_link}>
+                          查看证据深链
+                        </Link>
+                      </>
+                    )}
+                  </div>
+                  <div className="mt-1 text-muted-foreground text-xs">
+                    只读建议，不自动执行；操作仍由上方既有按钮经人工点击、状态机把关。
+                  </div>
+                </div>
+              )}
 
               {/* J-05：同一份总结——headline 与任务详情页顶部卡片同源展示。 */}
               {taskHeadline?.text && (

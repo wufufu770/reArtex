@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -219,4 +220,138 @@ func DelegationTimeline(pg *db.DB, g *db.Delegation) ([]delegationTimelineRow, e
 	}
 	rows = append(rows, delegationTimelineRow{At: g.UpdatedAt, Kind: "state", State: g.State})
 	return rows, nil
+}
+
+// ── PA-DUET-4：只读推荐投影（不触碰状态机 TransitionDelegation）───────────────
+
+// DelegationRecommendation 是确定性推荐卡（只读派生；任何动作仍需 Owner 点既有按钮执行）。
+type DelegationRecommendation struct {
+	Action       string   `json:"action"` // resume | flag | advance_verified | report | observe | none
+	Label        string   `json:"label"`
+	Reason       string   `json:"reason"`
+	DeepLink     string   `json:"deep_link"`
+	EvidenceIDs  []int64  `json:"evidence_ids"`
+	Alternatives []string `json:"alternatives,omitempty"`
+	BlockedHours int64    `json:"blocked_hours,omitempty"`
+}
+
+// DelegationFindingFact 是推荐投影只读消费的发现事实。
+type DelegationFindingFact struct {
+	ID     int64
+	Status string
+}
+
+// DelegationRetestFact 是推荐投影只读消费的复测事实。
+type DelegationRetestFact struct {
+	ID         int64
+	FindingID  int64
+	Reproduced bool
+}
+
+// DelegationEventFact 是推荐投影只读消费的事件事实（未处理位）。
+type DelegationEventFact struct {
+	ID      int64
+	Type    string
+	Handled bool
+}
+
+// delegationDeepLink 返回委派抽屉深链（前端据 ?id= 自动打开详情抽屉）。
+func delegationDeepLink(id int64) string {
+	return "/function/delegations?id=" + strconv.FormatInt(id, 10)
+}
+
+// RecommendDelegation 是纯确定性推荐投影（零 DB、零 LLM、零状态写入）。
+// 优先级：终态 > blocked(>72h 建议 flag；>24h 建议 resume/flag) > completed
+// (关联 findings 全 confirmed 建议推进 verified) > verified(建议报告) > 其它观察。
+func RecommendDelegation(g *db.Delegation, now time.Time, findings []DelegationFindingFact,
+	retests []DelegationRetestFact, events []DelegationEventFact) DelegationRecommendation {
+	id := int64(0)
+	if g != nil {
+		id = g.ID
+	}
+	rec := DelegationRecommendation{
+		Action: "none", Label: "无需推荐", Reason: "当前无可确定性推荐的下一步",
+		DeepLink: delegationDeepLink(id), EvidenceIDs: []int64{},
+	}
+	if g == nil {
+		return rec
+	}
+	// 终态优先：任何终态不产生推进建议。
+	if g.State == "reported" || g.State == "failed" {
+		rec.Label = "终态"
+		rec.Reason = "委派已处于终态（" + g.State + "），无推荐动作"
+		rec.EvidenceIDs = append(rec.EvidenceIDs, id)
+		return rec
+	}
+	confirmed, unconfirmed := 0, 0
+	findingIDs := []int64{}
+	for _, f := range findings {
+		if f.Status == "confirmed" {
+			confirmed++
+		} else {
+			unconfirmed++
+		}
+		findingIDs = append(findingIDs, f.ID)
+	}
+	passedRetestIDs := []int64{}
+	for _, rt := range retests {
+		if rt.Reproduced {
+			passedRetestIDs = append(passedRetestIDs, rt.ID)
+		}
+	}
+	unhandledEventIDs := []int64{}
+	for _, ev := range events {
+		if !ev.Handled {
+			unhandledEventIDs = append(unhandledEventIDs, ev.ID)
+		}
+	}
+
+	switch g.State {
+	case "blocked":
+		hours := int64(0)
+		if !g.UpdatedAt.IsZero() && now.After(g.UpdatedAt) {
+			hours = int64(now.Sub(g.UpdatedAt).Hours())
+		}
+		rec.BlockedHours = hours
+		rec.EvidenceIDs = append(rec.EvidenceIDs, id)
+		rec.EvidenceIDs = append(rec.EvidenceIDs, unhandledEventIDs...)
+		switch {
+		case hours > 72:
+			rec.Action, rec.Label = "flag", "建议标记异常"
+			rec.Reason = "阻塞已超过 72 小时（" + strconv.FormatInt(hours, 10) + "h），建议人工标记异常（flag）或恢复"
+			rec.Alternatives = []string{"resume"}
+		case hours > 24:
+			rec.Action, rec.Label = "resume", "建议恢复"
+			rec.Reason = "阻塞已超过 24 小时（" + strconv.FormatInt(hours, 10) + "h），建议人工恢复（resume）或标记异常（flag）"
+			rec.Alternatives = []string{"flag"}
+		default:
+			rec.Action, rec.Label = "observe", "观察等待"
+			rec.Reason = "阻塞未超过 24 小时，等待审批或人工处理"
+		}
+	case "completed":
+		if len(findings) > 0 && unconfirmed == 0 {
+			rec.Action, rec.Label = "advance_verified", "建议推进 verified"
+			rec.Reason = "关联 " + strconv.Itoa(confirmed) + " 条发现全部 confirmed，建议人工推进 verified（复测证据门由服务端把关）"
+			rec.EvidenceIDs = append(rec.EvidenceIDs, findingIDs...)
+			rec.EvidenceIDs = append(rec.EvidenceIDs, passedRetestIDs...)
+		} else {
+			rec.Action, rec.Label = "observe", "先复核发现"
+			rec.Reason = "仍有 " + strconv.Itoa(unconfirmed) + " 条未确认发现，先人工复核再推进 verified"
+			rec.EvidenceIDs = append(rec.EvidenceIDs, findingIDs...)
+			rec.EvidenceIDs = append(rec.EvidenceIDs, passedRetestIDs...)
+		}
+	case "verified":
+		rec.Action, rec.Label = "report", "建议进入报告"
+		rec.Reason = "复测已通过（verified），建议人工确认进入报告"
+		rec.EvidenceIDs = append(rec.EvidenceIDs, passedRetestIDs...)
+		rec.EvidenceIDs = append(rec.EvidenceIDs, findingIDs...)
+	default:
+		rec.Action, rec.Label = "observe", "持续观察"
+		rec.Reason = "委派处于 " + g.State + " 阶段，按既有监控节奏观察"
+		rec.EvidenceIDs = append(rec.EvidenceIDs, unhandledEventIDs...)
+		if len(rec.EvidenceIDs) == 0 {
+			rec.EvidenceIDs = append(rec.EvidenceIDs, id)
+		}
+	}
+	return rec
 }
