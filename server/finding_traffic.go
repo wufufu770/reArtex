@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -107,13 +108,19 @@ func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, wr
 		writeErr(w, 400, "invalid finding id")
 		return 0, false
 	}
-	f, err := s.m.pg.GetFinding(id)
-	if err != nil {
+	// 只读权限判据只需要 findings.task_id；直接按 []byte/int64 取列，
+	// 避免存量行 reproduction 为 NULL 时 json.RawMessage 扫描失败。
+	if err := s.m.pg.EnsureFindingReproductionSchema(); err != nil {
 		writeErr(w, 500, err.Error())
 		return 0, false
 	}
-	if f == nil {
-		writeErr(w, 404, "finding not found")
+	var ownerTask sql.NullInt64
+	if err := s.m.pg.QueryRow(`SELECT task_id FROM findings WHERE id=$1`, id).Scan(&ownerTask); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, "finding not found")
+			return 0, false
+		}
+		writeErr(w, 500, err.Error())
 		return 0, false
 	}
 	if taskID := r.URL.Query().Get("context_task"); taskID != "" {
@@ -122,7 +129,12 @@ func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, wr
 			writeErr(w, 404, "context task not found")
 			return 0, false
 		}
-		_, inherited, allowed := findingProvenanceInTask(task, f.TaskID)
+		var owner *int64
+		if ownerTask.Valid {
+			v := ownerTask.Int64
+			owner = &v
+		}
+		_, inherited, allowed := findingProvenanceInTask(task, owner)
 		if !allowed {
 			writeErr(w, 404, "finding not available in task context")
 			return 0, false
@@ -155,7 +167,18 @@ func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		evidenceError(w, err)
 		return
 	}
-	writeJSON(w, 200, trafficSummary(out))
+	// REPRO-VERIFY-1：只读步骤↔绑定一致性标注；不写库、不改任何状态/证据态/SoD/验证队列。
+	var repro []byte
+	if err := s.m.pg.QueryRow(`SELECT reproduction FROM findings WHERE id=$1`, id).Scan(&repro); err != nil {
+		evidenceError(w, err)
+		return
+	}
+	checks := db.CheckReproBindingConsistency(json.RawMessage(repro), out.Bindings)
+	resp := struct {
+		*db.FindingTraffic
+		ReproBindingChecks []db.ReproBindingCheck `json:"repro_binding_checks"`
+	}{FindingTraffic: trafficSummary(out), ReproBindingChecks: checks}
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {

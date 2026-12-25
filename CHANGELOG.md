@@ -1,3 +1,13 @@
+## 0.18.221 — feat(traffic)：步骤↔绑定一致性只读标注（REPRO-VERIFY-1，报告中心+流量专项 P0-3）
+
+**现状**：reArtex 有逐字 activity 比对与不可变快照哈希，但缺「复现步骤 ↔ 绑定快照」的机械对照，人工验证时要逐条肉眼比对。
+
+**落地**：`db/finding_reproduction.go` 增纯函数 `CheckReproBindingConsistency`（HTTP method/path/query 归一化比对，输出 `matched|mismatch|na`，非 HTTP/无绑定降级 `na`）；`server/finding_traffic.go` 的 `GET /api/exploration/findings/<built-in function id>/traffic` 增只读 `repro_binding_checks` 数组；新增 `server/repro_verify_test.go`。无新写接口，`mismatch` 不改变 `evidence_status`/`status`/节点验证态/SoD 队列，`matched` 仅为复核提示非「已验证」凭证。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `go test ./server -run TestFindingTrafficReproBindingChecksReadOnly` → PASS。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.220 — feat(agent)：report_finding 就地落库 reproduction（REPRO-TOOL-1，报告中心+流量专项 P0-2）
 
 **现状**：复现配方无写入口；证据与步骤形状分散在自由文本。
