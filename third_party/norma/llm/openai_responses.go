@@ -7,6 +7,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -194,8 +195,10 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 			Name      string `json:"name"`
 			Arguments string `json:"arguments"`
 		} `json:"item"`
-		Delta    string `json:"delta"` // *_text.delta / function_call_arguments.delta
-		Response struct {
+		Delta       string `json:"delta"` // *_text.delta / function_call_arguments.delta
+		ItemID      string `json:"item_id"`
+		OutputIndex int    `json:"output_index"`
+		Response    struct {
 			Status            string `json:"status"`
 			IncompleteDetails *struct {
 				Reason string `json:"reason"`
@@ -216,7 +219,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	switch kind {
 	case "response.output_item.added":
 		if f.Item.Type == "function_call" {
-			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name}, true, nil
+			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name, ToolSlot: f.Item.CallID}, true, nil
 		}
 	case "response.output_text.delta":
 		if f.Delta != "" {
@@ -228,7 +231,11 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		}
 	case "response.function_call_arguments.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta}, true, nil
+			slot := f.ItemID
+			if slot == "" {
+				slot = strconv.Itoa(f.OutputIndex)
+			}
+			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta, ToolSlot: slot}, true, nil
 		}
 	case "response.completed", "response.incomplete":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: "end_turn"}

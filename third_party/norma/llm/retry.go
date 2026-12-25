@@ -25,6 +25,10 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		return nil, err
 	}
 	retries := cfg.retries()
+	client := cfg.HTTPClient
+	if client == nil {
+		client = http.DefaultClient // 避免未配置 HTTPClient 时 nil panic
+	}
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
@@ -32,7 +36,7 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		}
 		setHeaders(req)
 
-		resp, err := cfg.HTTPClient.Do(req)
+		resp, err := client.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {
 			return resp, nil
 		}

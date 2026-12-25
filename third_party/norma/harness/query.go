@@ -808,25 +808,42 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 	exec = newStreamExec(l)
 	acc := llm.NewAccumulator()
 
-	var building bool
-	var curID, curName string
-	var curInput strings.Builder
-	finalizeTool := func() bool { // false = consumer stopped
-		if !building {
+	// TOOL-SLOT-1：按 StreamEvent.ToolSlot 维护多个在飞工具构造器。
+	// 未带槽键的旧适配器退化到单一 "" 槽，顺序流行为逐字不变；
+	// 带槽键的交错 argument delta 路由到各自槽，避免错参/空 {} 派发。
+	type pendingTool struct {
+		id, name string
+		input    strings.Builder
+	}
+	builders := map[string]*pendingTool{}
+	order := []string{}
+	activeSlot := ""
+	finalizeSlot := func(slot string) bool { // false = consumer stopped
+		b := builders[slot]
+		if b == nil {
 			return true
 		}
-		building = false
-		raw := strings.TrimSpace(curInput.String())
-		curInput.Reset()
+		delete(builders, slot)
+		raw := strings.TrimSpace(b.input.String())
 		if raw == "" || !jsonValid(raw) {
 			raw = "{}"
 		}
-		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: curID, Name: curName, Input: []byte(raw)}
+		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: b.id, Name: b.name, Input: []byte(raw)}
 		if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
 			return false
 		}
 		exec.add(block)
 		return exec.drain()
+	}
+	finalizeAll := func() bool {
+		snapshot := append([]string(nil), order...)
+		for _, slot := range snapshot {
+			if !finalizeSlot(slot) {
+				return false
+			}
+		}
+		order = order[:0]
+		return true
 	}
 
 	for ev, e := range l.deps.CallModel(l.ctx, req) {
@@ -835,21 +852,30 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			break
 		}
 		// Events that belong INSIDE a tool_use block must not reach
-		// finalizeTool below — that dispatches the tool and clears `building`,
+		// finalizeAll below — that dispatches the tool and clears its builder,
 		// so any argument delta still to come would be dropped on the floor
-		// (curInput.WriteString is gated on `building`) and the tool would run
-		// with raw == "{}" while acc.Message() records the real arguments.
-		// SEToolUseSignature trails the arguments in Gemini's current framing,
-		// but a gateway is free to attach extra_content to the chunk that only
-		// declares id/name — so route it to the accumulator, not the boundary.
+		// and the tool would run with raw == "{}" while acc.Message() records
+		// the real arguments. SEToolUseSignature trails the arguments in
+		// Gemini's framing; route it to the accumulator, not the boundary.
 		if ev.Type == llm.SEToolInputJSON || ev.Type == llm.SEToolUseSignature {
-			if building && ev.Type == llm.SEToolInputJSON {
-				curInput.WriteString(ev.Text)
+			slot := ev.ToolSlot
+			if slot == "" {
+				slot = activeSlot
+			}
+			if b := builders[slot]; b != nil && ev.Type == llm.SEToolInputJSON {
+				b.input.WriteString(ev.Text)
 			}
 			acc.Add(ev)
 			continue
 		}
-		if !finalizeTool() {
+		// 带槽键的并行工具不能被后续 SEToolUseStart 提前结算：
+		// 交错模型可能在调用 1 的 delta 之后才发调用 0 的 delta；只在终态帧统一结算。
+		// 无槽键的旧流仍按原行为在下一个 SEToolUseStart 结算前一个 "" 槽。
+		if ev.Type == llm.SEToolUseStart {
+			if !finalizeSlot("") {
+				return asst, exec, "", nil, true, false
+			}
+		} else if !finalizeAll() {
 			return asst, exec, "", nil, true, false
 		}
 		switch ev.Type {
@@ -862,11 +888,15 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 				return asst, exec, "", nil, true, false
 			}
 		case llm.SEToolUseStart:
-			curID, curName, building = ev.ToolID, ev.ToolName, true
+			activeSlot = ev.ToolSlot
+			if _, exists := builders[activeSlot]; !exists {
+				order = append(order, activeSlot)
+			}
+			builders[activeSlot] = &pendingTool{id: ev.ToolID, name: ev.ToolName}
 		}
 		acc.Add(ev)
 	}
-	if !finalizeTool() {
+	if !finalizeAll() {
 		return asst, exec, "", nil, true, false
 	}
 	l.usage.Add(acc.Usage)

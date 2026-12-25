@@ -1,3 +1,16 @@
+## 0.18.217 — fix(capability)：并行 tool_calls 按槽键分流交错 delta（TOOL-SLOT-1，A-16 Tier-0 例外）
+
+**现状**：模型无关能力层缺稳定调用槽键——`SEToolInputJSON` 不带 `ToolIndex`，Accumulator 与 harness 各自假设单在飞工具，交错并行工具参数会派发 `{}` 或错配；另 `doStream` 在 `cfg.HTTPClient==nil` 时 nil panic（既有测试暴露）。
+
+**落地**（嵌套 SDK 6 文件 + 新增测试 2 个，A-16 留痕）：
+- `StreamEvent` 增 `ToolSlot`（OpenAI `index` / Responses `item_id`）；Accumulator 与 harness 按槽路由，顺序流与无槽键适配器保持旧路径；终态帧统一结算多槽，按首次出现保序。
+- `llm/retry.go` 的 `doStream` 补 `http.DefaultClient` 兜底。
+- 新增 `third_party/norma/llm/tool_slot_test.go`、`harness/tool_slot_test.go`（交错参数分流）。
+
+**验证**：`gofmt` 无输出、`go build ./... && go vet ./...`、`go test ./llm ./harness` → `ok 2.954s / ok 0.704s`。
+
+**对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.216 — refactor(memory)：外挂记忆库去冗余保能力（AMBER-SIMPLIFY-1）
 
 **现状**：Amber/Veto 有 3 个 stdlib 重复包装、死函数 `amberSearch`、`var _ = func()` init hack 与 curator 每 generalize scope 一次 HTTP 的 N+1。

@@ -17,6 +17,7 @@ type Accumulator struct {
 	// toolSigs, so a signature frame naming index 0 lands on call 0 even after
 	// call 1 has started.
 	toolPos    map[int]int
+	toolBySlot map[string]int // ToolSlot -> position in toolInputs/toolSigs (parallel tool call routing)
 	textBuf    *strings.Builder
 	thinkBuf   *strings.Builder
 	thinkSig   string // signature for the current thinking block
@@ -56,7 +57,19 @@ func (a *Accumulator) Add(ev StreamEvent) {
 			a.toolPos = map[int]int{}
 		}
 		a.toolPos[ev.ToolIndex] = len(a.toolSigs) - 1
+		if ev.ToolSlot != "" {
+			if a.toolBySlot == nil {
+				a.toolBySlot = map[string]int{}
+			}
+			a.toolBySlot[ev.ToolSlot] = len(a.toolSigs) - 1
+		}
 	case SEToolInputJSON:
+		if ev.ToolSlot != "" {
+			if pos, ok := a.toolBySlot[ev.ToolSlot]; ok {
+				a.toolInputs[pos].WriteString(ev.Text)
+				return
+			}
+		}
 		if n := len(a.toolInputs); n > 0 {
 			a.toolInputs[n-1].WriteString(ev.Text)
 		}

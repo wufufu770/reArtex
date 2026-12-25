@@ -45,6 +45,11 @@ type StreamEvent struct {
 	// parallel calls); elsewhere it is 0 and consumers fall back to the most
 	// recently started call.
 	ToolIndex int
+	// ToolSlot is the provider-neutral stable key of a parallel tool call
+	// (OpenAI tool_calls[].index, Responses item_id, Anthropic content_block index).
+	// SEToolInputJSON carries it so interleaved argument deltas route to the
+	// correct call; empty = legacy single in-flight call fallback.
+	ToolSlot string
 	// Usage arrives on message_start and message_delta. For FormatAnthropic the
 	// two ECHO the input side (input_tokens, cache read/creation) rather than
 	// partitioning it, so folding them with Usage.Add double-counts those
