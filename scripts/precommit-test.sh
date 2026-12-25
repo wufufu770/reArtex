@@ -38,6 +38,9 @@ $GO_BIN build ./...
 echo "── [3/6] go vet ./..."
 $GO_BIN vet ./...
 
+echo "── [3.5/6] 跨模型 harness 契约门禁（D 组 4B/5C；只读/零出网/零 LLM）"
+bash scripts/verify-harness-contract.sh
+
 echo "── [4/6] go test ./... （CI 同款；--quick 跳过）"
 if [ "${1:-}" = "--quick" ]; then
   echo "   （--quick：跳过）"

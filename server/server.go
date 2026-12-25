@@ -1210,6 +1210,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerReportSettingsRoutes(mux)   // RC-2/RC-3：出具方设置、Logo 与命名预设
 	s.registerPersonalControlsRoutes(mux) // PA-DUET-2/3/4/6/8：主动工作控制、Brief、Routines、PS 校验
 	s.registerTrafficSuggestRoutes(mux)   // TF-5：只读候选 exchange 建议（严禁自动绑定）
+	s.registerCapabilityRoutes(mux)       // D 组 4A：模型能力证明式探测只读诊断面
 
 	// 扩展路由（各单元提供注册函数，这里是唯一接线点）：
 	// 任务大厅已弃用写面已于 AUDIT-HYGIENE 移除；保留出网治理状态。

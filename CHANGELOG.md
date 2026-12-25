@@ -1,3 +1,15 @@
+## 0.18.260 — feat(capability)：模型能力契约表与跨模型确定性门禁（D 组 4A/4B/5C）
+
+**现状**：`llm_capability_flags` CHECK 仅允许一个 flag，跨模型切换无安全面漂移门禁；按用户裁定不含靶场/LLM 评分基准。
+
+**落地**：
+- 4A：新增幂等 `db/schema_model_capabilities.sql` + `db/model_capabilities.go`（能力/证明来源白名单，`EnsureModelCapabilities` 启动接线 + 运行期就绪登记）；`server/capability_probe.go` 证明式探测（仅真实 400 响应与真实 usage/thinking signature 落库，纯透传观察者不剥参不重试不触碰 Tier-0），新增只读 `GET /api/settings/model-capabilities`（已在 `server/server.go` 接线，内部诊断面登记于 API 对齐白名单）。
+- 4B/5C：`server/capability_contract_test.go` 金标准快照（工具 schema 指纹、安全面哈希、八能力组、`sodpolicy` 放行/豁免清单），4 组 profile/model 切换零漂移；`scripts/verify-harness-contract.sh` 只读零出网零 LLM 门禁挂入 `scripts/precommit-test.sh`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`；隔离库 `db`/`server` 定向与 `bash scripts/verify-harness-contract.sh`、前端 13 项护栏全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.259 — perf(context)：前缀失效归因与三层上下文分工旋钮（D 组 1B/1C）
 
 **现状**：高缓存命中率下失效原因不可见（Frames：cache write 占输入花费 54–68%），三层上下文手段缺按 lane 的可回退旋钮。

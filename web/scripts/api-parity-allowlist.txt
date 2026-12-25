@@ -53,3 +53,4 @@
 /api/veto/eval | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
 /api/veto/release-gate | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
 /api/veto/runs | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/settings/model-capabilities | D 组 4A 模型能力证明式探测只读诊断面（内部/运维观测，非用户操作入口）

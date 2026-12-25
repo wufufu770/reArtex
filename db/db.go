@@ -785,6 +785,10 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsurePrefixUsageSchema(); err != nil {
 			return fmt.Errorf("apply prefix usage schema: %w", err)
 		}
+		// D 组 4A 模型能力契约表（证明式探测只读诊断面）。
+		if err := schemaDB.EnsureModelCapabilities(); err != nil {
+			return fmt.Errorf("apply model capabilities schema: %w", err)
+		}
 		// 传承图（P5，第三张图）：legacy_nodes/edges/usage。
 		if err := schemaDB.EnsureLegacySchema(); err != nil {
 			return fmt.Errorf("apply legacy schema: %w", err)

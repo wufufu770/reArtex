@@ -288,7 +288,8 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	llmRecordsSchemaReady.Store(pool, struct{}{})
 	llmUsageSchemaReady.Store(pool, struct{}{})
 	metricsSchemaReady.Store(pool, struct{}{})
-	prefixUsageSchemaReady.Store(pool, struct{}{}) // 1A 前缀净成本账本（db/prefix_usage.go）
+	prefixUsageSchemaReady.Store(pool, struct{}{})      // 1A 前缀净成本账本（db/prefix_usage.go）
+	modelCapabilitiesDDLApplied.Store(pool, struct{}{}) // D 组 4A 能力契约表（db/model_capabilities.go）
 	legacySchemaReady.Store(pool, struct{}{})
 	// 奇点循环执行层（db/looptrack.go）与经验权重卡（db/experience_weight.go）：
 	// v0.9.16 事故——这两层漏登记 ⇒ 生产受限角色运行期懒执行 DDL 被
