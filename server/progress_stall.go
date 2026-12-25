@@ -384,6 +384,7 @@ func (s *Server) autoPauseTaskOnNoProgress(taskID string) {
 		Summary:  "任务连续无有效产出，已自动暂停等待人工恢复（仅暂停，未写 done/timeout）。",
 	}
 	if _, err := s.m.pg.AddNotificationEvent(ctx, notify.EventTaskBlocked, 0, snap); err != nil {
+		// no-action: best-effort 通知，自动暂停本身已提交，不影响状态机
 		log.Printf("[stagnation] #%s 无进展通知事件写入失败: %v", taskID, err)
 	}
 }

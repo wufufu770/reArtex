@@ -1,3 +1,11 @@
+## 0.18.215 — test(lint)：卡死防护 5 项静态检查入回归（STALL-LINT-1）
+
+**落地**（脚本 1 个 + 测试 1 个 + 1 处 intent 标注）：`scripts/stall_lint.py` 检查钩子链完备性、阈值有界、错误分支不得只 log、`*sql.Rows` 不得丢弃、锁命名 `Locked` 约定；`server/stall_lint_test.go` 挂入 `go test ./server`；`server/progress_stall.go:386` 的 best-effort 通知补 `// no-action:` 意图标注。
+
+**验证**：`python3 scripts/stall_lint.py` → `5 checks passed`；`go test ./server -run 'TestStallLintChecksPass|TestIdleStop'` → `ok 0.757s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.214 — fix(agent)：工具错误连击确定性冻结（STALL-LINT-ERRSTREAK-1，卡死检查 #1）
 
 **现状**：`idlestop.go` 对 `isErr=true` 直接返回，换参数反复失败的 worker 既不被 loopguard（同签名）判重也不推进空转窗口，只能烧到 maxTurns/60 分钟停滞闸。
