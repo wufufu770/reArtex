@@ -22,9 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -55,7 +53,7 @@ func (s *Server) amberBaseURL() string {
 // amberToken 读 worker Bearer（环境变量 AMBER_WORKER_TOKEN——worker 令牌只写
 // 隔离区；key 只存环境变量）。
 func (s *Server) amberToken() string {
-	return strings.TrimSpace(osGetenv("AMBER_WORKER_TOKEN"))
+	return strings.TrimSpace(os.Getenv("AMBER_WORKER_TOKEN"))
 }
 
 // amberWrite 写一条记忆（agent 通道 → 隔离区；scope 按 reartex:<target_fp> 命名）。
@@ -172,31 +170,3 @@ func (s *Server) amberAuditWriteFailure(scope, session string, writeErr error) {
 		_ = err
 	}
 }
-
-// amberSearch 检索（read 面，owner 令牌走 REST——worker 令牌在 REST 面无读
-// 权限；worker 召回经 Amber 自身 inject 面 V2，不经此函数）。
-func (s *Server) amberSearch(q string, k int) ([]map[string]any, error) {
-	if !s.amberEnabled() {
-		return nil, fmt.Errorf("amber 未启用")
-	}
-	body, status, err := s.amberGet("/api/memory/search?q=" + urlQueryEscape(q) + "&k=" + strconv.Itoa(k))
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("amber search HTTP %d", status)
-	}
-	var out struct {
-		Hits []map[string]any `json:"hits"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, err
-	}
-	return out.Hits, nil
-}
-
-// ── 局部助手 ────────────────────────────────────────────────────────────────
-
-func osGetenv(k string) string { return os.Getenv(k) }
-
-func urlQueryEscape(q string) string { return url.QueryEscape(q) }

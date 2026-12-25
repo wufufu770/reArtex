@@ -1,3 +1,16 @@
+## 0.18.216 — refactor(memory)：外挂记忆库去冗余保能力（AMBER-SIMPLIFY-1）
+
+**现状**：Amber/Veto 有 3 个 stdlib 重复包装、死函数 `amberSearch`、`var _ = func()` init hack 与 curator 每 generalize scope 一次 HTTP 的 N+1。
+
+**落地**（业务文件 5 个 + 新增护栏 1 个，能力主干完全保留）：
+- 删 `amberSearch`/`osGetenv`/`urlQueryEscape`/`stringHasPrefix`，直接调用 stdlib；`var _ = func()` 改显式 `func init()`。
+- `amberActiveCount(scope)` → `amberActiveCounts()` 一轮只拉一次 `/api/memory/items` 并按 scope 计数。
+- 隔离区写入、观察清单、Veto 判定/导出、既有测试契约零变化。新增 `server/amb_memory_simplify_test.go`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAmberVetoComplexityRemoved|TestAuditorUsesStableSessionID'` → `ok 0.286s`；隔离库 `TestAmber|TestVeto|TestSelfEvolve` 除已知并行库干扰项全绿（单跑 `TestSelfEvolveStatusDisabled` PASS）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.215 — test(lint)：卡死防护 5 项静态检查入回归（STALL-LINT-1）
 
 **落地**（脚本 1 个 + 测试 1 个 + 1 处 intent 标注）：`scripts/stall_lint.py` 检查钩子链完备性、阈值有界、错误分支不得只 log、`*sql.Rows` 不得丢弃、锁命名 `Locked` 约定；`server/stall_lint_test.go` 挂入 `go test ./server`；`server/progress_stall.go:386` 的 best-effort 通知补 `// no-action:` 意图标注。

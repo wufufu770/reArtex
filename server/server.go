@@ -4474,7 +4474,7 @@ func (s *Server) settingsPayload() map[string]any {
 		// 令牌只回「已配置」布尔位（AMBER_*_TOKEN 是环境变量面）。
 		"amber_enabled":   s.amberEnabled(),
 		"amber_base_url":  s.amberBaseURL(),
-		"amber_token_set": s.amberToken() != "" || osGetenv("AMBER_OWNER_TOKEN") != "",
+		"amber_token_set": s.amberToken() != "" || os.Getenv("AMBER_OWNER_TOKEN") != "",
 	}
 }
 

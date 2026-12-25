@@ -23,6 +23,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,8 @@ func (s *Server) AmberCuratorObserve() {
 		log.Printf("[amber-curator] 隔离区读取失败（跳过本轮）: %v", err)
 		return
 	}
+	// 一轮只拉一次 active 列表，避免每个 generalize scope 各发一次 HTTP（N+1）。
+	activeCounts := s.amberActiveCounts()
 	var promote, review []string
 	for _, item := range quarantine {
 		scope, _ := item["scope"].(string)
@@ -79,18 +82,17 @@ func (s *Server) AmberCuratorObserve() {
 			continue
 		}
 		switch {
-		case stringHasPrefix(scope, "reartex:specialize:"):
+		case strings.HasPrefix(scope, "reartex:specialize:"):
 			promote = append(promote, itemID)
-		case stringHasPrefix(scope, "reartex:generalize"):
+		case strings.HasPrefix(scope, "reartex:generalize"):
 			// 卡面口径（I-05 对齐）：active≥2 **或** Veto recompute_verified 通过。
 			// 位空（I-06 未落地）时退化为 active≥2 代理判定。
-			n := s.amberActiveCount(scope)
-			if n >= 2 || amberVetoVerified(s.m.pg, scope) {
+			if activeCounts[scope] >= 2 || amberVetoVerified(s.m.pg, scope) {
 				promote = append(promote, itemID)
 			} else {
 				review = append(review, itemID)
 			}
-		case stringHasPrefix(scope, "doctrine:") || stringHasPrefix(scope, "reartex:doctrine:"):
+		case strings.HasPrefix(scope, "doctrine:") || strings.HasPrefix(scope, "reartex:doctrine:"):
 			// L3 教义层永不自动晋升（卡面显式化）：教义的品位判断只能由人做。
 			review = append(review, itemID)
 		default:
@@ -137,11 +139,12 @@ func (s *Server) amberQuarantine() ([]map[string]any, error) {
 	return out.Items, nil
 }
 
-// amberActiveCount 数某 scope 的 active 记录（简化代理判定）。
-func (s *Server) amberActiveCount(scope string) int {
+// amberActiveCounts 一次拉取 active 记录并按 scope 计数（消除 curator 的 N+1 HTTP）。
+func (s *Server) amberActiveCounts() map[string]int {
+	counts := map[string]int{}
 	body, status, err := s.amberGet("/api/memory/items?limit=200")
 	if err != nil || status != 200 {
-		return 0
+		return counts
 	}
 	var out struct {
 		Items []struct {
@@ -150,15 +153,14 @@ func (s *Server) amberActiveCount(scope string) int {
 		} `json:"items"`
 	}
 	if json.Unmarshal(body, &out) != nil {
-		return 0
+		return counts
 	}
-	n := 0
 	for _, it := range out.Items {
-		if it.Scope == scope && it.Status == "active" {
-			n++
+		if it.Status == "active" {
+			counts[it.Scope]++
 		}
 	}
-	return n
+	return counts
 }
 
 // amberGet 是 GET 的公共形态（owner token 优先）。
@@ -189,8 +191,5 @@ func (s *Server) amberGet(path string) ([]byte, int, error) {
 
 // amberOwnerToken 读 owner 令牌（晋升裁决面；worker 令牌无 review 权限）。
 func (s *Server) amberOwnerToken() string {
-	return strings.TrimSpace(osGetenv("AMBER_OWNER_TOKEN"))
+	return strings.TrimSpace(os.Getenv("AMBER_OWNER_TOKEN"))
 }
-
-// stringHasPrefix 是 strings.HasPrefix 的局部别名（避免 import 噪声）。
-func stringHasPrefix(s, p string) bool { return len(s) >= len(p) && s[:len(p)] == p }

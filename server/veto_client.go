@@ -517,10 +517,7 @@ func vetoVerifiedForScope(pg *db.DB, scope string) bool {
 // 包级装配（init 语义）：位从「slot_pending_i06」切到「wired」。
 // amber_semantics_test.go 的槽位空退化路径改为显式置 nil 模拟（位面语义的
 // 回归锚不丢）。
-var _ = func() bool {
-	amberVetoVerifiedFn = vetoVerifiedForScope
-	return true
-}()
+func init() { amberVetoVerifiedFn = vetoVerifiedForScope }
 
 // VetoReleaseGateVerdict 是发布门判定（接入点 c）：黄金套件最近一次评估
 // passed 且全量重算通过才放行。无记录 / 读账失败 = 挡（fail-closed：

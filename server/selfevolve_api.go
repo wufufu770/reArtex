@@ -18,6 +18,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -132,7 +133,7 @@ func (s *Server) selfEvolveAmberSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	k := clampInt(queryInt(r, "k", 10), 1, 100)
-	body, code, err := s.amberGet("/api/memory/search?q=" + urlQueryEscape(q) + "&k=" + strconv.Itoa(k))
+	body, code, err := s.amberGet("/api/memory/search?q=" + url.QueryEscape(q) + "&k=" + strconv.Itoa(k))
 	s.selfEvolveProxyRespond(w, body, code, err)
 }
 
