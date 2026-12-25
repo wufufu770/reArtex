@@ -366,6 +366,27 @@ func (s *Server) reportsImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
+	// RC-2 防线复用：导入路径必须与控制面秘密（.env / jwt.key / secrets / CA 私钥等）
+	// 做 realpath + 标记双重校验，避免把工作区秘密导入报告正文并通过下载外泄。
+	realWorkspace, err := filepath.EvalSymlinks(s.m.dir)
+	if err != nil {
+		writeErr(w, 500, "读取工作区失败")
+		return
+	}
+	realAbs, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		writeErr(w, 400, "读取失败: "+err.Error())
+		return
+	}
+	if reportPathEscapesControlPlane(realAbs, realWorkspace) {
+		writeErr(w, 403, "路径命中控制面秘密策略，禁止导入为报告")
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(realAbs))
+	if ext != ".md" && ext != ".txt" && ext != ".docx" {
+		writeErr(w, 400, "仅支持导入 md / txt / docx 报告")
+		return
+	}
 	data, err := os.ReadFile(abs)
 	if err != nil {
 		writeErr(w, 400, "读取失败: "+err.Error())

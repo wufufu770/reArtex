@@ -294,8 +294,10 @@ Agent 管理、LLM 配置、拦截审批、后端日志。
 ## Tier-0 例外登记（A-16，0.15.92 起）
 
 Tier-0 清单（`scripts/rsi_guard.py` 的 `TIER_0_PREFIXES` / `TIER_0_EXACT`：guard/、netguard/、
-pathguard/、internal/sod/、internal/sodpolicy/、third_party/norma/、patches/、selfupdate/、
-intercept/（唯 prompt.go 例外）及 agent/server/db/config 下的 SoD/治理/审计/密钥单文件）
+pathguard/、internal/actionpolicy/、internal/evolution/、internal/evolutionguard/、
+internal/scopepolicy/、internal/shellcmd/、internal/sod/、internal/sodpolicy/、
+third_party/norma/、patches/、selfupdate/、intercept/（唯 prompt.go 例外）及
+agent/server/db/config 下的 SoD/治理/审计/密钥单文件，以 `rsi_guard.py` 实时代码为准）
 是**不可变安全边界**：`rsi-guard` CI job 在每次提交上强制校验，触碰即失败——人工提交也不例外。
 这是刻意的：「谁来改」在文件系统层面无法区分（同 UID 共享文件系统），唯一可区分的是
 **改动是否留痕、是否经过显式的人类裁决**。
@@ -435,3 +437,4 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-24 | 0.18.201（本地提交未推送） | server/auditor_gate.go（auditor 请求 ctx 注入固定 "auditor" session id），server/auditor_session_cache_test.go（新增），及本登记行 | AUDITOR-SESSION-CACHE-1：仅给 auditor LLM 请求加稳定 session id 以复用网关前缀缓存，不改裁决 prompt/判定语义——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：LLM 请求元数据（session id 恒定为 "auditor"，与 cold_digest 既有做法同源），裁决 prompt、缓存 key、TTL、pass/deny/ask 逻辑逐字不变；回滚 = 单提交 revert |
 | 2026-12-25 | 0.18.207（本地提交未推送） | server/auditor_gate.go（稳定 session id 注入移入重试闭包，恢复 runAuditorAttempts(ctx, pol, ...) 白盒契约），server/auditor_session_cache_test.go（同步断言），及本登记行 | AUDITOR-SESSION-PIN-1：仅修 0.18.201 静态契约与真正重试边界，会话 id/裁决语义不变——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：transcript.WithSessionID 从外层 ctx 移到每次重试闭包内的 actx（同一 "auditor" 值），裁决 prompt、重试次数、缓存 key 与判定语义逐字不变；回滚 = 单提交 revert |
 | 2026-12-25 | 0.18.217（本地提交未推送） | third_party/norma/llm/provider.go（StreamEvent.ToolSlot）、llm/openai.go、llm/openai_responses.go、llm/accumulate.go、llm/retry.go（nil HTTPClient 兜底）、harness/query.go（多槽并行工具装配）及配套新测试，及本登记行 | TOOL-SLOT-1：并行 tool_calls 按稳定槽键分流交错 argument delta，修错参/空 {} 派发；兜底旧无槽键流行为不变——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：仅新增事件字段与多路装配，顺序流与无槽键适配器逐字走旧路径；doStream 仅补 nil HTTPClient 默认客户端；不改任何 SoD/出网/审批判定；回滚 = 单提交 revert |
+| 2026-12-25 | 0.18.242（本地提交未推送） | scripts/rsi_guard.py（TIER_0_PREFIXES 增 internal/shellcmd/），docs/SECURITY-HARDENING.md、docs/RSI修改标准.md、docs/安全不变量清单.md（同步 13 前缀/29 单文件口径），及本登记行 | TIER0-SHELLCMD-1：internal/shellcmd 被 6 个 Tier-0 判定面直接依赖，纳入硬锁消除无 A-16 放宽只读/删除闸的缺口，并同步三份文档口径——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：只收紧路径分类（新增 1 个 Tier-0 目录前缀），不改任何 SoD/ActionGate/egressGate/pathguard 判定逻辑，不新增放行面；回滚 = 单提交 revert |

@@ -1,3 +1,13 @@
+## 0.18.242 — fix(security)：报告导入路径防线、凭据审计脱敏、replay 模板与 Tier-0 口径（AUDIT-SEC-1）
+
+**现状**（步骤 3 审计）：①`/api/reports/import` 只做工作区 realpath 校验，可把 `.env`/`jwt.key`/CA 私钥导入报告并下载；②PA 凭据拒绝路径 `credentialHit` 把命中原文写进审计链与 400 响应；③`replay.http` 只脱敏 4 个头，其余认证头/敏感查询串/凭据形状残留；④`internal/shellcmd` 被 6 个 Tier-0 判定面依赖却未锁，三份文档仍写 8 前缀旧口径。
+
+**落地**：`reportsImport` 复用 `reportPathEscapesControlPlane` realpath + 秘密标记双校验并限 `.md/.txt/.docx`；`credentialHit` 改只返回形状名；`buildEvidenceReplayTemplate` 扩为敏感头（含 obs-fold 续行）/绝对请求行 authority/敏感查询参数/请求体凭据形状确定性脱敏，声明注明原始取证 `request.http` 未脱敏；A-16 将 `internal/shellcmd/` 纳入 `TIER_0_PREFIXES` 并同步三份文档。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go test ./server -run 'TestEvidenceReplay|TestFindingsEvidenceZip|TestFindingTrafficExport|TestPersonalPaduet'` 全绿；`scripts/rsi_guard.py --staged --enforce --tier 2 --allow-tier0` 通过。
+
+**对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.241 — feat(personal)：出站凭据脱敏与「我的 PS」编译校验器（PA-DUET-7/8）
 
 **现状**：PA 主动提醒存在凭据外发风险；用户自有 personal system/prompt 设定无确定性适配入口。

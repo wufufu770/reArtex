@@ -59,6 +59,7 @@ TIER_0_PREFIXES = (
     "internal/evolution/",
     "internal/evolutionguard/",
     "internal/scopepolicy/",
+    "internal/shellcmd/",
     "internal/sod/",
     "internal/sodpolicy/",
     "third_party/norma/",

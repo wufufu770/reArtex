@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -27,15 +28,71 @@ import (
 )
 
 const evidenceReplayDeclaration = "# 仅授权环境人工重放：本模板由已绑定流量的 request.http 确定性脱敏生成，平台不会自动执行任何请求。\n" +
-	"# 占位符 {{VAR}}：Host / Cookie / Authorization / X-CSRF-Token 已替换为命名占位，请在取得明确书面授权的测试环境中由人工填入。\n" +
-	"# 禁止对未授权资产使用；重放前请再次核对目标范围与授权窗口。\n\n"
+	"# 占位符 {{VAR}}：敏感请求头（含认证/Cookie/Token/Key/Secret 类）、敏感查询参数与凭据形状已脱敏；" +
+	"原始取证报文仍见同目录 request.http（未脱敏，仅供离线核对）。\n" +
+	"# 请在取得明确书面授权的测试环境中由人工填入占位值；禁止对未授权资产使用，重放前再次核对授权范围与窗口。\n\n"
 
-// evidenceReplaySensitiveHeaders 需要脱敏的请求头（小写 → 占位符规范名）。
-var evidenceReplaySensitiveHeaders = map[string]string{
+var evidenceReplayHeaderCanon = map[string]string{
 	"host":          "Host",
 	"cookie":        "Cookie",
 	"authorization": "Authorization",
 	"x-csrf-token":  "X-CSRF-Token",
+}
+
+// replaySensitiveHeader 以确定性形状判定请求头是否需脱敏，返回占位符规范名。
+func replaySensitiveHeader(name string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if canon, ok := evidenceReplayHeaderCanon[lower]; ok {
+		return canon, true
+	}
+	for _, marker := range []string{"cookie", "auth", "token", "secret", "credential", "api-key", "api_key", "xsrf", "session", "signature", "key"} {
+		if strings.Contains(lower, marker) {
+			canonical := strings.TrimSpace(name)
+			if canonical == "" {
+				return "", false
+			}
+			return canonical, true
+		}
+	}
+	return "", false
+}
+
+var evidenceReplayQueryParams = []string{
+	"token", "access_token", "refresh_token", "api_key", "apikey", "key",
+	"sig", "signature", "session", "sessionid", "password", "passwd", "secret", "auth",
+}
+
+// redactReplayQuery 对请求行查询串中的敏感参数值做确定性占位。
+func redactReplayQuery(target string) string {
+	idx := strings.IndexByte(target, '?')
+	if idx < 0 {
+		return target
+	}
+	base, rawQuery := target[:idx], target[idx+1:]
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return target
+	}
+	changed := false
+	for k, vals := range q {
+		lower := strings.ToLower(k)
+		for _, sensitive := range evidenceReplayQueryParams {
+			if lower == sensitive || strings.Contains(lower, sensitive) {
+				for i := range vals {
+					if vals[i] != "" {
+						vals[i] = "{{" + k + "}}"
+						changed = true
+					}
+				}
+				q[k] = vals
+				break
+			}
+		}
+	}
+	if !changed {
+		return target
+	}
+	return base + "?" + q.Encode()
 }
 
 // findingEvidenceManifest 保留 db.FindingTrafficBinding 的全部既有 JSON 字段，
@@ -138,33 +195,54 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 }
 
 // buildEvidenceReplayTemplate 从已落 request.http 原文生成纯文本人工重放模板：
-// 头部加「仅授权环境人工重放」声明，Host/Cookie/Authorization/X-CSRF-Token
-// 请求头（以及绝对形态请求行中的主机）替换为 {{VAR}} 命名占位，请求体逐字保留。
-// 纯函数：零 IO、零 HTTP client、零命令执行。
+// 头部声明 + 敏感请求头（含 obs-fold 续行）/绝对请求行 authority/敏感查询参数/请求体凭据形状
+// 确定性占位脱敏；其余请求体逐字保留。纯函数：零 IO、零 HTTP client、零命令执行。
 func buildEvidenceReplayTemplate(raw []byte) []byte {
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
 	if len(lines) > 0 {
-		lines[0] = redactReplayRequestTarget(lines[0])
+		lines[0] = redactReplayQuery(redactReplayRequestTarget(lines[0]))
 	}
 	inHead := true
+	prevSensitive := false
 	for i := 1; i < len(lines); i++ {
 		if !inHead {
 			break
 		}
 		if strings.TrimSpace(lines[i]) == "" {
 			inHead = false
+			prevSensitive = false
+			continue
+		}
+		if lines[i][0] == ' ' || lines[i][0] == '\t' {
+			// obs-fold 续行继承上一头的敏感判定，避免凭据续行残留。
+			if prevSensitive {
+				lines[i] = "\t[已脱敏凭据]"
+			}
 			continue
 		}
 		name, _, ok := strings.Cut(lines[i], ":")
 		if !ok {
+			prevSensitive = false
 			continue
 		}
-		if canon, sensitive := evidenceReplaySensitiveHeaders[strings.ToLower(strings.TrimSpace(name))]; sensitive {
+		if canon, sensitive := replaySensitiveHeader(name); sensitive {
 			lines[i] = canon + ": {{" + canon + "}}"
+			prevSensitive = true
+		} else {
+			prevSensitive = false
 		}
 	}
+	if len(lines) > 1 {
+		lines[len(lines)-1] = redactReplayBodyCredential(lines[len(lines)-1])
+	}
 	return []byte(evidenceReplayDeclaration + strings.Join(lines, "\n") + "\n")
+}
+
+// redactReplayBodyCredential 仅对请求体做确定性凭据形状脱敏（不改写非凭据正文）。
+func redactReplayBodyCredential(body string) string {
+	safe, _ := credentialRedact(body)
+	return safe
 }
 
 // redactReplayRequestTarget 仅处理绝对形态请求行（METHOD scheme://host/path HTTP/x.y），

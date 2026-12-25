@@ -169,14 +169,15 @@ var credentialShapeNames = []string{
 
 const credentialRedactionPlaceholder = "[已脱敏凭据]"
 
-// credentialHit 返回命中的凭据特征片段（空串 = 未命中；片段截断防敏感值整段进日志）。
+// credentialHit 只返回命中的凭据形状名（空串 = 未命中），绝不返回命中原文：
+// 调用方把结果写进审计链 Reason 与 HTTP 400 响应，返回原文会反向泄露凭据。
 func credentialHit(value string) string {
-	for _, re := range credentialRes {
-		if m := re.FindString(value); m != "" {
-			if len(m) > 60 {
-				m = m[:60]
+	for i, re := range credentialRes {
+		if re.MatchString(value) {
+			if i < len(credentialShapeNames) {
+				return credentialShapeNames[i]
 			}
-			return m
+			return "credential_shape"
 		}
 	}
 	return ""
