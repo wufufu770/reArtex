@@ -80,8 +80,8 @@ FROM llm_usage`).Scan(&total, &inputSum, &outputSum, &cacheRead, &cacheWrite, &e
 	}
 	var p50, p95 int64
 	if err := logMetricError("llmStats 分位延迟", pg.QueryRow(`
-SELECT COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0),
-       COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)
+SELECT COALESCE(round(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms))::bigint,0),
+       COALESCE(round(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms))::bigint,0)
 FROM llm_usage WHERE latency_ms > 0`).Scan(&p50, &p95)); err != nil {
 		writeErr(w, 500, "LLM 延迟分位聚合失败: "+err.Error())
 		return
@@ -89,8 +89,8 @@ FROM llm_usage WHERE latency_ms > 0`).Scan(&p50, &p95)); err != nil {
 	byWorker := []map[string]any{}
 	rows, err := pg.Query(`
 SELECT COALESCE(worker,''), count(*),
-       COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0),
-       COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0),
+       COALESCE(round(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms))::bigint,0),
+       COALESCE(round(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms))::bigint,0),
        COALESCE(sum(input_tokens),0), COALESCE(sum(cache_read),0)
 FROM llm_usage WHERE latency_ms > 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
 	if err != nil {

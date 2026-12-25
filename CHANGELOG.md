@@ -1,3 +1,13 @@
+## 0.18.206 — fix(metrics)：分位延迟 round(...)::bigint 后再 Scan（METRICS-PCTL-SCAN-1，全量回归）
+
+**现状**（0.18.151 错误上抛后暴露）：`percentile_cont` 返回 `double precision`（两条延迟 100/101 ⇒ 100.5），`llmStats` 直接 `Scan` 进 `int64` 报转换错误并 500（`TestLLMStatsSourcesUsageLedger` 在非整数分位时红）。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：全局分位与分 worker 分位四处 SQL 统一 `COALESCE(round(percentile_cont(...))::bigint,0)`；新增 `server/metrics_pctl_test.go` 钉住小数分位 200。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run '^TestLLMStatsFractionalPercentile$|^TestLLMStatsSourcesUsageLedger$'` → 双 PASS（`ok 30.397s`）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.205 — fix(report)：审计摘要查询改为文本参数（REPORT-GEN-AUDIT-PARAM-1，全量回归）
 
 **现状**（0.18.179 错误上抛后暴露）：`report_gen.go` 审计摘要 SQL 把 int64 `req.TaskID` 传给被 PG 推断为 TEXT 的 `$1`，pgx 报 `unable to encode 1 into text format for text (OID 25)`，`TestUnmetGoalsOnTaskAndReport` 独立复跑必红。
