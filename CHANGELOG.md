@@ -1,3 +1,13 @@
+## 0.18.227 — fix(agent)：并行块摘要补送历史原文（COMPACT-MSGS-PASS-1）
+
+**现状**：全景架构审计发现 `agent/compact.go` 的 `summarizeBlock` 接收 `msgs` 却未放进 `req.Messages`，只发「概括块 B1」指令，模型看不到历史导致摘要空洞，并被快照机制掩盖为成功。
+
+**落地**：`req.Messages = msgs + 摘要指令`；新增 `agent/compact_test.go` 的 `TestSummarizeBlockSendsHistoryToModel` 断言历史原文进入模型请求。零提示词改动、零门控影响。
+
+**验证**：`gofmt` 无输出、`go test ./agent -run 'TestSummarizeBlock|TestCompact|TestParallel'` → `ok 4.718s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.226 — fix(traffic)：明文 HTTP keep-alive 跨主机连接隔离（SEC-MITM-HOST-ISOLATION-1）
 
 **现状**：2026 技术扫描核实 `go-mitmproxy v1.9.2` 在同一客户端连接只拨一个上游（CVE-2026-138591，CVSS 8.2 同类）：明文 HTTP keep-alive 请求指向别的 host 时，目标 B 的路径/Cookie/Authorization 会被发往首个主机 A。

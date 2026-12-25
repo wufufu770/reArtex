@@ -168,6 +168,32 @@ func TestSummarizeBlockUnparseableOutputFails(t *testing.T) {
 	}
 }
 
+type cHistoryCaptureProvider struct {
+	seen []llm.Message
+}
+
+func (p *cHistoryCaptureProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.seen = req.Messages
+	return cAssistant(`{"block_id":"B3","active_findings":[],"tool_digests":[],"user_constraints":[],"narrative":"ok"}`), "stop", llm.Usage{}, nil
+}
+func (p *cHistoryCaptureProvider) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) { yield(llm.StreamEvent{}, errors.New("not used")) }
+}
+
+func TestSummarizeBlockSendsHistoryToModel(t *testing.T) {
+	p := &cHistoryCaptureProvider{}
+	hist := cTurn("重要约束：仅测授权域", "已确认 SQL 注入")
+	if _, ok := summarizeBlock(context.Background(), p, "B3", hist, time.Second); !ok {
+		t.Fatal("摘要应成功")
+	}
+	if len(p.seen) != len(hist)+1 {
+		t.Fatalf("请求应包含全部历史 + 指令，得到 %d 条", len(p.seen))
+	}
+	if !strings.Contains(messageText(p.seen[0]), "重要约束") || !strings.Contains(messageText(p.seen[1]), "SQL 注入") {
+		t.Fatalf("历史原文未送入模型: %+v", p.seen)
+	}
+}
+
 func TestCompactionConfigDefaultRatio75(t *testing.T) {
 	cfg := compactionConfig(200000)
 	if cfg.AutoCompactRatio != compactTriggerRatio {

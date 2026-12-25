@@ -145,8 +145,13 @@ const compactBlockPrompt = `以下是会话历史中的一个连续块。请输�
 // summarizeBlock 请求单块摘要并解析：超时 + 指数退避重试 compactMaxBackoff 次；
 // 调用成功但输出不可解析视同失败。ok=false ⇒ 调用方落原文摘要。
 func summarizeBlock(ctx context.Context, prov llm.Provider, blockID string, msgs []llm.Message, timeout time.Duration) (compactSummary, bool) {
+	// 待摘要的历史必须随请求送出——此前 msgs 参数未进入 req.Messages，模型只能
+	// 拿到「概括块 B1」的指令而无原文，产出空洞摘要并被快照机制掩盖为成功。
+	reqMsgs := make([]llm.Message, 0, len(msgs)+1)
+	reqMsgs = append(reqMsgs, msgs...)
+	reqMsgs = append(reqMsgs, llm.UserText(fmt.Sprintf(compactBlockPrompt, blockID)))
 	req := llm.CompletionRequest{
-		Messages: []llm.Message{llm.UserText(fmt.Sprintf(compactBlockPrompt, blockID))},
+		Messages: reqMsgs,
 		Thinking: "disabled", // 摘要不需要思考；也避免触发 H-06 剥参路径
 	}
 	for attempt := 0; attempt <= compactMaxBackoff; attempt++ {
@@ -303,7 +308,7 @@ func enableParallelCompact(opts *agentcore.Options, prov llm.Provider, meter fun
 // enableParallelCompactSnap 是 enableParallelCompact 的 H-12（0.15.209）扩展：
 // savePreCompact 非 nil 时包一层 snapshotCompactor——压缩实际发生（输出比输入
 // 条数少）时先把压缩前原始 msgs 存 pre_compact 快照；**存失败即拒绝本轮压缩**
-//（返回原 msgs / 不压缩——「无快照不压缩」强制语义，卡面验收 1）。
+// （返回原 msgs / 不压缩——「无快照不压缩」强制语义，卡面验收 1）。
 func enableParallelCompactSnap(opts *agentcore.Options, prov llm.Provider, meter func(CompactReport), savePreCompact func([]llm.Message) error) {
 	if opts == nil || opts.Compaction == nil || prov == nil || opts.Compactor != nil {
 		return
