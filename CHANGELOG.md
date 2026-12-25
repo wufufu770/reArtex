@@ -1,3 +1,13 @@
+## 0.18.211 — test(isolation)：固化隔离库回归入口与过期文档口径（TESTISOL-CMD-1，L0-1/3/6/8）
+
+**现状**：并行全量 `go test ./...` 的 42P01/3D000/53300 伪失败常被误判为代码回归；旧基线文档（0.18.18）与 RELEASE_NOTES 已过期。
+
+**落地**（脚本 1 个 + 文档 1 个）：新增 `scripts/test-isolated.sh` 自动派生独立测试 DSN；`docs/开发纪律.md` 新增 §7 测试库隔离与过期文档指针（不新增长篇 markdown）。
+
+**验证**：`scripts/test-isolated.sh ./cmd/artex -count=1` → `ok 0.284s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.210 — perf(db)：偏锋总览 1+3N 查询收敛为 3 条批量 ANY（EDGE-OVERVIEW-BATCH-1，L0-4）
 
 **现状**：`ListEdgeTasksOverview` 对每个 edge 任务发 `ListEdgeCells` + `OpenEdgeRun` + `stop_reason` 统计 = 1+3N 次 SQL。
