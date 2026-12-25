@@ -12,6 +12,7 @@ import {
   FilterXIcon,
   ListChecksIcon,
   Loader2Icon,
+  Maximize2Icon,
   RadioTowerIcon,
   SearchIcon,
   Trash2Icon,
@@ -20,6 +21,7 @@ import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
+import { PacketShotModal } from "@/components/packet-shot-modal";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -154,6 +156,8 @@ export default function TrafficPage() {
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [shotOpen, setShotOpen] = React.useState(false);
+  const [packetQuery, setPacketQuery] = React.useState("");
 
   const [hosts, setHosts] = React.useState<TrafficHost[]>([]); // target picker
   const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]); // checked in picker
@@ -820,17 +824,35 @@ export default function TrafficPage() {
           onBound={() => setSelectedFlows(new Set())}
         />
       ) : null}
-      <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
+      <Sheet
+        open={selected !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setSelected(null);
+            setShotOpen(false);
+          }
+        }}
+      >
         <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
           {selected && (
             <>
               <SheetHeader className="border-b px-5 py-4">
-                <div className="flex items-center gap-2 pr-8">
+                <div className="flex items-center gap-2 pr-12">
                   <MethodBadge method={selected.method} />
                   <Badge variant="secondary" className={cn("font-mono tabular-nums", statusTone(selected.status))}>
                     {selected.status}
                   </Badge>
-                  <span className="ml-auto text-muted-foreground text-xs tabular-nums">{fmtTime(selected.ts)}</span>
+                  <span className="text-muted-foreground text-xs tabular-nums">{fmtTime(selected.ts)}</span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="ml-auto h-7"
+                    disabled={!detail}
+                    title={detail ? "请求与响应左右同屏，便于截图取证" : "等待报文加载完成"}
+                    onClick={() => setShotOpen(true)}
+                  >
+                    <Maximize2Icon className="size-3.5" /> 全屏截图模式
+                  </Button>
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
@@ -847,7 +869,11 @@ export default function TrafficPage() {
                       加载报文…
                     </div>
                   ) : (
-                    <HttpCodeBlock raw={requestWithHost(detail?.req ?? "", selected)} />
+                    <HttpCodeBlock
+                      raw={requestWithHost(detail?.req ?? "", selected)}
+                      searchTerm={packetQuery}
+                      onSearchTermChange={setPacketQuery}
+                    />
                   )}
                 </TabsContent>
                 <TabsContent value="response" className="min-h-0 overflow-auto">
@@ -857,7 +883,11 @@ export default function TrafficPage() {
                       加载报文…
                     </div>
                   ) : (
-                    <HttpCodeBlock raw={detail?.resp ?? ""} />
+                    <HttpCodeBlock
+                      raw={detail?.resp ?? ""}
+                      searchTerm={packetQuery}
+                      onSearchTermChange={setPacketQuery}
+                    />
                   )}
                 </TabsContent>
               </Tabs>
@@ -865,6 +895,22 @@ export default function TrafficPage() {
           )}
         </SheetContent>
       </Sheet>
+      {selected && detail && shotOpen && (
+        <PacketShotModal
+          header={{
+            method: selected.method,
+            status: selected.status,
+            ts: selected.ts,
+            host: selected.host,
+            url: selected.url,
+          }}
+          req={requestWithHost(detail.req, selected)}
+          resp={detail.resp}
+          searchTerm={packetQuery}
+          onSearchTermChange={setPacketQuery}
+          onClose={() => setShotOpen(false)}
+        />
+      )}
 
       <AlertDialog
         open={deleteMode !== null}

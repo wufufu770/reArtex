@@ -1,14 +1,18 @@
 "use client";
 import * as React from "react";
 
-import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, SearchIcon, WrapTextIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn, copyText } from "@/lib/utils";
 
-function statusTone(status: number) {
+// 超过 512 KiB 的正文默认不自动叠加 <mark>（避免生成上万个高亮节点卡死渲染），
+// 仍可计数，并给「仍要高亮」手动开关。
+const HIGHLIGHT_LIMIT = 512 * 1024;
+
+export function statusTone(status: number) {
   if (status >= 500) return "text-red-500";
   if (status >= 400) return "text-amber-500";
   if (status >= 300) return "text-blue-500";
@@ -16,15 +20,74 @@ function statusTone(status: number) {
   return "text-muted-foreground";
 }
 
+// net/http 把 Host 放在 Header 之外，旧录制可能缺 Host 头；展示时补上。
+export function requestWithHost(raw: string, host: string, url: string): string {
+  if (!raw.trim() || /^host\s*:/im.test(raw)) return raw;
+  let h = host;
+  try {
+    h = new URL(url).host || host;
+  } catch {
+    // 相对/旧 URL 回退到索引的 host
+  }
+  const nl = raw.includes("\r\n") ? "\r\n" : "\n";
+  const end = raw.indexOf(nl);
+  if (end < 0) return `${raw}${nl}Host: ${h}`;
+  return `${raw.slice(0, end + nl.length)}Host: ${h}${nl}${raw.slice(end + nl.length)}`;
+}
+
+// 当前高亮词一次注入，所有语法 token 渲染器共享，不逐层透传 props。
+// 语法色保留，命中片段在其之上叠加黄色 <mark>。
+const HlCtx = React.createContext("");
+
+function Hl({ text, className }: { text: string; className?: string }) {
+  const term = React.useContext(HlCtx);
+  if (!term || !text) return <span className={className}>{text}</span>;
+  const hay = text.toLowerCase();
+  const needle = term.toLowerCase();
+  const parts: React.ReactNode[] = [];
+  let i = 0;
+  for (;;) {
+    const idx = hay.indexOf(needle, i);
+    if (idx < 0) {
+      parts.push(text.slice(i));
+      break;
+    }
+    if (idx > i) parts.push(text.slice(i, idx));
+    parts.push(
+      <mark key={`${idx}-${i}`} className="rounded-[2px] bg-yellow-300 text-black">
+        {text.slice(idx, idx + needle.length)}
+      </mark>,
+    );
+    i = idx + needle.length;
+  }
+  return <span className={className}>{parts}</span>;
+}
+
+// countMatches 统计大小写不敏感的字面子串命中次数（非重叠），与 <mark> 口径一致。
+export function countMatches(hayRaw: string, termRaw: string): number {
+  if (!termRaw) return 0;
+  const hay = hayRaw.toLowerCase();
+  const needle = termRaw.toLowerCase();
+  let n = 0;
+  let i = 0;
+  for (;;) {
+    const idx = hay.indexOf(needle, i);
+    if (idx < 0) break;
+    n++;
+    i = idx + needle.length;
+  }
+  return n;
+}
+
 function StartLine({ line }: { line: string }) {
   const response = /^(HTTP\/\S+)(\s+)(\d{3})(.*)$/.exec(line);
   if (response) {
     return (
       <>
-        <span className="text-muted-foreground">{response[1]}</span>
+        <Hl text={response[1]} className="text-muted-foreground" />
         {response[2]}
-        <span className={statusTone(Number(response[3]))}>{response[3]}</span>
-        {response[4]}
+        <Hl text={response[3]} className={statusTone(Number(response[3]))} />
+        <Hl text={response[4]} />
       </>
     );
   }
@@ -33,26 +96,26 @@ function StartLine({ line }: { line: string }) {
   if (request) {
     return (
       <>
-        <span className="font-semibold text-primary">{request[1]}</span>
+        <Hl text={request[1]} className="font-semibold text-primary" />
         {request[2]}
-        <span className="text-chart-2">{request[3]}</span>
+        <Hl text={request[3]} className="text-chart-2" />
         {request[4]}
-        <span className="text-muted-foreground">{request[5]}</span>
+        <Hl text={request[5]} className="text-muted-foreground" />
       </>
     );
   }
 
-  return line;
+  return <Hl text={line} />;
 }
 
 function HeaderLine({ line }: { line: string }) {
   const separator = line.indexOf(":");
-  if (separator <= 0) return line;
+  if (separator <= 0) return <Hl text={line} />;
   return (
     <>
-      <span className="text-primary">{line.slice(0, separator)}</span>
+      <Hl text={line.slice(0, separator)} className="text-primary" />
       <span className="text-muted-foreground">:</span>
-      <span className="text-chart-2">{line.slice(separator + 1)}</span>
+      <Hl text={line.slice(separator + 1)} className="text-chart-2" />
     </>
   );
 }
@@ -63,19 +126,15 @@ function JsonBody({ body }: { body: string }) {
   let cursor = 0;
   for (const match of body.matchAll(tokens)) {
     const index = match.index ?? 0;
-    if (index > cursor) parts.push(body.slice(cursor, index));
+    if (index > cursor) parts.push(<Hl key={`t${cursor}`} text={body.slice(cursor, index)} />);
     let className = "text-chart-4";
     if (match[1]) className = match[2] ? "text-primary" : "text-chart-2";
     else if (match[3]) className = "text-chart-3";
-    parts.push(
-      <span key={`${index}-${match[0].length}`} className={className}>
-        {match[0]}
-      </span>,
-    );
+    parts.push(<Hl key={`${index}-${match[0].length}`} text={match[0]} className={className} />);
     cursor = index + match[0].length;
   }
-  if (cursor < body.length) parts.push(body.slice(cursor));
-  return parts;
+  if (cursor < body.length) parts.push(<Hl key={`e${cursor}`} text={body.slice(cursor)} />);
+  return <>{parts}</>;
 }
 
 function MarkupBody({ body }: { body: string }) {
@@ -84,16 +143,12 @@ function MarkupBody({ body }: { body: string }) {
   let cursor = 0;
   for (const match of body.matchAll(tags)) {
     const index = match.index ?? 0;
-    if (index > cursor) parts.push(body.slice(cursor, index));
-    parts.push(
-      <span key={`${index}-${match[0].length}`} className="text-primary">
-        {match[0]}
-      </span>,
-    );
+    if (index > cursor) parts.push(<Hl key={`t${cursor}`} text={body.slice(cursor, index)} />);
+    parts.push(<Hl key={`${index}-${match[0].length}`} text={match[0]} className="text-primary" />);
     cursor = index + match[0].length;
   }
-  if (cursor < body.length) parts.push(body.slice(cursor));
-  return parts;
+  if (cursor < body.length) parts.push(<Hl key={`e${cursor}`} text={body.slice(cursor)} />);
+  return <>{parts}</>;
 }
 
 type BodyFormat = "json" | "markup" | "plain";
@@ -108,17 +163,42 @@ function detectBodyFormat(body: string): BodyFormat {
 function HighlightedBody({ body, format }: { body: string; format: BodyFormat }) {
   if (format === "json") return <JsonBody body={body} />;
   if (format === "markup") return <MarkupBody body={body} />;
-  return body;
+  return <Hl text={body} />;
 }
 
-export function HttpCodeBlock({ raw }: { raw: string }) {
+export function HttpCodeBlock({
+  raw,
+  searchTerm = "",
+  onSearchTermChange,
+  className,
+}: {
+  raw: string;
+  searchTerm?: string;
+  onSearchTermChange?: (term: string) => void;
+  className?: string;
+}) {
   const [wrapLines, setWrapLines] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
+  const [internalQuery, setInternalQuery] = React.useState(searchTerm);
+  // 手动高亮开关与当前报文绑定：切到另一条报文时自动恢复默认不高亮。
+  const [forceFor, setForceFor] = React.useState<string | null>(null);
+  const controlled = onSearchTermChange !== undefined;
+  const query = controlled ? searchTerm : internalQuery;
+
+  React.useEffect(() => {
+    if (!controlled) setInternalQuery(searchTerm);
+  }, [searchTerm, controlled]);
+
   const value = raw || "（空）";
+  const forceHighlight = forceFor === raw;
   const lines = value.replaceAll("\r\n", "\n").split("\n");
   const separator = lines.indexOf("");
   const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
   const bodyFormat = detectBodyFormat(body);
+  const largeBody = body.length > HIGHLIGHT_LIMIT;
+  const term = query.trim();
+  const activeTerm = largeBody && !forceHighlight ? "" : term;
+  const matches = React.useMemo(() => countMatches(value, term), [value, term]);
 
   React.useEffect(() => {
     if (!copied) return;
@@ -143,8 +223,13 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
   };
 
   return (
-    <div className="relative mx-3 my-4 overflow-hidden rounded-md border bg-background shadow-xs">
-      <div className="absolute top-2 right-2 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
+    <div
+      className={cn(
+        "relative mx-3 my-4 flex max-h-[calc(100vh-15rem)] min-h-0 flex-col overflow-hidden rounded-md border bg-background shadow-xs",
+        className,
+      )}
+    >
+      <div className="absolute top-2 right-2 z-10 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -182,7 +267,7 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
         aria-multiline="true"
         aria-readonly="true"
         tabIndex={0}
-        className="max-h-[calc(100vh-15rem)] min-w-0 overflow-auto bg-background py-3 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="min-h-0 flex-1 overflow-auto bg-background py-3 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         onKeyDown={(event) => {
           if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "a") return;
           event.preventDefault();
@@ -194,23 +279,64 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
           selection.addRange(range);
         }}
       >
-        {lines.map((line, index) => (
-          <div
-            key={`${index}-${line}`}
-            data-line={index + 1}
-            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
-          >
-            <code
-              className={cn(
-                "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
-                wrapLines ? "break-words whitespace-pre-wrap" : "whitespace-pre",
-              )}
+        <HlCtx.Provider value={activeTerm}>
+          {lines.map((line, index) => (
+            <div
+              key={`${index}-${line}`}
+              data-line={index + 1}
+              className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
             >
-              {renderLine(line, index)}
-            </code>
-          </div>
-        ))}
+              <code
+                className={cn(
+                  "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
+                  wrapLines ? "break-words whitespace-pre-wrap" : "whitespace-pre",
+                )}
+              >
+                {renderLine(line, index)}
+              </code>
+            </div>
+          ))}
+        </HlCtx.Provider>
       </div>
+      <div className="flex items-center gap-2 border-t bg-muted/20 px-2 py-1">
+        <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+        <input
+          value={query}
+          onChange={(e) => {
+            if (onSearchTermChange) onSearchTermChange(e.target.value);
+            else setInternalQuery(e.target.value);
+          }}
+          placeholder="在报文中搜索（高亮全部命中）"
+          aria-label="在报文中搜索"
+          className="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-muted-foreground/60"
+        />
+        {term && (
+          <span
+            className={cn(
+              "shrink-0 text-xs tabular-nums",
+              matches ? "font-medium text-foreground" : "text-muted-foreground",
+            )}
+          >
+            {matches} 处命中{largeBody && !forceHighlight ? "（未高亮）" : ""}
+          </span>
+        )}
+        {largeBody && term && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-xs"
+            onClick={() => setForceFor(forceHighlight ? null : raw)}
+          >
+            {forceHighlight ? "关闭高亮" : "仍要高亮"}
+          </Button>
+        )}
+      </div>
+      {largeBody && term && !forceHighlight && (
+        <div className="border-t bg-amber-500/10 px-2 py-1 text-xs text-amber-700 dark:text-amber-400">
+          正文超过 512 KiB，为避免渲染卡顿默认不自动高亮；仍可查看命中计数或手动开启高亮。
+        </div>
+      )}
     </div>
   );
 }

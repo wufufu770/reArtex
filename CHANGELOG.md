@@ -1,3 +1,13 @@
+## 0.18.222 — feat(traffic)：报文内搜索高亮、命中计数与全屏截图模式（TF-1 / REPRO-PACKET-UI-1）
+
+**现状**：`HttpCodeBlock` 只有行号/语法色/复制，敏感信息定位与截图要切外部代理工具。
+
+**落地**（前端 5 文件）：`http-code-block.tsx` 增字面搜索、语法色上叠加 `<mark>` 高亮、`countMatches` 命中数与 `className` 透传，>512KiB 默认不高亮并提示；新增 `packet-shot-modal.tsx`（自说明头 + 请求/响应左右同屏 + 共享搜索）；`traffic-evidence-viewer.tsx`、流量页 Sheet 与 MITM 中心详情全部接线（MITM 纯 `<pre>` 改 `HttpCodeBlock`）。无新后端、无新出网、复用现有面板无新侧边栏。
+
+**验证**：`npm run test:guards` 全绿、`npx tsc --noEmit` 0 错误、`npx biome check` 改动文件 0 error。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.221 — feat(traffic)：步骤↔绑定一致性只读标注（REPRO-VERIFY-1，报告中心+流量专项 P0-3）
 
 **现状**：reArtex 有逐字 activity 比对与不可变快照哈希，但缺「复现步骤 ↔ 绑定快照」的机械对照，人工验证时要逐条肉眼比对。

@@ -10,6 +10,7 @@ import * as React from "react";
 import { DownloadIcon, PlayIcon, RefreshCwIcon, SendIcon, SquareIcon, WaypointsIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { HttpCodeBlock } from "@/components/http-code-block";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -309,15 +310,11 @@ export default function MitmPage() {
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-6">
             <div className="grid gap-1">
               <p className="font-medium text-sm">请求原文</p>
-              <pre className="overflow-x-auto whitespace-pre-wrap rounded-md bg-muted/50 p-3 text-xs">
-                {detail?.req}
-              </pre>
+              <HttpCodeBlock raw={detail?.req ?? ""} className="mx-0 my-1" />
             </div>
             <div className="grid gap-1">
               <p className="font-medium text-sm">响应原文</p>
-              <pre className="overflow-x-auto whitespace-pre-wrap rounded-md bg-muted/50 p-3 text-xs">
-                {detail?.resp}
-              </pre>
+              <HttpCodeBlock raw={detail?.resp ?? ""} className="mx-0 my-1" />
               <p className="text-muted-foreground text-xs">
                 超长正文以「…[truncated] @blob」预览，完整内容走本项目的 blob 端点分段读取。
               </p>
