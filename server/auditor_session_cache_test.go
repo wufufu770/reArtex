@@ -13,7 +13,7 @@ func TestAuditorUsesStableSessionID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), `transcript.WithSessionID(ctx, "auditor")`) {
+	if !strings.Contains(string(b), `transcript.WithSessionID(actx, "auditor")`) {
 		t.Fatal("auditor 请求须带稳定 session id")
 	}
 }

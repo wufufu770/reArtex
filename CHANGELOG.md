@@ -1,3 +1,13 @@
+## 0.18.207 — fix(auditor)：稳定 session id 注入移入重试闭包（AUDITOR-SESSION-PIN-1，A-16 Tier-0 例外）
+
+**现状**（0.18.201 全量回归暴露）：`TestAuditorGateWiringRetryEngine` 白盒断言 `runAuditorAttempts(ctx, pol,`，0.18.201 改成 `auditCtx` 打红该契约。
+
+**落地**（业务文件 1 个 + 测试断言同步，A-16 留痕）：session id 注入放进每次重试闭包内的 `actx`，恢复唯一入口原文；"auditor" 值、重试次数、裁决语义不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAuditorGateWiringRetryEngine|TestAuditorUsesStableSessionID|TestAuditorCacheEvictsDeterministicFIFO'` → `ok 0.605s`。
+
+**对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.206 — fix(metrics)：分位延迟 round(...)::bigint 后再 Scan（METRICS-PCTL-SCAN-1，全量回归）
 
 **现状**（0.18.151 错误上抛后暴露）：`percentile_cont` 返回 `double precision`（两条延迟 100/101 ⇒ 100.5），`llmStats` 直接 `Scan` 进 `int64` 报转换错误并 500（`TestLLMStatsSourcesUsageLedger` 在非整数分位时红）。

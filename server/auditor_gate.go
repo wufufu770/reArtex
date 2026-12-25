@@ -383,11 +383,10 @@ func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorReque
 		Temperature: &temp,
 		// 同 normalizer（v9-batch1e）：不强制 disabled，避免网关禁思考空响应。
 	}
-	// AUDITOR-SESSION-CACHE-1（调研3 #3）：固定 session id 让支持前缀缓存的网关
-	// 复用 auditor 稳定 system/category_table 输入；裁决 prompt 与判定语义零变化。
-	auditCtx := transcript.WithSessionID(ctx, "auditor")
-	out, err := runAuditorAttempts(auditCtx, pol, func(actx context.Context, attempt int) (sod.AuditorVerdict, auditorFailureKind, error) {
-		return s.auditorAttempt(actx, prov, req, llmReq, pol, attempt)
+	// AUDITOR-SESSION-CACHE-1：在重试闭包内注入稳定 session id，保持唯一入口
+	// runAuditorAttempts(ctx, pol, ...) 的既有白盒契约与重试预算不变。
+	out, err := runAuditorAttempts(ctx, pol, func(actx context.Context, attempt int) (sod.AuditorVerdict, auditorFailureKind, error) {
+		return s.auditorAttempt(transcript.WithSessionID(actx, "auditor"), prov, req, llmReq, pol, attempt)
 	})
 	if err != nil {
 		// 失败仍上抛（不缓存、不改成放行）：链侧既有 auditorFallback 按种类兜底，
