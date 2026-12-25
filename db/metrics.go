@@ -4,8 +4,9 @@ package db
 //
 // 两块：
 //  1. llm_profile_prices —— 单价表（经济配置，允许运维编辑；不进 llm_profiles 的
-//     手写 CRUD 路径，避免为三列改动六个耦合点）。键 = profile name（改名时价格
-//     不跟随——价格是运维对"那个模型档"的输入，改名属重建，重录一次即可）。
+//     手写 CRUD 路径，避免为三列改动六个耦合点）。键 = profile name 或 model name
+//     （计价按 model 命中优先 → profile_name 兜底；运维按通道名配价时 profile≠model
+//     也能正确计成本，改名属重建，重录一次即可）。
 //  2. RunMetricsSnapshot —— 一次 run（按 task）的指标快照：
 //     tokens by role（llm_usage，lane 名即 worker 列）、$/run（单价×tokens，
 //     cache 分列计价，judge lane 单列）、blocked 意图数、planner 扫描构成
@@ -20,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -164,18 +166,14 @@ func (d *DB) RunMetricsSnapshot(taskID int64) (*RunMetricsSnapshot, error) {
 		return nil, fmt.Errorf("读取任务探索图 id 失败: %w", err)
 	}
 
-	// 1) tokens by lane（llm_usage.task_id 是 TEXT）。models 列必须走 to_jsonb：
-	// pgx stdlib 对裸 text[] 返回的是 PG 数组字面量（"{a,b}"）而非 JSON，
-	// Go 侧 json.Unmarshal 会静默失败 → lane.Models 恒空 → priceOf 恒 0
-	//（0.15.191 前的真实缺陷：CostTotal/prices_missing 从未真正算出来过）。
-	rows, err := d.Query(`SELECT COALESCE(worker,''), count(*), sum(input_tokens), sum(output_tokens),
- sum(cache_read), sum(cache_write), count(*) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status<>'ok'),
- COALESCE(to_jsonb(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL)), '[]'::jsonb)
-FROM llm_usage WHERE task_id=$1 GROUP BY 1 ORDER BY 1`, fmt.Sprint(taskID))
+	// 1) tokens by lane（llm_usage.task_id 是 TEXT）。按 (worker, profile, model)
+	// 三维切片读回后逐片计价再按 worker 求和：多模型 failover lane 精确按 model
+	// 维度聚合，不取单一模型价格近似；同时避开 pgx 裸 text[] → Go JSON 静默
+	// 解析失败的旧坑（0.15.191 缺陷）。
+	slices, err := d.usageSlices(` WHERE task_id=$1`, fmt.Sprint(taskID))
 	if err != nil {
 		return nil, fmt.Errorf("聚合 llm_usage 失败: %w", err)
 	}
-	defer rows.Close()
 	prices, perr := d.ProfilePrices()
 	if perr != nil {
 		return nil, fmt.Errorf("读取模型单价失败（不降级为 0 成本）: %w", perr)
@@ -185,26 +183,13 @@ FROM llm_usage WHERE task_id=$1 GROUP BY 1 ORDER BY 1`, fmt.Sprint(taskID))
 		byName[p.ProfileName] = p
 	}
 	seenModels := map[string]bool{}
-	for rows.Next() {
-		var lane UsageByLane
-		var models []byte
-		if err := rows.Scan(&lane.Worker, &lane.Calls, &lane.InputTokens, &lane.OutputTokens,
-			&lane.CacheRead, &lane.CacheWrite, &lane.OK, &lane.Fails, &models); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(models, &lane.Models); err != nil {
-			lane.Models = nil
-		}
-		lane.Cost = priceOf(byName, lane, &snap.PricesMissing, seenModels)
-		snap.ByRole = append(snap.ByRole, lane)
+	snap.ByRole = aggregateLanes(slices, byName, &snap.PricesMissing, seenModels)
+	for _, lane := range snap.ByRole {
 		snap.CostTotal += lane.Cost
 		if lane.Worker == "judge" {
 			snap.JudgeCost += lane.Cost
 			snap.JudgeTokens += lane.InputTokens + lane.OutputTokens
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 
 	// 2) blocked 意图数（当前态）。
@@ -235,55 +220,140 @@ ORDER BY id DESC LIMIT 1`, snap.ExplorationID).Scan(&meta, &cat)
 	return snap, nil
 }
 
-// priceOf 按 profile 名配价；缺价的模型记入 prices_missing（成本按 0 计，不猜）。
-func priceOf(byName map[string]ProfilePrice, lane UsageByLane, missing *[]string, seen map[string]bool) float64 {
-	cost := 0.0
-	for _, m := range lane.Models {
-		if seen[m] {
-			continue
+// usageSlice 是 llm_usage 在 (worker, profile_name, model) 三维上的确定性切片。
+// 多模型 failover lane 按切片逐片计价再求和，不按整 lane 取单一模型价格近似。
+type usageSlice struct {
+	Worker       string
+	Profile      string
+	Model        string
+	Calls        int64
+	OK           int64
+	Fails        int64
+	InputTokens  int64
+	OutputTokens int64
+	CacheRead    int64
+	CacheWrite   int64
+}
+
+const usageSliceSelect = `
+SELECT COALESCE(NULLIF(worker,''),'(unknown)'), COALESCE(NULLIF(profile_name,''),'(unknown)'), COALESCE(model,''),
+       COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
+       COUNT(*) FILTER (WHERE status='ok'), COUNT(*) FILTER (WHERE status<>'ok')
+FROM llm_usage`
+
+// usageSlices 读取指定过滤条件下的三维用量切片（排序固定，保证聚合与缺价清单确定性）。
+func (d *DB) usageSlices(where string, args ...any) ([]usageSlice, error) {
+	rows, err := d.Query(usageSliceSelect+where+` GROUP BY 1,2,3 ORDER BY 1,2,3`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []usageSlice{}
+	for rows.Next() {
+		var s usageSlice
+		if err := rows.Scan(&s.Worker, &s.Profile, &s.Model, &s.Calls,
+			&s.InputTokens, &s.OutputTokens, &s.CacheRead, &s.CacheWrite,
+			&s.OK, &s.Fails); err != nil {
+			return nil, err
 		}
-		seen[m] = true
-		if _, ok := byName[m]; !ok {
-			*missing = append(*missing, m)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// resolvePrice 的查价键顺序：model 命中优先 → profile_name 兜底 → 显式记 missing。
+// llm_profile_prices.profile_name 可能配的是通道名而非模型名（如 "default" 对应
+// 模型 "MiniMax-M2"）：模型名不命中时用该切片的 profile_name 兜底；两者都不命中
+// 才把模型（无模型名时退化为 profile / "(unknown)"）计入 prices_missing，
+// 成本按 0 记、不猜价。
+func resolvePrice(byName map[string]ProfilePrice, model, profile string, missing *[]string, seen map[string]bool) (ProfilePrice, bool) {
+	if model != "" {
+		if p, ok := byName[model]; ok {
+			return p, true
 		}
 	}
-	// 成本按该 lane 出现过的每个模型各自的单价近似分摊：lane 聚合行只有总量，
-	// 没有按 model 的 token 拆分 ⇒ 若 lane 用了多个模型，用"有价的那个模型"计价
-	// 并在缺价时记 0。单模型 lane（绝大多数）精确；多模型 failover lane 是近似，
-	// 快照里 Models 列表让人能看出这一点。
-	var price *ProfilePrice
-	for _, m := range lane.Models {
-		if p, ok := byName[m]; ok {
-			price = &p
-			break
+	if profile != "" {
+		if p, ok := byName[profile]; ok {
+			return p, true
 		}
 	}
-	if price == nil {
+	key := model
+	if key == "" {
+		key = profile
+	}
+	if key == "" {
+		key = "(unknown)"
+	}
+	if !seen[key] {
+		seen[key] = true
+		*missing = append(*missing, key)
+	}
+	return ProfilePrice{}, false
+}
+
+// priceOf 按 resolvePrice 的键序给单个三维切片计价；ComputeCost 公式不变。
+func priceOf(byName map[string]ProfilePrice, s usageSlice, missing *[]string, seen map[string]bool) float64 {
+	p, ok := resolvePrice(byName, s.Model, s.Profile, missing, seen)
+	if !ok {
 		return 0
 	}
-	cost = ComputeCost(lane.InputTokens, lane.OutputTokens, lane.CacheRead, lane.CacheWrite, *price)
-	return cost
+	return ComputeCost(s.InputTokens, s.OutputTokens, s.CacheRead, s.CacheWrite, p)
+}
+
+// aggregateLanes 把三维切片按 worker 精确聚合为 lane 行（成本逐片求和）。
+func aggregateLanes(slices []usageSlice, byName map[string]ProfilePrice, missing *[]string, seen map[string]bool) []UsageByLane {
+	byWorker := map[string]*UsageByLane{}
+	modelsByWorker := map[string]map[string]bool{}
+	for _, s := range slices {
+		lane := byWorker[s.Worker]
+		if lane == nil {
+			lane = &UsageByLane{Worker: s.Worker, Models: []string{}}
+			byWorker[s.Worker] = lane
+			modelsByWorker[s.Worker] = map[string]bool{}
+		}
+		lane.Calls += s.Calls
+		lane.OK += s.OK
+		lane.Fails += s.Fails
+		lane.InputTokens += s.InputTokens
+		lane.OutputTokens += s.OutputTokens
+		lane.CacheRead += s.CacheRead
+		lane.CacheWrite += s.CacheWrite
+		lane.Cost += priceOf(byName, s, missing, seen)
+		if s.Model != "" {
+			modelsByWorker[s.Worker][s.Model] = true
+		}
+	}
+	workers := make([]string, 0, len(byWorker))
+	for w := range byWorker {
+		workers = append(workers, w)
+	}
+	sort.Strings(workers)
+	out := make([]UsageByLane, 0, len(workers))
+	for _, w := range workers {
+		lane := byWorker[w]
+		for m := range modelsByWorker[w] {
+			lane.Models = append(lane.Models, m)
+		}
+		sort.Strings(lane.Models)
+		out = append(out, *lane)
+	}
+	return out
 }
 
 // UsageLanesByWindow 返回时间窗（ts >= now()-days 天；days<=0 = 全史）内按
 // worker lane 聚合的用量行，priceOf 计价（与 RunMetricsSnapshot 同函数同口径
-// ——G-08 顾问的判官成本占比规则直接消费，不自算一份价格表）。models 列必须
-// to_jsonb（裸 text[] 是 PG 字面量，Go 侧 JSON 解析会静默失败——0.15.191 缺陷
-// 同源）。返回 (lanes, prices_missing)。
+// ——G-08 顾问的判官成本占比规则直接消费，不自算一份价格表）。
+// 返回 (lanes, prices_missing)。
 func (d *DB) UsageLanesByWindow(days int) ([]UsageByLane, []string, error) {
 	window := ""
 	if days > 0 {
 		window = fmt.Sprintf(" WHERE ts >= now() - (%d * interval '1 day')", days)
 	}
-	rows, err := d.Query(`SELECT COALESCE(NULLIF(worker,''),'(unknown)'), count(*),
- COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
- COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
- COALESCE(to_jsonb(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL AND model <> '')), '[]'::jsonb)
-FROM llm_usage` + window + ` GROUP BY 1`)
+	slices, err := d.usageSlices(window)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
 	prices, perr := d.ProfilePrices()
 	if perr != nil {
 		// USAGE-LANES-PRICE-ERR-1：读价失败不得降级为全 0 成本 + 伪 prices_missing。
@@ -294,20 +364,5 @@ FROM llm_usage` + window + ` GROUP BY 1`)
 		byName[p.ProfileName] = p
 	}
 	var missing []string
-	seen := map[string]bool{}
-	out := []UsageByLane{}
-	for rows.Next() {
-		var lane UsageByLane
-		var models []byte
-		if err := rows.Scan(&lane.Worker, &lane.Calls, &lane.InputTokens, &lane.OutputTokens,
-			&lane.CacheRead, &lane.CacheWrite, &models); err != nil {
-			return nil, nil, err
-		}
-		if err := json.Unmarshal(models, &lane.Models); err != nil {
-			lane.Models = nil
-		}
-		lane.Cost = priceOf(byName, lane, &missing, seen)
-		out = append(out, lane)
-	}
-	return out, missing, rows.Err()
+	return aggregateLanes(slices, byName, &missing, map[string]bool{}), missing, nil
 }

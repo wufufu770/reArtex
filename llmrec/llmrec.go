@@ -167,7 +167,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+			r.recordUsage(taskID, expID, session, worker, usage, int(time.Since(start).Milliseconds()), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -252,7 +252,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if err != nil {
 		status = "error"
 	}
-	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+	r.recordUsage(taskID, expID, session, worker, usage, int(time.Since(start).Milliseconds()), status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -269,9 +269,15 @@ func thinkingText(msg llm.Message) string {
 	return b.String()
 }
 
-// recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
-// zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
+// recordUsage appends one lightweight metering row to llm_usage (no bodies), and
+// side-writes one observation row to llm_prefix_usage. Skips zero-token calls with
+// no model, which carry nothing worth metering.
+//
+// The prefix ledger is best-effort observation only: a side-write failure logs and
+// never affects the primary metering row, any request decision, or any gate.
+// Breakpoint layout / prefix fingerprint / event counters / invalidation reason use
+// the stable unobserved convention — no speculative attribution.
+func (r *Recorder) recordUsage(taskID string, expID int64, session, worker string, usage llm.Usage, latencyMs int, status string) {
 	if r.pg == nil {
 		return
 	}
@@ -294,6 +300,27 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 	})
 	if err != nil {
 		log.Printf("[llmusage] insert: %v", err)
+	}
+	// 1A 旁写：纯观测，与主记账同一次调用元数据；失败只记日志。
+	if perr := r.pg.InsertPrefixUsage(&db.PrefixUsage{
+		TaskID:             taskID,
+		ExplorationID:      expID,
+		SessionID:          session,
+		AgentKey:           worker,
+		Model:              r.model,
+		Profile:            r.prof,
+		BreakpointHash:     "",
+		PrefixFingerprint:  "",
+		CacheRead:          usage.CacheReadTokens,
+		CacheWrite:         usage.CacheWriteTokens,
+		InputTokens:        usage.InputTokens,
+		OutputTokens:       usage.OutputTokens,
+		MicroClear:         0,
+		Compaction:         0,
+		Handoff:            0,
+		InvalidationReason: db.PrefixInvalidationUnobserved,
+	}); perr != nil {
+		log.Printf("[llmprefixusage] insert: %v", perr)
 	}
 }
 

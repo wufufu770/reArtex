@@ -780,6 +780,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureMetricsSchema(); err != nil {
 			return fmt.Errorf("apply metrics schema: %w", err)
 		}
+		// 1A 前缀净成本账本（纯观测旁写）：启动期用迁移连接建表，受限运行角色
+		// 运行期只打就绪标记、免 DDL（db/role.go markRuntimeSchemasReady）。
+		if err := schemaDB.EnsurePrefixUsageSchema(); err != nil {
+			return fmt.Errorf("apply prefix usage schema: %w", err)
+		}
 		// 传承图（P5，第三张图）：legacy_nodes/edges/usage。
 		if err := schemaDB.EnsureLegacySchema(); err != nil {
 			return fmt.Errorf("apply legacy schema: %w", err)

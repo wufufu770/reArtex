@@ -1,3 +1,16 @@
+## 0.18.256 — perf(cost)：成本归因校口与前缀净成本账本（D 组 1A+5A）
+
+**现状**：`db/metrics.go priceOf` 用 model 名查 `profile_name` 价表致 profile≠model 时按 0 计；`db/token_budget.go AttributionByTask` 漏 `CacheWrite`；多模型 failover lane 近似计价。此前所有「降本/跨模型」验收缺可信尺子。
+
+**落地**：
+- `(worker, profile_name, model)` 三维 `usageSlice` 共享读取，`resolvePrice` 按「model 命中优先 → profile_name 兜底 → 显式 prices_missing」，`ComputeCost` 公式不变；多模型 failover 逐切片精确聚合求和。
+- `AttributionByTask` 补 `SUM(cache_write)` 与 `BudgetAttribution.CacheWrite`，三维成本与 `RunMetricsSnapshot.CostTotal` 同口径。
+- 新增幂等 `llm_prefix_usage` 旁写账本（`db/schema_prefix_usage.sql`、`db/prefix_usage.go`，启动接线 + `markRuntimeSchemasReady` 登记），`PrefixCostBreakdown(days)` 输出 `cache_write / total_input_cost` 与分 lane/模型分布；`llmrec/llmrec.go` 旁写失败只记日志，不影响主记账与门控。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `db`（schema 不变量/计价/归因/前缀账本/双算回归）与 `llmrec` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.255 — fix(memory)：0.18.254 内存有界化 4 处 P1 回归修复（MEM-MAP-FAILSAFE-1，A-16）
 
 **现状**：第八轮独立审计发现 0.18.254 引入 4 处 P1：SoD 容量 FIFO 抹掉 2 分钟有效期内拒绝标记（会误喂工具熔断）、janitor 与 `LoadOrStore` 脱钩锁竞态致预算分裂、`registerEndpointFailover` 停掉仍在 `provByProfile` 缓存中使用的探测 goroutine、`sideQuestionState.keyTask` 未纳入清扫且终态未接线。

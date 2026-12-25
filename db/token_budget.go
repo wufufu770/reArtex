@@ -18,9 +18,9 @@ package db
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -206,9 +206,9 @@ LIMIT 1`, taskID, period).Scan(&b.ID, &b.Scope, &b.TaskID, &b.Period, &b.TokenLi
 }
 
 // BudgetAttribution 是三维归因行：通道（profile）× 角色（worker lane）× 任务。
-// 与 RunMetricsSnapshot 同口径（只读 llm_usage、priceOf 计价、缺价记 0 并进
-// prices_missing），只是分组更细（profile×worker）；单模型 lane 成本精确一致，
-// 多模型 failover lane 沿用 priceOf 的近似（快照模型列表让人看出这一点）。
+// 与 RunMetricsSnapshot 同口径（只读 llm_usage、priceOf 按 (worker,profile,model)
+// 切片计价、cache_write 计入、缺价记 0 并进 prices_missing），只是分组更细
+// （profile×worker）；多模型 failover 按 model 切片精确求和，不近似。
 type BudgetAttribution struct {
 	ProfileName  string   `json:"profile_name"` // 通道（llm_usage.profile_name）
 	Worker       string   `json:"worker"`       // 角色 lane（llm_usage.worker）
@@ -217,6 +217,7 @@ type BudgetAttribution struct {
 	InputTokens  int64    `json:"input_tokens"`
 	OutputTokens int64    `json:"output_tokens"`
 	CacheRead    int64    `json:"cache_read"`
+	CacheWrite   int64    `json:"cache_write"`
 	CostCNY      float64  `json:"cost_cny"` // 按 llm_profile_prices 计价，缺价记 0
 	TokenLimit   *int64   `json:"token_limit,omitempty"`
 	CostLimit    *float64 `json:"cost_limit_cny,omitempty"`
@@ -244,18 +245,10 @@ func (d *DB) attributionRows(taskID string, dailyWindow bool) ([]BudgetAttributi
 	if dailyWindow {
 		window = ` AND ts >= date_trunc('day', now())`
 	}
-	rows, err := d.Query(`
-SELECT COALESCE(NULLIF(profile_name,''),'(unknown)'), COALESCE(NULLIF(worker,''),'(unknown)'),
-       COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-       COALESCE(SUM(cache_read),0),
-       COALESCE(to_jsonb(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL AND model <> '')), '[]'::jsonb)
-FROM llm_usage WHERE COALESCE(task_id,'') = $1`+window+`
-GROUP BY 1, 2
-ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1, 2`, taskID)
+	slices, err := d.usageSlices(` WHERE COALESCE(task_id,'') = $1`+window, taskID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("聚合 llm_usage 失败: %w", err)
 	}
-	defer rows.Close()
 	prices, perr := d.ProfilePrices()
 	if perr != nil {
 		// PRICE-ERR-SIBLINGS-1：读价失败不得降级为 0 成本（成本预算告警会永不触发）。
@@ -271,30 +264,49 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1, 2`, taskID)
 	if err != nil {
 		return nil, nil, err
 	}
-	out := []BudgetAttribution{}
-	for rows.Next() {
-		var a BudgetAttribution
-		var models []byte
-		var lane UsageByLane
-		if err := rows.Scan(&a.ProfileName, &a.Worker, &a.Calls, &a.InputTokens, &a.OutputTokens,
-			&a.CacheRead, &models); err != nil {
-			return nil, nil, err
+	type groupKey struct{ profile, worker string }
+	groups := map[groupKey]*BudgetAttribution{}
+	for _, s := range slices {
+		k := groupKey{s.Profile, s.Worker}
+		a := groups[k]
+		if a == nil {
+			a = &BudgetAttribution{ProfileName: s.Profile, Worker: s.Worker, TaskID: taskID}
+			groups[k] = a
 		}
-		a.TaskID = taskID
-		if err := json.Unmarshal(models, &lane.Models); err != nil {
-			lane.Models = nil
+		a.Calls += s.Calls
+		a.InputTokens += s.InputTokens
+		a.OutputTokens += s.OutputTokens
+		a.CacheRead += s.CacheRead
+		a.CacheWrite += s.CacheWrite
+		// 复用 metrics.go 的 priceOf：与 RunMetricsSnapshot 同一个计价函数与
+		// (worker,profile,model) 切片，cache_write 计入、缺价显式记入 missing。
+		a.CostCNY += priceOf(byName, s, &missing, seen)
+	}
+	keys := make([]groupKey, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ai, aj := groups[keys[i]], groups[keys[j]]
+		ti, tj := ai.InputTokens+ai.OutputTokens, aj.InputTokens+aj.OutputTokens
+		if ti != tj {
+			return ti > tj
 		}
-		// 复用 metrics.go 的 priceOf：与 RunMetricsSnapshot 同一个计价函数，
-		// 缺价模型同样记入 missing（成本按 0 计，不猜）。
-		lane.InputTokens, lane.OutputTokens, lane.CacheRead = a.InputTokens, a.OutputTokens, a.CacheRead
-		a.CostCNY = priceOf(byName, lane, &missing, seen)
+		if keys[i].profile != keys[j].profile {
+			return keys[i].profile < keys[j].profile
+		}
+		return keys[i].worker < keys[j].worker
+	})
+	out := make([]BudgetAttribution, 0, len(keys))
+	for _, k := range keys {
+		a := groups[k]
 		if budget != nil {
 			a.TokenLimit, a.CostLimit = budget.TokenLimit, budget.CostLimitCNY
 			a.UsageRatio = tokenUsageRatio(a.InputTokens+a.OutputTokens, budget.TokenLimit)
 		}
-		out = append(out, a)
+		out = append(out, *a)
 	}
-	return out, missing, rows.Err()
+	return out, missing, nil
 }
 
 // tokenUsageRatio 是 usage/limit 的统一口径：限额 NULL 或 <=0 时为 0（不限 ⇒
