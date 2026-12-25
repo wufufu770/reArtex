@@ -371,6 +371,7 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	nucleiSchemaReady.Store(pool, struct{}{})             // db/nuclei.go
 	osvEventsSchemaReady.Store(pool, struct{}{})          // db/osv_events.go
 	personalSchemaReady.Store(pool, struct{}{})           // db/personal.go
+	personalRoutinesSchemaReady.Store(pool, struct{}{})   // db/personal_routines.go (PA-DUET-3)
 	planDagSchemaReady.Store(pool, struct{}{})            // db/plan_dag.go
 	playbookSchemaReady.Store(pool, struct{}{})           // db/playbook.go
 	reconSchemaReady.Store(pool, struct{}{})              // db/recon_sources.go

@@ -590,7 +590,8 @@ func personalPrefSchema() map[string]any {
 		"keys":   personalPrefCatalog,
 		"scopes": personalScopeCatalog,
 		"notes_policy": "profile.notes 仅作 Owner 档案存档，绝不进入 planner 系统提示词或 ownerContextBlock；" +
-			"偏好只接受白名单键且值须为枚举/短值，凭据形状值一律拒绝并落审计链（HTTP 400）",
+			"偏好只接受白名单键且值须为枚举/短值，凭据形状值一律拒绝并落审计链（HTTP 400）；" +
+			"常驻规则仅管通知/晨报频率与摘要模式，不做自动放行或永久免审",
 	}
 }
 
@@ -1047,6 +1048,7 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 			Status   string `json:"status"`
 		}
 		frows := []findingRow{}
+		findingFacts := []DelegationFindingFact{}
 		fk, err := pg.Query(`SELECT id, COALESCE(summary,''), COALESCE(severity,''), COALESCE(status,'')
 			FROM findings WHERE task_id=$1 ORDER BY id DESC LIMIT 20`, taskID)
 		if err != nil {
@@ -1061,6 +1063,7 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			frows = append(frows, f)
+			findingFacts = append(findingFacts, DelegationFindingFact{ID: f.ID, Status: f.Status})
 		}
 		if err := fk.Err(); err != nil {
 			fk.Close()
@@ -1080,6 +1083,7 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 			FinishedAt *string `json:"finished_at"`
 		}
 		rrows := []retestRow{}
+		retestFacts := []DelegationRetestFact{}
 		rk, err := pg.Query(`SELECT fr.id, fr.finding_id, fr.status, COALESCE(fr.verdict,''), COALESCE(fr.summary,''),
 			fr.reproduced, fr.finished_at
 			FROM finding_retests fr JOIN findings f ON f.id=fr.finding_id
@@ -1101,6 +1105,9 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 				t.FinishedAt = &s
 			}
 			rrows = append(rrows, t)
+			retestFacts = append(retestFacts, DelegationRetestFact{
+				ID: t.ID, FindingID: t.FindingID, Reproduced: t.Reproduced != nil && *t.Reproduced,
+			})
 		}
 		if err := rk.Err(); err != nil {
 			rk.Close()
@@ -1116,6 +1123,18 @@ func (s *Server) personalGetDelegation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out["events"] = events
+		// PA-DUET-4：只读确定性推荐投影与证据 ID 数组（状态机 TransitionDelegation 零改动）。
+		evFacts := make([]DelegationEventFact, 0, len(events))
+		for _, ev := range events {
+			evFacts = append(evFacts, DelegationEventFact{ID: ev.ID, Type: ev.EventType, Handled: ev.Handled})
+		}
+		rec := RecommendDelegation(g, time.Now(), findingFacts, retestFacts, evFacts)
+		out["recommendation"] = rec
+		out["evidence_ids"] = rec.EvidenceIDs
+	} else {
+		rec := RecommendDelegation(g, time.Now(), nil, nil, nil)
+		out["recommendation"] = rec
+		out["evidence_ids"] = rec.EvidenceIDs
 	}
 	writeJSON(w, 200, out)
 }
@@ -1672,11 +1691,20 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&name); err == nil {
 // --- PA-DUET-2 / PA-DUET-6 主动工作控制与每日 Brief ---
 
 // registerPersonalControlsRoutes 注册主动工作暂停开关、检视与每日 Brief 路由
-// （3 条，requireAuth 之内；供 server/server.go 接线，本卡不改 server.go）。
+// （3 条）+ PA-DUET-3 例行巡检 CRUD/启停（5 条）+ PA-DUET-8 PS 只读校验（1 条）
+// = 共 9 条，requireAuth 之内；server/server.go 既有接线无需改动。
 func (s *Server) registerPersonalControlsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/personal/controls", s.personalGetControls)
 	mux.HandleFunc("PUT /api/personal/controls", s.personalPutControls)
 	mux.HandleFunc("GET /api/personal/brief", s.personalGetBrief)
+	// PA-DUET-3：5 条 CRUD/启停端点（恢复走 PATCH {enabled:true}）。
+	mux.HandleFunc("GET /api/personal/routines", s.personalListRoutines)
+	mux.HandleFunc("POST /api/personal/routines", s.personalCreateRoutine)
+	mux.HandleFunc("PATCH /api/personal/routines/{id}", s.personalUpdateRoutine)
+	mux.HandleFunc("POST /api/personal/routines/{id}/pause", s.personalPauseRoutine)
+	mux.HandleFunc("DELETE /api/personal/routines/{id}", s.personalDeleteRoutine)
+	// PA-DUET-8：只读编译校验，不写库、不喂 planner/worker、不调 LLM。
+	mux.HandleFunc("POST /api/personal/ps/validate", s.personalValidatePS)
 }
 
 // personalControlsView 是控制面的只读呈现（预算联动状态只提示，不停任务）。
@@ -1797,4 +1825,269 @@ func (s *Server) personalGetBrief(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"brief": brief})
+}
+
+// ── PA-DUET-3：Routines CRUD / 启停（5 条，并入 registerPersonalControlsRoutes）──
+
+// personalRoutineWriteErr 统一把「不存在」映射为 404，其余为 500。
+func personalRoutineWriteErr(w http.ResponseWriter, prefix string, err error) {
+	if strings.Contains(err.Error(), "不存在") {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	writeErr(w, 500, prefix+err.Error())
+}
+
+// personalListRoutines 处理 GET /api/personal/routines（只读展示 + 冻结动作枚举元数据）。
+func (s *Server) personalListRoutines(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	routines, err := pg.ListPersonalRoutines()
+	if err != nil {
+		writeErr(w, 500, "例行巡检列表读取失败: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"routines": routines,
+		"actions":  personalRoutineActionOrder,
+		"policy":   "仅产 events 与待审草稿；绝不自动创建或启动渗透任务、绝不直写任务状态；同 (routine, window) 幂等",
+	})
+}
+
+// personalRoutineCredentialReject 对名称做凭据拦截并落审计（不放宽既有凭据纪律）。
+func personalRoutineCredentialReject(pg *db.DB, name string) bool {
+	if hit := credentialHit(name); hit != "" {
+		_, _ = pg.AppendAuditEvent(db.AuditEvent{
+			Actor: "owner", ToolName: "personal_routine", Action: "credential_rejected",
+			Reason: "例行巡检名称命中凭据特征（" + hit + "），拒绝写入", Source: "personal",
+			Payload: mustJSONValue(map[string]any{"field": "name"}),
+		})
+		return true
+	}
+	return false
+}
+
+// personalCreateRoutine 处理 POST /api/personal/routines。
+func (s *Server) personalCreateRoutine(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		Name          string `json:"name"`
+		Action        string `json:"action"`
+		IntervalHours int64  `json:"interval_hours"`
+		Enabled       *bool  `json:"enabled"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" || len([]rune(req.Name)) > 120 {
+		writeErr(w, 400, "name 必填且不超过 120 字")
+		return
+	}
+	if !PersonalRoutineActionValid(req.Action) {
+		writeErr(w, 400, "非法巡检动作: "+req.Action)
+		return
+	}
+	if req.IntervalHours < 1 || req.IntervalHours > 168 {
+		writeErr(w, 400, "interval_hours 须在 1..168 之间")
+		return
+	}
+	if personalRoutineCredentialReject(pg, req.Name) {
+		writeErr(w, 400, "例行巡检名称命中凭据特征，拒绝写入")
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	ro, err := pg.CreatePersonalRoutine(req.Name, req.Action, req.IntervalHours, enabled)
+	if err != nil {
+		personalRoutineWriteErr(w, "例行巡检创建失败: ", err)
+		return
+	}
+	if _, err := pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "owner", ToolName: "personal_routine", Action: "routine_created",
+		Reason: "人工创建例行巡检（仅待审草稿，不自动执行）", Source: "personal",
+		Payload: mustJSONValue(map[string]any{"routine_id": ro.ID, "action": req.Action}),
+	}); err != nil {
+		log.Printf("[personal] 巡检 %d 创建审计落链失败: %v", ro.ID, err)
+	}
+	writeJSON(w, 200, map[string]any{"id": ro.ID, "routine": ro})
+}
+
+// personalUpdateRoutine 处理 PATCH /api/personal/routines/{id}（含 enabled 启停）。
+func (s *Server) personalUpdateRoutine(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "routine id 非法")
+		return
+	}
+	old, err := pg.GetPersonalRoutine(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if old == nil {
+		writeErr(w, 404, "例行巡检不存在")
+		return
+	}
+	var req struct {
+		Name          *string `json:"name"`
+		Action        *string `json:"action"`
+		IntervalHours *int64  `json:"interval_hours"`
+		Enabled       *bool   `json:"enabled"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	name, action, interval := old.Name, old.Action, old.IntervalHours
+	changed := map[string]any{}
+	if req.Name != nil {
+		name = strings.TrimSpace(*req.Name)
+		if name == "" || len([]rune(name)) > 120 {
+			writeErr(w, 400, "name 不可为空且不超过 120 字")
+			return
+		}
+		if personalRoutineCredentialReject(pg, name) {
+			writeErr(w, 400, "例行巡检名称命中凭据特征，拒绝写入")
+			return
+		}
+		if name != old.Name {
+			changed["name"] = true
+		}
+	}
+	if req.Action != nil {
+		if !PersonalRoutineActionValid(*req.Action) {
+			writeErr(w, 400, "非法巡检动作: "+*req.Action)
+			return
+		}
+		action = *req.Action
+		if action != old.Action {
+			changed["action"] = action
+		}
+	}
+	if req.IntervalHours != nil {
+		if *req.IntervalHours < 1 || *req.IntervalHours > 168 {
+			writeErr(w, 400, "interval_hours 须在 1..168 之间")
+			return
+		}
+		interval = *req.IntervalHours
+		if interval != old.IntervalHours {
+			changed["interval_hours"] = interval
+		}
+	}
+	if len(changed) > 0 {
+		if err := pg.SetPersonalRoutineConfig(id, name, action, interval); err != nil {
+			personalRoutineWriteErr(w, "例行巡检更新失败: ", err)
+			return
+		}
+	}
+	if req.Enabled != nil && *req.Enabled != old.Enabled {
+		if err := pg.SetPersonalRoutineEnabled(id, *req.Enabled); err != nil {
+			personalRoutineWriteErr(w, "例行巡检启停失败: ", err)
+			return
+		}
+		changed["enabled"] = *req.Enabled
+	}
+	if len(changed) > 0 {
+		if _, err := pg.AppendAuditEvent(db.AuditEvent{
+			Actor: "owner", ToolName: "personal_routine", Action: "routine_updated",
+			Reason: "人工调整例行巡检配置或启停", Source: "personal",
+			Payload: mustJSONValue(map[string]any{"routine_id": id, "changed": changed}),
+		}); err != nil {
+			log.Printf("[personal] 巡检 %d 更新审计落链失败: %v", id, err)
+		}
+	}
+	ro, err := pg.GetPersonalRoutine(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "routine": ro})
+}
+
+// personalPauseRoutine 处理 POST /api/personal/routines/{id}/pause（即时生效）。
+func (s *Server) personalPauseRoutine(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "routine id 非法")
+		return
+	}
+	if err := pg.SetPersonalRoutineEnabled(id, false); err != nil {
+		personalRoutineWriteErr(w, "例行巡检暂停失败: ", err)
+		return
+	}
+	if _, err := pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "owner", ToolName: "personal_routine", Action: "routine_paused",
+		Reason: "人工暂停例行巡检（即时生效）", Source: "personal",
+		Payload: mustJSONValue(map[string]any{"routine_id": id}),
+	}); err != nil {
+		log.Printf("[personal] 巡检 %d 暂停审计落链失败: %v", id, err)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "enabled": false})
+}
+
+// personalDeleteRoutine 处理 DELETE /api/personal/routines/{id}（即时生效，run 行级联删）。
+func (s *Server) personalDeleteRoutine(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "routine id 非法")
+		return
+	}
+	if err := pg.DeletePersonalRoutine(id); err != nil {
+		personalRoutineWriteErr(w, "例行巡检删除失败: ", err)
+		return
+	}
+	if _, err := pg.AppendAuditEvent(db.AuditEvent{
+		Actor: "owner", ToolName: "personal_routine", Action: "routine_deleted",
+		Reason: "人工删除例行巡检（即时生效）", Source: "personal",
+		Payload: mustJSONValue(map[string]any{"routine_id": id}),
+	}); err != nil {
+		log.Printf("[personal] 巡检 %d 删除审计落链失败: %v", id, err)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// ── PA-DUET-8：PS 只读编译校验（并入 registerPersonalControlsRoutes）────────────
+
+// personalValidatePS 处理 POST /api/personal/ps/validate：纯函数 AdaptPersonalPS，
+// 零 DB 访问、零落库、零 LLM；确认写入仍逐条走既有白名单 + 审计端点。
+func (s *Server) personalValidatePS(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text string `json:"text"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	if len([]rune(req.Text)) > 4000 {
+		writeErr(w, 400, "PS 文本超长（上限 4000 字）")
+		return
+	}
+	writeJSON(w, 200, AdaptPersonalPS(req.Text))
 }

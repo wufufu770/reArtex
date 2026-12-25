@@ -1,3 +1,13 @@
+## 0.18.239 — feat(personal)：Owner Routines 与幂等运行台账（PA-DUET-3）
+
+**现状**：Duet Tasks/定时例行任务在 PA 面缺位，且绝不能滑向「PA 自动建/启动渗透任务」。
+
+**落地**（DB 2 + server 2 + 前端 2 + 启动接线）：`db/schema_personal_routines.sql` 单例 owner_id CHECK + 四动作 CHECK + `(routine_id, window_key)` 唯一幂等运行台账；`db/personal_routines.go` CRUD 与 `ClaimPersonalRoutineRun`；`server/personal_routines.go` 冻结四动作枚举（check_blocked/digest_findings/remind_objective_criterion/scan_token_budget），挂既有 `Scheduler.step()` 零新 goroutine/零 LLM，**只产事件与待审草稿，绝不创建或启动任务、绝不直写任务状态**；5 条 API 并入 `registerPersonalControlsRoutes`；`db.go`/`role.go` 补启动接线与运行期就绪登记；今日视图增 Routines 卡（不新增侧边栏）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`、`TestSchemaReadyMemoRegistered`/`TestEnsureFunctionsStartupWired`、`go test ./server -run 'TestPaduet|TestPersonal'`、前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.238 — feat(traffic)：只读候选 exchange 建议（TF-5，反猜测版）
 
 **现状**：人工从大量流量中挑绑定费时，而 AntiFox 自动猜包与 reArtex 反猜测/快照哈希纪律冲突。

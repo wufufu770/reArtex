@@ -33,6 +33,8 @@ import { cn } from "@/lib/utils";
 import { OwnerSettings } from "./_components/owner-settings";
 import { PersonalNav } from "./_components/personal-nav";
 import { ProactiveControls } from "./_components/proactive-controls";
+import { PSAdapt } from "./_components/ps-adapt";
+import { PersonalRoutines } from "./_components/routines";
 
 type PersonalProjectRow = {
   id: number;
@@ -926,6 +928,12 @@ export default function PersonalAgentPage() {
 
       {/* PA-DUET-6：主动工作暂停开关与预算联动（并入今日视图，不新增导航项）。 */}
       <ProactiveControls />
+
+      {/* PA-DUET-3：例行巡检 CRUD/启停（并入今日视图，不新增导航项）。 */}
+      <PersonalRoutines />
+
+      {/* PA-DUET-8：我的 PS 只读编译校验（并入今日视图，不新增导航项）。 */}
+      <PSAdapt />
 
       {/* PA-DUET-1：Owner 设定面只读折叠展示（并入今日视图，不新增导航项）。 */}
       <OwnerSettings />

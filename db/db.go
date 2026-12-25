@@ -532,6 +532,10 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsurePersonalSchema(); err != nil {
 			return fmt.Errorf("apply personal schema: %w", err)
 		}
+		// PA-DUET-3：Owner routines 与幂等运行台账（db/schema_personal_routines.sql）。
+		if err := schemaDB.EnsurePersonalRoutinesSchema(); err != nil {
+			return fmt.Errorf("apply personal routines schema: %w", err)
+		}
 		// 职责分离链的 DDL：裁决留痕、待对抗复核队列、工具熔断状态。
 		//
 		// 为什么必须在这里接：不接 ⇒ 库里没有这三张表 ⇒ 闸门写裁决时运行期才报
