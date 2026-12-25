@@ -1,3 +1,17 @@
+## 0.18.208 — fix(cost)：消除缓存读双重计价 + cache_write 单价前后端闭环（COST-NO-DOUBLECOUNT-1）
+
+**现状**：`Usage.InputTokens` 语义为「含缓存的总输入」，但 `db/metrics.go`、`db/token_intel.go`、`server/personal_api.go`、`server/llm_channels.go` 四处成本公式又把 `CacheReadTokens` 再加一次，且 `CacheWriteTokens` 完全不计价。
+
+**落地**（业务文件 7 个 + 新增测试 1 个）：
+- `db/metrics.go` 增唯一成本函数 `ComputeCost`：`nonCached = max(0, Input−CacheRead−CacheWrite)`，四处统一复用；`ProfilePrice`/`schema_metrics.sql`/`SaveProfilePrice`/`ProfilePrices` 增 `per_m_cache_write` 幂等列（缺价按 0 记并进 `prices_missing`）。
+- `server/metrics_api.go` 与前端 `web/src/lib/api.ts`、`llm-records/page.tsx` 同步新增「缓存写单价」编辑项（前后端契约一致）。
+- `ChannelHealth` 增 `cache_write` 字段。
+- 新增 `db/cost_no_doublecount_test.go`（纯函数等价 + 单价读写 roundtrip）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 通过；`go test ./db ./server -run 'TestComputeCostNoCacheDoubleCount|TestProfilePriceCacheWriteRoundTrip|TestTokenBudget|TestUsageByModelTop|TestProfilePrice|TestLLMChannels|TestPersonalToken'` → `ok 33.981s / ok 27.104s`；前端 `biome check` 0 error + `build:static` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.207 — fix(auditor)：稳定 session id 注入移入重试闭包（AUDITOR-SESSION-PIN-1，A-16 Tier-0 例外）
 
 **现状**（0.18.201 全量回归暴露）：`TestAuditorGateWiringRetryEngine` 白盒断言 `runAuditorAttempts(ctx, pol,`，0.18.201 改成 `auditCtx` 打红该契约。

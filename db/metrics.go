@@ -55,14 +55,29 @@ func (d *DB) EnsureMetricsSchema() error {
 
 // ProfilePrice 是一个模型档的单价（每百万 tokens）。
 type ProfilePrice struct {
-	ProfileName   string  `json:"profile_name"`
-	Currency      string  `json:"currency"`
-	PerMInput     float64 `json:"per_m_input"`
-	PerMOutput    float64 `json:"per_m_output"`
-	PerMCacheRead float64 `json:"per_m_cache_read"`
+	ProfileName    string  `json:"profile_name"`
+	Currency       string  `json:"currency"`
+	PerMInput      float64 `json:"per_m_input"`
+	PerMOutput     float64 `json:"per_m_output"`
+	PerMCacheRead  float64 `json:"per_m_cache_read"`
+	PerMCacheWrite float64 `json:"per_m_cache_write"`
 }
 
-const priceCols = `profile_name, COALESCE(currency,'CNY'), per_m_input, per_m_output, per_m_cache_read`
+const priceCols = `profile_name, COALESCE(currency,'CNY'), per_m_input, per_m_output, per_m_cache_read, COALESCE(per_m_cache_write,0)`
+
+// ComputeCost 是全局唯一成本函数：Usage.InputTokens 语义为「含缓存的总输入」，
+// 因此非缓存计费输入 = InputTokens - CacheReadTokens - CacheWriteTokens（下限 0），
+// 防止缓存读/写被双重计价；缺价按 0 记并由调用方登记 prices_missing，不猜价。
+func ComputeCost(input, output, cacheRead, cacheWrite int64, p ProfilePrice) float64 {
+	nonCached := input - cacheRead - cacheWrite
+	if nonCached < 0 {
+		nonCached = 0
+	}
+	return float64(nonCached)/1e6*p.PerMInput +
+		float64(output)/1e6*p.PerMOutput +
+		float64(cacheRead)/1e6*p.PerMCacheRead +
+		float64(cacheWrite)/1e6*p.PerMCacheWrite
+}
 
 // SaveProfilePrices 全量覆盖一个 profile 的单价（upsert）。
 func (d *DB) SaveProfilePrice(p ProfilePrice) error {
@@ -75,11 +90,12 @@ func (d *DB) SaveProfilePrice(p ProfilePrice) error {
 	if p.Currency == "" {
 		p.Currency = "CNY"
 	}
-	_, err := d.Exec(`INSERT INTO llm_profile_prices(profile_name, currency, per_m_input, per_m_output, per_m_cache_read)
-VALUES ($1,$2,$3,$4,$5)
+	_, err := d.Exec(`INSERT INTO llm_profile_prices(profile_name, currency, per_m_input, per_m_output, per_m_cache_read, per_m_cache_write)
+VALUES ($1,$2,$3,$4,$5,$6)
 ON CONFLICT (profile_name) DO UPDATE SET currency=EXCLUDED.currency, per_m_input=EXCLUDED.per_m_input,
-  per_m_output=EXCLUDED.per_m_output, per_m_cache_read=EXCLUDED.per_m_cache_read, updated_at=now()`,
-		p.ProfileName, p.Currency, p.PerMInput, p.PerMOutput, p.PerMCacheRead)
+  per_m_output=EXCLUDED.per_m_output, per_m_cache_read=EXCLUDED.per_m_cache_read,
+  per_m_cache_write=EXCLUDED.per_m_cache_write, updated_at=now()`,
+		p.ProfileName, p.Currency, p.PerMInput, p.PerMOutput, p.PerMCacheRead, p.PerMCacheWrite)
 	return err
 }
 
@@ -96,7 +112,7 @@ func (d *DB) ProfilePrices() ([]ProfilePrice, error) {
 	out := []ProfilePrice{}
 	for rows.Next() {
 		var p ProfilePrice
-		if err := rows.Scan(&p.ProfileName, &p.Currency, &p.PerMInput, &p.PerMOutput, &p.PerMCacheRead); err != nil {
+		if err := rows.Scan(&p.ProfileName, &p.Currency, &p.PerMInput, &p.PerMOutput, &p.PerMCacheRead, &p.PerMCacheWrite); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -245,9 +261,7 @@ func priceOf(byName map[string]ProfilePrice, lane UsageByLane, missing *[]string
 	if price == nil {
 		return 0
 	}
-	cost = float64(lane.InputTokens)/1e6*price.PerMInput +
-		float64(lane.OutputTokens)/1e6*price.PerMOutput +
-		float64(lane.CacheRead)/1e6*price.PerMCacheRead
+	cost = ComputeCost(lane.InputTokens, lane.OutputTokens, lane.CacheRead, lane.CacheWrite, *price)
 	return cost
 }
 

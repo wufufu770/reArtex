@@ -135,11 +135,12 @@ func (s *Server) metricsPricesPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ProfileName string  `json:"profile_name"`
-		Currency    string  `json:"currency"`
-		PerMInput   float64 `json:"per_m_input"`
-		PerMOutput  float64 `json:"per_m_output"`
-		PerMCacheRd float64 `json:"per_m_cache_read"`
+		ProfileName  string  `json:"profile_name"`
+		Currency     string  `json:"currency"`
+		PerMInput    float64 `json:"per_m_input"`
+		PerMOutput   float64 `json:"per_m_output"`
+		PerMCacheRd  float64 `json:"per_m_cache_read"`
+		PerMCacheWrt float64 `json:"per_m_cache_write"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -149,16 +150,17 @@ func (s *Server) metricsPricesPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "profile_name 必填")
 		return
 	}
-	if req.PerMInput < 0 || req.PerMOutput < 0 || req.PerMCacheRd < 0 {
+	if req.PerMInput < 0 || req.PerMOutput < 0 || req.PerMCacheRd < 0 || req.PerMCacheWrt < 0 {
 		writeErr(w, 400, "单价不能为负")
 		return
 	}
 	if err := pg.SaveProfilePrice(db.ProfilePrice{
-		ProfileName:   req.ProfileName,
-		Currency:      req.Currency,
-		PerMInput:     req.PerMInput,
-		PerMOutput:    req.PerMOutput,
-		PerMCacheRead: req.PerMCacheRd,
+		ProfileName:    req.ProfileName,
+		Currency:       req.Currency,
+		PerMInput:      req.PerMInput,
+		PerMOutput:     req.PerMOutput,
+		PerMCacheRead:  req.PerMCacheRd,
+		PerMCacheWrite: req.PerMCacheWrt,
 	}); err != nil {
 		writeErr(w, 500, err.Error())
 		return

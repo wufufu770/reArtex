@@ -70,9 +70,8 @@ func (d *DB) tokenIntelCosts(rows []TokenIntelRow, keyedByModel bool) ([]string,
 			}
 			continue
 		}
-		rows[i].Cost = float64(rows[i].InputTokens)/1e6*p.PerMInput +
-			float64(rows[i].OutputTokens)/1e6*p.PerMOutput +
-			float64(rows[i].CacheReadTokens)/1e6*p.PerMCacheRead
+		rows[i].Cost = ComputeCost(rows[i].InputTokens, rows[i].OutputTokens,
+			rows[i].CacheReadTokens, rows[i].CacheWriteTokens, p)
 	}
 	return missing, nil
 }

@@ -7,5 +7,6 @@ CREATE TABLE IF NOT EXISTS llm_profile_prices (
     per_m_input       DOUBLE PRECISION NOT NULL DEFAULT 0,
     per_m_output      DOUBLE PRECISION NOT NULL DEFAULT 0,
     per_m_cache_read  DOUBLE PRECISION NOT NULL DEFAULT 0,
+    per_m_cache_write DOUBLE PRECISION NOT NULL DEFAULT 0,
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );

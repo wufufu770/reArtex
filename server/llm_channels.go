@@ -43,6 +43,7 @@ type ChannelHealth struct {
 	InputTokens  int64      `json:"input_tokens"`
 	OutputTokens int64      `json:"output_tokens"`
 	CacheRead    int64      `json:"cache_read"`
+	CacheWrite   int64      `json:"cache_write"`
 	HitRate      float64    `json:"hit_rate"` // SUM(cache_read)/SUM(input_tokens)；input=0 → 0
 	Cost         float64    `json:"cost"`     // 缺单价记 0（不猜价），名字进 issues
 	HasPrice     bool       `json:"has_price"`
@@ -127,8 +128,8 @@ func ValidateLLMChannels(d *db.DB, days int) ([]ChannelHealth, []string, error) 
 		}
 		// 用量与命中率（窗口内）。ProfileUsage 计数是 int，视图统一 int64。
 		if u, ok := usageByName[p.Name]; ok {
-			ch.Calls, ch.InputTokens, ch.OutputTokens, ch.CacheRead =
-				int64(u.Calls), int64(u.InputTokens), int64(u.OutputTokens), int64(u.CacheReadTokens)
+			ch.Calls, ch.InputTokens, ch.OutputTokens, ch.CacheRead, ch.CacheWrite =
+				int64(u.Calls), int64(u.InputTokens), int64(u.OutputTokens), int64(u.CacheReadTokens), int64(u.CacheWriteTokens)
 			if ch.InputTokens > 0 {
 				ch.HitRate = float64(ch.CacheRead) / float64(ch.InputTokens)
 			}
@@ -137,9 +138,7 @@ func ValidateLLMChannels(d *db.DB, days int) ([]ChannelHealth, []string, error) 
 		// profile_name 维度，不存在 lane 近似）。缺价：HasPrice=false、成本 0。
 		if pr, ok := priceByName[p.Name]; ok {
 			ch.HasPrice = true
-			ch.Cost = float64(ch.InputTokens)/1e6*pr.PerMInput +
-				float64(ch.OutputTokens)/1e6*pr.PerMOutput +
-				float64(ch.CacheRead)/1e6*pr.PerMCacheRead
+			ch.Cost = db.ComputeCost(ch.InputTokens, ch.OutputTokens, ch.CacheRead, ch.CacheWrite, pr)
 		} else {
 			issues = append(issues, fmt.Sprintf("通道 %q 未配单价（llm_profile_prices）：成本记 0 并进 prices_missing，token 预算/归因会失真", p.Name))
 		}

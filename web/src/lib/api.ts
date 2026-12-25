@@ -2276,6 +2276,7 @@ export const api = {
         per_m_input: number;
         per_m_output: number;
         per_m_cache_read: number;
+        per_m_cache_write?: number;
       }[];
     }>("/metrics/prices").then((r) => r.prices ?? []),
   saveProfilePrice: (p: {
@@ -2284,6 +2285,7 @@ export const api = {
     per_m_input: number;
     per_m_output: number;
     per_m_cache_read: number;
+    per_m_cache_write?: number;
   }) => put<{ ok: boolean }>("/metrics/prices", p),
   llmStats: () =>
     get<{

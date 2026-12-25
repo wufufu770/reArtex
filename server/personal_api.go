@@ -1520,9 +1520,8 @@ func (s *Server) personalTokenSummary(w http.ResponseWriter, r *http.Request) {
 		cacheRead += int64(p.CacheReadTokens)
 		cacheWrite += int64(p.CacheWriteTokens)
 		if price, ok := priceByName[p.ProfileName]; ok {
-			totalCost += float64(p.InputTokens)/1e6*price.PerMInput +
-				float64(p.OutputTokens)/1e6*price.PerMOutput +
-				float64(p.CacheReadTokens)/1e6*price.PerMCacheRead
+			totalCost += db.ComputeCost(int64(p.InputTokens), int64(p.OutputTokens),
+				int64(p.CacheReadTokens), int64(p.CacheWriteTokens), price)
 		} else if p.InputTokens+p.OutputTokens > 0 {
 			missing[p.ProfileName] = true
 		}

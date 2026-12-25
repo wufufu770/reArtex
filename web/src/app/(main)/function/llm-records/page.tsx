@@ -369,6 +369,7 @@ export default function LLMRecordsPage() {
                 String(p.per_m_input),
                 String(p.per_m_output),
                 String(p.per_m_cache_read),
+                String(p.per_m_cache_write ?? 0),
               ];
               const dirty = priceDraft[p.profile_name] !== undefined;
               const set = (i: number, v: string) =>
@@ -379,8 +380,8 @@ export default function LLMRecordsPage() {
                   return { ...prev, [p.profile_name]: next };
                 });
               const save = async () => {
-                const [currency, inP, outP, cacheP] = priceDraft[p.profile_name] ?? draft;
-                const nums = [Number(inP), Number(outP), Number(cacheP)];
+                const [currency, inP, outP, cacheP, cacheWP] = priceDraft[p.profile_name] ?? draft;
+                const nums = [Number(inP), Number(outP), Number(cacheP), Number(cacheWP)];
                 if (nums.some((n) => !Number.isFinite(n) || n < 0)) {
                   toast.error("单价必须是非负数字");
                   return;
@@ -393,6 +394,7 @@ export default function LLMRecordsPage() {
                     per_m_input: nums[0],
                     per_m_output: nums[1],
                     per_m_cache_read: nums[2],
+                    per_m_cache_write: nums[3],
                   });
                   const fresh = await api.profilePrices();
                   setPrices(fresh);
@@ -427,6 +429,12 @@ export default function LLMRecordsPage() {
                     value={draft[3]}
                     onChange={(e) => set(3, e.target.value)}
                     title="缓存读单价"
+                  />
+                  <Input
+                    className={cell}
+                    value={draft[4]}
+                    onChange={(e) => set(4, e.target.value)}
+                    title="缓存写单价"
                   />
                   {dirty && (
                     <Button
