@@ -211,10 +211,11 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Version *int64   `json:"version"`
-		Role    *string  `json:"role"`
-		Note    *string  `json:"note"`
-		Order   []string `json:"binding_ids"`
+		Version   *int64   `json:"version"`
+		Role      *string  `json:"role"`
+		Note      *string  `json:"note"`
+		StepIndex *int     `json:"step_index"`
+		Order     []string `json:"binding_ids"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || body.Version == nil {
 		writeErr(w, 400, "version 和有效请求体必填")
@@ -244,7 +245,7 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	err := s.m.pg.EditFindingTraffic(r.Context(), id, bindingID, *body.Version, body.Role, body.Note, r.Method == http.MethodDelete, order)
+	err := s.m.pg.EditFindingTrafficWithStep(r.Context(), id, bindingID, *body.Version, body.Role, body.Note, body.StepIndex, r.Method == http.MethodDelete, order)
 	if err != nil {
 		evidenceError(w, err)
 		return

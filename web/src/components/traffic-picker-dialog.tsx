@@ -22,20 +22,30 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { FindingTrafficBinding, TrafficResp } from "@/lib/types";
+import type { FindingTrafficBinding, TrafficEvidenceRole, TrafficResp } from "@/lib/types";
 
 const METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+const ROLES: Record<TrafficEvidenceRole, string> = {
+  baseline: "正常对照",
+  proof: "漏洞证明",
+  verification: "补充验证",
+  supporting: "辅助证据",
+};
+const NO_STEP = "0";
+type StepTrafficRef = { traffic_id: string; role?: TrafficEvidenceRole; note?: string; step_index?: number };
 
 export function TrafficPickerDialog({
   findingId,
   contextTask,
   bound,
+  stepCount = 0,
   onClose,
   onBound,
 }: {
   findingId: string;
   contextTask?: string;
   bound: FindingTrafficBinding[];
+  stepCount?: number;
   onClose: () => void;
   onBound: () => void;
 }) {
@@ -49,6 +59,9 @@ export function TrafficPickerDialog({
   const [loading, setLoading] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
+  const [step, setStep] = React.useState(NO_STEP);
+  const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
+  const [note, setNote] = React.useState("");
   const alreadyBound = new Set(bound.map((b) => b.snapshot.source_traffic_id));
   React.useEffect(() => {
     let active = true;
@@ -87,11 +100,13 @@ export function TrafficPickerDialog({
     setBusy(true);
     setError("");
     try {
-      await api.bindFindingTraffic(
-        findingId,
-        [...selected].map((traffic_id) => ({ traffic_id })),
-        contextTask,
-      );
+      const refs: StepTrafficRef[] = [...selected].map((traffic_id) => ({
+        traffic_id,
+        role,
+        note,
+        step_index: selected.size === 1 ? Number(step) || 0 : 0,
+      }));
+      await api.bindFindingTraffic(findingId, refs, contextTask);
       toast.success(`已绑定 ${selected.size} 条流量`);
       onBound();
       onClose();
@@ -114,7 +129,7 @@ export function TrafficPickerDialog({
           <DialogHeader>
             <DialogTitle>绑定流量</DialogTitle>
             <DialogDescription>
-              筛选并多选请求/响应，已选记录会跨页保留。绑定后可设置用途、说明和顺序。
+              筛选并多选请求/响应，已选记录会跨页保留。可指定步骤号（仅单选一条时生效）、用途与说明，绑定后仍可编辑。
             </DialogDescription>
           </DialogHeader>
           <FieldGroup className="flex flex-col gap-3 sm:flex-row">
@@ -167,6 +182,55 @@ export function TrafficPickerDialog({
               />
             </Field>
           </FieldGroup>
+          <FieldGroup className="flex flex-col gap-3 sm:flex-row">
+            <Field>
+              <FieldLabel htmlFor="bind-step">复现步骤</FieldLabel>
+              <Select value={step} onValueChange={setStep} disabled={selected.size > 1}>
+                <SelectTrigger id="bind-step">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value={NO_STEP}>不映射步骤（存量兼容）</SelectItem>
+                    {Array.from({ length: stepCount }, (_, i) => String(i + 1)).map((value) => (
+                      <SelectItem key={value} value={value}>
+                        步骤 {value}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="bind-role">用途</FieldLabel>
+              <Select value={role} onValueChange={(v) => setRole(v as TrafficEvidenceRole)}>
+                <SelectTrigger id="bind-role">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {Object.entries(ROLES).map(([value, label]) => (
+                      <SelectItem key={value} value={value}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="bind-note">说明</FieldLabel>
+              <Input
+                id="bind-note"
+                value={note}
+                placeholder="说明这组流量如何支持漏洞结论"
+                onChange={(e) => setNote(e.target.value)}
+              />
+            </Field>
+          </FieldGroup>
+          {selected.size > 1 ? (
+            <p className="text-xs text-muted-foreground">同时绑定多条流量时不指定步骤号；绑定后可逐条编辑步骤映射。</p>
+          ) : null}
           {error ? (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>

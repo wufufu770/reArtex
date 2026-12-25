@@ -5,6 +5,7 @@ import * as React from "react";
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import type { ReproRecipe } from "@/components/finding-reproduction-section";
 import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { TrafficPickerDialog } from "@/components/traffic-picker-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -25,7 +26,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { FindingTraffic, FindingTrafficBinding, TrafficEvidenceRole } from "@/lib/types";
+import type { Finding, FindingTraffic, FindingTrafficBinding, TrafficEvidenceRole } from "@/lib/types";
 
 const ROLES: Record<TrafficEvidenceRole, string> = {
   baseline: "正常对照",
@@ -33,6 +34,13 @@ const ROLES: Record<TrafficEvidenceRole, string> = {
   verification: "补充验证",
   supporting: "辅助证据",
 };
+
+// 本地线协议扩展：step_index 由后端 GET/PATCH 返回与接受，不改 lib/types.ts。
+type StepIndexedBinding = FindingTrafficBinding & { step_index?: number };
+type StepIndexedTraffic = Omit<FindingTraffic, "bindings"> & { bindings: StepIndexedBinding[] };
+type StepTrafficRef = { traffic_id: string; role?: TrafficEvidenceRole; note?: string; step_index?: number };
+
+const NO_STEP = "0";
 
 export function FindingTrafficPanel({
   findingId,
@@ -45,13 +53,15 @@ export function FindingTrafficPanel({
   readOnly?: boolean;
   onChanged: () => void;
 }) {
-  const [data, setData] = React.useState<FindingTraffic | null>(null);
+  const [data, setData] = React.useState<StepIndexedTraffic | null>(null);
+  const [stepCount, setStepCount] = React.useState(0);
   const [error, setError] = React.useState("");
   const [adding, setAdding] = React.useState(false);
   const [preview, setPreview] = React.useState<string | null>(null);
-  const [editing, setEditing] = React.useState<FindingTrafficBinding | null>(null);
+  const [editing, setEditing] = React.useState<StepIndexedBinding | null>(null);
   const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
   const [note, setNote] = React.useState("");
+  const [step, setStep] = React.useState(NO_STEP);
   const [busy, setBusy] = React.useState(false);
   const [reload, setReload] = React.useState(0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: retry token intentionally refreshes this request.
@@ -62,10 +72,19 @@ export function FindingTrafficPanel({
     api
       .findingTraffic(findingId, contextTask)
       .then((value) => {
-        if (active) setData(value);
+        if (active) setData(value as StepIndexedTraffic);
       })
       .catch((e: Error) => {
         if (active) setError(e.message);
+      });
+    api
+      .getFinding(findingId, contextTask)
+      .then((f) => {
+        const repro = (f as Finding & { reproduction?: ReproRecipe | null }).reproduction;
+        if (active) setStepCount(Math.max(0, repro?.steps?.length ?? 0));
+      })
+      .catch(() => {
+        if (active) setStepCount(0);
       });
     return () => {
       active = false;
@@ -75,7 +94,7 @@ export function FindingTrafficPanel({
   async function mutate(action: () => Promise<FindingTraffic>) {
     setBusy(true);
     try {
-      setData(await action());
+      setData((await action()) as StepIndexedTraffic);
       setEditing(null);
       onChanged();
       toast.success("流量证据已更新");
@@ -138,6 +157,9 @@ export function FindingTrafficPanel({
                   <Badge variant="outline">
                     {index + 1}. {ROLES[b.role]}
                   </Badge>
+                  <Badge variant="outline" title="该绑定对应的复现步骤号；0 表示未映射（存量兼容）">
+                    {b.step_index && b.step_index > 0 ? `步骤 ${b.step_index}` : "未映射步骤"}
+                  </Badge>
                   <Badge variant="secondary">
                     {b.snapshot.method} · {b.snapshot.status}
                   </Badge>
@@ -169,6 +191,7 @@ export function FindingTrafficPanel({
                             setEditing(b);
                             setRole(b.role);
                             setNote(b.note);
+                            setStep(String(b.step_index ?? 0));
                           }}
                         >
                           编辑说明
@@ -215,6 +238,7 @@ export function FindingTrafficPanel({
           findingId={findingId}
           contextTask={contextTask}
           bound={data.bindings}
+          stepCount={stepCount}
           onClose={() => setAdding(false)}
           onBound={() => {
             setReload((n) => n + 1);
@@ -240,6 +264,24 @@ export function FindingTrafficPanel({
             <DialogDescription>说明这组请求/响应如何支持漏洞结论。</DialogDescription>
           </DialogHeader>
           <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="evidence-step">复现步骤</FieldLabel>
+              <Select value={step} onValueChange={setStep}>
+                <SelectTrigger id="evidence-step">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value={NO_STEP}>不映射步骤（存量兼容）</SelectItem>
+                    {Array.from({ length: stepCount }, (_, i) => String(i + 1)).map((value) => (
+                      <SelectItem key={value} value={value}>
+                        步骤 {value}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
             <Field>
               <FieldLabel htmlFor="evidence-role">用途</FieldLabel>
               <Select value={role} onValueChange={(v) => setRole(v as TrafficEvidenceRole)}>
@@ -269,10 +311,10 @@ export function FindingTrafficPanel({
             <Button
               disabled={busy || !editing || !data}
               onClick={() => {
-                if (editing && data)
-                  void mutate(() =>
-                    api.editFindingTraffic(findingId, editing.id, data.version, { role, note }, contextTask),
-                  );
+                if (editing && data) {
+                  const fields = { role, note, step_index: Number(step) || 0 };
+                  void mutate(() => api.editFindingTraffic(findingId, editing.id, data.version, fields, contextTask));
+                }
               }}
             >
               保存说明

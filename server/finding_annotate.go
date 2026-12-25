@@ -14,6 +14,7 @@ package server
 //   GET  /api/exploration/findings/{id}/annotations/{image_id}  下载 PNG
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,10 +62,65 @@ func (it annotateWireItem) toAnnotation(fallback annotate.Side) (annotate.Annota
 // annotateReq 出图请求。snapshot_id 必须已绑定到该 finding；annotations 每条
 // 的 side 也必须与本请求 side 一致（一面一图）。
 type annotateReq struct {
-	SnapshotID  string              `json:"snapshot_id"`
-	Side        string              `json:"side"`
-	Summary     string              `json:"summary"`
-	Annotations []annotateWireItem  `json:"annotations"`
+	SnapshotID  string             `json:"snapshot_id"`
+	Side        string             `json:"side"`
+	Summary     string             `json:"summary"`
+	StepIndex   int                `json:"step_index"`
+	Annotations []annotateWireItem `json:"annotations"`
+}
+
+// maxStepCaptionRunes 是确定性派生图注的总长度上限（含「步骤N：」前缀）。
+const maxStepCaptionRunes = 120
+
+// findingReproduction 读取 finding 的结构化复现配方（只读，不参与任何门控）。
+func (s *Server) findingReproduction(ctx context.Context, id int64) json.RawMessage {
+	if err := s.m.pg.EnsureFindingReproductionSchema(); err != nil {
+		return nil
+	}
+	var repro []byte
+	if err := s.m.pg.QueryRow(`SELECT reproduction FROM findings WHERE id=$1`, id).Scan(&repro); err != nil {
+		return nil
+	}
+	return json.RawMessage(repro)
+}
+
+// deriveStepCaption 从 reproduction 的第 stepIndex（1 基）步确定性派生图注：
+// 取 proves（空则 expected）首行，去换行、限 ≤120 rune，格式「步骤N：<文案>」。
+// 无 reproduction、步骤号越界或文案为空时返回 ""；纯函数、零 LLM。
+func deriveStepCaption(repro json.RawMessage, stepIndex int) string {
+	if stepIndex <= 0 || len(repro) == 0 {
+		return ""
+	}
+	var doc struct {
+		Steps []struct {
+			Expected string `json:"expected"`
+			Proves   string `json:"proves"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(repro, &doc); err != nil || stepIndex > len(doc.Steps) {
+		return ""
+	}
+	step := doc.Steps[stepIndex-1]
+	text := strings.TrimSpace(step.Proves)
+	if text == "" {
+		text = strings.TrimSpace(step.Expected)
+	}
+	// 取首行并清除换行/回车，保证图注单行。
+	text = strings.SplitN(strings.ReplaceAll(text, "\r", "\n"), "\n", 2)[0]
+	text = strings.TrimSpace(strings.ReplaceAll(text, "\n", ""))
+	if text == "" {
+		return ""
+	}
+	prefix := fmt.Sprintf("步骤%d：", stepIndex)
+	budget := maxStepCaptionRunes - len([]rune(prefix))
+	runes := []rune(text)
+	if len(runes) > budget {
+		text = strings.TrimSpace(string(runes[:budget]))
+	}
+	if text == "" {
+		return ""
+	}
+	return prefix + text
 }
 
 func (s *Server) registerFindingAnnotate(mux *http.ServeMux) {
@@ -124,15 +180,26 @@ func (s *Server) annotateFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var snap *db.TrafficEvidenceSnapshot
+	boundStep := 0
 	for _, bd := range tr.Bindings {
 		if bd.Snapshot.ID == body.SnapshotID {
 			snap = &bd.Snapshot
+			boundStep = bd.StepIndex
 			break
 		}
 	}
 	if snap == nil {
 		writeErr(w, 409, "快照未绑定到该发现——标注只能基于已绑定流量")
 		return
+	}
+	// REPRO-CAPTION-1：空 caption 时从复现步骤确定性派生，人工填写的值不被覆盖。
+	summary := strings.TrimSpace(body.Summary)
+	if summary == "" {
+		stepIndex := body.StepIndex
+		if stepIndex <= 0 {
+			stepIndex = boundStep
+		}
+		summary = deriveStepCaption(s.findingReproduction(r.Context(), id), stepIndex)
 	}
 	sideStr := string(side)
 	f, _, err := s.evidenceStore().OpenBody(*snap, sideStr)
@@ -152,7 +219,7 @@ func (s *Server) annotateFinding(w http.ResponseWriter, r *http.Request) {
 		DB:    s.m.pg,
 	}).AnnotateAndStore(r.Context(), id, side,
 		annotateMessage(*snap, sideStr, raw), anns,
-		strings.TrimSpace(body.Summary), body.SnapshotID)
+		summary, body.SnapshotID)
 	if err != nil {
 		if errors.Is(err, renderpipeline.ErrRendererUnavailable) {
 			writeErr(w, http.StatusServiceUnavailable, err.Error())

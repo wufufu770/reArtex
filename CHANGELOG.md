@@ -1,3 +1,13 @@
+## 0.18.229 — feat(traffic)：步骤↔绑定显式映射与确定性图注（REPRO-BIND-1/TF-3 + REPRO-CAPTION-1）
+
+**现状**：绑定仅有隐式 `position`，人工填写证据图注；AntiFox 式按时间窗猜包与 reArtex 反猜测纪律冲突。
+
+**落地**（业务 7 文件 + 测试 1 个，反猜测版）：`finding_traffic_bindings.step_index` 幂等补列 + `validateReproBindingOrderTx` 校验同 finding、步骤号 ≤ 步骤数、禁重复映射与跨 finding 引用；PATCH/GET 与 `toolBindFindingTraffic` 透传显式 `step_index`，存量 `step_index=0` 兼容；绑定面板/选择器增步骤号。新增 `deriveStepCaption`（`proves` 空回退 `expected`、首行、≤120 rune、零 LLM），空 caption 自动派生、人工值不覆盖。SoD 相邻但未改 `agent/tools.go` 反猜测描述与 `internal/sod/chain.go`（Tier-0），不参与任何门控/SoD/验证态判定。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`；隔离库定向 `TestDeriveStepCaptionDeterministic|TestReproStepIndexMappingAndIntegrity|TestAttachmentCaptionDerivationAndHumanEdit|TestFindingTrafficReproBindingChecksReadOnly` 全绿；前端 `test:guards`/`tsc --noEmit` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2（SoD 相邻建议 A-16 评估）；未 `git push`。
+
 ## 0.18.228 — feat(findings)：漏洞详情「复现过程」分步区（REPRO-UI-1，报告中心+流量专项）
 
 **现状**：详情概览只有纯文本 `evidence` `<pre>`，无法按入口/前置/步骤核对复现过程与绑定。

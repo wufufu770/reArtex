@@ -181,8 +181,12 @@ func (g trafficScopeGate) AllowedHosts(ctx context.Context) ([]string, error) {
 var _ traffic.ScopeGate = trafficScopeGate{}
 
 func (s *Server) toolBindFindingTraffic() actool.CoreTool {
-	return wrTool("bind_finding_traffic", "为已登记漏洞补绑经核实的真实 HTTP 流量。finding_id 使用独立漏洞记录 ID；不要传探索节点 ID。同批引用全部成功或全部失败，重复引用不覆盖已有说明。补绑会使已有报告标记待更新；不要为补包重新探测或重复创建漏洞。",
-		objSchema(map[string]any{"finding_id": strParam("独立漏洞记录 ID，从 list_task_findings / get_task_node_detail 的 finding_id 字段读取"), "traffic_refs": agent.HintTrafficSchema()}, "finding_id", "traffic_refs"),
+	return wrTool("bind_finding_traffic", "为已登记漏洞补绑经核实的真实 HTTP 流量。finding_id 使用独立漏洞记录 ID；不要传探索节点 ID。同批引用全部成功或全部失败，重复引用不覆盖已有说明。可选 step_index 显式指定 1 基复现步骤号（不猜测、不自动推断）。补绑会使已有报告标记待更新；不要为补包重新探测或重复创建漏洞。",
+		objSchema(map[string]any{
+			"finding_id":   strParam("独立漏洞记录 ID，从 list_task_findings / get_task_node_detail 的 finding_id 字段读取"),
+			"traffic_refs": agent.HintTrafficSchema(),
+			"step_index":   map[string]any{"type": "integer", "description": "可选：1 基复现步骤号；仅按明确给出的编号映射，不猜测"},
+		}, "finding_id", "traffic_refs"),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 			if !s.m.pg.GetBool(settingAgentTrafficBinding, false) {
 				return actool.Errorf("Agent 自动绑定流量已关闭；请在系统设置开启，或使用页面人工绑定。"), nil
@@ -190,9 +194,20 @@ func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 			var args struct {
 				FindingID json.RawMessage `json:"finding_id"`
 				Refs      []db.TrafficRef `json:"traffic_refs"`
+				StepIndex *int            `json:"step_index"`
 			}
 			if err := json.Unmarshal(raw, &args); err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			if args.StepIndex != nil && (*args.StepIndex < 0 || *args.StepIndex > db.MaxReproSteps) {
+				return actool.Errorf(fmt.Sprintf("step_index 必须在 0..%d", db.MaxReproSteps)), nil
+			}
+			if args.StepIndex != nil {
+				for i := range args.Refs {
+					if args.Refs[i].StepIndex == 0 {
+						args.Refs[i].StepIndex = *args.StepIndex
+					}
+				}
 			}
 			id := parseProfileID(args.FindingID)
 			if err := s.agentFindingTrafficAccess(ctx, id, true); err != nil {

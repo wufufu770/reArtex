@@ -16,9 +16,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/artex/attachment"
 	"github.com/Autumn-27/artex/db"
@@ -80,6 +82,12 @@ func (s *Server) uploadFindingAttachment(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
+	// REPRO-CAPTION-1：图注可由上传者显式给出；留空时从对应复现步骤确定性派生（零 LLM）。
+	caption := strings.TrimSpace(r.FormValue("caption"))
+	stepIndex, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("step_index")))
+	if stepIndex < 0 || stepIndex > db.MaxReproSteps {
+		stepIndex = 0
+	}
 	// 异步转图：上传接口立即返回；转换失败只改状态行（fail-visible），不影响
 	// 本次 200（原附件已落库——「转换失败时原附件仍保留、错误可见」）。
 	// 用独立 context 不挂请求生命周期（请求早已返回）；120s 上限由 Pipeline
@@ -87,9 +95,38 @@ func (s *Server) uploadFindingAttachment(w http.ResponseWriter, r *http.Request)
 	s.attWG.Add(1)
 	go func() {
 		defer s.attWG.Done()
-		_, _ = s.convertPipeline().ConvertAttachment(context.Background(), att)
+		pages, _ := s.convertPipeline().ConvertAttachment(context.Background(), att)
+		s.applyAttachmentCaption(att, pages, caption, stepIndex)
 	}()
 	writeJSON(w, 200, att)
+}
+
+// applyAttachmentCaption 给新生成的附件页图写图注：显式 caption 优先，否则
+// 从 reproduction 对应步骤派生。只改仍为默认自动文案或空文案的页图，人工编辑过
+// 的 summary 绝不覆盖。
+func (s *Server) applyAttachmentCaption(att *db.FindingAttachment, pages []attachment.ConvertedPage, caption string, stepIndex int) {
+	if att == nil || len(pages) == 0 {
+		return
+	}
+	derived := caption
+	if derived == "" {
+		derived = deriveStepCaption(s.findingReproduction(context.Background(), att.FindingID), stepIndex)
+	}
+	if derived == "" {
+		return
+	}
+	for _, page := range pages {
+		img, err := s.m.pg.GetRenderImage(page.ImageID)
+		if err != nil || img.FindingID != att.FindingID {
+			continue
+		}
+		current := strings.TrimSpace(img.Summary)
+		autoDefault := fmt.Sprintf("附件 %s 第 %d 页", att.Name, page.Page)
+		if current != "" && current != autoDefault {
+			continue // 人工编辑过的值不被覆盖
+		}
+		_, _ = s.m.pg.Exec(`UPDATE render_images SET summary=$1 WHERE id=$2 AND finding_id=$3`, derived, page.ImageID, att.FindingID)
+	}
 }
 
 // findingAttachmentView 列表视图：附件行 + 页图清单（页码/图 id/hash）。

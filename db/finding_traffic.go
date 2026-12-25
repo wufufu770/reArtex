@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,9 @@ var (
 	// 「目标不存在」与「目标存在但不在范围内」共用这一句文案：拒绝本身不该变成
 	// 一个存在性探测器 —— 否则调用方可以靠「报错文案不同」把别人的漏洞探出来。
 	ErrFindingOutOfScope = errors.New("漏洞不存在或不在当前任务范围内")
+	// ErrReproBindingInvalid 表示 step_index 或 reproduction.steps[].binding_ids
+	// 与当前 finding 的复现步骤/绑定不匹配（越界或跨 finding）。
+	ErrReproBindingInvalid = errors.New("复现步骤与流量绑定引用不一致")
 )
 
 // This lock covers the evidence filesystem as well as its SQL references. All
@@ -51,6 +55,8 @@ type TrafficRef struct {
 	TrafficID string `json:"traffic_id"`
 	Role      string `json:"role"`
 	Note      string `json:"note"`
+	// StepIndex 是 1 基复现步骤号；0 = 不指定（沿用存量兼容口径）。
+	StepIndex int `json:"step_index,omitempty"`
 }
 
 func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
@@ -66,6 +72,9 @@ func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
 		}
 		if !ValidTrafficRole(ref.Role) {
 			return nil, fmt.Errorf("无效的流量用途 %q", ref.Role)
+		}
+		if ref.StepIndex < 0 || ref.StepIndex > MaxReproSteps {
+			return nil, fmt.Errorf("%w: step_index 必须在 0..%d", ErrReproBindingInvalid, MaxReproSteps)
 		}
 		if !seen[ref.TrafficID] {
 			out = append(out, ref)
@@ -103,6 +112,7 @@ type FindingTrafficBinding struct {
 	Role       string                  `json:"role"`
 	Note       string                  `json:"note"`
 	Position   int                     `json:"position"`
+	StepIndex  int                     `json:"step_index"`
 	CreatedAt  time.Time               `json:"created_at"`
 	Snapshot   TrafficEvidenceSnapshot `json:"snapshot"`
 }
@@ -223,8 +233,8 @@ func AddFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTraffic
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1`, item.Snapshot.ID); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position)
-VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position)
+		res, err := tx.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position,step_index)
+VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position, item.Ref.StepIndex)
 		if err != nil {
 			return err
 		}
@@ -238,7 +248,87 @@ VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingI
 		}
 	}
 	if changed {
+		if err := validateReproBindingOrderTx(tx, findingID); err != nil {
+			return err
+		}
 		return bumpEvidenceVersionTx(tx, findingID)
+	}
+	return nil
+}
+
+// validateReproBindingOrderTx 校验 step_index 与 reproduction.steps[].binding_ids
+// 的引用完整性：必须属于本 finding 且步骤号 ≤ 复现步骤数；跨 finding 一律拒绝。
+// step_index=0 是存量兼容值，不参与映射判定；本函数不写库、不改任何状态。
+func validateReproBindingOrderTx(tx *sql.Tx, findingID int64) error {
+	// 存量行 reproduction 为 NULL，须扫描到 []byte（json.RawMessage 遇到 NULL 会报 Scan error）。
+	var repro []byte
+	if err := tx.QueryRow(`SELECT reproduction FROM findings WHERE id=$1`, findingID).Scan(&repro); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	type stepRefs struct {
+		BindingIDs []json.RawMessage `json:"binding_ids"`
+	}
+	var doc struct {
+		Steps []stepRefs `json:"steps"`
+	}
+	if len(bytes.TrimSpace(repro)) > 0 {
+		if err := json.Unmarshal(repro, &doc); err != nil {
+			// 已由 ValidateReproduction 规范化的列不应解析失败；异常数据不据此拒绝绑定。
+			return nil
+		}
+	}
+	rows, err := tx.Query(`SELECT id, step_index FROM finding_traffic_bindings WHERE finding_id=$1`, findingID)
+	if err != nil {
+		return err
+	}
+	own := map[int64]int{}
+	byStep := map[int]int64{}
+	for rows.Next() {
+		var id int64
+		var stepIndex int
+		if err := rows.Scan(&id, &stepIndex); err != nil {
+			rows.Close()
+			return err
+		}
+		own[id] = stepIndex
+		if stepIndex > 0 {
+			if stepIndex > len(doc.Steps) {
+				rows.Close()
+				return fmt.Errorf("%w: 步骤号 %d 超过复现步骤数 %d", ErrReproBindingInvalid, stepIndex, len(doc.Steps))
+			}
+			if prev, exists := byStep[stepIndex]; exists && prev != id {
+				rows.Close()
+				return fmt.Errorf("%w: 步骤 %d 重复绑定", ErrReproBindingInvalid, stepIndex)
+			}
+			byStep[stepIndex] = id
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for i, step := range doc.Steps {
+		for _, raw := range step.BindingIDs {
+			var id int64
+			text := strings.TrimSpace(string(raw))
+			if len(text) >= 2 && text[0] == '"' && text[len(text)-1] == '"' {
+				text = text[1 : len(text)-1]
+			}
+			id, err = strconv.ParseInt(text, 10, 64)
+			if err != nil || id <= 0 {
+				return fmt.Errorf("%w: 步骤 %d 的 binding_id 非法", ErrReproBindingInvalid, i+1)
+			}
+			if _, ok := own[id]; !ok {
+				return fmt.Errorf("%w: 步骤 %d 引用的绑定 %d 不属于该漏洞", ErrReproBindingInvalid, i+1, id)
+			}
+			if boundStep, ok := byStep[i+1]; ok && boundStep != id {
+				return fmt.Errorf("%w: 步骤 %d 的 step_index 与 binding_ids 不一致", ErrReproBindingInvalid, i+1)
+			}
+		}
 	}
 	return nil
 }
@@ -256,7 +346,7 @@ func FindingTrafficTx(tx *sql.Tx, findingID int64) (*FindingTraffic, error) {
 		}
 		return nil, err
 	}
-	rows, err := tx.Query(`SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.created_at,to_jsonb(s)
+	rows, err := tx.Query(`SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.step_index,b.created_at,to_jsonb(s)
 FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=$1 ORDER BY b.position,b.id`, findingID)
 	if err != nil {
 		return nil, err
@@ -265,7 +355,7 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 	for rows.Next() {
 		var b FindingTrafficBinding
 		var raw []byte
-		if err := rows.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position, &b.CreatedAt, &raw); err != nil {
+		if err := rows.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position, &b.StepIndex, &b.CreatedAt, &raw); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
@@ -282,8 +372,18 @@ func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (out *Findi
 }
 
 func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, version int64, role, note *string, remove bool, order []int64) error {
+	return d.EditFindingTrafficWithStep(ctx, findingID, bindingID, version, role, note, nil, remove, order)
+}
+
+// EditFindingTrafficWithStep 在既有乐观锁与 position 重排基础上允许更新 step_index
+// （1 基复现步骤号，0 表示清除映射）；nil 表示不改动该列。全部变更都经过
+// validateReproBindingOrderTx 的引用完整性校验（越界/跨 finding 拒绝）。
+func (d *DB) EditFindingTrafficWithStep(ctx context.Context, findingID, bindingID, version int64, role, note *string, stepIndex *int, remove bool, order []int64) error {
 	if role != nil && !ValidTrafficRole(*role) {
 		return errors.New("无效的流量用途")
+	}
+	if stepIndex != nil && (*stepIndex < 0 || *stepIndex > MaxReproSteps) {
+		return fmt.Errorf("%w: step_index 必须在 0..%d", ErrReproBindingInvalid, MaxReproSteps)
 	}
 	return d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := LockFindingEvidenceTx(tx, findingID, &version); err != nil {
@@ -316,7 +416,7 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 			if remove {
 				res, err = tx.Exec(`DELETE FROM finding_traffic_bindings WHERE finding_id=$1 AND id=$2`, findingID, bindingID)
 			} else {
-				res, err = tx.Exec(`UPDATE finding_traffic_bindings SET role=COALESCE($3,role),note=COALESCE($4,note) WHERE finding_id=$1 AND id=$2`, findingID, bindingID, role, note)
+				res, err = tx.Exec(`UPDATE finding_traffic_bindings SET role=COALESCE($3,role),note=COALESCE($4,note),step_index=COALESCE($5,step_index) WHERE finding_id=$1 AND id=$2`, findingID, bindingID, role, note, stepIndex)
 			}
 			if err != nil {
 				return err
@@ -328,6 +428,9 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 			if n == 0 {
 				return ErrEvidenceNotFound
 			}
+		}
+		if err := validateReproBindingOrderTx(tx, findingID); err != nil {
+			return err
 		}
 		return bumpEvidenceVersionTx(tx, findingID)
 	})
