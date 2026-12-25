@@ -390,6 +390,8 @@ var (
 )
 
 func lowRiskCounter(taskID int64) *lowRiskPassCounter {
+	// 预算只在 TTL（24h）到期后归零，绝不按容量淘汰在飞任务的 20 次配额。
+	lowRiskPassBudgetSweep.configure(24*time.Hour, 0, false)
 	v, _ := lowRiskPassBudget.LoadOrStore(taskID, &lowRiskPassCounter{})
 	lowRiskPassBudgetSweep.note(&lowRiskPassBudget, taskID)
 	return v.(*lowRiskPassCounter)

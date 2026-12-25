@@ -43,15 +43,20 @@ func TestBoundedLowRiskBudgetAndVerdictUnchanged(t *testing.T) {
 	resetLowRiskBudgetForTest()
 	t.Cleanup(resetLowRiskBudgetForTest)
 
-	// 1) 超过上界的任务键被确定性淘汰。
-	for i := 0; i < boundedMapMaxEntries+16; i++ {
+	// 1) 安全态预算绝不按容量淘汰在飞任务（否则最旧任务 20 次配额被重置成 fail-open）；
+	// 账本长度有上界，且首个任务配额在溢出后仍保持原值。
+	lowRiskPassBudgetSweep.configure(24*time.Hour, 64, false)
+	first := int64(10_000_000)
+	_ = lowRiskCounter(first)
+	takeLowRiskPassBudget(first) // 先扣 1，余 19
+	for i := 1; i < 96; i++ {
 		_ = lowRiskCounter(int64(10_000_000 + i))
 	}
-	if n := syncMapLen(&lowRiskPassBudget); n > boundedMapMaxEntries {
-		t.Fatalf("lowRiskPassBudget 无界增长: %d > %d", n, boundedMapMaxEntries)
+	if got := lowRiskCounter(first).n.Load(); got != 1 {
+		t.Fatalf("容量压力下在飞任务预算被重置: n=%d，期望 1", got)
 	}
-	if n := lowRiskPassBudgetSweep.len(); n > boundedMapMaxEntries {
-		t.Fatalf("lowRiskPassBudgetSweep 账无界增长: %d > %d", n, boundedMapMaxEntries)
+	if n := lowRiskPassBudgetSweep.len(); n > 64 {
+		t.Fatalf("lowRiskPassBudgetSweep 账无界增长: %d > 64", n)
 	}
 
 	// 2) 预算判定逐字不变：20 次放行，第 21 次回落 ask。
@@ -86,8 +91,13 @@ func TestBoundedLowRiskBudgetAndVerdictUnchanged(t *testing.T) {
 	for i := boundedMapMaxEntries - 2; i < boundedMapMaxEntries*2; i++ {
 		_ = lowRiskCounter(int64(30_000_000 + i))
 	}
-	if n := syncMapLen(&lowRiskPassBudget); n > boundedMapMaxEntries {
-		t.Fatalf("涌入后 lowRiskPassBudget 无界增长: %d", n)
+	// 涌入 >8192 个活跃任务时绝不淘汰在飞预算（账本长度有上界即可，
+	// sync.Map 中保留全部活键是安全不变量，不是泄漏）。
+	if n := lowRiskPassBudgetSweep.len(); n > 64 {
+		t.Fatalf("涌入后预算账本无界增长: %d", n)
+	}
+	if got := lowRiskCounter(hot).n.Load(); got != 1 {
+		t.Fatalf("涌入后活跃任务预算被重置: %d", got)
 	}
 	// 开关换算口径（默认关 + 一次性确认）不受清理辅助影响。
 	if got, unconfirmed := auditorFailActionEffective(failActionRetryPassLowrisk, ""); got != failActionRetryAsk || !unconfirmed {
@@ -139,14 +149,27 @@ func TestBoundedMatcherCacheAndSemantics(t *testing.T) {
 
 func TestBoundedRecentDeniedAndCircuitSemantics(t *testing.T) {
 	c := &Chain{}
-	for i := 0; i < boundedMapMaxEntries+16; i++ {
-		c.noteDeniedByName("Bash", fmt.Sprintf("digest-%d", i))
+	c.recentDeniedSweep.configure(2*time.Minute+30*time.Second, 64, false)
+	type denyCase struct {
+		input  []byte
+		digest string
 	}
-	if n := syncMapLen(&c.recentDenied); n > boundedMapMaxEntries {
-		t.Fatalf("recentDenied 无界增长: %d > %d", n, boundedMapMaxEntries)
+	var live []denyCase
+	for i := 0; i < 96; i++ { // 超过上限 64，但全部在 2 分钟有效期内
+		input := []byte(fmt.Sprintf(`{"cmd":"echo %d"}`, i))
+		d := CanonicalDigest(input)
+		c.recentDenied.Store("Bash|"+d, time.Now().Add(2*time.Minute))
+		c.recentDeniedSweep.note(&c.recentDenied, "Bash|"+d)
+		live = append(live, denyCase{input, d})
 	}
-	if n := c.recentDeniedSweep.len(); n > boundedMapMaxEntries {
-		t.Fatalf("recentDeniedSweep 账无界增长: %d", n)
+	// 有效期内标记绝不因容量压力被提前抹掉（否则治理拒绝会误喂工具熔断）。
+	for _, lc := range live {
+		if _, ok := c.recentDenied.Load("Bash|" + lc.digest); !ok {
+			t.Fatalf("有效期内拒绝标记被容量淘汰: %s", lc.digest)
+		}
+	}
+	if n := c.recentDeniedSweep.len(); n > 64 {
+		t.Fatalf("recentDeniedSweep 账无界增长: %d > 64", n)
 	}
 
 	// 2 分钟拒绝窗口判定不变：命中 → 证明本次拒绝不喂熔断。
@@ -180,17 +203,18 @@ func TestBoundedRecentDeniedAndCircuitSemantics(t *testing.T) {
 	if !cc.credentialCircuitOpen("mcp__cred") {
 		t.Fatal("连续两次 401 必须开路（凭据熔断判定变化）")
 	}
-	// 工具键超上界后按 FIFO 淘汰（批量直接走同一条 note 路径，避免刷熔断日志）。
-	for i := 0; i < boundedMapMaxEntries+16; i++ {
+	// 容量压力下在飞 30 分钟开路态不得被提前抹掉；账本长度有上界。
+	cc.credCircuitSweep.configure(2*time.Hour, 64, false)
+	for i := 0; i < 96; i++ {
 		tool := fmt.Sprintf("mcp__tool-%d", i)
 		cc.credCircuit.LoadOrStore(tool, &credCircuitState{})
 		cc.credCircuitSweep.note(&cc.credCircuit, tool)
 	}
-	if n := syncMapLen(&cc.credCircuit); n > boundedMapMaxEntries {
-		t.Fatalf("credCircuit 无界增长: %d > %d", n, boundedMapMaxEntries)
+	if !cc.credentialCircuitOpen("mcp__cred") {
+		t.Fatal("开路态被容量清扫提前抹除")
 	}
-	if n := cc.credCircuitSweep.len(); n > boundedMapMaxEntries {
-		t.Fatalf("credCircuitSweep 账无界增长: %d", n)
+	if n := cc.credCircuitSweep.len(); n > 64 {
+		t.Fatalf("credCircuitSweep 账无界增长: %d > 64", n)
 	}
 }
 

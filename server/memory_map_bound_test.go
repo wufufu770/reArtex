@@ -290,6 +290,9 @@ func TestMemMapSideQuestionsTTLAndForget(t *testing.T) {
 	if _, ok := st.seen["task-10-exp-1-main"]; ok {
 		t.Fatal("超 TTL 的 seen 未清扫")
 	}
+	if _, ok := st.keyTask["task-10-exp-1-main"]; ok {
+		t.Fatal("超 TTL 的 keyTask 未清扫（会随历史 parent key 无界增长）")
+	}
 	if _, ok := st.latest["conv-20"]; !ok {
 		t.Fatal("新鲜 latest 被误删")
 	}
@@ -306,6 +309,9 @@ func TestMemMapSideQuestionsTTLAndForget(t *testing.T) {
 	}
 	if _, ok := st.seen["task-30-exp-3-main"]; ok {
 		t.Fatal("终态清理未删除侧问 seen")
+	}
+	if _, ok := st.keyTask["task-30-exp-3-main"]; ok {
+		t.Fatal("终态清理未删除侧问 keyTask")
 	}
 	if _, ok := st.latest["conv-20"]; !ok {
 		t.Fatal("终态清理误伤其它 parent key")
@@ -344,22 +350,28 @@ func TestMemMapEndpointFailoverPerProfileBound(t *testing.T) {
 	f2 := newEndpointFailover(777, "p", urls, provs, nil)
 	registerEndpointFailover(f1)
 	registerEndpointFailover(f2)
+	// 活跃旧实例仍可能被 provByProfile 缓存使用：保留其探测，停掉未被采纳的新实例。
 	select {
 	case <-f1.stopProbing:
+		t.Fatal("活跃旧实例的探测 goroutine 不得被新注册停掉")
 	default:
-		t.Fatal("同 profile 重建应停止旧实例的探测 goroutine")
+	}
+	select {
+	case <-f2.stopProbing:
+	default:
+		t.Fatal("未被采纳的新实例探测应被停止")
 	}
 	endpointFailoverMu.Lock()
 	got := endpointFailovers[777]
 	endpointFailoverMu.Unlock()
-	if got != f2 {
-		t.Fatal("按 profile 登记应保留最新实例")
+	if got != f1 {
+		t.Fatal("活跃旧实例应继续保留在注册表中")
 	}
 
-	// 陈旧实例按 TTL 清扫。
-	f2.mu.Lock()
-	f2.lastUsed = time.Now().Add(-endpointFailoverTTL - time.Hour)
-	f2.mu.Unlock()
+	// 陈旧实例按 TTL 清扫（标旧注册的 f1）。
+	f1.mu.Lock()
+	f1.lastUsed = time.Now().Add(-endpointFailoverTTL - time.Hour)
+	f1.mu.Unlock()
 	endpointFailoverMu.Lock()
 	endpointSweptAt = time.Time{}
 	endpointFailoverMu.Unlock()
@@ -478,4 +490,34 @@ func TestMemMapForgetTaskStates(t *testing.T) {
 	if _, ok := st.latest["task-4242-exp-9-main"]; ok {
 		t.Fatal("终态清理后侧问 latest 仍有该任务")
 	}
+}
+
+// MEM-MAP-BOUND-1 回归：同 profile 已有活跃 failover 实例时，新注册实例
+// 不得停掉仍在 provByProfile 缓存中使用的旧实例探测 goroutine。
+func TestMemMapActiveFailoverProbingNotKilled(t *testing.T) {
+	prevID := int64(987654)
+	p1 := memMapFakeProvider{}
+	p2 := memMapFakeProvider{}
+	prev := newEndpointFailover(prevID, "p", []string{"http://a", "http://b"}, []llm.Provider{p1, p2}, nil)
+	fresh := newEndpointFailover(prevID, "p", []string{"http://a", "http://b"}, []llm.Provider{p1, p2}, nil)
+	endpointFailoverMu.Lock()
+	prev.lastUsed = time.Now()
+	delete(endpointFailovers, prevID)
+	endpointFailovers[prevID] = prev
+	endpointFailoverMu.Unlock()
+	registerEndpointFailover(fresh)
+	endpointFailoverMu.Lock()
+	defer endpointFailoverMu.Unlock()
+	select {
+	case <-prev.stopProbing:
+		t.Fatal("活跃旧实例的探测 goroutine 被新注册停掉")
+	default:
+	}
+	select {
+	case <-fresh.stopProbing:
+	default:
+		t.Fatal("未被采纳的新实例探测应被停止")
+	}
+	delete(endpointFailovers, prevID)
+	prev.stopProbingNow()
 }

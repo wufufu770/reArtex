@@ -229,7 +229,10 @@ type credCircuitState struct {
 // 默认 512 项 / 1h：TTL 大于 recentDenied 的 2 分钟窗口与 credCircuit 的
 // 30 分钟开路窗，故清扫不会提前抹掉仍在有效期的拒绝标记或开路熔断。
 const (
-	boundedMapMaxEntries = 512
+	// 安全态键账（拒绝标记/凭据熔断/低风险放行预算）绝不按容量淘汰仍在业务
+	// 有效期内的条目：上限 8192 仅作防失控账本长度，溢出时优先只清 TTL 过期项；
+	// 宁可在极端突发下多留少量键，也绝不提前抹掉 2 分钟拒绝窗口或 30 分钟开路态。
+	boundedMapMaxEntries = 8192
 	boundedMapTTL        = time.Hour
 )
 
@@ -240,13 +243,16 @@ type boundedMapKey[K comparable] struct {
 
 // boundedMapJanitor 是 sync.Map 的清理辅助，零值可用（Chain 直构单测不初始化）。
 type boundedMapJanitor[K comparable] struct {
-	mu    sync.Mutex
-	max   int
-	ttl   time.Duration
-	order []boundedMapKey[K]
+	mu        sync.Mutex
+	max       int
+	ttl       time.Duration
+	evictLive bool // 仅纯缓存为 true；安全态恒 false，绝不淘汰有效期内标记
+	order     []boundedMapKey[K]
 }
 
-// note 在调用方 Store/LoadOrStore 之后登记 key，并顺带 TTL 清扫 + FIFO 淘汰。
+// note 在调用方 Store/LoadOrStore 之后登记 key，并顺带 TTL 清扫。
+// 安全态只删 TTL 过期项；容量超限时跳过新键登记而不删除任何有效期内标记，
+// 避免 janitor 与 LoadOrStore 脱钩锁竞态造成预算分裂或熔断态丢失。
 func (j *boundedMapJanitor[K]) note(m *sync.Map, key K) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -259,7 +265,6 @@ func (j *boundedMapJanitor[K]) note(m *sync.Map, key K) {
 		ttl = boundedMapTTL
 	}
 	now := time.Now()
-	// 去重并按最近使用刷新顺序（也兼容外部直接 Delete 后重新 LoadOrStore）。
 	kept := j.order[:0]
 	for _, e := range j.order {
 		if e.key != key {
@@ -267,20 +272,38 @@ func (j *boundedMapJanitor[K]) note(m *sync.Map, key K) {
 		}
 	}
 	j.order = kept
-	// TTL 过期与超容量都从队首淘汰；队首即最老键。
-	over := len(j.order) + 1 - max
 	kept = j.order[:0]
 	for _, e := range j.order {
-		if now.Sub(e.at) >= ttl || over > 0 {
+		if now.Sub(e.at) >= ttl {
 			m.Delete(e.key)
-			if over > 0 {
-				over--
-			}
 			continue
 		}
 		kept = append(kept, e)
 	}
-	j.order = append(kept, boundedMapKey[K]{key: key, at: now})
+	j.order = kept
+	if j.evictLive {
+		for len(j.order)+1 > max {
+			oldest := j.order[0]
+			m.Delete(oldest.key)
+			j.order = j.order[1:]
+		}
+	} else if len(j.order) >= max {
+		return // 账本已满且全部在有效期内：不删活键，也不再扩张账本
+	}
+	j.order = append(j.order, boundedMapKey[K]{key: key, at: now})
+}
+
+// configure 幂等设定安全态账本的 TTL/上限（零值 Chain 也能直接调用）。
+func (j *boundedMapJanitor[K]) configure(ttl time.Duration, max int, evictLive bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if ttl > 0 {
+		j.ttl = ttl
+	}
+	if max > 0 {
+		j.max = max
+	}
+	j.evictLive = evictLive
 }
 
 // len 只用于诊断与定向单测断言上界。
@@ -297,6 +320,8 @@ func (c *Chain) noteDeniedByName(tool, payloadDigest string) {
 	}
 	key := tool + "|" + payloadDigest
 	c.recentDenied.Store(key, time.Now().Add(2*time.Minute))
+	// TTL 略大于 2 分钟业务窗口，确保有效期内拒绝标记不被提前清扫。
+	c.recentDeniedSweep.configure(2*time.Minute+30*time.Second, 0, false)
 	c.recentDeniedSweep.note(&c.recentDenied, key)
 }
 
@@ -337,8 +362,12 @@ func (c *Chain) noteCredentialOutcome(tool string, result []byte, isErr bool) {
 	if !c.credToolRegistered(tool) {
 		return
 	}
+	// TTL 远大于 30 分钟开路窗；每次活动刷新账本时间戳，防止长时间在飞开路态被清扫。
+	c.credCircuitSweep.configure(2*time.Hour, 0, false)
 	v, ok := c.credCircuit.Load(tool)
-	if !ok {
+	if ok {
+		c.credCircuitSweep.note(&c.credCircuit, tool)
+	} else {
 		v, _ = c.credCircuit.LoadOrStore(tool, &credCircuitState{})
 		c.credCircuitSweep.note(&c.credCircuit, tool)
 	}

@@ -98,6 +98,10 @@ func supervisionSweep(now time.Time) {
 	supervisionSweepLocked(now)
 }
 
+// forgetSideTaskHook 由 server.New 在装配期设置为 (*Server).forgetSideTask，
+// 让 engine.StopTask 的终态清理也能即时释放侧问 keyTask/keyAt 等状态。
+var forgetSideTaskHook func(string)
+
 // forgetTaskStates 是任务终态清理入口（对齐 engine.go StopTask 清理口径）：
 // TTL 清扫已保证各 map 有界，本函数在任务停止/删除时立即释放对应条目，
 // 不必等 24h TTL。父会话可在 StopTask 末尾单行接线，也可择机接在删除路径。
@@ -114,6 +118,9 @@ func forgetTaskStates(taskID string) {
 		forgetEdgeTask(numeric)
 	}
 	forgetLegacyTask(taskID)
+	if forgetSideTaskHook != nil {
+		forgetSideTaskHook(taskID)
+	}
 }
 
 // forgetTaskMemMaps 与 session_task_mirror.go 的 forgetTask(int64) 区分命名，

@@ -1,3 +1,17 @@
+## 0.18.255 — fix(memory)：0.18.254 内存有界化 4 处 P1 回归修复（MEM-MAP-FAILSAFE-1，A-16）
+
+**现状**：第八轮独立审计发现 0.18.254 引入 4 处 P1：SoD 容量 FIFO 抹掉 2 分钟有效期内拒绝标记（会误喂工具熔断）、janitor 与 `LoadOrStore` 脱钩锁竞态致预算分裂、`registerEndpointFailover` 停掉仍在 `provByProfile` 缓存中使用的探测 goroutine、`sideQuestionState.keyTask` 未纳入清扫且终态未接线。
+
+**落地**：
+- Tier-0 安全态 janitor 改「只清 TTL 过期项、绝不按容量淘汰活键」（ boundedMapMaxEntries=8192；`recentDenied` TTL 2m30s、`credCircuit` TTL 2h 且每次活动刷新、`lowRiskPassBudget` TTL 24h），账本长度有上界，五道闸顺序/fail-closed/一次性凭证四元组/预算 CAS 语义零改动（A-16 留痕）。
+- `endpoint_failover.go`：活跃旧实例保留探测，只停未被采纳的新实例；清扫仅淘汰空闲超 TTL 实例，绝不按条数硬杀活跃 profile。
+- `side_questions.go`：`sweepKeysLocked` 同步清理 `keyTask`；`supervision.go` 增 `forgetSideTaskHook` 并在 `server.New` 装配，使 `engine.StopTask` 终态联动释放侧问状态。
+- 同步修正 3 组定向单测，断言「有效期内标记绝不淘汰」「活跃探测不被新注册停掉」「keyTask 终态与 TTL 清理」，消除假通过。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod ./server`；隔离库 `./internal/sod` 与 `./server` 定向回归全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.254 — perf(memory)：长运行进程内 map/句柄有界收敛（MEM-MAP-BOUND-1，A-16 Tier-0 例外）
 
 **现状**：全景架构审计指出多组按任务/会话/指纹键控的进程内 map 只增不删，长运行实例内存单调增长；Tier-0 SoD 侧亦有同类缓存。

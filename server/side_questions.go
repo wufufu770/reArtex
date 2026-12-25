@@ -79,6 +79,11 @@ func (st *sideQuestionState) sweepKeysLocked(now time.Time) {
 			delete(st.seen, k)
 		}
 	}
+	for k := range st.keyTask {
+		if _, ok := st.keyAt[k]; !ok {
+			delete(st.keyTask, k)
+		}
+	}
 }
 
 // forgetSideTask 在任务终态清掉该任务所有 parent key 的进程内侧问状态。

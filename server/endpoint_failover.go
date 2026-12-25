@@ -74,34 +74,43 @@ const (
 	endpointFailoverSweepGap = time.Hour
 )
 
-// registerEndpointFailover 按 profile 登记新实例：替换旧实例并停掉其探测 goroutine，
-// 同时按 TTL/条数上限清扫长期无请求的 profile 实例。
+// registerEndpointFailover 按 profile 登记实例。
+//
+// 并发冷启动与同 profile 多模型变体都会经此路径：若旧实例仍在 TTL 活跃窗内
+// （仍被 provByProfile 缓存使用），保留旧实例的探测 goroutine，只停掉本次
+// 未被采纳的新实例；只有旧实例确实空闲超 TTL 才替换并停探测。
+// 清扫只淘汰空闲超 TTL 的实例，绝不按条数硬杀活跃 profile 的探测。
 func registerEndpointFailover(f *endpointFailover) {
 	endpointFailoverMu.Lock()
 	defer endpointFailoverMu.Unlock()
 	now := time.Now()
 	if prev := endpointFailovers[f.profileID]; prev != nil && prev != f {
-		prev.stopProbingNow()
+		prev.mu.Lock()
+		active := now.Sub(prev.lastUsed) <= endpointFailoverTTL
+		prev.mu.Unlock()
+		if active {
+			f.stopProbingNow()
+		} else {
+			prev.stopProbingNow()
+			endpointFailovers[f.profileID] = f
+		}
+	} else {
+		endpointFailovers[f.profileID] = f
 	}
-	endpointFailovers[f.profileID] = f
-	if now.Sub(endpointSweptAt) < endpointFailoverSweepGap && len(endpointFailovers) <= endpointFailoverMaxKeys {
+	if now.Sub(endpointSweptAt) < endpointFailoverSweepGap {
 		return
 	}
 	endpointSweptAt = now
 	for id, old := range endpointFailovers {
+		if old == f {
+			continue
+		}
 		old.mu.Lock()
 		lastUsed := old.lastUsed
 		old.mu.Unlock()
 		if now.Sub(lastUsed) > endpointFailoverTTL {
 			delete(endpointFailovers, id)
 			old.stopProbingNow()
-		}
-	}
-	for len(endpointFailovers) > endpointFailoverMaxKeys {
-		for id, old := range endpointFailovers {
-			delete(endpointFailovers, id)
-			old.stopProbingNow()
-			break
 		}
 	}
 }

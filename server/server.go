@@ -225,6 +225,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		llmHealth:   newLLMHealthRegistry(m.pg),
 		credBreaker: newCredBreakerRegistry(m.pg),
 		taskAgents:  map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	// MEM-MAP-BOUND-1：终态清理联动侧问状态（server/engine.go StopTask 调 forgetTaskStates）。
+	forgetSideTaskHook = s.forgetSideTask
 	// A-13（0.15.83）：MCP HTTP 客户端（含 SSE 握手与 ScopeSentry 同步）共享同一
 	// 凭据熔断器——进程级单例，nil 安全（mcphttp 未注入时行为与旧版一致）。
 	mcphttp.SetCredBreaker(s.credBreaker)
