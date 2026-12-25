@@ -1,3 +1,13 @@
+## 0.18.252 — perf(bridge)：Python 桥接去重缓存有界与原子落盘（BRIDGE-CACHE-BOUND-1）
+
+**现状**：`feishu-bridge/bridge/approval_coordinator.py` 的 `_recipients`/`_resolved` 与 `email-intake/intake.py` 的 `seen` 无 TTL/容量上界，且 `seen` 每次轮询 `json.dumps(sorted(...))` 非原子写，崩溃可致重复建任务。
+
+**落地**：前者加 1000 项/24h FIFO+TTL 与联动清理；后者 `seen` 改有界时间字典（5000 项/24h，兼容旧列表格式）+ 同目录临时文件 `fsync`→`os.replace` 原子替换，`poll_once` 增 `uid in self.seen` 早退；新增 `scripts/test-bridge-cache-bound.py` 12 条纯单测。
+
+**验证**：`py_compile` 通过、`scripts/test-bridge-cache-bound.py` 12/12、`feishu-bridge/tests` 8/8 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.251 — fix(monitor)：仓库编辑详情失败时禁保存防清空 auth_ref（MONITOR-AUTHREF-SAFE-1）
 
 **现状**：监测仓库编辑弹窗 GET 详情失败时 `auth_ref` 表单留空，后端 upsert 无条件覆盖，保存会误清既有凭据引用。

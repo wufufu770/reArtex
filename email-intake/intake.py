@@ -3,6 +3,10 @@
 信任语义与飞书 /start 相同：allowlist 内的发件人 = 可信操作者（直建任务并在
 描述里标注来源）；allowlist 外的发件人拒收并告警。已知邮件 UID 落本地状态文件
 防重复处理；轮询异常不退出（下个周期重试）。
+
+0.18.251（BRIDGE-CACHE-BOUND-1）：已见 UID 台账按 TTL + 容量上界有界化
+（默认 24h / 5000 项，兼容旧版纯列表状态文件）；状态落盘改为同目录临时文件
+fsync + os.replace 原子替换，避免崩溃留下半截 JSON 导致重复建任务。
 """
 
 from __future__ import annotations
@@ -11,11 +15,14 @@ import email
 import imaplib
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 from email.header import decode_header
 from email.utils import parseaddr
 from pathlib import Path
+from typing import Callable
 
 import httpx
 
@@ -23,6 +30,8 @@ logger = logging.getLogger("email-intake")
 
 DOMAIN_RE = re.compile(r"\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b")
 GOAL_MAX_CHARS = 300
+SEEN_MAX_ENTRIES = 5000
+SEEN_TTL_SEC = 24 * 60 * 60
 
 
 def decode_mime_str(raw: str | None) -> str:
@@ -88,14 +97,35 @@ def notify_channels(notice_url: str, secret: str, text: str) -> None:
 
 
 class EmailIntake:
-    def __init__(self, cfg: dict) -> None:
+    def __init__(self, cfg: dict, *, clock: Callable[[], float] | None = None) -> None:
         self.cfg = cfg
         self.state_path = Path(cfg.get("state_file", "./email_state.json"))
-        self.seen: set[str] = set()
+        self._seen_max_entries = max(1, int(cfg.get("seen_max_entries", SEEN_MAX_ENTRIES)))
+        self._seen_ttl_sec = max(0.0, float(cfg.get("seen_ttl_sec", SEEN_TTL_SEC)))
+        self._clock = clock or time.time
+        # uid -> 记录时刻（wall clock，跨重启有效）；dict 顺序即写入顺序（最旧在前）
+        self.seen: dict[str, float] = {}
+        now = self._clock()
         try:
-            self.seen = set(json.loads(self.state_path.read_text()) if self.state_path.exists() else [])
+            if self.state_path.exists():
+                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for uid, ts in raw.items():
+                        if isinstance(uid, str):
+                            self.seen[uid] = (
+                                float(ts)
+                                if isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                                else now
+                            )
+                elif isinstance(raw, list):
+                    # 兼容旧版纯 UID 列表状态文件
+                    for uid in raw:
+                        if isinstance(uid, str):
+                            self.seen[uid] = now
         except Exception:  # noqa: BLE001
             logger.warning("状态文件损坏，按空集处理: %s", self.state_path)
+            self.seen = {}
+        self._prune_seen(now)
         token = cfg.get("reartex_api_token", "")
         headers = {"Content-Type": "application/json"}
         if token:
@@ -104,8 +134,48 @@ class EmailIntake:
         self.senders = {s.strip().lower() for s in cfg.get("allowed_senders", []) if s.strip()}
         self.domains = {d.strip().lower() for d in cfg.get("allowed_domains", []) if d.strip()}
 
+    def _prune_seen(self, now: float) -> None:
+        """淘汰过期与最旧 UID，保证 seen 有界。"""
+        for uid, ts in list(self.seen.items()):
+            if now - ts >= self._seen_ttl_sec:
+                del self.seen[uid]
+        while len(self.seen) > self._seen_max_entries:
+            del self.seen[next(iter(self.seen))]
+
+    def _mark_seen(self, uid: str) -> None:
+        now = self._clock()
+        self.seen.pop(uid, None)  # 刷新写入顺序
+        self.seen[uid] = now
+        self._prune_seen(now)
+
     def _persist_seen(self) -> None:
-        self.state_path.write_text(json.dumps(sorted(self.seen)))
+        """同目录临时文件 fsync + os.replace 原子替换；中断不留半截 JSON。"""
+        self._prune_seen(self._clock())
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.state_path.name}.", suffix=".tmp", dir=str(self.state_path.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.seen, fh, sort_keys=True, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.state_path)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        try:  # 尽力把目录项刷新到磁盘（部分文件系统不支持则忽略）
+            dir_fd = os.open(self.state_path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
     def poll_once(self) -> int:
         """跑一轮轮询；返回本轮创建的任务数（连接失败抛给调用方重试）。"""
@@ -120,10 +190,13 @@ class EmailIntake:
                 _, msg_data = imap.fetch(num, "(RFC822)")
                 msg = email.message_from_bytes(msg_data[0][1])
                 uid = f"{host}:{num.decode()}"  # 简易去重键：host+序号（UNSEEN 语义下足够）
+                if uid in self.seen:
+                    logger.debug("已处理过的邮件 UID，跳过: %s", uid)
+                    continue
                 sender_addr = parseaddr(msg.get("From", ""))[1]
                 if not is_sender_allowed(sender_addr, self.senders, self.domains):
                     logger.warning("白名单外发件人已拒收（宁漏勿误）: %s", sender_addr)
-                    self.seen.add(uid)
+                    self._mark_seen(uid)
                     continue
                 subject = decode_mime_str(msg.get("Subject")) or "（无主题）"
                 body = extract_body(msg)
@@ -135,7 +208,7 @@ class EmailIntake:
                         "goal": goal,
                     },
                 )
-                self.seen.add(uid)
+                self._mark_seen(uid)
                 if resp.status_code >= 300:
                     logger.warning("任务创建被拒（%s）: %s", resp.status_code, resp.text[:200])
                     continue
