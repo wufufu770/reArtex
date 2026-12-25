@@ -1668,3 +1668,133 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&name); err == nil {
 	}
 	writeJSON(w, 200, map[string]any{"budgets": rows})
 }
+
+// --- PA-DUET-2 / PA-DUET-6 主动工作控制与每日 Brief ---
+
+// registerPersonalControlsRoutes 注册主动工作暂停开关、检视与每日 Brief 路由
+// （3 条，requireAuth 之内；供 server/server.go 接线，本卡不改 server.go）。
+func (s *Server) registerPersonalControlsRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/personal/controls", s.personalGetControls)
+	mux.HandleFunc("PUT /api/personal/controls", s.personalPutControls)
+	mux.HandleFunc("GET /api/personal/brief", s.personalGetBrief)
+}
+
+// personalControlsView 是控制面的只读呈现（预算联动状态只提示，不停任务）。
+type personalControlsView struct {
+	ProactivePaused      bool   `json:"proactive_paused"`
+	BriefEnabled         bool   `json:"brief_enabled"`
+	CheckinIntervalHours int64  `json:"checkin_interval_hours"`
+	BudgetPaused         bool   `json:"budget_paused"`
+	PriorityPolicy       string `json:"priority_policy"`
+}
+
+// personalControlsSnapshot 读取全部控制位与预算联动状态；任一读失败上抛 500。
+func personalControlsSnapshot(pg *db.DB) (personalControlsView, error) {
+	view := personalControlsView{}
+	var err error
+	if view.ProactivePaused, err = personalSettingBool(pg, settingProactivePaused, false); err != nil {
+		return view, fmt.Errorf("读取主动暂停位失败: %w", err)
+	}
+	if view.BriefEnabled, err = personalSettingBool(pg, settingBriefEnabled, true); err != nil {
+		return view, fmt.Errorf("读取每日 Brief 开关失败: %w", err)
+	}
+	if view.CheckinIntervalHours, err = settingCheckinHoursOr(pg); err != nil {
+		return view, fmt.Errorf("读取 check-in 间隔失败: %w", err)
+	}
+	if view.BudgetPaused, err = personalBudgetPaused(pg); err != nil {
+		return view, fmt.Errorf("读取预算联动状态失败: %w", err)
+	}
+	if view.PriorityPolicy, err = briefPolicy(pg); err != nil {
+		return view, err
+	}
+	return view, nil
+}
+
+// personalGetControls 处理 GET /api/personal/controls。
+func (s *Server) personalGetControls(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	view, err := personalControlsSnapshot(pg)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, view)
+}
+
+// personalPutControls 处理 PUT /api/personal/controls：仅接受三个白名单控制字段，
+// 原子写 settings + 落审计链。非法字段/值 400，写库或审计失败 500。
+func (s *Server) personalPutControls(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		ProactivePaused      *bool  `json:"proactive_paused"`
+		BriefEnabled         *bool  `json:"brief_enabled"`
+		CheckinIntervalHours *int64 `json:"checkin_interval_hours"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	if req.CheckinIntervalHours != nil && (*req.CheckinIntervalHours < 1 || *req.CheckinIntervalHours > 168) {
+		writeErr(w, 400, "checkin_interval_hours 须在 1..168 之间")
+		return
+	}
+	items := []db.SettingKV{}
+	changed := map[string]any{}
+	if req.ProactivePaused != nil {
+		items = append(items, db.SettingKV{Key: settingProactivePaused, Value: strconv.FormatBool(*req.ProactivePaused)})
+		changed[settingProactivePaused] = *req.ProactivePaused
+	}
+	if req.BriefEnabled != nil {
+		items = append(items, db.SettingKV{Key: settingBriefEnabled, Value: strconv.FormatBool(*req.BriefEnabled)})
+		changed[settingBriefEnabled] = *req.BriefEnabled
+	}
+	if req.CheckinIntervalHours != nil {
+		items = append(items, db.SettingKV{Key: settingCheckinIntervalHours, Value: strconv.FormatInt(*req.CheckinIntervalHours, 10)})
+		changed[settingCheckinIntervalHours] = *req.CheckinIntervalHours
+	}
+	if len(items) > 0 {
+		if err := pg.SetSettingsTx(items); err != nil {
+			writeErr(w, 500, "控制位写入失败: "+err.Error())
+			return
+		}
+		if _, err := pg.AppendAuditEvent(db.AuditEvent{
+			Actor:    "owner",
+			ToolName: "personal_controls",
+			Action:   "controls_updated",
+			Source:   "personal",
+			Payload:  mustJSONValue(map[string]any{"changed": changed}),
+		}); err != nil {
+			writeErr(w, 500, "控制变更审计落链失败: "+err.Error())
+			return
+		}
+	}
+	view, err := personalControlsSnapshot(pg)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "controls": view})
+}
+
+// personalGetBrief 处理 GET /api/personal/brief：纯确定性 BuildDailyBrief，
+// SQL 失败上抛 500，不伪 0 空 Brief。
+func (s *Server) personalGetBrief(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	brief, err := BuildDailyBrief(pg)
+	if err != nil {
+		writeErr(w, 500, "每日 Brief 构建失败: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"brief": brief})
+}

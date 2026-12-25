@@ -1,3 +1,13 @@
+## 0.18.233 — feat(personal)：主动工作暂停开关与预算联动（PA-DUET-6）
+
+**现状**：Duet 对标中「暂停所有计划任务」与主动工作计入额度后暂停均缺失。
+
+**落地**（业务 2 文件 + 前端 1 个）：`server/personal_api.go` 新增 `registerPersonalControlsRoutes`（`GET/PUT /api/personal/controls`，三键 `personal_proactive_paused`/`personal_brief_enabled`/`personal_checkin_interval_hours`，`SetSettingsTx` 原子写 + 审计）；`personal_reminders.go` 首行门控提醒与 Brief 分派（settings/预算读失败 fail-closed，预算 `level>=100%` 暂停晨报/check-in，不改 `quota_gate.go` 任务停止语义）；新增 `proactive-controls.tsx` 开关卡。暂停后 tick 产生 0 新事件，恢复不补发历史窗口，零新 goroutine/零 LLM。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`；隔离库 `TestPersonalControlsPauseBudgetAndDedup` 全绿；前端 `test:guards`/`tsc --noEmit` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.232 — feat(traffic)：正文命中片段/深链/双栏与任务维度过滤（TF-2 + TF-4）
 
 **现状**：流量页只能在结果里搜到「有没有命中」，无命中片段、全量状态分布、深链直达与任务维度圈定。

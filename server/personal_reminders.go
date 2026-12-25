@@ -19,8 +19,10 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -39,6 +41,90 @@ const (
 	settingFindingReviewSLA = "personal_finding_review_sla_hours"
 	settingProjectIdleDays  = "personal_project_idle_days"
 )
+
+// PA-DUET-6 主动工作刹车 settings 键与 scheduler_state 水位键。
+const (
+	settingProactivePaused      = "personal_proactive_paused"
+	settingBriefEnabled         = "personal_brief_enabled"
+	settingCheckinIntervalHours = "personal_checkin_interval_hours"
+	schedStateDailyBriefDay     = "personal_daily_brief_day"
+	defaultCheckinIntervalHours = int64(8)
+)
+
+// personalSettingBool 读布尔 settings 键（缺省回落 def；非法值上抛，不猜含义）。
+func personalSettingBool(pg *db.DB, key string, def bool) (bool, error) {
+	raw, ok, err := pg.GetSetting(key)
+	if err != nil {
+		return false, err
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, err
+	}
+	return v, nil
+}
+
+// settingCheckinHoursOr 读 check-in 间隔 settings 键（缺省/非法回落默认）。
+func settingCheckinHoursOr(pg *db.DB) (int64, error) {
+	raw, ok, err := pg.GetSetting(settingCheckinIntervalHours)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return defaultCheckinIntervalHours, nil
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n <= 0 || n > 168 {
+		return 0, fmt.Errorf("非法 check-in 间隔 settings 值 %q（须为 1..168）", raw)
+	}
+	return n, nil
+}
+
+// personalBudgetPaused 报告是否存在预算行达到 critical（level>=100% / 任一维
+// 使用率 >=1）。复用 db.EvaluateTokenBudgetRow，与 G-06 度量层同口径；不改
+// quota_gate.go 的任务停止语义（预算超线只暂停主动晨报/check-in，不停止任务）。
+func personalBudgetPaused(pg *db.DB) (bool, error) {
+	budgets, err := pg.TokenBudgets()
+	if err != nil {
+		return false, err
+	}
+	for _, b := range budgets {
+		u, err := pg.EvaluateTokenBudgetRow(b)
+		if err != nil {
+			return false, err
+		}
+		if u != nil && (u.Level == db.BudgetLevelCritical || u.TokenRatio >= 1 || u.CostRatio >= 1) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// personalProactivePaused 是 dispatchPersonalReminders / dispatchDailyBrief 共用的
+// 刹车：显式暂停位（personal_proactive_paused=true）或预算 >=100% 即暂停。
+// settings / 预算读失败一律 fail-closed（按暂停处理）。
+func personalProactivePaused(pg *db.DB) bool {
+	if pg == nil {
+		return true
+	}
+	paused, err := personalSettingBool(pg, settingProactivePaused, false)
+	if err != nil {
+		log.Printf("[personal] 暂停位读取失败（按暂停 fail-closed）: %v", err)
+		return true
+	}
+	if paused {
+		return true
+	}
+	budgetPaused, err := personalBudgetPaused(pg)
+	if err != nil {
+		log.Printf("[personal] 预算联动读取失败（按暂停 fail-closed）: %v", err)
+		return true
+	}
+	return budgetPaused
+}
 
 // settingHoursOr 读取可调阈值（缺省/非法回落常量）。
 func settingHoursOr(pg *db.DB, key string, def int64) int64 {
@@ -102,16 +188,87 @@ func derefOrZero(p *int64) int64 {
 	return *p
 }
 
-// dispatchPersonalReminders 是主动提醒的唯一入口（Scheduler.step() 每 tick 调用；
-// 扫描全是便宜的确定性查询，去重挡住重复写）。pg 未就绪直接返回。
+// dispatchPersonalReminders 是主动提醒与每日 Brief 的唯一入口（Scheduler.step()
+// 每 tick 调用；扫描全是便宜的确定性查询，去重挡住重复写）。
+// PA-DUET-6：首行检查暂停位（显式暂停或预算 level>=100%；读失败 fail-closed），
+// 暂停后本 tick 产生 0 新 events / notification_events。
 func (sc *Scheduler) dispatchPersonalReminders() {
-	if sc.pg == nil {
+	if sc.pg == nil || personalProactivePaused(sc.pg) {
 		return
 	}
 	sc.remindBlockedDelegations()
 	sc.remindOverdueDeadlines()
 	sc.remindPendingFindings()
 	sc.remindIdleProjects()
+	// PA-DUET-2：每日 Brief 内联在既有 step() 路径上（由 step() 已调用的
+	// dispatchPersonalReminders 触发），零新 goroutine、零新定时器。
+	sc.dispatchDailyBrief()
+}
+
+// briefRecent 报告 24h 内是否已落过每日 Brief 事件（去重兜底；读失败按已发处理）。
+func briefRecent(pg *db.DB) (bool, error) {
+	var exists bool
+	err := pg.QueryRow(`
+SELECT EXISTS(
+  SELECT 1 FROM events
+  WHERE event_type=$1 AND created_at > now() - make_interval(secs => $2::int)
+)`, briefEventType, int(reminderDedupWindow/time.Second)).Scan(&exists)
+	if err != nil {
+		return true, err
+	}
+	return exists, nil
+}
+
+// dispatchDailyBrief 每日一次内联生成确定性 Brief（1 天 UTC 水位 + 24h 事件去重）。
+// 首行检查暂停位；恢复不补发历史窗口（只跑当前这一 tick，不遍历错过天数）。
+// 只落 events 表（不写 notification_events / llm_usage，无需扩 notify.EventKinds）。
+func (sc *Scheduler) dispatchDailyBrief() {
+	if sc.pg == nil || personalProactivePaused(sc.pg) {
+		return
+	}
+	enabled, err := personalSettingBool(sc.pg, settingBriefEnabled, true)
+	if err != nil || !enabled {
+		if err != nil {
+			log.Printf("[personal] 每日 Brief 开关读取失败（按关闭 fail-closed）: %v", err)
+		}
+		return
+	}
+	nowFn := sc.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	day := nowFn().UTC().Format("2006-01-02")
+	last, err := sc.pg.GetSchedState(schedStateDailyBriefDay)
+	if err != nil {
+		log.Printf("[personal] 每日 Brief 水位读取失败: %v", err)
+		return
+	}
+	if last == day {
+		return
+	}
+	recent, err := briefRecent(sc.pg)
+	if err != nil {
+		log.Printf("[personal] 每日 Brief 去重查询失败: %v", err)
+		return
+	}
+	if recent {
+		_ = sc.pg.SetSchedState(schedStateDailyBriefDay, day)
+		return
+	}
+	brief, err := BuildDailyBrief(sc.pg)
+	if err != nil {
+		// SQL 失败不写水位、不伪 0 空 Brief；下一 tick 重试。
+		log.Printf("[personal] 每日 Brief 构建失败（不落空事件）: %v", err)
+		return
+	}
+	if _, err := sc.pg.RecordPersonalEvent(briefEventType, nil, nil, briefPayload(brief)); err != nil {
+		log.Printf("[personal] 每日 Brief 事件落库失败: %v", err)
+		return
+	}
+	// 水印写在事件成功之后；写失败时下 tick 由 briefRecent 去重兜住。
+	if err := sc.pg.SetSchedState(schedStateDailyBriefDay, day); err != nil {
+		log.Printf("[personal] 每日 Brief 水位写入失败: %v", err)
+	}
 }
 
 // remindBlockedDelegations：(a-1) 委派状态变 blocked（等审批/等人工/环境失败/
