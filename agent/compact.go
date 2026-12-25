@@ -31,10 +31,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/harness"
@@ -355,3 +360,448 @@ func (w *snapshotCompactor) Reactive(ctx context.Context, msgs []llm.Message) ([
 }
 
 func (w *snapshotCompactor) IsOverflow(err error) bool { return w.inner.IsOverflow(err) }
+
+// ---------- 1C 三层上下文分工宿主侧旋钮（不动 third_party/norma） ----------
+//
+// 三层分工（只调触发水位与持久化分工，不改 norma 策略源码）：
+//  1. microCompact：norma 内置 microThreshold = effectiveWindow * 0.6，宿主通过
+//     收紧传给 norma 的 effectiveWindow 把触发点【提前】（绝不推后）；
+//  2. autoCompact：AutoCompactRatio 只能提前触发（min 语义），由 lane/任务类别
+//     配置表 + 有界 settings 旋钮决定，永不高于显式 ARTEX_COMPACT_TRIGGER_RATIO；
+//  3. scratchpad：runDir 下有界 note + record_progress 进度回执（不注入 system，
+//     保证 1B 断点前缀逐字节稳定）。
+//
+// 一键回滚：ARTEX_CONTEXT_KNOBS=off（或 settings context_knobs_enabled=0）⇒
+// compactionConfig 原样返回，scratchpad 不写；默认关闭，零行为回归。
+// 所有阈值只按 lane / 任务类别，绝不按模型名硬编码。
+const (
+	contextKnobsEnableEnv    = "ARTEX_CONTEXT_KNOBS"
+	contextKnobsSettingKey   = "context_knobs_enabled"
+	contextMicroRatioSetting = "context_micro_compact_ratio"
+	contextAutoRatioSetting  = "context_auto_compact_ratio"
+	contextScratchpadSetting = "context_scratchpad_enabled"
+
+	contextMicroRatioFloor = 0.25
+	contextMicroRatioCeil  = 0.60 // norma 内置 0.6：只能提前，不能推后
+	contextAutoRatioFloor  = 0.25
+	contextAutoRatioCeil   = 0.95
+	contextSummaryReserve  = 20000 // 与 norma reservedForSummary(MaxOutputTokens=0) 对齐
+	contextNormaMicroSlope = 0.6   // 与 norma microThreshold = effectiveWindow * 6 / 10 对齐
+
+	contextScratchpadFile     = "context-scratchpad.md"
+	contextScratchpadMaxBytes = 8192
+	contextLayerMaxEntries    = 1024
+	contextLayerTTL           = 24 * time.Hour
+
+	contextLayerMicroClear = "micro_clear"
+	contextLayerCompaction = "compaction"
+	contextLayerHandoff    = "handoff"
+
+	// norma microCompact 的清除标记（third_party/norma/compaction/compaction.go）；
+	// 仅用于只读计数，不改 norma 源码。
+	normaMicroClearedMessage = "[Old tool result content cleared]"
+)
+
+// contextKnobScope 是一次 run 的旋钮作用域，PG 为 nil 时仅用源码常量。
+type contextKnobScope struct {
+	Lane     string // worker | planner | mainagent | chat
+	Category string // 任务类别（asset_collection / edge_exploration / ""）
+	PG       *db.DB // 可选 settings 有界读取
+	RunDir   string // 可选 scratchpad 落点
+}
+
+// contextKnobProfile 是三层分工的源码常量配置。
+type contextKnobProfile struct {
+	MicroRatio float64 // microCompact 相对基线的触发比（≤0.6 只能提前）
+	AutoRatio  float64 // autoCompact 相对基线的触发比
+	Scratchpad bool    // 是否写 runDir scratchpad note
+}
+
+// normalizeContextCategory 把任务类别名归一成旋钮白名单；未知类别走 lane 默认档。
+func normalizeContextCategory(category string) string {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "asset_collection", "资产收集", "asset-collection":
+		return "asset_collection"
+	case "edge_exploration", "偏锋探索", "edge-exploration":
+		return "edge_exploration"
+	default:
+		return ""
+	}
+}
+
+// workerCategoryFromDiscipline 由宿主已拼好的任务类别纪律段反推归一类别名
+// （server/task_llm.go 的 workerCategoryDiscipline 是唯一来源，不新增 DB 读）。
+func workerCategoryFromDiscipline(d string) string {
+	if strings.Contains(d, "资产收集") {
+		return "asset_collection"
+	}
+	if strings.Contains(d, "偏锋探索") {
+		return "edge_exploration"
+	}
+	return ""
+}
+
+// defaultContextKnobProfile 按 lane + 任务类别给出源码常量旋钮（无模型名分支）。
+func defaultContextKnobProfile(lane, category string) contextKnobProfile {
+	switch lane {
+	case "worker":
+		switch normalizeContextCategory(category) {
+		case "asset_collection": // 资产收集：工具输出多，早清微压缩、早做摘要
+			return contextKnobProfile{MicroRatio: 0.45, AutoRatio: 0.68, Scratchpad: true}
+		case "edge_exploration": // 偏锋探索：假设/证伪证据需更长保留
+			return contextKnobProfile{MicroRatio: 0.48, AutoRatio: 0.72, Scratchpad: true}
+		default:
+			return contextKnobProfile{MicroRatio: 0.50, AutoRatio: 0.72, Scratchpad: true}
+		}
+	case "planner":
+		return contextKnobProfile{MicroRatio: 0.50, AutoRatio: 0.70, Scratchpad: true}
+	case "mainagent":
+		return contextKnobProfile{MicroRatio: 0.50, AutoRatio: 0.75, Scratchpad: true}
+	case "chat":
+		return contextKnobProfile{MicroRatio: 0.50, AutoRatio: 0.75, Scratchpad: true}
+	default: // 未知 lane 保持基线，不擅自收紧
+		return contextKnobProfile{MicroRatio: contextMicroRatioCeil, AutoRatio: compactTriggerRatio, Scratchpad: false}
+	}
+}
+
+func readBoundedBoolSetting(pg *db.DB, key string, def bool) bool {
+	if pg == nil {
+		return def
+	}
+	raw, ok, err := pg.GetSetting(key)
+	if err != nil {
+		log.Printf("[context-knobs] settings %s 读取失败，回落默认 %v: %v", key, def, err)
+		return def
+	}
+	if !ok {
+		return def
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "on", "yes":
+		return true
+	case "0", "false", "off", "no":
+		return false
+	default:
+		log.Printf("[context-knobs] settings %s=%q 非法，回落默认 %v", key, raw, def)
+		return def
+	}
+}
+
+func readBoundedFloatSetting(pg *db.DB, key string, def, lo, hi float64) float64 {
+	if pg == nil {
+		return def
+	}
+	raw, ok, err := pg.GetSetting(key)
+	if err != nil {
+		log.Printf("[context-knobs] settings %s 读取失败，回落默认 %v: %v", key, def, err)
+		return def
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return def
+	}
+	v, perr := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if perr != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		log.Printf("[context-knobs] settings %s=%q 非法，回落默认 %v", key, raw, def)
+		return def
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// contextKnobsEnabled 是总开关：默认 off（零回归），env 优先于 settings，
+// 任一处显式 off 即可一键回滚。
+func contextKnobsEnabled(scope contextKnobScope) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(contextKnobsEnableEnv))) {
+	case "1", "true", "on", "yes":
+		return true
+	case "0", "false", "off", "no":
+		return false
+	}
+	if scope.PG != nil {
+		return readBoundedBoolSetting(scope.PG, contextKnobsSettingKey, false)
+	}
+	return false
+}
+
+// effectiveWindowFromConfig 是 norma compaction.Config 的 effectiveWindow 公式
+// 的宿主只读镜像（Config.MaxOutputTokens=0 ⇒ reserve 20000）。
+func effectiveWindowFromConfig(cfg *compaction.Config) int {
+	if cfg == nil || cfg.ContextWindow <= 0 {
+		return 0
+	}
+	reserve := cfg.MaxOutputTokens
+	if reserve <= 0 || reserve > 20000 {
+		reserve = contextSummaryReserve
+	}
+	return cfg.ContextWindow - reserve
+}
+
+func bufferForEffectiveWindow(ew int) int {
+	switch {
+	case ew >= 800000:
+		return 50000
+	case ew >= 400000:
+		return 30000
+	default:
+		return 13000
+	}
+}
+
+// contextKnobThresholds 按 norma 同口径还原 micro/auto 触发水位（只读诊断）。
+func contextKnobThresholds(cfg *compaction.Config) (microTok, autoTok int) {
+	ew := effectiveWindowFromConfig(cfg)
+	if ew <= 0 {
+		return 0, 0
+	}
+	microTok = int(float64(ew) * contextNormaMicroSlope)
+	autoTok = ew - bufferForEffectiveWindow(ew)
+	if cfg.AutoCompactRatio > 0 && cfg.AutoCompactRatio < 1 {
+		if t := int(float64(ew) * cfg.AutoCompactRatio); t > 0 && t < autoTok {
+			autoTok = t
+		}
+	}
+	return microTok, autoTok
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// resolveContextKnobThresholds 把 lane/类别旋钮换算成 norma 可直接消费的
+// ContextWindow + AutoCompactRatio，保证 micro/auto 均不晚于基线水位。
+func resolveContextKnobThresholds(windowTokens int, prof contextKnobProfile, autoCeil float64) (contextWindow int, autoRatio float64) {
+	if windowTokens <= 0 {
+		windowTokens = defaultWindowK * 1000
+	}
+	baseEff := windowTokens - contextSummaryReserve
+	if baseEff < 1000 {
+		baseEff = 1000
+	}
+	baseCfg := compactionConfig(windowTokens)
+	_, baselineAutoTok := contextKnobThresholds(baseCfg)
+
+	microRatio := clampFloat(prof.MicroRatio, contextMicroRatioFloor, contextMicroRatioCeil)
+	effTarget := int(float64(baseEff) * (microRatio / contextNormaMicroSlope))
+	effTarget = max(effTarget, int(float64(baseEff)*contextMicroRatioFloor))
+	effTarget = min(effTarget, baseEff)
+	maxAutoTok := effTarget - bufferForEffectiveWindow(effTarget)
+	if maxAutoTok <= 0 {
+		maxAutoTok = effTarget / 2
+	}
+
+	targetAutoRatio := clampFloat(prof.AutoRatio, contextAutoRatioFloor, contextAutoRatioCeil)
+	desiredAutoTok := int(float64(baseEff) * targetAutoRatio)
+	if autoCeil > 0 && autoCeil < 1 {
+		desiredAutoTok = min(desiredAutoTok, int(float64(baseEff)*autoCeil))
+	}
+	desiredAutoTok = min(desiredAutoTok, baselineAutoTok, maxAutoTok)
+	if desiredAutoTok <= 0 {
+		desiredAutoTok = min(maxAutoTok, baselineAutoTok)
+	}
+	autoRatio = clampFloat(float64(desiredAutoTok)/float64(effTarget), 0.01, contextAutoRatioCeil)
+	return effTarget + contextSummaryReserve, autoRatio
+}
+
+// contextKnobCompactionConfig 是 1C 压缩入口：开关 off ⇒ 基线原样；
+// 开关 on ⇒ 按 lane/类别 + 有界 settings 提前 micro/auto 触发水位。
+func contextKnobCompactionConfig(windowTokens int, scope contextKnobScope) *compaction.Config {
+	base := compactionConfig(windowTokens)
+	if !contextKnobsEnabled(scope) {
+		return base
+	}
+	prof := defaultContextKnobProfile(scope.Lane, scope.Category)
+	prof.MicroRatio = readBoundedFloatSetting(scope.PG, contextMicroRatioSetting, prof.MicroRatio, contextMicroRatioFloor, contextMicroRatioCeil)
+	prof.AutoRatio = readBoundedFloatSetting(scope.PG, contextAutoRatioSetting, prof.AutoRatio, contextAutoRatioFloor, contextAutoRatioCeil)
+	prof.Scratchpad = readBoundedBoolSetting(scope.PG, contextScratchpadSetting, prof.Scratchpad)
+	cw, ar := resolveContextKnobThresholds(windowTokens, prof, base.AutoCompactRatio)
+	return &compaction.Config{ContextWindow: cw, AutoCompactRatio: ar,
+		KeepRecent: base.KeepRecent, MaxOutputTokens: base.MaxOutputTokens}
+}
+
+// ---------- 三层事件计数 + runDir scratchpad（有界、纯观测） ----------
+
+type contextLayerCounts struct {
+	MicroClear int
+	Compaction int
+	Handoff    int
+}
+
+type contextLayerEntry struct {
+	counts contextLayerCounts
+	seenAt time.Time
+}
+
+var contextLayerTracker struct {
+	mu sync.Mutex
+	m  map[string]contextLayerEntry
+}
+
+// recordContextLayerEvent 记一次 micro_clear / compaction / handoff 事件。
+// 进程内账本有界（TTL + 容量 FIFO），失败不影响任何请求判定。
+func recordContextLayerEvent(key, kind string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	contextLayerTracker.mu.Lock()
+	defer contextLayerTracker.mu.Unlock()
+	if contextLayerTracker.m == nil {
+		contextLayerTracker.m = make(map[string]contextLayerEntry)
+	}
+	for k, e := range contextLayerTracker.m {
+		if now.Sub(e.seenAt) > contextLayerTTL {
+			delete(contextLayerTracker.m, k)
+		}
+	}
+	e := contextLayerTracker.m[key]
+	e.seenAt = now
+	switch kind {
+	case contextLayerMicroClear:
+		e.counts.MicroClear++
+	case contextLayerCompaction:
+		e.counts.Compaction++
+	case contextLayerHandoff:
+		e.counts.Handoff++
+	default:
+		return
+	}
+	if _, exists := contextLayerTracker.m[key]; !exists && len(contextLayerTracker.m) >= contextLayerMaxEntries {
+		oldest, oldestAt := "", time.Time{}
+		for k, v := range contextLayerTracker.m {
+			if oldest == "" || v.seenAt.Before(oldestAt) {
+				oldest, oldestAt = k, v.seenAt
+			}
+		}
+		if oldest != "" {
+			delete(contextLayerTracker.m, oldest)
+		}
+	}
+	contextLayerTracker.m[key] = e
+}
+
+// contextLayerCountsOf 返回某会话键的累计三层事件计数。
+func contextLayerCountsOf(key string) contextLayerCounts {
+	contextLayerTracker.mu.Lock()
+	defer contextLayerTracker.mu.Unlock()
+	return contextLayerTracker.m[strings.TrimSpace(key)].counts
+}
+
+// writeContextScratchpad 在 runDir 落一份有界 scratchpad note（best-effort）：
+// 持久化进度以 record_progress 为准，本文件只是三层分工的宿主侧观测锚点，
+// 不注入 system prompt（保证 1B 缓存断点逐字节稳定）。
+func writeContextScratchpad(scope contextKnobScope, counts contextLayerCounts) {
+	if !contextKnobsEnabled(scope) || !defaultContextKnobProfile(scope.Lane, scope.Category).Scratchpad ||
+		strings.TrimSpace(scope.RunDir) == "" {
+		return
+	}
+	prof := defaultContextKnobProfile(scope.Lane, scope.Category)
+	prof.MicroRatio = readBoundedFloatSetting(scope.PG, contextMicroRatioSetting, prof.MicroRatio, contextMicroRatioFloor, contextMicroRatioCeil)
+	prof.AutoRatio = readBoundedFloatSetting(scope.PG, contextAutoRatioSetting, prof.AutoRatio, contextAutoRatioFloor, contextAutoRatioCeil)
+	prof.Scratchpad = readBoundedBoolSetting(scope.PG, contextScratchpadSetting, prof.Scratchpad)
+	if !prof.Scratchpad {
+		return
+	}
+	body := fmt.Sprintf("# 三层上下文分工 scratchpad（只读观测）\n"+
+		"- 稳定段/动态段：systemWithCachePrefixDiagnosed 标注，断点后无逐请求易变内容\n"+
+		"- 持久化进度：record_progress（activity 表，压缩后仍可回读）\n"+
+		"- 旋钮：lane=%s category=%s micro=%.2f auto=%.2f\n"+
+		"- 事件计数：micro_clear=%d compaction=%d handoff=%d\n",
+		scope.Lane, normalizeContextCategory(scope.Category), prof.MicroRatio, prof.AutoRatio,
+		counts.MicroClear, counts.Compaction, counts.Handoff)
+	if len(body) > contextScratchpadMaxBytes {
+		body = body[:contextScratchpadMaxBytes]
+	}
+	path := filepath.Join(scope.RunDir, contextScratchpadFile)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(body), 0o644); err != nil {
+		log.Printf("[context-knobs] scratchpad 写入失败（best-effort）: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		log.Printf("[context-knobs] scratchpad 原子替换失败（best-effort）: %v", err)
+	}
+}
+
+// contextLayerCompactor 包裹任意 norma/harness Compactor，仅从前后消息数组
+// 差分计数三层事件（micro_clear / compaction），不改策略与任何请求字节。
+type contextLayerCompactor struct {
+	inner      harness.Compactor
+	sessionKey string
+}
+
+func countMicroCleared(msgs []llm.Message) int {
+	n := 0
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type != llm.BlockToolResult {
+				continue
+			}
+			if len(b.Content) == 1 && b.Content[0].Type == llm.BlockText &&
+				b.Content[0].Text == normaMicroClearedMessage {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func (c *contextLayerCompactor) account(before, after []llm.Message) {
+	if c == nil {
+		return
+	}
+	if countMicroCleared(after) > countMicroCleared(before) {
+		recordContextLayerEvent(c.sessionKey, contextLayerMicroClear)
+	}
+	if llm.LastBoundaryIndex(after) > llm.LastBoundaryIndex(before) {
+		recordContextLayerEvent(c.sessionKey, contextLayerCompaction)
+	}
+}
+
+func (c *contextLayerCompactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens int) []llm.Message {
+	out := c.inner.Pre(ctx, msgs, lastInputTokens)
+	c.account(msgs, out)
+	return out
+}
+
+func (c *contextLayerCompactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Message, bool) {
+	out, ok := c.inner.Reactive(ctx, msgs)
+	c.account(msgs, out)
+	if ok && llm.LastBoundaryIndex(out) <= llm.LastBoundaryIndex(msgs) {
+		recordContextLayerEvent(c.sessionKey, contextLayerCompaction)
+	}
+	return out, ok
+}
+
+func (c *contextLayerCompactor) IsOverflow(err error) bool { return c.inner.IsOverflow(err) }
+
+// attachContextLayerCompactor 以与 agentcore.NewSession 完全相同的构造包一层
+// 只读 compactor 记账，不变更压缩策略（Compactor 优先 / Compaction 内置）。
+func attachContextLayerCompactor(opts *agentcore.Options, sessionKey string) {
+	if opts == nil {
+		return
+	}
+	var inner harness.Compactor
+	switch {
+	case opts.Compactor != nil:
+		inner = opts.Compactor
+	case opts.Compaction != nil && opts.Provider != nil:
+		inner = compaction.New(*opts.Compaction, compaction.ProviderSummarizer(opts.Provider, opts.MaxTokens, opts.NonStreaming))
+		opts.Compaction = nil
+	default:
+		return
+	}
+	opts.Compactor = &contextLayerCompactor{inner: inner, sessionKey: strings.TrimSpace(sessionKey)}
+}

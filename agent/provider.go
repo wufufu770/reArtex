@@ -10,6 +10,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -17,15 +19,19 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 )
 
@@ -170,6 +176,176 @@ func compactionConfig(windowTokens int) *compaction.Config {
 		}
 	}
 	return cfg
+}
+
+// compactionConfigFor 是各 lane 的压缩配置入口：先取既有基线，再在 1C 旋钮
+// 开关打开时按 lane/任务类别叠加宿主侧触发比（never 按模型名硬编码）。
+// scope 为零值时与 compactionConfig 完全等价，一键回滚即关开关。
+func compactionConfigFor(windowTokens int, scope contextKnobScope) *compaction.Config {
+	return contextKnobCompactionConfig(windowTokens, scope)
+}
+
+// ---------- 1B 前缀失效归因（纯观测，源码常量白名单） ----------
+//
+// 只比较确定性信号：思考开关 / 推理强度 / 工具集 / context-slim；
+// 首次观测无历史基线 ⇒ db.PrefixInvalidationUnobserved，绝不猜测归因。
+// 本模块不触碰 opts.SystemPrompt、opts.DynamicBoundary 或任何 HTTP 头。
+
+const (
+	prefixStabilityMaxEntries = 1024
+	prefixStabilityTTL        = 24 * time.Hour
+)
+
+// hashSegments / sha256Hex 是段级 hash 的唯一实现（稳定分隔符，纯函数）。
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashSegments(segs []string) string {
+	return sha256Hex(strings.Join(segs, "\n\n"))
+}
+
+// hashToolSet 对工具名 + 全局延迟工具名排序后求 hash，工具集顺序变化不算失效。
+func hashToolSet(tools []actool.CoreTool, deferred []string) string {
+	names := make([]string, 0, len(tools)+len(deferred))
+	for _, t := range tools {
+		if t != nil && t.Name() != "" {
+			names = append(names, t.Name())
+		}
+	}
+	for _, n := range deferred {
+		if n != "" {
+			names = append(names, "deferred:"+n)
+		}
+	}
+	sort.Strings(names)
+	return sha256Hex(strings.Join(names, "\n"))
+}
+
+// prefixSignature 是一次 run 里造成缓存前缀/首轮输入失效的确定性信号集合。
+type prefixSignature struct {
+	PrefixHash  string // 断点内稳定段指纹
+	LayoutHash  string // 断点布局 + 段级 hash
+	Thinking    string // thinking.type（thinking_effort 档位）
+	Effort      string // reasoning_effort / effort
+	ToolsHash   string // 工具集 + 全局 deferred 工具
+	ContextSlim bool   // worker context-slim 是否启用
+}
+
+// classifyPrefixInvalidation 用固定优先级把「上一观测 → 本轮观测」的差异归到
+// 一个白名单原因码；无历史基线或未识别差异均落 unobserved。
+func classifyPrefixInvalidation(hasPrev bool, prev, cur prefixSignature, extra string) string {
+	if !hasPrev {
+		return db.PrefixInvalidationUnobserved
+	}
+	switch {
+	case cur.Thinking != prev.Thinking:
+		return llmrec.PrefixInvalidationThinkingEffort
+	case cur.Effort != prev.Effort:
+		return llmrec.PrefixInvalidationEffort
+	case cur.ToolsHash != prev.ToolsHash:
+		return llmrec.PrefixInvalidationToolset
+	case cur.ContextSlim != prev.ContextSlim:
+		return llmrec.PrefixInvalidationContextSlim
+	}
+	if reason := strings.TrimSpace(extra); reason != "" &&
+		(reason == llmrec.PrefixInvalidationThinkingEffort ||
+			reason == llmrec.PrefixInvalidationEffort ||
+			reason == llmrec.PrefixInvalidationToolset ||
+			reason == llmrec.PrefixInvalidationContextSlim) {
+		return reason
+	}
+	return db.PrefixInvalidationUnobserved
+}
+
+type prefixStabilityEntry struct {
+	sig    prefixSignature
+	seenAt time.Time
+}
+
+var prefixStabilityTracker struct {
+	mu sync.Mutex
+	m  map[string]prefixStabilityEntry
+}
+
+// observePrefixSignature 记录同一会话键的上次签名并返回本轮失效原因码。
+// 进程内状态有界（TTL + 容量 FIFO 清扫，同 MEM-MAP-BOUND 纪律）。
+func observePrefixSignature(key string, cur prefixSignature, extra string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return db.PrefixInvalidationUnobserved
+	}
+	now := time.Now()
+	prefixStabilityTracker.mu.Lock()
+	defer prefixStabilityTracker.mu.Unlock()
+	if prefixStabilityTracker.m == nil {
+		prefixStabilityTracker.m = make(map[string]prefixStabilityEntry)
+	}
+	// 先扫 TTL 过期项，容量满再按最旧写时间 FIFO 淘汰，账本长度恒有界。
+	for k, e := range prefixStabilityTracker.m {
+		if now.Sub(e.seenAt) > prefixStabilityTTL {
+			delete(prefixStabilityTracker.m, k)
+		}
+	}
+	prev, hasPrev := prefixStabilityTracker.m[key]
+	reason := classifyPrefixInvalidation(hasPrev, prev.sig, cur, extra)
+	if len(prefixStabilityTracker.m) >= prefixStabilityMaxEntries && !hasPrev {
+		oldest, oldestAt := "", time.Time{}
+		for k, e := range prefixStabilityTracker.m {
+			if oldest == "" || e.seenAt.Before(oldestAt) {
+				oldest, oldestAt = k, e.seenAt
+			}
+		}
+		if oldest != "" {
+			delete(prefixStabilityTracker.m, oldest)
+		}
+	}
+	prefixStabilityTracker.m[key] = prefixStabilityEntry{sig: cur, seenAt: now}
+	return reason
+}
+
+// prefixSessionKey 给出跨轮可比的观测键：优先 transcript session id，
+// 缺失时回落到 RunInfo 的确定性四元组。
+func prefixSessionKey(ctx context.Context) string {
+	if sid := strings.TrimSpace(transcript.SessionIDFrom(ctx)); sid != "" {
+		return sid
+	}
+	ri := RunInfoFrom(ctx)
+	if ri.TaskID > 0 || ri.ExplorationID > 0 || ri.IntentID > 0 || ri.SessionID != "" {
+		return fmt.Sprintf("run-%d-%d-%d-%s", ri.TaskID, ri.ExplorationID, ri.IntentID, ri.SessionID)
+	}
+	return ""
+}
+
+// prefixObservationFor 汇总稳定段 hash、失效原因码与三层事件计数，
+// 生成挂到 ctx 的只读观测；告警与记账并行，绝不改请求字节。
+func prefixObservationFor(ctx context.Context, lane string, rep cachePrefixReport, opts *agentcore.Options, extraReason string) llmrec.PrefixObservation {
+	obs := llmrec.PrefixObservation{
+		BreakpointHash:     rep.LayoutHash,
+		PrefixFingerprint:  rep.PrefixHash,
+		InvalidationReason: db.PrefixInvalidationUnobserved,
+	}
+	sig := prefixSignature{PrefixHash: rep.PrefixHash, LayoutHash: rep.LayoutHash}
+	if opts != nil {
+		sig.Thinking = opts.Thinking
+		sig.Effort = opts.ReasoningEffort
+		sig.ToolsHash = hashToolSet(opts.Tools, opts.DeferredTools)
+	}
+	if extraReason == llmrec.PrefixInvalidationContextSlim {
+		sig.ContextSlim = true
+	}
+	key := prefixSessionKey(ctx)
+	obs.InvalidationReason = observePrefixSignature(key, sig, extraReason)
+	counts := contextLayerCountsOf(key)
+	obs.MicroClear, obs.Compaction, obs.Handoff = counts.MicroClear, counts.Compaction, counts.Handoff
+	if !rep.Stable {
+		log.Printf("[prefix-stability] lane=%s 断点前缀含逐请求易变内容（只告警不改请求）：%s", lane, strings.Join(rep.Leaks, "; "))
+	}
+	if obs.InvalidationReason != db.PrefixInvalidationUnobserved {
+		log.Printf("[prefix-stability] lane=%s 前缀失效归因=%s（只记账不改请求）", lane, obs.InvalidationReason)
+	}
+	return obs
 }
 
 // FromEnv resolves the LLM provider config:

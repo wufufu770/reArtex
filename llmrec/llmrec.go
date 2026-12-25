@@ -16,6 +16,68 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+// Prefix invalidation reason codes (source whitelist, 1B).
+//
+// Attribution is strictly deterministic: only these constants (or the existing
+// db.PrefixInvalidationUnobserved baseline) may enter
+// llm_prefix_usage.invalidation_reason. No model-name heuristics, no speculation.
+const (
+	PrefixInvalidationThinkingEffort = "thinking_effort"
+	PrefixInvalidationEffort         = "effort"
+	PrefixInvalidationToolset        = "toolset_change"
+	PrefixInvalidationContextSlim    = "context_slim"
+)
+
+var validPrefixInvalidationReasons = map[string]bool{
+	db.PrefixInvalidationUnobserved:  true,
+	PrefixInvalidationThinkingEffort: true,
+	PrefixInvalidationEffort:         true,
+	PrefixInvalidationToolset:        true,
+	PrefixInvalidationContextSlim:    true,
+}
+
+// NormalizeInvalidationReason maps any candidate reason onto the source whitelist,
+// falling back to db.PrefixInvalidationUnobserved for unknown values.
+func NormalizeInvalidationReason(reason string) string {
+	if validPrefixInvalidationReasons[strings.TrimSpace(reason)] {
+		return strings.TrimSpace(reason)
+	}
+	return db.PrefixInvalidationUnobserved
+}
+
+// PrefixObservation is a host-side, read-only observation attached to ctx by the
+// agent lanes. It feeds the llm_prefix_usage side-write only: it never changes
+// request bytes, cache-control headers or any gate.
+type PrefixObservation struct {
+	BreakpointHash     string
+	PrefixFingerprint  string
+	InvalidationReason string
+	MicroClear         int
+	Compaction         int
+	Handoff            int
+}
+
+type prefixObservationKey struct{}
+
+// WithPrefixObservation attaches a prefix observation to ctx for the next LLM
+// call. Empty/unknown fields fall back to the stable unobserved convention.
+func WithPrefixObservation(ctx context.Context, obs PrefixObservation) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithValue(ctx, prefixObservationKey{}, obs)
+}
+
+// PrefixObservationFrom returns the observation attached to ctx, or the zero
+// value when none is present.
+func PrefixObservationFrom(ctx context.Context) PrefixObservation {
+	if ctx == nil {
+		return PrefixObservation{}
+	}
+	obs, _ := ctx.Value(prefixObservationKey{}).(PrefixObservation)
+	return obs
+}
+
 type taskIDContextKey struct{}
 type workerContextKey struct{}
 
@@ -167,7 +229,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, session, worker, usage, int(time.Since(start).Milliseconds()), status)
+			r.recordUsage(ctx, taskID, expID, session, worker, usage, int(time.Since(start).Milliseconds()), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -252,7 +314,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if err != nil {
 		status = "error"
 	}
-	r.recordUsage(taskID, expID, session, worker, usage, int(time.Since(start).Milliseconds()), status)
+	r.recordUsage(ctx, taskID, expID, session, worker, usage, int(time.Since(start).Milliseconds()), status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -277,7 +339,7 @@ func thinkingText(msg llm.Message) string {
 // never affects the primary metering row, any request decision, or any gate.
 // Breakpoint layout / prefix fingerprint / event counters / invalidation reason use
 // the stable unobserved convention — no speculative attribution.
-func (r *Recorder) recordUsage(taskID string, expID int64, session, worker string, usage llm.Usage, latencyMs int, status string) {
+func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, session, worker string, usage llm.Usage, latencyMs int, status string) {
 	if r.pg == nil {
 		return
 	}
@@ -301,7 +363,10 @@ func (r *Recorder) recordUsage(taskID string, expID int64, session, worker strin
 	if err != nil {
 		log.Printf("[llmusage] insert: %v", err)
 	}
-	// 1A 旁写：纯观测，与主记账同一次调用元数据；失败只记日志。
+	// 1B/1C 旁写：只消费宿主在 ctx 上挂的只读观测；未知原因码一律回落
+	// db.PrefixInvalidationUnobserved，绝不影响主记账、请求字节或缓存控制头。
+	obs := PrefixObservationFrom(ctx)
+	reason := NormalizeInvalidationReason(obs.InvalidationReason)
 	if perr := r.pg.InsertPrefixUsage(&db.PrefixUsage{
 		TaskID:             taskID,
 		ExplorationID:      expID,
@@ -309,16 +374,16 @@ func (r *Recorder) recordUsage(taskID string, expID int64, session, worker strin
 		AgentKey:           worker,
 		Model:              r.model,
 		Profile:            r.prof,
-		BreakpointHash:     "",
-		PrefixFingerprint:  "",
+		BreakpointHash:     obs.BreakpointHash,
+		PrefixFingerprint:  obs.PrefixFingerprint,
 		CacheRead:          usage.CacheReadTokens,
 		CacheWrite:         usage.CacheWriteTokens,
 		InputTokens:        usage.InputTokens,
 		OutputTokens:       usage.OutputTokens,
-		MicroClear:         0,
-		Compaction:         0,
-		Handoff:            0,
-		InvalidationReason: db.PrefixInvalidationUnobserved,
+		MicroClear:         obs.MicroClear,
+		Compaction:         obs.Compaction,
+		Handoff:            obs.Handoff,
+		InvalidationReason: reason,
 	}); perr != nil {
 		log.Printf("[llmprefixusage] insert: %v", perr)
 	}

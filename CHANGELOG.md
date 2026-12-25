@@ -1,3 +1,15 @@
+## 0.18.259 — perf(context)：前缀失效归因与三层上下文分工旋钮（D 组 1B/1C）
+
+**现状**：高缓存命中率下失效原因不可见（Frames：cache write 占输入花费 54–68%），三层上下文手段缺按 lane 的可回退旋钮。
+
+**落地**（只观测/记账，原请求字节与 boundary 逐字不变，不动 norma Tier-0、不按模型名硬编码）：
+- 1B：`agent/worker.go` 增 `cachePrefixStability` 与诊断包装，标注 stable/dynamic 段与段级 hash；`agent/provider.go` 增 `classifyPrefixInvalidation`（`thinking_effort`/`effort`/`toolset_change`/`context_slim` + unobserved 基线）与有界会话签名追踪；`llmrec/llmrec.go` 将断点布局 hash、前缀指纹、失效原因码与 `micro_clear`/`compaction`/`handoff` 计数旁写进既有 `llm_prefix_usage`。
+- 1C：`agent/compact.go` 增按 lane/任务类别的源码常量旋钮表、`ARTEX_CONTEXT_KNOBS` 总开关（默认 off 一键回滚）与有界 settings 读取，micro/auto 水位只提前不推后；有界 `writeContextScratchpad` 与只读三层计数 `contextLayerCompactor`；四 lane 接入诊断与压缩入口 `compactionConfigFor`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./llmrec`；隔离库 `./agent`（含全部压缩与新增观测用例）、`./llmrec` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.258 — ops(evidence)：留存只读盘点与 CAS 索引可重建（D 组 3A/3B）
 
 **现状**：`server_logs`/`activity`/`llm_usage`/`llm_records`/`traffic_evidence_snapshots`/`context_snapshots` 缺全局留存视图；内容寻址 blob 与检索索引无独立验真/重建入口。

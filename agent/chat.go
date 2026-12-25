@@ -12,6 +12,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/agentcred"
 	"github.com/Autumn-27/artex/internal/edge"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -209,7 +210,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// PREFIX-1：稳定前缀只留 chatStable + SkillCheatSheet；逐轮的群消息 groupDigest
 	// 与跨会话共享 shared 挪到缓存断点之后的独立段（相对顺序不变），动态时间行
 	// 仍在断点之外。无全局 MCP 工具时也设断点。
-	system, boundary := systemWithCachePrefix(chatStable+def.SkillCheatSheet, def, groupDigest, shared, chatDynamic)
+	// 1B：只读段级稳定/动态标注与 hash，system/boundary 与基线逐字节一致。
+	system, boundary, prefixRep := systemWithCachePrefixDiagnosed(chatStable+def.SkillCheatSheet, def, groupDigest, shared, chatDynamic)
+	knobScope := contextKnobScope{Lane: "chat", PG: c.memoryDB, RunDir: sessionWorkDir}
 	// 触发词闸门（EDGE E6，合并施工）：确定性检测「用户明确提出偏锋探索」。
 	// 注入走【本轮】（拼进传给 runner 的消息），不拼死进 system——chat 是常驻
 	// 会话（transcript 跨轮复用），system 前缀直接关系 KV 缓存（W3 记忆块为
@@ -264,7 +267,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		WorkingDir:  sessionWorkDir,
 		MaxTurns:    maxTurns,
 		MaxDuration: maxDuration,
-		Compaction:  compactionConfig(c.window),
+		Compaction:  compactionConfigFor(c.window, knobScope),
 		Todos:       actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir.
 		// 截断上限用 SDK 默认(tool.Capture 的 30000 字符)。
@@ -361,6 +364,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		}
 	}
 	enableParallelCompactSnap(&opts, c.prov, nil, preCompactSave)
+	// 1B/1C：只读观测挂 ctx + 三层事件记账包裹，不改请求字节与压缩策略。
+	sessionKey := prefixSessionKey(ctx)
+	obs := prefixObservationFor(ctx, "chat", prefixRep, &opts, "")
+	writeContextScratchpad(knobScope, contextLayerCountsOf(sessionKey))
+	ctx = llmrec.WithPrefixObservation(ctx, obs)
+	attachContextLayerCompactor(&opts, sessionKey)
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close()

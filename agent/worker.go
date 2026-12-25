@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/agentcred"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
@@ -407,6 +409,97 @@ func systemWithCachePrefix(stable string, def DeferredInfo, tail ...string) ([]s
 	return system, boundary
 }
 
+// 1B 断点段级稳定/动态标注与 hash：段分类只取决于 boundary 位置，
+// 不修改 systemWithCachePrefix 产出的任何字节或边界。
+const (
+	prefixClassStable  = "stable"
+	prefixClassDynamic = "dynamic"
+)
+
+// prefixVolatileMarkers 是源码白名单：这些逐请求/逐轮易变片段只允许出现在
+// 断点之后（tail），一旦出现在稳定前缀即为断点泄漏，只告警不改写请求。
+var prefixVolatileMarkers = []string{
+	"当前时间：",
+	"本次意图的专属工作目录 `",
+	"开始执行上面这条意图",
+	"本意图 asset_ids 对应的目标资产",
+	"【群聊消息】",
+}
+
+var prefixVolatileTimestamp = regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`)
+
+// prefixSegmentInfo 是一段 system prompt 的分类与确定性 hash。
+type prefixSegmentInfo struct {
+	Index int    `json:"index"`
+	Class string `json:"class"` // "stable" | "dynamic"
+	Hash  string `json:"hash"`
+	Bytes int    `json:"bytes"`
+}
+
+// cachePrefixReport 是一次断点的只读诊断结果。
+type cachePrefixReport struct {
+	Boundary      int                 `json:"boundary"`
+	PrefixHash    string              `json:"prefix_hash"` // 稳定段整体指纹
+	LayoutHash    string              `json:"layout_hash"` // 断点内稳定段布局指纹（段数 + 段级 hash，与动态段无关）
+	Segments      []prefixSegmentInfo `json:"segments"`
+	Leaks         []string            `json:"leaks"`
+	Stable        bool                `json:"stable"`
+	DynamicHashes []string            `json:"dynamic_hashes"`
+}
+
+// cachePrefixStability 是纯函数（零 IO、零时间、零随机）：给定断点前后的段，
+// 标注每段的稳定/动态分类与 sha256，并检测逐请求易变内容是否漏进稳定前缀。
+// 同一组 static 段无论 dynamic 段如何变化，PrefixHash / LayoutHash 恒定不变；
+// dynamic 段的变化只反映在 Segments[dynamic] / DynamicHashes 上。
+func cachePrefixStability(static, dynamic []string) cachePrefixReport {
+	rep := cachePrefixReport{
+		Boundary:      len(static),
+		Segments:      make([]prefixSegmentInfo, 0, len(static)+len(dynamic)),
+		Leaks:         []string{},
+		Stable:        true,
+		DynamicHashes: make([]string, 0, len(dynamic)),
+	}
+	layout := []string{strconv.Itoa(len(static))}
+	for i, seg := range static {
+		h := hashSegments([]string{seg})
+		rep.Segments = append(rep.Segments, prefixSegmentInfo{
+			Index: i, Class: prefixClassStable, Hash: h, Bytes: len(seg),
+		})
+		layout = append(layout, "s:"+h)
+		for _, marker := range prefixVolatileMarkers {
+			if strings.Contains(seg, marker) {
+				rep.Leaks = append(rep.Leaks, fmt.Sprintf("seg#%d:%s", i, marker))
+			}
+		}
+		if prefixVolatileTimestamp.MatchString(seg) {
+			rep.Leaks = append(rep.Leaks, fmt.Sprintf("seg#%d:timestamp", i))
+		}
+	}
+	for i, seg := range dynamic {
+		h := hashSegments([]string{seg})
+		rep.Segments = append(rep.Segments, prefixSegmentInfo{
+			Index: len(static) + i, Class: prefixClassDynamic, Hash: h, Bytes: len(seg),
+		})
+		rep.DynamicHashes = append(rep.DynamicHashes, h)
+	}
+	rep.PrefixHash = hashSegments(static)
+	rep.LayoutHash = sha256Hex(strings.Join(layout, "\n"))
+	rep.Stable = len(rep.Leaks) == 0
+	return rep
+}
+
+// systemWithCachePrefixDiagnosed 是 systemWithCachePrefix 的只读观测包装：
+// system 与 boundary 与基线逐字节一致，只额外产出段级分类/hash 诊断，
+// 断点泄漏时仅记一条告警，绝不改请求字节或缓存控制头。
+func systemWithCachePrefixDiagnosed(stable string, def DeferredInfo, tail ...string) ([]string, int, cachePrefixReport) {
+	system, boundary := systemWithCachePrefix(stable, def, tail...)
+	rep := cachePrefixStability(system[:boundary], system[boundary:])
+	if !rep.Stable {
+		log.Printf("[prefix-stability] 断点前缀含逐请求易变内容（只告警不改请求）：%s", strings.Join(rep.Leaks, "; "))
+	}
+	return system, boundary, rep
+}
+
 // workerSystemSegments is the pure assembly point for a worker's system prompt
 // (PREFIX-1): the stable prefix is everything identical across intents of the
 // same task/config; the tail carries the per-intent run dir, the claimed intent,
@@ -414,6 +507,18 @@ func systemWithCachePrefix(stable string, def DeferredInfo, tail ...string) ([]s
 // boundary.
 func workerSystemSegments(stable, runDir, intentTask, assetLine string, def DeferredInfo, dynamic string) ([]string, int) {
 	return systemWithCachePrefix(stable, def,
+		workerRunDirNote(runDir),
+		intentTask,
+		assetLine,
+		"\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。",
+		dynamic,
+	)
+}
+
+// workerSystemSegmentsDiagnosed 是 workerSystemSegments 的只读诊断包装
+// （1B）：system 与 boundary 完全一致，仅额外给出段级稳定/动态分类与 hash。
+func workerSystemSegmentsDiagnosed(stable, runDir, intentTask, assetLine string, def DeferredInfo, dynamic string) ([]string, int, cachePrefixReport) {
+	return systemWithCachePrefixDiagnosed(stable, def,
 		workerRunDirNote(runDir),
 		intentTask,
 		assetLine,
@@ -607,8 +712,19 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 任务类别纪律段（server 侧按类别拼，见 task_llm.go 的 workerCategoryDiscipline）：
 	// 资产收集类任务在这里拿到「只收集不利用」的结构性约束 —— goal 文本拦不住的事
 	// （任务 14 实锤：worker 跑着跑着开始做漏洞验证）由提示词结构兜住。
-	if d := w.categoryDiscipline(); d != "" {
-		sysBody += d
+	categoryDisc := w.categoryDiscipline()
+	if categoryDisc != "" {
+		sysBody += categoryDisc
+	}
+	var knobPG *db.DB
+	if ts != nil {
+		knobPG = ts.DB()
+	}
+	knobScope := contextKnobScope{
+		Lane:     "worker",
+		Category: workerCategoryFromDiscipline(categoryDisc),
+		PG:       knobPG,
+		RunDir:   runDir,
 	}
 	// PREFIX-1：逐意图内容（专属工作目录 → 意图块 → 意图锚定资产块 → 启动指令）
 	// 不再拼进稳定段 sysBody，而是由 workerSystemSegments 放在缓存断点之后。
@@ -643,7 +759,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// 稳定段（workerSystem + constraintBlock + categoryDiscipline）留在断点之内；
 	// 逐意图内容与动态时间行都落在断点之外（PREFIX-1 + G-02）。
-	system, boundary := workerSystemSegments(sysBody, runDir, renderIntentTask(intent), assetLine, def, sysDynamic)
+	// 1B：只读诊断标注每段稳定/动态并算段级 hash，不改任何字节与边界。
+	system, boundary, prefixRep := workerSystemSegmentsDiagnosed(sysBody, runDir, renderIntentTask(intent), assetLine, def, sysDynamic)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -696,10 +813,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. 截断上限用 SDK 默认(30000 字符)。
 		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
-		Todos:         actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
-		NonStreaming:  w.nonStreaming(),                       // 该 profile 选非流式时走 Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
+		Compaction:    compactionConfigFor(w.compactionWindow(), knobScope), // 1C 按 lane/类别旋钮；默认与基线一致
+		Todos:         actool.NewTodoStore(),                                // 会话级临时待办（TodoWrite），纯规划用，退出即丢
+		NonStreaming:  w.nonStreaming(),                                     // 该 profile 选非流式时走 Provider.Complete
+		MaxTokens:     w.maxTokens(),                                        // 0 = 不发上限,由服务端默认值决定
 	}
 	// W3（方案 v10 §6）：记忆块注入——worker 每 run 新会话 ⇒ 走 AppendSystemPrompt
 	// 一次性拼进 system 尾部（随本 run 重建，不会被 compaction 压掉）；为空时不加（避免空段）。
@@ -736,6 +853,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
 	noaSession := WorkerSessionID(ts.ID(), intent.ID)
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
+	// 1B/1C：只读观测挂 ctx（不改请求字节）+ 三层事件记账包裹；context-slim
+	// 是 worker 本轮确定启用的启动情境压缩，记为失效原因码候选。
+	sessionKey := prefixSessionKey(ctx)
+	extraReason := ""
+	if overview != "" {
+		extraReason = llmrec.PrefixInvalidationContextSlim
+	}
+	obs := prefixObservationFor(ctx, "worker", prefixRep, &opts, extraReason)
+	writeContextScratchpad(knobScope, contextLayerCountsOf(sessionKey))
+	ctx = llmrec.WithPrefixObservation(ctx, obs)
+	attachContextLayerCompactor(&opts, sessionKey)
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
@@ -827,6 +955,8 @@ func (w *Worker) generateHandoff(ctx context.Context, s *agentcore.Session, inte
 	if runErr != nil {
 		cause = "run error: " + runErr.Error()
 	}
+	// 1C 三层事件计数：handoff 只记账，不改交接轮请求内容。
+	recordContextLayerEvent(prefixSessionKey(ctx), contextLayerHandoff)
 	prompt := handoffPromptText(intent.ID) + "\n（触发原因：" + cause + "）"
 	hctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()

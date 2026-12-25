@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -827,7 +828,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// PREFIX-1：无全局 MCP 工具时也把稳定 sysBody 设为缓存前缀（systemWithCachePrefix
 	// 在 deferredSystem 返回 boundary 0 时提升为 len(system)）；G-02 的动态时间行
 	// 仍放在断点之外——planner 是最高频唤醒面，缓存前缀里一次时间戳就意味着每轮全价重读系统段。
-	system, boundary := systemWithCachePrefix(sysBody, def, sysDynamic)
+	// 1B：只读段级稳定/动态标注与 hash，system/boundary 与基线逐字节一致。
+	system, boundary, prefixRep := systemWithCachePrefixDiagnosed(sysBody, def, sysDynamic)
+	var knobPG *db.DB
+	if ts != nil {
+		knobPG = ts.DB()
+	}
+	knobScope := contextKnobScope{Lane: "planner", PG: knobPG, RunDir: taskDir}
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
@@ -868,7 +875,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		ToolOutputDir: cmdOutDir(taskDir),
 		MaxTurns:      p.scaledMaxTurns(ts), // 0 = 不限；正数按本轮现读的资源画像缩放
 		MaxDuration:   maxDur,               // 0=不限;有 deadline 时=距 deadline 剩余
-		Compaction:    compactionConfig(p.compactionWindow()),
+		Compaction:    compactionConfigFor(p.compactionWindow(), knobScope),
 		// 跨唤醒共享的规划待办：让串行链在多轮之间保留（session 是新的，store 不是）。
 		Todos: p.todoFor(ts.ID()),
 		// 命中【本轮】步数预算→ SDK 跑收尾:把本轮已想清楚的结论落地(该派的 add_intent、
@@ -952,6 +959,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if blk := backlogWatermarkBlock(ts); blk != "" {
 		input += blk
 	}
+	// 1B/1C：只读观测挂 ctx + 三层事件记账包裹（不动请求字节与策略）。
+	sessionKey := prefixSessionKey(ctx)
+	obs := prefixObservationFor(ctx, "planner", prefixRep, &opts, "")
+	writeContextScratchpad(knobScope, contextLayerCountsOf(sessionKey))
+	ctx = llmrec.WithPrefixObservation(ctx, obs)
+	attachContextLayerCompactor(&opts, sessionKey)
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
 	_, _, err = captureRun(ctx, opts, input,

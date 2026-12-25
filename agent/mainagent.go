@@ -6,6 +6,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -162,7 +163,13 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	mainStable, mainDynamic := mainAgentSystem(goal, m.workDir, mainDir)
 	// PREFIX-1：无全局 MCP 工具时也把稳定 mainStable 设为缓存前缀；G-02 的动态
 	// 时间行仍追加在断点之外。
-	system, boundary := systemWithCachePrefix(mainStable, def, mainDynamic)
+	// 1B：只读段级稳定/动态标注与 hash，system/boundary 与基线逐字节一致。
+	system, boundary, prefixRep := systemWithCachePrefixDiagnosed(mainStable, def, mainDynamic)
+	var knobPG *db.DB
+	if ts != nil {
+		knobPG = ts.DB()
+	}
+	knobScope := contextKnobScope{Lane: "mainagent", PG: knobPG, RunDir: mainDir}
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,
@@ -189,9 +196,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		BashEnv:       proxyEnv(m.proxyAddr, m.proxyCACert, egressTaskID(ctx, taskID)), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:    mainDir,                                                         // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir: cmdOutDir(mainDir),
-		MaxTurns:      m.maxTurns,                             // 0 = unlimited (configurable in agent management)
-		Compaction:    compactionConfig(m.compactionWindow()), // long chats stay within the window
-		Todos:         actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
+		MaxTurns:      m.maxTurns,                                           // 0 = unlimited (configurable in agent management)
+		Compaction:    compactionConfigFor(m.compactionWindow(), knobScope), // 1C 按 lane 旋钮；默认与基线一致
+		Todos:         actool.NewTodoStore(),                                // 会话级临时待办（TodoWrite），纯规划用，退出即丢
 		// 命中预算(步数)→ SDK 跑收尾:向用户输出一句进展总结。Prompt 与收尾轮数可后台编辑(默认 10 轮)。
 		Settlement:   wrapupSettlement("mainagent", nil),
 		NonStreaming: m.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
@@ -231,6 +238,12 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		noaSession = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
 	}
 	enableNoa(&opts, m.noaEnabledFn, m.workDir, noaSession, noaWarn(noaSession))
+	// 1B/1C：只读观测挂 ctx + 三层事件记账包裹，不改请求字节。
+	sessionKey := prefixSessionKey(ctx)
+	obs := prefixObservationFor(ctx, "mainagent", prefixRep, &opts, "")
+	writeContextScratchpad(knobScope, contextLayerCountsOf(sessionKey))
+	ctx = llmrec.WithPrefixObservation(ctx, obs)
+	attachContextLayerCompactor(&opts, sessionKey)
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close()
