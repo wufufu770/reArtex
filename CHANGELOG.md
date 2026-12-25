@@ -1,3 +1,13 @@
+## 0.18.226 — fix(traffic)：明文 HTTP keep-alive 跨主机连接隔离（SEC-MITM-HOST-ISOLATION-1）
+
+**现状**：2026 技术扫描核实 `go-mitmproxy v1.9.2` 在同一客户端连接只拨一个上游（CVE-2026-138591，CVSS 8.2 同类）：明文 HTTP keep-alive 请求指向别的 host 时，目标 B 的路径/Cookie/Authorization 会被发往首个主机 A。
+
+**落地**：新增 `traffic/separate_client.go` 的 `otherUpstream(f)`，在 `sink.Requestheaders` 比对请求 `host:port` 与连接上游，不一致即置 `f.UseSeparateClient = true`（TLS 隧道与 CONNECT 行为不变）；新增 `traffic/separate_client_test.go` 单测 + 真实代理端到端用例（keep-alive 客户端先 A 后 B，断言 A 未收到 B 的凭据与路径）。
+
+**验证**：`gofmt` 无输出、`go test ./traffic -run 'TestOtherUpstreamPlainHTTPHostChange|TestPlainHTTPKeepAliveDoesNotCrossHosts'` → `ok 0.599s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.225 — feat(personal)：Owner 设定面与 PS 适配白名单基座（PA-DUET-1）
 
 **现状**：`/personal/profile`、`/personal/preferences` 无前端入口；用户自有 PS 无确定性落点。

@@ -530,6 +530,10 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f == nil || f.Request == nil {
 		return
 	}
+	// 明文 keep-alive 跨主机时强制独立上游连接（CVE-2026-138591 同类修复）。
+	if otherUpstream(f) {
+		f.UseSeparateClient = true
+	}
 	raw := f.Request.Raw()
 	if raw == nil {
 		return
