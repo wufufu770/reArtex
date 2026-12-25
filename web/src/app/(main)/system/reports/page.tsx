@@ -73,6 +73,7 @@ function isConfirmed(f: Finding): boolean {
 export default function ReportsPage() {
   const [reports, setReports] = React.useState<ReportMeta[]>([]);
   const [loaded, setLoaded] = React.useState(false);
+  const [reportsError, setReportsError] = React.useState("");
 
   // 编辑器状态：打开时持有整篇 + 标题/标签草稿。
   const [editing, setEditing] = React.useState<ReportFull | null>(null);
@@ -290,6 +291,7 @@ export default function ReportsPage() {
 
   const load = React.useCallback(() => {
     const seq = ++loadSeqRef.current;
+    setReportsError("");
     api
       .reports({ tag: tagFilter, q: searchQ, archived: showArchived })
       .then((items) => {
@@ -299,7 +301,11 @@ export default function ReportsPage() {
       })
       .catch((e) => {
         if (seq !== loadSeqRef.current) return;
-        toast.error(`读取报告列表失败：${(e as Error).message}`);
+        const msg = (e as Error).message || "读取报告列表失败";
+        setReports([]);
+        setSelected([]);
+        setReportsError(msg);
+        toast.error(`读取报告列表失败：${msg}`);
       })
       .finally(() => {
         if (seq === loadSeqRef.current) setLoaded(true);
@@ -625,10 +631,20 @@ export default function ReportsPage() {
     );
   }
 
-  // renderListBody 渲染列表（避开嵌套三元 lint：三分支各走各的 return）。
+  // renderListBody 渲染列表（避开嵌套三元 lint：加载 / 失败 / 空态 / 列表各自 return）。
   function renderListBody(): React.ReactNode {
     if (!loaded) {
       return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
+    }
+    if (reportsError) {
+      return (
+        <div className="flex flex-wrap items-center justify-center gap-2 py-8 text-destructive text-sm">
+          <span>读取报告列表失败：{reportsError}</span>
+          <Button variant="outline" size="sm" onClick={load}>
+            重试
+          </Button>
+        </div>
+      );
     }
     if (reports.length === 0) {
       return (
@@ -665,7 +681,19 @@ export default function ReportsPage() {
           </TableHeader>
           <TableBody>
             {reports.map((r) => (
-              <TableRow key={r.id} className="cursor-pointer hover:bg-muted/40" onClick={() => openRow(r)}>
+              <TableRow
+                key={r.id}
+                className="cursor-pointer hover:bg-muted/40"
+                role="button"
+                tabIndex={0}
+                aria-label={`打开报告 ${r.title}`}
+                onClick={() => openRow(r)}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+                  event.preventDefault();
+                  openRow(r);
+                }}
+              >
                 <TableCell onClick={(e) => e.stopPropagation()}>
                   <Checkbox
                     aria-label={`选中 ${r.title}`}
@@ -860,6 +888,7 @@ export default function ReportsPage() {
         </div>
         <Input
           className="h-8 w-44"
+          aria-label="按标签过滤"
           placeholder="按标签过滤（如 reartex:report）"
           value={tagFilter}
           onChange={(e) => setTagFilter(e.target.value)}
@@ -871,6 +900,7 @@ export default function ReportsPage() {
         {/* F-07：搜索命中标题/正文；归档视图切换 */}
         <Input
           className="h-8 w-48"
+          aria-label="搜索标题或正文"
           placeholder="搜索标题 / 正文…"
           value={searchQ}
           onChange={(e) => setSearchQ(e.target.value)}

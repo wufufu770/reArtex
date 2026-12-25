@@ -64,18 +64,30 @@ export function PersonalRoutines() {
   const [name, setName] = React.useState("");
   const [action, setAction] = React.useState(ACTIONS[0]);
   const [intervalHours, setIntervalHours] = React.useState("24");
+  const loadSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+  const busyRef = React.useRef(false);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const r = await http<{ routines: unknown[] }>("/personal/routines");
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setRows(r.routines.map(normalizeRoutine).filter((x): x is RoutineRow => x !== null));
       setError("");
     } catch (e) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setRows([]);
       setError(errText(e));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -83,64 +95,55 @@ export function PersonalRoutines() {
     void load();
   }, [load]);
 
-  const create = async () => {
-    setBusy(true);
-    try {
+  // 写操作串行化，避免并发写/刷新互相覆盖；读取失败由 load 内联展示。
+  const runMutation = React.useCallback(
+    async (action: () => Promise<void>, failPrefix: string) => {
+      if (busyRef.current) return;
+      busyRef.current = true;
+      setBusy(true);
+      try {
+        await action();
+        await load();
+      } catch (e) {
+        toast.error(`${failPrefix}：${errText(e)}`);
+      } finally {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
+    },
+    [load],
+  );
+
+  const create = () =>
+    void runMutation(async () => {
       await http("/personal/routines", {
         method: "POST",
         body: JSON.stringify({ name: name.trim(), action, interval_hours: Number(intervalHours) }),
       });
       setName("");
       toast.success("例行巡检已创建（仅产待审草稿）");
-      await load();
-    } catch (e) {
-      toast.error(`创建失败：${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
+    }, "创建失败");
 
-  const patchEnabled = async (id: number, enabled: boolean) => {
-    setBusy(true);
-    try {
+  const patchEnabled = (id: number, enabled: boolean) =>
+    void runMutation(async () => {
       await http(`/personal/routines/${id}`, {
         method: "PATCH",
         body: JSON.stringify({ enabled }),
       });
       toast.success(enabled ? "已恢复巡检" : "已暂停巡检");
-      await load();
-    } catch (e) {
-      toast.error(`启停失败：${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
+    }, "启停失败");
 
-  const pause = async (id: number) => {
-    setBusy(true);
-    try {
+  const pause = (id: number) =>
+    void runMutation(async () => {
       await http(`/personal/routines/${id}/pause`, { method: "POST", body: "{}" });
       toast.success("已暂停巡检（即时生效）");
-      await load();
-    } catch (e) {
-      toast.error(`暂停失败：${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
+    }, "暂停失败");
 
-  const remove = async (id: number) => {
-    setBusy(true);
-    try {
+  const remove = (id: number) =>
+    void runMutation(async () => {
       await http(`/personal/routines/${id}`, { method: "DELETE" });
       toast.success("已删除巡检（即时生效）");
-      await load();
-    } catch (e) {
-      toast.error(`删除失败：${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
+    }, "删除失败");
 
   return (
     <Card className="mt-4">
@@ -157,7 +160,14 @@ export function PersonalRoutines() {
         </Button>
       </CardHeader>
       <CardContent className="flex flex-col gap-3 text-sm">
-        {error && <div className="text-destructive">读取失败：{error}</div>}
+        {error && (
+          <div className="flex flex-wrap items-center gap-2 text-destructive">
+            <span>读取失败：{error}</span>
+            <Button size="sm" variant="outline" disabled={loading} onClick={() => void load()}>
+              重试
+            </Button>
+          </div>
+        )}
         {!error && loading && <div className="text-muted-foreground">加载中…</div>}
         {!error && !loading && rows.length === 0 && <div className="text-muted-foreground">暂无例行巡检配置</div>}
         {!error &&

@@ -65,61 +65,115 @@ function FindingDetailInner() {
   // 而所有子端点只认 findings.id；加载后一律用规范化行 id 发写操作与子请求。
   const detailId = finding?.finding_id || finding?.id || id;
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState("");
   const [tab, setTab] = React.useState("overview");
+  // getFinding 序号：id/context_task 变化或多次刷新时丢弃迟到的旧响应。
+  const detailSeqRef = React.useRef(0);
+  // 逐字段在途锁与令牌：同一字段同时只允许一个写请求，过期失败不得回滚更新的成功状态。
+  const fieldPendingRef = React.useRef({ severity: false, status: false });
+  const fieldTokenRef = React.useRef({ severity: 0, status: 0 });
+  const detailKey = `${id}|${contextTaskId}`;
+  const activeKeyRef = React.useRef(detailKey);
 
   const load = React.useCallback(() => {
+    const seq = ++detailSeqRef.current;
+    setError("");
     if (!id) {
+      setFinding(null);
       setLoaded(true);
       return;
     }
     api
       .getFinding(id, contextTaskId || undefined)
-      .then((f) => setFinding(f))
-      .catch(() => setFinding(null))
-      .finally(() => setLoaded(true));
+      .then((f) => {
+        if (seq !== detailSeqRef.current) return;
+        setFinding(f);
+      })
+      .catch((e: Error) => {
+        if (seq !== detailSeqRef.current) return;
+        setFinding(null);
+        setError(e.message || "读取发现详情失败");
+      })
+      .finally(() => {
+        if (seq === detailSeqRef.current) setLoaded(true);
+      });
   }, [contextTaskId, id]);
   React.useEffect(() => {
+    if (activeKeyRef.current !== detailKey) {
+      activeKeyRef.current = detailKey;
+      // 切换发现时使旧详情读与旧写操作全部过期。
+      detailSeqRef.current += 1;
+      fieldTokenRef.current.severity += 1;
+      fieldTokenRef.current.status += 1;
+      fieldPendingRef.current = { severity: false, status: false };
+      setFinding(null);
+      setLoaded(false);
+      setError("");
+    }
     load();
-  }, [load]);
+  }, [detailKey, load]);
 
   const changeSeverity = React.useCallback(
     async (next: Severity) => {
+      if (fieldPendingRef.current.severity) return;
       if (!finding || finding.inherited || next === finding.severity) return;
       const prev = finding.severity;
-      setFinding({ ...finding, severity: next });
+      const token = ++fieldTokenRef.current.severity;
+      fieldPendingRef.current.severity = true;
+      setFinding((cur) => (cur ? { ...cur, severity: next } : cur));
+      const isCurrent = () => token === fieldTokenRef.current.severity && activeKeyRef.current === detailKey;
       try {
         const updated = await api.setFindingSeverity(detailId, next);
-        setFinding(updated);
+        if (!isCurrent()) return;
+        setFinding((cur) => (cur ? { ...cur, severity: updated.severity } : cur));
         toast.success(`严重等级已改为「${statusMeta("severity", next).label}」`);
       } catch (e) {
-        setFinding((cur) => (cur ? { ...cur, severity: prev } : cur));
-        toast.error("更新失败：" + (e as Error).message);
+        if (!isCurrent()) return;
+        setFinding((cur) => (cur && cur.severity === next ? { ...cur, severity: prev } : cur));
+        toast.error(`更新失败：${(e as Error).message}`);
+      } finally {
+        if (token === fieldTokenRef.current.severity) fieldPendingRef.current.severity = false;
       }
     },
-    [detailId, finding],
+    [detailId, detailKey, finding],
   );
 
   const changeStatus = React.useCallback(
     async (next: FindingStatus) => {
+      if (fieldPendingRef.current.status) return;
       if (!finding || finding.inherited || next === finding.status) return;
       const prev = finding.status;
-      setFinding({ ...finding, status: next });
+      const token = ++fieldTokenRef.current.status;
+      fieldPendingRef.current.status = true;
+      setFinding((cur) => (cur ? { ...cur, status: next } : cur));
+      const isCurrent = () => token === fieldTokenRef.current.status && activeKeyRef.current === detailKey;
       try {
         const updated = await api.setFindingStatus(detailId, next);
-        setFinding(updated);
+        if (!isCurrent()) return;
+        setFinding((cur) => (cur ? { ...cur, status: updated.status } : cur));
         toast.success(`处理状态已改为「${statusMeta("finding", next).label}」`);
       } catch (e) {
-        setFinding((cur) => (cur ? { ...cur, status: prev } : cur));
-        toast.error("更新失败：" + (e as Error).message);
+        if (!isCurrent()) return;
+        setFinding((cur) => (cur && cur.status === next ? { ...cur, status: prev } : cur));
+        toast.error(`更新失败：${(e as Error).message}`);
+      } finally {
+        if (token === fieldTokenRef.current.status) fieldPendingRef.current.status = false;
       }
     },
-    [detailId, finding],
+    [detailId, detailKey, finding],
   );
 
   if (!finding) {
+    let emptyText = "加载中…";
+    if (loaded) emptyText = error ? `读取发现失败：${error}` : `未找到发现 ${id}`;
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-        <p className="text-muted-foreground">{loaded ? `未找到发现 ${id}` : "加载中…"}</p>
+        <p className="text-muted-foreground">{emptyText}</p>
+        {loaded && error && (
+          <Button variant="outline" onClick={load}>
+            重试
+          </Button>
+        )}
         {loaded && (
           <Button asChild variant="outline">
             <Link href="/function/findings">

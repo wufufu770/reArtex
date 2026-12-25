@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -75,6 +76,7 @@ func (s *Server) VetoResponseForTask(taskIDInt int64) (map[string]any, error) {
 	for c := range seen {
 		classes = append(classes, c)
 	}
+	sort.Strings(classes) // 去随机 map 迭代序，保证同一批事实导出字节一致
 	resp["confirmed_vuln_classes"] = classes
 	resp["retest_confirmed_count"] = retestConfirmed
 
@@ -114,7 +116,14 @@ func (s *Server) VetoResponseForTask(taskIDInt int64) (map[string]any, error) {
 
 // ExportVetoResponses 把任务终态的 reartex_pentest_v1 responses 落盘
 // （<dataDir>/veto/<taskID>/responses.json + identity.json）。best-effort。
+// 模型标识按调用方可选传入（空串=未知），不按模型名硬编码策略；
+// exported_at 由任务终态事实（CompletedAt → CreatedAt）派生，无事实用固定零值。
 func (s *Server) ExportVetoResponses(t *Task) {
+	s.ExportVetoResponsesWithModel(t, "")
+}
+
+// ExportVetoResponsesWithModel 与 ExportVetoResponses 同源，允许调用方显式传入模型标识。
+func (s *Server) ExportVetoResponsesWithModel(t *Task, model string) {
 	if s == nil || s.m == nil || s.m.pg == nil || t == nil {
 		return
 	}
@@ -137,12 +146,20 @@ func (s *Server) ExportVetoResponses(t *Task) {
 	if err == nil {
 		err = os.WriteFile(filepath.Join(dir, "responses.json"), body, 0o644)
 	}
+	var exportedAt time.Time
+	if t.CompletedAt > 0 {
+		exportedAt = time.Unix(t.CompletedAt, 0).UTC()
+	} else if t.CreatedAt > 0 {
+		exportedAt = time.Unix(t.CreatedAt, 0).UTC()
+	}
 	identity := map[string]any{
-		"model":          "reartex-worker",
+		"model":          model, // 调用方可选传入；空串表示未知，不按模型名硬编码策略
+		"model_source":   "caller_optional",
+		"product":        "reartex",
 		"harness":        "reartex",
 		"prompt_version": BuildVersion,
 		"stack":          map[string]string{"harness": "reartex", "prompt_version": BuildVersion},
-		"exported_at":    time.Now().UTC().Format(time.RFC3339),
+		"exported_at":    exportedAt.Format(time.RFC3339),
 	}
 	idBody, _ := json.MarshalIndent(identity, "", "  ")
 	if err == nil {

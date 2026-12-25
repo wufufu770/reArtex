@@ -121,28 +121,81 @@ var personalScopeCatalog = []personalScopeMeta{
 
 // credentialRes 是凭据形状特征（命中即拒绝写入并记审计）。只认「像凭据的值」，
 // 不做内容理解；误杀面用白名单键值形态控制（偏好值是枚举/短词，不该长得像密钥）。
-// PA-DUET-7：确定性形状扩展（AWS 多前缀 / PEM / JWT / 密码赋值 / 云与平台 token /
-// 带密码连接串 / Basic 头），仍维持纯形状匹配，中文确定性提醒零命中。
+// PA-DUET-7 / 二轮审计：确定性形状扩展（引号 JSON 键、全角冒号、占位符二次绕过、
+// PEM 头行后 base64 正文至 END、multipart 值独占行、云 token 前缀、空用户名带密码 URL），
+// 仍维持纯形状匹配，中文确定性提醒零命中。
 var credentialRes = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?code|session[_-]?token|credential)\s*[=:]\s*["']?[^\s"';，。]{4,}`),
-	regexp.MustCompile(`(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|APKA)[0-9A-Z]{16}`),            // AWS key id
-	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),                                      // PEM 私钥
-	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?`),      // JWT
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),                                              // GitHub token
-	regexp.MustCompile(`sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}`),                                    // OpenAI / Anthropic 形态
-	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),                                            // Slack token
-	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]{20,}`),                                        // Bearer 头粘值
-	regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`),                                                   // Google API key
-	regexp.MustCompile(`(?i)\b(?:x-api-key|x-auth-token|authorization)\s*[=:]\s*\S+`),             // 请求头粘值
-	regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s:@/]+:[^\s@/]+@`), // 带密码连接串
-	regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}\b`),                                // Basic 认证头
+	// 键值赋值：允许引号键、全角冒号；跳过已脱敏占位符后仍检查后续真实值；
+	// 值要求以 ASCII 凭据字符起始且不含中文，避免误杀中文提醒正文。
+	regexp.MustCompile(`(?i)(?:["']?\b(?:password|passwd|pwd|token|secret|api[_-]?key|apikey|access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?code|session(?:[_-]?token|[_-]?id)?|credential|cookie|csrf|xsrf)\b["']?\s*[=:：]\s*["']?)(?:\[已脱敏凭据\]\s*)*[A-Za-z0-9_~+./=?<>\[\]{}-][^\s"';，。\p{Han}]{3,}`),
+	regexp.MustCompile(`(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|APKA)[0-9A-Z]{16}`),                                                            // AWS key id
+	regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`),                                                                                   // PEM 私钥头行
+	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\r\n \t]*(?:-----END [A-Z0-9 ]*PRIVATE KEY-----)?`),                 // PEM 头行 + base64 正文至 END
+	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?`),                                                      // JWT
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),                                                                                              // GitHub token
+	regexp.MustCompile(`sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}`),                                                                                    // OpenAI / Anthropic 形态
+	regexp.MustCompile(`sk_(?:live|test)_[A-Za-z0-9]{16,}`),                                                                                       // Stripe 可发布/测试密钥
+	regexp.MustCompile(`\bA3T[A-Za-z0-9+/]{37}`),                                                                                                  // AWS secret access key（A3T 前缀）
+	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),                                                                                            // Slack token
+	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]{20,}`),                                                                                        // Bearer 头粘值
+	regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`),                                                                                                   // Google API key
+	regexp.MustCompile(`(?i)\b(?:x-api-key|x-auth-token|authorization)\s*[=:：]\s*\S+`),                                                            // 请求头粘值
+	regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|ftp|sftp|https?)://[^\s:@/]*:[^\s@/]+@`), // 带密码连接串（含空用户名如 redis://:pass@）
+	regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}\b`),                                                                                // Basic 认证头
+	// multipart 敏感字段名行；其独占值行由 credentialRedact 的区间扩展一并覆盖。
+	regexp.MustCompile(`(?i)(?:^|[\r\n])content-disposition\s*:\s*form-data\s*;[^\r\n]*\bname\s*=\s*["']?[A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|auth|session|cookie|credential)[A-Za-z0-9_.-]*["']?`),
 }
 
 // credentialShapeNames 与 credentialRes 一一对应，只给形状名、绝不含命中原文。
 var credentialShapeNames = []string{
-	"key_value_assignment", "aws_key_id", "pem_private_key", "jwt",
-	"github_token", "sk_token", "slack_token", "bearer_header",
-	"google_api_key", "auth_header_value", "db_connection_string", "basic_auth_header",
+	"key_value_assignment", "aws_key_id", "pem_private_key", "pem_private_key_block", "jwt",
+	"github_token", "sk_token", "stripe_secret_key", "aws_secret_access_key", "slack_token",
+	"bearer_header", "google_api_key", "auth_header_value", "db_connection_string",
+	"basic_auth_header", "multipart_sensitive_field",
+}
+
+// multipartValueSpan 定位 multipart 敏感字段名行之后的独占值行；找不到返回 false。
+// 只跨过同一 part 的 MIME 头与空行，遇到 boundary（--）或下一个字段名行即停，
+// 避免把无关正文吞进脱敏区间。
+func multipartValueSpan(value string, headerEnd int) (int, int, bool) {
+	rest := value[headerEnd:]
+	pos := 0
+	// 跳过字段名行剩余部分。
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		pos += nl + 1
+	} else {
+		return 0, 0, false
+	}
+	blankSeen := false
+	for pos < len(rest) {
+		lineEnd := strings.IndexByte(rest[pos:], '\n')
+		next := len(rest)
+		if lineEnd >= 0 {
+			next = pos + lineEnd + 1
+		}
+		line := strings.TrimRight(rest[pos:next], "\r\n")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			blankSeen = true
+			pos = next
+			continue
+		}
+		if !blankSeen {
+			// 同一 part 的附加 MIME 头（如 Content-Type）。
+			pos = next
+			continue
+		}
+		if strings.HasPrefix(trimmed, "--") ||
+			strings.HasPrefix(strings.ToLower(trimmed), "content-disposition:") {
+			return 0, 0, false
+		}
+		if len(trimmed) < 4 {
+			return 0, 0, false
+		}
+		start := headerEnd + pos
+		return start, start + len(line), true
+	}
+	return 0, 0, false
 }
 
 const credentialRedactionPlaceholder = "[已脱敏凭据]"
@@ -176,6 +229,13 @@ func credentialRedact(value string) (string, []string) {
 			if !seen[name] {
 				seen[name] = true
 				names = append(names, name)
+			}
+			// multipart 字段值独占下一非空行：把值行纳入同一脱敏区间，
+			// 否则仅脱敏字段名行会让真实凭据明文外泄。
+			if name == "multipart_sensitive_field" {
+				if s, e, ok := multipartValueSpan(value, loc[1]); ok {
+					spans = append(spans, credentialSpan{start: s, end: e})
+				}
 			}
 		}
 	}

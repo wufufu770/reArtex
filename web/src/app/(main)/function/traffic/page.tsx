@@ -386,18 +386,17 @@ export default function TrafficPage() {
           setSelectedHosts([]);
           setPickerOpen(false);
         }
-        if (mode === "all") {
-          // Reclaimed space is the whole point of compacting an emptied index, so say so.
-          const reclaimed = r.reclaimed ?? 0;
-          const freed = reclaimed > 0 ? `，释放 ${fmtBytes(reclaimed)} 存储` : "";
-          toast.success(`已清空 ${r.deleted} 条流量${freed}`);
-        }
+        // Reclaimed space is the whole point of compacting an emptied index, so report it on full purge.
+        const reclaimed = mode === "all" ? (r.reclaimed ?? 0) : 0;
+        const freed = reclaimed > 0 ? `，释放 ${fmtBytes(reclaimed)} 存储` : "";
+        toast.success(`已${deleteVerb} ${r.deleted} 条流量${freed}`);
         setPage(0);
         setReloadTick((t) => t + 1);
       })
       .catch((e) => {
-        // Keep the confirmation open so the user can retry a failed deletion.
-        if (mode === "all") toast.error(`清空失败：${(e as Error).message}`);
+        // Keep the confirmation open so the user can retry a failed deletion,
+        // and surface failures for every mode (not just full purge).
+        toast.error(`${deleteVerb}失败：${(e as Error).message}`);
       })
       .finally(() => setDeleting(false));
   };
@@ -622,7 +621,13 @@ export default function TrafficPage() {
           </PopoverContent>
         </Popover>
         <div className="relative w-48">
-          <Input placeholder="host…" value={host} onChange={(e) => setHost(e.target.value)} className="h-8" />
+          <Input
+            aria-label="按 host 过滤"
+            placeholder="host…"
+            value={host}
+            onChange={(e) => setHost(e.target.value)}
+            className="h-8"
+          />
         </div>
         <Button
           variant="destructive"
@@ -651,6 +656,7 @@ export default function TrafficPage() {
         <div className="relative max-w-sm flex-1">
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
+            aria-label="搜索全部流量"
             placeholder="搜索全部（URL / 方法 / 类型 / 状态码…）"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -658,7 +664,7 @@ export default function TrafficPage() {
           />
         </div>
         <Select value={method} onValueChange={setMethod}>
-          <SelectTrigger size="sm" className="w-32">
+          <SelectTrigger size="sm" className="w-32" aria-label="筛选请求方法">
             <SelectValue placeholder="方法" />
           </SelectTrigger>
           <SelectContent>
@@ -671,7 +677,7 @@ export default function TrafficPage() {
           </SelectContent>
         </Select>
         <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-          <SelectTrigger size="sm" className="w-28">
+          <SelectTrigger size="sm" className="w-28" aria-label="每页条数">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -729,6 +735,7 @@ export default function TrafficPage() {
         </Select>
         <div className="relative w-56">
           <Input
+            aria-label="按响应内容筛选"
             placeholder="响应内容（正文关键词，≥3字）"
             value={body}
             onChange={(e) => setBody(e.target.value)}
@@ -737,6 +744,7 @@ export default function TrafficPage() {
         </div>
         <div className="relative w-52">
           <Input
+            aria-label="按路径筛选"
             placeholder="路径（如 /api/user/…）"
             value={path}
             onChange={(e) => setPath(e.target.value)}
@@ -744,7 +752,7 @@ export default function TrafficPage() {
           />
         </div>
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger size="sm" className="w-28">
+          <SelectTrigger size="sm" className="w-28" aria-label="按状态码筛选">
             <SelectValue placeholder="状态码" />
           </SelectTrigger>
           <SelectContent>
@@ -759,6 +767,7 @@ export default function TrafficPage() {
         <div className="flex items-center gap-1 text-muted-foreground text-xs">
           <span>响应长度</span>
           <Input
+            aria-label="响应长度最小值（字节）"
             type="number"
             min={0}
             placeholder="最小(B)"
@@ -768,6 +777,7 @@ export default function TrafficPage() {
           />
           <span>–</span>
           <Input
+            aria-label="响应长度最大值（字节）"
             type="number"
             min={0}
             placeholder="最大(B)"
@@ -872,8 +882,18 @@ export default function TrafficPage() {
                 {exchanges.map((e) => (
                   <TableRow
                     key={e.id}
+                    role="button"
+                    tabIndex={0}
                     className={cn("cursor-pointer", selected?.id === e.id && "bg-accent hover:bg-accent")}
                     onClick={() => setSelected(e)}
+                    onKeyDown={(event) => {
+                      // 勾选框自身的空格/回车不应顺带打开详情。
+                      if (event.target !== event.currentTarget) return;
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setSelected(e);
+                      }
+                    }}
                   >
                     <TableCell>
                       <Checkbox

@@ -54,7 +54,9 @@ export function FindingTrafficPanel({
   onChanged: () => void;
 }) {
   const [data, setData] = React.useState<StepIndexedTraffic | null>(null);
-  const [stepCount, setStepCount] = React.useState(0);
+  const [loading, setLoading] = React.useState(true);
+  const [stepCount, setStepCount] = React.useState<number | null>(null);
+  const [stepError, setStepError] = React.useState("");
   const [error, setError] = React.useState("");
   const [adding, setAdding] = React.useState(false);
   const [preview, setPreview] = React.useState<string | null>(null);
@@ -64,27 +66,41 @@ export function FindingTrafficPanel({
   const [step, setStep] = React.useState(NO_STEP);
   const [busy, setBusy] = React.useState(false);
   const [reload, setReload] = React.useState(0);
+  const busyRef = React.useRef(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: retry token intentionally refreshes this request.
   React.useEffect(() => {
     let active = true;
     setData(null);
+    setLoading(true);
     setError("");
+    setStepCount(null);
+    setStepError("");
     api
       .findingTraffic(findingId, contextTask)
       .then((value) => {
         if (active) setData(value as StepIndexedTraffic);
       })
       .catch((e: Error) => {
-        if (active) setError(e.message);
+        if (active) setError(e.message || "读取关联流量失败");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
     api
       .getFinding(findingId, contextTask)
       .then((f) => {
         const repro = (f as Finding & { reproduction?: ReproRecipe | null }).reproduction;
-        if (active) setStepCount(Math.max(0, repro?.steps?.length ?? 0));
+        if (active) {
+          setStepCount(Math.max(0, repro?.steps?.length ?? 0));
+          setStepError("");
+        }
       })
-      .catch(() => {
-        if (active) setStepCount(0);
+      .catch((e: Error) => {
+        if (active) {
+          // 步骤数读取失败不得伪装成「0 步」：显式报错，编辑弹窗显示「未知」。
+          setStepCount(null);
+          setStepError(e.message || "读取复现步骤失败");
+        }
       });
     return () => {
       active = false;
@@ -92,6 +108,8 @@ export function FindingTrafficPanel({
   }, [findingId, contextTask, reload]);
 
   async function mutate(action: () => Promise<FindingTraffic>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       setData((await action()) as StepIndexedTraffic);
@@ -102,6 +120,7 @@ export function FindingTrafficPanel({
       toast.error((e as Error).message);
       setReload((n) => n + 1);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -111,6 +130,100 @@ export function FindingTrafficPanel({
     const ids = data.bindings.map((b) => b.id);
     [ids[index], ids[index + delta]] = [ids[index + delta], ids[index]];
     void mutate(() => api.orderFindingTraffic(findingId, ids, data.version, contextTask));
+  }
+
+  function renderBody(): React.ReactNode {
+    if (loading && !data && !error) return <Skeleton className="h-28 w-full" />;
+    if (!data) return null;
+    if (data.bindings.length === 0) {
+      return (
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>暂无关联流量</EmptyTitle>
+            <EmptyDescription>可绑定正常对照、漏洞证明和补充验证请求。</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      );
+    }
+    return data.bindings.map((b, index) => (
+      <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline">
+            {index + 1}. {ROLES[b.role]}
+          </Badge>
+          <Badge variant="outline" title="该绑定对应的复现步骤号；0 表示未映射（存量兼容）">
+            {b.step_index && b.step_index > 0 ? `步骤 ${b.step_index}` : "未映射步骤"}
+          </Badge>
+          <Badge variant="secondary">
+            {b.snapshot.method} · {b.snapshot.status}
+          </Badge>
+          <span className="text-xs text-muted-foreground">证据 #{b.id}</span>
+        </div>
+        <Button
+          variant="link"
+          className="h-auto justify-start p-0 text-left whitespace-normal"
+          onClick={() => setPreview(b.id)}
+        >
+          <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
+        </Button>
+        {b.note ? <p className="text-sm whitespace-pre-wrap">{b.note}</p> : null}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">
+            {new Date(b.snapshot.captured_at * 1000).toLocaleString("zh-CN")}
+          </span>
+          <div className="flex flex-wrap gap-1">
+            <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
+              查看报文
+            </Button>
+            {!readOnly ? (
+              <>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditing(b);
+                    setRole(b.role);
+                    setNote(b.note);
+                    setStep(String(b.step_index ?? 0));
+                  }}
+                >
+                  编辑说明
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={`上移证据 ${b.id}`}
+                  disabled={busy || index === 0}
+                  onClick={() => move(index, -1)}
+                >
+                  <ArrowUpIcon />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={`下移证据 ${b.id}`}
+                  disabled={busy || index === data.bindings.length - 1}
+                  onClick={() => move(index, 1)}
+                >
+                  <ArrowDownIcon />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() =>
+                    void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
+                  }
+                >
+                  解除绑定
+                </Button>
+              </>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    ));
   }
 
   return (
@@ -134,103 +247,24 @@ export function FindingTrafficPanel({
           {error ? (
             <Alert variant="destructive">
               <AlertDescription>
-                {error}
+                关联流量读取失败：{error}
                 <Button variant="link" onClick={() => setReload((n) => n + 1)}>
                   重试
                 </Button>
               </AlertDescription>
             </Alert>
           ) : null}
-          {!data ? (
-            <Skeleton className="h-28 w-full" />
-          ) : data.bindings.length === 0 ? (
-            <Empty>
-              <EmptyHeader>
-                <EmptyTitle>暂无关联流量</EmptyTitle>
-                <EmptyDescription>可绑定正常对照、漏洞证明和补充验证请求。</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          ) : (
-            data.bindings.map((b, index) => (
-              <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="outline">
-                    {index + 1}. {ROLES[b.role]}
-                  </Badge>
-                  <Badge variant="outline" title="该绑定对应的复现步骤号；0 表示未映射（存量兼容）">
-                    {b.step_index && b.step_index > 0 ? `步骤 ${b.step_index}` : "未映射步骤"}
-                  </Badge>
-                  <Badge variant="secondary">
-                    {b.snapshot.method} · {b.snapshot.status}
-                  </Badge>
-                  <span className="text-xs text-muted-foreground">证据 #{b.id}</span>
-                </div>
-                <Button
-                  variant="link"
-                  className="h-auto justify-start p-0 text-left whitespace-normal"
-                  onClick={() => setPreview(b.id)}
-                >
-                  <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
+          {stepError ? (
+            <Alert variant="destructive">
+              <AlertDescription>
+                复现步骤数读取失败（未知）：{stepError}
+                <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+                  重试
                 </Button>
-                {b.note ? <p className="text-sm whitespace-pre-wrap">{b.note}</p> : null}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-muted-foreground">
-                    {new Date(b.snapshot.captured_at * 1000).toLocaleString("zh-CN")}
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
-                      查看报文
-                    </Button>
-                    {!readOnly ? (
-                      <>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => {
-                            setEditing(b);
-                            setRole(b.role);
-                            setNote(b.note);
-                            setStep(String(b.step_index ?? 0));
-                          }}
-                        >
-                          编辑说明
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={`上移证据 ${b.id}`}
-                          disabled={busy || index === 0}
-                          onClick={() => move(index, -1)}
-                        >
-                          <ArrowUpIcon />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={`下移证据 ${b.id}`}
-                          disabled={busy || index === data.bindings.length - 1}
-                          onClick={() => move(index, 1)}
-                        >
-                          <ArrowDownIcon />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() =>
-                            void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
-                          }
-                        >
-                          解除绑定
-                        </Button>
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-            ))
-          )}
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          {renderBody()}
         </CardContent>
       </Card>
       {adding && data ? (
@@ -238,7 +272,7 @@ export function FindingTrafficPanel({
           findingId={findingId}
           contextTask={contextTask}
           bound={data.bindings}
-          stepCount={stepCount}
+          stepCount={stepCount ?? 0}
           onClose={() => setAdding(false)}
           onBound={() => {
             setReload((n) => n + 1);
@@ -265,15 +299,17 @@ export function FindingTrafficPanel({
           </DialogHeader>
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="evidence-step">复现步骤</FieldLabel>
-              <Select value={step} onValueChange={setStep}>
+              <FieldLabel htmlFor="evidence-step">
+                复现步骤{stepCount === null ? "（未知：读取失败，暂不可选步骤号）" : ""}
+              </FieldLabel>
+              <Select value={step} onValueChange={setStep} disabled={stepCount === null}>
                 <SelectTrigger id="evidence-step">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectGroup>
                     <SelectItem value={NO_STEP}>不映射步骤（存量兼容）</SelectItem>
-                    {Array.from({ length: stepCount }, (_, i) => String(i + 1)).map((value) => (
+                    {Array.from({ length: stepCount ?? 0 }, (_, i) => String(i + 1)).map((value) => (
                       <SelectItem key={value} value={value}>
                         步骤 {value}
                       </SelectItem>

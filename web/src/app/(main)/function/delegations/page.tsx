@@ -104,12 +104,8 @@ export default function DelegationsPage() {
   const [rows, setRows] = React.useState<DelegationRow[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
-  // 深链 /function/delegations?state=blocked：按白名单初始化状态筛选，忽略非法值。
-  const [stateFilter, setStateFilter] = React.useState(() => {
-    if (typeof window === "undefined") return "";
-    const s = new URLSearchParams(window.location.search).get("state");
-    return s && STATE_FILTERS.includes(s) ? s : "";
-  });
+  // 深链 /function/delegations?state=blocked：客户端按白名单读取状态筛选，避免 SSR 水合不一致。
+  const [stateFilter, setStateFilter] = React.useState("");
   const [detail, setDetail] = React.useState<DelegationDetail | null>(null);
   const [timeline, setTimeline] = React.useState<TimelineRow[]>([]);
   const [busy, setBusy] = React.useState(false);
@@ -136,6 +132,20 @@ export default function DelegationsPage() {
   React.useEffect(() => {
     void load();
   }, [load]);
+
+  // 客户端从 URL 恢复 ?state= 白名单值；不在 useState 初始化时读 window。
+  React.useEffect(() => {
+    const s = new URLSearchParams(window.location.search).get("state");
+    if (s && STATE_FILTERS.includes(s)) setStateFilter(s);
+  }, []);
+
+  const selectStateFilter = React.useCallback((v: string) => {
+    setStateFilter(v);
+    const url = new URL(window.location.href);
+    if (v) url.searchParams.set("state", v);
+    else url.searchParams.delete("state");
+    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+  }, []);
 
   const openDetail = React.useCallback(async (id: number) => {
     const seq = ++detailSeqRef.current;
@@ -226,7 +236,7 @@ export default function DelegationsPage() {
             key={v || "all"}
             size="sm"
             variant={stateFilter === v ? "default" : "outline"}
-            onClick={() => setStateFilter(v)}
+            onClick={() => selectStateFilter(v)}
           >
             {v === "" ? "全部" : (DELEG_STATE_META[v]?.label ?? v)}
           </Button>

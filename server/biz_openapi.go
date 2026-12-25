@@ -21,6 +21,8 @@ package server
 // 其余列名 Unmapped）。
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -265,6 +267,29 @@ func bizGraphToOpenAPI(g *db.BizGraphData, info map[string]any) *openAPIExport {
 	return out
 }
 
+// bizOpenAPIVersion 由产品构建版本 + 导出图事实摘要确定性派生，替代墙钟时间戳：
+// 同一张图两次导出逐字节一致，图内容变化则版本摘要随之变化，便于比对差异。
+func bizOpenAPIVersion(g *db.BizGraphData) string {
+	canonical, _ := json.Marshal(g)
+	sum := sha256.Sum256(canonical)
+	return BuildVersion + "-" + hex.EncodeToString(sum[:4])
+}
+
+// bizOpenAPIDateStamp 由输入图节点的最大 UpdatedAt/CreatedAt 确定性派生日期；
+// 无事实可用时固定零值日期，不再使用墙钟。
+func bizOpenAPIDateStamp(g *db.BizGraphData) string {
+	var at time.Time
+	for _, n := range g.Nodes {
+		if n.UpdatedAt.After(at) {
+			at = n.UpdatedAt
+		}
+		if n.CreatedAt.After(at) {
+			at = n.CreatedAt
+		}
+	}
+	return at.UTC().Format("2006-01-02")
+}
+
 // bizOpenAPIExportHandler 处理 GET /api/business-graph/export?company_id=&task_id=&format=yaml|json。
 // 范围口径与 bizGraphHandler 同源（company_id 必填 400；ListBizGraphScoped 的
 // 公司/任务范围隔离——无权限公司导出的是空图不是别人数据）。导出不入库，每次
@@ -300,7 +325,7 @@ func (s *Server) bizOpenAPIExportHandler(w http.ResponseWriter, r *http.Request)
 	}
 	info := map[string]any{
 		"title":       "reArtex 业务建模导出（" + companyName + "）",
-		"version":     time.Now().UTC().Format("20060102150405"),
+		"version":     bizOpenAPIVersion(g),
 		"description": "由业务建模图实时导出；同一数据源，非手工誊抄。",
 		"x-reartex": map[string]any{
 			"company_id": companyID,
@@ -310,8 +335,8 @@ func (s *Server) bizOpenAPIExportHandler(w http.ResponseWriter, r *http.Request)
 		},
 	}
 	out := bizGraphToOpenAPI(g, info)
-	// 卡面验收②「同一图导出两次内容一致（除 info 时间戳）」：时间戳只在
-	// info.version，导出主体键序确定。
+	// 卡面验收②「同一图导出两次内容一致」：info.version 由输入图事实派生，
+	// 导出主体键序确定，不再有墙钟豁免字段。
 	if format == "json" {
 		writeJSON(w, 200, out)
 		return
@@ -325,6 +350,6 @@ func (s *Server) bizOpenAPIExportHandler(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "application/x-yaml; charset=utf-8")
 	w.Header().Set("Content-Disposition",
 		fmt.Sprintf(`attachment; filename="reartex-openapi-%s-%s.yaml"`,
-			strings.ReplaceAll(companyName, `"`, ""), time.Now().UTC().Format("2006-01-02")))
+			strings.ReplaceAll(companyName, `"`, ""), bizOpenAPIDateStamp(g)))
 	w.Write(b) //nolint:errcheck // 客户端中断的下载不值得记日志
 }

@@ -176,8 +176,8 @@ func TestFixAGetTrafficTaskValidationAndLegacyEquivalence(t *testing.T) {
 
 	// pg 不可用（或任务不存在）时范围查询失败 → 500，不得 fail-open。
 	w = f.do(http.MethodGet, "/api/traffic?task=999999999", "")
-	if w.Code != 500 {
-		t.Fatalf("不存在的 task 应 500，实际 %d: %s", w.Code, w.Body)
+	if w.Code != 404 {
+		t.Fatalf("不存在的 task 应 404（不 fail-open 成全局流量），实际 %d: %s", w.Code, w.Body)
 	}
 	_ = f.pg.Close()
 	w = f.do(http.MethodGet, "/api/traffic?task=1", "")

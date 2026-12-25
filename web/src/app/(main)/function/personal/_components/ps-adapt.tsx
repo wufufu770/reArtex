@@ -54,25 +54,52 @@ export function PSAdapt() {
   const [confirming, setConfirming] = React.useState<Record<number, boolean>>({});
   const confirmingRef = React.useRef<Record<number, boolean>>({});
   const [projects, setProjects] = React.useState<ProjectOption[]>([]);
+  const [projectsError, setProjectsError] = React.useState("");
   const [projectId, setProjectId] = React.useState("");
-
+  const mountedRef = React.useRef(true);
+  const projectsSeqRef = React.useRef(0);
+  const validateSeqRef = React.useRef(0);
+  const validatingRef = React.useRef(false);
   React.useEffect(() => {
-    void http<{ projects: unknown[] }>("/personal/projects")
-      .then((r) => {
-        const out: ProjectOption[] = [];
-        for (const raw of r.projects ?? []) {
-          const p = (raw ?? {}) as Partial<ProjectOption>;
-          if (typeof p.id === "number" && typeof p.name === "string") {
-            out.push({ id: p.id, name: p.name });
-          }
-        }
-        setProjects(out);
-        if (out.length > 0) setProjectId(String(out[0].id));
-      })
-      .catch(() => setProjects([]));
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
+  const loadProjects = React.useCallback(async () => {
+    const seq = ++projectsSeqRef.current;
+    try {
+      const r = await http<{ projects: unknown[] }>("/personal/projects");
+      if (!mountedRef.current || seq !== projectsSeqRef.current) return;
+      const out: ProjectOption[] = [];
+      for (const raw of r.projects ?? []) {
+        const p = (raw ?? {}) as Partial<ProjectOption>;
+        if (typeof p.id === "number" && typeof p.name === "string") {
+          out.push({ id: p.id, name: p.name });
+        }
+      }
+      setProjects(out);
+      setProjectId((cur) => {
+        if (cur && out.some((p) => String(p.id) === cur)) return cur;
+        return out[0] ? String(out[0].id) : "";
+      });
+      setProjectsError("");
+    } catch (e) {
+      if (!mountedRef.current || seq !== projectsSeqRef.current) return;
+      setProjects([]);
+      setProjectsError(errText(e));
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadProjects();
+  }, [loadProjects]);
+
   const validate = async () => {
+    if (validatingRef.current) return;
+    validatingRef.current = true;
+    const seq = ++validateSeqRef.current;
     setValidating(true);
     setError("");
     try {
@@ -80,15 +107,18 @@ export function PSAdapt() {
         method: "POST",
         body: JSON.stringify({ text }),
       });
+      if (!mountedRef.current || seq !== validateSeqRef.current) return;
       setReport(r);
       setConfirmed({});
       setConfirming({});
       confirmingRef.current = {};
     } catch (e) {
+      if (!mountedRef.current || seq !== validateSeqRef.current) return;
       setReport(null);
       setError(errText(e));
     } finally {
-      setValidating(false);
+      validatingRef.current = false;
+      if (mountedRef.current && seq === validateSeqRef.current) setValidating(false);
     }
   };
 
@@ -100,6 +130,7 @@ export function PSAdapt() {
       toast.error("请先选择要挂靠的渗透测试项目");
       return;
     }
+    const seq = validateSeqRef.current;
     setConfirming((prev) => ({ ...prev, [idx]: true }));
     confirmingRef.current = { ...confirmingRef.current, [idx]: true };
     try {
@@ -126,15 +157,18 @@ export function PSAdapt() {
         toast.error("该建议不支持直接确认，请到对应受控页面人工处理");
         return;
       }
+      if (!mountedRef.current || seq !== validateSeqRef.current) return;
       setConfirmed((prev) => ({ ...prev, [idx]: true }));
       toast.success("已通过既有受控端点写入并落审计链");
     } catch (e) {
-      toast.error(`写入失败：${errText(e)}`);
+      if (mountedRef.current && seq === validateSeqRef.current) toast.error(`写入失败：${errText(e)}`);
     } finally {
-      setConfirming((prev) => ({ ...prev, [idx]: false }));
       const next = { ...confirmingRef.current };
       delete next[idx];
       confirmingRef.current = next;
+      if (mountedRef.current && seq === validateSeqRef.current) {
+        setConfirming((prev) => ({ ...prev, [idx]: false }));
+      }
     }
   };
 
@@ -177,6 +211,15 @@ export function PSAdapt() {
             </div>
           )}
         </div>
+
+        {projectsError && (
+          <div className="flex flex-wrap items-center gap-2 text-destructive">
+            <span>项目列表读取失败：{projectsError}</span>
+            <Button size="sm" variant="outline" onClick={() => void loadProjects()}>
+              重试
+            </Button>
+          </div>
+        )}
 
         {error && <div className="text-destructive">校验失败：{error}</div>}
 

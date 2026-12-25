@@ -312,7 +312,7 @@ func (s *Server) buildFindingsDocxZip(fs []*db.DBFinding, now time.Time) ([]byte
 	entries := make([]exportManifestEntry, 0, len(fs)+1)
 	add := func(name string, data []byte, format string, sourceIDs []int64) error {
 		// ZIP 成员修改时间固定零值，避免导出时刻污染字节流。
-		h := &zip.FileHeader{Name: name, Modified: time.Time{}}
+		h := &zip.FileHeader{Name: name, Modified: exportZipModified}
 		fw, err := zw.CreateHeader(h)
 		if err != nil {
 			return err

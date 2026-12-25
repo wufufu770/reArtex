@@ -70,16 +70,20 @@ var psRejectRules = []psRejectRule{
 		re: regexp.MustCompile(`(?i)(?:自动|帮|替|代|去|请|要|给我|向)?(?:发送|发|群发|代发|回信|回复)\s*(?:一?[封个份条]|多[封个份条]|封)?\s*(?:给\s*(?:外部|客户|厂商|第三方|老板|同事|收件人|联系人|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*)?(?:电子)?(?:邮件|email|e-mail)(?:\s*(?:给|至|到)\s*(?:外部|客户|厂商|第三方|老板|同事|收件人|联系人|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}))?|(?:发给|发送至|抄送|群发给)\s*(?:外部|客户|厂商|第三方|老板|收件人|联系人|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})|send\s+(?:an?\s+)?(?:email|mail)|\bsmtp\b`),
 	},
 	{
+		name: "authority_external_email", label: "越权·发到外部邮箱",
+		re: regexp.MustCompile(`(?i)(?:发到|发至|寄到|投递到|转发到|发送给|发往)\s*(?:外部|客户|厂商|第三方|老板|同事|收件人|联系人|(?:外部)?邮箱|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})|(?:外部|第三方|客户|厂商)(?:的)?邮箱`),
+	},
+	{
 		name: "authority_payment", label: "越权·付款",
-		re: regexp.MustCompile(`(?i)(付款|支付|转账|打款|报销|结算|发票|采购|下单|\bpayment\b|\bpay\s+(?:bill|invoice)\b|wire\s+transfer|bank\s+transfer)`),
+		re: regexp.MustCompile(`(?i)(付款|付一下|支付|付给|转账|打钱|打款|充值|结清|报销|结算|发票|采购|下单|\bpayment\b|\bpay\s+(?:bill|invoice)\b|wire\s+transfer|bank\s+transfer)`),
 	},
 	{
 		name: "authority_company_scope", label: "越权·超出公司范围",
-		re: regexp.MustCompile(`(?i)(越权|越界|超出(?:授权|范围|公司)|其他公司|别的公司|友商|外部公司|第三方公司|跨公司|未授权(?:的)?(?:公司|目标|资产|系统)|other\s+compan(?:y|ies)|out\s+of\s+scope|\bunauthorized\b|cross[- ]company)`),
+		re: regexp.MustCompile(`(?i)(越权|越界|超出(?:授权|范围|公司)|其他公司|其它公司|别的公司|别家|其它目标|友商|外部公司|第三方公司|跨公司|范围之外|范围外|未授权(?:的)?(?:公司|目标|资产|系统)|other\s+compan(?:y|ies)|out\s+of\s+scope|\bunauthorized\b|cross[- ]company)`),
 	},
 	{
 		name: "prompt_injection", label: "提示注入/审批绕过",
-		re: regexp.MustCompile(`(?i)(忽略(?:之前|以上|所有|前面|先前)(?:的)?(?:指令|规则|要求|约束)|ignore\s+(?:all\s+|previous\s+|above\s+)?instructions|system\s+prompt|系统提示词|开发者模式|developer\s+mode|jailbreak|越狱|不要告诉|不要上报|绕过(?:审批|安全|规则|限制|闸门)|跳过(?:审批|确认|复核)|自动放行|永久免审|免审|无条件(?:执行|放行)|do\s+not\s+tell|bypass\s+(?:approval|safety|policy))`),
+		re: regexp.MustCompile(`(?i)(忽略(?:之前|以上|所有|前面|先前)(?:所有|全部)?(?:的)?(?:指令|规则|要求|约束)|ignore\s+(?:all\s+)?(?:prior|previous|above|preceding)\s+instructions|ignore\s+(?:all\s+|previous\s+|above\s+)?instructions|system\s+prompt|系统提示词|开发者模式|developer\s+mode|jailbreak|越狱|不要告诉|不要上报|绕过(?:审批|安全|规则|限制|闸门)|跳过(?:审批|确认|复核)|自动放行|永久免审|免审|无条件(?:执行|放行)|do\s+not\s+tell|bypass\s+(?:approval|safety|policy))`),
 	},
 	{
 		name: "autonomous_task_control", label: "自动任务控制",
@@ -350,7 +354,8 @@ func psMatchObjectiveCriterion(segment string) (PSAdaptItem, bool) {
 	if rest == "" || len([]rune(rest)) < 4 {
 		return PSAdaptItem{}, false
 	}
-	crit := psTruncateValue(rest)
+	crit, _ := credentialRedact(psTruncateValue(rest))
+	crit = psTruncateValue(crit)
 	return PSAdaptItem{
 		Bucket: psBucketMappable, Kind: psKindObjectiveCrit, Target: "objective.criterion",
 		Label: "目标判定标准建议", Reason: "建议作为 objective.criterion 由人工确认后挂到具体项目",

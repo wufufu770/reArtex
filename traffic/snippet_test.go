@@ -41,7 +41,10 @@ func TestBodyMatchSnippetsMarksBodyHits(t *testing.T) {
 		`{"user":"admin","password":"P@ssw0rd"}`, `{"token":"abc123","note":"内网测试账号"}`)
 
 	// 大小写不敏感的 ASCII 子串命中，窗口带 \x01/\x02 标记。
-	snips := tr.BodyMatchSnippets([]string{id}, "ssw0r")
+	snips, err := tr.BodyMatchSnippets([]string{id}, "ssw0r")
+	if err != nil {
+		t.Fatal(err)
+	}
 	snip := snips[id]
 	if !strings.Contains(snip, "\x01ssw0r\x02") {
 		t.Fatalf("请求体命中未标记：%q", snip)
@@ -50,16 +53,19 @@ func TestBodyMatchSnippetsMarksBodyHits(t *testing.T) {
 		t.Fatalf("命中窗口缺少上下文：%q", snip)
 	}
 	// CJK + 响应体命中。
-	snips = tr.BodyMatchSnippets([]string{id}, "内网测试")
+	snips, err = tr.BodyMatchSnippets([]string{id}, "内网测试")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(snips[id], "\x01内网测试\x02") {
 		t.Fatalf("响应体 CJK 命中未标记：%q", snips[id])
 	}
 	// 关键词太短（trigram 下限）→ 空结果，避免伪造片段。
-	if got := tr.BodyMatchSnippets([]string{id}, "ab"); len(got) != 0 {
+	if got, err := tr.BodyMatchSnippets([]string{id}, "ab"); err != nil || len(got) != 0 {
 		t.Fatalf("短关键词应返回空：%v", got)
 	}
 	// 元数据命中但正文无此字面串 → 不返回片段。
-	if got := tr.BodyMatchSnippets([]string{id}, "example"); len(got) != 0 {
+	if got, err := tr.BodyMatchSnippets([]string{id}, "example"); err != nil || len(got) != 0 {
 		t.Fatalf("仅 URL 命中不应产生正文片段：%v", got)
 	}
 }
@@ -71,7 +77,11 @@ func TestBodyMatchSnippetsCapsLength(t *testing.T) {
 	}
 	seedSnippetExchange(t, tr, "snip-long", "big.example.com", "http://big.example.com/", "0", 200, 1000,
 		"", "PREFIX"+strings.Repeat("x", 4000)+"NEEDLE"+strings.Repeat("y", 4000)+"SUFFIX")
-	snip := tr.BodyMatchSnippets([]string{"snip-long"}, "NEEDLE")["snip-long"]
+	snips, err := tr.BodyMatchSnippets([]string{"snip-long"}, "NEEDLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snip := snips["snip-long"]
 	if !strings.Contains(snip, "\x01NEEDLE\x02") {
 		t.Fatalf("长正文未命中：%q", snip)
 	}

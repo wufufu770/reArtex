@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,6 +27,11 @@ import (
 	"github.com/Autumn-27/artex/evidence"
 	"github.com/Autumn-27/artex/report"
 )
+
+// exportZipModified 是导出 ZIP 成员的固定合法 DOS 时间戳（1980-01-01 00:00 UTC）：
+// 与 zip.Writer.Create 默认行为一致且逐字节确定；不可用 time.Time{}（会编码出
+// 非法 DOS 0x0000/0x0000 = 1980-00-00，导致 Python zipfile 解析抛 ValueError）。
+var exportZipModified = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
 
 const evidenceReplayDeclaration = "# 仅授权环境人工重放：本模板由已绑定流量的 request.http 确定性脱敏生成，平台不会自动执行任何请求。\n" +
 	"# 占位符 {{VAR}}：敏感请求头（含认证/Cookie/Token/Key/Secret 类）、敏感查询参数与凭据形状已脱敏；" +
@@ -39,27 +45,43 @@ var evidenceReplayHeaderCanon = map[string]string{
 	"x-csrf-token":  "X-CSRF-Token",
 }
 
+// marker 收敛为敏感词族；key 仅在分隔符后作为尾缀命中（如 Sec-WebSocket-Key），
+// 不再把 Monkey / Key-Id 这类普通含 key 头误判为敏感头。
+var (
+	replaySensitiveHeaderRe     = regexp.MustCompile(`(?i)(?:^|[-_])(?:[a-z0-9]*(?:api[-_]?key|secret|auth|token|cookie|xsrf|session|signature|host)[a-z0-9]*)(?:$|[-_])`)
+	replaySensitiveHeaderKeyEnd = regexp.MustCompile(`(?i)(?:^|[-_])key$`)
+)
+
 // replaySensitiveHeader 以确定性形状判定请求头是否需脱敏，返回占位符规范名。
 func replaySensitiveHeader(name string) (string, bool) {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if canon, ok := evidenceReplayHeaderCanon[lower]; ok {
 		return canon, true
 	}
-	for _, marker := range []string{"cookie", "auth", "token", "secret", "credential", "api-key", "api_key", "xsrf", "session", "signature", "key"} {
-		if strings.Contains(lower, marker) {
-			canonical := strings.TrimSpace(name)
-			if canonical == "" {
-				return "", false
-			}
-			return canonical, true
-		}
+	if !replaySensitiveHeaderRe.MatchString(lower) && !replaySensitiveHeaderKeyEnd.MatchString(lower) {
+		return "", false
 	}
-	return "", false
+	canonical := strings.TrimSpace(name)
+	if canonical == "" {
+		return "", false
+	}
+	return canonical, true
 }
 
 var evidenceReplayQueryParams = []string{
-	"token", "access_token", "refresh_token", "api_key", "apikey", "key",
-	"sig", "signature", "session", "sessionid", "password", "passwd", "secret", "auth",
+	"access_token", "refresh_token", "api_key", "apikey", "sessionid", "session_id",
+	"token", "key", "sig", "signature", "session", "password", "passwd", "secret", "auth",
+}
+
+// 解析失败兜底：不 fail-open 返回原 target，改按确定性字面正则替换敏感参数值。
+var replayQuerySecretParamRe = regexp.MustCompile(`(?i)(^|&)(access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|session[_-]?id|token|key|sig|signature|session|password|passwd|secret|auth)=[^&#]*`)
+
+func redactReplayQueryLiteral(rawQuery string) string {
+	return replayQuerySecretParamRe.ReplaceAllStringFunc(rawQuery, func(m string) string {
+		eq := strings.IndexByte(m, '=')
+		sep, name := m[:1], strings.TrimLeft(m[:eq], "&")
+		return sep + name + "={{" + name + "}}"
+	})
 }
 
 // redactReplayQuery 对请求行查询串中的敏感参数值做确定性占位。
@@ -71,7 +93,7 @@ func redactReplayQuery(target string) string {
 	base, rawQuery := target[:idx], target[idx+1:]
 	q, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		return target
+		return base + "?" + redactReplayQueryLiteral(rawQuery)
 	}
 	changed := false
 	for k, vals := range q {
@@ -122,7 +144,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
 	// 所有 ZIP 成员修改时间置零，保证同批 findings 两次打包字节一致。
 	createEntry := func(name string) (io.Writer, error) {
-		return zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Time{}})
+		return zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: exportZipModified})
 	}
 	used := map[string]int{}
 	for _, f := range findings {
@@ -213,7 +235,10 @@ func buildEvidenceReplayTemplate(raw []byte) []byte {
 	prevSensitive := false
 	for i := 1; i < len(lines); i++ {
 		if !inHead {
-			break
+			// 空行之后到末尾逐行脱敏：多行 JSON/form/multipart/XML 请求体
+			// 非末行凭据同样不得明文外泄。
+			lines[i] = redactReplayBodyCredential(lines[i])
+			continue
 		}
 		if strings.TrimSpace(lines[i]) == "" {
 			inHead = false
@@ -221,15 +246,18 @@ func buildEvidenceReplayTemplate(raw []byte) []byte {
 			continue
 		}
 		if lines[i][0] == ' ' || lines[i][0] == '\t' {
-			// obs-fold 续行继承上一头的敏感判定，避免凭据续行残留。
+			// obs-fold 续行继承上一头的敏感判定；非敏感头续行仍过凭据形状脱敏。
 			if prevSensitive {
 				lines[i] = "\t[已脱敏凭据]"
+			} else {
+				lines[i] = redactReplayBodyCredential(lines[i])
 			}
 			continue
 		}
 		name, _, ok := strings.Cut(lines[i], ":")
 		if !ok {
 			prevSensitive = false
+			lines[i] = redactReplayBodyCredential(lines[i])
 			continue
 		}
 		if canon, sensitive := replaySensitiveHeader(name); sensitive {
@@ -237,10 +265,8 @@ func buildEvidenceReplayTemplate(raw []byte) []byte {
 			prevSensitive = true
 		} else {
 			prevSensitive = false
+			lines[i] = redactReplayBodyCredential(lines[i])
 		}
-	}
-	if len(lines) > 1 {
-		lines[len(lines)-1] = redactReplayBodyCredential(lines[len(lines)-1])
 	}
 	return []byte(evidenceReplayDeclaration + strings.Join(lines, "\n") + "\n")
 }

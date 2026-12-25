@@ -153,14 +153,15 @@ func TestEvidenceReplayTemplateRedaction(t *testing.T) {
 		"Authorization: Bearer SECRET-B\r\n" +
 		"X-CSRF-Token: SECRET-D\r\n" +
 		"Content-Type: application/json\r\n\r\n" +
-		`{"note":"Cookie: session=SECRET-A"}`
+		"{\"note\":\"plain body line\",\"password\":\"SecretLineOne\"}\n" +
+		`{"owner":"B","csrf":"SecretLineTwo"}`
 	replay := string(buildEvidenceReplayTemplate([]byte(raw)))
 	for _, want := range []string{
 		"仅授权环境人工重放", "{{VAR}}",
 		"{{Host}}", "{{Cookie}}", "{{Authorization}}", "{{X-CSRF-Token}}",
 		"POST http://{{Host}}/api/order/42?a=1 HTTP/1.1",
 		"Host: {{Host}}", "Cookie: {{Cookie}}", "Authorization: {{Authorization}}", "X-CSRF-Token: {{X-CSRF-Token}}",
-		"Content-Type: application/json", `{"note":"Cookie: session=SECRET-A"}`,
+		"Content-Type: application/json", `{"note":"plain body line"`, `{"owner":"B"`,
 	} {
 		if !strings.Contains(replay, want) {
 			t.Fatalf("replay.http 模板缺少 %q:\n%s", want, replay)
@@ -175,8 +176,17 @@ func TestEvidenceReplayTemplateRedaction(t *testing.T) {
 			t.Fatalf("replay.http 请求头泄露 %q:\n%s", secret, headSection)
 		}
 	}
-	if !strings.Contains(bodySection, `{"note":"Cookie: session=SECRET-A"}`) {
-		t.Fatalf("请求体应逐字保留:\n%s", bodySection)
+	if !strings.Contains(bodySection, `{"note":"plain body line"`) {
+		t.Fatalf("非凭据请求体应逐字保留:\n%s", bodySection)
+	}
+	// P0：多行请求体非末行凭据同样脱敏，末行凭据也不外泄。
+	for _, secret := range []string{"SecretLineOne", "SecretLineTwo", "SECRET-A"} {
+		if strings.Contains(bodySection, secret) {
+			t.Fatalf("多行请求体泄露 %q:\n%s", secret, bodySection)
+		}
+	}
+	if strings.Count(bodySection, credentialRedactionPlaceholder) < 2 {
+		t.Fatalf("多行凭据应逐行占位脱敏:\n%s", bodySection)
 	}
 	// 相对形态请求行与无敏感头时原样保留（仅附声明与规范化尾换行）。
 	plain := "GET /health HTTP/1.1\nHost: {{Host}}\n\n"
@@ -304,6 +314,68 @@ func TestFindingTrafficExportNoExecNoHTTPClient(t *testing.T) {
 	}
 	if !strings.Contains(src, "仅授权环境人工重放") || !strings.Contains(src, "buildEvidenceReplayTemplate") {
 		t.Fatal("缺少重放模板声明/生成入口")
+	}
+}
+
+// P0：非敏感头值、非敏感头 obs-fold 续行与敏感头续行均脱敏；
+// P1：key 尾缀收敛（Sec-WebSocket-Key 脱敏，Monkey / Key-Id 不误伤）。
+func TestEvidenceReplayHeaderRedactionAndMarkerConvergence(t *testing.T) {
+	raw := "GET /api/x HTTP/1.1\r\n" +
+		"Host: target.local\r\n" +
+		"Monkey: value\r\n" +
+		"Key-Id: 12345\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"X-Trace: token=PlainHeaderSecret99\r\n" +
+		"Content-Type: text/plain\r\n" +
+		"\tpassword=ContinuationSecret\r\n" +
+		"X-CSRF-Token: SECRET-D\r\n" +
+		"\tSECRET-CONT\r\n\r\n"
+	out := string(buildEvidenceReplayTemplate([]byte(raw)))
+	for _, want := range []string{
+		"Monkey: value", "Key-Id: 12345", "Sec-WebSocket-Key: {{Sec-WebSocket-Key}}",
+		"X-Trace: [已脱敏凭据]", "\t[已脱敏凭据]", "X-CSRF-Token: {{X-CSRF-Token}}",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("replay.http 头块缺少 %q:\n%s", want, out)
+		}
+	}
+	for _, secret := range []string{"PlainHeaderSecret99", "ContinuationSecret", "SECRET-CONT", "dGhlIHNhbXBsZSBub25jZQ=="} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("replay.http 头块泄露 %q:\n%s", secret, out)
+		}
+	}
+	if _, ok := replaySensitiveHeader("Monkey"); ok {
+		t.Fatal("Monkey 不是敏感头")
+	}
+	if _, ok := replaySensitiveHeader("Key-Id"); ok {
+		t.Fatal("Key-Id 不是敏感头")
+	}
+	if _, ok := replaySensitiveHeader("Sec-WebSocket-Key"); !ok {
+		t.Fatal("Sec-WebSocket-Key 应脱敏")
+	}
+}
+
+// P1：url.ParseQuery 失败不得 fail-open 残留 token=SECRET。
+func TestRedactReplayQueryParseFailureNotFailOpen(t *testing.T) {
+	cases := []struct {
+		target string
+		secret string
+	}{
+		{"GET /api?token=SECRET%ZZ&page=1 HTTP/1.1", "SECRET"},
+		{"GET /api?a=1&access_token=RAWSECRET%GG&b=2 HTTP/1.1", "RAWSECRET"},
+		{"GET /api?api_key=KEYSECRET;bad HTTP/1.1", "KEYSECRET"},
+	}
+	for _, tc := range cases {
+		got := redactReplayQuery(tc.target)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("解析失败 fail-open 泄露 %q: %s", tc.secret, got)
+		}
+		if !strings.Contains(got, "{{") {
+			t.Fatalf("解析失败未生成占位符: %s", got)
+		}
+	}
+	if got := redactReplayQuery("GET /api?a=1&page=2 HTTP/1.1"); got != "GET /api?a=1&page=2 HTTP/1.1" {
+		t.Fatalf("无敏感参数的查询串应原样保留: %s", got)
 	}
 }
 

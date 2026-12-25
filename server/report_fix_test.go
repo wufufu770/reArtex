@@ -6,19 +6,30 @@ package server
 // 模板渲染单次扫描。
 
 import (
+	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/testdb"
+	"github.com/Autumn-27/artex/report"
 )
 
 func fixDo(t *testing.T, h http.HandlerFunc, method, path, body string, pathID string) *httptest.ResponseRecorder {
@@ -421,5 +432,351 @@ func TestRenderReportTemplateSinglePass(t *testing.T) {
 	}
 	if want != "{{b}} X {{a}}" {
 		t.Fatalf("替换值被二次替换: %q", want)
+	}
+}
+
+// 独立派生库 artex_test_fix_p0a：只给本文件的 P0 导入/导出用例使用，
+// 不污染 server 包共享派生库 artex_test_server，也不与并行 agent 冲突。
+// db.DSN() 每进程缓存首个连接串，故全进程只初始化一次Manager，每个用例
+// 再各自装配独立工作目录的 Server（测试结束只取消自己的 ctx）。
+var (
+	fixP0DBOnce sync.Once
+	fixP0Mgr    *Manager
+	fixP0DB     *db.DB
+	fixP0DBErr  error
+)
+
+func fixP0IsolatedServer(t *testing.T) (*Server, *db.DB) {
+	t.Helper()
+	fixP0DBOnce.Do(func() {
+		dsn, _, err := testdb.Setup("fix_p0a")
+		if err != nil {
+			fixP0DBErr = err
+			return
+		}
+		if err := os.Setenv("ARTEX_PG_DSN", dsn); err != nil {
+			fixP0DBErr = err
+			return
+		}
+		m, err := NewManager(t.TempDir(), "")
+		if err != nil {
+			fixP0DBErr = err
+			return
+		}
+		fixP0Mgr, fixP0DB = m, m.pg
+	})
+	if fixP0DBErr != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", fixP0DBErr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return New(ctx, fixP0Mgr, t.TempDir(), t.TempDir(), t.TempDir()), fixP0DB
+}
+
+// P0 #3：reportsImport fd 级 O_NOFOLLOW + 有界读 + fd 控制面复验。
+func TestReportsImportTOCTOUAndBoundedRead(t *testing.T) {
+	s, pg := fixP0IsolatedServer(t)
+	ws := s.m.dir
+	if err := os.MkdirAll(filepath.Join(ws, "notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "secrets"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// 控制面秘密文件（真实存在但与合法报告同在工作区内）。
+	secretFile := filepath.Join(ws, "secrets", "jwt.key")
+	if err := os.WriteFile(secretFile, []byte("TOP-SECRET-KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	normal := filepath.Join(ws, "notes", "ok.md")
+	if err := os.WriteFile(normal, []byte("# 导入正文"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(ws, "swap.md")
+	if err := os.Symlink("notes/ok.md", link); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) 普通符号链接（指向工作区内合法报告）仍可导入。
+	rec := fixDo(t, s.reportsImport, http.MethodPost, "/api/reports/import", `{"path":"swap.md"}`, "")
+	if rec.Code != 200 {
+		t.Fatalf("合法导入应 200: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.ID <= 0 {
+		t.Fatalf("导入响应异常: %s %v", rec.Body.String(), err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, created.ID) })
+
+	// 2) EvalSymlinks 后换成指向控制面秘密的符号链接：fd 级 O_NOFOLLOW/实路径复验必须拒绝。
+	realAbs, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("secrets/jwt.key", link); err != nil {
+		t.Fatal(err)
+	}
+	rec = fixDo(t, s.reportsImport, http.MethodPost, "/api/reports/import", `{"path":"swap.md"}`, "")
+	if rec.Code != 403 && rec.Code != 400 {
+		t.Fatalf("换链后不得读取秘密内容: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "TOP-SECRET-KEY") {
+		t.Fatal("响应泄露秘密内容")
+	}
+	// 直接指向秘密链接的导入明确 403。
+	rec = fixDo(t, s.reportsImport, http.MethodPost, "/api/reports/import", `{"path":"swap.md"}`, "")
+	if rec.Code != 403 {
+		t.Fatalf("控制面秘密应 403: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3) 超过 20MB 的报告在打开 fd 时即拒（有界读，不整文件读入内存）。
+	big := filepath.Join(ws, "notes", "big.md")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(20<<20 + 1); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	rec = fixDo(t, s.reportsImport, http.MethodPost, "/api/reports/import", `{"path":"notes/big.md"}`, "")
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "20MB") {
+		t.Fatalf("超 20MB 应 400: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4) openReportControlledFile 对符号链接直接失败（O_NOFOLLOW）。
+	if _, err := openReportControlledFile(link, 1<<20); err == nil {
+		t.Fatal("O_NOFOLLOW 应拒绝符号链接")
+	}
+	fd, err := openReportControlledFile(realAbs, 1<<20)
+	if err != nil {
+		t.Fatalf("常规文件应成功打开: %v", err)
+	}
+	defer fd.Close()
+	data, err := io.ReadAll(io.LimitReader(fd, 1<<20+1))
+	if err != nil || string(data) != "# 导入正文" {
+		t.Fatalf("fd 读内容异常: %q %v", data, err)
+	}
+}
+
+// P0 #4：导出墙钟 / 随机 map 序消除后，同批输入两次导出逐字节一致。
+func TestDeterministicExportsNoWallClock(t *testing.T) {
+	at := time.Date(2026, 12, 24, 8, 30, 0, 0, time.UTC)
+	rps := []*db.Report{
+		{ID: 3, Title: "甲报告", Content: "# 甲\n\n内容甲", CreatedAt: at, UpdatedAt: at},
+		{ID: 7, Title: "乙报告", Content: "# 乙\n\n内容乙", CreatedAt: at.Add(-time.Hour), UpdatedAt: at},
+	}
+	got := reportsCombineDerivedTime(rps)
+	if !got.Equal(at) {
+		t.Fatalf("合并时间应由输入报告派生: %v vs %v", got, at)
+	}
+	if !reportsCombineDerivedTime(nil).IsZero() || reportsCombineStamp(time.Time{}) != "00010101-000000" {
+		t.Fatal("空事实应返回固定零值")
+	}
+	if a, b := mergeReportsMarkdown(rps, got), mergeReportsMarkdown(rps, got); a != b {
+		t.Fatal("Markdown 合并逐字节不确定")
+	}
+	docx1, err := mergeReportsDocx(rps, got)
+	if err != nil || len(docx1) == 0 {
+		t.Fatalf("Docx 合并失败: %v", err)
+	}
+	docx2, err := mergeReportsDocx(rps, got)
+	if err != nil || !bytes.Equal(docx1, docx2) {
+		t.Fatalf("Docx 合并逐字节不确定: %v", err)
+	}
+	// ZIP 成员 Modified 置零、两次导出逐字节一致。
+	zipOnce := func() []byte {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/reports/combine", nil)
+		(&Server{}).reportsCombineZip(rec, req, rps, reportsCombineReq{}, got)
+		return rec.Body.Bytes()
+	}
+	b1, b2 := zipOnce(), zipOnce()
+	if !bytes.Equal(b1, b2) {
+		t.Fatal("合并 ZIP 两次导出字节不等")
+	}
+	assertZipLegalModified(t, b1)
+	zr, err := zip.NewReader(bytes.NewReader(b1), int64(len(b1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range zr.File {
+		if !entry.Modified.UTC().Equal(exportZipModified) {
+			t.Fatalf("ZIP 成员 %s Modified 非固定合法值: %v", entry.Name, entry.Modified)
+		}
+	}
+	// report.Markdown 无墙钟：由事实节点派生时间，两次渲染字节一致。
+	nodes := []*db.Node{{ID: 1, CreatedAt: at}, nil, {ID: 2, CreatedAt: at.Add(2 * time.Hour)}}
+	if gotNode := report.GeneratedAtForNodes(nodes); !gotNode.Equal(at.Add(2 * time.Hour)) {
+		t.Fatalf("节点派生时间错误: %v", gotNode)
+	}
+	in := report.Input{Title: "T", Findings: nodes}
+	if a, b := report.Markdown(in), report.Markdown(in); a != b || !strings.Contains(a, at.Add(2*time.Hour).Format("2006-01-02 15:04:05")) {
+		t.Fatalf("report.Markdown 未由事实派生确定性时间: %q", a)
+	}
+	// biz_openapi info.version / 文件名日期由输入事实派生。
+	g := &db.BizGraphData{Nodes: []*db.BizNode{{ID: 1, UpdatedAt: at}}}
+	if v1, v2 := bizOpenAPIVersion(g), bizOpenAPIVersion(g); v1 != v2 || v1 == "" {
+		t.Fatalf("bizOpenAPIVersion 不确定: %q vs %q", v1, v2)
+	}
+	if d := bizOpenAPIDateStamp(g); d != "2026-12-24" {
+		t.Fatalf("bizOpenAPIDateStamp 应派生自节点事实: %q", d)
+	}
+	if d := bizOpenAPIDateStamp(&db.BizGraphData{}); d != "0001-01-01" {
+		t.Fatalf("空图日期应为固定零值: %q", d)
+	}
+}
+
+// P0 #4：诊断包与 veto 导出的内容时间由事实派生、两次一致。
+func TestDiagnosticsAndVetoExportDeterministic(t *testing.T) {
+	s, _ := fixP0IsolatedServer(t)
+	b1, err := s.buildDiagnosticsBundle()
+	if err != nil {
+		t.Fatalf("诊断包生成失败: %v", err)
+	}
+	b2, err := s.buildDiagnosticsBundle()
+	if err != nil || !bytes.Equal(b1, b2) {
+		t.Fatalf("诊断包两次生成字节不等: %v", err)
+	}
+	assertZipLegalModified(t, b1)
+	zr, err := zip.NewReader(bytes.NewReader(b1), int64(len(b1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range zr.File {
+		if !entry.Modified.UTC().Equal(exportZipModified) {
+			t.Fatalf("诊断包成员 %s Modified 非固定合法值: %v", entry.Name, entry.Modified)
+		}
+		if entry.Name == "manifest.json" {
+			r, err := entry.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := io.ReadAll(r)
+			_ = r.Close()
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m["generated_at"] != "0001-01-01T00:00:00Z" {
+				t.Fatalf("无任务事实时 generated_at 应为固定零值: %v", m["generated_at"])
+			}
+		}
+	}
+	// veto identity.json 无墙钟且不硬编码模型名。
+	task := &Task{ID: "1", CreatedAt: 1700000000, CompletedAt: 1700000100}
+	s.ExportVetoResponses(task)
+	ident, err := os.ReadFile(filepath.Join(s.dataDir, "veto", "1", "identity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idMap map[string]any
+	if err := json.Unmarshal(ident, &idMap); err != nil {
+		t.Fatal(err)
+	}
+	if idMap["exported_at"] != time.Unix(1700000100, 0).UTC().Format(time.RFC3339) {
+		t.Fatalf("exported_at 应由终态事实派生: %v", idMap["exported_at"])
+	}
+	if idMap["model"] != "" || idMap["model_source"] != "caller_optional" {
+		t.Fatalf("identity.json 不应硬编码模型名: %v", idMap)
+	}
+	s.ExportVetoResponsesWithModel(task, "custom-model")
+	ident2, err := os.ReadFile(filepath.Join(s.dataDir, "veto", "1", "identity.json"))
+	if err != nil || !strings.Contains(string(ident2), `"model": "custom-model"`) {
+		t.Fatalf("调用方模型标识未生效: %s %v", ident2, err)
+	}
+}
+
+// P1-5：编辑已生成报告正文后，旧产物必须失效，下载回落到新 rp.Content。
+func TestReportsUpdateInvalidatesArtifact(t *testing.T) {
+	s, pg := fixP0IsolatedServer(t)
+	oldBody := []byte("OLD-ARTIFACT-CONTENT")
+	sum := sha256.Sum256(oldBody)
+	oldSHA := hex.EncodeToString(sum[:])
+	var id int64
+	if err := pg.QueryRow(`INSERT INTO reports (title, content, created_by, format, locale, artifact_path, artifact_size, artifact_sha256)
+		VALUES ('产物失效夹具', $1, 'test', 'docx', 'en-US', $2, $3, $4) RETURNING id`,
+		"旧正文", "reports/artifacts/placeholder.docx", int64(len(oldBody)), oldSHA).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id) })
+	wantName, ok := reportSafeFilename(id, "docx", "en-US")
+	if !ok {
+		t.Fatal("产物文件名不合规")
+	}
+	rel := reportArtifactDirRel + "/" + wantName
+	if _, err := pg.Exec(`UPDATE reports SET artifact_path=$2 WHERE id=$1`, id, rel); err != nil {
+		t.Fatal(err)
+	}
+	abs := filepath.Join(s.m.dir, rel)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, oldBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(abs) })
+
+	idStr := strconv.FormatInt(id, 10)
+	// 改标题不动正文：产物应仍有效。
+	if rec := fixDo(t, s.reportsUpdate, http.MethodPut, "/api/reports/"+idStr, `{"title":"产物失效夹具-改名"}`, idStr); rec.Code != 200 {
+		t.Fatalf("仅改标题应 200: %d %s", rec.Code, rec.Body.String())
+	}
+	var keptRel string
+	if err := pg.QueryRow(`SELECT artifact_path FROM reports WHERE id=$1`, id).Scan(&keptRel); err != nil || keptRel != rel {
+		t.Fatalf("仅改标题不应失效产物: %q %v", keptRel, err)
+	}
+
+	// 编辑正文：旧产物失效并清理，下载回落到新正文。
+	const newContent = "编辑后的新正文-NEW-CONTENT"
+	if rec := fixDo(t, s.reportsUpdate, http.MethodPut, "/api/reports/"+idStr, `{"content":"`+newContent+`"}`, idStr); rec.Code != 200 {
+		t.Fatalf("编辑正文应 200: %d %s", rec.Code, rec.Body.String())
+	}
+	var gotPath, gotFormat, gotLocale, gotSHA string
+	var gotSize int64
+	if err := pg.QueryRow(`SELECT artifact_path, format, locale, artifact_size, artifact_sha256 FROM reports WHERE id=$1`, id).
+		Scan(&gotPath, &gotFormat, &gotLocale, &gotSize, &gotSHA); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "" || gotSize != 0 || gotSHA != "" || gotFormat != "md" || gotLocale != "zh-CN" {
+		t.Fatalf("旧产物未失效: path=%q format=%q locale=%q size=%d sha=%q", gotPath, gotFormat, gotLocale, gotSize, gotSHA)
+	}
+	if _, err := os.Stat(abs); !os.IsNotExist(err) {
+		t.Fatalf("旧产物文件未清理: %v", err)
+	}
+	rec := fixDo(t, s.reportsDownload, http.MethodGet, "/api/reports/"+idStr+"/download", "", idStr)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), newContent) || strings.Contains(rec.Body.String(), "OLD-ARTIFACT-CONTENT") {
+		t.Fatalf("编辑后下载仍为旧产物: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// assertZipLegalModified 钉 ZIP DOS 时间戳合法（非 0x0000/0x0000 = 1980-00-00），
+// 并用 Python zipfile datetime(*info.date_time) 验证外部工具可解析。
+func assertZipLegalModified(t *testing.T, data []byte) {
+	t.Helper()
+	for i := 0; i+46 <= len(data); i++ {
+		if string(data[i:i+4]) == "PK\x01\x02" {
+			modTime := binary.LittleEndian.Uint16(data[i+12 : i+14])
+			modDate := binary.LittleEndian.Uint16(data[i+14 : i+16])
+			// 合法固定 DOS 日期 1980-01-01 = (1<<9)|(1<<5)|1 = 0x0021；
+			// date=0x0000（1980-00-00）会让 Python datetime(*date_time) 抛 ValueError。
+			// 时间 00:00:00 = 0x0000 合法，不做非零要求。
+			if modDate != 0x0021 {
+				t.Fatalf("ZIP 中央目录含非法 DOS 日期 date=%#x time=%#x", modDate, modTime)
+			}
+		}
+	}
+	if _, err := exec.LookPath("python3"); err == nil {
+		cmd := exec.Command("python3", "-c",
+			`import datetime, io, sys, zipfile; z=zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())); [datetime.datetime(*i.date_time) for i in z.infolist()]`)
+		cmd.Stdin = bytes.NewReader(data)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("Python zipfile 解析失败: %v %s", err, out)
+		}
 	}
 }

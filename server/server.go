@@ -4252,7 +4252,10 @@ type trafficListDTO struct {
 	MatchSnippet string `json:"match_snippet"`
 }
 
-var errInvalidTrafficTask = errors.New("非法 task 参数")
+var (
+	errInvalidTrafficTask  = errors.New("非法 task 参数")
+	errTrafficTaskNotFound = errors.New("任务不存在")
+)
 
 // trafficTaskScope resolves the operator page's optional `task` filter: exact
 // egress_task_id attribution first, falling back to the task's asset hosts plus
@@ -4276,6 +4279,9 @@ func (s *Server) trafficTaskScope(tr *traffic.Traffic, raw string) (traffic.Task
 	if err := s.m.pg.QueryRow(`SELECT COALESCE(EXTRACT(EPOCH FROM first_run_at)::bigint,0),
 COALESCE(EXTRACT(EPOCH FROM completed_at)::bigint,0)
 FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&firstRun, &completed); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return traffic.TaskScope{}, 0, errTrafficTaskNotFound
+		}
 		return traffic.TaskScope{}, 0, fmt.Errorf("读取任务时间窗: %w", err)
 	}
 	tsMin, tsMax := firstRun.Int64, completed.Int64
@@ -4290,18 +4296,27 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&firstRun, &complet
 }
 
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	// 即使流量录制未启用，非法 task 参数也必须 400（不 fail-open）。
+	if rawTask := q.Get("task"); rawTask != "" {
+		if tid, err := strconv.ParseInt(rawTask, 10, 64); err != nil || tid <= 0 {
+			writeErr(w, 400, "invalid task")
+			return
+		}
+	}
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
 		return
 	}
-	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
 	taskScope, taskID, err := s.trafficTaskScope(tr, q.Get("task"))
 	if err != nil {
 		if errors.Is(err, errInvalidTrafficTask) {
 			writeErr(w, 400, "invalid task")
+		} else if errors.Is(err, errTrafficTaskNotFound) {
+			writeErr(w, 404, "task not found")
 		} else {
 			log.Printf("[traffic] 任务范围解析失败：%v", err)
 			writeErr(w, 500, "读取流量任务范围失败")
@@ -4354,7 +4369,12 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	if keyword == "" {
 		keyword = strings.TrimSpace(q.Get("q"))
 	}
-	snips := tr.BodyMatchSnippets(ids, keyword)
+	snips, err := tr.BodyMatchSnippets(ids, keyword)
+	if err != nil {
+		log.Printf("[traffic] 正文命中片段失败：%v", err)
+		writeErr(w, 500, "读取流量正文命中片段失败")
+		return
+	}
 	for i := range dtos {
 		dtos[i].MatchSnippet = snips[dtos[i].ID]
 	}
@@ -5203,7 +5223,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	md := report.Markdown(report.Input{
-		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
+		Title: t.Description, Goal: t.Goal, GeneratedAt: report.GeneratedAtForNodes(findings),
 		AssetCounts: counts, Findings: findings,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
@@ -5220,7 +5240,7 @@ func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"entries": t.Guard.Audit(), "attributions": t.Guard.Attributions()})
 }
 
-// gc is a no-op stub (GC not yet implemented in the new asset store).
+// gc 诚实返回 501：通用 GC 尚未实现，证据回收走 evidence GC/致密化入口。
 // /api/gc 历史上是返回 {"removed":0} 的空桩；未实现真实 GC 前诚实返回 501，
 // 不再伪报清理成功（真实证据回收走 evidence.Store.Collect / RunGC）。
 func (s *Server) gc(w http.ResponseWriter, r *http.Request) {

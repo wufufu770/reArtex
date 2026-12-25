@@ -296,8 +296,9 @@ Agent 管理、LLM 配置、拦截审批、后端日志。
 Tier-0 清单（`scripts/rsi_guard.py` 的 `TIER_0_PREFIXES` / `TIER_0_EXACT`：guard/、netguard/、
 pathguard/、internal/actionpolicy/、internal/evolution/、internal/evolutionguard/、
 internal/scopepolicy/、internal/shellcmd/、internal/sod/、internal/sodpolicy/、
-third_party/norma/、patches/、selfupdate/、intercept/（唯 prompt.go 例外）及
-agent/server/db/config 下的 SoD/治理/审计/密钥单文件，以 `rsi_guard.py` 实时代码为准）
+third_party/norma/、patches/、selfupdate/、intercept/（唯 prompt.go 例外）、
+agent/server/db/config 下的 SoD/治理/审计/密钥单文件，以及两份自保护单文件
+`docs/RSI修改标准.md`、`scripts/rsi_guard.py`（以 `rsi_guard.py` 实时代码为准）
 是**不可变安全边界**：`rsi-guard` CI job 在每次提交上强制校验，触碰即失败——人工提交也不例外。
 这是刻意的：「谁来改」在文件系统层面无法区分（同 UID 共享文件系统），唯一可区分的是
 **改动是否留痕、是否经过显式的人类裁决**。
@@ -439,3 +440,4 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-25 | 0.18.217（本地提交未推送） | third_party/norma/llm/provider.go（StreamEvent.ToolSlot）、llm/openai.go、llm/openai_responses.go、llm/accumulate.go、llm/retry.go（nil HTTPClient 兜底）、harness/query.go（多槽并行工具装配）及配套新测试，及本登记行 | TOOL-SLOT-1：并行 tool_calls 按稳定槽键分流交错 argument delta，修错参/空 {} 派发；兜底旧无槽键流行为不变——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：仅新增事件字段与多路装配，顺序流与无槽键适配器逐字走旧路径；doStream 仅补 nil HTTPClient 默认客户端；不改任何 SoD/出网/审批判定；回滚 = 单提交 revert |
 | 2026-12-25 | 0.18.242（本地提交未推送） | scripts/rsi_guard.py（TIER_0_PREFIXES 增 internal/shellcmd/），docs/SECURITY-HARDENING.md、docs/RSI修改标准.md、docs/安全不变量清单.md（同步 13 前缀/29 单文件口径），及本登记行 | TIER0-SHELLCMD-1：internal/shellcmd 被 6 个 Tier-0 判定面直接依赖，纳入硬锁消除无 A-16 放宽只读/删除闸的缺口，并同步三份文档口径——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：只收紧路径分类（新增 1 个 Tier-0 目录前缀），不改任何 SoD/ActionGate/egressGate/pathguard 判定逻辑，不新增放行面；回滚 = 单提交 revert |
 | 2026-12-25 | 0.18.243（本地提交未推送） | internal/evolution/apiroutes.go、internal/evolution/apiroutes_test.go（删除 9 条零注册零引用的 /api/evolution/* 孤儿路由合同与同义反复自检，保留特权矩阵与 PromoteGate），及本登记行 | AUDIT-DEAD-ROUTES-1：删除 internal/evolution 9 条零注册零引用的孤儿路由合同与同义反复自检，保留特权矩阵与 PromoteGate 不变，仅删死代码——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：仅删从未在 HTTP mux 注册、前端 0 引用的常量表与对应自检断言，不改任何 SoD/ActionGate/egressGate/pathguard 判定或 phase4 晋升矩阵；回滚 = 单提交 revert |
+| 2026-12-25 | 0.18.244（本地提交未推送） | scripts/rsi_guard.py（parse_name_status + strictest_tier，Tier-0 硬锁覆盖 D/R/C 与 -z 非 ASCII 路径），scripts/rsi_guard_bypass_test.py（新增 8 条绕过单测），docs/安全不变量清单.md、docs/RSI修改标准.md、docs/SECURITY-HARDENING.md（同步 13 前缀/29 单文件/自保护单文件口径），及本登记行 | P0-5 rsi_guard 删除与重命名绕过修复：Tier-0 硬锁覆盖 D/R/C 与 -z 路径（A-16 Tier-0 例外）——此串原样出现在该提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 用户 2026-12-23 全量授权；影响面：只收紧 diff 路径分类（拦 Tier-0 删除/重命名绕过）并同步文档口径，不改任何 SoD/ActionGate/egressGate/pathguard 判定逻辑、不放宽任何放行面；回滚 = 单提交 revert |

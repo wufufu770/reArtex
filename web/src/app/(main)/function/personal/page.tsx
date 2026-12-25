@@ -359,8 +359,19 @@ export default function PersonalAgentPage() {
   const [brief, setBrief] = React.useState<DailyBrief | null>(null);
   const [briefError, setBriefError] = React.useState("");
 
+  // 加载序号 / 卸载守卫 / 在途锁：并发刷新与重试不得让旧响应覆盖最新结果。
+  const loadSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+  const loadInFlightRef = React.useRef(false);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   // 每个端点独立捕获，互不拖累；读失败只置对应错误位并清空该位数据。
-  const loadOrphanViews = React.useCallback(async () => {
+  const loadOrphanViews = React.useCallback(async (seq: number) => {
     const [sumRes, remRes, tokSumRes, tokDailyRes, tokBudgetRes, briefRes] = await Promise.allSettled([
       http<{ summaries: unknown[] }>("/personal/summaries"),
       http<{ reminders: unknown[] }>("/personal/reminders"),
@@ -369,6 +380,7 @@ export default function PersonalAgentPage() {
       http<{ budgets: unknown[] }>("/personal/token/budget"),
       http<{ brief: unknown }>("/personal/brief"),
     ]);
+    if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
     if (sumRes.status === "fulfilled") {
       setSummaries(sumRes.value.summaries.map(normalizeTaskSummary).filter((s): s is TaskSummaryRow => s !== null));
@@ -432,6 +444,9 @@ export default function PersonalAgentPage() {
   }, []);
 
   const load = React.useCallback(async () => {
+    if (loadInFlightRef.current) return;
+    loadInFlightRef.current = true;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError("");
     setStatsError("");
@@ -442,8 +457,9 @@ export default function PersonalAgentPage() {
       const [projRes, statsResult] = await Promise.allSettled([
         http<{ projects: unknown[] }>("/personal/projects"),
         http<Partial<FindingStats>>("/exploration/findings/stats"),
-        loadOrphanViews(),
+        loadOrphanViews(seq),
       ]);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       if (projRes.status === "fulfilled") {
         setProjects(projRes.value.projects.map(normalizeProject).filter((p): p is PersonalProjectRow => p !== null));
       } else {
@@ -458,7 +474,8 @@ export default function PersonalAgentPage() {
         setPendingFindings(null);
       }
     } finally {
-      setLoading(false);
+      loadInFlightRef.current = false;
+      if (mountedRef.current && seq === loadSeqRef.current) setLoading(false);
     }
   }, [loadOrphanViews]);
 
@@ -477,15 +494,23 @@ export default function PersonalAgentPage() {
   const [remindersError, setRemindersError] = React.useState("");
   const [ackingIds, setAckingIds] = React.useState<Record<number, boolean>>({});
   const ackingRef = React.useRef<Record<number, boolean>>({});
+  const remindersSeqRef = React.useRef(0);
+  const remindersInFlightRef = React.useRef(false);
 
   const loadReminders = React.useCallback(async () => {
+    if (remindersInFlightRef.current) return;
+    remindersInFlightRef.current = true;
+    const seq = ++remindersSeqRef.current;
     try {
       const r = await http<{ events: unknown[] }>("/personal/events?unhandled=1");
+      if (!mountedRef.current || seq !== remindersSeqRef.current) return;
       setReminders(r.events.map(normalizeReminder).filter((x): x is ReminderItem => x !== null));
       setRemindersError("");
     } catch (e) {
       // 提醒摘要读失败不打断今日视图主面，但必须明确报「读取失败」，不得伪装成空列表。
-      setRemindersError(errText(e));
+      if (mountedRef.current && seq === remindersSeqRef.current) setRemindersError(errText(e));
+    } finally {
+      remindersInFlightRef.current = false;
     }
   }, []);
 
@@ -513,6 +538,10 @@ export default function PersonalAgentPage() {
     }
   };
 
+  let briefBadge = "加载中…";
+  if (briefError) briefBadge = "读取失败";
+  else if (brief) briefBadge = `策略 ${brief.policy}`;
+
   return (
     <div className="p-4 md:p-6">
       <div className="mb-4">
@@ -536,7 +565,7 @@ export default function PersonalAgentPage() {
         <Card className="border-destructive/40">
           <CardContent className="flex flex-col items-center gap-3 py-12 text-center">
             <div className="text-destructive text-sm">{error}</div>
-            <Button size="sm" variant="outline" onClick={() => void load()}>
+            <Button size="sm" variant="outline" disabled={loading} onClick={() => void load()}>
               重试
             </Button>
           </CardContent>
@@ -592,7 +621,7 @@ export default function PersonalAgentPage() {
           <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
             <span>每日 Brief · 确定性优先级</span>
             <Badge variant="outline" className="font-mono text-[11px]">
-              {brief ? `策略 ${brief.policy}` : "加载中…"}
+              {briefBadge}
             </Badge>
           </CardTitle>
           <p className="text-muted-foreground text-xs">

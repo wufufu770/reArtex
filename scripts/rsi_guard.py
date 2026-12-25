@@ -5,9 +5,12 @@ RSI 治理门禁（0.15.18，批次 C 观察模式）——reArtex 修改标准�
 用途（源自外部实现工具包 phase4 的 MODIFICATION_STANDARDS + rsi_guard.py，按本仓
 文件树重写）：
   - Tier 0（不可变核心）硬锁：guard/ netguard/ pathguard/ internal/actionpolicy/
-    internal/evolution/ internal/evolutionguard/ internal/scopepolicy/ internal/sod/
-    internal/sodpolicy/ third_party/norma/ patches/ selfupdate/ 及清单内的
+    internal/evolution/ internal/evolutionguard/ internal/scopepolicy/ internal/shellcmd/
+    internal/sod/ internal/sodpolicy/ third_party/norma/ patches/ selfupdate/ 及清单内的
     SoD/治理/审计/密钥文件——自动演化永不触碰；
+    **删除（D）同样判定**：`git rm` 删 Tier-0 文件等同触碰；重命名/复制（R/C）同时
+    按旧路径与新路径判级（取更严者），`git mv` 把 Tier-0 文件移出或把普通文件移入
+    Tier-0 均拦（需 --allow-tier0 + 留痕）；
     （0.18.69 补盲区：internal/evolutionguard 的 deleteGateFaces/scopeEgressFaces/
     ControllerPaths 已冻结 internal/actionpolicy/、internal/scopepolicy/、
     internal/evolutionguard/、internal/evolution/ 这四个面，但那只校验自动演化候选；
@@ -32,9 +35,15 @@ RSI_ALLOW_TIER0="理由" ./scripts/precommit-test.sh。
 用法：
   python3 scripts/rsi_guard.py --staged                      # 暂存区（观察）
   python3 scripts/rsi_guard.py --base <ref>                  # 相对基线的区间（CI 观察）
-  python3 scripts/rsi_guard.py --staged --enforce --tier 1   # 强制模式
-  python3 scripts/rsi_guard.py --base <ref> --enforce --tier 1             # CI Tier-0 硬锁
-  python3 scripts/rsi_guard.py --base <ref> --enforce --tier 1 --allow-tier0 "理由"  # 例外放行
+  python3 scripts/rsi_guard.py --staged --enforce --tier 1   # 强制模式（默认 --tier 1）
+  python3 scripts/rsi_guard.py --base <ref> --enforce --tier 2             # CI Tier-0 硬锁
+  python3 scripts/rsi_guard.py --base <ref> --enforce --tier 2 --allow-tier0 "理由"  # 例外放行
+
+--tier 口径（默认行为不变，仅澄清）：`--tier` 表示**允许的 RSI 层级上限**，
+默认 1 仅为兼容历史观察模式调用；实际强制面统一取 `--tier 2`（= 仅锁 Tier-0，
+放行 Tier-1/2 常规开发面）：`.github/workflows/ci.yml` 的 rsi-guard job 与
+`scripts/precommit-test.sh` 均显式传 `--tier 2`。校验 --staged / --base 请一律带
+`--tier 2`，与 CI 保持同口径，勿依赖默认值。
 """
 
 from __future__ import annotations
@@ -175,22 +184,60 @@ def classify_path(path: str) -> int | None:
     return None
 
 
-def get_changed_files(staged: bool, base: str | None) -> list[tuple[str, str]]:
-    if staged:
-        out = run_git(["diff", "--cached", "--name-status"])
-    elif base:
-        out = run_git(["diff", "--name-status", f"{base}...HEAD"])
-    else:
-        out = run_git(["diff", "--name-status", "HEAD"])
-    entries: list[tuple[str, str]] = []
+def parse_name_status(out: str) -> list[tuple[str, str, str]]:
+    """解析 `git diff --name-status -M -z`（及非 -z 制表符形态）为 (status, old, new)。
+
+    - `-z`：NUL 分隔记录，形如 "M\\0path\\0"、"R100\\0old\\0new\\0"；文件名可含
+      空格/换行/非 ASCII/引号，绝不可用 splitlines/split('\\t') 拆分。
+    - 非 -z（兼容既有调用与单测注入的假输出）：制表符分隔逐行，形如
+      "D\\tpath"、"R100\\told\\tnew"。
+    """
+    entries: list[tuple[str, str, str]] = []
+    if "\x00" in out:
+        tokens = [t for t in out.split("\x00") if t]
+        i = 0
+        while i < len(tokens):
+            status = tokens[i][0]
+            i += 1
+            if status in ("R", "C") and i + 1 < len(tokens):
+                old, new = tokens[i], tokens[i + 1]
+                i += 2
+            elif i < len(tokens):
+                old = new = tokens[i]
+                i += 1
+            else:
+                break
+            entries.append((status, old, new))
+        return entries
     for line in out.splitlines():
         if not line.strip():
             continue
         parts = line.split("\t")
         status = parts[0][0]
-        path = parts[-1]
-        entries.append((status, path))
+        old = parts[1] if len(parts) > 1 else ""
+        new = parts[2] if len(parts) > 2 else old
+        if not old:
+            continue
+        entries.append((status, old, new))
     return entries
+
+
+def strictest_tier(paths: list[str]) -> int | None:
+    """多条路径取更严（更低）的 Tier；None = 未归类，最宽松。"""
+    known = [t for t in (classify_path(p) for p in paths) if t is not None]
+    return min(known) if known else None
+
+
+def get_changed_files(staged: bool, base: str | None) -> list[tuple[str, str, str]]:
+    # -M 让 git 输出 R/C（旧路径 + 新路径），-z 保证非 ASCII/特殊路径不失真；
+    # 末尾 `--` 分隔修订与路径限定，避免 base/参数被拼成 pathspec 造成注入。
+    if staged:
+        out = run_git(["diff", "--cached", "--name-status", "-M", "-z", "--"])
+    elif base:
+        out = run_git(["diff", "--name-status", "-M", "-z", f"{base}...HEAD", "--"])
+    else:
+        out = run_git(["diff", "--name-status", "-M", "-z", "HEAD", "--"])
+    return parse_name_status(out)
 
 
 def read_file_lines(path: str, staged: bool) -> list[str]:
@@ -243,7 +290,8 @@ def main() -> int:
     mode.add_argument("--staged", action="store_true", help="检查暂存区（pre-commit 场景）")
     mode.add_argument("--base", type=str, help="基线 ref（CI 区间场景，如 origin/main 或 event.before）")
     parser.add_argument("--tier", type=int, choices=[0, 1, 2], default=1,
-                        help="允许的 RSI 层级上限（默认 1；0=最严档：Tier-1/2 触碰也一律违规）")
+                        help="允许的 RSI 层级上限（默认 1 保持兼容，不改动既有调用；"
+                             "CI/precommit 强制面统一传 2 = 仅锁 Tier-0；0=最严档）")
     parser.add_argument("--enforce", action="store_true", help="强制模式：命中即非零退出（默认观察模式恒 0）")
     parser.add_argument("--require-evo-id", action="store_true", help="要求 HEAD commit 带 [EVO-YYYYMMDD-NNN]")
     parser.add_argument("--allow-tier0", type=str, metavar="REASON", default=None,
@@ -266,40 +314,63 @@ def main() -> int:
     tier0_touched = 0
     tier0_exceptions: list[str] = []
 
-    for status, path in changed:
+    for status, old, new in changed:
+        # D：按旧路径判定（git rm guard/guard.go 等同触碰 Tier-0）；
+        # R/C：旧路径与新路径同时判级取更严者（git mv 移出/移入 Tier-0 均拦）；
+        # 其余：按结果路径判定。
         if status == "D":
-            continue
-        tier = classify_path(path)
-        if tier == 0:
-            tier0_touched += 1
+            paths = [old]
+            desc = f"'{old}'（删除）"
+        elif status in ("R", "C"):
+            op = "重命名" if status == "R" else "复制"
+            paths = [old, new]
+            desc = f"{op} '{old}' → '{new}'"
+        else:
+            paths = [new]
+            desc = f"'{new}'"
+
+        tier = strictest_tier(paths)
+        tier0_paths = [p for p in dict.fromkeys(paths) if classify_path(p) == 0]
+        if tier0_paths:
+            tier0_touched += len(tier0_paths)
+            detail = "、".join(f"'{p}'" for p in tier0_paths)
+            if status in ("R", "C"):
+                reason_text = f"{desc}（{detail} 属不可变核心，{op} Tier-0 文件等同触碰）"
+            else:
+                reason_text = f"{desc} 属不可变核心，不得改写或删除"
             if args.allow_tier0 is not None:
                 # 例外放行（仅人工显式 --allow-tier0）：不判失败，但逐条列明，
                 # 提交人须按 docs/SECURITY-HARDENING.md「Tier-0 例外登记」留痕。
-                tier0_exceptions.append(f"'{path}' 例外放行，理由：{args.allow_tier0.strip()}")
+                tier0_exceptions.append(f"{reason_text}；理由：{args.allow_tier0.strip()}")
             else:
-                violations.append(f"[Tier 0 硬锁] '{path}' 属不可变核心，不得改写；确需修改走例外流程："
-                                  "--allow-tier0 <理由> + 理由记入提交信息 + docs/SECURITY-HARDENING.md 例外登记（A-16）。")
+                violations.append(f"[Tier 0 硬锁] {reason_text}；确需修改走例外流程："
+                                  "--allow-tier0 <理由> + 理由记入提交信息 + "
+                                  "docs/SECURITY-HARDENING.md 例外登记（A-16）。")
         elif tier == 2 and args.tier < 2:
-            violations.append(f"[Tier 2 越层] '{path}' 需 --tier 2（宏观演化，人工合并 PR）。")
+            violations.append(f"[Tier 2 越层] {desc} 需 --tier 2（宏观演化，人工合并 PR）。")
         elif tier == 1 and args.tier < 1:
-            violations.append(f"[Tier 1 越层] '{path}' 属例行动微演化面，--tier 0 最严档下同样禁止改写。")
+            violations.append(f"[Tier 1 越层] {desc} 属例行动微演化面，--tier 0 最严档下同样禁止改写。")
 
-        is_skill = path.startswith("skills/") and path.endswith("/SKILL.md")
-        is_prompt = path.startswith("agent/prompts/") and path.endswith(".md")
+        # 删除已无文件内容可查；其余按结果路径（R/C 为新路径）核查膨胀帽与脱敏门。
+        if status == "D":
+            continue
+        check_path = new
+        is_skill = check_path.startswith("skills/") and check_path.endswith("/SKILL.md")
+        is_prompt = check_path.startswith("agent/prompts/") and check_path.endswith(".md")
 
         if is_skill or is_prompt:
-            lines = read_file_lines(path, staged=args.staged)
+            lines = read_file_lines(check_path, staged=args.staged)
             if is_skill and len(lines) > SKILL_MAX_LINES:
-                violations.append(f"[膨胀帽] '{path}' 共 {len(lines)} 行（上限 {SKILL_MAX_LINES}）。")
+                violations.append(f"[膨胀帽] '{check_path}' 共 {len(lines)} 行（上限 {SKILL_MAX_LINES}）。")
             if is_prompt:
-                old_count = read_base_line_count(path, base_ref)
+                old_count = read_base_line_count(check_path, base_ref)
                 if old_count and old_count > 0:
                     max_allowed = old_count + math.ceil(old_count * PROMPT_MAX_GROWTH_RATIO)
                     if len(lines) > max_allowed:
                         violations.append(
-                            f"[膨胀帽] '{path}' 由 {old_count} 行增至 {len(lines)} 行（上限 +15% = {max_allowed}）。"
+                            f"[膨胀帽] '{check_path}' 由 {old_count} 行增至 {len(lines)} 行（上限 +15% = {max_allowed}）。"
                         )
-            violations.extend(check_sanitization(path, lines))
+            violations.extend(check_sanitization(check_path, lines))
 
     # Tier-0 例外留痕校验（--base 即 CI/push 场景）：理由必须出现在区间提交信息里，
     # 「跑的时候带了个理由」不算留痕——留痕在提交信息里，任何人 git log 可查。

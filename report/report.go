@@ -30,6 +30,9 @@ type findingView struct {
 }
 
 func parseFinding(n *db.Node) findingView {
+	if n == nil {
+		return findingView{}
+	}
 	var p struct {
 		VulnClass string `json:"vulnclass"`
 		Name      string `json:"name"`
@@ -45,8 +48,26 @@ func parseFinding(n *db.Node) findingView {
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
 
+// GeneratedAtForNodes 由输入事实节点的最大 CreatedAt 确定性派生报告生成时间（UTC）；
+// 无事实可用时返回固定零值，绝不引入墙钟时间。调用方应将其传入 Input.GeneratedAt。
+func GeneratedAtForNodes(nodes []*db.Node) time.Time {
+	var at time.Time
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if n.CreatedAt.After(at) {
+			at = n.CreatedAt
+		}
+	}
+	return at.UTC()
+}
+
 // Markdown renders the report.
 func Markdown(in Input) string {
+	if in.GeneratedAt.IsZero() {
+		in.GeneratedAt = GeneratedAtForNodes(in.Findings)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", nz(in.Title, "未命名任务"))
 	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))

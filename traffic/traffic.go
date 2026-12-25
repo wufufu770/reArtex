@@ -1380,11 +1380,11 @@ const (
 // text): FTS5 shortlists the candidate ids, and the excerpt is read from
 // exchange_bodies. Empty map when keyword is shorter than the 3-rune trigram
 // minimum, FTS is unavailable, or no body literal match exists.
-func (t *Traffic) BodyMatchSnippets(ids []string, keyword string) map[string]string {
+func (t *Traffic) BodyMatchSnippets(ids []string, keyword string) (map[string]string, error) {
 	out := map[string]string{}
 	kw := strings.TrimSpace(keyword)
 	if len(ids) == 0 || utf8.RuneCountInString(kw) < minTrigram {
-		return out
+		return out, nil
 	}
 	candidates := ids
 	if t.fts {
@@ -1398,19 +1398,24 @@ func (t *Traffic) BodyMatchSnippets(ids []string, keyword string) map[string]str
 		rows, err := t.db.Query(`SELECT e.id FROM ex_fts JOIN exchanges e ON e.rowid = ex_fts.rowid
 WHERE ex_fts MATCH ? AND e.id IN (`+strings.Join(ph, ",")+`)`, args...)
 		if err != nil {
-			log.Printf("[traffic] 正文片段 FTS 查询失败（keyword=%q）：%v", kw, err)
-			return out
+			return nil, fmt.Errorf("正文片段 FTS 查询失败: %w", err)
 		}
 		candidates = nil
 		for rows.Next() {
 			var id string
-			if rows.Scan(&id) == nil {
-				candidates = append(candidates, id)
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("扫描 FTS 候选失败: %w", err)
 			}
+			candidates = append(candidates, id)
 		}
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return nil, fmt.Errorf("遍历 FTS 候选失败: %w", err)
+		}
 		if len(candidates) == 0 {
-			return out
+			return out, nil
 		}
 	}
 	ph := make([]string, len(candidates))
@@ -1422,7 +1427,7 @@ WHERE ex_fts MATCH ? AND e.id IN (`+strings.Join(ph, ",")+`)`, args...)
 	rows, err := t.db.Query(`SELECT b.id,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id IN (`+strings.Join(ph, ",")+`)`, args...)
 	if err != nil {
-		return out
+		return nil, fmt.Errorf("正文片段读取失败: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1431,7 +1436,7 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id IN (`+strings.Jo
 		var reqBlob, respBlob sql.NullString
 		var reqLen, respLen int
 		if err := rows.Scan(&id, &reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen); err != nil {
-			continue
+			return nil, fmt.Errorf("扫描正文片段失败: %w", err)
 		}
 		snip := snippetWithMark(assembleRaw(reqHead, reqBody, reqBlob, reqLen), kw)
 		if snip == "" {
@@ -1441,7 +1446,10 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id IN (`+strings.Jo
 			out[id] = snip
 		}
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历正文片段失败: %w", err)
+	}
+	return out, nil
 }
 
 // snippetWithMark extracts a single-line, length-capped window around the first

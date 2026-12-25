@@ -11,6 +11,8 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -65,7 +67,9 @@ func (s *Server) diagnosticsBundle(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	stamp := time.Now().Format("20060102-150405")
+	// 文件名由包内容摘要派生，不引入墙钟时间（同批事实两次下载字节一致）。
+	sum := sha256.Sum256(body)
+	stamp := hex.EncodeToString(sum[:6])
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", "attachment; filename=\"artex-diagnostics-"+stamp+".zip\"")
 	_, _ = w.Write(body)
@@ -161,9 +165,19 @@ func (s *Server) buildDiagnosticsBundle() ([]byte, error) {
 	}
 
 	// ① manifest：版本与运行环境（无任何动态配置值）。
+	// generated_at 由任务创建事实的最大 Unix 秒派生；无任务时固定零值。
+	var generatedAt time.Time
+	for _, t := range s.m.List() {
+		if t.CreatedAt > 0 {
+			ts := time.Unix(t.CreatedAt, 0).UTC()
+			if ts.After(generatedAt) {
+				generatedAt = ts
+			}
+		}
+	}
 	addJSON("manifest.json", map[string]any{
 		"version":      BuildVersion,
-		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"generated_at": generatedAt.Format(time.RFC3339),
 		"go":           runtime.Version(),
 		"os_arch":      runtime.GOOS + "/" + runtime.GOARCH,
 		"redaction":    "所有文本字段经敏感面检查，命中整段打码；不含凭据/payload/detail",
@@ -247,7 +261,8 @@ func (s *Server) buildDiagnosticsBundle() ([]byte, error) {
 	buf := newZipBuffer()
 	zw := zip.NewWriter(buf)
 	for _, p := range parts {
-		h := &zip.FileHeader{Name: p.name, Modified: time.Now().UTC()}
+		// 固定合法 DOS 时间戳，保证同批事实两次打包逐字节一致且 Python zipfile 可解析。
+		h := &zip.FileHeader{Name: p.name, Modified: exportZipModified}
 		f, err := zw.CreateHeader(h)
 		if err != nil {
 			return nil, err

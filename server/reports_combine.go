@@ -34,7 +34,25 @@ type reportsCombineReq struct {
 	IncludeDiagnostic bool    `json:"include_diagnostic"` // zip 模式附加脱敏诊断包
 }
 
-func reportsCombineStamp() string { return time.Now().Format("20060102-150405") }
+// reportsCombineDerivedTime 由输入报告的最大 CreatedAt/UpdatedAt 确定性派生导出时间；
+// 空集合返回固定零值，绝不引入墙钟时间。
+func reportsCombineDerivedTime(rps []*db.Report) time.Time {
+	var at time.Time
+	for _, rp := range rps {
+		if rp == nil {
+			continue
+		}
+		if rp.CreatedAt.After(at) {
+			at = rp.CreatedAt
+		}
+		if rp.UpdatedAt.After(at) {
+			at = rp.UpdatedAt
+		}
+	}
+	return at.UTC()
+}
+
+func reportsCombineStamp(at time.Time) string { return at.UTC().Format("20060102-150405") }
 
 func (s *Server) reportsCombine(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -74,7 +92,7 @@ func (s *Server) reportsCombine(w http.ResponseWriter, r *http.Request) {
 		}
 		rps = append(rps, rp)
 	}
-	now := time.Now()
+	now := reportsCombineDerivedTime(rps)
 	switch req.Mode {
 	case "", "single":
 		s.reportsCombineSingle(w, rps, req.Format, now)
@@ -101,7 +119,7 @@ func (s *Server) reportsCombineSingle(w http.ResponseWriter, rps []*db.Report, f
 	switch format {
 	case "", "md":
 		body := mergeReportsMarkdown(rps, now)
-		setDownloadHeaders(w, "text/markdown; charset=utf-8", "reports-combine-"+reportsCombineStamp()+".md", len(body))
+		setDownloadHeaders(w, "text/markdown; charset=utf-8", "reports-combine-"+reportsCombineStamp(now)+".md", len(body))
 		_, _ = w.Write([]byte(body))
 	case "docx":
 		body, err := mergeReportsDocx(rps, now)
@@ -110,7 +128,7 @@ func (s *Server) reportsCombineSingle(w http.ResponseWriter, rps []*db.Report, f
 			return
 		}
 		setDownloadHeaders(w, "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-			"reports-combine-"+reportsCombineStamp()+".docx", len(body))
+			"reports-combine-"+reportsCombineStamp(now)+".docx", len(body))
 		_, _ = w.Write(body)
 	default:
 		writeErr(w, 400, "single 模式 format 支持 md|docx")
@@ -240,7 +258,8 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 	zw := zip.NewWriter(&buf)
 	entries := make([]exportManifestEntry, 0, len(rps)*2+2)
 	add := func(name string, data []byte, format string, sourceIDs []int64) error {
-		h := &zip.FileHeader{Name: name, Modified: now.UTC()}
+		// 固定合法 DOS 时间戳：逐字节确定且可被 Python zipfile 解析。
+		h := &zip.FileHeader{Name: name, Modified: exportZipModified}
 		fw, err := zw.CreateHeader(h)
 		if err != nil {
 			return err
@@ -294,6 +313,6 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 		writeErr(w, 500, err.Error())
 		return
 	}
-	setDownloadHeaders(w, "application/zip", "reports-combine-"+reportsCombineStamp()+".zip", buf.Len())
+	setDownloadHeaders(w, "application/zip", "reports-combine-"+reportsCombineStamp(now)+".zip", buf.Len())
 	_, _ = w.Write(buf.Bytes())
 }

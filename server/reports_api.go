@@ -3,11 +3,14 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -153,9 +156,26 @@ func (s *Server) reportsUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// 产物可能来自生成时的 docx/md 旧版本；编辑正文后必须令旧产物失效，
+	// 否则下载仍读旧 artifact_path 且 SHA 校验通过，用户编辑凭空丢失。
+	var oldArtifact string
+	if req.Content != nil {
+		_ = pg.QueryRow(`SELECT COALESCE(artifact_path,'') FROM reports WHERE id=$1`, id).Scan(&oldArtifact)
+	}
 	if _, err := pg.UpdateReport(id, req.Title, req.Content, req.Tags); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.Content != nil {
+		if _, err := pg.Exec(`UPDATE reports SET artifact_path='', artifact_size=0, artifact_sha256='', format='md', locale='zh-CN' WHERE id=$1`, id); err != nil {
+			writeErr(w, 500, "失效旧报告产物失败: "+err.Error())
+			return
+		}
+		if oldArtifact != "" {
+			if abs, _, ok := s.resolveReportControlledPath(oldArtifact, reportArtifactDirRel); ok {
+				_ = os.Remove(abs)
+			}
+		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -399,12 +419,38 @@ func (s *Server) reportsImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "仅支持导入 md / txt / docx 报告")
 		return
 	}
-	data, err := os.ReadFile(abs)
+	// openReportControlledFile：fd 级 O_NOFOLLOW + Stat 常规文件 + 20MB 上限；
+	// 不再按词法路径 os.ReadFile，消除 EvalSymlinks 之后的 TOCTOU 换链与无界读。
+	const importLimit = 20 << 20
+	f, err := openReportControlledFile(realAbs, importLimit)
+	if err != nil {
+		if errors.Is(err, errReportFileTooLarge) {
+			writeErr(w, 400, "文件超过 20MB，报告中心不放这么大的件")
+			return
+		}
+		writeErr(w, 400, "读取失败: "+err.Error())
+		return
+	}
+	defer f.Close()
+	// 在已打开的 fd 上再做一次控制面路径校验（Linux 用 /proc/self/fd 取内核
+	// 解析的真实路径，防目录级换链绕过）。
+	fdReal := realAbs
+	if fdPath, ferr := filepath.EvalSymlinks("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))); ferr == nil {
+		fdReal = fdPath
+	} else if runtime.GOOS == "linux" {
+		writeErr(w, 403, "路径命中控制面秘密策略，禁止导入为报告")
+		return
+	}
+	if reportPathEscapesControlPlane(fdReal, realWorkspace) {
+		writeErr(w, 403, "路径命中控制面秘密策略，禁止导入为报告")
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(f, importLimit+1))
 	if err != nil {
 		writeErr(w, 400, "读取失败: "+err.Error())
 		return
 	}
-	if len(data) > 20<<20 {
+	if len(data) > importLimit {
 		writeErr(w, 400, "文件超过 20MB，报告中心不放这么大的件")
 		return
 	}

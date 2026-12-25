@@ -260,10 +260,11 @@ func TestTrafficOperatorTaskFilterDoesNotWidenAgentScopeGate(t *testing.T) {
 	if len(hosts) != 0 {
 		t.Fatalf("无授权资产的任务不应读到任何 host：%v", hosts)
 	}
-	// operator 带 task 参数查看全库也不改变 agent 侧判定。
+	// operator 带 task 参数查看不存在的任务应 404（不 fail-open 成全局流量），
+	// 且绝不改变 agent 侧判定。
 	w := req("GET", "/api/traffic?task=424242")
-	if w.Code != 200 {
-		t.Fatalf("operator task 视图应可用：%d %s", w.Code, w.Body)
+	if w.Code != 404 {
+		t.Fatalf("不存在的 task 应 404 而非全局流量：%d %s", w.Code, w.Body)
 	}
 	if _, err := gate.AllowedHosts(context.Background()); err == nil {
 		t.Fatal("operator 访问不得放宽 agent ScopeGate")

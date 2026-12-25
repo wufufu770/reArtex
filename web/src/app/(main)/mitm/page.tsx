@@ -36,6 +36,17 @@ export default function MitmPage() {
   const [hostFilter, setHostFilter] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [detail, setDetail] = React.useState<{ flow: MitmFlow; req: string; resp: string } | null>(null);
+  const statusSeqRef = React.useRef(0);
+  const flowsSeqRef = React.useRef(0);
+  const detailSeqRef = React.useRef(0);
+  const projectIDRef = React.useRef(projectID);
+  const hostFilterRef = React.useRef(hostFilter);
+  React.useEffect(() => {
+    projectIDRef.current = projectID;
+  }, [projectID]);
+  React.useEffect(() => {
+    hostFilterRef.current = hostFilter;
+  }, [hostFilter]);
 
   const loadProjects = React.useCallback(() => {
     api
@@ -49,18 +60,28 @@ export default function MitmPage() {
 
   const loadStatus = React.useCallback((pid: number) => {
     if (!pid) return;
+    const seq = ++statusSeqRef.current;
     api
       .mitmStatus(pid)
-      .then(setStatus)
-      .catch((e) => toast.error(`读取代理状态失败：${(e as Error).message}`));
+      .then((s) => {
+        if (seq === statusSeqRef.current) setStatus(s);
+      })
+      .catch((e) => {
+        if (seq === statusSeqRef.current) toast.error(`读取代理状态失败：${(e as Error).message}`);
+      });
   }, []);
 
   const loadFlows = React.useCallback((pid: number, host: string) => {
     if (!pid) return;
+    const seq = ++flowsSeqRef.current;
     api
       .mitmFlows(pid, host, 0, 50)
-      .then((r) => setFlows(r.items))
-      .catch((e) => toast.error(`读取流量失败：${(e as Error).message}`));
+      .then((r) => {
+        if (seq === flowsSeqRef.current) setFlows(r.items);
+      })
+      .catch((e) => {
+        if (seq === flowsSeqRef.current) toast.error(`读取流量失败：${(e as Error).message}`);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -68,9 +89,17 @@ export default function MitmPage() {
   }, [loadProjects]);
 
   React.useEffect(() => {
+    // 切项目时立即作废旧序号并清空上一个项目的状态：否则 A 的迟到状态会覆盖 B，
+    // 甚至据 A 的 running 给 B 建错 SSE。
+    statusSeqRef.current += 1;
+    flowsSeqRef.current += 1;
+    detailSeqRef.current += 1;
+    setStatus(null);
+    setFlows([]);
+    setDetail(null);
     if (!projectID) return;
     loadStatus(projectID);
-    loadFlows(projectID, "");
+    loadFlows(projectID, hostFilterRef.current);
   }, [projectID, loadStatus, loadFlows]);
 
   // 代理运行中：SSE 实时追加新流量 + 10s 兜底轮询（SSE 断链也不丢列表）。
@@ -81,6 +110,9 @@ export default function MitmPage() {
     es.onmessage = (ev) => {
       try {
         const m = JSON.parse(ev.data) as MitmFlow;
+        // 与后端 /flows?host= 的精确匹配口径一致：过滤后不追加其它 host 的实时流量。
+        const host = hostFilter.trim();
+        if (host && m.host !== host) return;
         setFlows((rows) => (rows.some((r) => r.id === m.id) ? rows : [m, ...rows].slice(0, 200)));
       } catch {
         /* 心跳/半行忽略 */
@@ -96,20 +128,23 @@ export default function MitmPage() {
 
   async function toggleProxy() {
     if (!projectID) return;
+    const pid = projectID;
     setBusy(true);
     try {
       if (running) {
-        await api.mitmStop(projectID);
+        await api.mitmStop(pid);
+        if (pid !== projectIDRef.current) return;
         setStatus((s) => (s ? { ...s, running: false } : s));
         setFlows([]);
         toast.success("代理已停止");
       } else {
-        const st = await api.mitmStart(projectID);
+        const st = await api.mitmStart(pid);
+        if (pid !== projectIDRef.current) return;
         setStatus(st);
         toast.success(`代理已启动：${st.proxy_addr}`);
       }
     } catch (e) {
-      toast.error(`操作失败：${(e as Error).message}`);
+      if (pid === projectIDRef.current) toast.error(`操作失败：${(e as Error).message}`);
     } finally {
       setBusy(false);
     }
@@ -117,11 +152,15 @@ export default function MitmPage() {
 
   async function openDetail(flow: MitmFlow) {
     if (!projectID) return;
+    const pid = projectID;
+    const seq = ++detailSeqRef.current;
     try {
-      const d = await api.mitmFlowDetail(projectID, flow.id);
-      setDetail({ flow, req: d.req, resp: d.resp });
+      const d = await api.mitmFlowDetail(pid, flow.id);
+      if (seq === detailSeqRef.current && pid === projectIDRef.current) {
+        setDetail({ flow, req: d.req, resp: d.resp });
+      }
     } catch (e) {
-      toast.error(`读取流量详情失败：${(e as Error).message}`);
+      if (seq === detailSeqRef.current) toast.error(`读取流量详情失败：${(e as Error).message}`);
     }
   }
 
@@ -234,6 +273,7 @@ export default function MitmPage() {
               <Badge variant="outline">{projectID > 0 && status ? "代理未运行" : "未选择项目"}</Badge>
             )}
             <Input
+              aria-label="按 host 过滤"
               placeholder="按 host 过滤（回车应用）"
               className="h-8 w-56"
               value={hostFilter}

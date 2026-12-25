@@ -11,15 +11,14 @@ import (
 	"testing"
 )
 
-// TestPersonalPaduetWhitelistCatalog 校验白名单扩键、元数据目录与任务注入子集边界。
+// TestPersonalPaduetWhitelistCatalog 校验白名单收敛（4 个死键已清）、元数据目录与任务注入子集边界。
 func TestPersonalPaduetWhitelistCatalog(t *testing.T) {
-	controlled := []string{
-		"brief_enabled", "brief_time_local", "priority_policy",
-		"checkin_interval_hours", "reminder_digest_mode",
+	if !prefKeyWhitelist["priority_policy"] {
+		t.Fatal("Owner 设定键 priority_policy 应在白名单内")
 	}
-	for _, key := range controlled {
-		if !prefKeyWhitelist[key] {
-			t.Fatalf("Owner 设定键 %q 应在白名单内", key)
+	for _, dead := range []string{"brief_enabled", "brief_time_local", "checkin_interval_hours", "reminder_digest_mode"} {
+		if prefKeyWhitelist[dead] {
+			t.Fatalf("未实现的死偏好键 %q 已收敛清除，不应仍在白名单内", dead)
 		}
 	}
 	catalogKeys := map[string]bool{}
@@ -54,15 +53,13 @@ func TestPersonalPaduetWhitelistCatalog(t *testing.T) {
 			t.Fatalf("任务态势键 %q 不在白名单内", k)
 		}
 	}
-	for _, key := range controlled {
-		for _, k := range taskContextPrefKeys {
-			if key == k {
-				t.Fatalf("Owner 设定键 %q 不得进入任务态势注入子集", key)
-			}
+	for _, k := range taskContextPrefKeys {
+		if k == "priority_policy" {
+			t.Fatal("Owner 设定键 priority_policy 不得进入任务态势注入子集")
 		}
-		if hit := credentialHit("token=sk-" + strings.Repeat("a", 24)); hit == "" {
-			t.Fatalf("凭据特征仍应被拒绝（键 %q）", key)
-		}
+	}
+	if hit := credentialHit("token=sk-" + strings.Repeat("a", 24)); hit == "" {
+		t.Fatal("凭据特征仍应被拒绝")
 	}
 	if len(personalScopeCatalog) != len(resolveOrder) {
 		t.Fatalf("四级作用域目录不完整: %d", len(personalScopeCatalog))
@@ -104,15 +101,15 @@ func TestPersonalPaduetOwnerSettingsAPI(t *testing.T) {
 		t.Fatalf("GET preferences 应返回四级生效来源映射: %v", prefs["effective_sources"])
 	}
 
-	// ② 扩键写入放行（枚举短值），生效来源随之呈现；外键与缺 scope_ref 仍 400。
+	// ② 白名单键写入放行（枚举短值），生效来源随之呈现；外键/死键与缺 scope_ref 仍 400。
 	code, _ = personalDo(t, s, "PUT", "/api/personal/preferences", map[string]any{
-		"scope": "owner", "scope_ref": 0, "pref_key": "brief_enabled", "pref_value": "true",
+		"scope": "owner", "scope_ref": 0, "pref_key": "priority_policy", "pref_value": "deadline_first",
 	})
 	if code != 200 {
-		t.Fatalf("白名单新键写入应 200，实际 %d", code)
+		t.Fatalf("白名单键写入应 200，实际 %d", code)
 	}
 	code, prefs = personalDo(t, s, "GET", "/api/personal/preferences", nil)
-	if code != 200 || prefs["effective_sources"].(map[string]any)["brief_enabled"] != "owner" {
+	if code != 200 || prefs["effective_sources"].(map[string]any)["priority_policy"] != "owner" {
 		t.Fatalf("生效来源应识别 owner 级: %v", prefs["effective_sources"])
 	}
 	code, _ = personalDo(t, s, "PUT", "/api/personal/preferences", map[string]any{
@@ -122,7 +119,13 @@ func TestPersonalPaduetOwnerSettingsAPI(t *testing.T) {
 		t.Fatalf("自由文本/非白名单键应 400，实际 %d", code)
 	}
 	code, _ = personalDo(t, s, "PUT", "/api/personal/preferences", map[string]any{
-		"scope": "project", "scope_ref": 0, "pref_key": "brief_enabled", "pref_value": "false",
+		"scope": "owner", "scope_ref": 0, "pref_key": "brief_enabled", "pref_value": "true",
+	})
+	if code != 400 {
+		t.Fatalf("已收敛清除的死键应 400，实际 %d", code)
+	}
+	code, _ = personalDo(t, s, "PUT", "/api/personal/preferences", map[string]any{
+		"scope": "project", "scope_ref": 0, "pref_key": "priority_policy", "pref_value": "balanced",
 	})
 	if code != 400 {
 		t.Fatalf("project 级缺 scope_ref 应 400，实际 %d", code)
@@ -191,7 +194,7 @@ func TestPersonalPaduetOwnerSettingsAPI(t *testing.T) {
 	if strings.Contains(block, "brief_enabled") || strings.Contains(block, marker) {
 		t.Fatalf("Owner 设定新键与 profile.notes 不得进入任务态势: %q", block)
 	}
-	if v, ok := NewPersonalMemory(pg).ResolvePreference("brief_enabled", 0, 0); !ok || v != "true" {
-		t.Fatalf("四级合并仍应能解析新白名单键: %q %v", v, ok)
+	if v, ok := NewPersonalMemory(pg).ResolvePreference("priority_policy", 0, 0); !ok || v != "deadline_first" {
+		t.Fatalf("四级合并仍应能解析白名单键: %q %v", v, ok)
 	}
 }

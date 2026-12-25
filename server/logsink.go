@@ -21,17 +21,20 @@ const (
 	logRetentionSweepInterval = time.Hour
 	// logRetentionSweepBatch 是单轮删除上限；积压较多时分批追平，避免长事务持锁。
 	logRetentionSweepBatch = 5000
+	// maxLogRetentionDays 防止天数为极大值导致 time.Duration 溢出（溢出后 cutoff
+	// 会翻到未来，把现存日志全部当过期删除）。10 年已远超实际留存需求。
+	maxLogRetentionDays = 3650
 )
 
-// logRetentionDays 返回配置的留存天数；缺省或非法值回落到 30 天。
+// logRetentionDays 返回配置的留存天数；缺省、非法或超上界值回落到 30 天。
 func logRetentionDays() int {
 	v := strings.TrimSpace(os.Getenv("ARTEX_LOG_RETENTION_DAYS"))
 	if v == "" {
 		return defaultLogRetentionDays
 	}
 	n, err := strconv.Atoi(v)
-	if err != nil || n <= 0 {
-		log.Printf("[log-retention] ARTEX_LOG_RETENTION_DAYS=%q 无效，沿用默认 %d 天", v, defaultLogRetentionDays)
+	if err != nil || n <= 0 || n > maxLogRetentionDays {
+		log.Printf("[log-retention] ARTEX_LOG_RETENTION_DAYS=%q 无效或超上界 %d，沿用默认 %d 天", v, maxLogRetentionDays, defaultLogRetentionDays)
 		return defaultLogRetentionDays
 	}
 	return n
@@ -39,6 +42,9 @@ func logRetentionDays() int {
 
 // logRetentionCutoff 计算留存截止时刻：days 天前的同一时刻（DST 无关）。
 func logRetentionCutoff(now time.Time, days int) time.Time {
+	if days <= 0 || days > maxLogRetentionDays {
+		days = defaultLogRetentionDays
+	}
 	return now.Add(-time.Duration(days) * 24 * time.Hour)
 }
 
@@ -85,15 +91,25 @@ func sweepLogRetention(ctx context.Context, pg *db.DB) (int64, error) {
 	}
 	days := logRetentionDays()
 	cutoff := logRetentionCutoff(time.Now(), days)
-	deleted, err := pg.DeleteLogsBefore(ctx, cutoff, logRetentionSweepBatch)
-	if err != nil {
-		log.Printf("[log-retention] 清扫 %d 天前的日志失败（下轮重试）: %v", days, err)
-		return 0, err
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, err := pg.DeleteLogsBefore(ctx, cutoff, logRetentionSweepBatch)
+		if err != nil {
+			log.Printf("[log-retention] 清扫 %d 天前的日志失败（下轮重试）: %v", days, err)
+			return total, err
+		}
+		total += n
+		if n < logRetentionSweepBatch {
+			break
+		}
 	}
-	if deleted > 0 {
-		log.Printf("[log-retention] 已删除 %d 条 %d 天前的日志", deleted, days)
+	if total > 0 {
+		log.Printf("[log-retention] 已删除 %d 条 %d 天前的日志", total, days)
 	}
-	return deleted, nil
+	return total, nil
 }
 
 // LogLine is one captured backend log entry exposed by the /api/logs endpoints.

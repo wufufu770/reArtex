@@ -97,6 +97,8 @@ export function LinkTrafficDialog({
               onChange={(e) => {
                 setQuery(e.target.value);
                 setPage(1);
+                // 列表变了，旧 selected.finding_id 可能已不在当前结果里，避免误关联。
+                setSelected(null);
               }}
             />
           </Field>
@@ -111,7 +113,7 @@ export function LinkTrafficDialog({
             <Button
               key={f.finding_id ?? f.id}
               variant={selected?.finding_id === f.finding_id ? "secondary" : "outline"}
-              className="h-auto justify-start p-3 text-left whitespace-normal"
+              className="h-auto justify-start whitespace-normal p-3 text-left"
               aria-pressed={selected?.finding_id === f.finding_id}
               disabled={busy || !f.finding_id || f.inherited}
               onClick={() => setSelected(f)}
@@ -120,18 +122,26 @@ export function LinkTrafficDialog({
                 <span>
                   #{f.finding_id ?? f.id} · {f.name || f.vulnclass}
                 </span>
-                <span className="line-clamp-2 text-xs text-muted-foreground">{f.summary}</span>
+                <span className="line-clamp-2 text-muted-foreground text-xs">{f.summary}</span>
               </span>
             </Button>
           ))}
           {!data?.items.length ? (
-            <p className="py-6 text-center text-sm text-muted-foreground">
+            <p className="py-6 text-center text-muted-foreground text-sm">
               {loading ? "加载中…" : "没有匹配的漏洞，请先登记漏洞"}
             </p>
           ) : null}
         </div>
         <div className="flex items-center justify-between gap-2">
-          <Button variant="outline" size="sm" disabled={loading || page <= 1} onClick={() => setPage((p) => p - 1)}>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={loading || page <= 1}
+            onClick={() => {
+              setPage((p) => p - 1);
+              setSelected(null);
+            }}
+          >
             上一页
           </Button>
           <span className="text-xs">
@@ -141,7 +151,10 @@ export function LinkTrafficDialog({
             variant="outline"
             size="sm"
             disabled={loading || page * 20 >= (data?.total ?? 0)}
-            onClick={() => setPage((p) => p + 1)}
+            onClick={() => {
+              setPage((p) => p + 1);
+              setSelected(null);
+            }}
           >
             下一页
           </Button>

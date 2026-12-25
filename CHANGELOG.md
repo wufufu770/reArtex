@@ -1,3 +1,19 @@
+## 0.18.244 — fix(audit)：二轮审计 P0/P1 闭环（AUDIT-LOOP-WAVE-2）
+
+**背景**：步骤 3 二轮审计（含修复波复查）确认 6 处 P0 与多处 P1/P2 真问题。
+
+**落地**：
+- P0-1：`PacketShotModal` 改用 Radix Dialog Portal/Overlay/Content（`pointer-events-auto` + 焦点陷阱 + 单层 ESC），修 Radix 模态层下截图层完全不可点/ESC 关两层；新增护栏并入 `test:guards`。
+- P0-2/P0-3：replay 模板空行后**逐行**凭据脱敏（含多行 JSON/form/multipart/XML 与 obs-fold）；`credentialRedact` 补 JSON 引号键、全角冒号、占位符二次绕过、PEM 整块、multipart 独占值行、`sk_live_`/`sk_test_`/AWS `A3T`/带密码 URL，中文提醒零误杀。
+- P0-4：`reportsImport` 改 `openReportControlledFile` + `/proc/self/fd` realpath + 20MB 有界读，消除 TOCTOU 与无界内存。
+- P0-5（A-16）：`rsi_guard.py` 覆盖删除/重命名/复制路径（D 按旧路径、R/C 取更严者）与 `-z` 非 ASCII 路径，`--base` 加 `--`；8 条绕过单测；同步三份 Tier-0 文档口径。
+- P0-6：剩余墙钟与 map 随机序收敛（`reports_combine`/`diagnostics_bundle`/`veto_export`/`biz_openapi`/`getReport`），ZIP `Modified` 固定合法 DOS 时间 1980-01-01（修零值产生 1980-00-00 非法日期）。
+- P1：`redactReplayQuery` parse 失败不 fail-open、PS 越权补漏与 criterion 脱敏、报告编辑失效旧产物、留存天数上界 3650+追平循环、`BodyMatchSnippets` 错误上抛、`?task` 在流量未启用时校验/不存在 404；前端 reports/finding-traffic-panel/lineage/findings detail/delegations/personal 错误态、竞态与 a11y 修复；旧单测同步死键收敛。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`stall_lint.py`、8 条 rsi_guard 绕过单测全绿；隔离库 `traffic`/`report` 与 `server` 定向回归全绿；12 项前端 `test:guards`/`tsc --noEmit`/`build:static` 与 e2e 62/62 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
+
 ## 0.18.243 — fix(audit)：步骤 3 并发审计修复波（AUDIT-LOOP-WAVE-1）
 
 **背景**：三路并发只读审计（新卡契约、死代码/入口、安全/渲染）确认数十项 P1/P2 真问题；本卡一次性合流 7 路修复并统一接线。
