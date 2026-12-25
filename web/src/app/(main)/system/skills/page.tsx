@@ -347,6 +347,14 @@ export default function SkillsPage() {
   const [usageLoading, setUsageLoading] = React.useState(false);
   const [missing, setMissing] = React.useState<MissingSkill[]>([]);
 
+  // 文件清单核验（GET /skills/{name}/files）与 operator 显式授信（POST /skills/{name}/trust）。
+  const [fileListOpen, setFileListOpen] = React.useState(false);
+  const [fileList, setFileList] = React.useState<string[]>([]);
+  const [fileListLoading, setFileListLoading] = React.useState(false);
+  const [trustTier, setTrustTier] = React.useState<"trusted" | "untrusted">("trusted");
+  const [trustReason, setTrustReason] = React.useState("");
+  const [trustSaving, setTrustSaving] = React.useState(false);
+
   // ── Data ──────────────────────────────────────────────────────────────────
   const load = React.useCallback(() => {
     api
@@ -613,6 +621,33 @@ export default function SkillsPage() {
       setVisibility((v) => ({ ...v, [skillName]: ids }));
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
+    }
+  }
+
+  async function loadSkillFiles(skillName: string) {
+    setFileListOpen(true);
+    setFileListLoading(true);
+    setFileList([]);
+    try {
+      setFileList(await api.skillFiles(skillName));
+    } catch (e) {
+      toast.error("读取文件清单失败：" + (e as Error).message);
+    } finally {
+      setFileListLoading(false);
+    }
+  }
+
+  async function submitSkillTrust(skillName: string) {
+    if (trustSaving) return;
+    setTrustSaving(true);
+    try {
+      await api.setSkillTrust(skillName, trustTier, trustReason.trim());
+      toast.success(`已显式裁决「${skillName}」为 ${trustTier}（写入审计链）`);
+      setTrustReason("");
+    } catch (e) {
+      toast.error("信任裁决失败：" + (e as Error).message);
+    } finally {
+      setTrustSaving(false);
     }
   }
 
@@ -1020,6 +1055,72 @@ export default function SkillsPage() {
                       {selectedSkill.compatibility}
                     </Badge>
                   )}
+                </div>
+              </div>
+
+              {/* 文件清单核验与 operator 显式信任裁决（A-02）。 */}
+              <div className="rounded-md border p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-medium">文件清单与信任裁决</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void loadSkillFiles(selectedSkill.name)}
+                    disabled={fileListLoading}
+                  >
+                    {fileListLoading ? "读取中…" : "查看文件列表"}
+                  </Button>
+                </div>
+                {fileListOpen && (
+                  <div className="mt-2 max-h-40 overflow-auto rounded bg-muted px-2 py-1.5">
+                    {fileListLoading ? (
+                      <p className="text-xs text-muted-foreground">读取中…</p>
+                    ) : fileList.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">文件清单为空</p>
+                    ) : (
+                      <ul className="space-y-0.5">
+                        {fileList.map((f) => (
+                          <li key={f}>
+                            <button
+                              type="button"
+                              className="font-mono text-xs hover:text-primary hover:underline"
+                              onClick={() => setSelected({ skill: selectedSkill.name, path: f })}
+                            >
+                              {f}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <Label htmlFor="skill-trust-tier" className="text-xs text-muted-foreground">
+                    信任档位
+                  </Label>
+                  <select
+                    id="skill-trust-tier"
+                    value={trustTier}
+                    onChange={(e) => setTrustTier(e.target.value as "trusted" | "untrusted")}
+                    className="h-7 rounded-md border bg-background px-2 text-xs"
+                  >
+                    <option value="trusted">trusted（授信）</option>
+                    <option value="untrusted">untrusted（不授信）</option>
+                  </select>
+                  <Input
+                    className="h-7 min-w-48 flex-1 text-xs"
+                    placeholder="裁决理由（写入审计链，可选）"
+                    value={trustReason}
+                    onChange={(e) => setTrustReason(e.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={trustSaving}
+                    onClick={() => void submitSkillTrust(selectedSkill.name)}
+                  >
+                    {trustSaving ? "提交中…" : "提交信任裁决"}
+                  </Button>
                 </div>
               </div>
 

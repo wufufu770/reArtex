@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
-import { ArrowLeftIcon, ArrowUpRightIcon, ShieldAlertIcon } from "lucide-react";
+import { ArrowLeftIcon, ArrowUpRightIcon, FileUpIcon, ImageIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
@@ -23,9 +23,9 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api } from "@/lib/api";
+import { api, type FindingAttachmentItem, type FindingRenderImage } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { Finding, FindingStatus, FindingTrafficBinding, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
 
@@ -53,6 +53,366 @@ function FieldRow({ label, children }: { label: string; children: React.ReactNod
       <span className="shrink-0 pt-0.5 text-xs text-muted-foreground">{label}</span>
       <div className="flex min-w-0 flex-col items-end gap-1 text-right text-sm">{children}</div>
     </div>
+  );
+}
+
+function attachmentStatusLabel(att: FindingAttachmentItem): string {
+  if (att.convert_error) return `转换失败：${att.convert_error}`;
+  return att.converted ? "已转页图" : "转换中";
+}
+
+// FindingEvidenceExtras：证据附件（上传/列表/下载/删除/页图）与红框标注（出图/列表/查看）。
+// 端点均在 /api/exploration/findings/{id}/attachments 与 /annotations 下，绑定与继承口径由后端把关。
+function FindingEvidenceExtras({
+  findingId,
+  contextTask,
+  readOnly,
+}: {
+  findingId: string;
+  contextTask?: string;
+  readOnly: boolean;
+}) {
+  const [attachments, setAttachments] = React.useState<FindingAttachmentItem[]>([]);
+  const [annotations, setAnnotations] = React.useState<FindingRenderImage[]>([]);
+  const [bindings, setBindings] = React.useState<FindingTrafficBinding[]>([]);
+  const [loading, setLoading] = React.useState(true);
+  const [loadErr, setLoadErr] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+
+  const [uploadFile, setUploadFile] = React.useState<File | null>(null);
+  const [uploadCaption, setUploadCaption] = React.useState("");
+  const [uploadStep, setUploadStep] = React.useState("");
+  const [snapshotId, setSnapshotId] = React.useState("");
+  const [side, setSide] = React.useState<"request" | "response">("request");
+  const [annSummary, setAnnSummary] = React.useState("");
+  const [annText, setAnnText] = React.useState("");
+  const [annFrom, setAnnFrom] = React.useState("");
+  const [annTo, setAnnTo] = React.useState("");
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    setLoadErr("");
+    try {
+      const [atts, anns, traffic] = await Promise.all([
+        api.findingAttachments(findingId),
+        api.findingAnnotations(findingId),
+        api.findingTraffic(findingId, contextTask).catch(() => null),
+      ]);
+      setAttachments(atts);
+      setAnnotations(anns);
+      const list = traffic?.bindings ?? [];
+      setBindings(list);
+      setSnapshotId((cur) => cur || list[0]?.snapshot_id || "");
+    } catch (e) {
+      setLoadErr((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [findingId, contextTask]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  // 鉴权后的二进制响应（原附件 / 页图 PNG / 标注图 PNG）经 blob URL 打开或下载。
+  const openResponse = async (res: Promise<Response>, downloadName?: string) => {
+    const r = await res;
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    if (downloadName) a.download = downloadName;
+    else {
+      a.target = "_blank";
+      a.rel = "noreferrer";
+    }
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+
+  const upload = async () => {
+    if (!uploadFile || busy || readOnly) return;
+    setBusy(true);
+    try {
+      const step = Number(uploadStep);
+      const att = await api.uploadFindingAttachment(findingId, uploadFile, {
+        caption: uploadCaption.trim() || undefined,
+        step_index: Number.isInteger(step) && step > 0 ? step : undefined,
+      });
+      toast.success(`已上传附件「${att.name}」，页图异步转换中`);
+      setUploadFile(null);
+      setUploadCaption("");
+      setUploadStep("");
+      await load();
+    } catch (e) {
+      toast.error(`附件上传失败：${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeAttachment = async (att: FindingAttachmentItem) => {
+    if (busy || readOnly) return;
+    if (!window.confirm(`删除附件「${att.name}」？页图与证据链保留。`)) return;
+    setBusy(true);
+    try {
+      await api.deleteFindingAttachment(findingId, att.id);
+      toast.success(`已删除附件「${att.name}」`);
+      await load();
+    } catch (e) {
+      toast.error(`删除失败：${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const annotate = async () => {
+    if (!snapshotId || busy || readOnly) return;
+    const text = annText.trim();
+    if (!text && !annFrom && !annTo) {
+      toast.error("至少填写标注文本或行号区间");
+      return;
+    }
+    const items = [
+      {
+        ...(annFrom ? { from: Number(annFrom) } : {}),
+        ...(annTo ? { to: Number(annTo) } : {}),
+        ...(text ? { text } : {}),
+      },
+    ];
+    setBusy(true);
+    try {
+      const selected = bindings.find((b) => b.snapshot_id === snapshotId);
+      await api.annotateFinding(findingId, {
+        snapshot_id: snapshotId,
+        side,
+        summary: annSummary.trim() || undefined,
+        step_index: selected?.step_index ?? 0,
+        annotations: items,
+      });
+      toast.success("红框标注图已生成并入库");
+      setAnnText("");
+      setAnnFrom("");
+      setAnnTo("");
+      await load();
+    } catch (e) {
+      toast.error(`标注失败：${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">证据附件与红框标注</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        {loadErr && <p className="text-xs text-destructive">加载失败：{loadErr}</p>}
+        {loading && <p className="text-xs text-muted-foreground">加载中…</p>}
+
+        {/* 附件上传：图注可由人工给出，或留空由复现步骤派生 */}
+        {!readOnly && (
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="file"
+              aria-label="选择证据附件"
+              onChange={(e) => setUploadFile(e.target.files?.[0] ?? null)}
+              disabled={busy}
+              className="text-xs"
+            />
+            <input
+              className="h-7 w-48 rounded-md border bg-background px-2 text-xs"
+              placeholder="图注（可选）"
+              value={uploadCaption}
+              onChange={(e) => setUploadCaption(e.target.value)}
+              disabled={busy}
+            />
+            <input
+              className="h-7 w-24 rounded-md border bg-background px-2 text-xs"
+              type="number"
+              min={0}
+              placeholder="步骤号"
+              value={uploadStep}
+              onChange={(e) => setUploadStep(e.target.value)}
+              disabled={busy}
+            />
+            <Button size="sm" variant="outline" disabled={busy || !uploadFile} onClick={() => void upload()}>
+              <FileUpIcon /> 上传附件
+            </Button>
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium text-muted-foreground">附件（{attachments.length}）</p>
+          {attachments.length === 0 ? (
+            <p className="text-xs text-muted-foreground">（无附件）</p>
+          ) : (
+            attachments.map((att) => (
+              <div key={att.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2 text-xs">
+                <span className="min-w-0 flex-1 truncate font-mono" title={att.name}>
+                  {att.name}
+                </span>
+                <span className="text-muted-foreground">{att.kind}</span>
+                <span className="text-muted-foreground">{attachmentStatusLabel(att)}</span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-xs"
+                  disabled={busy}
+                  onClick={() =>
+                    void openResponse(api.findingAttachmentFile(findingId, att.id), att.name).catch((e: Error) =>
+                      toast.error(`下载附件失败：${e.message}`),
+                    )
+                  }
+                >
+                  下载原件
+                </Button>
+                {!readOnly && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-1.5 text-destructive"
+                    disabled={busy}
+                    onClick={() => void removeAttachment(att)}
+                    aria-label={`删除附件 ${att.name}`}
+                  >
+                    <Trash2Icon className="size-3.5" />
+                  </Button>
+                )}
+                {att.pages && att.pages.length > 0 && (
+                  <div className="flex w-full flex-wrap items-center gap-1.5 pl-2">
+                    {att.pages.map((page) => (
+                      <Button
+                        key={page.id}
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-xs"
+                        disabled={busy}
+                        title={page.summary || `第 ${page.page} 页`}
+                        onClick={() =>
+                          void openResponse(api.findingAttachmentPage(findingId, page.id)).catch((e: Error) =>
+                            toast.error(`打开页图失败：${e.message}`),
+                          )
+                        }
+                      >
+                        <ImageIcon className="size-3" />第 {page.page} 页{page.summary ? `：${page.summary}` : ""}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* 红框标注：仅可对已绑定快照出图 */}
+        <div className="space-y-2 rounded-md border p-3">
+          <p className="text-xs font-medium text-muted-foreground">红框标注（基于已绑定流量快照）</p>
+          {bindings.length === 0 || readOnly ? (
+            <p className="text-xs text-muted-foreground">
+              {readOnly ? "来源任务继承的发现为只读，不提供标注入口。" : "暂无已绑定流量快照，请先在流量证据区绑定。"}
+            </p>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1 text-xs">
+                  快照
+                  <select
+                    value={snapshotId}
+                    onChange={(e) => setSnapshotId(e.target.value)}
+                    className="h-7 max-w-56 rounded-md border bg-background px-2 text-xs"
+                    disabled={busy}
+                  >
+                    {bindings.map((b) => (
+                      <option key={b.id} value={b.snapshot_id}>
+                        {b.snapshot_id.slice(0, 24)}
+                        {b.step_index ? ` · 步骤${b.step_index}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1 text-xs">
+                  报文面
+                  <select
+                    value={side}
+                    onChange={(e) => setSide(e.target.value as "request" | "response")}
+                    className="h-7 rounded-md border bg-background px-2 text-xs"
+                    disabled={busy}
+                  >
+                    <option value="request">request</option>
+                    <option value="response">response</option>
+                  </select>
+                </label>
+                <input
+                  className="h-7 w-48 rounded-md border bg-background px-2 text-xs"
+                  placeholder="图注（可选，空则派生）"
+                  value={annSummary}
+                  onChange={(e) => setAnnSummary(e.target.value)}
+                  disabled={busy}
+                />
+                <input
+                  className="h-7 w-36 rounded-md border bg-background px-2 text-xs"
+                  placeholder="高亮文本"
+                  value={annText}
+                  onChange={(e) => setAnnText(e.target.value)}
+                  disabled={busy}
+                />
+                <input
+                  className="h-7 w-16 rounded-md border bg-background px-2 text-xs"
+                  type="number"
+                  min={1}
+                  placeholder="起行"
+                  value={annFrom}
+                  onChange={(e) => setAnnFrom(e.target.value)}
+                  disabled={busy}
+                />
+                <input
+                  className="h-7 w-16 rounded-md border bg-background px-2 text-xs"
+                  type="number"
+                  min={1}
+                  placeholder="止行"
+                  value={annTo}
+                  onChange={(e) => setAnnTo(e.target.value)}
+                  disabled={busy}
+                />
+                <Button size="sm" variant="outline" disabled={busy || !snapshotId} onClick={() => void annotate()}>
+                  生成标注图
+                </Button>
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs text-muted-foreground">已入库标注图（{annotations.length}）</p>
+                {annotations.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">（暂无标注图）</p>
+                ) : (
+                  annotations.map((img) => (
+                    <div key={img.id} className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-mono text-muted-foreground">
+                        #{img.id} · {img.side}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">{img.summary || "（无图注）"}</span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 px-2 text-xs"
+                        disabled={busy}
+                        onClick={() =>
+                          void openResponse(api.findingAnnotationImage(findingId, img.id)).catch((e: Error) =>
+                            toast.error(`打开标注图失败：${e.message}`),
+                          )
+                        }
+                      >
+                        <ImageIcon className="size-3" /> 查看 PNG
+                      </Button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -259,6 +619,12 @@ function FindingDetailInner() {
                 contextTask={contextTaskId || undefined}
                 readOnly={finding.inherited}
                 onChanged={load}
+              />
+              <FindingEvidenceExtras
+                key={`extras-${detailId}`}
+                findingId={detailId}
+                contextTask={contextTaskId || undefined}
+                readOnly={finding.inherited === true}
               />
               {/* 证据下方：详细报告(Markdown 渲染) */}
               <Card>

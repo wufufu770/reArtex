@@ -44,10 +44,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { ApiError, http } from "@/lib/api";
+import { ApiError, api, http } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 import { IntelNav } from "../cve-feed/_components/intel-nav";
@@ -261,6 +262,17 @@ export default function MonitorPage() {
   const [submitting, setSubmitting] = React.useState(false);
   // seqRef 丢弃过期响应：连续刷新时只有最新一次请求能落状态。
   const seqRef = React.useRef(0);
+  // 仓库配置编辑/启停（B-09C）：只展示 auth_ref 是否已配置，绝不回显引用值。
+  const [repoEditTarget, setRepoEditTarget] = React.useState<MonitorRepoView | null>(null);
+  const [repoForm, setRepoForm] = React.useState({
+    repo_url: "",
+    branch: "",
+    github_base_url: "",
+    auth_ref: "",
+    enabled: true,
+  });
+  const [repoLoading, setRepoLoading] = React.useState(false);
+  const [repoBusy, setRepoBusy] = React.useState(false);
 
   const load = React.useCallback(async () => {
     const seq = ++seqRef.current;
@@ -363,6 +375,92 @@ export default function MonitorPage() {
     }
   };
 
+  // 仓库行「启停」：PATCH /api/monitor/repos/{id}。
+  const toggleRepo = async (r: MonitorRepoView) => {
+    if (repoBusy || submitting) return;
+    setRepoBusy(true);
+    try {
+      await api.monitorRepoEnable(r.id, !r.enabled);
+      toast.success(`仓库 #${r.id} 已${r.enabled ? "停用" : "启用"}`);
+      await load();
+    } catch (e) {
+      toast.error(`启停失败：${e instanceof ApiError ? `HTTP ${e.status}：${e.message}` : (e as Error).message}`);
+    } finally {
+      setRepoBusy(false);
+    }
+  };
+
+  // 仓库行「编辑」：先 GET /api/monitor/repos/{id} 读回配置，再 POST upsert 保存。
+  const openRepoEdit = async (r: MonitorRepoView) => {
+    setRepoEditTarget(r);
+    setRepoForm({
+      repo_url: r.repo_url,
+      branch: r.branch,
+      github_base_url: "",
+      auth_ref: "",
+      enabled: r.enabled,
+    });
+    setRepoLoading(true);
+    try {
+      const detail = await api.monitorRepo(r.id);
+      setRepoForm((cur) => ({
+        ...cur,
+        repo_url: detail.repo_url || cur.repo_url,
+        branch: detail.branch || cur.branch,
+        github_base_url: detail.github_base_url || "",
+        enabled: detail.enabled === true,
+      }));
+    } catch (e) {
+      toast.error(`读取仓库配置失败：${(e as Error).message}`);
+    } finally {
+      setRepoLoading(false);
+    }
+  };
+
+  const saveRepoEdit = async () => {
+    if (!repoEditTarget || repoBusy) return;
+    const url = repoForm.repo_url.trim();
+    const branch = repoForm.branch.trim();
+    if (!url || !branch) {
+      toast.error("仓库 URL 与分支必填");
+      return;
+    }
+    setRepoBusy(true);
+    try {
+      await api.monitorRepoUpsert({
+        repo_url: url,
+        branch,
+        github_base_url: repoForm.github_base_url.trim() || undefined,
+        auth_ref: repoForm.auth_ref.trim() || undefined,
+        enabled: repoForm.enabled,
+      });
+      toast.success("仓库配置已保存");
+      setRepoEditTarget(null);
+      await load();
+    } catch (e) {
+      toast.error(`保存失败：${e instanceof ApiError ? `HTTP ${e.status}：${e.message}` : (e as Error).message}`);
+    } finally {
+      setRepoBusy(false);
+    }
+  };
+
+  const deleteRepo = async () => {
+    if (!repoEditTarget || repoBusy) return;
+    if (!window.confirm(`删除监测仓库 #${repoEditTarget.id}（${repoEditTarget.repo_url}）？存在挂靠发现时后端会拒绝。`))
+      return;
+    setRepoBusy(true);
+    try {
+      await api.monitorRepoDelete(repoEditTarget.id);
+      toast.success("仓库配置已删除");
+      setRepoEditTarget(null);
+      await load();
+    } catch (e) {
+      toast.error(`删除失败：${e instanceof ApiError ? `HTTP ${e.status}：${e.message}` : (e as Error).message}`);
+    } finally {
+      setRepoBusy(false);
+    }
+  };
+
   const firstLoad = loading && !error && repos.length === 0 && findings.length === 0;
 
   return (
@@ -431,6 +529,7 @@ export default function MonitorPage() {
                         <TableHead>凭据</TableHead>
                         <TableHead>游标（last_seen）</TableHead>
                         <TableHead>配置时间</TableHead>
+                        <TableHead className="text-right">操作</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -458,6 +557,26 @@ export default function MonitorPage() {
                           </TableCell>
                           <TableCell className="whitespace-nowrap text-muted-foreground text-xs">
                             {fmtTime(r.created_at)}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <div className="inline-flex justify-end gap-1">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={repoBusy || submitting}
+                                onClick={() => void toggleRepo(r)}
+                              >
+                                {r.enabled ? "停用" : "启用"}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={repoBusy || submitting}
+                                onClick={() => void openRepoEdit(r)}
+                              >
+                                编辑
+                              </Button>
+                            </div>
                           </TableCell>
                         </TableRow>
                       ))}
@@ -622,6 +741,98 @@ export default function MonitorPage() {
               </DialogFooter>
             </>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* 仓库配置编辑弹窗：GET 详情回显 + POST upsert 保存 + DELETE 删除。 */}
+      <Dialog
+        open={repoEditTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !repoBusy) setRepoEditTarget(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>编辑监测仓库 #{repoEditTarget?.id}</DialogTitle>
+            <DialogDescription>
+              repo_url + branch 为幂等键（修改后会新增/更新对应配置，旧配置不会自动删除）； auth_ref 只填引用串，不收
+              token 明文，留空表示保持现有凭据引用不变。
+            </DialogDescription>
+          </DialogHeader>
+          {repoLoading ? (
+            <p className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2Icon className="animate-spin" /> 读取仓库配置…
+            </p>
+          ) : (
+            <div className="grid gap-3">
+              <div className="grid gap-1.5">
+                <Label htmlFor="monitor-repo-url">仓库 URL（https://）</Label>
+                <Input
+                  id="monitor-repo-url"
+                  value={repoForm.repo_url}
+                  onChange={(e) => setRepoForm((c) => ({ ...c, repo_url: e.target.value }))}
+                  disabled={repoBusy}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="monitor-repo-branch">分支</Label>
+                <Input
+                  id="monitor-repo-branch"
+                  value={repoForm.branch}
+                  onChange={(e) => setRepoForm((c) => ({ ...c, branch: e.target.value }))}
+                  disabled={repoBusy}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="monitor-repo-base">GitHub API Base（可选）</Label>
+                <Input
+                  id="monitor-repo-base"
+                  value={repoForm.github_base_url}
+                  onChange={(e) => setRepoForm((c) => ({ ...c, github_base_url: e.target.value }))}
+                  placeholder="留空走默认"
+                  disabled={repoBusy}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="monitor-repo-auth-ref">凭据引用 auth_ref（可选，非 token 明文）</Label>
+                <Input
+                  id="monitor-repo-auth-ref"
+                  value={repoForm.auth_ref}
+                  onChange={(e) => setRepoForm((c) => ({ ...c, auth_ref: e.target.value }))}
+                  placeholder="留空保持现有配置"
+                  disabled={repoBusy}
+                />
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={repoForm.enabled}
+                  onChange={(e) => setRepoForm((c) => ({ ...c, enabled: e.target.checked }))}
+                  disabled={repoBusy}
+                />
+                启用该仓库监测
+              </label>
+            </div>
+          )}
+          <DialogFooter className="justify-between sm:justify-between">
+            <Button variant="destructive" onClick={() => void deleteRepo()} disabled={repoBusy || repoLoading}>
+              删除配置
+            </Button>
+            <div className="flex gap-2">
+              <DialogClose asChild>
+                <Button variant="outline" disabled={repoBusy}>
+                  取消
+                </Button>
+              </DialogClose>
+              <Button
+                onClick={() => void saveRepoEdit()}
+                disabled={repoBusy || repoLoading || !repoForm.repo_url.trim() || !repoForm.branch.trim()}
+              >
+                {repoBusy && <Loader2Icon className="animate-spin" />}
+                保存
+              </Button>
+            </div>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

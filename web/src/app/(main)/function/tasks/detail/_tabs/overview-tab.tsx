@@ -28,6 +28,15 @@ import { DifficultyBadge, GradeBadge, ImpactBadge } from "@/components/task-leve
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
@@ -350,6 +359,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingGoalId, setEditingGoalId] = React.useState<string | null>(null);
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
+  // 目标不可达标定/解除（reason 为空即解除，仅暂停不结算）。
+  const [unreachableTarget, setUnreachableTarget] = React.useState<(TaskGoal & { blocked_reason?: string }) | null>(
+    null,
+  );
+  const [unreachableReason, setUnreachableReason] = React.useState("");
+  const [unreachableBusy, setUnreachableBusy] = React.useState(false);
+  const [regrading, setRegrading] = React.useState(false);
   // 约束管理：约束列表 + 新增表单 + 行内编辑状态。
   const [constraints, setConstraints] = React.useState<TaskConstraint[]>([]);
   const [conText, setConText] = React.useState("");
@@ -429,6 +445,39 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       setGoalErr(e instanceof Error ? e.message : "保存失败");
     } finally {
       setGoalBusy(false);
+    }
+  };
+
+  // G3-a：open 目标可标为不可达（只暂停不结算）；空理由=解除标记。
+  const markUnreachable = async (g: TaskGoal, reason: string) => {
+    setGoalBusy(true);
+    setGoalErr("");
+    try {
+      await api.markGoalUnreachable(taskId, g.id, reason);
+      toast.success(reason ? "目标已标为不可达（任务仅暂停，不结算）" : "已解除目标不可达标记");
+      setUnreachableTarget(null);
+      setUnreachableReason("");
+      await loadGoals();
+    } catch (e) {
+      setGoalErr(e instanceof Error ? e.message : "标记失败");
+      toast.error(`标记不可达失败：${(e as Error).message}`);
+    } finally {
+      setGoalBusy(false);
+    }
+  };
+
+  // 终态任务人工重新评级（写入审计链，等级可能不变）。
+  const regrade = async () => {
+    if (regrading) return;
+    setRegrading(true);
+    try {
+      const updated = await api.regradeTask(taskId);
+      setTask(updated);
+      toast.success(`已重新评级：${updated.grade || "—"}`);
+    } catch (e) {
+      toast.error(`重新评级失败：${(e as Error).message}`);
+    } finally {
+      setRegrading(false);
     }
   };
 
@@ -705,7 +754,22 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </p>
           </div>
           <div className="flex flex-col gap-1.5">
-            <div className="font-medium text-muted-foreground text-xs">评级</div>
+            <div className="flex items-center gap-2">
+              <div className="font-medium text-muted-foreground text-xs">评级</div>
+              {["done", "failed", "timeout"].includes(task?.status ?? "") && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-xs"
+                  disabled={regrading}
+                  onClick={() => void regrade()}
+                  title="按当前证据重新计算终态评级（写入审计链）"
+                >
+                  {regrading && <Spinner data-icon="inline-start" />}
+                  重新评级
+                </Button>
+              )}
+            </div>
             <GradeBadge g={task?.grade} />
           </div>
           <div className="flex flex-col gap-1.5">
@@ -870,6 +934,34 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs">
                         {g.vulnclass}
                       </span>
+                    )}
+                    {(g as TaskGoal & { blocked_reason?: string }).blocked_reason ? (
+                      <Badge
+                        variant="outline"
+                        className="shrink-0 text-[10px] text-amber-600"
+                        title={(g as TaskGoal & { blocked_reason?: string }).blocked_reason}
+                      >
+                        不可达
+                      </Badge>
+                    ) : null}
+                    {g.state === "open" && !["done", "failed", "timeout"].includes(task?.status ?? "") && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5 text-xs"
+                        disabled={goalBusy}
+                        onClick={() => {
+                          if ((g as TaskGoal & { blocked_reason?: string }).blocked_reason) {
+                            void markUnreachable(g, "");
+                            return;
+                          }
+                          setUnreachableTarget(g as TaskGoal & { blocked_reason?: string });
+                          setUnreachableReason("");
+                        }}
+                        title="标记目标不可达（仅暂停不结算）；已有标记时可解除"
+                      >
+                        {(g as TaskGoal & { blocked_reason?: string }).blocked_reason ? "解除不可达" : "标记不可达"}
+                      </Button>
                     )}
                     <Button
                       size="sm"
@@ -1374,6 +1466,55 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <StatCard label="确认发现" value={taskFindings.length} icon={BugIcon} sub="本任务" />
         <StatCard label="意图总数" value={intents.length} icon={AlertTriangleIcon} sub="本任务全部意图" />
       </div>
+
+      {/* 标记目标不可达：reason 必填，只暂停不结算 */}
+      <Dialog
+        open={unreachableTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !unreachableBusy) {
+            setUnreachableTarget(null);
+            setUnreachableReason("");
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>标记目标不可达</DialogTitle>
+            <DialogDescription>
+              写明不可达原因后只暂停该目标（不会结算任务）；后续可在目标行点「解除不可达」清标记。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <div className="rounded-md border px-3 py-2 text-sm">{unreachableTarget?.text}</div>
+            <Textarea
+              aria-label="不可达原因"
+              value={unreachableReason}
+              onChange={(e) => setUnreachableReason(e.target.value)}
+              placeholder="例如：入口已下线、目标无授权范围"
+              rows={3}
+            />
+          </div>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" disabled={unreachableBusy}>
+                取消
+              </Button>
+            </DialogClose>
+            <Button
+              disabled={unreachableBusy || !unreachableReason.trim()}
+              onClick={() => {
+                if (!unreachableTarget) return;
+                setUnreachableBusy(true);
+                void markUnreachable(unreachableTarget, unreachableReason.trim()).finally(() =>
+                  setUnreachableBusy(false),
+                );
+              }}
+            >
+              确认标为不可达
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

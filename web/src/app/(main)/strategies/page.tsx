@@ -49,7 +49,15 @@ const ALL_STATES = "__all__";
 // 策略库变动很慢（人工裁决 + curator 后台动作），15 秒一轮足够跟上。
 const POLL_MS = 15_000;
 
-function StrategyRow({ strategy, onEdit }: { strategy: Strategy; onEdit: (strategy: Strategy) => void }) {
+function StrategyRow({
+  strategy,
+  onEdit,
+  onRevive,
+}: {
+  strategy: Strategy;
+  onEdit: (strategy: Strategy) => void;
+  onRevive: (strategy: Strategy) => void;
+}) {
   // 行内展开（v0.9.17 用户拍板「策略的要能展开」）：默认摘要在单元格里截断，
   // 点箭头展开看全文（正文六元组仍在详情页）。
   const [open, setOpen] = React.useState(false);
@@ -118,10 +126,23 @@ function StrategyRow({ strategy, onEdit }: { strategy: Strategy; onEdit: (strate
         </div>
       </TableCell>
       <TableCell>
-        <Button size="sm" variant="ghost" onClick={() => onEdit(strategy)} title="编辑名称与摘要（版本化保存）">
-          <PencilIcon data-icon="inline-start" />
-          编辑
-        </Button>
+        <div className="flex items-center gap-1">
+          {strategy.state === "retired" && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onRevive(strategy)}
+              title="人工复活退役策略（清零失败计数并重计，写审计链）"
+            >
+              <RefreshCwIcon data-icon="inline-start" />
+              复活
+            </Button>
+          )}
+          <Button size="sm" variant="ghost" onClick={() => onEdit(strategy)} title="编辑名称与摘要（版本化保存）">
+            <PencilIcon data-icon="inline-start" />
+            编辑
+          </Button>
+        </div>
       </TableCell>
     </TableRow>
   );
@@ -131,10 +152,12 @@ function StrategyTable({
   rows,
   loaded,
   onEdit,
+  onRevive,
 }: {
   rows: Strategy[];
   loaded: boolean;
   onEdit: (strategy: Strategy) => void;
+  onRevive: (strategy: Strategy) => void;
 }) {
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
@@ -167,7 +190,7 @@ function StrategyTable({
       </TableHeader>
       <TableBody>
         {rows.map((s) => (
-          <StrategyRow key={s.id} strategy={s} onEdit={onEdit} />
+          <StrategyRow key={s.id} strategy={s} onEdit={onEdit} onRevive={onRevive} />
         ))}
       </TableBody>
     </Table>
@@ -193,6 +216,11 @@ export default function StrategiesPage() {
   const [editName, setEditName] = React.useState("");
   const [editSummary, setEditSummary] = React.useState("");
   const [savingEdit, setSavingEdit] = React.useState(false);
+
+  // 行内「复活」确认弹窗：后端要求显式 actor 并写审计链。
+  const [reviveTarget, setReviveTarget] = React.useState<Strategy | null>(null);
+  const [reviveActor, setReviveActor] = React.useState("operator");
+  const [reviving, setReviving] = React.useState(false);
 
   // 内容没变就不 setState，避免整页重渲染（与任务页同一套做法）。
   const lastRef = React.useRef<string>("");
@@ -296,6 +324,28 @@ export default function StrategiesPage() {
     }
   }
 
+  // I-03：人工复活只接受 retired 策略；成功后 miss 计数清零、策略重回 active。
+  async function confirmRevive() {
+    if (!reviveTarget || reviving) return;
+    const actor = reviveActor.trim();
+    if (!actor) {
+      toast.error("必须填写操作人");
+      return;
+    }
+    setReviving(true);
+    try {
+      await api.reviveStrategy(reviveTarget.id, actor);
+      toast.success(`策略 #${reviveTarget.id} 已复活，失败计数清零重计`);
+      setReviveTarget(null);
+      lastRef.current = "";
+      await load();
+    } catch (e) {
+      toast.error(`复活失败：${(e as Error).message}`);
+    } finally {
+      setReviving(false);
+    }
+  }
+
   const keyword = query.trim().toLowerCase();
   const visible = keyword
     ? rows.filter(
@@ -396,7 +446,15 @@ export default function StrategiesPage() {
           </div>
           {/* 表区视口内滚动（0.17.88） */}
           <div className="min-h-0 flex-1 overflow-auto">
-            <StrategyTable rows={visible} loaded={loaded} onEdit={openEdit} />
+            <StrategyTable
+              rows={visible}
+              loaded={loaded}
+              onEdit={openEdit}
+              onRevive={(s) => {
+                setReviveTarget(s);
+                setReviveActor("operator");
+              }}
+            />
           </div>
         </CardContent>
       </Card>
@@ -496,6 +554,44 @@ export default function StrategiesPage() {
             <Button onClick={() => void saveEdit()} disabled={savingEdit || !editName.trim()}>
               {savingEdit && <Spinner data-icon="inline-start" />}
               {savingEdit ? "保存中…" : "保存"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 人工复活退役策略：清零 KB 失败计数并重计，操作人进审计链 */}
+      <Dialog
+        open={reviveTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !reviving) setReviveTarget(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>复活策略 #{reviveTarget?.id}</DialogTitle>
+            <DialogDescription>
+              该策略当前为 retired。复活将恢复 active、清零失败计数与 miss 明细，并写入审计链；操作人必填。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-4 py-2">
+            <div className="rounded-md border px-3 py-2 text-sm">{reviveTarget?.name}</div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="strategy-revive-actor">操作人（必填）</Label>
+              <Input
+                id="strategy-revive-actor"
+                value={reviveActor}
+                onChange={(e) => setReviveActor(e.target.value)}
+                placeholder="例如：operator"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setReviveTarget(null)} disabled={reviving}>
+              取消
+            </Button>
+            <Button onClick={() => void confirmRevive()} disabled={reviving || !reviveActor.trim()}>
+              {reviving && <Spinner data-icon="inline-start" />}
+              确认复活
             </Button>
           </DialogFooter>
         </DialogContent>

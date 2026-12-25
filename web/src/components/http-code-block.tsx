@@ -228,6 +228,7 @@ export function HttpCodeBlock({
   onSearchTermChange,
   onDownload,
   blobSource,
+  onFetchBlob,
   onFullBody,
   className,
 }: {
@@ -237,6 +238,8 @@ export function HttpCodeBlock({
   onDownload?: () => void;
   // 超限正文的 blob 句柄：仅内联 8 KiB 预览时据此取回完整正文。
   blobSource?: { id: string; side: "request" | "response" };
+  // 非流量页（如 MITM 项目详情）改由调用方提供按 side 取全文的实现。
+  onFetchBlob?: (side: "request" | "response", hash: string) => Promise<Blob>;
   onFullBody?: (side: "request" | "response", fullRaw: string) => void;
   className?: string;
 }) {
@@ -290,7 +293,8 @@ export function HttpCodeBlock({
 
   // 有 @blob 指针时从 blob 端点取回完整正文；取回失败/超限明确报错，不落截断预览。
   const loadFullBody = React.useCallback(async (): Promise<string | null> => {
-    if (!blobSource || !truncatedHash) {
+    const side = blobSource?.side ?? (onFetchBlob ? ("request" as const) : null);
+    if ((!blobSource && !onFetchBlob) || !truncatedHash || !side) {
       const msg = "正文含 @blob 截断标记但缺少流量来源，无法取回完整正文";
       setBlobErrorFor({ raw, message: msg });
       toast.error(msg);
@@ -299,11 +303,13 @@ export function HttpCodeBlock({
     setBlobBusy(true);
     setBlobErrorFor(null);
     try {
-      const { blob } = await api.trafficBlob(blobSource.id, blobSource.side);
+      const blob = onFetchBlob
+        ? await onFetchBlob(side, truncatedHash)
+        : (await api.trafficBlob(blobSource!.id, side)).blob;
       const full = replaceTruncatedBody(raw, await blob.text());
       if (extractBlobHash(full)) throw new Error("取回的正文仍含截断标记");
       setFullRawFor({ raw, full });
-      onFullBody?.(blobSource.side, full);
+      onFullBody?.(side, full);
       toast.success(`已取回完整正文（${(blob.size / 1024).toFixed(1)} KiB）`);
       return full;
     } catch (e) {
@@ -314,7 +320,7 @@ export function HttpCodeBlock({
     } finally {
       setBlobBusy(false);
     }
-  }, [blobSource, truncatedHash, raw, onFullBody]);
+  }, [blobSource, onFetchBlob, truncatedHash, raw, onFullBody]);
 
   const downloadPacket = async () => {
     if (onDownload) {
@@ -469,7 +475,7 @@ export function HttpCodeBlock({
             variant="ghost"
             size="sm"
             className="h-6 shrink-0 px-2 text-xs"
-            disabled={blobBusy || !blobSource}
+            disabled={blobBusy || (!blobSource && !onFetchBlob)}
             onClick={() => void loadFullBody()}
           >
             {blobBusy ? "取回中…" : "取回完整正文"}
@@ -479,7 +485,7 @@ export function HttpCodeBlock({
             variant="ghost"
             size="sm"
             className="h-6 shrink-0 px-2 text-xs"
-            disabled={blobBusy || !blobSource}
+            disabled={blobBusy || (!blobSource && !onFetchBlob)}
             onClick={() => void downloadPacket()}
           >
             下载完整正文

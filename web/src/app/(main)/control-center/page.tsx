@@ -2,10 +2,21 @@
 
 import * as React from "react";
 
-import { RadioIcon } from "lucide-react";
+import { Loader2Icon, RadioIcon } from "lucide-react";
+import { toast } from "sonner";
 
 import { DeleteApprovalPanel } from "@/components/delete-approval/DeleteApprovalCard";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { api, sseUrl } from "@/lib/api";
 import type { ControlCenterDAGNode, ControlCenterExceptionItem, ControlCenterSummary, Task } from "@/lib/types";
 
@@ -169,6 +180,83 @@ export default function ControlCenterPage() {
     }
   }, [taskId, dagHasMore, dagNextBefore, loadingMore, dagStatus, dagTotal]);
 
+  // D-10-W3：控制中心写操作（暂停/恢复/人工中止/改运行档），全部带审计回执。
+  const [actionBusy, setActionBusy] = React.useState(false);
+  const [actionErr, setActionErr] = React.useState("");
+  const [abortOpen, setAbortOpen] = React.useState(false);
+  const [profileOpen, setProfileOpen] = React.useState(false);
+  const [profileVersion, setProfileVersion] = React.useState<number | null>(null);
+  const [profileLevel, setProfileLevel] = React.useState<"L1" | "L2" | "L3">("L1");
+  const [profileLoading, setProfileLoading] = React.useState(false);
+
+  const runTaskAction = React.useCallback(
+    async (action: "pause" | "resume" | "abort") => {
+      if (!taskId || actionBusy) return;
+      setActionBusy(true);
+      setActionErr("");
+      try {
+        let receipt: import("@/lib/api").ControlCenterActionReceipt;
+        let label: string;
+        if (action === "pause") {
+          receipt = await api.controlCenterTaskPause(taskId);
+          label = "已暂停";
+        } else if (action === "resume") {
+          receipt = await api.controlCenterTaskResume(taskId);
+          label = "已恢复";
+        } else {
+          receipt = await api.controlCenterTaskAbort(taskId);
+          label = "已人工中止";
+        }
+        toast.success(`任务 #${taskId} ${label}` + (receipt.audit_recorded ? "（已记审计）" : ""));
+        setAbortOpen(false);
+        await refreshSummary(taskId);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setActionErr(msg);
+        toast.error(`操作失败：${msg}`);
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [taskId, actionBusy, refreshSummary],
+  );
+
+  const openProfileDialog = React.useCallback(async () => {
+    if (!taskId) return;
+    setActionErr("");
+    setProfileOpen(true);
+    setProfileLoading(true);
+    setProfileVersion(null);
+    try {
+      const p = await api.runProfile(taskId);
+      setProfileVersion(p.version);
+      setProfileLevel(p.level === "L2" || p.level === "L3" ? p.level : "L1");
+    } catch (e) {
+      setActionErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setProfileLoading(false);
+    }
+  }, [taskId]);
+
+  const submitProfile = React.useCallback(async () => {
+    if (!taskId || profileVersion === null) return;
+    setActionBusy(true);
+    setActionErr("");
+    try {
+      const r = await api.controlCenterTaskProfile(taskId, profileLevel, profileVersion);
+      if (r.error) throw new Error(r.error);
+      toast.success(`任务 #${taskId} 运行档位已改为 ${profileLevel}`);
+      setProfileOpen(false);
+      await refreshSummary(taskId);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setActionErr(msg);
+      toast.error(`改档失败：${msg}`);
+    } finally {
+      setActionBusy(false);
+    }
+  }, [taskId, profileVersion, profileLevel, refreshSummary]);
+
   const errs = summary?.errors ?? {};
 
   return (
@@ -178,7 +266,7 @@ export default function ControlCenterPage() {
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <h1 className="text-lg font-semibold tracking-tight">自治控制中心</h1>
-            <Badge variant="outline">只读视图</Badge>
+            <Badge variant="outline">只读聚合 · 人工操作</Badge>
             <Badge variant={syncMode === "sse" ? "default" : "secondary"} className="gap-1">
               <RadioIcon className="h-3 w-3" />
               {syncMode === "sse" ? "SSE 实时" : "轮询降级"}
@@ -206,12 +294,39 @@ export default function ControlCenterPage() {
               ))
             )}
           </select>
+          {taskId && (
+            <>
+              <Button size="sm" variant="outline" disabled={actionBusy} onClick={() => void runTaskAction("pause")}>
+                {actionBusy && <Loader2Icon className="animate-spin" />}
+                暂停
+              </Button>
+              <Button size="sm" variant="outline" disabled={actionBusy} onClick={() => void runTaskAction("resume")}>
+                恢复
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={actionBusy || profileLoading}
+                onClick={() => void openProfileDialog()}
+              >
+                改档
+              </Button>
+              <Button size="sm" variant="destructive" disabled={actionBusy} onClick={() => setAbortOpen(true)}>
+                中止
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
       {summaryErr ? (
         <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           摘要拉取失败：{summaryErr}
+        </div>
+      ) : null}
+      {actionErr ? (
+        <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          任务操作失败：{actionErr}
         </div>
       ) : null}
 
@@ -246,6 +361,92 @@ export default function ControlCenterPage() {
           <DeleteApprovalPanel />
         </div>
       </div>
+
+      {/* 人工中止二次确认：走 control_center.task_aborted 审计链，不同步 Supervisor ABORTED */}
+      <Dialog
+        open={abortOpen}
+        onOpenChange={(open) => {
+          if (!open && !actionBusy) setAbortOpen(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>中止任务 #{taskId}？</DialogTitle>
+            <DialogDescription>
+              将调用人工中止通道停止该任务并写入审计回执（不同步 Supervisor ABORTED 状态）。请确认后再操作。
+            </DialogDescription>
+          </DialogHeader>
+          {actionErr && <p className="text-xs text-destructive">{actionErr}</p>}
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" disabled={actionBusy}>
+                取消
+              </Button>
+            </DialogClose>
+            <Button variant="destructive" disabled={actionBusy} onClick={() => void runTaskAction("abort")}>
+              {actionBusy && <Loader2Icon className="animate-spin" />}
+              确认中止
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 改运行档位：先读当前乐观锁 version，再提交 L1/L2/L3 */}
+      <Dialog
+        open={profileOpen}
+        onOpenChange={(open) => {
+          if (!open && !actionBusy) setProfileOpen(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>修改任务 #{taskId} 运行档位</DialogTitle>
+            <DialogDescription>
+              运行档位由乐观锁保护；提交失败（如并发改档）请关闭后重新打开刷新版本。
+            </DialogDescription>
+          </DialogHeader>
+          {profileLoading && (
+            <p className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2Icon className="animate-spin" /> 读取当前档位与版本…
+            </p>
+          )}
+          {!profileLoading && profileVersion === null && (
+            <p className="text-sm text-destructive">无法读取当前运行档位：{actionErr}</p>
+          )}
+          {!profileLoading && profileVersion !== null && (
+            <div className="grid gap-2">
+              <label htmlFor="cc-profile-level" className="text-xs text-muted-foreground">
+                目标档位（当前版本 v{profileVersion}）
+              </label>
+              <select
+                id="cc-profile-level"
+                value={profileLevel}
+                onChange={(e) => setProfileLevel(e.target.value as "L1" | "L2" | "L3")}
+                className="h-8 rounded-md border bg-background px-2 text-sm"
+              >
+                <option value="L1">L1 · 自动</option>
+                <option value="L2">L2 · 升级人工</option>
+                <option value="L3">L3 · 直接拒绝</option>
+              </select>
+            </div>
+          )}
+          {actionErr && <p className="text-xs text-destructive">{actionErr}</p>}
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline" disabled={actionBusy}>
+                取消
+              </Button>
+            </DialogClose>
+            <Button
+              disabled={actionBusy || profileLoading || profileVersion === null}
+              onClick={() => void submitProfile()}
+            >
+              {actionBusy && <Loader2Icon className="animate-spin" />}
+              确认改档
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

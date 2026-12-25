@@ -159,7 +159,11 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 	// 与 traffic/egress.go 的 parseProxyAuthTask 口径一致。不写内层请求头，避免
 	// CONNECT 隧道把能力凭据透传给目标站。
 	token := traffic.SignEgressTaskToken(chosenTask)
+	// 出网身份唯一来自 proxyURL.User（与 egressGate CONNECT 口径一致），
+	// 同时剥离内层 Proxy-Authorization 与 X-Artex-Task-Token，防止重放原文
+	// 携带任意有效任务令牌绕过 chosenTask 的项目范围预检或伪造流量归属。
 	httpReq.Header.Del("Proxy-Authorization")
+	httpReq.Header.Del("X-Artex-Task-Token")
 	proxyURL := &url.URL{Scheme: "http", Host: run.addr, User: url.UserPassword(token, "")}
 	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableCompression: true}
 	if scheme == "https" {

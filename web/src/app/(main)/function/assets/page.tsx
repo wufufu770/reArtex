@@ -4,8 +4,10 @@ import * as React from "react";
 
 import {
   BuildingIcon,
+  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  FileUpIcon,
   GlobeIcon,
   KeyRoundIcon,
   LayoutTemplateIcon,
@@ -134,6 +136,14 @@ export default function AssetsPage() {
   const [companyDeleteAssets, setCompanyDeleteAssets] = React.useState(false);
   const [companyDeleting, setCompanyDeleting] = React.useState(false);
 
+  // 从文件导入资产（先走 chatUpload 落到任务工作区，再交给 /api/assets/import-file 解析）
+  const [importOpen, setImportOpen] = React.useState(false);
+  const [importTasks, setImportTasks] = React.useState<{ id: string; name: string }[]>([]);
+  const [importTaskId, setImportTaskId] = React.useState("");
+  const [importFile, setImportFile] = React.useState<File | null>(null);
+  const [importing, setImporting] = React.useState(false);
+  const [importErr, setImportErr] = React.useState("");
+
   // Companies + per-type counts (tab badges) — loaded on demand, no background polling.
   const loadMeta = React.useCallback(() => {
     api
@@ -220,6 +230,43 @@ export default function AssetsPage() {
       setCompanyDeleting(false);
       setCompanyDeleteTarget(null);
       setCompanyDeleteAssets(false);
+    }
+  };
+
+  const openImport = () => {
+    setImportOpen(true);
+    setImportErr("");
+    setImportFile(null);
+    api
+      .tasks()
+      .then((r) => {
+        setImportTasks(r.tasks.map((t) => ({ id: t.id, name: t.name || t.description || `#${t.id}` })));
+        setImportTaskId((cur) => cur || r.active || r.tasks[0]?.id || "");
+      })
+      .catch((e) => setImportErr((e as Error).message));
+  };
+
+  const submitImport = async () => {
+    if (!importTaskId || !importFile || importing) return;
+    setImporting(true);
+    setImportErr("");
+    try {
+      // 后端只接受工作区内的绝对路径：先经 chatUpload 落在 tasks/<id>/uploads/。
+      const uploaded = await api.chatUpload("task", importTaskId, [importFile]);
+      const abs = uploaded.attachments[0]?.abs;
+      if (!abs) throw new Error("上传成功但未返回工作区文件路径");
+      const r = await api.assetImportFile(importTaskId, abs);
+      toast.success(`文件导入完成：新增 ${r.imported} 条，跳过 ${r.skipped} 条`, {
+        description: r.notes.length > 0 ? r.notes.join("；") : undefined,
+      });
+      setImportOpen(false);
+      setImportFile(null);
+      refresh();
+    } catch (e) {
+      setImportErr((e as Error).message);
+      toast.error(`文件导入失败：${(e as Error).message}`);
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -329,6 +376,9 @@ export default function AssetsPage() {
           )}
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> 刷新
+          </Button>
+          <Button variant="outline" size="sm" onClick={openImport}>
+            <FileUpIcon className="size-4" /> 从文件导入
           </Button>
           <CompanyDialog onSaved={refresh} />
         </div>
@@ -806,6 +856,64 @@ export default function AssetsPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* 从文件导入：先上传到任务工作区 uploads/，再按表格主机解析入库 */}
+      <Dialog
+        open={importOpen}
+        onOpenChange={(open) => {
+          if (!open && !importing) setImportOpen(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>从文件导入资产</DialogTitle>
+            <DialogDescription>
+              选择任务与表格/主机清单文件（CSV/TXT）。文件先上传至任务工作区，再由服务端解析 IP 与子域名并去重入库。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3">
+            <label className="grid gap-1 text-xs text-muted-foreground">
+              目标任务
+              <select
+                value={importTaskId}
+                onChange={(e) => setImportTaskId(e.target.value)}
+                className="h-8 rounded-md border bg-background px-2 text-sm text-foreground"
+                disabled={importing}
+              >
+                {importTasks.length === 0 ? (
+                  <option value="">暂无任务</option>
+                ) : (
+                  importTasks.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      #{t.id} {t.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+            <label className="grid gap-1 text-xs text-muted-foreground">
+              主机清单文件
+              <input
+                type="file"
+                accept=".csv,.txt,.tsv,text/plain,text/csv"
+                onChange={(e) => setImportFile(e.target.files?.[0] ?? null)}
+                disabled={importing}
+                className="text-sm text-foreground"
+              />
+            </label>
+            {importErr && <p className="text-xs text-destructive">导入失败：{importErr}</p>}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setImportOpen(false)} disabled={importing}>
+              取消
+            </Button>
+            <Button onClick={() => void submitImport()} disabled={importing || !importTaskId || !importFile}>
+              {importing ? <RefreshCwIcon className="size-4 animate-spin" /> : <CheckIcon className="size-4" />}
+              导入
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

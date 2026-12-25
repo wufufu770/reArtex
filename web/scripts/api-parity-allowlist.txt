@@ -1,0 +1,49 @@
+# API-PARITY-1 显式白名单：仅允许内部/运维/外部契约与已确认动态拼接路径。
+# 格式：/api/path | 理由（每条必填，新增条目需在提交说明中说明）。
+
+/api/active | 内部/运维契约，非用户操作入口
+/api/advisor/reports | 内部/运维契约，非用户操作入口
+/api/advisor/reports/{}/status | 内部/运维契约，非用户操作入口
+/api/advisor/run | 内部/运维契约，非用户操作入口
+/api/agents/{}/prompts | 内部/运维契约，非用户操作入口
+/api/agents/{}/variables | 内部/运维契约，非用户操作入口
+/api/audit | 内部/运维契约，非用户操作入口
+/api/audit/anchor | 内部/运维契约，非用户操作入口
+/api/context-snapshots/{}/restore | 内部/运维契约，非用户操作入口
+/api/conversations/delete/batch | 内部/运维契约，非用户操作入口
+/api/conversations/{}/snapshots | 内部/运维契约，非用户操作入口
+/api/diagnostics | 内部/运维契约，非用户操作入口
+/api/diagnostics/bundle | 内部/运维契约，非用户操作入口
+/api/diagnostics/progress-stall | 内部/运维契约，非用户操作入口
+/api/exploration/findings/{}/merge | 内部/运维契约，非用户操作入口
+/api/exploration/frontier | 内部/运维契约，非用户操作入口
+/api/gc | 内部/运维契约，非用户操作入口
+/api/kb/drafts | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/kb/drafts/{}/approve | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/kb/drafts/{}/reject | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/kb/search | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/llm | 内部/运维契约，非用户操作入口
+/api/llm/attribution | 内部/运维契约，非用户操作入口
+/api/llm/budgets | 内部/运维契约，非用户操作入口
+/api/llm/channels | 内部/运维契约，非用户操作入口
+/api/logs | 内部/运维契约，非用户操作入口
+/api/metrics | 内部/运维契约，非用户操作入口
+/api/metrics/adjudicator | 内部/运维契约，非用户操作入口
+/api/metrics/run | 内部/运维契约，非用户操作入口
+/api/mitm/projects/{}/blob | 前端经动态路径拼接调用（fetchBlob/side-questions 等），静态 AST 不展开
+/api/personal/objectives/{}/verify | 内部/运维契约，非用户操作入口
+/api/personal/summaries/{} | 内部/运维契约，非用户操作入口
+/api/self-evolve/veto/exports/{} | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/sessions/attachments/{}/{}/sessions | 内部/运维契约，非用户操作入口
+/api/side-questions/{}/cancel | 前端经动态路径拼接调用（fetchBlob/side-questions 等），静态 AST 不展开
+/api/tasks/{}/capability-runs | 内部/运维契约，非用户操作入口
+/api/tasks/{}/hypotheses | 内部/运维契约，非用户操作入口
+/api/tasks/{}/intelligence | 内部/运维契约，非用户操作入口
+/api/tasks/{}/model-deltas | 内部/运维契约，非用户操作入口
+/api/tasks/{}/timeline | 内部/运维契约，非用户操作入口
+/api/tasks/{}/veto-export | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/tokens/daily | 内部/运维契约，非用户操作入口
+/api/traffic/blob | 前端经动态路径拼接调用（fetchBlob/side-questions 等），静态 AST 不展开
+/api/veto/eval | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/veto/release-gate | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
+/api/veto/runs | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）

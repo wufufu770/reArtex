@@ -11,6 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
+import { api } from "@/lib/api";
 
 // 尖峰探索（Peak Search，0.15.38）：人工专属知识蒸馏工作台。检索（URL/手动粘贴）→
 // 蒸馏草稿 → 人工审批（批准才原子写 knowledge 库）。本页请求带专用 UI 头，
@@ -78,10 +79,7 @@ export default function PeakSearchPage() {
 
   const decide = async (id: string, action: "approve" | "reject") => {
     try {
-      await peakFetch(`/api/peak-search/proposals/${id}/decide`, {
-        method: "POST",
-        body: JSON.stringify({ action }),
-      });
+      await api.peakProposalDecide(id, { action });
       toast.success(action === "approve" ? "已批准并写入知识库" : "已丢弃");
       await load();
     } catch (e) {
@@ -92,10 +90,7 @@ export default function PeakSearchPage() {
   // decideEdit：edit_approve——后端以提交的 title/body 覆盖草稿后原子写。
   const decideEdit = async (id: string) => {
     try {
-      await peakFetch(`/api/peak-search/proposals/${id}/decide`, {
-        method: "POST",
-        body: JSON.stringify({ action: "edit_approve", title: editTitle, body: editBody, repo }),
-      });
+      await api.peakProposalDecide(id, { action: "edit_approve", title: editTitle, body: editBody, repo });
       toast.success("修改已保存并写入知识库");
       setEditing(null);
       await load();

@@ -209,13 +209,16 @@ export async function httpRequest(path: string, init?: RequestInit): Promise<Res
     },
   });
   if (r.status === 401) {
-    if (typeof window !== "undefined") {
+    const onLogin = typeof window !== "undefined" && window.location.pathname === "/login";
+    if (typeof window !== "undefined" && !onLogin) {
       localStorage.removeItem("artex_token");
       // biome-ignore lint/suspicious/noDocumentCookie: 登出时清理 artex_token cookie
       document.cookie = "artex_token=; path=/; max-age=0";
       window.location.href = "/login";
     }
-    throw new Error("未授权");
+    // 登录页的 401 表示用户名/密码错误；必须用 ApiError 让调用方按状态码分流，
+    // 且不得在当前 /login 自重定向重载抹掉错误态。
+    throw new ApiError(401, onLogin ? "用户名或密码错误" : "未授权");
   }
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
@@ -369,6 +372,84 @@ export type ReportGenerateOptions = {
   locale?: string;
   format?: string;
   client?: string;
+};
+
+// ---- 后端已实现能力的前端类型（与 server/ 对应 handler 逐字段核对）----
+export type ControlCenterActionReceipt = {
+  ok: boolean;
+  task_id: string;
+  action: string;
+  actor: string;
+  audit_id?: string;
+  audit_recorded: boolean;
+};
+
+export type ControlCenterProfileReceipt = {
+  ok?: boolean;
+  task_id?: string;
+  level?: string;
+  version?: number;
+  error?: string;
+  current_level?: string;
+  current_version?: number;
+};
+
+export type FindingRenderImage = {
+  id: number;
+  finding_id: number;
+  kind: "annotation" | "attachment_page" | string;
+  side: string;
+  snapshot_id: string;
+  summary: string;
+  hash: string;
+  width: number;
+  height: number;
+  size: number;
+  page: number;
+  source_name: string;
+  created_at: string;
+};
+
+export type FindingAnnotationWireItem = {
+  side?: string;
+  from?: number;
+  to?: number;
+  text?: string;
+  json?: string;
+};
+
+export type FindingAnnotationRequest = {
+  snapshot_id: string;
+  side: "request" | "response";
+  summary?: string;
+  step_index?: number;
+  annotations?: FindingAnnotationWireItem[];
+};
+
+export type FindingAttachmentItem = {
+  id: number;
+  task_id?: number | null;
+  finding_id: number;
+  name: string;
+  sha256: string;
+  size: number;
+  kind: string;
+  converted: boolean;
+  convert_error?: string;
+  created_at: string;
+  pages?: FindingRenderImage[];
+};
+
+export type MonitorRepoItem = {
+  id: number;
+  repo_url: string;
+  branch: string;
+  github_base_url: string;
+  auth_ref: string;
+  enabled: boolean;
+  last_seen_sha: string;
+  created_by: string;
+  created_at: string;
 };
 
 export const api = {
@@ -2487,4 +2568,123 @@ export const api = {
       `/delete-approvals/${encodeURIComponent(id)}/deny`,
       { reason },
     ),
+
+  // ---- 后端已实现能力的前端入口（API-PARITY-1 收敛）----
+  // 资产文件导入：path 必须是工作区内文件（先经 chatUpload(scope=task) 落盘）。
+  assetImportFile: (taskId: string | number, path: string) =>
+    post<{ ok: boolean; imported: number; skipped: number; notes: string[] }>("/assets/import-file", {
+      task_id: String(taskId),
+      path,
+    }),
+
+  // 控制中心任务写操作（D-10-W3：暂停/恢复/人工中止/改运行档，均带审计回执）。
+  controlCenterTaskPause: (taskId: string) =>
+    post<ControlCenterActionReceipt>(`/control-center/tasks/${encodeURIComponent(taskId)}/pause`, {}),
+  controlCenterTaskResume: (taskId: string) =>
+    post<ControlCenterActionReceipt>(`/control-center/tasks/${encodeURIComponent(taskId)}/resume`, {}),
+  controlCenterTaskAbort: (taskId: string) =>
+    post<ControlCenterActionReceipt>(`/control-center/tasks/${encodeURIComponent(taskId)}/abort`, {}),
+  // level=L1|L2|L3，version 为乐观锁当前版本（读面 /tasks/{id}/profile 或 run-profile）。
+  controlCenterTaskProfile: (taskId: string, level: "L1" | "L2" | "L3", version: number) =>
+    post<ControlCenterProfileReceipt>(`/control-center/tasks/${encodeURIComponent(taskId)}/profile`, {
+      level,
+      version,
+    }),
+
+  // 漏洞红框标注（F-08）：出图并入库 / 列标注图 / 下载 PNG。
+  annotateFinding: (findingId: string | number, body: FindingAnnotationRequest) =>
+    post<{ id?: number; hash?: string; side?: string; summary?: string }>(
+      `/exploration/findings/${findingId}/annotate`,
+      body,
+    ),
+  findingAnnotations: (findingId: string | number) =>
+    get<FindingRenderImage[] | null>(`/exploration/findings/${findingId}/annotations`).then((r) => arr(r ?? [])),
+  findingAnnotationImage: (findingId: string | number, imageId: string | number) =>
+    httpRequest(`/api/exploration/findings/${findingId}/annotations/${imageId}`),
+
+  // 漏洞证据附件（F-09）：multipart 上传（field=file，可选 caption/step_index）、列表、
+  // 下载原件、删除、取页图 PNG。
+  uploadFindingAttachment: async (
+    findingId: string | number,
+    file: File,
+    opts?: { caption?: string; step_index?: number },
+  ): Promise<FindingAttachmentItem> => {
+    if (MOCK) {
+      return {
+        id: 1,
+        finding_id: Number(findingId) || 1,
+        name: file.name,
+        sha256: "",
+        size: file.size,
+        kind: "image",
+        converted: false,
+        created_at: new Date().toISOString(),
+      };
+    }
+    const fd = new FormData();
+    fd.append("file", file);
+    if (opts?.caption) fd.append("caption", opts.caption);
+    if (opts?.step_index && opts.step_index > 0) fd.append("step_index", String(opts.step_index));
+    const token = getToken();
+    const r = await fetch(`/api/exploration/findings/${findingId}/attachments`, {
+      method: "POST",
+      body: fd,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) {
+      const body = (await r.json().catch(() => ({}))) as { error?: string };
+      throw new ApiError(r.status, body.error || `上传失败（HTTP ${r.status}）`);
+    }
+    return r.json() as Promise<FindingAttachmentItem>;
+  },
+  findingAttachments: (findingId: string | number) =>
+    get<FindingAttachmentItem[] | null>(`/exploration/findings/${findingId}/attachments`).then((r) => arr(r ?? [])),
+  findingAttachmentFile: (findingId: string | number, attachmentId: string | number) =>
+    httpRequest(`/api/exploration/findings/${findingId}/attachments/${attachmentId}`),
+  deleteFindingAttachment: (findingId: string | number, attachmentId: string | number) =>
+    del<{ status: string }>(`/exploration/findings/${findingId}/attachments/${attachmentId}`),
+  findingAttachmentPage: (findingId: string | number, imageId: string | number) =>
+    httpRequest(`/api/exploration/findings/${findingId}/attachments/pages/${imageId}`),
+
+  // Monitor 仓库配置 CRUD（B-09C）。
+  monitorRepos: () => get<{ repos: MonitorRepoItem[] | null; count: number }>("/monitor/repos"),
+  monitorRepoUpsert: (body: {
+    repo_url: string;
+    branch: string;
+    github_base_url?: string;
+    auth_ref?: string;
+    enabled?: boolean;
+  }) => post<{ ok: boolean; repo: MonitorRepoItem }>("/monitor/repos", body),
+  monitorRepo: (id: number) => get<MonitorRepoItem>(`/monitor/repos/${id}`),
+  monitorRepoEnable: (id: number, enabled: boolean) =>
+    patch<{ ok: boolean; id: number; enabled: boolean }>(`/monitor/repos/${id}`, { enabled }),
+  monitorRepoDelete: (id: number) => del<{ ok: boolean }>(`/monitor/repos/${id}`),
+
+  // 尖峰探索人工裁决：必须带 UI 标识头，否则后端 403。
+  peakProposalDecide: (
+    id: string,
+    body: { action: "approve" | "edit_approve" | "reject"; title?: string; body?: string; repo?: string },
+  ) =>
+    http<{ ok: boolean; action: string; repo?: string; slug?: string }>(
+      `/peak-search/proposals/${encodeURIComponent(id)}/decide`,
+      { method: "POST", body: JSON.stringify(body), headers: { "X-Peak-Search-UI": "1" } },
+    ),
+
+  // Skill 文件清单与 operator 显式授信（A-02）。
+  skillFiles: (name: string) =>
+    get<{ files: string[] | null }>(`/skills/${encodeURIComponent(name)}/files`).then((r) => arr(r.files)),
+  setSkillTrust: (name: string, tier: "trusted" | "untrusted", reason: string) =>
+    post<{ ok: boolean; skill: string; tier: string }>(`/skills/${encodeURIComponent(name)}/trust`, { tier, reason }),
+
+  // 策略人工复活（I-03：仅 retired 可复活，失败计数清零重计）。
+  reviveStrategy: (id: number, actor: string) =>
+    post<{ ok: boolean; id: number; state: string }>(`/strategies/${id}/revive`, { actor }),
+
+  // 任务目标不可达标定/解除（reason 为空即解除）与终态任务重新评级。
+  markGoalUnreachable: (taskId: string, goalId: string, reason: string) =>
+    post<import("./types").TaskGoal>(
+      `/tasks/${encodeURIComponent(taskId)}/goals/${encodeURIComponent(goalId)}/unreachable`,
+      { reason },
+    ),
+  regradeTask: (taskId: string) => post<import("./types").Task>(`/tasks/${encodeURIComponent(taskId)}/regrade`, {}),
 };

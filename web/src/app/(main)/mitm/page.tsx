@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { ApiError, api, sseUrl } from "@/lib/api";
+import { ApiError, api, extractBlobHash, sseUrl } from "@/lib/api";
 import type { MitmFlow, MitmStatus } from "@/lib/types";
 import { copyText } from "@/lib/utils";
 
@@ -414,13 +414,27 @@ export default function MitmPage() {
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-6">
             <div className="grid gap-1">
               <p className="font-medium text-sm">请求原文</p>
-              <HttpCodeBlock raw={detail?.req ?? ""} className="mx-0 my-1" />
+              <HttpCodeBlock
+                raw={detail?.req ?? ""}
+                className="mx-0 my-1"
+                onFetchBlob={async (side, hash) => {
+                  const h = extractBlobHash(side === "request" ? detail?.req : detail?.resp) ?? hash;
+                  return api.mitmFlowBlob(projectID, h);
+                }}
+              />
             </div>
             <div className="grid gap-1">
               <p className="font-medium text-sm">响应原文</p>
-              <HttpCodeBlock raw={detail?.resp ?? ""} className="mx-0 my-1" />
+              <HttpCodeBlock
+                raw={detail?.resp ?? ""}
+                className="mx-0 my-1"
+                onFetchBlob={async (side, hash) => {
+                  const h = extractBlobHash(side === "request" ? detail?.req : detail?.resp) ?? hash;
+                  return api.mitmFlowBlob(projectID, h);
+                }}
+              />
               <p className="text-muted-foreground text-xs">
-                超长正文以「…[truncated] @blob」预览，完整内容走本项目的 blob 端点分段读取。
+                超长正文以「…[truncated] @blob」预览，可点「取回完整正文」走本项目 blob 端点读取。
               </p>
             </div>
             {detail && (

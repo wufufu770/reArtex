@@ -406,8 +406,8 @@ export default function ReportsPage() {
 
   function uploadLogo(file: File | undefined) {
     if (!file) return;
-    if (!/\.(png|jpe?g|svg|webp)$/i.test(file.name)) {
-      toast.error("Logo 仅支持 png / jpg / svg / webp");
+    if (!/\.png$/i.test(file.name)) {
+      toast.error("Logo 仅支持 PNG 格式（DOCX 封面只嵌 PNG）");
       return;
     }
     if (file.size > 8 * 1024 * 1024) {
@@ -1030,7 +1030,7 @@ export default function ReportsPage() {
             </Button>
           </div>
           <CardDescription>
-            全局单例；命名模板留空的字段回退这里 · Logo 仅允许 png/jpg/svg/webp，≤8MB，服务端做 realpath 逃逸校验
+            全局单例；命名模板留空的字段回退这里 · Logo 仅允许 png，≤8MB（DOCX 封面只嵌 PNG），服务端做 realpath 逃逸校验
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-4 md:grid-cols-3">
@@ -1089,7 +1089,7 @@ export default function ReportsPage() {
                 <UploadIcon className="size-3.5" /> {uploadingLogo ? "上传中…" : "上传 Logo"}
                 <input
                   type="file"
-                  accept=".png,.jpg,.jpeg,.svg,.webp"
+                  accept=".png"
                   className="hidden"
                   disabled={uploadingLogo}
                   onChange={(e) => {

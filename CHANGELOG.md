@@ -1,3 +1,16 @@
+## 0.18.249 — test(parity)：前后端 API 对齐确定性测试与 18 处入口缺口闭环（API-PARITY-1）
+
+**现状**：前后端功能点对齐长期靠人工审计，无法阻止「前端调用后端没有」或「后端有功能前端无入口」漂移。
+
+**落地**：
+- 新增 `web/scripts/test-api-parity.ts`（TS AST 解析前端调用 + 解析 `server/*.go` 路由注册含拼接 base 与循环注册，双向断言）与 `web/scripts/api-parity-allowlist.txt`（每条必须写理由，仅内部/运维/外部契约与动态拼接白名单）；挂入 `web/package.json:test:guards`（已入 CI）。
+- 闭合白名单中 18 处「后端有功能前端无入口」缺口：资产文件导入、控制中心 pause/resume/abort/profile、漏洞详情标注图/附件/页图、监控仓库编辑启停、尖峰提议裁决、技能文件清单与信任裁决、策略复活、目标不可达与重新评级；白名单由 64 条收敛到 46 条，「待补 UI」= 0。
+- 顺带修五轮审计 2 处 P1：`server/webfuzz_api.go` 明文 HTTP 重放剥离 `X-Artex-Task-Token` 防绕过范围预检；`web/src/lib/api.ts` 401 抛 `ApiError` 且不在 `/login` 自重定向；`http-code-block.tsx` 增 `onFetchBlob` 让 MITM 详情 `@blob` 正文可全文取回；报告中心 Logo 上传前端白名单收敛为 PNG-only。
+
+**验证**：`npm run test:guards`（含新增 API 对齐测试：后端 457 路径 / 前端 397 路径 / 显式内部白名单 46 条）、`npx tsc --noEmit`、`npm run build:static`、e2e 62/62、`go build ./...`、`go vet ./...`、`stall_lint.py`、8 条 rsi_guard 绕过单测、隔离库 `server` 定向回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.248 — fix(contract)：用户路径模拟走查 P0/P1 闭环（AUDIT-LOOP-WAVE-5）
 
 **背景**：步骤 3 真实用户路径模拟走查抓出两处阻断核心闭环的 P0 与多项 P1/P2。
