@@ -583,8 +583,19 @@ func (s *Server) personalEvaluateObjective(w http.ResponseWriter, r *http.Reques
 // 一份 JSON，不走用户表）。
 const personalProfileKey = "personal_profile"
 
+// personalPrefSchema 是 PA-DUET-1 Owner 设定面的只读元数据：白名单键/枚举说明、
+// 四级生效来源规则、档案与凭据纪律。只做 GET 展示，不放宽任何写入校验。
+func personalPrefSchema() map[string]any {
+	return map[string]any{
+		"keys":   personalPrefCatalog,
+		"scopes": personalScopeCatalog,
+		"notes_policy": "profile.notes 仅作 Owner 档案存档，绝不进入 planner 系统提示词或 ownerContextBlock；" +
+			"偏好只接受白名单键且值须为枚举/短值，凭据形状值一律拒绝并落审计链（HTTP 400）",
+	}
+}
+
 // personalGetProfile 处理 GET /api/personal/profile（settings 里的档案 JSON；
-// 未设置返回 initialized=false 的默认壳，不报错）。
+// 未设置返回 initialized=false 的默认壳，不报错）。附带白名单枚举元数据只读展示。
 func (s *Server) personalGetProfile(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -596,7 +607,10 @@ func (s *Server) personalGetProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok || strings.TrimSpace(raw) == "" {
-		writeJSON(w, 200, map[string]any{"initialized": false, "display_name": "", "notes": ""})
+		writeJSON(w, 200, map[string]any{
+			"initialized": false, "display_name": "", "notes": "",
+			"pref_schema": personalPrefSchema(),
+		})
 		return
 	}
 	var profile map[string]any
@@ -605,6 +619,7 @@ func (s *Server) personalGetProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	profile["initialized"] = true
+	profile["pref_schema"] = personalPrefSchema()
 	writeJSON(w, 200, profile)
 }
 
@@ -653,7 +668,8 @@ func (s *Server) personalPutProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// personalListPreferences 处理 GET /api/personal/preferences（全量偏好行）。
+// personalListPreferences 处理 GET /api/personal/preferences（全量偏好行 +
+// 白名单枚举元数据 + 四级生效来源只读展示）。
 func (s *Server) personalListPreferences(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -664,7 +680,16 @@ func (s *Server) personalListPreferences(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"preferences": prefs})
+	sources, err := personalEffectivePrefSources(pg)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"preferences":       prefs,
+		"pref_schema":       personalPrefSchema(),
+		"effective_sources": sources,
+	})
 }
 
 // personalPutPreference 处理 PUT /api/personal/preferences（单键写，走

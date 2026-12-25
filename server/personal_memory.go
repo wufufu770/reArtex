@@ -47,12 +47,98 @@ func (s MemoryScope) needsRef() bool {
 	return s == ScopeProject || s == ScopeChat
 }
 
-// prefKeyWhitelist 是偏好键白名单（卡面三例起步；新键=代码评审后的增补，
-// 不做运行期自由扩键——偏好面是冻结面，防「往记忆里塞任意语义」）。
+// prefKeyWhitelist 是偏好键白名单（J-01 三例起步；PA-DUET-1 受控扩 5 个 Owner
+// 设定键——只收枚举/短值，不做运行期自由扩键。偏好面仍是冻结面，防「往记忆里
+// 塞任意语义」；profile.notes 不在此面，绝不进 planner 系统提示词/ownerContextBlock）。
 var prefKeyWhitelist = map[string]bool{
-	"report_language":       true, // 报告语言（如 zh/en）
-	"retest_first_severity": true, // 该严重度及以上的发现必须先复测（如 critical）
-	"notify_channel":        true, // 提醒投递渠道（J-04 消费）
+	"report_language":        true, // 报告语言（如 zh/en）
+	"retest_first_severity":  true, // 该严重度及以上的发现必须先复测（如 critical）
+	"notify_channel":         true, // 提醒投递渠道（J-04 消费）
+	"brief_enabled":          true, // Owner 每日简报开关（true/false）
+	"brief_time_local":       true, // 简报本地时间（HH:MM 短值）
+	"priority_policy":        true, // 优先级策略（枚举）
+	"checkin_interval_hours": true, // 签到间隔小时数（短数字值）
+	"reminder_digest_mode":   true, // 提醒摘要模式（枚举）
+}
+
+// taskContextPrefKeys 是 ResolveForTask 注入 planner 态势的渗透确定性键子集。
+// PA-DUET-1 新增的 Owner 设定键虽在写入白名单内，但不进入任务态势注入面
+// （owner 设定只读展示/确定性调度消费，不塞进 planner 提示词）。
+var taskContextPrefKeys = []string{
+	"report_language",
+	"retest_first_severity",
+	"notify_channel",
+}
+
+// personalPrefMeta 是白名单键的只读展示元数据（枚举选项/说明，供 Owner 设定面
+// 消费；不构成写入校验放宽或收紧——SetPreference 仍只走白名单 + scope_ref +
+// credentialHit + 审计链）。
+type personalPrefMeta struct {
+	Key         string   `json:"key"`
+	Label       string   `json:"label"`
+	Description string   `json:"description"`
+	Options     []string `json:"options,omitempty"`
+	InjectsTask bool     `json:"injects_task,omitempty"`
+}
+
+// personalPrefCatalog 与 prefKeyWhitelist 一一对应（顺序稳定，供 API 只读展示）。
+var personalPrefCatalog = []personalPrefMeta{
+	{
+		Key: "report_language", Label: "报告语言",
+		Description: "渗透测试报告语言；渗透确定性键，注入任务态势",
+		Options:     []string{"zh", "en"}, InjectsTask: true,
+	},
+	{
+		Key: "retest_first_severity", Label: "优先复测严重度",
+		Description: "该严重度及以上的发现必须先复测；渗透确定性键，注入任务态势",
+		Options:     []string{"critical", "high", "medium", "low"}, InjectsTask: true,
+	},
+	{
+		Key: "notify_channel", Label: "提醒投递渠道",
+		Description: "提醒投递渠道（J-04 消费）；渗透确定性键，注入任务态势",
+		Options:     []string{"web", "feishu", "email"}, InjectsTask: true,
+	},
+	{
+		Key: "brief_enabled", Label: "每日简报开关",
+		Description: "Owner 每日简报是否启用（枚举短值，不进 planner 态势）",
+		Options:     []string{"true", "false"},
+	},
+	{
+		Key: "brief_time_local", Label: "简报本地时间",
+		Description: "每日简报的本地触发时刻（HH:MM 短值，不进 planner 态势）",
+		Options:     []string{"08:00", "09:00", "10:00", "18:00"},
+	},
+	{
+		Key: "priority_policy", Label: "优先级策略",
+		Description: "任务/发现排序策略（枚举，不进 planner 态势）",
+		Options:     []string{"severity_first", "deadline_first", "balanced"},
+	},
+	{
+		Key: "checkin_interval_hours", Label: "签到间隔（小时）",
+		Description: "Owner 签到间隔小时数（短数字值，不进 planner 态势）",
+		Options:     []string{"2", "4", "8", "12", "24"},
+	},
+	{
+		Key: "reminder_digest_mode", Label: "提醒摘要模式",
+		Description: "提醒投递的汇总方式（枚举，不进 planner 态势）",
+		Options:     []string{"realtime", "digest", "off"},
+	},
+}
+
+// personalScopeMeta 是四级记忆作用域的只读展示元数据（precedence 越大优先级越高）。
+type personalScopeMeta struct {
+	Scope      string `json:"scope"`
+	Label      string `json:"label"`
+	NeedsRef   bool   `json:"needs_ref"`
+	Precedence int    `json:"precedence"`
+}
+
+// personalScopeCatalog 与 resolveOrder 同口径（chat > task-hall > project > owner）。
+var personalScopeCatalog = []personalScopeMeta{
+	{Scope: string(ScopeOwner), Label: "Owner（全局）", NeedsRef: false, Precedence: 1},
+	{Scope: string(ScopeProject), Label: "渗透项目", NeedsRef: true, Precedence: 2},
+	{Scope: string(ScopeTaskHall), Label: "任务大厅", NeedsRef: false, Precedence: 3},
+	{Scope: string(ScopeChat), Label: "单次对话", NeedsRef: true, Precedence: 4},
 }
 
 // credentialRes 是凭据形状特征（命中即拒绝写入并记审计）。只认「像凭据的值」，
@@ -170,7 +256,8 @@ func (m *PersonalMemory) ResolvePreference(key string, chatRef, projectID int64)
 
 // ResolveForTask 合并与当前渗透测试任务相关的记忆，返回注入 planner 态势的
 // 文本块（空串 = 无相关记忆，不注入）。任务 → 委派 → 项目的链路取项目级；
-// chat 级不属于任务运行上下文（chatRef=0 跳过）；白名单键逐个解析、键序稳定。
+// chat 级不属于任务运行上下文（chatRef=0 跳过）；只解析渗透确定性键子集
+// （taskContextPrefKeys），Owner 设定面新键与 profile.notes 不进 planner 态势。
 func (m *PersonalMemory) ResolveForTask(taskID int64) (string, error) {
 	if m == nil || m.pg == nil {
 		return "", nil
@@ -180,7 +267,7 @@ func (m *PersonalMemory) ResolveForTask(taskID int64) (string, error) {
 		projectID = *g.ProjectID
 	}
 	parts := []string{}
-	for key := range prefKeyWhitelist {
+	for _, key := range taskContextPrefKeys {
 		if v, ok := m.ResolvePreference(key, 0, projectID); ok && strings.TrimSpace(v) != "" {
 			parts = append(parts, key+"="+v)
 		}
@@ -190,4 +277,33 @@ func (m *PersonalMemory) ResolveForTask(taskID int64) (string, error) {
 	}
 	sort.Strings(parts)
 	return "【Owner 偏好（宿主注入，只读）】" + strings.Join(parts, "；"), nil
+}
+
+// personalEffectivePrefSources 只读给出每个白名单键在无 chat/project 上下文时
+// 的生效作用域（owner / task-hall；按 resolveOrder 后命中覆盖先命中，与
+// ResolvePreference 同口径）。project 与 chat 级依赖具体上下文，此处不臆造，
+// 由前端展示四级优先级规则。读失败按错误上抛，不在 UI 伪装成「未设置」。
+func personalEffectivePrefSources(pg *db.DB) (map[string]string, error) {
+	out := map[string]string{}
+	for _, meta := range personalPrefCatalog {
+		out[meta.Key] = ""
+	}
+	if pg == nil {
+		return out, nil
+	}
+	for _, sc := range resolveOrder {
+		if sc != ScopeOwner && sc != ScopeTaskHall {
+			continue // 无上下文，跳过 project/chat
+		}
+		prefs, err := pg.ListPreferences(string(sc), 0)
+		if err != nil {
+			return nil, fmt.Errorf("读取 %s 级偏好失败: %w", sc, err)
+		}
+		for _, p := range prefs {
+			if _, ok := out[p.PrefKey]; ok {
+				out[p.PrefKey] = string(sc)
+			}
+		}
+	}
+	return out, nil
 }

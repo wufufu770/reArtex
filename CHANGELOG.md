@@ -1,3 +1,13 @@
+## 0.18.225 — feat(personal)：Owner 设定面与 PS 适配白名单基座（PA-DUET-1）
+
+**现状**：`/personal/profile`、`/personal/preferences` 无前端入口；用户自有 PS 无确定性落点。
+
+**落地**（业务 2 文件 + 新前端组件 1 个 + 测试 1 个）：`prefKeyWhitelist` 受控扩 5 键（brief_enabled / brief_time_local / priority_policy / checkin_interval_hours / reminder_digest_mode），`ResolveForTask` 仍只注入原 3 个渗透确定性键、`profile.notes` 绝不进 planner 系统提示词；GET profile/preferences 返回只读 `pref_schema`/`effective_sources`，PUT 校验与审计零放宽；新增折叠式 `owner-settings.tsx` 展示白名单/枚举/四级来源，无自由文本 system prompt 输入框。零 LLM 写入、不新增导航项。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go test ./server -run TestPersonal`（派生库 43.2s）、`npm run test:guards`、`npx tsc --noEmit` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.224 — feat(personal)：PA 孤儿只读端点前端闭环（PA-DUET-5，Duet 对标 P0）
 
 **现状**：`/personal/summaries|reminders|token/*` 等 33 条后端端点中前端仅消费 8–10 条，摘要/提醒/Token 能力空转。
