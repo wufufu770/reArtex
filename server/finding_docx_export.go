@@ -32,11 +32,11 @@ import (
 // source_report_ids 语义 = 产生该文件的来源任务 id（报告中心合并模式 =
 // 来源报告 id）。
 type exportManifestEntry struct {
-	Name            string   `json:"name"`
-	SHA256          string   `json:"sha256"`
-	Size            int64    `json:"size"`
-	Format          string   `json:"format"`
-	SourceReportIDs []int64  `json:"source_report_ids"`
+	Name            string  `json:"name"`
+	SHA256          string  `json:"sha256"`
+	Size            int64   `json:"size"`
+	Format          string  `json:"format"`
+	SourceReportIDs []int64 `json:"source_report_ids"`
 }
 
 func buildExportManifest(entries []exportManifestEntry) []byte {
@@ -261,6 +261,9 @@ func (s *Server) writeFindingChapter(b *docxBuilder, k docxKeep, num int) error 
 		b.heading(3, "详细报告", "")
 		b.md(f.Report)
 	}
+	// RC-4：合并报告章内同样直通 reproduction，且不覆盖已有手工 report。
+	// 三级标题承接复现过程，不打乱合并文档的章级目录层级。
+	writeDocxReproduction(b, f, nil, nil, nil, 3)
 	// 复测摘要（合并文档取轻量口径：只记条数与最近结论，全文在单漏洞 docx）。
 	retests, err := s.m.pg.ListFindingRetests(f.ID)
 	if err != nil {

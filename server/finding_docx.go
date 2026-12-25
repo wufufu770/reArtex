@@ -11,13 +11,19 @@ package server
 // 契约不变）。
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/report"
 )
 
 func (s *Server) findingReportDocx(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +41,7 @@ func (s *Server) findingReportDocx(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
-	if f.Report == "" {
+	if f.Report == "" && !hasDocxReproduction(f.Reproduction) {
 		writeErr(w, 404, "该漏洞还没有报告（reporter 未写入或报告为空）")
 		return
 	}
@@ -85,8 +91,35 @@ func (s *Server) buildFindingDocx(f *db.DBFinding, now time.Time) ([]byte, error
 		b.heading(2, "原始证据", "")
 		b.code(ev)
 	}
-	b.heading(1, "详细报告", "")
-	b.md(f.Report)
+	// 详细报告（人工 report 不被复现配方覆盖；两者并列成节）。
+	if rep := strings.TrimSpace(f.Report); rep != "" {
+		b.heading(1, "详细报告", "")
+		b.md(rep)
+	}
+
+	// RC-4：确定性直通 reproduction + 按 step_index 插入标注图/附件图。
+	tr, err := s.m.pg.GetFindingTraffic(context.Background(), id)
+	if err != nil {
+		return nil, err
+	}
+	var bindings []db.FindingTrafficBinding
+	if tr != nil {
+		bindings = tr.Bindings
+	}
+	stepBySnapshot := docxStepBySnapshot(bindings)
+	images, err := s.m.pg.ListRenderImagesForFinding(id, db.RenderImageAnnotation)
+	if err != nil {
+		return nil, err
+	}
+	pages, err := s.m.pg.ListRenderImagesForFinding(id, db.RenderImageAttachmentPage)
+	if err != nil {
+		return nil, err
+	}
+	allImages := append(append([]db.RenderImage(nil), images...), pages...)
+	loadPNG := func(img db.RenderImage) ([]byte, error) {
+		return s.renderStore().ReadAll(img.Hash)
+	}
+	usedImages := writeDocxReproduction(b, f, bindings, allImages, loadPNG, 1)
 
 	// 复测记录（E-05/E-07 之后复测面已活；无记录时明说，不装样子）。
 	b.heading(1, "复测记录", "")
@@ -113,63 +146,73 @@ func (s *Server) buildFindingDocx(f *db.DBFinding, now time.Time) ([]byte, error
 		b.table([]string{"时间", "结论", "状态", "摘要"}, rows)
 	}
 
-	// 流量证据引用：只写绑定 id 与角色（卡面纪律），完整正文见证据链导出。
+	// 流量证据引用：只写绑定 id、步骤号与角色（卡面纪律），完整正文见证据链导出。
 	b.heading(1, "流量证据引用", "")
-	tr, err := s.m.pg.GetFindingTraffic(context.Background(), id)
-	if err != nil {
-		return nil, err
-	}
-	if tr == nil || len(tr.Bindings) == 0 {
+	if len(bindings) == 0 {
 		b.para("（未绑定流量证据）")
 	} else {
-		rows := make([][]string, 0, len(tr.Bindings))
-		for _, bd := range tr.Bindings {
+		b.para(fmt.Sprintf("证据版本：%d；绑定数量：%d；报告待更新：%t",
+			f.EvidenceVersion, len(bindings), f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion))
+		rows := make([][]string, 0, len(bindings))
+		for _, bd := range bindings {
+			step := "—"
+			if bd.StepIndex > 0 {
+				step = strconv.Itoa(bd.StepIndex)
+			}
 			rows = append(rows, []string{
+				step,
 				strconv.FormatInt(bd.ID, 10),
 				bd.Role,
 				bd.SnapshotID,
 				bd.Note,
 			})
 		}
-		b.table([]string{"绑定 ID", "角色", "快照", "说明"}, rows)
+		b.table([]string{"步骤", "绑定 ID", "角色", "快照", "说明"}, rows)
 	}
 
-	// 证据标注图（F-08）：红框标注图按入库顺序全量嵌入；单图字节缺失跳过并
-	// 记错误行（fail-visible，不静默丢内容也不炸整份报告）。
-	images, err := s.m.pg.ListRenderImagesForFinding(id, db.RenderImageAnnotation)
-	if err != nil {
-		return nil, err
+	// 证据标注图（F-08）：未映射步骤的标注图按 step_index 稳定序嵌入；单图
+	// 字节缺失跳过并记错误行（fail-visible，不静默丢内容也不炸整份报告）。
+	orderedAnnotations := sortDocxImagesByStep(images, stepBySnapshot)
+	hasAnnotations := false
+	for _, img := range orderedAnnotations {
+		if !usedImages[img.ID] {
+			hasAnnotations = true
+			break
+		}
 	}
-	if len(images) > 0 {
+	if hasAnnotations {
 		b.heading(1, "证据标注图", "")
-		for _, img := range images {
-			png, err := s.renderStore().ReadAll(img.Hash)
+		for _, img := range orderedAnnotations {
+			if usedImages[img.ID] {
+				continue
+			}
+			png, err := loadPNG(img)
 			if err != nil {
 				b.para("⚠ 标注图 #" + strconv.FormatInt(img.ID, 10) + " 字节读取失败（已跳过）：" + err.Error())
 				continue
 			}
-			caption := strings.TrimSpace(img.Summary)
-			if caption == "" {
-				caption = "标注图 #" + strconv.FormatInt(img.ID, 10)
-			}
-			if img.SnapshotID != "" {
-				caption += " · 快照 " + img.SnapshotID
-			}
-			b.image(png, caption)
+			b.image(png, docxImageCaption(f.Reproduction, img, stepBySnapshot, "标注图 #"+strconv.FormatInt(img.ID, 10)))
 		}
 	}
 
-	// 附件页图（F-09）：附件自动转图结果按附件名分节嵌入（报告可直接看图，
+	// 附件页图（F-09）：未映射步骤的附件页按附件名分节嵌入（报告可直接看图，
 	// 不用下载原文件）；单图字节缺失跳过并记错误行，同标注图口径。
-	pages, err := s.m.pg.ListRenderImagesForFinding(id, db.RenderImageAttachmentPage)
-	if err != nil {
-		return nil, err
+	orderedPages := sortDocxImagesByStep(pages, stepBySnapshot)
+	hasPages := false
+	for _, img := range orderedPages {
+		if !usedImages[img.ID] {
+			hasPages = true
+			break
+		}
 	}
-	if len(pages) > 0 {
+	if hasPages {
 		b.heading(1, "附件页图", "")
 		lastSource := ""
-		for _, img := range pages {
-			png, err := s.renderStore().ReadAll(img.Hash)
+		for _, img := range orderedPages {
+			if usedImages[img.ID] {
+				continue
+			}
+			png, err := loadPNG(img)
 			if err != nil {
 				b.para("⚠ 附件页图 #" + strconv.FormatInt(img.ID, 10) + " 字节读取失败（已跳过）：" + err.Error())
 				continue
@@ -178,7 +221,7 @@ func (s *Server) buildFindingDocx(f *db.DBFinding, now time.Time) ([]byte, error
 				b.heading(2, "附件："+img.SourceName, "")
 				lastSource = img.SourceName
 			}
-			b.image(png, img.Summary)
+			b.image(png, docxImageCaption(f.Reproduction, img, stepBySnapshot, ""))
 		}
 	}
 
@@ -202,6 +245,191 @@ func (s *Server) buildFindingDocx(f *db.DBFinding, now time.Time) ([]byte, error
 		return nil, err
 	}
 	return body, nil
+}
+
+// ── RC-4：复现步骤直通与按 step_index 排序的图注助手（纯函数，零 DB）─────────
+
+// hasDocxReproduction 判定 reproduction 是否具备可渲染内容（空/非法均视为无）。
+func hasDocxReproduction(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var r db.Reproduction
+	return json.Unmarshal(trimmed, &r) == nil &&
+		(r.EntryPoint != "" || len(r.Prerequisites) > 0 || len(r.Steps) > 0 || r.Provenance != "")
+}
+
+// docxStepBySnapshot 从绑定列表构建 snapshotID → 1 基步骤号映射；
+// 同一快照多次绑定取最小正步骤号，保证确定性。
+func docxStepBySnapshot(bindings []db.FindingTrafficBinding) map[string]int {
+	out := map[string]int{}
+	for _, b := range bindings {
+		if b.StepIndex <= 0 || b.SnapshotID == "" {
+			continue
+		}
+		if prev, ok := out[b.SnapshotID]; !ok || b.StepIndex < prev {
+			out[b.SnapshotID] = b.StepIndex
+		}
+	}
+	return out
+}
+
+var docxStepCaptionPrefixRe = regexp.MustCompile(`^步骤(\d+)：`)
+
+// docxImageStep 优先通过快照 ID 关联绑定的 step_index，其次识别由
+// deriveStepCaption 派生的「步骤N：」图注前缀；0 表示未映射步骤。
+func docxImageStep(img db.RenderImage, stepBySnapshot map[string]int) int {
+	if step := stepBySnapshot[img.SnapshotID]; step > 0 {
+		return step
+	}
+	if m := docxStepCaptionPrefixRe.FindStringSubmatch(strings.TrimSpace(img.Summary)); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// sortDocxImagesByStep 稳定排序：有 step_index 的按步骤升序在前，
+// 未映射（0）的保持原入库顺序在后。
+func sortDocxImagesByStep(images []db.RenderImage, stepBySnapshot map[string]int) []db.RenderImage {
+	out := append([]db.RenderImage(nil), images...)
+	stepOf := make(map[int64]int, len(out))
+	for _, img := range out {
+		stepOf[img.ID] = docxImageStep(img, stepBySnapshot)
+	}
+	const unmapped = 1 << 30
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := stepOf[out[i].ID], stepOf[out[j].ID]
+		if a <= 0 {
+			a = unmapped
+		}
+		if b <= 0 {
+			b = unmapped
+		}
+		return a < b
+	})
+	return out
+}
+
+// docxImageCaption 图注优先人工 summary；为空时复用 deriveStepCaption
+// 从 reproduction 对应步骤确定性派生，仍为空才退回默认标签。
+func docxImageCaption(repro json.RawMessage, img db.RenderImage, stepBySnapshot map[string]int, defaultLabel string) string {
+	caption := strings.TrimSpace(img.Summary)
+	if caption == "" {
+		caption = deriveStepCaption(repro, docxImageStep(img, stepBySnapshot))
+	}
+	if caption == "" {
+		caption = defaultLabel
+	}
+	if img.SnapshotID != "" {
+		caption += " · 快照 " + img.SnapshotID
+	}
+	return caption
+}
+
+// writeDocxReproduction 按步写「复现过程」节（b.para/b.code/引用），
+// 并把 step_index 命中的标注图/附件图紧随对应步骤插入；返回已插入的图片 ID。
+// loadPNG 为 nil 时只写文字（合并报告复用）。
+func writeDocxReproduction(b *docxBuilder, f *db.DBFinding, bindings []db.FindingTrafficBinding,
+	images []db.RenderImage, loadPNG func(db.RenderImage) ([]byte, error), sectionLevel int) map[int64]bool {
+	used := map[int64]bool{}
+	if f == nil || !hasDocxReproduction(f.Reproduction) {
+		return used
+	}
+	var r db.Reproduction
+	_ = json.Unmarshal(f.Reproduction, &r)
+	stepIDs := report.ReproductionBindingIDs(f)
+	stepBySnapshot := docxStepBySnapshot(bindings)
+	byStep := map[int][]db.RenderImage{}
+	for _, img := range sortDocxImagesByStep(images, stepBySnapshot) {
+		if step := docxImageStep(img, stepBySnapshot); step > 0 {
+			byStep[step] = append(byStep[step], img)
+		}
+	}
+	if sectionLevel < 1 || sectionLevel > 3 {
+		sectionLevel = 1
+	}
+	stepLevel := sectionLevel + 1
+	if stepLevel > 3 {
+		stepLevel = 3
+	}
+	b.heading(sectionLevel, "复现过程", "")
+	if ep := strings.TrimSpace(r.EntryPoint); ep != "" {
+		writeDocxLabeled(b, "入口点", ep)
+	}
+	if len(r.Prerequisites) > 0 {
+		b.para("**前置条件**：")
+		n := 0
+		for _, p := range r.Prerequisites {
+			if p = strings.TrimSpace(p); p != "" {
+				n++
+				writeDocxMultiLine(b, fmt.Sprintf("%d. %s", n, p))
+			}
+		}
+	}
+	for i, step := range r.Steps {
+		n := i + 1
+		b.heading(stepLevel, fmt.Sprintf("步骤 %d", n), "")
+		writeDocxLabeled(b, "预期", step.Expected)
+		writeDocxLabeled(b, "证明", step.Proves)
+		if req := step.Request; strings.TrimSpace(req) != "" {
+			b.para("**请求报文**：")
+			b.code(strings.ReplaceAll(strings.TrimRight(req, "\r\n"), "\r\n", "\n"))
+		}
+		if resp := step.Response; strings.TrimSpace(resp) != "" {
+			b.para("**响应报文**：")
+			b.code(strings.ReplaceAll(strings.TrimRight(resp, "\r\n"), "\r\n", "\n"))
+		}
+		if i < len(stepIDs) && stepIDs[i] > 0 && f.ID > 0 {
+			id := stepIDs[i]
+			b.para(fmt.Sprintf("**流量引用**：`evidence/%d/%d/request.http` · `evidence/%d/%d/response.http` · `evidence/%d/%d/replay.http`",
+				f.ID, id, f.ID, id, f.ID, id))
+		}
+		if loadPNG != nil {
+			for _, img := range byStep[n] {
+				png, err := loadPNG(img)
+				if err != nil {
+					b.para(fmt.Sprintf("⚠ 图片 #%d 字节读取失败（已跳过）：%s", img.ID, err.Error()))
+					continue
+				}
+				label := "标注图 #" + strconv.FormatInt(img.ID, 10)
+				if img.Kind == db.RenderImageAttachmentPage {
+					label = "附件页图 #" + strconv.FormatInt(img.ID, 10)
+				}
+				b.image(png, docxImageCaption(f.Reproduction, img, stepBySnapshot, label))
+				used[img.ID] = true
+			}
+		}
+	}
+	writeDocxLabeled(b, "来源", r.Provenance)
+	return used
+}
+
+func writeDocxLabeled(b *docxBuilder, label, text string) {
+	text = strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
+	if text == "" {
+		return
+	}
+	lines := strings.Split(text, "\n")
+	b.para("**" + label + "**：" + strings.TrimSpace(lines[0]))
+	for _, line := range lines[1:] {
+		if s := strings.TrimSpace(line); s != "" {
+			b.para("  " + s)
+		}
+	}
+}
+
+func writeDocxMultiLine(b *docxBuilder, text string) {
+	for i, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			if i > 0 {
+				s = "  " + s
+			}
+			b.para(s)
+		}
+	}
 }
 
 // ── 展示层中文标签（docx 面专用，单源小写函数，别处要用直接引）──────────────

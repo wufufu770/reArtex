@@ -82,6 +82,10 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		if e := strings.TrimSpace(f.Evidence); e != "" {
 			fmt.Fprintf(&b, "**证据：**\n\n```\n%s\n```\n\n", e)
 		}
+		if repro := FindingReproductionMarkdown(f); repro != "" {
+			b.WriteString(repro)
+			b.WriteString("\n")
+		}
 		if rep := strings.TrimSpace(f.Report); rep != "" {
 			b.WriteString("**详细报告：**\n\n")
 			b.WriteString(rep)
@@ -115,6 +119,10 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	}
 	if e := strings.TrimSpace(f.Evidence); e != "" {
 		fmt.Fprintf(&b, "## 证据\n\n```\n%s\n```\n\n", e)
+	}
+	if repro := FindingReproductionMarkdown(f); repro != "" {
+		b.WriteString(repro)
+		b.WriteString("\n")
 	}
 	if rep := strings.TrimSpace(f.Report); rep != "" {
 		b.WriteString("## 详细报告\n\n")
@@ -198,12 +206,26 @@ func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {
 		out.WriteString("证据已变更，详细报告待更新。\n\n")
 	}
 	for i, b := range f.TrafficBindings {
-		fmt.Fprintf(&out, "%d. **证据 #%d · %s** — `%s %s`，状态码 %d\n", i+1, b.ID, b.Role, b.Snapshot.Method, strings.ReplaceAll(b.Snapshot.URL, "`", "%60"), b.Snapshot.Status)
-		if b.Note != "" {
-			fmt.Fprintf(&out, "   %s\n", strings.ReplaceAll(b.Note, "\n", "\n   "))
+		step := ""
+		if b.StepIndex > 0 {
+			step = fmt.Sprintf("步骤 %d · ", b.StepIndex)
 		}
+		fmt.Fprintf(&out, "%d. **%s证据 #%d · %s** — `%s %s`，状态码 %d\n", i+1, step, b.ID, b.Role, b.Snapshot.Method, strings.ReplaceAll(b.Snapshot.URL, "`", "%60"), b.Snapshot.Status)
+		note := strings.TrimSpace(b.Note)
+		if caption := ReproductionStepCaption(f.Reproduction, b.StepIndex); caption != "" && (note == "" || !strings.Contains(note, caption)) {
+			if note != "" {
+				note += " · " + caption
+			} else {
+				note = caption
+			}
+		}
+		if note != "" {
+			fmt.Fprintf(&out, "   %s\n", strings.ReplaceAll(note, "\n", "\n   "))
+		}
+		fmt.Fprintf(&out, "   [请求报文](evidence/%d/%d/request.http) · [响应报文](evidence/%d/%d/response.http) · [重放模板](evidence/%d/%d/replay.http)\n",
+			f.ID, b.ID, f.ID, b.ID, f.ID, b.ID)
 		if attachments {
-			fmt.Fprintf(&out, "   [请求报文](evidence/%d/%d/request.http) · [响应报文](evidence/%d/%d/response.http)\n", f.ID, b.ID, f.ID, b.ID)
+			fmt.Fprintf(&out, "   相对路径：`evidence/%d/%d/request.http`\n", f.ID, b.ID)
 		}
 	}
 	out.WriteString("\n")

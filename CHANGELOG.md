@@ -1,3 +1,13 @@
+## 0.18.235 — feat(report)：报告 reproduction 确定性直通（REPRO-REPORT-1 / RC-4）
+
+**现状**：漏洞报告正文仍是自由 Markdown，结构化 `reproduction` 无法直通 Markdown/DOCX/ZIP 交付物。
+
+**落地**（业务 4 文件 + 测试 2 个）：`report/reproduction_render.go` 纯函数按「入口点 / 前置条件 / 步骤 1..N（expected｜proves + 逐字 request/response + `evidence/<id>/<binding>/request.http` 相对路径）」渲染；`report/findings.go` 与 `server/finding_docx.go` / `finding_docx_export.go` 并列插入复现段、手工 `findings.report` 不被覆盖，标注图/附件图按 `step_index` 优先随步插入、空图注复用 `deriveStepCaption`，保留 `unverified` 警示、复测表、`evidence_version`/`report_stale`。零新增 LLM。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./report ./server`；`go test ./report -run 'TestRepro|TestFinding'` 与 server 定向 docx/export 用例全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.234 — feat(personal)：确定性每日 Brief 与优先级排序（PA-DUET-2）
 
 **现状**：Duet 晨报/预读/「只报要紧」在 PA 面缺位，今日视图只有静态提醒。
