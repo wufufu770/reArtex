@@ -21,8 +21,10 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api } from "@/lib/api";
+import { api, http } from "@/lib/api";
 import type { FindingTrafficBinding, TrafficEvidenceRole, TrafficResp } from "@/lib/types";
+
+type TrafficSuggestion = { exchange_id: string; reason: string; score: number };
 
 const METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
 const ROLES: Record<TrafficEvidenceRole, string> = {
@@ -62,7 +64,25 @@ export function TrafficPickerDialog({
   const [step, setStep] = React.useState(NO_STEP);
   const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
   const [note, setNote] = React.useState("");
+  // TF-5：只读候选建议（仅元数据），仅在有候选时显示；点选后仍走下方显式绑定流程。
+  const [suggestions, setSuggestions] = React.useState<TrafficSuggestion[]>([]);
   const alreadyBound = new Set(bound.map((b) => b.snapshot.source_traffic_id));
+  React.useEffect(() => {
+    let active = true;
+    const qs = contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : "";
+    http<{ suggestions?: TrafficSuggestion[] }>(
+      `/exploration/findings/${encodeURIComponent(findingId)}/traffic/suggest${qs}`,
+    )
+      .then((r) => {
+        if (active) setSuggestions(Array.isArray(r.suggestions) ? r.suggestions : []);
+      })
+      .catch(() => {
+        if (active) setSuggestions([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [findingId, contextTask]);
   React.useEffect(() => {
     let active = true;
     setLoading(true);
@@ -235,6 +255,44 @@ export function TrafficPickerDialog({
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
             </Alert>
+          ) : null}
+          {suggestions.length > 0 ? (
+            <div className="rounded-md border bg-muted/30 p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="font-medium text-sm">只读候选（需人工点选）</span>
+                <span className="text-muted-foreground text-xs">仅元数据建议，不会自动绑定</span>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {suggestions.map((s) => {
+                  const picked = selected.has(s.exchange_id);
+                  const boundAlready = alreadyBound.has(s.exchange_id);
+                  let actionLabel = "点选待绑定";
+                  if (boundAlready) actionLabel = "已绑定";
+                  else if (picked) actionLabel = "取消点选";
+                  return (
+                    <div key={s.exchange_id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-muted-foreground">
+                        {s.reason}
+                        <span className="ml-2 font-mono">#{s.score}</span>
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy || boundAlready}
+                        onClick={() => {
+                          if (!boundAlready) toggle(s.exchange_id, !picked);
+                        }}
+                      >
+                        {actionLabel}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-muted-foreground text-xs">
+                点选后仍需在下方确认并点击「绑定流量」，不会自动写入绑定。
+              </p>
+            </div>
           ) : null}
           <div className="max-h-[45vh] overflow-auto rounded-md border" aria-busy={loading}>
             <Table>

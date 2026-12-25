@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
@@ -62,18 +63,41 @@ func TestPlainHTTPKeepAliveDoesNotCrossHosts(t *testing.T) {
 	}
 	a, b := server("a"), server("b")
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// 先占后放的端口选择有极小概率被别的测试抢走；带有限重试，避免 flaky。
+	var tr *Traffic
+	var addr string
+	for attempt := 0; attempt < 3; attempt++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr = ln.Addr().String()
+		_ = ln.Close()
+		cand, err := Open(t.TempDir(), addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cand.SetPlatformChannels(mustParseChannels(t, `[{"name":"test","hosts":["127.0.0.1"]}]`))
+		go func() { _ = cand.Start() }()
+		ready := false
+		for i := 0; i < 40; i++ {
+			conn, derr := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+			if derr == nil {
+				_ = conn.Close()
+				ready = true
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if ready {
+			tr = cand
+			break
+		}
+		_ = cand.Close()
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	tr, err := Open(t.TempDir(), addr)
-	if err != nil {
-		t.Fatal(err)
+	if tr == nil {
+		t.Fatal("代理在 3 次尝试内未就绪")
 	}
-	tr.SetPlatformChannels(mustParseChannels(t, `[{"name":"test","hosts":["127.0.0.1"]}]`))
-	go func() { _ = tr.Start() }()
 	t.Cleanup(func() { _ = tr.Close() })
 	proxyURL := &url.URL{Scheme: "http", Host: addr}
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}

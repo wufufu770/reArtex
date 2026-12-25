@@ -1168,7 +1168,8 @@ func (s *Server) Handler() http.Handler {
 	s.registerPeakSearchRoutes(mux)       // 0.15.38：尖峰探索（人工专属蒸馏面）
 	s.registerSelfEvolveRoutes(mux)       // 0.15.41：自进化（RSI）可见面（只读）
 	s.registerReportSettingsRoutes(mux)   // RC-2/RC-3：出具方设置、Logo 与命名预设
-	s.registerPersonalControlsRoutes(mux) // PA-DUET-2/6：主动工作控制与每日 Brief
+	s.registerPersonalControlsRoutes(mux) // PA-DUET-2/3/4/6/8：主动工作控制、Brief、Routines、PS 校验
+	s.registerTrafficSuggestRoutes(mux)   // TF-5：只读候选 exchange 建议（严禁自动绑定）
 
 	// 扩展路由（各单元提供注册函数，这里是唯一接线点）：
 	// 群聊组、任务大厅发布、群组预算、出网治理状态。

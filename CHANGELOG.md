@@ -1,3 +1,13 @@
+## 0.18.238 — feat(traffic)：只读候选 exchange 建议（TF-5，反猜测版）
+
+**现状**：人工从大量流量中挑绑定费时，而 AntiFox 自动猜包与 reArtex 反猜测/快照哈希纪律冲突。
+
+**落地**：`traffic.SuggestSteps` 纯只读（仅元数据与 contentless FTS5 rowid，借鉴时间窗/顺序游标/FTS 渐进收敛，歧义 abstain、仅回候选三元数据 top-N，零写路径、零 `Bind`、零门控）；`registerTrafficSuggestRoutes` 已接 `server/server.go`（`GET /api/exploration/findings/{id}/traffic/suggest`，沿用既有访问与范围门、候选再按 host 白名单过滤，不返正文）；选择器仅在有候选时显示「只读候选（需人工点选）」，仍走既有显式绑定。同步修复 `traffic/separate_client_test.go` 端口竞争 flaky（3 次重试 + 就绪探测，`-count=3` 全绿）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./traffic ./server`；`scripts/test-isolated.sh ./traffic -count=3` 与 server `TestTraffic*` 定向全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.237 — perf(report)：输入有界收敛与可编辑报告骨架（REPRO-TOKEN-1 / RC-5）
 
 **现状**：结构化 reproduction 若整段喂给报告链会推高 token；报告骨架硬编码在 Go 代码里不可运营化。

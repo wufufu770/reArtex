@@ -2925,3 +2925,442 @@ func clip(s string, max int) string {
 	}
 	return s[:max] + fmt.Sprintf("\n... [截断，共 %d 字节；完整在流量文件树] ...", len(s))
 }
+
+// ── REPRO-TOKEN-1 / RC-5：有界预览 ─────────────────────────────────────────
+// 有界常量不按模型名区分：任何调用方/任何模型都走同一收敛上限。
+
+const (
+	// StepResponsePreviewMaxBytes 是单步 response 预览上限（字节），保留首段证明片段。
+	StepResponsePreviewMaxBytes = 2000
+	// TranscriptMaxBytes 是整份复现 transcript 的总预算（字节）。
+	TranscriptMaxBytes = 22000
+)
+
+// BoundedPreview 把任意文本收敛到 ≤maxBytes 字节；超限时保留首段证明片段
+// （HTTP 状态行与首段响应体），不保留尾段，并附确定性截断标记。
+// 纯函数、零 IO、零 LLM。
+func BoundedPreview(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	suffix := "…[截断，保留首段证明片段]…"
+	if len(suffix) > maxBytes {
+		suffix = "…"
+	}
+	if len(suffix) == maxBytes {
+		return suffix, true
+	}
+	head := truncateUTF8([]byte(s), maxBytes-len(suffix))
+	return head + suffix, true
+}
+
+// ── TF-5：只读候选 exchange 建议（P3 备选）─────────────────────────────────
+// 借鉴 AntiFox ResolveSteps 的时间窗 / 顺序游标 / FTS 渐进收敛思想，但严格只读：
+//   - 只返回 {exchange_id, reason, score} top-N（纯元数据，不含任何正文）；
+//   - 得分不足或 top-2 落在歧义带内 → abstain（返回 nil，不猜测）；
+//   - 仅执行 SELECT，严禁调用 evidence.Store.Bind，不进入 finding_gate，
+//     绝不写 finding_traffic_bindings 或任何状态/证据态。
+
+const (
+	suggestMaxCandidates  = 200
+	suggestDefaultLimit   = 5
+	suggestMaxLimit       = 10
+	suggestMinScore       = 60.0
+	suggestAmbiguityGap   = 5.0
+	suggestMaxReasonBytes = 160
+	suggestMaxTerms       = 6
+	suggestTermMaxRunes   = 64
+)
+
+// StepSuggestion 是一条只读候选建议；字段刻意限定为位置/理由/分值三项元数据。
+type StepSuggestion struct {
+	ExchangeID string  `json:"exchange_id"`
+	Reason     string  `json:"reason"`
+	Score      float64 `json:"score"`
+}
+
+var (
+	suggestMethodRe = regexp.MustCompile(`^[A-Za-z]+$`)
+	suggestVarSegRe = regexp.MustCompile(`^(?:\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z0-9_-]{22,})$`)
+)
+
+type suggestTarget struct {
+	Index  int // 1 基步骤号
+	Method string
+	Path   string
+	Query  string
+	Status int
+	Terms  []string // FTS 渐进收敛关键词（≥3 runes）
+}
+
+func suggestNormalizePath(path string) string {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	for i, seg := range segs {
+		if suggestVarSegRe.MatchString(seg) {
+			segs[i] = "{var}"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+func suggestQuerySig(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	vals, err := url.ParseQuery(raw)
+	if err != nil {
+		return raw
+	}
+	keys := make([]string, 0, len(vals))
+	for k := range vals {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v := append([]string(nil), vals[k]...)
+		sort.Strings(v)
+		parts = append(parts, k+"="+strings.Join(v, ","))
+	}
+	return strings.Join(parts, "&")
+}
+
+func suggestTerms(path, query, expected, proves string) []string {
+	seen := map[string]bool{}
+	var terms []string
+	add := func(s string) {
+		if len(terms) >= suggestMaxTerms {
+			return
+		}
+		s = strings.Trim(strings.ToLower(s), ":,;\"'<>[]{}()/=?!&|。，；：")
+		n := utf8.RuneCountInString(s)
+		if n < minTrigram || n > suggestTermMaxRunes || seen[s] || suggestVarSegRe.MatchString(s) {
+			return
+		}
+		seen[s] = true
+		terms = append(terms, s)
+	}
+	for _, seg := range strings.Split(path, "/") {
+		add(seg)
+	}
+	if vals, err := url.ParseQuery(query); err == nil {
+		keys := make([]string, 0, len(vals))
+		for k := range vals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			add(k)
+			for _, v := range vals[k] {
+				add(v)
+			}
+		}
+	}
+	for _, s := range strings.Fields(expected + " " + proves) {
+		add(s)
+	}
+	return terms
+}
+
+// suggestParseHTTPRequest 只认标准 HTTP 请求行（METHOD target HTTP/x.y）；
+// curl/残缺行判非 HTTP，与 REPRO-VERIFY-1 口径一致，不猜测。
+func suggestParseHTTPRequest(raw string) (method, path, query string, ok bool) {
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 3 || !strings.HasPrefix(strings.ToUpper(fields[2]), "HTTP/") {
+			return "", "", "", false
+		}
+		m := strings.ToUpper(fields[0])
+		if !suggestMethodRe.MatchString(m) || fields[1] == "" || strings.HasPrefix(fields[1], "*") {
+			return "", "", "", false
+		}
+		target := fields[1]
+		var u *url.URL
+		var err error
+		if strings.Contains(target, "://") {
+			u, err = url.Parse(target)
+		} else {
+			u, err = url.ParseRequestURI(target)
+		}
+		if err == nil && u != nil && (u.Path != "" || u.RawQuery != "") {
+			return m, u.Path, u.RawQuery, true
+		}
+		parts := strings.SplitN(strings.SplitN(target, "#", 2)[0], "?", 2)
+		if strings.HasPrefix(parts[0], "/") {
+			path = parts[0]
+			if len(parts) == 2 {
+				query = parts[1]
+			}
+			return m, path, query, true
+		}
+		return "", "", "", false
+	}
+	return "", "", "", false
+}
+
+// parseSuggestTargets 从结构化 reproduction 确定性提取可评分的 HTTP 步骤。
+// 纯函数；缺省/非法/无 HTTP 步骤 → nil（abstain）。
+func parseSuggestTargets(repro json.RawMessage) []suggestTarget {
+	trimmed := bytes.TrimSpace(repro)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var r db.Reproduction
+	if err := json.Unmarshal(trimmed, &r); err != nil {
+		return nil
+	}
+	out := make([]suggestTarget, 0, len(r.Steps))
+	for i, step := range r.Steps {
+		method, path, query, ok := suggestParseHTTPRequest(step.Request)
+		if !ok {
+			continue
+		}
+		t := suggestTarget{Index: i + 1, Method: method, Path: path, Query: query}
+		// 预期状态码只是弱加分，绝不单独触发建议。
+		for _, txt := range []string{step.Expected, step.Proves} {
+			for _, f := range strings.Fields(txt) {
+				clean := strings.Trim(f, ":,;()[]{}。")
+				if len(clean) == 3 && clean[0] >= '1' && clean[0] <= '5' && clean[1] == 'x' && clean[2] == 'x' {
+					t.Status = int(clean[0]-'0') * 100
+				} else if n, err := strconv.Atoi(clean); err == nil && n >= 100 && n <= 599 {
+					t.Status = n
+				}
+			}
+		}
+		t.Terms = suggestTerms(path, query, step.Expected, step.Proves)
+		out = append(out, t)
+	}
+	return out
+}
+
+func suggestMetaTarget(m ExchangeMeta) (path, query string) {
+	if u, err := url.Parse(m.URL); err == nil && (u.Path != "" || u.RawQuery != "") {
+		return u.Path, u.RawQuery
+	}
+	return m.Path, ""
+}
+
+func suggestScore(st suggestTarget, m ExchangeMeta, ftsHit, cursorOK bool) (float64, string) {
+	score := 0.0
+	reasons := []string{}
+	mp, mq := suggestMetaTarget(m)
+	if strings.EqualFold(st.Method, m.Method) {
+		score += 35
+		reasons = append(reasons, "方法一致")
+	}
+	if st.Path != "" && mp != "" && suggestNormalizePath(st.Path) == suggestNormalizePath(mp) {
+		score += 40
+		reasons = append(reasons, "路径模式一致")
+	} else if st.Path != "" && (strings.Contains(m.URLTemplate, st.Path) || strings.Contains(m.URL, st.Path)) {
+		score += 15
+		reasons = append(reasons, "URL 含路径片段")
+	}
+	if st.Query != "" && suggestQuerySig(st.Query) == suggestQuerySig(mq) {
+		score += 15
+		reasons = append(reasons, "query 一致")
+	}
+	if ftsHit {
+		score += 10
+		reasons = append(reasons, "正文关键词命中")
+	}
+	if cursorOK {
+		score += 5
+		reasons = append(reasons, "顺序游标一致")
+	}
+	if st.Status > 0 && st.Status == m.Status {
+		score += 5
+		reasons = append(reasons, "状态码与预期一致")
+	}
+	reason, _ := BoundedPreview(fmt.Sprintf("步骤 %d：%s", st.Index, strings.Join(reasons, "/")), suggestMaxReasonBytes)
+	return score, reason
+}
+
+// selectStepSuggestions 是时间窗 + 顺序游标 + 渐进收敛后的纯评分/abstain 裁决。
+// 纯函数：零 IO、零写、零模型调用。
+func selectStepSuggestions(targets []suggestTarget, metas []ExchangeMeta, fts map[int]map[string]bool, limit int) []StepSuggestion {
+	if len(targets) == 0 || len(metas) == 0 || limit <= 0 {
+		return nil
+	}
+	if limit > suggestMaxLimit {
+		limit = suggestMaxLimit
+	}
+	sorted := append([]ExchangeMeta(nil), metas...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].TS != sorted[j].TS {
+			return sorted[i].TS < sorted[j].TS
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	minTS, maxTS := sorted[0].TS, sorted[len(sorted)-1].TS
+	byID := make(map[string]ExchangeMeta, len(sorted))
+	for _, m := range sorted {
+		byID[m.ID] = m
+	}
+
+	type cand struct {
+		id, reason string
+		score      float64
+	}
+	var cursor int64 // 顺序游标：上一被接受步骤的时间戳（单调不回退）
+	best := map[string]StepSuggestion{}
+	for i, st := range targets {
+		// 时间窗随步骤序号渐进推进，保证步骤与捕获时序同向收敛。
+		windowEnd := maxTS
+		if maxTS > minTS {
+			windowEnd = minTS + (maxTS-minTS)*int64(i+2)/int64(len(targets)+1)
+		}
+		var cands []cand
+		for _, m := range sorted {
+			if m.TS < cursor || m.TS > windowEnd {
+				continue
+			}
+			s, reason := suggestScore(st, m, fts[i][m.ID], cursor > 0)
+			if s >= suggestMinScore {
+				cands = append(cands, cand{m.ID, reason, s})
+			}
+		}
+		if len(cands) == 0 {
+			continue // 本步 abstain，游标不动
+		}
+		sort.Slice(cands, func(a, b int) bool {
+			if cands[a].score != cands[b].score {
+				return cands[a].score > cands[b].score
+			}
+			return cands[a].id < cands[b].id
+		})
+		if len(cands) > 1 && cands[0].score-cands[1].score <= suggestAmbiguityGap {
+			continue // 歧义 abstain：不输出、不推进游标
+		}
+		winner := cands[0]
+		cursor = byID[winner.id].TS
+		if prev, ok := best[winner.id]; !ok || winner.score > prev.Score {
+			best[winner.id] = StepSuggestion{ExchangeID: winner.id, Reason: winner.reason, Score: winner.score}
+		}
+	}
+	if len(best) == 0 {
+		return nil
+	}
+	out := make([]StepSuggestion, 0, len(best))
+	for _, s := range best {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].ExchangeID < out[j].ExchangeID
+	})
+	// 最终 top-2 落在歧义带内时整体 abstain：宁可不建议，也不猜测绑定。
+	if len(out) > 1 && out[0].Score-out[1].Score <= suggestAmbiguityGap {
+		return nil
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// ftsHitsForTerm 只查 contentless FTS5 索引的 rowid 与 exchanges.id，不读正文。
+func (t *Traffic) ftsHitsForTerm(ids []string, term string) map[string]bool {
+	if t == nil || t.db == nil || len(ids) == 0 {
+		return nil
+	}
+	cond, arg, ok := t.ftsFilter(term)
+	if !ok {
+		return nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, arg)
+	for i, id := range ids {
+		ph[i] = "?"
+		args = append(args, id)
+	}
+	rows, err := t.db.Query(`SELECT e.id FROM ex_fts JOIN exchanges e ON e.rowid=ex_fts.rowid WHERE `+cond+` AND e.id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	hits := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			hits[id] = true
+		}
+	}
+	return hits
+}
+
+// progressiveFTSHits 对每个结构化步骤按「路径段 → 参数 → 说明词」的顺序渐进缩小
+// 候选集：命中即交集收窄，未命中则跳到下一个词，绝不把未命中当作证据。
+func (t *Traffic) progressiveFTSHits(ids []string, targets []suggestTarget) map[int]map[string]bool {
+	out := map[int]map[string]bool{}
+	if t == nil || !t.fts {
+		return out
+	}
+	for i, st := range targets {
+		shortlist := ids
+		for _, term := range st.Terms {
+			if len(shortlist) <= 1 {
+				break
+			}
+			hits := t.ftsHitsForTerm(shortlist, term)
+			if len(hits) == 0 {
+				continue
+			}
+			next := make([]string, 0, len(hits))
+			for _, id := range shortlist {
+				if hits[id] {
+					if out[i] == nil {
+						out[i] = map[string]bool{}
+					}
+					out[i][id] = true
+					next = append(next, id)
+				}
+			}
+			shortlist = next
+		}
+	}
+	return out
+}
+
+// SuggestSteps 返回结构化 reproduction 对应的只读候选 exchange（top-N）。
+// 输入 ids 为已通过范围门筛选的候选 exchange ID；返回项只有元数据，不含正文。
+// 缺省/非法 reproduction 或空候选一律 abstain；无任何写路径。
+func (t *Traffic) SuggestSteps(ids []string, repro json.RawMessage, limit int) ([]StepSuggestion, error) {
+	targets := parseSuggestTargets(repro)
+	if len(targets) == 0 || len(ids) == 0 {
+		return nil, nil
+	}
+	if t == nil || t.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = suggestDefaultLimit
+	}
+	if limit > suggestMaxLimit {
+		limit = suggestMaxLimit
+	}
+	seen := make(map[string]bool, len(ids))
+	clean := make([]string, 0, min(len(ids), suggestMaxCandidates))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		clean = append(clean, id)
+		if len(clean) >= suggestMaxCandidates {
+			break
+		}
+	}
+	metas, err := t.MetaByIDs(clean) // 只读索引元数据
+	if err != nil {
+		return nil, err
+	}
+	fts := t.progressiveFTSHits(clean, targets) // 只读 FTS 索引
+	return selectStepSuggestions(targets, metas, fts, limit), nil
+}

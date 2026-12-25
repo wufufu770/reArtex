@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -89,6 +91,100 @@ func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+base+"/order", s.editFindingTraffic)
 	mux.HandleFunc("GET "+base+"/{binding_id}", s.getFindingTrafficDetail)
 	mux.HandleFunc("GET "+base+"/{binding_id}/body", s.getFindingTrafficBody)
+}
+
+// registerTrafficSuggestRoutes 暴露 TF-5 只读候选建议路由，供 server.go 接线。
+// 仅返回 {exchange_id, reason, score} 元数据候选，不返正文、不自动写绑定；
+// 沿用 findingTrafficAccess 权限与 trafficScopeGate 范围纪律。
+func (s *Server) registerTrafficSuggestRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/exploration/findings/{id}/traffic/suggest", s.suggestFindingTraffic)
+}
+
+const suggestRouteCandidateLimit = 200
+
+func suggestHostAllowed(allowed []string, host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, a := range allowed {
+		if strings.EqualFold(strings.TrimSpace(a), h) {
+			return true
+		}
+	}
+	return false
+}
+
+// suggestFindingTraffic GET /api/exploration/findings/{id}/traffic/suggest
+// 纯只读建议：候选必须落在任务时间窗与范围门允许的 host 内，且只回元数据。
+// 严禁调用 evidence.Store.Bind / finding_gate / 自动写 finding_traffic_bindings。
+func (s *Server) suggestFindingTraffic(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.findingTrafficAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var ownerTask int64
+	if err := s.m.pg.QueryRow(`SELECT task_id FROM findings WHERE id=$1`, id).Scan(&ownerTask); err != nil {
+		evidenceError(w, err)
+		return
+	}
+	scopeTask := ownerTask
+	if raw := strings.TrimSpace(r.URL.Query().Get("context_task")); raw != "" {
+		task := s.m.ResolveTask(raw)
+		if task == nil {
+			writeErr(w, 404, "context task not found")
+			return
+		}
+		if n, err := strconv.ParseInt(task.ID, 10, 64); err == nil {
+			scopeTask = n
+		}
+	}
+	if scopeTask <= 0 {
+		writeErr(w, 403, "缺少任务范围上下文，无法给出只读候选")
+		return
+	}
+	// 与 trafficScopeGate 同一 host 允许集来源；无上下文即 fail-closed。
+	gate := trafficScopeGate{pg: s.m.pg}
+	allowed, err := gate.AllowedHosts(agent.WithRunInfo(r.Context(), agent.RunInfo{TaskID: scopeTask}))
+	if err != nil {
+		writeErr(w, 403, err.Error())
+		return
+	}
+	tr := s.m.Traffic()
+	ids := []string{}
+	var repro []byte
+	if tr != nil && len(allowed) > 0 {
+		sc, _ := s.trafficTaskScope(tr, strconv.FormatInt(scopeTask, 10))
+		rows, _, err := tr.Page(traffic.PageQuery{Task: sc}, 0, suggestRouteCandidateLimit)
+		if err != nil {
+			evidenceError(w, err)
+			return
+		}
+		// 任务归属外的 host 一律剔除：trafficTaskScope 的精确 task 归属不认识范围门 host 集。
+		for _, row := range rows {
+			if suggestHostAllowed(allowed, row.Host) {
+				ids = append(ids, row.ID)
+			}
+		}
+		// 存量行 reproduction 为 NULL，扫描到 []byte 而不使用 json.RawMessage。
+		if err := s.m.pg.QueryRow(`SELECT COALESCE(reproduction::text,'') FROM findings WHERE id=$1`, id).Scan(&repro); err != nil {
+			evidenceError(w, err)
+			return
+		}
+	}
+	var suggestions []traffic.StepSuggestion
+	if tr != nil && len(ids) > 0 && len(repro) > 0 {
+		suggestions, err = tr.SuggestSteps(ids, json.RawMessage(repro), atoiDefault(r.URL.Query().Get("limit"), 5))
+		if err != nil {
+			evidenceError(w, err)
+			return
+		}
+	}
+	if suggestions == nil {
+		suggestions = []traffic.StepSuggestion{}
+	}
+	writeJSON(w, 200, map[string]any{
+		"suggestions": suggestions,
+		"abstain":     len(suggestions) == 0,
+		"readonly":    true,
+	})
 }
 
 func evidenceError(w http.ResponseWriter, err error) {
