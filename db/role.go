@@ -405,4 +405,7 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// AUTO-59（0.18.38）删除审批单的建单侧运行面身份三列（db/delete_approvals.go）：
 	// 启动期已由迁移连接补列+约束，运行期懒执行变空操作。
 	deleteApprovalRunIdentitySchemaReady.Store(pool, struct{}{}) // db/delete_approvals.go
+	// D 组 2C：DB 原生幂等步骤账（db/run_steps.go）：启动期已由迁移连接建表，
+	// 运行期懒执行变空操作。
+	runStepsSchemaReady.Store(pool, struct{}{}) // db/run_steps.go
 }

@@ -1,3 +1,16 @@
+## 0.18.264 — feat(durable)：DB 原生幂等步骤账与自愈 requeue 首条接线（D 组 2C）
+
+**现状**：任务步骤重试缺数据库原生幂等键，自愈 requeue 重复入队无法在存储层去重。
+
+**落地**（只做加法、不重写主执行引擎、不存一次性 SoD 凭证、不进审计链）：
+- 新增幂等 `db/schema_run_steps.sql` + `db/run_steps.go`（`ClaimRunStepTx` `INSERT ON CONFLICT DO NOTHING RETURNING`、同 key 异 `payload_hash` 返回 `ErrRunStepPayloadConflict`、`CompleteRunStepTx`、`ReleaseRunStepTx`、只读 `RunStepStatus`）；`db/db.go` 启动接线 + `db/role.go` `runStepsSchemaReady` 就绪登记。
+- 首条低风险接线仅 `server/selfheal.go` 的 `selfHealOnSettlement` requeue 旁挂台账，独立短事务认领/落结果/失败补偿，不把 CAS 状态迁移裹入台账事务、不制造半态；`engine.go` 主循环与 `internal/sod/*` 零改动。
+- `server/run_steps_test.go` 覆盖同 key 幂等、payload 冲突、事务回滚不落账与补偿释放、重复 requeue 不重复入队。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `db -run 'TestSchemaReady|TestEnsureFunctions|TestRunSteps'`、`server -run 'TestRunSteps|TestSelfHeal'` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.263 — fix(server)：侧问清扫与 Tier-0 自检测试顺序无关性（SIDE-STATE-SWEEP-SAFE-1）
 
 **现状**：全包 `go test ./server` 暴露两处顺序回归：① `sweepKeysLocked` 把 `keyAt` 缺失当作过期，误删白盒夹具/在飞毒丸的 `latest/fails/pending`，使 `TestFlushPoisonWritesOneDeadLetter` 失败；② `installFullTier0Assembly` 在前面用例已装 SoD 链时 `RegisterSoDChain` 报「已安装」致两个 Tier-0 自检用例失败。

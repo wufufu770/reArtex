@@ -957,6 +957,12 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureTaskScopeVersionSchema(); err != nil {
 			return fmt.Errorf("apply task-scope-version schema: %w", err)
 		}
+		// D 组 2C：DB 原生幂等步骤账（db/schema_run_steps.sql）。只承载可安全幂等
+		// 重放的业务步骤，不存一次性 SoD 凭证、不进审计链。启动期用迁移连接建好，
+		// 受限运行角色运行期免 DDL（db/role.go markRuntimeSchemasReady 登记）。
+		if err := schemaDB.EnsureRunStepsSchema(); err != nil {
+			return fmt.Errorf("apply run steps schema: %w", err)
+		}
 		// 把受限运行角色的权限收敛到最小集（幂等）。表集随 schema 演进，
 		// 所以每次启动都重授一次：新增的表自动进授权范围，不用重跑脚本。
 		if adminDSN != "" {

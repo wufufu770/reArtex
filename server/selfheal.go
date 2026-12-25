@@ -1,10 +1,15 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -129,15 +134,130 @@ func (e *Engine) selfHealOnSettlement(t *Task, intent *db.Node, state string, re
 		e.auditSelfHeal(t, intent.ID, "retry_exhausted", fmt.Sprintf("%s（%d/%d）", fail.Kind, used, maxN))
 		return
 	}
+	// D 组 2C：DB 原生幂等步骤账（旁挂台账，不改主执行引擎与安全判定）。
+	// workflow_id = taskID + intentID；step_key = requeue 原因 + 轮次；
+	// payload_hash = 意图内容的 SHA-256（确定性）。现有 requeue 不在事务内 ⇒
+	// 台账只用独立短事务认领，绝不把 CAS 裹进台账事务制造半态。
+	wfID, stepKey, payloadHash := selfHealRunStepIdentity(t, intent, string(fail.Kind), used)
+	claimed := false
+	if ok, existing, claimErr := e.selfHealClaimRequeueStep(t, wfID, stepKey, payloadHash); claimErr != nil {
+		if errors.Is(claimErr, db.ErrRunStepPayloadConflict) {
+			log.Printf("[selfheal] task %s 意图 #%d requeue 幂等冲突（同 key 不同 payload，跳过）: %v", t.ID, intent.ID, claimErr)
+			return
+		}
+		log.Printf("[selfheal] task %s 意图 #%d 幂等台账不可用（保持原 requeue 行为）: %v", t.ID, intent.ID, claimErr)
+	} else if !ok {
+		log.Printf("[selfheal] task %s 意图 #%d requeue 幂等跳过（step=%s，已有结果 %s）", t.ID, intent.ID, stepKey, string(existing))
+		return
+	} else {
+		claimed = true
+	}
+
 	// requeue：终态 → open（半开/重试通道）。下一轮认领经 claimNext 全链
 	//（D-03 Gate/SoD/出网）+ 熔断闸（D-09-W1）+ 检查点注入（认领侧）。
 	if err := transitionIntentState(t.Store, intent.ID, state, "open"); err != nil {
+		if claimed {
+			// 补偿释放旁挂台账认领，避免「未入队却占位」。
+			e.selfHealReleaseRequeueStep(t, wfID, stepKey)
+		}
 		log.Printf("[selfheal] task %s 意图 #%d requeue 失败（可能已被租约回收/并发接管）: %v", t.ID, intent.ID, err)
 		return
+	}
+	if claimed {
+		result, _ := json.Marshal(map[string]any{
+			"task_id": t.ID, "intent_id": intent.ID, "state": "open",
+			"reason": string(fail.Kind), "round": used,
+		})
+		e.selfHealCompleteRequeueStep(t, wfID, stepKey, result)
 	}
 	log.Printf("[selfheal] task %s 意图 #%d %s 失败（%s）→ requeue 重试（预算 %d/%d）", t.ID, intent.ID, state, fail.Kind, used, maxN)
 	// frontier 变化：广播唤醒姊妹 worker（D-06 通道）。
 	t.NotifyWorkers()
+}
+
+// selfHealRunStepIdentity 确定性计算自愈 requeue 的幂等身份三元组。
+// payload_hash 只取意图内容（intent.Payload）的 SHA-256，不掺时间戳/随机数，
+// 保证同内容重放命中同 hash；内容漂移则触发 ErrRunStepPayloadConflict。
+func selfHealRunStepIdentity(t *Task, intent *db.Node, reason string, round int) (workflowID, stepKey, payloadHash string) {
+	workflowID = fmt.Sprintf("selfheal:%s:%d", t.ID, intent.ID)
+	stepKey = fmt.Sprintf("requeue:%s:%d", reason, round)
+	sum := sha256.Sum256(intent.Payload)
+	return workflowID, stepKey, hex.EncodeToString(sum[:])
+}
+
+func (e *Engine) selfHealRunStepsDB(t *Task) *db.DB {
+	if t != nil && t.Store != nil {
+		if pg := t.Store.DB(); pg != nil {
+			return pg
+		}
+	}
+	if e != nil && e.m != nil {
+		return e.m.pg
+	}
+	return nil
+}
+
+// selfHealClaimRequeueStep 用独立短事务认领旁挂台账，不改变 requeue 的事务边界。
+func (e *Engine) selfHealClaimRequeueStep(t *Task, wfID, stepKey, payloadHash string) (bool, json.RawMessage, error) {
+	pg := e.selfHealRunStepsDB(t)
+	if pg == nil {
+		return false, nil, errors.New("run steps 数据库未装配")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := pg.BeginTx(ctx, nil)
+	if err != nil {
+		return false, nil, err
+	}
+	claimed, existing, err := db.ClaimRunStepTx(ctx, tx, wfID, stepKey, payloadHash)
+	if err != nil {
+		_ = tx.Rollback()
+		return false, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, nil, err
+	}
+	return claimed, existing, nil
+}
+
+func (e *Engine) selfHealCompleteRequeueStep(t *Task, wfID, stepKey string, result json.RawMessage) {
+	pg := e.selfHealRunStepsDB(t)
+	if pg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := pg.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("[selfheal] task %s 幂等台账完成事务开启失败: %v", t.ID, err)
+		return
+	}
+	if err := db.CompleteRunStepTx(ctx, tx, wfID, stepKey, result); err != nil {
+		_ = tx.Rollback()
+		log.Printf("[selfheal] task %s 幂等台账落结果失败: %v", t.ID, err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("[selfheal] task %s 幂等台账提交失败: %v", t.ID, err)
+	}
+}
+
+func (e *Engine) selfHealReleaseRequeueStep(t *Task, wfID, stepKey string) {
+	pg := e.selfHealRunStepsDB(t)
+	if pg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := pg.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	if _, err := db.ReleaseRunStepTx(ctx, tx, wfID, stepKey); err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	_ = tx.Commit()
 }
 
 // planRetryBudget 读意图的（retries_used, max_retries）。镜像行缺失（旧意图/
