@@ -36,6 +36,10 @@ const (
 	// ⇒ 记一次空转（触发 nudge / 冻结）。6 = 渗透节奏里两个探测步的常见粒度，
 	// 太小会误伤慢扫描工具的等待链，太大烧 token——源码常量，不进热改面。
 	idleStopWindowCalls = 6
+	// errorStreakHaltCalls 是「换参数也一直失败」的连续错误阈值：不同于
+	// loopguard（同签名）与空转窗口（成功重复读），本阈值只看工具错误连击，
+	// 防止 agent 在错误循环里按不同参数反复烧 token 直到 maxTurns。
+	errorStreakHaltCalls = 12
 )
 
 // idleStateChangeTools 是状态变更类工具（成功即进展信号③）。写/改/建面——
@@ -76,19 +80,21 @@ func idlestopKeyOf(tool string, input []byte) string {
 // IdleStop 是一次 run 的空转状态机（per-run 生命周期，engine/chat 每次 run
 // 新建一枚；内部锁防御性——hooks 链串行调用）。
 type IdleStop struct {
-	mu     sync.Mutex
-	seen   map[string]bool // 本 run 已见过的进展键（去重）
-	idle   int             // 当前连续零进展调用数
-	nudged bool            // 是否已发过缓冲 nudge
-	frozen bool            // 是否已冻结（第二窗口空转）
+	mu        sync.Mutex
+	seen      map[string]bool // 本 run 已见过的进展键（去重）
+	idle      int             // 当前连续零进展调用数
+	nudged    bool            // 是否已发过缓冲 nudge
+	frozen    bool            // 是否已冻结（第二窗口空转或错误连击）
+	errStreak int             // 连续工具错误数（成功即清零）
+	errHalted bool            // 是否由错误连击触发冻结（文案区分用）
 }
 
 // NewIdleStop 建空状态机。
 func NewIdleStop() *IdleStop { return &IdleStop{seen: map[string]bool{}} }
 
 // ObserveResult 在工具结果返回后调用（PostToolUse——卡面时序铁律的落点）。
-// isErr=true 的调用不算进展也不推进空转窗口（工具失败重试是常态，误判成空转
-// 会误杀恢复中的任务）。
+// isErr=true 不算进展、不推进空转窗口，但累计错误连击：单个工具错误重试是常态，
+// 连续 12 次不同参数的失败则是确定性烧 token 循环，冻结后续工具调用。
 func (s *IdleStop) ObserveResult(tool string, input []byte, isErr bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -96,8 +102,15 @@ func (s *IdleStop) ObserveResult(tool string, input []byte, isErr bool) {
 		return
 	}
 	if isErr {
+		s.errStreak++
+		if s.errStreak >= errorStreakHaltCalls {
+			s.frozen = true
+			s.errHalted = true
+			gateCounters.idleFreeze.Add(1)
+		}
 		return
 	}
+	s.errStreak = 0
 	key := idlestopKeyOf(tool, input)
 	if idleStateChangeTools[tool] || !s.seen[key] {
 		// 进展：状态变更成功，或读/检索出了新键。复位窗口与 nudge（卡面：
@@ -121,6 +134,10 @@ func (s *IdleStop) ObserveCall() (bool, string) {
 	defer s.mu.Unlock()
 	if s.frozen {
 		gateCounters.idleFrozenRepeat.Add(1)
+		if s.errHalted {
+			return true, fmt.Sprintf("[idlestop] 连续 %d 次工具调用返回错误（含不同参数）——不再执行新工具调用。"+
+				"请立即停止试错，综合已有信息给出失败原因与建议的下一步，结束本轮。", errorStreakHaltCalls)
+		}
 		return true, "[idlestop] 本意图已判定空转（连续两个窗口零进展）——不再执行新工具调用。" +
 			"请立即综合已有信息给出结论与建议的下一步，结束本轮。"
 	}

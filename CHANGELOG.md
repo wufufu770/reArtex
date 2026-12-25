@@ -1,3 +1,13 @@
+## 0.18.214 — fix(agent)：工具错误连击确定性冻结（STALL-LINT-ERRSTREAK-1，卡死检查 #1）
+
+**现状**：`idlestop.go` 对 `isErr=true` 直接返回，换参数反复失败的 worker 既不被 loopguard（同签名）判重也不推进空转窗口，只能烧到 maxTurns/60 分钟停滞闸。
+
+**落地**（业务文件 1 个 + 新增测试 1 个）：`IdleStop` 增 `errStreak`（成功清零），连续 12 次工具错误即确定性冻结后续工具调用并给模型明确失败引导；复用既有 `idleFreeze` 指标标签，不改 metric 契约。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent` 通过；`go test ./agent -run TestIdleStop` → `ok 0.288s`（含新用例：11 次不冻、成功清零、12 次冻结+文案）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.213 — test(perf)：0.18.212 同口径压测与关键 SQL EXPLAIN 基线（PERF-BASELINE-212-1，L1-12）
 
 **验证内容**（无生产代码改动）：
