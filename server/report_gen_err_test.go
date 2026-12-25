@@ -25,10 +25,12 @@ func TestReportGenerateAbortsWhenFindingsUnreadable(t *testing.T) {
 	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
 
 	// 临时移走 findings 表：任务行可读，发现清单不可读 ⇒ 验证中途中止。
+	// 用 defer（而非 t.Cleanup）恢复：Go 先跑 defer 再跑 t.Cleanup，而 defer m.Close()
+	// 已关闭连接池，若等 Cleanup 再恢复会因池已关而静默失败，污染同包后续用例。
 	if _, err := m.pg.Exec(`ALTER TABLE findings RENAME TO findings_reportgen_hidden`); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = m.pg.Exec(`ALTER TABLE findings_reportgen_hidden RENAME TO findings`) })
+	defer func() { _, _ = m.pg.Exec(`ALTER TABLE findings_reportgen_hidden RENAME TO findings`) }()
 
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {

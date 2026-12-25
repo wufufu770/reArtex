@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"mime"
 	"net/http"
 	"os"
@@ -52,7 +54,20 @@ func (s *Server) reportsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"reports": items, "count": len(items)})
+	metas, err := loadReportArtifactMetas(pg)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	out := make([]reportMetaRow, 0, len(items))
+	for _, it := range items {
+		row := reportMetaRow{ReportMeta: it, Format: "md", Locale: "zh-CN"}
+		if m, ok := metas[it.ID]; ok {
+			row.Format, row.Locale, row.ArtifactSize, row.ArtifactSHA256 = m.Format, m.Locale, m.ArtifactSize, m.ArtifactSHA256
+		}
+		out = append(out, row)
+	}
+	writeJSON(w, 200, map[string]any{"reports": out, "count": len(out)})
 }
 
 // reportsGet GET /api/reports/{id} —— 整篇（编辑器）。
@@ -75,7 +90,13 @@ func (s *Server) reportsGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "报告不存在")
 		return
 	}
-	writeJSON(w, 200, rp)
+	meta, err := loadReportArtifactMeta(pg, id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, reportFullRow{Report: rp, Format: meta.Format, Locale: meta.Locale,
+		ArtifactSize: meta.ArtifactSize, ArtifactSHA256: meta.ArtifactSHA256})
 }
 
 type reportsCreateReq struct {
@@ -144,6 +165,8 @@ func (s *Server) reportsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad id")
 		return
 	}
+	// 先读产物路径（删除后读不到），删行后尽力清理受控文件。
+	meta, metaErr := loadReportArtifactMeta(pg, id)
 	deleted, err := pg.DeleteReport(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -152,6 +175,11 @@ func (s *Server) reportsDelete(w http.ResponseWriter, r *http.Request) {
 	if !deleted {
 		writeErr(w, 404, "报告不存在")
 		return
+	}
+	if metaErr == nil && meta.ArtifactPath != "" {
+		if abs, _, ok := s.resolveReportControlledPath(meta.ArtifactPath, reportArtifactDirRel); ok {
+			_ = os.Remove(abs)
+		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -199,6 +227,61 @@ func (s *Server) reportsDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if rp == nil {
 		writeErr(w, 404, "报告不存在")
+		return
+	}
+	meta, err := loadReportArtifactMeta(pg, id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	format := meta.Format
+	if format == "" {
+		format = "md"
+	}
+	// 旧行（无 artifact_path）走原 .md 下载路径，逐字节不变。
+	if meta.ArtifactPath != "" || format == "docx" {
+		if meta.ArtifactPath == "" {
+			writeErr(w, 500, "报告产物记录缺失")
+			return
+		}
+		_, real, ok := s.resolveReportControlledPath(meta.ArtifactPath, reportArtifactDirRel)
+		if !ok {
+			writeErr(w, 403, "报告产物路径被安全策略拒绝")
+			return
+		}
+		wantName, ok := reportSafeFilename(id, format, meta.Locale)
+		if !ok || filepath.Base(real) != wantName {
+			writeErr(w, 403, "报告产物文件名不在白名单")
+			return
+		}
+		data, err := os.ReadFile(real)
+		if err != nil {
+			writeErr(w, 500, "读取报告产物失败: "+err.Error())
+			return
+		}
+		if meta.ArtifactSize > 0 && int64(len(data)) != meta.ArtifactSize {
+			writeErr(w, 500, "报告产物体积与记录不符")
+			return
+		}
+		if meta.ArtifactSHA256 != "" {
+			sum := sha256.Sum256(data)
+			if hex.EncodeToString(sum[:]) != meta.ArtifactSHA256 {
+				writeErr(w, 500, "报告产物 SHA-256 校验失败")
+				return
+			}
+		}
+		ct, ok := reportMimeByExt(filepath.Ext(wantName))
+		if !ok {
+			writeErr(w, 500, "报告产物扩展名不在白名单")
+			return
+		}
+		ext := "." + format
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Disposition",
+			mime.FormatMediaType("attachment", map[string]string{"filename": reportAttachmentName(rp.Title, ext)}))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Report-SHA256", meta.ArtifactSHA256)
+		_, _ = w.Write(data)
 		return
 	}
 	name := strings.TrimSpace(rp.Title)
@@ -302,4 +385,56 @@ func (s *Server) reportsImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"id": id, "title": title})
+}
+
+// ── RC-3 产物元数据（格式 / 语言 / 大小 / SHA-256）──────────────────────────
+
+type reportArtifactMeta struct {
+	Format         string `json:"format"`
+	Locale         string `json:"locale"`
+	ArtifactPath   string `json:"-"`
+	ArtifactSize   int64  `json:"artifact_size"`
+	ArtifactSHA256 string `json:"artifact_sha256"`
+}
+
+// reportMetaRow / reportFullRow 在既有 db 行上追加 RC-3 字段（不改 db/reports.go）。
+type reportMetaRow struct {
+	db.ReportMeta
+	Format         string `json:"format"`
+	Locale         string `json:"locale"`
+	ArtifactSize   int64  `json:"artifact_size"`
+	ArtifactSHA256 string `json:"artifact_sha256"`
+}
+
+type reportFullRow struct {
+	*db.Report
+	Format         string `json:"format"`
+	Locale         string `json:"locale"`
+	ArtifactSize   int64  `json:"artifact_size"`
+	ArtifactSHA256 string `json:"artifact_sha256"`
+}
+
+func loadReportArtifactMeta(pg *db.DB, id int64) (reportArtifactMeta, error) {
+	var m reportArtifactMeta
+	err := pg.QueryRow(`SELECT format, locale, artifact_path, artifact_size, artifact_sha256 FROM reports WHERE id=$1`, id).
+		Scan(&m.Format, &m.Locale, &m.ArtifactPath, &m.ArtifactSize, &m.ArtifactSHA256)
+	return m, err
+}
+
+func loadReportArtifactMetas(pg *db.DB) (map[int64]reportArtifactMeta, error) {
+	rows, err := pg.Query(`SELECT id, format, locale, artifact_path, artifact_size, artifact_sha256 FROM reports ORDER BY updated_at DESC, id DESC LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]reportArtifactMeta, 128)
+	for rows.Next() {
+		var id int64
+		var m reportArtifactMeta
+		if err := rows.Scan(&id, &m.Format, &m.Locale, &m.ArtifactPath, &m.ArtifactSize, &m.ArtifactSHA256); err != nil {
+			return nil, err
+		}
+		out[id] = m
+	}
+	return out, rows.Err()
 }

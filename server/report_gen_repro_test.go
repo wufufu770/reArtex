@@ -122,10 +122,19 @@ func TestReportGenRC1Repro(t *testing.T) {
 		}
 		return id
 	}
-	aConfirmed1 := insertFinding(1, "confirmed", "RC1-CONF-ONE")
-	aPending := insertFinding(1, "pending", "RC1-PENDING-TWO")
-	aConfirmed2 := insertFinding(1, "confirmed", "RC1-CONF-THREE")
-	bConfirmed := insertFinding(2, "confirmed", "RC1-OTHER-TASK")
+	// 必须用动态任务 ID：共享派生库里任务序号不固定，硬编码 1/2 会撞 FK。
+	taskAID, err := strconv.ParseInt(taskA.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskBID, err := strconv.ParseInt(taskB.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aConfirmed1 := insertFinding(taskAID, "confirmed", "RC1-CONF-ONE")
+	aPending := insertFinding(taskAID, "pending", "RC1-PENDING-TWO")
+	aConfirmed2 := insertFinding(taskAID, "confirmed", "RC1-CONF-THREE")
+	bConfirmed := insertFinding(taskBID, "confirmed", "RC1-OTHER-TASK")
 
 	// 旧版请求：不传新参数 → 3 条发现全量进正文。
 	code, out := gen(fmt.Sprintf(`{"task_id":%s}`, taskA.ID))
@@ -183,10 +192,6 @@ func TestReportGenRC1Repro(t *testing.T) {
 	}
 
 	// 跨任务 finding_id 一律 400，且不生成报告。
-	taskAID, err := strconv.ParseInt(taskA.ID, 10, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var reportCount int
 	if err := m.pg.QueryRow(`SELECT count(*) FROM reports WHERE task_id=$1`, taskAID).Scan(&reportCount); err != nil {
 		t.Fatal(err)

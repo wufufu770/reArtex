@@ -1,3 +1,13 @@
+## 0.18.231 — feat(report)：三语确定性 docx 与报告中心下载记录（RC-3）
+
+**现状**：报告中心只能下载 `.md`，`docxBuilder` 文案硬编码简体和 `PAGE` 域，无三语交付记录。
+
+**落地**（业务 5 文件 + 测试 4 个）：新增 `report/docxi18n.go` 三语辞典（`zh-CN/zh-TW/en-US`，未知回退简体）、`docxBuilder.withLocale` + 页脚补 `NUMPAGES`；`report_gen.go` 按 `format=md|docx` 与 `locale` 写受控产物并记录 size/SHA-256，失败回滚报告行，零 LLM、5 路事实 fail-closed 不变；`reports_api.go` 按格式下载并校验 SHA-256，旧 `.md` 逐字节不变。**边界**：只翻译确定性标签与骨架，中文事实正文不机翻；纯 Go 零子进程、零 python-docx。修复 3 处测试隔离/断言缺陷（`report_gen_err_test.go` 临时隐藏 `findings` 表改 defer 恢复、`report_gen_repro_test.go` 用动态 task ID、`report_settings_test.go` docx meta 子串断言）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet`；隔离库 `TestReportSettings|TestReportGenerate|TestReportGenRC1Repro|TestReportTemplates` 全绿；`npm run test:guards`/`tsc --noEmit`/`build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.230 — feat(report)：出具方设置 + 命名预设模板（RC-2）
 
 **现状**：报告中心只有模板 Markdown body，无组织级出具方/Logo/人员/CVSS 配置与可复用预设。

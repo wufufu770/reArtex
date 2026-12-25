@@ -4,18 +4,28 @@ package server
 // findings / biz 差异 / 覆盖缺口 / 偏锋概况 / 审计摘要全量来自库内事实，
 // 不引入模型判断（LLM 润色是后续可选项，终审永远人工）。生成稿以
 // created_by='report-gen' 标记初稿来源，报告中心可见、可编辑、可导出。
+//
+// RC-2：出具方元数据优先级「模板 > 单例设置」；选模板自动预填 locale。
+// RC-3：按 format=md|docx 与 locale 落产物到受控目录并持久化格式/语言/大小/SHA-256；
+// 只翻译确定性标签与骨架（report 包三语辞典），findings.report 中文正文不机翻。
+// 零 LLM、5 路事实读取失败即 500、同 fixture 字节可复现的纪律不变。
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/report"
 )
 
 func (s *Server) registerReportGenRoutes(mux *http.ServeMux) {
@@ -23,14 +33,14 @@ func (s *Server) registerReportGenRoutes(mux *http.ServeMux) {
 }
 
 // reportGenerate POST /api/reports/generate
-// {"task_id":N, "title"?, "template_id"?, "finding_ids"?, "confirmed_only"?, "locale"?, "format"?}。
+// {"task_id":N, "title"?, "template_id"?, "finding_ids"?, "confirmed_only"?,
+// "locale"?, "format"?, "client"?}。
 // F-07（0.15.182）：template_id 指定 Markdown 模板（{{title}} {{goal}}
 // {{generated_at}} {{task_status}} {{severity_counts}} {{findings}}
 // {{findings_count}} {{diffs_count}} {{gaps_count}} 占位）时按模板渲染正文；
 // 模板读不到/正文为空 = 渲染失败，回退默认确定性拼装并记错误——不出半份报告。
 // RC-1：finding_ids 必须全部属于本任务（跨任务一律 400）；confirmed_only=true 只收
-// status=confirmed。未传新参数时输出与旧版逐字节等价；locale/format 仅接收，不落库
-// （三语与多格式产物留 RC-3），零 LLM、5 路事实读取失败即 500 的纪律不变。
+// status=confirmed。
 func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -42,8 +52,9 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 		TemplateID    int64   `json:"template_id"`
 		FindingIDs    []int64 `json:"finding_ids"`
 		ConfirmedOnly bool    `json:"confirmed_only"`
-		Locale        string  `json:"locale"`
-		Format        string  `json:"format"`
+		Locale        *string `json:"locale"`
+		Format        *string `json:"format"`
+		Client        string  `json:"client"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -52,17 +63,76 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "task_id 必填")
 		return
 	}
+	format := "md"
+	if req.Format != nil && strings.TrimSpace(*req.Format) != "" {
+		format = strings.ToLower(strings.TrimSpace(*req.Format))
+	}
+	if format != "md" && format != "docx" {
+		writeErr(w, 400, "format 仅支持 md / docx")
+		return
+	}
+
 	var name, goal, desc, status string
 	var completedAt *time.Time
-	err := pg.QueryRow(`SELECT name, goal, description, status, completed_at FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
-		req.TaskID).Scan(&name, &goal, &desc, &status, &completedAt)
+	var createdAt time.Time
+	err := pg.QueryRow(`SELECT name, goal, description, status, completed_at, created_at FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
+		req.TaskID).Scan(&name, &goal, &desc, &status, &completedAt, &createdAt)
 	if err != nil {
 		writeErr(w, 404, "任务不存在")
 		return
 	}
 	done := ""
+	generatedAt := createdAt.Format("2006-01-02 15:04")
 	if completedAt != nil {
 		done = completedAt.Format("2006-01-02 15:04")
+		generatedAt = done
+	}
+
+	// ---- 模板元数据与单例出具方设置（优先级：模板 > 单例设置）----
+	var tpl *reportTemplateFull
+	if req.TemplateID > 0 {
+		tpl, err = getReportTemplateFull(pg, req.TemplateID)
+		if err != nil {
+			log.Printf("[report-gen] task=%d 模板 %d 读取失败（%v），回退默认拼装", req.TaskID, req.TemplateID, err)
+			tpl = nil
+		}
+	}
+	settings, err := loadReportSettings(pg)
+	if err != nil {
+		writeErr(w, 500, "读取出具方设置失败: "+err.Error())
+		return
+	}
+	meta := reportIssuerMeta{
+		CompanyName:   settings.CompanyName,
+		CompanyNameEN: settings.CompanyNameEN,
+		LogoPath:      settings.LogoPath,
+		PersonnelJSON: string(settings.Personnel),
+		CVSSVersion:   settings.CVSSVersion,
+	}
+	if tpl != nil {
+		if tpl.CompanyName != nil && strings.TrimSpace(*tpl.CompanyName) != "" {
+			meta.CompanyName = strings.TrimSpace(*tpl.CompanyName)
+		}
+		if tpl.CompanyNameEN != nil && strings.TrimSpace(*tpl.CompanyNameEN) != "" {
+			meta.CompanyNameEN = strings.TrimSpace(*tpl.CompanyNameEN)
+		}
+		if tpl.LogoPath != nil && strings.TrimSpace(*tpl.LogoPath) != "" {
+			meta.LogoPath = strings.TrimSpace(*tpl.LogoPath)
+		}
+		if tpl.PersonnelJSON != nil && strings.TrimSpace(*tpl.PersonnelJSON) != "" {
+			meta.PersonnelJSON = strings.TrimSpace(*tpl.PersonnelJSON)
+		}
+		if tpl.CVSSVersion != nil && strings.TrimSpace(*tpl.CVSSVersion) != "" {
+			meta.CVSSVersion = strings.TrimSpace(*tpl.CVSSVersion)
+		}
+	}
+	// 选模板自动预填 locale（显式入参 > 模板 locale > 默认简体）。
+	locale := report.LocaleZHCN
+	if tpl != nil && tpl.Locale != nil && strings.TrimSpace(*tpl.Locale) != "" {
+		locale = normalizeReportLocale(*tpl.Locale)
+	}
+	if req.Locale != nil && strings.TrimSpace(*req.Locale) != "" {
+		locale = normalizeReportLocale(*req.Locale)
 	}
 
 	// ---- findings（severity 分组 + 清单）----
@@ -177,7 +247,7 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 	}
 	ar.Close()
 
-	// ---- 拼装 markdown（确定性模板）----
+	// ---- 拼装 markdown（确定性模板；时间戳取自任务事实，保证同 fixture 可复现）----
 	var b strings.Builder
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -185,7 +255,7 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 	}
 	b.WriteString(fmt.Sprintf("# %s\n\n", title))
 	b.WriteString(fmt.Sprintf("> 生成时间：%s ｜ 生成方式：确定性拼装（created_by=report-gen，终审人工）｜ 任务状态：%s%s\n\n",
-		time.Now().Format("2006-01-02 15:04"), status, doneSuffix(done)))
+		generatedAt, status, doneSuffix(done)))
 
 	b.WriteString("## 一、执行概览\n\n")
 	b.WriteString(fmt.Sprintf("- 目标：%s\n", oneLine(goal)))
@@ -279,29 +349,25 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 
 	body := b.String()
 	templateRendered := false
-	if req.TemplateID > 0 {
-		tpl, err := pg.GetReportTemplate(req.TemplateID)
-		switch {
-		case err != nil:
-			log.Printf("[report-gen] task=%d 模板 %d 读取失败（%v），回退默认拼装", req.TaskID, req.TemplateID, err)
-		case tpl == nil:
+	if tpl != nil && strings.TrimSpace(tpl.Body) != "" {
+		body = renderReportTemplate(tpl.Body, map[string]string{
+			"title":        title,
+			"goal":         oneLine(goal),
+			"generated_at": generatedAt,
+			"task_status":  status + doneSuffix(done),
+			"severity_counts": fmt.Sprintf("critical %d / high %d / medium %d / low %d",
+				sevCount["critical"], sevCount["high"], sevCount["medium"], sevCount["low"]),
+			"findings":       findingsTable(),
+			"findings_count": strconv.Itoa(len(fRows)),
+			"diffs_count":    strconv.Itoa(len(diffs)),
+			"gaps_count":     strconv.Itoa(len(gaps)),
+		})
+		templateRendered = true
+	} else if req.TemplateID > 0 {
+		if tpl == nil {
 			log.Printf("[report-gen] task=%d 模板 %d 不存在，回退默认拼装", req.TaskID, req.TemplateID)
-		case strings.TrimSpace(tpl.Body) == "":
+		} else {
 			log.Printf("[report-gen] task=%d 模板 %d 正文为空，回退默认拼装", req.TaskID, req.TemplateID)
-		default:
-			body = renderReportTemplate(tpl.Body, map[string]string{
-				"title":        title,
-				"goal":         oneLine(goal),
-				"generated_at": time.Now().Format("2006-01-02 15:04"),
-				"task_status":  status + doneSuffix(done),
-				"severity_counts": fmt.Sprintf("critical %d / high %d / medium %d / low %d",
-					sevCount["critical"], sevCount["high"], sevCount["medium"], sevCount["low"]),
-				"findings":       findingsTable(),
-				"findings_count": strconv.Itoa(len(fRows)),
-				"diffs_count":    strconv.Itoa(len(diffs)),
-				"gaps_count":     strconv.Itoa(len(gaps)),
-			})
-			templateRendered = true
 		}
 	}
 
@@ -313,10 +379,283 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[report-gen] task=%d 生成初稿 report=%d（findings=%d diffs=%d template_rendered=%t locale=%q format=%q）",
-		req.TaskID, id, len(fRows), len(diffs), templateRendered, req.Locale, req.Format)
+	// RC-3：按格式落产物到受控目录并记录 SHA-256；任一步失败则回滚报告行，
+	// 不留「报告已落库但下载缺失」的半份产物。
+	var artifactBytes []byte
+	if format == "docx" {
+		artifactBytes, err = buildReportDocx(s, reportDocxInput{
+			Locale:      locale,
+			Title:       title,
+			GeneratedAt: generatedAt,
+			TaskID:      req.TaskID,
+			TaskStatus:  status + doneSuffix(done),
+			Goal:        oneLine(goal),
+			Description: oneLine(desc),
+			Client:      strings.TrimSpace(req.Client),
+			Meta:        meta,
+			Findings:    fRows,
+			Diffs:       diffs,
+			Gaps:        gaps,
+			Unmet:       unmet,
+			UnmetErr:    unmetErr,
+			EdgeRuns:    edgeRuns,
+			AuditLines:  auditLines,
+		})
+		if err != nil {
+			_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+			writeErr(w, 500, "生成 DOCX 失败: "+err.Error())
+			return
+		}
+	} else {
+		artifactBytes = []byte(body)
+	}
+	sum := sha256.Sum256(artifactBytes)
+	sha := hex.EncodeToString(sum[:])
+	name, ok := reportSafeFilename(id, format, locale)
+	if !ok {
+		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+		writeErr(w, 500, "报告产物文件名不合法")
+		return
+	}
+	rel := reportArtifactDirRel + "/" + name
+	abs, _, ok := s.resolveReportControlledPath(rel, reportArtifactDirRel)
+	if !ok {
+		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+		writeErr(w, 500, "报告产物路径被安全策略拒绝")
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+		writeErr(w, 500, "建报告产物目录失败: "+err.Error())
+		return
+	}
+	if err := writeReportArtifact(abs, artifactBytes); err != nil {
+		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+		writeErr(w, 500, "写报告产物失败: "+err.Error())
+		return
+	}
+	if _, err := pg.Exec(`UPDATE reports SET format=$2, locale=$3, artifact_path=$4, artifact_size=$5, artifact_sha256=$6 WHERE id=$1`,
+		id, format, locale, rel, len(artifactBytes), sha); err != nil {
+		_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
+		writeErr(w, 500, "保存报告产物元数据失败: "+err.Error())
+		return
+	}
+	log.Printf("[report-gen] task=%d 生成初稿 report=%d（findings=%d diffs=%d template_rendered=%t locale=%q format=%q sha256=%s）",
+		req.TaskID, id, len(fRows), len(diffs), templateRendered, locale, format, sha)
 	writeJSON(w, 200, map[string]any{"ok": true, "report_id": id, "title": title,
-		"findings": len(fRows), "diffs": len(diffs), "template_rendered": templateRendered})
+		"findings": len(fRows), "diffs": len(diffs), "template_rendered": templateRendered,
+		"format": format, "locale": locale, "artifact_sha256": sha})
+}
+
+// writeReportArtifact 以 O_NOFOLLOW 写受控产物，避免符号链接换名写入。
+func writeReportArtifact(abs string, data []byte) error {
+	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|openNoFollow, 0o640)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// reportIssuerMeta 是按「模板 > 单例设置」解析出的出具方元数据。
+type reportIssuerMeta struct {
+	CompanyName   string
+	CompanyNameEN string
+	LogoPath      string
+	PersonnelJSON string
+	CVSSVersion   string
+}
+
+func (m reportIssuerMeta) company(locale string) string {
+	if locale == report.LocaleENUS && strings.TrimSpace(m.CompanyNameEN) != "" {
+		return strings.TrimSpace(m.CompanyNameEN)
+	}
+	return strings.TrimSpace(m.CompanyName)
+}
+
+func (m reportIssuerMeta) personnel() []string {
+	var people []struct {
+		Name    string `json:"name"`
+		Role    string `json:"role"`
+		Contact string `json:"contact"`
+	}
+	if err := json.Unmarshal([]byte(m.PersonnelJSON), &people); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(people))
+	for _, p := range people {
+		s := strings.TrimSpace(p.Name)
+		if r := strings.TrimSpace(p.Role); r != "" {
+			s += "（" + r + "）"
+		}
+		if c := strings.TrimSpace(p.Contact); c != "" {
+			s += " " + c
+		}
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// reportDocxInput 是构建确定性 DOCX 的全部事实（无时钟、无 LLM）。
+type reportDocxInput struct {
+	Locale      string
+	Title       string
+	GeneratedAt string
+	TaskID      int64
+	TaskStatus  string
+	Goal        string
+	Description string
+	Client      string
+	Meta        reportIssuerMeta
+	Findings    []reportFindingRow
+	Diffs       []*db.BizLayerDiff
+	Gaps        []*db.CoverageGap
+	Unmet       []db.UnmetGoal
+	UnmetErr    error
+	EdgeRuns    map[string]int
+	AuditLines  []string
+}
+
+// buildReportDocx 只把确定性骨架与标签本地化，中文 findings.report / 摘要原文保留。
+func buildReportDocx(s *Server, in reportDocxInput) ([]byte, error) {
+	loc := normalizeReportLocale(in.Locale)
+	L := func(key string) string { return report.DocxLabel(loc, key) }
+	b := newDocxBuilder().withLocale(loc)
+	company := in.Meta.company(loc)
+
+	// 安全 Logo 仅在为受控 PNG 且尺寸合法时嵌入封面（非 PNG 不引入转换依赖）。
+	if png, ok := s.reportLogoPNGForDocx(in.Meta.LogoPath); ok {
+		b.image(png, "")
+	}
+	metaRows := [][2]string{
+		{L("meta.issuer"), company},
+		{L("meta.task"), fmt.Sprintf("#%d · %s", in.TaskID, in.TaskStatus)},
+		{L("meta.generated_at"), in.GeneratedAt},
+		{L("meta.generated_by"), L("meta.deterministic")},
+		{L("cvss.version"), strings.TrimSpace(in.Meta.CVSSVersion)},
+	}
+	if in.Client != "" {
+		metaRows = append(metaRows, [2]string{L("meta.client"), in.Client})
+	}
+	if people := in.Meta.personnel(); len(people) > 0 {
+		metaRows = append(metaRows, [2]string{L("meta.personnel"), strings.Join(people, ", ")})
+	}
+	sevCount := map[string]int{}
+	for _, f := range in.Findings {
+		sevCount[f.sev]++
+	}
+	b.cover(in.Title, metaRows, sevCount)
+	b.toc()
+	b.headerFooter(company + " · " + L("header.report"))
+
+	// 章节一：执行概览
+	b.heading(1, L("chapter.overview"), "")
+	b.para(L("meta.task") + b.metaSep() + fmt.Sprintf("#%d", in.TaskID))
+	b.para(L("meta.task_status") + b.metaSep() + in.TaskStatus)
+	b.para(L("meta.goal") + b.metaSep() + oneLine(in.Goal))
+	b.para(L("meta.scope") + b.metaSep() + oneLine(in.Description))
+	b.para(fmt.Sprintf("%s: %d (critical %d / high %d / medium %d / low %d)",
+		L("chapter.findings"), len(in.Findings), sevCount["critical"], sevCount["high"], sevCount["medium"], sevCount["low"]))
+
+	if in.UnmetErr != nil {
+		b.heading(2, L("chapter.unmet_goals"), "")
+		b.para(L("note.unmet_read_failed"))
+	} else if len(in.Unmet) > 0 {
+		b.heading(2, L("chapter.unmet_goals"), "")
+		for _, g := range in.Unmet {
+			text := oneLine(g.Text)
+			if text == "" {
+				text = fmt.Sprintf("%s #%d", L("meta.goal"), g.NodeID)
+			}
+			criteria := oneLine(g.Criteria)
+			if criteria == "" {
+				criteria = L("note.no_criteria")
+			}
+			b.para("- " + text)
+			b.para("  " + L("table.value") + b.metaSep() + criteria)
+			b.para("  " + L("table.reason") + b.metaSep() + oneLine(g.Reason))
+		}
+	} else {
+		b.para(L("note.no_unmet"))
+	}
+	if len(in.EdgeRuns) > 0 {
+		keys := make([]string, 0, len(in.EdgeRuns))
+		for k := range in.EdgeRuns {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s×%d", k, in.EdgeRuns[k]))
+		}
+		b.para(L("meta.edge_runs") + b.metaSep() + strings.Join(parts, ", "))
+	}
+
+	// 章节二：发现清单（严重度标签本地化，摘要保留源语言）
+	b.heading(1, L("chapter.findings"), "")
+	if len(in.Findings) == 0 {
+		b.para(L("note.no_findings"))
+	} else {
+		rows := make([][]string, 0, len(in.Findings))
+		for _, f := range in.Findings {
+			summary := oneLine(f.summary)
+			if summary == "" {
+				summary = fmt.Sprintf("finding #%d", f.id)
+			}
+			rows = append(rows, []string{
+				"#" + strconv.FormatInt(f.id, 10), f.class,
+				docxSeverity(f.sev, loc), f.status, summary,
+			})
+		}
+		b.table([]string{L("table.number"), L("table.category"), L("table.severity"), L("table.status"), L("table.summary")}, rows)
+	}
+
+	// 章节三：业务差异
+	b.heading(1, L("chapter.biz_diffs"), "")
+	if len(in.Diffs) == 0 {
+		b.para(L("note.no_diffs"))
+	} else {
+		rows := make([][]string, 0, len(in.Diffs))
+		for _, d := range in.Diffs {
+			rows = append(rows, []string{
+				fmt.Sprintf("#%d", d.ID), d.DiffType, docxSeverity(d.Severity, loc),
+				d.Status, d.WSTGRef, oneLine(d.Description),
+			})
+		}
+		b.table([]string{L("table.number"), L("table.type"), L("table.severity"), L("table.status"), L("table.wstg"), L("table.description")}, rows)
+	}
+
+	// 章节四：覆盖缺口
+	var openGaps []string
+	for _, g := range in.Gaps {
+		if g.State != "closed" {
+			openGaps = append(openGaps, fmt.Sprintf("- %s #%d (%s, %s)", L("table.asset"), g.AssetID, g.State, g.Reason))
+		}
+	}
+	if len(openGaps) > 0 {
+		b.heading(1, L("chapter.coverage_gaps"), "")
+		for _, line := range openGaps {
+			b.para(line)
+		}
+	}
+
+	// 章节五：治理与审计摘要
+	if len(in.AuditLines) > 0 {
+		b.heading(1, L("chapter.audit"), "")
+		for _, line := range in.AuditLines {
+			b.para(line)
+		}
+	}
+
+	// 交付说明：明确「只翻译确定性标签与骨架，中文正文不机翻」的边界。
+	b.heading(2, L("chapter.editorial_note"), "")
+	b.para(L("note.translation_boundary"))
+	return b.build()
 }
 
 // reportFindingRow 是报告正文发现清单的唯一事实行（与 findings WHERE task_id=$1 同口径）。

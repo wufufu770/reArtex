@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/renderstore"
+	"github.com/Autumn-27/artex/report"
 )
 
 // ── Markdown → 块序列 ────────────────────────────────────────────────────────
@@ -235,7 +236,8 @@ func renderDocx(markdown string) ([]byte, error) {
 type docxBuilder struct {
 	body   strings.Builder
 	header string // 页眉文本；空 = 不产 header1.xml
-	footer bool   // true = footer1.xml 带页码域
+	footer bool   // true = footer1.xml 带页码域（PAGE + NUMPAGES）
+	locale string // RC-3 三语确定性骨架；缺省 zh-CN（旧调用方零改动）
 	media  []docxMediaPart
 }
 
@@ -245,7 +247,21 @@ type docxMediaPart struct {
 	data []byte
 }
 
-func newDocxBuilder() *docxBuilder { return &docxBuilder{} }
+func newDocxBuilder() *docxBuilder { return &docxBuilder{locale: report.LocaleZHCN} }
+
+// withLocale 设置确定性骨架语言（zh-CN / zh-TW / en-US，未知回退简体）。
+func (d *docxBuilder) withLocale(locale string) *docxBuilder {
+	d.locale = report.NormalizeDocxLocale(locale)
+	return d
+}
+
+// metaSep 返回封面元信息键值分隔符（英文 ": "，中文 "："）。
+func (d *docxBuilder) metaSep() string {
+	if d.locale == report.LocaleENUS {
+		return ": "
+	}
+	return "："
+}
 
 // md 追加 Markdown 块序列（复用 markdownToBlocks 子集，宁朴素勿丢内容）。
 func (d *docxBuilder) md(markdown string) *docxBuilder {
@@ -255,21 +271,14 @@ func (d *docxBuilder) md(markdown string) *docxBuilder {
 	return d
 }
 
-// docxSeverityCN 严重度中文标签（封面统计/正文着色/路线图共用）。
+// docxSeverityCN 严重度中文标签（封面统计/正文着色/路线图共用；兼容旧调用方）。
 func docxSeverityCN(sev string) string {
-	switch sev {
-	case "critical":
-		return "严重"
-	case "high":
-		return "高危"
-	case "medium":
-		return "中危"
-	case "low":
-		return "低危"
-	case "info":
-		return "信息"
-	}
-	return sev
+	return docxSeverity(sev, report.LocaleZHCN)
+}
+
+// docxSeverity 按语言返回严重度标签（三语辞典单源；未知严重度原样返回）。
+func docxSeverity(sev, locale string) string {
+	return report.DocxSeverity(locale, sev)
 }
 
 // docxSeverityProps 返回严重度着色的 rPr 内容：critical/high 红底白字加粗、
@@ -332,7 +341,7 @@ func (d *docxBuilder) image(png []byte, caption string) *docxBuilder {
 	cx, cy := int64(w)*emuPerPx, int64(h)*emuPerPx
 	if int64(w) > docxMaxImageWidthPx {
 		cx = int64(docxMaxImageWidthPx) * emuPerPx
-		cy = int64(float64(h) * float64(docxMaxImageWidthPx) / float64(w)) * emuPerPx
+		cy = int64(float64(h)*float64(docxMaxImageWidthPx)/float64(w)) * emuPerPx
 	}
 	n := len(d.media) + 1
 	name := "image" + strconv.Itoa(n) + ".png"
@@ -379,18 +388,18 @@ func (d *docxBuilder) cover(title string, meta [][2]string, counts map[string]in
 	for _, kv := range meta {
 		d.body.WriteString(`<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="60"/></w:pPr>` +
 			`<w:r><w:rPr><w:color w:val="595959"/></w:rPr><w:t xml:space="preserve">` +
-			docxEscape(kv[0]+"："+kv[1]) + `</w:t></w:r></w:p>`)
+			docxEscape(kv[0]+d.metaSep()+kv[1]) + `</w:t></w:r></w:p>`)
 	}
 	if len(counts) > 0 {
 		rows := make([][]string, 0, len(counts))
 		for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
 			if n, ok := counts[sev]; ok && n > 0 {
-				rows = append(rows, []string{docxSeverityCN(sev), strconv.Itoa(n)})
+				rows = append(rows, []string{docxSeverity(sev, d.locale), strconv.Itoa(n)})
 			}
 		}
 		if len(rows) > 0 {
 			d.body.WriteString(`<w:p><w:pPr><w:spacing w:before="240"/></w:pPr></w:p>`)
-			d.table([]string{"严重度", "数量"}, rows)
+			d.table([]string{report.DocxLabel(d.locale, "table.severity"), report.DocxLabel(d.locale, "table.count")}, rows)
 		}
 	}
 	d.pageBreak()
@@ -401,11 +410,13 @@ func (d *docxBuilder) cover(title string, meta [][2]string, counts map[string]in
 // 域内占位文本保证未更新域时不空白。目录标题不用 Heading1（否则目录会收录自己）。
 func (d *docxBuilder) toc() *docxBuilder {
 	d.body.WriteString(`<w:p><w:pPr><w:spacing w:before="240" w:after="120"/></w:pPr>` +
-		`<w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t xml:space="preserve">目录</w:t></w:r></w:p>`)
+		`<w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t xml:space="preserve">` +
+		docxEscape(report.DocxLabel(d.locale, "chapter.toc")) + `</w:t></w:r></w:p>`)
 	d.body.WriteString(`<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>` +
 		`<w:r><w:instrText xml:space="preserve"> TOC \o &quot;1-3&quot; \h \z \u </w:instrText></w:r>` +
 		`<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
-		`<w:r><w:rPr><w:color w:val="808080"/></w:rPr><w:t xml:space="preserve">（在 Word/WPS 中打开后按 F9 更新域生成目录页码）</w:t></w:r>` +
+		`<w:r><w:rPr><w:color w:val="808080"/></w:rPr><w:t xml:space="preserve">` +
+		docxEscape(report.DocxLabel(d.locale, "toc.hint")) + `</w:t></w:r>` +
 		`<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`)
 	d.pageBreak()
 	return d
@@ -462,7 +473,7 @@ func (d *docxBuilder) table(headers []string, rows [][]string) *docxBuilder {
 	return d
 }
 
-// headerFooter 启用页眉（文本，右对齐灰字）与页脚页码域（PAGE field）。
+// headerFooter 启用页眉（文本，右对齐灰字）与页脚页码域（PAGE + NUMPAGES）。
 func (d *docxBuilder) headerFooter(headerText string) *docxBuilder {
 	d.header = headerText
 	d.footer = true
@@ -474,8 +485,18 @@ func docxHeaderXML(text string) string {
 <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">` + docxEscape(text) + `</w:t></w:r></w:p></w:hdr>`
 }
 
-const docxFooterXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">第 </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve"> 页</w:t></w:r></w:p></w:ftr>`
+// docxFooterXML 按语言输出「第 PAGE 页 / 共 NUMPAGES 页」或「Page PAGE of NUMPAGES」。
+// 两个域都是 OOXML complex field（begin / instrText / end），Word/WPS 打开即更新。
+func docxFooterXML(locale string) string {
+	before, between, after := report.DocxFooterParts(locale)
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr>` +
+		`<w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">` + docxEscape(before) + `</w:t></w:r>` +
+		`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>` +
+		`<w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">` + docxEscape(between) + `</w:t></w:r>` +
+		`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> NUMPAGES </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>` +
+		`<w:r><w:rPr><w:color w:val="808080"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">` + docxEscape(after) + `</w:t></w:r></w:p></w:ftr>`
+}
 
 // buildSectPr 组装节属性：页眉脚引用（按需）+ A4 页面。headerReference 的
 // r:id 需要 r 命名空间，document 根上固定声明。
@@ -517,7 +538,7 @@ func (d *docxBuilder) build() ([]byte, error) {
 			`<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>`, 1)
 		docRels = strings.Replace(docRels, "</Relationships>",
 			`<Relationship Id="rIdArtexF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>`, 1)
-		parts = append(parts, part{name: "word/footer1.xml", content: docxFooterXML})
+		parts = append(parts, part{name: "word/footer1.xml", content: docxFooterXML(d.locale)})
 	}
 	// media 图片分区（按需，无图不产）：png 扩展名 Default 声明一次 + 每图一条
 	// 关系 + 二进制分区。

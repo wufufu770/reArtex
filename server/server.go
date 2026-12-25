@@ -1167,6 +1167,8 @@ func (s *Server) Handler() http.Handler {
 	s.registerVetoRoutes(mux)             // 0.15.216：Veto 评估面（eval/runs/release-gate）
 	s.registerPeakSearchRoutes(mux)       // 0.15.38：尖峰探索（人工专属蒸馏面）
 	s.registerSelfEvolveRoutes(mux)       // 0.15.41：自进化（RSI）可见面（只读）
+	s.registerReportSettingsRoutes(mux)   // RC-2/RC-3：出具方设置、Logo 与命名预设
+	s.registerPersonalControlsRoutes(mux) // PA-DUET-2/6：主动工作控制与每日 Brief
 
 	// 扩展路由（各单元提供注册函数，这里是唯一接线点）：
 	// 群聊组、任务大厅发布、群组预算、出网治理状态。
@@ -1396,6 +1398,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/audit", s.getAudit)
 	mux.HandleFunc("POST /api/gc", s.gc)
 	mux.HandleFunc("GET /api/traffic", s.getTraffic)
+	mux.HandleFunc("GET /api/traffic/meta", s.getTrafficMeta)
 	mux.HandleFunc("GET /api/traffic/hosts", s.getTrafficHosts)
 	mux.HandleFunc("DELETE /api/traffic", s.deleteTraffic)
 	mux.HandleFunc("DELETE /api/traffic/hosts", s.deleteTrafficHosts)
@@ -4240,6 +4243,39 @@ func taskActivityDetail(t *Task, seq int64) (string, error) {
 	return t.Store.ActivityDetailWithSources(seq)
 }
 
+// trafficListDTO adds a highlighted search-hit excerpt to the exchange DTO for
+// the traffic list, without changing TrafficExchangeDTO for other consumers.
+type trafficListDTO struct {
+	TrafficExchangeDTO
+	MatchSnippet string `json:"match_snippet"`
+}
+
+// trafficTaskScope resolves the operator page's optional `task` filter: exact
+// egress_task_id attribution first, falling back to the task's asset hosts plus
+// its [first_run_at, completed_at/now] activity window for legacy traffic.
+// Agent tools keep their own ScopeGate — this view filter never widens it.
+func (s *Server) trafficTaskScope(tr *traffic.Traffic, raw string) (traffic.TaskScope, int64) {
+	taskID, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || taskID <= 0 {
+		return traffic.TaskScope{}, 0
+	}
+	var tsMin, tsMax int64
+	if s.m.pg != nil {
+		var firstRun, completed sql.NullInt64
+		_ = s.m.pg.QueryRow(`SELECT COALESCE(EXTRACT(EPOCH FROM first_run_at)::bigint,0),
+COALESCE(EXTRACT(EPOCH FROM completed_at)::bigint,0)
+FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&firstRun, &completed)
+		tsMin = firstRun.Int64
+		tsMax = completed.Int64
+		if tsMax == 0 {
+			tsMax = time.Now().Unix()
+		}
+		hosts, _ := s.m.pg.TrafficScopeHosts(taskID)
+		return tr.ResolveTaskScope(taskID, hosts, tsMin, tsMax), taskID
+	}
+	return traffic.TaskScope{}, 0
+}
+
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
@@ -4249,6 +4285,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
+	taskScope, taskID := s.trafficTaskScope(tr, q.Get("task"))
 	ex, matched, _ := tr.Page(traffic.PageQuery{
 		Host:    q.Get("host"),
 		Method:  q.Get("method"),
@@ -4260,17 +4297,62 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
 		Sort:    q.Get("sort"),
 		Order:   q.Get("order"),
+		Task:    taskScope,
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	if taskID > 0 {
+		count = matched // task view's stat card shows the task's own total
+	}
+	// Full-store distribution over the same task scope, never sampled from the
+	// current page (otherwise pagination would distort the status hint).
+	buckets, _ := tr.StatusCounts(taskScope)
+	base := trafficDTOs(ex)
+	dtos := make([]trafficListDTO, 0, len(base))
+	ids := make([]string, len(base))
+	for i, d := range base {
+		ids[i] = d.ID
+		dtos = append(dtos, trafficListDTO{TrafficExchangeDTO: d})
+	}
+	keyword := strings.TrimSpace(q.Get("body"))
+	if keyword == "" {
+		keyword = strings.TrimSpace(q.Get("q"))
+	}
+	snips := tr.BodyMatchSnippets(ids, keyword)
+	for i := range dtos {
+		dtos[i].MatchSnippet = snips[dtos[i].ID]
+	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
-		"count":     count,   // total recorded (unfiltered)
-		"total":     matched, // rows matching the current filter (for pagination)
-		"page":      page,
-		"size":      size,
-		"exchanges": trafficDTOs(ex),
+		"enabled":        s.m.TrafficEnabled(), // reflect the capture toggle
+		"proxy":          s.m.ProxyAddr(),
+		"count":          count,   // total recorded (unfiltered, or task-scoped)
+		"total":          matched, // rows matching the current filter (for pagination)
+		"page":           page,
+		"size":           size,
+		"task":           taskID,
+		"status_buckets": buckets,
+		"exchanges":      dtos,
 	})
+}
+
+// getTrafficMeta returns one exchange's metadata by id, without its bodies, so
+// a ?exchange=<id> deep link can select a packet that is not on the current page.
+func (s *Server) getTrafficMeta(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeErr(w, 404, "traffic disabled")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeErr(w, 400, "missing id")
+		return
+	}
+	metas, err := tr.MetaByIDs([]string{id})
+	if err != nil || len(metas) == 0 {
+		writeErr(w, 404, "not found")
+		return
+	}
+	writeJSON(w, 200, trafficDTOs(metas)[0])
 }
 
 // getTrafficHosts returns distinct recorded hosts with counts, for the page's
