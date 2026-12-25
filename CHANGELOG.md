@@ -1,3 +1,13 @@
+## 0.18.262 — fix(agent)：NOA ContextView 不被只读记账包装（NOA-CONTEXTVIEW-SAFE-1）
+
+**现状**：0.18.259 的 `attachContextLayerCompactor` 在四 lane 把 `opts.Compactor` 统一包成 `contextLayerCompactor`，但该类型未实现 `harness.ContextView`；开启 NOA 后 `third_party/norma/harness/query.go:782-785` 的 `ContextView` 断言失败，NOA 视图投影与归档压缩被静默禁用（原功能回归）。
+
+**落地**：`attachContextLayerCompactor` 遇到实现 `harness.ContextView` 的 compactor 时保持原实例不变（NOA 自带记账）；新增 `TestAttachContextLayerCompactorPreservesNOAContextView` 回归断言。
+
+**验证**：`gofmt` 无输出、`go build ./...`；`go test ./agent -run 'TestAttachContextLayerCompactorPreservesNOAContextView|TestContextKnob|TestCachePrefixStability'` → `ok 0.524s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.261 — feat(evidence)：证据包 Merkle/签名离线验真 PoC（D 组 FEAS-BUNDLE-1）
 
 **现状**：内容寻址只保证「blob 内容 = 其 hash」，不保证「证据包由平台封签、未被整体替换」。

@@ -13,6 +13,7 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -438,4 +439,28 @@ func (s staticNameTool) CheckPermissions(context.Context, json.RawMessage, permi
 }
 func (s staticNameTool) Call(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
 	return actool.Result{}, nil
+}
+
+// NOA 回归：实现了 harness.ContextView 的 compactor 不得被只读记账包装，
+// 否则 harness/query.go 的 ContextView 断言失败会静默禁用 NOA 视图投影。
+type contextViewFakeCompactor struct{}
+
+func (contextViewFakeCompactor) Pre(_ context.Context, msgs []llm.Message, _ int) []llm.Message {
+	return msgs
+}
+func (contextViewFakeCompactor) Reactive(_ context.Context, msgs []llm.Message) ([]llm.Message, bool) {
+	return msgs, false
+}
+func (contextViewFakeCompactor) IsOverflow(error) bool { return false }
+func (contextViewFakeCompactor) View(_ context.Context, msgs []llm.Message) []llm.Message {
+	return msgs
+}
+
+func TestAttachContextLayerCompactorPreservesNOAContextView(t *testing.T) {
+	noa := contextViewFakeCompactor{}
+	opts := &agentcore.Options{Compactor: noa}
+	attachContextLayerCompactor(opts, "session-noa")
+	if _, ok := opts.Compactor.(harness.ContextView); !ok {
+		t.Fatal("实现 ContextView 的 compactor 被包装/替换，NOA 投影将被静默禁用")
+	}
 }

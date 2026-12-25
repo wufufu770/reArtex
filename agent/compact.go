@@ -803,5 +803,11 @@ func attachContextLayerCompactor(opts *agentcore.Options, sessionKey string) {
 	default:
 		return
 	}
+	// NOA 等实现了 harness.ContextView 的 compactor 依赖请求投影接管；
+	// 包一层只读记账会丢失 ContextView 断言，导致用户开启 NOA 后视图投影
+	// 与归档压缩被静默禁用。此处保持原 compactor 不变（NOA 自带记账）。
+	if _, ok := inner.(harness.ContextView); ok {
+		return
+	}
 	opts.Compactor = &contextLayerCompactor{inner: inner, sessionKey: strings.TrimSpace(sessionKey)}
 }
