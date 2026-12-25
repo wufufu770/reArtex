@@ -1,3 +1,13 @@
+## 0.18.246 — fix(concurrency)：方法论注册表并发硬锁（AUDIT-P0-EDGE-REGISTRY-1）
+
+**现状**：`internal/edge/registry.go` 的包级 `registry`/`builtinRegistered`/`builtinBackup` 无锁；运行期 HTTP 管理面 Upsert/Unregister 与 worker 选型 Get/ListEnabled/ListAll 并发，可触发 Go runtime 不可 recover 的 `concurrent map read and map write` 直接杀掉后端进程。
+
+**落地**：单把 `sync.RWMutex` 保护全部注册表状态，Get/ListEnabled/ListAll 返回独立副本（含 Criterion.Bounds/HeuristicTags），调用方改写不污染全局；新增 `internal/edge/registry_race_test.go` 并发 Upsert/Get/List/RestoreBuiltin/Unregister 回归。
+
+**验证**：`gofmt` 无输出、`go test -race ./internal/edge -count=1` → `ok 1.390s`。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.245 — fix(audit)：三轮收敛审计尾项闭环（AUDIT-LOOP-WAVE-3）
 
 **背景**：三轮收敛审计确认 P0-1/4/5 与前端/留存/墙钟已闭环，但残留 1 处 P0（逐行脱敏破坏跨行 PEM/multipart 形状）、2 处 P1 与 2 处 P2。
