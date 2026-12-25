@@ -1,3 +1,13 @@
+## 0.18.237 — perf(report)：输入有界收敛与可编辑报告骨架（REPRO-TOKEN-1 / RC-5）
+
+**现状**：结构化 reproduction 若整段喂给报告链会推高 token；报告骨架硬编码在 Go 代码里不可运营化。
+
+**落地**：`server/report_gen.go` 一次确定性读取 `findings.reproduction`，单步响应预览 ≤2000B、全报告 transcript ≤22000B（复用 `traffic.BoundedPreview`，保留首段证明片段，**不按模型名区分**）；MD/DOCX 确定性消费结构化步骤，模板新增 `{reproduction}`；新增 `skills/report-skeleton/` 三语可编辑骨架（读取失败/超限回退 Go 默认，无 reproduction 时旧正文逐字节等价）。报告中心保持零 LLM。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`；`go test ./traffic -run 'TestBoundedPreview|TestSuggest'` 与 server 报告定向用例全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-1/2；未 `git push`。
+
 ## 0.18.236 — feat(report)：ZIP 步骤号与纯文本重放模板（TF-6 / REPRO-EXPORT-REPLAY-1）
 
 **现状**：证据 ZIP 带 `.http` 原文但无步骤号与可直接人工重放的起点模板。

@@ -8,7 +8,10 @@ package server
 // RC-2：出具方元数据优先级「模板 > 单例设置」；选模板自动预填 locale。
 // RC-3：按 format=md|docx 与 locale 落产物到受控目录并持久化格式/语言/大小/SHA-256；
 // 只翻译确定性标签与骨架（report 包三语辞典），findings.report 中文正文不机翻。
-// 零 LLM、5 路事实读取失败即 500、同 fixture 字节可复现的纪律不变。
+// REPRO-TOKEN-1 / RC-5：确定性消费 findings.reproduction 结构化步骤（不因字段
+// 增加追加模型调用）；复现步骤以结构化字段为准，模型只补描述/影响/修复；
+// 有界预览常量不按模型名区分，截断保留首段证明片段；可编辑报告骨架按 locale 读取，
+// 读取失败回退 Go 默认拼装。零 LLM、5 路事实读取失败即 500、同 fixture 字节可复现不变。
 
 import (
 	"crypto/sha256"
@@ -26,6 +29,18 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/traffic"
+)
+
+const (
+	// reportStepResponsePreviewMaxBytes 是单步请求/响应预览的有界上限（字节）；
+	// 截断保留首段证明片段（HTTP 状态行 + 首段响应体）。不按模型名区分。
+	reportStepResponsePreviewMaxBytes = traffic.StepResponsePreviewMaxBytes // 2000B
+	// reportTranscriptMaxBytes 是全报告复现 transcript 的总预算（字节）。
+	// 不按模型名区分；达到上限即停止追加并显式标注省略，不追加任何模型调用。
+	reportTranscriptMaxBytes = traffic.TranscriptMaxBytes // 22000B
+	// reportSkeletonMaxBytes 是单个可编辑骨架文件的读取上限（字节）。
+	reportSkeletonMaxBytes = 8 << 10
 )
 
 func (s *Server) registerReportGenRoutes(mux *http.ServeMux) {
@@ -135,11 +150,18 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 		locale = normalizeReportLocale(*req.Locale)
 	}
 
-	// ---- findings（severity 分组 + 清单）----
+	// ---- findings（severity 分组 + 清单 + 结构化复现）----
 	fRows := []reportFindingRow{}
+	// REPRO-TOKEN-1 / RC-5：reproduction 是事实列，随发现清单一次确定性读取；
+	// 不因字段增加追加任何模型调用。存量库补列失败仅记日志，让下方 findings 查询
+	// 按既有 5 路事实纪律报错（例如表不可读仍回「读取报告发现清单失败」）。
+	if serr := pg.EnsureFindingReproductionSchema(); serr != nil {
+		log.Printf("[report-gen] task=%d 复现列补列失败（%v），继续按现有列读取", req.TaskID, serr)
+	}
 	// REPORT-GEN-ERR-1：报告正文的 5 路事实数据任一读失败即中止（500，不落半残报告），
 	// 绝不把「库坏了」写成「发现 0 条 / 差异 0 条 / 缺口 0 条」并谎报 ok:true。
-	fr, err := pg.Query(`SELECT id, vulnclass, severity, status, COALESCE(NULLIF(summary,''), NULLIF(name,'')), asset_ids
+	fr, err := pg.Query(`SELECT id, vulnclass, severity, status, COALESCE(NULLIF(summary,''), NULLIF(name,'')), asset_ids,
+COALESCE(reproduction::text, '')
 FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 	if err != nil {
 		writeErr(w, 500, "读取报告发现清单失败: "+err.Error())
@@ -147,11 +169,13 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 	}
 	for fr.Next() {
 		var f reportFindingRow
-		if err := fr.Scan(&f.id, &f.class, &f.sev, &f.status, &f.summary, &f.assetIDs); err != nil {
+		var repro []byte
+		if err := fr.Scan(&f.id, &f.class, &f.sev, &f.status, &f.summary, &f.assetIDs, &repro); err != nil {
 			fr.Close()
 			writeErr(w, 500, "扫描报告发现清单失败: "+err.Error())
 			return
 		}
+		f.reproduction = json.RawMessage(repro)
 		fRows = append(fRows, f)
 	}
 	if err := fr.Err(); err != nil {
@@ -345,7 +369,13 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 			b.WriteString(l + "\n")
 		}
 	}
-	b.WriteString("\n---\n\n*本初稿由平台确定性拼装生成（数据截至生成时刻）；结论与定稿以人工复核为准。*\n")
+	// REPRO-TOKEN-1 / RC-5：结构化复现确定性消费；骨架按 locale 读取，失败回退 Go 默认拼装。
+	reproSection, reproTranscript := s.reportReproductionSection(locale, title, generatedAt, fRows)
+	if reproSection != "" {
+		b.WriteString("\n")
+		b.WriteString(reproSection)
+	}
+	b.WriteString("\n---\n\n*本初稿由平台确定性拼装生成（数据截至生成时刻）；复现步骤以 `findings.reproduction` 结构化字段为准，模型只补描述/影响/修复建议、不重建复现；报告中心零 LLM 调用，结论与定稿以人工复核为准。*\n")
 
 	body := b.String()
 	templateRendered := false
@@ -361,6 +391,7 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 			"findings_count": strconv.Itoa(len(fRows)),
 			"diffs_count":    strconv.Itoa(len(diffs)),
 			"gaps_count":     strconv.Itoa(len(gaps)),
+			"reproduction":   reproSection,
 		})
 		templateRendered = true
 	} else if req.TemplateID > 0 {
@@ -384,22 +415,23 @@ FROM findings WHERE task_id=$1 ORDER BY severity, id`, req.TaskID)
 	var artifactBytes []byte
 	if format == "docx" {
 		artifactBytes, err = buildReportDocx(s, reportDocxInput{
-			Locale:      locale,
-			Title:       title,
-			GeneratedAt: generatedAt,
-			TaskID:      req.TaskID,
-			TaskStatus:  status + doneSuffix(done),
-			Goal:        oneLine(goal),
-			Description: oneLine(desc),
-			Client:      strings.TrimSpace(req.Client),
-			Meta:        meta,
-			Findings:    fRows,
-			Diffs:       diffs,
-			Gaps:        gaps,
-			Unmet:       unmet,
-			UnmetErr:    unmetErr,
-			EdgeRuns:    edgeRuns,
-			AuditLines:  auditLines,
+			Locale:            locale,
+			Title:             title,
+			GeneratedAt:       generatedAt,
+			TaskID:            req.TaskID,
+			TaskStatus:        status + doneSuffix(done),
+			Goal:              oneLine(goal),
+			Description:       oneLine(desc),
+			Client:            strings.TrimSpace(req.Client),
+			Meta:              meta,
+			Findings:          fRows,
+			Diffs:             diffs,
+			Gaps:              gaps,
+			Unmet:             unmet,
+			UnmetErr:          unmetErr,
+			EdgeRuns:          edgeRuns,
+			AuditLines:        auditLines,
+			ReproductionLines: reproLinesFromTranscript(reproTranscript.Text),
 		})
 		if err != nil {
 			_, _ = pg.Exec(`DELETE FROM reports WHERE id=$1`, id)
@@ -503,22 +535,23 @@ func (m reportIssuerMeta) personnel() []string {
 
 // reportDocxInput 是构建确定性 DOCX 的全部事实（无时钟、无 LLM）。
 type reportDocxInput struct {
-	Locale      string
-	Title       string
-	GeneratedAt string
-	TaskID      int64
-	TaskStatus  string
-	Goal        string
-	Description string
-	Client      string
-	Meta        reportIssuerMeta
-	Findings    []reportFindingRow
-	Diffs       []*db.BizLayerDiff
-	Gaps        []*db.CoverageGap
-	Unmet       []db.UnmetGoal
-	UnmetErr    error
-	EdgeRuns    map[string]int
-	AuditLines  []string
+	Locale            string
+	Title             string
+	GeneratedAt       string
+	TaskID            int64
+	TaskStatus        string
+	Goal              string
+	Description       string
+	Client            string
+	Meta              reportIssuerMeta
+	Findings          []reportFindingRow
+	Diffs             []*db.BizLayerDiff
+	Gaps              []*db.CoverageGap
+	Unmet             []db.UnmetGoal
+	UnmetErr          error
+	EdgeRuns          map[string]int
+	AuditLines        []string
+	ReproductionLines []string // 结构化复现 transcript 的有界纯文本行（零 LLM）
 }
 
 // buildReportDocx 只把确定性骨架与标签本地化，中文 findings.report / 摘要原文保留。
@@ -652,20 +685,232 @@ func buildReportDocx(s *Server, in reportDocxInput) ([]byte, error) {
 		}
 	}
 
+	// 章节六（可选）：结构化复现步骤（确定性消费，有界收敛）。
+	if len(in.ReproductionLines) > 0 {
+		b.heading(1, reproDocxHeading(loc), "")
+		for _, line := range in.ReproductionLines {
+			b.para(line)
+		}
+	}
+
 	// 交付说明：明确「只翻译确定性标签与骨架，中文正文不机翻」的边界。
 	b.heading(2, L("chapter.editorial_note"), "")
 	b.para(L("note.translation_boundary"))
+	b.para("复现步骤以 findings.reproduction 结构化字段为准；模型只补描述/影响/修复，不重建复现。")
 	return b.build()
+}
+
+func reproDocxHeading(locale string) string {
+	switch normalizeReportLocale(locale) {
+	case report.LocaleENUS:
+		return "Reproduction Steps (Structured Fields)"
+	case report.LocaleZHTW:
+		return "重現步驟（結構化欄位）"
+	default:
+		return "复现步骤（结构化字段）"
+	}
 }
 
 // reportFindingRow 是报告正文发现清单的唯一事实行（与 findings WHERE task_id=$1 同口径）。
 type reportFindingRow struct {
-	id       int64
-	class    string
-	sev      string
-	status   string
-	summary  string
-	assetIDs []byte
+	id           int64
+	class        string
+	sev          string
+	status       string
+	summary      string
+	assetIDs     []byte
+	reproduction json.RawMessage // REPRO-TOKEN-1 / RC-5：结构化复现配方，只读消费
+}
+
+// reportReproTranscript 是有界复现 transcript 的渲染结果。
+type reportReproTranscript struct {
+	Text      string
+	Truncated bool
+	Findings  int
+	Steps     int
+}
+
+// appendReportBounded 按总预算追加 transcript 片段；超限时保留首段并返回 true。
+func appendReportBounded(b *strings.Builder, used *int, chunk string) bool {
+	remaining := reportTranscriptMaxBytes - *used
+	if remaining <= 0 {
+		return true
+	}
+	if len(chunk) <= remaining {
+		b.WriteString(chunk)
+		*used += len(chunk)
+		return false
+	}
+	clipped, _ := traffic.BoundedPreview(chunk, remaining)
+	b.WriteString(clipped)
+	*used += len(clipped)
+	return true
+}
+
+// buildReportReproTranscript 确定性消费结构化 reproduction，按步骤顺序渲染有界预览：
+// 单步 response ≤2000B（保留首段证明片段），全报告 transcript 总量 ≤22000B；
+// 不按模型名区分、不调用模型重建步骤、不读取正文文件。
+func buildReportReproTranscript(rows []reportFindingRow) reportReproTranscript {
+	var b strings.Builder
+	used := 0
+	out := reportReproTranscript{}
+	truncated := false
+	for _, f := range rows {
+		var r db.Reproduction
+		if len(f.reproduction) == 0 || json.Unmarshal(f.reproduction, &r) != nil || len(r.Steps) == 0 {
+			continue
+		}
+		out.Findings++
+		var head strings.Builder
+		fmt.Fprintf(&head, "\n### 发现 #%d（结构化复现，%d 步）\n", f.id, len(r.Steps))
+		if entry, _ := traffic.BoundedPreview(oneLine(r.EntryPoint), 300); entry != "" {
+			head.WriteString("- 入口点：" + entry + "\n")
+		}
+		for i, p := range r.Prerequisites {
+			if i >= 5 {
+				break
+			}
+			if c, _ := traffic.BoundedPreview(oneLine(p), 200); c != "" {
+				head.WriteString("- 前置条件：" + c + "\n")
+			}
+		}
+		if prov, _ := traffic.BoundedPreview(oneLine(r.Provenance), 200); prov != "" {
+			head.WriteString("- 来源说明：" + prov + "\n")
+		}
+		truncated = appendReportBounded(&b, &used, head.String()) || truncated
+		if truncated {
+			break
+		}
+		for i, st := range r.Steps {
+			out.Steps++
+			reqPrev, _ := traffic.BoundedPreview(strings.TrimSpace(st.Request), reportStepResponsePreviewMaxBytes)
+			respPrev, _ := traffic.BoundedPreview(strings.TrimSpace(st.Response), reportStepResponsePreviewMaxBytes)
+			reqPrev = strings.ReplaceAll(reqPrev, "```", "'''")
+			respPrev = strings.ReplaceAll(respPrev, "```", "'''")
+			var step strings.Builder
+			fmt.Fprintf(&step, "\n#### 步骤 %d\n", i+1)
+			if reqPrev != "" {
+				step.WriteString("请求（有界预览）：\n```http\n" + reqPrev + "\n```\n")
+			}
+			if respPrev != "" {
+				step.WriteString("响应（≤2000B 首段证明片段预览）：\n```http\n" + respPrev + "\n```\n")
+			}
+			if expected, _ := traffic.BoundedPreview(oneLine(st.Expected), 400); expected != "" {
+				step.WriteString("- 预期：" + expected + "\n")
+			}
+			if proves, _ := traffic.BoundedPreview(oneLine(st.Proves), 400); proves != "" {
+				step.WriteString("- 证明：" + proves + "\n")
+			}
+			truncated = appendReportBounded(&b, &used, step.String()) || truncated
+			if truncated {
+				break
+			}
+		}
+		if truncated {
+			break
+		}
+	}
+	if truncated {
+		note := "\n> 复现 transcript 已达 22000B 有界上限，后续步骤省略；完整内容以 findings.reproduction 结构化字段为准。\n"
+		appendReportBounded(&b, &used, note)
+	}
+	out.Text = b.String()
+	out.Truncated = truncated
+	return out
+}
+
+// reproLinesFromTranscript 把有界 transcript 转成 DOCX 确定性纯文本行（总长不放大）。
+func reproLinesFromTranscript(text string) []string {
+	if text == "" {
+		return nil
+	}
+	lines := []string{}
+	used := 0
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(raw, "#### "), "### "))
+		line = strings.TrimPrefix(line, "```http")
+		line = strings.TrimSuffix(line, "```")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if c, _ := traffic.BoundedPreview(line, reportStepResponsePreviewMaxBytes); c != "" {
+			line = c
+		}
+		if used+len(line) > reportTranscriptMaxBytes {
+			break
+		}
+		used += len(line)
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// reportSkeletonRoots 返回可编辑报告骨架目录的候选根（不猜绝对路径）。
+func (s *Server) reportSkeletonRoots() []string {
+	roots := []string{}
+	if s != nil && s.skillDir != "" {
+		roots = append(roots, s.skillDir)
+	}
+	return append(roots, "skills")
+}
+
+// loadReportSkeleton 按 locale 读取 skills/report-skeleton/<locale>/SKILL.md；
+// 读取失败/超限/空骨架均返回 false，由调用方回退 Go 默认拼装。零 LLM。
+func (s *Server) loadReportSkeleton(locale string) (string, bool) {
+	loc := normalizeReportLocale(locale)
+	for _, root := range s.reportSkeletonRoots() {
+		p := filepath.Join(root, "report-skeleton", loc, "SKILL.md")
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) == 0 || len(raw) > reportSkeletonMaxBytes {
+			continue
+		}
+		text := strings.TrimSpace(string(raw))
+		const startMark, endMark = "<!-- skeleton:start -->", "<!-- skeleton:end -->"
+		if i := strings.Index(text, startMark); i >= 0 {
+			text = text[i+len(startMark):]
+			if j := strings.Index(text, endMark); j >= 0 {
+				text = text[:j]
+			}
+		}
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		clipped, _ := traffic.BoundedPreview(text, reportSkeletonMaxBytes)
+		return clipped, true
+	}
+	return "", false
+}
+
+// defaultReportReproScaffold 是骨架读取失败时的 Go 默认拼装（方法论与清单占位）。
+func defaultReportReproScaffold(locale string) string {
+	switch normalizeReportLocale(locale) {
+	case report.LocaleENUS:
+		return "## Reproduction Evidence (Structured)\n\n> Reproduction steps come only from `findings.reproduction` (deterministic); models may supplement description/impact/remediation but must never rebuild steps.\n\n### Methodology\n- Deterministic consumption; per-step response preview ≤2000 B; total transcript ≤22000 B (model-name agnostic).\n\n### Review Checklist\n- [ ] Step order matches captured evidence\n- [ ] Description / impact / remediation reviewed by human\n\n{{reproduction_steps}}\n"
+	case report.LocaleZHTW:
+		return "## 重現證據（結構化欄位）\n\n> 復現步驟以 `findings.reproduction` 結構化欄位為準（確定性消費）；模型只補描述／影響／修復，不得重建復現步驟。\n\n### 方法論\n- 確定性消費；單步 response 預覽 ≤2000B；transcript 總量 ≤22000B（不按模型名區分）。\n\n### 複核清單\n- [ ] 步驟順序與真實流量一致\n- [ ] 描述／影響／修復經人工複核\n\n{{reproduction_steps}}\n"
+	default:
+		return "## 复现证据（结构化字段）\n\n> 复现步骤以 `findings.reproduction` 结构化字段为准（确定性消费，禁 LLM 重建复现）；模型只补描述/影响/修复。\n\n### 方法论\n- 确定性消费；单步 response 预览 ≤2000B；总 transcript ≤22000B（不按模型名区分）。\n\n### 复核清单\n- [ ] 步骤顺序与真实流量一致\n- [ ] 描述 / 影响 / 修复经人工复核\n\n{{reproduction_steps}}\n"
+	}
+}
+
+// reportReproductionSection 渲染有界复现章节；骨架读取失败回退 Go 默认拼装。
+func (s *Server) reportReproductionSection(locale, title, generatedAt string, rows []reportFindingRow) (string, reportReproTranscript) {
+	tr := buildReportReproTranscript(rows)
+	if tr.Findings == 0 {
+		return "", tr
+	}
+	vars := map[string]string{
+		"title":              title,
+		"generated_at":       generatedAt,
+		"reproduction_steps": tr.Text,
+	}
+	scaffold, ok := s.loadReportSkeleton(locale)
+	if !ok {
+		scaffold = defaultReportReproScaffold(locale)
+	}
+	return renderReportTemplate(scaffold, vars), tr
 }
 
 // filterReportFindings 校验 finding_ids 全部属于本任务并应用已确认过滤：
