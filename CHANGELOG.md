@@ -1,3 +1,13 @@
+## 0.18.218 — feat(agent)：只读 finding_preflight 一次性列全门拒绝项（PREFLIGHT-FINDING-1，预检降返工 #1）
+
+**现状**：`report_finding` 的确定性门短路返回首个拒绝原因，模型补齐一项后再次整段 evidence 重报又被下一项拒，反复返工烧 token。
+
+**落地**（业务文件 3 个 + 新增测试 1 个）：把 `finding_gate.go` 的纯判定拆为 5 个无副作用评估器（`Check*` 指标语义与短路顺序逐字不变）；新增只读、并发安全、零指标副作用的 `finding_preflight` 工具，一次列全 severity/证据长度/结论自否/硬编码利用证明/越权身份/命名告警；接入 `WorkerTools`/`MainAgentTools`（`AllDomainTools` 随之覆盖）。前后端对照：agent 工具面能力，与 `report_finding` 同属代码默认绑定，不涉及 DB tools 表 UI 或新增前端入口。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent` 通过；`go test ./agent -run 'TestFindingPreflight|TestFindingGate|TestGateMetrics'` → `ok 0.289s`（含零指标副作用断言）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.217 — fix(capability)：并行 tool_calls 按槽键分流交错 delta（TOOL-SLOT-1，A-16 Tier-0 例外）
 
 **现状**：模型无关能力层缺稳定调用槽键——`SEToolInputJSON` 不带 `ToolIndex`，Accumulator 与 harness 各自假设单在飞工具，交错并行工具参数会派发 `{}` 或错配；另 `doStream` 在 `cfg.HTTPClient==nil` 时 nil panic（既有测试暴露）。

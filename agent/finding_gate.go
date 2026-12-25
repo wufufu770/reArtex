@@ -91,35 +91,56 @@ var (
 // 裁决差异（见文件头）：卡面的 source_only / no_interaction 两条不移植——
 // 分别误伤小程序反编译工作流与 TCP 非 HTTP 漏洞，0.15.25 已裁决留档。
 func CheckFindingGate(evidence, name, summary, vulnclass string) FindingGateResult {
+	res := evaluateFindingGate(evidence, name, summary, vulnclass)
+	recordFindingGateResult(findingActionGatePass, res)
+	return res
+}
+
+// evaluateFindingGate 是纯判定（无指标副作用），供 CheckFindingGate 与只读预检共用。
+func evaluateFindingGate(evidence, name, summary, vulnclass string) FindingGateResult {
+	for _, check := range []FindingGateResult{
+		evaluateEvidenceLength(evidence),
+		evaluateSelfNegation(summary),
+		evaluateExploitProof(evidence, name, vulnclass),
+	} {
+		if !check.Pass {
+			return check
+		}
+	}
+	return FindingGateResult{Pass: true}
+}
+
+func evaluateEvidenceLength(evidence string) FindingGateResult {
 	ev := strings.TrimSpace(evidence)
 	// R1：证据最短长度。Finding 的存在前提是「有可验证证据」，20 rune 是下限
 	// （中文一字算一字），空白与一句话摘要都过不了。
 	if utf8.RuneCountInString(ev) < MinFindingEvidenceRunes {
-		res := FindingGateResult{Code: "evidence_too_short", Reason: fmt.Sprintf("证据不足 %d 字符（rune 计）", MinFindingEvidenceRunes),
+		return FindingGateResult{Code: "evidence_too_short", Reason: fmt.Sprintf("证据不足 %d 字符（rune 计）", MinFindingEvidenceRunes),
 			Suggest: "先实际触发漏洞拿到请求/响应（或命令输出）再上报；源码级发现请写 fact 而非 finding"}
-		recordFindingGateResult(findingActionGatePass, res)
-		return res
 	}
+	return FindingGateResult{Pass: true}
+}
+
+func evaluateSelfNegation(summary string) FindingGateResult {
 	// R2+R3：结论自否 / 自认未验证。summary 是模型的结论陈述——它自己都说
 	// 「不是漏洞」「未验证」，这条上报注定被复核打回，当场改道 record_fact。
 	if findingGateSelfRefutingRe.MatchString(strings.TrimSpace(summary)) {
-		res := FindingGateResult{Code: "self_negation", Reason: "结论自否/自认未验证（summary 含自否或未验证表述）",
+		return FindingGateResult{Code: "self_negation", Reason: "结论自否/自认未验证（summary 含自否或未验证表述）",
 			Suggest: "该发现被你自己标记为未成立/未确认——请写 fact 记录探索结论，不是 finding；复现确证后再上报"}
-		recordFindingGateResult(findingActionGatePass, res)
-		return res
 	}
+	return FindingGateResult{Pass: true}
+}
+
+func evaluateExploitProof(evidence, name, vulnclass string) FindingGateResult {
+	ev := strings.TrimSpace(evidence)
 	// R4（E-01 新增）：硬编码/凭据类，有 HTTP 交互证据但只有「密钥存在」、没有
 	// 「密钥可用」时拒——侦察级证据不配当 finding。无 HTTP 交互（纯反编译产物
 	// 场景）不触发，保住小程序合法工作流（裁决见文件头）。
 	if hardcodedClassRe.MatchString(vulnclass+" "+name) && evidenceHTTPRe.MatchString(ev) && !exploitEvidenceRe.MatchString(ev) {
-		res := FindingGateResult{Code: "exploit_not_proven", Reason: "侦察级证据未证明可利用（密钥存在≠密钥可用）",
+		return FindingGateResult{Code: "exploit_not_proven", Reason: "侦察级证据未证明可利用（密钥存在≠密钥可用）",
 			Suggest: "用发现的密钥实际构造一次被服务端接受的伪造请求，并在 evidence 展示服务端接受（200/业务数据返回/签名成功）后再上报"}
-		recordFindingGateResult(findingActionGatePass, res)
-		return res
 	}
-	res := FindingGateResult{Pass: true}
-	recordFindingGateResult(findingActionGatePass, res)
-	return res
+	return FindingGateResult{Pass: true}
 }
 
 // FindingNameGateBlocking 命名门是否硬拦截。默认 false（只告警）：命名不影响
@@ -131,29 +152,27 @@ var FindingNameGateBlocking = false
 // 默认只告警（FindingNameGateBlocking=false）——命名建议进工具返回 warning，
 // finding 仍入库；硬拦由门配置（该变量）决定，fail-closed 优先于体验。
 func CheckFindingName(name string) FindingGateResult {
+	res := evaluateFindingName(name)
+	recordFindingGateResult(findingActionNamePass, res)
+	return res
+}
+
+func evaluateFindingName(name string) FindingGateResult {
 	n := strings.TrimSpace(name)
 	if utf8.RuneCountInString(n) > maxFindingNameRunes {
-		res := FindingGateResult{Code: "name_invalid", Reason: fmt.Sprintf("名称超过 %d 字符上限", maxFindingNameRunes),
+		return FindingGateResult{Code: "name_invalid", Reason: fmt.Sprintf("名称超过 %d 字符上限", maxFindingNameRunes),
 			Suggest: "缩短到「系统-接口-漏洞类型」主干，细节写进 summary"}
-		recordFindingGateResult(findingActionNamePass, res)
-		return res
 	}
 	if findingLevelWordRe.MatchString(n) {
-		res := FindingGateResult{Code: "name_invalid", Reason: "名称含等级字样（critical/high/严重 等）",
+		return FindingGateResult{Code: "name_invalid", Reason: "名称含等级字样（critical/high/严重 等）",
 			Suggest: "评级是系统按证据裁决的，标题不要自带等级；删除等级字样后重报"}
-		recordFindingGateResult(findingActionNamePass, res)
-		return res
 	}
 	dashes := strings.Count(n, "-")
 	if dashes < 2 || strings.HasPrefix(n, "-") || strings.HasSuffix(n, "-") || strings.Contains(n, "--") {
-		res := FindingGateResult{Code: "name_invalid", Reason: "名称不符三段式命名模板",
+		return FindingGateResult{Code: "name_invalid", Reason: "名称不符三段式命名模板",
 			Suggest: "按「{系统}-{接口路径或说明}-{漏洞类型}」命名，如「OA系统-/api/user/query-越权查询」"}
-		recordFindingGateResult(findingActionNamePass, res)
-		return res
 	}
-	res := FindingGateResult{Pass: true}
-	recordFindingGateResult(findingActionNamePass, res)
-	return res
+	return FindingGateResult{Pass: true}
 }
 
 // CheckFindingAuthority 权限门（E-01 新增）：越权类（vulnclass+name 命中词表）
@@ -161,20 +180,17 @@ func CheckFindingName(name string) FindingGateResult {
 // 上报无法独立复核。硬拦截（fail-closed 优先于体验，卡面默认口径）。
 // 「声明与证据矛盾」的判定不在本门：矛盾识别交由验证态（验证者≠提出者）与人工复核。
 func CheckFindingAuthority(vulnclass, name, evidence string) FindingGateResult {
-	if !authClassRe.MatchString(vulnclass + " " + name) {
-		res := FindingGateResult{Pass: true}
-		recordFindingGateResult(findingActionAuthorityPass, res)
-		return res
-	}
-	if authIdentityDeclaredRe.MatchString(strings.TrimSpace(evidence)) {
-		res := FindingGateResult{Pass: true}
-		recordFindingGateResult(findingActionAuthorityPass, res)
-		return res
-	}
-	res := FindingGateResult{Code: "authority_identity_missing", Reason: "越权类上报未声明执行身份",
-		Suggest: "在 evidence 首行声明执行身份（如「执行身份：普通用户 user_b（任务测试账号）」），说明用谁的身份验证了越权，再重报"}
+	res := evaluateFindingAuthority(vulnclass, name, evidence)
 	recordFindingGateResult(findingActionAuthorityPass, res)
 	return res
+}
+
+func evaluateFindingAuthority(vulnclass, name, evidence string) FindingGateResult {
+	if !authClassRe.MatchString(vulnclass+" "+name) || authIdentityDeclaredRe.MatchString(strings.TrimSpace(evidence)) {
+		return FindingGateResult{Pass: true}
+	}
+	return FindingGateResult{Code: "authority_identity_missing", Reason: "越权类上报未声明执行身份",
+		Suggest: "在 evidence 首行声明执行身份（如「执行身份：普通用户 user_b（任务测试账号）」），说明用谁的身份验证了越权，再重报"}
 }
 
 // ApplyRetestVerdict 把独立复测结论落到 finding 状态与探索节点验证态（E-01 §4，
