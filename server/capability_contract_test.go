@@ -21,10 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -350,5 +352,72 @@ func TestCapabilityContractProofIsModelAgnostic(t *testing.T) {
 	}
 	if !reflect.DeepEqual(streamed, inner.events) || !reflect.DeepEqual(inner.lastReq, req) {
 		t.Fatalf("Stream 事件或请求被观察者改变: %+v", streamed)
+	}
+}
+
+// TestCapabilityProbeWiredIntoProviderChains：4A 观察者必须接在两条 provider
+// 装饰链的最内层（thinkingFallback 之前），否则真实 400 被剥参重试吞掉、能力
+// 契约表运行期恒空，GET /api/settings/model-capabilities 永远返回空列表。
+func TestCapabilityProbeWiredIntoProviderChains(t *testing.T) {
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(src), "\n")
+	for _, fn := range []string{"func (s *Server) applyLLM(", "func (s *Server) wrapProfileProvider("} {
+		start := -1
+		for i, line := range lines {
+			if strings.Contains(line, fn) {
+				start = i
+				break
+			}
+		}
+		if start < 0 {
+			t.Fatalf("未找到 provider 装饰入口 %s", fn)
+		}
+		probeIdx, fallbackIdx := -1, -1
+		for i := start; i < len(lines) && i < start+60; i++ {
+			if probeIdx < 0 && strings.Contains(lines[i], "newCapabilityProbeProvider(") {
+				probeIdx = i
+			}
+			if fallbackIdx < 0 && strings.Contains(lines[i], "newThinkingFallbackProvider(") {
+				fallbackIdx = i
+			}
+		}
+		if probeIdx < 0 || fallbackIdx < 0 || probeIdx >= fallbackIdx {
+			t.Fatalf("%s 未在 newThinkingFallbackProvider 之前接入能力观察者: probe=%d fallback=%d", fn, probeIdx, fallbackIdx)
+		}
+	}
+}
+
+// TestCapabilityProofMemoBoundedAndTTLED：热链观察者写入去重账有界且按 TTL 过期，
+// 不因每次 LLM 调用重复 upsert，也不因缓存错误吞掉失败重试。
+func TestCapabilityProofMemoBoundedAndTTLED(t *testing.T) {
+	k := capabilityProofKey{
+		profile: "cap-memo-test", endpoint: "e", model: "m",
+		capability: db.CapabilityCacheControl, provenance: db.ProvenanceProbeResponse,
+	}
+	now := time.Now()
+	capabilityProofMemoMu.Lock()
+	delete(capabilityProofMemo, k)
+	capabilityProofMemoMu.Unlock()
+	if capabilityProofSeen(k, now) {
+		t.Fatal("新 proof 不应命中去重账")
+	}
+	capabilityProofMark(k, now)
+	if !capabilityProofSeen(k, now.Add(time.Minute)) {
+		t.Fatal("TTL 内 proof 应命中去重账")
+	}
+	if capabilityProofSeen(k, now.Add(capabilityProofMemoTTL+time.Minute)) {
+		t.Fatal("超 TTL proof 应失效以便刷新")
+	}
+	for i := 0; i < capabilityProofMemoMax+32; i++ {
+		capabilityProofMark(capabilityProofKey{profile: "cap-memo-fill", model: fmt.Sprintf("m-%d", i)}, now)
+	}
+	capabilityProofMemoMu.Lock()
+	n := len(capabilityProofMemo)
+	capabilityProofMemoMu.Unlock()
+	if n > capabilityProofMemoMax {
+		t.Fatalf("能力证明去重账无界增长: %d > %d", n, capabilityProofMemoMax)
 	}
 }

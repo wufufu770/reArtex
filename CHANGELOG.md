@@ -1,3 +1,15 @@
+## 0.18.266 — fix(durable/capability)：2C 结算纪元与 4A 能力观察者接线（REQUEUE-EPOCH-1 / CAPABILITY-PROBE-WIRE-1）
+
+**现状**：第十三轮审计判出 2 处 P1：① 2C 自愈幂等键只用 `reason+round`，RATE_LIMITED 不计 `retries_used` 导致 `round` 恒 0，二次真实 429 命中上一轮 `completed` 行被打死为 `blocked`；② 4A `newCapabilityProbeProvider` 从未接入 provider 链，`model_capabilities` 运行期恒空、只读接口恒返回空列表。
+
+**落地**：
+- `db/exploration.go` 新增 `IntentContentVersion`（每次状态 CAS 严格 +1）；`server/selfheal.go` 幂等 `step_key` 加入该结算纪元（`requeue:<reason>:<round>:<epoch>`）——同一次结算重复回调仍命中同 key 去重，新一轮真实失败必得新 key 可继续 requeue；读纪元失败时 best-effort 跳过台账保持原行为。`server/run_steps_test.go` 改为真断言（同结算去重 + 二次真实 429 继续 requeue）。
+- `server/server.go` 在 `applyLLM` 与 `wrapProfileProvider` 两条 provider 装饰链的最内层（`newThinkingFallbackProvider` 之前）接入 `newCapabilityProbeProvider`，只抄录真实 400/响应证据，不剥参不重试不改流；`server/capability_probe.go` 增 10 分钟/4096 项有界证明写入去重账，避免热链写放大；`server/capability_contract_test.go` 增接线与有界去重回归断言。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `TestCapabilityContract|TestCapabilityProbeWiredIntoProviderChains|TestCapabilityProofMemoBoundedAndTTLED|TestRunSteps|TestSelfHeal` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.265 — ops(db)：非审计表按月分区只读规划与默认 dry-run 迁移脚本（D 组 3C）
 
 **现状**：`llm_usage`/`llm_records`/`activity` 高增长但现役主键 `PRIMARY KEY (id)` 与 RANGE 分区规则不兼容，直接在线重建存在长锁与可用性风险。

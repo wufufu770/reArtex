@@ -188,13 +188,14 @@ func TestRunStepsTxRollbackNoLedger(t *testing.T) {
 }
 
 // TestRunStepsSelfHealRequeueDedupe：自愈 requeue 用 run_steps 旁挂去重——
-// 同 (workflow_id, step_key, payload_hash) 的重复 requeue 直接跳过、不重复入队，
-// 且已有 result 保留。用 RATE_LIMITED（不计 retries）保证两轮 reason+round 相同。
+// 同一次结算的重复回调命中同 key 直接跳过、不重复入队且保留既有 result；
+// 而新一轮真实 429（RATE_LIMITED 不计 retries，但 content_version 结算纪元递增）
+// 必须获得新的 step_key 并继续 requeue，不得被打死为 blocked。
 func TestRunStepsSelfHealRequeueDedupe(t *testing.T) {
 	s, pg, task, ps, _ := newSelfHealTest(t, "幂等 requeue")
 	intent, intentID := selfHealIntent(t, task, ps, "限流幂等意图", 2)
-	wfID, stepKey, _ := selfHealRunStepIdentity(task, intent, string(newFailure(agent.ErrRateLimited, true).Kind), 0)
 	rateLimitErr := errors.New("provider error: status 429 too many requests")
+	reason := string(newFailure(agent.ErrRateLimited, true).Kind)
 
 	if err := transitionIntentState(task.Store, intentID, "open", "running"); err != nil {
 		t.Fatal(err)
@@ -202,40 +203,67 @@ func TestRunStepsSelfHealRequeueDedupe(t *testing.T) {
 	if err := transitionIntentState(task.Store, intentID, "running", "blocked"); err != nil {
 		t.Fatal(err)
 	}
+	epoch1, err := task.Store.IntentContentVersion(intentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfID, stepKey1, _ := selfHealRunStepIdentity(task, intent, reason, 0, epoch1)
 	s.engine.selfHealOnSettlement(task, intent, "blocked", harness.ReasonModelError, rateLimitErr)
 	if st, err := task.Store.IntentState(intentID); err != nil || st != "open" {
 		t.Fatalf("首次应 requeue 回 open，实际 %s err=%v", st, err)
 	}
-	status, firstResult, err := pg.RunStepStatus(context.Background(), wfID, stepKey)
+	status, firstResult, err := pg.RunStepStatus(context.Background(), wfID, stepKey1)
 	if err != nil || status != "completed" {
-		t.Fatalf("首次 requeue 应落账 completed，实际 %s/%s err=%v", status, firstResult, err)
+		t.Fatalf("首次 requeue 应落账 completed（key=%s），实际 %s/%s err=%v", stepKey1, status, firstResult, err)
 	}
 	var firstPayload map[string]any
 	if err := json.Unmarshal(firstResult, &firstPayload); err != nil || firstPayload["state"] != "open" {
 		t.Fatalf("首次 requeue 结果应含 state=open，实际 %s err=%v", firstResult, err)
 	}
 
-	// 模拟同轮次重复结算（重新置 blocked，retries_used 未变）→ 台账命中跳过，不重复 requeue。
-	if err := transitionIntentState(task.Store, intentID, "open", "running"); err != nil {
-		t.Fatal(err)
-	}
-	if err := transitionIntentState(task.Store, intentID, "running", "blocked"); err != nil {
-		t.Fatal(err)
-	}
+	// 同一次结算的重复回调（未发生新的状态迁移，content_version 不变）→ 幂等跳过。
 	s.engine.selfHealOnSettlement(task, intent, "blocked", harness.ReasonModelError, rateLimitErr)
-	if st, err := task.Store.IntentState(intentID); err != nil || st != "blocked" {
-		t.Fatalf("重复 requeue 应跳过（维持 blocked），实际 %s err=%v", st, err)
+	if st, err := task.Store.IntentState(intentID); err != nil || st != "open" {
+		t.Fatalf("重复结算回调应幂等跳过（维持 open），实际 %s err=%v", st, err)
 	}
-	status, secondResult, err := pg.RunStepStatus(context.Background(), wfID, stepKey)
+	status, secondResult, err := pg.RunStepStatus(context.Background(), wfID, stepKey1)
 	if err != nil || status != "completed" || !runStepsJSONEqual(secondResult, firstResult) {
-		t.Fatalf("重复 requeue 应保留既有结果，实际 %s/%s err=%v", status, secondResult, err)
+		t.Fatalf("重复结算应保留既有结果，实际 %s/%s err=%v", status, secondResult, err)
 	}
 	var rows int
 	if err := pg.QueryRow(`SELECT count(*) FROM run_steps WHERE workflow_id=$1`, wfID).Scan(&rows); err != nil {
 		t.Fatalf("查 run_steps: %v", err)
 	}
 	if rows != 1 {
-		t.Fatalf("同 key 应只有一条台账行，实际 %d", rows)
+		t.Fatalf("同一结算应只有一条台账行，实际 %d", rows)
+	}
+
+	// 新一轮真实 429 结算（open→running→blocked 使结算纪元递增，retries_used 仍为 0）
+	// 必须可再次 requeue，不能被上一轮 completed 行打死。
+	if err := transitionIntentState(task.Store, intentID, "open", "running"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transitionIntentState(task.Store, intentID, "running", "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	epoch2, err := task.Store.IntentContentVersion(intentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if epoch2 <= epoch1 {
+		t.Fatalf("新一轮结算纪元必须严格递增: epoch1=%d epoch2=%d", epoch1, epoch2)
+	}
+	_, stepKey2, _ := selfHealRunStepIdentity(task, intent, reason, 0, epoch2)
+	if stepKey2 == stepKey1 {
+		t.Fatalf("新一轮结算不得复用幂等键: %s", stepKey2)
+	}
+	s.engine.selfHealOnSettlement(task, intent, "blocked", harness.ReasonModelError, rateLimitErr)
+	if st, err := task.Store.IntentState(intentID); err != nil || st != "open" {
+		t.Fatalf("二次真实 429 应继续 requeue 回 open，实际 %s err=%v", st, err)
+	}
+	status, _, err = pg.RunStepStatus(context.Background(), wfID, stepKey2)
+	if err != nil || status != "completed" {
+		t.Fatalf("二次 requeue 应落账 completed（key=%s），实际 %s err=%v", stepKey2, status, err)
 	}
 	used, _, err := planRetryBudget(ps, intentID)
 	if err != nil || used != 0 {

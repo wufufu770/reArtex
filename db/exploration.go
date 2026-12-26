@@ -1080,6 +1080,17 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 	return n == 1, err
 }
 
+// IntentContentVersion 返回意图行的 content_version（每次 CAS 状态迁移严格 +1）。
+// 用作自愈 requeue 的「结算纪元」：同一次结算的重复回调命中同一版本，
+// 而新一轮 open→running→blocked 结算必得更高版本，避免 RATE_LIMITED（不计
+// retries_used）路径下幂等键塌缩、二次真实限流被误判为重复结算。
+func (s *ExplorationStore) IntentContentVersion(nodeID int64) (int64, error) {
+	var v int64
+	err := s.db.QueryRow(`SELECT content_version FROM exploration_nodes
+WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, nodeID, s.expID).Scan(&v)
+	return v, err
+}
+
 // CompareAndSetIntentStateOwned 与 CompareAndSetIntentState 同语义，但额外要求
 // 认领归属未变（claimed_by IS NOT DISTINCT FROM owner）——B2（0.18.9）。
 //

@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
@@ -151,18 +153,74 @@ func newCapabilityProbeProvider(inner llm.Provider, pg *db.DB, profile, endpoint
 	return &capabilityProbeProvider{inner: inner, pg: pg, profile: profile, endpoint: endpoint, model: model}
 }
 
+// 证明式写入去重账：同一 (profile, endpoint, model, capability, provenance)
+// 在 TTL 内只写一次，避免观察者接入 provider 热链后每次 LLM 调用都 upsert。
+// 纯观测缓存，不参与任何能力判定；失败不写缓存，下轮可重试。
+type capabilityProofKey struct {
+	profile, endpoint, model, capability, provenance string
+}
+
+const (
+	capabilityProofMemoTTL = 10 * time.Minute
+	capabilityProofMemoMax = 4096
+)
+
+var (
+	capabilityProofMemoMu sync.Mutex
+	capabilityProofMemo   = map[capabilityProofKey]time.Time{}
+)
+
+func capabilityProofSeen(k capabilityProofKey, now time.Time) bool {
+	capabilityProofMemoMu.Lock()
+	defer capabilityProofMemoMu.Unlock()
+	if at, ok := capabilityProofMemo[k]; ok && now.Sub(at) < capabilityProofMemoTTL {
+		return true
+	}
+	return false
+}
+
+func capabilityProofMark(k capabilityProofKey, now time.Time) {
+	capabilityProofMemoMu.Lock()
+	defer capabilityProofMemoMu.Unlock()
+	if len(capabilityProofMemo) >= capabilityProofMemoMax {
+		for key, at := range capabilityProofMemo {
+			if now.Sub(at) >= capabilityProofMemoTTL {
+				delete(capabilityProofMemo, key)
+			}
+		}
+		for len(capabilityProofMemo) >= capabilityProofMemoMax {
+			var oldest capabilityProofKey
+			var oldestAt time.Time
+			for key, at := range capabilityProofMemo {
+				if oldestAt.IsZero() || at.Before(oldestAt) {
+					oldest, oldestAt = key, at
+				}
+			}
+			delete(capabilityProofMemo, oldest)
+		}
+	}
+	capabilityProofMemo[k] = now
+}
+
 func (p *capabilityProbeProvider) record(proofs ...capabilityProof) {
 	if p.pg == nil || len(proofs) == 0 {
 		return
 	}
+	now := time.Now()
 	for _, proof := range proofs {
 		if !db.ValidCapabilityProofPair(proof.Capability, proof.Provenance) {
+			continue
+		}
+		key := capabilityProofKey{p.profile, p.endpoint, p.model, proof.Capability, proof.Provenance}
+		if capabilityProofSeen(key, now) {
 			continue
 		}
 		if err := p.pg.RecordProvenModelCapability(p.profile, p.endpoint, p.model, proof.Capability, proof.Provenance); err != nil {
 			log.Printf("[capability_probe] 证明落库失败（capability=%s provenance=%s evidence=%s）: %v",
 				proof.Capability, proof.Provenance, proof.Evidence, err)
+			continue
 		}
+		capabilityProofMark(key, now)
 	}
 }
 

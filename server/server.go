@@ -810,6 +810,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
+		// D 组 4A：能力证明式探测观察者（最内层，只抄录真实 400/响应证据，
+		// 不剥参不重试不改流；置于 thinkingFallback 之内以观测首次真实 400）。
+		prov = newCapabilityProbeProvider(prov, s.m.PG(), profName, cfg.BaseURL, cfg.Model)
 		// H-06（0.15.202）：严格网关 400 拒收 reasoning 参数的剥参重试+能力标志
 		// 缓存（内层包装——recorder 只见最终结果，400 尝试走 log 不进 llm_records）。
 		prov = newThinkingFallbackProvider(prov, s.m.PG(), profName, cfg.BaseURL, cfg.Model)
@@ -899,6 +902,8 @@ func (s *Server) configFromProfile(p *db.LLMProfile, baseURL string) (agent.Conf
 // wrapProfileProvider 统一 profile provider 的剥参 fallback / 录制 / 配额 / 侧车绑定
 // 装饰链（调研2 B1）：多处调用顺序与参数逐字不变。
 func (s *Server) wrapProfileProvider(prov llm.Provider, cfg agent.Config, id int64, p *db.LLMProfile) llm.Provider {
+	// D 组 4A：与 applyLLM 同口径，最内层只观测真实 400/响应证据。
+	prov = newCapabilityProbeProvider(prov, s.m.PG(), p.Name, cfg.BaseURL, cfg.Model)
 	prov = newThinkingFallbackProvider(prov, s.m.PG(), p.Name, cfg.BaseURL, cfg.Model)
 	prov = llmrec.Wrap(installQuotaGate(prov, s.sharedQuotaGate()), s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 	return bindSideProvider(prov, cfg, id, p.Name)

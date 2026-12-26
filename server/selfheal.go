@@ -135,12 +135,20 @@ func (e *Engine) selfHealOnSettlement(t *Task, intent *db.Node, state string, re
 		return
 	}
 	// D 组 2C：DB 原生幂等步骤账（旁挂台账，不改主执行引擎与安全判定）。
-	// workflow_id = taskID + intentID；step_key = requeue 原因 + 轮次；
-	// payload_hash = 意图内容的 SHA-256（确定性）。现有 requeue 不在事务内 ⇒
+	// workflow_id = taskID + intentID；step_key = requeue 原因 + 轮次 + 结算纪元
+	//（exploration_nodes.content_version，每次状态 CAS 严格 +1）；
+	// payload_hash = 意图内容的 SHA-256（确定性）。
+	// 幂等口径是「同一次结算重复回调」而非「该意图一生只 requeue 一次」：
+	// RATE_LIMITED 不计 retries_used，若只用 reason+round，二次真实 429 会命中
+	// 上一轮的 completed 行被打死为 blocked；加入单调递增的结算纪元后，
+	// 同一结算重复触发仍命中同 key 去重，新一轮真实失败必得新 key 可继续 requeue。
 	// 台账只用独立短事务认领，绝不把 CAS 裹进台账事务制造半态。
-	wfID, stepKey, payloadHash := selfHealRunStepIdentity(t, intent, string(fail.Kind), used)
+	epoch, epochErr := t.Store.IntentContentVersion(intent.ID)
+	wfID, stepKey, payloadHash := selfHealRunStepIdentity(t, intent, string(fail.Kind), used, epoch)
 	claimed := false
-	if ok, existing, claimErr := e.selfHealClaimRequeueStep(t, wfID, stepKey, payloadHash); claimErr != nil {
+	if epochErr != nil {
+		log.Printf("[selfheal] task %s 意图 #%d 读取结算纪元失败（跳过幂等台账，保持原 requeue 行为）: %v", t.ID, intent.ID, epochErr)
+	} else if ok, existing, claimErr := e.selfHealClaimRequeueStep(t, wfID, stepKey, payloadHash); claimErr != nil {
 		if errors.Is(claimErr, db.ErrRunStepPayloadConflict) {
 			log.Printf("[selfheal] task %s 意图 #%d requeue 幂等冲突（同 key 不同 payload，跳过）: %v", t.ID, intent.ID, claimErr)
 			return
@@ -176,11 +184,13 @@ func (e *Engine) selfHealOnSettlement(t *Task, intent *db.Node, state string, re
 }
 
 // selfHealRunStepIdentity 确定性计算自愈 requeue 的幂等身份三元组。
+// epoch = exploration_nodes.content_version（结算纪元，每次状态 CAS 严格 +1），
+// 保证同一次结算的重复回调命中同 key，而新一轮真实失败必得新 key；
 // payload_hash 只取意图内容（intent.Payload）的 SHA-256，不掺时间戳/随机数，
 // 保证同内容重放命中同 hash；内容漂移则触发 ErrRunStepPayloadConflict。
-func selfHealRunStepIdentity(t *Task, intent *db.Node, reason string, round int) (workflowID, stepKey, payloadHash string) {
+func selfHealRunStepIdentity(t *Task, intent *db.Node, reason string, round int, epoch int64) (workflowID, stepKey, payloadHash string) {
 	workflowID = fmt.Sprintf("selfheal:%s:%d", t.ID, intent.ID)
-	stepKey = fmt.Sprintf("requeue:%s:%d", reason, round)
+	stepKey = fmt.Sprintf("requeue:%s:%d:%d", reason, round, epoch)
 	sum := sha256.Sum256(intent.Payload)
 	return workflowID, stepKey, hex.EncodeToString(sum[:])
 }
