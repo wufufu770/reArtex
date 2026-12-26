@@ -50,7 +50,14 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	}
 
 	wireAgentAugment(pg, skillDir, nil)
-	t.Cleanup(func() { agent.ToolAugment = nil })
+	// wireAgentAugment 只装 ToolAugment；前序 New(...) 用例遗留的 ToolResolve
+	// 闭包持有已关闭的 pg，会让 AugmentTools 读到 sql: database is closed 并
+	// 降级为 0 工具。本用例只验 Skill meta-tool 装配，显式清空悬垂解析全局。
+	agent.ToolResolve = nil
+	t.Cleanup(func() {
+		agent.ToolAugment = nil
+		agent.ToolResolve = nil
+	})
 
 	ag, _ := pg.GetAgentByKey("planner")
 	if ag == nil {
