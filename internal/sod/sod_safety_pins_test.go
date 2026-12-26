@@ -192,25 +192,24 @@ func TestSoDNormalizerCacheInvalidatesOnScopeChange(t *testing.T) {
 		t.Fatal("加了范围行之后范围摘要没变 —— 用例前提不成立，测不出缓存失效")
 	}
 
-	// 同一份载荷再来一次：范围变了 ⇒ 精确键（含 scope_digest）失效，但 R2 模式级
-	// 缓存（方案 v10 §14：键=tool|host|method）命中 ⇒ 规整器不重跑。这是 R2 的
-	// 预期语义：缓存里只有【规整线索】没有【裁决】——范围检查每次用本次载荷的
-	// host 实时重判（闸门五检查照跑），所以线索复用不构成范围旁路。
+	// 同一份载荷再来一次：范围变了 ⇒ 精确键（含 scope_digest）失效；且本夹具是
+	// `curl -X POST -d q=1 ...`，属非只读安全形态，按 STEP3 B-P1（A-16）fail-closed
+	// 不得命中模式缓存、必须重新规整（防危险命令复用干净规整结果绕过异常审查）。
+	// 范围检查每次用本次载荷的 host 实时重判，闸门五检查照跑，绝不缓存裁决。
 	block, msg, _ = rig.chain.PreToolUse(rig.ctx, "Bash", rig.payload)
 	if block {
 		t.Fatalf("期望放行, 却被拒: %s", msg)
 	}
-	if provider.calls != 1 {
-		t.Fatalf("模式键应命中缓存（规整器共 1 次）, 实际 %d 次", provider.calls)
+	if provider.calls != 2 {
+		t.Fatalf("非只读形态与范围变化后必须重新规整（共 2 次）, 实际 %d 次", provider.calls)
 	}
 	decisions = sodPinDecisions(t, d, realTaskID)
 	if len(decisions) != 2 {
 		t.Fatalf("决策账本应有 2 条, 实际 %d 条", len(decisions))
 	}
-	// R2 语义：第二次走模式键命中（CacheHit=true），但账本里的范围摘要是【本次
-	// 实时判定】的新摘要——证明范围裁决没有随线索一起被缓存。
-	if !decisions[0].CacheHit {
-		t.Fatal("范围变化后的这次裁决应命中模式级缓存（R2 预期）")
+	// 强安全不变量：非只读形态不得走模式缓存（CacheHit=false），范围摘要为本次实时判定。
+	if decisions[0].CacheHit {
+		t.Fatal("非只读形态命中了模式级缓存（STEP3 B-P1 回归）")
 	}
 	if decisions[0].ScopeDigest != digestAfter {
 		t.Fatalf("账本里的范围摘要=%q, 期望 %q（范围必须每次实时重判）", decisions[0].ScopeDigest, digestAfter)

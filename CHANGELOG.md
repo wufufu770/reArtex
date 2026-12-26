@@ -1,3 +1,13 @@
+## 0.18.313 — test(sod)：安全钉断言对齐模式键 fail-closed 契约（STEP3 B-P1-FOLLOWUP，A-16）
+
+**现状**：0.18.309 收紧模式键后，`TestSoDNormalizerCacheInvalidatesOnScopeChange` 旧断言仍期望 `curl -X POST -d` 命中模式缓存（`CacheHit=true`、`provider.calls=1`），与「非只读安全形态绝不复用模式结果」的新安全契约冲突。
+
+**落地**：`internal/sod/sod_safety_pins_test.go` 更新为更强断言：范围变化 + 非只读形态必须重跑规整（`provider.calls=2`）且 `CacheHit=false`，范围摘要为本次实时判定；判定逻辑零改动。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `go test ./internal/sod -count=1` 全绿（23.9s）。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 沿用 0.18.309 留痕；未 `git push`。
+
 ## 0.18.312 — fix(web)：并发设置与尖峰批准目标库修复（STEP3 C-P1-4/5 + P2-15）
 
 **现状**：任务页「并发设置」读失败仍保存默认 5/关闭覆盖线上限制；新建任务抽屉漏复位 `engagementProfile`；尖峰探索「修改后批准」用页顶单选 `repo` 而非提议自带 `p.draft.repo`，可把传承库提议写进策略库。
