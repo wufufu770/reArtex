@@ -1,3 +1,13 @@
+## 0.18.284 — perf(schema)：指纹序列化短路 memo（100× 计划 CARD-06）
+
+**现状**：`fingerprintAssembly` 每轮 `AugmentTools` 都重新序列化/规范化全部工具 `InputSchema`；单往返合并 `llm_usage`+`llm_prefix_usage` 双写会破坏「旁写失败不影响主账本」不变量，故本卡只落地可安全兑现的指纹短路。
+
+**落地**：`agent/schemafingerprint.go` 新增 512 项有界指纹计算 memo，键 = `(assemblyGen, agentKey, 排序后的 deferred 解锁名单)`；同代同解锁面直接复用已算 `(fp, toolsCount)`，跳过全部工具 schema 重复序列化；命中后仍逐轮执行 `schemaFPs.match` + `recordSchemaFingerprint`，G-03 命中/未命中计量与 generation 失效通道逐字不变；`InvalidateSchemaFingerprints` 同步清空 memo。账本双写与主账本优先语义零改动。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent`；`go test ./agent -run 'TestSchemaFingerprintMemo|TestSchemaFingerprint|TestAssembly'` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.283 — perf(scope)：范围版本补全关系覆盖与安全缓存（100× 计划 CARD-08）
 
 **现状**：`ScopeVersionOf` 原只覆盖 `task_scope` 行变更，漏 `task_relations` 与来源任务软删（会改变 `directTaskContextCTE` 的 `context_tasks` 输入），直接按版本缓存 `ScopeDigestForTask` 是 P1 范围绕过风险；每次工具调用全量拉 `task_scope` 行 + SHA。

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -144,7 +145,10 @@ var schemaFPs = schemaFPStore{seen: map[string]string{}}
 
 // InvalidateSchemaFingerprints 显式清空指纹记录（兜底入口；正常路径上
 // match 的 generation 绑定已让 InvalidateAssembly 自动失效指纹）。
-func InvalidateSchemaFingerprints() { schemaFPs.invalidate() }
+func InvalidateSchemaFingerprints() {
+	schemaFPs.invalidate()
+	schemaFPComputedMemoClear()
+}
 
 // SchemaFingerprintStat 是单 agentKey 的指纹观测（G-08 优化顾问消费）：
 // 命中/未命中计数 + 指纹前 8 位 + 工具数（排障口径，卡面第 4 点）。
@@ -191,16 +195,91 @@ func SnapshotSchemaFingerprintStats() map[string]SchemaFingerprintStat {
 	return out
 }
 
+// CARD-06：指纹计算 memo（跳过每轮重复的 InputSchema 序列化/规范化）。
+// 键含 assemblyGen + agentKey + 排序后的 deferred 解锁名单；工具定义本身由
+// Assembly Cache 保证同代不变，generation 或解锁边界一变即 miss。纯观测层：
+// 命中后仍逐轮执行 schemaFPs.match + recordSchemaFingerprint，G-03 命中/未命中
+// 计量与装配失效通道逐字不变；账本主写/旁写隔离不变量不动。
+const schemaFPComputeMax = 512
+
+type schemaFPMemoKey struct {
+	gen     uint64
+	agent   string
+	unlocks string
+}
+
+type schemaFPMemoVal struct {
+	fp    string
+	count int
+}
+
+var schemaFPComputeMemo = struct {
+	mu      sync.Mutex
+	order   []schemaFPMemoKey
+	entries map[schemaFPMemoKey]schemaFPMemoVal
+}{entries: map[schemaFPMemoKey]schemaFPMemoVal{}}
+
+func schemaFPUnlockKey(unlock *actool.UnlockSet) string {
+	if unlock == nil {
+		return ""
+	}
+	names := unlock.List()
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	return strings.Join(names, "\x00")
+}
+
+func schemaFPComputedMemoGet(k schemaFPMemoKey) (schemaFPMemoVal, bool) {
+	schemaFPComputeMemo.mu.Lock()
+	defer schemaFPComputeMemo.mu.Unlock()
+	v, ok := schemaFPComputeMemo.entries[k]
+	return v, ok
+}
+
+func schemaFPComputedMemoPut(k schemaFPMemoKey, v schemaFPMemoVal) {
+	schemaFPComputeMemo.mu.Lock()
+	defer schemaFPComputeMemo.mu.Unlock()
+	if _, ok := schemaFPComputeMemo.entries[k]; ok {
+		schemaFPComputeMemo.entries[k] = v
+		return
+	}
+	if len(schemaFPComputeMemo.entries) >= schemaFPComputeMax {
+		delete(schemaFPComputeMemo.entries, schemaFPComputeMemo.order[0])
+		schemaFPComputeMemo.order = schemaFPComputeMemo.order[1:]
+	}
+	schemaFPComputeMemo.entries[k] = v
+	schemaFPComputeMemo.order = append(schemaFPComputeMemo.order, k)
+}
+
+func schemaFPComputedMemoClear() {
+	schemaFPComputeMemo.mu.Lock()
+	defer schemaFPComputeMemo.mu.Unlock()
+	schemaFPComputeMemo.entries = map[schemaFPMemoKey]schemaFPMemoVal{}
+	schemaFPComputeMemo.order = nil
+}
+
 // fingerprintAssembly 在 AugmentTools 返回处接入（agent/assembly.go）：算指纹
 // → 与上一轮比对 → 记命中/未命中。指纹失败不阻断装配（工具 schema 是带外
 // 观测面，坏一条只少一次观测，不能拦住 run）。
 func fingerprintAssembly(agentKey string, tools []actool.CoreTool, unlock *actool.UnlockSet) {
-	fp, count, err := AugmentToolsFingerprint(tools, unlock)
-	if err != nil {
-		log.Printf("[schemafp] %s 指纹计算失败（跳过观测，不阻断）: %v", agentKey, err)
-		return
+	gen := assemblyGen.Load()
+	key := schemaFPMemoKey{gen: gen, agent: agentKey, unlocks: schemaFPUnlockKey(unlock)}
+	var fp string
+	var count int
+	if cached, ok := schemaFPComputedMemoGet(key); ok {
+		fp, count = cached.fp, cached.count
+	} else {
+		var err error
+		fp, count, err = AugmentToolsFingerprint(tools, unlock)
+		if err != nil {
+			log.Printf("[schemafp] %s 指纹计算失败（跳过观测，不阻断）: %v", agentKey, err)
+			return
+		}
+		schemaFPComputedMemoPut(key, schemaFPMemoVal{fp: fp, count: count})
 	}
-	hit := schemaFPs.match(agentKey, fp, assemblyGen.Load())
+	hit := schemaFPs.match(agentKey, fp, gen)
 	recordSchemaFingerprint(agentKey, fp, count, hit)
 	if !hit {
 		// H-09（0.15.205）度量观测点：活跃工具定义数随工具面变更打点（卡面精益
