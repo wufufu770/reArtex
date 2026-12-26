@@ -1,3 +1,13 @@
+## 0.18.317 — fix(shellcmd)：awk/sed 只读判定 fail-closed 收紧（STEP3 D-P1-3，A-16）
+
+**现状**：`awk 'BEGIN{print "rm -rf /" | "/bin/sh"}'`、`sed 's/^/id/e;p'` 被误判严格只读，使 `BaselineHitDetail` 跳过破坏特征扫描。
+
+**落地**：`internal/shellcmd/readonly.go` sed 改结构解析（仅放行纯文本命令与 g/i/I/p 等旗标，拒 e/r/w/未知旗标与 -i/-f），awk 改正向白名单（仅单块 print/printf，拒管道/重定向/函数调用/@include/-f）；`internal/sodpolicy/baseline.go` 破坏正则补引号与 JSON 转义覆盖（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/shellcmd ./internal/sodpolicy`；隔离库 `./internal/shellcmd ./internal/sodpolicy ./guard` 与 30+ 绕过探针全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.316 — fix(guard)：延迟工具解包前置到锁定基线与短路表之前（STEP3 D-P1-2，A-16）
 
 **现状**：`BaselineHitDetail` 与 `shortCircuit` 用外层 `ExecuteExtraTool` 求值，直到 `guard.go:159` 才解包内层 Bash，`rm -rf`/`DROP TABLE` 与 `platformDenyTools` 完全失效。

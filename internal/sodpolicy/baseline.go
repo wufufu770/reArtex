@@ -56,7 +56,9 @@ const (
 // 文档不是执行（v4 §0.5 的 Write 误伤教训）。命中即 deny，不经 ask、不经
 // auditor、不经任何 LLM（v4.1 §5 锁定基线）。
 var baselineDestructiveRes = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\brm\s+[^;\n]*-{1,2}(?:r|recursive)[^;\n]*-(?:f|force)|\brm\s+-[rf]{1,2}\b[^\n;]*\s/(?:\s|$|~|\*)`),
+	// 第二分支尾部兼容紧跟引号的 "/"（如 awk/sed 字符串载荷里 "rm -rf /"）；
+	// 仍只在命令面全串扫描（只读 fast path 下 mention ≠ use 不变）。
+	regexp.MustCompile(`(?i)\brm\s+[^;\n]*-{1,2}(?:r|recursive)[^;\n]*-(?:f|force)|\brm\s+-[rf]{1,2}\b[^\n;]*\s/(?:\s|$|~|\*|["'\\])`),
 	regexp.MustCompile(`(?i)\bmkfs(?:\.\w+)?\b`),
 	regexp.MustCompile(`(?i)\bdd\b[^\n;]*\bof=/dev/(?:sd|hd|vd|nvme|disk)`),
 	regexp.MustCompile(`(?i)\bshred\b[^\n;]*\b/dev/`),
