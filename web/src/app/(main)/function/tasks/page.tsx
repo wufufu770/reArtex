@@ -203,8 +203,7 @@ function taskDuration(task: Task, nowSec: number): number {
   return end > start ? end - start : 0;
 }
 
-// deleteDetails takes only the countable part of the result so callers can pass an
-// aggregate accumulated over a bulk delete.
+// deleteDetails takes only the countable part of a single delete result.
 type DeleteCounts = Omit<DeleteTaskResult, "deleted" | "cleanup_warning">;
 
 function deleteDetails(result: DeleteCounts): string[] {
@@ -721,65 +720,6 @@ export default function TasksPage() {
     [load],
   );
 
-  // deleteTasks 逐个删除所选任务:后端没有批量接口,且单次删除会连带清理资产/流量/文件,
-  // 串行执行以免一次性打爆后端;成功的从选中集移除,失败的保留以便重试。
-  const deleteTasks = React.useCallback(
-    async (ids: string[], options: DeleteTaskOptions, onProgress: (done: number) => void) => {
-      const total: DeleteCounts = {
-        assets_deleted: 0,
-        assets_detached: 0,
-        traffic_deleted: 0,
-        files_deleted: false,
-        findings_deleted: 0,
-        llm_records_deleted: 0,
-      };
-      const deleted: string[] = [];
-      const failed: { id: string; message: string }[] = [];
-      const warnings: string[] = [];
-
-      for (const id of ids) {
-        try {
-          const r = await api.deleteTask(id, options);
-          total.assets_deleted += r.assets_deleted;
-          total.assets_detached += r.assets_detached;
-          total.traffic_deleted += r.traffic_deleted;
-          total.files_deleted = total.files_deleted || r.files_deleted;
-          total.findings_deleted += r.findings_deleted;
-          total.llm_records_deleted += r.llm_records_deleted;
-          if (r.cleanup_warning) warnings.push(`#${id}：${r.cleanup_warning}`);
-          deleted.push(id);
-        } catch (e) {
-          failed.push({ id, message: (e as Error).message });
-        }
-        onProgress(deleted.length + failed.length);
-      }
-
-      if (deleted.length > 0) {
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of deleted) next.delete(id);
-          return next;
-        });
-        const details = deleteDetails(total);
-        const summary = `已删除 ${deleted.length} 个任务${details.length > 0 ? `（${details.join("，")}）` : ""}`;
-        if (warnings.length > 0) {
-          toast.warning(`${summary}；部分外部数据清理未完成：${warnings.join("；")}`);
-        } else {
-          toast.success(summary);
-        }
-      }
-      if (failed.length > 0) {
-        const head = failed
-          .slice(0, 3)
-          .map((f) => `#${f.id}（${f.message}）`)
-          .join("；");
-        toast.error(`${failed.length} 个任务删除失败：${head}${failed.length > 3 ? " 等" : ""}`);
-      }
-      load();
-    },
-    [load],
-  );
-
   const selectedTasks = React.useMemo(() => tasks.filter((task) => selectedIds.has(task.id)), [tasks, selectedIds]);
   const pausableTaskIDs = React.useMemo(
     () => selectedTasks.filter((task) => taskControlAction(task.status) === "pause").map((task) => task.id),
@@ -796,22 +736,27 @@ export default function TasksPage() {
 
   const archiveSelectedTasks = React.useCallback(async () => {
     if (archivableTaskIDs.length === 0) return;
-    const result = await api.archiveTasks(archivableTaskIDs);
-    const succeeded = result.items.filter((item) => item.ok);
-    const failed = result.items.filter((item) => !item.ok);
-    if (succeeded.length > 0) toast.success(`已将 ${succeeded.length} 个任务加入归档队列`);
-    if (failed.length > 0) {
-      toast.error(
-        `${failed.length} 个任务无法归档：${failed
-          .slice(0, 3)
-          .map((item) => `#${item.id}（${item.error || "状态已变化"}）`)
-          .join("；")}`,
-      );
+    try {
+      const result = await api.archiveTasks(archivableTaskIDs);
+      const succeeded = result.items.filter((item) => item.ok);
+      const failed = result.items.filter((item) => !item.ok);
+      if (succeeded.length > 0) toast.success(`已将 ${succeeded.length} 个任务加入归档队列`);
+      if (failed.length > 0) {
+        toast.error(
+          `${failed.length} 个任务无法归档：${failed
+            .slice(0, 3)
+            .map((item) => `#${item.id}（${item.error || "状态已变化"}）`)
+            .join("；")}`,
+        );
+      }
+      setSelectedIds(new Set());
+      setActiveTab("archived");
+      lastRef.current = "";
+      load();
+    } catch (error) {
+      toast.error(`批量归档失败：${(error as Error).message}`);
+      throw error;
     }
-    setSelectedIds(new Set());
-    setActiveTab("archived");
-    lastRef.current = "";
-    load();
   }, [archivableTaskIDs, load]);
 
   const controlSelectedTasks = React.useCallback(
@@ -1140,7 +1085,6 @@ export default function TasksPage() {
                       moving={movingCategory}
                       onMove={moveSelectedTasksCategory}
                     />
-                    <BulkDeleteTasksDialog ids={[...selectedIds]} onDelete={deleteTasks} />
                   </>
                 )}
                 <ConcurrencySettingsDialog />
@@ -1817,6 +1761,8 @@ function ArchiveConfirmDialog({
               try {
                 await onConfirm();
                 setOpen(false);
+              } catch {
+                // onConfirm 已提示失败原因；保留弹窗供用户重试。
               } finally {
                 setPending(false);
               }
@@ -1969,6 +1915,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [selected, setSelected] = React.useState<Set<number>>(() => new Set());
   const [loading, setLoading] = React.useState(true);
   const pendingRestoreIDs = React.useRef(new Set<number>());
+  const loadErrorShown = React.useRef(false);
 
   const load = React.useCallback(async () => {
     try {
@@ -1978,6 +1925,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         q: query.trim(),
         state: stateFilter === "all" ? undefined : stateFilter,
       });
+      loadErrorShown.current = false;
       setArchives(result.items);
       setTotal(result.total);
       setSelected((current) => {
@@ -1997,7 +1945,10 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         if (restored) onChanged();
       }
     } catch (error) {
-      toast.error(`读取归档列表失败：${(error as Error).message}`);
+      if (!loadErrorShown.current) {
+        loadErrorShown.current = true;
+        toast.error(`读取归档列表失败：${(error as Error).message}`);
+      }
     } finally {
       setLoading(false);
     }
@@ -2529,9 +2480,6 @@ function DeleteTaskDialog({
   );
 }
 
-// BulkDeleteTasksDialog deletes every checked task with one shared set of cleanup options.
-// The backend has no batch endpoint, so deletion runs one task at a time (see deleteTasks)
-// and the button shows live progress.
 // MoveTasksCategoryDialog confirms a target before applying, so a mis-click on a
 // large selection cannot silently re-file every task. UNCATEGORIZED_VALUE stands
 // in for "no category" because Select rejects an empty string value.
@@ -2604,80 +2552,6 @@ function MoveTasksCategoryDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  );
-}
-
-function BulkDeleteTasksDialog({
-  ids,
-  onDelete,
-}: {
-  ids: string[];
-  onDelete: (ids: string[], options: DeleteTaskOptions, onProgress: (done: number) => void) => Promise<void>;
-}) {
-  const [open, setOpen] = React.useState(false);
-  const [deleting, setDeleting] = React.useState(false);
-  const [done, setDone] = React.useState(0);
-  const [options, setOptions] = React.useState<DeleteTaskOptions>(emptyDeleteOptions);
-
-  const handleOpenChange = (next: boolean) => {
-    if (deleting) return;
-    setOpen(next);
-    if (next) {
-      setOptions(emptyDeleteOptions());
-      setDone(0);
-    }
-  };
-
-  const handleDelete = async () => {
-    setDeleting(true);
-    setDone(0);
-    try {
-      await onDelete(ids, options, setDone);
-      setOpen(false);
-    } finally {
-      setDeleting(false);
-    }
-  };
-
-  return (
-    <AlertDialog open={open} onOpenChange={handleOpenChange}>
-      <AlertDialogTrigger asChild>
-        <Button size="sm" variant="outline">
-          <Trash2Icon className="text-destructive" /> 删除所选 {ids.length}
-        </Button>
-      </AlertDialogTrigger>
-      <AlertDialogContent className="max-h-[85vh] overflow-y-auto">
-        <AlertDialogHeader>
-          <AlertDialogTitle>确认删除所选 {ids.length} 个任务？</AlertDialogTitle>
-          <AlertDialogDescription>
-            这些任务的执行记录与探索链路将被永久删除，下方清理选项对所选任务统一生效。
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <div className="flex flex-wrap gap-1 text-muted-foreground text-xs">
-          {ids.slice(0, 30).map((id) => (
-            <code key={id} className="rounded bg-muted px-1.5 py-0.5 font-mono">
-              #{id}
-            </code>
-          ))}
-          {ids.length > 30 && <span className="self-center">…等 {ids.length} 个</span>}
-        </div>
-        <DeleteOptionFields idPrefix="bulk" options={options} onOptionsChange={setOptions} disabled={deleting} />
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
-          <AlertDialogAction
-            variant="destructive"
-            disabled={deleting}
-            onClick={(event) => {
-              event.preventDefault();
-              void handleDelete();
-            }}
-          >
-            {deleting && <Spinner data-icon="inline-start" />}
-            {deleting ? `删除中 ${done}/${ids.length}` : `删除 ${ids.length} 个任务`}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
   );
 }
 

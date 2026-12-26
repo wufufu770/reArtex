@@ -1,3 +1,33 @@
+## 0.18.297 — fix(web)：记录/自进化/流量页错误态与注释校正（E2E-P2-3/7/8）
+
+**现状**：`llm-records` 多处 catch 把失败伪装成空列表/「（空）」；`self-evolve` 502 仅 toast 并伪装空记忆；`traffic` storage effect 依赖 `[]` 不随 `reloadTick` 刷新；`api.ts` 残留 Tier3 不可改判过期注释。
+
+**落地**：三类错误态显式化 + 重试入口（409 未启用保持预期态）；storage effect 依赖 `[reloadTick]`；校正 `web/src/lib/api.ts` Tier3 注释对齐后端真实规则。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
+## 0.18.296 — fix(web)：设置/更新卡/模型页错误态与键盘守卫（E2E-P2-4/5/6/15）
+
+**现状**：settings 读取失败被吞并解除写开关禁用；update-card 卸载不关 SSE/兜底定时器仍可 reload；模型卡片 `onKeyDown` 吞子按钮 Enter/Space；`llmProfiles` 读失败被报成「还没有模型配置」。
+
+**落地**：settings 增显式 `loadError`+重试并禁用依赖控件；update-card 用 ref 在卸载时关闭 SSE/清 timer 且阻止卸载后 reload；模型卡片加目标守卫；`llmProfiles` 区分读取失败与真空列表并给重试。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
+## 0.18.295 — fix(web)：任务页归档/删除交互与轮询去重（E2E-P2-11/12/13/17）
+
+**现状**：批量归档失败未处理拒绝且弹窗不关；两套批量删除入口语义不同可并发竞争；归档 2s 轮询失败每 2 秒刷屏；详情页与会话 Tab 重复轮询 `/api/intercept/task/{id}`。
+
+**落地**：补归档 try/catch 与错误提示、失败保留弹窗；统一到 `/api/tasks/delete/batch` 单入口并删重复对话框死代码；归档轮询连续失败只提示一次；会话 Tab 改由详情页单次轮询的 `pendingIntercepts` prop 驱动。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.294 — fix(web)：仪表盘死状态清理与错误隔离（E2E-P2-10 / P2-16）
 
 **现状**：dashboard 的 `tokens/agents/mcpServers/skills/tools/enabledTools` 只写不读却持续轮询，且所有面板绑在同一个 `Promise.all` + 空 catch，`tokenStats` 报错会连带冻结 6 个面板；`(external)/page.tsx` `redirect` 后有不可达 `return <>Coming Soon</>;` 死代码。
