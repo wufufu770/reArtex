@@ -19,8 +19,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/sessionwake"
@@ -34,6 +37,10 @@ const (
 	maxSessionRequestBytes = 64 << 10
 	// sessionMessageListLimit 是会话消息单页的缺省条数（与 db 层的默认一致）。
 	sessionMessageListLimit = 200
+	// maxSessionMessageAttachments 是单条会话消息允许的附件数上限。
+	maxSessionMessageAttachments = 20
+	// maxSessionAttachmentNameBytes 是单个附件文件名的字节上限。
+	maxSessionAttachmentNameBytes = 255
 )
 
 // errSessionNotFound 是「会话不存在」的内部标记（对外是 404）。
@@ -648,6 +655,89 @@ func (s *Server) sessionRunning(pg *db.DB, sessionID int64) bool {
 	return false
 }
 
+// sessionMessageAttachment 是会话消息附件的受控入参：只接受 chatUpload(scope=session)
+// 返回的 name/path/size；不接受客户端自报的绝对路径 abs 或任意文件引用。
+type sessionMessageAttachment struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
+
+// validateSessionMessageAttachments 校验消息附件清单，返回可直接交给
+// composeAgentMessage 的清单与 baseDir（绝对路径）。
+//
+// 落库通道（零 DDL）：session_messages 没有 detail 列，也没有独立附件表；
+// chatUpload(scope=session, id=session-<id>) 把文件写在
+// <s.m.dir>/sessions/session-<id>/uploads/<name>，返回的 path 形如 "uploads/<name>"。
+// 因此只认该目录内真实存在的常规文件（含大小一致、无符号链接逃逸），把绝对路径清单
+// 按 composeAgentMessage 的既有格式拼进消息 body —— 这条正文既经 SessionTimeline
+// 读面原样呈现给用户，也经 sessionWakePrompt / sessionWakeHostPrompt 原样送达 agent。
+// 不触碰 pathguard / egressGate / SoD / ActionGate。
+func (s *Server) validateSessionMessageAttachments(sessionID int64, atts []sessionMessageAttachment) ([]chatAttachment, string, error) {
+	if len(atts) == 0 {
+		return nil, "", nil
+	}
+	if len(atts) > maxSessionMessageAttachments {
+		return nil, "", fmt.Errorf("单条消息最多携带 %d 个附件", maxSessionMessageAttachments)
+	}
+	uploadDir := filepath.Join(s.m.dir, "sessions", fmt.Sprintf("session-%d", sessionID), "uploads")
+	realDir, err := filepath.EvalSymlinks(uploadDir)
+	if err != nil {
+		return nil, "", errors.New("会话上传目录不存在，请重新上传附件")
+	}
+	if fi, err := os.Stat(realDir); err != nil || !fi.IsDir() {
+		return nil, "", errors.New("会话上传目录不可用，请重新上传附件")
+	}
+	baseDir, err := filepath.Abs(filepath.Dir(realDir))
+	if err != nil {
+		return nil, "", errors.New("会话上传目录路径不可用")
+	}
+	dirPrefix := filepath.Base(realDir) + "/"
+	out := make([]chatAttachment, 0, len(atts))
+	seen := make(map[string]bool, len(atts))
+	var total int64
+	for _, a := range atts {
+		name := strings.TrimSpace(a.Name)
+		rel := strings.TrimSpace(a.Path)
+		if name == "" || name == "." || name == ".." || len(name) > maxSessionAttachmentNameBytes || !utf8.ValidString(name) {
+			return nil, "", fmt.Errorf("附件名不合法: %q", a.Name)
+		}
+		if strings.ContainsAny(name, "/\\") || strings.ContainsAny(name, "\x00\r\n\t") {
+			return nil, "", fmt.Errorf("附件名不合法: %q", a.Name)
+		}
+		if rel != "uploads/"+name {
+			return nil, "", fmt.Errorf("附件路径必须是本会话上传目录内的 uploads/<文件名>: %q", a.Path)
+		}
+		if seen[rel] {
+			return nil, "", fmt.Errorf("附件重复: %q", name)
+		}
+		seen[rel] = true
+		if a.Size < 0 || a.Size > maxChatUpload {
+			return nil, "", fmt.Errorf("附件大小不合法: %q", name)
+		}
+		total += a.Size
+		if total > maxChatUpload {
+			return nil, "", errors.New("附件总大小超过上传上限")
+		}
+		candidate := filepath.Join(uploadDir, name)
+		fi, err := os.Lstat(candidate)
+		if err != nil || !fi.Mode().IsRegular() {
+			return nil, "", fmt.Errorf("附件未上传到本会话: %q", name)
+		}
+		real, err := filepath.EvalSymlinks(candidate)
+		if err != nil || filepath.Dir(real) != realDir {
+			return nil, "", fmt.Errorf("附件未上传到本会话: %q", name)
+		}
+		if fi.Size() != a.Size {
+			return nil, "", fmt.Errorf("附件大小与已上传文件不一致: %q", name)
+		}
+		// Path 用真实上传目录名拼接，保证 composeAgentMessage 给出的绝对路径指向
+		// 已校验的落盘文件（即便 uploads 目录自身是符号链接）。
+		out = append(out, chatAttachment{Name: name, Path: dirPrefix + name, Size: fi.Size()})
+	}
+	return out, baseDir, nil
+}
+
 // postSessionMessage 往会话消息流写一条消息，并回报**唤醒集合**。
 //
 // 请求体：from_agent?（空 = 人）/ to_agent?（空 = 广播给全会话）/ kind? / body /
@@ -686,16 +776,17 @@ func (s *Server) postSessionMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		FromAgent       string `json:"from_agent"`
-		ToAgent         string `json:"to_agent"`
-		Kind            string `json:"kind"`
-		Body            string `json:"body"`
-		ParentMessageID *int64 `json:"parent_message_id"`
-		TaskID          *int64 `json:"task_id"`
-		IntentID        *int64 `json:"intent_id"`
-		FindingID       *int64 `json:"finding_id"`
-		ReceiptOf       *int64 `json:"receipt_of"`
-		ReceiptAction   string `json:"receipt_action"`
+		FromAgent       string                     `json:"from_agent"`
+		ToAgent         string                     `json:"to_agent"`
+		Kind            string                     `json:"kind"`
+		Body            string                     `json:"body"`
+		ParentMessageID *int64                     `json:"parent_message_id"`
+		TaskID          *int64                     `json:"task_id"`
+		IntentID        *int64                     `json:"intent_id"`
+		FindingID       *int64                     `json:"finding_id"`
+		ReceiptOf       *int64                     `json:"receipt_of"`
+		ReceiptAction   string                     `json:"receipt_action"`
+		Attachments     []sessionMessageAttachment `json:"attachments"`
 	}
 	if !decodeSessionRequest(w, r, &req) {
 		return
@@ -713,6 +804,10 @@ func (s *Server) postSessionMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "收据动作只能是 taken/noted/deferred")
 		return
 	}
+	if len(req.Attachments) > 0 && kind == db.SessionMessageKindReceipt {
+		writeErr(w, 400, "收据条不能携带附件")
+		return
+	}
 	sess, err := pg.GetSession(id)
 	if err != nil {
 		writeErr(w, 500, "读会话失败: "+err.Error())
@@ -720,6 +815,11 @@ func (s *Server) postSessionMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if sess == nil {
 		writeErr(w, 404, "会话不存在")
+		return
+	}
+	manifest, baseDir, err := s.validateSessionMessageAttachments(id, req.Attachments)
+	if err != nil {
+		writeErr(w, 400, "附件校验失败: "+err.Error())
 		return
 	}
 	// 名册先读：唤醒集合要在写消息**之前**算好（读不到名册就不写消息 ——
@@ -730,17 +830,22 @@ func (s *Server) postSessionMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sender := strings.TrimSpace(req.FromAgent)
-	mentions := db.ParseSessionAgentMentions(strings.TrimSpace(req.Body))
+	userBody := strings.TrimSpace(req.Body)
+	mentions := db.ParseSessionAgentMentions(userBody)
 	// 热加入：@ 到不在席的 agent ⇒ 先入席再被定向（§4.3）。人的消息路径不消费
 	// 「不存在的 key」—— 它们会出现在裁决的 Undelivered 回执里，由执行处播报。
+	// 只从用户原文解析 @：附件文件名带 @ 不应误触发成员唤醒。
 	members, _ = hotJoinMentioned(pg, id, mentions, members, sender)
 
+	// 附件清单按既有 composeAgentMessage 口径拼进 body（session_messages 无 detail 列）：
+	// 用户读到的时间线与 agent 唤醒提示词都走这一份正文，绝不静默丢弃。
+	body := composeAgentMessage(userBody, manifest, baseDir)
 	msg := &db.SessionMessage{
 		SessionID:       id,
 		FromAgent:       sender,
 		ToAgent:         strings.TrimSpace(req.ToAgent),
 		Kind:            kind,
-		Body:            strings.TrimSpace(req.Body),
+		Body:            body,
 		ParentMessageID: req.ParentMessageID,
 		TaskID:          req.TaskID,
 		IntentID:        req.IntentID,
@@ -756,14 +861,14 @@ func (s *Server) postSessionMessage(w http.ResponseWriter, r *http.Request) {
 	// 命名（name_source != 'user'）且标题还是空/占位时，用首条人类消息的首行
 	// 生成标题。UpdateSession 的三轨命名保证永不去抢 user 显式名。
 	if sender == "" && sess.NameSource != "user" && (sess.Title == "" || sess.Title == "新会话") {
-		if t := firstLine(msg.Body, 40); t != "" {
+		if t := firstLine(userBody, 40); t != "" {
 			if _, err := pg.UpdateSession(id, db.SessionPatch{Title: &t}); err != nil {
 				log.Printf("[session] 会话 %d 自动命名失败: %v", id, err)
 			}
 		}
 	}
 	decision := sessionwake.Decide(sessionwake.Message{
-		Body:      msg.Body,
+		Body:      userBody,
 		FromAgent: msg.FromAgent,
 		ToAgent:   msg.ToAgent,
 		Kind:      msg.Kind,

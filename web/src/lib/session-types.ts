@@ -108,6 +108,8 @@ export interface SessionMessage {
   // 收件人：空串 = 广播给全会话。
   to_agent: string;
   kind: SessionMessageKind;
+  // 用户正文；带附件时后端把附件清单（绝对路径）按 composeAgentMessage 口径追加在
+  // 这里（session_messages 无 detail 列），SessionTimeline 与 agent 唤醒提示词共用这份正文。
   body: string;
   task_id: number | null;
   intent_id: number | null;
@@ -162,5 +164,9 @@ export interface SessionMessageInput {
   // 定向收件人；空串 = 广播。
   to_agent?: string;
   kind?: SessionMessageKind;
+  // 仅接受 api.chatUpload("session", `session-${id}`, files) 返回的文件引用：
+  // path 必须是 "uploads/<name>"，且文件真实存在于本会话上传目录（后端严格校验
+  // name/path/size、拒绝穿越/绝对路径/未上传文件；不接受 abs 字段）。
+  // 服务端将其序列化进消息 body 的附件清单，供 SessionTimeline 展示与 agent 读取。
   attachments?: { name: string; path: string; size: number }[];
 }

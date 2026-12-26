@@ -1,3 +1,13 @@
+## 0.18.310 — fix(session)：会话附件走既有正文清单通道防静默丢失（STEP3 C-P1-1）
+
+**现状**：`session-view.tsx` 上传附件并展示 chip，发送时提交 `attachments`，但 `server/session_api.go` 无该字段 ⇒ 上传成功、chip 消失、agent 完全拿不到文件（静默数据丢失）。
+
+**落地**（零 DDL）：后端 `session_api.go` 解码受控 `{name,path,size}`，严格校验 `uploads/<name>`、禁绝对/穿越/符号链接、限额与磁盘大小一致，复用既有 `composeAgentMessage` 把附件清单写入 `msg.Body`（`sessionWakePrompt` 原样送 agent、时间线可见）；自动命名与唤醒判定只用用户原文。前端 `session-types.ts`/`session-view.tsx` 对齐契约，发送失败保留草稿与附件并抛错，成功才清 chip。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`；`npx tsc --noEmit`、`npm run test:guards` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.309 — fix(sod)：模式键收束至单目标只读安全形态（STEP3 B-P1，A-16）
 
 **现状**：Step 3 审计 B 发现 `PatternKey` 仅 `tool+host+method` 且不检查 `fastPathDenied`，`curl -d` 与 `curl ... | sh` 同键 ⇒ 危险命令复用干净规整结果（`AnomalyFlag=false`），绕过 `gate.go:306-314` 异常审查与 `chain.go:799-830` 复合动作审查。

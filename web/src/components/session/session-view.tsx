@@ -281,6 +281,7 @@ export function SessionView({
     if (files.length === 0) return;
     setUploading(true);
     try {
+      // scope=session 的 id 必须与服务端校验目录一致：<workDir>/sessions/session-<id>/uploads/。
       const result = await api.chatUpload("session", `session-${session.id}`, files);
       setPendingAttachments((prev) => [...prev, ...result.attachments]);
     } catch (error) {
@@ -298,22 +299,32 @@ export function SessionView({
         await api.addSessionMember(session.id, toAgent);
       } catch (error) {
         toast.error(`加入会话失败：${(error as Error).message}`);
-        return;
+        // 向上抛让 SessionComposer 保留草稿与待发附件，不出现文案/附件撕裂（C-P2-11）。
+        throw error;
       }
     }
+    const atts = pendingAttachments;
     try {
-      await api.postSessionMessage(session.id, {
+      const result = (await api.postSessionMessage(session.id, {
         body,
         to_agent: toAgent,
         kind: "note",
-        attachments: pendingAttachments.length ? pendingAttachments : undefined,
-      });
-      setPendingAttachments([]);
+        attachments: atts.length ? atts.map(({ name, path, size }) => ({ name, path, size })) : undefined,
+      })) as { status?: string; message?: { body?: string } };
+      // 失败关闭校验：带附件时确认服务端确实把清单写进了落库正文；没写进去就当发送失败，
+      // 保留附件与草稿，绝不出现「上传成功 → chip 消失 → agent 拿不到文件」。
+      if (atts.length && typeof result?.message?.body === "string") {
+        const missing = atts.find((att) => !result.message?.body?.includes(att.path));
+        if (missing) throw new Error(`附件 ${missing.name} 未写入会话消息，已保留草稿与附件`);
+      }
+      setPendingAttachments((prev) => prev.filter((item) => !atts.some((sent) => sent.path === item.path)));
       setRunning(true);
       setTab("stream");
       setSentSeq((seq) => seq + 1);
     } catch (error) {
       toast.error(`发送失败：${(error as Error).message}`);
+      // 发送失败时不清 pendingAttachments，并向上抛让 SessionComposer 不清输入文本。
+      throw error;
     }
   }
 
