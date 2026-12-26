@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 func TestAmberWriteRejectsMalformedSuccessBody(t *testing.T) {
@@ -15,7 +17,12 @@ func TestAmberWriteRejectsMalformedSuccessBody(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	// t.Cleanup 在 defer 之后执行；用 t.Cleanup(func() { _ = m.Close() }) 保证 settings 还原先于关库。
+	t.Cleanup(func() { _ = m.Close() })
+	t.Cleanup(func() {
+		agent.ToolAugment = nil
+		agent.ToolResolve = nil
+	})
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 

@@ -5,6 +5,8 @@ package server
 import (
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 func TestAmberMalformedURLNeverPanics(t *testing.T) {
@@ -12,7 +14,13 @@ func TestAmberMalformedURLNeverPanics(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	// t.Cleanup 在 defer 之后执行；若用 defer m.Close()，下面的 settings
+	// 还原会在关库后静默失败并污染同包后续用例。改用 t.Cleanup 保证 LIFO 顺序。
+	t.Cleanup(func() { _ = m.Close() })
+	t.Cleanup(func() {
+		agent.ToolAugment = nil
+		agent.ToolResolve = nil
+	})
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 

@@ -1,3 +1,13 @@
+## 0.18.270 — test(server)：修 defer/t.Cleanup 顺序导致的共享库污染（TEST-CLEANUP-ORDER-1）
+
+**现状**：全量串行回归中 `TestSelfEvolveStatusDisabled`（`amber_enabled` 仍为 `"1"`）与 `TestAssembleVisibleSkill`（`agent.ToolResolve` 悬垂）失败；二分定位到 `server/amber_url_guard_test.go`、`server/amber_write_honest_test.go`。两用例用 `defer m.Close()`，而 `t.Cleanup` 在 defer 之后执行——settings 还原与全局清理跑在关库之后，静默失败并污染后续用例；同时两个直接 `New(...)` 的用例未撤 `agent.ToolAugment`/`agent.ToolResolve`。
+
+**落地**：两用例改用 `t.Cleanup(func(){ _ = m.Close() })`（先注册、最后执行），使 settings 还原与全局撤销在关库前生效，并补撤 `agent.ToolAugment`/`agent.ToolResolve`；零生产改动、不跳过用例。
+
+**验证**：`gofmt` 无输出、`go build ./...`；此前必红的组合 `TestAmber|TestSelfEvolve|TestAssembleVisibleSkill|TestEscalationExpirySweeperNotifiesAuditsAndIsIdempotent` 全绿（68.6s）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.269 — test(db)：迁移用例改为顺序无关的基线+全表零明文断言（MIGRATE-TEST-ORDER-1）
 
 **现状**：`TestMigrateLLMProfileKeys` 硬编码 `n == 1`，但 `db` 包共享派生库中其它用例可能遗留明文 `llm_profiles` 行，导致全包串行时迁出 4 行、单跑 PASS 的顺序噪声。
