@@ -1,3 +1,13 @@
+## 0.18.302 — fix(web)：会话/聊天/遗留/小程序/流量/发现详情错误态（E2E2-P2-3/10..13）
+
+**现状**：消息读失败显示空白流；首条消息失败遗留空会话且重试反复建会话；三门评估失败隐藏徽章；小程序三主接口伪装空数据且含不可达 `.finally().catch()`；流量报文塞假内容、storage 不区分 404/500；发现详情绑定失败静默隐藏。
+
+**落地**：六文件分别增显式错误态/重试与序号守卫；首条消息失败复用已创建会话；`ApiError.status` 分流 404/500；删不可达链与假报文；API 契约不变。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.301 — fix(web)：组件/控制面/图/MCP/Skills/角色策略错误态（E2E2-P2-5..9）
 
 **现状**：`agent-editor`/`control-center`/`business-graph diffs`/`mcp`/`skills` 多处读失败吞错并伪装「未找到」「没有配置」「暂无差异」；`role-policy-card` `_raw` 死状态且读失败整卡消失。

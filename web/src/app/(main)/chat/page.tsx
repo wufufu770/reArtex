@@ -426,6 +426,10 @@ function DraftChat({
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
+  // 会话已创建但首条消息/上传失败时留住它：重试复用同一会话，并可显式切入该会话
+  // 继续发送，不再静默留下空会话、也不再每次重试都新建一个（P2-11）。
+  const [createdConv, setCreatedConv] = React.useState<Conversation | null>(null);
+  const [draftError, setDraftError] = React.useState("");
 
   // default the agent to Auto once agents load; the create-dialog preset wins.
   React.useEffect(() => {
@@ -442,12 +446,30 @@ function DraftChat({
     const msg = input.trim();
     if (!msg || !agentKey || sending) return;
     setSending(true);
+    setDraftError("");
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
-      await api.sendConversationMessage(c.id, msg);
+      let c = createdConv;
+      if (!c) {
+        try {
+          c = await api.createConversation(agentKey, "", llmProfileId);
+        } catch (e) {
+          const detail = (e as Error).message || "未知错误";
+          setDraftError(`创建会话失败：${detail}`);
+          toast.error(`创建会话失败：${detail}`);
+          return;
+        }
+        setCreatedConv(c);
+      }
+      try {
+        await api.sendConversationMessage(c.id, msg);
+      } catch (e) {
+        const detail = (e as Error).message || "未知错误";
+        setDraftError(`首条消息发送失败（会话 #${c.id} · ${c.agent_key} 已创建）：${detail}`);
+        toast.error(`发送失败：${detail}`);
+        return;
+      }
       onStarted(c);
-    } catch (e) {
-      toast.error(`发送失败：${(e as Error).message}`);
+    } finally {
       setSending(false);
     }
   }
@@ -460,12 +482,22 @@ function DraftChat({
   async function pickFiles(files: File[]) {
     if (files.length === 0 || !agentKey || uploading || sending) return;
     setUploading(true);
+    setDraftError("");
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
+      let c = createdConv;
+      if (!c) {
+        c = await api.createConversation(agentKey, "", llmProfileId);
+        setCreatedConv(c);
+      }
       const r = await api.chatUpload("session", `conv-${c.id}`, files);
       onStarted(c, { input, attachments: r.attachments });
     } catch (e) {
-      toast.error(`上传失败：${(e as Error).message}`);
+      const detail = (e as Error).message || "未知错误";
+      setDraftError(
+        createdConv ? `上传失败（复用已创建会话 #${createdConv.id}）：${detail}` : `创建会话或上传失败：${detail}`,
+      );
+      toast.error(`上传失败：${detail}`);
+    } finally {
       setUploading(false);
     }
   }
@@ -504,6 +536,24 @@ function DraftChat({
         </div>
         <div className="font-medium text-sm">开始和「{agent?.name ?? "Agent"}」对话</div>
         {agent?.description && <p className="max-w-md text-muted-foreground text-xs">{agent.description}</p>}
+        {draftError && (
+          <div
+            role="alert"
+            className="mt-2 flex max-w-lg flex-wrap items-center justify-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"
+          >
+            <span>{draftError}；重试不会重复创建新会话</span>
+            {createdConv && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-xs"
+                onClick={() => onStarted(createdConv, { input })}
+              >
+                进入该会话重试
+              </Button>
+            )}
+          </div>
+        )}
       </div>
 
       <Composer

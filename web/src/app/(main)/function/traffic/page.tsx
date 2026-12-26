@@ -44,7 +44,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api, http } from "@/lib/api";
+import { ApiError, api, http } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { Task, TrafficDetail, TrafficExchange, TrafficHost, TrafficResp, TrafficStorageStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -164,6 +164,8 @@ export default function TrafficPage() {
   const [fullBodies, setFullBodies] = React.useState<{ id: string; req: string; resp: string } | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState("");
+  const [detailTick, setDetailTick] = React.useState(0); // 报文读取失败重试触发
   const [shotOpen, setShotOpen] = React.useState(false);
   const [packetQuery, setPacketQuery] = React.useState("");
 
@@ -179,8 +181,9 @@ export default function TrafficPage() {
   const [refreshError, setRefreshError] = React.useState("");
   const reqSeqRef = React.useRef(0);
 
-  // K-08 索引库回收状态（流量停用或接口不可达时为 null，整条状态栏随之隐藏）。
+  // K-08 索引库回收状态（流量停用 404 视作空、整条状态栏隐藏；500 等失败显式报错）。
   const [storage, setStorage] = React.useState<TrafficStorageStatus | null>(null);
+  const [storageError, setStorageError] = React.useState("");
   const [compacting, setCompacting] = React.useState(false);
 
   // Debounce both filters so we don't refetch on every keystroke.
@@ -324,10 +327,20 @@ export default function TrafficPage() {
     api
       .trafficStorage()
       .then((s) => {
-        if (alive) setStorage(s);
+        if (alive) {
+          setStorage(s);
+          setStorageError("");
+        }
       })
-      .catch(() => {
-        if (alive) setStorage(null); // traffic 停用 → 404 → 状态栏隐藏
+      .catch((e: unknown) => {
+        if (!alive) return;
+        setStorage(null);
+        // 404 = traffic 停用（视作空状态，隐藏状态栏）；其它状态码是读取失败，必须报错。
+        if (e instanceof ApiError && e.status === 404) {
+          setStorageError("");
+        } else {
+          setStorageError((e as Error).message || "未知错误");
+        }
       });
     return () => {
       alive = false;
@@ -446,22 +459,29 @@ export default function TrafficPage() {
   };
 
   // Lazy-load the raw request/response for the selected exchange.
+  // 读失败留显式错误态与重试，绝不塞假报文内容（P2-13）。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: detailTick is an explicit retry trigger.
   React.useEffect(() => {
     if (!selected) {
       setDetail(null);
+      setDetailError("");
       return;
     }
     let alive = true;
     setDetailLoading(true);
     setDetail(null);
+    setDetailError("");
     setFullBodies(null);
     api
       .trafficExchange(selected.id)
       .then((d) => {
         if (alive) setDetail(d);
       })
-      .catch(() => {
-        if (alive) setDetail({ req: "（无法加载报文）", resp: "" });
+      .catch((e: Error) => {
+        if (alive) {
+          setDetail(null);
+          setDetailError(e.message || "未知错误");
+        }
       })
       .finally(() => {
         if (alive) setDetailLoading(false);
@@ -469,7 +489,7 @@ export default function TrafficPage() {
     return () => {
       alive = false;
     };
-  }, [selected]);
+  }, [selected, detailTick]);
 
   const onFullBody = React.useCallback(
     (side: "request" | "response", fullRaw: string) => {
@@ -547,6 +567,18 @@ export default function TrafficPage() {
           </span>
         </div>
       </div>
+
+      {storageError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-1.5 text-destructive text-xs"
+        >
+          <span>读取索引库状态失败：{storageError}（状态未知，并非 traffic 停用）</span>
+          <Button variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => setReloadTick((t) => t + 1)}>
+            重试
+          </Button>
+        </div>
+      )}
 
       {/* K-08 索引库空间回收状态栏：占用/待回收页/回收模式/上次后台回收 + 人工压实。
           traffic 停用（storage=null）时整条隐藏。 */}
@@ -1050,6 +1082,22 @@ export default function TrafficPage() {
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
               </SheetHeader>
+              {detailError && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-5 py-2 text-destructive text-xs"
+                >
+                  <span>读取报文失败：{detailError}（不以空/占位报文展示）</span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-6 px-2 text-xs"
+                    onClick={() => setDetailTick((t) => t + 1)}
+                  >
+                    重试
+                  </Button>
+                </div>
+              )}
               {/* 请求/响应双栏同屏：两侧共享报文搜索词，截图模式复用 PacketShotModal。 */}
               <div className="grid min-h-0 flex-1 grid-cols-1 divide-y md:grid-cols-2 md:divide-x md:divide-y-0">
                 <div className="flex min-h-0 flex-col">
@@ -1059,6 +1107,10 @@ export default function TrafficPage() {
                       <div className="flex items-center gap-2 p-5 text-muted-foreground text-xs">
                         <Loader2Icon className="size-3.5 animate-spin" />
                         加载报文…
+                      </div>
+                    ) : detailError ? (
+                      <div role="alert" className="p-5 text-destructive text-xs">
+                        请求报文读取失败：{detailError}
                       </div>
                     ) : (
                       <HttpCodeBlock
@@ -1083,6 +1135,10 @@ export default function TrafficPage() {
                       <div className="flex items-center gap-2 p-5 text-muted-foreground text-xs">
                         <Loader2Icon className="size-3.5 animate-spin" />
                         加载报文…
+                      </div>
+                    ) : detailError ? (
+                      <div role="alert" className="p-5 text-destructive text-xs">
+                        响应报文读取失败：{detailError}
                       </div>
                     ) : (
                       <HttpCodeBlock

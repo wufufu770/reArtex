@@ -79,6 +79,10 @@ const SUMMARY_FOLD_LIMIT = 400;
 
 type GateInfo = { pass: boolean; missing_gates: string[] };
 
+function errText(e: unknown): string {
+  return (e as Error).message || "未知错误";
+}
+
 export default function LegacyPage() {
   const [nodes, setNodes] = React.useState<LegacyNode[]>([]);
   const [state, setState] = React.useState("");
@@ -86,8 +90,10 @@ export default function LegacyPage() {
   const [busyId, setBusyId] = React.useState<number | null>(null);
   // 折叠状态（key = "s<id>" summary / "d<id>" detail）：默认收起、点开看全文。
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
-  // draft 卡的三门评估明细（自动逐条拉取）。
+  // draft 卡的三门评估明细（自动逐条拉取）；按节点记录失败原因，不伪装「无门」。
   const [gates, setGates] = React.useState<Record<number, GateInfo>>({});
+  const [gateErrors, setGateErrors] = React.useState<Record<number, string>>({});
+  const gatesReqRef = React.useRef(0);
   // 越级接受弹窗：三门未过时从 409 响应里带入缺门清单。
   const [override, setOverride] = React.useState<{ node: LegacyNode; missing: string[] } | null>(null);
   const [overrideReason, setOverrideReason] = React.useState("");
@@ -132,29 +138,61 @@ export default function LegacyPage() {
   }, [load]);
 
   // 三门自动评估：对每张 draft 卡拉一次明细（只读端点，不写任何东西）。
-  React.useEffect(() => {
-    const drafts = nodes.filter((n) => n.state === "draft");
-    if (drafts.length === 0) return;
-    let cancelled = false;
-    void Promise.all(
-      drafts.map((d) =>
-        api
-          .legacyGates(d.id)
-          .then((g) => [d.id, { pass: g.pass, missing_gates: g.missing_gates ?? [] }] as const)
-          .catch(() => null),
-      ),
-    ).then((rows) => {
-      if (cancelled) return;
+  // 失败按节点留错并显示「状态未知 + 重试」，绝不静默隐藏徽章冒充无门。
+  // replace=true：全量重建（nodes 变化）；replace=false：单卡重试时合并，保留其它 draft 的状态。
+  const loadGates = React.useCallback(async (drafts: LegacyNode[], replace = true) => {
+    const seq = ++gatesReqRef.current;
+    if (drafts.length === 0) {
+      if (replace) {
+        setGates({});
+        setGateErrors({});
+      }
+      return;
+    }
+    const rows = await Promise.all(
+      drafts.map(async (d) => {
+        try {
+          const g = await api.legacyGates(d.id);
+          return { id: d.id, info: { pass: g.pass, missing_gates: g.missing_gates ?? [] } as GateInfo, error: "" };
+        } catch (e) {
+          return { id: d.id, info: null, error: errText(e) };
+        }
+      }),
+    );
+    if (seq !== gatesReqRef.current) return;
+    if (replace) {
       const next: Record<number, GateInfo> = {};
+      const errors: Record<number, string> = {};
       for (const r of rows) {
-        if (r) next[r[0]] = r[1];
+        if (r.info) next[r.id] = r.info;
+        if (r.error) errors[r.id] = r.error;
       }
       setGates(next);
-    });
+      setGateErrors(errors);
+      return;
+    }
+    for (const r of rows) {
+      setGates((prev) => {
+        const next = { ...prev };
+        if (r.info) next[r.id] = r.info;
+        else delete next[r.id];
+        return next;
+      });
+      setGateErrors((prev) => {
+        const next = { ...prev };
+        if (r.error) next[r.id] = r.error;
+        else delete next[r.id];
+        return next;
+      });
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadGates(nodes.filter((n) => n.state === "draft"));
     return () => {
-      cancelled = true;
+      gatesReqRef.current += 1; // 丢弃换筛选项/卸载后的在途评估
     };
-  }, [nodes]);
+  }, [nodes, loadGates]);
 
   function toggleFold(key: string) {
     setExpanded((prev) => {
@@ -292,6 +330,7 @@ export default function LegacyPage() {
             const summaryOpen = expanded.has(`s${node.id}`);
             const detailOpen = expanded.has(`d${node.id}`);
             const gateInfo = gates[node.id];
+            const gateError = gateErrors[node.id];
             return (
               <div key={node.id} className="grid gap-2 rounded-lg border p-3">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -337,6 +376,25 @@ export default function LegacyPage() {
                       </span>
                     )}
                   </div>
+                )}
+                {node.state === "draft" && !gateInfo && gateError && (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-[11px]"
+                  >
+                    <span>三门状态未知（读取失败：{gateError}）——并非「无门」</span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => void loadGates([node], false)}
+                    >
+                      重试
+                    </Button>
+                  </div>
+                )}
+                {node.state === "draft" && !gateInfo && !gateError && (
+                  <span className="text-[10px] text-muted-foreground">三门评估读取中…</span>
                 )}
                 {summary !== "" && summary !== "[]" && (
                   <div className="grid gap-1">

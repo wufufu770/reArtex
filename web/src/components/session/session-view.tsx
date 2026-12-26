@@ -5,6 +5,7 @@ import * as React from "react";
 import { ArrowDownIcon, PanelRightIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { Button } from "@/components/ui/button";
 import {
   MessageScroller,
   MessageScrollerButton,
@@ -80,6 +81,11 @@ export function SessionView({
   // 每成功发出一条消息 +1，驱动 ScrollToEndOnSend 回到底部（0 = 本次挂载还没发过）。
   const [sentSeq, setSentSeq] = React.useState(0);
   const cursorRef = React.useRef(0);
+  // 显式消息读取错误态：历史会话读失败不能伪装成「没有消息」的空态，
+  // 必须给出失败原因与重试入口（P2-10）。
+  const [messagesError, setMessagesError] = React.useState("");
+  const [messagesLoading, setMessagesLoading] = React.useState(true);
+  const messagesSeqRef = React.useRef(0);
 
   // 换会话时重置：消息、名册、页签。
   // 只认 session.id —— 父组件每次轮询都会重建 session 对象（含新的 members 数组），
@@ -94,24 +100,32 @@ export function SessionView({
     setTab("stream");
   }, [session.id]);
 
-  // 首次拉取消息（since=0 取全量），之后按 cursor 增量。
-  React.useEffect(() => {
-    let live = true;
-    api
-      .sessionMessages(session.id, 0)
-      .then((result) => {
-        if (!live) return;
-        setMessages(result.items);
-        cursorRef.current = result.cursor;
-        setRunning(result.running);
-      })
-      .catch(() => {
-        /* 会话消息读不到时保留空态，不打断其它面板 */
-      });
-    return () => {
-      live = false;
-    };
+  // 首次拉取消息（since=0 取全量），之后按 cursor 增量；失败留错供重试，
+  // 不把读取失败画成空消息流。seq 用于丢弃切会话后的过期响应。
+  const loadMessages = React.useCallback(async () => {
+    const seq = ++messagesSeqRef.current;
+    setMessagesLoading(true);
+    setMessagesError("");
+    try {
+      const result = await api.sessionMessages(session.id, 0);
+      if (seq !== messagesSeqRef.current) return;
+      setMessages(result.items);
+      cursorRef.current = result.cursor;
+      setRunning(result.running);
+    } catch (e) {
+      if (seq !== messagesSeqRef.current) return;
+      setMessagesError((e as Error).message || "未知错误");
+    } finally {
+      if (seq === messagesSeqRef.current) setMessagesLoading(false);
+    }
   }, [session.id]);
+
+  React.useEffect(() => {
+    void loadMessages();
+    return () => {
+      messagesSeqRef.current += 1; // 丢弃卸载/换会话时的在途响应
+    };
+  }, [loadMessages]);
 
   // 有回合在跑时轮询增量。
   React.useEffect(() => {
@@ -323,6 +337,35 @@ export function SessionView({
     </div>
   ) : undefined;
 
+  // 消息流内容分三态：读取失败（不画空消息） / 首次加载中 / 正常时间线。
+  let streamContent: React.ReactNode;
+  if (messages.length === 0 && messagesError) {
+    streamContent = (
+      <div role="alert" className="flex flex-col items-start gap-2 px-1 py-4 text-xs">
+        <span className="text-destructive">会话消息读取失败，未显示空白消息流：{messagesError}</span>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-6 px-2 text-xs"
+          disabled={messagesLoading}
+          onClick={() => void loadMessages()}
+        >
+          {messagesLoading ? "重试中…" : "重试读取消息"}
+        </Button>
+      </div>
+    );
+  } else if (messages.length === 0 && messagesLoading) {
+    streamContent = <p className="px-1 py-4 text-muted-foreground text-xs">加载会话消息…</p>;
+  } else {
+    streamContent = (
+      <SessionTimeline
+        messages={messages}
+        agentByKey={agentByKey}
+        emptyHint="这个会话还没有消息 —— 在下面输入，或 @ 一个 agent 让它加入。"
+      />
+    );
+  }
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <SessionHeader
@@ -357,19 +400,30 @@ export function SessionView({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">{legacyPanel}</div>
       ) : (
         <>
+          {messagesError && messages.length > 0 && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center gap-2 border-destructive/40 border-b bg-destructive/10 px-4 py-2 text-destructive text-xs"
+            >
+              <span>读取会话消息失败：{messagesError}（当前显示上次成功读取的内容）</span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-xs"
+                disabled={messagesLoading}
+                onClick={() => void loadMessages()}
+              >
+                {messagesLoading ? "重试中…" : "重试"}
+              </Button>
+            </div>
+          )}
           {/* 消息流：打开即落在最新消息（defaultScrollPosition="end"，换会话 = 重新挂载 = 重新落底）；
               停在底部时新消息自动跟随（autoScroll —— 用户往上翻了就不再拽回去）；离开顶 / 底端时
               浮出「回到顶部 / 回到底部」，贴端自动隐藏（显隐由组件按可滚方向切换）。 */}
           <MessageScrollerProvider autoScroll defaultScrollPosition="end">
             <MessageScroller className="min-w-0 flex-1">
               <MessageScrollerViewport aria-label="会话消息">
-                <MessageScrollerContent className="gap-3 px-4 py-3">
-                  <SessionTimeline
-                    messages={messages}
-                    agentByKey={agentByKey}
-                    emptyHint="这个会话还没有消息 —— 在下面输入，或 @ 一个 agent 让它加入。"
-                  />
-                </MessageScrollerContent>
+                <MessageScrollerContent className="gap-3 px-4 py-3">{streamContent}</MessageScrollerContent>
               </MessageScrollerViewport>
               {/* 两个按钮都给 ArrowDown：start 方向由 MessageScrollerButton 的样式自动转 180°。
                   常驻可见（用户要求一键直达，不要「滚离才浮现」的智能显隐）：覆盖库默认的

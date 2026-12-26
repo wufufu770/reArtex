@@ -25,6 +25,10 @@ function renderCell(val: string[] | string): string {
   return val;
 }
 
+function errText(e: unknown): string {
+  return e instanceof Error && e.message ? e.message : String(e);
+}
+
 export default function MiniprogramPage() {
   const [taskId, setTaskId] = React.useState<string>("");
   const [tokens, setTokens] = React.useState<MiniprogramToken[]>([]);
@@ -36,6 +40,11 @@ export default function MiniprogramPage() {
   const [runtimeInput, setRuntimeInput] = React.useState("");
   const [runtimeDirty, setRuntimeDirty] = React.useState(false);
   const [keyConfigured, setKeyConfigured] = React.useState<boolean | null>(null);
+  // 各主接口独立错误态：读失败必须显式报错 + 重试，不伪装空 token/空产物/未配运行时（P2-3）。
+  const [keyError, setKeyError] = React.useState("");
+  const [tokensError, setTokensError] = React.useState("");
+  const [artifactsError, setArtifactsError] = React.useState("");
+  const [runtimeError, setRuntimeError] = React.useState("");
 
   // 审计 tab 状态（K-11）。
   const [auditAppId, setAuditAppId] = React.useState("");
@@ -43,33 +52,60 @@ export default function MiniprogramPage() {
   const [auditBusy, setAuditBusy] = React.useState(false);
   const [auditResult, setAuditResult] = React.useState<MiniappAuditResult | null>(null);
   const [auditHistory, setAuditHistory] = React.useState<MiniprogramAudit[]>([]);
+  const [historyError, setHistoryError] = React.useState("");
   const [unpackFiles, setUnpackFiles] = React.useState<string[]>([]);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   const load = React.useCallback(() => {
     const id = taskId.trim();
+    setLoading(true);
+    setKeyError("");
+    setTokensError("");
+    setArtifactsError("");
+    setRuntimeError("");
     api
       .mpEncryptionStatus()
-      .then((st) => setKeyConfigured(st.master_key_configured))
-      .catch(() => setKeyConfigured(null));
-    if (!id) {
-      setTokens([]);
-    }
-    setLoading(true);
-    Promise.all([
-      id ? api.mpTokens(Number(id)).catch(() => ({ tokens: [] })) : Promise.resolve({ tokens: [] }),
-      api.mpArtifacts().catch(() => ({ apps: [] })),
-      api.mpRuntime().catch(() => ({ url: "" })),
-    ])
-      .then(([ts, arts, rt]) => {
-        setTokens(ts.tokens ?? []);
-        setArtifacts(arts.apps ?? []);
-        setRuntimeUrl(rt.url ?? "");
-        setRuntimeInput(rt.url ?? "");
-        setRuntimeDirty(false);
+      .then((st) => {
+        setKeyConfigured(st.master_key_configured);
+        setKeyError("");
       })
-      .finally(() => setLoading(false))
-      .catch(() => setLoading(false)); // 各请求自带 catch；这里兜 finally 链本身
+      .catch((e: unknown) => {
+        setKeyConfigured(null);
+        setKeyError(errText(e));
+      });
+    // allSettled：单个接口失败不影响其它接口，同时避免吞错成空数据；
+    // 没有 .finally().catch() 这种不可达链。
+    void Promise.allSettled([
+      id ? api.mpTokens(Number(id)) : Promise.resolve({ tokens: [] }),
+      api.mpArtifacts(),
+      api.mpRuntime(),
+    ])
+      .then(([tsRes, artsRes, rtRes]) => {
+        if (tsRes.status === "fulfilled") {
+          setTokens(tsRes.value.tokens ?? []);
+          setTokensError("");
+        } else {
+          setTokens([]);
+          setTokensError(errText(tsRes.reason));
+        }
+        if (artsRes.status === "fulfilled") {
+          setArtifacts(artsRes.value.apps ?? []);
+          setArtifactsError("");
+        } else {
+          setArtifacts([]);
+          setArtifactsError(errText(artsRes.reason));
+        }
+        if (rtRes.status === "fulfilled") {
+          setRuntimeUrl(rtRes.value.url ?? "");
+          setRuntimeInput(rtRes.value.url ?? "");
+          setRuntimeDirty(false);
+          setRuntimeError("");
+        } else {
+          setRuntimeUrl("");
+          setRuntimeError(errText(rtRes.reason));
+        }
+      })
+      .finally(() => setLoading(false));
   }, [taskId]);
 
   React.useEffect(() => {
@@ -96,6 +132,10 @@ export default function MiniprogramPage() {
   };
 
   const saveRuntime = async () => {
+    if (runtimeError) {
+      toast.error("运行时地址读取失败，请先重试读取再保存，以免清空既有配置");
+      return;
+    }
     try {
       await api.mpRuntimeSet(runtimeInput);
       toast.success(runtimeInput ? "运行时地址已设置，内嵌浏览器可用" : "运行时地址已清除");
@@ -157,11 +197,22 @@ export default function MiniprogramPage() {
   };
 
   const loadHistory = React.useCallback((appid: string) => {
-    if (!appid) return;
+    if (!appid) {
+      setAuditHistory([]);
+      setHistoryError("");
+      return;
+    }
+    setHistoryError("");
     api
       .mpAudits(appid)
-      .then((r) => setAuditHistory(r.audits ?? []))
-      .catch(() => setAuditHistory([]));
+      .then((r) => {
+        setAuditHistory(r.audits ?? []);
+        setHistoryError("");
+      })
+      .catch((e: unknown) => {
+        setAuditHistory([]);
+        setHistoryError(errText(e));
+      });
   }, []);
 
   // osvCellText 是 OSV 比对单元格文案（失败如实透出，不谎报无漏洞）。
@@ -197,6 +248,58 @@ export default function MiniprogramPage() {
       ]
     : [];
 
+  // 三个主接口的空态与错误态严格分离：只有读取成功且确实为空时才显示「暂无」。
+  let tokensEmpty: React.ReactNode = null;
+  if (tokensError) {
+    tokensEmpty = (
+      <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-4 text-destructive text-xs">
+        <span>token 池读取失败：{tokensError}（非「暂无 token」）</span>
+        <Button variant="outline" size="sm" className="h-6 px-2 text-xs" disabled={loading} onClick={load}>
+          重试
+        </Button>
+      </div>
+    );
+  } else if (taskId && tokens.length === 0 && !loading) {
+    tokensEmpty = <div className="px-3 py-4 text-muted-foreground text-xs">暂无 token</div>;
+  }
+
+  let artifactsEmpty: React.ReactNode = null;
+  if (artifactsError) {
+    artifactsEmpty = (
+      <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-4 text-destructive text-xs">
+        <span>解包产物读取失败：{artifactsError}（非「暂无解包产物」）</span>
+        <Button variant="outline" size="sm" className="h-6 px-2 text-xs" disabled={loading} onClick={load}>
+          重试
+        </Button>
+      </div>
+    );
+  } else if (artifacts.length === 0) {
+    artifactsEmpty = <div className="px-3 py-4 text-muted-foreground text-xs">暂无解包产物</div>;
+  }
+
+  let runtimeBody: React.ReactNode;
+  if (runtimeUrl) {
+    runtimeBody = (
+      <iframe
+        src="/mp-runtime/"
+        title="小程序运行时"
+        className="h-[60vh] w-full border-0"
+        sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+      />
+    );
+  } else if (runtimeError) {
+    runtimeBody = (
+      <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-6 text-destructive text-xs">
+        <span>运行时地址读取失败：{runtimeError}（非「未配置运行时地址」）</span>
+        <Button variant="outline" size="sm" className="h-6 px-2 text-xs" disabled={loading} onClick={load}>
+          重试
+        </Button>
+      </div>
+    );
+  } else {
+    runtimeBody = <div className="px-3 py-6 text-center text-muted-foreground text-xs">未配置运行时地址</div>;
+  }
+
   return (
     <div className="flex h-full flex-col gap-4 p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -206,6 +309,28 @@ export default function MiniprogramPage() {
           {loading ? "加载中…" : "刷新"}
         </Button>
       </div>
+
+      {(keyError || tokensError || artifactsError || runtimeError) && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"
+        >
+          <span>
+            数据读取失败（不按空数据处理）：
+            {[
+              keyError && `主密钥状态：${keyError}`,
+              tokensError && `token 池：${tokensError}`,
+              artifactsError && `解包产物：${artifactsError}`,
+              runtimeError && `运行时地址：${runtimeError}`,
+            ]
+              .filter(Boolean)
+              .join("；")}
+          </span>
+          <Button variant="outline" size="sm" className="h-6 px-2 text-xs" disabled={loading} onClick={load}>
+            重试
+          </Button>
+        </div>
+      )}
 
       <Tabs defaultValue="overview" className="flex flex-1 flex-col gap-4">
         <TabsList>
@@ -276,9 +401,7 @@ export default function MiniprogramPage() {
               {!taskId && (
                 <div className="px-3 py-4 text-muted-foreground text-xs">输入任务 id 加载该任务的 token 池。</div>
               )}
-              {taskId && tokens.length === 0 && !loading && (
-                <div className="px-3 py-4 text-muted-foreground text-xs">暂无 token</div>
-              )}
+              {tokensEmpty}
               {tokens.map((t) => (
                 <div key={t.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
                   <Badge variant="outline" className="text-[10px]">
@@ -328,23 +451,14 @@ export default function MiniprogramPage() {
                 </Button>
               </div>
             </div>
-            {runtimeUrl ? (
-              <iframe
-                src="/mp-runtime/"
-                title="小程序运行时"
-                className="h-[60vh] w-full border-0"
-                sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-              />
-            ) : (
-              <div className="px-3 py-6 text-center text-muted-foreground text-xs">未配置运行时地址</div>
-            )}
+            {runtimeBody}
           </div>
 
           {/* 解包产物 */}
           <div className="rounded-lg border">
             <div className="border-b px-3 py-2 font-medium text-sm">解包产物（artifacts/miniprogram/）</div>
             <div className="divide-y">
-              {artifacts.length === 0 && <div className="px-3 py-4 text-muted-foreground text-xs">暂无解包产物</div>}
+              {artifactsEmpty}
               {artifacts.map((a) => (
                 <div key={a.app_id} className="px-3 py-2 text-xs">
                   <div className="font-medium">{a.app_id}</div>
@@ -431,10 +545,23 @@ export default function MiniprogramPage() {
             </div>
           )}
 
-          {auditHistory.length > 0 && (
+          {(auditHistory.length > 0 || historyError) && (
             <div className="rounded-lg border">
               <div className="border-b px-3 py-2 font-medium text-sm">审计历史（{auditAppId.trim() || "—"}）</div>
               <div className="divide-y">
+                {historyError && (
+                  <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-3 text-destructive text-xs">
+                    <span>审计历史读取失败：{historyError}（非「无历史」）</span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => loadHistory(auditAppId.trim())}
+                    >
+                      重试
+                    </Button>
+                  </div>
+                )}
                 {auditHistory.map((a) => (
                   <div key={a.id} className="flex items-center gap-2 px-3 py-2 text-xs">
                     <Badge variant="outline" className="text-[10px]">

@@ -77,6 +77,7 @@ function FindingEvidenceExtras({
   const [bindings, setBindings] = React.useState<FindingTrafficBinding[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [loadErr, setLoadErr] = React.useState("");
+  const [trafficErr, setTrafficErr] = React.useState("");
   const [busy, setBusy] = React.useState(false);
 
   const [uploadFile, setUploadFile] = React.useState<File | null>(null);
@@ -92,19 +93,29 @@ function FindingEvidenceExtras({
   const load = React.useCallback(async () => {
     setLoading(true);
     setLoadErr("");
+    setTrafficErr("");
     try {
-      const [atts, anns, traffic] = await Promise.all([
+      // allSettled：流量绑定读失败不静默隐藏、也不拖累附件/标注展示；分别留错供重试。
+      const [attsRes, annsRes, trafficRes] = await Promise.allSettled([
         api.findingAttachments(findingId),
         api.findingAnnotations(findingId),
-        api.findingTraffic(findingId, contextTask).catch(() => null),
+        api.findingTraffic(findingId, contextTask),
       ]);
-      setAttachments(atts);
-      setAnnotations(anns);
-      const list = traffic?.bindings ?? [];
-      setBindings(list);
-      setSnapshotId((cur) => cur || list[0]?.snapshot_id || "");
-    } catch (e) {
-      setLoadErr((e as Error).message);
+      const errs: string[] = [];
+      if (attsRes.status === "fulfilled") setAttachments(attsRes.value);
+      else errs.push(`附件：${(attsRes.reason as Error).message || "未知错误"}`);
+      if (annsRes.status === "fulfilled") setAnnotations(annsRes.value);
+      else errs.push(`标注：${(annsRes.reason as Error).message || "未知错误"}`);
+      setLoadErr(errs.join("；"));
+      if (trafficRes.status === "fulfilled") {
+        const list = trafficRes.value?.bindings ?? [];
+        setBindings(list);
+        setSnapshotId((cur) => cur || list[0]?.snapshot_id || "");
+        setTrafficErr("");
+      } else {
+        setBindings([]);
+        setTrafficErr((trafficRes.reason as Error).message || "未知错误");
+      }
     } finally {
       setLoading(false);
     }
@@ -202,13 +213,42 @@ function FindingEvidenceExtras({
     }
   };
 
+  let annotationEmpty: React.ReactNode = null;
+  if (trafficErr) {
+    annotationEmpty = (
+      <p className="text-destructive text-xs">
+        流量快照状态未知（读取失败：{trafficErr}），暂不提供标注入口；请先重试读取，不代表无绑定。
+      </p>
+    );
+  } else if (bindings.length === 0 || readOnly) {
+    annotationEmpty = (
+      <p className="text-muted-foreground text-xs">
+        {readOnly ? "来源任务继承的发现为只读，不提供标注入口。" : "暂无已绑定流量快照，请先在流量证据区绑定。"}
+      </p>
+    );
+  }
+
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-sm">证据附件与红框标注</CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
-        {loadErr && <p className="text-xs text-destructive">加载失败：{loadErr}</p>}
+        {(loadErr || trafficErr) && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs"
+          >
+            <span>
+              {loadErr && `加载失败：${loadErr}`}
+              {loadErr && trafficErr && "；"}
+              {trafficErr && `流量绑定读取失败：${trafficErr}（非「无绑定」）`}
+            </span>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => void load()}>
+              重试
+            </Button>
+          </div>
+        )}
         {loading && <p className="text-xs text-muted-foreground">加载中…</p>}
 
         {/* 附件上传：图注可由人工给出，或留空由复现步骤派生 */}
@@ -309,11 +349,7 @@ function FindingEvidenceExtras({
         {/* 红框标注：仅可对已绑定快照出图 */}
         <div className="space-y-2 rounded-md border p-3">
           <p className="text-xs font-medium text-muted-foreground">红框标注（基于已绑定流量快照）</p>
-          {bindings.length === 0 || readOnly ? (
-            <p className="text-xs text-muted-foreground">
-              {readOnly ? "来源任务继承的发现为只读，不提供标注入口。" : "暂无已绑定流量快照，请先在流量证据区绑定。"}
-            </p>
-          ) : (
+          {annotationEmpty ?? (
             <>
               <div className="flex flex-wrap items-center gap-2">
                 <label className="flex items-center gap-1 text-xs">
