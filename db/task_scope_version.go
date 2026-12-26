@@ -32,8 +32,32 @@ import (
 //go:embed schema_task_scope_version.sql
 var taskScopeVersionSchemaSQL string
 
+//go:embed schema_scope_version_relations.sql
+var scopeVersionRelationsSchemaSQL string
+
 // taskScopeVersionSchemaReady 按连接池标记 DDL 已就位（markRuntimeSchemasReady 同键）。
 var taskScopeVersionSchemaReady sync.Map
+
+// scopeVersionRelationsReady 标记 CARD-08 补充触发器已就位。
+var scopeVersionRelationsReady sync.Map
+
+// EnsureScopeVersionRelations 幂等补上 task_relations / 来源任务软删触发器。
+func (d *DB) EnsureScopeVersionRelations() error {
+	if d == nil || d.DB == nil {
+		return errors.New("数据库未装配")
+	}
+	if _, ok := scopeVersionRelationsReady.Load(d.DB); ok {
+		return nil
+	}
+	if err := d.EnsureTaskScopeVersionSchema(); err != nil {
+		return err
+	}
+	if _, err := d.Exec(scopeVersionRelationsSchemaSQL); err != nil {
+		return fmt.Errorf("应用范围版本关系触发器失败: %w", err)
+	}
+	scopeVersionRelationsReady.Store(d.DB, struct{}{})
+	return nil
+}
 
 // ErrScopeVersionTaskNotFound 表示任务行不存在，范围版本无从读取。
 //

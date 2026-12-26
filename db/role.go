@@ -393,6 +393,7 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// AUTO-45（0.18.21）任务授权范围版本（db/task_scope_version.go）：启动期已由
 	// 迁移连接建表+触发器，运行期懒执行变空操作。
 	taskScopeVersionSchemaReady.Store(pool, struct{}{}) // db/task_scope_version.go
+	scopeVersionRelationsReady.Store(pool, struct{}{})  // db/task_scope_version.go (CARD-08)
 	// AUTO-56（0.18.25）删除审批回放凭证（db/delete_approval_credentials.go）：
 	// 启动期已由迁移连接建表，运行期懒执行变空操作。
 	deleteApprovalCredentialsSchemaReady.Store(pool, struct{}{}) // db/delete_approval_credentials.go

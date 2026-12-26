@@ -1,3 +1,16 @@
+## 0.18.283 — perf(scope)：范围版本补全关系覆盖与安全缓存（100× 计划 CARD-08）
+
+**现状**：`ScopeVersionOf` 原只覆盖 `task_scope` 行变更，漏 `task_relations` 与来源任务软删（会改变 `directTaskContextCTE` 的 `context_tasks` 输入），直接按版本缓存 `ScopeDigestForTask` 是 P1 范围绕过风险；每次工具调用全量拉 `task_scope` 行 + SHA。
+
+**落地**：
+- `db/schema_scope_version_relations.sql`（幂等 DDL）复用 `task_scope_version` 表，新增 `task_relations` 行级与 `tasks.deleted_at` 变更触发器，按 task_id 升序原子 bump；`db/task_scope_version.go EnsureScopeVersionRelations` + `db/db.go`/`db/role.go` 启动与就绪登记。
+- `db/scope.go`：`ScopeDigestForTask` 增 (taskID, ScopeVersionOf) 键的有界 1024 LRU；版本读失败/任务不存在 fail-closed 直算报错，五道检查零改动。
+- `db/scope_digest_cache_test.go`：继承关系/来源任务软删后版本号严格递增且 digest 与基线一致（0 陈旧命中）、缓存有界。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db`；隔离库 `TestScopeDigest|^TestSchemaReady|^TestEnsureFunctions|^TestScopeVersion` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.282 — perf(sod)：模式键单目标窄化与精确/模式分池（100× 计划 CARD-07，A-16）
 
 **现状**：`PatternKey` 对多 URL 命令只取首个 host，模式复用会把多目标命令当成单目标线索；精确键与模式键共用 512 条 LRU，高基数精确键会挤出模式键。

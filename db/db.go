@@ -957,6 +957,10 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureTaskScopeVersionSchema(); err != nil {
 			return fmt.Errorf("apply task-scope-version schema: %w", err)
 		}
+		// CARD-08：补全 task_relations / 来源任务软删对 task_scope_version 的覆盖。
+		if err := schemaDB.EnsureScopeVersionRelations(); err != nil {
+			return fmt.Errorf("apply scope-version relations triggers: %w", err)
+		}
 		// D 组 2C：DB 原生幂等步骤账（db/schema_run_steps.sql）。只承载可安全幂等
 		// 重放的业务步骤，不存一次性 SoD 凭证、不进审计链。启动期用迁移连接建好，
 		// 受限运行角色运行期免 DDL（db/role.go markRuntimeSchemasReady 登记）。

@@ -1,13 +1,38 @@
 package db
 
 import (
+	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 
 	"github.com/Autumn-27/artex/internal/scopepolicy"
+)
+
+// CARD-08：ScopeDigestForTask 有界版本键缓存（进程内）。
+// 键 = (taskID, ScopeVersionOf)，版本由 task_scope + task_relations + 来源任务
+// 软删的 AFTER 行级触发器原子递增；版本读失败或任务不存在一律 fail-closed 直算，
+// 不写缓存。五道检查仍每次实时执行，缓存的只是 scopeDigest 字符串。
+const scopeDigestCacheMax = 1024
+
+type scopeDigestKey struct {
+	taskID  int64
+	version int64
+}
+
+type scopeDigestCacheEntry struct {
+	key scopeDigestKey
+	val string
+}
+
+var (
+	scopeDigestCacheMu    sync.Mutex
+	scopeDigestCacheOrder = list.New()
+	scopeDigestCacheMap   = map[scopeDigestKey]*list.Element{}
 )
 
 // platformScopeCTE 把「平台自有资产」物化成与 scopeTargetCTE 同形的 target 关系。
@@ -222,6 +247,42 @@ WHERE ts.kind IN ('root_domain','subdomain')`, taskID)
 // （cidr 本身已是规范形态）；id 不进内容（只决定顺序）—— 内容只由「范围是什么」
 // 决定，不由「这些行什么时候插进来的」决定。
 func (s *AssetStore) ScopeDigestForTask(taskID int64) (string, error) {
+	// 版本读失败/任务不存在 ⇒ fail-closed（不查缓存、不写缓存、直接报错）。
+	ver, err := s.db.ScopeVersionOf(context.Background(), taskID)
+	if err != nil {
+		return "", err
+	}
+	key := scopeDigestKey{taskID: taskID, version: ver}
+	scopeDigestCacheMu.Lock()
+	if el, ok := scopeDigestCacheMap[key]; ok {
+		scopeDigestCacheOrder.MoveToBack(el)
+		val := el.Value.(*scopeDigestCacheEntry).val
+		scopeDigestCacheMu.Unlock()
+		return val, nil
+	}
+	scopeDigestCacheMu.Unlock()
+
+	digest, err := s.scopeDigestForTaskUncached(taskID)
+	if err != nil || ver < 0 {
+		return digest, err
+	}
+	scopeDigestCacheMu.Lock()
+	if el, ok := scopeDigestCacheMap[key]; ok {
+		el.Value.(*scopeDigestCacheEntry).val = digest
+		scopeDigestCacheOrder.MoveToBack(el)
+	} else {
+		scopeDigestCacheMap[key] = scopeDigestCacheOrder.PushBack(&scopeDigestCacheEntry{key: key, val: digest})
+		for scopeDigestCacheOrder.Len() > scopeDigestCacheMax {
+			front := scopeDigestCacheOrder.Front()
+			scopeDigestCacheOrder.Remove(front)
+			delete(scopeDigestCacheMap, front.Value.(*scopeDigestCacheEntry).key)
+		}
+	}
+	scopeDigestCacheMu.Unlock()
+	return digest, nil
+}
+
+func (s *AssetStore) scopeDigestForTaskUncached(taskID int64) (string, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
 SELECT ts.kind, COALESCE(ts.domain,''), COALESCE(ts.net::text,''), COALESCE(ts.value,''),
        COALESCE(ts.company_id,0), COALESCE(ts.asset_id,0)
