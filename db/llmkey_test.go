@@ -114,6 +114,13 @@ func TestMigrateLLMProfileKeys(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = d.Exec(`DELETE FROM llm_profiles WHERE name='legacy-p1'`)
 	})
+	// 共享派生库中其它用例可能遗留明文行；先量基线再断言「基线 + 本用例 1 行」，
+	// 并核验迁移后全表零明文——语义比硬编码 n==1 更强且顺序无关。
+	const plainFilter = `FROM llm_profiles WHERE COALESCE(api_key,'') <> '' AND COALESCE(api_key_cipher,'') = ''`
+	var beforePlain int
+	if err := d.QueryRow(`SELECT count(*) ` + plainFilter).Scan(&beforePlain); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Exec(`INSERT INTO llm_profiles(name,format,model,api_key) VALUES ('legacy-p1','openai','m','sk-legacy-plain')`); err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +128,12 @@ func TestMigrateLLMProfileKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Fatalf("应迁移 1 行，得到 %d", n)
+	if n != beforePlain+1 {
+		t.Fatalf("应迁移 %d 行（基线 %d + 本用例 1 行），得到 %d", beforePlain+1, beforePlain, n)
+	}
+	var remainPlain int
+	if err := d.QueryRow(`SELECT count(*) ` + plainFilter).Scan(&remainPlain); err != nil || remainPlain != 0 {
+		t.Fatalf("迁移后仍有明文行: n=%d err=%v", remainPlain, err)
 	}
 	var plain, cipherText string
 	if err := d.QueryRow(`SELECT COALESCE(api_key,''), COALESCE(api_key_cipher,'') FROM llm_profiles WHERE name='legacy-p1'`).

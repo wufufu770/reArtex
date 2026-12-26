@@ -1,3 +1,13 @@
+## 0.18.269 — test(db)：迁移用例改为顺序无关的基线+全表零明文断言（MIGRATE-TEST-ORDER-1）
+
+**现状**：`TestMigrateLLMProfileKeys` 硬编码 `n == 1`，但 `db` 包共享派生库中其它用例可能遗留明文 `llm_profiles` 行，导致全包串行时迁出 4 行、单跑 PASS 的顺序噪声。
+
+**落地**：用例在插入 `legacy-p1` 前量明文行基线，断言 `n == beforePlain+1` 且迁移后全表明文行数为 0（语义强于原断言，且不跳过用例、不弱化校验）；保留 `legacy-p1` 与 `plain-p1` 的 cleanup。生产 `MigrateLLMProfileKeys` 零改动。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `TestMigrateLLMProfileKeys|^TestSaveProfileWithoutMasterKeyKeepsPlaintext|^TestMigrateLLMProfileKeysWithoutKey` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.268 — test(hygiene)：共享派生库与包级全局测试隔离（TEST-ORDER-HYGIENE-1）
 
 **现状**：全量串行回归的 4 处既有顺序噪声来自测试夹具未清理共享状态：`TestSaveProfileWithoutMasterKeyKeepsPlaintext` 残留明文 `plain-p1` 令 `TestMigrateLLMProfileKeys` 迁出 2 行；`server.New` 装入的 `agent.ToolAugment`/`ToolResolve` 包级全局在 `m.Close()` 后悬垂，污染 `TestAssembleVisibleSkill`；`TestAmberWriteMCPChannel` 未还原 `amber_enabled`/`amber_base_url`，污染 `TestSelfEvolveStatusDisabled`。
