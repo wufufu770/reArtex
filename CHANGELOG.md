@@ -1,3 +1,16 @@
+## 0.18.282 — perf(sod)：模式键单目标窄化与精确/模式分池（100× 计划 CARD-07，A-16）
+
+**现状**：`PatternKey` 对多 URL 命令只取首个 host，模式复用会把多目标命令当成单目标线索；精确键与模式键共用 512 条 LRU，高基数精确键会挤出模式键。
+
+**落地**（只缩窄复用、绝不缓存裁决，五道检查次数恒等于工具调用次数）：
+- `internal/sod/fastpath.go` 新增 `patternSingleTarget`：多 URL/多主机 fail-closed 不生成模式键，交规整器逐段裁决；`fastPathDenyChars`/`fastPathDenyWordRe` 零改动。
+- `internal/sod/cache.go`：精确池（maxEntries）与模式池（4×maxEntries）独立 LRU，模式键带 `"pattern:"` 前缀与 v2 键版本；`Get`/`Put`/`Key` 既有 API 兼容。
+- `internal/sod/pattern_narrow_test.go` 覆盖单/多目标、池互不挤占与有界性。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod`、`go test ./internal/sod -count=1` 与 `scripts/verify-harness-contract.sh` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 留痕；未 `git push`。
+
 ## 0.18.281 — fix(evidence)：FindingMetaByNodeID 补 tc JOIN 修 P0（FINDING-META-JOIN-1）
 
 **现状**：`0.18.278` 无并发全量回归 5 处失败中，2 处（`TestFindingDetailAcceptsNodeIDAndPrefersRowID`、`TestTaskListLevelFilter`）为 `CARD-04` 引入的真实 P0：`db/findings.go FindingMetaByNodeID` 的 SELECT 被替换为 `COALESCE(tc.traffic_count,0)` 但 FROM 缺 `tc` 连接，任务内发现列表报 `42P01 missing FROM-clause entry for table "tc"`。另 3 处已由 0.18.280 的硬编码 ID / 子串匹配修复闭环。

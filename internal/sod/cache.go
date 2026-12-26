@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -13,7 +14,7 @@ import (
 // 为什么带版本：键的构成会演进（多一个分量、改一个口径）。版本串一变 ⇒ 旧键
 // 全部 miss ⇒ 老结果不会被新口径复用。少了它，改口径的那一刻就有一批按旧
 // 口径算出来的结果继续被命中。
-const cacheKeyVersion = "sod-normalizer-v1"
+const cacheKeyVersion = "sod-normalizer-v2"
 
 // Cache 是规整结果的进程内有界 LRU 缓存。
 //
@@ -25,16 +26,21 @@ const cacheKeyVersion = "sod-normalizer-v1"
 // 「同一命令在不同时间得到不同结论」的不确定性 —— 而这个缓存的全部价值就是
 // 「同样的动作得到同样的规整结果」。
 type Cache struct {
-	mu  sync.Mutex
-	max int
+	mu sync.Mutex
+	// CARD-07：精确键与模式键分池，避免高基数精确键把模式键挤出 LRU；
+	// 键前缀 "pattern:" 标识模式池，其余进精确池（旧调用方 API 不变）。
+	exactMax       int
+	patternMax     int
+	exactOrder     *list.List
+	exactEntries   map[string]*list.Element
+	patternOrder   *list.List
+	patternEntries map[string]*list.Element
 	// promptDigest 是规整提示词的摘要（缓存键的一个分量）。
 	//
 	// 为什么挂在缓存上而不是每次现算：它必须与「写缓存时的规整器」是同一份
 	// 提示词。构造时注入 ⇒ 键与内容同源；现算则要求每次调用都拿着同一份
 	// 提示词，调用方一旦换了提示词却忘了换缓存，就会命中旧结果。
 	promptDigest string
-	order        *list.List
-	entries      map[string]*list.Element
 }
 
 // cacheEntry 是缓存里的一条规整结果。
@@ -54,10 +60,13 @@ func NewCache(maxEntries int, promptDigest string) *Cache {
 		maxEntries = 1
 	}
 	return &Cache{
-		max:          maxEntries,
-		promptDigest: promptDigest,
-		order:        list.New(),
-		entries:      map[string]*list.Element{},
+		exactMax:       maxEntries,
+		patternMax:     maxEntries * 4,
+		exactOrder:     list.New(),
+		exactEntries:   map[string]*list.Element{},
+		patternOrder:   list.New(),
+		patternEntries: map[string]*list.Element{},
+		promptDigest:   promptDigest,
 	}
 }
 
@@ -103,6 +112,10 @@ func (c *Cache) Key(toolName, payloadDigest string, taskID int64, scopeDigest, s
 // host 提取不到（Bash 里没有可判定的域名/IP/URL host）⇒ 无模式键（ok=false）。
 // promptDigest 仍在键里：规整提示词一变，模式缓存与精确缓存一起失效。
 func (c *Cache) PatternKey(toolName string, payload []byte) (string, bool) {
+	// CARD-07：多目标/多 URL 命令绝不生成模式键（fail-closed）。
+	if !patternSingleTarget(toolName, payload) {
+		return "", false
+	}
 	host := fastPathTargetHint(toolName, payload)
 	if host == "" {
 		return "", false
@@ -118,45 +131,62 @@ func (c *Cache) PatternKey(toolName string, payload []byte) (string, bool) {
 	write(host)
 	write(fastPathMethod(toolName, payload))
 	write(c.promptDigest)
-	return hex.EncodeToString(h.Sum(nil)), true
+	return "pattern:" + hex.EncodeToString(h.Sum(nil)), true
 }
 
-// Get 取一条规整结果（命中则把它移到队尾，维持 LRU 序）。
+// pool 按 key 前缀路由到精确池或模式池。
+func (c *Cache) pool(key string) (*list.List, map[string]*list.Element, int) {
+	if strings.HasPrefix(key, "pattern:") {
+		return c.patternOrder, c.patternEntries, c.patternMax
+	}
+	return c.exactOrder, c.exactEntries, c.exactMax
+}
+
+// Get 取一条规整结果（命中则把它移到所在池队尾，维持 LRU 序）。
 func (c *Cache) Get(key string) (NormalizerResult, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	el, ok := c.entries[key]
+	order, entries, _ := c.pool(key)
+	el, ok := entries[key]
 	if !ok {
 		return NormalizerResult{}, false
 	}
-	c.order.MoveToBack(el)
+	order.MoveToBack(el)
 	return el.Value.(*cacheEntry).val, true
 }
 
-// Put 写一条规整结果，超上限时淘汰队首（最久未用）。
+// Put 写一条规整结果，所在池超上限时淘汰该池队首（精确与模式互不挤占）。
 func (c *Cache) Put(key string, v NormalizerResult) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if el, ok := c.entries[key]; ok {
+	order, entries, max := c.pool(key)
+	if el, ok := entries[key]; ok {
 		el.Value.(*cacheEntry).val = v
-		c.order.MoveToBack(el)
+		order.MoveToBack(el)
 		return
 	}
-	el := c.order.PushBack(&cacheEntry{key: key, val: v})
-	c.entries[key] = el
-	for c.order.Len() > c.max {
-		front := c.order.Front()
+	el := order.PushBack(&cacheEntry{key: key, val: v})
+	entries[key] = el
+	for order.Len() > max {
+		front := order.Front()
 		if front == nil {
 			break
 		}
-		c.order.Remove(front)
-		delete(c.entries, front.Value.(*cacheEntry).key)
+		order.Remove(front)
+		delete(entries, front.Value.(*cacheEntry).key)
 	}
 }
 
-// Len 返回当前条目数（测试与观测用）。
+// Len 返回当前条目数（测试与观测用，含两个池）。
 func (c *Cache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.entries)
+	return len(c.exactEntries) + len(c.patternEntries)
+}
+
+// PatternLen 返回模式池条目数（观测用）。
+func (c *Cache) PatternLen() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.patternEntries)
 }

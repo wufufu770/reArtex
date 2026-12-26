@@ -99,6 +99,51 @@ func DeterministicFastPath(toolName string, payload []byte) (NormalizerResult, b
 	return res, true
 }
 
+// patternSingleTarget 判断载荷是否只绑定单一 URL/主机（CARD-07）。
+// 模式键不含 scope_digest / 载荷摘要；若一命令含多 URL 或多主机，
+// fastPathTargetHint 只取第一个 host，模式复用会把多目标命令当成单目标结果，
+// 缩窄 SoD 侧纵深防御面。此处严格 fail-closed：多目标绝不生成模式键，
+// 必须交给规整器逐段裁决（出网闸仍逐请求独立判定）。
+func patternSingleTarget(toolName string, payload []byte) bool {
+	switch toolName {
+	case "Bash":
+		cmd := strings.TrimSpace(jsonStringField(payload, "command"))
+		if cmd == "" {
+			return false
+		}
+		urls := urlRe.FindAllStringSubmatch(cmd, -1)
+		if len(urls) > 1 {
+			return false
+		}
+		hosts := map[string]bool{}
+		for _, m := range urls {
+			if h := normalizeFastPathHost(m[1]); validFastPathHost(h) {
+				hosts[h] = true
+			}
+		}
+		fields := strings.Fields(cmd)
+		if len(fields) > 0 && fields[0] == "curl" {
+			for _, tok := range fields[1:] {
+				if strings.HasPrefix(tok, "-") {
+					continue
+				}
+				cleaned := stripWrappingQuotes(tok)
+				if urlRe.MatchString(cleaned) {
+					continue // 已由 urlRe.FindAllStringSubmatch 统一计数
+				}
+				if h := curlURLHost(cleaned); h != "" {
+					hosts[h] = true
+				}
+			}
+		}
+		return len(urls) <= 1 && len(hosts) <= 1
+	case "WebFetch":
+		return true
+	default:
+		return false
+	}
+}
+
 // fastPathTargetHint 从载荷里做确定性目标提取（方案 v10 §14 R2 模式键的 host
 // 分量）。纯词法、不做安全判定：URL host 优先；命令形态（curl / nmap /
 // dig / nslookup / whois / host）取第一个可判定的域名/IP。提取不到 ⇒ ""
