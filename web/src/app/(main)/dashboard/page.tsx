@@ -24,19 +24,14 @@ import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import type {
   Activity,
-  Agent,
   ConvTokenSummary,
   Finding,
   InterceptPending,
   LLMProfile,
   LoopMetrics,
-  MCPServer,
   Settings,
-  SkillItem,
   Stats,
   Task,
-  TokenTotal,
-  Tool,
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
@@ -138,17 +133,12 @@ export default function DashboardPage() {
   const [settings, setSettings] = React.useState<Settings | null>(null);
   const [pending, setPending] = React.useState<InterceptPending[]>([]);
   const [activity, setActivity] = React.useState<Activity[]>([]);
-  const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
   const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
   // 调度循环指标（M3 /metrics/loop——0.13.3 前端对齐批接入；慢轮询面）。
   const [loop, setLoop] = React.useState<LoopMetrics | null>(null);
   const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
-  const [skills, setSkills] = React.useState<SkillItem[]>([]);
-  const [tools, setTools] = React.useState<Tool[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
 
   // The task list is the most expensive dashboard source. Poll it independently
@@ -182,7 +172,9 @@ export default function DashboardPage() {
     };
   }, []);
 
-  // The remaining fast sources stay batched so one poll causes a single render.
+  // The remaining fast sources stay batched so one poll causes a single render,
+  // but each query isolates its own errors so one failing endpoint cannot stall
+  // the other panels; a failed source keeps its stale data until it recovers.
   React.useEffect(() => {
     let alive = true;
     let loading = false;
@@ -190,25 +182,21 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
-          api.findings(),
-          api.stats(),
-          api.settings(),
-          api.interceptPending(),
-          api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
-          api.conversationTokens(),
+        const [findings, stats, settings, pending, activity, conversationTokens] = await Promise.all([
+          api.findings().catch(() => null),
+          api.stats().catch(() => null),
+          api.settings().catch(() => null),
+          api.interceptPending().catch(() => null),
+          api.activity(undefined, { limit: 30 }).catch(() => null),
+          api.conversationTokens().catch(() => null),
         ]);
         if (!alive) return;
-        setFindings(findings);
-        setStats(stats);
-        setSettings(settings);
-        setPending(pending);
-        setActivity(activity.items);
-        setTokens(tokens.total ?? null);
-        setConvTokens(conversationTokens);
-      } catch {
-        // Preserve stale data and retry on the next interval.
+        if (findings) setFindings(findings);
+        if (stats) setStats(stats);
+        if (settings) setSettings(settings);
+        if (pending) setPending(pending);
+        if (activity) setActivity(activity.items);
+        if (conversationTokens) setConvTokens(conversationTokens);
       } finally {
         loading = false;
       }
@@ -222,26 +210,23 @@ export default function DashboardPage() {
   }, []);
 
   // CARD-10：动态面（流量/资产计数/用量/循环指标）保持 15s 轮询；
-  // 静态配置面（agents/mcp/skills/tools/profiles）拆分到 30s 轮询，
+  // 静态配置面（仅保留有实际消费的 llmProfiles）拆分到 30s 轮询，
   // 使 dashboard 对后端/DB 的读放大减半，且不影响实时发现/任务/审批 5s 刷新。
+  // 逐项隔离错误，任一接口失败只影响对应面板。
   React.useEffect(() => {
     let alive = true;
     const load = async () => {
-      try {
-        const [traf, counts, usage, loopMetrics] = await Promise.all([
-          api.traffic(0, 50),
-          api.assetCounts(),
-          api.usageStats(365),
-          api.loopMetrics().catch(() => null),
-        ]);
-        if (!alive) return;
-        setTraffic(traf.exchanges ?? []);
-        setAssetCounts(counts ?? {});
-        setUsageStats(usage);
-        setLoop(loopMetrics);
-      } catch {
-        /* transient errors */
-      }
+      const [traf, counts, usage, loopMetrics] = await Promise.all([
+        api.traffic(0, 50).catch(() => null),
+        api.assetCounts().catch(() => null),
+        api.usageStats(365).catch(() => null),
+        api.loopMetrics().catch(() => null),
+      ]);
+      if (!alive) return;
+      if (traf) setTraffic(traf.exchanges ?? []);
+      if (counts) setAssetCounts(counts ?? {});
+      if (usage) setUsageStats(usage);
+      if (loopMetrics) setLoop(loopMetrics);
     };
     void load();
     const t = setInterval(load, 15000);
@@ -255,23 +240,9 @@ export default function DashboardPage() {
   React.useEffect(() => {
     let alive = true;
     const load = async () => {
-      try {
-        const [agentList, mcpList, skillList, toolList, profileList] = await Promise.all([
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
-        ]);
-        if (!alive) return;
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
-        setLLMProfiles(profileList);
-      } catch {
-        /* transient errors */
-      }
+      const profileList = await api.llmProfiles().catch(() => null);
+      if (!alive || !profileList) return;
+      setLLMProfiles(profileList);
     };
     void load();
     const t = setInterval(load, 30000);
@@ -350,7 +321,6 @@ export default function DashboardPage() {
 
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
-  const enabledTools = tools.filter((t) => t.enabled);
   const pendingCount = pending.length;
 
   // ── token stats per LLM profile ──────────────────────────────────────────

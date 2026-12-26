@@ -1,3 +1,13 @@
+## 0.18.294 — fix(web)：仪表盘死状态清理与错误隔离（E2E-P2-10 / P2-16）
+
+**现状**：dashboard 的 `tokens/agents/mcpServers/skills/tools/enabledTools` 只写不读却持续轮询，且所有面板绑在同一个 `Promise.all` + 空 catch，`tokenStats` 报错会连带冻结 6 个面板；`(external)/page.tsx` `redirect` 后有不可达 `return <>Coming Soon</>;` 死代码。
+
+**落地**：删死状态与无用轮询，真实面板逐项错误隔离（失败保留旧数据）；删 `(external)` 不可达 JSX。API 契约与鉴权不变。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.293 — fix(web)：报告设置保存保护与渲染/导入修复（E2E-P1-4 / P2-1 / P2-9）
 
 **现状**：报告设置读取失败后表单显示空默认值，点「保存」会用空值覆盖既有出具方配置；`renderListBody()` 在 `</Table>` 后多一行字面量 `);` 直接渲染到页面；导入 discover 失败伪装为空目录。
