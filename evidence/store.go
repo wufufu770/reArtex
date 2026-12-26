@@ -121,21 +121,55 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 // copies before the HTTP response is started. The caller owns and removes dest.
 func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFinding, dest string, copyBodies bool) error {
 	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		// CARD-04：全局咨询锁内 3N 条 SQL 收敛为 3 条（版本+绑定批查 + 正文批查），
+		// 字段与顺序与逐条 FindingTrafficTx 完全等价。
+		ids := make([]int64, 0, len(findings))
+		for _, f := range findings {
+			ids = append(ids, f.ID)
+		}
+		traffic, err := db.FindingTrafficBatchTx(tx, ids)
+		if err != nil {
+			return err
+		}
 		var snapshots []db.TrafficEvidenceSnapshot
 		for _, f := range findings {
-			list, err := db.FindingTrafficTx(tx, f.ID)
-			if err != nil {
-				return err
-			}
+			list := traffic[f.ID]
 			f.TrafficBindings = list.Bindings
 			f.TrafficCount = len(list.Bindings)
 			f.EvidenceVersion = list.Version
 			f.ReportEvidenceVersion = list.ReportVersion
-			if err = tx.QueryRow(`SELECT report FROM findings WHERE id=$1`, f.ID).Scan(&f.Report); err != nil {
-				return err
-			}
 			for _, b := range list.Bindings {
 				snapshots = append(snapshots, b.Snapshot)
+			}
+		}
+		if len(findings) > 0 {
+			ph := make([]string, len(findings))
+			args := make([]any, len(findings))
+			for i, f := range findings {
+				ph[i] = fmt.Sprintf("$%d", i+1)
+				args[i] = f.ID
+			}
+			rows, err := tx.Query(`SELECT id, COALESCE(report,'') FROM findings WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
+			if err != nil {
+				return err
+			}
+			reports := map[int64]string{}
+			for rows.Next() {
+				var id int64
+				var report string
+				if err := rows.Scan(&id, &report); err != nil {
+					rows.Close()
+					return err
+				}
+				reports[id] = report
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+			for _, f := range findings {
+				f.Report = reports[f.ID]
 			}
 		}
 		if copyBodies {

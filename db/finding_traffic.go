@@ -366,6 +366,69 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 	return out, rows.Err()
 }
 
+// FindingTrafficBatchTx 在一次事务里用 2 条 SQL 读取一批 finding 的证据版本与
+// 绑定快照（CARD-04）。字段/排序/JSON 解码与 FindingTrafficTx 逐字一致，
+// 仅把 N×2 往返降为 2 往返。
+func FindingTrafficBatchTx(tx *sql.Tx, findingIDs []int64) (map[int64]*FindingTraffic, error) {
+	out := make(map[int64]*FindingTraffic, len(findingIDs))
+	if len(findingIDs) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(findingIDs))
+	args := make([]any, len(findingIDs))
+	for i, id := range findingIDs {
+		ph[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = id
+	}
+	ids := strings.Join(ph, ",")
+	vers, err := tx.Query(`SELECT id, evidence_version, report_evidence_version FROM findings WHERE id IN (`+ids+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	for vers.Next() {
+		var id int64
+		var ft FindingTraffic
+		ft.Bindings = []FindingTrafficBinding{}
+		if err := vers.Scan(&id, &ft.Version, &ft.ReportVersion); err != nil {
+			vers.Close()
+			return nil, err
+		}
+		ft.FindingID = id
+		out[id] = &ft
+	}
+	if err := vers.Err(); err != nil {
+		vers.Close()
+		return nil, err
+	}
+	vers.Close()
+	for _, id := range findingIDs {
+		if _, ok := out[id]; !ok {
+			return nil, ErrFindingNotFound
+		}
+	}
+	rows, err := tx.Query(`SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.step_index,b.created_at,to_jsonb(s)
+FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
+WHERE b.finding_id IN (`+ids+`) ORDER BY b.finding_id, b.position, b.id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var b FindingTrafficBinding
+		var raw []byte
+		if err := rows.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position,
+			&b.StepIndex, &b.CreatedAt, &raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
+			return nil, err
+		}
+		ft := out[b.FindingID]
+		ft.Bindings = append(ft.Bindings, b)
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (out *FindingTraffic, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = FindingTrafficTx(tx, findingID); return e })
 	return

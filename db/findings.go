@@ -417,11 +417,14 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
+// CARD-04：traffic_count 由每行相关子查询改为一次预聚合 JOIN（findingSelectJoin）。
+const findingSelectJoin = `LEFT JOIN tasks t ON f.task_id = t.id
+		LEFT JOIN (SELECT finding_id, count(*) AS traffic_count FROM finding_traffic_bindings GROUP BY finding_id) tc ON tc.finding_id = f.id`
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
 	       COALESCE(f.evidence_status, 'na'), COALESCE(f.root_cause_key, ''),
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
+ COALESCE(tc.traffic_count, 0),
  f.impact_level, f.evidence_level, f.evidence_level_requested, COALESCE(f.evidence_level_reason, '')`
 
 // scanFindingRow 按 findingSelectCols 的顺序读一行。withReport 为真时再读 report，
@@ -480,7 +483,7 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	rows, err := d.Query(`
 		SELECT `+findingSelectCols+`
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		`+findingSelectJoin+`
 		ORDER BY f.created_at DESC
 		LIMIT $1`, limit)
 	if err != nil {
@@ -631,7 +634,7 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 	q := fmt.Sprintf(`
 		SELECT %s
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id%s
+		`+findingSelectJoin+`%s
 		ORDER BY %s
 		LIMIT $%d OFFSET $%d`, findingSelectCols, where, order, len(args)+1, len(args)+2)
 	rows, err := d.Query(q, pageArgs...)
@@ -867,7 +870,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		}
 		q = `SELECT ` + cols + `
 			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id
+			` + findingSelectJoin + `
 			WHERE f.id IN (` + strings.Join(ph, ",") + `)
 			` + order
 	} else {
@@ -878,7 +881,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		where, wargs := scoped.where()
 		q = `SELECT ` + cols + `
 			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id` + where + `
+			` + findingSelectJoin + where + `
 			` + order
 		args = wargs
 	}
@@ -1021,7 +1024,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	}
 	row := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''), f.reproduction
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		`+findingSelectJoin+`
 		WHERE f.id = $1`, id)
 	f, err := scanFindingRow(row, true, true)
 	if err == sql.ErrNoRows {
@@ -1187,7 +1190,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		return nil, err
 	}
 	rows, err := d.Query(`SELECT f.node_id, f.id, COALESCE(f.status,'pending'), f.asset_ids,
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
+ COALESCE(tc.traffic_count, 0),
  COALESCE(n.state,''),
  f.impact_level, f.evidence_level, f.evidence_level_requested, COALESCE(f.evidence_level_reason,'')
 FROM findings f LEFT JOIN exploration_nodes n ON n.id = f.node_id

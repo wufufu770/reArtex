@@ -1,3 +1,17 @@
+## 0.18.277 — perf(evidence)：导出批查与 traffic_count 预聚合（100× 计划 CARD-04）
+
+**现状**：N=329 发现导出时 `StageFindingsExport` 在全局咨询锁 `7337741004` 内逐条执行 3N 条 SQL（987 条）；`findingSelectCols` 每行相关子查询 `count(*) FROM finding_traffic_bindings`。
+
+**落地**（保留全局咨询锁、乐观锁、CAS blob 校验与报告 SHA 校验）：
+- `db/finding_traffic.go`：新增 `FindingTrafficBatchTx`，2 条 SQL 批量读一批 finding 的证据版本与绑定快照，字段/排序/JSON 解码与逐条 `FindingTrafficTx` 逐字一致，缺失 ID 返回 `ErrFindingNotFound`。
+- `evidence/store.go`：`StageFindingsExport` 3N→3 条 SQL（版本+绑定批查 + 正文批查），锁内耗时随 N 从线性降为常量级往返。
+- `db/findings.go`：`traffic_count` 相关子查询改为 `findingSelectJoin` 一次预聚合 LEFT JOIN，覆盖列表/分页/导出/单条全部 5 处查询面。
+- `evidence/stage_batch_parity_test.go`：批查与逐条原语逐字段 `reflect.DeepEqual`、导出后 traffic_count/绑定数与 SQL 对账、缺失 ID fail-closed。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./evidence`；隔离库 `./evidence -run 'TestStageFindingsExportBatchParity|^TestEvidence'` 与 `./db` 定向全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.276 — perf(db)：llm_usage 索引与去 COALESCE 谓词（100× 计划 CARD-03）
 
 **现状**：EXPLAIN 实证 `llm_usage` 无 `ts` 索引，且 `WHERE COALESCE(task_id,'')=$1` 让 `idx_llm_usage_task` 失效；389,464 行上统计与任务归因均走 `Seq Scan`。
