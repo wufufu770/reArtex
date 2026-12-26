@@ -1,3 +1,13 @@
+## 0.18.292 — fix(web)：SoD 账本 fail-closed 与改判文案对齐（E2E-P1-2 / P2-2）
+
+**现状**：`GET /api/sod/decisions` 或 `/api/sod/overrides` 失败时前端只 toast 一次并 `finally setLoaded(true)`，把读取失败伪装成「账本为空」（违背后端 `server/sod_api.go:126-130` fail-closed 约定）；文末「Tier3 高危不可改判」文案已过期。
+
+**落地**：`web/src/app/(main)/sod/page.tsx` 增加显式 `ledgerError`/`overridesError`，失败显示 fail-closed 错误态与重试入口、计数卡显示 `—`，空态文案仅在真的 200 空列表时出现；`reportedRef` 重置移到早返回前消除静默失败；Tier3 文案对齐后端（仅删除/破坏与平台基线硬拦）。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.291 — fix(web)：发现页多任务筛选与资产树刷新（E2E-P1-1 / P2-14）
 
 **现状**：Step 2 e2e 用户模拟发现勾选 ≥2 任务产生 `task="1,2"` 后，校验 effect 用整串与单个选项 id 比对，必判失效并立刻 `setTask("all")`，多任务合并筛选完全不可用；`runRerate(true)` 漏 `loadAssetTree()` 致资产视图计数过期。

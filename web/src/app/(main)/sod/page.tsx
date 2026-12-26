@@ -225,20 +225,43 @@ function DecisionRow({
   );
 }
 
-// DecisionList 是账本表的渲染：加载中 / 空态 / 表格三种。
+// DecisionList 是账本表的渲染：读取失败（fail-closed）/ 加载中 / 空态 / 表格四种。
+// 读取失败必须与「账本为空」严格区分：后端 sodDecisionList 读不出来回 500，
+// 前端若渲染空态等于谎称「没人做过裁决」，违背后端 fail-closed 约定。
 function DecisionList({
   rows,
   loaded,
+  error,
+  onRetry,
   onReview,
   expandedDetails,
   onToggleDetail,
 }: {
   rows: SodDecision[];
   loaded: boolean;
+  error: string | null;
+  onRetry: () => void;
   onReview?: (row: SodDecision) => void;
   expandedDetails: Set<number>;
   onToggleDetail: (id: number) => void;
 }) {
+  if (error) {
+    return (
+      <div
+        role="alert"
+        className="mx-4 flex flex-col items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-4 py-5 lg:mx-6"
+      >
+        <p className="font-semibold text-destructive text-sm">账本读取失败（fail-closed，不能视为空账本）</p>
+        <p className="text-muted-foreground text-xs">
+          读取决策账本失败：{error}
+          。重新读取成功前，不显示「账本为空」，也不据此推断没有任何裁决。
+        </p>
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          重试读取账本
+        </Button>
+      </div>
+    );
+  }
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -299,7 +322,9 @@ export default function SodLedgerPage() {
   const [limit, setLimit] = React.useState<string>(String(SOD_LIMIT_OPTIONS[1]));
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [ledger, setLedger] = React.useState<SodDecisionLedger | null>(null);
+  // loaded 与 ledgerError 互斥：成功才 loaded=true，失败则 loaded=false + ledgerError 非空。
   const [loaded, setLoaded] = React.useState(false);
+  const [ledgerError, setLedgerError] = React.useState<string | null>(null);
   const [review, setReview] = React.useState<ReviewDraft | null>(null);
   const [reviewing, setReviewing] = React.useState(false);
   // v0.10.1 行内详情面板的展开集合：检查结论/完整载荷/分层理由收在面板里，
@@ -325,19 +350,31 @@ export default function SodLedgerPage() {
       const taskId = taskID === ALL_TASKS ? undefined : Number(taskID);
       const list = await api.sodDecisions({ taskId, limit: Number(limit) });
       const sig = JSON.stringify(list);
+      // 早返回之前重置失败播报开关：否则「成功→失败→同内容成功（早返回）→再失败」
+      // 会让最后一次失败静默。
+      reportedRef.current = false;
+      setLedgerError(null);
+      setLoaded(true);
       if (sig === lastRef.current) return;
       lastRef.current = sig;
       setLedger(list);
-      reportedRef.current = false;
     } catch (e) {
+      const msg = (e as Error).message || "未知错误";
+      setLedgerError(msg);
+      setLoaded(false);
       if (!reportedRef.current) {
         reportedRef.current = true;
-        toast.error(`读取决策账本失败：${(e as Error).message}`);
+        toast.error(`读取决策账本失败：${msg}`);
       }
-    } finally {
-      setLoaded(true);
     }
   }, [taskID, limit]);
+
+  const retryLedger = React.useCallback(() => {
+    reportedRef.current = false;
+    setLedgerError(null);
+    setLoaded(false);
+    void load();
+  }, [load]);
 
   React.useEffect(() => {
     void load();
@@ -395,25 +432,25 @@ export default function SodLedgerPage() {
         <Card size="sm" className="gap-1">
           <CardContent>
             <p className="text-muted-foreground text-xs">决策</p>
-            <p className="font-semibold text-lg tabular-nums">{rows.length}</p>
+            <p className="font-semibold text-lg tabular-nums">{ledgerError ? "—" : rows.length}</p>
           </CardContent>
         </Card>
         <Card size="sm" className="gap-1">
           <CardContent>
             <p className="text-muted-foreground text-xs">放行</p>
-            <p className="font-semibold text-lg tabular-nums">{approveCount}</p>
+            <p className="font-semibold text-lg tabular-nums">{ledgerError ? "—" : approveCount}</p>
           </CardContent>
         </Card>
         <Card size="sm" className="gap-1">
           <CardContent>
             <p className="text-muted-foreground text-xs">拒绝</p>
-            <p className="font-semibold text-lg tabular-nums">{denyCount}</p>
+            <p className="font-semibold text-lg tabular-nums">{ledgerError ? "—" : denyCount}</p>
           </CardContent>
         </Card>
         <Card size="sm" className="gap-1">
           <CardContent>
             <p className="text-muted-foreground text-xs">待证伪</p>
-            <p className="font-semibold text-lg tabular-nums">{reviewCount}</p>
+            <p className="font-semibold text-lg tabular-nums">{ledgerError ? "—" : reviewCount}</p>
           </CardContent>
         </Card>
       </div>
@@ -422,9 +459,11 @@ export default function SodLedgerPage() {
         <CardHeader>
           <CardTitle>决策账本</CardTitle>
           <CardDescription>
-            共 {rows.length} 条{sourceFilter !== "all" ? ` · 已按来源「${sourceFilter}」筛选` : ""}
-            {taskID !== ALL_TASKS ? ` · 已按任务 ${taskID} 过滤` : ""} · 单页上限{" "}
-            {ledger?.limit ?? limit} 条
+            {ledgerError
+              ? "账本读取失败，条数不可用（不能视为空账本）"
+              : `共 ${rows.length} 条${sourceFilter !== "all" ? ` · 已按来源「${sourceFilter}」筛选` : ""}${
+                  taskID !== ALL_TASKS ? ` · 已按任务 ${taskID} 过滤` : ""
+                } · 单页上限 ${ledger?.limit ?? limit} 条`}
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
@@ -433,6 +472,9 @@ export default function SodLedgerPage() {
               value={taskID}
               onValueChange={(v) => {
                 lastRef.current = "";
+                reportedRef.current = false;
+                setLedgerError(null);
+                setLoaded(false);
                 setTaskID(v);
               }}
             >
@@ -452,6 +494,9 @@ export default function SodLedgerPage() {
               value={limit}
               onValueChange={(v) => {
                 lastRef.current = "";
+                reportedRef.current = false;
+                setLedgerError(null);
+                setLoaded(false);
                 setLimit(v);
               }}
             >
@@ -483,6 +528,8 @@ export default function SodLedgerPage() {
           <DecisionList
             rows={filteredRows}
             loaded={loaded}
+            error={ledgerError}
+            onRetry={retryLedger}
             onReview={(row) => setReview({ decision: row, scope: "once", reason: "", operator: "sir" })}
             expandedDetails={expandedDetails}
             onToggleDetail={toggleDetail}
@@ -581,12 +628,13 @@ export default function SodLedgerPage() {
         </DialogContent>
       </Dialog>
 
-      {ledger?.tier_note && <p className="text-muted-foreground text-xs">{ledger.tier_note}</p>}
+      {!ledgerError && ledger?.tier_note && <p className="text-muted-foreground text-xs">{ledger.tier_note}</p>}
 
       <p className="text-muted-foreground text-xs">
         <ScrollTextIcon className="mr-1 inline size-3.5 align-text-bottom" />
         账本是审计记录：同一笔裁决只此一条，本身不可改写；但 deny / 待证伪的裁决可以走「人工复核」发放 call-precision
-        放行凭据（改判历史落 sod_manual_overrides，Tier3 高危不可改判）。「待证伪」的那几笔要去
+        放行凭据（改判历史落 sod_manual_overrides；Tier3
+        高危也可人工改判并全程留痕，仅删除/破坏与平台自身配置这两条锁定基线被硬拦、不可改判）。「待证伪」的那几笔要去
         <Link href="/sod/review-queue" className="mx-0.5 underline underline-offset-4">
           对抗复核队列
         </Link>
@@ -601,29 +649,39 @@ export default function SodLedgerPage() {
 // 本卡消费它，与账本表同屏：改判凭据（同类通配/单次）与它放出来的决策行对照看。
 function RecentOverridesCard({ taskId }: { taskId?: number }) {
   const [rows, setRows] = React.useState<SodManualOverrideRow[]>([]);
+  // 与账本同理：凭据读取失败不能伪装成「没有生效中的凭据」。
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
 
-  React.useEffect(() => {
-    let alive = true;
-    const loadOnce = () =>
+  const loadOnce = React.useCallback(
+    (isAlive: () => boolean = () => true) =>
       api
         .sodOverrides(taskId)
         .then((r) => {
-          if (alive) setRows(r.overrides ?? []);
+          if (!isAlive()) return;
+          setRows(r.overrides ?? []);
+          setError(null);
+          setLoaded(true);
         })
-        .catch(() => {
-          if (alive) setRows([]);
-        })
-        .finally(() => {
-          if (alive) setLoaded(true);
-        });
-    void loadOnce();
-    const t = setInterval(loadOnce, POLL_MS);
+        .catch((e) => {
+          if (!isAlive()) return;
+          setError((e as Error).message || "未知错误");
+          setRows([]);
+          setLoaded(false);
+        }),
+    [taskId],
+  );
+
+  React.useEffect(() => {
+    let alive = true;
+    const isAlive = () => alive;
+    void loadOnce(isAlive);
+    const t = setInterval(() => void loadOnce(isAlive), POLL_MS);
     return () => {
       alive = false;
       clearInterval(t);
     };
-  }, [taskId]);
+  }, [loadOnce]);
 
   return (
     <Card>
@@ -634,7 +692,28 @@ function RecentOverridesCard({ taskId }: { taskId?: number }) {
         </CardDescription>
       </CardHeader>
       <CardContent>
-        {!loaded ? (
+        {error ? (
+          <div
+            role="alert"
+            className="flex flex-col items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-3"
+          >
+            <p className="font-semibold text-destructive text-sm">
+              改判凭据读取失败（fail-closed，不能视为「没有生效中的凭据」）
+            </p>
+            <p className="text-muted-foreground text-xs">读取人工改判历史失败：{error}</p>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setError(null);
+                setLoaded(false);
+                void loadOnce();
+              }}
+            >
+              重试读取凭据
+            </Button>
+          </div>
+        ) : !loaded ? (
           <p className="py-4 text-center text-muted-foreground text-sm">加载中…</p>
         ) : rows.length === 0 ? (
           <p className="text-muted-foreground text-sm">
