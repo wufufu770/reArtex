@@ -7,7 +7,6 @@ package server
 //  3. 顾问运行全程零 LLM 调用（llm_usage 运行前后无新增行）。
 
 import (
-	"encoding/json"
 	"math"
 	"strconv"
 	"sync/atomic"
@@ -132,53 +131,52 @@ func TestAdvisorRulesFireOnFixtures(t *testing.T) {
 	}
 }
 
-// manualJudgeCostShare 是验收用的手工聚合：按 worker lane 取模型数组与 token
-// 量，从 llm_profile_prices 查单价，按「lane 内首个有价模型 × 全 lane tokens」
-// 的同公式（db.priceOf 语义，测试侧独立实现——单模型 lane 精确）算判官占比。
+// manualJudgeCostShare 是验收用的独立手工聚合：从 llm_usage 按
+// (worker, profile_name, model) 三维切片直接 SUM 各 token 列、从
+// llm_profile_prices 按「model 命中优先 → profile_name 兜底」查价，
+// 用 ComputeCost（nonCached = input - cache_read - cache_write）逐片计价后
+// 汇总判官占比。与 db.UsageLanesByWindow 的 Go 侧聚合独立实现、同数学口径
+// （D 组 5A 已把旧的「lane 内首个有价模型 × 全 lane tokens」近似改为精确聚合）。
 func manualJudgeCostShare(t *testing.T, pg *pgdb.DB, judgeM, plainM string) float64 {
 	t.Helper()
-	prices := map[string]float64{}
-	rows, err := pg.Query(`SELECT profile_name, per_m_input + per_m_output FROM llm_profile_prices
-WHERE profile_name IN ($1,$2)`, judgeM, plainM)
+	prices := map[string]pgdb.ProfilePrice{}
+	rows, err := pg.Query(`SELECT profile_name, per_m_input, per_m_output, per_m_cache_read, per_m_cache_write
+FROM llm_profile_prices`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for rows.Next() {
-		var name string
-		var perM float64
-		if err := rows.Scan(&name, &perM); err != nil {
+		var p pgdb.ProfilePrice
+		if err := rows.Scan(&p.ProfileName, &p.PerMInput, &p.PerMOutput, &p.PerMCacheRead, &p.PerMCacheWrite); err != nil {
 			rows.Close()
 			t.Fatal(err)
 		}
-		prices[name] = perM
+		prices[p.ProfileName] = p
 	}
 	rows.Close()
 	var judge, total float64
-	lanes, err := pg.Query(`SELECT COALESCE(NULLIF(worker,''),'(unknown)'),
-COALESCE(to_jsonb(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL AND model <> '')), '[]'::jsonb),
-SUM(input_tokens), SUM(output_tokens) FROM llm_usage GROUP BY 1`)
+	slices, err := pg.Query(`SELECT COALESCE(NULLIF(worker,''),'(unknown)'),
+COALESCE(profile_name,''), COALESCE(model,''),
+SUM(input_tokens), SUM(output_tokens), SUM(cache_read), SUM(cache_write)
+FROM llm_usage GROUP BY 1,2,3`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lanes.Close()
-	for lanes.Next() {
-		var worker string
-		var models []byte
-		var inTok, outTok int64
-		if err := lanes.Scan(&worker, &models, &inTok, &outTok); err != nil {
+	defer slices.Close()
+	for slices.Next() {
+		var worker, profileName, model string
+		var inTok, outTok, cr, cw int64
+		if err := slices.Scan(&worker, &profileName, &model, &inTok, &outTok, &cr, &cw); err != nil {
 			t.Fatal(err)
 		}
-		var names []string
-		if err := json.Unmarshal(models, &names); err != nil {
-			names = nil
+		p, ok := prices[model]
+		if !ok {
+			p, ok = prices[profileName]
 		}
-		cost := 0.0 // lane 内首个有价模型（与顾问同公式）
-		for _, m := range names {
-			if p, ok := prices[m]; ok {
-				cost = float64(inTok)/1e6*p + float64(outTok)/1e6*p
-				break
-			}
+		if !ok {
+			continue
 		}
+		cost := pgdb.ComputeCost(inTok, outTok, cr, cw, p)
 		total += cost
 		if worker == "judge" {
 			judge += cost

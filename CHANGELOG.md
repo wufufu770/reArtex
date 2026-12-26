@@ -1,3 +1,13 @@
+## 0.18.267 — test(cost)：陈旧成本口径测试期望对齐（COST-TEST-EXPECT-1）
+
+**现状**：干净全量串行回归在 `server` 暴露两处确定性失败，均为历史测试期望未随生产成本口径更新：① `0.18.208 COST-NO-DOUBLECOUNT-1` 已把缓存读/写从 `input` 中扣除避免双算，但 `server/token_intel_test.go` 仍按 `1.1M*1 + 0.22M*2 + 0.5M*0.1 = 1.59` 期望（实际应为 `0.59M*1 + 0.22M*2 + 0.5M*0.1 = 1.08`）；② `0.18.256 5A` 已把多模型 failover lane 改为按 `(worker, profile_name, model)` 逐切片精确计价，但 `server/token_advisor_test.go manualJudgeCostShare` 仍按旧「lane 内首个有价模型 × 全 lane tokens」近似手工聚合。
+
+**落地**：两处测试独立手工计算对齐真实生产公式（非复制生产函数、不弱化断言），`ComputeCost` 与 `UsageLanesByWindow` 生产代码零改动；另全量回归中的 `TestAssembleVisibleSkill`/`TestEscalationExpirySweeperNotifiesAuditsAndIsIdempotent`/`TestSelfEvolveStatusDisabled` 与 `db TestMigrateLLMProfileKeys` 单跑均 PASS，确认为既有共享派生库顺序噪声。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `TestAdvisorRulesFireOnFixtures|^TestTokenIntelEndpoints` 与三处顺序噪声单跑全绿；D 组纯函数性质压测（20k ComputeCost + 2k 分区 + 120 证据包篡改 + 5k 上下文旋钮 + 断点稳定）全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.266 — fix(durable/capability)：2C 结算纪元与 4A 能力观察者接线（REQUEUE-EPOCH-1 / CAPABILITY-PROBE-WIRE-1）
 
 **现状**：第十三轮审计判出 2 处 P1：① 2C 自愈幂等键只用 `reason+round`，RATE_LIMITED 不计 `retries_used` 导致 `round` 恒 0，二次真实 429 命中上一轮 `completed` 行被打死为 `blocked`；② 4A `newCapabilityProbeProvider` 从未接入 provider 链，`model_capabilities` 运行期恒空、只读接口恒返回空列表。

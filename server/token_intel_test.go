@@ -163,11 +163,13 @@ FROM llm_usage WHERE task_id IN ($1,$2)`, synTask, taskIDStr).Scan(&wantTotal); 
 	for _, r := range byModel.Rows {
 		if r.Key == modelPriced {
 			foundPriced = true
-			// 模型行合计（合成 1M/200k/500k + 真实任务 100k/20k）：cost = 1.1M*1 + 0.22M*2 + 0.5M*0.1 = 1.64
+			// 模型行合计（合成 1M/200k/500k/10k + 真实任务 100k/20k）：
+			// COST-NO-DOUBLECOUNT-1 口径：nonCached = 1.1M - 0.5M - 0.01M = 0.59M，
+			// cost = 0.59M*1 + 0.22M*2 + 0.5M*0.1 = 1.08（缓存读/写不重复按 input 计价）。
 			if r.InputTokens != 1_100_000 || r.OutputTokens != 220_000 {
 				t.Fatalf("模型行 token 应 1.1M/220k: %+v", r)
 			}
-			want := 1.1*1 + 0.22*2 + 0.5*0.1
+			want := 0.59*1 + 0.22*2 + 0.5*0.1
 			if diff := r.Cost - want; diff < -1e-9 || diff > 1e-9 {
 				t.Fatalf("模型成本应 %f: %f", want, r.Cost)
 			}
