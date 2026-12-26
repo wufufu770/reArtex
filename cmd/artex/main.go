@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -156,9 +157,30 @@ func run() int {
 	// 走（容器内=镜像层，重建即丢 key、全端掉线）。compose 用独立挂载卷
 	// /app/key 持久化——既不在镜像层，也不在可浏览的 dataDir（key 不可被
 	// 文件管理器列出）。
-	keyDir := os.Getenv("ARTEX_KEY_DIR")
+	configuredKeyDir := strings.TrimSpace(os.Getenv("ARTEX_KEY_DIR"))
+	keyDir := configuredKeyDir
 	if keyDir == "" {
 		keyDir = config.BaseDir()
+	}
+	// P1-7（A-16）：启动期只注入 config.Path() 时，实际生效的 JWT 签名密钥
+	// （<ARTEX_KEY_DIR 或 BaseDir()>/jwt.key，server/auth.go:55-69）与主密钥
+	// （ARTEX_MASTER_KEY_FILE，config/masterkey.go:52-76）都不在 pathguard
+	// 清单里——裸机/自定义目录下 agent 文件工具可直接读到。这里按真实落点登记：
+	//   - jwt.key 精确文件 + 显式 ARTEX_KEY_DIR 的目录级拒绝；
+	//   - BaseDir()/jwt.key 与 <dataDir>/jwt.key（旧密钥/迁移窗口残留）；
+	//   - ARTEX_MASTER_KEY_FILE 所指主密钥文件（专属父目录自动升级为拒绝根）。
+	pathguard.RegisterSecretFile(filepath.Join(keyDir, "jwt.key"))
+	if base, err := filepath.Abs(config.BaseDir()); err == nil {
+		pathguard.RegisterSecretFile(filepath.Join(base, "jwt.key"))
+	}
+	if dataAbs, err := filepath.Abs(*dataDir); err == nil {
+		pathguard.RegisterSecretFile(filepath.Join(dataAbs, "jwt.key"))
+	}
+	if configuredKeyDir != "" {
+		pathguard.RegisterSecretDir(keyDir)
+	}
+	if masterKey := config.MasterKeyPath(); masterKey != "" {
+		pathguard.RegisterSecretFile(masterKey)
 	}
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir)
 	httpSrv := &http.Server{

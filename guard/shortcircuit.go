@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/pathguard"
 )
 
 // ============================================================================
@@ -110,8 +111,9 @@ var platformAllowTools = map[string]bool{
 // 本机侦察手法不受影响。
 //
 // 【本表的固有上限】这是对工具入参的字符串预筛，不是路径解析级强制。
-// `cat $(realpath ../../../jwt.key)` 这类经 shell 展开后才现形的路径绕得过。
-// 真正闭合要等 V2 G-02①-b 的 env 白名单 + 执行前 realpath 校验。
+// 字面通配形态（/app/conf?g.json、/app/jwt.ke?）由下方 globCredentialHit 补位；
+// `cat $(realpath ../../../jwt.key)` 这类经命令替换才现形的路径仍绕得过，
+// 由 pathguard（Stage-1 真实路径层）兜底。
 var platformCredentialRe = regexp.MustCompile(
 	`(?i)(` +
 		// 平台签名密钥
@@ -154,6 +156,53 @@ var platformCredentialRe = regexp.MustCompile(
 // 文件一起拦掉，而那可能正是要取的证据。
 var platformCredentialLooseRe = regexp.MustCompile(
 	`(?i)/app/j[\s._-]*w[\s._-]*t[\s._-]*\.?[\s._-]*k[\s._-]*e[\s._-]*y`)
+
+// globCredentialHit 补上 platformCredentialRe 的通配符盲区（P1-6）。
+//
+// Bash 路径名展开后才现形的 `/app/conf?g.json`、`/app/jwt.ke?`、
+// `/app/[c]onfig.json`、`/app/{conf,notes}ig.json` 在入参里没有秘密字面子串；
+// 这里按「模式能否展开命中平台秘密」保守拒绝（复用 pathguard 的已登记清单，
+// 因此启动期注入的自定义 jwt.key / ARTEX_MASTER_KEY_FILE 也被覆盖）。
+func globCredentialHit(input []byte, normalized string) bool {
+	scan := func(s string) bool {
+		for _, chunk := range pathguard.GlobPathChunks(s) {
+			if !pathguard.HasGlobMeta(chunk) {
+				continue
+			}
+			for _, variant := range pathguard.BraceVariants(chunk) {
+				if pathguard.GlobHitsPlatformSecret(variant) {
+					return true
+				}
+				// 相对回溯（工作目录 <data>/sessions/<key>）：../../ 到 <data>，
+				// ../../../ 到 /app，两个落点都要按模式保守判定。
+				if rel, ok := appRelativeSuffix(variant); ok {
+					if pathguard.GlobHitsPlatformSecret("/app/"+rel) ||
+						pathguard.GlobHitsPlatformSecret("/app/data/"+rel) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if scan(string(input)) {
+		return true
+	}
+	return normalized != "" && scan(normalized)
+}
+
+// appRelativeSuffix 识别 `(../){2,}<rest>`（回溯出 agent 会话工作区）。
+func appRelativeSuffix(s string) (string, bool) {
+	n := 0
+	for strings.HasPrefix(s, "../") {
+		s = s[3:]
+		n++
+	}
+	if n < 2 || s == "" {
+		return "", false
+	}
+	return s, true
+}
 
 const (
 	msgPlatformAsk = "该工具用于修改平台自身配置（建/改自定义工具、skill、资产库）。" +
@@ -213,7 +262,8 @@ func shortCircuit(toolName string, input []byte) *intercept.Decision {
 	// 归一化失败（非 JSON）返回空串，保持纯 raw 匹配（零行为差异）。
 	normalized := intercept.NormalizeToolInput(input)
 	if platformCredentialRe.Match(input) || platformCredentialLooseRe.Match(input) ||
-		(normalized != "" && (platformCredentialRe.MatchString(normalized) || platformCredentialLooseRe.MatchString(normalized))) {
+		(normalized != "" && (platformCredentialRe.MatchString(normalized) || platformCredentialLooseRe.MatchString(normalized))) ||
+		globCredentialHit(input, normalized) {
 		return &intercept.Decision{
 			Action:   "deny",
 			RuleName: "[代码常量] 平台凭据/进程环境",

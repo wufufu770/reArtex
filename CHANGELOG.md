@@ -1,3 +1,13 @@
+## 0.18.318 — fix(pathguard)：glob 通配符与动态秘密路径拒绝面闭合（STEP3 D-P1-6/7，A-16）
+
+**现状**：`/app/conf?g.json`、`/app/jwt.ke?` 绕过 pathguard 真实路径与 guard 字符串预筛；实际 `<ARTEX_KEY_DIR>/jwt.key`、`ARTEX_MASTER_KEY_FILE` 未登记进 `secretRoots`，裸机/自定义目录可被 agent 文件工具读取。
+
+**落地**：`pathguard/tokens.go`/`pathguard.go` 保守处理 glob 片段与花括号展开、按 `path.Match`+`filepath.Glob` fail-closed 拒绝；新增 `RegisterSecretFile`/`envSecretEntries` 动态登记实际密钥路径；`guard/shortcircuit.go` 增 `globCredentialHit`；`cmd/artex/main.go` 启动期注入实际 jwt.key 与主密钥路径（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./pathguard ./guard ./cmd/artex`；隔离库 `./pathguard ./guard` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.317 — fix(shellcmd)：awk/sed 只读判定 fail-closed 收紧（STEP3 D-P1-3，A-16）
 
 **现状**：`awk 'BEGIN{print "rm -rf /" | "/bin/sh"}'`、`sed 's/^/id/e;p'` 被误判严格只读，使 `BaselineHitDetail` 跳过破坏特征扫描。

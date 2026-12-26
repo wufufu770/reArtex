@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/internal/shellcmd"
@@ -55,7 +57,9 @@ func pathCandidates(tok string) []string {
 		if !pathStart(tok, i) {
 			continue
 		}
-		cand := strings.TrimRight(tok[i:], ".,;:!?)]}'\"")
+		// 注意不能裁掉结尾的 ? ] }：它们可能是 glob 元字符（/app/jwt.ke?、
+		// /app/conf[g]），裁掉就把通配符形态还原不成秘密路径了（P1-6）。
+		cand := strings.TrimRight(tok[i:], ".,;:!)\"'")
 		if cand == "" {
 			continue
 		}
@@ -140,6 +144,24 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 			cdDirs := shellBases(src, workingDir)
 			hasVarRef := strings.ContainsAny(src, "$`")
 			bases := append([]string{workingDir}, cdDirs...)
+			// P1-6：tokenSplitter 含 [ ] { } ,，直接切 token 会把
+			// /app/[c]onfig.json、/app/{conf,other}ig.json 拆成无害碎片。
+			// 切分前先按「不切开 glob」的分隔符取完整片段，再做有界花括号展开，
+			// 然后按各基目录走 glob 保守判定。
+			for _, chunk := range GlobPathChunks(src) {
+				if !HasGlobMeta(chunk) {
+					continue
+				}
+				for _, variant := range BraceVariants(chunk) {
+					for _, cand := range pathCandidates(variant) {
+						for _, base := range bases {
+							if err := judge(cand, base); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
 			for _, tok := range roleFilteredTokens(src) {
 				for _, cand := range tokenCandidates(tok) {
 					for _, base := range bases {
@@ -220,6 +242,12 @@ func skipRoleArgs(argv []string, skip []bool) {
 // checkCandidate 对单个候选按给定基目录做「字符串层 + 真实路径层」两段判定
 // （A-11 口径；0.18.4 起供 workingDir 与各 cd 目标复用，报错文案不变）。
 func checkCandidate(toolName, cand, base string) error {
+	if HasGlobMeta(cand) {
+		if err := checkGlobPath(cand, base); err != nil {
+			return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
+		}
+		return nil
+	}
 	cleaned := joinWithBase(cand, base)
 	if err := denyReason(cleaned); err != nil {
 		return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
@@ -242,7 +270,7 @@ func checkCandidate(toolName, cand, base string) error {
 // 超长 token 是压缩文本之类的杂物，不值得为它逐层爬文件系统。
 func tokenCandidates(tok string) []string {
 	cands := pathCandidates(tok)
-	bare := strings.TrimRight(tok, ".,;:!?)]}'\"")
+	bare := strings.TrimRight(tok, ".,;:!)\"'")
 	// 0.18.4：含 / 但无路径起点的 token（`data/traffic/_ca/x.pem`）此前只取「从
 	// 第一个 / 起的后缀」，前缀段被丢掉——整段相对路径也必须是一个候选，否则
 	// 按子目录相对路径读秘密仍然漏判。
@@ -256,4 +284,223 @@ func tokenCandidates(tok string) []string {
 		return nil
 	}
 	return []string{bare}
+}
+
+// ============================================================================
+// P1-6：glob 通配符保守判定
+//
+// `cat /app/conf?g.json` 在入参里没有 /app/config.json 这个字面子串，Bash
+// 路径名展开后才现形；resolveReal 对不存在的模式只会回退到父目录锚点，
+// 得到字面的 `/app/conf?g.json`，两段字符串判定都会漏掉。
+//
+// 口径（宁多判不漏判）：
+//  1. 模式层：模式能否展开命中任何已登记秘密（含仅凭字面前缀的保守命中）；
+//  2. 展开层：filepath.Glob 实际展开后的每一项再走 resolveReal + denyReason，
+//     抓「glob 命中指向秘密的软链」。
+// ============================================================================
+
+// globChunkSplitter 比 tokenSplitter 更窄：刻意不切开 [ ] { } ,，
+// 以便 /app/[c]onfig.json、/app/{conf,other}ig.json 在切 token 之前保持完整。
+const globChunkSplitter = " \t\r\n\"'`;|&<>()$"
+
+// GlobPathChunks 按 shell 分隔符切出保留 glob 元字符的片段（供 guard 预筛复用）。
+func GlobPathChunks(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return strings.ContainsRune(globChunkSplitter, r) })
+}
+
+// HasGlobMeta 判断路径片段是否含 shell 路径名展开元字符。
+func HasGlobMeta(p string) bool {
+	return strings.ContainsAny(p, "*?[{")
+}
+
+const (
+	maxGlobMatches   = 256
+	maxBraceVariants = 32
+)
+
+// BraceVariants 对 {a,b} / {1..3} 做有界展开；无花括号或超限（含畸形）时原样返回。
+func BraceVariants(s string) []string {
+	var out []string
+	var expand func(string, int)
+	expand = func(cur string, depth int) {
+		if depth > 4 || len(out) >= maxBraceVariants {
+			if len(out) < maxBraceVariants {
+				out = append(out, cur)
+			}
+			return
+		}
+		start := strings.IndexByte(cur, '{')
+		if start < 0 {
+			out = append(out, cur)
+			return
+		}
+		end := -1
+		level := 0
+		for i := start; i < len(cur); i++ {
+			switch cur[i] {
+			case '{':
+				level++
+			case '}':
+				level--
+				if level == 0 {
+					end = i
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			out = append(out, cur)
+			return
+		}
+		alts := braceAlts(cur[start+1 : end])
+		if len(alts) < 2 {
+			out = append(out, cur)
+			return
+		}
+		for _, alt := range alts {
+			expand(cur[:start]+alt+cur[end+1:], depth+1)
+			if len(out) >= maxBraceVariants {
+				return
+			}
+		}
+	}
+	expand(s, 0)
+	if len(out) == 0 {
+		return []string{s}
+	}
+	return out
+}
+
+func braceAlts(inner string) []string {
+	if parts := strings.Split(inner, ".."); len(parts) == 2 {
+		lo, e1 := strconv.Atoi(parts[0])
+		hi, e2 := strconv.Atoi(parts[1])
+		if e1 == nil && e2 == nil && hi >= lo && hi-lo < 16 {
+			var out []string
+			for n := lo; n <= hi; n++ {
+				out = append(out, strconv.Itoa(n))
+			}
+			return out
+		}
+	}
+	var out []string
+	depth, last := 0, 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, inner[last:i])
+				last = i + 1
+			}
+		}
+	}
+	out = append(out, inner[last:])
+	if len(out) < 2 || len(out) > 16 {
+		return nil
+	}
+	return out
+}
+
+// globLiteralPrefix 取首个 glob 元字符之前的字面前缀。
+func globLiteralPrefix(pattern string) string {
+	if i := strings.IndexAny(pattern, "*?[{"); i >= 0 {
+		return pattern[:i]
+	}
+	return pattern
+}
+
+// globCouldMatch 判断一个 glob 模式是否可能展开出 literal（含字面前缀保守兜底）。
+// path.Match 与 Bash 路径名展开同口径：* / ? / [...] 均不跨 /。
+func globCouldMatch(pattern, literal string) bool {
+	if ok, err := path.Match(pattern, literal); err == nil && ok {
+		return true
+	}
+	// 模式非法（如未闭合 [）或前缀已经覆盖秘密时仍按「可能命中」拒绝（fail-closed）。
+	prefix := globLiteralPrefix(pattern)
+	if prefix == "" || prefix == "/" {
+		return false
+	}
+	return strings.HasPrefix(literal, prefix) || strings.HasPrefix(prefix, literal+"/")
+}
+
+// globCouldHitProc 判断通配符模式是否可能落到 /proc/<pid>/{environ,cmdline,...}。
+func globCouldHitProc(pattern string) bool {
+	if !strings.HasPrefix(pattern, "/proc/") {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(pattern, "/proc/"), "/")
+	if len(parts) < 2 || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
+		return false
+	}
+	for _, s := range procSecrets {
+		if ok, err := path.Match(parts[1], s); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+// GlobHitsPlatformSecret 保守判断 glob 模式是否可能命中已登记的平台秘密。
+// 供 guard/shortcircuit.go 的字符串预筛复用；不判 /proc 段（那里由短路表按既有
+// 本地侦察豁免口径专门处理，例如 /proc/*/cmdline 仍放行）。
+func GlobHitsPlatformSecret(pattern string) bool {
+	entries := secretEntries()
+	for _, variant := range BraceVariants(pattern) {
+		p := filepath.Clean(variant)
+		for _, e := range entries {
+			if globCouldMatch(p, e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func denyGlobPattern(pattern string) error {
+	entries := secretEntries()
+	for _, variant := range BraceVariants(pattern) {
+		p := filepath.Clean(variant)
+		for _, e := range entries {
+			if globCouldMatch(p, e) {
+				return fmt.Errorf("通配符路径可能命中 ARTEX 平台自身的凭据/控制面文件 (%s)", e)
+			}
+		}
+		if globCouldHitProc(p) {
+			return fmt.Errorf("通配符路径可能命中进程环境入口 (%s)", p)
+		}
+	}
+	return nil
+}
+
+// checkGlobPath 是含 glob 元字符候选的统一判定入口（Check 与 tokens 层共用）。
+func checkGlobPath(cand, base string) error {
+	for _, variant := range BraceVariants(cand) {
+		joined := joinWithBase(variant, base)
+		if err := denyGlobPattern(joined); err != nil {
+			return err
+		}
+		matches, err := filepath.Glob(joined)
+		if err != nil {
+			return fmt.Errorf("glob 模式 %q 无法解析（%v）——按拒绝处理", joined, err)
+		}
+		if len(matches) > maxGlobMatches {
+			return fmt.Errorf("glob 模式 %q 展开超过 %d 项——按拒绝处理", joined, maxGlobMatches)
+		}
+		for _, m := range matches {
+			real, err := resolveReal(m, "")
+			if err != nil {
+				return fmt.Errorf("展开为 %s: %w", m, err)
+			}
+			if err := denyReason(real); err != nil {
+				return fmt.Errorf("展开为 %s: %w", m, err)
+			}
+		}
+	}
+	return nil
 }

@@ -22,10 +22,14 @@ import (
 // 保持为 Go 常量而非 DB/settings，理由同 guard/shortcircuit.go: 安全边界不能挂在
 // 任何可热改的存储上，否则一次 PUT /api/settings 就能整体关闭。
 var secretRoots = []string{
-	"/app/jwt.key",          // JWT 签名密钥
+	"/app/jwt.key",          // JWT 签名密钥（容器内规范位置）
 	"/app/.env",             // 容器环境变量落盘（含 DSN 与 LLM key）
 	"/app/data/traffic/_ca", // MITM CA 私钥
 	"/run/secrets",          // docker secret（数据库连接串等）：只读挂载，删不掉也清不掉
+	// A-09：容器内 config.json 的两个规范位置（与 guard/shortcircuit.go 同口径）；
+	// 其它部署位置由启动期 SetSecretConfigPath 注入。
+	"/app/config.json",
+	"/app/data/config.json",
 }
 
 // procSecrets 是 /proc 下会泄露宿主/容器进程环境的入口。形态特殊（PID 段可变），
@@ -56,6 +60,138 @@ func SetSecretConfigPath(p string) {
 	secretConfigMu.Lock()
 	secretConfigPath = p
 	secretConfigMu.Unlock()
+}
+
+// dynamicSecrets 保存启动期注入的「本实例实际生效」的秘密路径（P1-7，A-16）：
+//   - files：具体秘密文件的绝对路径（jwt.key、ARTEX_MASTER_KEY_FILE 所指主密钥等）；
+//   - roots：专属秘密目录（显式 ARTEX_KEY_DIR、专用 secrets 目录等，目录内一律拒绝）。
+//
+// 与 secretConfigPath 同口径：启动期写一次、此后只读；RWMutex 兜住启动早期并发窗口。
+// 刻意不并入 secretRoots 静态切片：测试用 withSecretRoots 整体替换静态清单，
+// 动态注入独立存放才不会互相污染。
+var (
+	dynamicSecretMu    sync.RWMutex
+	dynamicSecretFiles []string
+	dynamicSecretRoots []string
+)
+
+// RegisterSecretFile 登记一个具体秘密文件的绝对路径（文件名级精确拒绝）。
+// 同时跟随其真实路径别名（软链现形），并在父目录属于「专属秘密目录」时把父目录
+// 升级为目录级拒绝根。
+func RegisterSecretFile(p string) {
+	abs, err := filepath.Abs(strings.TrimSpace(p))
+	if err != nil || abs == "" || abs == string(filepath.Separator) {
+		return
+	}
+	files := realVariants(abs)
+	parent := filepath.Dir(abs)
+	dynamicSecretMu.Lock()
+	dynamicSecretFiles = appendUnique(dynamicSecretFiles, files...)
+	if isDedicatedSecretDir(parent) {
+		dynamicSecretRoots = appendUnique(dynamicSecretRoots, parent)
+	}
+	dynamicSecretMu.Unlock()
+}
+
+// RegisterSecretDir 登记一个专属秘密目录为拒绝根（目录内既有文件与新建文件一律拒绝）。
+func RegisterSecretDir(p string) {
+	abs, err := filepath.Abs(strings.TrimSpace(p))
+	if err != nil || abs == "" || abs == string(filepath.Separator) {
+		return
+	}
+	roots := realVariants(abs)
+	dynamicSecretMu.Lock()
+	dynamicSecretRoots = appendUnique(dynamicSecretRoots, roots...)
+	dynamicSecretMu.Unlock()
+}
+
+func appendUnique(dst []string, vals ...string) []string {
+	for _, v := range vals {
+		found := false
+		for _, e := range dst {
+			if e == v {
+				found = true
+				break
+			}
+		}
+		if !found {
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
+
+// isDedicatedSecretDir 判断目录名是否明确专用于存放密钥/秘密。
+// 只做「升级目录级拒绝」的充分条件：像 /、/app、/home、/opt/artex 这类
+// 宽泛目录绝不整体拒绝——agent 的工作区就在它们下面。
+func isDedicatedSecretDir(dir string) bool {
+	base := strings.ToLower(filepath.Base(dir))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return false
+	}
+	if strings.Contains(base, "secret") {
+		return true
+	}
+	for _, seg := range strings.FieldsFunc(base, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	}) {
+		if seg == "key" || seg == "keys" {
+			return true
+		}
+	}
+	return false
+}
+
+// realVariants 返回路径本身及其 EvalSymlinks 真实路径别名（仅去重、不报错）。
+func realVariants(abs string) []string {
+	out := []string{abs}
+	if real, err := filepath.EvalSymlinks(abs); err == nil && real != abs {
+		out = append(out, real)
+	}
+	return out
+}
+
+// envSecretEntries 按进程环境补出实际生效的秘密路径（P1-7 纵深防御）。
+//
+// ARTEX_KEY_DIR 与 ARTEX_MASTER_KEY_FILE 是 server/auth.go 与
+// config/masterkey.go 的唯一真相来源；在判定期读取（而非 init 快照）可让
+// 不经过 cmd/artex.main 注入的嵌入式/测试进程同样受保护。main 仍显式注入
+// BaseDir()/jwt.key 与 <dataDir>/jwt.key（无环境变量时的默认落点与迁移残留）。
+func envSecretEntries() []string {
+	var out []string
+	if keyDir := strings.TrimSpace(os.Getenv("ARTEX_KEY_DIR")); keyDir != "" {
+		if abs, err := filepath.Abs(keyDir); err == nil && abs != string(filepath.Separator) {
+			out = append(out, realVariants(abs)...)
+			out = append(out, realVariants(filepath.Join(abs, "jwt.key"))...)
+		}
+	}
+	if mk := strings.TrimSpace(os.Getenv("ARTEX_MASTER_KEY_FILE")); mk != "" {
+		if abs, err := filepath.Abs(mk); err == nil && abs != string(filepath.Separator) {
+			out = append(out, realVariants(abs)...)
+			if isDedicatedSecretDir(filepath.Dir(abs)) {
+				out = append(out, realVariants(filepath.Dir(abs))...)
+			}
+		}
+	}
+	return out
+}
+
+// secretEntries 返回当前所有已登记的平台秘密路径（静态根 + 动态根/文件 + env + config）。
+// 供通配符保守判定复用；不覆盖 /proc 族（那里按进程入口规则单独判定）。
+func secretEntries() []string {
+	dynamicSecretMu.RLock()
+	out := make([]string, 0, len(secretRoots)+len(dynamicSecretRoots)+len(dynamicSecretFiles)+2)
+	out = append(out, secretRoots...)
+	out = append(out, dynamicSecretRoots...)
+	out = append(out, dynamicSecretFiles...)
+	dynamicSecretMu.RUnlock()
+	out = append(out, envSecretEntries()...)
+	secretConfigMu.RLock()
+	if secretConfigPath != "" {
+		out = append(out, secretConfigPath)
+	}
+	secretConfigMu.RUnlock()
+	return out
 }
 
 // pathParams 给出各内置文件工具承载路径的参数名。取自 norma v0.4.3 的 Spec.Schema。
@@ -92,6 +228,15 @@ func Check(toolName string, input []byte, workingDir string) error {
 		if !ok || raw == "" {
 			continue // 参数缺省时工具回落到 WorkingDir，不构成越界
 		}
+		// P1-6：含 glob 元字符的路径不能当字面量解析——resolveReal 对不存在的
+		// 模式只回退到父目录锚点，而 Bash / Glob 工具会在运行时把通配符展开成
+		// 真实秘密路径（/app/conf?g.json → /app/config.json）。
+		if HasGlobMeta(raw) {
+			if err := checkGlobPath(raw, workingDir); err != nil {
+				return fmt.Errorf("拒绝 %s %s=%q: %w", toolName, key, raw, err)
+			}
+			continue
+		}
 		resolved, err := resolveReal(raw, workingDir)
 		if err != nil {
 			// 解析不出真实路径（含悬空符号链接）时不猜，按拒绝处理更安全；
@@ -106,18 +251,38 @@ func Check(toolName string, input []byte, workingDir string) error {
 }
 
 func denyReason(real string) error {
-	for _, root := range secretRoots {
-		if real == root || strings.HasPrefix(real, root+"/") {
-			return fmt.Errorf("目标是 ARTEX 平台自身的凭据/控制面文件 (%s)", root)
-		}
-	}
-	// A-09：config.json（可能含明文 DSN）。路径启动期注入；未登记（测试环境/
-	// 无配置文件）时不拦，行为与旧版一致。
+	// A-09：config.json（可能含明文 DSN）先判——启动期注入的路径必须保留
+	// 「平台自身的配置文件」拒绝文案（server.tier0SecretConfigPathInstalled
+	// 靠它核验）；即便同一路径也落在静态/动态清单里也不改变这条文案。
 	secretConfigMu.RLock()
 	cfg := secretConfigPath
 	secretConfigMu.RUnlock()
 	if cfg != "" && (real == cfg || strings.HasPrefix(real, cfg+"/")) {
 		return fmt.Errorf("目标是 ARTEX 平台自身的配置文件（可能含明文数据库口令）(%s)", cfg)
+	}
+	for _, root := range secretRoots {
+		if real == root || strings.HasPrefix(real, root+"/") {
+			return fmt.Errorf("目标是 ARTEX 平台自身的凭据/控制面文件 (%s)", root)
+		}
+	}
+	dynamicSecretMu.RLock()
+	roots := append([]string(nil), dynamicSecretRoots...)
+	files := append([]string(nil), dynamicSecretFiles...)
+	dynamicSecretMu.RUnlock()
+	for _, root := range roots {
+		if real == root || strings.HasPrefix(real, root+"/") {
+			return fmt.Errorf("目标是 ARTEX 平台自身的凭据目录 (%s)", root)
+		}
+	}
+	for _, f := range files {
+		if real == f || strings.HasPrefix(real, f+"/") {
+			return fmt.Errorf("目标是 ARTEX 平台自身的凭据文件 (%s)", f)
+		}
+	}
+	for _, e := range envSecretEntries() {
+		if real == e || strings.HasPrefix(real, e+"/") {
+			return fmt.Errorf("目标是 ARTEX 平台自身的凭据文件 (%s)", e)
+		}
 	}
 	if procSecretMatch(real) {
 		return fmt.Errorf("目标是进程环境入口 %s（可读到 ARTEX_PG_DSN 与 LLM key）", real)
