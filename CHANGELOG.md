@@ -1,3 +1,16 @@
+## 0.18.276 — perf(db)：llm_usage 索引与去 COALESCE 谓词（100× 计划 CARD-03）
+
+**现状**：EXPLAIN 实证 `llm_usage` 无 `ts` 索引，且 `WHERE COALESCE(task_id,'')=$1` 让 `idx_llm_usage_task` 失效；389,464 行上统计与任务归因均走 `Seq Scan`。
+
+**落地**（先按 3C dry-run 口径评估，审计链零触碰）：
+- `db/llm_usage.go` `llmUsageSchema` 幂等新增 `(ts)`、`(task_id, ts)`、`(profile_name, ts)`、`(worker, ts)` 四个索引。
+- `db/llm_usage.go` / `db/token_budget.go` 把非空 taskID 的 `COALESCE(task_id,'') = $1` 改为 `task_id = $1`（所有调用方均要求非空 taskID）；保留 `COALESCE(task_id,'') = ''` 以覆盖 NULL 行。
+- `db/llm_usage_index_test.go`：验证四索引存在、NULL/空串/目标任务三态下新谓词与旧 COALESCE 口径逐位一致、EXPLAIN 证明 `(task_id, ts)` 谓词可命中 `idx_llm_usage_task_ts`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db`；隔离库 `TestLLMUsageIndexesAndPredicateParity|^TestSchemaReady|^TestEnsureFunctions|^TestAttribution|^TestTokenBudget|^TestCostNoDoubleCount` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.275 — perf(compact)：冷图压缩自学习 fail-fast（100× 计划 CARD-02）
 
 **现状**：生产 10 分 50 秒日志切片中 585/1000 行为 `[compaction]` 压缩失败（487 超时 + 98 空 body），且每块 3 次重试 + 连续 2 轮才落 `coldFallbackDigest`，对已证伪端点反复付费。

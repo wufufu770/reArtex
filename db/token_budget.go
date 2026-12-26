@@ -245,7 +245,7 @@ func (d *DB) attributionRows(taskID string, dailyWindow bool) ([]BudgetAttributi
 	if dailyWindow {
 		window = ` AND ts >= date_trunc('day', now())`
 	}
-	slices, err := d.usageSlices(` WHERE COALESCE(task_id,'') = $1`+window, taskID)
+	slices, err := d.usageSlices(` WHERE task_id = $1`+window, taskID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("聚合 llm_usage 失败: %w", err)
 	}

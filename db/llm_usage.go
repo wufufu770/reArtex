@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+-- CARD-03：窗口统计/按 worker/profile 读放大治理；去 COALESCE 后上述与下列
+-- 索引均可被规划器命中，审计链表不受影响。
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts       ON llm_usage(ts);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_task_ts  ON llm_usage(task_id, ts);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_prof_ts  ON llm_usage(profile_name, ts);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_work_ts  ON llm_usage(worker, ts);
 `
 
 // llmUsageSchemaReady 记录某个连接池已经应用过 llm_usage 的 DDL。
@@ -107,7 +113,7 @@ SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
-WHERE COALESCE(task_id,'') = $1
+WHERE task_id = $1
 GROUP BY model
 ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
 	if err != nil {
@@ -138,7 +144,7 @@ func (d *DB) TotalTokensForTask(taskID string) (int64, error) {
 	err := d.QueryRow(`
 SELECT COALESCE(SUM(input_tokens),0) + COALESCE(SUM(output_tokens),0)
 FROM llm_usage
-WHERE COALESCE(task_id,'') = $1`, taskID).Scan(&total)
+WHERE task_id = $1`, taskID).Scan(&total)
 	if err != nil {
 		return 0, err
 	}
@@ -478,7 +484,7 @@ const cacheShareSelect = `COUNT(*),
 // 空 key 的「任务」没有业务语义）。
 func (d *DB) CacheShareByTask(taskID string) (*CacheShareStat, error) {
 	s := &CacheShareStat{Scope: "task", Key: taskID}
-	err := d.QueryRow(`SELECT `+cacheShareSelect+` FROM llm_usage WHERE COALESCE(task_id,'') = $1`, taskID).
+	err := d.QueryRow(`SELECT `+cacheShareSelect+` FROM llm_usage WHERE task_id = $1`, taskID).
 		Scan(&s.Calls, &s.InputTokens, &s.CacheRead, &s.SharedReads)
 	if err != nil {
 		return nil, fmt.Errorf("缓存共享统计失败: %w", err)
