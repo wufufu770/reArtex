@@ -1,3 +1,13 @@
+## 0.18.315 — fix(config)：libpq KV 口令脱敏与 ARTEX_PG_ADMIN_DSN 自检（STEP3 D-P1-4/5）
+
+**现状**：`config.Redact` 只打码 URI 形态，`host=... password=S3cr3t dbname=...` 原样进日志/错误；`CheckSecretEnv` 与根 `verify-secret-env.sh` 漏检 `ARTEX_PG_ADMIN_DSN`（超级用户明文 DSN），根脚本还列不存在的 `ARTEX_MASTER_KEY`。
+
+**落地**：`Redact` 增 libpq key=value 口令正则打码（大小写不敏感、单引号转义）；两处 secretEnvKeys 对齐真实 env（加 `ARTEX_PG_ADMIN_DSN`，移除不存在键）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./config`、`bash -n verify-secret-env.sh`、`go test ./config` 全绿；独立探针验证 URI/KV 打码与 `ARTEX_REQUIRE_ENV_SCRUB=1` 实测检出。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.314 — fix(cve-mcp)：sync-once 初始化生命周期上下文防 nil ctx panic（STEP3 D-P1-1）
 
 **现状**：`reartex-cve-mcp sync-once` 只 Register+TriggerOnce 未 Start，`s.ctx==nil` 传给 GHSA `runGHSASync` 执行 `ctx.Err()` 触发 panic，退出码 1、GHSA 永不更新。

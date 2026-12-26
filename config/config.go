@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -265,22 +266,38 @@ func (d Database) buildDSN() string {
 	return u.String()
 }
 
-// String is a redacted view of the resolved DSN (password masked) for logging.
+// libpqKVPasswordRe 匹配 libpq key=value 形态连接串里的口令键（password/pass/pwd，
+// 大小写不敏感）。值可以单引号包裹（引号内允许反斜杠转义或双写单引号），否则取到空白为止。
+var libpqKVPasswordRe = regexp.MustCompile(`(?i)(?:^|\s)(?:password|pass|pwd)\s*=\s*(?:'(?:\\.|''|[^'\\])*'|[^\s]*)`)
+
+// redactLibpqKV 把 key=value DSN 中口令键的值替换成 ***，保留键名与分隔符。
+func redactLibpqKV(dsn string) string {
+	return libpqKVPasswordRe.ReplaceAllStringFunc(dsn, func(m string) string {
+		eq := strings.IndexByte(m, '=')
+		if eq < 0 {
+			return m
+		}
+		return m[:eq+1] + "***"
+	})
+}
+
+// Redact 是连接串的脱敏视图（口令打码），用于日志与错误信息。
+// URI 形态沿用 url.UserPassword 的 **** 打码；url.Parse 失败或被解析成无
+// UserInfo 的 libpq key=value 形态（如 host=... password=... dbname=...）
+// 则按 key=value 脱敏，避免明文口令进日志与 ping 错误。
 func Redact(dsn string) string {
 	u, err := url.Parse(dsn)
-	if err != nil {
-		return dsn
-	}
-	if u.User != nil {
+	if err == nil && u.User != nil {
 		if _, hasPw := u.User.Password(); hasPw {
 			u.User = url.UserPassword(u.User.Username(), "****")
 		}
+		return redactLibpqKV(u.String())
 	}
-	return fmt.Sprintf("%s", u.String())
+	return redactLibpqKV(dsn)
 }
 
 // secretEnvKeys 是平台自身凭据在环境块里的键名。
-var secretEnvKeys = []string{"ARTEX_PG_DSN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"}
+var secretEnvKeys = []string{"ARTEX_PG_DSN", "ARTEX_PG_ADMIN_DSN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"}
 
 // SecretEnvReport 是启动自检的结论。
 type SecretEnvReport struct {
