@@ -1,3 +1,13 @@
+## 0.18.286 — perf(web)：dashboard 静态/动态轮询分层去重（100× 计划 CARD-10）
+
+**现状**：dashboard 原 15s 轮询一次把动态面（traffic/assetCounts/usageStats/loopMetrics）与静态配置面（agents/mcpServers/skills/tools/llmProfiles）合并请求，静态配置重复读放大；任务/发现/审批 5s 刷新保持不变。
+
+**落地**：`web/src/app/(main)/dashboard/page.tsx` 拆分两条 useEffect——动态面仍 15s，静态配置面降为 30s；不新增侧边栏、不改 API 契约与鉴权、不削弱实时性关键面。edge 侧对账与唤醒已有节流且生产 `artex_edge_wake_fired_total=0`，不冒进改调度语义。
+
+**验证**：`npm run test:guards` 13 项全绿、`npx tsc --noEmit` 无错、`npm run build:static` 成功。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.285 — perf(graph)：SnapshotVersion 覆盖索引（100× 计划 CARD-09）
 
 **现状**：`SnapshotVersion` 每次 planner 轮对 `exploration_nodes` 做 `Σcontent_version + COUNT(*)` 全图扫堆；维护触发器写驱动计数器会遗漏多条权威写路径（陈旧版本 = 快照假命中），故不改写路径。

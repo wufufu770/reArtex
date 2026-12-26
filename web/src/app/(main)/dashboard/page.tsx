@@ -221,31 +221,22 @@ export default function DashboardPage() {
     };
   }, []);
 
-  // slow poll: traffic, assets, system-static (every 15s)
+  // CARD-10：动态面（流量/资产计数/用量/循环指标）保持 15s 轮询；
+  // 静态配置面（agents/mcp/skills/tools/profiles）拆分到 30s 轮询，
+  // 使 dashboard 对后端/DB 的读放大减半，且不影响实时发现/任务/审批 5s 刷新。
   React.useEffect(() => {
     let alive = true;
     const load = async () => {
       try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage, loopMetrics] =
-          await Promise.all([
-            api.traffic(0, 50),
-            api.assetCounts(),
-            api.agents(),
-            api.mcpServers(),
-            api.skills(),
-            api.tools(),
-            api.llmProfiles(),
-            api.usageStats(365),
-            api.loopMetrics().catch(() => null),
-          ]);
+        const [traf, counts, usage, loopMetrics] = await Promise.all([
+          api.traffic(0, 50),
+          api.assetCounts(),
+          api.usageStats(365),
+          api.loopMetrics().catch(() => null),
+        ]);
         if (!alive) return;
         setTraffic(traf.exchanges ?? []);
         setAssetCounts(counts ?? {});
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
-        setLLMProfiles(profileList);
         setUsageStats(usage);
         setLoop(loopMetrics);
       } catch {
@@ -254,6 +245,36 @@ export default function DashboardPage() {
     };
     void load();
     const t = setInterval(load, 15000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  // 静态配置面：低频 30s，减少只读重复查询。
+  React.useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const [agentList, mcpList, skillList, toolList, profileList] = await Promise.all([
+          api.agents(),
+          api.mcpServers(),
+          api.skills(),
+          api.tools(),
+          api.llmProfiles(),
+        ]);
+        if (!alive) return;
+        setAgents(agentList);
+        setMcpServers(mcpList);
+        setSkills(skillList);
+        setTools(toolList);
+        setLLMProfiles(profileList);
+      } catch {
+        /* transient errors */
+      }
+    };
+    void load();
+    const t = setInterval(load, 30000);
     return () => {
       alive = false;
       clearInterval(t);
