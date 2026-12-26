@@ -27,8 +27,11 @@ const DeferredExecutorTool = "ExecuteExtraTool"
 //   - 转发器调用：取载荷 tool_name 为有效名、params 为有效入参；
 //   - 载荷畸形/空名：回退原值（执行侧会拒绝同一载荷，见上）。
 //
-// 调用方（guard 的 applyIntercept）把返回值用于 IsToolEnabled / Match / Judge /
-// Log / HandleAsk 全链——审计与审批记录里看到的是【实际执行的工具名与参数】。
+// 调用方（guard 的 preToolUse / applyIntercept）在锁定基线与短路表求值【之前】
+// 调用本函数，并把返回值用于 BaselineHitDetail / shortCircuit / IsToolEnabled /
+// Match / Judge / Log / HandleAsk 全链——破坏特征、平台拒绝名单、审计与审批记录
+// 看到的都是【实际执行的工具名与参数】。畸形载荷按原外层名与原载荷严格判定
+// （转发器 Run 会拒绝同一载荷，治理放行与执行拒绝不会同时发生）。
 func UnwrapDeferredName(tool string, input json.RawMessage) (string, json.RawMessage) {
 	if !strings.EqualFold(tool, DeferredExecutorTool) {
 		return tool, input

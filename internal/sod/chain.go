@@ -694,9 +694,19 @@ func (c *Chain) PreToolUse(ctx context.Context, name string, input []byte) (bool
 	// ⑤.8 锁定基线（v4.1 §10-F1 防御性复查）：guard 预检已在一切 allow 短路
 	// 之前拦过一次；这里兜「guard 未装配 / 被 env 停用」的路径，并让基线拒绝
 	// 也留 sod 账本行（可回放、可统计）。
-	if bv := sodpolicy.BaselineHitDetail(call.toolName, call.payload); bv.Reason != "" {
+	// 延迟转发（ExecuteExtraTool）的外层名会让 baselineDestructiveRes 失明：
+	// 外层原判保持，再用解包后的【实际执行】工具名与 params 复查一次（只增不减）。
+	baselineName, baselinePayload := call.toolName, call.payload
+	bv := sodpolicy.BaselineHitDetail(baselineName, baselinePayload)
+	if !bv.Matched() {
+		if inner, params, ok := deferredInnerCall(call.toolName, call.payload); ok {
+			baselineName, baselinePayload = inner, params
+			bv = sodpolicy.BaselineHitDetail(baselineName, baselinePayload)
+		}
+	}
+	if bv.Reason != "" {
 		if bv.Reason == sodpolicy.ReasonDestructiveAction && c.deps.OnBaselineDestructive != nil {
-			c.deps.OnBaselineDestructive(call.taskID, call.toolName, bv.Hit)
+			c.deps.OnBaselineDestructive(call.taskID, baselineName, bv.Hit)
 		}
 		// C-BL-1（0.18.114）：结构化命中信息进裁决 note（命令段可定位）。
 		hit := bv.Hit

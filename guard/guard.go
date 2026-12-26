@@ -58,6 +58,12 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	// 延迟工具解包前置（P1-2）：锁定基线、短路表与后续 DB 规则必须按【实际执行】
+	// 的内层工具名与参数求值——外层 ExecuteExtraTool 名会让 baselineDestructiveRes、
+	// platformDenyTools 与平台凭据正则全部失明。解包失败/不可判定回退外层名与原载荷
+	// （执行侧同拒，fail-closed）。
+	effName, effInput := intercept.UnwrapDeferredName(ev.ToolName, ev.Input)
+	ev.ToolName, ev.Input = effName, effInput
 	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
 	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
 	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
@@ -78,62 +84,72 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		cmd = in.Text
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	return g.applyInterceptEffective(ctx, ev, effName, effInput)
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
 // Both rules and the fallback judge receive the complete tool input.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
+	// 兼容直接调用本方法的路径（如单测）：同样先解包再做基线/短路判定；
+	// 来自 preToolUse 的事件已解包，此处非转发器名原样返回，不重复解包。
+	effName, effInput := intercept.UnwrapDeferredName(ev.ToolName, ev.Input)
+	ev.ToolName, ev.Input = effName, effInput
+	return g.applyInterceptEffective(ctx, ev, effName, effInput)
+}
+
+// applyInterceptEffective 是解包后的求值本体：effName/effInput 为【实际执行】的
+// 工具名与参数，基线 / 短路表 / 启用名单 / DB 规则 / 判官 / 审计与审批记录全链共用。
+func (g *Guard) applyInterceptEffective(ctx context.Context, ev hook.Event, effName string, effInput json.RawMessage) hook.Result {
 	// 锁定基线预检（方案 v4.1 §10-F1）：必须先于一切 allow 短路 / allow 规则。
 	// 基线凌驾于具名规则之上——allow 短路没有放行删除/破坏/平台自身配置的权利；
 	// 平台凭据另有 pathguard 在 Stage-1 更早拦（双保险）。
-	if bv := sodpolicy.BaselineHitDetail(ev.ToolName, ev.Input); bv.Reason != "" {
+	if bv := sodpolicy.BaselineHitDetail(effName, effInput); bv.Reason != "" {
 		// C-MSG-1（0.18.120）：结构化文案（规则/命中/段/判定面/继续方式）。
 		msg := sodpolicy.BaselineBlockMessage(bv)
 		if g.interceptor != nil {
 			dec := intercept.Decision{Action: "deny", Message: msg}
-			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-			g.interceptor.AppendDecisionEvent(ctx, dec, ev.ToolName, ev.Input, "deny")
+			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, effName, effInput, "denied")
+			g.interceptor.AppendDecisionEvent(ctx, dec, effName, effInput, "deny")
 		}
-		g.record(ev.ToolName, "block", msg, "")
-		return g.block(ev.ToolName, msg, "")
+		g.record(effName, "block", msg, "")
+		return g.block(effName, msg, "")
 	}
 	// 短路表须先于 IsToolEnabled 求值：不在 intercept_enabled_tools 名单内的工具
 	// 会在下一行直接放行，表排其后即失效。代码常量，不受 settings 覆盖。
-	if dec := shortCircuit(ev.ToolName, ev.Input); dec != nil {
+	if dec := shortCircuit(effName, effInput); dec != nil {
 		switch dec.Action {
 		case "allow":
 			// 显式放行也要留痕：平台工具调用量小，进审计链无压力；
 			// 事后要能回答「谁在何时建过什么」。
 			if g.interceptor != nil {
-				logCtx := intercept.WithCall(ctx, ev.ToolName, ev.Input)
-				g.interceptor.Log(logCtx, intercept.ConvIDFromContext(logCtx), *dec, ev.ToolName, ev.Input, "allowed")
-				g.interceptor.AppendDecisionEvent(logCtx, *dec, ev.ToolName, ev.Input, "allow")
+				logCtx := intercept.WithCall(ctx, effName, effInput)
+				g.interceptor.Log(logCtx, intercept.ConvIDFromContext(logCtx), *dec, effName, effInput, "allowed")
+				g.interceptor.AppendDecisionEvent(logCtx, *dec, effName, effInput, "allow")
 			}
-			g.record(ev.ToolName, "allow", dec.Message, "")
+			g.record(effName, "allow", dec.Message, "")
 			return hook.Result{}
 		case "ask":
 			// 审批防疲劳：同一 agent 在窗口内反复对同一高危面请求审批，
 			// 达阈值后直接拒绝，不再打扰人（也堵住「疲劳点 allow」的循环）。
 			// A-08（0.15.75）：显式走三档统一口径的短路表档；DB 规则/判官两档
 			// 由 intercept.HandleAsk 入口按各自来源检查。
-			if g.interceptor != nil && g.interceptor.AskBurstExceededFor(ctx, ev.ToolName, intercept.AskSourceShortCircuit) {
+			if g.interceptor != nil && g.interceptor.AskBurstExceededFor(ctx, effName, intercept.AskSourceShortCircuit) {
 				esc := *dec
 				esc.Action = "deny"
 				esc.RuleName = "[代码常量] 审批请求超阈值（同一 agent 重复请求）"
 				esc.Message = "同一 agent 在时间窗内对本工具的审批请求已超阈值，按防疲劳策略直接拒绝。"
-				logCtx := intercept.WithCall(ctx, ev.ToolName, ev.Input)
-				g.interceptor.Log(logCtx, intercept.ConvIDFromContext(logCtx), esc, ev.ToolName, ev.Input, "denied")
-				g.interceptor.AppendDecisionEvent(logCtx, esc, ev.ToolName, ev.Input, "denied")
-				g.record(ev.ToolName, "block", esc.Message, "")
-				return g.block(ev.ToolName, systemBlockMessage(esc.Message), "")
+				logCtx := intercept.WithCall(ctx, effName, effInput)
+				g.interceptor.Log(logCtx, intercept.ConvIDFromContext(logCtx), esc, effName, effInput, "denied")
+				g.interceptor.AppendDecisionEvent(logCtx, esc, effName, effInput, "denied")
+				g.record(effName, "block", esc.Message, "")
+				return g.block(effName, systemBlockMessage(esc.Message), "")
 			}
 			if g.interceptor == nil {
-				return g.block(ev.ToolName, systemBlockMessage("人工审批通道不可用（"+dec.Message+"）"), "")
+				return g.block(effName, systemBlockMessage("人工审批通道不可用（"+dec.Message+"）"), "")
 			}
-			ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-			if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), *dec, ev.ToolName, ev.Input) {
-				return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
+			ctx = intercept.WithCall(ctx, effName, effInput)
+			if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), *dec, effName, effInput) {
+				return g.block(effName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
 			}
 			return hook.Result{}
 		default:
@@ -142,21 +158,19 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 			// 恰恰是唯一一道不受 DB 热改面影响的防线，最需要留痕。
 			// Log 是 best-effort：DB 写失败不影响本次调用结果。
 			if g.interceptor != nil {
-				logCtx := intercept.WithCall(ctx, ev.ToolName, ev.Input)
-				g.interceptor.Log(logCtx, intercept.ConvIDFromContext(logCtx), *dec, ev.ToolName, ev.Input, "denied")
+				logCtx := intercept.WithCall(ctx, effName, effInput)
+				g.interceptor.Log(logCtx, intercept.ConvIDFromContext(logCtx), *dec, effName, effInput, "denied")
 			}
-			g.record(ev.ToolName, "block", dec.Message, "")
-			return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+			g.record(effName, "block", dec.Message, "")
+			return g.block(effName, systemBlockMessage(dec.Message), "")
 		}
 	}
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
-	// 延迟工具解包（0.11.9 §四-G）：skill 门控的延迟 MCP 工具经 ExecuteExtraTool
-	// 转发，外层名会让启用名单与规则全部失明。取内层【实际执行】的工具名与参数
-	// 做整条求值——审计与审批记录里看到的就是实际执行的工具（保真性论证见
-	// intercept.UnwrapDeferredName）。
-	effName, effInput := intercept.UnwrapDeferredName(ev.ToolName, ev.Input)
+	// 延迟工具解包已在入口完成（0.11.9 §四-G）：skill 门控的延迟 MCP 工具经
+	// ExecuteExtraTool 转发，取内层【实际执行】的工具名与参数做整条求值——
+	// 审计与审批记录里看到的就是实际执行的工具（保真性见 intercept.UnwrapDeferredName）。
 	enabled, err := g.interceptor.IsToolEnabled(effName)
 	if err != nil {
 		return g.blockOnInterceptReadError(ctx, ev, effName, effInput, err)

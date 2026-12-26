@@ -1,3 +1,13 @@
+## 0.18.316 — fix(guard)：延迟工具解包前置到锁定基线与短路表之前（STEP3 D-P1-2，A-16）
+
+**现状**：`BaselineHitDetail` 与 `shortCircuit` 用外层 `ExecuteExtraTool` 求值，直到 `guard.go:159` 才解包内层 Bash，`rm -rf`/`DROP TABLE` 与 `platformDenyTools` 完全失效。
+
+**落地**：`guard/guard.go` 在入口先 `intercept.UnwrapDeferredName`，`BaselineHitDetail`/`shortCircuit`/审计/判官/阻断全链统一用解包后 `effName/effInput`；`internal/sod/chain.go` ⑤.8 补防御性内层基线复查；解包失败回退外层严格判定（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./guard ./internal/sod ./intercept`；隔离库 `./guard ./intercept ./internal/sod` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.315 — fix(config)：libpq KV 口令脱敏与 ARTEX_PG_ADMIN_DSN 自检（STEP3 D-P1-4/5）
 
 **现状**：`config.Redact` 只打码 URI 形态，`host=... password=S3cr3t dbname=...` 原样进日志/错误；`CheckSecretEnv` 与根 `verify-secret-env.sh` 漏检 `ARTEX_PG_ADMIN_DSN`（超级用户明文 DSN），根脚本还列不存在的 `ARTEX_MASTER_KEY`。
