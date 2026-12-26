@@ -4636,10 +4636,26 @@ func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// checkSettingsReadable 是 GET /api/settings 与 GET /api/intercept/judge 的读前
+// fail-closed 探针：这两个读口内部多处吞掉 DB 读错并回默认空值，DB 不可读时会
+// 让 UI 把默认值当成当前生效配置，保存后抹掉既有安全设置（llm_role_policy、
+// 判官启用态、Amber 外链等）。DB 未装配同样视为不可读。
+func (s *Server) checkSettingsReadable() error {
+	if s.m == nil || s.m.pg == nil {
+		return errors.New("管理后台数据源(PostgreSQL)未连接")
+	}
+	_, _, err := s.m.pg.GetSetting(RolePolicySettingKey)
+	return err
+}
+
 // getSettings returns the runtime app settings the UI toggles. The Brave API key
 // is returned as a boolean presence flag (brave_key_set), never the value itself,
 // so the UI can show "configured" without echoing the secret back.
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
+	if err := s.checkSettingsReadable(); err != nil {
+		writeErr(w, 500, "读取全局设置失败: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, s.settingsPayload())
 }
 

@@ -1,3 +1,13 @@
+## 0.18.308 — fix(server)：全局设置与判官配置读失败 fail-closed（STEP3 A-P1-2）
+
+**现状**：`getSettings` 与 `interceptGetJudgeConfig` 内部吞掉 DB 读错误恒返回 200 + 默认空值，架空近期前端「读失败 → settingsError/loadError + 禁保存」保护，按默认保存即可抹掉既有 `llm_role_policy`、判官启用态与外链配置。
+
+**落地**：两入口组装 payload 前共用 `checkSettingsReadable()` 探针（`GetSetting(RolePolicySettingKey)`），DB 未装配或不可读即 500 并带原因；成功路径响应字段逐字不变，无缓存与门控逻辑改动。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`；隔离库 `TestSettings|TestInterceptJudge|TestCapabilityContract` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.307 — fix(scope)：来源任务 scope 变更向目标任务传播版本（STEP3 A-P1-1）
 
 **现状**：Step 3 审计 A 发现 CARD-08 缺口：`directTaskContextCTE` 的目标任务范围还包含通过 `task_relations` 继承的来源任务 `task_scope`，但 `task_scope_version_bump()` 只 bump 变更行自身的 task_id；来源任务增删/修改 `task_scope`（含资产/公司级联删）时目标任务 `ScopeVersionOf` 不前进，`ScopeDigestForTask` 命中陈旧缓存 ⇒ SoD 规整器缓存键不失效（范围绕过）。
