@@ -193,6 +193,7 @@ function JudgeCard() {
   const [cfg, setCfg] = React.useState<JudgeConfig>(defaultJudge());
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [usage, setUsage] = React.useState<JudgeUsage | null>(null);
 
@@ -205,14 +206,18 @@ function JudgeCard() {
     }
   }, []);
 
+  // 读取失败时显式留错并禁止保存，避免 defaultJudge() 的关闭态/默认值写回后端。
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
       const [j, ps] = await Promise.all([api.interceptGetJudgeConfig(), api.llmProfiles()]);
       setCfg(j);
       setProfiles(ps);
+      setLoadError("");
     } catch (e) {
-      toast.error(`加载模型兜底配置失败: ${(e as Error).message}`);
+      const msg = (e as Error).message || "加载模型兜底配置失败";
+      setLoadError(msg);
+      toast.error(`加载模型兜底配置失败: ${msg}`);
     } finally {
       setLoading(false);
     }
@@ -232,6 +237,11 @@ function JudgeCard() {
   }
 
   async function save() {
+    // 读取失败时 cfg 仍是 defaultJudge()，绝不把已启用审批关掉或把默认值写回后端。
+    if (loadError) {
+      toast.error("模型兜底配置尚未成功读取，请先重试读取再保存");
+      return;
+    }
     setSaving(true);
     try {
       await api.interceptSetJudgeConfig(cfg);
@@ -245,12 +255,17 @@ function JudgeCard() {
   }
 
   async function restorePrompt() {
+    if (loadError) {
+      toast.error("模型兜底配置尚未成功读取，请先重试读取再恢复模板");
+      return;
+    }
     // 清空提示词并保存 → 服务端下次返回内置模板全文,回填到输入框。
     setSaving(true);
     try {
       await api.interceptSetJudgeConfig({ ...cfg, prompt: "" });
       const j = await api.interceptGetJudgeConfig();
       setCfg(j);
+      setLoadError("");
       toast.success("已恢复内置默认模板");
     } catch (e) {
       toast.error(`恢复失败: ${(e as Error).message}`);
@@ -261,6 +276,14 @@ function JudgeCard() {
 
   return (
     <div className="space-y-4">
+      {loadError && (
+        <div className="flex flex-wrap items-center gap-2 text-destructive text-sm">
+          <span>读取模型兜底配置失败：{loadError}；已禁用保存，以免默认关闭态覆盖既有启用配置</span>
+          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={load}>
+            重试
+          </Button>
+        </div>
+      )}
       {/* 启用开关 —— 独立高亮条 */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
@@ -280,7 +303,11 @@ function JudgeCard() {
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="text-muted-foreground text-xs">{cfg.enabled ? "已启用" : "未启用"}</span>
-          <Switch checked={cfg.enabled} disabled={loading} onCheckedChange={(v) => patch({ enabled: v })} />
+          <Switch
+            checked={cfg.enabled}
+            disabled={loading || Boolean(loadError)}
+            onCheckedChange={(v) => patch({ enabled: v })}
+          />
         </div>
       </div>
 
@@ -431,7 +458,12 @@ function JudgeCard() {
       )}
 
       <div className="flex justify-end">
-        <Button size="sm" onClick={save} disabled={saving || loading}>
+        <Button
+          size="sm"
+          onClick={save}
+          disabled={saving || loading || Boolean(loadError)}
+          title={loadError ? "请先成功读取模型兜底配置后再保存，以免默认关闭态覆盖既有启用配置" : undefined}
+        >
           {saving ? "保存中…" : "保存配置"}
         </Button>
       </div>
@@ -464,6 +496,7 @@ const ASK_TIMEOUT_READONLY: { key: string; label: string; hint: string }[] = [
 function AskTimeoutCard() {
   const [cfg, setCfg] = React.useState<AskTimeoutConfig | null>(null);
   const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [globalSeconds, setGlobalSeconds] = React.useState("60");
   const [globalAction, setGlobalAction] = React.useState<"allow" | "deny">("deny");
@@ -473,6 +506,7 @@ function AskTimeoutCard() {
   const [auditorAction, setAuditorAction] = React.useState<"retry_ask" | "retry_pass_lowrisk">("retry_ask");
   const [lowriskConfirm, setLowriskConfirm] = React.useState(false);
 
+  // 读取失败时显式留错并置空 cfg，禁止用表单默认 60/deny/retry_ask 覆盖后端既有配置。
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
@@ -486,8 +520,12 @@ function AskTimeoutCard() {
       setAllowConfirm(c.allow_confirmed);
       setAuditorAction(c.auditor.fail_action);
       setLowriskConfirm(c.auditor.lowrisk_pass_confirmed);
+      setLoadError("");
     } catch (e) {
-      toast.error(`加载超时/兜底配置失败: ${(e as Error).message}`);
+      const msg = (e as Error).message || "加载超时/兜底配置失败";
+      setCfg(null);
+      setLoadError(msg);
+      toast.error(`加载超时/兜底配置失败: ${msg}`);
     } finally {
       setLoading(false);
     }
@@ -515,6 +553,11 @@ function AskTimeoutCard() {
   }
 
   async function save() {
+    // 读取失败时 cfg 为 null，绝不把默认值（60/deny/retry_ask）写回后端。
+    if (!cfg || loadError) {
+      toast.error("超时与兜底配置尚未成功读取，请先重试读取再保存");
+      return;
+    }
     const g = readSeconds(globalSeconds, "全局等待超时");
     if (g === null) return;
     const m = readSeconds(mergedSeconds, "合并闸等待超时");
@@ -571,6 +614,15 @@ function AskTimeoutCard() {
             刷新
           </Button>
         </div>
+
+        {loadError && (
+          <div className="flex flex-wrap items-center gap-2 text-destructive text-sm">
+            <span>读取超时/兜底配置失败：{loadError}；已禁用保存，以免默认值覆盖既有配置</span>
+            <Button variant="outline" size="sm" className="h-7 text-xs" onClick={load}>
+              重试
+            </Button>
+          </div>
+        )}
 
         {loading ? (
           <p className="text-muted-foreground text-sm">加载中…</p>
@@ -629,7 +681,7 @@ function AskTimeoutCard() {
                     <Button
                       size="sm"
                       variant="ghost"
-                      disabled={saving}
+                      disabled={saving || !cfg || Boolean(loadError)}
                       onClick={async () => {
                         setSaving(true);
                         try {
@@ -767,7 +819,12 @@ function AskTimeoutCard() {
             </p>
 
             <div className="flex justify-end">
-              <Button size="sm" onClick={save} disabled={saving}>
+              <Button
+                size="sm"
+                onClick={save}
+                disabled={saving || loading || !cfg || Boolean(loadError)}
+                title={!cfg || loadError ? "请先成功读取超时与兜底配置后再保存，以免默认值覆盖既有配置" : undefined}
+              >
                 {saving ? "保存中…" : "保存超时与兜底"}
               </Button>
             </div>
@@ -797,6 +854,8 @@ export default function InterceptPage() {
   const [allTools, setAllTools] = React.useState<Tool[]>([]);
   const [enabledTools, setEnabledTools] = React.useState<Set<string>>(new Set());
   const [scopeLoading, setScopeLoading] = React.useState(false);
+  const [scopeLoaded, setScopeLoaded] = React.useState(false);
+  const [scopeError, setScopeError] = React.useState("");
   const [scopeSaving, setScopeSaving] = React.useState(false);
   const [scopeTools, setScopeTools] = React.useState<string[]>([]); // 页头信息条:当前进入拦截的工具
 
@@ -936,6 +995,7 @@ export default function InterceptPage() {
 
   // ---- scope handlers ----
 
+  // 读取失败时显式留错并清空已选集合，禁止把空集 [] 写回后端清空既有全局范围。
   async function openScope() {
     setScopeOpen(true);
     setScopeLoading(true);
@@ -943,8 +1003,14 @@ export default function InterceptPage() {
       const [tools, cfg] = await Promise.all([api.tools(), api.interceptGetToolConfig()]);
       setAllTools(tools);
       setEnabledTools(new Set(cfg.enabled_tools));
+      setScopeLoaded(true);
+      setScopeError("");
     } catch (e) {
-      toast.error(`加载失败: ${(e as Error).message}`);
+      const msg = (e as Error).message || "加载失败";
+      setEnabledTools(new Set());
+      setScopeLoaded(false);
+      setScopeError(msg);
+      toast.error(`加载失败: ${msg}`);
     } finally {
       setScopeLoading(false);
     }
@@ -960,6 +1026,10 @@ export default function InterceptPage() {
   }
 
   async function saveScope() {
+    if (!scopeLoaded || scopeError) {
+      toast.error("拦截范围尚未成功读取，请先重试读取再保存");
+      return;
+    }
     setScopeSaving(true);
     try {
       await api.interceptSetToolConfig([...enabledTools]);
@@ -1397,10 +1467,22 @@ export default function InterceptPage() {
             </DialogDescription>
           </DialogHeader>
 
+          {scopeError && (
+            <div className="flex flex-wrap items-center gap-2 border-b px-6 py-3 text-destructive text-sm">
+              <span>读取拦截范围失败：{scopeError}；已禁用保存，以免空范围覆盖既有配置</span>
+              <Button variant="outline" size="sm" className="h-7 text-xs" onClick={openScope}>
+                重试
+              </Button>
+            </div>
+          )}
+
           <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-4">
-            {scopeLoading ? (
-              <p className="py-4 text-muted-foreground text-sm">加载中…</p>
-            ) : (
+            {scopeLoading && <p className="py-4 text-muted-foreground text-sm">加载中…</p>}
+            {!scopeLoading && scopeError && (
+              <p className="py-4 text-muted-foreground text-sm">拦截范围未成功读取，请点击上方「重试」后再调整。</p>
+            )}
+            {!scopeLoading &&
+              !scopeError &&
               toolGroups.map((group, gi) => (
                 <div key={group.label}>
                   {gi > 0 && <Separator className="mb-5" />}
@@ -1432,15 +1514,19 @@ export default function InterceptPage() {
                     ))}
                   </div>
                 </div>
-              ))
-            )}
+              ))}
           </div>
 
           <div className="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
             <Button variant="outline" size="sm" onClick={() => setScopeOpen(false)}>
               取消
             </Button>
-            <Button size="sm" onClick={saveScope} disabled={scopeSaving || scopeLoading}>
+            <Button
+              size="sm"
+              onClick={saveScope}
+              disabled={scopeSaving || scopeLoading || !scopeLoaded || Boolean(scopeError)}
+              title={!scopeLoaded || scopeError ? "请先成功读取拦截范围后再保存，以免空范围清空既有配置" : undefined}
+            >
               {scopeSaving ? "保存中…" : "保存"}
             </Button>
           </div>

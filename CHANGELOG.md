@@ -1,3 +1,13 @@
+## 0.18.298 — fix(web)：拦截页读失败禁保存保护三处配置（E2E2-P1-1/2/3）
+
+**现状**：Step 2 第二轮发现 `system/intercept/page.tsx` 三处「读失败后用默认值覆盖后端配置」：审批超时卡默认 `60/deny/retry_ask`、模型兜底审批卡默认 `enabled:false`、拦截工具范围弹窗默认空集（实测 83 项范围可被清空）。
+
+**落地**：三处均增显式 `loadError`/`scopeLoaded` 错误态、读取失败禁用保存与恢复入口、提供重试按钮；成功读取前绝不提交默认/空值；正常读取与保存语义、API 契约不变。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`（含 ASK-TIMEOUT-INHERIT-1）、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.297 — fix(web)：记录/自进化/流量页错误态与注释校正（E2E-P2-3/7/8）
 
 **现状**：`llm-records` 多处 catch 把失败伪装成空列表/「（空）」；`self-evolve` 502 仅 toast 并伪装空记忆；`traffic` storage effect 依赖 `[]` 不随 `reloadTick` 刷新；`api.ts` 残留 Tier3 不可改判过期注释。
