@@ -371,8 +371,10 @@ func (w *snapshotCompactor) IsOverflow(err error) bool { return w.inner.IsOverfl
 //  3. scratchpad：runDir 下有界 note + record_progress 进度回执（不注入 system，
 //     保证 1B 断点前缀逐字节稳定）。
 //
-// 一键回滚：ARTEX_CONTEXT_KNOBS=off（或 settings context_knobs_enabled=0）⇒
-// compactionConfig 原样返回，scratchpad 不写；默认关闭，零行为回归。
+// 一键回滚（任一处显式 off 即回基线）：ARTEX_CONTEXT_KNOBS=off（或 0/false/no）
+// 直接关闭；=on（或 1/true/yes）仍查 settings context_knobs_enabled，显式 off 关闭，
+// 无 PG / 读失败 / 值非法则 fail-safe 保守回落 off；env 未设置时仅 settings 显式 on 才开，
+// 默认关闭零行为回归。关闭后 compactionConfig 原样返回、scratchpad 不写。
 // 所有阈值只按 lane / 任务类别，绝不按模型名硬编码。
 const (
 	contextKnobsEnableEnv    = "ARTEX_CONTEXT_KNOBS"
@@ -513,14 +515,37 @@ func readBoundedFloatSetting(pg *db.DB, key string, def, lo, hi float64) float64
 	return v
 }
 
-// contextKnobsEnabled 是总开关：默认 off（零回归），env 优先于 settings，
-// 任一处显式 off 即可一键回滚。
+// contextKnobsEnabled 是总开关：默认 off（零回归），任一处显式 off 即一键回滚。
+//   - ARTEX_CONTEXT_KNOBS=off（或 0/false/no）⇒ 直接 false，不读 settings；
+//   - ARTEX_CONTEXT_KNOBS=on（或 1/true/yes）⇒ 仍查 settings context_knobs_enabled：
+//     显式 off 则 false；无 PG、读失败或值非法时 fail-safe 保守回落 false（回基线）；
+//     settings 未配置（无该行）则不由 settings 阻断，由 env 打开；
+//   - env 未设置/非法 ⇒ 保持原逻辑：仅 settings 显式 on 才 true，其余 false。
 func contextKnobsEnabled(scope contextKnobScope) bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(contextKnobsEnableEnv))) {
-	case "1", "true", "on", "yes":
-		return true
 	case "0", "false", "off", "no":
 		return false
+	case "1", "true", "on", "yes":
+		if scope.PG == nil {
+			return false
+		}
+		raw, ok, err := scope.PG.GetSetting(contextKnobsSettingKey)
+		if err != nil {
+			log.Printf("[context-knobs] settings %s 读取失败，env 显式 on 按 fail-safe 回落 off: %v", contextKnobsSettingKey, err)
+			return false
+		}
+		if !ok {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "1", "true", "on", "yes":
+			return true
+		case "0", "false", "off", "no":
+			return false
+		default:
+			log.Printf("[context-knobs] settings %s=%q 非法，env 显式 on 按 fail-safe 回落 off", contextKnobsSettingKey, raw)
+			return false
+		}
 	}
 	if scope.PG != nil {
 		return readBoundedBoolSetting(scope.PG, contextKnobsSettingKey, false)

@@ -2,8 +2,12 @@ package agent
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -208,6 +212,73 @@ func TestPrefixObservationContextPropagationAndAttribution(t *testing.T) {
 	}
 }
 
+// knobSettingsStub 用最小 database/sql/driver 模拟 settings 表查询，
+// 覆盖「有行/无行/读失败」三条 GetSetting 路径，零外部依赖、零派生库。
+type knobSettingsStub struct {
+	value string
+	ok    bool
+	err   error
+}
+
+type knobSettingsConnector struct{ stub *knobSettingsStub }
+
+func (c knobSettingsConnector) Connect(context.Context) (driver.Conn, error) {
+	return &knobSettingsConn{stub: c.stub}, nil
+}
+func (c knobSettingsConnector) Driver() driver.Driver { return knobSettingsDriver{} }
+
+type knobSettingsDriver struct{}
+
+func (knobSettingsDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("knobSettingsDriver 仅通过 Connector 使用")
+}
+
+type knobSettingsConn struct{ stub *knobSettingsStub }
+
+func (*knobSettingsConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("knobSettingsDriver 不支持 Prepare")
+}
+func (*knobSettingsConn) Close() error { return nil }
+func (*knobSettingsConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("knobSettingsDriver 不支持事务")
+}
+func (c *knobSettingsConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if !strings.Contains(query, "FROM settings") {
+		return nil, fmt.Errorf("非预期查询: %s", query)
+	}
+	if c.stub.err != nil {
+		return nil, c.stub.err
+	}
+	if !c.stub.ok {
+		return &knobSettingsRows{}, nil
+	}
+	return &knobSettingsRows{values: []driver.Value{c.stub.value}}, nil
+}
+
+type knobSettingsRows struct {
+	values []driver.Value
+	pos    int
+}
+
+func (*knobSettingsRows) Columns() []string { return []string{"value"} }
+func (*knobSettingsRows) Close() error      { return nil }
+func (r *knobSettingsRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.values) {
+		return io.EOF
+	}
+	dest[0] = r.values[r.pos]
+	r.pos++
+	return nil
+}
+
+func knobScopeWithSettings(t *testing.T, val string, ok bool, readErr error) contextKnobScope {
+	t.Helper()
+	sqlDB := sql.OpenDB(knobSettingsConnector{stub: &knobSettingsStub{value: val, ok: ok, err: readErr}})
+	pg := &db.DB{DB: sqlDB}
+	t.Cleanup(func() { _ = pg.Close() })
+	return contextKnobScope{Lane: "worker", Category: "asset_collection", PG: pg}
+}
+
 func TestContextKnobsDefaultOffAndOneKeyRollback(t *testing.T) {
 	const env = contextKnobsEnableEnv
 	prev, had := os.LookupEnv(env)
@@ -218,29 +289,93 @@ func TestContextKnobsDefaultOffAndOneKeyRollback(t *testing.T) {
 			_ = os.Unsetenv(env)
 		}
 	})
+	base := compactionConfig(200000)
+	baseMicro, baseAuto := contextKnobThresholds(base)
+	noPGS := contextKnobScope{Lane: "worker", Category: "asset_collection"}
+	dir := t.TempDir()
+
+	assertBaseline := func(cfg *compaction.Config, what string) {
+		t.Helper()
+		if cfg.ContextWindow != base.ContextWindow || cfg.AutoCompactRatio != base.AutoCompactRatio {
+			t.Fatalf("%s 未回到基线: %+v vs %+v", what, cfg, base)
+		}
+	}
+
+	// 缺省（env 未设置）：无 PG ⇒ 关闭；原逻辑保持，仅 settings 显式 on 才开。
 	_ = os.Unsetenv(env)
-	scope := contextKnobScope{Lane: "worker", Category: "asset_collection"}
-	if contextKnobsEnabled(scope) {
+	if contextKnobsEnabled(noPGS) {
 		t.Fatal("默认必须关闭，保证既有压缩零回归")
 	}
-	base := compactionConfig(200000)
-	cfg := compactionConfigFor(200000, scope)
-	if cfg.ContextWindow != base.ContextWindow || cfg.AutoCompactRatio != base.AutoCompactRatio {
-		t.Fatalf("默认旋钮改变了压缩配置: %+v vs %+v", cfg, base)
+	assertBaseline(compactionConfigFor(200000, noPGS), "默认旋钮")
+	scopeSetOn := knobScopeWithSettings(t, "true", true, nil)
+	if !contextKnobsEnabled(scopeSetOn) {
+		t.Fatal("env 未设置时 settings 显式 on 应开启旋钮（原逻辑不变）")
 	}
-	// 一键回滚：即使 settings/常量档位存在，env=off 立即回基线。
+	scopeSetOff := knobScopeWithSettings(t, "false", true, nil)
+	if contextKnobsEnabled(scopeSetOff) {
+		t.Fatal("env 未设置时 settings 显式 false 应关闭旋钮")
+	}
+
+	// env=on 且 settings 未配置 ⇒ 由 env 打开，micro/auto 只提前不推后。
 	_ = os.Setenv(env, "on")
-	if !contextKnobsEnabled(scope) {
-		t.Fatal("env=on 应打开旋钮")
+	scopeAbsent := knobScopeWithSettings(t, "", false, nil)
+	if !contextKnobsEnabled(scopeAbsent) {
+		t.Fatal("env=on 且 settings 未配置时应打开旋钮")
 	}
-	enabledCfg := compactionConfigFor(200000, scope)
-	_ = os.Setenv(env, "off")
-	rolled := compactionConfigFor(200000, scope)
-	if rolled.ContextWindow != base.ContextWindow || rolled.AutoCompactRatio != base.AutoCompactRatio {
-		t.Fatal("env=off 一键回滚未回到基线")
+	enabledCfg := compactionConfigFor(200000, scopeAbsent)
+	micro, auto := contextKnobThresholds(enabledCfg)
+	if micro <= 0 || auto <= 0 || micro > baseMicro || auto > baseAuto {
+		t.Fatalf("开启旋钮后触发水位不得晚于基线: micro=%d/%d auto=%d/%d", micro, baseMicro, auto, baseAuto)
 	}
 	if enabledCfg.ContextWindow == base.ContextWindow {
 		t.Fatal("开启旋钮后应能按 lane/类别调整有效窗口（micro 提前）")
+	}
+
+	// 任一处显式 off 即回滚：env=on + settings=false ⇒ 压缩与 scratchpad 均回基线。
+	scopeSetOff.RunDir = dir
+	if contextKnobsEnabled(scopeSetOff) {
+		t.Fatal("env=on 时 settings 显式 false 必须仍能一键回滚")
+	}
+	assertBaseline(compactionConfigFor(200000, scopeSetOff), "env=on + settings=false 回滚")
+	writeContextScratchpad(scopeSetOff, contextLayerCounts{MicroClear: 1})
+	if _, err := os.Stat(filepath.Join(dir, contextScratchpadFile)); !os.IsNotExist(err) {
+		t.Fatal("env=on + settings=false 回滚后不得写 scratchpad")
+	}
+
+	// env=on 但无 PG / 读失败 / 值非法 ⇒ fail-safe 保守回落 off（基线）。
+	failSafe := []struct {
+		name  string
+		scope contextKnobScope
+	}{
+		{"无 PG", noPGS},
+		{"读失败", knobScopeWithSettings(t, "true", true, errors.New("settings unreachable"))},
+		{"值非法", knobScopeWithSettings(t, "maybe", true, nil)},
+	}
+	for _, tc := range failSafe {
+		t.Run("fail_safe_"+tc.name, func(t *testing.T) {
+			if contextKnobsEnabled(tc.scope) {
+				t.Fatalf("env=on + %s 时 fail-safe 应回落 off", tc.name)
+			}
+			assertBaseline(compactionConfigFor(200000, tc.scope), "env=on + "+tc.name)
+		})
+	}
+
+	// env=off（0/false/no 同理）是总开关：无论 settings 为何，直接 false 回基线。
+	for _, off := range []string{"off", "0", "false", "no"} {
+		t.Run("env_"+off, func(t *testing.T) {
+			_ = os.Setenv(env, off)
+			for _, s := range []contextKnobScope{noPGS, scopeSetOn, scopeAbsent, scopeSetOff} {
+				if contextKnobsEnabled(s) {
+					t.Fatalf("env=%s 必须直接关闭旋钮", off)
+				}
+				assertBaseline(compactionConfigFor(200000, s), "env="+off)
+			}
+			scopeSetOn.RunDir = dir
+			writeContextScratchpad(scopeSetOn, contextLayerCounts{MicroClear: 1})
+			if _, err := os.Stat(filepath.Join(dir, contextScratchpadFile)); !os.IsNotExist(err) {
+				t.Fatalf("env=%s 总开关关闭后不得写 scratchpad", off)
+			}
+		})
 	}
 }
 
@@ -308,7 +443,8 @@ func TestContextLayerScratchpadAndCompactorAccounting(t *testing.T) {
 		}
 	})
 	dir := t.TempDir()
-	scope := contextKnobScope{Lane: "worker", Category: "asset_collection", RunDir: dir}
+	scope := knobScopeWithSettings(t, "", false, nil) // settings 无行：env=on 可打开
+	scope.RunDir = dir
 	counts := contextLayerCounts{MicroClear: 3, Compaction: 2, Handoff: 1}
 
 	_ = os.Unsetenv(env)

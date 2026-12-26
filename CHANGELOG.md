@@ -1,3 +1,13 @@
+## 0.18.289 — fix(context)：旋钮一键回滚统一语义（CARD-12 / CONTEXT-KNOB-ROLLBACK-1）
+
+**现状**：`agent/compact.go contextKnobsEnabled` 注释称「任一处显式 off 即可一键回滚」，但 `ARTEX_CONTEXT_KNOBS=on` 时直接 `return true`，DB settings 显式 off 压不住，语义与注释矛盾。
+
+**落地**（仅 `agent/compact.go`、`agent/cache_prefix_knobs_test.go`）：env=off 直接关；env=on 时仍读 `settings.context_knobs_enabled`，无 PG/读失败/值非法一律 fail-safe 回落 off；env 未设时保持原逻辑。micro/auto「只提前不推后」、默认 off、SoD/ActionGate/出网闸零改动；新增 `database/sql/driver` 纯桩真断言覆盖全部分支。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./server`；`go test ./agent -run 'TestContextKnobs|TestAttachContextLayerCompactorPreservesNOAContextView|TestContextLayerScratchpad'` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.288 — fix(di)：显式依赖容器提前至后台循环之前（CARD-11 / RUNTIME-DEPS-EARLY-INSTALL-1）
 
 **现状**：`ARTEX_RUNTIME_DEPS_MODE=explicit` 时 `installRuntimeDeps(deps)` 晚于 `go s.RunSupervisionLoop` 等后台 goroutine，慢启动叠加活跃任务存在无锁写入竞态。
