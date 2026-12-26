@@ -42,10 +42,17 @@ const emptyForm: FormState = {
   insecure: false,
 };
 
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 export default function MCPPage() {
   const [servers, setServers] = React.useState<MCPServer[]>([]);
   const [centerServers, setCenterServers] = React.useState<MCPServer[]>([]);
   const [listLoading, setListLoading] = React.useState(false);
+  const [listErr, setListErr] = React.useState("");
+  const [serversErr, setServersErr] = React.useState("");
+  const [agentsErr, setAgentsErr] = React.useState("");
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
 
@@ -62,9 +69,13 @@ export default function MCPPage() {
     setListLoading(true);
     api
       .mcpCenterServers()
-      .then(setCenterServers)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
+      .then((ss) => {
+        setCenterServers(ss);
+        setListErr("");
+      })
+      .catch((e) => {
+        // 读失败保留上次成功快照，不把 500 伪装成「暂无 MCP 服务器」
+        setListErr(errText(e));
       })
       .finally(() => setListLoading(false));
   }, []);
@@ -73,26 +84,24 @@ export default function MCPPage() {
     loadServerList();
     api
       .agents()
-      .then(setAgents)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
+      .then((aa) => {
+        setAgents(aa);
+        setAgentsErr("");
+      })
+      .catch((e) => setAgentsErr(errText(e)));
     api
       .mcpServers()
       .then((ss) => {
         setServers(ss);
+        setServersErr("");
         ss.forEach((s) => {
           api
             .resourceVisibility("mcp", s.id)
             .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch(() => {
-              /* 失败忽略：保留现值 */
-            });
+            .catch((e) => toast.error(`读取「${s.name}」可见性失败：${errText(e)}`));
         });
       })
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
+      .catch((e) => setServersErr(errText(e)));
   }, [loadServerList]);
   React.useEffect(() => {
     load();
@@ -411,6 +420,19 @@ export default function MCPPage() {
         <p className="text-muted-foreground text-sm">外部 MCP 工具服务器 · 按 Agent 授权可见</p>
       </div>
 
+      {serversErr || agentsErr ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>
+            {[serversErr && `MCP 配置读取失败：${serversErr}`, agentsErr && `Agent 列表读取失败：${agentsErr}`]
+              .filter(Boolean)
+              .join("；")}
+          </span>
+          <Button size="sm" variant="outline" onClick={load}>
+            重试
+          </Button>
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <button
           type="button"
@@ -506,7 +528,15 @@ export default function MCPPage() {
             <span className="w-16 text-right">工具</span>
             <span className="w-16 text-right">操作</span>
           </div>
-          {centerServers.length === 0 ? (
+          {listErr && (
+            <div className="flex flex-wrap items-center justify-between gap-2 py-3 text-destructive text-xs">
+              <span>服务器列表读取失败：{listErr}</span>
+              <Button size="sm" variant="outline" disabled={listLoading} onClick={() => void loadServerList()}>
+                重试
+              </Button>
+            </div>
+          )}
+          {!listErr && centerServers.length === 0 ? (
             <div className="py-6 text-center text-muted-foreground text-sm">暂无 MCP 服务器</div>
           ) : (
             centerServers.map((s) => (

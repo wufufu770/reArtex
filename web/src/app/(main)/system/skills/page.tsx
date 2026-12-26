@@ -50,6 +50,10 @@ function fmtTime(ts?: string) {
   });
 }
 
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 // ── Tree node ──────────────────────────────────────────────────────────────
 interface TreeNode {
   name: string;
@@ -140,10 +144,12 @@ type PendingDelete =
 function SkillsOverview({
   skills,
   missing,
+  hasLoadError,
   onSelect,
 }: {
   skills: SkillItem[];
   missing: MissingSkill[];
+  hasLoadError: boolean;
   onSelect: (name: string) => void;
 }) {
   const agg = React.useMemo(() => {
@@ -170,7 +176,9 @@ function SkillsOverview({
   if (skills.length === 0) {
     return (
       <div className="flex h-full items-center justify-center">
-        <p className="text-sm text-muted-foreground">暂无 Skill，点击左侧「新建」或「上传压缩包」开始</p>
+        <p className={hasLoadError ? "text-sm text-destructive" : "text-sm text-muted-foreground"}>
+          {hasLoadError ? "Skill 列表读取失败，请点击上方「重试」" : "暂无 Skill，点击左侧「新建」或「上传压缩包」开始"}
+        </p>
       </div>
     );
   }
@@ -302,6 +310,10 @@ function SkillsOverview({
 // ── Page ──────────────────────────────────────────────────────────────────
 export default function SkillsPage() {
   const [skills, setSkills] = React.useState<SkillItem[]>([]);
+  const [skillsErr, setSkillsErr] = React.useState("");
+  const [agentsErr, setAgentsErr] = React.useState("");
+  const [mcpOptionsErr, setMcpOptionsErr] = React.useState("");
+  const [missingErr, setMissingErr] = React.useState("");
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [selected, setSelected] = React.useState<Selected | null>(null);
   const [visibility, setVisibility] = React.useState<Record<string, string[]>>({});
@@ -359,37 +371,40 @@ export default function SkillsPage() {
   const load = React.useCallback(() => {
     api
       .agents()
-      .then(setAgents)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
+      .then((aa) => {
+        setAgents(aa);
+        setAgentsErr("");
+      })
+      .catch((e) => setAgentsErr(errText(e)));
     api
       .mcpServers()
-      .then(setMcpOptions)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
+      .then((ms) => {
+        setMcpOptions(ms);
+        setMcpOptionsErr("");
+      })
+      .catch((e) => setMcpOptionsErr(errText(e)));
     api
       .missingSkills()
-      .then(setMissing)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
+      .then((ms) => {
+        setMissing(ms);
+        setMissingErr("");
+      })
+      .catch((e) => setMissingErr(errText(e)));
     api
       .skills()
       .then((ss) => {
         setSkills(ss);
+        setSkillsErr("");
         ss.forEach((s) => {
           api
             .skillVisibility(s.name)
             .then((ids) => setVisibility((v) => ({ ...v, [s.name]: ids })))
-            .catch(() => {
-              /* 失败忽略：保留现值 */
-            });
+            .catch((e) => toast.error(`读取「${s.name}」可见性失败：${errText(e)}`));
         });
       })
-      .catch(() => {
-        /* 失败忽略：保留现值 */
+      .catch((e) => {
+        // 读失败保留上次成功快照，不把 500 伪装成「暂无 Skill」
+        setSkillsErr(errText(e));
       });
   }, []);
 
@@ -450,7 +465,10 @@ export default function SkillsPage() {
     api
       .skillUsage(name, 20)
       .then((calls) => setUsageCalls(calls))
-      .catch(() => setUsageCalls([]))
+      .catch((e) => {
+        setUsageCalls([]);
+        toast.error(`读取调用记录失败：${errText(e)}`);
+      })
       .finally(() => setUsageLoading(false));
   }, [selected]);
 
@@ -853,9 +871,23 @@ export default function SkillsPage() {
   }
 
   const selectedSkill = selected ? (skills.find((s) => s.name === selected.skill) ?? null) : null;
+  const loadIssues = [
+    skillsErr && `Skill 列表：${skillsErr}`,
+    agentsErr && `Agent 列表：${agentsErr}`,
+    mcpOptionsErr && `MCP 选项：${mcpOptionsErr}`,
+    missingErr && `未命中调用：${missingErr}`,
+  ].filter(Boolean) as string[];
 
   return (
     <div data-content-padding="false" className="flex flex-1 flex-col overflow-hidden">
+      {loadIssues.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/40 bg-destructive/10 px-4 py-2 text-destructive text-xs lg:px-6">
+          <span>数据加载失败：{loadIssues.join("；")}</span>
+          <Button size="sm" variant="outline" onClick={load}>
+            重试
+          </Button>
+        </div>
+      )}
       <div className="flex items-center gap-3 border-b px-4 py-2.5 lg:px-6">
         <div className="flex flex-col gap-0.5">
           <h1 className="text-sm font-semibold leading-tight">Skill</h1>
@@ -1022,7 +1054,9 @@ export default function SkillsPage() {
                 );
               })}
 
-              {skills.length === 0 && <p className="p-3 text-xs text-muted-foreground">暂无 Skill，点击「新建」开始</p>}
+              {skills.length === 0 && !skillsErr && (
+                <p className="p-3 text-xs text-muted-foreground">暂无 Skill，点击「新建」开始</p>
+              )}
             </div>
           </ScrollArea>
         </div>
@@ -1033,6 +1067,7 @@ export default function SkillsPage() {
             <SkillsOverview
               skills={skills}
               missing={missing}
+              hasLoadError={!!skillsErr}
               onSelect={(name) => setSelected({ skill: name, path: null })}
             />
           )}

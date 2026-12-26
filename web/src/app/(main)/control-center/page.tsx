@@ -40,8 +40,10 @@ export default function ControlCenterPage() {
   const [dagHasMore, setDagHasMore] = React.useState(false);
   const [dagNextBefore, setDagNextBefore] = React.useState<number | undefined>(undefined);
   const [dagStatus, setDagStatus] = React.useState<string>("");
+  const [dagErr, setDagErr] = React.useState("");
   const [loadingMore, setLoadingMore] = React.useState(false);
   const [exceptions, setExceptions] = React.useState<ControlCenterExceptionItem[]>([]);
+  const [exceptionsErr, setExceptionsErr] = React.useState("");
 
   const [syncMode, setSyncMode] = React.useState<"sse" | "poll">("poll");
 
@@ -88,11 +90,10 @@ export default function ControlCenterPage() {
       setDagTotal(page.total ?? 0);
       setDagHasMore(Boolean(page.has_more));
       setDagNextBefore(page.next_before);
-    } catch {
-      setDagNodes([]);
-      setDagTotal(0);
-      setDagHasMore(false);
-      setDagNextBefore(undefined);
+      setDagErr("");
+    } catch (err) {
+      // 读失败保留上次成功快照，不把接口错误伪装成空 DAG
+      setDagErr(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -101,13 +102,16 @@ export default function ControlCenterPage() {
     try {
       const res = await api.controlCenterExceptions(id);
       setExceptions(Array.isArray(res.items) ? res.items : []);
-    } catch {
-      setExceptions([]);
+      setExceptionsErr("");
+    } catch (err) {
+      setExceptionsErr(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   React.useEffect(() => {
     if (!taskId) return;
+    setDagErr("");
+    setExceptionsErr("");
     void refreshSummary(taskId);
     void refreshDAG(taskId, dagStatus);
     void refreshExceptions(taskId);
@@ -175,6 +179,10 @@ export default function ControlCenterPage() {
       setDagTotal(page.total ?? dagTotal);
       setDagHasMore(Boolean(page.has_more));
       setDagNextBefore(page.next_before);
+      setDagErr("");
+    } catch (err) {
+      // 翻页失败：保留已加载页与分页游标，给出可重试的错误提示
+      setDagErr(`加载更多失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoadingMore(false);
     }
@@ -322,6 +330,22 @@ export default function ControlCenterPage() {
       {summaryErr ? (
         <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           摘要拉取失败：{summaryErr}
+        </div>
+      ) : null}
+      {dagErr ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>DAG 加载失败：{dagErr}</span>
+          <Button size="sm" variant="outline" disabled={!taskId} onClick={() => void refreshDAG(taskId, dagStatus)}>
+            重试
+          </Button>
+        </div>
+      ) : null}
+      {exceptionsErr ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>异常清单加载失败：{exceptionsErr}</span>
+          <Button size="sm" variant="outline" disabled={!taskId} onClick={() => void refreshExceptions(taskId)}>
+            重试
+          </Button>
         </div>
       ) : null}
       {actionErr ? (

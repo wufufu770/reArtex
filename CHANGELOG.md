@@ -1,3 +1,13 @@
+## 0.18.301 — fix(web)：组件/控制面/图/MCP/Skills/角色策略错误态（E2E2-P2-5..9）
+
+**现状**：`agent-editor`/`control-center`/`business-graph diffs`/`mcp`/`skills` 多处读失败吞错并伪装「未找到」「没有配置」「暂无差异」；`role-policy-card` `_raw` 死状态且读失败整卡消失。
+
+**落地**：六文件分别增显式错误态 + 重试、仅 404 判不存在、失败保留上次成功快照；`handleLoadMoreDAG` 补 catch；删 `_raw` 死状态并在读失败禁保存；静态构建/护栏全绿，API 契约不变。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.300 — fix(web)：任务页删除重试与详情页错误态（E2E2-P2-1/4/14）
 
 **现状**：批量删除整批失败 `.catch` 不 throw 致弹窗关闭无法重试；任务详情 `Promise.all` 失败谎称「任务不存在」；任务级拦截规则与资源模式吞错且乐观回滚无说明；`TaskArchivesPanel` 无并发/卸载守卫且错误刷屏。

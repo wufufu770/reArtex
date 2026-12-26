@@ -49,6 +49,7 @@ const REASON_TEMPLATES = [
 
 export default function BizDiffsPage() {
   const [companies, setCompanies] = React.useState<Company[]>([]);
+  const [companiesErr, setCompaniesErr] = React.useState("");
   const [companyId, setCompanyId] = React.useState<number>(0);
   const [severity, setSeverity] = React.useState("");
   const [status, setStatus] = React.useState("");
@@ -58,6 +59,7 @@ export default function BizDiffsPage() {
   const [total, setTotal] = React.useState(0);
   const [page, setPage] = React.useState(0); // 0 起的页码
   const [loading, setLoading] = React.useState(false);
+  const [diffsErr, setDiffsErr] = React.useState("");
   const [reasonFor, setReasonFor] = React.useState<{ id: number; action: string } | null>(null);
   const [reason, setReason] = React.useState("");
   const [selected, setSelected] = React.useState<Set<number>>(() => new Set());
@@ -65,15 +67,23 @@ export default function BizDiffsPage() {
   const [batchTemplate, setBatchTemplate] = React.useState(REASON_TEMPLATES[0]);
   const [batchBusy, setBatchBusy] = React.useState(false);
 
-  React.useEffect(() => {
+  const loadCompanies = React.useCallback(() => {
     api
       .companies()
       .then((cs) => {
         setCompanies(cs);
-        if (cs.length > 0) setCompanyId((prev) => prev || cs[0].id);
+        setCompaniesErr("");
+        // 仅成功时设置默认选中；失败保留上次成功的清单与 companyId，不置 0 伪装空选择
+        setCompanyId((prev) => (prev && cs.some((c) => c.id === prev) ? prev : (cs[0]?.id ?? 0)));
       })
-      .catch(() => setCompanies([])); // 公司清单读失败：保持空表，页面错误态由 load 呈现
+      .catch((e) => {
+        setCompaniesErr(e instanceof Error ? e.message : String(e));
+      });
   }, []);
+
+  React.useEffect(() => {
+    loadCompanies();
+  }, [loadCompanies]);
 
   const load = React.useCallback(() => {
     if (!companyId) return;
@@ -92,8 +102,13 @@ export default function BizDiffsPage() {
         setDiffs(r.diffs ?? []);
         setTotal(r.total ?? 0);
         setSelected(new Set());
+        setDiffsErr("");
       })
-      .catch(() => toast.error("差异清单加载失败"))
+      .catch((e) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        setDiffsErr(msg);
+        toast.error(`差异清单加载失败：${msg}`);
+      })
       .finally(() => setLoading(false));
   }, [companyId, severity, status, wstg, stride, page]);
 
@@ -149,6 +164,22 @@ export default function BizDiffsPage() {
       <div className="mb-4">
         <BizNav current="diffs" />
       </div>
+      {companiesErr && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>公司清单加载失败：{companiesErr}</span>
+          <Button size="sm" variant="outline" onClick={loadCompanies}>
+            重试
+          </Button>
+        </div>
+      )}
+      {diffsErr && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>差异清单加载失败：{diffsErr}</span>
+          <Button size="sm" variant="outline" onClick={load} disabled={loading}>
+            重试
+          </Button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <select
           className="h-8 rounded-md border bg-background px-2 text-sm"
@@ -276,7 +307,7 @@ export default function BizDiffsPage() {
       )}
 
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
-        {diffs.length === 0 && !loading && (
+        {diffs.length === 0 && !loading && !diffsErr && !companiesErr && (
           <div className="flex h-full items-center justify-center text-muted-foreground text-sm">暂无差异记录</div>
         )}
         {diffs.map((d) => (

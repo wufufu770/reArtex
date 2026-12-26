@@ -34,7 +34,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type {
   Agent,
   AgentDetail,
@@ -67,6 +67,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [skills, setSkills] = React.useState<SkillItem[]>([]);
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [loaded, setLoaded] = React.useState(false);
+  // 区分「真的 404 未找到」与「读取失败（500/网络）」：后者保留上次成功详情并显示错误态
+  const [notFound, setNotFound] = React.useState(false);
+  const [loadError, setLoadError] = React.useState("");
   const [viewVer, setViewVer] = React.useState<PromptVersion | null>(null);
   const [diffVer, setDiffVer] = React.useState<PromptVersion | null>(null);
 
@@ -129,6 +132,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const webSearchGlobalOn = !!settings?.web_search_enabled;
 
   const reload = React.useCallback(() => {
+    setNotFound(false);
+    setLoadError("");
     api
       .getAgent(agentKey)
       .then((d) => {
@@ -155,7 +160,15 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setTtTurns(String(d.task_timeout_wrapup_max_turns ?? 0));
         setTtTurnsDefault(d.task_timeout_wrapup_max_turns_default ?? 5);
       })
-      .catch(() => setDetail(null))
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 404) {
+          setNotFound(true);
+          setDetail(null);
+          return;
+        }
+        // 非 404 读取失败：保留上次成功的 detail，不伪装成「未找到 Agent」
+        setLoadError(e instanceof Error ? e.message : String(e));
+      })
       .finally(() => setLoaded(true));
   }, [agentKey]);
   // 绑定模型变化 → 查注册表刷新思考档位选项（批次 B）。绑定=该 profile 的模型；
@@ -331,8 +344,19 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     }
   }
 
-  if (loaded && !detail) {
+  if (loaded && notFound) {
     return <div className="text-muted-foreground p-6 text-center text-sm">未找到 Agent：{agentKey}</div>;
+  }
+  // 首次读取即失败（无上次成功快照）：给纯错误态 + 重试，不展示空白可编辑表单
+  if (loaded && loadError && !detail) {
+    return (
+      <div className="p-6 text-center text-sm">
+        <p className="text-destructive">Agent 详情读取失败：{loadError}</p>
+        <Button size="sm" variant="outline" className="mt-2" onClick={reload}>
+          重试
+        </Button>
+      </div>
+    );
   }
   // config is meaningless for the conversational main agent and the fixed-budget
   // goals decomposer; every other agent (workers, custom assistants) honors it.
@@ -358,6 +382,14 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
   return (
     <Tabs defaultValue="prompt" className="flex min-h-0 flex-1 flex-col">
+      {loadError && (
+        <div className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>Agent 详情读取失败：{loadError}</span>
+          <Button size="sm" variant="outline" onClick={reload}>
+            重试
+          </Button>
+        </div>
+      )}
       <TabsList className="mx-4 mt-2 w-fit">
         <TabsTrigger value="prompt">配置与提示词</TabsTrigger>
         <TabsTrigger value="wrapup">收尾提示词</TabsTrigger>

@@ -30,8 +30,8 @@ const LANES: { key: Lane; label: string; hint: string; decision: boolean }[] = [
 ];
 
 export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; onSaved: () => void }) {
-  const [_raw, setRaw] = React.useState("");
   const [loaded, setLoaded] = React.useState(false);
+  const [loadError, setLoadError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [lanes, setLanes] = React.useState<Record<Lane, string>>({
     planner: "",
@@ -41,11 +41,10 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
   });
   const [workerBackup, setWorkerBackup] = React.useState("");
 
-  React.useEffect(() => {
+  const load = React.useCallback(() => {
     api
       .rolePolicy()
       .then((rawJson) => {
-        setRaw(rawJson);
         try {
           const parsed = JSON.parse(rawJson || "{}") as Record<Lane, { primary?: number; backup?: number }>;
           setLanes({
@@ -55,13 +54,21 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
             normalizer: parsed.normalizer?.primary ? String(parsed.normalizer.primary) : "",
           });
           setWorkerBackup(parsed.worker?.backup ? String(parsed.worker.backup) : "");
+          setLoadError("");
         } catch {
           /* 坏配置回显原样，保存时后端会拒 */
         }
-        setLoaded(true);
       })
-      .catch((e) => toast.error(`读取角色策略失败：${(e as Error).message}`));
+      .catch((e) => {
+        // 读失败保留卡片（及上次成功值）并给出错误态，不只剩一条 toast
+        setLoadError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => setLoaded(true));
   }, []);
+
+  React.useEffect(() => {
+    load();
+  }, [load]);
 
   async function save() {
     if (saving) return;
@@ -105,6 +112,14 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">
+        {loadError && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+            <span>读取角色策略失败：{loadError}</span>
+            <Button size="sm" variant="outline" onClick={load}>
+              重试
+            </Button>
+          </div>
+        )}
         {LANES.map((lane) => (
           <div key={lane.key} className="grid gap-1.5">
             <Label htmlFor={`rp-${lane.key}`}>{lane.label}</Label>
@@ -136,7 +151,7 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
           可用 profile：{usable.map((p) => `${p.id}=${p.name}`).join(" · ") || "无"}
         </p>
         <div className="flex justify-end">
-          <Button onClick={() => void save()} disabled={saving}>
+          <Button onClick={() => void save()} disabled={saving || !!loadError}>
             保存角色策略
           </Button>
         </div>
