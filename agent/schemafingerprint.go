@@ -139,16 +139,16 @@ func (s *schemaFPStore) invalidate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seen = map[string]string{}
+	// CARD-06：计算 memo 必须与命中记录共用失效入口，否则仅 invalidate seen
+	// 而复用旧 (fp,count) 会产生陈旧指纹（同 agentKey 换工具面未命中被吞）。
+	schemaFPComputedMemoClear()
 }
 
 var schemaFPs = schemaFPStore{seen: map[string]string{}}
 
 // InvalidateSchemaFingerprints 显式清空指纹记录（兜底入口；正常路径上
 // match 的 generation 绑定已让 InvalidateAssembly 自动失效指纹）。
-func InvalidateSchemaFingerprints() {
-	schemaFPs.invalidate()
-	schemaFPComputedMemoClear()
-}
+func InvalidateSchemaFingerprints() { schemaFPs.invalidate() }
 
 // SchemaFingerprintStat 是单 agentKey 的指纹观测（G-08 优化顾问消费）：
 // 命中/未命中计数 + 指纹前 8 位 + 工具数（排障口径，卡面第 4 点）。
@@ -206,6 +206,21 @@ type schemaFPMemoKey struct {
 	gen     uint64
 	agent   string
 	unlocks string
+	shape   string // 工具名+描述形状的轻量签名（描述变化即 miss，不复用旧 fp）
+}
+
+// schemaFPToolShapeKey 仅串接工具名与描述（不序列化 InputSchema），用于检测
+// 同代同 agentKey 下工具面变化；变化即重算完整指纹，fail-closed。
+func schemaFPToolShapeKey(tools []actool.CoreTool) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(tools))
+	for _, t := range tools {
+		parts = append(parts, t.Name()+"\x00"+t.Description())
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\x01")
 }
 
 type schemaFPMemoVal struct {
@@ -265,7 +280,11 @@ func schemaFPComputedMemoClear() {
 // 观测面，坏一条只少一次观测，不能拦住 run）。
 func fingerprintAssembly(agentKey string, tools []actool.CoreTool, unlock *actool.UnlockSet) {
 	gen := assemblyGen.Load()
-	key := schemaFPMemoKey{gen: gen, agent: agentKey, unlocks: schemaFPUnlockKey(unlock)}
+	key := schemaFPMemoKey{
+		gen: gen, agent: agentKey,
+		unlocks: schemaFPUnlockKey(unlock),
+		shape:   schemaFPToolShapeKey(tools),
+	}
 	var fp string
 	var count int
 	if cached, ok := schemaFPComputedMemoGet(key); ok {

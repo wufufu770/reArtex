@@ -1,3 +1,13 @@
+## 0.18.287 — fix(schema)：指纹 memo 纳入工具形状键与统一失效（SCHEMA-FP-MEMO-SAFE-1）
+
+**现状**：`0.18.286` 全量回归在 `agent TestFingerprintAssemblyHitMissAndGen` 抓出 P1：指纹计算 memo 键仅 `(assemblyGen, agentKey, unlocks)`，同代同 agentKey 换工具描述时会复用旧 `(fp,count)`，吞掉应报的未命中；且 `schemaFPs.invalidate()` 未清计算 memo。
+
+**落地**：`agent/schemafingerprint.go` memo 键补 `shape`（工具名+描述轻量签名，不序列化 InputSchema）；`schemaFPStore.invalidate()` 同步清空计算 memo（统一失效入口），`InvalidateSchemaFingerprints` 复用同一路径。缓存只跳过昂贵的 InputSchema 序列化/规范化，工具面变化必 miss，G-03 计量逐字不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `./agent` 全包 310s 全绿（含 `TestFingerprintAssemblyHitMissAndGen`、`TestSchemaFingerprintMemo*`）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.286 — perf(web)：dashboard 静态/动态轮询分层去重（100× 计划 CARD-10）
 
 **现状**：dashboard 原 15s 轮询一次把动态面（traffic/assetCounts/usageStats/loopMetrics）与静态配置面（agents/mcpServers/skills/tools/llmProfiles）合并请求，静态配置重复读放大；任务/发现/审批 5s 刷新保持不变。
