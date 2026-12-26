@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -455,4 +456,98 @@ func TestRuntimeDepsNewModesEndToEnd(t *testing.T) {
 	// 两档分别跑在独立子测试里，避免 db.DSN 缓存与派生库重建互相踩。
 	t.Run("compat", func(t *testing.T) { runNew(t, runtimeDepsModeCompat) })
 	t.Run("explicit", func(t *testing.T) { runNew(t, runtimeDepsModeExplicit) })
+}
+
+// TestRuntimeDepsInstalledBeforeBackgroundLoops 静态钉住 CARD-11 的启动顺序，
+// 对 compat / explicit 两档同时生效：New() 中 deps 登记与 s.installRuntimeDeps(deps)
+// 必须早于所有后台 goroutine 启动（显式模式不再有「循环已跑、依赖未装」的竞态窗口）；
+// compat 档旧 inline 装配行按原相对顺序逐字保留；Tier-0 fail-closed 自检仍在末尾。
+// 纯源码断言，不连 DB、不启动后台循环。
+func TestRuntimeDepsInstalledBeforeBackgroundLoops(t *testing.T) {
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatalf("读取 server.go 失败: %v", err)
+	}
+	const newHeader = "func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {"
+	code := string(src)
+	start := strings.Index(code, newHeader)
+	if start < 0 {
+		t.Fatalf("server.go 缺少 New() 定义")
+	}
+	// 顶层右花括号（列 0）即 New() 结尾；函数体内部一律缩进。
+	endRel := strings.Index(code[start:], "\n}\n")
+	if endRel < 0 {
+		t.Fatalf("无法确定 New() 函数结尾")
+	}
+	body := code[start : start+endRel+2]
+
+	depsIdx := strings.Index(body, "deps := RuntimeDeps{")
+	installCalls := strings.Count(body, "s.installRuntimeDeps(deps)")
+	installIdx := strings.Index(body, "s.installRuntimeDeps(deps)")
+	if depsIdx < 0 || installCalls != 1 {
+		t.Fatalf("New() 应有且仅有一处 deps 登记与 installRuntimeDeps 调用: deps=%d calls=%d", depsIdx, installCalls)
+	}
+	if installIdx <= depsIdx {
+		t.Fatalf("s.installRuntimeDeps(deps) 应在 deps 登记之后")
+	}
+
+	// 遍历 New() 内全部后台 goroutine 启动（含 !testing.Testing() 与 m.pg 分支）。
+	goLocs := regexp.MustCompile(`(?m)^[ \t]*go[ \t]+`).FindAllStringIndex(body, -1)
+	if len(goLocs) == 0 {
+		t.Fatalf("New() 中未找到后台 goroutine 启动")
+	}
+	for _, loc := range goLocs {
+		if loc[0] <= installIdx {
+			rest := body[loc[0]:]
+			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+				rest = rest[:nl]
+			}
+			t.Fatalf("后台 goroutine 早于 s.installRuntimeDeps(deps) 启动: %q", strings.TrimSpace(rest))
+		}
+	}
+	for _, want := range []string{
+		"go s.RunSupervisionLoop(s.ctx)",
+		"go s.RunPendingSweeper(s.ctx)",
+		"go s.RunEscalationExpirySweeper(s.ctx)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("New() 缺少预期后台循环 %q", want)
+		}
+	}
+
+	// compat 档 inline 装配行按原相对顺序逐字保留（双写同值）。
+	legacyOrder := []string{
+		"keepLegacyWiring(func() { mcphttp.SetCredBreaker(s.credBreaker) })",
+		"keepLegacyWiring(func() { mcphttp.SetEgressDenialAuditor(egressDenialAuditor) })",
+		"keepLegacyWiring(func() { s.engine.ActivityMirror = s.onEngineTaskActivity })",
+		"keepLegacyWiring(func() { s.engine.ClaimMirror = s.onEngineIntentClaim })",
+		"keepLegacyWiring(func() { s.engine.DenialWatcher = denialWatcher })",
+		"keepLegacyWiring(func() { s.engine.GapOpener = s.openGap })",
+		"keepLegacyWiring(func() { s.engine.OnLLMQuotaExhausted = s.autoPauseTaskOnLLMQuota })",
+		"keepLegacyWiring(func() { s.engine.OnNoProgressStall = s.autoPauseTaskOnNoProgress })",
+		"keepLegacyWiring(func() { agent.PromptOverride = promptOverride })",
+		"keepLegacyWiring(func() { agent.PromptSplitWarn = promptSplitWarn })",
+		"keepLegacyWiring(func() { agent.RouteDecisionNotify = routeDecisionNotify })",
+		"keepLegacyWiring(func() { agent.SetThinkingOverride(thinkingOverride) })",
+		"keepLegacyWiring(func() { agent.SodReviewStore = reviewStore })",
+		"keepLegacyWiring(func() { traffic.InstallWebSearchScope(webSearchScope) })",
+		"keepLegacyWiring(func() { agent.ScrubSecretEnv() })",
+	}
+	prev := -1
+	for _, line := range legacyOrder {
+		idx := strings.Index(body, line)
+		if idx < 0 {
+			t.Fatalf("compat inline 装配行缺失: %s", line)
+		}
+		if idx <= prev {
+			t.Fatalf("compat inline 装配顺序被改变: %s", line)
+		}
+		prev = idx
+	}
+
+	// Tier-0 fail-closed 自检仍在所有装配与后台启动之后。
+	checkIdx := strings.Index(body, "if err := checkTier0HooksInstalled(); err != nil {")
+	if checkIdx < 0 || checkIdx <= goLocs[len(goLocs)-1][0] || checkIdx <= prev {
+		t.Fatalf("checkTier0HooksInstalled() 应保留在装配末尾")
+	}
 }

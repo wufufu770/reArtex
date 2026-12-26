@@ -1,3 +1,13 @@
+## 0.18.288 — fix(di)：显式依赖容器提前至后台循环之前（CARD-11 / RUNTIME-DEPS-EARLY-INSTALL-1）
+
+**现状**：`ARTEX_RUNTIME_DEPS_MODE=explicit` 时 `installRuntimeDeps(deps)` 晚于 `go s.RunSupervisionLoop` 等后台 goroutine，慢启动叠加活跃任务存在无锁写入竞态。
+
+**落地**（仅 `server/server.go`、`server/runtime_deps_test.go`）：把 `deps` 登记与 `s.installRuntimeDeps(deps)` 提前到 `New()` 全部后台 goroutine 启动前；compat 档 15 条 inline `keepLegacyWiring` 顺序与文本逐字不变，`checkTier0HooksInstalled()` 仍在装配末尾 fail-closed；新增 `TestRuntimeDepsInstalledBeforeBackgroundLoops` 纯源码顺序断言。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./server`；隔离库 `TestRuntimeDepsInstalledBeforeBackgroundLoops|^TestRuntimeDeps|^TestTier0Freeze` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.287 — fix(schema)：指纹 memo 纳入工具形状键与统一失效（SCHEMA-FP-MEMO-SAFE-1）
 
 **现状**：`0.18.286` 全量回归在 `agent TestFingerprintAssemblyHitMissAndGen` 抓出 P1：指纹计算 memo 键仅 `(assemblyGen, agentKey, unlocks)`，同代同 agentKey 换工具描述时会复用旧 `(fp,count)`，吞掉应报的未命中；且 `schemaFPs.invalidate()` 未清计算 memo。

@@ -229,37 +229,124 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 为兼容 forwarding（keepLegacyWiring，默认 compat 双写）并同步登记进 deps；
 	// ARTEX_RUNTIME_DEPS_MODE=explicit 时跳过旧行，统一由 installRuntimeDeps 装配。
 	// Tier-0 全局钩子不进容器，见 server/tier0_freeze.go。
-	deps := RuntimeDeps{}
-	// MEM-MAP-BOUND-1：终态清理联动侧问状态（server/engine.go StopTask 调 forgetTaskStates）。
-	forgetSideTaskHook = s.forgetSideTask
-	// A-13（0.15.83）：MCP HTTP 客户端（含 SSE 握手与 ScopeSentry 同步）共享同一
-	// 凭据熔断器——进程级单例，nil 安全（mcphttp 未注入时行为与旧版一致）。
-	keepLegacyWiring(func() { mcphttp.SetCredBreaker(s.credBreaker) })
-	deps.CredBreaker = s.credBreaker
+	//
+	// CARD-11 · RUNTIME-DEPS-EARLY-INSTALL-1：deps 登记与统一装配提前到本函数内
+	// 所有后台 goroutine 启动之前（RunSupervisionLoop / 各 sweeper / 调度器等），
+	// 消除 explicit 档下「后台循环已跑、依赖尚未落地」的无锁写入竞态。compat 档
+	// 的旧 inline 装配行在下文按原顺序逐字保留，双写同值、行为与顺序不变。
 	// A-01C 纵深：netguard/MCP 守卫的拒绝补进审计链——此前拒绝只以拨号错误浮出
 	// （工具报错/连接失败），审计链里没有「守卫判了 deny」这条判定动作。nil 安全
 	// （无库部署不审计，与 SetCredBreaker 同款包级注入）。
 	egressDenialAuditor := func(target, detail string) {
 		s.auditNetguardDenial("MCP 出网", target, errors.New(detail))
 	}
+	// B6：工具连续拒绝的升级观察者（意图转 blocked + 会话播报）。回调携带被拒
+	// 调用所属的意图 id ⇒ 升级只阻断那一条意图（不再全量阻断同任务的 running 意图）。
+	denialWatcher := func(taskID, toolName, denialMessage string, intentID int64) {
+		s.onToolDenial(taskID, toolName, denialMessage, intentID)
+	}
+	// 下文 compat inline 行仍引用的闭包/适配器：此处只做纯声明与登记（无副作用），
+	// 旧 setter 的调用点与调用顺序保持原样。
+	var (
+		promptOverride      func(string) (string, bool)
+		promptSplitWarn     func(string, string)
+		routeDecisionNotify func(agent.RouteDecision)
+		thinkingOverride    func(string) (string, string)
+		reviewStore         sodReviewStore
+		webSearchScope      *traffic.WebSearchScope
+	)
+	deps := RuntimeDeps{
+		CredBreaker:         s.credBreaker,
+		EgressDenialAuditor: egressDenialAuditor,
+		ActivityMirror:      s.onEngineTaskActivity,
+		ClaimMirror:         s.onEngineIntentClaim,
+		DenialWatcher:       denialWatcher,
+		GapOpener:           s.openGap,
+		OnLLMQuotaExhausted: s.autoPauseTaskOnLLMQuota,
+		OnNoProgressStall:   s.autoPauseTaskOnNoProgress,
+		ScrubSecretEnv:      agent.ScrubSecretEnv,
+	}
+	if m.pg != nil {
+		promptOverride = func(key string) (string, bool) {
+			a, err := m.pg.GetAgentByKey(key)
+			if err != nil || a == nil {
+				return "", false
+			}
+			t, err := m.pg.CurrentPrompt(a.ID)
+			if err != nil || t == "" {
+				return "", false
+			}
+			return t, true
+		}
+		deps.PromptOverride = promptOverride
+		promptSplitWarn = func(key, reason string) {
+			payload, _ := json.Marshal(map[string]string{"agent": key})
+			if _, err := m.pg.AppendAuditEvent(db.AuditEvent{
+				Actor:    key,
+				ToolName: "prompt-split",
+				Action:   "prompt.split_degrade",
+				Reason:   reason,
+				Payload:  payload,
+				Source:   "prompt-split",
+			}); err != nil {
+				log.Printf("[prompt] 分离降级告警写入失败（忽略）: %v", err)
+			}
+		}
+		deps.PromptSplitWarn = promptSplitWarn
+		routeDecisionNotify = func(d agent.RouteDecision) {
+			payload, _ := json.Marshal(d)
+			if _, err := m.pg.AppendAuditEvent(db.AuditEvent{
+				Actor:    "model-router",
+				ToolName: "model-route",
+				Action:   "model.route",
+				Reason:   d.Reason + " role=" + d.Role + " profile=" + d.ChosenProfile,
+				Payload:  payload,
+				Source:   "model-router",
+			}); err != nil {
+				log.Printf("[model-route] 决策记录写入失败（忽略）: %v", err)
+			}
+		}
+		deps.RouteDecisionNotify = routeDecisionNotify
+		thinkingOverride = func(key string) (string, string) {
+			a, err := m.pg.GetAgentByKey(key)
+			if err != nil || a == nil {
+				return "", ""
+			}
+			switch a.ThinkingEffort {
+			case "enabled", "disabled":
+				return a.ThinkingEffort, ""
+			case "":
+				return "", ""
+			default:
+				return "", a.ThinkingEffort
+			}
+		}
+		deps.ThinkingOverride = thinkingOverride
+		reviewStore = sodReviewStore{pg: m.pg}
+		deps.SodReviewStore = reviewStore
+		webSearchScope = traffic.NewWebSearchScope(m.pg)
+		deps.WebSearchScope = webSearchScope
+	}
+	s.installRuntimeDeps(deps)
+	// MEM-MAP-BOUND-1：终态清理联动侧问状态（server/engine.go StopTask 调 forgetTaskStates）。
+	forgetSideTaskHook = s.forgetSideTask
+	// A-13（0.15.83）：MCP HTTP 客户端（含 SSE 握手与 ScopeSentry 同步）共享同一
+	// 凭据熔断器——进程级单例，nil 安全（mcphttp 未注入时行为与旧版一致）。
+	keepLegacyWiring(func() { mcphttp.SetCredBreaker(s.credBreaker) })
+	// A-01C 纵深：netguard/MCP 守卫的拒绝补进审计链——此前拒绝只以拨号错误浮出
+	// （工具报错/连接失败），审计链里没有「守卫判了 deny」这条判定动作。nil 安全
+	// （无库部署不审计，与 SetCredBreaker 同款包级注入）。
 	keepLegacyWiring(func() { mcphttp.SetEgressDenialAuditor(egressDenialAuditor) })
-	deps.EgressDenialAuditor = egressDenialAuditor
 	// 总控/群聊播报：引擎活动与意图认领镜像到绑定会话（server/session_task_mirror.go）。
 	keepLegacyWiring(func() { s.engine.ActivityMirror = s.onEngineTaskActivity })
-	deps.ActivityMirror = s.onEngineTaskActivity
 	keepLegacyWiring(func() { s.engine.ClaimMirror = s.onEngineIntentClaim })
-	deps.ClaimMirror = s.onEngineIntentClaim
 	// Veto exporter（0.15.32）：终态导出 reartex_pentest_v1 responses 的宿主回填。
 	s.engine.vetoServer = s
 	// P5 传承图：任务终局蒸馏（server/legacy.go）。
 	s.engine.LegacyDistiller = s.DistillLegacyExperience
 	// B6：工具连续拒绝的升级观察者（意图转 blocked + 会话播报）。回调携带被拒
 	// 调用所属的意图 id ⇒ 升级只阻断那一条意图（不再全量阻断同任务的 running 意图）。
-	denialWatcher := func(taskID, toolName, denialMessage string, intentID int64) {
-		s.onToolDenial(taskID, toolName, denialMessage, intentID)
-	}
 	keepLegacyWiring(func() { s.engine.DenialWatcher = denialWatcher })
-	deps.DenialWatcher = denialWatcher
 	// TIMEOUT-ENFORCE-1：终态提交即取消该任务仍在运行的执行（B 主修法）。
 	m.OnTerminalCommitted = func(taskID int64, status string) {
 		s.engine.cancelExec(strconv.FormatInt(taskID, 10), agent.AbortTaskTerminal)
@@ -271,14 +358,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// F4：空缺驱动唤醒的宿主落点（server/gapwake.go）——F2 矛盾检测经此开空缺
 	// + 定向唤醒（authorization 类只入账不唤醒）。
 	keepLegacyWiring(func() { s.engine.GapOpener = s.openGap })
-	deps.GapOpener = s.openGap
 	// v0.10.1：模型链耗尽 ⇒ 任务自动暂停（用户拍板：额度用完等人手工恢复，
 	// 不许在额度死态下被收尾成「已完成」）。走人工暂停同一条控制链。
 	keepLegacyWiring(func() { s.engine.OnLLMQuotaExhausted = s.autoPauseTaskOnLLMQuota })
-	deps.OnLLMQuotaExhausted = s.autoPauseTaskOnLLMQuota
 	// 0.18.51：确定性无进展窗口达标 ⇒ 自动暂停（仅暂停，不写 done/timeout）。
 	keepLegacyWiring(func() { s.engine.OnNoProgressStall = s.autoPauseTaskOnNoProgress })
-	deps.OnNoProgressStall = s.autoPauseTaskOnNoProgress
 	go s.RunSupervisionLoop(s.ctx)
 	// AUTO-46：删除审批过期扫描（生产起；go test 下不启动——测试自己造过期单并
 	// 断言其状态，后台扫描会把这些单提前翻面、与断言互相踩；与 runValidationWorker
@@ -343,54 +427,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Wire DB-stored prompt templates into the agents (新版方案 §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
-		promptOverride := func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil {
-				return "", false
-			}
-			t, err := m.pg.CurrentPrompt(a.ID)
-			if err != nil || t == "" {
-				return "", false
-			}
-			return t, true
-		}
 		keepLegacyWiring(func() { agent.PromptOverride = promptOverride })
-		deps.PromptOverride = promptOverride
 		// G-02：提示词稳定/动态分离的降级告警接进审计链。模板违规（{{.Now}} 出现在
 		// 非末段）或动态段渲染失败都不阻断会话（agent 侧降级），但必须可观测——
 		// 同 PromptOverride 的包级钩子模式。
-		promptSplitWarn := func(key, reason string) {
-			payload, _ := json.Marshal(map[string]string{"agent": key})
-			if _, err := m.pg.AppendAuditEvent(db.AuditEvent{
-				Actor:    key,
-				ToolName: "prompt-split",
-				Action:   "prompt.split_degrade",
-				Reason:   reason,
-				Payload:  payload,
-				Source:   "prompt-split",
-			}); err != nil {
-				log.Printf("[prompt] 分离降级告警写入失败（忽略）: %v", err)
-			}
-		}
 		keepLegacyWiring(func() { agent.PromptSplitWarn = promptSplitWarn })
-		deps.PromptSplitWarn = promptSplitWarn
 		// G-07（0.15.192）：模型路由决策接进审计链——每次选型（含显式绑定与
 		// fail-closed）可解释可追责，G-08 优化顾问与审计页共用此读面。
-		routeDecisionNotify := func(d agent.RouteDecision) {
-			payload, _ := json.Marshal(d)
-			if _, err := m.pg.AppendAuditEvent(db.AuditEvent{
-				Actor:    "model-router",
-				ToolName: "model-route",
-				Action:   "model.route",
-				Reason:   d.Reason + " role=" + d.Role + " profile=" + d.ChosenProfile,
-				Payload:  payload,
-				Source:   "model-router",
-			}); err != nil {
-				log.Printf("[model-route] 决策记录写入失败（忽略）: %v", err)
-			}
-		}
 		keepLegacyWiring(func() { agent.RouteDecisionNotify = routeDecisionNotify })
-		deps.RouteDecisionNotify = routeDecisionNotify
 		// Wire DB-stored wrap-up (settlement) prompts. Empty column → built-in default.
 		agent.WrapupOverride = func(key string) (string, bool) {
 			a, err := m.pg.GetAgentByKey(key)
@@ -426,22 +470,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// ''（NULL）= 跟随绑定 profile 的默认 ⇒ 返回全空 ⇒ 请求逐字节不变；
 		// enabled/disabled 是 switch 形态（强制思考开关），其余是 effort 档位。
 		// 0.15.13：经 SetThinkingOverride 原子注入（装配重入不再有数据竞态）。
-		thinkingOverride := func(key string) (string, string) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil {
-				return "", ""
-			}
-			switch a.ThinkingEffort {
-			case "enabled", "disabled":
-				return a.ThinkingEffort, ""
-			case "":
-				return "", ""
-			default:
-				return "", a.ThinkingEffort
-			}
-		}
 		keepLegacyWiring(func() { agent.SetThinkingOverride(thinkingOverride) })
-		deps.ThinkingOverride = thinkingOverride
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
@@ -453,9 +482,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// 对抗复核队列的访问面。适配器把 db 的表形状挡在 agent 包之外 ——
 		// agent 只认「读队列 / 结案」这两个动作，不认表名与列名。
 		// 不注入时那两个工具会返回中文错误而不是崩，但 redteam 也就永远查不到队列。
-		reviewStore := sodReviewStore{pg: m.pg}
 		keepLegacyWiring(func() { agent.SodReviewStore = reviewStore })
-		deps.SodReviewStore = reviewStore
 		seedPrompts(m.pg) // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		// A-02：skill 信任记录启动对账——存量单文件哈希记录静默迁移为树哈希（档位
 		// 原样保留），无记录 skill 补钉 trusted（保持升级前展示，无静默翻转，同时
@@ -516,9 +543,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// T7（方案 v10 §6 三期）：web_search 出网目的地判定装进 vendored SDK 的
 		// 请求前钩子——此前 InstallWebSearchScope 仅测试调用 ⇒ web_search 出网
 		// 既无范围判定也无留痕。*db.DB 满足 EgressAuditWriter（AppendAuditEvent）。
-		webSearchScope := traffic.NewWebSearchScope(m.pg)
 		keepLegacyWiring(func() { traffic.InstallWebSearchScope(webSearchScope) })
-		deps.WebSearchScope = webSearchScope
 	}
 	// precedence: persisted DB config > env.
 	if cfg, ok := s.loadLLMConfig(); ok {
@@ -539,10 +564,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 无论上面走的是 DB 还是 env 分支，都把 env 里的明文 key 抹掉：norma 的 Bash
 	// 子进程无条件继承进程环境，留着等于让 agent 用 env / printenv 读走。
 	keepLegacyWiring(func() { agent.ScrubSecretEnv() })
-	deps.ScrubSecretEnv = agent.ScrubSecretEnv
-	// 显式依赖容器统一装配（compat / explicit 两档行为等价；必须在
-	// config.CheckSecretEnv 之前落地 ScrubSecretEnv）。
-	s.installRuntimeDeps(deps)
 	// 但 os.Unsetenv 只改 Go 进程内的副本，改不动内核保存的 exec 期环境块 ——
 	// agent 子进程读父进程的 /proc/<pid>/environ 仍能拿到明文。这里自检的就是那块。
 	rep := config.CheckSecretEnv()
