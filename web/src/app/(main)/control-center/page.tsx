@@ -47,6 +47,19 @@ export default function ControlCenterPage() {
 
   const [syncMode, setSyncMode] = React.useState<"sse" | "poll">("poll");
 
+  // 卸载/任务与筛选序号守卫：切任务或切筛选后，迟到的旧响应不得覆盖新任务状态与错误横幅。
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const summarySeqRef = React.useRef(0);
+  const dagSeqRef = React.useRef(0);
+  const exceptionsSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
   // 1. 加载任务列表并默认选中第一个运行中任务（或首条任务）。
   React.useEffect(() => {
     let active = true;
@@ -73,25 +86,33 @@ export default function ControlCenterPage() {
   // 2. 拉取当前任务的 summary 与 DAG 首屏。
   const refreshSummary = React.useCallback(async (id: string) => {
     if (!id) return;
+    const seq = ++summarySeqRef.current;
+    const fresh = () => aliveRef.current && seq === summarySeqRef.current && id === taskIdRef.current;
     try {
       const data = await api.controlCenterSummary(id);
+      if (!fresh()) return;
       setSummary(data);
       setSummaryErr("");
     } catch (err) {
+      if (!fresh()) return;
       setSummaryErr(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   const refreshDAG = React.useCallback(async (id: string, status: string) => {
     if (!id) return;
+    const seq = ++dagSeqRef.current;
+    const fresh = () => aliveRef.current && seq === dagSeqRef.current && id === taskIdRef.current;
     try {
       const page = await api.controlCenterDAG(id, { limit: 30, status: status || undefined });
+      if (!fresh()) return;
       setDagNodes(Array.isArray(page.items) ? page.items : []);
       setDagTotal(page.total ?? 0);
       setDagHasMore(Boolean(page.has_more));
       setDagNextBefore(page.next_before);
       setDagErr("");
     } catch (err) {
+      if (!fresh()) return;
       // 读失败保留上次成功快照，不把接口错误伪装成空 DAG
       setDagErr(err instanceof Error ? err.message : String(err));
     }
@@ -99,19 +120,26 @@ export default function ControlCenterPage() {
 
   const refreshExceptions = React.useCallback(async (id: string) => {
     if (!id) return;
+    const seq = ++exceptionsSeqRef.current;
+    const fresh = () => aliveRef.current && seq === exceptionsSeqRef.current && id === taskIdRef.current;
     try {
       const res = await api.controlCenterExceptions(id);
+      if (!fresh()) return;
       setExceptions(Array.isArray(res.items) ? res.items : []);
       setExceptionsErr("");
     } catch (err) {
+      if (!fresh()) return;
       setExceptionsErr(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   React.useEffect(() => {
     if (!taskId) return;
+    taskIdRef.current = taskId;
+    setSummaryErr("");
     setDagErr("");
     setExceptionsErr("");
+    setLoadingMore(false);
     void refreshSummary(taskId);
     void refreshDAG(taskId, dagStatus);
     void refreshExceptions(taskId);
@@ -167,24 +195,29 @@ export default function ControlCenterPage() {
   }, [taskId, refreshSummary]);
 
   const handleLoadMoreDAG = React.useCallback(async () => {
-    if (!taskId || !dagHasMore || !dagNextBefore || loadingMore) return;
+    const id = taskId;
+    const dagSeq = dagSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && dagSeq === dagSeqRef.current;
+    if (!id || !dagHasMore || !dagNextBefore || loadingMore) return;
     setLoadingMore(true);
     try {
-      const page = await api.controlCenterDAG(taskId, {
+      const page = await api.controlCenterDAG(id, {
         before: dagNextBefore,
         limit: 30,
         status: dagStatus || undefined,
       });
+      if (!fresh()) return;
       setDagNodes((prev) => [...prev, ...(Array.isArray(page.items) ? page.items : [])]);
       setDagTotal(page.total ?? dagTotal);
       setDagHasMore(Boolean(page.has_more));
       setDagNextBefore(page.next_before);
       setDagErr("");
     } catch (err) {
+      if (!fresh()) return;
       // 翻页失败：保留已加载页与分页游标，给出可重试的错误提示
       setDagErr(`加载更多失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setLoadingMore(false);
+      if (fresh()) setLoadingMore(false);
     }
   }, [taskId, dagHasMore, dagNextBefore, loadingMore, dagStatus, dagTotal]);
 

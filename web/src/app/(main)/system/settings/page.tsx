@@ -221,18 +221,26 @@ export default function SystemSettingsPage() {
         toast.success("已保存网络搜索配置");
       })
       .catch((e) => {
-        toast.error("保存失败：" + (e as Error).message);
+        if (!aliveRef.current) return;
+        const saveMsg = (e as Error).message || "未知错误";
+        toast.error("保存失败：" + saveMsg);
+        setLoadError("保存失败：" + saveMsg);
+        // 补偿回读与 loadSettings 共用序号守卫：初始加载的迟到失败不得打回已成功页面。
+        const seq = ++loadSeqRef.current;
+        const fresh = () => aliveRef.current && seq === loadSeqRef.current;
         api
           .settings()
           .then((s) => {
+            if (!fresh()) return;
             apply(s);
             setLoadError(null);
             setLoaded(true);
           })
           .catch((e) => {
+            if (!fresh()) return;
             const msg = (e as Error).message || "未知错误";
             setLoaded(false);
-            setLoadError(msg);
+            setLoadError(`保存失败：${saveMsg}；回读系统配置失败：${msg}`);
           });
       })
       .finally(() => setSaving(false));

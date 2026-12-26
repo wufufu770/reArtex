@@ -1,3 +1,13 @@
+## 0.18.305 — fix(web)：控制面与设置页请求序号竞态守卫（E2E3-P2-3/5）
+
+**现状**：`control-center` 三路刷新与分页无 `alive`/序号守卫，切任务/筛选时旧响应覆盖新态；`settings` `saveWebSearch` 补偿回读绕过 `fresh()` 可把成功页打回失败态。
+
+**落地**：`control-center/page.tsx` 增 `aliveRef`/`taskIdRef` 与 summary/dag/exceptions 三类序号，切任务复位全部错误态并作废旧分页；`settings/page.tsx` 补偿回读纳入 `loadSeqRef` 守卫，仅最新响应应用并清错。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.304 — fix(web)：llm-records 任务下拉重试与小程序竞态守卫（E2E3-P2-1/2）
 
 **现状**：0.18.303 把 `llmTasks()` 改为仅挂载加载后，`tasksError` 无重试入口导致任务下拉永不解锁（本轮直接回归）；`miniprogram load()` 无 `alive`/序号守卫、失败清空快照且用户编辑可被迟到响应覆盖。
