@@ -103,6 +103,7 @@ export default function ReportsPage() {
   const [importOpen, setImportOpen] = React.useState(false);
   const [candidates, setCandidates] = React.useState<ReportCandidate[]>([]);
   const [importLoaded, setImportLoaded] = React.useState(false);
+  const [importError, setImportError] = React.useState("");
   const [importing, setImporting] = React.useState("");
 
   // RC-1 「生成报告」Dialog：任务 → 默认仅已确认发现全选 → 生成。
@@ -131,6 +132,7 @@ export default function ReportsPage() {
 
   // RC-2 出具方设置（单例）与命名预设模板 CRUD。
   const [settings, setSettings] = React.useState<ReportSettings | null>(null);
+  const [settingsError, setSettingsError] = React.useState("");
   const [setCompany, setSetCompany] = React.useState("");
   const [setCompanyEN, setSetCompanyEN] = React.useState("");
   const [setPersonnel, setSetPersonnel] = React.useState("[]");
@@ -361,24 +363,35 @@ export default function ReportsPage() {
     loadTemplates();
   }, [loadTemplates]);
 
-  // RC-2 出具方设置读取。
+  // RC-2 出具方设置读取：失败显式留错并禁止保存，避免空默认表单覆盖后端既有配置。
   const loadSettings = React.useCallback(() => {
     api
       .reportSettings()
       .then((s) => {
         setSettings(s);
+        setSettingsError("");
         setSetCompany(s.company_name ?? "");
         setSetCompanyEN(s.company_name_en ?? "");
         setSetPersonnel(JSON.stringify(s.personnel ?? [], null, 2));
         setSetCVSS(s.cvss_version || "3.1");
       })
-      .catch((e) => toast.error(`读取出具方设置失败：${(e as Error).message}`));
+      .catch((e) => {
+        const msg = (e as Error).message || "读取出具方设置失败";
+        setSettings(null);
+        setSettingsError(msg);
+        toast.error(`读取出具方设置失败：${msg}`);
+      });
   }, []);
   React.useEffect(() => {
     loadSettings();
   }, [loadSettings]);
 
   function saveSettings() {
+    // 读取失败时 settings 为 null，绝不把表单默认空值写回后端。
+    if (!settings || settingsError) {
+      toast.error("出具方设置尚未成功读取，请先重试读取再保存");
+      return;
+    }
     let personnel: unknown[];
     try {
       const parsed = JSON.parse(setPersonnel || "[]");
@@ -610,15 +623,19 @@ export default function ReportsPage() {
   function openImport() {
     setImportOpen(true);
     setImportLoaded(false);
+    setImportError("");
     api
       .reportsDiscover()
       .then((items) => {
         setCandidates(items);
+        setImportError("");
         setImportLoaded(true);
       })
       .catch((e) => {
-        toast.error(`扫描工作空间失败：${(e as Error).message}`);
+        const msg = (e as Error).message || "未知错误";
+        setImportError(msg);
         setImportLoaded(true);
+        toast.error(`扫描工作空间失败：${msg}`);
       });
   }
 
@@ -637,8 +654,18 @@ export default function ReportsPage() {
       .finally(() => setImporting(""));
   }
 
-  // renderImportList 渲染导入候选（避开嵌套三元 lint：三分支各走各的 return）。
+  // renderImportList 渲染导入候选（避开嵌套三元 lint：失败 / 扫描中 / 空态 / 列表各自 return）。
   function renderImportList(): React.ReactNode {
+    if (importError) {
+      return (
+        <div className="flex flex-wrap items-center justify-center gap-2 py-8 text-destructive text-sm">
+          <span>扫描工作空间失败：{importError}</span>
+          <Button variant="outline" size="sm" onClick={openImport}>
+            重试
+          </Button>
+        </div>
+      );
+    }
     if (!importLoaded) {
       return <p className="py-6 text-center text-muted-foreground text-sm">扫描中…</p>;
     }
@@ -842,7 +869,6 @@ export default function ReportsPage() {
             ))}
           </TableBody>
         </Table>
-        );
       </div>
     );
   }
@@ -1025,13 +1051,26 @@ export default function ReportsPage() {
             <CardTitle className="flex items-center gap-2 text-base">
               <SettingsIcon className="size-4" /> 出具方设置
             </CardTitle>
-            <Button className="h-8 text-xs" disabled={savingSettings} onClick={saveSettings}>
+            <Button
+              className="h-8 text-xs"
+              disabled={savingSettings || !settings || Boolean(settingsError)}
+              title={!settings || settingsError ? "请先成功读取出具方设置后再保存，以免覆盖既有配置" : undefined}
+              onClick={saveSettings}
+            >
               <SaveIcon className="size-3.5" /> {savingSettings ? "保存中…" : "保存设置"}
             </Button>
           </div>
           <CardDescription>
             全局单例；命名模板留空的字段回退这里 · Logo 仅允许 png，≤8MB（DOCX 封面只嵌 PNG），服务端做 realpath 逃逸校验
           </CardDescription>
+          {settingsError && (
+            <div className="flex flex-wrap items-center gap-2 text-destructive text-sm">
+              <span>读取出具方设置失败：{settingsError}；已禁用保存，以免默认空值覆盖既有配置</span>
+              <Button variant="outline" size="sm" className="h-7 text-xs" onClick={loadSettings}>
+                重试
+              </Button>
+            </div>
+          )}
         </CardHeader>
         <CardContent className="grid gap-4 md:grid-cols-3">
           <div className="space-y-2">

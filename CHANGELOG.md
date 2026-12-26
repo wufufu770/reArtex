@@ -1,3 +1,13 @@
+## 0.18.293 — fix(web)：报告设置保存保护与渲染/导入修复（E2E-P1-4 / P2-1 / P2-9）
+
+**现状**：报告设置读取失败后表单显示空默认值，点「保存」会用空值覆盖既有出具方配置；`renderListBody()` 在 `</Table>` 后多一行字面量 `);` 直接渲染到页面；导入 discover 失败伪装为空目录。
+
+**落地**：`web/src/app/(main)/system/reports/page.tsx` 增 `settingsError` 并在读失败时禁用保存 + 提供重试；删除多余 `);`；导入 discover 失败显示明确错误态与重试。零后端语义改动。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.292 — fix(web)：SoD 账本 fail-closed 与改判文案对齐（E2E-P1-2 / P2-2）
 
 **现状**：`GET /api/sod/decisions` 或 `/api/sod/overrides` 失败时前端只 toast 一次并 `finally setLoaded(true)`，把读取失败伪装成「账本为空」（违背后端 `server/sod_api.go:126-130` fail-closed 约定）；文末「Tier3 高危不可改判」文案已过期。
