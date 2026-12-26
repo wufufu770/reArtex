@@ -248,9 +248,10 @@ func TestEscalationExpirySweeperNotifiesAuditsAndIsIdempotent(t *testing.T) {
 		strconv.FormatInt(orphanID, 10)).Scan(&auditN); err != nil || auditN != 1 {
 		t.Fatalf("不在册任务也应落审计: n=%d err=%v", auditN, err)
 	}
+	// 用「#<id>（」精确界定提案号，避免 #78 子串误命中 #780 等其它用例记录。
 	if err := pg.QueryRow(
 		`SELECT COUNT(*) FROM activity WHERE summary LIKE '%'||$1||'%'`,
-		fmt.Sprintf("#%d", orphanID)).Scan(&auditN); err != nil || auditN != 0 {
+		fmt.Sprintf("#%d（", orphanID)).Scan(&auditN); err != nil || auditN != 0 {
 		t.Fatalf("不在册任务不应有播报: n=%d err=%v", auditN, err)
 	}
 }

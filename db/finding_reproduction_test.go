@@ -53,21 +53,21 @@ func TestEnsureFindingReproductionSchemaIdempotent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, err := d.Exec(`INSERT INTO findings (vulnclass, severity, summary, evidence) VALUES ('越权','high','s','e')`)
-	if err != nil {
+	var fid int64
+	if err := d.QueryRow(`INSERT INTO findings (vulnclass, severity, summary, evidence) VALUES ('越权','high','s','e') RETURNING id`).Scan(&fid); err != nil {
 		t.Fatal(err)
 	}
 	var repro []byte
-	if err := d.QueryRow(`SELECT reproduction FROM findings LIMIT 1`).Scan(&repro); err != nil {
+	if err := d.QueryRow(`SELECT reproduction FROM findings WHERE id=$1`, fid).Scan(&repro); err != nil {
 		t.Fatal(err)
 	}
 	if len(repro) != 0 {
 		t.Fatalf("存量行 reproduction 应为空: %q", repro)
 	}
-	if err := d.SetFindingReproduction(1, json.RawMessage(`{"steps":[]}`)); err != nil {
+	if err := d.SetFindingReproduction(fid, json.RawMessage(`{"steps":[]}`)); err != nil {
 		t.Fatal(err)
 	}
-	f, err := d.GetFinding(1)
+	f, err := d.GetFinding(fid)
 	if err != nil || f == nil {
 		t.Fatalf("详情读回失败: %+v %v", f, err)
 	}

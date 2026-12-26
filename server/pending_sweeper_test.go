@@ -237,7 +237,8 @@ func TestPendingSweeperAggregatesTaskActivityAndAuditsOrphans(t *testing.T) {
 		t.Fatalf("不在册任务的行也应留审计: %d", n)
 	}
 	var orphanActivity int
-	if err := pg.QueryRow(`SELECT COUNT(*) FROM activity WHERE summary LIKE '%'||$1||'%'`, fmt.Sprintf("#%d", orphan)).Scan(&orphanActivity); err != nil {
+	// 精确界定审批号「#<id> 」，避免 #78 子串误命中 #780 等其它用例记录。
+	if err := pg.QueryRow(`SELECT COUNT(*) FROM activity WHERE summary LIKE '%'||$1||'%'`, fmt.Sprintf("#%d ", orphan)).Scan(&orphanActivity); err != nil {
 		t.Fatal(err)
 	}
 	if orphanActivity != 0 {

@@ -1,3 +1,13 @@
+## 0.18.280 — test(hygiene)：硬编码 ID 与子串匹配顺序噪声修复（TEST-EXACT-MATCH-1）
+
+**现状**：`0.18.278` 无并发全量回归 5 处失败经静态定位均为测试夹具口径问题，非第一批性能卡回归：① `db/finding_reproduction_test.go` 硬编码 `id=1`，全包序列前进后取不到本用例行；② `server/escalation_expiry_test.go` / `pending_sweeper_test.go` 用 `LIKE '%#%d%'` 子串匹配，`#78` 会误命中 `#780` 等其它用例记录。
+
+**落地**：① `INSERT ... RETURNING id` 取本用例真实 ID；② 两处播报断言改用精确分隔符 `#<id>（` / `#<id> `；零生产改动、不跳过用例。
+
+**验证**：`gofmt` 无输出、`go build ./...`；定向复验随后运行。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.279 — fix(compact)：fail-fast 冷却恢复防永久降级（COMPACT-COOLDOWN-1）
 
 **现状**：0.18.275 的自学习端点失败计数一旦置位，因 fail-fast 不再发请求就永远无法成功清零——单次瞬时抖动会把该端点永久标死至进程重启（P1 恢复性隐患，单线自审发现）。
