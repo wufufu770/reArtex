@@ -18,3 +18,8 @@ CREATE TABLE IF NOT EXISTS graph_snapshots (
     version    BIGINT      NOT NULL DEFAULT 0,
     snapshot   JSONB       NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+
+-- CARD-09：SnapshotVersion 覆盖索引。Σcontent_version + COUNT(*) 按 exploration_id
+-- 聚合时可走 index-only scan，避免大图扫堆；权威写路径与派生版本公式零改动。
+CREATE INDEX IF NOT EXISTS idx_exploration_nodes_snapver
+    ON exploration_nodes (exploration_id, content_version);

@@ -1,3 +1,13 @@
+## 0.18.285 — perf(graph)：SnapshotVersion 覆盖索引（100× 计划 CARD-09）
+
+**现状**：`SnapshotVersion` 每次 planner 轮对 `exploration_nodes` 做 `Σcontent_version + COUNT(*)` 全图扫堆；维护触发器写驱动计数器会遗漏多条权威写路径（陈旧版本 = 快照假命中），故不改写路径。
+
+**落地**：`db/schema_graph_snapshot.sql` 幂等新增覆盖索引 `(exploration_id, content_version)`，使版本聚合走 index-only scan；派生版本公式与权威写路径零改动；`agent/resultcache.go` 白名单保持克制（范围/版本敏感工具不缓存，工具层同义意图去重已存在）。新增 `db/snapshot_version_index_test.go` 对账版本公式与规划器索引可用性。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `TestSnapshotVersionCoveringIndex|^TestSnapshot` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.284 — perf(schema)：指纹序列化短路 memo（100× 计划 CARD-06）
 
 **现状**：`fingerprintAssembly` 每轮 `AugmentTools` 都重新序列化/规范化全部工具 `InputSchema`；单往返合并 `llm_usage`+`llm_prefix_usage` 双写会破坏「旁写失败不影响主账本」不变量，故本卡只落地可安全兑现的指纹短路。
