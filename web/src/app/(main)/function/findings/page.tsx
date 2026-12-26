@@ -608,12 +608,20 @@ export default function FindingsPage() {
   React.useEffect(() => {
     if (!statsLoaded) return;
     if (vulnclass !== "all" && !stats.vulnclasses.includes(vulnclass)) setVulnclass("all");
-    if (
-      task !== "all" &&
-      task !== UNASSIGNED_TASK &&
-      !(stats.tasks ?? []).some((option) => String(option.id) === task)
-    ) {
-      setTask("all");
+    if (task !== "all") {
+      // task 可为逗号分隔的多任务 id（含 UNASSIGNED_TASK 哨兵）：逐项校验，
+      // 只剔除已失效 id，保留仍合法的多选；全部失效才退回 "all"。
+      const validIds = new Set((stats.tasks ?? []).map((option) => String(option.id)));
+      const kept = Array.from(
+        new Set(
+          task
+            .split(",")
+            .map((id) => id.trim())
+            .filter((id) => id === UNASSIGNED_TASK || validIds.has(id)),
+        ),
+      );
+      const next = kept.length === 0 ? "all" : kept.join(",");
+      if (next !== task) setTask(next);
     }
   }, [stats, statsLoaded, task, vulnclass]);
 
@@ -726,6 +734,8 @@ export default function FindingsPage() {
         toast.success(`已应用改判 ${r.applied}/${r.count} 条`);
         setRerateCands(null);
         void loadFlat();
+        // 资产视图无轮询，改判后需主动重算资产树计数（失败由 loadAssetTree 自行提示）。
+        void loadAssetTree();
         api
           .findingStats()
           .then(setStats)

@@ -1,3 +1,13 @@
+## 0.18.291 — fix(web)：发现页多任务筛选与资产树刷新（E2E-P1-1 / P2-14）
+
+**现状**：Step 2 e2e 用户模拟发现勾选 ≥2 任务产生 `task="1,2"` 后，校验 effect 用整串与单个选项 id 比对，必判失效并立刻 `setTask("all")`，多任务合并筛选完全不可用；`runRerate(true)` 漏 `loadAssetTree()` 致资产视图计数过期。
+
+**落地**：`web/src/app/(main)/function/findings/page.tsx` 按逗号拆分逐项校验，仅剔除失效 id、保留合法多选，空集才回 `"all"`；改判成功后补刷资产树。单选与 `"all"` 语义、非法 id fail-safe 剔除均不变。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.290 — fix(db)：存量单价表补 per_m_cache_write 迁移（E2E-P1-3）
 
 **现状**：Step 2 e2e 用户模拟发现 `db/schema_metrics.sql` 虽含 `per_m_cache_write`，但 `EnsureMetricsSchema` 仅执行 `CREATE TABLE IF NOT EXISTS`，存量库不补列 ⇒ `priceCols` 查询 42703，5 个 API（`/api/metrics/prices`、`/api/llm/channels`、`/api/personal/token/summary`、`/api/llm/attribution`、`/api/metrics/run`）稳定 500，后台 advisor 持续失败。
