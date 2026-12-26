@@ -227,19 +227,61 @@ func ParseRolePolicy(raw string, profileExists func(int64) bool) (RolePolicy, er
 	return rp, nil
 }
 
+// rolePolicyParsedMemo 按 settings 原始 JSON 串缓存解析结果（上限 64 FIFO）。
+// 键就是 raw 本身 ⇒ 热改立即 miss，不引入新的失效钩子；命中时仍复核 profile
+// 可用性（热删 profile 即时失效，避免陈旧策略放行）。
+const rolePolicyParsedMemoMax = 64
+
+var (
+	rolePolicyMemoMu     sync.Mutex
+	rolePolicyParsedMemo = map[string]map[string]RoleLanePolicy{}
+)
+
 // roleLanePolicy 读取生效的 lane 策略；未配置该 lane = ok=false。
-// 每次调用现读 settings（热改即刻生效；解析失败按未配置处理并记日志——坏配置
-// 不能打死引擎，fail-open 到任务链）。
+// 现读 settings 后交 roleLanePolicyFromRaw（热改即刻生效；解析失败按未配置处理并记
+// 日志——坏配置不能打死引擎，fail-open 到任务链）。
 func (s *Server) roleLanePolicy(lane string) (RoleLanePolicy, bool) {
 	raw, ok, err := s.m.pg.GetSetting(RolePolicySettingKey)
 	if err != nil || !ok || strings.TrimSpace(raw) == "" {
 		return RoleLanePolicy{}, false
 	}
-	rp, perr := ParseRolePolicy(raw, func(id int64) bool { _, _, ok := s.providerForProfile(id); return ok })
+	return s.roleLanePolicyFromRaw(lane, raw)
+}
+
+// roleLanePolicyFromRaw 用已读到的 raw JSON 解析 lane 策略，供热路径窄联查复用。
+func (s *Server) roleLanePolicyFromRaw(lane, raw string) (RoleLanePolicy, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return RoleLanePolicy{}, false
+	}
+	available := func(id int64) bool { _, _, ok := s.providerForProfile(id); return ok }
+	rolePolicyMemoMu.Lock()
+	rp := rolePolicyParsedMemo[raw]
+	if rp != nil {
+		pol, ok := rp[lane]
+		// 命中仍需复核 profile 可用性，热删 profile 立即按未配置处理。
+		if ok && pol.PrimaryID > 0 && available(pol.PrimaryID) && (pol.BackupID == 0 || available(pol.BackupID)) {
+			rolePolicyMemoMu.Unlock()
+			return pol, true
+		}
+	}
+	rolePolicyMemoMu.Unlock()
+
+	rp, perr := ParseRolePolicy(raw, available)
 	if perr != nil {
 		log.Printf("[role-policy] settings 解析失败（按未配置处理）: %v", perr)
 		return RoleLanePolicy{}, false
 	}
+	rolePolicyMemoMu.Lock()
+	if len(rolePolicyParsedMemo) >= rolePolicyParsedMemoMax {
+		// 有界 FIFO：删掉最早插入的一项（含本次 raw 已存在时先替换）。
+		delete(rolePolicyParsedMemo, raw)
+		for k := range rolePolicyParsedMemo {
+			delete(rolePolicyParsedMemo, k)
+			break
+		}
+	}
+	rolePolicyParsedMemo[raw] = rp
+	rolePolicyMemoMu.Unlock()
 	pol, ok := rp[lane]
 	return pol, ok && pol.PrimaryID > 0
 }
@@ -304,7 +346,17 @@ func forgetRolePolicyTask(taskID string) {
 // selection.profileID 恒为 0 且 selection.lanePolicy 非空 —— 让 failover 闸知道
 // 走 role 分流而不是任务链推进。
 func (r *taskLLMRuntime) currentRoleLane(sel *taskLLMSelection) (bool, error) {
-	pol, ok := r.s.roleLanePolicy(r.agentKey)
+	raw, ok, err := r.s.m.pg.GetSetting(RolePolicySettingKey)
+	if err != nil || !ok {
+		return false, nil
+	}
+	return r.currentRoleLaneWithRaw(sel, raw)
+}
+
+// currentRoleLaneWithRaw 是热路径入口：直接复用窄联查已读到的 role_policy raw，
+// 避免二次 GetSetting SELECT；解析与校验语义逐字不变。
+func (r *taskLLMRuntime) currentRoleLaneWithRaw(sel *taskLLMSelection, raw string) (bool, error) {
+	pol, ok := r.s.roleLanePolicyFromRaw(r.agentKey, raw)
 	if !ok {
 		return false, nil
 	}

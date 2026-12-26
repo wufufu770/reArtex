@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,30 +122,60 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	if err != nil {
 		return taskLLMSelection{}, err
 	}
-	pt, err := r.s.m.pg.GetTask(taskNum)
-	if err != nil {
+	// CARD-01：用「1 条窄联查」替代 GetTask + GetSetting 两次全行读；
+	// llm_chain_revision 单调递增（db/task_context.go），仅 revision 前进时才
+	// 全量 GetTask + syncTaskLLMState，热改 settings 由 raw JSON 即时生效。
+	var rev int64
+	var roleRaw sql.NullString
+	if err := r.s.m.pg.QueryRow(`SELECT t.llm_chain_revision, s.value
+FROM tasks t LEFT JOIN settings s ON s.key=$2 WHERE t.id=$1`,
+		taskNum, RolePolicySettingKey).Scan(&rev, &roleRaw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
+		}
 		return taskLLMSelection{}, err
 	}
-	if pt == nil {
-		return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
-	}
-	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
-	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
+	var pt *db.Task
+	if t == nil || rev > t.LLMChainRevision {
+		var err error
+		pt, err = r.s.m.pg.GetTask(taskNum)
+		if err != nil {
+			return taskLLMSelection{}, err
+		}
+		if pt == nil {
+			return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
+		}
+		r.s.syncTaskLLMState(pt)
+		t, _ = r.s.m.Task(r.taskID)
+	}
+	sel := taskLLMSelection{task: t, revision: rev}
 	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
 	}
 	// P2 分层经济：role_policy lane（server/role_policy.go）。无显式绑定时，
 	// 策略档优先于任务链；耗尽返回 chainExhausted（决策槽位=暂停+通知）。
-	if handled, perr := r.currentRoleLane(&sel); handled {
+	if handled, perr := r.currentRoleLaneWithRaw(&sel, roleRaw.String); handled {
 		return sel, perr
 	}
-	if len(pt.LLMProfileIDs) > 0 {
-		if pt.ActiveLLMProfileID == nil {
+	// 稳态直接读内存态任务链的 revision 快照（与 GetTask 同步口径一致）；
+	// 任务未进内存管理器时退回本轮 GetTask 结果，语义等价且无 nil 解引用。
+	var st taskLLMState
+	if t != nil {
+		st = t.llmStateSnapshot()
+	} else if pt != nil {
+		st = taskLLMState{
+			ProfileIDs:    append([]int64(nil), pt.LLMProfileIDs...),
+			ActiveID:      cloneInt64Ptr(pt.ActiveLLMProfileID),
+			ChainRevision: pt.LLMChainRevision,
+		}
+	}
+	if len(st.ProfileIDs) > 0 {
+		if st.ActiveID == nil {
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
-		sel.profileID = *pt.ActiveLLMProfileID
+		sel.profileID = *st.ActiveID
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)

@@ -1,3 +1,17 @@
+## 0.18.274 — perf(llm)：热路径零复制 + 窄联查路由（100× 计划 CARD-01）
+
+**现状**：实测 389,464 次 LLM 调用中，`llm_record=false`（生产默认）时 `agent/provider.go:694` 仍无条件 `requestBodySnapshot(req)` 复制整份请求体（推算 ≈40 GB 纯 CPU/GC 损耗）；`taskLLMRuntime.current()` 每次调用 `GetTask` 全行读 + `roleLanePolicy` 读 settings 共 2 次 SQL；`observePrefixSignature` 每次全 map 扫 TTL。
+
+**落地**（零安全门改动、零新配置缓存失效面）：
+- `agent/provider.go`：`if capt != nil` 才做请求体快照；前缀签名账改惰性 TTL 清扫（高水位或 5min 周期），容量仍严格 ≤1024。
+- `server/task_llm.go`：`current()` 用 1 条窄联查 `tasks.llm_chain_revision + settings.value` 替代全行 `GetTask`+`GetSetting`；仅 revision 前进或任务未进内存时全量 `GetTask`+`syncTaskLLMState`；稳态读内存 revision 快照。
+- `server/role_policy.go`：按 raw JSON 键的 64 项 FIFO 解析 memo，命中仍复核 profile 可用性（热删即时失效）；`roleLanePolicyFromRaw`/`currentRoleLaneWithRaw` 复用窄联查已读 raw，role_policy 与 cache_messages 热改即时生效。
+- 新增 6 个定向测试（`agent/provider_hotpath_test.go`、`server/task_llm_hotpath_test.go`）覆盖 `GetBody` 调用 0 次、Capture 模式逐字节一致、revision 前进全量 resync、role_policy 直写热改、解析 memo 有界与坏 JSON 拒绝。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./server`；隔离库 `./agent` 3 用例、`./server` 定向与 `TestRolePolicy|TestTaskLLM|TestCurrent` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.273 — test/hygiene+ops：LIFO 清理顺序批量修复与 CLI DSN 脱敏加固（TEST-LIFO-REDACT-1）
 
 **现状**：`server` 测试包 53 文件共有 85 处 `defer m.Close()` 早于 `t.Cleanup` 执行——42 个用例的 `t.Cleanup` 内 DB 写/删除在关库后静默失败，遗留 settings 与全局态污染后续用例；`cmd/evidence-rebuild/main.go` 的 `redactErr` 仅匹配 `postgres://`，漏 `postgresql://`/`password=`，且核查失败分支打印未脱敏 `err`。

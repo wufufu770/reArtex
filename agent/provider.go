@@ -265,9 +265,12 @@ type prefixStabilityEntry struct {
 }
 
 var prefixStabilityTracker struct {
-	mu sync.Mutex
-	m  map[string]prefixStabilityEntry
+	mu        sync.Mutex
+	m         map[string]prefixStabilityEntry
+	lastSweep time.Time
 }
+
+const prefixStabilitySweepInterval = 5 * time.Minute
 
 // observePrefixSignature 记录同一会话键的上次签名并返回本轮失效原因码。
 // 进程内状态有界（TTL + 容量 FIFO 清扫，同 MEM-MAP-BOUND 纪律）。
@@ -282,11 +285,16 @@ func observePrefixSignature(key string, cur prefixSignature, extra string) strin
 	if prefixStabilityTracker.m == nil {
 		prefixStabilityTracker.m = make(map[string]prefixStabilityEntry)
 	}
-	// 先扫 TTL 过期项，容量满再按最旧写时间 FIFO 淘汰，账本长度恒有界。
-	for k, e := range prefixStabilityTracker.m {
-		if now.Sub(e.seenAt) > prefixStabilityTTL {
-			delete(prefixStabilityTracker.m, k)
+	// 惰性 TTL 清扫：高水位或距上次清扫 ≥5min 才全扫，避免每次 LLM 调用
+	// O(1024) 遍历；容量满仍按最旧写时间 FIFO 淘汰，账本长度恒 ≤ 上界。
+	if len(prefixStabilityTracker.m) >= prefixStabilityMaxEntries*3/4 ||
+		now.Sub(prefixStabilityTracker.lastSweep) >= prefixStabilitySweepInterval {
+		for k, e := range prefixStabilityTracker.m {
+			if now.Sub(e.seenAt) > prefixStabilityTTL {
+				delete(prefixStabilityTracker.m, k)
+			}
 		}
+		prefixStabilityTracker.lastSweep = now
 	}
 	prev, hasPrev := prefixStabilityTracker.m[key]
 	reason := classifyPrefixInvalidation(hasPrev, prev.sig, cur, extra)
@@ -691,7 +699,12 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	// llm_record=false 时 ctx 无 Capture；此时跳过整份请求体拷贝（纯 CPU/GC 损耗，
+	// capture.go SetRequest 本就是 no-op）。sessionHeaderKey 注入与 429→402 归一化
+	// 逐字不变。
+	if capt != nil {
+		capt.SetRequest(requestBodySnapshot(req))
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
