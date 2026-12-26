@@ -824,6 +824,7 @@ export default function TasksPage() {
       load();
     } catch (error) {
       toast.error(`批量删除失败：${(error as Error).message}`);
+      throw error;
     } finally {
       setBatchDeleting(false);
     }
@@ -1716,6 +1717,8 @@ function DeleteTasksConfirmDialog({
               try {
                 await onConfirm();
                 setOpen(false);
+              } catch {
+                // onConfirm 已提示失败原因；保留弹窗供用户重试。
               } finally {
                 setPending(false);
               }
@@ -1916,8 +1919,31 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [loading, setLoading] = React.useState(true);
   const pendingRestoreIDs = React.useRef(new Set<number>());
   const loadErrorShown = React.useRef(false);
+  const aliveRef = React.useRef(true);
+  const filterGen = React.useRef(0);
+  const loadSeq = React.useRef(0);
+  const appliedSeq = React.useRef(0);
+  const lastFilterKey = React.useRef("");
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      filterGen.current += 1;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    // 筛选条件变化时复位错误提示，并作废旧筛选的在途响应。
+    const filterKey = `${page}|${pageSize}|${query.trim()}|${stateFilter}`;
+    if (lastFilterKey.current !== filterKey) {
+      lastFilterKey.current = filterKey;
+      loadErrorShown.current = false;
+      filterGen.current += 1;
+    }
+    const gen = filterGen.current;
+    const seq = ++loadSeq.current;
+    const current = () => aliveRef.current && gen === filterGen.current && seq >= appliedSeq.current;
     try {
       const result = await api.taskArchives({
         page,
@@ -1925,16 +1951,19 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         q: query.trim(),
         state: stateFilter === "all" ? undefined : stateFilter,
       });
+      if (!current()) return;
+      appliedSeq.current = seq;
       loadErrorShown.current = false;
       setArchives(result.items);
       setTotal(result.total);
-      setSelected((current) => {
+      setSelected((currentSelected) => {
         const visible = new Set(result.items.map((archive) => archive.id));
-        return new Set([...current].filter((id) => visible.has(id)));
+        return new Set([...currentSelected].filter((id) => visible.has(id)));
       });
       const pending = [...pendingRestoreIDs.current];
       if (pending.length > 0) {
         const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
+        if (!current()) return;
         let restored = false;
         states.forEach((state, index) => {
           if (state.status !== "rejected" || !(state.reason instanceof Error)) return;
@@ -1945,12 +1974,13 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         if (restored) onChanged();
       }
     } catch (error) {
+      if (!current()) return;
       if (!loadErrorShown.current) {
         loadErrorShown.current = true;
         toast.error(`读取归档列表失败：${(error as Error).message}`);
       }
     } finally {
-      setLoading(false);
+      if (aliveRef.current && gen === filterGen.current) setLoading(false);
     }
   }, [onChanged, page, pageSize, query, stateFilter]);
 
@@ -2297,8 +2327,8 @@ const deleteOptionKeys: (keyof DeleteTaskOptions)[] = [
   "delete_llm_records",
 ];
 
-// DeleteOptionFields renders the「同时清理关联数据」checkbox block shared by the
-// single-task and bulk delete dialogs. idPrefix keeps the label/input ids unique when
+// DeleteOptionFields renders the「同时清理关联数据」checkbox block for the
+// single-task delete dialog. idPrefix keeps the label/input ids unique when
 // several dialogs live in the same table.
 function DeleteOptionFields({
   idPrefix,

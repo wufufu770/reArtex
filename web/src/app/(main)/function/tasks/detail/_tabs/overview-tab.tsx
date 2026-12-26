@@ -59,6 +59,10 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+function formatApiError(e: unknown): string {
+  return e instanceof ApiError ? `HTTP ${e.status}：${e.message}` : (e as Error)?.message || String(e);
+}
+
 // J-05（0.15.223）任务总结卡片：跑动=确定性进度面（计划节点/发现分布/预算），
 // 终态=结果面（一句话 headline + 结构化数字 + C-03 评级 + 人工编辑）。与
 // Delegations 抽屉同源（/tasks/{id}/summary）——同一份摘要，两处呈现。
@@ -1552,8 +1556,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const load = React.useCallback(async () => {
     try {
       setRules(await api.taskInterceptRules(taskId));
-    } catch {
-      // 忽略瞬时错误
+    } catch (e) {
+      toast.error(`读取任务级拦截规则失败：${formatApiError(e)}`);
     }
   }, [taskId]);
 
@@ -1617,7 +1621,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
     setRules((prev) => prev.filter((x) => x.id !== r.id));
     try {
       await api.deleteTaskInterceptRule(taskId, r.id);
-    } catch {
+    } catch (e) {
+      toast.error(`删除规则失败：${formatApiError(e)}；正在重新加载列表以回滚`);
       await load();
     }
   }
@@ -1626,7 +1631,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
     setRules((prev) => prev.map((x) => (x.id === r.id ? { ...x, enabled: !x.enabled } : x)));
     try {
       await api.toggleTaskInterceptRule(taskId, r.id, !r.enabled);
-    } catch {
+    } catch (e) {
+      toast.error(`切换规则启用状态失败：${formatApiError(e)}；正在重新加载列表以回滚`);
       await load();
     }
   }
@@ -2079,7 +2085,10 @@ function ResourceModeCard({ taskId }: { taskId: string }) {
     api
       .task(taskId)
       .then(setView)
-      .catch(() => setView(null));
+      .catch((e) => {
+        setView(null);
+        toast.error(`读取资源模式失败：${formatApiError(e)}`);
+      });
   }, [taskId]);
 
   React.useEffect(() => {

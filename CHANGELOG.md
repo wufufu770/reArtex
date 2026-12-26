@@ -1,3 +1,13 @@
+## 0.18.300 — fix(web)：任务页删除重试与详情页错误态（E2E2-P2-1/4/14）
+
+**现状**：批量删除整批失败 `.catch` 不 throw 致弹窗关闭无法重试；任务详情 `Promise.all` 失败谎称「任务不存在」；任务级拦截规则与资源模式吞错且乐观回滚无说明；`TaskArchivesPanel` 无并发/卸载守卫且错误刷屏。
+
+**落地**：`function/tasks/page.tsx` 删除失败 rethrow + 弹窗保留重试、归档面板 `aliveRef`/序号守卫与筛选变化复位；`detail/page.tsx` 仅 404 判「不存在」、其它失败显式错误态+重试；`overview-tab.tsx` 失败 toast 与回滚提示；校正过期注释。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.299 — fix(web)：通知页 settings 读失败保护与团队路由错误态（E2E2-P1-4 / P2-2）
 
 **现状**：`system/notify/page.tsx` settings 读取 `.catch(() => {})` 静默，保存外链/Amber 配置会把默认值写回抹除既有 `amber_base_url`；`team-matrix.tsx` 加载失败永久停在「读取团队路由…」。

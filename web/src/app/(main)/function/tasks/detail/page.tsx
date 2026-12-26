@@ -13,6 +13,7 @@ import {
   CircleAlertIcon,
   PauseIcon,
   PlayIcon,
+  RefreshCwIcon,
   Undo2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -46,7 +47,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type { InterceptApprovalRow, LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -225,6 +226,7 @@ function TaskDetailInner() {
   // 软截止可见化（0.15.42 A3）：旧版 drain 只表现为「卡住」，用户无从分辨。
   const [drained, setDrained] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
   const [tab, setTab] = React.useState("sessions");
   // 待办拦截项只在此处轮询一次，页面角标与会话 Tab 的待办提示共享同一份数据。
   const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
@@ -281,8 +283,15 @@ function TaskDetailInner() {
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
+    if (!id) {
+      setTask(null);
+      setLoaded(true);
+      setLoadError(null);
+      return;
+    }
     if (taskLoadInFlight.current === id) return;
     taskLoadInFlight.current = id;
+    setLoadError(null);
     Promise.all([api.task(id), api.stats(id).catch(() => null)])
       .then(([task, s]) => {
         if (taskLoadInFlight.current !== id) return;
@@ -299,14 +308,28 @@ function TaskDetailInner() {
         setTask(base);
         setPaused(at?.paused ?? base.paused ?? false);
         setDrained(at?.drained ?? base.drained ?? false);
+        setLoaded(true);
       })
-      .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
+      .catch((error: unknown) => {
+        if (taskLoadInFlight.current !== id) return;
+        if (error instanceof ApiError && error.status === 404) {
+          // 只有 404 才表示任务确实已被删除、归档或不存在。
+          setTask(null);
+          setLoaded(true);
+          setLoadError(null);
+          return;
+        }
+        // 500/网络故障是加载失败，不是「任务不存在」：保留上次成功渲染的任务，
+        // 首次进入时展示显式错误态与重试入口。
+        setLoadError(
+          error instanceof ApiError
+            ? `HTTP ${error.status}：${error.message}`
+            : (error as Error)?.message || String(error),
+        );
       })
       .finally(() => {
         if (taskLoadInFlight.current === id) {
           taskLoadInFlight.current = null;
-          setLoaded(true);
         }
       });
   }, [id]);
@@ -396,6 +419,25 @@ function TaskDetailInner() {
   }
 
   if (!task) {
+    if (loadError) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
+          <p className="text-destructive">
+            加载任务 {id} 失败：{loadError}
+          </p>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" onClick={() => load()}>
+              <RefreshCwIcon data-icon="inline-start" /> 重试
+            </Button>
+            <Button asChild variant="outline">
+              <Link href="/function/tasks">
+                <ArrowLeftIcon /> 返回任务列表
+              </Link>
+            </Button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
         <p className="text-muted-foreground">{loaded ? `任务 ${id} 已被删除、归档或不存在` : "加载中…"}</p>
@@ -516,6 +558,18 @@ function TaskDetailInner() {
             </Button>
           )}
         </div>
+        {loadError && (
+          <Alert variant="destructive" className="py-2">
+            <CircleAlertIcon />
+            <AlertTitle className="text-sm">刷新任务状态失败</AlertTitle>
+            <AlertDescription className="flex flex-wrap items-center gap-2 text-xs">
+              <span>{loadError}；当前展示上次成功读取的状态。</span>
+              <Button size="sm" variant="outline" onClick={() => load()}>
+                <RefreshCwIcon data-icon="inline-start" /> 重试
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
         <p className="truncate text-muted-foreground text-xs">{task.goal}</p>
         {/* H1：scope 未配置横幅——seed 解析不出目标时任务会以空范围跑，必须显性可见。
             一键登记入口 = 资产 tab（在那里挂资产/关联公司范围，登记后后端自动消横幅）。 */}
