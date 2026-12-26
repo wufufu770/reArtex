@@ -8,15 +8,29 @@ import "testing"
 
 func TestOpenTestDBClosesPools(t *testing.T) {
 	const rounds = 12
+	const countConn = `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()`
+	// 共享派生库中前序用例可能遗留空闲连接；以本用例开始前的连接数为基线，
+	// 只观测 12 轮 openTestDB 带来的增量（仍精确捕获每轮不关池的累积泄漏）。
+	probe, err := Open(mustTestDSN(t))
+	if err != nil {
+		t.Skipf("打开测试库失败: %v", err)
+	}
+	var baseline int
+	if err := probe.QueryRow(countConn).Scan(&baseline); err != nil {
+		_ = probe.Close()
+		t.Skipf("无法读取 pg_stat_activity: %v", err)
+	}
+	_ = probe.Close()
+
 	var peak int
 	for i := 0; i < rounds; i++ {
 		d := openTestDB(t)
 		var n int
-		if err := d.QueryRow(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()`).Scan(&n); err != nil {
+		if err := d.QueryRow(countConn).Scan(&n); err != nil {
 			t.Skipf("无法读取 pg_stat_activity: %v", err)
 		}
-		if n > peak {
-			peak = n
+		if n-baseline > peak {
+			peak = n - baseline
 		}
 		// 显式提前关闭：t.Cleanup 也会再关一次（幂等），验证归还生效。
 		if err := d.Close(); err != nil {
@@ -25,6 +39,15 @@ func TestOpenTestDBClosesPools(t *testing.T) {
 	}
 	// 12 轮顺序打开，若未关闭连接会累积到 >=12；有界应远小于轮数。
 	if peak >= rounds {
-		t.Fatalf("openTestDB 连接疑似泄漏：%d 轮内峰值连接数 %d", rounds, peak)
+		t.Fatalf("openTestDB 连接疑似泄漏：%d 轮内峰值增量 %d（基线 %d）", rounds, peak, baseline)
 	}
+}
+
+func mustTestDSN(t *testing.T) string {
+	t.Helper()
+	dsn, _, err := DSN()
+	if err != nil {
+		t.Skipf("无派生测试库（%v）", err)
+	}
+	return dsn
 }

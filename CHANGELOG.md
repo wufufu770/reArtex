@@ -1,3 +1,13 @@
+## 0.18.272 — test(db)：连接池泄漏检测改为相对基线增量（TESTPOOL-DELTA-1）
+
+**现状**：`TestOpenTestDBClosesPools` 统计整库 `pg_stat_activity` 绝对连接数，全包串行时受前序用例遗留空闲连接影响（峰值 17 ≥ 12 轮）误报泄漏，单跑 PASS。
+
+**落地**：先量本用例开始前连接基线，只观测 12 轮 `openTestDB` 的峰值增量；仍精确捕获每轮不关池的累积泄漏，零生产改动、不跳过用例。
+
+**验证**：`gofmt` 无输出、`go build ./...`；干净全量串行回归继续中。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.271 — test(server)：装配用例清空悬垂 ToolResolve 全局（ASSEMBLY-TEST-ISOLATE-1）
 
 **现状**：`TestAssembleVisibleSkill` 在全包串行早期失败（`AugmentTools should surface the Skill meta-tool`），日志显示 `[tools] 读取工具表失败且无可用快照: sql: database is closed`——`wireAgentAugment` 只装 `agent.ToolAugment`，而 `agent.ToolResolve` 仍是前序 `New(...)` 用例遗留、指向已关库的闭包。全量回归后半段的数十处 42P01/57P01 级联失败另由外部并发隔离测试重建共享派生库引起（已避免并发跑 `test-isolated.sh`）。
