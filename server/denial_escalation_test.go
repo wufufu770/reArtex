@@ -65,7 +65,7 @@ func TestOnToolDenialBlocksRunningIntent(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	engine := NewEngine(m)
@@ -114,7 +114,7 @@ func TestOnToolDenialBlocksOnlyTheDeniedIntent(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	engine := NewEngine(m)
@@ -165,7 +165,7 @@ func TestOnToolDenialWithUnknownIntentBlocksNothing(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	engine := NewEngine(m)

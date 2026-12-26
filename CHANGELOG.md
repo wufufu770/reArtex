@@ -1,3 +1,15 @@
+## 0.18.273 — test/hygiene+ops：LIFO 清理顺序批量修复与 CLI DSN 脱敏加固（TEST-LIFO-REDACT-1）
+
+**现状**：`server` 测试包 53 文件共有 85 处 `defer m.Close()` 早于 `t.Cleanup` 执行——42 个用例的 `t.Cleanup` 内 DB 写/删除在关库后静默失败，遗留 settings 与全局态污染后续用例；`cmd/evidence-rebuild/main.go` 的 `redactErr` 仅匹配 `postgres://`，漏 `postgresql://`/`password=`，且核查失败分支打印未脱敏 `err`。
+
+**落地**：
+- 52 个 `server/*_test.go`（85 处）在 `*testing.T` 作用域内把 `defer m.Close()` 改为 `t.Cleanup(func(){ _ = m.Close() })` 先注册、最后执行，使所有 DB cleanup 在关库前完成；非 `*Manager` 的 `llmHealthMirror.Close()` 保留 defer（`go vet ./...` 干净）。
+- `cmd/evidence-rebuild/main.go`：`redactErr` 用游标覆盖 `postgres://`/`postgresql://`/`password=` 多次出现且不自我匹配死循环；核查失败分支统一走 `redactErr`；新增 `main_test.go` 4 组凭据泄露负测。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`go test ./cmd/evidence-rebuild`（0.034s）全绿；全包回归随后运行。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.272 — test(db)：连接池泄漏检测改为相对基线增量（TESTPOOL-DELTA-1）
 
 **现状**：`TestOpenTestDBClosesPools` 统计整库 `pg_stat_activity` 绝对连接数，全包串行时受前序用例遗留空闲连接影响（峰值 17 ≥ 12 轮）误报泄漏，单跑 PASS。

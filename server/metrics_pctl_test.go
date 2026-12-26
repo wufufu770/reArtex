@@ -14,7 +14,7 @@ func TestLLMStatsFractionalPercentile(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 	// 两条不同延迟 ⇒ percentile_cont 产出 .5 小数（如 100.5），旧实现 Scan 进 int64 会 500。

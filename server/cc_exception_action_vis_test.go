@@ -18,7 +18,7 @@ func TestControlCenterExceptionActionFailureVisible(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 	task, err := m.CreateTask("cc-exception-vis", "测试异常动作失败回执", nil, 0, 0)

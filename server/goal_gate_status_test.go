@@ -16,7 +16,7 @@ func TestGoalGateRewritesDoneToTimeout(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 
 	seed := func(name string, states []string) (string, int64) {
 		t.Helper()

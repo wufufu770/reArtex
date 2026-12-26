@@ -12,7 +12,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)

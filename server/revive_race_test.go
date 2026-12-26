@@ -14,7 +14,7 @@ func TestRefreshLifecycleAndReviveAfterStaleCAS(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 
 	task, err := m.CreateTask("stale revive", "同步权威状态后复活", nil, 0, 0)
 	if err != nil {
@@ -59,7 +59,7 @@ func TestRefreshLifecycleSyncsQueuedAndPaused(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 
 	task, err := m.CreateTask("refresh fields", "同步队列与暂停位", nil, 0, 0)
 	if err != nil {

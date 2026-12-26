@@ -12,7 +12,7 @@ func TestAuditSummaryMarksDegradedOnSQLError(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 	created, err := m.CreateTask("audit-degraded", "审计摘要降级测试", nil, 0, 0)

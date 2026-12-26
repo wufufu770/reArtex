@@ -46,7 +46,7 @@ func TestSodDegradeSettingWriteRejected(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	s := &Server{m: m, ctx: t.Context()}
 
 	// 写接口必须拒绝并点名迁移方式——静默忽略会让前端以为改成功、

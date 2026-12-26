@@ -68,7 +68,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	report, err := evidence.VerifyAndRebuildIndexWithDB(context.Background(), *root, *dryRun, querier)
 	if err != nil {
-		fmt.Fprintf(stderr, "CAS 索引核查失败: %v\n", err)
+		fmt.Fprintf(stderr, "CAS 索引核查失败: %v\n", redactErr(err))
 		return 1
 	}
 	_, _ = io.WriteString(stdout, report.String())
@@ -81,12 +81,39 @@ func redactErr(err error) string {
 		return ""
 	}
 	msg := err.Error()
-	if idx := strings.Index(msg, "postgres://"); idx >= 0 {
-		rest := msg[idx:]
-		if at := strings.Index(rest, "@"); at >= 0 {
-			prefix := msg[:idx] + "postgres://***@"
-			msg = prefix + rest[at+1:]
+	// 同时覆盖 postgres:// 与 postgresql:// 两种 URI 形态以及反复回显；
+	// 游标跳过已替换的 ***@，避免自匹配死循环。
+	for _, scheme := range []string{"postgres://", "postgresql://"} {
+		for start := 0; start <= len(msg); {
+			idx := strings.Index(strings.ToLower(msg[start:]), scheme)
+			if idx < 0 {
+				break
+			}
+			idx += start
+			relAt := strings.Index(msg[idx+len(scheme):], "@")
+			if relAt < 0 {
+				break
+			}
+			at := idx + len(scheme) + relAt
+			msg = msg[:idx+len(scheme)] + "***@" + msg[at+1:]
+			start = idx + len(scheme) + len("***@")
 		}
+	}
+	// keyword/value DSN（如 password=xxx）同样不得回显凭据；用游标避免重复匹配
+	// 已替换的 password=*** 造成死循环。
+	const marker = "password=***"
+	for start := 0; start <= len(msg); {
+		i := strings.Index(strings.ToLower(msg[start:]), "password=")
+		if i < 0 {
+			break
+		}
+		i += start
+		j := i + len("password=")
+		for j < len(msg) && !strings.ContainsRune(" \t\r\n\"'", rune(msg[j])) {
+			j++
+		}
+		msg = msg[:i] + marker + msg[j:]
+		start = i + len(marker)
 	}
 	return msg
 }

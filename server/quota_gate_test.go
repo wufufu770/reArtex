@@ -22,7 +22,7 @@ func TestBudgetZombieGateConsecutiveRefusalsTerminateTask(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}
@@ -63,7 +63,7 @@ func TestBudgetZombieGateSuccessResetsCounter(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}
@@ -102,7 +102,7 @@ func TestBudgetZombieGateIgnoresOtherErrors(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}

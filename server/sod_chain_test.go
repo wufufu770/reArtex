@@ -260,7 +260,7 @@ func TestSoDInstallSoDChainFailsClosedWithoutIntentToolSchema(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	if _, err := m.pg.Exec(`DELETE FROM tools WHERE key=$1`, sodIntentToolKey); err != nil {
 		t.Fatalf("删除工具行失败：%v", err)
 	}

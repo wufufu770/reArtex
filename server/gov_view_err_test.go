@@ -36,7 +36,7 @@ func TestTaskGovernanceSucceedsOnHealthyDB(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 	task, err := m.CreateTask("gov-view-healthy", "治理视图列名回归", nil, 0, 0)
