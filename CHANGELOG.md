@@ -1,3 +1,13 @@
+## 0.18.314 — fix(cve-mcp)：sync-once 初始化生命周期上下文防 nil ctx panic（STEP3 D-P1-1）
+
+**现状**：`reartex-cve-mcp sync-once` 只 Register+TriggerOnce 未 Start，`s.ctx==nil` 传给 GHSA `runGHSASync` 执行 `ctx.Err()` 触发 panic，退出码 1、GHSA 永不更新。
+
+**落地**：`sync/scheduler.go` 增 `initContextLocked`/`lifecycleCtx`/`InitContext`，`TriggerOnce` 永不传 nil ctx；`main.go runSyncOnce` 注册后 `InitContext(ctx)` + `defer Stop(1s)`，不启 ticker；新增 2 个单测覆盖无 Start 触发与生命周期收尾，serve 模式不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`cd reartex-cve-mcp && go vet ./...`、`go test ./sync -count=1` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.313 — test(sod)：安全钉断言对齐模式键 fail-closed 契约（STEP3 B-P1-FOLLOWUP，A-16）
 
 **现状**：0.18.309 收紧模式键后，`TestSoDNormalizerCacheInvalidatesOnScopeChange` 旧断言仍期望 `curl -X POST -d` 命中模式缓存（`CacheHit=true`、`provider.calls=1`），与「非只读安全形态绝不复用模式结果」的新安全契约冲突。
