@@ -1,3 +1,13 @@
+## 0.18.299 — fix(web)：通知页 settings 读失败保护与团队路由错误态（E2E2-P1-4 / P2-2）
+
+**现状**：`system/notify/page.tsx` settings 读取 `.catch(() => {})` 静默，保存外链/Amber 配置会把默认值写回抹除既有 `amber_base_url`；`team-matrix.tsx` 加载失败永久停在「读取团队路由…」。
+
+**落地**：notify 页新增 `settingsError`/`settingsLoading`、错误横幅与重试，读成功前禁用两个保存按钮并在保存入口二次守卫；team-matrix 增显式 `loadError` 与重试，失败不再永久 loading。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.298 — fix(web)：拦截页读失败禁保存保护三处配置（E2E2-P1-1/2/3）
 
 **现状**：Step 2 第二轮发现 `system/intercept/page.tsx` 三处「读失败后用默认值覆盖后端配置」：审批超时卡默认 `60/deny/retry_ask`、模型兜底审批卡默认 `enabled:false`、拦截工具范围弹窗默认空集（实测 83 项范围可被清空）。

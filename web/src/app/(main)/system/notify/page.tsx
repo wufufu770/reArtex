@@ -65,7 +65,11 @@ export default function NotifyPage() {
   const [digestMin, setDigestMin] = React.useState("");
 
   // 外部通道（0.15.19/20 批次 D）：飞书桥 + 企微广播的出向目标（settings KV）。
+  // settings 读失败必须显式留错并禁用保存：静默失败会让飞书地址/Amber 配置保持
+  // 表单默认空值，一旦点保存就会把后端既有配置抹掉（如 amber_base_url）。
   const [settings, setSettings] = React.useState<Settings | null>(null);
+  const [settingsError, setSettingsError] = React.useState("");
+  const [settingsLoading, setSettingsLoading] = React.useState(true);
   const [bridgeURL, setBridgeURL] = React.useState("");
   const [bridgeSecret, setBridgeSecret] = React.useState("");
   const [wecomHook, setWecomHook] = React.useState("");
@@ -74,6 +78,29 @@ export default function NotifyPage() {
   const [amberEnabled, setAmberEnabled] = React.useState(false);
   const [amberURL, setAmberURL] = React.useState("");
   const [amberSaving, setAmberSaving] = React.useState(false);
+
+  // 独立入口便于错误态「重试」；与 load() 共用，保存成功后也走这里刷新。
+  const loadSettings = React.useCallback(() => {
+    setSettingsLoading(true);
+    api
+      .settings()
+      .then((s) => {
+        setSettings(s);
+        setSettingsError("");
+        setBridgeURL(s.feishu_bridge_url ?? "");
+        setBridgeSecret("");
+        setWecomHook("");
+        setAmberEnabled(s.amber_enabled ?? false);
+        setAmberURL(s.amber_base_url ?? "");
+      })
+      .catch((e) => {
+        const msg = (e as Error).message || "未知错误";
+        setSettings(null);
+        setSettingsError(msg);
+        toast.error("读取系统设置失败：" + msg);
+      })
+      .finally(() => setSettingsLoading(false));
+  }, []);
 
   const load = React.useCallback(() => {
     api
@@ -90,20 +117,8 @@ export default function NotifyPage() {
       .notifyChannels()
       .then(setChannels)
       .catch((e) => toast.error("读取渠道列表失败：" + (e as Error).message));
-    api
-      .settings()
-      .then((s) => {
-        setSettings(s);
-        setBridgeURL(s.feishu_bridge_url ?? "");
-        setBridgeSecret("");
-        setWecomHook("");
-        setAmberEnabled(s.amber_enabled ?? false);
-        setAmberURL(s.amber_base_url ?? "");
-      })
-      .catch(() => {
-        /* settings 与推送页主功能正交，失败静默 */
-      });
-  }, []);
+    loadSettings();
+  }, [loadSettings]);
   React.useEffect(() => {
     load();
   }, [load]);
@@ -111,6 +126,10 @@ export default function NotifyPage() {
   // 外部通道保存：secret/webhook 掩码语义——输入留空=保持原值，填了=更新；
   // URL 清空=关闭该目标。
   async function saveExternalChannels() {
+    if (!settings || settingsError) {
+      toast.error("系统设置尚未成功读取，请先重试读取再保存");
+      return;
+    }
     setExtSaving(true);
     try {
       const patch: Partial<Settings> = { feishu_bridge_url: bridgeURL.trim() };
@@ -128,6 +147,10 @@ export default function NotifyPage() {
 
   // 外置记忆库保存：地址 http(s) 校验在后端（putExternalChannelURL 同一函数）。
   async function saveAmber() {
+    if (!settings || settingsError) {
+      toast.error("系统设置尚未成功读取，请先重试读取再保存");
+      return;
+    }
     setAmberSaving(true);
     try {
       await api.setSettings({
@@ -381,6 +404,26 @@ export default function NotifyPage() {
         )}
       </div>
 
+      {settingsError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+        >
+          <span>
+            读取系统设置失败：{settingsError}；已禁用「保存外部通道」「保存记忆库配置」，以免默认空值覆盖既有配置
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs"
+            disabled={settingsLoading}
+            onClick={loadSettings}
+          >
+            {settingsLoading ? "重试中…" : "重试"}
+          </Button>
+        </div>
+      )}
+
       {meta && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           <StatTile label="渠道" value={`${meta.stats.channels_on} / ${meta.stats.channels}`} hint="启用 / 总数" />
@@ -486,7 +529,15 @@ export default function NotifyPage() {
             </p>
           </div>
           <div className="sm:col-span-2">
-            <Button onClick={saveExternalChannels} disabled={extSaving}>
+            <Button
+              onClick={saveExternalChannels}
+              disabled={extSaving || !settings || Boolean(settingsError)}
+              title={
+                !settings || settingsError
+                  ? "请先成功读取系统设置后再保存，以免默认空值覆盖既有配置"
+                  : undefined
+              }
+            >
               {extSaving ? "保存中…" : "保存外部通道"}
             </Button>
           </div>
@@ -524,7 +575,15 @@ export default function NotifyPage() {
             </p>
           </div>
           <div className="sm:col-span-2 flex items-center gap-3">
-            <Button onClick={saveAmber} disabled={amberSaving}>
+            <Button
+              onClick={saveAmber}
+              disabled={amberSaving || !settings || Boolean(settingsError)}
+              title={
+                !settings || settingsError
+                  ? "请先成功读取系统设置后再保存，以免默认空值覆盖既有配置"
+                  : undefined
+              }
+            >
               {amberSaving ? "保存中…" : "保存记忆库配置"}
             </Button>
             {/* 0.15.41：浏览记忆/看 curator 观察/启动指引收口到自进化面板 */}

@@ -34,6 +34,9 @@ const cellKey = (teamId: number, kind: string, chId: number) => `${teamId}|${kin
 
 export function TeamMatrix() {
   const [data, setData] = React.useState<NotifyTeamsOverview | null>(null);
+  // 显式读取错误态：notifyTeams 失败不能只 toast，否则 data 恒 null，
+  // 页面会永久停在「读取团队路由…」，用户既看不到原因也无从重试。
+  const [loadError, setLoadError] = React.useState("");
   // draft 是「勾选=启用路由」的本地草稿：key 为 team|kind|channel。保存前唯一
   // 状态源；保存成功后用服务端回包重建。停用的已存路由在草稿里就是没勾——
   // 整组替换语义下 UI 状态即真相，不需要「配了但关着」的第三态。
@@ -44,6 +47,7 @@ export function TeamMatrix() {
   const [note, setNote] = React.useState("");
 
   const load = React.useCallback(() => {
+    setLoadError("");
     api
       .notifyTeams()
       .then((ov) => {
@@ -53,16 +57,36 @@ export function TeamMatrix() {
           for (const r of t.routes) d[cellKey(t.id, r.event_kind, r.channel_id)] = r.enabled;
         }
         setDraft(d);
+        setLoadError("");
       })
-      .catch((e) => toast.error(`读取团队路由失败：${(e as Error).message}`));
+      .catch((e) => {
+        const msg = (e as Error).message || "未知错误";
+        setLoadError(msg);
+        toast.error(`读取团队路由失败：${msg}`);
+      });
   }, []);
 
   React.useEffect(() => {
     load();
   }, [load]);
 
+  const errorBanner = loadError ? (
+    <div
+      role="alert"
+      className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+    >
+      <span>
+        读取团队路由失败：{loadError}
+        {data ? "（当前显示上次成功读取的内容）" : ""}
+      </span>
+      <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void load()}>
+        重试
+      </Button>
+    </div>
+  ) : null;
+
   if (!data) {
-    return <p className="text-muted-foreground text-sm">读取团队路由…</p>;
+    return errorBanner ?? <p className="text-muted-foreground text-sm">读取团队路由…</p>;
   }
 
   const on = (teamId: number, kind: string, chId: number) => !!draft[cellKey(teamId, kind, chId)];
@@ -137,6 +161,7 @@ export function TeamMatrix() {
 
   return (
     <div className="flex flex-col gap-4">
+      {errorBanner}
       {hasTeams && (
         <p className="rounded-lg border bg-muted/30 p-3 text-muted-foreground text-xs">
           团队路由已启用：事件只发给矩阵中打勾的渠道；未打勾的事件类型不再产生任何投递 （包括预算预警、SoD
