@@ -65,6 +65,7 @@ DECLARE
     v_new   BIGINT := NULL;
     v_first BIGINT;
     v_last  BIGINT;
+    tid     BIGINT;
 BEGIN
     IF TG_OP <> 'INSERT' THEN
         v_old := OLD.task_id;
@@ -76,20 +77,26 @@ BEGIN
     v_first := LEAST(v_old, v_new);
     v_last  := GREATEST(v_old, v_new);
 
-    IF v_first IS NOT NULL THEN
+    -- STEP3 A-P1-1：ScopeDigestForTask 的输入还包含「通过 task_relations
+    -- 继承该任务范围的直接目标任务」（db/task_assets_context.go directTaskContextCTE）。
+    -- 来源任务增删/修改 task_scope（含资产/公司级联删除）会改变目标任务的有效范围，
+    -- 必须同步 bump 目标任务版本，否则 ScopeDigestForTask 命中陈旧缓存 ⇒ 范围绕过。
+    -- 收集直接受影响任务 + 全部依赖其范围的目标任务，按 task_id 升序原子加锁。
+    FOR tid IN
+        SELECT DISTINCT u FROM unnest(
+            ARRAY[v_first, v_last] ||
+            ARRAY(SELECT task_id FROM task_relations
+                  WHERE source_task_id = v_first OR source_task_id = v_last)
+        ) AS u
+        WHERE u IS NOT NULL
+        ORDER BY 1
+    LOOP
         INSERT INTO task_scope_version(task_id, version, updated_at)
-        VALUES (v_first, 1, now())
+        VALUES (tid, 1, now())
         ON CONFLICT (task_id) DO UPDATE
             SET version = task_scope_version.version + 1,
                 updated_at = now();
-    END IF;
-    IF v_last IS NOT NULL AND v_last <> v_first THEN
-        INSERT INTO task_scope_version(task_id, version, updated_at)
-        VALUES (v_last, 1, now())
-        ON CONFLICT (task_id) DO UPDATE
-            SET version = task_scope_version.version + 1,
-                updated_at = now();
-    END IF;
+    END LOOP;
     RETURN NULL; -- AFTER 行级触发器：返回值被忽略
 END;
 $fn$;

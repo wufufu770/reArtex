@@ -1,3 +1,13 @@
+## 0.18.307 — fix(scope)：来源任务 scope 变更向目标任务传播版本（STEP3 A-P1-1）
+
+**现状**：Step 3 审计 A 发现 CARD-08 缺口：`directTaskContextCTE` 的目标任务范围还包含通过 `task_relations` 继承的来源任务 `task_scope`，但 `task_scope_version_bump()` 只 bump 变更行自身的 task_id；来源任务增删/修改 `task_scope`（含资产/公司级联删）时目标任务 `ScopeVersionOf` 不前进，`ScopeDigestForTask` 命中陈旧缓存 ⇒ SoD 规整器缓存键不失效（范围绕过）。
+
+**落地**：`db/schema_task_scope_version.sql` `task_scope_version_bump()` 一并收集依赖来源范围的全部目标任务并升序原子 bump；`db/scope_digest_cache_test.go` 增 `TestScopeVersionPropagatesFromSourceScopeChange` 真断言版本前进且 digest 变化。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `TestScopeVersionPropagatesFromSourceScopeChange|^TestScopeDigest` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.306 — fix(web)：会话视图切会话重复拉取与过期错误横幅（E2E3-P2-4）
 
 **现状**：切会话不重置 `running`，旧会话轮询与新会话全量加载并发写 `messages`/`cursorRef`；增量轮询成功不清 `messagesError`，导致错误横幅残留。

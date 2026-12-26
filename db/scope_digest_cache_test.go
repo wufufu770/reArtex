@@ -89,3 +89,48 @@ func TestScopeDigestCacheBounded(t *testing.T) {
 		t.Fatalf("scopeDigest 缓存无界增长: %d", len(scopeDigestCacheMap))
 	}
 }
+
+// STEP3 A-P1-1：来源任务 task_scope 变更必须 bump 依赖它的目标任务版本，
+// 使 ScopeDigestForTask 缓存失效（防范围收紧后复用旧规整线索 = 范围绕过）。
+func TestScopeVersionPropagatesFromSourceScopeChange(t *testing.T) {
+	d := openTestDB(t)
+	if err := d.EnsureScopeVersionRelations(); err != nil {
+		t.Fatal(err)
+	}
+	target, err := d.CreateTask("STEP3 A-P1-1 target", "inherited scope", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := d.CreateTask("STEP3 A-P1-1 source", "source scope", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM task_relations WHERE task_id=$1`, target.ID)
+		_, _ = d.Exec(`DELETE FROM task_scope WHERE task_id=$1`, source.ID)
+		_ = d.DeleteTask(target.ID)
+		_ = d.DeleteTask(source.ID)
+	})
+	if _, err := d.Exec(`INSERT INTO task_relations (task_id,source_task_id) VALUES ($1,$2)`, target.ID, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	baseDigest, err := d.Assets().ScopeDigestForTask(target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseVer, err := d.ScopeVersionOf(t.Context(), target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO task_scope (task_id,kind,domain,value) VALUES ($1,'root_domain','b.example','b.example')`, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	newVer, err := d.ScopeVersionOf(t.Context(), target.ID)
+	if err != nil || newVer <= baseVer {
+		t.Fatalf("来源任务 task_scope 变更未 bump 目标任务版本: base=%d new=%d err=%v", baseVer, newVer, err)
+	}
+	newDigest, err := d.Assets().ScopeDigestForTask(target.ID)
+	if err != nil || newDigest == baseDigest {
+		t.Fatalf("来源范围变化后目标任务 scopeDigest 未更新: %s → %s err=%v", baseDigest, newDigest, err)
+	}
+}
