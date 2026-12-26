@@ -73,6 +73,9 @@ const (
 	coldBlockMaxFailures = 1
 	// coldEndpointFailsMax 是自学习失败计数账的有界容量。
 	coldEndpointFailsMax = 256
+	// coldEndpointCooldown 是 fail-fast 后的恢复探测冷却：避免一次瞬时抖动
+	// 把端点永久标死（因 fail-fast 不再发请求就永远无法成功清零）。
+	coldEndpointCooldown = 10 * time.Minute
 	// coldDigestMaxTokens 是压缩请求的输出上限。1500 时 thinking 开启的模型常把
 	// 预算吃光、返回空 body（内网实测 95% 空 body）。（COLD-DIGEST-1）
 	coldDigestMaxTokens = 4000
@@ -80,30 +83,37 @@ const (
 	coldFallbackMaxRunes = 800
 )
 
+type coldEndpointFailState struct {
+	count int
+	at    time.Time
+}
+
 var (
 	coldEndpointMu    sync.Mutex
-	coldEndpointFails = map[string]int{}
+	coldEndpointFails = map[string]coldEndpointFailState{}
 )
 
 // coldEndpointKey 只取模型名与 provider 运行时类型做失败信号键（不是策略选择，
-// 不按模型名分支行为）；同一进程内同一端点连续失败即 fail-fast。
+// 不按模型名分支行为）；同一进程内同一端点连续失败即 fail-fast，冷却后可恢复探测。
 func coldEndpointKey(model string, prov llm.Provider) string {
 	return model + "|" + fmt.Sprintf("%T", prov)
 }
 
-func coldEndpointDegraded(key string) bool {
+func coldEndpointDegraded(key string, now time.Time) bool {
 	coldEndpointMu.Lock()
 	defer coldEndpointMu.Unlock()
-	return coldEndpointFails[key] > 0
+	st, ok := coldEndpointFails[key]
+	return ok && st.count > 0 && now.Sub(st.at) < coldEndpointCooldown
 }
 
 func coldEndpointMarkFailure(key string) {
 	coldEndpointMu.Lock()
 	defer coldEndpointMu.Unlock()
 	if len(coldEndpointFails) >= coldEndpointFailsMax {
-		coldEndpointFails = map[string]int{}
+		coldEndpointFails = map[string]coldEndpointFailState{}
 	}
-	coldEndpointFails[key]++
+	prev := coldEndpointFails[key]
+	coldEndpointFails[key] = coldEndpointFailState{count: prev.count + 1, at: time.Now()}
 }
 
 func coldEndpointClearFailure(key string) {
@@ -755,7 +765,7 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 	// CARD-02：已证伪端点直接 fail-fast（0 次 LLM 调用），由 foldBlock 落
 	// 800 rune 确定性兜底摘要；其余端点只尝试 1 次，失败即自学习记数，成功清零。
 	key := coldEndpointKey(c.model, c.prov)
-	if coldEndpointDegraded(key) {
+	if coldEndpointDegraded(key, time.Now()) {
 		return "", fmt.Errorf("cold compress endpoint degraded (fail-fast)")
 	}
 	if err := ctx.Err(); err != nil {

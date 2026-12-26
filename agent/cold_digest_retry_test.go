@@ -8,6 +8,7 @@ import (
 	"errors"
 	"iter"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -38,7 +39,7 @@ func (f *fakeCompressProvider) Complete(context.Context, llm.CompletionRequest) 
 
 func resetColdEndpointFailsForTest() {
 	coldEndpointMu.Lock()
-	coldEndpointFails = map[string]int{}
+	coldEndpointFails = map[string]coldEndpointFailState{}
 	coldEndpointMu.Unlock()
 }
 
@@ -119,5 +120,24 @@ func TestMarkBlockFailureNilMapSafe(t *testing.T) {
 	c := &Compactor{}
 	if got := c.markBlockFailure(block{Members: []int64{7}}); got != 1 {
 		t.Fatalf("nil map 也应安全计数，实际 %d", got)
+	}
+}
+
+// CARD-02 恢复性：冷却期满后允许一次恢复探测，成功即清零，不永久标死端点。
+func TestColdCompressCooldownAllowsRecoveryProbe(t *testing.T) {
+	resetColdEndpointFailsForTest()
+	t.Cleanup(resetColdEndpointFailsForTest)
+	f := &fakeCompressProvider{replies: []fakeCompressReply{{text: "recovered"}}}
+	c := &Compactor{prov: f, model: "recovery", blockFails: map[string]int{}}
+	key := coldEndpointKey(c.model, c.prov)
+	coldEndpointMu.Lock()
+	coldEndpointFails[key] = coldEndpointFailState{count: 1, at: time.Now().Add(-coldEndpointCooldown - time.Second)}
+	coldEndpointMu.Unlock()
+	body, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{1}}, nil)
+	if err != nil || body != "recovered" {
+		t.Fatalf("冷却后应允许恢复探测: body=%q err=%v", body, err)
+	}
+	if f.calls != 1 || coldEndpointDegraded(key, time.Now()) {
+		t.Fatalf("成功应清零失败计数并仅调用 1 次，实际 calls=%d", f.calls)
 	}
 }

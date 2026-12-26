@@ -1,3 +1,13 @@
+## 0.18.279 — fix(compact)：fail-fast 冷却恢复防永久降级（COMPACT-COOLDOWN-1）
+
+**现状**：0.18.275 的自学习端点失败计数一旦置位，因 fail-fast 不再发请求就永远无法成功清零——单次瞬时抖动会把该端点永久标死至进程重启（P1 恢复性隐患，单线自审发现）。
+
+**落地**：失败状态记 `count + at`，冷却 `coldEndpointCooldown=10min`；冷却期内 0 次 LLM fail-fast，冷却期满允许一次恢复探测，成功即清零、失败重新降级；新增 `TestColdCompressCooldownAllowsRecoveryProbe` 真断言。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent`、`go test ./agent -run '^TestColdCompress|^TestColdDigest|^TestBlockFailure'` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.278 — perf(validation)：reporter 证据门与活跃验证队列（100× 计划 CARD-05）
 
 **现状**：生产 335 次 reporter 会话产出 0 份报告；34 条 dead 验证队列项每 10s 仍占 200 条轮询窗口。
