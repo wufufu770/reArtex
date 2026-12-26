@@ -1193,7 +1193,9 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
  COALESCE(tc.traffic_count, 0),
  COALESCE(n.state,''),
  f.impact_level, f.evidence_level, f.evidence_level_requested, COALESCE(f.evidence_level_reason,'')
-FROM findings f LEFT JOIN exploration_nodes n ON n.id = f.node_id
+FROM findings f
+LEFT JOIN exploration_nodes n ON n.id = f.node_id
+LEFT JOIN (SELECT finding_id, count(*) AS traffic_count FROM finding_traffic_bindings GROUP BY finding_id) tc ON tc.finding_id = f.id
 WHERE f.task_id=$1 AND f.node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err

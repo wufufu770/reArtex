@@ -1,3 +1,13 @@
+## 0.18.281 — fix(evidence)：FindingMetaByNodeID 补 tc JOIN 修 P0（FINDING-META-JOIN-1）
+
+**现状**：`0.18.278` 无并发全量回归 5 处失败中，2 处（`TestFindingDetailAcceptsNodeIDAndPrefersRowID`、`TestTaskListLevelFilter`）为 `CARD-04` 引入的真实 P0：`db/findings.go FindingMetaByNodeID` 的 SELECT 被替换为 `COALESCE(tc.traffic_count,0)` 但 FROM 缺 `tc` 连接，任务内发现列表报 `42P01 missing FROM-clause entry for table "tc"`。另 3 处已由 0.18.280 的硬编码 ID / 子串匹配修复闭环。
+
+**落地**：`FindingMetaByNodeID` 补预聚合 `tc` LEFT JOIN（仍一次聚合替代每行相关子查询）；新增 `TestFindingMetaByNodeIDTrafficCount` 真断言元数据与绑定数一致、不再报 SQL 错。零安全门改动。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `TestFindingMetaByNodeIDTrafficCount|^TestEnsureFindingReproductionSchemaIdempotent` 与 `server TestFindingDetailAcceptsNodeIDAndPrefersRowID|^TestTaskListLevelFilter|^TestEscalationExpirySweeperNotifiesAuditsAndIsIdempotent|^TestPendingSweeperAggregatesTaskActivityAndAuditsOrphans` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.280 — test(hygiene)：硬编码 ID 与子串匹配顺序噪声修复（TEST-EXACT-MATCH-1）
 
 **现状**：`0.18.278` 无并发全量回归 5 处失败经静态定位均为测试夹具口径问题，非第一批性能卡回归：① `db/finding_reproduction_test.go` 硬编码 `id=1`，全包序列前进后取不到本用例行；② `server/escalation_expiry_test.go` / `pending_sweeper_test.go` 用 `LIKE '%#%d%'` 子串匹配，`#78` 会误命中 `#780` 等其它用例记录。
