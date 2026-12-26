@@ -14,7 +14,7 @@ import (
 // 为什么带版本：键的构成会演进（多一个分量、改一个口径）。版本串一变 ⇒ 旧键
 // 全部 miss ⇒ 老结果不会被新口径复用。少了它，改口径的那一刻就有一批按旧
 // 口径算出来的结果继续被命中。
-const cacheKeyVersion = "sod-normalizer-v2"
+const cacheKeyVersion = "sod-normalizer-v3"
 
 // Cache 是规整结果的进程内有界 LRU 缓存。
 //
@@ -96,24 +96,33 @@ func (c *Cache) Key(toolName, payloadDigest string, taskID int64, scopeDigest, s
 
 // PatternKey 算「模式键」（方案 v10 §14 R2 —— 模式级规整缓存）：
 //
-//	模式键 = tool + "|" + hostOf(payload) + "|" + method
+//	模式键 = tool + "|" + shape + "|" + hostOf(payload) + "|" + method
 //
 // （键本体仍是 NUL 分量 + SHA-256，与精确键同一套构造；"pattern" 哨兵分量把
 // 两种键的分量序列区分开，防形状巧合对撞。）
 //
+// 【严格 fail-closed】只有 patternShape 判定为单目标只读安全形态（Bash 仅
+// !fastPathDenied 且 DeterministicFastPath 已判定的 curl GET/HEAD、nmap
+// -sn/-p、dig/nslookup/whois/host；WebFetch 仅单 URL 只读 GET/HEAD）才生成
+// 模式键。带 body / 管道 / 重定向 / 复合段 / 未知旗 / 多目标的载荷一律返回
+// ("", false) ⇒ 必须走 LLM 规整，且 chain.go normalize 因 hasPattern=false
+// 不会把模型的 AnomalyFlag / MultiIntent 结论写进模式池。
+//
 // 与精确键（Key）的差别：不含载荷摘要 / task_id / scope_digest / source_agent
-// —— 同工具、同目标 host、同方法的【不同载荷】共享同一条规整结果。为什么这是
-// 安全的：缓存里只有【规整结果】（结构化意图线索），没有裁决 —— 闸门每次调用
-// 都重跑全部五道检查，scope 用【本次载荷】提取出的 host 判实时范围（键里的
-// host 与意图的 TargetHint 出自同一个确定性提取函数 fastPathTargetHint ⇒ 判
-// 的就是本次连接目标），熔断 / 额度 / tier2 读实时状态。模式命中改变的只是
+// —— 同工具、同只读形态、同目标 host、同方法的【不同载荷】共享同一条规整结果。
+// 为什么这是安全的：缓存里只有【规整结果】（结构化意图线索），没有裁决 —— 闸门
+// 每次调用都重跑全部五道检查，scope 用【本次载荷】提取出的 host 判实时范围（键
+// 里的 host 与意图的 TargetHint 出自同一个确定性提取函数 fastPathTargetHint ⇒
+// 判的就是本次连接目标），熔断 / 额度 / tier2 读实时状态。模式命中改变的只是
 // 「要不要再问一次模型」，不是任何一道检查的输入。
 //
-// host 提取不到（Bash 里没有可判定的域名/IP/URL host）⇒ 无模式键（ok=false）。
-// promptDigest 仍在键里：规整提示词一变，模式缓存与精确缓存一起失效。
+// shape 分量由既有确定性提取器产出（无 LLM 产出），确保同 host 的不同命令形态
+// 不共用模式结果。host 提取不到 ⇒ 无模式键（ok=false）。promptDigest 仍在键里：
+// 规整提示词一变，模式缓存与精确缓存一起失效。
 func (c *Cache) PatternKey(toolName string, payload []byte) (string, bool) {
-	// CARD-07：多目标/多 URL 命令绝不生成模式键（fail-closed）。
-	if !patternSingleTarget(toolName, payload) {
+	// CARD-07 + 审计 B P1：非单目标只读安全形态绝不生成模式键（fail-closed）。
+	shape, ok := patternShape(toolName, payload)
+	if !ok {
 		return "", false
 	}
 	host := fastPathTargetHint(toolName, payload)
@@ -128,6 +137,7 @@ func (c *Cache) PatternKey(toolName string, payload []byte) (string, bool) {
 	write(cacheKeyVersion)
 	write("pattern")
 	write(toolName)
+	write(shape)
 	write(host)
 	write(fastPathMethod(toolName, payload))
 	write(c.promptDigest)

@@ -99,16 +99,27 @@ func DeterministicFastPath(toolName string, payload []byte) (NormalizerResult, b
 	return res, true
 }
 
-// patternSingleTarget 判断载荷是否只绑定单一 URL/主机（CARD-07）。
-// 模式键不含 scope_digest / 载荷摘要；若一命令含多 URL 或多主机，
-// fastPathTargetHint 只取第一个 host，模式复用会把多目标命令当成单目标结果，
-// 缩窄 SoD 侧纵深防御面。此处严格 fail-closed：多目标绝不生成模式键，
-// 必须交给规整器逐段裁决（出网闸仍逐请求独立判定）。
+// patternSingleTarget 判断载荷是否是「单目标只读安全形态」（CARD-07 +
+// Step 3 审计 B P1）。模式键不含 scope_digest / 载荷摘要，一旦允许危险形态
+// 生成模式键，带 body / 管道 / 重定向 / 复合段的命令就会复用干净形态的规整
+// 结果（AnomalyFlag=false、单意图），绕过异常信号与复合动作审查。
+//
+// 严格 fail-closed：Bash 必须同时满足
+//   - !fastPathDenied(cmd)（管道 / 重定向 / 复合符 / 替换 / 展开 / 写破坏词一票否决）；
+//   - DeterministicFastPath 命中（即既有确定性白名单已判定的只读形态：curl 纯
+//     GET/HEAD、nmap -sn/-p、dig / nslookup / whois / host，且唯一可判定 host）；
+//   - 单一 URL / 单一 host（不取首个 host 冒充单目标）。
+//
+// WebFetch 保持单 URL、http(s) 合法 host。之外的一切 ⇒ false，模式键不生成，
+// 必须走 LLM 规整（hasPattern=false 也意味着模型结论不会落进模式池）。
 func patternSingleTarget(toolName string, payload []byte) bool {
 	switch toolName {
 	case "Bash":
 		cmd := strings.TrimSpace(jsonStringField(payload, "command"))
-		if cmd == "" {
+		if cmd == "" || fastPathDenied(cmd) {
+			return false
+		}
+		if _, ok := DeterministicFastPath(toolName, payload); !ok {
 			return false
 		}
 		urls := urlRe.FindAllStringSubmatch(cmd, -1)
@@ -138,10 +149,61 @@ func patternSingleTarget(toolName string, payload []byte) bool {
 		}
 		return len(urls) <= 1 && len(hosts) <= 1
 	case "WebFetch":
-		return true
+		raw := strings.TrimSpace(jsonStringField(payload, "url"))
+		if raw == "" {
+			return false
+		}
+		if _, ok := DeterministicFastPath(toolName, payload); !ok {
+			return false
+		}
+		return len(urlRe.FindAllStringSubmatch(raw, -1)) <= 1
 	default:
 		return false
 	}
+}
+
+// patternShape 返回模式键的「命令形态类别」分量（纯确定性提取器产出，不含
+// 任何 LLM 产出）。同一 host、不同命令形态（如 curl GET 与 nmap -sn、curl
+// GET 与 curl -I）不得共用一条模式规整结果；WebFetch 仅接受只读 GET/HEAD
+// 形态，POST/PUT 等写方法不给模式键。
+//
+// 先过 patternSingleTarget ⇒ 只有 DeterministicFastPath 已判定的单目标只读
+// 安全形态能到达这里；危险形态一律 ("", false)。
+func patternShape(toolName string, payload []byte) (string, bool) {
+	if !patternSingleTarget(toolName, payload) {
+		return "", false
+	}
+	switch toolName {
+	case "Bash":
+		fields := strings.Fields(strings.TrimSpace(jsonStringField(payload, "command")))
+		if len(fields) == 0 {
+			return "", false
+		}
+		switch fields[0] {
+		case "curl":
+			method := fastPathMethod(toolName, payload)
+			if method == "HEAD" {
+				return "bash:curl:HEAD", true
+			}
+			if method != "" && method != "GET" {
+				return "", false
+			}
+			return "bash:curl:GET", true
+		case "nmap", "dig", "nslookup", "whois", "host":
+			return "bash:" + fields[0], true
+		}
+		return "", false
+	case "WebFetch":
+		method := fastPathMethod(toolName, payload)
+		if method == "" {
+			return "webfetch:GET", true
+		}
+		if method != "GET" && method != "HEAD" {
+			return "", false
+		}
+		return "webfetch:" + method, true
+	}
+	return "", false
 }
 
 // fastPathTargetHint 从载荷里做确定性目标提取（方案 v10 §14 R2 模式键的 host

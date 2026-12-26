@@ -1,3 +1,13 @@
+## 0.18.309 — fix(sod)：模式键收束至单目标只读安全形态（STEP3 B-P1，A-16）
+
+**现状**：Step 3 审计 B 发现 `PatternKey` 仅 `tool+host+method` 且不检查 `fastPathDenied`，`curl -d` 与 `curl ... | sh` 同键 ⇒ 危险命令复用干净规整结果（`AnomalyFlag=false`），绕过 `gate.go:306-314` 异常审查与 `chain.go:799-830` 复合动作审查。
+
+**落地**：`patternSingleTarget` 收束为 `!fastPathDenied` + `DeterministicFastPath` 命中 + 单目标；新增确定性形态分量，键版本 v3；危险形态无模式键、模型结论不落模式池。五道检查/裁决/一次性凭证/`AgentKeyFromContext`/否决词表零改动（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod`；`go test ./internal/sod -count=1` 全绿（含 fail-closed 表驱动负测）。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.308 — fix(server)：全局设置与判官配置读失败 fail-closed（STEP3 A-P1-2）
 
 **现状**：`getSettings` 与 `interceptGetJudgeConfig` 内部吞掉 DB 读错误恒返回 200 + 默认空值，架空近期前端「读失败 → settingsError/loadError + 禁保存」保护，按默认保存即可抹掉既有 `llm_role_policy`、判官启用态与外链配置。
