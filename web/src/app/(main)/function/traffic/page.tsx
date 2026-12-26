@@ -318,6 +318,7 @@ export default function TrafficPage() {
 
   // 索引库回收状态：随手动刷新（reloadTick）与压实后的结果更新；不进 5 秒轮询
   // ——它是库级 PRAGMA+文件 stat，删除后的后台回收计数晚几秒出现没有观察价值。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
   React.useEffect(() => {
     let alive = true;
     api
@@ -331,7 +332,7 @@ export default function TrafficPage() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [reloadTick]);
 
   // 人工压实（K-08）：重写索引文件把空闲页还给文件系统，老库借此转为增量回收。
   // 不删任何业务数据，只是压实期间录制排队等待——不需要确认弹窗。

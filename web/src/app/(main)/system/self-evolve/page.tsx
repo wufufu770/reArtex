@@ -12,8 +12,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type { AmberMemoryHit, AmberMemoryItem, SelfEvolveStatus, VetoExport } from "@/lib/types";
+
+function errText(e: unknown): string {
+  return e instanceof ApiError ? `HTTP ${e.status}：${e.message}` : (e as Error)?.message || String(e);
+}
 
 // 自进化（RSI）面板（0.15.41）：把两个外挂组件的运行态放进 UI——
 //   ① Amber 外置永久记忆库：开关/地址（settings 面）+ 探活 + 记忆浏览
@@ -45,6 +49,10 @@ export default function SelfEvolvePage() {
   const [query, setQuery] = React.useState("");
   const [hits, setHits] = React.useState<AmberMemoryHit[] | null>(null);
   const [browsing, setBrowsing] = React.useState(false);
+  const [activeTab, setActiveTab] = React.useState("items");
+  // 409（未启用）是预期态，与 502 等真实读取失败分开呈现，避免伪装成空目录。
+  const [browseError, setBrowseError] = React.useState("");
+  const [amberDisabled, setAmberDisabled] = React.useState(false);
 
   // Veto 导出。
   const [exports, setExports] = React.useState<VetoExport[]>([]);
@@ -80,6 +88,8 @@ export default function SelfEvolvePage() {
   // loadBrowse 按当前 tab 拉数据（切换/刷新时调用）。
   const loadBrowse = async (tab: string) => {
     setBrowsing(true);
+    setBrowseError("");
+    setAmberDisabled(false);
     try {
       if (tab === "items") {
         const r = await api.amberItems(50);
@@ -91,7 +101,16 @@ export default function SelfEvolvePage() {
         setHits([]);
       }
     } catch (e) {
-      toast.error(`记忆读取失败：${(e as Error).message}`);
+      if (e instanceof ApiError && e.status === 409) {
+        setAmberDisabled(true);
+        toast.info("外置记忆库未启用（系统配置开关）");
+      } else {
+        const msg = errText(e);
+        setBrowseError(msg);
+        if (tab === "items") setItems([]);
+        if (tab === "quarantine") setQuarantine([]);
+        toast.error(`记忆读取失败：${msg}`);
+      }
     } finally {
       setBrowsing(false);
     }
@@ -100,15 +119,59 @@ export default function SelfEvolvePage() {
   const searchMemories = async () => {
     if (!query.trim()) return;
     setBrowsing(true);
+    setBrowseError("");
+    setAmberDisabled(false);
     try {
       const r = await api.amberMemorySearch(query.trim(), 10);
       setHits(r.hits ?? []);
     } catch (e) {
-      toast.error(`检索失败：${(e as Error).message}`);
+      if (e instanceof ApiError && e.status === 409) {
+        setAmberDisabled(true);
+        toast.info("外置记忆库未启用（系统配置开关）");
+      } else {
+        const msg = errText(e);
+        setBrowseError(msg);
+        setHits(null);
+        toast.error(`检索失败：${msg}`);
+      }
     } finally {
       setBrowsing(false);
     }
   };
+
+  const renderBrowseNotice = (): React.ReactNode => {
+    if (browseError) {
+      return (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+          role="alert"
+        >
+          <span>记忆读取失败：{browseError}</span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="ml-auto"
+            onClick={() => {
+              if (activeTab === "search") void searchMemories();
+              else void loadBrowse(activeTab);
+            }}
+          >
+            重试
+          </Button>
+        </div>
+      );
+    }
+    if (amberDisabled) {
+      return (
+        <p className="text-muted-foreground text-sm">
+          外置记忆库未启用（系统配置开关）；在上方开启并保存配置后可浏览记忆。
+        </p>
+      );
+    }
+    return null;
+  };
+  const browseNotice = renderBrowseNotice();
+  const hasBrowseNotice = Boolean(browseError || amberDisabled);
 
   async function saveAmber() {
     setAmberSaving(true);
@@ -220,27 +283,32 @@ export default function SelfEvolvePage() {
             AMBER_CURATOR_TOKEN；Amber 开启 API 鉴权时至少配置其一。启动命令见下方指引。
           </p>
 
-          <Tabs defaultValue="items" onValueChange={(v) => void loadBrowse(v)}>
+          <Tabs
+            defaultValue="items"
+            onValueChange={(v) => {
+              setActiveTab(v);
+              void loadBrowse(v);
+            }}
+          >
             <TabsList>
               <TabsTrigger value="items">正式记忆</TabsTrigger>
               <TabsTrigger value="quarantine">隔离区（待审）</TabsTrigger>
               <TabsTrigger value="search">语义检索</TabsTrigger>
             </TabsList>
             <TabsContent value="items" className="flex flex-col gap-2">
-              {items.map((it) => (
-                <MemoryRow key={it.id ?? it.scope} item={it} />
-              ))}
-              {items.length === 0 && (
+              {browseNotice}
+              {!hasBrowseNotice && items.map((it) => <MemoryRow key={it.id ?? it.scope} item={it} />)}
+              {!hasBrowseNotice && items.length === 0 && (
                 <p className="text-muted-foreground text-sm">
                   {browsing ? "读取中…" : "暂无正式记忆（写入经隔离区，晋升后才出现在这里）"}
                 </p>
               )}
             </TabsContent>
             <TabsContent value="quarantine" className="flex flex-col gap-2">
-              {quarantine.map((it) => (
-                <MemoryRow key={it.item_id ?? it.id ?? it.body} item={it} quarantined />
-              ))}
-              {quarantine.length === 0 && (
+              {browseNotice}
+              {!hasBrowseNotice &&
+                quarantine.map((it) => <MemoryRow key={it.item_id ?? it.id ?? it.body} item={it} quarantined />)}
+              {!hasBrowseNotice && quarantine.length === 0 && (
                 <p className="text-muted-foreground text-sm">
                   {browsing ? "读取中…" : "隔离区为空（agent 通道写入的记忆先落在这里，等 curator/人工晋升）"}
                 </p>
@@ -260,19 +328,21 @@ export default function SelfEvolvePage() {
                   <SearchIcon /> 检索
                 </Button>
               </div>
-              {(hits ?? []).map((h) => (
-                <div key={h.id ?? h.text} className="rounded-md border px-3 py-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="outline">命中</Badge>
-                    <span className="text-muted-foreground font-mono text-xs">{h.scope ?? "—"}</span>
-                    <Badge variant="secondary" className="ml-auto">
-                      score {h.score?.toFixed?.(3) ?? h.score}
-                    </Badge>
+              {browseNotice}
+              {!hasBrowseNotice &&
+                (hits ?? []).map((h) => (
+                  <div key={h.id ?? h.text} className="rounded-md border px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="outline">命中</Badge>
+                      <span className="text-muted-foreground font-mono text-xs">{h.scope ?? "—"}</span>
+                      <Badge variant="secondary" className="ml-auto">
+                        score {h.score?.toFixed?.(3) ?? h.score}
+                      </Badge>
+                    </div>
+                    <p className="mt-1 line-clamp-4 text-xs whitespace-pre-wrap">{h.text ?? "—"}</p>
                   </div>
-                  <p className="mt-1 line-clamp-4 text-xs whitespace-pre-wrap">{h.text ?? "—"}</p>
-                </div>
-              ))}
-              {hits !== null && hits.length === 0 && !browsing && (
+                ))}
+              {!hasBrowseNotice && hits !== null && hits.length === 0 && !browsing && (
                 <p className="text-muted-foreground text-sm">无命中（或服务不可达）</p>
               )}
             </TabsContent>

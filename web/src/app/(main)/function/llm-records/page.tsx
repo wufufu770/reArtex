@@ -9,6 +9,7 @@ import {
   CopyIcon,
   Loader2Icon,
   RadioIcon,
+  RefreshCwIcon,
   SearchIcon,
   Trash2Icon,
   XIcon,
@@ -32,9 +33,13 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type { LLMRecordDetail, LLMRecordItem, LLMTask } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+function errText(e: unknown): string {
+  return e instanceof ApiError ? `HTTP ${e.status}：${e.message}` : (e as Error)?.message || String(e);
+}
 
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("zh-CN", {
@@ -126,6 +131,7 @@ export default function LLMRecordsPage() {
   const [records, setRecords] = React.useState<LLMRecordItem[]>([]);
   const [total, setTotal] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
+  const [listError, setListError] = React.useState("");
   // M3（方案 v10 §6 二期）：缓存命中率与分位延迟聚合。
   const [stats, setStats] = React.useState<Awaited<ReturnType<typeof api.llmStats>> | null>(null);
   // 模型单价表（0.15.14 暴露）：行内编辑草稿（key=profile_name），保存逐行 PUT。
@@ -142,6 +148,8 @@ export default function LLMRecordsPage() {
   const [selected, setSelected] = React.useState<LLMRecordItem | null>(null);
   const [detail, setDetail] = React.useState<LLMRecordDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState("");
+  const [detailReloadTick, setDetailReloadTick] = React.useState(0);
   // 归一化视图 / HTTP 原文视图。原文是排查 provider 侧问题的唯一依据：归一化视图
   // 不含工具 schema，响应里也没有 tool_use 块。
   const [rawView, setRawView] = React.useState(false);
@@ -158,9 +166,11 @@ export default function LLMRecordsPage() {
 
   // Per-task delete (task picker + confirm dialog)
   const [tasks, setTasks] = React.useState<LLMTask[]>([]);
+  const [tasksError, setTasksError] = React.useState("");
   const [pickedTask, setPickedTask] = React.useState("");
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState("");
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
 
   // Load recording toggle state on mount.
@@ -185,8 +195,9 @@ export default function LLMRecordsPage() {
     try {
       const s = await api.setSettings({ llm_record: on });
       setRecEnabled(!!s.llm_record);
-    } catch {
+    } catch (e) {
       setRecEnabled(!on); // revert on failure
+      toast.error(`录制开关切换失败：${errText(e)}`);
     } finally {
       setRecBusy(false);
     }
@@ -232,6 +243,7 @@ export default function LLMRecordsPage() {
   React.useEffect(() => {
     let alive = true;
     setLoading(true);
+    setListError("");
     api
       .llmRecords({
         model: model || undefined,
@@ -244,18 +256,32 @@ export default function LLMRecordsPage() {
         if (!alive) return;
         setRecords(r.records ?? []);
         setTotal(r.total ?? 0);
+        setListError("");
       })
-      .catch(() => {
-        /* 失败忽略：保留现值 */
+      .catch((e) => {
+        if (!alive) return;
+        // 失败不是空列表：清空旧快照并显示错误态 + 重试，避免伪装成「暂无 LLM 调用记录」。
+        const msg = errText(e);
+        setListError(msg);
+        setRecords([]);
+        setTotal(0);
+        toast.error(`加载 LLM 调用记录失败：${msg}`);
       })
       .finally(() => alive && setLoading(false));
     api
       .llmTasks()
       .then((r) => {
-        if (alive) setTasks(r.tasks ?? []);
+        if (alive) {
+          setTasks(r.tasks ?? []);
+          setTasksError("");
+        }
       })
-      .catch(() => {
-        /* 失败忽略：保留现值 */
+      .catch((e) => {
+        if (alive) {
+          const msg = errText(e);
+          setTasksError(msg);
+          toast.error(`加载任务列表失败：${msg}`);
+        }
       });
     return () => {
       alive = false;
@@ -265,38 +291,50 @@ export default function LLMRecordsPage() {
   // Delete every LLM record for the picked task, then refetch.
   const confirmDelete = () => {
     setDeleting(true);
+    setDeleteError("");
     api
       .llmRecordsDeleteTask(pickedTask)
       .then(() => {
         setDeleteOpen(false);
+        setDeleteError("");
         setSelected(null);
         setDetail(null);
         setPickedTask("");
         setPage(0);
         setReloadTick((t) => t + 1);
       })
-      .catch(() => {
-        /* 失败忽略：保留现值 */
+      .catch((e) => {
+        // 失败保留弹窗与所选任务，直接展示原因供重试。
+        const msg = errText(e);
+        setDeleteError(`删除失败：${msg}`);
+        toast.error(`删除失败：${msg}`);
       })
       .finally(() => setDeleting(false));
   };
 
   // Lazy-load full request/response when a row is selected.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: detailReloadTick 是详情重试触发器，故意列在依赖里。
   React.useEffect(() => {
     if (!selected) {
       setDetail(null);
+      setDetailError("");
       return;
     }
     let alive = true;
     setDetailLoading(true);
     setDetail(null);
+    setDetailError("");
     api
       .llmRecordDetail(selected.id)
       .then((d) => {
         if (alive) setDetail(d);
       })
-      .catch(() => {
-        /* 失败忽略：保留现值 */
+      .catch((e) => {
+        if (alive) {
+          const msg = errText(e);
+          setDetailError(msg);
+          toast.error(`加载记录详情失败：${msg}`);
+        }
       })
       .finally(() => {
         if (alive) setDetailLoading(false);
@@ -304,11 +342,124 @@ export default function LLMRecordsPage() {
     return () => {
       alive = false;
     };
-  }, [selected]);
+  }, [selected, detailReloadTick]);
 
   const totalPages = Math.max(1, Math.ceil(total / size));
   const rangeStart = total === 0 ? 0 : page * size + 1;
   const rangeEnd = page * size + records.length;
+
+  const renderTaskOptions = (): React.ReactNode => {
+    if (tasksError) {
+      return (
+        <SelectItem value="__error__" disabled>
+          任务列表加载失败
+        </SelectItem>
+      );
+    }
+    if (tasks.length === 0) {
+      return (
+        <SelectItem value="__none__" disabled>
+          暂无任务记录
+        </SelectItem>
+      );
+    }
+    return tasks.map((t) => (
+      <SelectItem key={t.task_id} value={t.task_id}>
+        <span className="font-mono">#{t.task_id}</span>
+        <span className="ml-2 text-muted-foreground">（{t.count}）</span>
+      </SelectItem>
+    ));
+  };
+
+  // 失败 / 加载 / 真空列表 / 数据各自独立分支，绝不用空态文案掩盖读取失败。
+  const renderTableBody = (): React.ReactNode => {
+    if (listError) {
+      return (
+        <TableRow>
+          <TableCell colSpan={8} className="py-12 text-center text-sm">
+            <span className="text-destructive">加载 LLM 调用记录失败：{listError}</span>
+            <Button variant="outline" size="sm" className="ml-2" onClick={() => setReloadTick((t) => t + 1)}>
+              <RefreshCwIcon className="size-3.5" />
+              重试
+            </Button>
+          </TableCell>
+        </TableRow>
+      );
+    }
+    if (loading && records.length === 0) {
+      return (
+        <TableRow>
+          <TableCell colSpan={8} className="py-12 text-center">
+            <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
+          </TableCell>
+        </TableRow>
+      );
+    }
+    if (records.length === 0) {
+      return (
+        <TableRow>
+          <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
+            暂无 LLM 调用记录
+          </TableCell>
+        </TableRow>
+      );
+    }
+    return (
+      <>
+        {records.map((rec) => (
+          <TableRow
+            key={rec.id}
+            role="button"
+            tabIndex={0}
+            className={cn("cursor-pointer", selected?.id === rec.id && "bg-accent hover:bg-accent")}
+            onClick={() => setSelected(rec)}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+              e.preventDefault();
+              setSelected(rec);
+            }}
+          >
+            <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(rec.ts)}</TableCell>
+            <TableCell className="text-xs font-mono text-muted-foreground">
+              {rec.task_id ? `#${rec.task_id}` : "-"}
+            </TableCell>
+            <TableCell>
+              <Badge variant="outline" className="text-xs font-mono">
+                {rec.worker || "-"}
+              </Badge>
+            </TableCell>
+            <TableCell>
+              <span className="text-xs">{rec.profile_name || "-"}</span>
+            </TableCell>
+            <TableCell>
+              <span className="text-xs font-mono">{rec.model || "-"}</span>
+            </TableCell>
+            <TableCell>
+              <span className={cn("text-xs", rec.latency_ms > 30000 && "text-amber-500")}>
+                {fmtLatency(rec.latency_ms)}
+              </span>
+            </TableCell>
+            <TableCell>
+              <span className="text-xs">
+                {fmtTokens(rec.input_tokens)} / {fmtTokens(rec.output_tokens)}
+              </span>
+            </TableCell>
+            <TableCell>
+              {rec.status === "ok" ? (
+                <Badge variant="secondary" className="text-xs text-emerald-600">
+                  OK
+                </Badge>
+              ) : (
+                <Badge variant="destructive" className="text-xs">
+                  Error
+                </Badge>
+              )}
+            </TableCell>
+          </TableRow>
+        ))}
+      </>
+    );
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -469,20 +620,7 @@ export default function LLMRecordsPage() {
           <SelectTrigger size="sm" className="w-56">
             <SelectValue placeholder="选择任务…" />
           </SelectTrigger>
-          <SelectContent>
-            {tasks.length === 0 ? (
-              <SelectItem value="__none__" disabled>
-                暂无任务记录
-              </SelectItem>
-            ) : (
-              tasks.map((t) => (
-                <SelectItem key={t.task_id} value={t.task_id}>
-                  <span className="font-mono">#{t.task_id}</span>
-                  <span className="ml-2 text-muted-foreground">（{t.count}）</span>
-                </SelectItem>
-              ))
-            )}
-          </SelectContent>
+          <SelectContent>{renderTaskOptions()}</SelectContent>
         </Select>
         <Button
           variant="destructive"
@@ -577,73 +715,7 @@ export default function LLMRecordsPage() {
                   <TableHead className="w-[60px]">状态</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody>
-                {loading && records.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={8} className="py-12 text-center">
-                      <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
-                    </TableCell>
-                  </TableRow>
-                ) : records.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
-                      暂无 LLM 调用记录
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  records.map((rec) => (
-                    <TableRow
-                      key={rec.id}
-                      role="button"
-                      tabIndex={0}
-                      className={cn("cursor-pointer", selected?.id === rec.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(rec)}
-                      onKeyDown={(e) => {
-                        if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
-                        e.preventDefault();
-                        setSelected(rec);
-                      }}
-                    >
-                      <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(rec.ts)}</TableCell>
-                      <TableCell className="text-xs font-mono text-muted-foreground">
-                        {rec.task_id ? `#${rec.task_id}` : "-"}
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="outline" className="text-xs font-mono">
-                          {rec.worker || "-"}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>
-                        <span className="text-xs">{rec.profile_name || "-"}</span>
-                      </TableCell>
-                      <TableCell>
-                        <span className="text-xs font-mono">{rec.model || "-"}</span>
-                      </TableCell>
-                      <TableCell>
-                        <span className={cn("text-xs", rec.latency_ms > 30000 && "text-amber-500")}>
-                          {fmtLatency(rec.latency_ms)}
-                        </span>
-                      </TableCell>
-                      <TableCell>
-                        <span className="text-xs">
-                          {fmtTokens(rec.input_tokens)} / {fmtTokens(rec.output_tokens)}
-                        </span>
-                      </TableCell>
-                      <TableCell>
-                        {rec.status === "ok" ? (
-                          <Badge variant="secondary" className="text-xs text-emerald-600">
-                            OK
-                          </Badge>
-                        ) : (
-                          <Badge variant="destructive" className="text-xs">
-                            Error
-                          </Badge>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
+              <TableBody>{renderTableBody()}</TableBody>
             </Table>
           </div>
         </Card>
@@ -703,53 +775,72 @@ export default function LLMRecordsPage() {
                 <XIcon />
               </Button>
             </div>
-            {/* Request / Response split */}
-            <div className="grid min-h-0 flex-1 grid-cols-2 divide-x">
-              <div className="flex min-h-0 min-w-0 flex-col">
-                <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
-                  <span>Request{showRaw && " · 原文"}</span>
-                  <CopyButton text={reqText || ""} />
+            {/* 详情读取失败必须显式呈现，不可退化成「（空）」 */}
+            {detailError ? (
+              <div
+                className="flex flex-wrap items-center justify-center gap-2 p-4 text-destructive text-sm"
+                role="alert"
+              >
+                <span>加载记录详情失败：{detailError}</span>
+                <Button variant="outline" size="sm" onClick={() => setDetailReloadTick((t) => t + 1)}>
+                  <RefreshCwIcon className="size-3.5" />
+                  重试
+                </Button>
+              </div>
+            ) : (
+              <div className="grid min-h-0 flex-1 grid-cols-2 divide-x">
+                <div className="flex min-h-0 min-w-0 flex-col">
+                  <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
+                    <span>Request{showRaw && " · 原文"}</span>
+                    <CopyButton text={reqText || ""} />
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-auto">
+                    {detailLoading ? (
+                      <div className="flex items-center gap-2 p-3 text-xs text-muted-foreground">
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                        加载…
+                      </div>
+                    ) : (
+                      <pre className="p-3 font-mono text-xs break-all whitespace-pre-wrap">{reqText || "（空）"}</pre>
+                    )}
+                  </div>
                 </div>
-                <div className="min-h-0 flex-1 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-3 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      加载…
-                    </div>
-                  ) : (
-                    <pre className="p-3 font-mono text-xs break-all whitespace-pre-wrap">{reqText || "（空）"}</pre>
-                  )}
+                <div className="flex min-h-0 min-w-0 flex-col">
+                  <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
+                    <span>Response{showRaw && " · 原文（SSE）"}</span>
+                    <CopyButton text={respText || ""} />
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-auto">
+                    {detailLoading ? (
+                      <div className="flex items-center gap-2 p-3 text-xs text-muted-foreground">
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                        加载…
+                      </div>
+                    ) : (
+                      <pre
+                        className={cn(
+                          "p-3 font-mono text-xs break-all whitespace-pre-wrap",
+                          selected.status !== "ok" && "text-red-600 dark:text-red-400",
+                        )}
+                      >
+                        {respText || "（空）"}
+                      </pre>
+                    )}
+                  </div>
                 </div>
               </div>
-              <div className="flex min-h-0 min-w-0 flex-col">
-                <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
-                  <span>Response{showRaw && " · 原文（SSE）"}</span>
-                  <CopyButton text={respText || ""} />
-                </div>
-                <div className="min-h-0 flex-1 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-3 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      加载…
-                    </div>
-                  ) : (
-                    <pre
-                      className={cn(
-                        "p-3 font-mono text-xs break-all whitespace-pre-wrap",
-                        selected.status !== "ok" && "text-red-600 dark:text-red-400",
-                      )}
-                    >
-                      {respText || "（空）"}
-                    </pre>
-                  )}
-                </div>
-              </div>
-            </div>
+            )}
           </Card>
         )}
       </div>
 
-      <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+      <AlertDialog
+        open={deleteOpen}
+        onOpenChange={(o) => {
+          setDeleteOpen(o);
+          if (!o) setDeleteError("");
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>删除任务「{pickedTask}」的全部 LLM 对话？</AlertDialogTitle>
@@ -757,6 +848,11 @@ export default function LLMRecordsPage() {
               将永久删除该任务的所有 LLM 调用记录（含请求/响应原文），此操作不可撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {deleteError && (
+            <p className="text-destructive text-sm" role="alert">
+              {deleteError}
+            </p>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
             <AlertDialogAction

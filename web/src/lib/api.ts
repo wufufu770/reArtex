@@ -1727,7 +1727,8 @@ export const api = {
   // 异步执行（一次性可重入口在服务端按任务去重）；终态校验由后端做（409）。
   legacyDistill: (taskId: number | string) => post<{ ok: boolean; task_id: string }>(`/legacy/distill/${taskId}`),
   // F3 人工复核改判：对一条 deny/needs_review 裁决发放 call-precision 放行凭据。
-  // Tier3 高危工具后端 409 拒绝；同工具改判 ≥3 次响应带 suggest_trust_rule。
+  // Tier3 高危也可人工改判并全程留痕；仅删除/破坏动作与平台基线被后端 409 硬拦；
+  // 同工具改判 ≥3 次响应带 suggest_trust_rule。
   sodDecisionReview: (id: number, body: { scope: "once" | "task"; reason?: string; operator?: string }) =>
     post<{
       ok: boolean;
