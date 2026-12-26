@@ -167,6 +167,7 @@ export default function LLMRecordsPage() {
   // Per-task delete (task picker + confirm dialog)
   const [tasks, setTasks] = React.useState<LLMTask[]>([]);
   const [tasksError, setTasksError] = React.useState("");
+  const [tasksReloadTick, setTasksReloadTick] = React.useState(0); // 任务下拉重试触发器
   const [pickedTask, setPickedTask] = React.useState("");
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
@@ -232,7 +233,9 @@ export default function LLMRecordsPage() {
     };
   }, []);
 
-  // 任务下拉单独加载：不随列表筛选/翻页重复请求，避免筛选失败时重复 toast。
+  // 任务下拉单独加载：不随列表筛选/翻页重复请求，避免筛选失败时重复 toast；
+  // 仅挂载与显式重试（tasksReloadTick）触发，重试时重拉并清 tasksError。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tasksReloadTick 是任务下拉重试触发器，故意列在依赖里。
   React.useEffect(() => {
     let alive = true;
     setTasksError("");
@@ -254,7 +257,7 @@ export default function LLMRecordsPage() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [tasksReloadTick]);
 
   // Reset page on filter change.
   // biome-ignore lint/correctness/useExhaustiveDependencies: 故意多列过滤条件以重置页码。
@@ -360,9 +363,28 @@ export default function LLMRecordsPage() {
   const renderTaskOptions = (): React.ReactNode => {
     if (tasksError) {
       return (
-        <SelectItem value="__error__" disabled>
-          任务列表加载失败
-        </SelectItem>
+        <>
+          <SelectItem value="__error__" disabled>
+            任务列表加载失败
+          </SelectItem>
+          {/* SelectContent 内的重试入口：不随筛选重拉，仅在用户显式点击时触发。 */}
+          <div className="flex justify-center px-2 py-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-xs"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setTasksReloadTick((t) => t + 1);
+              }}
+            >
+              <RefreshCwIcon className="size-3.5" />
+              重试
+            </Button>
+          </div>
+        </>
       );
     }
     if (tasks.length === 0) {
@@ -387,7 +409,16 @@ export default function LLMRecordsPage() {
         <TableRow>
           <TableCell colSpan={8} className="py-12 text-center text-sm">
             <span className="text-destructive">加载 LLM 调用记录失败：{listError}</span>
-            <Button variant="outline" size="sm" className="ml-2" onClick={() => setReloadTick((t) => t + 1)}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="ml-2"
+              onClick={() => {
+                setReloadTick((t) => t + 1);
+                // 手动重试同步重拉任务下拉，恢复 0.18.303 之前「一次重试两处都刷新」的语义。
+                setTasksReloadTick((t) => t + 1);
+              }}
+            >
               <RefreshCwIcon className="size-3.5" />
               重试
             </Button>

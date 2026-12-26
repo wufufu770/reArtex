@@ -55,57 +55,77 @@ export default function MiniprogramPage() {
   const [historyError, setHistoryError] = React.useState("");
   const [unpackFiles, setUnpackFiles] = React.useState<string[]>([]);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  // 卸载/请求序号守卫：丢弃在途旧响应，避免旧失败或迟到成功覆盖新成功态与用户编辑。
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  // 与 runtimeDirty 同步的 ref：load 回调不随输入重订阅，但需同步感知用户是否正在编辑。
+  const runtimeDirtyRef = React.useRef(false);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const load = React.useCallback(() => {
     const id = taskId.trim();
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     setLoading(true);
     setKeyError("");
     setTokensError("");
     setArtifactsError("");
-    setRuntimeError("");
+    // 不在此处清 runtimeError：只有真正成功读到运行时地址才清错误并回填输入框，
+    // 避免重试瞬间解除 saveRuntime 守卫，用旧 runtimeInput 覆盖既有配置。
     api
       .mpEncryptionStatus()
       .then((st) => {
+        if (!fresh()) return;
         setKeyConfigured(st.master_key_configured);
         setKeyError("");
       })
       .catch((e: unknown) => {
-        setKeyConfigured(null);
+        if (!fresh()) return;
         setKeyError(errText(e));
       });
     // allSettled：单个接口失败不影响其它接口，同时避免吞错成空数据；
-    // 没有 .finally().catch() 这种不可达链。
+    // 没有 .finally().catch() 这种不可达链。失败分支保留上次成功快照，不伪装空数据。
     void Promise.allSettled([
       id ? api.mpTokens(Number(id)) : Promise.resolve({ tokens: [] }),
       api.mpArtifacts(),
       api.mpRuntime(),
     ])
       .then(([tsRes, artsRes, rtRes]) => {
+        if (!fresh()) return;
         if (tsRes.status === "fulfilled") {
           setTokens(tsRes.value.tokens ?? []);
           setTokensError("");
         } else {
-          setTokens([]);
           setTokensError(errText(tsRes.reason));
         }
         if (artsRes.status === "fulfilled") {
           setArtifacts(artsRes.value.apps ?? []);
           setArtifactsError("");
         } else {
-          setArtifacts([]);
           setArtifactsError(errText(artsRes.reason));
         }
         if (rtRes.status === "fulfilled") {
-          setRuntimeUrl(rtRes.value.url ?? "");
-          setRuntimeInput(rtRes.value.url ?? "");
-          setRuntimeDirty(false);
+          const url = rtRes.value.url ?? "";
+          setRuntimeUrl(url);
           setRuntimeError("");
+          // 成功读取且用户未在编辑时才回填输入框并解锁保存；迟到响应不覆盖用户编辑。
+          if (!runtimeDirtyRef.current) {
+            setRuntimeInput(url);
+            runtimeDirtyRef.current = false;
+            setRuntimeDirty(false);
+          }
         } else {
-          setRuntimeUrl("");
           setRuntimeError(errText(rtRes.reason));
         }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (fresh()) setLoading(false);
+      });
   }, [taskId]);
 
   React.useEffect(() => {
@@ -138,8 +158,12 @@ export default function MiniprogramPage() {
     }
     try {
       await api.mpRuntimeSet(runtimeInput);
+      // 作废在途读取：更早的读响应不得在保存成功后回填旧地址、覆盖刚保存的值。
+      loadSeqRef.current += 1;
+      setLoading(false);
       toast.success(runtimeInput ? "运行时地址已设置，内嵌浏览器可用" : "运行时地址已清除");
       setRuntimeUrl(runtimeInput);
+      runtimeDirtyRef.current = false;
       setRuntimeDirty(false);
     } catch (err) {
       toast.error(`设置失败：${String(err)}`);
@@ -442,6 +466,7 @@ export default function MiniprogramPage() {
                   placeholder="运行时地址（如 http://127.0.0.1:3000）"
                   value={runtimeInput}
                   onChange={(e) => {
+                    runtimeDirtyRef.current = true;
                     setRuntimeInput(e.target.value);
                     setRuntimeDirty(true);
                   }}

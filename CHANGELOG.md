@@ -1,3 +1,13 @@
+## 0.18.304 — fix(web)：llm-records 任务下拉重试与小程序竞态守卫（E2E3-P2-1/2）
+
+**现状**：0.18.303 把 `llmTasks()` 改为仅挂载加载后，`tasksError` 无重试入口导致任务下拉永不解锁（本轮直接回归）；`miniprogram load()` 无 `alive`/序号守卫、失败清空快照且用户编辑可被迟到响应覆盖。
+
+**落地**：`llm-records/page.tsx` 增 `tasksReloadTick` 与下拉内/列表错误横幅「重试」，筛选仍不重复请求；`miniprogram/page.tsx` 加 `aliveRef`/`loadSeqRef`/`runtimeDirtyRef`，失败保留上次成功快照、仅成功且未编辑时回填地址、保存后作废旧在途读。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.303 — fix(web)：残余竞态守卫与过期文案校正（E2E2-P2-残余）
 
 **现状**：`sod`/`reports`/`settings`/`llm`/`self-evolve` 异步 load 缺 `alive`/请求序号，旧失败可覆盖新成功态；`self-evolve` 残留「或服务不可达」文案；`llm-records` `api.llmTasks()` 在列表 effect 内致重复 toast。
