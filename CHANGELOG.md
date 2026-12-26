@@ -1,3 +1,13 @@
+## 0.18.311 — fix(web)：Skill 错写防护与重试策略读失败禁保存（STEP3 C-P1-2/3）
+
+**现状**：`system/skills/page.tsx` 切文件/读取失败不清 `fileContent` 且无序号守卫，A.md 内容可被写回 B.md；`system/llm/_components/retry.tsx` 读失败容忍 `ZERO_POLICY` 并保存清零线上全局重试策略。
+
+**落地**：skills 页读文件序号守卫 + 切换即清内容/脏标记 + 读失败错误态与重试、禁保存；retry 组件 `loaded`/`loadError`/序号守卫，读失败禁保存与恢复默认并给重试。成功路径语义不变。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.310 — fix(session)：会话附件走既有正文清单通道防静默丢失（STEP3 C-P1-1）
 
 **现状**：`session-view.tsx` 上传附件并展示 chip，发送时提交 `attachments`，但 `server/session_api.go` 无该字段 ⇒ 上传成功、chip 消失、agent 完全拿不到文件（静默数据丢失）。

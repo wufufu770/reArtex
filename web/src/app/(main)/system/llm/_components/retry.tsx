@@ -265,17 +265,28 @@ export function ProfileRetryFields({
 export function RetryPolicyPanel() {
   const [policy, setPolicy] = React.useState<LLMRetryPolicy>(ZERO_POLICY);
   const [loading, setLoading] = React.useState(true);
+  const [loaded, setLoaded] = React.useState(false);
+  const [loadError, setLoadError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+  const loadSeq = React.useRef(0);
 
   const load = React.useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const p = await api.llmRetryPolicy();
+      if (seq !== loadSeq.current) return;
       setPolicy({ ...ZERO_POLICY, ...p });
+      setLoadError("");
+      setLoaded(true);
     } catch (e) {
+      if (seq !== loadSeq.current) return;
+      // 读失败绝不把全零默认值当成线上策略：仅报错并禁用保存，避免一键清零全局重试
+      setLoadError(e instanceof Error ? e.message : String(e));
+      setLoaded(false);
       toast.error(`读取重试策略失败：${(e as Error).message}`);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, []);
 
@@ -284,7 +295,7 @@ export function RetryPolicyPanel() {
   }, [load]);
 
   async function save() {
-    if (saving) return;
+    if (saving || !loaded || loadError) return;
     setSaving(true);
     try {
       // 后端会把越界值夹回区间并回传，直接用回传值刷新，所见即所存。
@@ -300,16 +311,31 @@ export function RetryPolicyPanel() {
 
   const set = (k: LayerKey) => (r: LLMRetryRule) => setPolicy((p) => ({ ...p, [k]: r }));
 
-  if (loading) {
-    return (
+  if (!loaded) {
+    return loading ? (
       <div className="flex items-center gap-2 rounded-lg border border-dashed p-10 text-muted-foreground text-sm">
         <Loader2Icon className="size-4 animate-spin" /> 读取重试策略…
+      </div>
+    ) : (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-destructive text-xs">
+        <span>读取重试策略失败：{loadError}；已禁用保存，以免全零默认值覆盖线上全局策略</span>
+        <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
+          重试
+        </Button>
       </div>
     );
   }
 
   return (
     <div className="grid gap-4">
+      {loadError && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>读取重试策略失败：{loadError}；已禁用保存</span>
+          <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
+            重试
+          </Button>
+        </div>
+      )}
       <div className="rounded-lg border bg-muted/30 p-3 text-muted-foreground text-xs leading-relaxed">
         一次模型调用的失败会依次经过五层重试，由内到外：
         <span className="text-foreground"> 建连 → 空响应 → 同 provider 安全窗口 → 轮询熔断 → 意图重跑</span>
@@ -326,11 +352,15 @@ export function RetryPolicyPanel() {
       </div>
 
       <div className="flex gap-2">
-        <Button onClick={save} disabled={saving}>
+        <Button onClick={save} disabled={saving || !loaded || !!loadError || loading}>
           {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
           保存
         </Button>
-        <Button variant="outline" onClick={() => setPolicy(ZERO_POLICY)} disabled={saving}>
+        <Button
+          variant="outline"
+          onClick={() => setPolicy(ZERO_POLICY)}
+          disabled={saving || !loaded || !!loadError || loading}
+        >
           全部恢复默认
         </Button>
       </div>

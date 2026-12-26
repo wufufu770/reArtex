@@ -322,6 +322,10 @@ export default function SkillsPage() {
   // file editor
   const [fileContent, setFileContent] = React.useState("");
   const [fileLoading, setFileLoading] = React.useState(false);
+  const [fileError, setFileError] = React.useState("");
+  // 只有成功读到目标文件后才允许保存，避免读取失败/乱序时用空内容或别的文件内容覆盖
+  const [fileReady, setFileReady] = React.useState(false);
+  const fileReadSeq = React.useRef(0);
   const [dirty, setDirty] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
 
@@ -472,22 +476,47 @@ export default function SkillsPage() {
       .finally(() => setUsageLoading(false));
   }, [selected]);
 
-  React.useEffect(() => {
-    if (!selected || selected.path === null) {
+  const loadFile = React.useCallback(async (skill: string, path: string) => {
+    const seq = ++fileReadSeq.current;
+    setFileLoading(true);
+    setFileError("");
+    setFileContent("");
+    setDirty(false);
+    setFileReady(false);
+    try {
+      const c = await api.readSkillFile(skill, path);
+      if (seq !== fileReadSeq.current) return;
+      setFileContent(c);
+      setDirty(false);
+      setFileReady(true);
+    } catch (e) {
+      if (seq !== fileReadSeq.current) return;
+      setFileError(errText(e));
       setFileContent("");
       setDirty(false);
+      setFileReady(false);
+      toast.error(`读取文件失败：${errText(e)}`);
+    } finally {
+      if (seq === fileReadSeq.current) setFileLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    // 切换选中项时立即清空内容与脏标记并禁保存，防止把别的文件内容写回当前文件
+    setFileContent("");
+    setDirty(false);
+    setFileError("");
+    setFileReady(false);
+    if (!selected || selected.path === null) {
+      setFileLoading(false);
       return;
     }
-    setFileLoading(true);
-    api
-      .readSkillFile(selected.skill, selected.path)
-      .then((c) => {
-        setFileContent(c);
-        setDirty(false);
-      })
-      .catch(() => toast.error("读取文件失败"))
-      .finally(() => setFileLoading(false));
-  }, [selected]);
+    void loadFile(selected.skill, selected.path);
+    return () => {
+      // 选中项变化或卸载时作废旧请求，避免慢响应晚到回填
+      fileReadSeq.current++;
+    };
+  }, [selected, loadFile]);
 
   // ── Expand helpers ────────────────────────────────────────────────────────
   function toggleExpanded(key: string) {
@@ -603,7 +632,7 @@ export default function SkillsPage() {
   }
 
   async function saveFile() {
-    if (!selected || selected.path === null) return;
+    if (!selected || selected.path === null || !fileReady || fileError || !dirty) return;
     setSaving(true);
     try {
       await api.writeSkillFile(selected.skill, selected.path, fileContent);
@@ -1271,11 +1300,30 @@ export default function SkillsPage() {
                 <span className="font-medium text-foreground">{selected.skill}</span>
                 <span>/</span>
                 <span className="font-mono">{selected.path}</span>
-                <Button size="sm" className="ml-auto" onClick={saveFile} disabled={!dirty || saving}>
+                <Button
+                  size="sm"
+                  className="ml-auto"
+                  onClick={saveFile}
+                  disabled={!fileReady || !!fileError || !dirty || saving || fileLoading}
+                >
                   {saving ? "保存中…" : "保存"}
                 </Button>
               </div>
-              {fileLoading ? (
+              {fileError ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+                  <span>读取文件失败：{fileError}；已禁用保存，以免覆盖现有文件</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      if (selected && selected.path !== null) void loadFile(selected.skill, selected.path);
+                    }}
+                    disabled={fileLoading}
+                  >
+                    重试
+                  </Button>
+                </div>
+              ) : fileLoading ? (
                 <p className="text-xs text-muted-foreground">加载中…</p>
               ) : (
                 <Textarea
