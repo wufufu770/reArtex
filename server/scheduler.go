@@ -806,6 +806,18 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		if e.ToolIsErr && e.Tool == "report_finding" {
 			continue
 		}
+		// CARD-05：reporter 证据门——仅跳过 unverified / 同版本报告已存在的空转触发。
+		skipReport := false
+		for _, tr := range want {
+			if containsFold(tr.ToolNames, e.Tool) && shouldSkipReportFindingTrigger(tr.AgentKey, e.Tool, e.ToolOutput, sc.pg) {
+				log.Printf("[trigger] 跳过 reporter 空转触发：finding 证据未验证或同版本报告已存在（tool_call=%d）", e.NodeID)
+				skipReport = true
+				break
+			}
+		}
+		if skipReport {
+			continue
+		}
 		errTag := ""
 		if e.ToolIsErr {
 			errTag = "[error] "

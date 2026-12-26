@@ -1,3 +1,17 @@
+## 0.18.278 — perf(validation)：reporter 证据门与活跃验证队列（100× 计划 CARD-05）
+
+**现状**：生产 335 次 reporter 会话产出 0 份报告；34 条 dead 验证队列项每 10s 仍占 200 条轮询窗口。
+
+**落地**（只抑制已知空转；不动 `evidence_status` 三态、不动独立 retester 裁决与 `ErrFindingValidationSelfVerification`）：
+- `db/finding_validation_queue.go`：新增 `ListActiveValidationQueue`（仅 `queued/leased`）与 `FindingReportGate`（证据/报告版本三元组只读查询）；UI 历史仍走 `ListValidationQueue` 不变。
+- `server/finding_validation_queue.go`：收租循环改用活跃队列，dead 历史不再每 10s 挤占窗口。
+- `server/reporter_gate.go` + `server/scheduler.go`：`fireToolCalls` 对 reporter 的 `report_finding` 事件过证据门——`unverified` 或同版本报告已存在即跳过触发；解析/读库失败一律 fail-open 保持原行为。
+- `server/reporter_gate_test.go`（8 类真断言含 fail-open）与 `db/active_validation_queue_test.go`（活跃态集合 + 门控三元组）全绿。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`；隔离库定向与 `TestValidationQueue|TestFindingValidation` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.277 — perf(evidence)：导出批查与 traffic_count 预聚合（100× 计划 CARD-04）
 
 **现状**：N=329 发现导出时 `StageFindingsExport` 在全局咨询锁 `7337741004` 内逐条执行 3N 条 SQL（987 条）；`findingSelectCols` 每行相关子查询 `count(*) FROM finding_traffic_bindings`。

@@ -90,7 +90,8 @@ func (s *Server) runValidationWorker() {
 // reapLeasedValidations 对名下 leased 且挂了会话句柄的项查会话状态：完结则汇总
 // 回写，仍在跑则继续等（租约已在主循环续过）。
 func (s *Server) reapLeasedValidations(pg *db.DB, owner string) {
-	items, err := pg.ListValidationQueue(s.ctx, 200)
+	// CARD-05：收租循环只读活跃项，避免 dead 历史项每 10s 反复占用 200 条窗口。
+	items, err := pg.ListActiveValidationQueue(s.ctx, 200)
 	if err != nil {
 		log.Printf("[validation-queue] 读队列失败: %v", err)
 		return

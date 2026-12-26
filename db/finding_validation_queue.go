@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -334,6 +335,43 @@ func (d *DB) ListValidationQueue(ctx context.Context, limit int) ([]*QueuedValid
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// ListActiveValidationQueue 只读活跃项（queued/leased），供后台收租循环使用；
+// dead/failed/done 历史仍由 ListValidationQueue 供 UI 查询，语义不变。
+func (d *DB) ListActiveValidationQueue(ctx context.Context, limit int) ([]*QueuedValidation, error) {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+valqCols+`
+FROM finding_validation_queue
+WHERE status IN ('queued','leased')
+ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("读活跃验证队列失败: %w", err)
+	}
+	defer rows.Close()
+	out := []*QueuedValidation{}
+	for rows.Next() {
+		v, err := scanValq(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// FindingReportGate 读取 reporter 门控所需的证据/报告版本三元组。
+func (d *DB) FindingReportGate(findingID int64) (evidenceStatus string, evidenceVersion, reportVersion int64, hasReport bool, err error) {
+	var report string
+	err = d.QueryRow(`SELECT COALESCE(evidence_status,'na'),
+	COALESCE(evidence_version,0), COALESCE(report_evidence_version,-1), COALESCE(report,'')
+FROM findings WHERE id=$1`, findingID).Scan(&evidenceStatus, &evidenceVersion, &reportVersion, &report)
+	return evidenceStatus, evidenceVersion, reportVersion, strings.TrimSpace(report) != "", err
 }
 
 // LatestValidationForFinding 一条 finding 的最新队列行（无行=nil，前端「验证状态」
