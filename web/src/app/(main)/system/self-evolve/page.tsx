@@ -56,27 +56,37 @@ export default function SelfEvolvePage() {
 
   // Veto 导出。
   const [exports, setExports] = React.useState<VetoExport[]>([]);
+  // 卸载/请求序号守卫：迟到的旧失败不覆盖新成功态，卸载不 setState。
+  const aliveRef = React.useRef(true);
+  const browseSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const loadStatus = React.useCallback(async () => {
     setStatusLoading(true);
     try {
       const s = await api.selfEvolveStatus();
+      if (!aliveRef.current) return;
       setStatus(s);
       setAmberEnabled(s.amber?.enabled ?? false);
       setAmberURL(s.amber?.base_url ?? "");
     } catch (e) {
-      toast.error(`状态加载失败：${(e as Error).message}`);
+      if (aliveRef.current) toast.error(`状态加载失败：${(e as Error).message}`);
     } finally {
-      setStatusLoading(false);
+      if (aliveRef.current) setStatusLoading(false);
     }
   }, []);
 
   const loadExports = React.useCallback(async () => {
     try {
       const r = await api.vetoExports();
-      setExports(r.exports ?? []);
+      if (aliveRef.current) setExports(r.exports ?? []);
     } catch (e) {
-      toast.error(`测评导出加载失败：${(e as Error).message}`);
+      if (aliveRef.current) toast.error(`测评导出加载失败：${(e as Error).message}`);
     }
   }, []);
 
@@ -87,20 +97,26 @@ export default function SelfEvolvePage() {
 
   // loadBrowse 按当前 tab 拉数据（切换/刷新时调用）。
   const loadBrowse = async (tab: string) => {
+    const seq = ++browseSeqRef.current;
+    const fresh = () => aliveRef.current && seq === browseSeqRef.current;
     setBrowsing(true);
     setBrowseError("");
     setAmberDisabled(false);
     try {
       if (tab === "items") {
         const r = await api.amberItems(50);
+        if (!fresh()) return;
         setItems(r.items ?? []);
       } else if (tab === "quarantine") {
         const r = await api.amberQuarantine();
+        if (!fresh()) return;
         setQuarantine(r.items ?? []);
       } else if (tab === "search" && hits === null) {
+        if (!fresh()) return;
         setHits([]);
       }
     } catch (e) {
+      if (!fresh()) return;
       if (e instanceof ApiError && e.status === 409) {
         setAmberDisabled(true);
         toast.info("外置记忆库未启用（系统配置开关）");
@@ -112,19 +128,23 @@ export default function SelfEvolvePage() {
         toast.error(`记忆读取失败：${msg}`);
       }
     } finally {
-      setBrowsing(false);
+      if (fresh()) setBrowsing(false);
     }
   };
 
   const searchMemories = async () => {
     if (!query.trim()) return;
+    const seq = ++browseSeqRef.current;
+    const fresh = () => aliveRef.current && seq === browseSeqRef.current;
     setBrowsing(true);
     setBrowseError("");
     setAmberDisabled(false);
     try {
       const r = await api.amberMemorySearch(query.trim(), 10);
+      if (!fresh()) return;
       setHits(r.hits ?? []);
     } catch (e) {
+      if (!fresh()) return;
       if (e instanceof ApiError && e.status === 409) {
         setAmberDisabled(true);
         toast.info("外置记忆库未启用（系统配置开关）");
@@ -135,7 +155,7 @@ export default function SelfEvolvePage() {
         toast.error(`检索失败：${msg}`);
       }
     } finally {
-      setBrowsing(false);
+      if (fresh()) setBrowsing(false);
     }
   };
 
@@ -343,7 +363,7 @@ export default function SelfEvolvePage() {
                   </div>
                 ))}
               {!hasBrowseNotice && hits !== null && hits.length === 0 && !browsing && (
-                <p className="text-muted-foreground text-sm">无命中（或服务不可达）</p>
+                <p className="text-muted-foreground text-sm">无命中</p>
               )}
             </TabsContent>
           </Tabs>

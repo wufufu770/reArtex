@@ -232,6 +232,30 @@ export default function LLMRecordsPage() {
     };
   }, []);
 
+  // 任务下拉单独加载：不随列表筛选/翻页重复请求，避免筛选失败时重复 toast。
+  React.useEffect(() => {
+    let alive = true;
+    setTasksError("");
+    api
+      .llmTasks()
+      .then((r) => {
+        if (alive) {
+          setTasks(r.tasks ?? []);
+          setTasksError("");
+        }
+      })
+      .catch((e) => {
+        if (alive) {
+          const msg = errText(e);
+          setTasksError(msg);
+          toast.error(`加载任务列表失败：${msg}`);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   // Reset page on filter change.
   // biome-ignore lint/correctness/useExhaustiveDependencies: 故意多列过滤条件以重置页码。
   React.useEffect(() => {
@@ -268,21 +292,6 @@ export default function LLMRecordsPage() {
         toast.error(`加载 LLM 调用记录失败：${msg}`);
       })
       .finally(() => alive && setLoading(false));
-    api
-      .llmTasks()
-      .then((r) => {
-        if (alive) {
-          setTasks(r.tasks ?? []);
-          setTasksError("");
-        }
-      })
-      .catch((e) => {
-        if (alive) {
-          const msg = errText(e);
-          setTasksError(msg);
-          toast.error(`加载任务列表失败：${msg}`);
-        }
-      });
     return () => {
       alive = false;
     };

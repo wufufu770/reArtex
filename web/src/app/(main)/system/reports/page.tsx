@@ -129,6 +129,17 @@ export default function ReportsPage() {
   const generationTokenRef = React.useRef(0);
   // 列表加载序号：丢弃迟到的旧响应，避免覆盖最新筛选结果。
   const loadSeqRef = React.useRef(0);
+  // 组件存活与出具方设置/导入候选的请求序号：旧失败不覆盖新成功态，卸载不 setState。
+  const aliveRef = React.useRef(true);
+  const templatesSeqRef = React.useRef(0);
+  const settingsSeqRef = React.useRef(0);
+  const importSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   // RC-2 出具方设置（单例）与命名预设模板 CRUD。
   const [settings, setSettings] = React.useState<ReportSettings | null>(null);
@@ -320,16 +331,17 @@ export default function ReportsPage() {
 
   const load = React.useCallback(() => {
     const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     setReportsError("");
     api
       .reports({ tag: tagFilter, q: searchQ, archived: showArchived })
       .then((items) => {
-        if (seq !== loadSeqRef.current) return;
+        if (!fresh()) return;
         setReports(items);
         setSelected((cur) => cur.filter((id) => items.some((r) => r.id === id)));
       })
       .catch((e) => {
-        if (seq !== loadSeqRef.current) return;
+        if (!fresh()) return;
         const msg = (e as Error).message || "读取报告列表失败";
         setReports([]);
         setSelected([]);
@@ -337,7 +349,7 @@ export default function ReportsPage() {
         toast.error(`读取报告列表失败：${msg}`);
       })
       .finally(() => {
-        if (seq === loadSeqRef.current) setLoaded(true);
+        if (fresh()) setLoaded(true);
       });
   }, [tagFilter, searchQ, showArchived]);
 
@@ -347,13 +359,17 @@ export default function ReportsPage() {
 
   // 模板列表（生成初稿的下拉 + 模板管理卡）：失败可见，不伪装成「暂无命名模板」。
   const loadTemplates = React.useCallback(() => {
+    const seq = ++templatesSeqRef.current;
+    const fresh = () => aliveRef.current && seq === templatesSeqRef.current;
     api
       .reportTemplates()
       .then((list) => {
+        if (!fresh()) return;
         setTemplates(list);
         setTemplatesError("");
       })
       .catch((e) => {
+        if (!fresh()) return;
         const msg = (e as Error).message || "读取命名模板失败";
         setTemplatesError(msg);
         toast.error(`读取命名模板失败：${msg}`);
@@ -365,9 +381,12 @@ export default function ReportsPage() {
 
   // RC-2 出具方设置读取：失败显式留错并禁止保存，避免空默认表单覆盖后端既有配置。
   const loadSettings = React.useCallback(() => {
+    const seq = ++settingsSeqRef.current;
+    const fresh = () => aliveRef.current && seq === settingsSeqRef.current;
     api
       .reportSettings()
       .then((s) => {
+        if (!fresh()) return;
         setSettings(s);
         setSettingsError("");
         setSetCompany(s.company_name ?? "");
@@ -376,6 +395,7 @@ export default function ReportsPage() {
         setSetCVSS(s.cvss_version || "3.1");
       })
       .catch((e) => {
+        if (!fresh()) return;
         const msg = (e as Error).message || "读取出具方设置失败";
         setSettings(null);
         setSettingsError(msg);
@@ -621,17 +641,21 @@ export default function ReportsPage() {
   }
 
   function openImport() {
+    const seq = ++importSeqRef.current;
+    const fresh = () => aliveRef.current && seq === importSeqRef.current;
     setImportOpen(true);
     setImportLoaded(false);
     setImportError("");
     api
       .reportsDiscover()
       .then((items) => {
+        if (!fresh()) return;
         setCandidates(items);
         setImportError("");
         setImportLoaded(true);
       })
       .catch((e) => {
+        if (!fresh()) return;
         const msg = (e as Error).message || "未知错误";
         setImportError(msg);
         setImportLoaded(true);

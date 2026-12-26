@@ -1,3 +1,13 @@
+## 0.18.303 — fix(web)：残余竞态守卫与过期文案校正（E2E2-P2-残余）
+
+**现状**：`sod`/`reports`/`settings`/`llm`/`self-evolve` 异步 load 缺 `alive`/请求序号，旧失败可覆盖新成功态；`self-evolve` 残留「或服务不可达」文案；`llm-records` `api.llmTasks()` 在列表 effect 内致重复 toast。
+
+**落地**：五页增 `aliveRef`/序号守卫；校正 self-evolve 文案；`llmTasks()` 独立 effect 仅挂载加载并清 `tasksError`；后端 `server/sod_api.go`（Tier-0）仅注释差异，按最小变更原则不改，留待后续 A-16 统一处理。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.302 — fix(web)：会话/聊天/遗留/小程序/流量/发现详情错误态（E2E2-P2-3/10..13）
 
 **现状**：消息读失败显示空白流；首条消息失败遗留空会话且重试反复建会话；三门评估失败隐藏徽章；小程序三主接口伪装空数据且含不可达 `.finally().catch()`；流量报文塞假内容、storage 不区分 404/500；发现详情绑定失败静默隐藏。

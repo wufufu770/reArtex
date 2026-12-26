@@ -1231,26 +1231,40 @@ export default function LLMPage() {
   const [editing, setEditing] = React.useState<LLMProfile | null>(null);
   // 探索累计 token（W9 /llm/totals，按探索聚合的总量面——0.13.3 前端对齐批接入）。
   const [totalsSum, setTotalsSum] = React.useState<{ input: number; output: number } | null>(null);
+  // 卸载/请求序号守卫：丢弃过时的失败与成功响应，避免旧失败覆盖新成功态。
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   const openEditor = React.useCallback((p: LLMProfile | null) => {
     setEditing(p);
     setEditOpen(true);
   }, []);
 
-  const loadPool = React.useCallback(async () => {
+  const loadPool = React.useCallback(async (isFresh: () => boolean = () => aliveRef.current) => {
     try {
-      setPool(await api.llmPool());
+      const p = await api.llmPool();
+      if (isFresh()) setPool(p);
     } catch {
       /* ignore */
     }
   }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     try {
       const list = await api.llmProfiles();
+      if (!fresh()) return;
       setProfiles(list);
       setProfilesError(null);
       setProfilesLoaded(true);
     } catch (e) {
+      if (!fresh()) return;
       const msg = (e as Error).message || "未知错误";
       setProfiles([]);
       setProfilesLoaded(false);
@@ -1265,11 +1279,11 @@ export default function LLMPage() {
         input += u.input_tokens ?? 0;
         output += u.output_tokens ?? 0;
       }
-      setTotalsSum({ input, output });
+      if (fresh()) setTotalsSum({ input, output });
     } catch {
       /* ignore */
     }
-    await loadPool();
+    await loadPool(fresh);
   }, [loadPool]);
 
   React.useEffect(() => {

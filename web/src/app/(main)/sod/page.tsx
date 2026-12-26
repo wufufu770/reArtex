@@ -344,30 +344,46 @@ export default function SodLedgerPage() {
   const lastRef = React.useRef<string>("");
   // 首屏失败要报一次，之后的轮询失败静默（下一轮自动重试）。
   const reportedRef = React.useRef(false);
+  // 卸载/请求序号守卫：丢弃在途旧响应，避免旧失败或旧轮询覆盖新的成功态。
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
-  const load = React.useCallback(async () => {
-    try {
-      const taskId = taskID === ALL_TASKS ? undefined : Number(taskID);
-      const list = await api.sodDecisions({ taskId, limit: Number(limit) });
-      const sig = JSON.stringify(list);
-      // 早返回之前重置失败播报开关：否则「成功→失败→同内容成功（早返回）→再失败」
-      // 会让最后一次失败静默。
-      reportedRef.current = false;
-      setLedgerError(null);
-      setLoaded(true);
-      if (sig === lastRef.current) return;
-      lastRef.current = sig;
-      setLedger(list);
-    } catch (e) {
-      const msg = (e as Error).message || "未知错误";
-      setLedgerError(msg);
-      setLoaded(false);
-      if (!reportedRef.current) {
-        reportedRef.current = true;
-        toast.error(`读取决策账本失败：${msg}`);
+  const load = React.useCallback(
+    async (isAlive: () => boolean = () => aliveRef.current) => {
+      const seq = ++loadSeqRef.current;
+      const fresh = () => isAlive() && seq === loadSeqRef.current;
+      try {
+        const taskId = taskID === ALL_TASKS ? undefined : Number(taskID);
+        const list = await api.sodDecisions({ taskId, limit: Number(limit) });
+        if (!fresh()) return;
+        const sig = JSON.stringify(list);
+        // 早返回之前重置失败播报开关：否则「成功→失败→同内容成功（早返回）→再失败」
+        // 会让最后一次失败静默。
+        reportedRef.current = false;
+        setLedgerError(null);
+        setLoaded(true);
+        if (sig === lastRef.current) return;
+        lastRef.current = sig;
+        setLedger(list);
+      } catch (e) {
+        if (!fresh()) return;
+        const msg = (e as Error).message || "未知错误";
+        setLedgerError(msg);
+        setLoaded(false);
+        if (!reportedRef.current) {
+          reportedRef.current = true;
+          toast.error(`读取决策账本失败：${msg}`);
+        }
       }
-    }
-  }, [taskID, limit]);
+    },
+    [taskID, limit],
+  );
 
   const retryLedger = React.useCallback(() => {
     reportedRef.current = false;
@@ -377,8 +393,9 @@ export default function SodLedgerPage() {
   }, [load]);
 
   React.useEffect(() => {
-    void load();
-    const t = setInterval(() => void load(), POLL_MS);
+    const isAlive = () => aliveRef.current;
+    void load(isAlive);
+    const t = setInterval(() => void load(isAlive), POLL_MS);
     return () => clearInterval(t);
   }, [load]);
 
@@ -386,8 +403,12 @@ export default function SodLedgerPage() {
   React.useEffect(() => {
     api
       .tasks()
-      .then((r) => setTasks(r.tasks))
-      .catch(() => setTasks([]));
+      .then((r) => {
+        if (aliveRef.current) setTasks(r.tasks);
+      })
+      .catch(() => {
+        if (aliveRef.current) setTasks([]);
+      });
   }, []);
 
   const rows = ledger?.decisions ?? [];
@@ -652,23 +673,35 @@ function RecentOverridesCard({ taskId }: { taskId?: number }) {
   // 与账本同理：凭据读取失败不能伪装成「没有生效中的凭据」。
   const [loaded, setLoaded] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  // 卸载/请求序号守卫：重试与轮询的迟到响应都不再回写已卸载或更新的状态。
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const loadOnce = React.useCallback(
-    (isAlive: () => boolean = () => true) =>
-      api
+    (isAlive: () => boolean = () => aliveRef.current) => {
+      const seq = ++loadSeqRef.current;
+      const fresh = () => isAlive() && seq === loadSeqRef.current;
+      return api
         .sodOverrides(taskId)
         .then((r) => {
-          if (!isAlive()) return;
+          if (!fresh()) return;
           setRows(r.overrides ?? []);
           setError(null);
           setLoaded(true);
         })
         .catch((e) => {
-          if (!isAlive()) return;
+          if (!fresh()) return;
           setError((e as Error).message || "未知错误");
           setRows([]);
           setLoaded(false);
-        }),
+        });
+    },
     [taskId],
   );
 

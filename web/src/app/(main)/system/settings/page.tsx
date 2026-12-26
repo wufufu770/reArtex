@@ -56,6 +56,15 @@ export default function SystemSettingsPage() {
   const [noaCompaction, setNoaCompaction] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
+  // 卸载/请求序号守卫：迟到的旧失败不覆盖新成功态，卸载不 setState。
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const apply = React.useCallback((s: Settings) => {
     setTrafficCapture(!!s.traffic_capture);
@@ -113,14 +122,18 @@ export default function SystemSettingsPage() {
   // 读取失败时保持 loaded=false（所有依赖后端配置的写控件禁用），并把错误明示出来，
   // 绝不把表单默认值当成真实配置展示。重试走同一个入口。
   const loadSettings = React.useCallback(() => {
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     setLoadError(null);
     api
       .settings()
       .then((s) => {
+        if (!fresh()) return;
         apply(s);
         setLoaded(true);
       })
       .catch((e) => {
+        if (!fresh()) return;
         const msg = (e as Error).message || "未知错误";
         setLoaded(false);
         setLoadError(msg);
@@ -134,8 +147,12 @@ export default function SystemSettingsPage() {
     // 落库都跟随它，未配置时这两类凭据明文落过渡列。
     api
       .mpEncryptionStatus()
-      .then((st) => setMasterKeyConfigured(st.master_key_configured))
-      .catch(() => setMasterKeyConfigured(null));
+      .then((st) => {
+        if (aliveRef.current) setMasterKeyConfigured(st.master_key_configured);
+      })
+      .catch(() => {
+        if (aliveRef.current) setMasterKeyConfigured(null);
+      });
   }, [loadSettings]);
 
   const toggleTraffic = (v: boolean) => {
