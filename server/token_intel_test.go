@@ -154,7 +154,7 @@ FROM llm_usage WHERE task_id IN ($1,$2)`, synTask, taskIDStr).Scan(&wantTotal); 
 		t.Fatalf("budget 端点必须只读: %d→%d", beforeBudgets, countBudgets())
 	}
 
-	// ⑤ db 访问器直接断言：UsageByModelTop 计价正确（1*1 + 2*0.2 + 0.1*0.5 = 1.5 元）。
+	// ⑤ db 访问器直接断言：UsageByModelTop 计价正确（ComputeCost 扣缓存双算口径，期望 1.08 元）。
 	byModel, err := pg.UsageByModelTop(10)
 	if err != nil {
 		t.Fatal(err)

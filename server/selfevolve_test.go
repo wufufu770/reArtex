@@ -93,6 +93,22 @@ func TestSelfEvolveVetoScan(t *testing.T) {
 
 func TestAmberWriteMCPChannel(t *testing.T) {
 	s, pg := taskHallTestServer(t)
+	// settings 是同包共享派生库的持久行：还原默认态，避免污染
+	// TestSelfEvolveStatusDisabled 等默认关语义用例。
+	prevEnabled, hadEnabled, _ := pg.GetSetting("amber_enabled")
+	prevBaseURL, hadBaseURL, _ := pg.GetSetting("amber_base_url")
+	t.Cleanup(func() {
+		if hadEnabled {
+			_ = pg.SetSetting("amber_enabled", prevEnabled)
+		} else {
+			_ = pg.SetBool("amber_enabled", false)
+		}
+		if hadBaseURL {
+			_ = pg.SetSetting("amber_base_url", prevBaseURL)
+		} else {
+			_ = pg.SetSetting("amber_base_url", "")
+		}
+	})
 	if err := pg.SetBool("amber_enabled", true); err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -26,6 +27,13 @@ func taskHallTestServer(t *testing.T) (*Server, *db.DB) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	s := New(ctx, m, td, td, td)
+	// server.New 会把 agent.ToolAugment/ToolResolve 装成包级全局（闭包持有本用例
+	// 的 pg）；m.Close() 后它们变成悬垂全局，污染后续用例（如
+	// TestAssembleVisibleSkill 的 AugmentTools 断言）。用例结束统一撤掉。
+	t.Cleanup(func() {
+		agent.ToolAugment = nil
+		agent.ToolResolve = nil
+	})
 	return s, m.pg
 }
 

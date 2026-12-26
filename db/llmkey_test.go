@@ -111,6 +111,9 @@ func TestMigrateLLMProfileKeys(t *testing.T) {
 	d := openTestDB(t)
 	withMasterKey(t)
 
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM llm_profiles WHERE name='legacy-p1'`)
+	})
 	if _, err := d.Exec(`INSERT INTO llm_profiles(name,format,model,api_key) VALUES ('legacy-p1','openai','m','sk-legacy-plain')`); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +155,11 @@ func TestSaveProfileWithoutMasterKeyKeepsPlaintext(t *testing.T) {
 	d := openTestDB(t)
 	t.Setenv("ARTEX_MASTER_KEY_FILE", "")
 
+	// 明文行不清理会残留到 TestMigrateLLMProfileKeys（全表迁移断言恰 1 行），
+	// 引发全包顺序敏感的假失败。
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM llm_profiles WHERE name='plain-p1'`)
+	})
 	id, err := d.SaveProfile(&LLMProfile{
 		Name: "plain-p1", Format: "openai", Model: "gpt-x", APIKey: "sk-plain-ok",
 	})

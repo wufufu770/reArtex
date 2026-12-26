@@ -1,3 +1,17 @@
+## 0.18.268 — test(hygiene)：共享派生库与包级全局测试隔离（TEST-ORDER-HYGIENE-1）
+
+**现状**：全量串行回归的 4 处既有顺序噪声来自测试夹具未清理共享状态：`TestSaveProfileWithoutMasterKeyKeepsPlaintext` 残留明文 `plain-p1` 令 `TestMigrateLLMProfileKeys` 迁出 2 行；`server.New` 装入的 `agent.ToolAugment`/`ToolResolve` 包级全局在 `m.Close()` 后悬垂，污染 `TestAssembleVisibleSkill`；`TestAmberWriteMCPChannel` 未还原 `amber_enabled`/`amber_base_url`，污染 `TestSelfEvolveStatusDisabled`。
+
+**落地**（仅测试夹具与清理，零生产改动、不跳过任何用例）：
+- `db/llmkey_test.go`：两个夹具均补 `t.Cleanup` 删除各自临时 profile 行。
+- `server/chat_group_test.go` `taskHallTestServer`：用例结束统一撤掉 `server.New` 安装的 `agent.ToolAugment`/`agent.ToolResolve` 全局。
+- `server/selfevolve_test.go` `TestAmberWriteMCPChannel`：记录并在 cleanup 还原 `amber_enabled`/`amber_base_url` 原值或默认关态。
+- `server/token_intel_test.go`：同步修正残留旧口径注释（1.5 → 1.08）。
+
+**验证**：`gofmt` 无输出、`go build ./...`；干净全量串行回归进行中。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.267 — test(cost)：陈旧成本口径测试期望对齐（COST-TEST-EXPECT-1）
 
 **现状**：干净全量串行回归在 `server` 暴露两处确定性失败，均为历史测试期望未随生产成本口径更新：① `0.18.208 COST-NO-DOUBLECOUNT-1` 已把缓存读/写从 `input` 中扣除避免双算，但 `server/token_intel_test.go` 仍按 `1.1M*1 + 0.22M*2 + 0.5M*0.1 = 1.59` 期望（实际应为 `0.59M*1 + 0.22M*2 + 0.5M*0.1 = 1.08`）；② `0.18.256 5A` 已把多模型 failover lane 改为按 `(worker, profile_name, model)` 逐切片精确计价，但 `server/token_advisor_test.go manualJudgeCostShare` 仍按旧「lane 内首个有价模型 × 全 lane tokens」近似手工聚合。
