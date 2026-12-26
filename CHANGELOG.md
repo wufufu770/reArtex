@@ -1,3 +1,13 @@
+## 0.18.320 — fix(cost/trigger)：发现绑定 LATERAL 计数与 reporter 门逐触发器生效（STEP3 A-P2-1/4/5）
+
+**现状**：CARD-04 `findingSelectJoin` 无过滤全表预聚合 `finding_traffic_bindings`，单条详情/LIMIT 20 列表也全量扫绑定表；reporter 证据门 `skipReport` 吞掉整条事件的全部自定义触发器；CARD-01 窄联查漏 `deleted_at IS NULL`。
+
+**落地**：`db/findings.go` 改 `LEFT JOIN LATERAL` 按行窄索引计数（含 `FindingMetaByNodeID`）；`server/scheduler.go` 证据门移入逐触发器循环，仅跳过 reporter 空转；`server/task_llm.go` 窄联查补 `AND t.deleted_at IS NULL`。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `./db -run 'TestFindingMetaByNodeIDTrafficCount|^TestFinding|^TestListFindings'` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.319 — fix(traffic+netguard)：ForbiddenIP 恒拒黑面与 flow/代理句柄回收（STEP3 D-P1-8/9/10，A-16）
 
 **现状**：`traffic.sink` 仅 `Response(f)` 删除 flow 归属致 CONNECT/SSE/大响应/错误路径永久泄漏；`Traffic.Close()` 不停代理监听；未归属通道分支直返 `Allowed=true` 绕过 `netguard.ForbiddenIP` 恒拒黑面（可直连 169.254.169.254）。

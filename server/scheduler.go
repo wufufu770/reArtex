@@ -806,18 +806,6 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		if e.ToolIsErr && e.Tool == "report_finding" {
 			continue
 		}
-		// CARD-05：reporter 证据门——仅跳过 unverified / 同版本报告已存在的空转触发。
-		skipReport := false
-		for _, tr := range want {
-			if containsFold(tr.ToolNames, e.Tool) && shouldSkipReportFindingTrigger(tr.AgentKey, e.Tool, e.ToolOutput, sc.pg) {
-				log.Printf("[trigger] 跳过 reporter 空转触发：finding 证据未验证或同版本报告已存在（tool_call=%d）", e.NodeID)
-				skipReport = true
-				break
-			}
-		}
-		if skipReport {
-			continue
-		}
 		errTag := ""
 		if e.ToolIsErr {
 			errTag = "[error] "
@@ -826,6 +814,12 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
 		for _, tr := range want {
 			if !containsFold(tr.ToolNames, e.Tool) {
+				continue
+			}
+			// CARD-05 / STEP3 A-P2-1：reporter 证据门只跳过该 reporter 触发器的
+			// 空转（unverified / 同版本报告已存在），不得吞掉用户另配的同工具自定义触发。
+			if shouldSkipReportFindingTrigger(tr.AgentKey, e.Tool, e.ToolOutput, sc.pg) {
+				log.Printf("[trigger] 跳过 reporter 空转触发：finding 证据未验证或同版本报告已存在（tool_call=%d, agent=%s）", e.NodeID, tr.AgentKey)
 				continue
 			}
 			if err := sc.fireAgentTrigger(parkedTrigger{

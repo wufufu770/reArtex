@@ -417,9 +417,11 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
-// CARD-04：traffic_count 由每行相关子查询改为一次预聚合 JOIN（findingSelectJoin）。
+// CARD-04 / STEP3 A-P2-4：traffic_count 由每行相关子查询改为 LATERAL 窄范围计数，
+// 避免无过滤全表预聚合（单条详情/LIMIT 20 列表也会扫全绑定表）；
+// planner 可按 idx_finding_traffic_order(finding_id,...) 对每行窄索引计数。
 const findingSelectJoin = `LEFT JOIN tasks t ON f.task_id = t.id
-		LEFT JOIN (SELECT finding_id, count(*) AS traffic_count FROM finding_traffic_bindings GROUP BY finding_id) tc ON tc.finding_id = f.id`
+		LEFT JOIN LATERAL (SELECT count(*) AS traffic_count FROM finding_traffic_bindings b WHERE b.finding_id = f.id) tc ON true`
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
@@ -1195,7 +1197,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
  f.impact_level, f.evidence_level, f.evidence_level_requested, COALESCE(f.evidence_level_reason,'')
 FROM findings f
 LEFT JOIN exploration_nodes n ON n.id = f.node_id
-LEFT JOIN (SELECT finding_id, count(*) AS traffic_count FROM finding_traffic_bindings GROUP BY finding_id) tc ON tc.finding_id = f.id
+LEFT JOIN LATERAL (SELECT count(*) AS traffic_count FROM finding_traffic_bindings b WHERE b.finding_id = f.id) tc ON true
 WHERE f.task_id=$1 AND f.node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err

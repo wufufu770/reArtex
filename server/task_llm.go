@@ -128,7 +128,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	var rev int64
 	var roleRaw sql.NullString
 	if err := r.s.m.pg.QueryRow(`SELECT t.llm_chain_revision, s.value
-FROM tasks t LEFT JOIN settings s ON s.key=$2 WHERE t.id=$1`,
+FROM tasks t LEFT JOIN settings s ON s.key=$2 WHERE t.id=$1 AND t.deleted_at IS NULL`,
 		taskNum, RolePolicySettingKey).Scan(&rev, &roleRaw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
