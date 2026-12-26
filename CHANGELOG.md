@@ -1,3 +1,13 @@
+## 0.18.290 — fix(db)：存量单价表补 per_m_cache_write 迁移（E2E-P1-3）
+
+**现状**：Step 2 e2e 用户模拟发现 `db/schema_metrics.sql` 虽含 `per_m_cache_write`，但 `EnsureMetricsSchema` 仅执行 `CREATE TABLE IF NOT EXISTS`，存量库不补列 ⇒ `priceCols` 查询 42703，5 个 API（`/api/metrics/prices`、`/api/llm/channels`、`/api/personal/token/summary`、`/api/llm/attribution`、`/api/metrics/run`）稳定 500，后台 advisor 持续失败。
+
+**落地**：`db/schema_metrics.sql` 增幂等 `ALTER TABLE llm_profile_prices ADD COLUMN IF NOT EXISTS per_m_cache_write DOUBLE PRECISION NOT NULL DEFAULT 0`；新增 `db/metrics_legacy_column_test.go` 以「删列→Ensure→列存在→ProfilePrices 成功→重复迁移幂等」真断言钉住。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `TestEnsureMetricsSchemaAddsLegacyCacheWriteColumn|^TestProfilePrice` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.289 — fix(context)：旋钮一键回滚统一语义（CARD-12 / CONTEXT-KNOB-ROLLBACK-1）
 
 **现状**：`agent/compact.go contextKnobsEnabled` 注释称「任一处显式 off 即可一键回滚」，但 `ARTEX_CONTEXT_KNOBS=on` 时直接 `return true`，DB settings 显式 off 压不住，语义与注释矛盾。

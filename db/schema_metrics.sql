@@ -10,3 +10,9 @@ CREATE TABLE IF NOT EXISTS llm_profile_prices (
     per_m_cache_write DOUBLE PRECISION NOT NULL DEFAULT 0,
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 存量库迁移（COST-NO-DOUBLECOUNT-1）：0.18.208 在 CREATE TABLE 中新增了
+-- per_m_cache_write，但只执行 CREATE TABLE IF NOT EXISTS 的存量库不会补列，
+-- 导致 priceCols 查询报 42703、5 个 API 稳定 500。幂等补列，零语义变更。
+ALTER TABLE llm_profile_prices
+    ADD COLUMN IF NOT EXISTS per_m_cache_write DOUBLE PRECISION NOT NULL DEFAULT 0;
