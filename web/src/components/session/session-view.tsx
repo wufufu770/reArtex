@@ -87,9 +87,11 @@ export function SessionView({
   const [messagesLoading, setMessagesLoading] = React.useState(true);
   const messagesSeqRef = React.useRef(0);
 
-  // 换会话时重置：消息、名册、页签。
+  // 换会话时重置：消息、名册、页签、运行状态与读取错误态。
   // 只认 session.id —— 父组件每次轮询都会重建 session 对象（含新的 members 数组），
   // 跟着它重置会把刚拉到的消息和用户选的页签清掉。
+  // running 必须归零：否则旧会话仍在跑时切到新会话，增量轮询 effect 会因 session.id
+  // 变化而立刻用 cursorRef=0 再发一次全量拉取，与 loadMessages() 并发写 messages/cursorRef。
   // biome-ignore lint/correctness/useExhaustiveDependencies: 只在换会话时重置。
   React.useEffect(() => {
     cursorRef.current = 0;
@@ -98,6 +100,8 @@ export function SessionView({
     setAttachments(session.attachments ?? []);
     setPendingAttachments([]);
     setTab("stream");
+    setRunning(false);
+    setMessagesError("");
   }, [session.id]);
 
   // 首次拉取消息（since=0 取全量），之后按 cursor 增量；失败留错供重试，
@@ -137,6 +141,8 @@ export function SessionView({
       try {
         const result = await api.sessionMessages(session.id, cursorRef.current);
         if (!live) return;
+        // 增量拉取成功说明消息已补齐：清掉初始读取失败残留的错误横幅与重试按钮。
+        setMessagesError("");
         if (result.items.length) setMessages((prev) => mergeMessages(prev, result.items));
         cursorRef.current = Math.max(cursorRef.current, result.cursor);
         keepPolling = result.running;
