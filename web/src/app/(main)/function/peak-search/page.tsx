@@ -87,10 +87,16 @@ export default function PeakSearchPage() {
     }
   };
 
-  // decideEdit：edit_approve——后端以提交的 title/body 覆盖草稿后原子写。
-  const decideEdit = async (id: string) => {
+  // decideEdit：edit_approve——后端以提交的 title/body 覆盖草稿后原子写；
+  // 目标库固定取该提议自带 draft.repo，绝不随页顶检索库切换而改变批准目标。
+  const decideEdit = async (p: Proposal) => {
     try {
-      await api.peakProposalDecide(id, { action: "edit_approve", title: editTitle, body: editBody, repo });
+      await api.peakProposalDecide(p.id, {
+        action: "edit_approve",
+        title: editTitle,
+        body: editBody,
+        repo: p.draft.repo,
+      });
       toast.success("修改已保存并写入知识库");
       setEditing(null);
       await load();
@@ -165,7 +171,7 @@ export default function PeakSearchPage() {
                     onChange={(e) => setEditBody(e.target.value)}
                   />
                   <div className="flex items-center gap-2">
-                    <Button size="sm" onClick={() => void decideEdit(p.id)} disabled={!editBody.trim()}>
+                    <Button size="sm" onClick={() => void decideEdit(p)} disabled={!editBody.trim()}>
                       <CheckIcon /> 保存修改并批准
                     </Button>
                     <Button size="sm" variant="outline" onClick={() => setEditing(null)}>

@@ -1,3 +1,13 @@
+## 0.18.312 — fix(web)：并发设置与尖峰批准目标库修复（STEP3 C-P1-4/5 + P2-15）
+
+**现状**：任务页「并发设置」读失败仍保存默认 5/关闭覆盖线上限制；新建任务抽屉漏复位 `engagementProfile`；尖峰探索「修改后批准」用页顶单选 `repo` 而非提议自带 `p.draft.repo`，可把传承库提议写进策略库。
+
+**落地**：并发设置增 `loadError`+重试并禁保存；创建成功后复位 `engagementProfile`；`decideEdit(p)` 显式提交 `p.draft.repo`，与卡面库和后端 `orDefaultRepo` 同源。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.311 — fix(web)：Skill 错写防护与重试策略读失败禁保存（STEP3 C-P1-2/3）
 
 **现状**：`system/skills/page.tsx` 切文件/读取失败不清 `fileContent` 且无序号守卫，A.md 内容可被写回 B.md；`system/llm/_components/retry.tsx` 读失败容忍 `ZERO_POLICY` 并保存清零线上全局重试策略。

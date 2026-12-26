@@ -1271,23 +1271,30 @@ function ConcurrencySettingsDialog() {
   const [limit, setLimit] = React.useState("5");
   const [loading, setLoading] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+
+  const loadSettings = React.useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const settings = await api.settings();
+      setEnabled(!!settings.task_concurrency_enabled);
+      setLimit(String(settings.task_concurrency_limit ?? 5));
+    } catch (e) {
+      // 读失败绝不把默认值当成线上配置保存：记录错误、禁用保存，由用户显式重试。
+      setLoadError((e as Error).message || "读取并发设置失败");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   React.useEffect(() => {
     if (!open) return;
-    setLoading(true);
-    api
-      .settings()
-      .then((settings) => {
-        setEnabled(!!settings.task_concurrency_enabled);
-        setLimit(String(settings.task_concurrency_limit ?? 5));
-      })
-      .catch(() => {
-        // Keep the dialog usable with defaults; reopening retries the request.
-      })
-      .finally(() => setLoading(false));
-  }, [open]);
+    void loadSettings();
+  }, [open, loadSettings]);
 
   async function save() {
+    if (loadError || loading) return;
     const nextLimit = Math.max(1, Math.floor(Number(limit) || 5));
     setSaving(true);
     try {
@@ -1316,11 +1323,24 @@ function ConcurrencySettingsDialog() {
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-5 py-2">
+          {loadError && (
+            <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+              <p className="text-destructive text-xs">并发设置读取失败：{loadError}（未读取成功前不可保存）</p>
+              <Button size="sm" variant="outline" onClick={() => void loadSettings()} disabled={loading}>
+                {loading && <Loader2Icon className="animate-spin" />} 重试
+              </Button>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-4">
             <div className="grid gap-1">
               <Label htmlFor="task-concurrency-enabled">开启任务并发限制</Label>
             </div>
-            <Switch id="task-concurrency-enabled" checked={enabled} onCheckedChange={setEnabled} disabled={loading} />
+            <Switch
+              id="task-concurrency-enabled"
+              checked={enabled}
+              onCheckedChange={setEnabled}
+              disabled={loading || !!loadError}
+            />
           </div>
           {enabled && (
             <div className="grid gap-2">
@@ -1332,7 +1352,7 @@ function ConcurrencySettingsDialog() {
                 className="w-32"
                 value={limit}
                 onChange={(event) => setLimit(event.target.value)}
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
             </div>
           )}
@@ -1341,7 +1361,7 @@ function ConcurrencySettingsDialog() {
           <DialogClose asChild>
             <Button variant="outline">取消</Button>
           </DialogClose>
-          <Button onClick={save} disabled={loading || saving}>
+          <Button onClick={save} disabled={loading || saving || !!loadError}>
             {saving && <Loader2Icon className="animate-spin" />} 保存
           </Button>
         </DialogFooter>
@@ -3424,6 +3444,7 @@ function CreateTaskSheet({
       setExecDifficulty("auto");
       setExecMode("auto");
       setResourceMode("");
+      setEngagementProfile("authorized_active");
       setAutoDepth("");
       setAutoTopology("");
       setAutoAdvancedOpen(false);
