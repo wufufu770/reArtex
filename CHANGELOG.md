@@ -1,3 +1,15 @@
+## 0.18.275 — perf(compact)：冷图压缩自学习 fail-fast（100× 计划 CARD-02）
+
+**现状**：生产 10 分 50 秒日志切片中 585/1000 行为 `[compaction]` 压缩失败（487 超时 + 98 空 body），且每块 3 次重试 + 连续 2 轮才落 `coldFallbackDigest`，对已证伪端点反复付费。
+
+**落地**（不依赖可能为空的 4A 能力表、不按模型名配置策略）：
+- `agent/cold_digest.go`：新增有界（256 项）进程内失败计数账，键为 `(model, provider 类型)`（纯失败信号，不是策略分支）；已证伪端点直接 fail-fast（0 次 LLM 调用）交给 `foldBlock` 落 800 rune 确定性兜底；其余端点最多尝试 1 次，失败记数、成功清零；`coldBlockMaxFailures` 由 2 降为 1，删除已无用的 3 次重试/退避常量。
+- `agent/cold_digest_retry_test.go`：旧「3 次重试」断言更新为真实新语义（失败端点 0~1 次调用、成功清零可恢复、ctx 取消即时返回）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent`；`go test ./agent -run 'TestColdCompress|TestColdDigest|TestBlockFailure|TestFoldBlock|TestCompactor'` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.274 — perf(llm)：热路径零复制 + 窄联查路由（100× 计划 CARD-01）
 
 **现状**：实测 389,464 次 LLM 调用中，`llm_record=false`（生产默认）时 `agent/provider.go:694` 仍无条件 `requestBodySnapshot(req)` 复制整份请求体（推算 ≈40 GB 纯 CPU/GC 损耗）；`taskLLMRuntime.current()` 每次调用 `GetTask` 全行读 + `roleLanePolicy` 读 settings 共 2 次 SQL；`observePrefixSignature` 每次全 map 扫 TTL。

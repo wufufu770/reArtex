@@ -65,20 +65,52 @@ type Compactor struct {
 // 空 body 不重试、所有块共享 5 分钟总预算（一个卡死的块能吃掉后面全部块）、
 // 同一块下一轮继续重试。
 const (
-	// coldCompressMaxAttempts 是单块压缩的最大尝试次数（含首次）。
-	coldCompressMaxAttempts = 3
-	// coldCompressRetryBackoff 是两次尝试之间的固定退避。
-	coldCompressRetryBackoff = 2 * time.Second
-	// coldCompressBlockTimeout 是单块的独立上限（在共享总预算 maxDur 之内再收紧）。
+	// CARD-02：冷图压缩单块最多 1 次 LLM 尝试；同一 (model, provider 类型) 端点
+	// 出现连续失败后即自学习降级到确定性兜底，不再对已证伪端点重复付费。
+	// 不依赖 4A 能力表（生产可能无证明行），不按模型名硬编码策略。
 	coldCompressBlockTimeout = 90 * time.Second
 	// coldBlockMaxFailures 是同一块连续失败多少次后跳过（毒丸出队）。
-	coldBlockMaxFailures = 2
+	coldBlockMaxFailures = 1
+	// coldEndpointFailsMax 是自学习失败计数账的有界容量。
+	coldEndpointFailsMax = 256
 	// coldDigestMaxTokens 是压缩请求的输出上限。1500 时 thinking 开启的模型常把
 	// 预算吃光、返回空 body（内网实测 95% 空 body）。（COLD-DIGEST-1）
 	coldDigestMaxTokens = 4000
 	// coldFallbackMaxRunes 是确定性兜底摘要的长度上限。
 	coldFallbackMaxRunes = 800
 )
+
+var (
+	coldEndpointMu    sync.Mutex
+	coldEndpointFails = map[string]int{}
+)
+
+// coldEndpointKey 只取模型名与 provider 运行时类型做失败信号键（不是策略选择，
+// 不按模型名分支行为）；同一进程内同一端点连续失败即 fail-fast。
+func coldEndpointKey(model string, prov llm.Provider) string {
+	return model + "|" + fmt.Sprintf("%T", prov)
+}
+
+func coldEndpointDegraded(key string) bool {
+	coldEndpointMu.Lock()
+	defer coldEndpointMu.Unlock()
+	return coldEndpointFails[key] > 0
+}
+
+func coldEndpointMarkFailure(key string) {
+	coldEndpointMu.Lock()
+	defer coldEndpointMu.Unlock()
+	if len(coldEndpointFails) >= coldEndpointFailsMax {
+		coldEndpointFails = map[string]int{}
+	}
+	coldEndpointFails[key]++
+}
+
+func coldEndpointClearFailure(key string) {
+	coldEndpointMu.Lock()
+	defer coldEndpointMu.Unlock()
+	delete(coldEndpointFails, key)
+}
 
 // coldFallbackDigest 在压缩彻底失败时产出一段确定性摘要：按块成员顺序拼接
 // 节点摘要并截断。宁可牺牲细节，也不让这一片永远压在冷区反复重试。
@@ -720,29 +752,27 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
 		MaxTokens: coldDigestMaxTokens,
 	}
-	// COMPACT-1：空 body 与 provider 错误都做有界重试（此前空 body 一次即放弃，
-	// 而现役模型 thinking 开启时 95% 的压缩返回空 body）。
-	var lastErr error
-	for attempt := 1; attempt <= coldCompressMaxAttempts; attempt++ {
-		if attempt > 1 {
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(coldCompressRetryBackoff):
-			}
-		}
-		msg, _, _, err := c.prov.Complete(ctx, req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		body := strings.TrimSpace(msg.Text())
-		if body != "" {
-			return body, nil
-		}
-		lastErr = fmt.Errorf("empty body from model")
+	// CARD-02：已证伪端点直接 fail-fast（0 次 LLM 调用），由 foldBlock 落
+	// 800 rune 确定性兜底摘要；其余端点只尝试 1 次，失败即自学习记数，成功清零。
+	key := coldEndpointKey(c.model, c.prov)
+	if coldEndpointDegraded(key) {
+		return "", fmt.Errorf("cold compress endpoint degraded (fail-fast)")
 	}
-	return "", lastErr
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	msg, _, _, err := c.prov.Complete(ctx, req)
+	if err != nil {
+		coldEndpointMarkFailure(key)
+		return "", err
+	}
+	body := strings.TrimSpace(msg.Text())
+	if body == "" {
+		coldEndpointMarkFailure(key)
+		return "", fmt.Errorf("empty body from model")
+	}
+	coldEndpointClearFailure(key)
+	return body, nil
 }
 
 // compressionSystemPrompt is the §4 body prompt.

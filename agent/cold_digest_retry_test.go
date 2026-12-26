@@ -36,42 +36,54 @@ func (f *fakeCompressProvider) Complete(context.Context, llm.CompletionRequest) 
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(r.text)}}, "", llm.Usage{}, nil
 }
 
-func TestColdCompressRetriesEmptyBody(t *testing.T) {
+func resetColdEndpointFailsForTest() {
+	coldEndpointMu.Lock()
+	coldEndpointFails = map[string]int{}
+	coldEndpointMu.Unlock()
+}
+
+func TestColdCompressFailFastAfterEmptyBody(t *testing.T) {
+	resetColdEndpointFailsForTest()
+	t.Cleanup(resetColdEndpointFailsForTest)
 	f := &fakeCompressProvider{replies: []fakeCompressReply{
-		{text: ""}, {text: ""}, {text: "压缩结论"},
+		{text: ""}, {text: "压缩结论"},
 	}}
-	c := &Compactor{prov: f, blockFails: map[string]int{}}
-	body, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{1, 2}}, nil)
-	if err != nil || body != "压缩结论" {
-		t.Fatalf("空 body 应重试后成功: body=%q err=%v", body, err)
+	c := &Compactor{prov: f, model: "hotpath-empty", blockFails: map[string]int{}}
+	// 第一次失败即自学习降级（0 额外重试），后续块 fail-fast 让 foldBlock 落确定性兜底。
+	if _, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{1, 2}}, nil); err == nil {
+		t.Fatal("空 body 必须报错")
 	}
-	if f.calls != 3 {
-		t.Fatalf("应调用 3 次，实际 %d", f.calls)
+	if _, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{3}}, nil); err == nil {
+		t.Fatal("已证伪端点必须 fail-fast")
+	}
+	if f.calls != 1 {
+		t.Fatalf("已证伪端点最多只应调用 1 次 LLM，实际 %d", f.calls)
 	}
 }
 
-func TestColdCompressRetriesProviderError(t *testing.T) {
+func TestColdCompressProviderErrorFailFastAndSuccessClears(t *testing.T) {
+	resetColdEndpointFailsForTest()
+	t.Cleanup(resetColdEndpointFailsForTest)
 	f := &fakeCompressProvider{replies: []fakeCompressReply{
 		{err: errors.New("boom")}, {text: "ok"},
 	}}
-	c := &Compactor{prov: f, blockFails: map[string]int{}}
-	body, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{1}}, nil)
+	c := &Compactor{prov: f, model: "hotpath-error", blockFails: map[string]int{}}
+	if _, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{1}}, nil); err == nil {
+		t.Fatal("provider 错误必须报错")
+	}
+	if _, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{2}}, nil); err == nil {
+		t.Fatal("已证伪端点必须 fail-fast")
+	}
+	if f.calls != 1 {
+		t.Fatalf("失败端点不得重试，实际调用 %d 次", f.calls)
+	}
+	coldEndpointClearFailure(coldEndpointKey(c.model, c.prov))
+	body, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{3}}, nil)
 	if err != nil || body != "ok" {
-		t.Fatalf("provider 错误应重试后成功: body=%q err=%v", body, err)
+		t.Fatalf("成功应清零失败计数并返回正文: body=%q err=%v", body, err)
 	}
 	if f.calls != 2 {
-		t.Fatalf("应调用 2 次，实际 %d", f.calls)
-	}
-}
-
-func TestColdCompressGivesUpAfterAttempts(t *testing.T) {
-	f := &fakeCompressProvider{replies: []fakeCompressReply{{text: ""}}}
-	c := &Compactor{prov: f, blockFails: map[string]int{}}
-	if _, err := c.compress(context.Background(), &coldGraph{}, block{Members: []int64{1}}, nil); err == nil {
-		t.Fatal("持续空 body 最终必须报错")
-	}
-	if f.calls != coldCompressMaxAttempts {
-		t.Fatalf("应尝试 %d 次，实际 %d", coldCompressMaxAttempts, f.calls)
+		t.Fatalf("清零后应再次调用 1 次，实际 %d", f.calls)
 	}
 }
 
