@@ -44,6 +44,27 @@ export function UpdateCard() {
   // 与 progress 分开：暂存完成后进程就没了，SSE 会断，此时要切到轮询 /api/health。
   const [restarting, setRestarting] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  // SSE 连接、SSE 断连兜底定时器与轮询循环都必须随组件卸载收尾，
+  // 否则离开设置页后仍可能弹 toast 并触发 window.location.reload()。
+  const streamRef = React.useRef<EventSource | null>(null);
+  const fallbackTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = React.useRef(true);
+  const clearFallbackTimer = React.useCallback(() => {
+    if (fallbackTimerRef.current !== null) {
+      clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+  }, []);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearFallbackTimer();
+      streamRef.current?.close();
+      streamRef.current = null;
+    };
+  }, [clearFallbackTimer]);
 
   // quiet 同时决定要不要绕过后端缓存：进页面时的自动检查用缓存（顶栏刚查过），
   // 用户手动点「检查更新」则强制回源，否则刚发布的版本要等缓存过期才看得到。
@@ -52,6 +73,7 @@ export function UpdateCard() {
     api
       .checkUpdate(!quiet)
       .then((r) => {
+        if (!mountedRef.current) return;
         setInfo(r);
         if (!quiet) {
           if (r.error) toast.error("检查更新失败：" + r.error);
@@ -60,9 +82,12 @@ export function UpdateCard() {
         }
       })
       .catch((e) => {
+        if (!mountedRef.current) return;
         if (!quiet) toast.error("检查更新失败：" + (e as Error).message);
       })
-      .finally(() => setChecking(false));
+      .finally(() => {
+        if (mountedRef.current) setChecking(false);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -74,17 +99,21 @@ export function UpdateCard() {
   // 判据必须是"版本变了"而不是"能连上了"：换装过程中旧版本会短暂地重新起来一次
   // （那一次只负责把 artex.new 换上去然后立刻退出），只看连通性会误判成功。
   const waitForNewVersion = React.useCallback(async (fromVersion: string) => {
+    if (!mountedRef.current) return;
     setRestarting(true);
     const deadline = Date.now() + RESTART_TIMEOUT_MS;
-    while (Date.now() < deadline) {
+    while (mountedRef.current && Date.now() < deadline) {
       await sleep(2000);
+      if (!mountedRef.current) return;
       try {
         const r = await fetch("/api/health", { cache: "no-store" });
         if (r.ok) {
           const j = (await r.json()) as { version?: string };
+          if (!mountedRef.current) return;
           if (j.version && j.version !== fromVersion) {
             toast.success(`已更新到 ${j.version}，正在重新加载页面`);
             await sleep(800);
+            if (!mountedRef.current) return;
             window.location.reload();
             return;
           }
@@ -93,6 +122,7 @@ export function UpdateCard() {
         // 重启窗口内连不上是预期的，继续轮询。
       }
     }
+    if (!mountedRef.current) return;
     setRestarting(false);
     toast.error("等待服务重启超时。请检查后端日志，或确认 artex 是通过 start.sh / start.bat 启动的。");
   }, []);
@@ -100,17 +130,24 @@ export function UpdateCard() {
   // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
   const openStream = React.useCallback(
     (fromVersion: string) => {
+      streamRef.current?.close();
+      clearFallbackTimer();
       const es = new EventSource(sseUrl("/api/update/stream"));
+      streamRef.current = es;
       let disconnectedAt: number | null = null;
-      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
       const stopFallback = () => {
-        if (fallbackTimer) {
-          clearTimeout(fallbackTimer);
-          fallbackTimer = null;
-        }
+        clearFallbackTimer();
         disconnectedAt = null;
       };
+      const closeStream = () => {
+        if (streamRef.current === es) {
+          clearFallbackTimer();
+          streamRef.current = null;
+        }
+        es.close();
+      };
       es.onmessage = (ev) => {
+        if (!mountedRef.current || streamRef.current !== es) return;
         stopFallback();
         let p: UpdateProgress;
         try {
@@ -120,13 +157,13 @@ export function UpdateCard() {
         }
         setProgress(p);
         if (p.phase === "failed") {
-          es.close();
+          closeStream();
           setBusy(false);
           toast.error("更新失败：" + (p.error || p.message));
           return;
         }
         if (p.phase === "staged") {
-          es.close();
+          closeStream();
           void waitForNewVersion(fromVersion);
         }
       };
@@ -134,17 +171,20 @@ export function UpdateCard() {
         // UPDATE-SSE-RECOVER-1：此前无条件 es.close()，下载/解压期间任意一次瞬时
         // 断连都会永久关闭进度流且 busy 卡死。让 EventSource 自动重连；仅当持续
         // 失联超过宽限期（进程已退出/重启）才收尾并转交 /api/health 版本轮询。
+        if (!mountedRef.current || streamRef.current !== es) return;
         if (disconnectedAt !== null) return;
         disconnectedAt = Date.now();
-        fallbackTimer = setTimeout(() => {
-          es.close();
+        fallbackTimerRef.current = setTimeout(() => {
+          fallbackTimerRef.current = null;
+          if (!mountedRef.current || streamRef.current !== es) return;
+          closeStream();
           setBusy(false);
           void waitForNewVersion(fromVersion);
         }, 8000);
       };
       return es;
     },
-    [waitForNewVersion],
+    [clearFallbackTimer, waitForNewVersion],
   );
 
   const doUpdate = () => {
@@ -164,7 +204,12 @@ export function UpdateCard() {
     setProgress({ phase: "downloading", percent: 0, message: "准备中…" });
     const es = openStream(from);
     api.applyUpdate().catch((e) => {
+      if (streamRef.current === es) {
+        clearFallbackTimer();
+        streamRef.current = null;
+      }
       es.close();
+      if (!mountedRef.current) return;
       setBusy(false);
       setProgress(null);
       toast.error("启动更新失败：" + (e as Error).message);

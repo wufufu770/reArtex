@@ -2,7 +2,15 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  CpuIcon,
+  FlaskConicalIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  TriangleAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { EgressGovernanceNotice } from "@/components/egress-governance-notice";
@@ -34,6 +42,7 @@ export default function SystemSettingsPage() {
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
@@ -101,19 +110,33 @@ export default function SystemSettingsPage() {
       .finally(() => setSaving(false));
   };
 
-  React.useEffect(() => {
+  // 读取失败时保持 loaded=false（所有依赖后端配置的写控件禁用），并把错误明示出来，
+  // 绝不把表单默认值当成真实配置展示。重试走同一个入口。
+  const loadSettings = React.useCallback(() => {
+    setLoadError(null);
     api
       .settings()
-      .then(apply)
-      .catch(() => undefined)
-      .finally(() => setLoaded(true));
+      .then((s) => {
+        apply(s);
+        setLoaded(true);
+      })
+      .catch((e) => {
+        const msg = (e as Error).message || "未知错误";
+        setLoaded(false);
+        setLoadError(msg);
+        toast.error("读取系统配置失败：" + msg);
+      });
+  }, [apply]);
+
+  React.useEffect(() => {
+    void loadSettings();
     // 加密主密钥状态（0.13.2 告知面）：llm_profiles 与小程序 token 池的加密
     // 落库都跟随它，未配置时这两类凭据明文落过渡列。
     api
       .mpEncryptionStatus()
       .then((st) => setMasterKeyConfigured(st.master_key_configured))
       .catch(() => setMasterKeyConfigured(null));
-  }, [apply]);
+  }, [loadSettings]);
 
   const toggleTraffic = (v: boolean) => {
     setTrafficCapture(v); // optimistic
@@ -184,8 +207,16 @@ export default function SystemSettingsPage() {
         toast.error("保存失败：" + (e as Error).message);
         api
           .settings()
-          .then(apply)
-          .catch(() => undefined);
+          .then((s) => {
+            apply(s);
+            setLoadError(null);
+            setLoaded(true);
+          })
+          .catch((e) => {
+            const msg = (e as Error).message || "未知错误";
+            setLoaded(false);
+            setLoadError(msg);
+          });
       })
       .finally(() => setSaving(false));
   };
@@ -261,6 +292,8 @@ export default function SystemSettingsPage() {
 
   // brave-free selected but no key stored and none being entered → tool stays off.
   const braveNeedsKey = webSearch && backend === "brave-free" && !braveKeySet;
+  // 未成功读到后端配置时，不拿表单初始值冒充真实开关状态。
+  const unknownStatus = loadError ? "读取失败 · 状态未知" : "读取中…";
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -272,6 +305,21 @@ export default function SystemSettingsPage() {
       {/* 出网治理状态：本页就是「流量捕获 / 全局代理 / 操作约束」这些出网相关配置的
           所在地，所以出网到底管住了哪些通道、哪些没管住，放在这里最不容易被忽略。 */}
       <EgressGovernanceNotice />
+
+      {loadError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+        >
+          <span className="flex items-start gap-2">
+            <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" />
+            系统配置读取失败：{loadError}。相关开关与输入已禁用，未展示默认状态，请重试。
+          </span>
+          <Button type="button" size="sm" variant="outline" onClick={() => void loadSettings()}>
+            重试
+          </Button>
+        </div>
+      )}
 
       {/* 多列而非 grid：网络搜索卡片比其余高数倍，且高度随所选后端变化（brave/tavily
           的 key 输入是条件渲染）。grid 会按最高的一张撑满整行、在旁边留下大片空白，
@@ -314,7 +362,7 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
-              {trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理"}
+              {loaded ? (trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理") : unknownStatus}
             </Label>
             <Switch
               id="traffic-capture"
@@ -341,7 +389,7 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="agent-traffic-binding" className="text-sm font-normal text-muted-foreground">
-              {agentTrafficBinding ? "已开启 · 会增加 Token 消耗" : "已关闭 · 可继续人工绑定"}
+              {loaded ? (agentTrafficBinding ? "已开启 · 会增加 Token 消耗" : "已关闭 · 可继续人工绑定") : unknownStatus}
             </Label>
             <Switch
               id="agent-traffic-binding"
@@ -389,7 +437,11 @@ export default function SystemSettingsPage() {
               </Button>
             </div>
             <p className="text-muted-foreground text-xs">
-              {globalProxyInput.trim() ? "已配置 · 所有目标流量经此代理出网" : "未配置 · 目标流量直连出网"}
+              {loaded
+                ? globalProxyInput.trim()
+                  ? "已配置 · 所有目标流量经此代理出网"
+                  : "未配置 · 目标流量直连出网"
+                : unknownStatus}
             </p>
           </CardContent>
         </Card>
@@ -411,7 +463,7 @@ export default function SystemSettingsPage() {
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="inject-planner" className="text-sm font-normal text-muted-foreground">
-                注入规划者（planner）{injectPlanner ? " · 已开启" : " · 已关闭"}
+                注入规划者（planner）{loaded ? (injectPlanner ? " · 已开启" : " · 已关闭") : ` · ${unknownStatus}`}
               </Label>
               <Switch
                 id="inject-planner"
@@ -422,7 +474,7 @@ export default function SystemSettingsPage() {
             </div>
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="inject-worker" className="text-sm font-normal text-muted-foreground">
-                注入执行者（worker）{injectWorker ? " · 已开启" : " · 已关闭"}
+                注入执行者（worker）{loaded ? (injectWorker ? " · 已开启" : " · 已关闭") : ` · ${unknownStatus}`}
               </Label>
               <Switch
                 id="inject-worker"
@@ -451,7 +503,7 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              noa 上下文压缩{noaCompaction ? " · 已开启" : " · 已关闭"}
+              noa 上下文压缩{loaded ? (noaCompaction ? " · 已开启" : " · 已关闭") : ` · ${unknownStatus}`}
             </Label>
             <Switch
               id="noa-compaction"
@@ -481,7 +533,11 @@ export default function SystemSettingsPage() {
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="web-search" className="text-sm font-normal text-muted-foreground">
-                {webSearch ? "总开关已开启 · 可在各 Agent 配置里单独启用" : "已关闭 · 各 Agent 无法启用网络搜索"}
+                {loaded
+                  ? webSearch
+                    ? "总开关已开启 · 可在各 Agent 配置里单独启用"
+                    : "已关闭 · 各 Agent 无法启用网络搜索"
+                  : unknownStatus}
               </Label>
               <Switch
                 id="web-search"

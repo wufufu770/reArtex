@@ -1219,6 +1219,10 @@ function ProfileSheet({
 
 export default function LLMPage() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  // 首次/刷新读取失败要和存储里真的没有配置区分开，绝不显示「还没有模型配置」
+  // 与「无备用 LLM」黄条，而是明示读取失败并提供重试。
+  const [profilesLoaded, setProfilesLoaded] = React.useState(false);
+  const [profilesError, setProfilesError] = React.useState<string | null>(null);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
   const [poolOpen, setPoolOpen] = React.useState(false);
   // 抽屉的开关和内容分开存：关闭时 editing 保持不变，否则关闭动画期间标题会从
@@ -1242,9 +1246,16 @@ export default function LLMPage() {
 
   const load = React.useCallback(async () => {
     try {
-      setProfiles(await api.llmProfiles());
-    } catch {
-      /* ignore */
+      const list = await api.llmProfiles();
+      setProfiles(list);
+      setProfilesError(null);
+      setProfilesLoaded(true);
+    } catch (e) {
+      const msg = (e as Error).message || "未知错误";
+      setProfiles([]);
+      setProfilesLoaded(false);
+      setProfilesError(msg);
+      toast.error(`读取模型配置失败：${msg}`);
     }
     try {
       const t = await api.llmTotals();
@@ -1309,7 +1320,7 @@ export default function LLMPage() {
   const poolOn = pool?.enabled ?? false;
   // 备用链引导：配置不足两个、或轮询总开关未开时，主配置故障就没有任何兜底——黄条提醒。
   // 走琥珀色 + 现有卡片风格，不上致命色（红）。
-  const noFallback = profiles.length < 2 || !poolOn;
+  const noFallback = profilesLoaded && (profiles.length < 2 || !poolOn);
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -1345,6 +1356,21 @@ export default function LLMPage() {
           </Button>
         </div>
       </div>
+
+      {profilesError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-3 text-destructive"
+        >
+          <span className="flex items-start gap-2.5 text-sm leading-relaxed">
+            <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" />
+            模型配置读取失败：{profilesError}。已隐藏列表与空态提示，请重试。
+          </span>
+          <Button size="sm" variant="outline" onClick={() => void load()}>
+            <RefreshCwIcon className="size-4" /> 重试
+          </Button>
+        </div>
+      )}
 
       {noFallback && (
         <div className="flex items-start gap-2.5 rounded-lg border border-amber-400/50 bg-amber-400/5 px-3.5 py-3">
@@ -1391,10 +1417,9 @@ export default function LLMPage() {
                   tabIndex={0}
                   onClick={() => openEditor(p)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      openEditor(p);
-                    }
+                    if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                    e.preventDefault();
+                    openEditor(p);
                   }}
                   className={cn(
                     "cursor-pointer gap-0 py-4 outline-none transition-colors hover:border-foreground/30",
@@ -1476,7 +1501,12 @@ export default function LLMPage() {
                 </Card>
               );
             })}
-            {profiles.length === 0 && (
+            {!profilesLoaded && (
+              <div className="col-span-full rounded-lg border border-dashed p-10 text-center text-muted-foreground text-sm">
+                {profilesError ? "配置读取失败，请点击上方「重试」重新加载。" : "正在读取模型配置…"}
+              </div>
+            )}
+            {profilesLoaded && profiles.length === 0 && (
               <div className="col-span-full rounded-lg border border-dashed p-10 text-center text-muted-foreground text-sm">
                 还没有模型配置，点击右上角「新建」创建第一个。
               </div>
