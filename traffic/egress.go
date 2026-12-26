@@ -484,6 +484,14 @@ func (t *Traffic) egressDecide(ctx context.Context, req *http.Request, taskID in
 		d.ReasonCode = "host_unparsable"
 		return d
 	}
+	// 归属与未归属的所有放行分支统一前置 netguard 守卫：ForbiddenIP 恒拒黑面
+	// 与受限段（含域名解析结果）任何开关都不放开。平台通道白名单/项目 scope
+	// 里写了 169.254.169.254 或解析到它的域名，也不允许直连云元数据。
+	if err := t.egressPolicy().CheckDestination(ctx, d.Host); err != nil {
+		d.Reason = err.Error()
+		d.ReasonCode = egressDenyReasonCode(d.Host, err)
+		return d
+	}
 	if !attributed {
 		// 平台通道例外单独判定（白名单），不在这里开后门。
 		if ch, ok := t.platformChannelAllowed(req); ok {
@@ -537,6 +545,10 @@ func egressDenyReasonCode(host string, err error) string {
 	case strings.Contains(msg, "范围判定失败"):
 		return "scope_unavailable"
 	case strings.Contains(msg, "缺少目的地主机名"):
+		return "host_unparsable"
+	case strings.Contains(msg, "解析") && strings.Contains(msg, "失败"):
+		return "host_unparsable"
+	case strings.Contains(msg, "解析不出 IP"):
 		return "host_unparsable"
 	case strings.Contains(msg, "拒绝访问受限地址"):
 		if netguard.IsLoopbackHost(host) {

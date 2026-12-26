@@ -192,7 +192,13 @@ type Traffic struct {
 	// 意味着无法判断调用者有没有权限，那种情况下「放行」就是越权。
 	scope atomic.Pointer[scopeGateHolder]
 	seq   atomic.Int64
-	proxy *mproxy.Proxy
+	// proxyMu 保护监听态：Start/StopProxy/Close 并发下不出现 nil 解引用，
+	// 关闭后清空监听指针，端口不再被已关闭的实例占用。
+	proxyMu      sync.Mutex
+	proxyStopped bool
+	proxy        *mproxy.Proxy
+	// flowSink 是挂在代理上的录制 addon，Close 时一并清空按 flow 索引的归属。
+	flowSink *sink
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
@@ -304,9 +310,12 @@ func Open(dir, addr string) (*Traffic, error) {
 	})
 	// 出网准入闸：目的地不在任务范围内就不许走（见 egressGate）。
 	p.SetAuthProxy(t.egressGate)
-	p.AddAddon(&sink{t: t})
+	s := &sink{t: t}
+	p.AddAddon(s)
 	t.proxy = p
+	t.flowSink = s
 	registerEgressInvalidator(t)
+	go t.reapFlowsLoop(s)
 	return t, nil
 }
 
@@ -474,20 +483,39 @@ func (t *Traffic) CACertPath() string {
 }
 
 // Start runs the proxy (blocking); run in a goroutine.
-func (t *Traffic) Start() error { return t.proxy.Start() }
+func (t *Traffic) Start() error {
+	t.proxyMu.Lock()
+	p, stopped := t.proxy, t.proxyStopped
+	t.proxyMu.Unlock()
+	if stopped || p == nil {
+		return errors.New("流量代理监听已停止")
+	}
+	return p.Start()
+}
 
 // Close waits for background tree reclamation to finish before closing the
 // index, so shutdown never leaves a goroutine unlinking files out from under a
 // removed data directory. Index-space reclamation is signalled to stop first:
 // it holds a whole minutes-long budget, and finishing it is never worth delaying
 // shutdown for — the next deletion resumes it.
+//
+// Close 同时幂等停掉代理监听并清空监听态：进程不退时只 Close 不 StopProxy
+// 会让端口继续被占用，且连接仍可能在已关闭的索引库上录制并报错。
 func (t *Traffic) Close() error {
 	unregisterEgressInvalidator(t)
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	if t.flowSink != nil {
+		t.flowSink.clearFlows()
+	}
+	stopErr := t.StopProxy()
 	t.reaping.Wait()
-	return t.db.Close()
+	var dbErr error
+	if t.db != nil {
+		dbErr = t.db.Close()
+	}
+	return errors.Join(stopErr, dbErr)
 }
 
 // stopping reports whether Close has been called. A nil channel (the zero value)
@@ -520,6 +548,32 @@ type sink struct {
 	// decision=channel —— 白名单的每一次放行都要能从流量索引里认出来。
 	channelsTasks   map[*mproxy.Flow]string
 	channelsTunnels map[uuid.UUID]string
+	// flowAt 记录按 flow 索引的归属写入时刻，供定期 reaping 兜底回收那些
+	// 没能走到终态钩子的 key（含原始请求头/凭据的 *mproxy.Flow 不能永久驻留）。
+	flowAt map[*mproxy.Flow]time.Time
+}
+
+// P1-8：按 flow 索引的归属兜底回收参数。TTL 远大于正常请求耗时，只兜底
+// CONNECT / SSE / ≥5MB 流式响应 / 异常中断等不会触发 Response 的路径，
+// 不丢正常录制语义。
+var (
+	flowAttributionTTL = 5 * time.Minute
+	flowReapInterval   = 30 * time.Second
+)
+
+// reapFlowsLoop 周期性回收陈旧的 flow key；Close 关闭 closed 后立即清空并退出。
+func (t *Traffic) reapFlowsLoop(s *sink) {
+	ticker := time.NewTicker(flowReapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.closed:
+			s.clearFlows()
+			return
+		case <-ticker.C:
+			s.reapStaleFlows(flowAttributionTTL)
+		}
+	}
 }
 
 // Requestheaders 在请求进入代理时就解出任务身份，并把身份头摘掉。
@@ -586,7 +640,11 @@ func (s *sink) setFlowTask(f *mproxy.Flow, taskID int64) {
 	if s.tasks == nil {
 		s.tasks = map[*mproxy.Flow]int64{}
 	}
+	if s.flowAt == nil {
+		s.flowAt = map[*mproxy.Flow]time.Time{}
+	}
 	s.tasks[f] = taskID
+	s.flowAt[f] = time.Now()
 }
 
 func (s *sink) takeFlowTask(f *mproxy.Flow) int64 {
@@ -594,6 +652,7 @@ func (s *sink) takeFlowTask(f *mproxy.Flow) int64 {
 	defer s.mu.Unlock()
 	taskID := s.tasks[f]
 	delete(s.tasks, f)
+	delete(s.flowAt, f)
 	return taskID
 }
 
@@ -624,7 +683,11 @@ func (s *sink) setFlowChannel(f *mproxy.Flow, name string) {
 	if s.channelsTasks == nil {
 		s.channelsTasks = map[*mproxy.Flow]string{}
 	}
+	if s.flowAt == nil {
+		s.flowAt = map[*mproxy.Flow]time.Time{}
+	}
 	s.channelsTasks[f] = name
+	s.flowAt[f] = time.Now()
 }
 
 func (s *sink) takeFlowChannel(f *mproxy.Flow) string {
@@ -632,8 +695,67 @@ func (s *sink) takeFlowChannel(f *mproxy.Flow) string {
 	defer s.mu.Unlock()
 	name := s.channelsTasks[f]
 	delete(s.channelsTasks, f)
+	delete(s.flowAt, f)
 	return name
 }
+
+// dropFlow 释放一个 flow 的全部按 flow 索引项；终态钩子的兜底清理入口，
+// 与 takeFlowTask/takeFlowChannel 重复调用无害。
+func (s *sink) dropFlow(f *mproxy.Flow) {
+	if f == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.tasks, f)
+	delete(s.channelsTasks, f)
+	delete(s.flowAt, f)
+}
+
+// clearFlows 清空全部按 flow 索引的归属（Close / reaper 退出时调用）。
+func (s *sink) clearFlows() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tasks = nil
+	s.channelsTasks = nil
+	s.flowAt = nil
+}
+
+// reapStaleFlows 回收超过 maxAge 仍未走到终态的 flow key。
+func (s *sink) reapStaleFlows(maxAge time.Duration) {
+	cutoff := time.Now().Add(-maxAge)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for f, at := range s.flowAt {
+		if !at.Before(cutoff) {
+			continue
+		}
+		delete(s.tasks, f)
+		delete(s.channelsTasks, f)
+		delete(s.flowAt, f)
+	}
+}
+
+// Responseheaders 兜底释放不会触发 Response 的 CONNECT 隧道 flow：
+// 此时归属已由 Requestheaders 转存进按连接索引的 tunnels/channelsTunnels，
+// 按 flow 的 key（含原始请求头/凭据）必须在此释放。
+func (s *sink) Responseheaders(f *mproxy.Flow) {
+	if f != nil && f.Request != nil && f.Request.Method == http.MethodConnect {
+		s.dropFlow(f)
+	}
+}
+
+// StreamResponseModifier 兜底释放流式响应（≥5MB 响应、SSE、WebSocket 升级）：
+// go-mitmproxy 在 f.Stream 时不会触发 Response，这里覆盖该终态。
+func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) io.Reader {
+	s.dropFlow(f)
+	return in
+}
+
+func (s *sink) SSEEnd(f *mproxy.Flow)                    { s.dropFlow(f) }
+func (s *sink) WebSocketStart(f *mproxy.Flow)            { s.dropFlow(f) }
+func (s *sink) WebSocketEnd(f *mproxy.Flow)              { s.dropFlow(f) }
+func (s *sink) HTTPConnectError(f *mproxy.Flow, _ error) { s.dropFlow(f) }
 
 func (s *sink) setTunnelChannel(c *mproxy.ConnContext, name string) {
 	if c == nil || c.ClientConn == nil {
@@ -657,14 +779,16 @@ func (s *sink) tunnelChannel(c *mproxy.ConnContext) string {
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
-	if f.Request == nil || f.Response == nil {
+	defer s.dropFlow(f)
+	if f == nil || f.Request == nil || f.Response == nil {
 		return
 	}
 	taskID := s.takeFlowTask(f)
+	ch := s.takeFlowChannel(f)
 	decision := egressDecisionUnattributed
 	if taskID > 0 {
 		decision = egressDecisionAllow
-	} else if ch := s.takeFlowChannel(f); ch != "" {
+	} else if ch != "" {
 		// A-01：白名单通道的放行单独记 channel——未归属出网翻转后，任何「有响应
 		// 的无归属 exchange」都必须能从索引里认出是哪条通道放的；decision 仍是
 		// unattributed 的话，泄漏和放行就没法区分了。
@@ -677,7 +801,11 @@ func (s *sink) Response(f *mproxy.Flow) {
 // the failure looks proxy/protocol-caused (h2 quirks, HEAD-with-body, protocol
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
-func (s *sink) RequestError(f *mproxy.Flow, err error) { s.t.maybePassthrough(f, err) }
+// 这也是终态钩子：顺带释放该 flow 的归属，避免异常请求永久占着 key。
+func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	s.dropFlow(f)
+	s.t.maybePassthrough(f, err)
+}
 
 // maybePassthrough marks a host to be tunneled transparently on the next
 // connection, but only for errors the proxy itself caused — a target that is
@@ -2682,10 +2810,18 @@ func (t *Traffic) SetScopeChannel(name string, hosts func() ([]string, error)) {
 // http.Server.Close（监听器+活动连接一起收），Start 的 goroutine 随之返回。
 // 未启动过代理的实例是空操作。
 func (t *Traffic) StopProxy() error {
-	if t == nil || t.proxy == nil {
+	if t == nil {
 		return nil
 	}
-	return t.proxy.Close()
+	t.proxyMu.Lock()
+	t.proxyStopped = true
+	p := t.proxy
+	t.proxy = nil
+	t.proxyMu.Unlock()
+	if p == nil {
+		return nil
+	}
+	return p.Close()
 }
 
 // errTrafficScopeUnavailable 是「范围门没装」时的拒绝文案。

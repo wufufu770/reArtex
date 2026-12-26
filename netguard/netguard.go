@@ -180,10 +180,25 @@ func (p Policy) blockedIP(ip net.IP) bool {
 	return !p.AllowPrivate && ip.IsPrivate()
 }
 
+// checkForbiddenIP 是任何逃生开关都不放开的黑面守卫（单一事实源 ForbiddenIP）。
+// 逃生口只放开策略自身的环回/私网取舍，绝不放开链路本地（云元数据端点）、
+// 未指定与组播地址。
+func checkForbiddenIP(ip net.IP) error {
+	reason, forbidden := ForbiddenIP(ip)
+	if !forbidden {
+		return nil
+	}
+	return fmt.Errorf("拒绝访问受限地址 %s（%s；任何开关都不放开）", ip, reason)
+}
+
 // hint 指向最贴近的开关：环回有专用开关，提示它而不是那个「全不设防」的总开关，
 // 避免有人为了打本机靶场顺手把链路本地（云元数据）也一起放开。
+// 恒拒黑面没有逃生开关，不能再提示设置 EscapeEnv。
 func (p Policy) hint(ip net.IP) string {
 	if ip != nil {
+		if _, forbidden := ForbiddenIP(ip); forbidden {
+			return "链路本地/云元数据等恒拒段没有逃生开关"
+		}
 		if v4 := ip.To4(); v4 != nil {
 			ip = v4
 		}
@@ -195,9 +210,6 @@ func (p Policy) hint(ip net.IP) string {
 }
 
 func (p Policy) dialControl(_, address string, _ syscall.RawConn) error {
-	if p.escaped() {
-		return nil
-	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
@@ -205,6 +217,12 @@ func (p Policy) dialControl(_, address string, _ syscall.RawConn) error {
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return fmt.Errorf("[%s] 无法解析目标地址 %q", p.Name, host)
+	}
+	if err := checkForbiddenIP(ip); err != nil {
+		return fmt.Errorf("[%s] %w", p.Name, err)
+	}
+	if p.escaped() {
+		return nil
 	}
 	if p.blockedIP(ip) {
 		return fmt.Errorf("[%s] 拒绝连接 %s（%s）", p.Name, ip, p.hint(ip))
@@ -230,19 +248,30 @@ func (p Policy) guardedDialer() *net.Dialer {
 //   - 解析结果里没有放行的 IP（黑面/环回/私网按策略）→ fail-closed 拒绝；
 //   - 字面 IP 地址不走解析，按原地址建连（Control 仍生效）。
 func (p Policy) ResolveOnceDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if p.escaped() {
-		return p.guardedDialer().DialContext(ctx, network, addr)
-	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
 	if ip := net.ParseIP(host); ip != nil {
+		// Control 钩子仍会复核，但字面黑面在这里就拒绝，不进入拨号。
+		if err := checkForbiddenIP(ip); err != nil {
+			return nil, fmt.Errorf("[%s] %w", p.Name, err)
+		}
 		return p.guardedDialer().DialContext(ctx, network, addr)
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("[%s] 解析 %q 失败: %w", p.Name, host, err)
+	}
+	// 解析结果里只要有一个恒拒地址就整体拒绝：不靠「挑下一个放行的 IP」
+	// 绕过多 A 记录或 DNS 重绑定。
+	for _, r := range ips {
+		if err := checkForbiddenIP(r.IP); err != nil {
+			return nil, fmt.Errorf("[%s] %q 解析结果命中恒拒段: %w", p.Name, host, err)
+		}
+	}
+	if p.escaped() {
+		return p.guardedDialer().DialContext(ctx, network, addr)
 	}
 	for _, r := range ips {
 		if p.blockedIP(r.IP) {
@@ -269,9 +298,6 @@ func (p Policy) Transport(base *http.Transport) *http.Transport {
 // 主机名，域名解析结果与重定向都不在判据内。仅在目标不由本进程解析时使用（即走
 // 代理的路径），此时拨号期守卫看不到真实目标。
 func (p Policy) CheckURLHost(rawURL string) error {
-	if p.escaped() {
-		return nil
-	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("[%s] URL 解析失败: %w", p.Name, err)
@@ -283,33 +309,100 @@ func (p Policy) CheckURLHost(rawURL string) error {
 	return p.checkHostLiteral(host)
 }
 
-// checkHostLiteral 是主机名本身的段判定：IP 字面量走段规则，localhost 名字直接拒。
-// CheckURLHost 与 CheckHost 共用它，两条路径的判据才不会漂移。
+// checkHostLiteral 是主机名本身的段判定：IP 字面量先过恒拒黑面再走段规则，
+// localhost 名字直接拒。CheckURLHost 与 CheckHost 共用它，两条路径的判据
+// 才不会漂移。
 func (p Policy) checkHostLiteral(host string) error {
 	if ip := net.ParseIP(host); ip != nil {
+		if err := checkForbiddenIP(ip); err != nil {
+			return fmt.Errorf("[%s] %w", p.Name, err)
+		}
+		if p.escaped() {
+			return nil
+		}
 		if p.blockedIP(ip) {
 			return fmt.Errorf("[%s] 拒绝访问受限地址 %s", p.Name, ip)
 		}
 		return nil
 	}
-	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+	if !p.escaped() && (strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")) {
 		return fmt.Errorf("[%s] 拒绝访问 %q（如确需访问本机服务，设置 %s=1）", p.Name, host, p.EscapeEnv)
 	}
 	return nil
 }
 
-// CheckHost 判定一次出网请求的目的地主机。
-//
-// 两段判据：先问 AllowHostFunc（按请求解析的允许集，例如任务 scope 派生的
-// 主机集），再走字面段规则（IP 字面量 / localhost）。任一段拒绝即拒绝。
-// 主机名缺失也拒绝 —— 判不出目的地就不放行。
-func (p Policy) CheckHost(ctx context.Context, host string) error {
-	if p.escaped() {
+// CheckDestination 是出网目的地的统一守卫（含 DNS 解析），不查 AllowHostFunc：
+// 字面 IP 与域名解析结果都不得落在 ForbiddenIP 恒拒黑面，策略受限段按开关
+// 取舍。供所有放行分支（含未归属的通道白名单/项目 scope）统一前置，保证
+// 通道与 scope 配置无法放开云元数据。
+func (p Policy) CheckDestination(ctx context.Context, host string) error {
+	return p.checkHostGuard(ctx, host)
+}
+
+// checkHostGuard 判定恒拒黑面与解析后的受限段：域名只解析一次，任一解析
+// 结果落在恒拒黑面（或策略受限段）即拒绝；解析失败按 fail-closed 拒绝。
+// 任何逃生开关都不放开 ForbiddenIP 这一段。
+func (p Policy) checkHostGuard(ctx context.Context, host string) error {
+	h := strings.TrimSpace(strings.Trim(host, "[]"))
+	if h == "" {
+		return fmt.Errorf("[%s] 出网请求缺少目的地主机名", p.Name)
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if err := checkForbiddenIP(ip); err != nil {
+			return fmt.Errorf("[%s] %w", p.Name, err)
+		}
 		return nil
 	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, h)
+	if err != nil {
+		return fmt.Errorf("[%s] 解析 %q 失败: %w", p.Name, h, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("[%s] %q 解析不出 IP 地址", p.Name, h)
+	}
+	for _, r := range ips {
+		if err := checkForbiddenIP(r.IP); err != nil {
+			return fmt.Errorf("[%s] %q 解析结果命中恒拒段: %w", p.Name, h, err)
+		}
+		if p.blockedResolvedIP(r.IP) {
+			return fmt.Errorf("[%s] 拒绝访问受限地址 %s（%q 解析到该段）", p.Name, r.IP, h)
+		}
+	}
+	return nil
+}
+
+// blockedResolvedIP 判定解析结果是否落在策略自身受限段（环回/私网）。
+// ForbiddenIP 恒拒段由 checkForbiddenIP 无条件拦下，逃生开关只作用于这里。
+func (p Policy) blockedResolvedIP(ip net.IP) bool {
+	if _, forbidden := ForbiddenIP(ip); forbidden {
+		return true
+	}
+	if p.escaped() {
+		return false
+	}
+	ip = NormalizeIP(ip)
+	if ip.IsLoopback() {
+		return !p.loopbackEscaped()
+	}
+	return !p.AllowPrivate && ip.IsPrivate()
+}
+
+// CheckHost 判定一次出网请求的目的地主机。
+//
+// 三段判据：先过恒拒黑面与 DNS 解析守卫（任何逃生开关都不放开），再问
+// AllowHostFunc（按请求解析的允许集，例如任务 scope 派生的主机集），最后
+// 走字面段规则（IP 字面量 / localhost）。任一段拒绝即拒绝。
+// 主机名缺失也拒绝 —— 判不出目的地就不放行。
+func (p Policy) CheckHost(ctx context.Context, host string) error {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return fmt.Errorf("[%s] 出网请求缺少目的地主机名", p.Name)
+	}
+	if err := p.checkHostGuard(ctx, host); err != nil {
+		return err
+	}
+	if p.escaped() {
+		return nil
 	}
 	if p.AllowHostFunc != nil {
 		if err := p.AllowHostFunc(ctx, host); err != nil {

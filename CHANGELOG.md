@@ -1,3 +1,13 @@
+## 0.18.319 — fix(traffic+netguard)：ForbiddenIP 恒拒黑面与 flow/代理句柄回收（STEP3 D-P1-8/9/10，A-16）
+
+**现状**：`traffic.sink` 仅 `Response(f)` 删除 flow 归属致 CONNECT/SSE/大响应/错误路径永久泄漏；`Traffic.Close()` 不停代理监听；未归属通道分支直返 `Allowed=true` 绕过 `netguard.ForbiddenIP` 恒拒黑面（可直连 169.254.169.254）。
+
+**落地**：`netguard/netguard.go` 新增 `ForbiddenIP` 单一事实源 `checkForbiddenIP`/`CheckDestination`（含 DNS 解析 fail-closed，EscapeEnv 不放开黑面）；`traffic/egress.go` 所有分支前置 `CheckDestination`；`traffic/traffic.go` 终态钩子+后台 reaping 统一回收 flow 归属、`Close()` 幂等停代理（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./traffic ./netguard`；隔离库 `./traffic ./netguard` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.318 — fix(pathguard)：glob 通配符与动态秘密路径拒绝面闭合（STEP3 D-P1-6/7，A-16）
 
 **现状**：`/app/conf?g.json`、`/app/jwt.ke?` 绕过 pathguard 真实路径与 guard 字符串预筛；实际 `<ARTEX_KEY_DIR>/jwt.key`、`ARTEX_MASTER_KEY_FILE` 未登记进 `secretRoots`，裸机/自定义目录可被 agent 文件工具读取。
