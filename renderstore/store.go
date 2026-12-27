@@ -106,6 +106,12 @@ func (s *Store) Save(png []byte) (string, error) {
 		os.Remove(tmpName)
 		return "", err
 	}
+	// 落盘 fsync：rename 前确保字节真正写入介质，避免崩溃后留下同名的空/半截图。
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return "", err
+	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)
 		return "", err
@@ -117,8 +123,9 @@ func (s *Store) Save(png []byte) (string, error) {
 	return hash, nil
 }
 
-// Open 按哈希打开一张已存图；读到字节数与哈希不符即报错（防落盘损坏静默
-// 流转到报告端）。
+// Open 按哈希打开一张已存图；逐字节计算 SHA-256 与文件名的哈希比对，
+// 不符即报错（防落盘损坏/截断静默流转到报告端），校验通过后将文件游标
+// 复位到开头返回，供调用方直接读取。
 func (s *Store) Open(hash string) (*os.File, int64, error) {
 	path, err := hashPath(s.Dir, hash)
 	if err != nil {
@@ -128,12 +135,21 @@ func (s *Store) Open(hash string) (*os.File, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	st, err := f.Stat()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
 	if err != nil {
+		f.Close()
+		return nil, 0, fmt.Errorf("渲染图哈希计算失败: %w", err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != hash {
+		f.Close()
+		return nil, 0, fmt.Errorf("渲染图 SHA-256 校验失败: 期望 %s，实际 %s", hash, got)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		f.Close()
 		return nil, 0, err
 	}
-	return f, st.Size(), nil
+	return f, n, nil
 }
 
 // ReadAll 按哈希读整张图（DOCX 嵌图走这里，量级单图几 MB 可接受）。

@@ -1,3 +1,13 @@
+## 0.18.364 — fix(cmd/cve-mcp/renderstore/llmrec/notify)：优雅关闭/Scheduler竞态/真实哈希与截断（STEP3-4 J2）
+
+**现状**：`cmd/artex` 忽略 Shutdown 超时与残留连接；evidence-rebuild `-timeout` 只约束 Ping；cve-mcp Scheduler 解锁后 `wg.Add(1)` 与 Stop `wg.Wait()` 竞态；`SyncStatus` 吞错、版本化粗筛为生产死代码；renderstore 只验 size 无 fsync；llmrec 提前终止记 ok 与 nil pg panic；飞书卡片无体积/标题上限。
+
+**落地**：Shutdown 出错时 `Close()`、总超时贯穿重建、持锁 stopping 闸与 `wg.Add`；SyncStatus 显式错误字段+日志并删除重复比较器；renderstore 补 SHA-256 与 fsync；llmrec 如实记 aborted 并判空 pg；飞书标题/正文按 UTF-8 rune 边界有界截断。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.363 — fix(server)：先校验后落库/软链导入/反代回滚/指标预算不伪造0（STEP3-4 J1）
 
 **现状**：`execution_profile_api` 先落库后校验；`asset_import` 仅 Clean+Stat 可随软链越界；小程序反代先切内存后写 DB，失败回显已切；`metrics_view`/`token_budget_api` 吞错用 0 冒充真实值。

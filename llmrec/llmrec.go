@@ -216,6 +216,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			usage       llm.Usage
 			stopReason  string
 			streamErr   error
+			aborted     bool // 消费方提前终止迭代（非上游错误、非正常完成）
 		)
 
 		finished := false
@@ -225,14 +226,17 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			}
 			finished = true
 			status := "ok"
-			if err != nil {
+			switch {
+			case err != nil:
 				status = "error"
+			case aborted:
+				status = "aborted"
 			}
 			// Lightweight metering row — always written.
 			r.recordUsage(ctx, taskID, expID, session, worker, usage, int(time.Since(start).Milliseconds()), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
-				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
+				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, status, err)
 			}
 		}
 		defer func() { finish(ctx.Err()) }()
@@ -277,6 +281,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				usage.MergeEcho(ev.Usage)
 			}
 			if !yield(ev, err) {
+				aborted = true // 消费者提前退出：如实记为 aborted，不冒充 ok
+				finish(ctx.Err())
 				return
 			}
 		}
@@ -316,7 +322,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	}
 	r.recordUsage(ctx, taskID, expID, session, worker, usage, int(time.Since(start).Milliseconds()), status)
 	if recordBodies {
-		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
+		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, status, err)
 	}
 	return msg, stopReason, usage, err
 }
@@ -392,9 +398,11 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 // record persists one LLM call to PostgreSQL before the provider stream returns.
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
-func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason, status string, streamErr error) {
+	if r.pg == nil {
+		return // 无 PG（如纯内存/无录制模式）时不做任何写入，避免 nil 解引用
+	}
 	latency := int(time.Since(start).Milliseconds())
-	status := "ok"
 	errMsg := ""
 	if streamErr != nil {
 		status = "error"

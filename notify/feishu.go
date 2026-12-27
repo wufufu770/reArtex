@@ -120,6 +120,10 @@ const feishuMaxCardBytes = 24000
 // 汇总开头行与「查看全部」按钮的**最终 JSON 编码体积**。
 const feishuReservedBytes = 1024
 
+// feishuTitleMaxBytes 是卡片标题的字节上限；标题来自不可信漏洞标题，
+// 不设上限会撑破飞书卡片（或被平台整条拒收）。
+const feishuTitleMaxBytes = 256
+
 // feishuElementBytes 按单个 div 元素**最终 JSON 编码体积**计量，
 // 含 div 外壳、元素间逗号与内容中 \、"、<>& 的 json.Marshal 转义膨胀。
 func feishuElementBytes(content string) int {
@@ -130,11 +134,30 @@ func feishuElementBytes(content string) int {
 	return len(b) + 1 // 元素间逗号
 }
 
+// feishuTruncateElementBytes 把 content 收敛到最终 JSON 编码体积 ≤ maxBytes；
+// 用 TruncateBytes 按 rune 边界切分，绝不切断 UTF-8 多字节字符。
+func feishuTruncateElementBytes(content string, maxBytes int) string {
+	if content == "" || maxBytes <= 0 || feishuElementBytes(content) <= maxBytes {
+		return content
+	}
+	lo, hi := 1, len(content)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if feishuElementBytes(TruncateBytes(content, mid)) <= maxBytes {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return TruncateBytes(content, lo)
+}
+
 // feishuCard 构造交互式卡片，返回卡片与**实际写入的条目数**。
 // kept 的用途同 markdownBody：只有真正进了卡片的条目才该被标记为已送达。
 func feishuCard(m Message) (map[string]any, int) {
 	elements := []any{}
 	kept := 0
+	title := TruncateBytes(markdownTitle(m), feishuTitleMaxBytes)
 	if m.Batch {
 		// 先按整条打包再拼头部：头部要写「其余 N 条将在下一条消息继续」，
 		// N 必须来自实际装下的条数。预算按最终 JSON 编码体积计。
@@ -152,7 +175,16 @@ func feishuCard(m Message) (map[string]any, int) {
 	} else if len(m.Items) > 0 {
 		kept = 1
 		it := m.Items[0]
-		elements = append(elements, feishuMarkdownDiv(feishuItemLines(it)))
+		buttonBytes := 0
+		if it.DetailURL != "" {
+			if b, err := json.Marshal(feishuButton("查看详情", it.DetailURL)); err == nil {
+				buttonBytes = len(b) + 1
+			}
+		}
+		// 单条卡片按最终 JSON 体积给标题与正文设界，扣掉外壳、标题和按钮的
+		// 预算后二分收敛正文；超长单条仍发得出去，不再被平台整条拒收。
+		contentBudget := feishuMaxCardBytes - feishuReservedBytes - jsonByteSize(title) - buttonBytes
+		elements = append(elements, feishuMarkdownDiv(feishuTruncateElementBytes(feishuItemLines(it), contentBudget)))
 		if it.DetailURL != "" {
 			elements = append(elements, feishuButton("查看详情", it.DetailURL))
 		}
@@ -160,7 +192,7 @@ func feishuCard(m Message) (map[string]any, int) {
 
 	card := map[string]any{
 		"config":   map[string]any{"wide_screen_mode": true},
-		"header":   map[string]any{"title": map[string]any{"tag": "plain_text", "content": markdownTitle(m)}},
+		"header":   map[string]any{"title": map[string]any{"tag": "plain_text", "content": title}},
 		"elements": elements,
 	}
 	if len(m.Items) > 0 {

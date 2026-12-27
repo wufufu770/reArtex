@@ -218,7 +218,14 @@ func run() int {
 	log.Println("shutting down...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		// Shutdown 超时（或其他错误）时仍有活跃连接（如 SSE 长连接）占着资源，
+		// 必须显式 Close 强制断开残留连接，不能把错误丢掉后继续往下走。
+		log.Printf("http shutdown: %v", err)
+		if cerr := httpSrv.Close(); cerr != nil {
+			log.Printf("http close: %v", cerr)
+		}
+	}
 	// ARCH-SHUTDOWN-ORDER-1：defer 注册顺序按 LIFO 会先 mgr.Close()（关 PG 池）
 	// 再 shutdown(ctx)（取消后台循环），存在循环在池已关闭后继续写库的窗口。
 	// 这里显式先取消 ctx（CancelCauseFunc 幂等），再让 defer mgr.Close 收池。

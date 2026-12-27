@@ -31,7 +31,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	root := fs.String("root", "", "证据根目录（包含 blobs/<hash[:2]>/<hash>.bin）")
 	dryRun := fs.Bool("dry-run", true, "默认 true：只输出报告不写文件；false 时仅追加缺失索引条目")
 	dsn := fs.String("dsn", "", "可选只读 PG DSN；不传则纯本地模式（也可设 "+envRebuildDSN+"）")
-	timeout := fs.Duration("timeout", 5*time.Second, "只读 DB 连接超时")
+	timeout := fs.Duration("timeout", 5*time.Second, "只读重建总超时（含 DB 连接与本地扫描）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -43,6 +43,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "错误：-timeout 必须大于 0")
 		return 2
 	}
+
+	// -timeout 约束整次只读重建（含 DB Ping、快照引用读取与本地扫描），
+	// 不让离线重建在后台无界运行。
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
 
 	var querier db.BlobRefQuerier
 	resolvedDSN := strings.TrimSpace(*dsn)
@@ -56,17 +61,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		defer sqlDB.Close()
-		dbCtx, cancel := context.WithTimeout(context.Background(), *timeout)
-		err = sqlDB.PingContext(dbCtx)
-		cancel()
-		if err != nil {
+		if err := sqlDB.PingContext(ctx); err != nil {
 			fmt.Fprintf(stderr, "只读 DB 连接失败（不回显 DSN）: %v\n", redactErr(err))
 			return 1
 		}
 		querier = sqlDB
 	}
 
-	report, err := evidence.VerifyAndRebuildIndexWithDB(context.Background(), *root, *dryRun, querier)
+	report, err := evidence.VerifyAndRebuildIndexWithDB(ctx, *root, *dryRun, querier)
 	if err != nil {
 		fmt.Fprintf(stderr, "CAS 索引核查失败: %v\n", redactErr(err))
 		return 1
