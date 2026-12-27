@@ -4,7 +4,7 @@
 > 执行器：`scripts/rsi_guard.py`——**脚本默认仍为观察模式**（不带 `--enforce` 只
 > 打印报告、恒 0）；但现行门禁已切强制：`scripts/precommit-test.sh` 与 CI 独立的
 > `rsi-guard` job 一律显式传 `--enforce --tier 2`（= 仅锁 Tier-0，放行 Tier-1/2
-> 常规开发面），`--allow-tier0 <理由>` 走 A-16 例外留痕。脚本自身有 11 条绕过
+> 常规开发面），`--allow-tier0 <理由>` 走 A-16 例外留痕。脚本自身有 12 条绕过
 > 回归单测 `scripts/rsi_guard_bypass_test.py`（挂进 precommit 与 CI rsi-guard job）。
 > 本文件与脚本同为 Tier 0 自保护清单成员：改标准必须人工且显式。
 
@@ -66,8 +66,9 @@ RSI 演化只由人从 web/ 显式触发（未来的 readiness 门通过后）�
 不是现行 CI/提交门的行为：A-16（0.15.92）起强制面已接进独立的 CI `rsi-guard` job
 与本地 `precommit-test.sh`，两者统一 `--enforce --tier 2`（0.15.93 修正早先误写的
 `--tier 1`——tier 是允许上限，1 会把 Tier-2 常规开发面也判越层）。CI 区间基线取
-PR `base.sha` 或 push `event.before`（解析不出时响亮告警跳过区间硬锁，而 11 条绕过
-单测仍无条件执行）。`--tier` 默认 1 仅为兼容历史观察调用，校验 `--staged` / `--base`
+PR `base.sha` 或 push `event.before`：PR 基线解析不出即 fail-closed `exit 1`
+（`.github/workflows/ci.yml` rsi-guard job）；push/tag 无可解析区间时响亮告警跳过
+区间硬锁。12 条绕过单测在两条路径均无条件执行。`--tier` 默认 1 仅为兼容历史观察调用，校验 `--staged` / `--base`
 请一律显式带 `--tier 2`。
 
 ## 4. 演化门（未来实体的前置条件，本版不实现）

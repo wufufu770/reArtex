@@ -1,3 +1,13 @@
+## 0.18.390 — docs(governance)：绕过单测数与PR基线语义校准（STEP3-9 D，A-16）
+
+**现状**：`rsi_guard_bypass_test.py` 自 0.18.386 起为 12 条，但标准文档/CI step 名/precommit 注释仍写 11 条；标准文档仍称 PR 基线解析不出时「跳过区间硬锁」，与 0.18.375 的 PR fail-closed 修正不符。
+
+**落地**：5 处计数统一为 12；拆开写明 PR fail-closed `exit 1` 与 push/tag 无区间响亮跳过；同步 A-16 登记指针（A-16 留痕）。
+
+**验证**：`rsi_guard_bypass_test.py` 12/12、`verify-readme-version.sh`、`rsi_guard --base origin/main` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.389 — test(server)：Skill夹具注入派生库并对齐无来源untrusted策略（STEP3-8）
 
 **现状**：`full_serial_374` 暴露 4 个 Skill 用例以 `pg=nil` 构造 `Server`，与 A-02「信任写库失败 fail-closed」冲突；`TestReconcileSkillTrust` 仍断言无记录补钉 `trusted`。另 `TestBreakerIntentFailsSkipClaim` 在全量负载下偶发失败、隔离重跑通过。

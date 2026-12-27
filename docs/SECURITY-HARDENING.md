@@ -338,10 +338,10 @@ CI 的 guard（0.18.350/0.18.366 起逐条精确校验）会校验区间每个
 | 2026-12-14 | 0.18.41（A59-3，本地提交未推送） | agent/toolpolicy.go | AUTO-59 A59-3：agent/toolpolicy.go 把 pc.WorkingDir 交给 checkActionGateWithWorkDir（AUTO-59 运行面身份第三面；Tier-0 一行，唯一放行开关，失败方向仍是删不了） | 用户已显式授权全部 Tier-0 改动；本轮指示「认账，SD-7 后连续实施 A59-1..A59-5」 |
 | 2026-12-18 | 0.18.67（本地提交未推送） | internal/sod/chain.go（taskInternalWriteTools 新增 list_task_worker_traces / search_task_worker_traces 两行只读条目及安全前提注释，含相邻两行 gofmt 空白对齐）、internal/sod/task_internal_host_tools_test.go（新增；internal/sod/ 是整目录 Tier-0，测试文件不豁免）及本登记行 | A-16 Tier-0 例外（0.18.67）：reporter 已绑定且其种子提示词第 3 步要求调用的两个跨任务只读 host 工具 list_task_worker_traces / search_task_worker_traces 未登记在 internal/sod/chain.go 的 taskInternalWriteTools，落到意图规整后按「无可判定目标」fail-closed 误拒；本卡仅向该任务内表加两行只读条目（跳过 LLM 规整、scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑，不改 sodpolicy.NotGatedTools、不改任何既有测试文件 | 用户 2026-12-18 明确授权本 Tier-0 卡按 A-16 流程修改（卡面「已获用户 A-16 授权」）；影响面：仅跳过 LLM 意图规整（scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑；工具仍进 SoD 链（GatedTool=true）且不在 sodpolicy.NotGatedTools；未改任何既有测试文件；回滚 = 单提交 revert |
 
-**0.18.68–0.18.387 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
-0.18.387 的逐条 Tier-0 例外登记按时间顺序追加在本文末「追加登记
+**0.18.68–0.18.390 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
+0.18.390 的逐条 Tier-0 例外登记按时间顺序追加在本文末「追加登记
 （append-only，含格式补记行与错误校正行）」表中（含 0.18.68、0.18.69、0.18.71…0.18.334、0.18.340、
-0.18.343–0.18.346 与两条历史校正行、0.18.350、0.18.354–0.18.357、0.18.365–0.18.367、0.18.367 校正行（0.18.375 提交追加）、0.18.377、0.18.380、0.18.382–0.18.383、0.18.386、0.18.387；当前 0.18.389 批次无 Tier-0 触碰）。上表为 append-only：新增登记只追加
+0.18.343–0.18.346 与两条历史校正行、0.18.350、0.18.354–0.18.357、0.18.365–0.18.367、0.18.367 校正行（0.18.375 提交追加）、0.18.377、0.18.380、0.18.382–0.18.383、0.18.386、0.18.387、0.18.390；当前 0.18.390 批次无其它 Tier-0 触碰）。上表为 append-only：新增登记只追加
 行，不删除、不改写任何历史行。
 
 以后新增例外按上表格式追加。清单一经登记不得删除——撤销某次例外等于要求把文件改回去，
@@ -498,3 +498,4 @@ CI 的 guard（0.18.350/0.18.366 起逐条精确校验）会校验区间每个
 **0.18.366/0.18.377 区间归属设计取舍（D-P3-4，登记说明）：** `--base` 校验逐条核对区间每个「Tier-0 例外理由：」行是否逐字登记，并要求 `--allow-tier0` 是其中一条；因 0.18.50–0.18.68 间存在 15 个早于理由行约定的历史 Tier-0 触碰提交（已由各自版本/哈希登记行覆盖），暂不做「每个触碰提交必须自带理由行」的逐提交归属硬绑定，以避免长区间 CI 误报。新增 Tier-0 触碰按 A-16 流程必须在本提交「Tier-0 例外理由：」行留痕并逐字登记（本说明不改变任何门禁判定）。
 | 2026-12-27 | 0.18.386（本地提交未推送） | scripts/rsi_guard.py、docs/RSI修改标准.md | STEP3 八轮治理 D-P2/P3（Tier-0 scripts/rsi_guard.py、docs/RSI修改标准.md，需 A-16）：登记列与提交理由行两侧同等循环剥离惯例尾缀，消除单次尾缀登记死锁与历史双尾缀校正依赖；--staged 输出区分留痕将在 CI --base 校验；补对称尾缀回归单测（12 条）并校准标准文档现行口径，不放宽任何 Tier-0 硬锁或精确理由校验——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：登记列与理由行对称规范化与 --staged 输出口径，精确性零放宽，回滚 = 单提交 revert |
 | 2026-12-27 | 0.18.387（本地提交未推送） | pathguard/pathguard.go、guard/shortcircuit.go、internal/shellcmd/readonly.go、internal/sodpolicy/baseline.go | STEP3 八轮 A 分片 2 P0 + 1 P1 + 1 P2（分片 T1，Tier-0，需 A-16）：闭合根 "/" 正向窄过滤位可直读目录型秘密下未登记文件（如 /app/data/traffic/_ca/*.pem）的绕过——恢复递归根 "/" 与 denyReason 无条件 fail-closed，停用 RootSearchFilterHitsSecret/RootFilterHitsProc 末段推算，同步短路表口径，明确以拒绝良性根搜索为安全优先取舍并取代 0.18.382 登记中的根过滤放行分支；闭合 Grep glob 否定式与 type 追加并集绕过——递归过滤位并入 type（未知类型 *.<typ>）、以 ! 开头否定 glob 视为无有效收窄过滤并保守拒，补目录型秘密下真实文件名枚举判定；闭合 shellcmd.ReadOnly/NoWriteSurface 把 >&file 当 fd 复制的误放行，改为复用 IsHarmlessRedirTarget；闭合 sodpolicy.fileConsumingArgs 漏 grep -f/--file/-fFILE 文件操作数的敏感面漏判，与 pathguard skipRoleArgs 同口径；全部仅收紧判定、零新增放行、零逃生开关改动——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：根 "/" 与否定 glob/type 一律 fail-closed，>&file 与 grep -f 收紧，回滚 = 单提交 revert |
+| 2026-12-27 | 0.18.390（本地提交未推送） | docs/RSI修改标准.md | STEP3 九轮治理 D-P3（Tier-0 docs/RSI修改标准.md，需 A-16）：绕过回归单测数由 11 校准为 12，并把 PR 基线解析失败 fail-closed 与 push/tag 无区间响亮跳过的语义拆开写明，不改任何 Tier-0 安全判定或门禁行为——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：文档/CI 标签校准-only，回滚 = 单提交 revert |
