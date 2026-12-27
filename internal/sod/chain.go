@@ -1590,8 +1590,10 @@ func resolveExistingPrefix(p string) (string, bool) {
 				return "", false
 			}
 			suffix := strings.TrimPrefix(clean, cur)
-			// cur 必是 clean 的整段前缀（或 "/"），suffix 为空或以 "/" 开头。
-			if suffix != "" && !strings.HasPrefix(suffix, "/") {
+			// cur == "/" 时 TrimPrefix 会剥掉 clean 的前导 "/"（如 "/app/data/tasks/10"
+			// → "app/data/tasks/10"），real（"/"）+ suffix 经 Clean 仍是正确绝对路径；
+			// 仅 cur != "/" 时 suffix 必须为空或以 "/" 开头（段级前缀边界）。
+			if cur != "/" && suffix != "" && !strings.HasPrefix(suffix, "/") {
 				return "", false
 			}
 			return path.Clean(real + suffix), true
@@ -1673,12 +1675,25 @@ func SetTaskDirPrefix(p string) {
 	taskDirBase = strings.TrimRight(p, "/")
 }
 
+// hasDotDotSegment 报告路径是否含段级 ".."（不误伤 report..txt 这类合法文件名）。
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // FileToolLocalWrite 判定一次文件写工具调用是否只落在本任务工作区内
 // （0.15.5，B5 的文件工具扩展）：Write/Edit 的 file_path 必须在前缀下。
 // 写文件动作本身不碰网络（脚本内容里的 URL 不算网络指示符——执行它的是
 // 后续 Bash，那条有自己的判定），所以反向守卫不适用于这类载荷。
 // A-P0-2：与 BashLocalTaskDir 同口径做 path.Clean + 整段前缀边界判定 +
-// 任何 ".." 片段拒绝（含 Edit 共用的同一函数），拒越界即 false（fail-closed）。
+// 段级 ".." 片段拒绝（含 Edit 共用的同一函数），拒越界即 false（fail-closed）。
+// A-P1-2：词法前缀命中后再复用 resolveExistingPrefix 对最长存在前缀
+// EvalSymlinks 现形（<taskdir>/e -> /etc 时 <taskdir>/e/pwn 现形为 /etc/pwn），
+// 软链别名越界或无法现形一律 false。
 func FileToolLocalWrite(taskID int64, toolName string, payload []byte) bool {
 	if taskID <= 0 || len(payload) == 0 {
 		return false
@@ -1700,13 +1715,24 @@ func FileToolLocalWrite(taskID int64, toolName string, payload []byte) bool {
 	if p == "" {
 		return false
 	}
-	// 任何 .. 片段都不做本地豁免（与 BashLocalTaskDir 同口径）。
-	if strings.Contains(p, "..") {
+	// 段级 .. 不做本地豁免（与 BashLocalTaskDir 同口径，避免 report..txt 误拒）。
+	if hasDotDotSegment(p) {
 		return false
 	}
 	prefix := taskDirBase + "/" + strconv.FormatInt(taskID, 10)
+	realPrefix, ok := resolveExistingPrefix(prefix)
+	if !ok {
+		return false
+	}
 	clean := path.Clean(p)
-	return clean == prefix || strings.HasPrefix(clean, prefix+"/")
+	if !path.IsAbs(clean) || (clean != prefix && !strings.HasPrefix(clean, prefix+"/")) {
+		return false
+	}
+	real, ok := resolveExistingPrefix(clean)
+	if !ok || (real != realPrefix && !strings.HasPrefix(real, realPrefix+"/")) {
+		return false // 软链别名现形后越界或无法现形 ⇒ fail-closed
+	}
+	return true
 }
 
 // GatedTool 报告该工具是否要进 SoD 链。

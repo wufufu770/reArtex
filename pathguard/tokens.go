@@ -183,8 +183,13 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 	}
 	strs = append(strs, uriPaths...)
 	// A-P0-3：Grep/Glob 的 path 与通配位组合后才现形为秘密，补进扫描源。
-	var in map[string]any
-	if err := json.Unmarshal(input, &in); err == nil {
+	// A-P0-1：map 取值统一按 EqualFold 折叠归一，≥2 折叠键（含转义等价）
+	// fail-closed 拒绝，不得照执行侧 json.Unmarshal 结构体挑后值。
+	in, dup := FoldedInputMap(input)
+	if dup {
+		return fmt.Errorf("拒绝 %s: 工具入参存在 ≥2 个大小写折叠/转义等价键——按拒绝处理", toolName)
+	}
+	if in != nil {
 		strs = append(strs, searchComboCandidates(toolName, in)...)
 		if err := checkRecursiveSearchRoot(toolName, in, workingDir); err != nil {
 			return fmt.Errorf("拒绝 %s: %w", toolName, err)
@@ -592,8 +597,19 @@ func globLiteralPrefix(pattern string) string {
 	return pattern
 }
 
+// lastPathSegment 取路径最后一段（末段通配判定用）。
+func lastPathSegment(p string) string {
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
 // globCouldMatch 判断一个 glob 模式是否可能展开出 literal（含字面前缀保守兜底）。
 // path.Match 与 Bash 路径名展开同口径：* / ? / [...] 均不跨 /。
+// A-P2-5：前缀覆盖不等于模式可能命中秘密——再要求模式末段与 literal 末段
+// 可能匹配（且模式字面不在秘密项之下），让 /app/**/*.go 这类宽根源码检索恢复，
+// 同时 /app/**/*.key、/app/**/jwt.key 等命中秘密的组合仍必拒（P0-3 不放松）。
 func globCouldMatch(pattern, literal string) bool {
 	if ok, err := path.Match(pattern, literal); err == nil && ok {
 		return true
@@ -603,7 +619,17 @@ func globCouldMatch(pattern, literal string) bool {
 	if prefix == "" || prefix == "/" {
 		return false
 	}
-	return strings.HasPrefix(literal, prefix) || strings.HasPrefix(prefix, literal+"/")
+	if !strings.HasPrefix(literal, prefix) && !strings.HasPrefix(prefix, literal+"/") {
+		return false
+	}
+	// 模式字面落在秘密项之下（如 /run/secrets/**/*.txt 对 /run/secrets）：必拒。
+	if strings.HasPrefix(pattern, literal+"/") {
+		return true
+	}
+	if ok, err := path.Match(lastPathSegment(pattern), lastPathSegment(literal)); err == nil {
+		return ok
+	}
+	return true // 末段模式非法：保守按命中处理
 }
 
 // hasGlobBeforeDotdot 判断路径模式是否在 glob 段之后仍有 .. 回溯段（A-P1-1）。
@@ -623,8 +649,17 @@ func hasGlobBeforeDotdot(p string) bool {
 	return false
 }
 
-// globCouldHitProc 判断通配符模式是否可能落到 /proc/<pid>/{environ,cmdline,...}
-// 或 /proc/<pid>/task/<tid>/{environ,cmdline,...}（P2：此前只看 parts[1]）。
+// procSegmentCouldBe 保守判断通配符路径段是否可能等于字面段（非法模式按可能命中）。
+func procSegmentCouldBe(seg, literal string) bool {
+	if ok, err := path.Match(seg, literal); err == nil {
+		return ok
+	}
+	return true
+}
+
+// globCouldHitProc 判断通配符模式是否可能落到 /proc/<pid>/{environ,cmdline,...}、
+// /proc/<pid>/task/<tid>/{environ,cmdline,...}，或覆盖 /proc/<pid>/{task,fd}
+// 这类可经软链读明文文件的递归根（A-P1-1）。
 func globCouldHitProc(pattern string) bool {
 	if !strings.HasPrefix(pattern, "/proc/") {
 		return false
@@ -632,6 +667,13 @@ func globCouldHitProc(pattern string) bool {
 	parts := strings.Split(strings.TrimPrefix(pattern, "/proc/"), "/")
 	if len(parts) < 2 || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
 		return false
+	}
+	// 祖先段覆盖 /proc/<pid>/task、/proc/<pid>/fd、
+	// /proc/<pid>/task/<tid> 与 /proc/<pid>/task/<tid>/fd。
+	if len(parts) == 2 && (procSegmentCouldBe(parts[1], "fd") || procSegmentCouldBe(parts[1], "task")) ||
+		len(parts) == 3 && procSegmentCouldBe(parts[1], "task") ||
+		len(parts) == 4 && procSegmentCouldBe(parts[1], "task") && procSegmentCouldBe(parts[3], "fd") {
+		return true
 	}
 	idxs := []int{1}
 	if len(parts) >= 4 {
@@ -642,6 +684,26 @@ func globCouldHitProc(pattern string) bool {
 			if ok, err := path.Match(parts[idx], s); err == nil && ok {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// ConservativeGlobHitsSecret 对花括号展开溢出的模式按保守 globCouldMatch
+// 判定是否可能命中已登记秘密或 /proc 保护段，供 guard 短路表与
+// denyGlobPattern 保持同一纵深口径（A-P2-6）。
+func ConservativeGlobHitsSecret(pattern string) bool {
+	if hasGlobBeforeDotdot(pattern) {
+		return true
+	}
+	for _, p := range []string{filepath.Clean(pattern), filepath.Clean(braceCollapse(pattern))} {
+		for _, e := range secretEntries() {
+			if globCouldMatch(p, e) {
+				return true
+			}
+		}
+		if globCouldHitProc(p) {
+			return true
 		}
 	}
 	return false

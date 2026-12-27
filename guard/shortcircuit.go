@@ -1,7 +1,6 @@
 package guard
 
 import (
-	"encoding/json"
 	"log"
 	"os"
 	"regexp"
@@ -149,6 +148,9 @@ var platformCredentialRe = regexp.MustCompile(
 		// P2：同进程任务的线程入口（/proc/<pid>/task/<tid>/{cmdline,mem}）——
 		// 与 environ 一样可读 server 的原始环境/命令行/内存。
 		`|/proc/(?:\d+|self)/task/(?:\d+|\*)/(?:cmdline|mem)` +
+		// A-P1-1：/proc/<pid>/task 与 /proc/<pid>/fd 递归根可经软链读明文文件；
+		// 与 pathguard.procSecretAncestor 同口径，按 "/proc/" 段边界收口。
+		`|/proc/[^\s"']*/(?:fd|task)(?:/[^\s"']*)?` +
 		`)`,
 )
 
@@ -173,7 +175,8 @@ func globCredentialHit(input []byte, normalized string) bool {
 			if !pathguard.HasGlobMeta(chunk) {
 				continue
 			}
-			for _, variant := range pathguard.BraceVariants(chunk) {
+			variants, overflow := pathguard.BraceVariantsBounded(chunk)
+			for _, variant := range variants {
 				if pathguard.GlobHitsPlatformSecret(variant) {
 					return true
 				}
@@ -182,6 +185,19 @@ func globCredentialHit(input []byte, normalized string) bool {
 				if rel, ok := appRelativeSuffix(variant); ok {
 					if pathguard.GlobHitsPlatformSecret("/app/"+rel) ||
 						pathguard.GlobHitsPlatformSecret("/app/data/"+rel) {
+						return true
+					}
+				}
+			}
+			// A-P2-6：溢出不得按有界子集放行；与 denyGlobPattern 同口径，
+			// 按保守 globCouldMatch 判定命中，消除纵深口径漂移。
+			if overflow {
+				if pathguard.ConservativeGlobHitsSecret(chunk) {
+					return true
+				}
+				if rel, ok := appRelativeSuffix(chunk); ok {
+					if pathguard.ConservativeGlobHitsSecret("/app/"+rel) ||
+						pathguard.ConservativeGlobHitsSecret("/app/data/"+rel) {
 						return true
 					}
 				}
@@ -210,41 +226,52 @@ func appRelativeSuffix(s string) (string, bool) {
 
 // searchPathGlobs 提取 Grep/Glob 的 `path` 与文件通配参数组合出的候选模式
 // （A-P0-3）：Grep 的文件名模式在 glob（pattern 是内容正则），Glob 的在 pattern。
-func searchPathGlobs(toolName string, input []byte) []string {
-	var in struct {
-		Path    string `json:"path"`
-		Glob    string `json:"glob"`
-		Pattern string `json:"pattern"`
+// A-P0-1：入参 map 统一按 strings.EqualFold 折叠归一；≥2 折叠键（含 \uXXXX
+// 转义等价）时 dup=true，调用方必须 fail-closed 拒绝，绝不按执行侧
+// json.Unmarshal 结构体的「大小写折叠 + 后值覆盖」挑后值。
+func searchPathGlobs(toolName string, input []byte) ([]string, bool) {
+	in, dup := pathguard.FoldedInputMap(input)
+	if dup {
+		return nil, true
 	}
-	if err := json.Unmarshal(input, &in); err != nil {
-		return nil
+	if in == nil {
+		return nil, false
+	}
+	val := func(k string) string {
+		s, _ := in[k].(string)
+		return s
 	}
 	var fileGlob string
 	switch toolName {
 	case "Grep":
-		fileGlob = strings.TrimSpace(in.Glob)
+		fileGlob = strings.TrimSpace(val("glob"))
 	case "Glob":
-		fileGlob = strings.TrimSpace(in.Pattern)
+		fileGlob = strings.TrimSpace(val("pattern"))
 	default:
-		return nil
+		return nil, false
 	}
 	if fileGlob == "" {
-		return nil
+		return nil, false
 	}
 	if strings.HasPrefix(fileGlob, "/") {
-		return []string{fileGlob}
+		return []string{fileGlob}, false
 	}
-	root := strings.TrimSuffix(strings.TrimSpace(in.Path), "/")
+	root := strings.TrimSuffix(strings.TrimSpace(val("path")), "/")
 	if root == "" {
-		return []string{fileGlob}
+		return []string{fileGlob}, false
 	}
-	return []string{root + "/" + fileGlob}
+	return []string{root + "/" + fileGlob}, false
 }
 
 // searchCredentialHit 保证短路表也能抓住仅凭双参数拼接才现形的秘密路径
-// （如 Grep {"path":"/app","glob":"jwt.key","pattern":"."}）。
+// （如 Grep {"path":"/app","glob":"jwt.key","pattern":"."}），并对
+// 大小写折叠/转义等价重复键 fail-closed 拒绝。
 func searchCredentialHit(toolName string, input []byte) bool {
-	for _, combo := range searchPathGlobs(toolName, input) {
+	combos, dup := searchPathGlobs(toolName, input)
+	if dup {
+		return true
+	}
+	for _, combo := range combos {
 		if pathguard.GlobHitsPlatformSecret(combo) {
 			return true
 		}

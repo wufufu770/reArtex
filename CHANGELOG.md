@@ -1,3 +1,13 @@
+## 0.18.367 — fix(pathguard/sod/intercept)：折叠键/软链/shell_send 豁免闭合绕过（STEP3-5 M1，A-16）
+
+**现状**：Grep/Glob 双参数修复被 `PATH` 大小写折叠键绕过；`/proc/<pid>/{task,fd}` 递归根漏判；`FileToolLocalWrite` 漏软链现形；`shell_send` 伪装 `command` 跳过破坏性命令规则；G1 的 `resolveExistingPrefix` 在 `/` 根误拒全部本地任务目录命令；`sort --o=`、解释器名单与宽根一刀切拒。
+
+**落地**：三入口 `FoldedInputMap` 折叠归一且重复 fail-closed；`/proc/` 祖先与边界；`FileToolLocalWrite` 现形与段级 `..`，并修 `resolveExistingPrefix` `/` 前缀拼接；`shell_send` 移出只读豁免并守门实际执行字段；只读写语义与宽根收窄、短路 overflow 走保守匹配（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；18 包定向隔离回归运行中。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.366 — fix(governance/CI)：A-16 理由精确集合校验与 CI biome 删文件同步（STEP3-5 D，A-16）
 
 **现状**：`registered_tier0_reasons` 返回整篇登记文档全文子串，`reason not in registry` 让已登记理由的任意前缀也可放行；CI biome 未同步 precommit 的 `--diff-filter=ACMRT` 与逐文件存在性检查，删文件必假红；0.18.354–0.357 登记行尾缀重复两遍；CHANGELOG 0.18.365 条目重复；指针文本滞后。

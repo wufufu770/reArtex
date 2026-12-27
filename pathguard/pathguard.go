@@ -9,6 +9,7 @@
 package pathguard
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -217,6 +218,67 @@ var pathParams = map[string][]string{
 	"Grep":      {"path"},
 }
 
+// FoldedInputMap 按 JSON 令牌流读出对象顶层键值，并按 strings.EqualFold
+// 折叠归一（键里的 \uXXXX 转义由 encoding/json 解码，故转义等价键同样可辨）。
+// in==nil 表示输入不是合法 JSON 对象；dup==true 表示存在 ≥2 个折叠等价键，
+// 调用方必须 fail-closed 拒绝/回退全文严格判定，不得照执行侧 json.Unmarshal
+// 结构体的「大小写折叠 + 同名后值覆盖」挑后值（A-P0-1，与
+// internal/sodpolicy/baseline.go commandField 和 internal/sod/chain.go
+// bashCommandForScope 同口径）。
+func FoldedInputMap(input []byte) (map[string]any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(input))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, false
+	}
+	out := make(map[string]any)
+	var canonical []string
+	counts := make(map[string]int)
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return nil, false
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, false
+		}
+		folded := ""
+		for _, k := range canonical {
+			if strings.EqualFold(k, key) {
+				folded = k
+				break
+			}
+		}
+		if folded == "" {
+			folded = strings.ToLower(key)
+			canonical = append(canonical, folded)
+		}
+		counts[folded]++
+		var val any
+		if err := json.Unmarshal(raw, &val); err != nil {
+			return nil, false
+		}
+		out[folded] = val
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, false
+	}
+	for _, n := range counts {
+		if n >= 2 {
+			return out, true
+		}
+	}
+	return out, false
+}
+
 // Check 判定一次工具调用是否可以放行。nil 表示放行。
 //
 // 只覆盖路径类工具：Bash 的命令串里路径要经 shell 展开才现形，字符串层判不准，
@@ -231,15 +293,18 @@ func Check(toolName string, input []byte, workingDir string) error {
 	if !ok {
 		return nil
 	}
-	var in map[string]any
-	if err := json.Unmarshal(input, &in); err != nil {
+	in, dup := FoldedInputMap(input)
+	if dup {
+		return fmt.Errorf("拒绝 %s: 工具入参存在 ≥2 个大小写折叠/转义等价键——按拒绝处理", toolName)
+	}
+	if in == nil {
 		return nil // 解析不了交给工具自己报错，这里不因格式问题误伤
 	}
 	// A-P0-3：Grep/Glob 是可递归搜索工具，只判 `path` 是否落在秘密根之下会漏掉
 	// `{"path":"/app","glob":"jwt.key","pattern":"."}` 这类双参数组合——
 	// path 本身是普通目录，文件通配位与 path 拼接后才现形为秘密。
-	// ① 可递归根之下登记有秘密时保守拒绝；② 把 path 与文件通配位拼成候选模式，
-	// 交给既有 glob 现形与秘密根判定。
+	// ① 无文件过滤位且根之下登记有秘密时保守拒绝；② 把 path 与文件通配位拼成
+	// 候选模式，交给既有 glob 现形与秘密根判定（宽根带 *.go 等过滤位不再一刀切拒）。
 	if err := checkRecursiveSearchRoot(toolName, in, workingDir); err != nil {
 		return fmt.Errorf("拒绝 %s: %w", toolName, err)
 	}
@@ -303,10 +368,29 @@ func searchComboCandidates(toolName string, in map[string]any) []string {
 	return []string{root + "/" + fileGlob}
 }
 
-// checkRecursiveSearchRoot 对 Grep/Glob 的可递归根做保守判定：
-// 根是秘密命中（denyReason），或根之下登记有秘密（如 /app 之下的 /app/jwt.key），
-// 或根覆盖 /proc 进程环境入口时一律拒绝。常规源码检索（path 为明确非秘密业务目录）
-// 不受影响。
+// hasRecursiveFileFilter 报告 Grep/Glob 是否带「文件过滤位」：
+// Grep 的 pattern 是内容正则，glob 才是文件过滤位；Glob 的 pattern 是文件路径模式。
+func hasRecursiveFileFilter(toolName string, in map[string]any) bool {
+	switch toolName {
+	case "Grep":
+		s, _ := in["glob"].(string)
+		return strings.TrimSpace(s) != ""
+	case "Glob":
+		s, _ := in["pattern"].(string)
+		return strings.TrimSpace(s) != ""
+	default:
+		return false
+	}
+}
+
+// checkRecursiveSearchRoot 对 Grep/Glob 的可递归根做保守判定（A-P2-5 收窄宽根）：
+//  1. 根本身是/含秘密根，或落在 /proc 保护段（含 /proc/<pid>/{task,fd} 等
+//     可经软链读明文文件的递归根）一律拒绝；
+//  2. 无文件过滤位的递归内容检索（Grep 未给 glob）若根之下登记有秘密，
+//     必然会把秘密内容纳入搜索面，继续保守拒绝；
+//  3. 带文件过滤位时不再对 /app、/app/data 这类宽根一刀切拒，改由
+//     checkRecursiveSearchRoot 之后 searchComboCandidates 的 <path>/<glob|pattern>
+//     现形命中判定（P0-3 双参数组合仍必拒），恢复普通 **/*.go 宽根检索。
 func checkRecursiveSearchRoot(toolName string, in map[string]any, workingDir string) error {
 	if toolName != "Grep" && toolName != "Glob" {
 		return nil
@@ -326,29 +410,48 @@ func checkRecursiveSearchRoot(toolName string, in map[string]any, workingDir str
 	if err := denyReason(real); err != nil {
 		return err
 	}
-	for _, e := range secretEntries() {
-		if real == e || strings.HasPrefix(e, real+"/") {
-			return fmt.Errorf("递归搜索根 %q 之下登记有 ARTEX 平台自身的凭据/控制面文件 (%s)", rootRaw, e)
-		}
-	}
 	if procSecretAncestor(real) {
-		return fmt.Errorf("递归搜索根 %q 覆盖 /proc 进程环境入口", rootRaw)
+		return fmt.Errorf("递归搜索根 %q 覆盖 /proc 进程环境/描述符入口", rootRaw)
+	}
+	if !hasRecursiveFileFilter(toolName, in) {
+		for _, e := range secretEntries() {
+			if real == e || strings.HasPrefix(e, real+"/") {
+				return fmt.Errorf("递归搜索根 %q 之下登记有 ARTEX 平台自身的凭据/控制面文件 (%s)", rootRaw, e)
+			}
+		}
 	}
 	return nil
 }
 
-// procSecretAncestor 判断 /proc 路径是否覆盖任意 PID 的 task/进程环境入口
-// （即 /proc 自身或 /proc/<pid>）。
+// procSecretAncestor 判断 /proc 路径是否覆盖任意 PID 的进程环境入口或
+// task/fd 递归根（A-P1-1）：/proc 自身、/proc/<pid>、/proc/<pid>/{task,fd}、
+// /proc/<pid>/task/<tid>[/fd]。严格按 "/proc/" 段边界判定，
+// /procurement 之类普通路径不误拒。
 func procSecretAncestor(real string) bool {
-	if !strings.HasPrefix(real, "/proc") {
-		return false
-	}
-	rel := strings.TrimPrefix(strings.TrimPrefix(real, "/proc"), "/")
-	if rel == "" {
+	if real == "/proc" {
 		return true
 	}
-	parts := strings.Split(rel, "/")
-	return len(parts) == 1 && parts[0] != "" && parts[0] != "." && parts[0] != ".."
+	if !strings.HasPrefix(real, "/proc/") {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(real, "/proc/"), "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	switch len(parts) {
+	case 1: // /proc/<pid>（含 self、thread-self）
+		return true
+	case 2: // /proc/<pid>/task、/proc/<pid>/fd
+		return parts[1] == "task" || parts[1] == "fd"
+	case 3: // /proc/<pid>/task/<tid>
+		return parts[1] == "task"
+	case 4: // /proc/<pid>/task/<tid>/fd
+		return parts[1] == "task" && parts[3] == "fd"
+	default:
+		return false
+	}
 }
 
 func denyReason(real string) error {
@@ -396,6 +499,9 @@ func denyReason(real string) error {
 	}
 	if procSecretMatch(real) {
 		return fmt.Errorf("目标是进程环境入口 %s（可读到 ARTEX_PG_DSN 与 LLM key）", real)
+	}
+	if procSecretAncestor(real) {
+		return fmt.Errorf("目标是进程环境/描述符入口 %s（可经软链读到明文凭据）", real)
 	}
 	return nil
 }

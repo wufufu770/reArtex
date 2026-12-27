@@ -235,9 +235,11 @@ func jqProgramDangerous(argv []string) bool {
 // 写/执行面保守扫描，避免 ClassBenign 无写面快路径误放行（A-P2-2）。
 var scriptRuntimes = map[string]bool{
 	"sh": true, "bash": true, "dash": true, "zsh": true, "ksh": true, "csh": true, "tcsh": true, "fish": true,
-	"python": true, "python3": true, "python3.11": true, "python3.12": true, "pypy": true, "pypy3": true,
+	"python": true, "python2": true, "python2.7": true, "python3": true,
+	"python3.9": true, "python3.10": true, "python3.11": true, "python3.12": true, "python3.13": true,
+	"pypy": true, "pypy3": true,
 	"ruby": true, "perl": true, "php": true, "node": true, "nodejs": true, "deno": true, "bun": true,
-	"lua": true, "luajit": true, "tclsh": true, "Rscript": true, "pwsh": true, "powershell": true,
+	"lua": true, "luajit": true, "tclsh": true, "rscript": true, "pwsh": true, "powershell": true,
 }
 
 // scriptWriteRe 是解释器内联代码（-c/-e/-r）的写/执行面保守扫描：
@@ -248,9 +250,14 @@ var scriptWriteRe = regexp.MustCompile(`(?i)(?:\bopen\s*\([^)]*["'][wax+]|` +
 	`\b(?:file_put_contents|fopen|fwrite|unlink|rmtree|makedirs|symlink|os\.remove|os\.rename|os\.replace|` +
 	`os\.chmod|os\.chown|os\.system|os\.popen|subprocess|Popen|exec|eval|__import__|importlib)\b)`)
 
+// scriptCodeRedirectRe 对内联代码里的 shell 重定向（>/>>）、tee 与管道写
+// 做保守识别：命中即判有写面（NoWriteSurface 返回 false，阻断误判为无写面），
+// 只收紧、不新增放行（A-P2-2）。
+var scriptCodeRedirectRe = regexp.MustCompile(`(?i)(?:>{1,2}|\btee\b|\|)`)
+
 // scriptWriteSurface 报告解释器内联代码（含 -c/-e/-r 紧贴形态）是否含写/执行面。
 func scriptWriteSurface(argv []string) bool {
-	if len(argv) == 0 || !scriptRuntimes[path.Base(argv[0])] {
+	if len(argv) == 0 || !scriptRuntimes[strings.ToLower(path.Base(argv[0]))] {
 		return false
 	}
 	for i := 1; i < len(argv); i++ {
@@ -267,7 +274,8 @@ func scriptWriteSurface(argv []string) bool {
 		if code == "" {
 			continue
 		}
-		if scriptWriteRe.MatchString(code) || cmdWriteIndicator.MatchString("; "+strings.TrimSpace(code)) {
+		if scriptWriteRe.MatchString(code) || scriptCodeRedirectRe.MatchString(code) ||
+			cmdWriteIndicator.MatchString("; "+strings.TrimSpace(code)) {
 			return true
 		}
 	}
@@ -334,12 +342,18 @@ func redirsHarmless(redirs []Redir) (bool, string) {
 	return true, ""
 }
 
-// shortFlagHasO 报告短旗（含组合与 --out 长旗缩写）是否带输出文件旗标 -o。
-// 用于 sort/tree 的 -oFILE 形态；保守拒绝，方向只收紧不新增放行。
+// shortFlagHasO 报告短旗（含组合与 --output 的 getopt 唯一长旗缩写）是否带
+// 输出文件旗标 -o。用于 sort/tree 的 -oFILE / --o=FILE / --out=FILE 形态；
+// A-P2-1：长旗必须先剥 =value 再判 --output 前缀缩写（否则 --o=/tmp/pwn
+// 因含 '/' 不匹配前缀而被判只读），保守拒绝，方向只收紧不新增放行。
 func shortFlagHasO(argv []string) bool {
 	for _, a := range argv[1:] {
 		if strings.HasPrefix(a, "--") {
-			if len(a) > 2 && strings.HasPrefix("--output", a) {
+			name := a
+			if i := strings.IndexByte(a, '='); i >= 0 {
+				name = a[:i]
+			}
+			if len(name) >= len("--o") && strings.HasPrefix("--output", name) {
 				return true
 			}
 			continue

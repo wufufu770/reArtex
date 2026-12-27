@@ -1028,10 +1028,32 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool, erro
 }
 
 // commandTool 报告工具名是否属于 shell 命令面（与 SoD 分类器的 commandBearer 同口径的最小集）。
+// A-P1-3：shell_send 刻意不在只读豁免面内——norma NewShellSend 实际消费
+// text/paste/hex/keys/submit，完全忽略 command；若把它列作命令类工具，
+// {"command":"echo hi","text":"rm -rf /","submit":true} 会被取 echo hi
+// 判只读并跳过内置破坏性命令规则。它应走完整的 tool_input 规则扫描。
 func commandTool(toolName string) bool {
 	switch strings.ToLower(toolName) {
-	case "bash", "shell_open", "shell_send", "shell_write", "shell_read":
+	case "bash", "shell_open", "shell_write", "shell_read":
 		return true
+	}
+	return false
+}
+
+// shellSendExecutionFieldsPresent 报告载荷里是否出现 shell_send 的实际执行字段
+// （text/paste/hex/keys/submit，大小写折叠等价键同样识别）。作为只读豁免的
+// 附加 fail-closed 守门：凡执行字段未被覆盖一律不豁免，防止伪装 command 字段。
+func shellSendExecutionFieldsPresent(input []byte) bool {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(input, &obj); err != nil || obj == nil {
+		return false // 解析失败由 decodedCommandField 为空 → 不豁免
+	}
+	for k := range obj {
+		for _, field := range []string{"text", "paste", "hex", "keys", "submit"} {
+			if strings.EqualFold(k, field) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1064,7 +1086,8 @@ func ruleMatches(r compiledRule, toolName string, input []byte, normalized strin
 	// 只限 [内置] + tool_input + regex + 命令类工具：自定义规则、非命令工具、
 	// 工具名规则全部不变。命令取 JSON 解码后的字段（防双重转义绕过）。
 	if strings.HasPrefix(r.Name, "[内置]") && r.MatchTarget == "tool_input" &&
-		r.MatchType == "regex" && commandTool(toolName) {
+		r.MatchType == "regex" && commandTool(toolName) &&
+		!shellSendExecutionFieldsPresent(input) {
 		if cmd := decodedCommandField(input); cmd != "" {
 			if ok, _ := shellcmd.ReadOnly(cmd); ok {
 				return false
