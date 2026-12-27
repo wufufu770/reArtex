@@ -19,6 +19,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -69,7 +70,7 @@ func (s *Server) AmberCuratorObserve() {
 	// 拉隔离区（curator 用 owner 视角——review_queue 只列元数据）。
 	quarantine, err := s.amberQuarantine()
 	if err != nil {
-		log.Printf("[amber-curator] 隔离区读取失败（跳过本轮）: %v", err)
+		log.Printf("[amber-curator] 隔离区读取失败（跳过本轮）: %s", redactExternalTransportError(err))
 		return
 	}
 	// 一轮只拉一次 active 列表，避免每个 generalize scope 各发一次 HTTP（N+1）。
@@ -170,7 +171,8 @@ func (s *Server) amberGet(path string) ([]byte, int, error) {
 	// AMBER-URL-GUARD-1：畸形 base_url 不能变成 nil req panic。
 	req, err := http.NewRequest(http.MethodGet, s.amberBaseURL()+path, nil)
 	if err != nil {
-		return nil, 0, fmt.Errorf("Amber 地址无效: %w", err)
+		// 解析错误原文会回显 amber_base_url 的 userinfo/query，脱敏后上抛。
+		return nil, 0, fmt.Errorf("Amber 地址无效: %s", redactExternalTransportError(err))
 	}
 	if tok := s.amberOwnerToken(); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -179,12 +181,13 @@ func (s *Server) amberGet(path string) ([]byte, int, error) {
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		// *url.Error 带完整目标 URL；不吞错误本身，只剥掉其中的凭据。
+		return nil, 0, errors.New(redactExternalTransportError(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, errors.New(redactExternalTransportError(err))
 	}
 	return body, resp.StatusCode, nil
 }

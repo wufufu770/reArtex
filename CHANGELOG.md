@@ -1,3 +1,13 @@
+## 0.18.418 — fix(amber)：客户端URL/传输错误凭据脱敏（STEP3-14 AJ1）
+
+**现状**：`amber_base_url` 含 userinfo/query 凭据时，`amber_client`/`amber_curator` 的解析与 `*url.Error` 原样写入审计链 reason/payload，`selfevolve_api` 502 返前端，`engine.go` 直记日志。
+
+**落地**：4 文件全部复用 `redactExternalURL`/`redactExternalTransportError`/`redactExternalURLsInText`（与 `external_channels`/`notify` 同口径），仅保留 `scheme://host/…`；审计失败事实与主机、正常请求与 Bearer 令牌语义不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.417 — fix(web/detail/dashboard)：跨任务资产残留与仪表盘派生状态守门（STEP3-14 AI）
 
 **现状**：`AssetsTab` 切任务不清旧快照/错误态/弹窗，可误 detach 上一任务资产；`FindingsTab` 跨任务 inherited 发现残留且读失败静默；仪表盘派生统计/标题在对应读面失败时仍显示确定性 0/「捕获未开启」，且 `read()` 未受 effect alive 约束致旧慢速 500 覆盖重试成功。

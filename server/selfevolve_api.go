@@ -55,7 +55,7 @@ func (s *Server) selfEvolveStatus(w http.ResponseWriter, r *http.Request) {
 		client := &http.Client{Timeout: 3 * time.Second}
 		resp, err := client.Get(s.amberBaseURL() + "/api/health")
 		if err != nil {
-			health["detail"] = "不可达: " + err.Error()
+			health["detail"] = "不可达: " + redactExternalTransportError(err)
 		} else {
 			defer resp.Body.Close()
 			var h struct {
@@ -140,11 +140,11 @@ func (s *Server) selfEvolveAmberSearch(w http.ResponseWriter, r *http.Request) {
 // selfEvolveProxyRespond 是代理响应的统一出口（透传 Amber 的 JSON；错误带原因）。
 func (s *Server) selfEvolveProxyRespond(w http.ResponseWriter, body []byte, code int, err error) {
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "amber 不可达: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "amber 不可达: "+redactExternalTransportError(err))
 		return
 	}
 	if code != http.StatusOK {
-		writeErr(w, http.StatusBadGateway, "amber HTTP "+strconv.Itoa(code)+": "+truncateForProxy(string(body)))
+		writeErr(w, http.StatusBadGateway, "amber HTTP "+strconv.Itoa(code)+": "+truncateForProxy(redactExternalURLsInText(string(body))))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

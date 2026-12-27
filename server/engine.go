@@ -1915,7 +1915,7 @@ func (s *Server) amberWriteTaskExperience(t *Task) {
 	}
 	resp, err := s.VetoResponseForTask(taskNumericIDOf(t))
 	if err != nil {
-		log.Printf("[amber] 任务 %s 经验汇总失败（跳过）: %v", t.ID, err)
+		log.Printf("[amber] 任务 %s 经验汇总失败（跳过）: %s", t.ID, redactExternalTransportError(err))
 		return
 	}
 	scope := fmt.Sprintf("reartex:specialize:task-%s", t.ID)
@@ -1924,7 +1924,7 @@ func (s *Server) amberWriteTaskExperience(t *Task) {
 		resp["confirmed_vuln_classes"], resp["retest_confirmed_count"],
 		resp["tool_calls"], resp["total_tokens"], resp["sod_chain_valid"])
 	if _, err := s.amberWrite(scope, body, "task-"+t.ID); err != nil {
-		log.Printf("[amber] 任务 %s 经验写入失败（隔离区未启用或服务不在）: %v", t.ID, err)
+		log.Printf("[amber] 任务 %s 经验写入失败（隔离区未启用或服务不在）: %s", t.ID, redactExternalTransportError(err))
 		return
 	}
 	log.Printf("[amber] 任务 %s 经验已写入隔离区（scope=%s）", t.ID, scope)

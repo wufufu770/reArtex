@@ -92,7 +92,8 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 	// 会连带终止进程）。这里 fail-closed 返回错误并走写失败审计。
 	req, err := http.NewRequest(http.MethodPost, s.amberBaseURL()+"/mcp", bytes.NewReader(buf))
 	if err != nil {
-		werr := fmt.Errorf("Amber 地址无效: %w", err)
+		// url.Parse 错误会回显完整 amber_base_url（含 userinfo/query），只记脱敏原因。
+		werr := fmt.Errorf("Amber 地址无效: %s", redactExternalTransportError(err))
 		s.amberAuditWriteFailure(scope, session, werr)
 		return "", werr
 	}
@@ -104,16 +105,19 @@ func (s *Server) amberWrite(scope, body, session string) (string, error) {
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
-		s.amberAuditWriteFailure(scope, session, err)
-		return "", err
+		// *url.Error 带完整目标 URL；不吞错误本身，只剥掉其中的凭据。
+		werr := errors.New(redactExternalTransportError(err))
+		s.amberAuditWriteFailure(scope, session, werr)
+		return "", werr
 	}
 	defer resp.Body.Close()
 	// AMBER-WRITE-HONEST-1：有界读正文，状态码与 JSON 解码/空 item_id 都按写失败
 	// 处理并落 write_failed 审计，绝不把 200 HTML/空体误报成「已写入隔离区」。
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		s.amberAuditWriteFailure(scope, session, err)
-		return "", err
+		werr := errors.New(redactExternalTransportError(err))
+		s.amberAuditWriteFailure(scope, session, werr)
+		return "", werr
 	}
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("amber write HTTP %d", resp.StatusCode)
@@ -156,14 +160,16 @@ func (s *Server) amberAuditWriteFailure(scope, session string, writeErr error) {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
+	// 审计链持久化且 /api/audit/chain 可查：失败事实与主机保留，URL 凭据一律剥掉。
+	msg := redactExternalTransportError(writeErr)
 	payload, _ := json.Marshal(map[string]any{
-		"scope": scope, "session": session, "error": writeErr.Error(),
+		"scope": scope, "session": session, "error": msg,
 	})
 	if _, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
 		Actor:    "amber",
 		ToolName: "amber_write",
 		Action:   "write_failed",
-		Reason:   writeErr.Error(),
+		Reason:   msg,
 		Payload:  payload,
 		Source:   "amber",
 	}); err != nil {
