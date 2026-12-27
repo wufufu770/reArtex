@@ -1,3 +1,13 @@
+## 0.18.416 — fix(governance/CI)：版本链第四腿与清单行号锚点校准（STEP3-14 D-P3）
+
+**现状**：`verify-readme-version.sh` 只守 README 锚/ARTEX_TAG 与 .env.example 三腿，未校验 `CHANGELOG.md` 首条版本；`docs/安全不变量清单.md:162` 两处行号锚点过期。
+
+**落地**：无参仓库实跑腿补 CHANGELOG 首条 `## X.Y.Z` 与 `VERSION` 一致性校验（四件套第四腿）；同步清单判级环与 CI guard 调用行号锚点。
+
+**验证**：`bash -n`/`sh scripts/verify-readme-version.sh`、`rsi_guard_bypass_test.py` 12/12 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.415 — fix(shellcmd)：空argv段补替换/heredoc硬前提（STEP3-14 A-P0，A-16）
 
 **现状**：0.18.414 恢复「未闭合引号返回 nil argv」后，`ReadOnly` 空 argv 分支仅查 `redirsHarmless`，漏 `HasSubst`/`HasHeredoc`（`NoWriteSurface` 已有），使 `$(rm -rf /tmp/pwn $'a\'b')` 得 `OK=true`/`Argv=nil`/`HasSubst=true` 被判严格只读，绕过锁定基线、内置规则、SoD 出界写与 pathguard。

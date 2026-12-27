@@ -92,6 +92,18 @@ if [ "$#" -eq 0 ]; then
 		echo "README 的 ARTEX_TAG=$readme_tag 与 VERSION=$want 不一致——新用户照抄会装到旧镜像" >&2
 		exit 1
 	fi
+	# CHANGELOG 首条版本与 VERSION 一致性（四件套的第四腿；仅无参仓库实跑）。
+	if [ -r "CHANGELOG.md" ]; then
+		changelog_head="$(grep -m1 -oE '^## v?[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+		if [ -z "$changelog_head" ]; then
+			echo "CHANGELOG.md 找不到首条「## X.Y.Z」版本条目——文档结构漂移，人工核对" >&2
+			exit 1
+		fi
+		if [ "$changelog_head" != "$want" ]; then
+			echo "CHANGELOG.md 首条版本 $changelog_head 与 VERSION=$want 不一致——请同步更新 CHANGELOG 首条" >&2
+			exit 1
+		fi
+	fi
 fi
 
 exit 0
