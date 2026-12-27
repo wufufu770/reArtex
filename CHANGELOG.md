@@ -1,3 +1,13 @@
+## 0.18.357 — fix(db/delegation/categories)：范围顺序/网关列/状态机 CAS（STEP3-4 H1，A-16）
+
+**现状**：`normalizeScopeHost` 先取 `@` 再截 `/?#` 与 `fastpath.go`/SQL 资产腿分裂；`SaveProfile` 两条 UPDATE 漏写 `base_urls`；委派迁移无 CAS 可并发绕过 `verified` 证据门；建议采纳先插种类再改状态可产孤儿与假成功。
+
+**落地**：归一化顺序统一为先截 `/?#` 再取 `@`；两条 UPDATE 补 `base_urls` 并删死代码 `reencryptProfileKey`；委派迁移事务 `FOR UPDATE` + 条件 UPDATE + RowsAffected 校验与状态 CHECK；建议采纳单事务 `pending` CAS 抢占后插种类（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.356 — fix(netguard/traffic/mcphttp)：环回重绑定/外部代理/重定向降级闭合（STEP3-4 G3，A-16）
 
 **现状**：`egressDialOnce` 只守 `ForbiddenIP`、未承接环回禁令；外部上游代理热切换直接由 `helper.GetProxyConn` 拨号绕过守卫；`CheckRedirect` 未比 scheme 致 `https→http` 同源降级仍复制 `Authorization`。

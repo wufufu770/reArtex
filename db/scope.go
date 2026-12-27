@@ -394,11 +394,17 @@ WHERE lower(COALESCE(domain,'')) = $1
 
 // normalizeScopeHost 把 host 归一化成可比较的形态。
 //
-// 小写、去协议头、去用户信息、去路径 / 查询 / 片段、去端口、去尾点、去 IPv6 方括号。
+// 小写、去协议头、去路径 / 查询 / 片段、去用户信息、去端口、去尾点、去 IPv6 方括号。
 //
 // 为什么每一步都要：target_hint 是模型从原始动作里抽出来的自由文本，它可能是
 // "https://API.Example.com:8443/path?x=1"，也可能是 "api.example.com."。
 // 不归一化就会把同一个目标判成两个 —— 而其中一个可能落在范围外。
+//
+// STEP3 C-P1-1：必须先截 /?# 再取最后一个 @ 之后的 host，与
+// internal/sod/fastpath.go 的 extractURLHost 及本文件 assetIDsForHost 的
+// URL host 解析口径一致；反序会把 "https://api.example.com/path@evil.com"
+// 错归一成 evil.com（host 实际是 api.example.com），使 SoD 范围腿与
+// fastpath 分裂，形成范围绕过。
 func normalizeScopeHost(raw string) string {
 	host := strings.TrimSpace(strings.ToLower(raw))
 	if host == "" {
@@ -407,11 +413,11 @@ func normalizeScopeHost(raw string) string {
 	if i := strings.Index(host, "://"); i >= 0 {
 		host = host[i+3:]
 	}
-	if i := strings.LastIndex(host, "@"); i >= 0 {
-		host = host[i+1:]
-	}
 	if i := strings.IndexAny(host, "/?#"); i >= 0 {
 		host = host[:i]
+	}
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
 	}
 	// 先拆端口再拆方括号：IPv6 的 [::1]:80 里方括号包的是地址段。
 	if h, _, err := net.SplitHostPort(host); err == nil {

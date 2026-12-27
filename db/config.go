@@ -391,11 +391,13 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6,$7,NULLIF($8,''),NULLIF($9,''),$
 		// STEP3-3 C-P1-10：AAD 绑行名，改名与重加密必须在同一事务内完成；
 		// 旧实现先独立提交重加密再改名，改名撞 UNIQUE 失败时行仍是旧名而
 		// api_key_cipher 已按新名加密 ⇒ 永久解密失败且空 key 保存无法自愈。
-		res, err := d.renameProfilePreservingKeyTx(p, string(modelsJSON), r)
+		res, err := d.renameProfilePreservingKeyTx(p, string(modelsJSON), string(baseURLsJSON), r)
 		return p.ID, syncRoleModelName(res, err)
 	}
-	res, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,api_key=$7,api_key_hint=$8,rate_per_second=$9,rate_per_minute=$10,context_window_k=$11,reasoning_effort=$12,priority=$13,pool_exclude=$14,thinking_type=$15,streaming=$16,max_tokens=$17,max_tokens_field=$18,session_header_key=$19,retry_connect_attempts=$20,retry_connect_interval_ms=$21,retry_empty_attempts=$22,retry_empty_interval_ms=$23,retry_stream_attempts=$24,retry_stream_interval_ms=$25,api_key_cipher=NULLIF($26,'') WHERE id=$27`,
-		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, string(modelsJSON), plainColumn, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+	// STEP3 C-P1-5：两条 UPDATE 与 INSERT 列顺序一致，均写清洗后的 base_urls，
+	// 否则编辑备用网关（base_urls）静默不生效。
+	res, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,base_urls=$7,api_key=$8,api_key_hint=$9,rate_per_second=$10,rate_per_minute=$11,context_window_k=$12,reasoning_effort=$13,priority=$14,pool_exclude=$15,thinking_type=$16,streaming=$17,max_tokens=$18,max_tokens_field=$19,session_header_key=$20,retry_connect_attempts=$21,retry_connect_interval_ms=$22,retry_empty_attempts=$23,retry_empty_interval_ms=$24,retry_stream_attempts=$25,retry_stream_interval_ms=$26,api_key_cipher=NULLIF($27,'') WHERE id=$28`,
+		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, string(modelsJSON), string(baseURLsJSON), plainColumn, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, cipherText, p.ID)
 	return p.ID, syncRoleModelName(res, err)
 }
@@ -1375,12 +1377,11 @@ func resolveProfileAPIKey(p *LLMProfile) error {
 	return nil
 }
 
-// reencryptProfileKey 在行名变化时用新名重加密该行的 key。
-//
-// AAD 绑的是行名，故改名后旧密文解不开；这里取旧名解出明文、用新名重加密。
-// renameProfilePreservingKeyTx 在同一事务内完成「改名 UPDATE → 用新名重加密密文」，
-// 任一步失败即整体回滚，保证行名与 AAD 永不脱钩（STEP3-3 C-P1-10）。
-func (d *DB) renameProfilePreservingKeyTx(p *LLMProfile, modelsJSON string, r RetryOverride) (sql.Result, error) {
+// renameProfilePreservingKeyTx 在同一事务内完成「改名 UPDATE（含 models/base_urls）
+// → 用新名重加密密文」，任一步失败即整体回滚，保证行名与 AAD 永不脱钩
+// （STEP3-3 C-P1-10）；AAD 绑的是行名，故改名后旧密文解不开，须取旧名解密再重加密。
+// STEP3 C-P1-5：此路径覆盖 p.APIKey=="" 的编辑，必须同步写清洗后的 base_urls。
+func (d *DB) renameProfilePreservingKeyTx(p *LLMProfile, modelsJSON, baseURLsJSON string, r RetryOverride) (sql.Result, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -1390,8 +1391,8 @@ func (d *DB) renameProfilePreservingKeyTx(p *LLMProfile, modelsJSON string, r Re
 	if err := tx.QueryRow(`SELECT name, COALESCE(api_key_cipher,'') FROM llm_profiles WHERE id=$1`, p.ID).Scan(&oldName, &cipherText); err != nil {
 		return nil, err
 	}
-	res, err := tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,rate_per_second=$7,rate_per_minute=$8,context_window_k=$9,reasoning_effort=$10,priority=$11,pool_exclude=$12,thinking_type=$13,streaming=$14,max_tokens=$15,max_tokens_field=$16,session_header_key=$17,retry_connect_attempts=$18,retry_connect_interval_ms=$19,retry_empty_attempts=$20,retry_empty_interval_ms=$21,retry_stream_attempts=$22,retry_stream_interval_ms=$23 WHERE id=$24`,
-		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, modelsJSON, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+	res, err := tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,base_urls=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24 WHERE id=$25`,
+		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, modelsJSON, baseURLsJSON, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
 	if err != nil {
 		return nil, err
@@ -1422,34 +1423,6 @@ func (d *DB) renameProfilePreservingKeyTx(p *LLMProfile, modelsJSON string, r Re
 		return nil, err
 	}
 	return res, nil
-}
-
-func (d *DB) reencryptProfileKey(id int64, newName string) error {
-	var oldName, cipherText string
-	err := d.QueryRow(`SELECT name, COALESCE(api_key_cipher,'') FROM llm_profiles WHERE id=$1`, id).Scan(&oldName, &cipherText)
-	if err != nil {
-		return err
-	}
-	if cipherText == "" || oldName == newName {
-		return nil
-	}
-	key, err := config.MasterKey()
-	if err != nil {
-		return err
-	}
-	if len(key) == 0 {
-		return nil // 没配主密钥：明文行，无需重加密
-	}
-	plain, err := decryptSecret(cipherText, key, oldName)
-	if err != nil {
-		return fmt.Errorf("profile %q 改名失败：旧名下的密文解不开: %w", oldName, err)
-	}
-	newCipher, err := encryptSecret(plain, key, newName)
-	if err != nil {
-		return err
-	}
-	_, err = d.Exec(`UPDATE llm_profiles SET api_key_cipher=$2 WHERE id=$1`, id, newCipher)
-	return err
 }
 
 // ---------- 顾问型 agent 的工具绑定策略（curator / verifier / redteam / creative / intent-normalizer） ----------

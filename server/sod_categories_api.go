@@ -3,11 +3,13 @@ package server
 // ---------- 拦截种类表 / 建议队列 / 影子对照 的 HTTP API（方案 v4.1 §2）----------
 
 import (
+	"errors"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/sodpolicy"
 )
 
@@ -270,21 +272,34 @@ func (s *Server) sodSuggestionDecide(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if _, err := pg.CreateSodCategory(sodpolicy.SodCategory{
+		// STEP3 C-P1-4：先 CAS 抢占建议，再同事务插种类行；抢占/插入失败整体回滚，
+		// 杜绝重复采纳产生重复种类或插入失败留下已 adopted 的假成功。
+		row, err := pg.AdoptSodCategorySuggestion(id, sodpolicy.SodCategory{
 			Name: target.Name, Kind: target.Kind, Pattern: pat,
 			Action: target.Action, Fallback: sodpolicy.CategoryFallbackAsk,
 			Enabled: true, Priority: 40, Reason: "auditor 建议采纳：" + target.Reason,
 			CreatedBy: strings.TrimSpace(req.Operator), SuggestionID: target.ID,
-		}); err != nil {
+		}, strings.TrimSpace(req.Operator))
+		if err != nil {
+			if errors.Is(err, db.ErrSodSuggestionNotPending) {
+				writeErr(w, 409, err.Error())
+				return
+			}
 			writeErr(w, 500, err.Error())
 			return
 		}
+		writeJSON(w, 200, map[string]any{"ok": true, "adopted": true, "category": row})
+		return
 	}
 	if err := pg.DecideSodCategorySuggestion(id, req.Decision, strings.TrimSpace(req.Operator)); err != nil {
+		if errors.Is(err, db.ErrSodSuggestionNotPending) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "adopted": req.Decision == "adopted"})
+	writeJSON(w, 200, map[string]any{"ok": true, "adopted": false})
 }
 
 // sodShadowList 近期影子对照差异。

@@ -12,7 +12,9 @@ package server
 //   - 每次成功迁移写一条 events 行（委派时间线的数据源），同时落审计链。
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -70,9 +72,13 @@ WHERE f.task_id=$1 AND fr.reproduced IS TRUE`, taskID).Scan(&n)
 }
 
 // TransitionDelegation 是委派状态的唯一写入点（确定性迁移）。
-// 非法迁移返回错误并落审计（delegation_transition_rejected）；合法迁移 UPDATE +
-// 写 events 时间线行 + 落审计（delegation_state_changed）。to=failed 时 reason 必填。
+// 非法迁移返回错误并落审计（delegation_transition_rejected）；合法迁移在单事务内
+// SELECT ... FOR UPDATE + 条件 UPDATE（WHERE id=$1 AND state=$from，且检查
+// RowsAffected=1）抢占状态，成功后写 events 时间线行 + 落审计
+// （delegation_state_changed）。to=failed 时 reason 必填。
+// STEP3 C-P1-3：抢占失败（含并发迁移/行被删）返回冲突错误并回滚，不写 events/审计。
 func TransitionDelegation(pg *db.DB, id int64, to string, reason string) error {
+	// GetDelegation 顺带保证 personal schema 已应用；迁移表锁定后再以锁内状态为准。
 	g, err := pg.GetDelegation(id)
 	if err != nil {
 		return err
@@ -83,7 +89,21 @@ func TransitionDelegation(pg *db.DB, id int64, to string, reason string) error {
 	if !DelegationStateValid(to) {
 		return fmt.Errorf("非法委派状态: %q", to)
 	}
-	from := g.State
+	tx, err := pg.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var from string
+	var projectID, taskID *int64
+	// 行锁把同一委派的并发迁移串行化：from、证据门与 CAS 都基于锁内读到的行。
+	if err := tx.QueryRow(`SELECT state, project_id, task_id FROM delegations WHERE id=$1 FOR UPDATE`, id).
+		Scan(&from, &projectID, &taskID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("委派不存在")
+		}
+		return err
+	}
 	allowed := false
 	for _, nxt := range delegationTransitions[from] {
 		if nxt == to {
@@ -92,6 +112,7 @@ func TransitionDelegation(pg *db.DB, id int64, to string, reason string) error {
 		}
 	}
 	if !allowed {
+		_ = tx.Rollback()
 		_, _ = pg.AppendAuditEvent(db.AuditEvent{
 			Actor:    "owner",
 			ToolName: "personal_delegation",
@@ -107,10 +128,10 @@ func TransitionDelegation(pg *db.DB, id int64, to string, reason string) error {
 	}
 	if to == "verified" {
 		// 复测证据门：委派必须挂着活任务且该任务有 reproduced=true 的复测结论。
-		if g.TaskID == nil || !delegationTaskExists(pg, *g.TaskID) {
+		if taskID == nil || !delegationTaskExists(pg, *taskID) {
 			return fmt.Errorf("到不了 verified：委派没有关联的活任务，无复测证据")
 		}
-		passed, err := delegationHasPassedRetest(pg, *g.TaskID)
+		passed, err := delegationHasPassedRetest(pg, *taskID)
 		if err != nil {
 			return fmt.Errorf("复测证据读取失败，按未通过处理（fail-closed）: %w", err)
 		}
@@ -118,11 +139,23 @@ func TransitionDelegation(pg *db.DB, id int64, to string, reason string) error {
 			return fmt.Errorf("到不了 verified：复测未通过（无 reproduced=true 的复测结论）——委派停在 completed")
 		}
 	}
-	if _, err := pg.Exec(`UPDATE delegations SET state=$2, updated_at=now() WHERE id=$1`, id, to); err != nil {
+	// CAS：条件 UPDATE 与 RowsAffected=1 双保险，失败即回滚且不落任何事件/审计。
+	res, err := tx.Exec(`UPDATE delegations SET state=$2, updated_at=now() WHERE id=$1 AND state=$3`, id, to, from)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("委派 %d 迁移 %s -> %s 影响行数不可判定（按冲突处理）: %w", id, from, to, err)
+	}
+	if n != 1 {
+		return fmt.Errorf("委派 %d 状态冲突：期望 %s -> %s，条件更新未命中（RowsAffected=%d）", id, from, to, n)
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	payload := map[string]any{"delegation_id": id, "from": from, "to": to, "reason": reason}
-	if _, err := pg.RecordPersonalEvent("delegation_transition", g.ProjectID, g.TaskID, mustJSONValue(payload)); err != nil {
+	if _, err := pg.RecordPersonalEvent("delegation_transition", projectID, taskID, mustJSONValue(payload)); err != nil {
 		log.Printf("[personal] 委派 %d 迁移时间线落库失败: %v", id, err)
 	}
 	if _, err := pg.AppendAuditEvent(db.AuditEvent{

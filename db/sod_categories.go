@@ -8,11 +8,15 @@ package db
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/Autumn-27/artex/internal/sodpolicy"
 )
+
+// ErrSodSuggestionNotPending 表示建议已被并发处理或已不在 pending 状态（CAS 冲突）。
+var ErrSodSuggestionNotPending = errors.New("建议不是 pending 状态（可能已被并发处理）")
 
 // SodCategoryRow 是 sod_categories 的一行（与 sodpolicy.SodCategory 同构，
 // 加审计时间戳）。
@@ -281,15 +285,71 @@ func (d *DB) ListSodCategorySuggestions(status string, limit int) ([]SodCategory
 	return out, rows.Err()
 }
 
-// DecideSodCategorySuggestion 采纳/忽略一条建议。
+// DecideSodCategorySuggestion 忽略一条建议（或仅改建议状态；采纳请用
+// AdoptSodCategorySuggestion 以保证种类行与状态在同一事务内原子完成）。
+// STEP3 C-P1-4：检查 RowsAffected=1，非 pending 一律返回冲突而非假成功。
 func (d *DB) DecideSodCategorySuggestion(id int64, status, by string) error {
 	if status != "adopted" && status != "dismissed" {
 		return fmt.Errorf("status 只能是 adopted|dismissed")
 	}
-	_, err := d.Exec(`
+	res, err := d.Exec(`
 		UPDATE sod_category_suggestions SET status=$2, decided_at=NOW(), decided_by=$3 WHERE id=$1 AND status='pending'`,
 		id, status, by)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查建议 %d 状态迁移影响行数失败: %w", id, err)
+	}
+	if n != 1 {
+		return fmt.Errorf("%w（id=%d, status=%s）", ErrSodSuggestionNotPending, id, status)
+	}
+	return nil
+}
+
+// AdoptSodCategorySuggestion 原子采纳一条建议：单事务内先以 status='pending' CAS
+// 抢占建议，再插入种类行并 bump 缓存版本；任一步失败整体回滚，杜绝重复/孤儿种类
+// 与假成功。并发重复采纳只有一个请求能成功，其余返回 ErrSodSuggestionNotPending。
+func (d *DB) AdoptSodCategorySuggestion(id int64, cat sodpolicy.SodCategory, by string) (SodCategoryRow, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return SodCategoryRow{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	// 先抢占：PostgreSQL 行锁 + CAS 条件保证并发采纳串行，仅第一个请求命中 1 行。
+	res, err := tx.Exec(`
+		UPDATE sod_category_suggestions SET status='adopted', decided_at=NOW(), decided_by=$3
+		WHERE id=$1 AND status='pending'`, id, by)
+	if err != nil {
+		return SodCategoryRow{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return SodCategoryRow{}, fmt.Errorf("检查建议 %d 抢占影响行数失败: %w", id, err)
+	}
+	if n != 1 {
+		return SodCategoryRow{}, fmt.Errorf("%w（id=%d, status=adopted）", ErrSodSuggestionNotPending, id)
+	}
+	var catID int64
+	if err := tx.QueryRow(`
+		INSERT INTO sod_categories (name, kind, pattern, action, cap_per_task, fallback, locked, enabled, priority, reason, created_by, suggestion_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0)) RETURNING id`,
+		cat.Name, cat.Kind, cat.Pattern, cat.Action, cat.CapPerTask, cat.Fallback, cat.Locked, cat.Enabled, cat.Priority, cat.Reason, cat.CreatedBy,
+		id).Scan(&catID); err != nil {
+		return SodCategoryRow{}, fmt.Errorf("创建种类失败: %w", err)
+	}
+	// 与 CreateSodCategory 同口径 bump 版本；同事务内完成，避免种类落库但缓存不失效。
+	if _, err := tx.Exec(`
+		INSERT INTO settings(key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+		sodCategoriesVersionKey, fmt.Sprintf("%d", time.Now().UnixNano())); err != nil {
+		return SodCategoryRow{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SodCategoryRow{}, err
+	}
+	return d.GetSodCategory(catID)
 }
 
 // CountSodCategoryUsed 统计某任务某类别的已用次数（cap 口径，账本即计数器）。

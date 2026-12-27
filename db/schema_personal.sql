@@ -39,12 +39,28 @@ CREATE TABLE IF NOT EXISTS delegations (
     -- 级联断链会把委派历史一起拖走（委派是事实记录，存活期长于任务）。
     task_id    BIGINT,
     state      TEXT NOT NULL DEFAULT 'created'
+               CONSTRAINT delegations_state_machine_check
                CHECK (state IN ('created','planned','queued','running','blocked',
                                 'completed','verified','reported','failed')),
     payload    JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- STEP3 C-P1-3：与 server/personal_delegation.go 的 delegationTransitions 迁移表
+-- 状态集合一致的命名 CHECK（旧库只有内联自动命名约束时幂等追加，不破坏既有合法状态）。
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'delegations'::regclass
+          AND conname = 'delegations_state_machine_check'
+    ) THEN
+        ALTER TABLE delegations ADD CONSTRAINT delegations_state_machine_check
+            CHECK (state IN ('created','planned','queued','running','blocked',
+                             'completed','verified','reported','failed'));
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS preferences (
     id         BIGSERIAL PRIMARY KEY,
