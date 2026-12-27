@@ -1,3 +1,13 @@
+## 0.18.321 — fix(pathguard)：glob 保护限定真实路径形态防误伤 SQL（STEP3 D-P1-6-FOLLOWUP，A-16）
+
+**现状**：全量串行回归 `agent TestAcceptanceNonDeleteNoApprovalRows` 抓出 0.18.318 回归：`psql {"query":"SELECT count(*) FROM acc_logs"}` 中的 `count(*)` 被当 glob 模式展开当前目录，超 256 项被误拒。
+
+**落地**：`pathguard/tokens.go` 增 `looksLikePathWithGlob`：真实路径层仅对含 `/` 且非 `/*`/SQL/引号控制的片段做 `filepath.Glob`；字符串预筛 `globCredentialHit` 保持原保守命中。通配符秘密路径拒绝语义不减。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `./agent`、`./pathguard`、`./guard` 全包绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 沿用 0.18.318 留痕；未 `git push`。
+
 ## 0.18.320 — fix(cost/trigger)：发现绑定 LATERAL 计数与 reporter 门逐触发器生效（STEP3 A-P2-1/4/5）
 
 **现状**：CARD-04 `findingSelectJoin` 无过滤全表预聚合 `finding_traffic_bindings`，单条详情/LIMIT 20 列表也全量扫绑定表；reporter 证据门 `skipReport` 吞掉整条事件的全部自定义触发器；CARD-01 窄联查漏 `deleted_at IS NULL`。

@@ -149,7 +149,7 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 			// 切分前先按「不切开 glob」的分隔符取完整片段，再做有界花括号展开，
 			// 然后按各基目录走 glob 保守判定。
 			for _, chunk := range GlobPathChunks(src) {
-				if !HasGlobMeta(chunk) {
+				if !looksLikePathWithGlob(chunk) {
 					continue
 				}
 				for _, variant := range BraceVariants(chunk) {
@@ -242,7 +242,7 @@ func skipRoleArgs(argv []string, skip []bool) {
 // checkCandidate 对单个候选按给定基目录做「字符串层 + 真实路径层」两段判定
 // （A-11 口径；0.18.4 起供 workingDir 与各 cd 目标复用，报错文案不变）。
 func checkCandidate(toolName, cand, base string) error {
-	if HasGlobMeta(cand) {
+	if looksLikePathWithGlob(cand) {
 		if err := checkGlobPath(cand, base); err != nil {
 			return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
 		}
@@ -311,6 +311,19 @@ func GlobPathChunks(s string) []string {
 // HasGlobMeta 判断路径片段是否含 shell 路径名展开元字符。
 func HasGlobMeta(p string) bool {
 	return strings.ContainsAny(p, "*?[{")
+}
+
+// looksLikePathWithGlob 判定候选是否真是「带通配符的文件路径」。
+// 真实路径层只对含路径分隔符的片段做 filepath.Glob；否则 SQL 里的 count(*)、
+// 正则 `SELECT *`、JSON 表达式 `(*)` 会被误当 glob 模式展开当前目录并误拒。
+func looksLikePathWithGlob(p string) bool {
+	if !HasGlobMeta(p) || !strings.Contains(p, "/") {
+		return false
+	}
+	if strings.HasPrefix(p, "/*") || strings.ContainsAny(p, " \t\n\r();\"'") {
+		return false
+	}
+	return true
 }
 
 const (
