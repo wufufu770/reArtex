@@ -151,7 +151,13 @@ func (s *Server) settingValue(key string) string {
 	if s.m == nil || s.m.pg == nil {
 		return ""
 	}
-	v, ok, _ := s.m.pg.GetSetting(key)
+	v, ok, err := s.m.pg.GetSetting(key)
+	if err != nil {
+		// fail-closed：读失败按「未配置」处理，不向可能错配的目标广播，
+		// 不破坏审批主链，但错误必须可观测。
+		log.Printf("[channels] 读取设置 %s 失败（按未配置处理，跳过该目标广播）: %v", key, err)
+		return ""
+	}
 	if !ok {
 		return ""
 	}

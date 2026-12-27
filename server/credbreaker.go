@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -128,6 +129,9 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 		return credbreaker.New(nil, nil, nil)
 	}
 	mirror := newCredBreakerMirror(pg)
+	// fail-closed：启动恢复读库失败时，禁止 clear 抹掉库里可能仍有效的凭据冷却窗，
+	// 避免重启后放大对外部 API 配额/凭据的消耗。
+	var restoreFailed atomic.Bool
 	persist := func(k credbreaker.Key, st credbreaker.State) {
 		s := db.CredBreakerState{ProfileID: k.ProfileID, Host: k.Host,
 			Consecutive: st.Consecutive, LastReason: st.LastReason, LastAt: st.LastAt}
@@ -138,6 +142,10 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 		mirror.enqueue(credBreakerMirrorJob{kind: "save", state: s})
 	}
 	forget := func(k credbreaker.Key) {
+		if restoreFailed.Load() {
+			log.Printf("[credbreaker] 断路恢复读库失败期间拒绝清除 profile #%d 对 %s 的持久化冷却窗（fail-closed）", k.ProfileID, k.Host)
+			return
+		}
 		mirror.enqueue(credBreakerMirrorJob{kind: "clear", profileID: k.ProfileID, host: k.Host})
 	}
 	record := func(action, status, msg string, k credbreaker.Key, st credbreaker.State) {
@@ -166,7 +174,11 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 	b := credbreaker.New(persist, forget, onOpen)
 	b.OnRecover(onRecover)
 	// 只恢复未过期窗口（LoadCredBreakerState 已过滤），冷却完毕的凭据重启后视为健康。
-	if rows, err := pg.LoadCredBreakerState(); err == nil {
+	rows, err := pg.LoadCredBreakerState()
+	if err != nil {
+		restoreFailed.Store(true)
+		log.Printf("[credbreaker] 启动恢复断路状态读库失败，保守保留持久化冷却窗/不清除既有状态（fail-closed，避免放大外部配额消耗）: %v", err)
+	} else {
 		for _, r := range rows {
 			st := credbreaker.State{Consecutive: r.Consecutive, LastReason: r.LastReason, LastAt: r.LastAt}
 			if r.OpenUntil != nil {

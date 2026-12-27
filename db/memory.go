@@ -350,7 +350,15 @@ func (d *DB) AppendMemoryEntry(scope MemoryScope, in MemoryEntryInput) (*MemoryE
 // 是 AppendMemoryEntryChecked 的职责。
 func (d *DB) AppendMemoryEntryActive(scope MemoryScope, in MemoryEntryInput) (*MemoryEntry, error) {
 	in.State = MemoryStateActive
-	return d.appendMemoryEntryWithDefault(scope, in, MemoryStateActive)
+	entry, err := d.appendMemoryEntryWithDefault(scope, in, MemoryStateActive)
+	if err != nil {
+		// 与 AppendMemoryEntry / AppendMemoryEntryChecked 同口径：上限错误在事务内
+		// 以裸哨兵浮出，这里统一翻译成 *MemoryCapError（仍 unwrap 到
+		// ErrMemoryIndexFull），保证调用方 errors.As 的 fail-closed 分支生效；
+		// 非上限错误原样返回，不破坏既有错误类型。
+		return nil, d.MemoryCapErrorFor(scope, in, err)
+	}
+	return entry, nil
 }
 
 // appendMemoryEntryWithDefault 是追加语义的唯一写入体：defaultState 决定

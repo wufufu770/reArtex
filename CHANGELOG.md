@@ -1,3 +1,13 @@
+## 0.18.464 — fix(errors/fail-open)：P2错误吞没与fail-open批量收口（独立审计 CA2）
+
+**现状（独立审计 P2）**：`finding_workflow` 吞 `RowsAffected` 错；`goals` 零目标回退写失败仍启动任务；`GetDevice` 任意错误判未登记污染拒绝审计；`AppendMemoryEntryActive` 未翻译 `*MemoryCapError`；启动恢复熔断状态吞读库错；外部通道读设置/资产导入审计写静默吞错。
+
+**落地**：显式判错并按语义阻断或 503；`MemoryCapErrorFor` 翻译；熔断恢复读错置 `restoreFailed` 拒 `clear` 保守保留冷却窗；设置读错 fail-closed 跳过广播、审计写错显式日志与响应可见。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.463 — fix(egress/credentials)：P2 SSRF与凭据泄露批量收口（独立审计 CA1，A-16）
 
 **现状（独立审计 P2）**：`fetchForIngest`/`enrich` 裸 http.Client 无 netguard/范围校验；SSE 把 JWT 拼入 `?token=` 且 cookie 无 Secure；认证/审批错误回显原始 DB 错误；MCP 中心广播含凭据 URL 与 env_file；代理 URL/BaseURL 进错误/日志/前端；control_center 审计失败返 500 诱导重试。

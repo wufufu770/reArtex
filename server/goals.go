@@ -71,9 +71,17 @@ func (s *Server) startTaskEngine(t *Task) {
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "第 0 轮目标拆解"})
-	goals := s.createGoals(ctx, t, func(r db.Activity) {
+	goals, err := s.createGoalsWithError(ctx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
 	})
+	if err != nil {
+		// 目标写入失败 → 零目标却可完成（manager.go:1690 口径：零目标不拦 done），
+		// 必须阻断引擎启动并留明确错误，不能继续 Run 出一个假完成任务。
+		log.Printf("[goals] task %s 目标写入失败，阻断启动: %v", t.ID, err)
+		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", IsError: true,
+			Summary: "目标落库失败，任务启动已阻断：" + err.Error()})
+		return
+	}
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
@@ -414,8 +422,15 @@ func (s *Server) reviveTask(t *Task) {
 // Returns the seeded specs so callers can emit activity records for them.
 // emit, when non-nil, is forwarded to DecomposeGoals so LLM steps are visible in the UI.
 func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity)) []goalSpec {
+	specs, _ := s.createGoalsWithError(ctx, t, emit)
+	return specs
+}
+
+// createGoalsWithError 与 createGoals 同构，但把「回退目标写库失败」显式上抛，
+// 让 startTaskEngine 阻断启动（零目标不拦 done，绝不放任空目标任务运行）。
+func (s *Server) createGoalsWithError(ctx context.Context, t *Task, emit func(db.Activity)) ([]goalSpec, error) {
 	if t == nil {
-		return nil
+		return nil, nil
 	}
 	// Use the SAME LLM the task runs on (its pinned profile, else the active profile),
 	// NOT agent.FromEnv() — the LLM is configured via the UI (DB profile), not env vars,
@@ -444,12 +459,20 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 			log.Printf("[goals] task %s: LLM 目标拆解无产出，回退为「原始目标作为单目标」", t.ID)
 			origin, _ := t.Store.OriginFactID()
 			// 拆解器没产出时，用任务原文同时当目标文本和判定标准，避免闸门清单里标准是空的。
-			id, _ := t.Store.AddNode(db.KindGoal, map[string]any{"text": g, "criteria": g}, 0, "open", "system", nil)
+			id, err := t.Store.AddNode(db.KindGoal, map[string]any{"text": g, "criteria": g}, 0, "open", "system", nil)
+			if err != nil {
+				msg := fmt.Sprintf("[goals] task %s: 回退目标写入失败，阻断启动: %v", t.ID, err)
+				log.Printf("%s", msg)
+				if emit != nil {
+					emit(db.Activity{Worker: "planner", Kind: "text", IsError: true, Summary: msg})
+				}
+				return nil, fmt.Errorf("回退目标写入失败: %w", err)
+			}
 			if origin > 0 && id > 0 {
 				_ = t.Store.Link(origin, db.RelSpawns, id) // goal descends from the task root (origin fact)
 			}
 			specs = []goalSpec{{Text: g}}
 		}
 	}
-	return specs
+	return specs, nil
 }

@@ -22,6 +22,7 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -32,6 +33,13 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/device"
 )
+
+// isDeviceNotRegistered 仅判定「设备确实未登记」这一确定语义。
+// GetDevice 的其他错误（DB 连接断开、查询失败等）绝不能当成未登记，
+// 否则会返回 404 并写入虚假的「未登记拒绝调用」审计，污染审计链。
+func isDeviceNotRegistered(err error) bool {
+	return errors.Is(err, db.ErrDeviceNotFound) || errors.Is(err, sql.ErrNoRows)
+}
 
 // deviceCallReq 是能力调用请求体。
 type deviceCallReq struct {
@@ -143,6 +151,11 @@ func (s *Server) devicesDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	if _, err := pg.GetDevice(id); err != nil {
+		if !isDeviceNotRegistered(err) {
+			log.Printf("[device] 删除前查询设备失败 id=%s: %v", id, err)
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
 		writeErr(w, 404, "设备未登记")
 		return
 	}
@@ -176,6 +189,12 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	row, err := pg.GetDevice(id)
 	if err != nil {
+		if !isDeviceNotRegistered(err) {
+			// 一般 DB 错误：503 且绝不写「未登记」拒绝审计（fail-closed，不污染审计链）。
+			log.Printf("[device] 查询设备登记失败 id=%s capability=%s: %v", id, req.Capability, err)
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
 		// 卡面验收①：未登记设备的调用被拒绝**并记审计**。
 		s.auditDeviceEvent("device.call.rejected", "未登记设备拒绝调用", "device_test", map[string]any{
 			"device_id": id, "capability": req.Capability, "task_id": req.TaskID,
@@ -302,6 +321,11 @@ func (s *Server) devicesCapturesHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	id := r.PathValue("id")
 	if _, err := pg.GetDevice(id); err != nil {
+		if !isDeviceNotRegistered(err) {
+			log.Printf("[device] 查询抓包会话前设备校验失败 id=%s: %v", id, err)
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
 		writeErr(w, 404, "设备未登记")
 		return
 	}

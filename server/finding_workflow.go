@@ -87,7 +87,14 @@ func (s *Server) seedFindingWorkflowTools() {
 			log.Printf("[evidence] upgrade %s: %v", key, err)
 			return
 		}
-		if n, _ := result.RowsAffected(); n != 1 {
+		n, err := result.RowsAffected()
+		if err != nil {
+			// RowsAffected 读失败是 DB 错误，不是并发编辑；显式上抛中止本次迁移，
+			// 不写一次性 flag，留待下次启动重试。
+			log.Printf("[evidence] upgrade %s: 读取 RowsAffected 失败（中止迁移）: %v", key, err)
+			return
+		}
+		if n != 1 {
 			return
 		} // preserve concurrent user edits
 	}

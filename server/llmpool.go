@@ -6,6 +6,7 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -210,6 +211,9 @@ func newLLMHealthRegistryWithMirror(pg *db.DB) (*llmpool.Registry, *llmHealthMir
 		return llmpool.NewRegistry(nil, nil), nil
 	}
 	mirror := newLLMHealthMirror(pg)
+	// fail-closed：启动恢复读库失败时，禁止 clear 抹掉库里可能仍有效的冷却窗，
+	// 避免重启后放大对外部 LLM 配额的消耗。
+	var restoreFailed atomic.Bool
 	persist := func(id int64, st llmpool.State, seq uint64) {
 		h := db.LLMHealth{ProfileID: id, Fails: st.Fails, Trips: st.Trips, LastError: st.LastError}
 		if !st.OpenUntil.IsZero() {
@@ -222,12 +226,20 @@ func newLLMHealthRegistryWithMirror(pg *db.DB) (*llmpool.Registry, *llmHealthMir
 		})
 	}
 	forget := func(id int64, seq uint64) {
+		if restoreFailed.Load() {
+			log.Printf("[llmpool] 熔断恢复读库失败期间拒绝清除配置 #%d 的持久化冷却窗（fail-closed）", id)
+			return
+		}
 		mirror.enqueue(llmHealthMirrorJob{kind: "clear", profileID: id, seq: seq})
 	}
 	reg := llmpool.NewVersionedRegistry(persist, forget)
 	// Restore only windows that haven't expired (LoadLLMHealth filters), so a
 	// profile that finished cooling while we were down comes back healthy.
-	if rows, err := pg.LoadLLMHealth(); err == nil {
+	rows, err := pg.LoadLLMHealth()
+	if err != nil {
+		restoreFailed.Store(true)
+		log.Printf("[llmpool] 启动恢复熔断状态读库失败，保守保留持久化冷却窗/不清除既有状态（fail-closed，避免放大外部配额消耗）: %v", err)
+	} else {
 		for _, h := range rows {
 			st := llmpool.State{Fails: h.Fails, Trips: h.Trips, LastError: h.LastError, LastAt: h.LastAt}
 			if h.OpenUntil != nil {

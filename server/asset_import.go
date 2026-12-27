@@ -6,6 +6,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -110,10 +111,18 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 		}
 		imported++
 	}
-	_, _ = s.m.pg.AppendAuditEvent(db.AuditEvent{
+	_, auditErr := s.m.pg.AppendAuditEvent(db.AuditEvent{
 		Actor: "operator", ToolName: "assets", Action: "asset.import_file",
 		Reason:  fmt.Sprintf("文件导入资产 %d 条（跳过 %d）", imported, skipped),
 		Payload: mustJSONValue(map[string]any{"task_id": taskID, "path": clean, "imported": imported, "skipped": skipped}),
 	})
-	writeJSON(w, 200, map[string]any{"ok": true, "imported": imported, "skipped": skipped, "notes": notes})
+	if auditErr != nil {
+		// 导入本身已完成，不回卷 HTTP 结果；但审计链缺条目必须显式日志 + 响应可见。
+		log.Printf("[assets] 文件导入审计写入失败 task_id=%d path=%s: %v", taskID, clean, auditErr)
+	}
+	resp := map[string]any{"ok": true, "imported": imported, "skipped": skipped, "notes": notes}
+	if auditErr != nil {
+		resp["audit_error"] = auditErr.Error()
+	}
+	writeJSON(w, 200, resp)
 }
