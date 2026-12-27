@@ -1,3 +1,13 @@
+## 0.18.345 — fix(egress/asset/judge)：上游拨号黑面守卫与资产/判官 fail-closed（STEP3-3 P1-3/7/8/9，A-16）
+
+**现状**：`CheckDestination` 与 go-mitmproxy 上游二次解析间存在 DNS 重绑定窗口；`insert_assets` 规则读错 fail-open；`import_assets_from_file` 完全绕过资产闸门；`judgeConfig()` 吞 DB 读错致判官静默失效；`egressDialProxy` 初版 `Proxy-Authorization` 解析与环回策略误拒本地靶场。
+
+**落地**：`traffic/egress.go egressDialOnce` 一次解析并钉住 IP、Control 强制 `netguard.ForbiddenIP` 恒拒黑面，识别 `Proxy-Authorization` 代理头；`agent/tools_insert.go` 两入口共用 `assetGateRules` 且失败拒绝写入；`intercept/judgeConfig` 读错上抛并由 `Judge` 返 deny（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `./traffic ./agent ./intercept` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.344 — fix(pathguard)：逐段现形与花括号展开 fail-closed（STEP3-3 P0-2/P1-2，A-16）
 
 **现状**：`resolveReal` 先 `Clean` 再 `EvalSymlinks`，工作目录下 `ln -s /app/data s` 后 `s/../jwt.key` 内核解析为 `/app/jwt.key` 却被判无害；`BraceVariants` 32 上限静默截断使第 33+ 个花括号变体绕过。

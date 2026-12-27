@@ -20,17 +20,22 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -141,9 +146,9 @@ func egressTaskFrom(ctx context.Context) int64 {
 // egressHostsCacheTTL 是任务允许集的缓存时长。
 //
 // 为什么要缓存：允许集来自范围查询（资产 × task_scope 的连接），每个请求打一次
-// 库会把代理拖垮。任务范围本身是低频变化的（由 agent 显式扩权），10 秒的滞后
-// 可以接受；判定失败仍然是 fail-closed 的。
-const egressHostsCacheTTL = 10 * time.Second
+// 库会把代理拖垮。P2-2：server 侧 DeleteTaskScope 不经本包的 InvalidateEgressHosts，
+// 故缓存代际压到 1s，把撤权后的滞后窗口收窄（失败仍 fail-closed）。
+const egressHostsCacheTTL = 1 * time.Second
 
 // egressHostsEntry 是一条缓存的允许集。
 type egressHostsEntry struct {
@@ -705,4 +710,227 @@ func stripEgressIdentityHeader(h http.Header) {
 	h.Del("Proxy-Authorization")
 	h.Del(platformChannelHeader)
 	h.Del(platformChannelDecidedHeader)
+}
+
+// ---------- P1-3：上游拨号期 DNS 重绑定守卫 ----------
+//
+// go-mitmproxy v1.9.2 的 Options 没有自定义 Dialer/DialContext 钩子：上游连接一律
+// 由其内部 (&net.Dialer{}).DialContext 发起（或经 helper.GetProxyConn 转发），
+// 会在 egressGate 的 CheckDestination 之后独立二次解析域名——DNS 重绑定可让第一次
+// 解析返回公网 IP 过闸、第二次解析返回 169.254.169.254 直连云元数据。
+//
+// 解法：以进程内、仅环回、带随机口令的守卫代理作为 go-mitmproxy 的上游拨号器。
+// 所有上游目标连接（CONNECT 隧道与明文 HTTP 转发）都由本守卫用
+// netguard.Policy.ResolveOnceDialContext 发起：解析一次、全量查 ForbiddenIP，
+// 建连时再由 dialControl（net.Dialer.Control）复核最终地址。ForbiddenIP 恒拒黑面
+// 因此在拨号时刻同样生效，且不再存在二次解析窗口。
+const egressDialProxyUser = "artex"
+
+// egressDialOnce 一次解析目标并钉住选中 IP 拨号，拨号时刻在 Control 中再次强制
+// netguard.ForbiddenIP 恒拒黑面（链路本地/元数据），消除 CheckDestination 与
+// go-mitmproxy 上游二次解析之间的 DNS 重绑定窗口。
+// 与 EgressPolicy 的私网/环回取舍保持一致：录制代理允许访问本机靶场，但
+// ForbiddenIP 黑面任何开关都不放开。
+func egressDialOnce(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || port == "" {
+		return nil, fmt.Errorf("出网拨号地址不合法 %q: %w", addr, err)
+	}
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("出网解析 %q 失败: %w", host, err)
+		}
+		for _, r := range resolved {
+			ips = append(ips, r.IP)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("出网解析 %q 无 IP", host)
+		}
+	}
+	for _, ip := range ips {
+		if _, forbidden := netguard.ForbiddenIP(ip); forbidden {
+			return nil, fmt.Errorf("出网拨号被恒拒黑面拦截 %s", ip)
+		}
+	}
+	d := &net.Dialer{Control: func(network, address string, _ syscall.RawConn) error {
+		h, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		ip := net.ParseIP(h)
+		if ip == nil {
+			return fmt.Errorf("拨号终点非 IP 字面量: %s", address)
+		}
+		if _, forbidden := netguard.ForbiddenIP(ip); forbidden {
+			return fmt.Errorf("拨号终点命中恒拒黑面 %s", ip)
+		}
+		return nil
+	}}
+	target := addr
+	if net.ParseIP(host) == nil {
+		target = net.JoinHostPort(ips[0].String(), port)
+	}
+	return d.DialContext(ctx, network, target)
+}
+
+type egressDialProxy struct {
+	ln     net.Listener
+	srv    *http.Server
+	secret string
+	client *http.Client
+}
+
+func newEgressDialProxy() (*egressDialProxy, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("启动出网拨号守卫监听: %w", err)
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		ln.Close()
+		return nil, fmt.Errorf("生成出网拨号守卫口令: %w", err)
+	}
+	g := &egressDialProxy{ln: ln, secret: hex.EncodeToString(key)}
+	// Transport 置 Proxy=nil 且 DialContext=ResolveOnceDialContext：明文上游同样受守卫。
+	g.client = &http.Client{
+		Transport: &http.Transport{Proxy: nil, DialContext: egressDialOnce},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	g.srv = &http.Server{Handler: http.HandlerFunc(g.serveHTTP)}
+	go func() { _ = g.srv.Serve(ln) }()
+	return g, nil
+}
+
+// URL 返回带一次性口令的上游代理 URL；go-mitmproxy 会把它写进 Proxy-Authorization，
+// 使同机其他进程无法借用本守卫代理绕过 egressGate。
+func (g *egressDialProxy) URL() *url.URL {
+	return &url.URL{
+		Scheme: "http",
+		User:   url.UserPassword(egressDialProxyUser, g.secret),
+		Host:   g.ln.Addr().String(),
+	}
+}
+
+func (g *egressDialProxy) Close() error { return g.srv.Close() }
+
+func (g *egressDialProxy) authorized(req *http.Request) bool {
+	// go-mitmproxy helper.GetProxyConn 对 CONNECT 使用 Proxy-Authorization，
+	// 而 http.Request.BasicAuth 只读 Authorization；必须显式解析代理头。
+	hdr := req.Header.Get("Proxy-Authorization")
+	if hdr == "" {
+		hdr = req.Header.Get("Authorization")
+	}
+	const prefix = "Basic "
+	if !strings.HasPrefix(hdr, prefix) {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(hdr[len(prefix):]))
+	if err != nil {
+		return false
+	}
+	user, pass, ok := strings.Cut(string(decoded), ":")
+	return ok && user == egressDialProxyUser &&
+		subtle.ConstantTimeCompare([]byte(pass), []byte(g.secret)) == 1
+}
+
+func (g *egressDialProxy) serveHTTP(w http.ResponseWriter, req *http.Request) {
+	if !g.authorized(req) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="artex-egress-dial-guard"`)
+		w.WriteHeader(http.StatusProxyAuthRequired)
+		return
+	}
+	if req.Method == http.MethodConnect {
+		g.handleConnect(w, req)
+		return
+	}
+	g.handlePlainHTTP(w, req)
+}
+
+func (g *egressDialProxy) handleConnect(w http.ResponseWriter, req *http.Request) {
+	target := req.Host
+	if target == "" {
+		target = req.URL.Host
+	}
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || host == "" || port == "" {
+		http.Error(w, "出网目标地址不合法", http.StatusBadRequest)
+		return
+	}
+	// 拨号时刻的单一守卫：解析一次 + 全量 ForbiddenIP + dialControl 终点复核。
+	conn, err := egressDialOnce(req.Context(), "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		log.Printf("[traffic] 上游拨号被出网守卫拒绝 %s:%s: %v", host, port, err)
+		w.Header().Set("X-Artex-Egress-Decision", "deny")
+		http.Error(w, "出网被拨号守卫拦截（受限地址或解析失败）", http.StatusForbidden)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		conn.Close()
+		http.Error(w, "上游隧道不支持接管", http.StatusInternalServerError)
+		return
+	}
+	cconn, _, err := hj.Hijack()
+	if err != nil {
+		conn.Close()
+		return
+	}
+	if _, err := io.WriteString(cconn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		cconn.Close()
+		conn.Close()
+		return
+	}
+	go func() {
+		_, _ = io.Copy(conn, cconn)
+		conn.Close()
+	}()
+	_, _ = io.Copy(cconn, conn)
+	cconn.Close()
+	conn.Close()
+}
+
+func (g *egressDialProxy) handlePlainHTTP(w http.ResponseWriter, req *http.Request) {
+	host := req.URL.Hostname()
+	if host == "" {
+		host = req.Host
+	}
+	if host == "" {
+		http.Error(w, "出网目标地址不合法", http.StatusBadRequest)
+		return
+	}
+	if err := EgressPolicy.CheckDestination(req.Context(), host); err != nil {
+		log.Printf("[traffic] 明文上游拨号被出网守卫拒绝 %s: %v", host, err)
+		w.Header().Set("X-Artex-Egress-Decision", "deny")
+		http.Error(w, "出网被拨号守卫拦截（受限地址或解析失败）", http.StatusForbidden)
+		return
+	}
+	out := req.Clone(req.Context())
+	out.RequestURI = ""
+	// 守卫代理的口令只用于本跳，不得随请求转给目标。
+	out.Header.Del("Proxy-Authorization")
+	out.Header.Del("Proxy-Connection")
+	if out.URL.Scheme == "" {
+		out.URL.Scheme = "http"
+	}
+	// g.client 的 Transport 挂的是 ResolveOnceDialContext，拨号时刻再守一次。
+	resp, err := g.client.Do(out)
+	if err != nil {
+		log.Printf("[traffic] 明文上游转发失败 %s: %v", host, err)
+		http.Error(w, "上游连接失败", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
 }

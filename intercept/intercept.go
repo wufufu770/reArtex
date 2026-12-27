@@ -603,26 +603,63 @@ func effectiveJudgeAskTimeout(enabled bool, secs int, action string) (int, strin
 // judgeConfig reads the judge configuration from settings, applying defaults for
 // missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
-func (i *Interceptor) judgeConfig() JudgeConfig {
-	failStored, _, _ := i.db.GetSetting(settingJudgeFailAction)
-	confirmed, _, _ := i.db.GetSetting(settingJudgeFailOpenConfirmed)
+//
+// P1-9：DB 读错一律上抛，绝不吞错回落 Enabled=false —— 旧行为让判官在数据库抖动时
+// 静默失效、guard 走「判官未启用」直接放行。调用方（Judge）据此走 fail-closed 阻断。
+func (i *Interceptor) judgeConfig() (JudgeConfig, error) {
+	if i.db == nil {
+		return JudgeConfig{}, errors.New("判官配置数据源未连接（fail-closed）")
+	}
+	failStored, _, err := i.db.GetSetting(settingJudgeFailAction)
+	if err != nil {
+		return JudgeConfig{}, fmt.Errorf("读取判官失败策略失败（fail-closed）: %w", err)
+	}
+	confirmed, _, err := i.db.GetSetting(settingJudgeFailOpenConfirmed)
+	if err != nil {
+		return JudgeConfig{}, fmt.Errorf("读取判官放行确认标记失败（fail-closed）: %w", err)
+	}
 	effective, unconfirmed := judgeFailActionEffective(failStored, confirmed)
 	if unconfirmed {
 		i.warnUnconfirmedFailOpen()
 	}
+	enabledVal, enabledOk, err := i.db.GetSetting(settingJudgeEnabled)
+	if err != nil {
+		return JudgeConfig{}, fmt.Errorf("读取判官启用态失败（fail-closed）: %w", err)
+	}
+	enabled := enabledOk && (enabledVal == "true" || enabledVal == "1")
+	profileID, err := i.getSettingIntErr(settingJudgeProfileID, 0)
+	if err != nil {
+		return JudgeConfig{}, err
+	}
+	timeoutSecs, err := i.getSettingIntErr(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs)
+	if err != nil {
+		return JudgeConfig{}, err
+	}
+	askTimeoutSecs, err := i.getSettingIntErr(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs)
+	if err != nil {
+		return JudgeConfig{}, err
+	}
+	askTimeoutAction, err := i.getSettingChoiceErr(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny")
+	if err != nil {
+		return JudgeConfig{}, err
+	}
 	c := JudgeConfig{
-		Enabled:             i.db.GetBool(settingJudgeEnabled, false),
-		ProfileID:           int64(i.getSettingInt(settingJudgeProfileID, 0)),
-		TimeoutSeconds:      i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
+		Enabled:             enabled,
+		ProfileID:           int64(profileID),
+		TimeoutSeconds:      timeoutSecs,
 		FailAction:          effective,
 		FailActionEffective: effective,
 		FailOpenUnconfirmed: unconfirmed,
-		AskTimeoutSeconds:   i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
-		AskTimeoutAction:    i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
+		AskTimeoutSeconds:   askTimeoutSecs,
+		AskTimeoutAction:    askTimeoutAction,
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
-		c.Prompt = v
+	prompt, _, err := i.db.GetSetting(settingJudgePrompt)
+	if err != nil {
+		return JudgeConfig{}, fmt.Errorf("读取判官提示词失败（fail-closed）: %w", err)
+	}
+	if strings.TrimSpace(prompt) != "" {
+		c.Prompt = prompt
 	} else {
 		c.Prompt = DefaultJudgePrompt
 	}
@@ -632,7 +669,7 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 	// APPROVAL-2（0.18.125）：生效值收敛（禁用 ⇒ ≥60s 且 deny）。只改读出口，
 	// 不动 APPROVAL-1 的通用 [10,900] 下界与落库值。
 	c.AskTimeoutSeconds, c.AskTimeoutAction = effectiveJudgeAskTimeout(c.Enabled, c.AskTimeoutSeconds, c.AskTimeoutAction)
-	return c
+	return c, nil
 }
 
 func (i *Interceptor) getSettingInt(key string, def int) int {
@@ -647,23 +684,59 @@ func (i *Interceptor) getSettingInt(key string, def int) int {
 	return n
 }
 
-func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) string {
+// getSettingIntErr 与 getSettingInt 同口径（缺失/非法值取默认），但 DB 读错上抛。
+func (i *Interceptor) getSettingIntErr(key string, def int) (int, error) {
 	v, ok, err := i.db.GetSetting(key)
-	if err != nil || !ok {
-		return def
+	if err != nil {
+		return 0, fmt.Errorf("读取设置 %s 失败（fail-closed）: %w", key, err)
+	}
+	if !ok {
+		return def, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return def, nil
+	}
+	return n, nil
+}
+
+// getSettingChoiceErr 缺失或值不在 allowed 内时取默认，DB 读错上抛。
+func (i *Interceptor) getSettingChoiceErr(key, def string, allowed ...string) (string, error) {
+	v, ok, err := i.db.GetSetting(key)
+	if err != nil {
+		return "", fmt.Errorf("读取设置 %s 失败（fail-closed）: %w", key, err)
+	}
+	if !ok {
+		return def, nil
 	}
 	v = strings.TrimSpace(v)
 	for _, a := range allowed {
 		if v == a {
-			return v
+			return v, nil
 		}
 	}
-	return def
+	return def, nil
 }
 
 // GetJudgeConfig returns the resolved judge configuration for the API/UI. Prompt
 // is the effective prompt (built-in template when unset), so the UI can prefill.
-func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
+// 签名须保持不变（server 面直接调用）；DB 读错时返回保守的 fail-closed 配置，
+// 并记录服务端日志——GET 端点另有 checkSettingsReadable 直接回 500。
+func (i *Interceptor) GetJudgeConfig() JudgeConfig {
+	cfg, err := i.judgeConfig()
+	if err != nil {
+		log.Printf("[intercept][error] 读取判官配置失败，返回 fail-closed 默认配置: %v", err)
+		return JudgeConfig{
+			Enabled:             false,
+			Prompt:              DefaultJudgePrompt,
+			FailAction:          defaultJudgeFailAction,
+			FailActionEffective: defaultJudgeFailAction,
+			AskTimeoutSeconds:   judgeAskTimeoutFloorSecs,
+			AskTimeoutAction:    defaultJudgeAskTimeoutAction,
+		}
+	}
+	return cfg
+}
 
 // SetJudgeConfig persists the judge configuration. An empty Prompt clears the
 // override (the built-in template is used again).
@@ -720,7 +793,17 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // falls back to the configured FailAction. Ask verdicts carry the human-approval
 // timeout so the existing HandleAsk consumes them unchanged.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
-	cfg := i.judgeConfig()
+	cfg, err := i.judgeConfig()
+	if err != nil {
+		// P1-9：配置读错不得当成「判官未启用」放行，直接给 guard 一个 deny 裁决
+		// 走既有阻断链（错误详情只进服务端日志，不回给 agent）。
+		log.Printf("[intercept][error] 判官配置读取失败，按 fail-closed 拒绝 %s: %v", tool, err)
+		return Decision{
+			Action:        "deny",
+			ModelFallback: true,
+			Message:       "判官配置读取失败（数据库不可用），按 fail-closed 拦截；请稍后重试。",
+		}, true
+	}
 	i.mu.RLock()
 	rv := i.reviewer
 	i.mu.RUnlock()
@@ -738,7 +821,6 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	input, contextErr := BuildReviewInput(cctx, tool, arguments)
 	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
 	var out Decision
-	var err error
 	var modelInput []byte
 	if contextErr != nil {
 		// Invalid current arguments cannot be reviewed faithfully, regardless of

@@ -45,6 +45,28 @@ func assetInterceptCandidates(item assetInputItem) (domains, ips, urls []string)
 	return domains, ips, urls
 }
 
+// assetGateRules 载入资产拦截闸门规则（拦截 = 全局 ∪ 任务级 block；允许 = 任务级 allow）。
+// 与 server/task_scope_guard.go 同口径：任一读取失败一律上抛，由调用方 fail-closed
+// 拒绝写入，绝不用 nil 规则集放行。
+func assetGateRules(as *db.AssetStore, taskID int64) (blockRules, allowRules []db.AssetInterceptRule, err error) {
+	if as == nil {
+		return nil, nil, fmt.Errorf("资产存储未初始化，资产拦截闸门不可用")
+	}
+	blockRules, err = as.ListAssetInterceptRules()
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取全局资产拦截规则失败（fail-closed）: %w", err)
+	}
+	if taskID > 0 {
+		taskBlock, taskAllow, err := as.TaskInterceptRulesSplit(taskID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("读取任务资产拦截规则失败（fail-closed）: %w", err)
+		}
+		blockRules = append(blockRules, taskBlock...)
+		allowRules = taskAllow
+	}
+	return blockRules, allowRules, nil
+}
+
 // assetInputLabel 返回一条待插入资产的简短标识，用于拦截说明消息。
 func assetInputLabel(item assetInputItem) string {
 	typ := strings.TrimSpace(item.Type)
@@ -306,15 +328,11 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			var results []result
 			var errs []errEntry
 
-			// 资产闸门规则一次性载入；读取失败则跳过判定（不阻断插入）。
-			// 拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow。
-			blockRules, _ := t.as.ListAssetInterceptRules()
-			var allowRules []db.AssetInterceptRule
-			if t.taskID > 0 {
-				if tb, ta, err := t.as.TaskInterceptRulesSplit(t.taskID); err == nil {
-					blockRules = append(blockRules, tb...)
-					allowRules = ta
-				}
+			// 资产闸门规则一次性载入；读错即 fail-closed 拒绝整批写入
+			// （与 server/task_scope_guard.go 的 guardTaskScopeInputs 同口径）。
+			blockRules, allowRules, err := assetGateRules(t.as, taskID)
+			if err != nil {
+				return actool.Errorf("资产拦截闸门不可用，已拒绝写入：" + err.Error()), nil
 			}
 
 			for i, item := range a.Assets {
@@ -489,6 +507,38 @@ func (t *ToolSet) importAssetsFromFile() actool.CoreTool {
 		hits, err := ParseTabularHosts(strings.TrimSpace(a.Path))
 		if err != nil {
 			return actool.Errorf("解析失败: " + err.Error()), nil
+		}
+		// P1-8：与 insert_assets 同一套资产拦截闸门；读错或任一命中拦截即整批
+		// 拒绝，不落库任何一行（不存在「文件导入绕过闸门」的逃生口）。
+		blockRules, allowRules, err := assetGateRules(t.as, t.taskID)
+		if err != nil {
+			return actool.Errorf("资产拦截闸门不可用，已拒绝导入：" + err.Error()), nil
+		}
+		var denied []string
+		for _, h := range hits {
+			var domains, ips, urls []string
+			if h.Kind == "ip" || net.ParseIP(h.Host) != nil {
+				ips = append(ips, h.Host)
+			} else {
+				domains = append(domains, h.Host)
+			}
+			if h.Kind == "url" && strings.HasPrefix(strings.ToLower(h.Raw), "http") {
+				urls = append(urls, h.Raw)
+			}
+			if d := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
+				msg := fmt.Sprintf("%s：%s", h.Host, d.Reason)
+				denied = append(denied, msg)
+				if len(denied) <= 5 {
+					log.Printf("[agent] import_assets_from_file 资产闸门拒绝 %s: %s", h.Host, d.Reason)
+				}
+			}
+		}
+		if len(denied) > 0 {
+			detail := strings.Join(denied, "; ")
+			if len(denied) > 5 {
+				detail += fmt.Sprintf("（另有 %d 条被拒）", len(denied)-5)
+			}
+			return actool.Errorf(fmt.Sprintf("资产拦截闸门拒绝导入（%d 条被拒，未写入任何资产）: %s", len(denied), detail)), nil
 		}
 		imported, skipped := 0, 0
 		sample := []string{}

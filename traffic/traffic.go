@@ -229,10 +229,14 @@ type Traffic struct {
 	// request still reaches the target — unrecorded — instead of being killed.
 	pass sync.Map // hostname(string) -> struct{}
 	// upstream is the global egress proxy every captured request is forwarded
-	// through (nil = dial targets directly). Both the intercepted and the
-	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
-	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
+	// through (nil = dial targets through the in-process guarded dialer below).
+	// Both the intercepted and the transparent-passthrough paths honor it
+	// (go-mitmproxy's getUpstreamConn), so no host escapes it. Hot-swappable at
+	// runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// guardedDial 是 P1-3 的进程内上游拨号守卫：go-mitmproxy 无自定义 Dialer 钩子，
+	// 故以其作为上游代理，把真实目标拨号收口到 ResolveOnceDialContext/dialControl。
+	guardedDial *egressDialProxy
 	// flowObserver 是录制观察者（L-04，0.15.242）：每成功落一条流量回调一次，
 	// 供 MITM 项目代理做实时推送。未注入 = nil，零开销、行为不变。
 	flowObserver atomic.Pointer[flowObserverHolder]
@@ -283,24 +287,36 @@ func Open(dir, addr string) (*Traffic, error) {
 		return nil, err
 	}
 
+	gd, err := newEgressDialProxy()
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	t.guardedDial = gd
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
 		SslInsecure: true,
 		CaRootPath:  filepath.Join(dir, "_ca"),
 	})
 	if err != nil {
+		gd.Close()
 		db.Close()
 		return nil, err
 	}
 	// Upstream selection. By default (no global egress proxy set) targets are
-	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
-	// http.ProxyFromEnvironment, so an HTTP_PROXY/HTTPS_PROXY in the environment
-	// (a VPN/system proxy) would make it forward target requests through that
-	// external proxy — which can't reach the target → 502. Returning nil forces
-	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
-	// every captured request — intercepted AND transparently tunneled — is
-	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// dialed through the in-process guarded dialer: this overrides go-mitmproxy's
+	// default http.ProxyFromEnvironment (an HTTP_PROXY/HTTPS_PROXY in the environment
+	// would otherwise make the dial guard see only the proxy address) and gives
+	// ResolveOnceDialContext/dialControl control over every upstream dial.
+	// When a global egress proxy IS configured (SetUpstreamProxy), every captured
+	// request — intercepted AND transparently tunneled — is forwarded through it
+	// instead, so no host leaks the real source IP.
+	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) {
+		if u := t.upstream.Load(); u != nil {
+			return u, nil
+		}
+		return gd.URL(), nil
+	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -2817,7 +2833,12 @@ func (t *Traffic) StopProxy() error {
 	t.proxyStopped = true
 	p := t.proxy
 	t.proxy = nil
+	gd := t.guardedDial
+	t.guardedDial = nil
 	t.proxyMu.Unlock()
+	if gd != nil {
+		_ = gd.Close()
+	}
 	if p == nil {
 		return nil
 	}
