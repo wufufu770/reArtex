@@ -1,3 +1,13 @@
+## 0.18.341 — fix(ops)：恢复脚本解包基目录与 PG 实例身份防错库（STEP3-3 D-P1-1/2）
+
+**现状**：`restore.sh` 与 `backup.sh` 的 tar 基目录不一致（非默认 `DATA_DIR` 解到仓库根却报恢复完成）；`PG_CONTAINER` 硬默认 `artex-pg` 且容器不在时静默回落本机 psql并执行 `DROP DATABASE`，compose 项目名非 artex 时可 DROP 宿主机同名库。
+
+**落地**：`restore.sh` 改用 `tar -C "$(dirname "$DATA_DIR")"` 与 backup.sh 同基目录并断言目标目录存在；`PG_CONTAINER`/`PG_DB`/`PG_USER`/`DATA_DIR` 优先取备份 `manifest.txt`，容器模式必须运行中（fail-closed，不回落本机），仅显式 `PG_CONTAINER=""` 走本机；同步校正脚本头注释。
+
+**验证**：`bash -n scripts/restore.sh` 通过。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.340 — fix(scripts/governance)：空链恢复/e2e trap/废弃脚本防护/A-16 登记对齐（STEP3-2 D-P2）
 
 **现状**：`restore.sh` 空链占位与空串比对必失败且吞 psql 错；`e2e_smoke.sh` EXIT trap 在 `SRV` 赋值前等价于 `kill 0`；`prepare-norma.sh` 默认 `rm -rf` 230 个 Tier-0 跟踪文件；`docs/SECURITY-HARDENING.md:462` 0.18.309 理由串与实际提交信息失配、0.18.313 缺独立登记行。

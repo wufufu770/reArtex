@@ -15,9 +15,10 @@
 #         不进入冒烟。注意这只是「跨介质文本核对」（免密钥）；逐行 HMAC 验链要
 #         密钥（主密钥派生，DeriveAuditKey），恢复起服务后走 GET /api/audit/chain。
 #
-# 连接方式与 backup.sh 同构：默认 docker exec 容器内客户端（PG_CONTAINER，
-# 默认 artex-pg）；容器不在时回落本机 psql（标准 PGHOST/PGPORT/PGUSER/PGPASSWORD，
-# 本机验证与裸机部署两用——两种形态不写两套逻辑）。
+# 连接方式与 backup.sh 同构：PG 实例身份取备份 manifest.txt 的 pg_container
+#（或显式 PG_CONTAINER），容器必须运行中，绝不静默回落本机 psql（防 DROP 错库）；
+# 仅显式 PG_CONTAINER="" 时走本机 psql（标准 PGHOST/PGPORT/PGUSER/PGPASSWORD，
+# 裸机部署/演练用）。
 #
 # 冒烟：SMOKE_BINARY=<二进制> 时恢复完自动跑 scripts/e2e_smoke.sh；没给则打印
 # 要跑的命令让操作者自己执行——恢复验证不能静默跳过。
@@ -31,24 +32,42 @@ cd "$(dirname "$0")/.."
 BACKUP_DIR="${1:?用法: restore.sh <备份目录>}"
 [ -d "$BACKUP_DIR" ] || { echo "✗ 备份目录不存在：$BACKUP_DIR"; exit 2; }
 
-# PG_CONTAINER 语义：**未设置**时默认 artex-pg（与 backup.sh 同构）；**显式设空**
-# = 强制本机 psql（裸机部署/演练用）。用的是不带冒号的 ${..-..}——带冒号的
-# ${..:-..} 会把显式空串当未设置处理，本机演练会被静默劫持到 docker 容器里
-# （M-02 演练实录：硬撞上容器里的 PG16，transaction_timeout 直接不认识）。
-PG_CONTAINER="${PG_CONTAINER-artex-pg}"
-PG_USER="${PG_USER:-artex}"
-PG_DB="${PG_DB:-artex}"
-RESTORE_DB="${RESTORE_DB:-$PG_DB}"
-DATA_DIR="${DATA_DIR:-./data}"
-
+# STEP3-3 D-P1-2：PG_CONTAINER 权威来源 = 备份集 manifest.txt 的 pg_container
+#（backup.sh 动态探测本仓 compose 容器，任意项目名都成立），其次显式环境变量；
+# **绝不再默认 artex-pg + 静默回落本机 psql**——compose 项目名非 artex 时会
+# DROP 宿主机同名库。显式 `PG_CONTAINER=""` 才是强制本机 psql（裸机/演练）。
 DB_GZ="$BACKUP_DIR/db.sql.gz"
 DATA_TGZ="$BACKUP_DIR/data.tar.gz"
 HEAD_TXT="$BACKUP_DIR/audit-head.txt"
+MANIFEST_TXT="$BACKUP_DIR/manifest.txt"
+manifest_value() { [ -f "$MANIFEST_TXT" ] && sed -n "s/^$1: //p" "$MANIFEST_TXT" | head -n1 || true; }
 
-# ── psql 通道：容器优先，回落本机。$1=目标库，其余为附加参数（SQL 走 stdin）。
+if [ "${PG_CONTAINER+x}" = "x" ]; then
+  : # 显式指定（空串=本机 psql）
+elif [ -f "$MANIFEST_TXT" ]; then
+  PG_CONTAINER="$(manifest_value pg_container)"
+else
+  echo "✗ 无法确定备份对应的 PG 实例（无 manifest.txt 且未设 PG_CONTAINER）；请显式指定容器名或 PG_CONTAINER=\"\"（本机）" >&2
+  exit 2
+fi
+PG_USER="${PG_USER:-$(manifest_value pg_user)}"
+PG_USER="${PG_USER:-artex}"
+PG_DB="${PG_DB:-$(manifest_value pg_database)}"
+PG_DB="${PG_DB:-artex}"
+RESTORE_DB="${RESTORE_DB:-$PG_DB}"
+if [ -z "${DATA_DIR+x}" ] && [ -f "$MANIFEST_TXT" ]; then
+  DATA_DIR="$(manifest_value data_dir)"
+fi
+DATA_DIR="${DATA_DIR:-./data}"
+
+# ── psql 通道：容器模式 fail-closed（绝不静默回落本机），仅显式空串走本机。
 psql_in() {
   local db="$1"; shift
-  if [ -n "$PG_CONTAINER" ] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$PG_CONTAINER"; then
+  if [ -n "$PG_CONTAINER" ]; then
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$PG_CONTAINER"; then
+      echo "✗ 备份来源容器 $PG_CONTAINER 未运行——拒绝回落本机 psql（防 DROP 错库）" >&2
+      exit 1
+    fi
     docker exec -i "$PG_CONTAINER" psql -U "$PG_USER" -d "$db" -v ON_ERROR_STOP=1 "$@"
   else
     local args=(-U "$PG_USER" -d "$db" -v ON_ERROR_STOP=1 "$@")
@@ -131,7 +150,17 @@ gunzip -c "$DB_GZ" | psql_in "$RESTORE_DB" -q -tA
 
 if [ "$HAVE_DATA" = "1" ]; then
   echo "   解包工作目录 → $DATA_DIR"
-  tar -xzf "$DATA_TGZ"
+  # backup.sh 以 `tar -C "$(dirname "$DATA_DIR")" "$(basename "$DATA_DIR")"` 打包；
+  # 恢复必须用同样的基目录，否则非默认 DATA_DIR（/app/data、runtime/data）会被
+  # 解到仓库根 ./data，报「恢复完成」却没还原工作目录（STEP3-3 D-P1-1）。
+  DATA_PARENT="$(dirname "$DATA_DIR")"
+  DATA_BASE="$(basename "$DATA_DIR")"
+  mkdir -p "$DATA_PARENT"
+  tar -C "$DATA_PARENT" -xzf "$DATA_TGZ"
+  [ -e "$DATA_PARENT/$DATA_BASE" ] || {
+    echo "✗ 解包后未找到目标工作目录 $DATA_DIR（归档成员与 DATA_DIR 不一致）" >&2
+    exit 1
+  }
 fi
 
 # 主密钥必须与库成对恢复（见 backup.sh 的 [4/4]）：库已回滚到备份时刻，密钥也
