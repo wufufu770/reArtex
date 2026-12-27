@@ -1,3 +1,13 @@
+## 0.18.366 — fix(governance/CI)：A-16 理由精确集合校验与 CI biome 删文件同步（STEP3-5 D，A-16）
+
+**现状**：`registered_tier0_reasons` 返回整篇登记文档全文子串，`reason not in registry` 让已登记理由的任意前缀也可放行；CI biome 未同步 precommit 的 `--diff-filter=ACMRT` 与逐文件存在性检查，删文件必假红；0.18.354–0.357 登记行尾缀重复两遍；CHANGELOG 0.18.365 条目重复；指针文本滞后。
+
+**落地**：解析登记表格第 4 列并剥离惯例尾缀做精确理由集合比较；追加 4 条 append-only 逐字校正行并同步指针至 `0.18.366`；CI 前端 lint 对齐 precommit 数组传参；补前缀拒绝回归单测（11/11）；清理重复 CHANGELOG 条目（A-16 留痕）。
+
+**验证**：`python3 -B scripts/rsi_guard_bypass_test.py` 11/11；`rsi_guard --base dd07664`/`--base origin/main` 全绿且注入未登记前缀必红；`sh scripts/verify-readme-version.sh` 通过。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.365 — fix(reports/evidence/lease/findings)：报告原子编辑/先投递后认领/终态意图保护（STEP3-4 J3，A-16）
 
 **现状**：报告编辑两步且吞旧路径错；提醒/巡检先认领后投递致通知失败永久丢任务；evidence advisory lock 内遍历与拷贝大文件；`ExpiredLeases` 可把终态任务残留 `running` 意图重开 `open`；文件名按字节截断切坏 UTF-8 并丢 `_#<id>`；`db/crypto.go` 注释仍引用已删除的 `reencryptProfileKey`。
@@ -7,16 +17,6 @@
 **验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
-
-## 0.18.365 — fix(reports/evidence/lease/findings)：报告原子编辑/先投递后认领/终态意图保护（STEP3-4 J3）
-
-**现状**：报告编辑两步且吞旧路径错；提醒/巡检先认领后投递致通知失败永久丢任务；evidence advisory lock 内遍历与拷贝大文件；`ExpiredLeases` 可把终态任务残留 `running` 意图重开 `open`；文件名按字节截断切坏 UTF-8 并丢 `_#<id>`。
-
-**落地**：事务 `FOR UPDATE` + 旧产物隔离 `Rename` + 单条 UPDATE 与失败还原；先投递再认领且失败回滚；锁内仅串行元数据、IO 移出；`ExpiredLeases` 限活跃状态；文件名按 rune 边界截断保留后缀；更新 `db/crypto.go` 死引用注释。
-
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
-
-**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
 ## 0.18.364 — fix(cmd/cve-mcp/renderstore/llmrec/notify)：优雅关闭/Scheduler竞态/真实哈希与截断（STEP3-4 J2）
 

@@ -301,13 +301,34 @@ def tier0_reason_lines_in_range(base: str | None) -> list[str]:
             if line.strip().startswith(marker)]
 
 
-def registered_tier0_reasons() -> str:
-    """A-16 append-only 例外登记全文；缺失/不可读时返回空串（fail-closed）。"""
+def registered_tier0_reasons() -> set[str]:
+    """A-16 append-only 例外登记表中逐条登记的精确理由集合（fail-closed）。
+
+    只解析表格第 4 列（理由列），剥离「——此串原样出现在...「Tier-0 例外理由：」行」
+    惯例尾缀后整串相等比较；不做全文子串匹配，避免理由前缀被当作已登记放行。
+    缺失/不可读时返回空集合。
+    """
+    # 尾缀只允许剥离最后一处（历史行可能重复拼接两次），正文含「提交信息」字样时不误剥。
+    tail_re = re.compile(
+        r"——此串原样出现在(?:(?!——此串原样出现在)[^\n|])*?"
+        r"提交信息「Tier-0 例外理由：」行"
+        r"(?:，即 `--allow-tier0` 匹配串)?\s*$"
+    )
+    reasons: set[str] = set()
     try:
         with open("docs/SECURITY-HARDENING.md", encoding="utf-8") as f:
-            return f.read()
+            for line in f:
+                if not line.startswith("|"):
+                    continue
+                cols = [c.strip() for c in line.strip().strip("|").split("|")]
+                if len(cols) < 5:
+                    continue
+                reason = tail_re.sub("", cols[3]).strip()
+                if len(reason) > 10:
+                    reasons.add(reason)
     except OSError:
-        return ""
+        return set()
+    return reasons
 
 
 def main() -> int:

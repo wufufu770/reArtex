@@ -142,6 +142,17 @@ class TestRsiGuardBypass(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("[Tier-0 例外登记缺失]", out)
 
+    def test_base_rejects_registered_reason_prefix(self):
+        # 已登记理由的任意前缀 ≠ 逐字登记：不得借全文子串放行。
+        full = "STEP3 四轮安全门 G1（Tier-0，需 A-16）：闭合 JSON 大小写折叠重复键绕过锁定基线与 B5 范围门、FileToolLocalWrite 未归一 .. 越界写、BashLocalTaskDir 工作区软链别名误豁免、jq --run-tests/--library-path 与未知长旗漏只读旗标、ReadOnly/NoWriteSurface 写语义与解释器写面假无写面；全部改为 fail-closed 收紧，五道检查/锁定基线/裁决零放宽，仅减少误豁免与误放行——此串原样出现在该提交信息「Tier-0 例外理由：」行"
+        prefix = full.split("：", 1)[0]
+        self.assertIn(full, rsi_guard.registered_tier0_reasons())
+        argv = ["--base", "HEAD~1", "--enforce", "--tier", "2", "--allow-tier0", prefix]
+        log = "feat: x\n\nTier-0 例外理由：" + prefix + "\n"
+        code, out, _ = run_guard("D\tguard/guard.go\n", argv, log_output=log)
+        self.assertEqual(code, 1, out)
+        self.assertIn("[Tier-0 例外登记缺失]", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

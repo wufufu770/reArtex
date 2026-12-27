@@ -137,17 +137,23 @@ jobs:
           #
           # 注意：git diff 必须在仓库根目录跑。cd 到 web/ 之后再用 pathspec
           # "web"，路径会被解析成 web/web，永远匹配不到 —— 门就被静默架空了。
-          changed=$(git diff --name-only "$BASE" -- web \
+          # 与 scripts/precommit-test.sh 同口径：排除已删文件（biome 对不存在路径
+          # 报 internalError/io 必假红），逐文件确认存在后用数组安全传参（含空格路径）。
+          mapfile -t changed < <(git diff --name-only --diff-filter=ACMRT "$BASE" -- web \
             | sed 's|^web/||' \
             | grep -E '\.(ts|tsx|js|jsx|mjs|cjs|json|css)$' || true)
-          if [ -z "$changed" ]; then
+          existing=()
+          for f in "${changed[@]}"; do
+            [ -f "web/$f" ] && existing+=("$f")
+          done
+          if [ "${#existing[@]}" -eq 0 ]; then
             echo "本次改动没有触及 web/ 下的前端文件，跳过 lint 门"
             exit 0
           fi
           cd web
           echo "lint 下列文件："
-          echo "$changed"
-          npx biome check $changed
+          printf '%s\n' "${existing[@]}"
+          npx biome check "${existing[@]}"
 
   # ③ 敏感信息门：所有 ref 的整棵树 + 全部历史都不能出现凭据 / 本机拓扑 /
   #    私有 MCP 名 / 私有路径
