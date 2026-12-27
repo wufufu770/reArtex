@@ -77,9 +77,11 @@ func defaultCreateGoalsWithError(s *Server, ctx context.Context, t *Task, emit f
 }
 
 // failBootstrapGoalWrite 把「目标落库失败/零目标」的启动期任务落 failed，
-// 清 settling 与并发槽并留痕；只用于尚未启动 runtime 的 bootstrap 分支。
+// 释放并发槽并留痕；只用于尚未启动 runtime 的 bootstrap 分支。
+// settling 门归 settleTask 独占：bootstrap 不抢先清门（否则会与并行收尾竞争 owner，
+// 令仍在收尾的 planner/worker 提前复活双跑）；终态复活的清门统一由 admitTaskWhen
+// 的 resetTimeoutRevival 负责。
 func (s *Server) failBootstrapGoalWrite(t *Task, reason string) {
-	s.engine.settling.Delete(t.ID)
 	if s.engine.IsDeleting(t.ID) {
 		return
 	}

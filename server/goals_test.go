@@ -43,7 +43,8 @@ func TestStartTaskEngineGoalFailureReleasesSlot(t *testing.T) {
 			if !ok || tsk == nil {
 				t.Fatal("新建任务不在内存注册表")
 			}
-			// 模拟 startAdmittedTask(bootstrap) 已占 inflight，并预置残留 settling。
+			// 模拟 startAdmittedTask(bootstrap) 已占 inflight，并预置别的收尾方拥有的 settling：
+			// bootstrap 目标落库失败不得抢先清掉该门（owner 条件由 settleTask 退出时自行清）。
 			if !s.engine.beginTaskOperation(taskID) {
 				t.Fatal("无法注册 inflight")
 			}
@@ -73,8 +74,13 @@ func TestStartTaskEngineGoalFailureReleasesSlot(t *testing.T) {
 			if n := s.engine.inflightCount(taskID); n != 0 {
 				t.Fatalf("inflight 未清零: %d", n)
 			}
+			if !s.engine.isSettling(taskID) {
+				t.Fatal("bootstrap 失败不得抢清其它收尾 owner 的 settling 门")
+			}
+			// 收尾 owner 退出时自行清门。
+			s.engine.settling.Delete(taskID)
 			if s.engine.isSettling(taskID) {
-				t.Fatal("settling 未清除")
+				t.Fatal("收尾 owner 清门失败")
 			}
 			if s.engine.Started(taskID) {
 				t.Fatal("目标阻断后不得启动引擎 Run（零产出假完成风险）")

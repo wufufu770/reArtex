@@ -167,6 +167,14 @@ type Engine struct {
 	// 「已完成」）。engine 侧只判定与播报（noteLLMQuotaExhausted），暂停动作
 	// 走 server 的人工暂停同一条控制链。nil = 未装配（测试）。
 	OnLLMQuotaExhausted func(taskID string)
+	// OnLLMQuotaExhaustedSync 是 settleTask 额度拦截分支的同步自动暂停落点：
+	// 与异步 OnLLMQuotaExhausted 共用宿主暂停控制链，但必须等暂停落库返回后才
+	// 允许清 settling，避免异步窗口内 planner/worker 与收尾双跑。nil = 未装配
+	//（测试/旧装配；settleTask 回退旧异步口径）。由 installRuntimeDeps 接线。
+	OnLLMQuotaExhaustedSync func(taskID string) error
+	// setTerminalStatusGuardedFn 是终态 CAS 落库的注入点（生产恒 nil ⇒ 走
+	// m.SetTaskStatusGuarded）；单测注入写入失败以钉住 settleTask 的 fail-closed 行为。
+	setTerminalStatusGuardedFn func(id, status string) (bool, error)
 	// OnNoProgressStall 是「无有效产出窗口达标 → 任务自动暂停」的宿主落点
 	// （0.18.51）：只暂停、绝不写 done/timeout，恢复走人工 resume。engine 侧
 	// 只判定与播报，暂停动作由宿主走既有自动暂停控制链。nil = 未装配（测试）。
@@ -2110,6 +2118,12 @@ func (e *Engine) appendActivity(t *Task, r db.Activity) (int64, error) {
 // SetReadiness wires the global "an LLM provider is configured" predicate (read by
 // Ready() / the llm_configured indicator). Called once at startup.
 func (e *Engine) SetReadiness(fn func() bool) { e.readiness = fn }
+
+// SetOnLLMQuotaExhaustedSync 装配收尾路径的同步额度自动暂停回调（由
+// installRuntimeDeps 调用）。nil 表示卸载/未装配。
+func (e *Engine) SetOnLLMQuotaExhaustedSync(fn func(taskID string) error) {
+	e.OnLLMQuotaExhaustedSync = fn
+}
 
 // agentResolver 是解析器与其权威标志的原子快照（0.15.21 竞态修复：注入可能
 // 晚于任务 goroutine 的首次读取，见 resolvePtr 注释）。

@@ -1,3 +1,13 @@
+## 0.18.490 — fix(settle)：终态写失败/额度暂停/引导竞态三项收口（W2d）
+
+**现状（替换后审查报告 §2 P1-8 残留 3 P2）**：0.18.478 虽补 `defer e.settling.Delete` 但① `SetTaskStatusGuarded` err 时仍无条件 `settled=true` 致终态写失败 fail-open；② 额度拦 done 触发异步 `go OnLLMQuotaExhausted` 后立即清 `settling`，暂停未落库存在双跑窗口；③ `failBootstrapGoalWrite` 无条件下发 `settling.Delete` 与 `settleTask` 抢门竞态。
+
+**落地**：`engine_timeout.go` 仅成功 CAS 置 `settled=true`，err 分支走新增 `failSettleToFailed`（落 `failed` + IsError 活动 + `settleIntentsOnConclude`）；新增 `OnLLMQuotaExhaustedSync` 同步钩子（`runtime_deps.go` 装配 `autoPauseTaskOnLLMQuotaSync`，良性竞争 sentinel 视作已暂停），同步 pause 成功才清 `settling`，失败 fail-closed；`goals.go` 删除无条件 `settling.Delete`，门归 `settleTask` 独占。其余异步 `noteLLMQuotaExhausted` 调用点保持不变。
+
+**验证**：先钉 3 条红断言后核心 5 用例与暂停/准入/终态回归批全 PASS；`gofmt`/`go build ./server`/`go vet ./server` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.489 — fix(archive/ownership)：归档恢复 13 表逐行归属绑定（W2a）
 
 **现状（替换后审查报告 §2 P1-4）**：`db/task_archives_restore.go` 仅对 `task_scope`/`task_llm_profiles`/`intercept_pending` 逐行重绑归属，其余 13 张表与流式 `llm_records` 走 `insertArchiveRows` 裸 `INSERT ... SELECT * FROM json_populate_recordset(...)` 原样信任归档行 `task_id/exploration_id`；`mergeJSONTaskID` 还会保留归档内其它任务 ID。先钉红断言实测 6 张表混装行、流式混装与外来 `task_ids` 均被旧实现接受并提交。

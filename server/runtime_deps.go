@@ -62,12 +62,13 @@ type RuntimeDeps struct {
 	EgressDenialAuditor func(target, detail string)
 
 	// --- engine 字段注入（总控播报 / 升级观察 / 空缺唤醒 / 暂停策略）---
-	ActivityMirror      func(taskID string, r db.Activity)
-	ClaimMirror         func(taskID, workerKey string, intentID int64, summary string)
-	DenialWatcher       func(taskID, toolName, denialMessage string, intentID int64)
-	GapOpener           func(taskID int64, kind, detail string)
-	OnLLMQuotaExhausted func(taskID string)
-	OnNoProgressStall   func(taskID string)
+	ActivityMirror          func(taskID string, r db.Activity)
+	ClaimMirror             func(taskID, workerKey string, intentID int64, summary string)
+	DenialWatcher           func(taskID, toolName, denialMessage string, intentID int64)
+	GapOpener               func(taskID int64, kind, detail string)
+	OnLLMQuotaExhausted     func(taskID string)
+	OnLLMQuotaExhaustedSync func(taskID string) error
+	OnNoProgressStall       func(taskID string)
 
 	// --- agent 包级注入 ---
 	PromptOverride      func(agentKey string) (string, bool)
@@ -114,6 +115,13 @@ func (s *Server) installRuntimeDeps(deps RuntimeDeps) {
 		if deps.OnLLMQuotaExhausted != nil {
 			s.engine.OnLLMQuotaExhausted = deps.OnLLMQuotaExhausted
 		}
+		// settleTask 额度拦截的同步暂停落点：显式容器未单独提供时默认复用宿主
+		// 的同步自动暂停控制链（与异步版同链），无需改 server.New 的装配表。
+		syncQuota := deps.OnLLMQuotaExhaustedSync
+		if syncQuota == nil {
+			syncQuota = s.autoPauseTaskOnLLMQuotaSync
+		}
+		s.engine.SetOnLLMQuotaExhaustedSync(syncQuota)
 		if deps.OnNoProgressStall != nil {
 			s.engine.OnNoProgressStall = deps.OnNoProgressStall
 		}

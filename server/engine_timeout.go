@@ -242,7 +242,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 			return
 		}
 		defer e.decInflight(t.ID)
-		won, err := e.m.SetTaskStatusGuarded(t.ID, "failed")
+		won, err := e.setTerminalStatusGuarded(t.ID, "failed")
 		switch {
 		case err != nil:
 			log.Printf("[deadline] task %s 收尾取消/超时后落 failed 失败: %v", t.ID, err)
@@ -295,13 +295,22 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	status := "timeout"
 	if met {
 		if e.refuseDoneIfQuotaBlocked(t, "超时收尾判定达成") {
-			// 转自动暂停、不落 done：显式清收尾门，保证补额度 resume 后可继续跑。
+			// 转自动暂停、不落 done：必须先等同步 pause 落库再清收尾门，
+			// 否则异步 pause 未提交期间 planner/worker 可与收尾双跑；
+			// 同步 pause 失败则按 fail-closed 补落 failed，绝不留运行态空窗。
+			if e.OnLLMQuotaExhaustedSync != nil {
+				if err := e.OnLLMQuotaExhaustedSync(t.ID); err != nil {
+					log.Printf("[deadline] task %s 额度阻塞转自动暂停失败: %v", t.ID, err)
+					e.failSettleToFailed(t, "额度阻塞转自动暂停失败")
+					return
+				}
+			}
 			e.settling.Delete(t.ID)
 			return
 		}
 		status = "done"
 	}
-	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
+	won, err := e.setTerminalStatusGuarded(t.ID, status)
 	if won {
 		// 完成闸可能把「终局 planner 宣称达成」的 done 改成 timeout。
 		// 蒸馏和日志都看落库后的状态。评级在 SetTaskStatusGuarded 里只算这一次。
@@ -316,27 +325,64 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	}
 	switch {
 	case err != nil:
+		// 终态落库失败绝不能 fail-open 把 settled 置 true 后直接退出；
+		// fail-closed 补落 failed + 留痕 + 清残留意图，确保非终态不留白。
 		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
-	case won:
-		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
-		if status == "timeout" {
-			if detail, ok := e.unmetTimeoutDetail(t, "【完成闸】任务到点，目标未全部达成，终态记 timeout"); ok {
-				e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: detail})
-			}
-		}
-		// P5 传承图：goalless/终局判定为 done 的超时收尾同样蒸馏（timeout 态不蒸馏）。
-		if status == "done" && e.LegacyDistiller != nil {
-			e.LegacyDistiller(t)
-		}
-		// W9（方案 v10 §6）：超时收尾的终态同样播报 token 总量（done/timeout 都算收尾）。
-		e.emitTaskTokenTotal(t)
-		// B①（方案 v10 §15）：终态洁癖补挂之一——超时收尾落终态同样清残留意图
-		// （任务 #2 残留 19 意图的根因：5 条终态路径只接了 2 条）。
-		e.settleIntentsOnConclude(t, "超时收尾落终态：残留非终态意图统一 stopped")
+		e.failSettleToFailed(t, fmt.Sprintf("终态(%s)落库失败", status))
 	default:
-		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
+		if won {
+			log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
+			if status == "timeout" {
+				if detail, ok := e.unmetTimeoutDetail(t, "【完成闸】任务到点，目标未全部达成，终态记 timeout"); ok {
+					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: detail})
+				}
+			}
+			// P5 传承图：goalless/终局判定为 done 的超时收尾同样蒸馏（timeout 态不蒸馏）。
+			if status == "done" && e.LegacyDistiller != nil {
+				e.LegacyDistiller(t)
+			}
+			// W9（方案 v10 §6）：超时收尾的终态同样播报 token 总量（done/timeout 都算收尾）。
+			e.emitTaskTokenTotal(t)
+			// B①（方案 v10 §15）：终态洁癖补挂之一——超时收尾落终态同样清残留意图
+			// （任务 #2 残留 19 意图的根因：5 条终态路径只接了 2 条）。
+			e.settleIntentsOnConclude(t, "超时收尾落终态：残留非终态意图统一 stopped")
+		} else {
+			log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
+		}
+		// 仅 err == nil（含 won=false 已由别的路径落终态）才算收尾成功落定。
+		settled = true
 	}
-	settled = true
+}
+
+// failSettleToFailed 是 settleTask 终态落库失败 / 转暂停失败时的 fail-closed 兜底：
+// 尝试补落 failed，绝不让非终态任务留在 running 空窗；仅 CAS 胜出时留痕并清残留意图。
+func (e *Engine) failSettleToFailed(t *Task, reason string) {
+	if t == nil || e.IsDeleting(t.ID) || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		return
+	}
+	if !e.beginTaskOperation(t.ID) {
+		return
+	}
+	defer e.decInflight(t.ID)
+	won, err := e.setTerminalStatusGuarded(t.ID, "failed")
+	switch {
+	case err != nil:
+		log.Printf("[deadline] task %s fail-closed 补落 failed 失败: %v", t.ID, err)
+	case won:
+		log.Printf("[deadline] task %s fail-closed 补落 failed（%s）", t.ID, reason)
+		e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+			Summary: fmt.Sprintf("【收尾失败】%s，终态记 failed，待人工处理", reason)})
+		e.settleIntentsOnConclude(t, reason+"：残留非终态意图统一 stopped")
+	}
+}
+
+// setTerminalStatusGuarded 是 settleTask 全部终态 CAS 落库点的统一入口；
+// 生产走 Manager.SetTaskStatusGuarded，单测可注入失败驱动 fail-closed 分支。
+func (e *Engine) setTerminalStatusGuarded(id, status string) (bool, error) {
+	if e.setTerminalStatusGuardedFn != nil {
+		return e.setTerminalStatusGuardedFn(id, status)
+	}
+	return e.m.SetTaskStatusGuarded(id, status)
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the

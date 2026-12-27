@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -115,6 +116,35 @@ func (s *Server) autoPauseTaskOnLLMQuota(taskID string) {
 	log.Printf("[task] #%s 因模型链耗尽自动暂停（等待人工恢复）", taskID)
 }
 
+// 暂停控制链的良性竞争性结果：语义上「已经达到无需再暂停」的状态，同步版
+// autoPauseTaskOnLLMQuotaSync 据此判定暂停已落实（不是基础设施失败）。
+var (
+	errTaskDeletingCannotPause = errors.New("任务正在删除，无法控制")
+	errTaskTerminalCannotPause = errors.New("终态任务不能执行暂停")
+	errTaskAlreadyPaused       = errors.New("任务已经暂停")
+)
+
+// autoPauseTaskOnLLMQuotaSync 是 settleTask 额度分支的同步自动暂停：与异步版
+// autoPauseTaskOnLLMQuota 复用同一条 applyTaskControlWithCause("pause") 控制链，
+// 但把落库结果同步上抛，供 settleTask 在清 settling 前确认暂停已提交。
+func (s *Server) autoPauseTaskOnLLMQuotaSync(taskID string) error {
+	t, ok := s.m.Task(taskID)
+	if !ok || t == nil {
+		return fmt.Errorf("task %s not found", taskID)
+	}
+	if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByUser); err != nil {
+		switch {
+		case errors.Is(err, errTaskAlreadyPaused), errors.Is(err, errTaskTerminalCannotPause), errors.Is(err, errTaskDeletingCannotPause):
+			// 已被异步回调/人工先暂停、或已终态/删除中：无需再暂停，收尾门可安全清除。
+			return nil
+		default:
+			return err
+		}
+	}
+	log.Printf("[task] #%s 因模型链耗尽同步自动暂停（等待人工恢复）", taskID)
+	return nil
+}
+
 func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause error) (taskControlResult, error) {
 	// F1（方案 v9.2 §3.5）：成功与失败都落显式日志。此前失败静默（错误只进
 	// HTTP 409 body）——用户点「重新开始」没生效时服务端一条日志都没有，排障
@@ -149,18 +179,18 @@ func (s *Server) applyTaskControlInner(t *Task, action string, pauseCause error)
 		defer s.concMu.Unlock()
 		current, exists := s.m.Task(t.ID)
 		if !exists || current != t || s.engine.IsDeleting(t.ID) {
-			return out, fmt.Errorf("任务正在删除，无法控制")
+			return out, errTaskDeletingCannotPause
 		}
 		if !s.engine.beginTaskOperation(t.ID) {
-			return out, fmt.Errorf("任务正在删除，无法控制")
+			return out, errTaskDeletingCannotPause
 		}
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
 		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf("终态任务不能执行暂停")
+			return out, errTaskTerminalCannotPause
 		}
 		if lifecycle.Paused {
-			return out, fmt.Errorf("任务已经暂停")
+			return out, errTaskAlreadyPaused
 		}
 		wasQueued := lifecycle.Queued
 		wasEnginePaused := s.engine.IsPaused(t.ID)
