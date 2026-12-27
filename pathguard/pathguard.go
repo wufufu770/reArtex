@@ -312,8 +312,11 @@ func Check(toolName string, input []byte, workingDir string) error {
 	}
 	hasFilter := hasRecursiveFileFilter(toolName, in)
 	for _, combo := range searchComboCandidates(toolName, in) {
-		if err := checkGlobPath(combo, workingDir, hasFilter); err != nil {
-			return fmt.Errorf("拒绝 %s 的 path+通配组合 %q: %w", toolName, combo, err)
+		// Tier-0（A-16）：path/glob/pattern 里的 ANSI-C 引用就地解码后现形。
+		for _, s := range append([]string{combo}, AnsiCQuoteSources(combo)...) {
+			if err := checkGlobPath(s, workingDir, hasFilter); err != nil {
+				return fmt.Errorf("拒绝 %s 的 path+通配组合 %q: %w", toolName, combo, err)
+			}
 		}
 	}
 	for _, key := range params {
@@ -321,23 +324,28 @@ func Check(toolName string, input []byte, workingDir string) error {
 		if !ok || raw == "" {
 			continue // 参数缺省时工具回落到 WorkingDir，不构成越界
 		}
-		// P1-6：含 glob 元字符的路径不能当字面量解析——resolveReal 对不存在的
-		// 模式只回退到父目录锚点，而 Bash / Glob 工具会在运行时把通配符展开成
-		// 真实秘密路径（/app/conf?g.json → /app/config.json）。
-		if HasGlobMeta(raw) {
-			if err := checkGlobPath(raw, workingDir, hasFilter); err != nil {
+		// Tier-0（A-16）：`$'/app/jwt\x2ekey'` 这类 ANSI-C / locale 引用在
+		// 工具侧已解码为字面路径，原串并不含秘密子串；把解码候选并入输入扫描，
+		// 沿用同一套 glob / 真实路径 / 秘密根判定。普通 `$` 文本不产生额外候选。
+		for _, s := range append([]string{raw}, AnsiCQuoteSources(raw)...) {
+			// P1-6：含 glob 元字符的路径不能当字面量解析——resolveReal 对不存在的
+			// 模式只回退到父目录锚点，而 Bash / Glob 工具会在运行时把通配符展开成
+			// 真实秘密路径（/app/conf?g.json → /app/config.json）。
+			if HasGlobMeta(s) {
+				if err := checkGlobPath(s, workingDir, hasFilter); err != nil {
+					return fmt.Errorf("拒绝 %s %s=%q: %w", toolName, key, raw, err)
+				}
+				continue
+			}
+			resolved, err := resolveReal(s, workingDir)
+			if err != nil {
+				// 解析不出真实路径（含悬空符号链接）时不猜，按拒绝处理更安全；
+				// 代价是极少数畸形路径会误伤。
 				return fmt.Errorf("拒绝 %s %s=%q: %w", toolName, key, raw, err)
 			}
-			continue
-		}
-		resolved, err := resolveReal(raw, workingDir)
-		if err != nil {
-			// 解析不出真实路径（含悬空符号链接）时不猜，按拒绝处理更安全；
-			// 代价是极少数畸形路径会误伤。
-			return fmt.Errorf("拒绝 %s %s=%q: %w", toolName, key, raw, err)
-		}
-		if err := denyReason(resolved, hasFilter); err != nil {
-			return fmt.Errorf("拒绝 %s %s=%q: %w", toolName, key, raw, err)
+			if err := denyReason(resolved, hasFilter); err != nil {
+				return fmt.Errorf("拒绝 %s %s=%q: %w", toolName, key, raw, err)
+			}
 		}
 	}
 	return nil
@@ -571,33 +579,36 @@ func checkRecursiveSearchRoot(toolName string, in map[string]any, workingDir str
 			rootRaw = "."
 		}
 	}
-	real, err := resolveReal(rootRaw, workingDir)
-	if err != nil {
-		return fmt.Errorf("解析递归搜索根 %q 失败: %w", rootRaw, err)
-	}
-	// A8-P0-1：与 denyReason 根 "/" 无条件拒绝同口径，停用过滤位放行分支与
-	// RootFilterHitsProc 推算，彻底消除未登记目录型秘密下的文件读取面。
-	if real == "/" {
-		return fmt.Errorf("递归搜索根 %q 覆盖全部目录（含 ARTEX 平台自身的凭据/控制面文件及其下未逐条登记的文件）", rootRaw)
-	}
-	if err := denyReason(real, false); err != nil {
-		return err
-	}
-	if procSecretAncestor(real) {
-		return fmt.Errorf("递归搜索根 %q 覆盖 /proc 进程环境/描述符入口", rootRaw)
-	}
-	hasFilter := hasRecursiveFileFilter(toolName, in)
-	// A6-P0-2：real+"/" 在 real=="/" 时是 "//"，任何 "/app/..." 秘密都失配；
-	// real 已保证非 "/"，以 strings.TrimSuffix(real, "/")+"/" 作段边界。
-	realPrefix := strings.TrimSuffix(real, "/") + "/"
-	if !hasFilter {
-		for _, e := range secretEntries() {
-			if real == e || strings.HasPrefix(e, realPrefix) {
-				return fmt.Errorf("递归搜索根 %q 之下登记有 ARTEX 平台自身的凭据/控制面文件 (%s)", rootRaw, e)
-			}
+	// Tier-0（A-16）：Grep/Glob 的 path 若为 ANSI-C 引用，解码后再做递归根判定。
+	for _, root := range append([]string{rootRaw}, AnsiCQuoteSources(rootRaw)...) {
+		real, err := resolveReal(root, workingDir)
+		if err != nil {
+			return fmt.Errorf("解析递归搜索根 %q 失败: %w", rootRaw, err)
 		}
-	} else if SearchFilterHitsSecretDir(real, RecursiveFileFilters(toolName, in)) {
-		return fmt.Errorf("递归搜索根 %q 的文件过滤位可能命中其下目录型凭据/控制面文件", rootRaw)
+		// A8-P0-1：与 denyReason 根 "/" 无条件拒绝同口径，停用过滤位放行分支与
+		// RootFilterHitsProc 推算，彻底消除未登记目录型秘密下的文件读取面。
+		if real == "/" {
+			return fmt.Errorf("递归搜索根 %q 覆盖全部目录（含 ARTEX 平台自身的凭据/控制面文件及其下未逐条登记的文件）", rootRaw)
+		}
+		if err := denyReason(real, false); err != nil {
+			return err
+		}
+		if procSecretAncestor(real) {
+			return fmt.Errorf("递归搜索根 %q 覆盖 /proc 进程环境/描述符入口", rootRaw)
+		}
+		hasFilter := hasRecursiveFileFilter(toolName, in)
+		// A6-P0-2：real+"/" 在 real=="/" 时是 "//"，任何 "/app/..." 秘密都失配；
+		// real 已保证非 "/"，以 strings.TrimSuffix(real, "/")+"/" 作段边界。
+		realPrefix := strings.TrimSuffix(real, "/") + "/"
+		if !hasFilter {
+			for _, e := range secretEntries() {
+				if real == e || strings.HasPrefix(e, realPrefix) {
+					return fmt.Errorf("递归搜索根 %q 之下登记有 ARTEX 平台自身的凭据/控制面文件 (%s)", rootRaw, e)
+				}
+			}
+		} else if SearchFilterHitsSecretDir(real, RecursiveFileFilters(toolName, in)) {
+			return fmt.Errorf("递归搜索根 %q 的文件过滤位可能命中其下目录型凭据/控制面文件", rootRaw)
+		}
 	}
 	return nil
 }

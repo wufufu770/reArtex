@@ -120,6 +120,140 @@ func pathCandidates(tok string) []string {
 	return out
 }
 
+// ============================================================================
+// Tier-0（A-16）：ANSI-C / locale 引用的就地解码扫描源
+//
+// Bash 的 `$'/app/jwt\x2ekey'`、`$"/app/jwt\x2ekey"` 在执行前会把 \xHH /
+// \uHHHH / \OOO / \n 等转义还原成字面字符。原串在短路表与各层路径判定里
+// 不含 `/app/jwt.key`：`resolveLeftToRight` 对不存在的字面路径按原样拼回，
+// 秘密清单与宽松正则字符类都不命中。
+//
+// 口径与 internal/sodpolicy/baseline.go:curlDecodeValue 一致（下沉到共用层），
+// 但改为【就地】替换：只把匹配的 `$'...'` / `$"..."` 整段换成解码后的字面值，
+// 其余字符（包括 cd、变量、相邻引号拼接与命令其余部分）原样保留，直接并入既有
+// token 切分与路径判定链。无 `$'`/`$"` 或引号不闭合时返回 nil——普通 `$` 文本
+// （`$HOME`、`awk '{print $1}'`）原封不动，不产生额外扫描源也不引入误伤。
+// ============================================================================
+
+// AnsiCQuoteSources 返回 s 中所有 `$'...'` / `$"..."` 就地解码后的扫描源。
+// 一次替换所有配对引用；无匹配时返回 nil。
+func AnsiCQuoteSources(s string) []string {
+	if !strings.Contains(s, "$'") && !strings.Contains(s, `$"`) {
+		return nil
+	}
+	var out strings.Builder
+	changed := false
+	for i := 0; i < len(s); {
+		if s[i] == '$' && i+1 < len(s) && (s[i+1] == '\'' || s[i+1] == '"') {
+			quote := s[i+1]
+			start := i + 2
+			j := start
+			closed := false
+			for j < len(s) {
+				if s[j] == '\\' && j+1 < len(s) {
+					j += 2
+					continue
+				}
+				if s[j] == quote {
+					closed = true
+					break
+				}
+				j++
+			}
+			if closed {
+				out.WriteString(decodeAnsiCBody(s[start:j]))
+				i = j + 1
+				changed = true
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return nil
+	}
+	return []string{out.String()}
+}
+
+// decodeAnsiCBody 还原 ANSI-C 引用体里的转义序列（与 curlDecodeValue 同口径）。
+// \xHH（1~2 位十六进制）、\uHHHH、\UHHHHHHHH、\OOO（1~3 位八进制）仅在
+// 解码值 <= 0x7f 时写入字节；\n/\t/\r/\a/\b/\f/\v/\e 还原为控制字符；
+// 其余 \D 还原为 D（含 \\、\'、\"），畸形转义保留字面，绝不静默吞路径段。
+func decodeAnsiCBody(body string) string {
+	var out strings.Builder
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c != '\\' || i+1 >= len(body) {
+			out.WriteByte(c)
+			continue
+		}
+		i++
+		switch body[i] {
+		case 'x', 'u', 'U':
+			n := 2
+			if body[i] == 'u' {
+				n = 4
+			} else if body[i] == 'U' {
+				n = 8
+			}
+			j := i + 1
+			end := j + n
+			if end > len(body) {
+				end = len(body)
+			}
+			k := j
+			for k < end && isHexDigit(body[k]) {
+				k++
+			}
+			if k > j && (body[i] == 'x' || k-j == n) {
+				if v, err := strconv.ParseUint(body[j:k], 16, 32); err == nil && v <= 0x7f {
+					out.WriteByte(byte(v))
+					i = k - 1
+					continue
+				}
+			}
+			out.WriteByte(body[i])
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			j := i
+			for j < len(body) && j < i+3 && body[j] >= '0' && body[j] <= '7' {
+				j++
+			}
+			if v, err := strconv.ParseUint(body[i:j], 8, 8); err == nil && v <= 0x7f {
+				out.WriteByte(byte(v))
+				i = j - 1
+				continue
+			}
+			i--
+			out.WriteByte(body[i])
+		case 'n':
+			out.WriteByte('\n')
+		case 't':
+			out.WriteByte('\t')
+		case 'r':
+			out.WriteByte('\r')
+		case 'a':
+			out.WriteByte('\a')
+		case 'b':
+			out.WriteByte('\b')
+		case 'f':
+			out.WriteByte('\f')
+		case 'v':
+			out.WriteByte('\v')
+		case 'e', 'E':
+			out.WriteByte(0x1b)
+		default:
+			// \\ / \' / \" / \? 及未知 \D => D。
+			out.WriteByte(body[i])
+		}
+	}
+	return out.String()
+}
+
+func isHexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
 // stringValues 递归取出 JSON 里的所有字符串值。
 func stringValues(v any, out *[]string) {
 	switch t := v.(type) {
@@ -182,6 +316,13 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 		uriPaths = append(uriPaths, fileURICandidates(s)...)
 	}
 	strs = append(strs, uriPaths...)
+	// Tier-0（A-16）：`$'...'` / `$"..."` 就地解码后的扫描源并入现形判定，
+	// 覆盖 `cat $'/app/jwt\x2ekey'` 等 ANSI-C 引用形态；无此类引用零开销。
+	var ansiSources []string
+	for _, s := range strs {
+		ansiSources = append(ansiSources, AnsiCQuoteSources(s)...)
+	}
+	strs = append(strs, ansiSources...)
 	// A-P0-3：Grep/Glob 的 path 与通配位组合后才现形为秘密，补进扫描源。
 	// A-P0-1：map 取值统一按 EqualFold 折叠归一，≥2 折叠键（含转义等价）
 	// fail-closed 拒绝，不得照执行侧 json.Unmarshal 结构体挑后值。
@@ -406,6 +547,15 @@ func checkCandidate(toolName, cand, base string, hasFileFilter bool) error {
 // 里的 jwt.key 单独成 token，此前整段被漏掉。裸候选收紧上限——它本质是文件名，
 // 超长 token 是压缩文本之类的杂物，不值得为它逐层爬文件系统。
 func tokenCandidates(tok string) []string {
+	cands := tokenCandidatesPlain(tok)
+	for _, src := range AnsiCQuoteSources(tok) {
+		cands = append(cands, tokenCandidatesPlain(src)...)
+	}
+	return cands
+}
+
+// tokenCandidatesPlain 对单个（已解码或不含 ANSI-C 引用的）token 提取路径候选。
+func tokenCandidatesPlain(tok string) []string {
 	cands := pathCandidates(tok)
 	bare := strings.TrimRight(tok, ".,;:!)\"'")
 	// 0.18.4：含 / 但无路径起点的 token（`data/traffic/_ca/x.pem`）此前只取「从
@@ -764,6 +914,16 @@ func GlobHitsPlatformSecret(pattern string) bool {
 }
 
 func denyGlobPattern(pattern string) error {
+	// Tier-0（A-16）：ANSI-C 引用里的 \xHH 等转义解码后才现形为 glob 秘密模式。
+	for _, src := range AnsiCQuoteSources(pattern) {
+		if err := denyGlobPatternPlain(src); err != nil {
+			return err
+		}
+	}
+	return denyGlobPatternPlain(pattern)
+}
+
+func denyGlobPatternPlain(pattern string) error {
 	// A-P1-1：不把 glob+.. 模式交给 filepath.Clean / 模式匹配。
 	if hasGlobBeforeDotdot(pattern) {
 		return fmt.Errorf("glob 模式 %q 在通配符段后含 .. 回溯——按拒绝处理", pattern)
@@ -794,6 +954,16 @@ func denyGlobPattern(pattern string) error {
 
 // checkGlobPath 是含 glob 元字符候选的统一判定入口（Check 与 tokens 层共用）。
 func checkGlobPath(cand, base string, hasFileFilter bool) error {
+	// Tier-0（A-16）：解码后的 ANSI-C 引用候选同样走 glob 现形与秘密根判定。
+	for _, src := range AnsiCQuoteSources(cand) {
+		if err := checkGlobPathPlain(src, base, hasFileFilter); err != nil {
+			return err
+		}
+	}
+	return checkGlobPathPlain(cand, base, hasFileFilter)
+}
+
+func checkGlobPathPlain(cand, base string, hasFileFilter bool) error {
 	// A-P1-1：含 glob 且余段含 .. 的模式一律 fail-closed，不进 Clean/Glob。
 	if hasGlobBeforeDotdot(cand) {
 		return fmt.Errorf("glob 模式 %q 在通配符段后含 .. 回溯——按拒绝处理", cand)

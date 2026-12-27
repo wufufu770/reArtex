@@ -1,3 +1,13 @@
+## 0.18.446 — fix(pathguard/guard)：ANSI-C就地解码扫描源闭合凭据护栏（STEP3-19 P0-1护栏层，A-16）
+
+**现状**：`cat $'/app/jwt\x2ekey'` 及同族 `.env`/`config.json`/`/proc/self/environ` 的原串经 `resolveLeftToRight` 字面拼回不命中秘密清单，宽松正则不含 `\`/`$`，四层同源漏判。
+
+**落地**：把 `curlDecodeValue` 口径下沉为 `pathguard.AnsiCQuoteSources` 就地解码扫描源，统一并入 `CheckInputPaths`/`tokenCandidates`/`denyGlobPattern`/`checkGlobPath`、`Check`/递归搜索根，以及 `guard/shortcircuit.go` 主/宽松正则与 `globCredentialHit`；普通 `$` 文本零误伤（A-16 留痕）。
+
+**验证**：`./pathguard ./guard` 定向隔离回归全绿；`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.445 — fix(shellcmd)：ANSI-C引用双tokenizer解码与HasAnsiC fail-closed（STEP3-19 P0-1词法层，A-16）
 
 **现状**：`TokenizeArgvLegacy` 与 `splitSegmentTokens` 不解码 Bash ANSI-C 引用 `$'...'`，`cat $'/app/jwt\x2ekey'` 得 argv=`$/app/jwt\x2ekey`，三层凭据护栏失配且 `cat` 被判严格只读。

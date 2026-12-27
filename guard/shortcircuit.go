@@ -158,10 +158,28 @@ var platformCredentialRe = regexp.MustCompile(
 // （如 "/app/j w t . k e y"）。G-03 深解码只处理 JSON 转义，对字面插入的
 // 空格无效，故此条不是冗余。
 //
+// Tier-0（A-16）：字符类补入 `\` 与 `$`，覆盖 ANSI-C 引用未解码时的
+// `$'/app/jwt\x2ekey'` 等形态；解码候选另由 ansiCScanTexts 提供，二者纵深互补。
+//
 // 必须带 /app/ 前缀：裸的 `j[\s._-]*w…` 会连渗透目标上名为 jwt.key 的
 // 文件一起拦掉，而那可能正是要取的证据。
 var platformCredentialLooseRe = regexp.MustCompile(
-	`(?i)/app/j[\s._-]*w[\s._-]*t[\s._-]*\.?[\s._-]*k[\s._-]*e[\s._-]*y`)
+	`(?i)/app/j[\s._\\$-]*w[\s._\\$-]*t[\s._\\$-]*\.?[\s._\\$-]*k[\s._\\$-]*e[\s._\\$-]*y`)
+
+// ansiCScanTexts 按 pathguard.AnsiCQuoteSources 的同一就地解码口径，为原文与
+// G-03 归一化文本追加 `$'...'` / `$"..."` 解码后的扫描文本。
+// 无 ANSI-C / locale 引用时不增加额外扫描源，普通 `$` 文本零误伤。
+func ansiCScanTexts(texts ...string) []string {
+	out := make([]string, 0, len(texts)*2)
+	for _, s := range texts {
+		if s == "" {
+			continue
+		}
+		out = append(out, s)
+		out = append(out, pathguard.AnsiCQuoteSources(s)...)
+	}
+	return out
+}
 
 // globCredentialHit 补上 platformCredentialRe 的通配符盲区（P1-6）。
 //
@@ -171,38 +189,40 @@ var platformCredentialLooseRe = regexp.MustCompile(
 // 因此启动期注入的自定义 jwt.key / ARTEX_MASTER_KEY_FILE 也被覆盖）。
 func globCredentialHit(input []byte, normalized string) bool {
 	scan := func(s string) bool {
-		for _, chunk := range pathguard.GlobPathChunks(s) {
-			if !pathguard.HasGlobMeta(chunk) {
-				continue
-			}
-			// A12-P1 同步确认：braceAlts 逗号备选 >16 项现也返回 overflow=true，
-			// BraceVariantsBounded 随之下发保守模式与 overflow；下方溢出分支
-			// 调用 ConservativeGlobHitsSecret 兜住 /app/{a,b,...,q}wt.key，
-			// 不放宽任何既有拒绝面。
-			variants, overflow := pathguard.BraceVariantsBounded(chunk)
-			for _, variant := range variants {
-				if pathguard.GlobHitsPlatformSecret(variant) {
-					return true
+		for _, src := range ansiCScanTexts(s) {
+			for _, chunk := range pathguard.GlobPathChunks(src) {
+				if !pathguard.HasGlobMeta(chunk) {
+					continue
 				}
-				// 相对回溯（工作目录 <data>/sessions/<key>）：../../ 到 <data>，
-				// ../../../ 到 /app，两个落点都要按模式保守判定。
-				if rel, ok := appRelativeSuffix(variant); ok {
-					if pathguard.GlobHitsPlatformSecret("/app/"+rel) ||
-						pathguard.GlobHitsPlatformSecret("/app/data/"+rel) {
+				// A12-P1 同步确认：braceAlts 逗号备选 >16 项现也返回 overflow=true，
+				// BraceVariantsBounded 随之下发保守模式与 overflow；下方溢出分支
+				// 调用 ConservativeGlobHitsSecret 兜住 /app/{a,b,...,q}wt.key，
+				// 不放宽任何既有拒绝面。
+				variants, overflow := pathguard.BraceVariantsBounded(chunk)
+				for _, variant := range variants {
+					if pathguard.GlobHitsPlatformSecret(variant) {
 						return true
 					}
+					// 相对回溯（工作目录 <data>/sessions/<key>）：../../ 到 <data>，
+					// ../../../ 到 /app，两个落点都要按模式保守判定。
+					if rel, ok := appRelativeSuffix(variant); ok {
+						if pathguard.GlobHitsPlatformSecret("/app/"+rel) ||
+							pathguard.GlobHitsPlatformSecret("/app/data/"+rel) {
+							return true
+						}
+					}
 				}
-			}
-			// A-P2-6 / A12-P1：溢出不得按有界子集放行；与 denyGlobPattern 同口径，
-			// 按保守 globCouldMatch 判定命中，消除纵深口径漂移。
-			if overflow {
-				if pathguard.ConservativeGlobHitsSecret(chunk) {
-					return true
-				}
-				if rel, ok := appRelativeSuffix(chunk); ok {
-					if pathguard.ConservativeGlobHitsSecret("/app/"+rel) ||
-						pathguard.ConservativeGlobHitsSecret("/app/data/"+rel) {
+				// A-P2-6 / A12-P1：溢出不得按有界子集放行；与 denyGlobPattern 同口径，
+				// 按保守 globCouldMatch 判定命中，消除纵深口径漂移。
+				if overflow {
+					if pathguard.ConservativeGlobHitsSecret(chunk) {
 						return true
+					}
+					if rel, ok := appRelativeSuffix(chunk); ok {
+						if pathguard.ConservativeGlobHitsSecret("/app/"+rel) ||
+							pathguard.ConservativeGlobHitsSecret("/app/data/"+rel) {
+							return true
+						}
 					}
 				}
 			}
@@ -360,8 +380,17 @@ func shortCircuit(toolName string, input []byte) *intercept.Decision {
 	// raw 匹配就漏——NormalizeToolInput 的递归解码把传输层转义解开后再匹配。
 	// 归一化失败（非 JSON）返回空串，保持纯 raw 匹配（零行为差异）。
 	normalized := intercept.NormalizeToolInput(input)
-	if platformCredentialRe.Match(input) || platformCredentialLooseRe.Match(input) ||
-		(normalized != "" && (platformCredentialRe.MatchString(normalized) || platformCredentialLooseRe.MatchString(normalized))) ||
+	// Tier-0（A-16）：原始字节与 G-03 归一化文本之外，再按 pathguard 同一口径
+	// 就地解码 `$'...'` / `$"..."` 里的 \xHH / \uHHHH / \OOO 等转义，
+	// 覆盖 `cat $'/app/jwt\x2ekey'` 这类 ANSI-C 引用形态。
+	hit := platformCredentialRe.Match(input) || platformCredentialLooseRe.Match(input)
+	for _, s := range ansiCScanTexts(string(input), normalized) {
+		if platformCredentialRe.MatchString(s) || platformCredentialLooseRe.MatchString(s) {
+			hit = true
+			break
+		}
+	}
+	if hit ||
 		globCredentialHit(input, normalized) ||
 		searchCredentialHit(toolName, input) {
 		return &intercept.Decision{
