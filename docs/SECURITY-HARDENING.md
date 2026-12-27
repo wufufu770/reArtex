@@ -337,10 +337,10 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-14 | 0.18.41（A59-3，本地提交未推送） | agent/toolpolicy.go | AUTO-59 A59-3：agent/toolpolicy.go 把 pc.WorkingDir 交给 checkActionGateWithWorkDir（AUTO-59 运行面身份第三面；Tier-0 一行，唯一放行开关，失败方向仍是删不了） | 用户已显式授权全部 Tier-0 改动；本轮指示「认账，SD-7 后连续实施 A59-1..A59-5」 |
 | 2026-12-18 | 0.18.67（本地提交未推送） | internal/sod/chain.go（taskInternalWriteTools 新增 list_task_worker_traces / search_task_worker_traces 两行只读条目及安全前提注释，含相邻两行 gofmt 空白对齐）、internal/sod/task_internal_host_tools_test.go（新增；internal/sod/ 是整目录 Tier-0，测试文件不豁免）及本登记行 | A-16 Tier-0 例外（0.18.67）：reporter 已绑定且其种子提示词第 3 步要求调用的两个跨任务只读 host 工具 list_task_worker_traces / search_task_worker_traces 未登记在 internal/sod/chain.go 的 taskInternalWriteTools，落到意图规整后按「无可判定目标」fail-closed 误拒；本卡仅向该任务内表加两行只读条目（跳过 LLM 规整、scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑，不改 sodpolicy.NotGatedTools、不改任何既有测试文件 | 用户 2026-12-18 明确授权本 Tier-0 卡按 A-16 流程修改（卡面「已获用户 A-16 授权」）；影响面：仅跳过 LLM 意图规整（scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑；工具仍进 SoD 链（GatedTool=true）且不在 sodpolicy.NotGatedTools；未改任何既有测试文件；回滚 = 单提交 revert |
 
-**0.18.68–0.18.245 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
-0.18.246–0.18.248 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.248 追加登记
-（append-only）」表中（含 0.18.68、0.18.69、0.18.71…0.18.243、0.18.244；当前
-0.18.245 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
+**0.18.68–0.18.340 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
+0.18.340 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.340 追加登记
+（append-only）」表中（含 0.18.68、0.18.69、0.18.71…0.18.334、0.18.340；当前
+0.18.340 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
 行，不删除、不改写任何历史行。
 
 以后新增例外按上表格式追加。清单一经登记不得删除——撤销某次例外等于要求把文件改回去，
@@ -410,7 +410,7 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 **未推送：** 本卡只留本地提交，未推送、未触碰任何远端。
 
 
-### 0.18.50–0.18.248 追加登记（append-only，含格式补记行）
+### 0.18.50–0.18.340 追加登记（append-only，含格式补记行与错误校正行）
 
 > 以下逐行沿用主表五列格式；原 0.18.50 行曾以 `- ` 列表前缀破坏表格格式，此处仅补 `| ` 归位，行内容不改（另有独立格式补记行）。
 
@@ -470,3 +470,6 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-27 | 0.18.333（本地提交未推送） | internal/shellcmd/readonly.go | Step3 二轮安全门 A-P1-3（Tier-0，需 A-16）：jq 原在 pureReadOnly 无条件放行，jq -n system("iptables -F") 绕过只读豁免与锁定破坏基线；改为 qj 程序体含 system/input/@uri/env/load/source 等执行/外联/读文件内建时 fail-closed 返回非只读（明确 jq_readonly 白名单方向，保留 jq . 只读形态），不放宽任何门——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只收紧 jq 危险程序判定，回滚 = 单提交 revert |
 | 2026-12-27 | 0.18.334（本地提交未推送） | netguard/netguard.go | Step3 二轮安全门 A-P1-4（Tier-0，需 A-16）：netguard.Policy.Transport 原继承 http.DefaultTransport 的 ProxyFromEnvironment，环境代理使 ResolveOnceDialContext/dialControl 只校验代理地址、ForbiddenIP 与受限段守卫看不到真实目标；与 mcphttp/client.go/notify/http.go 同口径显式 clone.Proxy=nil，仅收紧拨号守卫，不放宽任何放行——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：禁用环境代理绕过拨号守卫，回滚 = 单提交 revert |
 | 2026-12-27 | 0.18.313（本地提交未推送，b16c7a9；补独立登记，0.18.335 D-P2-3） | internal/sod/sod_safety_pins_test.go（安全钉断言对齐模式键 fail-closed 契约：非只读形态与范围变化后必须重新规整、不得命中模式缓存） | Step 3 审计 B P1（Tier-0，需 A-16）：PatternKey 此前仅按 tool+host+method 归集且不检查 fastPathDenied，curl 带 -d 与 curl 管道 sh 同键，后者复用干净结果的 AnomalyFlag=false/单意图，绕过 gate.go:306-314 异常审查与 chain.go:799-830 复合动作审查。修法将模式键入口收束至既有确定性快路径白名单（!fastPathDenied + DeterministicFastPath 命中）与单目标约束，并加入纯确定性形态类别分量；危险形态无模式键、模型结论不落模式池。未放宽任何门，五道检查/裁决/一次性凭证/AgentKeyFromContext/否决字符与词表零改动 | 用户 2026-12-23 全量授权；影响面：仅改 Tier-0 测试断言以对齐 0.18.309 的 fail-closed 契约，不改任何生产判定；与 0.18.309 共用同一实际理由串（b16c7a9「Tier-0 例外理由：」行逐字一致）；回滚 = 单提交 revert |
+| 2026-12-25 | 0.18.247（cc9d056，本地提交未推送；理由列错误校正，D-P2-1，append-only） | guard/testmain_test.go、intercept/testmain_test.go、internal/sod/testmain_test.go、internal/evolution/nochange.go、docs/RSI修改标准.md（沿用 :456 历史登记文件清单，本行仅追加逐字理由校正，不删历史行） | A-16 Tier-0 例外（0.18.247）：历史假通过测试门/CI 门与文档漂移修复——4 个 Tier-0 文件仅补 TestMain fail-closed 与标准口径对齐，不放宽任何安全判定——此串原样出现在 cc9d056 提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 错误校正（D-P2-1，append-only）：原 :456 行理由列误写「5 个 Tier-0 文件仅补 TestMain fail-closed、删零引用死常量与标准口径对齐」，与 cc9d056 提交信息「Tier-0 例外理由：」行不逐字一致（提交实际为「4 个 Tier-0 文件仅补 TestMain fail-closed 与标准口径对齐」），导致 `--base` 留痕校验判留痕缺失；本行以逐字一致的实际串独立追加校正，历史登记行未删除；用户 2026-12-23 全量授权 |
+| 2026-12-14 | 0.18.36（SD-6，d55c222，本地提交未推送；理由列错误校正，D-P2-1，append-only） | internal/sod/mergedgate.go、internal/sod/mergedgate_lowrisk_test.go（沿用 :336 历史登记文件清单，本行仅追加逐字理由校正，不删历史行） | SD-6 auditor 失败后的确定性低风险放行：internal/sod/mergedgate.go 只为 cat==nil 的兜底加一条默认关的第二档（Tier-0 例外：默认关 + 显式确认标记；只跳过 LLM 裁决、闸门五道检查照跑；命中种类与越界/授权收紧/配额三出口一律不放行；每任务 20 次预算）——同串亦覆盖新增测试 internal/sod/mergedgate_lowrisk_test.go（internal/sod/ 整目录 Tier-0，测试文件不豁免）；登记见 docs/SECURITY-HARDENING.md 例外表 0.18.36 行与 docs/安全不变量清单.md §4。——此串原样出现在 d55c222 提交信息「Tier-0 例外理由：」行，即 `--allow-tier0` 匹配串 | 错误校正（D-P2-1，append-only）：原 :336 行理由列仅摘取到「每任务 20 次预算）」并接「——此串原样出现在...」，与 d55c222 提交信息「Tier-0 例外理由：」行不逐字一致（缺少「——同串亦覆盖新增测试 ... §4。」整段），导致 `--base` 留痕校验判留痕缺失；本行以逐字一致的实际串独立追加校正，历史登记行未删除；用户 2026-12-14 明确批准 |
+| 2026-12-27 | 0.18.343（本地提交未推送） | internal/sodpolicy/baseline.go、internal/shellcmd/readonly.go、internal/sod/chain.go | STEP3 三轮安全门 P0-1/P1-1/P1-6（Tier-0，需 A-16）：闭合 JSON \uXXXX 转义/重复键绕过锁定基线、jq -f/外部程序旗标绕过只读判定、BashLocalTaskDir 原始字节绕过范围检查；执行面与基线/范围门统一按 JSON 解码后的 command 判定，重复键/转义等价键/.. 归一越界一律 fail-closed，五道检查、锁定基线与裁决零放宽，仅减少误放行——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只按解码后真实命令扫描与收紧只读白名单，回滚 = 单提交 revert |

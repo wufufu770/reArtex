@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1505,10 +1506,59 @@ func commandTouchesNetwork(cmd string) bool {
 // 被当域名）只影响「少一条豁免」，方向安全。
 var networkIndicatorRe = regexp.MustCompile(`(?i)(?:https?|ftp|wss?)://|\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[a-z0-9.-]+\.[a-z]{2,}:\d{2,5}\b|(?:^|[^/A-Za-z0-9._\-])[a-z0-9-]+(?:\.[a-z0-9-]+)+\.[a-z]{2,}\b`)
 
+// bashCommandForScope 从 Bash 载荷 JSON 解码出真正的 command 字段。
+// 非 JSON 对象、无 command、重复键（含 \u0063ommand 转义等价键）或 command
+// 非字符串一律 fail-closed（ok=false），避免 \uXXXX 转义让范围检查看到假命令。
+func bashCommandForScope(payload []byte) (string, bool) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &obj); err != nil || obj == nil {
+		return string(payload), false
+	}
+	dec := json.NewDecoder(strings.NewReader(string(payload)))
+	tok, err := dec.Token()
+	if err != nil {
+		return string(payload), false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return string(payload), false
+	}
+	var raws []json.RawMessage
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return string(payload), false
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return string(payload), false
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return string(payload), false
+		}
+		if key == "command" {
+			raws = append(raws, raw)
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return string(payload), false
+	}
+	if len(raws) != 1 {
+		return string(payload), false
+	}
+	var cmd string
+	if err := json.Unmarshal(raws[0], &cmd); err != nil {
+		return string(payload), false
+	}
+	return cmd, true
+}
+
 // BashLocalTaskDir 判定一次 Bash 调用是否【只】引用本任务工作区内的绝对路径
-// （方案 v3 缺陷 B5）：载荷里抽出的每个绝对路径 token 都必须落在
-// /app/data/tasks/<taskID>/ 前缀下；一个都没有（纯相对路径/纯 flag 命令）或
-// 任何一个出界 ⇒ false（照旧走完整 scope 判定，宁多审不放松）。
+// （方案 v3 缺陷 B5）：先 JSON 解码出 command（P1-6），再对解码后的真实命令
+// 做网络指示符反向守卫、.. 归一检查（P2-5）与路径前缀判定；载荷里抽出的每个
+// 绝对路径 token 都必须落在 /app/data/tasks/<taskID>/ 前缀下；一个都没有
+// （纯相对路径/纯 flag 命令）、任何一个出界、或解码失败 ⇒ false（照旧走完整
+// scope 判定，宁多审不放松，不放宽任何 SoD 门）。
 //
 // 出界判定示例：/app/data/tasks/10 不放行任务 11（前缀必须整段命中，后随字符
 // 是串尾或 '/'）——防 /app/data/tasks/10-evil 这类前缀混淆。
@@ -1516,19 +1566,28 @@ func BashLocalTaskDir(taskID int64, payload []byte) bool {
 	if taskID <= 0 || len(payload) == 0 {
 		return false
 	}
+	cmd, decoded := bashCommandForScope(payload)
+	if !decoded {
+		cmd = string(payload) // 解码失败/重复键：回退原文并 fail-closed
+	}
 	// 反向守卫先判：任何网络指示符 ⇒ 不豁免（宁多审不放松）。
-	if networkIndicatorRe.Match(payload) {
+	if !decoded || networkIndicatorRe.MatchString(cmd) {
+		return false
+	}
+	// P2-5：任何 .. 片段（相对/绝对）都不做本地豁免，交完整 scope 判定。
+	if strings.Contains(cmd, "..") {
 		return false
 	}
 	prefix := taskDirBase + "/" + strconv.FormatInt(taskID, 10)
 	found := false
-	for _, m := range localPathTokenRe.FindAllStringSubmatch(string(payload), -1) {
+	for _, m := range localPathTokenRe.FindAllStringSubmatch(cmd, -1) {
 		tok := m[1]
 		if harmlessSystemPath(tok) {
 			continue // stderr/stdout 重定向等 shell 常态不计入（v6.1 修复）
 		}
-		if tok != prefix && !strings.HasPrefix(tok, prefix+"/") {
-			return false // 任何一个出界路径 ⇒ 整体不豁免
+		clean := path.Clean(tok)
+		if clean != prefix && !strings.HasPrefix(clean, prefix+"/") {
+			return false // 任何一个出界路径（含 .. 归一后越界）⇒ 整体不豁免
 		}
 		found = true
 	}

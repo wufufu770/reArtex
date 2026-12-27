@@ -130,13 +130,52 @@ func knownCommand(head string) bool {
 	return false
 }
 
+// jqDangerousFlags 是会让 jq 从文件/参数列表/库目录加载程序或数据的旗标；
+// 出现任一即 fail-closed 非只读（P1-1：jq -n -f /dev/stdin 绕过）。
+var jqDangerousFlags = []string{
+	"--from-file", "--from_file", "--args", "--jsonargs", "--slurpfile", "--argfile", "--rawfile",
+}
+
+// jqDangerousFlagsPresent 检查 jq 旗标（含 --flag=value 与短旗组合 -nf/-Ldir）。
+func jqDangerousFlagsPresent(argv []string) bool {
+	for _, a := range argv[1:] {
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			name := a
+			if i := strings.IndexByte(a, '='); i >= 0 {
+				name = a[:i]
+			}
+			for _, f := range jqDangerousFlags {
+				if name == f {
+					return true
+				}
+			}
+			continue
+		}
+		// 短旗组合或紧贴参数：-f / -f/dev/stdin / -nf / -L / -Ldir。
+		for _, r := range a[1:] {
+			if r == 'f' || r == 'L' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // jqProgramDangerous 对 jq 程序体做 fail-closed 扫描：system/input/@uri/env/
-// $ENV/load/source 等内建可执行命令、读文件或外联，故含这些词的 jq 不判严格只读，
-// 交上层锁定基线与拦截规则完整扫描（闭合 jq -n 'system("iptables -F")' 绕过）。
+// $ENV/load/source/include/import 等内建可执行命令、读文件或外联，以及
+// -f/--from-file/--args/--jsonargs/--slurpfile/-L 等外部程序输入旗标，
+// 命中即不判严格只读，交上层锁定基线与拦截规则完整扫描
+// （闭合 jq -n 'system("iptables -F")' 与 jq -n -f /dev/stdin 绕过）。
 func jqProgramDangerous(argv []string) bool {
+	if jqDangerousFlagsPresent(argv) {
+		return true
+	}
 	danger := []string{
 		"system", "input", "@uri", "@base64d", "env", "$ENV", "builtins",
-		"load", "source", "debug", "stderr", "halt", "halt_error", "error",
+		"load", "source", "include", "import", "debug", "stderr", "halt", "halt_error", "error",
 		"getpath", "paths", "input_line_number", "input_filename",
 	}
 	for i, arg := range argv[1:] {
@@ -165,6 +204,13 @@ func NoWriteSurface(cmd string) (bool, string) {
 	for _, seg := range p.Segments {
 		argv := stripWrappers(seg.Argv)
 		if len(argv) == 0 {
+			// P2-6：空 argv 段（纯重定向/替换/heredoc）同样过写面检查。
+			if seg.HasSubst || seg.HasHeredoc {
+				return false, "command_substitution"
+			}
+			if ok, why := redirsHarmless(seg.Redirs); !ok {
+				return false, why
+			}
 			continue
 		}
 		if ok, _ := readonlyArgv(argv); ok {
@@ -648,6 +694,22 @@ func findReadOnly(argv []string) (bool, string) {
 	return true, ""
 }
 
+// gitShortFlagHas 报告组合短旗（如 branch -vd / tag -fd）是否含任一写语义字母。
+// 逐个精确比对短旗会漏掉组合形态 ⇒ fail-closed 拒绝。
+func gitShortFlagHas(args []string, letters string) bool {
+	for _, a := range args {
+		if len(a) < 2 || a[0] != '-' || a[1] == '-' {
+			continue
+		}
+		for _, r := range a[1:] {
+			if strings.ContainsRune(letters, r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // gitReadOnly 只放行明确的只读子命令；全局旗标允许 -C、拒绝 -c（可定义别名执行命令）。
 func gitReadOnly(argv []string) (bool, string) {
 	i := 1
@@ -690,6 +752,9 @@ func gitReadOnly(argv []string) (bool, string) {
 			return true, ""
 		}
 	case "branch":
+		if gitShortFlagHas(rest, "dDmMcCfF") {
+			return false, "git_branch_write"
+		}
 		for _, a := range rest {
 			switch a {
 			case "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-f", "--force":
@@ -698,6 +763,9 @@ func gitReadOnly(argv []string) (bool, string) {
 		}
 		return true, ""
 	case "tag":
+		if gitShortFlagHas(rest, "dDamfF") {
+			return false, "git_tag_write"
+		}
 		for _, a := range rest {
 			switch a {
 			case "-d", "--delete", "-a", "-m", "-f", "--force":

@@ -12,6 +12,7 @@ package sodpolicy
 // 人工改判放行——任何机制都无权豁免（safety pin 钉死）。
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -368,20 +369,68 @@ func clip(s string, n int) string {
 	return s[:n]
 }
 
-// commandField 从载荷 JSON 里抠命令字段；抠不到退回全文（方向安全：宁多判）。
-// 轻量解析：找 "command":"..." 的值段（避免完整 JSON 解码——载荷可能不是 JSON）。
+// commandField 从载荷 JSON 里抠出解码后的命令字段；抠不到退回全文（方向安全：
+// 宁多判）。先按执行侧语义 json.Unmarshal 到 map[string]json.RawMessage 做真正
+// 解码（\uXXXX 转义会还原成真实命令），再用 Token 流逐键计数捕获重复键与
+// "\u0063ommand" 这类转义等价键。
+// 多个 command 键时 fail-closed 回退「全文 + 各解码值」，保证所有命令段都进破坏扫描；
+// 非 JSON / 无 command 键 / command 非字符串时回退原文。
 func commandField(text string) string {
-	// 执行侧（Go json.Unmarshal）对重复键取末值；若基线按首个键取，
-	// {"command":"echo ok","command":"shutdown -h now"} 会被误判只读放行。
-	// 出现多个 command 键时 fail-closed 回退全文，保证所有命令段都进破坏扫描。
-	matches := commandFieldRe.FindAllStringSubmatch(text, -1)
-	if len(matches) == 1 {
-		return matches[0][1]
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(text), &obj); err != nil || obj == nil {
+		return text
 	}
-	return text
+	dec := json.NewDecoder(strings.NewReader(text))
+	tok, err := dec.Token()
+	if err != nil {
+		return text
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return text
+	}
+	var raws []json.RawMessage
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return text
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return text
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return text
+		}
+		if key == "command" {
+			raws = append(raws, raw)
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return text
+	}
+	if len(raws) == 0 {
+		return text
+	}
+	if len(raws) > 1 {
+		// fail-closed：全文 + 每个重复键的解码值（覆盖键与值同时转义的情形）。
+		var b strings.Builder
+		b.WriteString(text)
+		for _, raw := range raws {
+			var s string
+			if err := json.Unmarshal(raw, &s); err == nil {
+				b.WriteByte('\n')
+				b.WriteString(s)
+			}
+		}
+		return b.String()
+	}
+	var cmd string
+	if err := json.Unmarshal(raws[0], &cmd); err != nil {
+		return text
+	}
+	return cmd
 }
-
-var commandFieldRe = regexp.MustCompile(`(?s)"command"\s*:\s*"((?:[^"\\]|\\.)*)"`)
 
 // ---------- 拦截种类（v4.1 §2）----------
 

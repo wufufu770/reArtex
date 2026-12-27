@@ -1,3 +1,13 @@
+## 0.18.343 — fix(sod/shellcmd)：JSON 解码与 jq/本地目录守卫闭合绕过（STEP3-3 P0-1/P1-1/P1-6，A-16）
+
+**现状**：`commandField` 正则不反转义，`{"command":"\u0073hutdown -h now"}` 绕过锁定基线；`jq -n -f /dev/stdin` 绕过只读豁免；`BashLocalTaskDir` 对原始 JSON 字节跑网络指示符致 `http\u003a//evil.com` 绕过范围检查。
+
+**落地**：`baseline.go commandField` 与 `chain.go bashCommandForScope` 按 `json.Unmarshal`+Token 流解码 command，重复键/转义等价键 fail-closed 回退全文；`readonly.go` 封 jq `-f/--from-file/-L`/`include`/`import` 与空 argv 重定向、git 组合短旗。五道检查/裁决零放宽（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 13 包定向回归全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.342 — fix(validation)：owner CAS 统一走 WithValidationOwner ctx（STEP3-3 C-P1-1）
 
 **现状**：0.18.338 引入 `validationLeaseOwners` ctx 指针侧信道隐式解析 owner，仅在生产共享 `s.ctx` 时成立；任何「租约 ctx ≠ 收尾 ctx」的调用方（含 3 个 server 用例）解析出空 owner，CAS 影响 0 行、收尾被拒。
