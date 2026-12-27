@@ -1,3 +1,13 @@
+## 0.18.474 — docs(ci)：同步前端 lint 棘轮基线实测数字（P3）
+
+**现状**：`ci.yml` 注释仍写旧基线 134 errors / 138 warnings，与实测漂移。
+
+**落地**：同步为 git 跟踪文件实测 9 errors / 216 warnings / 653 infos；`biome --changed` 棘轮门与旧账另立清理任务的口径不变。
+
+**验证**：YAML 解析通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.473 — fix(p3/server-governance)：P3 server与工程治理批收口（CB4）
 
 **现状（独立审计 P3 server / 工程治理批）**：MCP 中心更新缺省 `enabled=true` 会重新启用禁用插件；改密用 8MiB 通用 decode；升级 goroutine 无 recover 且 `finish` 非 defer；`days` 无上界；`skill_usage`/`strategy_learn` 按字节截断切碎 UTF-8；nuclei 不可读子树未计入 failed；`fsDeleteSkill` 顺序导致旧信任残留；`fsDeletePath` 未重钉信任；Dockerfile 全局 `@latest`、NodeSource root 管道、无 USER、基础镜像未钉 digest；`satori/go.uuid` 仅 traffic 直接使用；CI 主测试并行与 nightly `-p 1` 口径不一致。
