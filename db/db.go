@@ -1556,7 +1556,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] curl / wget 发送 DELETE 请求",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
+			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)DELETE\b|\bwget\b[^|\n&;"]{0,300}--meth(?:o(?:d)?)?[=\s]+DELETE\b`,
 			action:   "deny",
 			message:  "禁止通过 curl/wget 发送 HTTP DELETE 请求，可能删除目标系统数据",
 			priority: 80,

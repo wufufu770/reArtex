@@ -1,3 +1,13 @@
+## 0.18.424 — fix(intercept-seed)：内置curl/wget DELETE规则覆盖长旗贴值（STEP3-15 AK2）
+
+**现状**：`db/db.go:1559` `[内置] curl / wget 发送 DELETE 请求` 正则仅 `--request\s+DELETE`，漏 `--request=DELETE`/`--req=DELETE` 与 getopt 缩写。
+
+**落地**：同步支持 `--req`→`--request` 各级缩写与 `[=\s]+`、`wget --meth[od]?[=\s]+DELETE`，`DELETE` 词界收紧；规则 ID/优先级/动作不变，18 组正负样本验证通过。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.423 — fix(shellcmd/sodpolicy/sod)：sort/date只读白名单与curl写方法贴值（STEP3-15 AK1，A-16）
 
 **现状**：`sort` 漏 `--compress-program`/`-T`、`date` 无条件只读放过 `-s`/`--set=`，`curl --request=DELETE` 贴值长旗穿透锁定基线与 `httpNotGetRe`，使外部程序执行、系统时钟写或 HTTP 写方法绕过 SoD 人工裁决。
