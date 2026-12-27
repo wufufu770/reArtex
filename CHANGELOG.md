@@ -1,3 +1,13 @@
+## 0.18.487 — fix(tier0/sod)：分类器 JSON 解码与重复键 fail-closed（W2b，A-16）
+
+**现状（替换后审查报告 §2 P1-5）**：`internal/sod/classifier.go:231-236` 直扫原始 JSON，路径正则/host 提取/敏感面均未解码 `\uXXXX`；`sod.merged_gate=enforce` 时 `\u002f` 等转义使越界路径/主机识别失明，落 `benign`/`local_safe`。先钉红断言实测 `\u002fvar\u002fwww\u002fhtml\u002fx`→`local_safe`、`\u0068ttps://evil.example`→`benign`、折叠重复键后值覆盖。
+
+**落地**：新增 `internal/sodpolicy/decoded.go` 提供 `DecodePayloadViews`（`json.Decoder.Token()` 真解码，返回原文 + 全部解码值视图；非法 JSON/折叠重复键/`\uXXXX` 等价冲突/深度超限 `FailClosed=true`）；`Classify` 对 `FailClosed` 直接返 `ClassUnclear`，否则所有识别项逐视图取并集；`extractCommandField` 改调 `bashCommandForScope` 消除重复键后值覆盖（A-16）。五道检查、锁定基线、情报源白名单与 fail-closed 零放宽。
+
+**验证**：先红后绿，`./internal/sod`、`./internal/sodpolicy`、`./internal/shellcmd` 整包全绿；`go build ./...`、`go vet`、gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.486 — fix(audit/actor)：治理面权威归因统一 JWT 派生（W1c，A-16）
 
 **现状（替换后审查报告 §2 P1-2）**：权威 JWT 派生 `runProfileOperator` 仅用于 `intercept.go:447` 与 `run_profile_api.go:171`；治理面 `memory_api.go`、`kb_api.go`、`strategy_api.go`、`sod_api.go`、`sod_categories_api.go`、`trust_rules.go`、`legacy_api.go` 仍采信客户端自报 actor/operator 落 `audit_events.Actor`、`reviewed_by`、`decided_by`、`created_by`、`WrittenBy` 与规则备注，`control_center_api.go:833,1023` 用硬编码 `"operator"`。

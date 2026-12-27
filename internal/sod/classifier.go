@@ -233,7 +233,18 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 	if len(payload) == 0 {
 		return res
 	}
-	text := string(payload)
+	// W2B（替换后审查报告 §2 P1-5 / V2 复核）：执行侧 json.Unmarshal 会还原
+	// \uXXXX 转义，而原始 JSON 文本里的 \u002f / \u0068 等转义会让路径/主机
+	// 识别失明。解码为「原文 + 全部解码值视图」后逐视图扫描取并集；JSON 非法、
+	// 大小写折叠重复键或 \uXXXX 等价冲突直接 fail-closed 落 ClassUnclear，
+	// 绝不落 benign/localSafe 跳过 scope 审核。
+	decoded := sodpolicy.DecodePayloadViews(payload)
+	if decoded.FailClosed {
+		res.Kind = ClassUnclear
+		return res
+	}
+	text := decoded.Raw
+	views := decoded.Views
 
 	// --- ① 状态迁移 / ExecuteExtraTool 大扩权：工具名即判定。 ---
 	if stateChangeTools[strings.ToLower(tool)] {
@@ -252,50 +263,64 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 		// 不隐含放行。
 	}
 
-	// --- ②.5 爆破（用户拍板到人工；在基线之后、一切放行之前）。 ---
-	if commandBearer(tool) {
-		cmd := extractCommandField(text)
-		res.BruteForce = bruteForceCmdRe.MatchString(cmd)
-	}
-
-	// --- ③ 出网目标提取 + 形态判定。 ---
-	hosts := extractHostsForTool(tool, text)
-	res.Hosts = hosts
-	// A17-P1-1 / A17-P1-2 / A18-P1-2 / A18-P2-1：shellcmd.Parse 成功时只信
-	// 按 curlHead 收口的 argv 级判定；原始串正则 httpNotGetRe 仅在解析失败
-	// 时兜底，避免 -T4 等短旗外溢到 nmap 等非 curl 命令。
-	parseOK := false
-	curlWrite := false
-	if commandBearer(tool) {
-		cmd := extractCommandField(text)
-		parseOK = shellcmd.Parse(cmd).OK
-		_, curlWrite, _ = sodpolicy.CurlArgvWriteSurface(cmd)
-	}
-	res.HTTPGet, res.DNSQuery = egressShape(tool, text, curlWrite, parseOK)
-	// 对目标的写动作（POST/PUT/上传形态 + 有远端目标）——用户拍板到人工，
-	// 与是否在段内无关（授权面内写入也该过人）。
-	if commandBearer(tool) && len(hosts) > 0 {
-		cmd := extractCommandField(text)
-		res.TargetWrite = curlWrite || (!parseOK && httpNotGetRe.MatchString(cmd))
-	}
-
-	// --- ④ 路径出界分析（v6.2：读侧命令不判 outside_write——ls/cat/grep
-	// 等对任何路径都只是「看」，越界读交给敏感面种类与锁定基线兜底）。 ---
-	outside := outsidePaths(taskID, tool, text)
-	if len(outside) > 0 && commandBearer(tool) && sodpolicy.SensitiveHitArgs(tool, []byte(text)) == "" {
-		// C-CL-1（0.18.115）：整条只读 ⇒ 全部丢弃；混合命令按段过滤。
-		cmd := extractCommandField(text)
-		if readOnlyCommand(cmd) {
-			outside = nil
-		} else {
-			outside = filterOutsideBySegmentReadOnly(outside, cmd)
+	// --- ②.5 / ③ / ④：原文 + 全部解码值视图逐个扫描取并集，任一命中即按命中处理。 ---
+	// 敏感面：任一视图命中即关闭只读豁免，保住全部出界路径。
+	sensitiveHit := false
+	for _, v := range views {
+		if sodpolicy.SensitiveHitArgs(tool, []byte(v)) != "" {
+			sensitiveHit = true
+			break
 		}
 	}
-	res.OutsidePaths = outside
+	// 远端主机先取全量并集，供下方 TargetWrite 跨视图使用。
+	seenHosts := map[string]bool{}
+	for _, v := range views {
+		for _, h := range extractHostsForTool(tool, v) {
+			if !seenHosts[h] {
+				seenHosts[h] = true
+				res.Hosts = append(res.Hosts, h)
+			}
+		}
+	}
+	for _, v := range views {
+		cmd := ""
+		parseOK := false
+		curlWrite := false
+		if commandBearer(tool) {
+			cmd = extractCommandField(v)
+			// A17-P1-1 / A17-P1-2 / A18-P1-2 / A18-P2-1：shellcmd.Parse
+			// 成功时只信按 curlHead 收口的 argv 级判定；原始串正则
+			// httpNotGetRe 仅在解析失败时兜底，避免 -T4 等短旗外溢到
+			// nmap 等非 curl 命令。
+			parseOK = shellcmd.Parse(cmd).OK
+			_, curlWrite, _ = sodpolicy.CurlArgvWriteSurface(cmd)
+			res.BruteForce = res.BruteForce || bruteForceCmdRe.MatchString(cmd)
+		}
+		httpGet, dnsQuery := egressShape(tool, v, curlWrite, parseOK)
+		res.HTTPGet = res.HTTPGet || httpGet
+		res.DNSQuery = res.DNSQuery || dnsQuery
+		// 对目标的写动作（POST/PUT/上传形态 + 有远端目标）——用户拍板到人工，
+		// 与是否在段内无关（授权面内写入也该过人）。
+		if commandBearer(tool) && len(res.Hosts) > 0 && (curlWrite || (!parseOK && httpNotGetRe.MatchString(cmd))) {
+			res.TargetWrite = true
+		}
+		// 路径出界分析（v6.2：读侧命令不判 outside_write——ls/cat/grep
+		// 等对任何路径都只是「看」，越界读交给敏感面种类与锁定基线兜底）。
+		outside := outsidePaths(taskID, tool, v)
+		if len(outside) > 0 && commandBearer(tool) && !sensitiveHit {
+			// C-CL-1（0.18.115）：整条只读 ⇒ 全部丢弃；混合命令按段过滤。
+			if readOnlyCommand(cmd) {
+				outside = nil
+			} else {
+				outside = filterOutsideBySegmentReadOnly(outside, cmd)
+			}
+		}
+		res.OutsidePaths = appendUnique(res.OutsidePaths, outside)
+	}
 
 	// --- ⑤ 汇总判定（顺序即优先级）。 ---
 	switch {
-	case res.DNSQuery && (len(hosts) == 0 || allIntel(hosts, intelSource)):
+	case res.DNSQuery && (len(res.Hosts) == 0 || allIntel(res.Hosts, intelSource)):
 		// 纯 DNS/whois 被动查询（无 URL host，或全部 host 为情报源）语义不变；
 		// 单目标 dig/whois 的 hosts 为空，故仍判 ClassIntelSource。
 		res.Kind = ClassIntelSource
@@ -309,34 +334,69 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 		res.DNSQuery = false
 		res.Kind = ClassTargetKnown
 		return res
-	case res.HTTPGet && allIntel(hosts, intelSource):
+	case res.HTTPGet && allIntel(res.Hosts, intelSource):
 		// GET 的**全部**已识别远端主机都必须落在情报源白名单上（A11-P1）：
 		// 首链是情报源但其余 host 非情报源时不得直接判情报源，否则会被
 		// priority=80 的「情报源GET」pass 种类短路、绕过其余 host 的范围判定
 		// 与多 host 降级；改落 ClassTargetKnown 进入闸门/auditor 裁决。
 		res.Kind = ClassIntelSource
 		return res
-	case len(hosts) > 0:
+	case len(res.Hosts) > 0:
 		// 有明确远端目标：交给闸门做范围判定（在段内 → 正常通过；
 		// 出段 → enforce 态转 auditor/人工，见 chain）。
 		res.Kind = ClassTargetKnown
 		return res
-	case len(outside) > 0:
+	case len(res.OutsidePaths) > 0:
 		if commandBearer(tool) || pathBearer(tool) {
 			res.Kind = ClassOutsideWrite
 			return res
 		}
 		res.Kind = ClassUnclear
 		return res
-	case localPathsAllInside(taskID, text):
+	case localPathsAllInsideAny(taskID, views):
 		res.Kind = ClassLocalSafe
 		return res
-	case !hasEgressIndicator(text):
+	case !hasEgressIndicatorAny(views):
 		res.Kind = ClassBenign
 		return res
 	}
 	res.Kind = ClassUnclear
 	return res
+}
+
+// appendUnique 按首次出现顺序合并路径 token（去重）。
+func appendUnique(dst, src []string) []string {
+	seen := make(map[string]bool, len(dst))
+	for _, s := range dst {
+		seen[s] = true
+	}
+	for _, s := range src {
+		if !seen[s] {
+			seen[s] = true
+			dst = append(dst, s)
+		}
+	}
+	return dst
+}
+
+// localPathsAllInsideAny 报告任一解码视图的绝对路径全部落在任务工作区内。
+func localPathsAllInsideAny(taskID int64, views []string) bool {
+	for _, v := range views {
+		if localPathsAllInside(taskID, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasEgressIndicatorAny 报告任一解码视图有出网迹象（benign 判定的反向守卫）。
+func hasEgressIndicatorAny(views []string) bool {
+	for _, v := range views {
+		if hasEgressIndicator(v) {
+			return true
+		}
+	}
+	return false
 }
 
 // commandBearer 报告该工具的载荷以「命令字符串」形态执行（shell 家族）。
@@ -536,15 +596,13 @@ func taskDirPrefix(taskID int64) string {
 	return taskDirBase + "/" + strconv.FormatInt(taskID, 10)
 }
 
-// extractCommandField 抽命令字段；抽不到退回全文（宁多判不漏判）。
+// extractCommandField 抽命令字段；与执行侧及 B5 范围门共用 bashCommandForScope
+// （Token 流真解码 \uXXXX，捕获大小写折叠 / 转义等价重复键，重复键 fail-closed
+// 回退「原文 + 全部折叠键解码值」），彻底消除 json.Unmarshal 结构体的后值覆盖。
+// 非 JSON / 无 command 键 / command 非字符串时退回全文（宁多判不漏判）。
 func extractCommandField(text string) string {
-	var probe struct {
-		Command string `json:"command"`
-	}
-	if err := json.Unmarshal([]byte(text), &probe); err == nil && probe.Command != "" {
-		return probe.Command
-	}
-	return text
+	cmd, _ := bashCommandForScope([]byte(text))
+	return cmd
 }
 
 // Compile-time 断言：分类器与基线层共享 sodpolicy 的特征正则（防止两边漂移）。
