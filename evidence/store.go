@@ -467,6 +467,12 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 			if entry.IsDir() {
 				return nil
 			}
+			// 只回收符合 evidence/rebuild.go:350 命名口径的 blob（64hex + ".bin"）：
+			// 显式排除 CAS 索引 BlobIndexName（index.jsonl），且绝不碰 .staging 临时
+			// 文件或其它非 blob 产物，避免离线重建的索引 24h 后被静默删掉。
+			if entry.Name() == BlobIndexName || !isBlobFileName(entry.Name()) {
+				return nil
+			}
 			if refs[strings.TrimSuffix(entry.Name(), ".bin")] {
 				return nil
 			}

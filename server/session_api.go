@@ -835,7 +835,13 @@ func (s *Server) postSessionMessage(w http.ResponseWriter, r *http.Request) {
 	// 热加入：@ 到不在席的 agent ⇒ 先入席再被定向（§4.3）。人的消息路径不消费
 	// 「不存在的 key」—— 它们会出现在裁决的 Undelivered 回执里，由执行处播报。
 	// 只从用户原文解析 @：附件文件名带 @ 不应误触发成员唤醒。
-	members, _ = hotJoinMentioned(pg, id, mentions, members, sender)
+	// DB 读/写失败时 fail-closed（与上面「读不到名册就不写消息」同口径），
+	// 绝不写成「消息落库了但 @ 成员没入席」的半截状态。
+	members, _, err = hotJoinMentionedStrict(pg, id, mentions, members, sender)
+	if err != nil {
+		writeErr(w, 500, "热加入 @ 成员失败: "+err.Error())
+		return
+	}
 
 	// 附件清单按既有 composeAgentMessage 口径拼进 body（session_messages 无 detail 列）：
 	// 用户读到的时间线与 agent 唤醒提示词都走这一份正文，绝不静默丢弃。
@@ -909,8 +915,10 @@ func (s *Server) postSessionMessage(w http.ResponseWriter, r *http.Request) {
 // 回执做播报；agent 回复路径（唤醒器）拿它触发兜底建任务（B2）。
 // 退席过的 agent 重新入席（AddSessionMember 会把 left_at 清空）。
 //
-// 返回更新后的名册（就地追加，不重新查库）与不存在的 key 列表（保序去重）。
-func hotJoinMentioned(pg *db.DB, sessionID int64, mentions []string, members []db.SessionMember, sender string) ([]db.SessionMember, []string) {
+// 只有 err == nil && a == nil（确实不在 agents 表）才算 missing：DB 查询/写入
+// 错误必须上抛，不能伪装成「不存在的 key」触发兜底建任务等错误副作用。
+// 返回更新后的名册（就地追加，不重新查库）、不存在的 key 列表（保序去重）与错误。
+func hotJoinMentionedStrict(pg *db.DB, sessionID int64, mentions []string, members []db.SessionMember, sender string) ([]db.SessionMember, []string, error) {
 	inSeat := map[string]bool{}
 	for _, m := range members {
 		if !m.HasLeft {
@@ -924,7 +932,10 @@ func hotJoinMentioned(pg *db.DB, sessionID int64, mentions []string, members []d
 			continue
 		}
 		a, err := pg.GetAgentByKey(key)
-		if err != nil || a == nil {
+		if err != nil {
+			return members, missing, fmt.Errorf("查 agent %q 失败: %w", key, err)
+		}
+		if a == nil {
 			missing = append(missing, key)
 			continue
 		}
@@ -933,7 +944,7 @@ func hotJoinMentioned(pg *db.DB, sessionID int64, mentions []string, members []d
 			role = db.SessionRoleDispatcher
 		}
 		if err := pg.AddSessionMember(sessionID, key, role, db.SessionPresenceListening); err != nil {
-			continue
+			return members, missing, fmt.Errorf("加会话成员 %q 失败: %w", key, err)
 		}
 		members = append(members, db.SessionMember{
 			SessionID: sessionID,
@@ -942,6 +953,16 @@ func hotJoinMentioned(pg *db.DB, sessionID int64, mentions []string, members []d
 			Presence:  db.SessionPresenceListening,
 		})
 		inSeat[key] = true
+	}
+	return members, missing, nil
+}
+
+// hotJoinMentioned 是严格版的两值适配（唤醒器与既有测试沿用该签名）：
+// DB 错误只记日志、不进 missing —— 缺了「不存在」的证据就绝不触发兜底建任务。
+func hotJoinMentioned(pg *db.DB, sessionID int64, mentions []string, members []db.SessionMember, sender string) ([]db.SessionMember, []string) {
+	members, missing, err := hotJoinMentionedStrict(pg, sessionID, mentions, members, sender)
+	if err != nil {
+		log.Printf("[session-wake] session %d 热加入 @ 成员失败: %v", sessionID, err)
 	}
 	return members, missing
 }

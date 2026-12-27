@@ -1,3 +1,13 @@
+## 0.18.385 — fix(evidence/session/e2e)：GC白名单/@成员错误上抛/脚本不早退（STEP3-7 R2）
+
+**现状**：`evidence.Store.Collect` 按 mtime 与 refs 删除 `blobs/index.jsonl` 致离线 CAS 索引 24h 后丢失；`hotJoinMentioned` 把 `GetAgentByKey`/`AddSessionMember` 错误混作「不存在」致 @ 成员漏唤醒及误建兜底任务；`e2e_smoke.sh` 首轮路由失败触发 `set -e` 提前跳过后续断言。
+
+**落地**：`Collect` 仅回收符合 blob 命名口径的文件并排除 `BlobIndexName`；新增 `hotJoinMentionedStrict` 在写消息前严格上抛 DB 错误，兼容版不把读错当 missing；e2e 改 `if` 语句避免 AND-list 早退。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`bash -n scripts/e2e_smoke.sh` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.384 — fix(scheduler/advisor)：水位后置与审计链优先（STEP3-7 R1）
 
 **现状**：`sweepTokenAdvisor` 先写 7 天水位致评估失败整周不重试；`recordBudgetAlert` 先写告警档位水位后落审计链，审计失败同档永久不进链；`sweepTokenBudgets` 评估错误 `log+continue` 且水位已先推进。

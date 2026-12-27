@@ -70,7 +70,7 @@ for p in "${ROUTES[@]}"; do
     echo "   ✗ $p → $code"; FAIL=1
   fi
 done
-[ "$FAIL" = "0" ] && echo "   ${#ROUTES[@]} 页全部 200 ✓"
+if [ "$FAIL" = "0" ]; then echo "   ${#ROUTES[@]} 页全部 200 ✓"; fi
 
 echo "── 关键内容检查"
 # 登录页正文必须含平台标识（此前对 $TMP/data 目录做的 grep -q ... || true 是
