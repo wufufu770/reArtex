@@ -181,8 +181,17 @@ func (c *Chain) mergedVerdictWith(ctx context.Context, call chainCall, name stri
 	}
 
 	// --- 未命中种类 ---
+	// A10-P2：多 host 时不得只取 cls.Hosts[0] 构造单目标 TargetHint（其余 host
+	// 会完全绕过 scope 判定）。降级既有 auditor/人工裁量通路，审计 marker 带上
+	// 全部已识别 host；不放宽任何闸门检查或审计链（enforceGate 的五道检查与
+	// engagement 收紧照跑）。
+	if cls.Kind == ClassTargetKnown && len(cls.Hosts) > 1 {
+		d := c.auditorRoute(ctx, call, nil, cls, used, mk, execute)
+		d.markers["multi_host_target"] = clipStr(strings.Join(cls.Hosts, ","), 200)
+		return d
+	}
 	if cls.Kind == ClassTargetKnown && len(cls.Hosts) > 0 {
-		// 有明确目标：交给闸门做真实范围判定（在段内 → 照常放行；出段 →
+		// 单目标：交给闸门做真实范围判定（在段内 → 照常放行；出段 →
 		// evaluate 返回 out_of_scope，由 enforceGate 转 outOfScopeRoute）。
 		d := mk("gate")
 		nr := NormalizerResult{}

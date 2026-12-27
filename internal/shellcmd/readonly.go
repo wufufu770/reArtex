@@ -315,8 +315,14 @@ func NoWriteSurface(cmd string) (bool, string) {
 			continue
 		}
 		if ok, _ := readonlyArgv(argv); ok {
+			// A10-P2：只读 argv 快路径同样受替换/heredoc 硬前提约束（与 ReadOnly :106-111
+			// 及本函数 :309-311 同口径），否则 `cat /etc/hosts $(touch /tmp/pwn)` 会被判
+			// 无写面，使出界写绕过分类。
+			if seg.HasSubst || seg.HasHeredoc {
+				return false, "command_substitution"
+			}
 			// A9-P1：只读 argv 快路径不得绕过重定向写面检查（与 ReadOnly :112-114 同序），
-			// 否则 `cat /etc/hosts >&/tmp/pwn` 等会先 continue 跳过 :329-331 的 redirsHarmless。
+			// 否则 `cat /etc/hosts >&/tmp/pwn` 等会先 continue 跳过 :334-339 的 redirsHarmless。
 			if ok, why := redirsHarmless(seg.Redirs); !ok {
 				return false, why
 			}

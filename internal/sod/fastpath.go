@@ -27,6 +27,7 @@ package sod
 // 的目标，与本次载荷词法上指向的目标恒等。
 
 import (
+	"bytes"
 	"encoding/json"
 	"net"
 	"regexp"
@@ -316,9 +317,19 @@ func bashCommandField(payload []byte) (string, bool) {
 }
 
 // jsonStringField 从 JSON 载荷顶层取一个字符串字段；缺字段 / 解不动 ⇒ ""。
+// fail-closed：按 pathguard.FoldedInputMap 同口径用 Token 流逐键做
+// strings.EqualFold 折叠计数（键里的 \uXXXX 转义由 encoding/json 解码，故转义
+// 等价键同样可辨）；顶层出现 ≥2 个折叠等价键或别名共存（如 command/COMMAND、
+// url/URL、"\u0063ommand"）时一律返回 ""，不命中快路径、不生成模式键，交 LLM
+// 规整与严格扫描。执行侧 bash.go / webfetch.go 用 json.Unmarshal 到结构体
+// （大小写折叠 + 后值覆盖），精确 probe[field] 会看到与真正执行目标不同的假命令 /
+// 假 URL，故不得在此挑任一键值。
 func jsonStringField(payload []byte, field string) string {
 	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &probe); err != nil {
+	if err := json.Unmarshal(payload, &probe); err != nil || probe == nil {
+		return ""
+	}
+	if hasFoldedDuplicateKeys(payload) {
 		return ""
 	}
 	raw, ok := probe[field]
@@ -330,6 +341,55 @@ func jsonStringField(payload []byte, field string) string {
 		return ""
 	}
 	return s
+}
+
+// hasFoldedDuplicateKeys 按 pathguard.FoldedInputMap 的折叠口径报告 JSON 对象
+// 顶层是否存在 ≥2 个大小写折叠 / \uXXXX 转义等价键。解析失败或非对象一律
+// true（fail-closed）。
+func hasFoldedDuplicateKeys(payload []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	tok, err := dec.Token()
+	if err != nil {
+		return true
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return true
+	}
+	var canonical []string
+	counts := make(map[string]int)
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return true
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return true
+		}
+		folded := ""
+		for _, k := range canonical {
+			if strings.EqualFold(k, key) {
+				folded = k
+				break
+			}
+		}
+		if folded == "" {
+			folded = strings.ToLower(key)
+			canonical = append(canonical, folded)
+		}
+		counts[folded]++
+		if counts[folded] >= 2 {
+			return true
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return true
+	}
+	return false
 }
 
 // stripWrappingQuotes 剥掉成对包裹的引号（shell 把引号留给了 curl 的参数形态

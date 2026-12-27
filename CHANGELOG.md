@@ -1,3 +1,13 @@
+## 0.18.394 — fix(sod/shellcmd)：快路径折叠键/替换硬前提/多host降级（STEP3-10 Z1，A-16）
+
+**现状**：`fastpath.jsonStringField` 精确键取值被 `COMMAND`/`URL` 折叠重复键欺骗命中确定性快路径并污染 `TargetHint` 与模式池；`NoWriteSurface` 的 `readonlyArgv` 快路径漏判 `HasSubst/HasHeredoc`；合并闸 enforce 态仅取 `cls.Hosts[0]` 判范围。
+
+**落地**：`jsonStringField` 按 `FoldedInputMap` 同口径顶层折叠计数，重复/转义等价键或别名共存 fail-closed 返回空串；`NoWriteSurface` 补替换/heredoc 硬前提；多 host 降级既有 auditor/人工裁量并加 `multi_host_target` 全量 host 审计标记（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.393 — fix(scheduler/arbiter/edge)：水位读错不回放历史与先读后写（STEP3-9 W1）
 
 **现状**：`mustState` 吞 `GetSchedState` 真实 DB 错误，瞬时抖动即 `last=0`/`fired={}` 回放全部历史触发器、发触发风暴或漏预算告警；`fireConflictArbitration`/`reconcileStaleEdgeCells` 仍先写节流水位后读且吞错。
