@@ -918,9 +918,48 @@ func (s *Server) controlCenterTaskResume(w http.ResponseWriter, r *http.Request)
 }
 
 // controlCenterTaskAbort 处理 POST /api/control-center/tasks/{id}/abort。
-// 走人工中止通道（applyTaskControl "cancel"），不同步 Supervisor ABORTED（决策 #3-B）。
+// 人工中止必须真实收敛库状态（终态 failed + 残留意图清理 + 释放并发槽），
+// 不能只 StopTask 拆内存运行时；不同步 Supervisor ABORTED（决策 #3-B）。
 func (s *Server) controlCenterTaskAbort(w http.ResponseWriter, r *http.Request) {
 	s.controlCenterTaskAction(w, r, "abort")
+}
+
+// abortTaskForControlCenter 把任务从 DB 权威状态收敛到 failed 终态，再拆运行时并
+// 释放并发槽。先落库后 StopTask：哪怕运行时拆除失败，也不会重启复活或继续占槽；
+// 任一前置/落库失败一律返回错误（fail-closed），调用方不得记假 OK 审计。
+func (s *Server) abortTaskForControlCenter(t *Task) error {
+	if t == nil || s.m == nil || s.m.pg == nil {
+		return fmt.Errorf("数据库未就绪，无法中止任务")
+	}
+	if s.engine == nil {
+		return fmt.Errorf("引擎未就绪，无法中止任务")
+	}
+	n, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		return fmt.Errorf("任务 id 不合法: %w", err)
+	}
+	pt, err := s.m.pg.GetTask(n)
+	if err != nil {
+		return fmt.Errorf("读取任务状态失败: %w", err)
+	}
+	if pt == nil || isTerminalStatus(pt.Status) {
+		return fmt.Errorf("任务已是终态，无法中止")
+	}
+	// SetTaskStatusGuarded 是终态唯一 CAS 通道：won=false 表示其他路径先落终态。
+	won, err := s.m.SetTaskStatusGuarded(t.ID, "failed")
+	if err != nil {
+		return fmt.Errorf("中止终态落库失败: %w", err)
+	}
+	if !won {
+		return fmt.Errorf("任务已被其他路径落定终态")
+	}
+	// 停掉 planner/worker/deadline 常驻 goroutine，清进程内状态，避免重启/重放复活。
+	s.engine.StopTask(t.ID)
+	s.engine.settleIntentsOnConclude(t, "控制中心人工中止：残留非终态意图统一 stopped")
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: "【人工中止】控制中心中止任务：终态记 failed，已释放运行时与并发槽"})
+	go s.reconcileConcurrency()
+	return nil
 }
 
 func (s *Server) controlCenterTaskAction(w http.ResponseWriter, r *http.Request, action string) {
@@ -943,8 +982,9 @@ func (s *Server) controlCenterTaskAction(w http.ResponseWriter, r *http.Request,
 	switch action {
 	case "abort":
 		auditAction = "control_center.task_aborted"
-		if s.engine != nil {
-			s.engine.StopTask(t.ID)
+		if err := s.abortTaskForControlCenter(t); err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
 		}
 	case "pause":
 		auditAction = "control_center.task_paused"

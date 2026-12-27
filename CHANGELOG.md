@@ -1,3 +1,13 @@
+## 0.18.348 — fix(engine)：barge_in 租约接管/SettleOrderly 可取消/abort 真收敛/oracle 证据门（STEP3-3 C-P1-2/3/4/8）
+
+**现状**：barge_in `paused→running` 不清 `claimed_by`/租约致首轮心跳被杀与并发双写；`SettleOrderly` 用 `context.Background()` 无 LLM 时永久卡 settling；控制中心 abort 只内存 StopTask 留僵尸任务占并发槽重启复活；oracle 台账写/读吞错致 fail-open 自动确认。
+
+**落地**：`engine.go` 单条条件 UPDATE 原子接管 detached 租约；`engine_timeout.go` 绑定可取消 ctx 与总超时 fail-closed 落终态；`control_center_api.go` abort 落 `failed` 终态并释放并发槽；`finding_validation_queue.go` oracle 读写错误走退避不升 `confirmed`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；`./server` 全包 EXIT=0（2065s）。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.347 — fix(ops/governance)：出网脚本原子替换/设备 scope/附件共享 SHA/治理登记（STEP3-3）
 
 **现状**：`egress-guard-rules.sh` 先拆后建失败即 fail-open；`device.PathInScope` 未清 `..`；`attachment.Delete` 误删共享内容寻址文件且并发上传可穿透配额；A-16 历史 2 行理由串失配；precommit biome 漏检未跟踪新文件与 `.json`/`.css`。

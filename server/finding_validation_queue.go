@@ -158,7 +158,12 @@ func (s *Server) validateOne(pg *db.DB, owner string, it *db.QueuedValidation) {
 		s.validationFailure(ctx, pg, it, "evidence_unverified", "evidence_status=unverified，等待补证据")
 		return
 	}
-	s.runOracleStage(ctx, pg, it, f)
+	if err := s.runOracleStage(ctx, pg, it, f); err != nil {
+		// oracle 台账写失败 ⇒ 判定门证据不全，退避重试，绝不跳过 oracle 派复测
+		// （否则后续聚合读不到 run 会按 unsupported 放行升 confirmed，fail-open）。
+		s.validationFailure(ctx, pg, it, "oracle_ledger_write_failed", "oracle 台账落库失败: "+err.Error())
+		return
+	}
 	if code, reason := s.spawnValidationRetest(ctx, pg, it, f); reason != "" {
 		s.validationFailure(ctx, pg, it, code, reason)
 	}
@@ -178,18 +183,25 @@ func (s *Server) validationFailure(ctx context.Context, pg *db.DB, it *db.Queued
 
 // runOracleStage E-02 oracle（仅适用类别跑探针；台账只落已知 kind——表的 CHECK
 // 不收空 kind，聚合层把「无 run」当 unsupported=不参与共识，语义一致）。
-func (s *Server) runOracleStage(ctx context.Context, pg *db.DB, it *db.QueuedValidation, f *db.DBFinding) {
+// 台账写入失败必须向上返回：写失败被吞会让聚合层把「无 run」误读成
+// unsupported 而自动升 confirmed（fail-open），故一律退避重试、不派复测。
+func (s *Server) runOracleStage(ctx context.Context, pg *db.DB, it *db.QueuedValidation, f *db.DBFinding) error {
 	kind := agent.OracleKindForClass(f.VulnClass, f.Name)
 	if kind == "" {
-		return
+		return nil
 	}
 	run := db.FindingOracleRun{FindingID: f.ID, Kind: kind, Verdict: string(agent.OracleUnsupported)}
 	target := evidence.FirstEvidenceURL(f.Evidence)
 	param := firstQueryParamName(target)
+	insert := func() error {
+		if _, err := pg.InsertFindingOracleRun(ctx, run); err != nil {
+			return fmt.Errorf("finding=%d queue=%d kind=%s: %w", f.ID, it.ID, run.Kind, err)
+		}
+		return nil
+	}
 	if target == "" || param == "" {
 		run.Detail = "证据无可注入的 URL/参数，oracle 不跑（不虚构结论）"
-		_, _ = pg.InsertFindingOracleRun(ctx, run)
-		return
+		return insert()
 	}
 	var client *http.Client
 	if f.TaskID != nil {
@@ -197,8 +209,7 @@ func (s *Server) runOracleStage(ctx context.Context, pg *db.DB, it *db.QueuedVal
 	}
 	if client == nil {
 		run.Detail = "任务守卫客户端不可用，oracle 不跑"
-		_, _ = pg.InsertFindingOracleRun(ctx, run)
-		return
+		return insert()
 	}
 	res, err := agent.RunFindingOracle(ctx, agent.OracleProbe{
 		FindingID: f.ID, Kind: kind, TargetURL: target, Param: param, Client: client,
@@ -206,8 +217,7 @@ func (s *Server) runOracleStage(ctx context.Context, pg *db.DB, it *db.QueuedVal
 	if err != nil {
 		run.Verdict = string(agent.OracleFail)
 		run.Detail = "oracle 执行失败: " + err.Error()
-		_, _ = pg.InsertFindingOracleRun(ctx, run)
-		return
+		return insert()
 	}
 	run.Verdict = string(res.Verdict)
 	run.Assertion = res.Assertion
@@ -215,7 +225,7 @@ func (s *Server) runOracleStage(ctx context.Context, pg *db.DB, it *db.QueuedVal
 	run.Token = res.Token
 	run.EffectPreExisted = res.EffectPreExisted
 	run.ElapsedMs = res.ElapsedMs
-	_, _ = pg.InsertFindingOracleRun(ctx, run)
+	return insert()
 }
 
 // spawnValidationRetest 挂靠/发起 retester 会话。返回非空 reason 表示失败（调用方退避），
@@ -289,11 +299,17 @@ func validationConsensus(verdict string, oracle agent.OracleVerdict) (string, st
 // 走 E-01 ApplyRetestVerdict（reproduced→confirmed、fixed→fixed；inconclusive
 // 零操作）。冲突 → failed 待人工（终态，重试无意义）。
 func (s *Server) aggregateValidation(ctx context.Context, pg *db.DB, it *db.QueuedValidation, verdict string) {
+	// 读失败绝不能按 unsupported 放行：缺证据时退避重试，不升 confirmed，
+	// finding 保持 pending 留人工裁决口（fail-closed）。
+	runs, err := pg.ListFindingOracleRuns(ctx, it.FindingID, 1)
+	if err != nil {
+		log.Printf("[validation-queue] 读 oracle 台账失败（queue=%d finding=%d）: %v", it.ID, it.FindingID, err)
+		s.validationFailure(ctx, pg, it, "oracle_ledger_read_failed", "读 oracle 台账失败: "+err.Error())
+		return
+	}
 	oracle := agent.OracleUnsupported
-	if runs, err := pg.ListFindingOracleRuns(ctx, it.FindingID, 1); err == nil && len(runs) > 0 {
+	if len(runs) > 0 {
 		oracle = agent.OracleVerdict(runs[0].Verdict)
-	} else if err != nil {
-		log.Printf("[validation-queue] 读 oracle 台账失败（finding=%d）: %v", it.FindingID, err)
 	}
 	action, reason := validationConsensus(verdict, oracle)
 	switch action {
@@ -363,7 +379,12 @@ func (s *Server) aggregateValidation(ctx context.Context, pg *db.DB, it *db.Queu
 // 任一变体失败（重跑定论后）返回 true。台账每变体一行，全量落库。
 func (s *Server) adversarialGateBlocked(pg *db.DB, f *db.DBFinding) bool {
 	runs, err := pg.ListFindingOracleRuns(s.ctx, f.ID, 1)
-	if err != nil || len(runs) == 0 || runs[0].Verdict != string(agent.OraclePass) {
+	if err != nil {
+		// 台账读失败不得当成「无 pass run」放行升 confirmed（fail-closed）。
+		log.Printf("[validation-queue] 对抗自检读 oracle 台账失败（finding=%d）: %v", f.ID, err)
+		return true
+	}
+	if len(runs) == 0 || runs[0].Verdict != string(agent.OraclePass) {
 		return false // 无 pass run：无可变异的机械基线，不做对抗自检
 	}
 	target := evidence.FirstEvidenceURL(f.Evidence)

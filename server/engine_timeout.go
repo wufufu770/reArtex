@@ -21,6 +21,10 @@ const (
 	settleDrainGrace     = 90 * time.Second // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
 	deadlinePollInterval = 2 * time.Second  // deadline 未盖章/LLM 未就绪时的轮询间隔
 	deadlineMaxSleep     = 30 * time.Second // 单次最长睡眠(便于周期复查终态)
+	// settleMaxDuration 是一次有序收尾的总墙钟上限(drain grace + 终局一轮等待 LLM 就绪)。
+	// 有界 ctx 保证 runFinalPlannerRound 的 2s 轮询与 Plan 调用不会永久悬挂,
+	// 超时/取消时 settleTask 的 fail-closed 兜底会清 settling 并落明确失败终态。
+	settleMaxDuration = settleDrainGrace + 3*time.Minute
 )
 
 // ---------- settling 状态 ----------
@@ -180,6 +184,18 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	}
 }
 
+// settleBaseContext 返回任务运行期 ctx（StopTask / 服务关停会取消它）；
+// 无运行期登记时回退 Background，由 settleTask 再套有界超时。
+// 人工有序收尾绝不能挂一个不可取消的 context.Background() 令 settling 永久悬挂。
+func (e *Engine) settleBaseContext(taskID string) context.Context {
+	e.runtimeMu.Lock()
+	defer e.runtimeMu.Unlock()
+	if rt := e.runtimes[taskID]; rt != nil {
+		return rt.ctx
+	}
+	return context.Background()
+}
+
 // SettleOrderly 触发一次任务的完整有序收尾时序（方案 v3 缺陷 C7：人工有序收尾
 // 入口——区别于硬 cancel：走 drain→终局 planner 轮→定终态的全套时序）。异步，
 // 返回是否成功受理（任务存在且非终态）。
@@ -192,8 +208,8 @@ func (e *Engine) SettleOrderly(t *Task) bool {
 	}
 	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 		Summary: "人工触发有序收尾：停领新意图 → 等在跑 worker 收尾 → 终局判定 → 落终态"})
-	// settleTask 内部的 sleep 都有界（drain grace / 终局轮），后台跑即可。
-	go e.settleTask(context.Background(), t)
+	// 绑定任务运行期 ctx（StopTask 即可取消），settleTask 内部再套总超时。
+	go e.settleTask(e.settleBaseContext(t.ID), t)
 	return true
 }
 
@@ -202,6 +218,34 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	if !e.markSettling(t.ID) {
 		return
 	}
+	// 总超时 + 可取消 base：drain 与 runFinalPlannerRound 的 2s 轮询都挂在这条 ctx 上。
+	ctx, cancel := context.WithTimeout(ctx, settleMaxDuration)
+	defer cancel()
+	settled := false
+	defer func() {
+		if settled || ctx.Err() == nil {
+			return
+		}
+		// 取消或总超时：清掉 settling 并落明确失败终态，绝不留下运行态/收尾中的悬挂任务。
+		e.settling.Delete(t.ID)
+		if e.IsDeleting(t.ID) || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			return
+		}
+		if !e.beginTaskOperation(t.ID) {
+			return
+		}
+		defer e.decInflight(t.ID)
+		won, err := e.m.SetTaskStatusGuarded(t.ID, "failed")
+		switch {
+		case err != nil:
+			log.Printf("[deadline] task %s 收尾取消/超时后落 failed 失败: %v", t.ID, err)
+		case won:
+			log.Printf("[deadline] task %s 收尾取消/超时(%v)，终态落 failed", t.ID, ctx.Err())
+			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+				Summary: fmt.Sprintf("有序收尾未能完成（%v），终态记 failed，待人工处理", ctx.Err())})
+			e.settleIntentsOnConclude(t, "有序收尾取消/超时：残留非终态意图统一 stopped")
+		}
+	}()
 	log.Printf("[deadline] task %s 到达超时上限,进入收尾时序", t.ID)
 
 	// ④ 等在跑 worker/planner drain(在跑 run 因夹逼的 MaxDuration 自行进收尾);
@@ -219,8 +263,15 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		}
 	}
 
+	if ctx.Err() != nil {
+		return // 取消/总超时：交给上面的 fail-closed 兜底落 failed
+	}
+
 	// ⑤ 终局一轮 planner(任务超时词,最后目标判定,不产新意图)。
 	met := e.runFinalPlannerRound(ctx, t)
+	if ctx.Err() != nil {
+		return // 同上：取消/超时不按超时判定落 timeout，落明确 failed
+	}
 	if !e.beginTaskOperation(t.ID) {
 		// A2（方案 v10 §15）：删除屏障拦住了收尾 ⇒ 清掉 settling 标记再退——标记
 		// 只在本函数置位，屏障装上后这里再无别的出口清它；删除若被中止
@@ -276,6 +327,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	default:
 		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
 	}
+	settled = true
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the

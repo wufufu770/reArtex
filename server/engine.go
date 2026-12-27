@@ -3315,6 +3315,35 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	return true
 }
 
+// detachedIntentOwner 是人工消息续跑（barge_in / 向已暂停 Worker 发消息）的认领归属。
+// 与 runDetachedIntent 传给 runIntent 的 name 一致：心跳按它续租，结算按它做带归属 CAS（B2）。
+const detachedIntentOwner = "chat"
+
+// claimDetachedIntentLease 原子地把一条 paused 意图接管为 running 并刷新认领租约
+// （owner/claimed_by/claimed_at/lease_expires_at）。CAS 与发租约必须在同一条 UPDATE：
+// 拆成「paused→running」+「续租」两步会因 claimed_by 仍是旧主/空而让首个 60s 心跳
+// 即拿到 ErrLeaseNotHeld 杀掉运行，且旧 lease_expires_at 会被 30s 过期扫描把 running
+// CAS 回 open，与 detached 并发双写。单语句 WHERE state='paused' 保证唯一胜者，
+// 0 行受影响即 fail-closed 返回 ErrIntentStateConflict，不留半迁移状态。
+func claimDetachedIntentLease(store *db.ExplorationStore, intentID int64, owner string) (bool, error) {
+	pg := store.DB()
+	if pg == nil {
+		return false, fmt.Errorf("数据库未就绪，无法接管意图租约")
+	}
+	res, err := pg.Exec(`UPDATE exploration_nodes
+SET state='running', owner=$1, claimed_by=$1, claimed_at=now(),
+    lease_expires_at = now() + make_interval(secs => $4),
+    attempts=attempts+1, blocked_reason=NULL, content_version=content_version+1,
+    completed_at=NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='paused'`,
+		owner, intentID, store.ID(), int(db.IntentLeaseTTL.Seconds()))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // runDetachedIntent runs one paused intent OUTSIDE the worker pool in its own
 // goroutine — the human-message path. It transitions the intent paused->running
 // itself (never through 'open'), so the pool, which only claims 'open', can never
@@ -3348,14 +3377,16 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	if node == nil || node.Kind != db.KindIntent {
 		return fmt.Errorf("intent not found")
 	}
-	changed, err := t.Store.CompareAndSetIntentState(intentID, "paused", "running")
+	changed, err := claimDetachedIntentLease(t.Store, intentID, detachedIntentOwner)
 	if err != nil {
 		return err
 	}
 	if !changed {
 		return fmt.Errorf("%w: 意图不再是 paused 状态", db.ErrIntentStateConflict)
 	}
-	node.State, node.Owner = "running", "chat"
+	// 与 transitionIntentState 同口径：权威迁移后镜像 plan_nodes（best-effort）。
+	syncPlanNodeOnTransition(t.Store, intentID, "running")
+	node.State, node.Owner = "running", detachedIntentOwner
 	// Record the human turn as a visible activity BEFORE the run starts, so it is
 	// ordered ahead of any worker step and never appears without the run happening.
 	// Keep the UI copy concise; ExecuteWithMessage writes the server-resolved
@@ -3365,9 +3396,10 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	release = false // ownership of the admission passes to the goroutine
 	go func() {
 		defer e.decInflight(t.ID)
-		// detached 路径不经过认领（paused → running 的 CAS 不写 claimed_by），
-		// 归属不可信 ⇒ owner 传空，走无归属 CAS（B2）。
-		e.runIntent(ctx, t, "chat", worker, node, requestID, agentMessage, "")
+		// 已在 paused→running 的同条 UPDATE 里原子接管租约（claimed_by="chat"、
+		// lease_expires_at 已刷新）：心跳按 "chat" 续租，结算走带归属 CAS（B2），
+		// 防止旧主/过期扫描并发双写。
+		e.runIntent(ctx, t, detachedIntentOwner, worker, node, requestID, agentMessage, detachedIntentOwner)
 	}()
 	return nil
 }
