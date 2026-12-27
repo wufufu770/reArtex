@@ -1,3 +1,13 @@
+## 0.18.491 — fix(scope/mcp)：人工范围有效资产闸与主路由脱敏（W2e，A-16）
+
+**现状（S3-22C P1 + S3-22B P1/P2）**：`guardTaskScopeInputs` 只检声明串代表点，而 `scopeTargetCTE` 按企业/root_domain/CIDR 拉入全量资产，`action=block` 可被 `root_domain: example.com` 等绕过；MCP 主刷新/env_file 保存与 `[mcp]` 日志仍回显 URL/`?key=`/env_file 路径；failover 透传原始 provider 错误经 planner 日志泄露 base_url/proxy 凭据。
+
+**落地**：`task_scope_guard.go` 三层判定升级（声明串候选 + 启用中 block 规则根域/CIDR 关系 + 按 `scopeTargetCTE` 同谓词干跑有效资产集交 `CheckAssetsIntercept`，解析/干跑失败 fail-closed，人工侧不吃扩权预算；A-16）；MCP 主路由与 `[mcp]` 日志统一 `mcpRedactDiscoverError`；failover 在重派/分类判定之后、返回前包 `redactExternalTransportError`。
+
+**验证**：先钉 3 组红断言后 `TestGuardTaskScopeAddEffectiveAssetsBypass`、`TestTaskScopeAddHTTPRejectsRootDomainBypass`、`TestMCPMainRoutesAndLogsRedactEnvFileAndQueryKey`、`TestFailoverReturnedErrorRedactsProviderCredentials` 与扩展 MCP/Guard/Failover 套件全绿；`go build ./...`/`go vet ./server`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.490 — fix(settle)：终态写失败/额度暂停/引导竞态三项收口（W2d）
 
 **现状（替换后审查报告 §2 P1-8 残留 3 P2）**：0.18.478 虽补 `defer e.settling.Delete` 但① `SetTaskStatusGuarded` err 时仍无条件 `settled=true` 致终态写失败 fail-open；② 额度拦 done 触发异步 `go OnLLMQuotaExhausted` 后立即清 `settling`，暂停未落库存在双跑窗口；③ `failBootstrapGoalWrite` 无条件下发 `settling.Delete` 与 `settleTask` 抢门竞态。

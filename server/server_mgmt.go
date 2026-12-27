@@ -1111,7 +1111,9 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	m.EnvFile = strings.TrimSpace(m.EnvFile)
 	if m.EnvFile != "" {
 		if _, err := resolveMCPEnv(&db.MCPServer{EnvFile: m.EnvFile}); err != nil {
-			writeErr(w, 400, err.Error())
+			// 对外固定文案：env_file 路径与底层读取/解析错误一律不外带（fail-visible
+			// 语义保留：400 明确告知配置有问题，不伪装成「没配凭据」）。
+			writeErr(w, 400, "env_file 校验失败：文件不可读或不是合法的 JSON 对象（键值均字符串）")
 			return
 		}
 	}
@@ -1133,7 +1135,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
+			log.Printf("[mcp] %s 添加后工具发现失败: %s", m.Name, mcpRedactDiscoverError(derr, &m))
 		}
 		cancel()
 	}
@@ -1184,7 +1186,9 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	// v0.9.17：手动刷新 = 用户明确要求再试 ⇒ 先清该 server 的连接失败冷却。
 	mcpFailUntil.Delete(target.Name)
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
-		writeErr(w, 502, "工具发现失败："+err.Error())
+		// 与 mcp-center 发现路由同一脱敏口径：502 与 fail-closed 语义不变，
+		// env_file 路径与传输错误里的完整 URL/?key= 凭据一律不进响应。
+		writeErr(w, 502, "工具发现失败："+mcpRedactDiscoverError(err, target))
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)

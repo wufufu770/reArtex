@@ -187,20 +187,42 @@ func (s *Server) guardTaskAssetAttach(as *db.AssetStore, taskID int64, assetIDs 
 	return nil
 }
 
-// guardTaskScopeInputs 是「登记一批范围规则到任务」（POST /api/tasks/{id}/assets 的
-// scope 分支）的判定闸门。
+// guardScopePlan 是一条拟写入范围在 scopeTargetCTE 口径下的归一化形态。
 //
-// 与工具面 insert_assets 同一套闸门：判定发生在资产真正落库之前，被拒的资产
-// 禁止插入。判定函数复用 db.EvaluateAssetGate（工具面用的同一个）。
+// 闸门判定对象不是「声明串代表的那个点」，而是【这条范围行一旦落库将拉入的
+// 有效资产集】：root_domain 拉入全部 a.root_domain=domain 的子域/服务/端点，
+// company 拉入全部 a.company_id=company_id 的资产，ip/cidr 覆盖 net 内的
+// a.ip 与 IP 字面量 a.domain，icp 拉入备案号相等的资产，subdomain 精确相等。
+// 声明串本身仍作为一层候选过 EvaluateAssetGate（保证精确命中时理由逐字一致）。
+type guardScopePlan struct {
+	kind      string // 归一化 task_scope.kind（与 scopeTargetCTE 的 join 分支同名）
+	companyID int64
+	domain    string
+	net       string
+	value     string
+
+	domains []string // 声明串侧的域名候选（工具面 EvaluateAssetGate 口径）
+	ips     []string // 声明串侧的裸 IP 候选（exact_ip / fuzzy_ip 按字面匹配）
+	roots   []string // 本范围覆盖的域名子树根（exact_domain / fuzzy_domain 根域关系）
+	nets    []string // 本范围覆盖的 CIDR（cidr 重叠判定）
+}
+
+// guardTaskScopeInputs 是「登记一批范围规则到任务」（POST /api/tasks/{id}/assets 的
+// scope 分支，以及 POST /api/tasks/{id}/scope 的共用闸门）的判定闸门。
+//
+// 三层判定，任一层不通过即整批拒绝（判定在 AddManualScope / RegisterTaskAssetScopes
+// 写库之前，因此被拒批次零落库）：
+//
+//  1. 声明串候选过工具面同一道 EvaluateAssetGate（拒绝理由逐字一致）；
+//  2. 范围展开关系检查：启用中的 exact_domain/fuzzy_domain block 规则与拟声明
+//     根域的关系、cidr block 规则与拟声明网段的重叠（即使相关资产尚未落库，
+//     也不能先圈下一块必然拉入被拦目标的范围）；
+//  3. 按 db.scopeTargetCTE 同谓词干跑拟写入范围的有效资产集，将全部 asset id
+//     交给工具面的 CheckAssetsIntercept 过同一道闸门（company 全部资产、
+//     root_domain 全部子域、cidr 覆盖 IP）。
 //
 // 规则集口径与工具面一致：拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow。
-//
-// 候选串的取法与工具面一致（agent/tools_insert.go 的 assetInterceptCandidates）：
-// 域名进 domains、IP 进 ips、URL 进 urls。这里登记的范围规则只会产生域名 / IP
-// 资产（icp / keyword 不产生资产），因此没有 urls。
-//
-// 覆盖 AddManualScope 支持的全部 kind（含 db.ParseScopeInput 不识别的
-// subdomain/root_domain/company），使 /scope 与 /assets scope 分支共用同一闸门。
+// 解析失败 / 未知 kind / 干跑失败一律 fail-closed 拒绝；人工侧不吃 agent 扩权预算。
 func (s *Server) guardTaskScopeInputs(as *db.AssetStore, taskID int64, inputs []db.ScopeInput) error {
 	if as == nil {
 		return errors.New("资产库未启用")
@@ -219,104 +241,293 @@ func (s *Server) guardTaskScopeInputs(as *db.AssetStore, taskID int64, inputs []
 		allowRules = taskAllow
 	}
 
+	plans := make([]guardScopePlan, 0, len(inputs))
 	var domains, ips []string
 	for i, input := range inputs {
-		d, ip, cerr := scopeInputCandidates(as, input)
-		if cerr != nil {
-			return fmt.Errorf("%w：第 %d 条范围无效: %v", errTaskAssetGateDenied, i+1, cerr)
+		p, perr := guardScopeFromInput(as, input)
+		if perr != nil {
+			return fmt.Errorf("%w：第 %d 条范围无效: %v", errTaskAssetGateDenied, i+1, perr)
 		}
-		domains = append(domains, d...)
-		ips = append(ips, ip...)
+		plans = append(plans, p)
+		domains = append(domains, p.domains...)
+		ips = append(ips, p.ips...)
 	}
 	if decision := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, nil); !decision.Allowed {
 		return fmt.Errorf("%w：%s，已拒绝登记范围", errTaskAssetGateDenied, decision.Reason)
 	}
-	return nil
+	for _, p := range plans {
+		for _, r := range blockRules {
+			if guardScopeRangeHitsBlockRule(p, r) {
+				return fmt.Errorf("%w：%s（范围展开将拉入被拦截目标），已拒绝登记范围",
+					errTaskAssetGateDenied, r.Reason())
+			}
+		}
+	}
+	return s.guardProspectiveScopeAssets(as, taskID, plans)
 }
 
-// scopeInputCandidates 提取一条范围声明用于资产拦截判定的域名/IP 候选。
-// 解析失败或未知 kind 一律返回错误（调用方 fail-closed 拒绝，不静默放行）。
-func scopeInputCandidates(as *db.AssetStore, input db.ScopeInput) (domains, ips []string, err error) {
+// guardScopeFromInput 把一条声明解析成归一化的范围行与展开候选。
+// 解析失败 / 未知 kind 一律返回错误，由调用方 fail-closed 拒绝。
+func guardScopeFromInput(as *db.AssetStore, input db.ScopeInput) (guardScopePlan, error) {
 	kind := strings.ToLower(strings.TrimSpace(input.Kind))
 	switch kind {
 	case "subdomain", "root_domain":
-		// db.ParseScopeInput 只认 domain/ip/cidr/icp/keyword；这两种 kind 按
-		// domain 形状解析，取得归一化域名作为闸门候选（与 parseTaskScope 同口径）。
-		parsed, perr := db.ParseScopeInput(db.ScopeInput{Kind: "domain", Value: input.Value})
-		if perr != nil {
-			return nil, nil, perr
+		// 与 db.parseTaskScope 同口径：DomainKey(stripHostPort(value))；
+		// root_domain 再归一化到 eTLD+1。
+		d := db.DomainKey(guardStripHostPort(input.Value))
+		if d == "" {
+			return guardScopePlan{}, fmt.Errorf("无效域名: %s", input.Value)
 		}
-		if parsed.Domain != "" {
-			domains = append(domains, parsed.Domain)
-			if kind == "root_domain" {
-				// parseTaskScope 会把 root_domain 归一化到 eTLD+1；同时把根域
-				// 纳入候选，防止 exact_domain 拦根域时只检子域造成绕过。
-				if root, _ := db.RootDomain(parsed.Domain); root != "" && root != parsed.Domain {
-					domains = append(domains, root)
-				}
+		p := guardScopePlan{domains: []string{d}}
+		if kind == "root_domain" {
+			root, _ := db.RootDomain(d)
+			if root == "" {
+				root = d
 			}
+			p.kind, p.domain = "root_domain", root
+			p.roots = []string{root}
+			p.domains = appendUnique(p.domains, root)
+		} else {
+			p.kind, p.domain = "subdomain", d
 		}
-		return domains, ips, nil
+		return p, nil
 	case "company":
-		// company 解析为企业 ID/名称，实际授权目标是该企业的范围规则：
-		// 展开其 domain/net 规则做候选，防止被 block 的企业域经 /scope 混进任务。
+		// company 的授权边界是该企业的全部资产（scopeTargetCTE: a.company_id=ts.company_id），
+		// 不是只代表企业范围规则里的那一个域名/IP 字面量。
 		store := as.Companies()
 		if store == nil {
-			return nil, nil, errors.New("company store 未启用")
+			return guardScopePlan{}, errors.New("company store 未启用")
 		}
 		val := strings.TrimSpace(input.Value)
 		if val == "" {
-			return nil, nil, errors.New("company 不能为空")
+			return guardScopePlan{}, errors.New("company 不能为空")
 		}
 		var comp *db.Company
+		var err error
 		if id, e := strconv.ParseInt(val, 10, 64); e == nil {
 			comp, err = store.GetCompany(id)
 		} else {
 			comp, err = store.GetCompanyByName(val)
 		}
 		if err != nil {
-			return nil, nil, err
+			return guardScopePlan{}, err
 		}
 		if comp == nil {
-			return nil, nil, fmt.Errorf("company 不存在: %s", val)
+			return guardScopePlan{}, fmt.Errorf("company 不存在: %s", val)
 		}
 		rules, rerr := store.GetScope(comp.ID)
 		if rerr != nil {
-			return nil, nil, rerr
+			return guardScopePlan{}, rerr
 		}
+		p := guardScopePlan{kind: "company", companyID: comp.ID}
 		for _, rule := range rules {
 			if d := strings.TrimSpace(rule.Domain); d != "" {
-				domains = append(domains, d)
+				d = strings.ToLower(d)
+				p.domains = appendUnique(p.domains, d)
+				p.roots = appendUnique(p.roots, d)
 			}
 			if ip := bareIP(rule.Net); ip != "" {
-				ips = append(ips, ip)
+				p.ips = appendUnique(p.ips, ip)
+			}
+			if _, ipnet, err := net.ParseCIDR(strings.TrimSpace(rule.Net)); err == nil {
+				p.nets = appendUnique(p.nets, ipnet.String())
 			}
 		}
-		return domains, ips, nil
+		return p, nil
 	}
 	parsed, perr := db.ParseScopeInput(input)
 	if perr != nil {
-		return nil, nil, perr
+		return guardScopePlan{}, perr
 	}
 	switch parsed.Kind {
 	case "domain":
-		if parsed.Domain != "" {
-			domains = append(domains, parsed.Domain)
-		}
+		// /assets scope 分支的 domain 落库为 root_domain（见 RegisterTaskAssetScopes）。
+		return guardScopePlan{
+			kind: "root_domain", domain: parsed.Domain,
+			domains: []string{parsed.Domain}, roots: []string{parsed.Domain},
+		}, nil
 	case "ip", "cidr":
-		// 候选必须是裸 IP：exact_ip / fuzzy_ip 规则按字面匹配，
-		// 传 "1.2.3.4/32" 会让精确匹配失效（判定被悄悄削弱）。
-		// 网段本身不是 IP 字面量，取网段起始地址做候选（保守方向：宁可多拒）。
-		if ip := bareIP(parsed.Net); ip != "" {
-			ips = append(ips, ip)
+		_, ipnet, err := net.ParseCIDR(parsed.Net)
+		if err != nil {
+			return guardScopePlan{}, err
 		}
+		// exact_ip / fuzzy_ip 按字面匹配 ⇒ 候选必须是裸 IP，网段本身进 nets 做重叠判定。
+		return guardScopePlan{
+			kind: parsed.Kind, net: ipnet.String(),
+			ips: []string{bareIP(parsed.Net)}, nets: []string{ipnet.String()},
+		}, nil
 	case "icp", "keyword":
-		// 这两种范围不产生资产 ⇒ 没有闸门候选（与工具面 insert_assets 的
-		// assetInputCandidates 同口径：没有资产就没有可拦截的目标）。
+		// keyword 在 scopeTargetCTE 中不直接匹配资产；icp 走下面的干跑谓词。
+		return guardScopePlan{kind: parsed.Kind, value: parsed.Value}, nil
 	default:
-		return nil, nil, fmt.Errorf("不支持的范围类型: %s", kind)
+		return guardScopePlan{}, fmt.Errorf("不支持的范围类型: %s", kind)
 	}
-	return domains, ips, nil
+}
+
+// scopeTargetPredicate 返回与 db.scopeTargetCTE 逐条对应的「单条拟写入范围」谓词，
+// 用于不落库地干跑该范围将拉入的有效资产集。
+func (p guardScopePlan) scopeTargetPredicate() (string, any, bool) {
+	switch p.kind {
+	case "company":
+		return "a.company_id = $1", p.companyID, true
+	case "root_domain":
+		return "a.root_domain = $1", p.domain, true
+	case "subdomain":
+		return "a.domain = $1", p.domain, true
+	case "ip", "cidr":
+		return "($1::cidr >>= try_inet(a.ip) OR $1::cidr >>= try_inet(a.domain))", p.net, true
+	case "icp":
+		return `(lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = $1` +
+			` OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = $1)`, p.value, true
+	default:
+		return "", nil, false
+	}
+}
+
+// guardProspectiveScopeAssets 按 scopeTargetCTE 干跑拟写入的有效资产集，并统一过
+// 工具面 CheckAssetsIntercept（内部调用 EvaluateAssetGate）；干跑失败一律 fail-closed。
+func (s *Server) guardProspectiveScopeAssets(as *db.AssetStore, taskID int64, plans []guardScopePlan) error {
+	if s.m == nil || s.m.pg == nil {
+		return fmt.Errorf("%w：资产库连接不可用，无法干跑有效范围资产集，已拒绝登记范围", errTaskAssetGateDenied)
+	}
+	seen := make(map[int64]struct{})
+	var ids []int64
+	for _, p := range plans {
+		predicate, arg, ok := p.scopeTargetPredicate()
+		if !ok {
+			continue
+		}
+		rows, err := s.m.pg.Query(`SELECT a.id FROM assets a WHERE `+predicate, arg)
+		if err != nil {
+			return fmt.Errorf("%w：干跑范围有效资产集失败，已拒绝登记范围: %w", errTaskAssetGateDenied, err)
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("%w：干跑范围有效资产集读取失败，已拒绝登记范围: %w", errTaskAssetGateDenied, err)
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("%w：干跑范围有效资产集读取失败，已拒绝登记范围: %w", errTaskAssetGateDenied, err)
+		}
+		_ = rows.Close()
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	hits, err := as.CheckAssetsIntercept(taskID, ids)
+	if err != nil {
+		return fmt.Errorf("%w：读取拦截规则失败，已拒绝登记范围: %w", errTaskAssetGateDenied, err)
+	}
+	if len(hits) > 0 {
+		var b strings.Builder
+		for _, hit := range hits {
+			fmt.Fprintf(&b, "\n - %s", hit.Describe())
+		}
+		return fmt.Errorf("%w：拟登记范围将拉入被拦截资产，已拒绝登记范围：%s",
+			errTaskAssetGateDenied, b.String())
+	}
+	return nil
+}
+
+// guardScopeRangeHitsBlockRule 检查一条拟声明范围与启用中的 block 规则的展开关系：
+//   - exact_domain / fuzzy_domain：规则模式落在根域子树内或与根域有包含关系；
+//   - cidr / exact_ip / fuzzy_ip：拟声明网段与拦截网段重叠或包含拦截 IP。
+//
+// 这一层保证「资产尚未落库」时也不能先圈下必然拉入被拦截目标的范围。
+func guardScopeRangeHitsBlockRule(p guardScopePlan, r db.AssetInterceptRule) bool {
+	if !r.Enabled || (r.Action != "" && r.Action != "block") {
+		return false
+	}
+	pat := strings.TrimSpace(r.Pattern)
+	if pat == "" {
+		return false
+	}
+	switch r.Kind {
+	case "exact_domain":
+		lp := strings.ToLower(pat)
+		for _, root := range p.roots {
+			lr := strings.ToLower(root)
+			if lr != "" && (lp == lr || strings.HasSuffix(lp, "."+lr)) {
+				return true
+			}
+		}
+	case "fuzzy_domain":
+		lp := strings.ToLower(pat)
+		for _, root := range p.roots {
+			lr := strings.ToLower(root)
+			if lr == "" {
+				continue
+			}
+			// 根域本身命中模糊模式，或模糊模式落在根域子树内 / 覆盖根域。
+			if strings.Contains(lr, lp) || strings.HasSuffix(lp, "."+lr) || strings.Contains(lp, lr) {
+				return true
+			}
+		}
+	case "cidr":
+		_, blockNet, err := net.ParseCIDR(pat)
+		if err != nil {
+			return false
+		}
+		for _, netText := range p.nets {
+			_, scopeNet, err := net.ParseCIDR(netText)
+			if err == nil && cidrNetOverlaps(scopeNet, blockNet) {
+				return true
+			}
+		}
+	case "exact_ip", "fuzzy_ip":
+		for _, netText := range p.nets {
+			_, scopeNet, err := net.ParseCIDR(netText)
+			if err != nil {
+				continue
+			}
+			if r.Kind == "exact_ip" {
+				if pip := net.ParseIP(pat); pip != nil && scopeNet.Contains(pip) {
+					return true
+				}
+			} else if strings.Contains(scopeNet.IP.String(), pat) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cidrNetOverlaps(a, b *net.IPNet) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if (a.IP.To4() != nil) != (b.IP.To4() != nil) {
+		return false
+	}
+	return a.Contains(b.IP) || b.Contains(a.IP)
+}
+
+func guardStripHostPort(v string) string {
+	v = strings.TrimSpace(v)
+	if host, _, err := net.SplitHostPort(v); err == nil {
+		return host
+	}
+	return v
+}
+
+func appendUnique(dst []string, v string) []string {
+	if v == "" {
+		return dst
+	}
+	for _, existing := range dst {
+		if existing == v {
+			return dst
+		}
+	}
+	return append(dst, v)
 }
 
 // bareIP 把 CIDR 文本还原成裸 IP（"1.2.3.4/32" → "1.2.3.4"）。

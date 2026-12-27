@@ -20,6 +20,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
@@ -304,7 +305,9 @@ func streamWithFailover[T any](f *endpointFailover, attempt func(prov llm.Provid
 			return res, nil
 		}
 		if started || !f.redeployAllowed(err) {
-			return zero, err
+			// 透传给上层（[planner] 规划出错日志）前剥掉完整 base_url/proxy 凭据；
+			// 分类/限次判定已在上方基于原始 err.Error() 完成，零放宽。
+			return zero, errors.New(redactExternalTransportError(err))
 		}
 		cause := "连接失败：" + redactFailoverCause(err.Error())
 		if _, ok := classifyLaneFailure(err); ok {
@@ -312,7 +315,7 @@ func streamWithFailover[T any](f *endpointFailover, attempt func(prov llm.Provid
 			cause = "额度/认证失败：" + redactFailoverCause(err.Error())
 		}
 		if !f.redeploy(cause) {
-			return zero, err
+			return zero, errors.New(redactExternalTransportError(err))
 		}
 	}
 	return zero, fmt.Errorf("llm-failover: 所有候选端点均连接失败")
@@ -338,7 +341,9 @@ func (f *endpointFailover) streamOnce(prov llm.Provider, ctx context.Context, re
 			}
 			return "连接失败：" + redactFailoverCause(err.Error()), true
 		}
-		yield(llm.StreamEvent{}, err)
+		// 已交付输出后（或不允许重派）的错误原样交付给调用方——但先剥掉
+		// 传输层 URL/userinfo/查询凭据，避免进 [planner] 日志；分类判定已在上方完成。
+		yield(llm.StreamEvent{}, errors.New(redactExternalTransportError(err)))
 		return "", false
 	}
 	f.noteSuccess()

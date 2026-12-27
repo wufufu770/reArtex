@@ -76,30 +76,39 @@ func TestGuardTaskScopeAddAgreesWithAssetGateOnEveryVerdict(t *testing.T) {
 		t.Fatalf("create intercept rule: %v", err)
 	}
 	companyName := "Guard公司-" + tag
-	companyDomain := fmt.Sprintf("company-%s.example.com", tag)
+	companyDomain := fmt.Sprintf("company-%s.org", tag)
 	if _, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope(companyName, "",
 		[]db.ScopeInput{{Kind: "domain", Value: companyDomain}}, "guard"); err != nil {
 		t.Fatalf("create company: %v", err)
 	}
+	// 同根域企业：其企业资产会被 scopeTargetCTE 拉入，不得成为 exact_domain 拦截的绕过口。
+	bypassCompanyName := "GuardBypass公司-" + tag
+	if _, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope(bypassCompanyName, "",
+		[]db.ScopeInput{{Kind: "domain", Value: "example.com"}}, "guard"); err != nil {
+		t.Fatalf("create bypass company: %v", err)
+	}
 
 	cases := []struct {
-		name       string
-		kind       string
-		value      string
-		gateDenied bool // 命中资产拦截闸门（EvaluateAssetGate）
-		invalid    bool // 解析失败/未知 kind ⇒ fail-closed 拒绝
-		domains    []string
-		ips        []string
+		name        string
+		kind        string
+		value       string
+		gateDenied  bool // 命中资产拦截闸门（EvaluateAssetGate）
+		rangeDenied bool // 范围展开（根域关系/CIDR 重叠/企业资产）命中拦截规则
+		invalid     bool // 解析失败/未知 kind ⇒ fail-closed 拒绝
+		domains     []string
+		ips         []string
 	}{
 		{name: "子域放行", kind: "subdomain", value: "api.example.com"},
-		{name: "根域放行", kind: "root_domain", value: "example.com"},
+		{name: "根域放行", kind: "root_domain", value: fmt.Sprintf("clean-%s.org", tag)},
 		{name: "企业放行", kind: "company", value: companyName, domains: []string{companyDomain}},
 		{name: "IP 放行", kind: "ip", value: "203.0.113.10", ips: []string{"203.0.113.10"}},
 		{name: "CIDR 放行", kind: "cidr", value: "203.0.113.0/24", ips: []string{"203.0.113.0"}},
 		{name: "关键词放行", kind: "keyword", value: "Acme Security"},
 		{name: "ICP 放行", kind: "icp", value: "京ICP备123号"},
 		{name: "子域命中拦截", kind: "subdomain", value: blocked, gateDenied: true, domains: []string{blocked}},
-		{name: "根域命中拦截", kind: "root_domain", value: blocked, gateDenied: true, domains: []string{blocked}},
+		{name: "根域命中拦截", kind: "root_domain", value: blocked, gateDenied: true, rangeDenied: true, domains: []string{blocked}},
+		{name: "根域覆盖拦截子域（绕过修复）", kind: "root_domain", value: "example.com", rangeDenied: true},
+		{name: "企业覆盖拦截子域（绕过修复）", kind: "company", value: bypassCompanyName, rangeDenied: true},
 		{name: "未知 kind", kind: "not_a_kind", value: "whatever", invalid: true},
 		{name: "空值", kind: "subdomain", value: "   ", invalid: true},
 		{name: "未知企业", kind: "company", value: "不存在-" + tag, invalid: true},
@@ -115,7 +124,7 @@ func TestGuardTaskScopeAddAgreesWithAssetGateOnEveryVerdict(t *testing.T) {
 			if !tc.gateDenied && !tc.invalid && !decision.Allowed {
 				t.Fatal("前置条件不成立：工具面闸门竟拒绝")
 			}
-			if (decision.Allowed || tc.invalid) && apiErr == nil {
+			if !tc.rangeDenied && (decision.Allowed || tc.invalid) && apiErr == nil {
 				// 预期放行（含解析成功且未命中拦截）：确认人工写库真的成功且为 manual 来源。
 				if _, werr := as.AddManualScope(apiTask, strings.TrimSpace(tc.kind), tc.value, "理由"); werr != nil {
 					t.Fatalf("人工范围写库失败: %v", werr)
@@ -134,6 +143,9 @@ func TestGuardTaskScopeAddAgreesWithAssetGateOnEveryVerdict(t *testing.T) {
 			}
 			if tc.gateDenied && !strings.Contains(apiErr.Error(), decision.Reason) {
 				t.Fatalf("拒绝理由与工具面不一致：\n工具面: %s\nAPI  : %s", decision.Reason, apiErr.Error())
+			}
+			if tc.rangeDenied && !strings.Contains(apiErr.Error(), "命中资产拦截规则") {
+				t.Fatalf("范围展开绕过未被拦截规则理由拒绝: %v", apiErr)
 			}
 			if rows := guardScopeRows(t, m, apiTask); len(rows) != 0 {
 				t.Fatalf("被拒的请求落库了 %d 行范围", len(rows))
@@ -423,7 +435,8 @@ func TestGuardTaskScopeInputsAppliesAssetGate(t *testing.T) {
 		t.Fatalf("拒绝理由与工具面不一致：\n工具面: %s\nAPI  : %s", decision.Reason, err.Error())
 	}
 
-	clean := fmt.Sprintf("clean-scope-%d.example.com", time.Now().UnixNano())
+	// 用独立根域（同包其它用例会在 example.com 下留全局 block 规则）。
+	clean := fmt.Sprintf("clean-scope-%d.org", time.Now().UnixNano())
 	if err := s.guardTaskScopeInputs(as, taskID, []db.ScopeInput{{Kind: "domain", Value: clean}}); err != nil {
 		t.Fatalf("未被拦截的域名必须允许登记: %v", err)
 	}
@@ -673,11 +686,12 @@ func TestOperatorScopeDeclarationIsNotCappedAndDoesNotConsumeAgentBudget(t *test
 		t.Fatalf("操作者侧声明应落 13 行 manual 来源，实际 %d 行（共 %d 行）", manualRows, len(rows))
 	}
 
-	// 人工侧 /scope 闸门：不吃 agent 预算，仍可声明根域。
-	if err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "root_domain", Value: "api-root.example.com", Reason: "理由"}); err != nil {
+	// 人工侧 /scope 闸门：不吃 agent 预算，仍可声明根域（独立根域避开同包其它用例的全局拦截规则）。
+	apiRoot := fmt.Sprintf("api-root-%d.org", time.Now().UnixNano())
+	if err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "root_domain", Value: apiRoot, Reason: "理由"}); err != nil {
 		t.Fatalf("人工侧 /scope 根域声明被 agent kind 白名单误拒: %v", err)
 	}
-	if _, err := as.AddManualScope(taskID, "root_domain", "api-root.example.com", "理由"); err != nil {
+	if _, err := as.AddManualScope(taskID, "root_domain", apiRoot, "理由"); err != nil {
 		t.Fatalf("人工侧 /scope 根域写库失败: %v", err)
 	}
 
@@ -697,5 +711,134 @@ func TestOperatorScopeDeclarationIsNotCappedAndDoesNotConsumeAgentBudget(t *test
 	// agent 侧：kind 白名单仍生效（操作者侧能声明 root_domain，agent 侧不能）。
 	if _, err := as.AddAgentScope(taskID, "root_domain", "agent-root.example.com", "理由", "agent"); err == nil {
 		t.Fatal("agent 侧不得自行把范围扩到 root_domain")
+	}
+}
+
+// =====================================================================
+// S3-22C：人工范围展开不得绕过资产拦截闸（scopeTargetCTE 干跑）
+// =====================================================================
+
+// TestGuardTaskScopeAddEffectiveAssetsBypass 钉住「闸门判定对象 = 该范围按
+// scopeTargetCTE 将拉入的有效资产集」，覆盖三类绕过与混装：
+//   - root_domain 拉入被 exact_domain 拦截的子域；
+//   - company 拉入被 exact_domain / fuzzy_domain 拦截的企业资产；
+//   - cidr 覆盖被 cidr / exact_ip 拦截的 IP；
+//   - 混装批次中只要一条范围越界，整批拒绝、零落库；
+//   - 干净范围照常写 manual，不吃 agent 扩权预算。
+func TestGuardTaskScopeAddEffectiveAssetsBypass(t *testing.T) {
+	m := guardTestManager(t)
+	as := m.pg.Assets()
+	s := &Server{m: m}
+	tag := fmt.Sprint(time.Now().UnixNano())
+
+	blockedDomain := fmt.Sprintf("blocked-%s.example.com", tag)
+	if _, err := m.pg.CreateAssetInterceptRule("exact_domain", blockedDomain, "禁测子域", true); err != nil {
+		t.Fatalf("create exact_domain block: %v", err)
+	}
+	if _, err := m.pg.CreateAssetInterceptRule("cidr", "203.0.113.128/25", "禁测网段", true); err != nil {
+		t.Fatalf("create cidr block: %v", err)
+	}
+
+	// 企业及其资产：company 范围按 a.company_id 拉入全部资产。
+	companyName := "Bypass公司-" + tag
+	companyID, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope(companyName, "",
+		[]db.ScopeInput{{Kind: "domain", Value: "example.com"}}, "bypass")
+	if err != nil {
+		t.Fatalf("create company: %v", err)
+	}
+	blockedAssetID := guardTestAsset(t, m, blockedDomain)
+	if _, err := m.pg.Exec(`UPDATE assets SET company_id=$1 WHERE id=$2`, companyID, blockedAssetID); err != nil {
+		t.Fatalf("bind company asset: %v", err)
+	}
+	// 网段内被 CIDR 规则覆盖的资产。
+	blockedIPAssetID, err := as.UpsertIP(db.UpsertIPReq{IP: "203.0.113.200"})
+	if err != nil {
+		t.Fatalf("upsert blocked ip: %v", err)
+	}
+	_ = blockedIPAssetID
+
+	bypassCases := []struct {
+		name  string
+		kind  string
+		value string
+	}{
+		{"root_domain 拉入拦截子域", "root_domain", "example.com"},
+		{"company 拉入拦截企业资产", "company", companyName},
+		{"cidr 覆盖范围与拦截网段重叠", "cidr", "203.0.113.0/24"},
+		{"ip 落在拦截网段内", "ip", "203.0.113.200"},
+		{"混装：干净子域 + 越界根域", "", ""}, // 由下方特殊构造
+	}
+
+	for _, tc := range bypassCases {
+		t.Run(tc.name, func(t *testing.T) {
+			taskID := guardTestTask(t, m, "scope bypass")
+			inputs := []db.ScopeInput{{Kind: tc.kind, Value: tc.value}}
+			if tc.name == "混装：干净子域 + 越界根域" {
+				inputs = []db.ScopeInput{
+					{Kind: "subdomain", Value: fmt.Sprintf("clean-%s.org", tag)},
+					{Kind: "root_domain", Value: "example.com"},
+					{Kind: "cidr", Value: "203.0.113.0/24"},
+				}
+			}
+			gerr := s.guardTaskScopeInputs(as, taskID, inputs)
+			if gerr == nil {
+				t.Fatalf("范围展开绕过被放行：%v", inputs)
+			}
+			if !errors.Is(gerr, errTaskAssetGateDenied) {
+				t.Fatalf("必须是资产闸门拒绝，实际: %v", gerr)
+			}
+			if !strings.Contains(gerr.Error(), "命中资产拦截规则") {
+				t.Fatalf("必须保留拦截规则理由，实际: %v", gerr)
+			}
+			if rows := guardScopeRows(t, m, taskID); len(rows) != 0 {
+				t.Fatalf("被拒批次落库了 %d 行范围", len(rows))
+			}
+		})
+	}
+
+	// 干净范围仍可写 manual，且不吃 agent 扩权预算。
+	cleanTask := guardTestTask(t, m, "scope clean")
+	cap := db.AgentScopeExpansionCap()
+	for i := 0; i < cap; i++ {
+		value := fmt.Sprintf("ok-%s-%d.org", tag, i)
+		if err := s.guardTaskScopeAdd(as, cleanTask, taskScopeAddRequest{Kind: "root_domain", Value: value}); err != nil {
+			t.Fatalf("干净根域第 %d 条被误拒: %v", i+1, err)
+		}
+		if _, err := as.AddManualScope(cleanTask, "root_domain", value, "理由"); err != nil {
+			t.Fatalf("干净根域第 %d 条写库失败: %v", i+1, err)
+		}
+	}
+	for i := 0; i < cap; i++ {
+		if _, err := as.AddAgentScope(cleanTask, "subdomain", fmt.Sprintf("agent-%s-%d.org", tag, i), "理由", "agent"); err != nil {
+			t.Fatalf("agent 侧预算被人工范围吃掉: %v", err)
+		}
+	}
+}
+
+// TestTaskScopeAddHTTPRejectsRootDomainBypass 走真实 handler：root_domain 展开
+// 命中 exact_domain 拦截规则时必须 400 且零落库。
+func TestTaskScopeAddHTTPRejectsRootDomainBypass(t *testing.T) {
+	m := guardTestManager(t)
+	s := &Server{m: m}
+	taskID := guardTestTask(t, m, "http scope bypass")
+	tag := fmt.Sprint(time.Now().UnixNano())
+	blocked := fmt.Sprintf("blocked-%s.example.com", tag)
+	if _, err := m.pg.CreateAssetInterceptRule("exact_domain", blocked, "禁测", true); err != nil {
+		t.Fatalf("create block: %v", err)
+	}
+
+	body, err := json.Marshal(map[string]any{"kind": "root_domain", "value": "example.com", "reason": "绕过尝试"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/1/scope", bytes.NewReader(body))
+	req.SetPathValue("id", i64s(taskID))
+	rec := httptest.NewRecorder()
+	s.taskScopeAdd(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("绕过必须返回 400，实际 %d：%s", rec.Code, rec.Body.String())
+	}
+	if rows := guardScopeRows(t, m, taskID); len(rows) != 0 {
+		t.Fatalf("被拒请求落库了 %d 行范围", len(rows))
 	}
 }

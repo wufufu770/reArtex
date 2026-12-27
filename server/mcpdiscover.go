@@ -137,7 +137,7 @@ type mcpStore interface {
 func reverifyStdioMCPs(store mcpStore) {
 	servers, err := store.ListMCP()
 	if err != nil {
-		log.Printf("[mcp] 启动重验: 读取列表失败: %v", err)
+		log.Printf("[mcp] 启动重验: 读取列表失败: %s", redactExternalTransportError(err))
 		return
 	}
 	for _, m := range servers {
@@ -145,10 +145,10 @@ func reverifyStdioMCPs(store mcpStore) {
 			continue
 		}
 		if _, err := validateStdioCommand(m.Command); err != nil {
-			log.Printf("[mcp] 存量 stdio MCP %q 重验不通过，已禁用: %v", m.Name, err)
+			log.Printf("[mcp] 存量 stdio MCP %q 重验不通过，已禁用: %s", m.Name, mcpRedactDiscoverError(err, m))
 			m.Enabled = false
 			if _, err := store.SaveMCP(m); err != nil {
-				log.Printf("[mcp] %q 禁用落库失败: %v", m.Name, err)
+				log.Printf("[mcp] %q 禁用落库失败: %s", m.Name, mcpRedactDiscoverError(err, m))
 			}
 		}
 	}
@@ -309,7 +309,7 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 func (s *Server) discoverEmptyMCPsOnStartup() {
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
-		log.Printf("[mcp] 启动自动发现: 读取列表失败: %v", err)
+		log.Printf("[mcp] 启动自动发现: 读取列表失败: %s", redactExternalTransportError(err))
 		return
 	}
 	for _, m := range servers {
@@ -318,7 +318,7 @@ func (s *Server) discoverEmptyMCPsOnStartup() {
 		}
 		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
 		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
-			log.Printf("[mcp] 启动自动发现 %s 失败: %v", m.Name, err)
+			log.Printf("[mcp] 启动自动发现 %s 失败: %s", m.Name, mcpRedactDiscoverError(err, m))
 		}
 		cancel()
 	}

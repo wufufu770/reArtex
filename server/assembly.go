@@ -323,15 +323,15 @@ func buildAgentAssembly(pg *db.DB, skillDir, agentKey string, ctx context.Contex
 			}
 			cl, err := connectMCP(ctx, m)
 			if err != nil {
-				log.Printf("[mcp] %s 连接失败，进入 %s 冷却（期间该 server 工具不可用，到期自动重试）: %v",
-					m.Name, mcpFailTTL, err)
+				log.Printf("[mcp] %s 连接失败，进入 %s 冷却（期间该 server 工具不可用，到期自动重试）: %s",
+					m.Name, mcpFailTTL, mcpRedactDiscoverError(err, m))
 				mcpMarkFailed(m.Name)
 				continue
 			}
 			mcpMarkHealthy(m.Name)
 			ts, err := cl.Tools(ctx)
 			if err != nil {
-				log.Printf("[mcp] %s tools/list 失败，进入 %s 冷却: %v", m.Name, mcpFailTTL, err)
+				log.Printf("[mcp] %s tools/list 失败，进入 %s 冷却: %s", m.Name, mcpFailTTL, mcpRedactDiscoverError(err, m))
 				mcpMarkFailed(m.Name)
 				_ = cl.Close() // 工具列表拿不到的连接不进复用集合，直接收掉
 				continue
