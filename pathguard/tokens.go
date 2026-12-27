@@ -149,13 +149,16 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 			// 切分前先按「不切开 glob」的分隔符取完整片段，再做有界花括号展开，
 			// 然后按各基目录走 glob 保守判定。
 			for _, chunk := range GlobPathChunks(src) {
-				if !looksLikePathWithGlob(chunk) {
+				// STEP3 A-P1-1：对所有含 glob 元字符的片段按各 base 做拒绝模式匹配
+				//（不执行 filepath.Glob，避免 SQL count(*) 误伤），再对真实路径形态
+				// 追加展开校验；cd /app && cat jwt.ke? 这类裸名通配也被覆盖。
+				if !HasGlobMeta(chunk) {
 					continue
 				}
 				for _, variant := range BraceVariants(chunk) {
 					for _, cand := range pathCandidates(variant) {
 						for _, base := range bases {
-							if err := judge(cand, base); err != nil {
+							if err := judgeGlobCandidate(cand, base); err != nil {
 								return err
 							}
 						}
@@ -241,9 +244,22 @@ func skipRoleArgs(argv []string, skip []bool) {
 
 // checkCandidate 对单个候选按给定基目录做「字符串层 + 真实路径层」两段判定
 // （A-11 口径；0.18.4 起供 workingDir 与各 cd 目标复用，报错文案不变）。
-func checkCandidate(toolName, cand, base string) error {
+// judgeGlobCandidate 对含 glob 元字符的候选做「模式层拒绝 + 真实路径展开」。
+// 模式层按 base 拼接后只做 globCouldMatch（不展开目录），既覆盖 cd 后的裸名
+// 通配符（jwt.ke?），也不把 SQL count(*) 等非路径片段误当 glob。
+func judgeGlobCandidate(cand, base string) error {
+	if err := denyGlobPattern(joinWithBase(cand, base)); err != nil {
+		return err
+	}
 	if looksLikePathWithGlob(cand) {
-		if err := checkGlobPath(cand, base); err != nil {
+		return checkGlobPath(cand, base)
+	}
+	return nil
+}
+
+func checkCandidate(toolName, cand, base string) error {
+	if HasGlobMeta(cand) {
+		if err := judgeGlobCandidate(cand, base); err != nil {
 			return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
 		}
 		return nil

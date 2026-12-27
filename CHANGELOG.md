@@ -1,3 +1,13 @@
+## 0.18.331 — fix(pathguard)：补 cd 后裸名通配符模式拒绝（STEP3-2 A-P1-1，A-16）
+
+**现状**：0.18.321 为修 SQL `count(*)` 误伤要求 glob 候选含 `/`，使 `cd /app && cat jwt.ke?`、`conf?g.json` 等裸名通配绕过真实路径层与字符串预筛，实际展开可读 `/app/jwt.key`。
+
+**落地**：`pathguard/tokens.go` 增 `judgeGlobCandidate`：所有含 glob 元字符片段按 `joinWithBase(cand, base)` 做 `denyGlobPattern`（只做模式匹配不展开目录，故不误伤 SQL），仅真实路径形态追加 `checkGlobPath` 展开校验；恢复 `guard/shortcircuit.go` 预筛避免渗透路径误拒（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `./pathguard ./guard ./agent ./internal/shellcmd ./netguard ./internal/sodpolicy` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.330 — fix(scripts/infra)：脚本原子安全与多池缓存/版本/工具链杂项（STEP3 D-P2-1..6/15..18）
 
 **现状**：DSN 迁移先删后写可丢口令、审计锚定 DB 故障假「链为空」退出 0、契约门硬编码单一 PG 主机、分区脚本硬编码 Go 路径；scopeDigest 缓存不含连接池身份；任务自身软删不 bump 版本；MCP serve 启动错误退出 0、PoC CVE 正则不一致、pcap 写 CWD、worker 泄漏、固定 `.tmp` 竞争。
