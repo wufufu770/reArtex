@@ -224,6 +224,25 @@ func BeginActionGateReplay(ctx context.Context, approvalID string) (context.Cont
 	return context.WithValue(ctx, replayCredentialKey{}, &replayCredential{id: approvalID}), true
 }
 
+// peekReplayApproval 只读本次请求的一次性凭证（不取走）：仅用于把审批 ID 送进
+// 闸核触发 replay 两段校验；凭证的实际消费延后到前置检查与核销全部通过之后
+// （internal/actionpolicy/gate.go:187「前置失败不消耗凭证」）。
+func peekReplayApproval(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	c, ok := ctx.Value(replayCredentialKey{}).(*replayCredential)
+	if !ok || c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.taken {
+		return ""
+	}
+	return c.id
+}
+
 // takeReplayApproval 取走本次请求的一次性凭证（取走即失效；同一 ctx 链上第二
 // 次读为空）。ctx 上没有凭证 ⇒ 空串 ⇒ 按 agent 通道处理（无凭证）。
 func takeReplayApproval(ctx context.Context) string {
@@ -293,8 +312,9 @@ func checkActionGateWithWorkDir(ctx context.Context, outerName string, input jso
 	}
 	callerKind := ap.CallerKindAgent
 	approvalID := ""
-	if id := takeReplayApproval(ctx); id != "" {
-		// 宿主回放：凭证取走即失效（一次性），CallerKind=operator。
+	if id := peekReplayApproval(ctx); id != "" {
+		// 宿主回放：仅读不取走，CallerKind=operator；闸核 replay 重跑当前许可
+		// （scope + ClassifyAction）后才原子核销，前置失败一律不消耗凭证。
 		// 目标引用**不在接线层投影**（AUTO-48 收口）：闸核重跑 ClassifyAction 时
 		// 自行产出核销绑定用的目标引用——识别面单一，接线层不再有第二套投影。
 		callerKind = "operator"
@@ -330,6 +350,14 @@ func checkActionGateWithWorkDir(ctx context.Context, outerName string, input jso
 		// 消息返回模型——删除待审不是会话终结，可继续其他非删除工作。
 		return "[ActionGate] 删除操作等待用户确认；尚未执行（审批 " + res.ApprovalID +
 			"）。请由操作者在审批台裁决；批准后由宿主回放原始调用。可继续其他非删除工作。"
+	case ap.DecisionAllow:
+		// 唯一消费点：闸核两段校验全部通过（scope + 删除动作识别 + 审批全绑定
+		// 原子核销）后，才取走请求级一次性凭证。非删除/识别失败/前置拒绝/核销
+		// 失配均不消费凭证（gate.go:187），审批与 SoD 判定一字未放宽。
+		if approvalID != "" {
+			takeReplayApproval(ctx)
+		}
+		return ""
 	default:
 		return ""
 	}

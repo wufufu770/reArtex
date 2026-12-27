@@ -179,14 +179,18 @@ func (c *ResultCache) get(tool string, id resultCacheIdentity, args json.RawMess
 		return nil, "", false // 身份二次比对：键构建遗漏/损坏条目不得出货
 	}
 	if time.Since(e.CachedAt) > e.TTL {
-		c.m.Delete(k)
-		c.size.Add(-1)
+		// 仅当确实从 map 删掉了条目才递减 size：与 evict 并发命中同键时
+		// LoadAndDelete 只有一方 loaded=true，杜绝双减下溢与 512 上限失守。
+		if _, loaded := c.m.LoadAndDelete(k); loaded {
+			c.size.Add(-1)
+		}
 		return nil, "", false
 	}
 	var blocks []llm.ContentBlock
 	if err := json.Unmarshal(e.Content, &blocks); err != nil {
-		c.m.Delete(k)
-		c.size.Add(-1)
+		if _, loaded := c.m.LoadAndDelete(k); loaded {
+			c.size.Add(-1)
+		}
 		return nil, "", false
 	}
 	c.count(&c.hits, tool)
@@ -241,8 +245,9 @@ func (c *ResultCache) evict(tool string, taskID int64) {
 			return true
 		}
 		if e.Tool == tool && e.TaskID == taskID {
-			c.m.Delete(k)
-			c.size.Add(-1)
+			if _, loaded := c.m.LoadAndDelete(k); loaded {
+				c.size.Add(-1)
+			}
 		}
 		return true
 	})

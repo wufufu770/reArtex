@@ -93,10 +93,36 @@ var (
 	coldEndpointFails = map[string]coldEndpointFailState{}
 )
 
+// coldCompactionScopeKey 把本次压缩所属探索 ID 透传进 compress（不改动其公开
+// 签名），使端点失败账按任务维度隔离。
+type coldCompactionScopeKey struct{}
+
+func withColdCompactionExpID(ctx context.Context, expID int64) context.Context {
+	return context.WithValue(ctx, coldCompactionScopeKey{}, expID)
+}
+
+func coldCompactionExpIDFrom(ctx context.Context) (int64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	id, ok := ctx.Value(coldCompactionScopeKey{}).(int64)
+	return id, ok && id > 0
+}
+
 // coldEndpointKey 只取模型名与 provider 运行时类型做失败信号键（不是策略选择，
-// 不按模型名分支行为）；同一进程内同一端点连续失败即 fail-fast，冷却后可恢复探测。
+// 不按模型名分支行为）；同基础键用于兼容性入口，生产失败账再按任务/实例加维度。
 func coldEndpointKey(model string, prov llm.Provider) string {
 	return model + "|" + fmt.Sprintf("%T", prov)
+}
+
+// coldEndpointKeyFor 把失败信号隔离到当前探索/Compactor 实例维度：一个任务的
+// 瞬时失败不再拖垮全进程同模型端点 10 分钟（爆炸半径限于本次压缩）。
+func (c *Compactor) coldEndpointKeyFor(ctx context.Context) string {
+	base := coldEndpointKey(c.model, c.prov)
+	if expID, ok := coldCompactionExpIDFrom(ctx); ok {
+		return base + "|exp" + strconv.FormatInt(expID, 10)
+	}
+	return base + "|inst" + fmt.Sprintf("%p", c)
 }
 
 func coldEndpointDegraded(key string, now time.Time) bool {
@@ -120,6 +146,14 @@ func coldEndpointClearFailure(key string) {
 	coldEndpointMu.Lock()
 	defer coldEndpointMu.Unlock()
 	delete(coldEndpointFails, key)
+	// 传入基础键时（兼容既有清零入口）连同该端点下所有任务/实例分片一并清理；
+	// 传入分片键时只精确清掉该分片，不波及其他任务的失败账。
+	prefix := key + "|"
+	for k := range coldEndpointFails {
+		if strings.HasPrefix(k, prefix) {
+			delete(coldEndpointFails, k)
+		}
+	}
 }
 
 // coldFallbackDigest 在压缩彻底失败时产出一段确定性摘要：按块成员顺序拼接
@@ -284,6 +318,10 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
 	for _, b := range blocks {
+		if c.blockPoisoned(b) {
+			log.Printf("[compaction] exp=%d block=%v 连续失败已达上限，本轮跳过（毒丸出队）", ts.ID(), b.Members)
+			continue
+		}
 		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
 	}
 	// A minor may have pushed the segment count over M → merge in the same run.
@@ -403,6 +441,7 @@ func (c *Compactor) clearBlockFailure(b block) {
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
 	// COMPACT-1：单块独立超时，避免一个卡死的块吃光整轮共享预算。
 	blockCtx, cancel := context.WithTimeout(ctx, coldCompressBlockTimeout)
+	blockCtx = withColdCompactionExpID(blockCtx, ts.ID())
 	body, err := c.compress(blockCtx, g, b, nodeByID)
 	cancel()
 	if err != nil {
@@ -419,8 +458,15 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		}
 		log.Printf("[compaction] exp=%d block=%v 用确定性兜底摘要（%d 字符）", ts.ID(), b.Members, len([]rune(fb)))
 		body = fb
+		// 兜底摘要不是模型压缩成功：保留已达上限的 blockFails，使 blockPoisoned
+		// 在后续轮次生效（毒丸出队），不再重复请求模型/重写兜底摘要。
+	} else if body != "" {
+		// 仅模型成功产出非空正文才清零连续失败计数。
+		c.clearBlockFailure(b)
+	} else {
+		c.markBlockFailure(b)
+		return
 	}
-	c.clearBlockFailure(b)
 	// Re-read fresh state and drop any member that revived while we compressed.
 	fresh, _, err := loadColdGraph(ts)
 	if err != nil {
@@ -764,8 +810,11 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 	}
 	// CARD-02：已证伪端点直接 fail-fast（0 次 LLM 调用），由 foldBlock 落
 	// 800 rune 确定性兜底摘要；其余端点只尝试 1 次，失败即自学习记数，成功清零。
-	key := coldEndpointKey(c.model, c.prov)
-	if coldEndpointDegraded(key, time.Now()) {
+	// 失败账按任务/Compactor 实例分片（基础键仅作兼容残留查询），避免跨任务污染；
+	// 冷却期 coldEndpointCooldown=10min 后允许恢复探测，成功即清零。
+	key := c.coldEndpointKeyFor(ctx)
+	now := time.Now()
+	if coldEndpointDegraded(key, now) || coldEndpointDegraded(coldEndpointKey(c.model, c.prov), now) {
 		return "", fmt.Errorf("cold compress endpoint degraded (fail-fast)")
 	}
 	if err := ctx.Err(); err != nil {

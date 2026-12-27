@@ -1,3 +1,13 @@
+## 0.18.327 — fix(agent)：指纹 Schema 形状/凭证消费/压缩隔离/缓存计数（STEP3 B-P2-2..5）
+
+**现状**：指纹 memo 形状键漏 InputSchema 致同代热改误报命中；ActionGate 在动作识别前无条件消费一次性回放凭证；冷图压缩 fail-fast 全局单键使单任务失败拖垮全进程、兜底后清 `blockFails` 致毒丸出队失效；ResultCache 并发 `size` 双减下溢。
+
+**落地**：形状键纳入规范化 InputSchema 摘要；回放凭证改 peek + 仅 `DecisionAllow` 后原子核销；失败账按探索 ID 分片并保留毒丸计数；`LoadAndDelete` 确认后才减 `size`。五道检查/裁决零放宽。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；19 包定向隔离回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.326 — fix(server)：小程序产物与 Agent/可见性读失败 fail-closed（STEP3 A-P2-2/3）
 
 **现状**：`mpArtifactsHandler` 对 `os.ReadDir`/`wsResolve` 所有错误一律 200 空列表；`pgGetAgent`/`pgGetAgentVisibility`/`pgPreviewPrompt` 吞掉局部读错误返回 200 空 prompt/visibility，整集覆盖写可清掉其余可见性配置。

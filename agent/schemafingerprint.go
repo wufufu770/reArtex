@@ -195,9 +195,10 @@ func SnapshotSchemaFingerprintStats() map[string]SchemaFingerprintStat {
 	return out
 }
 
-// CARD-06：指纹计算 memo（跳过每轮重复的 InputSchema 序列化/规范化）。
-// 键含 assemblyGen + agentKey + 排序后的 deferred 解锁名单；工具定义本身由
-// Assembly Cache 保证同代不变，generation 或解锁边界一变即 miss。纯观测层：
+// CARD-06：指纹计算 memo（跳过每轮重复的完整指纹编码）。
+// 键含 assemblyGen + agentKey + 排序后的 deferred 解锁名单 + 工具形状摘要
+// （名+描述+规范化 InputSchema）；generation、解锁边界或任一工具定义一变即
+// miss 并重算完整指纹，不依赖 Assembly Cache 的同代不变假设。纯观测层：
 // 命中后仍逐轮执行 schemaFPs.match + recordSchemaFingerprint，G-03 命中/未命中
 // 计量与装配失效通道逐字不变；账本主写/旁写隔离不变量不动。
 const schemaFPComputeMax = 512
@@ -209,15 +210,33 @@ type schemaFPMemoKey struct {
 	shape   string // 工具名+描述形状的轻量签名（描述变化即 miss，不复用旧 fp）
 }
 
-// schemaFPToolShapeKey 仅串接工具名与描述（不序列化 InputSchema），用于检测
-// 同代同 agentKey 下工具面变化；变化即重算完整指纹，fail-closed。
+// schemaFPInputShapeDigest 把工具的 InputSchema 规范化成轻量摘要（key 排序、
+// 去冗余空白后再 SHA-256），复用指纹计算的 normalizeJSONSchema 口径。
+// 序列化/规范化失败返回哨兵串（不与摘要字节串同形），令形状键必然变化而
+// 触发完整指纹重算，fail-closed。
+func schemaFPInputShapeDigest(t actool.CoreTool) string {
+	raw, err := json.Marshal(t.InputSchema())
+	if err != nil {
+		return "marshal-error:" + err.Error()
+	}
+	norm, err := normalizeJSONSchema(raw)
+	if err != nil {
+		return "normalize-error:" + err.Error()
+	}
+	sum := sha256.Sum256(norm)
+	return hex.EncodeToString(sum[:])
+}
+
+// schemaFPToolShapeKey 串接工具名、描述与规范化 InputSchema 摘要，用于检测
+// 同代同 agentKey 下工具面变化（含同代热更新 InputSchema 而未触发
+// InvalidateAssembly 的情形）；变化即重算完整指纹，fail-closed。
 func schemaFPToolShapeKey(tools []actool.CoreTool) string {
 	if len(tools) == 0 {
 		return ""
 	}
 	parts := make([]string, 0, len(tools))
 	for _, t := range tools {
-		parts = append(parts, t.Name()+"\x00"+t.Description())
+		parts = append(parts, t.Name()+"\x00"+t.Description()+"\x00"+schemaFPInputShapeDigest(t))
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, "\x01")
