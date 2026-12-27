@@ -399,8 +399,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         setTotal(current.total);
         setCounts(nextCounts ?? {});
         setDslError("");
+        // DSL 查询成功也清掉普通轮询残留的错误条。
+        setLoadError("");
         if (!dsl) {
-          setLoadError("");
           reportedRef.current = false;
         }
       } catch (reason) {
@@ -498,7 +499,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         </Button>
       </div>
 
-      {loadError && (
+      {loadError && !dslMode && (
         <div
           role="alert"
           className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"

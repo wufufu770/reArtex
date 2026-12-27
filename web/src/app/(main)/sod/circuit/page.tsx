@@ -99,10 +99,21 @@ export default function SodCircuitPage() {
 
   const lastRef = React.useRef<string>("");
   const reportedRef = React.useRef(false);
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     try {
       const q = await api.sodCircuits();
+      if (!fresh()) return;
       const sig = JSON.stringify(q);
       setError(null);
       if (sig === lastRef.current) return;
@@ -110,6 +121,7 @@ export default function SodCircuitPage() {
       setData(q);
       reportedRef.current = false;
     } catch (e) {
+      if (!fresh()) return;
       // 失败时清空旧数据与签名：轮询不得把失败静默化成「没有任何工具被熔断」。
       lastRef.current = "";
       setData(null);
@@ -119,7 +131,7 @@ export default function SodCircuitPage() {
         toast.error(`读取工具熔断状态失败：${(e as Error).message}`);
       }
     } finally {
-      setLoaded(true);
+      if (fresh()) setLoaded(true);
     }
   }, []);
 

@@ -1,3 +1,13 @@
+## 0.18.372 — fix(web/system)：Self-Evolve/业务图/Worklink 串数据与竞态（STEP3-5 L1）
+
+**现状**：Self-Evolve 读失败后保存可关闭外置记忆库并清空地址；业务图/Worklink 切实体无序号守卫且失败仍渲染旧画布；`sod/circuit` 轮询竞态；assets-tab DSL 残留错误条；sod-shadow-card 无序号守卫。
+
+**落地**：读失败显式错误态并禁保存；业务图/Worklink 序号与实体归属守卫、失败清旧图；circuit/影子卡序号与首错一次守卫，旧表格标注「上次成功快照」；DSL 成功清错误条。
+
+**验证**：`npx tsc --noEmit` 与 19 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.371 — fix(config/goals/bg-task)：*Err启动接线/目标缓存代际/通知账本（STEP3-5 M2）
 
 **现状**：config `*Err` 变体未接启动路径仍吞错；人工 goal CRUD 不失效 `list_goals` 缓存、`ListByKind` 读错投毒 `"null"` 15 分钟、get→put 与 evict 无代际；bg_task 先 CAS 后播报致 `notified_at` 语义偏移；`cmd/artex` 契约测试硬编码匹配 `_ = httpSrv.Shutdown(...)`。

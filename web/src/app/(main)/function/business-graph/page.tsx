@@ -187,21 +187,40 @@ export function BusinessGraphPage() {
   const [graphEpoch, setGraphEpoch] = React.useState(0);
   // 画布配色跟随页面主题（resolvedThemeMode 由偏好 store 同步 DOM data-theme）。
   const theme = usePreferencesStore((s) => s.resolvedThemeMode);
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  const ownerRef = React.useRef({ companyId, layer });
+  ownerRef.current = { companyId, layer };
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   React.useEffect(() => {
     api
       .companies()
       .then((cs) => {
+        if (!aliveRef.current) return;
         setCompanies(cs);
         // F4（0.13.5）：空公司不再是静默空图——给出去向（资产页建公司配范围）。
         if (cs.length > 0) setCompanyId((prev) => prev || cs[0].id);
         else setError("暂无公司——先在「资产」页创建公司并配置范围，再回到本页建模");
       })
-      .catch(() => setError("公司清单加载失败"));
+      .catch(() => {
+        if (aliveRef.current) setError("公司清单加载失败");
+      });
   }, []);
 
   const load = React.useCallback(() => {
     if (!companyId) return;
+    const seq = ++loadSeqRef.current;
+    const fresh = () =>
+      aliveRef.current &&
+      seq === loadSeqRef.current &&
+      companyId === ownerRef.current.companyId &&
+      layer === ownerRef.current.layer;
     setLoading(true);
     setError("");
     Promise.all([
@@ -209,6 +228,7 @@ export function BusinessGraphPage() {
       api.bizDiffs({ company_id: companyId, limit: 200 }),
     ])
       .then(([g, ds]) => {
+        if (!fresh()) return;
         setNodes(g.nodes ?? []);
         setEdges(
           (g.edges ?? []).map((e) => ({
@@ -222,8 +242,18 @@ export function BusinessGraphPage() {
         );
         setDiffs(ds.diffs ?? []);
       })
-      .catch((err) => setError(String(err)))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!fresh()) return;
+        // 失败时清空旧公司/旧层画布，只展示错误态，不与旧图并存。
+        setNodes([]);
+        setEdges([]);
+        setDiffs([]);
+        setSelected(null);
+        setError(String(err));
+      })
+      .finally(() => {
+        if (fresh()) setLoading(false);
+      });
   }, [companyId, layer]);
 
   React.useEffect(() => {
@@ -561,11 +591,18 @@ export function BusinessGraphPage() {
         </div>
       </div>
       {error && (
-        <div className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-red-600 text-xs">{error}</div>
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-red-600 text-xs">
+          <span>{error}</span>
+          {companyId > 0 && (
+            <Button variant="outline" size="sm" className="ml-auto h-7 text-xs" onClick={() => load()}>
+              重试
+            </Button>
+          )}
+        </div>
       )}
       <div className="relative min-h-0 flex-1 overflow-hidden rounded-lg border bg-background">
         <div ref={containerRef} className="h-full w-full" />
-        {graphError && (
+        {graphError && !error && (
           <div className="absolute inset-0 flex items-center justify-center">
             <div className="text-center">
               <div className="mb-2 text-red-500 text-sm">{graphError}</div>
@@ -583,7 +620,7 @@ export function BusinessGraphPage() {
             </div>
           </div>
         )}
-        {visibleNodes.length === 0 && !loading && (
+        {visibleNodes.length === 0 && !loading && !error && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-muted-foreground text-sm">
             暂无业务图数据
           </div>

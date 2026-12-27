@@ -49,6 +49,7 @@ export function SodShadowCard() {
   // 自动轮询失败不重复 toast；手动刷新时重置，允许用户看到新的失败提示。
   const firstErrorShownRef = React.useRef(false);
   const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
   React.useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -57,15 +58,17 @@ export function SodShadowCard() {
   }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     try {
       const r = await api.sodShadowDiffs(100);
-      if (!aliveRef.current) return;
+      if (!fresh()) return;
       setDiffs(r.diffs);
       setMode(r.mode);
       setError(null);
       setLoaded(true);
     } catch (e) {
-      if (!aliveRef.current) return;
+      if (!fresh()) return;
       const msg = (e as Error).message || "未知错误";
       setError(msg);
       setLoaded(true); // 失败也算加载结束，避免首屏失败永久「加载中…」
@@ -125,6 +128,9 @@ export function SodShadowCard() {
           <p className="py-4 text-center text-muted-foreground text-xs">
             影子模式开启后，新旧链的裁决差异会出现在这里。
           </p>
+        )}
+        {loaded && error && diffs.length > 0 && (
+          <p className="text-muted-foreground text-xs">上次成功快照（非当前数据）</p>
         )}
         {loaded && diffs.length > 0 && (
           <div className="overflow-x-auto rounded-md border">

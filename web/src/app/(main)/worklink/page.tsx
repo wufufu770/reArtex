@@ -395,22 +395,42 @@ export default function WorklinkPage() {
   // graphEpoch：G6 建图 effect 的重试代（引擎加载失败或「一键重排」后 +1）。
   const [graphEpoch, setGraphEpoch] = React.useState(0);
   const theme = usePreferencesStore((s) => s.resolvedThemeMode);
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  const filtersRef = React.useRef({ taskId, from, to });
+  filtersRef.current = { taskId, from, to };
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   React.useEffect(() => {
     api
       .tasks()
-      .then((r) =>
+      .then((r) => {
+        if (!aliveRef.current) return;
         setTasks(
           r.tasks.map((t) => ({
             id: String(t.id),
             label: t.name?.trim() || t.description.trim().slice(0, 48) || `任务 #${t.id}`,
           })),
-        ),
-      )
-      .catch(() => setError("任务清单加载失败"));
+        );
+      })
+      .catch(() => {
+        if (aliveRef.current) setError("任务清单加载失败");
+      });
   }, []);
 
   const load = React.useCallback(() => {
+    const seq = ++loadSeqRef.current;
+    const fresh = () =>
+      aliveRef.current &&
+      seq === loadSeqRef.current &&
+      taskId === filtersRef.current.taskId &&
+      from === filtersRef.current.from &&
+      to === filtersRef.current.to;
     setLoading(true);
     setError("");
     const q = new URLSearchParams();
@@ -420,6 +440,7 @@ export default function WorklinkPage() {
     const qs = q.toString();
     http<WorklinkGraph>(`/worklink${qs ? `?${qs}` : ""}`)
       .then((g) => {
+        if (!fresh()) return;
         setGraph({
           nodes: Array.isArray(g.nodes) ? g.nodes : [],
           edges: Array.isArray(g.edges) ? g.edges : [],
@@ -430,10 +451,13 @@ export default function WorklinkPage() {
         setSelected(null);
       })
       .catch((e) => {
+        if (!fresh()) return;
         setGraph(null);
         setError(e instanceof ApiError ? `加载失败（HTTP ${e.status}）：${e.message}` : (e as Error).message);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (fresh()) setLoading(false);
+      });
   }, [taskId, from, to]);
 
   React.useEffect(() => {

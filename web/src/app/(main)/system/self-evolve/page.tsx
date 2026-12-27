@@ -37,6 +37,8 @@ function fmtTime(v?: string | number | null): string {
 export default function SelfEvolvePage() {
   const [status, setStatus] = React.useState<SelfEvolveStatus | null>(null);
   const [statusLoading, setStatusLoading] = React.useState(false);
+  // 状态读失败时禁用保存：表单仍是默认空值，提交会抹掉既有外置记忆库配置。
+  const [statusError, setStatusError] = React.useState("");
 
   // Amber 配置表单（与通知推送页同 settings 面；两处任一保存即时生效）。
   const [amberEnabled, setAmberEnabled] = React.useState(false);
@@ -59,6 +61,7 @@ export default function SelfEvolvePage() {
   const [exports, setExports] = React.useState<VetoExport[]>([]);
   // 卸载/请求序号守卫：迟到的旧失败不覆盖新成功态，卸载不 setState。
   const aliveRef = React.useRef(true);
+  const statusSeqRef = React.useRef(0);
   const browseSeqRef = React.useRef(0);
   // 记住最后一次提交的检索词：失败后清空输入框再点「重试」仍可重放原检索。
   const lastQueryRef = React.useRef("");
@@ -70,17 +73,23 @@ export default function SelfEvolvePage() {
   }, []);
 
   const loadStatus = React.useCallback(async () => {
+    const seq = ++statusSeqRef.current;
+    const fresh = () => aliveRef.current && seq === statusSeqRef.current;
     setStatusLoading(true);
     try {
       const s = await api.selfEvolveStatus();
-      if (!aliveRef.current) return;
+      if (!fresh()) return;
       setStatus(s);
       setAmberEnabled(s.amber?.enabled ?? false);
       setAmberURL(s.amber?.base_url ?? "");
+      setStatusError("");
     } catch (e) {
-      if (aliveRef.current) toast.error(`状态加载失败：${(e as Error).message}`);
+      if (!fresh()) return;
+      const msg = `状态加载失败：${(e as Error).message}`;
+      setStatusError(msg);
+      toast.error(msg);
     } finally {
-      if (aliveRef.current) setStatusLoading(false);
+      if (fresh()) setStatusLoading(false);
     }
   }, []);
 
@@ -218,6 +227,7 @@ export default function SelfEvolvePage() {
   const hasBrowseNotice = Boolean(browseError || amberDisabled);
 
   async function saveAmber() {
+    if (statusError) return;
     setAmberSaving(true);
     try {
       await api.setSettings({ amber_enabled: amberEnabled, amber_base_url: amberURL.trim() });
@@ -318,10 +328,27 @@ export default function SelfEvolvePage() {
                 onChange={(e) => setAmberURL(e.target.value)}
               />
             </div>
-            <Button onClick={saveAmber} disabled={amberSaving}>
+            <Button onClick={saveAmber} disabled={amberSaving || Boolean(statusError)}>
               {amberSaving ? "保存中…" : "保存配置"}
             </Button>
           </div>
+          {statusError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+            >
+              <span>{statusError}（未读取到既有配置，已禁用保存以免清空外置记忆库设置）</span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="ml-auto"
+                onClick={() => void loadStatus()}
+                disabled={statusLoading}
+              >
+                重试
+              </Button>
+            </div>
+          )}
           <p className="text-muted-foreground text-xs">
             令牌为环境变量面（永不入库）：AMBER_OWNER_TOKEN（人工视角读写）/ AMBER_WORKER_TOKEN（agent 隔离区写入）/
             AMBER_CURATOR_TOKEN；Amber 开启 API 鉴权时至少配置其一。启动命令见下方指引。
