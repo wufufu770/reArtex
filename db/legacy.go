@@ -220,21 +220,30 @@ func (d *DB) DeleteLegacyNode(id int64, operator string) error {
 		return ErrLegacyAcceptedPin
 	}
 	// 快照：节点 + 采纳留痕行（usage 的 task_id 列表）。
-	usageRows, _ := d.Query(`SELECT task_id, used_at FROM legacy_usage WHERE experience_id=$1 ORDER BY id`, id)
+	// 快照必须完整：任一查询/Scan/迭代/关闭错误直接中止，绝不带着残缺 usages 写审计并 DELETE。
+	usageRows, err := d.Query(`SELECT task_id, used_at FROM legacy_usage WHERE experience_id=$1 ORDER BY id`, id)
+	if err != nil {
+		return fmt.Errorf("删除前审计快照读取 usage 失败（拒绝删除）: %w", err)
+	}
 	type usageRow struct {
 		TaskID int64     `json:"task_id"`
 		UsedAt time.Time `json:"used_at"`
 	}
 	usages := []usageRow{}
-	if usageRows != nil {
-		defer usageRows.Close()
-		for usageRows.Next() {
-			var u usageRow
-			if err := usageRows.Scan(&u.TaskID, &u.UsedAt); err == nil {
-				usages = append(usages, u)
-			}
+	for usageRows.Next() {
+		var u usageRow
+		if err := usageRows.Scan(&u.TaskID, &u.UsedAt); err != nil {
+			_ = usageRows.Close()
+			return fmt.Errorf("删除前审计快照解析 usage 失败（拒绝删除）: %w", err)
 		}
-		usageRows.Close()
+		usages = append(usages, u)
+	}
+	if err := usageRows.Err(); err != nil {
+		_ = usageRows.Close()
+		return fmt.Errorf("删除前审计快照迭代 usage 失败（拒绝删除）: %w", err)
+	}
+	if err := usageRows.Close(); err != nil {
+		return fmt.Errorf("删除前审计快照关闭 usage 游标失败（拒绝删除）: %w", err)
 	}
 	snapshot, err := json.Marshal(map[string]any{"node": node, "usages": usages})
 	if err != nil {

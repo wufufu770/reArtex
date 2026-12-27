@@ -296,22 +296,34 @@ func (s *Server) drainParkedTriggers(taskID int64) {
 // sweepParkedTriggers 是每 tick 的兜底：覆盖绕过 resume 钩子的路径（SetTaskPaused
 // 直接改、自动暂停等）与进程重启。任务不存在/终态/已删除 ⇒ 显式丢弃并计数；
 // 未暂停 ⇒ drain；仍暂停 ⇒ 原样保留。
-func (s *Server) sweepParkedTriggers() {
+func (s *Server) sweepParkedTriggers() error {
 	if s == nil || s.m == nil || s.m.pg == nil {
-		return
+		return nil
 	}
 	rows, err := s.m.pg.Query(`SELECT key FROM scheduler_state WHERE left(key, length($1)) = $1`, triggerParkedPrefix)
 	if err != nil {
-		return
+		log.Printf("[trigger] 停泊队列键读取失败，中止本轮 sweep: %v", err)
+		return err
 	}
 	var keys []string
 	for rows.Next() {
 		var k string
-		if err := rows.Scan(&k); err == nil {
-			keys = append(keys, k)
+		if err := rows.Scan(&k); err != nil {
+			_ = rows.Close()
+			log.Printf("[trigger] 停泊队列键解析失败，中止本轮 sweep: %v", err)
+			return err
 		}
+		keys = append(keys, k)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		log.Printf("[trigger] 停泊队列键迭代失败，中止本轮 sweep: %v", err)
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		log.Printf("[trigger] 停泊队列键游标关闭失败，中止本轮 sweep: %v", err)
+		return err
+	}
 	for _, k := range keys {
 		idStr := strings.TrimPrefix(k, triggerParkedPrefix)
 		taskID, err := strconv.ParseInt(idStr, 10, 64)
@@ -336,4 +348,5 @@ func (s *Server) sweepParkedTriggers() {
 		}
 		s.drainParkedTriggers(taskID)
 	}
+	return nil
 }

@@ -1,3 +1,13 @@
+## 0.18.420 — fix(legacy/triggers/playbook)：5处行迭代吞错收口（STEP3-14 AJ3a）
+
+**现状**：`db/legacy.go` 忽略 `usageRows` 查询错并继续 DELETE、`trigger_park.go`/`session_task_mirror.go`/`playbook.go` 吞 `Scan` 与漏 `rows.Err()`、`strategy_read_api.go` 200 返回部分统计。
+
+**落地**：`DeleteLegacyNode` 快照不完整即中止不删；`sweepParkedTriggers`/`loadTaskSessionBindings`/`TaskFingerprint` 改返 error 全量上抛，启动期不装半截路由、不基于截断列算 SimHash；`strategyCuration` 失败返 500。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.419 — fix(llmpool/broadcast)：移除DB迭代错误panic改日志跳过（STEP3-14 AJ2）
 
 **现状**：`db/sod_categories.go BoundSessionIDsForBroadcast` 在 `rows.Scan`/`rows.Err` 用 `panic` 而 Query 错误仅 `return nil`，调用链 `server/llmpool.go:332` 位于 agent/harness goroutine（服务端 recover 够不着），瞬时 PG 抖动可致进程崩溃。

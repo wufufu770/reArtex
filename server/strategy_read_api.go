@@ -182,7 +182,15 @@ func (s *Server) strategyCuration(w http.ResponseWriter, r *http.Request) {
 		}
 		states[state] = int(n)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		writeErr(w, 500, "读策略仲裁面失败: "+err.Error())
+		return
+	}
+	if err := rows.Close(); err != nil {
+		writeErr(w, 500, "读策略仲裁面失败: "+err.Error())
+		return
+	}
 
 	retired, err := s.strategyCurationList(pg, `state='retired'`)
 	if err != nil {

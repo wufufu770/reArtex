@@ -20,6 +20,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strconv"
 	"strings"
@@ -110,25 +111,44 @@ func (s *Server) forgetSession(sessionID int64) {
 }
 
 // loadTaskSessionBindings 启动时从库加载已绑定的会话（sessions.task_id 非空）。
-func (s *Server) loadTaskSessionBindings() {
+// 任一读取/Scan/迭代/关闭错误直接上抛，且一条也不装进缓存——绝不装半截路由。
+func (s *Server) loadTaskSessionBindings() error {
+	if s == nil || s.mirror == nil || s.m.pg == nil {
+		return fmt.Errorf("session-mirror 未初始化")
+	}
 	rows, err := s.m.pg.Query(`SELECT id, task_id FROM sessions WHERE task_id IS NOT NULL`)
 	if err != nil {
 		log.Printf("[session-mirror] 加载任务会话绑定失败: %v", err)
-		return
+		return err
 	}
 	defer rows.Close()
-	n := 0
+	type binding struct {
+		sessID, taskID int64
+	}
+	var loaded []binding
 	for rows.Next() {
-		var sessID, taskID int64
-		if err := rows.Scan(&sessID, &taskID); err != nil {
-			continue
+		var b binding
+		if err := rows.Scan(&b.sessID, &b.taskID); err != nil {
+			log.Printf("[session-mirror] 解析任务会话绑定失败: %v", err)
+			return err
 		}
-		s.registerTaskSessionBinding(taskID, sessID)
-		n++
+		loaded = append(loaded, b)
 	}
-	if n > 0 {
-		log.Printf("[session-mirror] 已加载 %d 条任务会话绑定", n)
+	if err := rows.Err(); err != nil {
+		log.Printf("[session-mirror] 迭代任务会话绑定失败: %v", err)
+		return err
 	}
+	if err := rows.Close(); err != nil {
+		log.Printf("[session-mirror] 关闭任务会话绑定游标失败: %v", err)
+		return err
+	}
+	for _, b := range loaded {
+		s.registerTaskSessionBinding(b.taskID, b.sessID)
+	}
+	if len(loaded) > 0 {
+		log.Printf("[session-mirror] 已加载 %d 条任务会话绑定", len(loaded))
+	}
+	return nil
 }
 
 // registerTaskSessionBinding 登记/刷新一条绑定（首个为准的语义在 db.BindSessionTask，

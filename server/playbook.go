@@ -179,20 +179,21 @@ FROM assets WHERE id=$1`, assetID).Scan(&typ, &svc, &cat, &url, &title, &techs)
 }
 
 // TaskFingerprint 算任务资产的 SimHash（Top-3 先例匹配的查询侧指纹）。
-func (p *Playbook) TaskFingerprint(taskID int64) uint64 {
+// 任一行迭代错误直接上抛，避免基于截断特征列算出错误指纹。
+func (p *Playbook) TaskFingerprint(taskID int64) (uint64, error) {
 	var features []string
 	rows, err := p.pg.Query(`
 SELECT COALESCE(type,''), COALESCE(service_type,''), COALESCE(category,''),
        COALESCE(url,''), COALESCE(page_title,''), COALESCE(array_to_string(technologies, '|'), '')
 FROM assets WHERE $1 = ANY(task_ids) LIMIT 50`, taskID)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var typ, svc, cat, url, title, techs string
 		if err := rows.Scan(&typ, &svc, &cat, &url, &title, &techs); err != nil {
-			continue
+			return 0, err
 		}
 		var techList []string
 		for _, t := range strings.Split(techs, "|") {
@@ -202,10 +203,16 @@ FROM assets WHERE $1 = ANY(task_ids) LIMIT 50`, taskID)
 		}
 		features = append(features, db.AssetFingerprintFeaturesFromAsset(typ, svc, cat, url, title, techList, nil)...)
 	}
-	if len(features) == 0 {
-		return 0
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
-	return db.ComputeAssetSimHash(features)
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if len(features) == 0 {
+		return 0, nil
+	}
+	return db.ComputeAssetSimHash(features), nil
 }
 
 // TopPrecedents 取与当前任务资产指纹最相关的 Top-N 历史先例（≤3，按成功次数降序）。
@@ -217,7 +224,10 @@ func (p *Playbook) TopPrecedents(ctx context.Context, taskID int64, limit int) (
 	if limit <= 0 {
 		limit = 3
 	}
-	fp := p.TaskFingerprint(taskID)
+	fp, err := p.TaskFingerprint(taskID)
+	if err != nil {
+		return nil, err
+	}
 	if fp == 0 {
 		return []*db.PlaybookEntry{}, nil
 	}
