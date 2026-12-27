@@ -27,6 +27,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/netguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
@@ -686,9 +687,17 @@ type quotaAwareTransport struct {
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
 	sessionHeaderKey string
+	// proxyHostGuard marks the proxied path：目标由代理端解析，拨号守卫看不见
+	// 真实目的地，故每请求在 RoundTrip 入口按 CheckURLHost 做字面预检。
+	proxyHostGuard bool
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.proxyHostGuard {
+		if err := netguard.AgentEgress.CheckURLHost(req.URL.String()); err != nil {
+			return nil, err
+		}
+	}
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
@@ -796,8 +805,13 @@ func redactWireLog(s string, rawURLs ...string) string {
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
+	var base http.RoundTripper
+	proxyHostGuard := false
 	if proxy == "" {
 		transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量
+		// 无代理：netguard 拨号守卫（ResolveOnce + Control）是权威判据，
+		// 覆盖受限段/环回/DNS 重绑定；Transport 内部已清 Proxy。
+		base = netguard.AgentEgress.Transport(nil)
 	} else {
 		proxyURL, err := url.Parse(proxy)
 		if err != nil {
@@ -811,9 +825,21 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		default:
 			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
 		}
+		// 有代理：netguard.Policy.Transport 会把 clone.Proxy 置 nil，不能套；
+		// 保留请求方/录制代理，由 quotaAwareTransport 逐请求 CheckURLHost 预检，
+		// CheckRedirect 再挡跨主机跳转与 https→明文降级。
 		transport.Proxy = http.ProxyURL(proxyURL)
+		base = transport
+		proxyHostGuard = true
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	return &http.Client{
+		Transport: quotaAwareTransport{
+			base:             base,
+			sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
+			proxyHostGuard:   proxyHostGuard,
+		},
+		CheckRedirect: netguard.AgentEgress.CheckRedirect,
+	}, nil
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a

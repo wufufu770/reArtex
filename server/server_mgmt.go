@@ -27,6 +27,7 @@ import (
 	"github.com/Autumn-27/artex/attachment"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/miniprogram"
+	"github.com/Autumn-27/artex/netguard"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -2489,20 +2490,31 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Resolve API key: form input > profile stored key.
+	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	proxyAddr := strings.TrimSpace(req.Proxy)
+	provider := strings.TrimSpace(req.Provider)
+	// P1-7：仅当请求方的 base_url/proxy 与 profile 已存绑定逐字一致时，才允许
+	// 在空 key 时复用已存 key。自定义 base_url/proxy + profile_id 不得把已存
+	// 凭据外带到请求方指定的端点（原本是拿 key 打任意 URL 的凭据外带面）。
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" && req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			apiKey = p.APIKey
+			if baseURL != "" && baseURL == strings.TrimRight(strings.TrimSpace(p.BaseURL), "/") &&
+				proxyAddr == strings.TrimSpace(p.Proxy) {
+				apiKey = p.APIKey
+			}
 		}
 	}
 	if apiKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 		return
 	}
-
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	provider := strings.TrimSpace(req.Provider)
+	// 所有对外返回的错误/响应片段一律脱敏：下游 URL 原文、userinfo
+	// 与 ?api_key= 等凭据查询参数不得回显到前端（对照 llmRedactConfig /
+	// redactFailoverCause 口径）。
+	redact := func(raw string) string {
+		return llmRedactConfig(redactExternalURLsInText(raw), apiKey, req.BaseURL, req.Proxy)
+	}
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
@@ -2550,14 +2562,37 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	transport := &http.Transport{}
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
+	// Build HTTP client with optional proxy + netguard egress guard.
+	//
+	// 无代理：目标由本进程解析建连，netguard.AgentEgress.Transport（ResolveOnce +
+	// 拨号 Control）是权威判据，挡住受限段/环回/DNS 重绑定；CheckRedirect 挡
+	// 跨主机跳转与 https→明文降级。
+	//
+	// 有代理：Policy.Transport 会把 clone.Proxy 置 nil（见 netguard.go:288-298），
+	// 且拨号守卫只能看见代理地址而非真实目标，故不能套它；改为逐候选
+	// CheckURLHost 字面预检并同样挂 CheckRedirect。
+	var client *http.Client
+	guardByURL := proxyAddr != ""
+	if guardByURL {
+		pu, err := url.Parse(proxyAddr)
+		if err != nil || pu.Scheme == "" || pu.Host == "" {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": redact("代理地址无效")})
+			return
+		}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = http.ProxyURL(pu)
+		client = &http.Client{
+			Transport:     tr,
+			CheckRedirect: netguard.AgentEgress.CheckRedirect,
+			Timeout:       30 * time.Second,
+		}
+	} else {
+		client = &http.Client{
+			Transport:     netguard.AgentEgress.Transport(nil),
+			CheckRedirect: netguard.AgentEgress.CheckRedirect,
+			Timeout:       30 * time.Second,
 		}
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
 	// TRANSPORT-LEAK-1：一次性 Transport 无 IdleConnTimeout，必须释放空闲连接。
 	defer client.CloseIdleConnections()
 
@@ -2565,21 +2600,27 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var lastErr string
 	emptyOK := false
 	for _, c := range candidates {
+		if guardByURL {
+			if err := netguard.AgentEgress.CheckURLHost(c.url); err != nil {
+				lastErr = redact("出网守卫拒绝: " + err.Error())
+				continue
+			}
+		}
 		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.url, nil)
 		if err != nil {
-			lastErr = "构建请求失败: " + err.Error()
+			lastErr = redact("构建请求失败: " + err.Error())
 			continue
 		}
 		httpReq.Header = c.hdr
 		resp, err := client.Do(httpReq)
 		if err != nil {
-			lastErr = "请求失败: " + err.Error()
+			lastErr = redact("请求失败: " + err.Error())
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Sprintf("API 返回 %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+			lastErr = redact(fmt.Sprintf("API 返回 %d: %s", resp.StatusCode, string(body[:min(len(body), 512)])))
 			continue
 		}
 		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
@@ -2589,7 +2630,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			lastErr = "解析响应失败: " + err.Error()
+			lastErr = redact("解析响应失败: " + err.Error())
 			continue
 		}
 		models := make([]string, 0, len(parsed.Data))

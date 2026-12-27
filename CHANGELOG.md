@@ -1,3 +1,13 @@
+## 0.18.484 — fix(egress/llm)：LLM 三端点凭据外带与公共出网守卫收口（W1b，A-16）
+
+**现状（替换后审查报告 §2 P1-7 + §3.4 P2-4 + S3-22C 发现 3）**：`/api/llm/models` 空 key 直接回落 profile 已存 key 并发往请求方任意 base_url/proxy、无 netguard/CheckRedirect、错误回显 512B 响应体与 `*url.Error`；`agent/provider.go` `quotaAwareHTTPClient` 无拨号守卫与重定向守卫；norma `webfetch.go` 代理/直连路径无受限段与重定向守卫（红阶段实测 169.254.169.254 与跨主机跳转均直达）。
+
+**落地**：`/api/llm/models` 仅当 `base_url`/`proxy` 与 profile 已存逐字一致才允许复用已存 key，统一 `netguard.AgentEgress.Transport`/`CheckRedirect`/`CheckURLHost` 与 `llmRedactConfig(redactExternalURLsInText(...))`；`agent/provider.go` 公共出网层补 `netguard` 守卫与 `CheckRedirect`（代理路径逐请求 `CheckURLHost` 预检）；`third_party/norma/tool/webfetch.go` 落地与 `AgentEgress` 同口径恒拒黑面/ResolveOnce/CheckRedirect（norma 独立模块，A-16）。`WF_PROXY`/拒绝直连 fail-closed/opt-in 默认关闭/凭据脱敏零放宽。
+
+**验证**：先钉红断言后 `TestW1BModels`、`TestW1BQuotaAware`、`./agent` 既有出网套件与 norma `./tool` 整包全绿；`go build ./...`、`go vet`、norma build/vet 与 `gofmt` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.483 — fix(audit/auth)：审计两表 append-only 授权收口与凭据面闭合（W1d，A-16）
 
 **现状（替换后审查报告 §2 P1-3、§3.4 P2-1/P2-14）**：`db/role_grants.sql` 给运行期角色授全表 UPDATE/DELETE 且无审计两表 REVOKE；`kb_token`（0600）未登记 `pathguard` 秘密清单，可被 agent 文件工具读取后持 `X-KB-Token` 访问 `/api/kb/*`；`server/auth.go` `extractToken` 接受 `?token=` 查询参数使 JWT 进访问日志。

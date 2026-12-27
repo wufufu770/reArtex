@@ -118,17 +118,16 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 // unusable CA file must fail HTTPS loudly instead of falling back to system
 // roots and surfacing as a confusing TLS error.
 type fetchSetup struct {
-	client   *http.Client
-	proxyErr error
-	caErr    error
+	client         *http.Client
+	proxyErr       error
+	caErr          error
+	proxyHostGuard bool // 代理路径：拨号守卫看不见真实目标，按 URL 字面预检
 }
 
 func newFetchSetup(cfg WebFetchConfig) fetchSetup {
-	s := fetchSetup{client: &http.Client{}}
-	if cfg.Proxy == "" && !cfg.InsecureTLS && cfg.CACert == "" {
-		return s
-	}
+	s := fetchSetup{client: &http.Client{CheckRedirect: wfCheckRedirect}}
 	tr := &http.Transport{}
+	proxyOK := false
 	if cfg.Proxy != "" {
 		pu, err := url.Parse(cfg.Proxy)
 		if err != nil || pu.Scheme == "" || pu.Host == "" {
@@ -138,6 +137,8 @@ func newFetchSetup(cfg WebFetchConfig) fetchSetup {
 			s.proxyErr = fmt.Errorf("代理地址 %q 无效: %v", redactFetchURL(cfg.Proxy), redactFetchText(err.Error()))
 		} else {
 			tr.Proxy = http.ProxyURL(pu)
+			proxyOK = true
+			s.proxyHostGuard = true
 		}
 	}
 	switch {
@@ -161,8 +162,208 @@ func newFetchSetup(cfg WebFetchConfig) fetchSetup {
 			}
 		}
 	}
-	s.client = &http.Client{Transport: tr}
+	if proxyOK {
+		// 代理路径：不能清 Proxy（清了就退化成直连，违背录制代理契约）。
+		// 目标主机由 wfCheckURLHost 逐请求预检，重定向由 wfCheckRedirect 约束。
+		s.client.Transport = tr
+	} else {
+		// 直连（或代理配置失败 fail-closed）：清 Proxy 避免环境代理绕过
+		// 拨号守卫，挂 ResolveOnce + Control 段守卫。
+		s.client.Transport = wfGuardedTransport(tr)
+	}
 	return s
+}
+
+// ── 出网守卫（与 artex/netguard 的 AgentEgress 同口径）──────────────────
+//
+// norma 是独立 Go 模块，不能 import github.com/Autumn-27/artex/netguard；
+// 这里落地同一判据（黑面单一口径 + ResolveOnce 拨号守卫 + 字面预检 +
+// CheckRedirect），保证 WebFetch/WebSearch 直连与代理两路径都不把请求
+// 送到链路本地/云元数据/环回等受限段，也不跟随跨主机跳转。
+
+const (
+	wfEgressEscapeEnv         = "ARTEX_AGENT_EGRESS_ALLOW_LOCAL"
+	wfEgressLoopbackEscapeEnv = "ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK"
+)
+
+func wfEnvTruthy(name string) bool {
+	v := strings.TrimSpace(os.Getenv(name))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func wfEgressEscaped() bool   { return wfEnvTruthy(wfEgressEscapeEnv) }
+func wfLoopbackEscaped() bool { return wfEnvTruthy(wfEgressLoopbackEscapeEnv) }
+
+func wfNormalizeIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4
+	}
+	return ip
+}
+
+// wfForbiddenIP 对应 netguard.ForbiddenIP：任何逃生开关都不放开的恒拒黑面。
+func wfForbiddenIP(ip net.IP) (string, bool) {
+	if ip == nil {
+		return "目标地址无法解析", true
+	}
+	ip = wfNormalizeIP(ip)
+	if ip.IsLinkLocalUnicast() {
+		return "链路本地地址（含云元数据端点 169.254.169.254，可读实例凭据）", true
+	}
+	if ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+		return "链路/接口本地组播地址", true
+	}
+	if ip.IsUnspecified() {
+		return "未指定地址", true
+	}
+	if ip.IsMulticast() {
+		return "组播地址", true
+	}
+	return "", false
+}
+
+func wfCheckForbiddenIP(ip net.IP) error {
+	if reason, forbidden := wfForbiddenIP(ip); forbidden {
+		return fmt.Errorf("拒绝访问受限地址 %s（%s；任何开关都不放开）", ip, reason)
+	}
+	return nil
+}
+
+// wfBlockedIP 对应 AgentEgress（AllowPrivate=true）：RFC1918 放行供内网测评，
+// 环回由专用开关放开，恒拒黑面无条件拒绝。
+func wfBlockedIP(ip net.IP) bool {
+	if _, forbidden := wfForbiddenIP(ip); forbidden {
+		return true
+	}
+	ip = wfNormalizeIP(ip)
+	if ip.IsLoopback() {
+		return !wfLoopbackEscaped()
+	}
+	return false
+}
+
+func wfDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("[WebFetch 出网] 无法解析目标地址 %q", host)
+	}
+	if err := wfCheckForbiddenIP(ip); err != nil {
+		return fmt.Errorf("[WebFetch 出网] %w", err)
+	}
+	if wfEgressEscaped() {
+		return nil
+	}
+	if wfBlockedIP(ip) {
+		return fmt.Errorf("[WebFetch 出网] 拒绝连接 %s", ip)
+	}
+	return nil
+}
+
+// wfResolveOnceDialContext 对应 netguard.Policy.ResolveOnceDialContext：
+// 解析一次，任一结果命中恒拒段即整体拒绝；挑第一个放行 IP 直连，
+// Control 钩子复核最终建连地址（挡 DNS 重绑定）。
+func wfResolveOnceDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	dial := func(target string) (net.Conn, error) {
+		d := &net.Dialer{Timeout: 10 * time.Second, Control: wfDialControl}
+		return d.DialContext(ctx, network, target)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if err := wfCheckForbiddenIP(ip); err != nil {
+			return nil, fmt.Errorf("[WebFetch 出网] %w", err)
+		}
+		return dial(addr)
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("[WebFetch 出网] 解析 %q 失败: %w", host, err)
+	}
+	for _, r := range ips {
+		if err := wfCheckForbiddenIP(r.IP); err != nil {
+			return nil, fmt.Errorf("[WebFetch 出网] %q 解析结果命中恒拒段: %w", host, err)
+		}
+	}
+	if wfEgressEscaped() {
+		return dial(addr)
+	}
+	for _, r := range ips {
+		if wfBlockedIP(r.IP) {
+			continue
+		}
+		return dial(net.JoinHostPort(r.IP.String(), port))
+	}
+	return nil, fmt.Errorf("[WebFetch 出网] %q 解析出的 %d 个地址全部被拒", host, len(ips))
+}
+
+// wfGuardedTransport 对应 netguard.Policy.Transport：清 Proxy 防环境代理
+// 绕过拨号守卫，并换上 ResolveOnce DialContext。
+func wfGuardedTransport(base *http.Transport) *http.Transport {
+	if base == nil {
+		base = http.DefaultTransport.(*http.Transport)
+	}
+	clone := base.Clone()
+	clone.Proxy = nil
+	clone.DialContext = wfResolveOnceDialContext
+	return clone
+}
+
+// wfCheckURLHost 对应 netguard.Policy.CheckURLHost：仅字面主机判定，
+// 用于目标由代理端解析、本进程拨号守卫看不见真实目的地的路径。
+func wfCheckURLHost(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("[WebFetch 出网] URL 解析失败: %w", err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("[WebFetch 出网] URL 缺少主机名")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if err := wfCheckForbiddenIP(ip); err != nil {
+			return fmt.Errorf("[WebFetch 出网] %w", err)
+		}
+		if !wfEgressEscaped() && wfBlockedIP(ip) {
+			return fmt.Errorf("[WebFetch 出网] 拒绝访问受限地址 %s", ip)
+		}
+		return nil
+	}
+	if !wfEgressEscaped() && (strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")) {
+		return fmt.Errorf("[WebFetch 出网] 拒绝访问 %q（如确需访问本机服务，设置 %s=1）", host, wfEgressLoopbackEscapeEnv)
+	}
+	return nil
+}
+
+// wfCheckRedirect 对应 netguard.Policy.CheckRedirect：拒绝跨主机跳转、
+// https→明文降级，并在非 https 目标上剥离凭据头。
+func wfCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("重定向次数过多")
+	}
+	if len(via) > 0 {
+		first := via[0].URL
+		if req.URL.Host != first.Host {
+			return fmt.Errorf("[WebFetch 出网] 拒绝跨主机重定向（%s → %s）", first.Host, req.URL.Host)
+		}
+		if strings.EqualFold(first.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("[WebFetch 出网] 拒绝协议降级重定向（%s → %s）", first.Scheme, req.URL.Scheme)
+		}
+		if !strings.EqualFold(req.URL.Scheme, "https") && req.Header != nil {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("X-API-Key")
+		}
+	}
+	return nil
 }
 
 // configErrFor reports whether rawURL must be refused because the network
@@ -363,6 +564,14 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		if class, cerr := setup.configErrFor(in.URL); cerr != nil {
 			return wfFetchError(class, 0, 0, 0, false, started,
 				"配置错误，拒绝直连: %v (url: %s)", cerr, redactFetchURL(in.URL)), nil
+		}
+		// 代理路径：目标由代理端解析，拨号守卫只能看见代理地址；
+		// 按字面主机预检，受限段在发出代理请求前即 fail-closed 拒绝。
+		if setup.proxyHostGuard {
+			if err := wfCheckURLHost(in.URL); err != nil {
+				return wfFetchError(wfEgressDeny, 0, 0, 0, false, started,
+					"出网守卫拒绝: %v (url: %s)", err, redactFetchURL(in.URL)), nil
+			}
 		}
 		cctx, cancel := context.WithTimeout(ctx, webFetchTimeout())
 		defer cancel()
@@ -612,6 +821,10 @@ func classifyFetchErr(err error) string {
 		return wfConnect
 	case strings.Contains(s, "malformed http"), strings.Contains(s, "protocol error"):
 		return wfProxy
+	case strings.Contains(s, "拒绝访问受限地址"), strings.Contains(s, "恒拒段"),
+		strings.Contains(s, "拒绝连接"), strings.Contains(s, "地址全部被拒"),
+		strings.Contains(s, "拒绝跨主机重定向"), strings.Contains(s, "拒绝协议降级重定向"):
+		return wfEgressDeny
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Op == "parse" {
