@@ -83,10 +83,16 @@ var CurlWriteMethodPattern = `(?i:` + curlMethodOpt +
 	`(?:` + curlConcatWord("POST") + `|` + curlConcatWord("PUT") + `|` +
 	curlConcatWord("DELETE") + `|` + curlConcatWord("PATCH") + `)\b)`
 
+// curlHeadPrefix 给原始串兜底模式加 curl 执行头约束（不跨 ; | & 换行分段），
+// 避免 -d/-F/-T 贴值分支外溢到 nmap -T4 等非 curl 命令（A18-P2-1）。
+const curlHeadPrefix = `(?i:\bcurl\b)[^|\n\r&;]{0,300}`
+
 // CurlWriteFlagPattern 识别 curl 带 body/上传的写面旗：短旗允许任意非空白
 // 紧贴值（-dfoo / -Ffile=@/etc/passwd / -Tlocalfile），长旗按全名与 =/空白/
-// 结尾收口；大小写敏感，不把 curl -f / --fail 误判为 -F / --form。
-const CurlWriteFlagPattern = `(?:^|\s)-[dFT]\S*|(?:^|\s)--(?:data(?:-raw|-binary|-ascii|-urlencode)?|form(?:-string)?|upload-file)(?:[=\s]|$)`
+// 结尾收口（含 A18-P1-1 的 --json，等价于 HTTP POST JSON，--json= 与
+// --json <data> 均成立）；大小写敏感，不把 curl -f / --fail 误判为 -F / --form。
+const CurlWriteFlagPattern = curlHeadPrefix +
+	`(?:(?:^|\s)-[dFT]\S*|(?:^|\s)--(?:data(?:-raw|-binary|-ascii|-urlencode)?|form(?:-string)?|json|upload-file)(?:[=\s]|$))`
 
 // baselineDestructiveRes 是删除/破坏类特征。**只对命令执行面匹配**（Bash/shell
 // 家族的 command 字段、HTTP 方法规）——Write 的 content 里提到 rm -rf 是写
@@ -240,9 +246,10 @@ func BaselineHitDetail(tool string, payload []byte) BaselineVerdict {
 }
 
 // CurlArgvWriteSurface 在 shellcmd.Parse 成功时，从解码后的 argv 识别 curl
-// 的破坏方法（DELETE/PUT）与写面（写方法或带 body/上传旗），返回
-// (destructive, write, hit)。Parse 失败返回 (false, false, "")，交由调用方的
-// 原始串正则兜底。拆成独立导出函数供 internal/sod.Classify 共用同一口径。
+// 的破坏方法（DELETE/PUT 或替换构造的动态方法）与写面（写方法、带 body/上传旗
+// 或含命令替换的 fail-closed 写面），返回 (destructive, write, hit)。Parse 失败
+// 返回 (false, false, "")，交由调用方的原始串正则兜底。拆成独立导出函数供
+// internal/sod.Classify 共用同一口径。
 func CurlArgvWriteSurface(cmd string) (destructive, write bool, hit string) {
 	p := shellcmd.Parse(cmd)
 	if !p.OK {
@@ -253,7 +260,7 @@ func CurlArgvWriteSurface(cmd string) (destructive, write bool, hit string) {
 		if len(argv) == 0 || !curlHead(argv[0]) {
 			continue
 		}
-		d, w, h := curlArgvWriteFlags(argv)
+		d, w, h := curlArgvWriteFlags(argv, seg.HasSubst)
 		destructive = destructive || d
 		write = write || w
 		if hit == "" {
@@ -307,8 +314,15 @@ var (
 )
 
 // curlArgvWriteFlags 扫描一段 curl argv：-X/--request/--req 还原方法值，
-// -d/--data*/-F/--form*/-T/--upload-file 识别写面旗（含贴值形态）。
-func curlArgvWriteFlags(argv []string) (destructive, write bool, hit string) {
+// -d/--data*/-F/--form*/-T/--upload-file/--json 识别写面旗（含贴值形态）。
+// hasSubst 为 shellcmd 段级命令替换标记（$()/反引号/进程替换）；与 fastPathDenied /
+// ReadOnly 同口径 fail-closed：含替换的 curl 段写面恒真，方法值动态时保守按
+// 破坏方法处理（A18-P1-2），防止 $(...)/${...}/反引号构造的 DELETE/PUT 借
+// 情报源白名单放行。
+func curlArgvWriteFlags(argv []string, hasSubst bool) (destructive, write bool, hit string) {
+	if hasSubst {
+		write = true
+	}
 	for i := 1; i < len(argv); i++ {
 		tok := argv[i]
 		if tok == "--" {
@@ -319,12 +333,25 @@ func curlArgvWriteFlags(argv []string) (destructive, write bool, hit string) {
 			if curlRequestOption(name) {
 				if !hasEq {
 					if i+1 >= len(argv) {
+						if hasSubst {
+							destructive = true
+							if hit == "" {
+								hit = clip(tok, 80)
+							}
+						}
 						continue
 					}
 					i++
 					val = argv[i]
 				}
 				m := curlMethodWord(val)
+				if m == "" && (hasSubst || curlDynamicValue(val)) {
+					destructive, write = true, true
+					if hit == "" {
+						hit = clip(val, 80)
+					}
+					continue
+				}
 				switch {
 				case methodDestructive[m]:
 					destructive, write = true, true
@@ -362,16 +389,23 @@ func curlArgvWriteFlags(argv []string) (destructive, write bool, hit string) {
 						val = argv[i]
 					}
 					m := curlMethodWord(val)
-					switch {
-					case methodDestructive[m]:
+					if m == "" && (hasSubst || curlDynamicValue(val)) {
 						destructive, write = true, true
 						if hit == "" {
-							hit = m
+							hit = clip(val, 80)
 						}
-					case methodWrite[m]:
-						write = true
-						if hit == "" {
-							hit = m
+					} else {
+						switch {
+						case methodDestructive[m]:
+							destructive, write = true, true
+							if hit == "" {
+								hit = m
+							}
+						case methodWrite[m]:
+							write = true
+							if hit == "" {
+								hit = m
+							}
 						}
 					}
 					j = len(rest)
@@ -385,6 +419,9 @@ func curlArgvWriteFlags(argv []string) (destructive, write bool, hit string) {
 			}
 		}
 	}
+	if hit == "" && hasSubst {
+		hit = "<curl-subst>"
+	}
 	return destructive, write, hit
 }
 
@@ -393,14 +430,21 @@ func curlRequestOption(name string) bool {
 	return len(name) >= 3 && len(name) <= len("request") && strings.HasPrefix("request", name)
 }
 
-// curlBodyOption 报告长旗名是否是 curl 带 body/上传的选项（大小写敏感）。
+// curlBodyOption 报告长旗名是否是 curl 带 body/上传的选项（大小写敏感）；
+// --json 等价于 HTTP POST JSON（--json= 与 --json <data> 均成立）。
 func curlBodyOption(name string) bool {
 	switch name {
 	case "data", "data-raw", "data-binary", "data-ascii", "data-urlencode",
-		"form", "form-string", "upload-file":
+		"form", "form-string", "upload-file", "json":
 		return true
 	}
 	return false
+}
+
+// curlDynamicValue 报告方法值是否含 shell 替换/变量展开（$(...)/${...}/$M/
+// 反引号），静态不可判定，一律保守按破坏方法处理。
+func curlDynamicValue(s string) bool {
+	return strings.ContainsAny(s, "$`")
 }
 
 // curlMethodWord 把 argv 里的 -X/--request 值做引号/转义/拼接还原并归一为

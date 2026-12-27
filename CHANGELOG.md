@@ -1,3 +1,13 @@
+## 0.18.448 — fix(sodpolicy/sod)：curl --json/动态方法/短旗外溢收口（STEP3-18 AT1，A-16）
+
+**现状**：curl `--json` 写面、`$(...)`/`${...}` 动态方法词与 `-d/-F/-T` 贴值正则外溢造成情报源白名单自动放行写请求或非 curl 命令误拒。
+
+**落地**：`CurlArgvWriteSurface` 补 `--json` 与 `HasSubst` fail-closed；`CurlWriteFlagPattern` 加 `curlHeadPrefix` 头约束；解析成功只信 argv 级判定，`nmap -T4`/`curl -f`/纯 GET 不误判；补 shellcmd 层直测与 `step3_17_regression_test.go` ANSI-C 解码断言同步（A-16 留痕）。
+
+**验证**：`./internal/shellcmd ./internal/sodpolicy ./internal/sod` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.447 — fix(actionpolicy)：ANSI-C解码argv对齐删除腿（STEP3-19 P0-2，A-16）
 
 **现状**：`git branch $'-D' main`、`$'git' branch -D main`、`git tag $'-d' v1` 等因词法层不解码落 `ActionExec` 且 `gitReadOnly` 判只读，形成「既非删除、又只读」双重放行，绕过 DeleteApproval。

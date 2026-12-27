@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/internal/shellcmd"
 	"github.com/Autumn-27/artex/internal/sod"
 	"github.com/Autumn-27/artex/internal/sodpolicy"
 )
@@ -99,6 +100,78 @@ func TestStep3_17CurlReadOnlyNotMisjudged(t *testing.T) {
 		cls := sod.Classify(0, "Bash", payload, intel)
 		if !cls.HTTPGet || cls.TargetWrite || cls.Kind != sod.ClassIntelSource {
 			t.Errorf("curl 只读形态应仍判情报源 GET: %q（%+v）", cmd, cls)
+		}
+	}
+}
+
+// A18-P2-2：shellcmd 层直测 `$'\x44ELETE'` / `"DE"LETE` / `D\ELETE` 的
+// argv 解码与只读拒绝，使 A17/A18 方法还原的「跨三层」名实相符。
+func TestStep3_18CurlObfuscatedMethodShellcmdLayer(t *testing.T) {
+	for _, tc := range []struct {
+		cmd       string
+		argvValue string
+	}{
+		{`curl -X $'\x44ELETE' https://crt.sh/?q=x`, `DELETE`},
+		{`curl -X "DE"LETE https://crt.sh/?q=x`, `DELETE`},
+		{`curl -X D\ELETE https://crt.sh/?q=x`, `DELETE`},
+	} {
+		p := shellcmd.Parse(tc.cmd)
+		if !p.OK || len(p.Segments) != 1 {
+			t.Fatalf("shellcmd.Parse 应成功且单段: %q（%+v）", tc.cmd, p)
+		}
+		argv := p.Segments[0].Argv
+		if len(argv) != 4 || argv[0] != "curl" || argv[1] != "-X" || argv[2] != tc.argvValue {
+			t.Errorf("argv 未按 shell 解码/拼接还原: %q（%q）", tc.cmd, argv)
+		}
+		if ok, why := shellcmd.ReadOnly(tc.cmd); ok {
+			t.Errorf("curl 混淆写方法不得判严格只读: %q（%s）", tc.cmd, why)
+		}
+		d, w, hit := sodpolicy.CurlArgvWriteSurface(tc.cmd)
+		if !d || !w || !strings.Contains(hit, "DELETE") {
+			t.Errorf("argv 级写面应还原破坏方法 DELETE: %q（d=%v w=%v hit=%q）", tc.cmd, d, w, hit)
+		}
+	}
+}
+
+// A18-P1-1 / A18-P1-2 / A18-P2-1：--json 写面、替换构造动态方法 fail-closed，
+// 以及 nmap -T4 等非 curl 短旗不得外溢为 TargetWrite。
+func TestStep3_18CurlJSONSubstitutionAndNonCurlBoundary(t *testing.T) {
+	intel := func(host string) bool { return host == "crt.sh" }
+	for _, cmd := range []string{
+		`curl --json '{}' https://crt.sh/?q=x`,
+		`curl --json={} https://crt.sh/?q=x`,
+	} {
+		payload := step3_17BashPayload(t, cmd)
+		if v := sodpolicy.BaselineHitDetail("Bash", payload); v.Matched() {
+			t.Errorf("--json 不应扩大锁定基线 DELETE/PUT 范围: %q（%+v）", cmd, v)
+		}
+		cls := sod.Classify(0, "Bash", payload, intel)
+		if !cls.TargetWrite || cls.HTTPGet || cls.Kind == sod.ClassIntelSource {
+			t.Errorf("--json 应判写面而非情报源 GET: %q（%+v）", cmd, cls)
+		}
+	}
+	for _, cmd := range []string{
+		`curl -X "$(echo DELETE)" https://crt.sh/?q=x`,
+		`curl --request=${M} https://crt.sh/?q=x`,
+		`curl -X ` + "`echo PUT`" + ` https://crt.sh/?q=x`,
+	} {
+		payload := step3_17BashPayload(t, cmd)
+		if v := sodpolicy.BaselineHitDetail("Bash", payload); v.Reason != sodpolicy.ReasonDestructiveAction {
+			t.Errorf("替换构造的动态方法必须命中锁定基线: %q（%+v）", cmd, v)
+		}
+		cls := sod.Classify(0, "Bash", payload, intel)
+		if !cls.TargetWrite || cls.HTTPGet || cls.Kind == sod.ClassIntelSource {
+			t.Errorf("替换构造的动态方法不得判情报源 GET: %q（%+v）", cmd, cls)
+		}
+	}
+	for _, cmd := range []string{
+		`nmap -T4 https://crt.sh/?q=x`,
+		`curl -f https://crt.sh/?q=x`,
+	} {
+		payload := step3_17BashPayload(t, cmd)
+		cls := sod.Classify(0, "Bash", payload, intel)
+		if cls.TargetWrite || !cls.HTTPGet || cls.Kind != sod.ClassIntelSource {
+			t.Errorf("非 curl 只读形态不得被短旗贴值正则误判: %q（%+v）", cmd, cls)
 		}
 	}
 }
