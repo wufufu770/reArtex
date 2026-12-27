@@ -1,3 +1,13 @@
+## 0.18.402 — fix(channels/events)：审批预览JSON安全/桥接重定向闸/事件认领rows.Err（STEP3-11 AB2）
+
+**现状**：`external_channels.go` 按字节截断入参塞进 `json.RawMessage` 致长中文审批广播静默丢失；`postExternal` 无重定向闸致 `X-Bridge-Secret` 随跨主机/降级重定向外泄；`ClaimDueEvents` 漏 `rows.Err()` 即 `Commit` 吞迭代错误。
+
+**落地**：`safeInputPreview` 仅在合法且 ≤1024 字节时原样用 RawMessage，超长/非法按 rune 边界截断后 `json.Marshal` 成合法字符串；`externalChannelClient` 复用 `notify/http.go` 同口径 CheckRedirect（同 host、禁降级、非 https 剥凭据头）；`ClaimDueEvents` 先查 `rows.Err()` 回滚再提交。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.401 — fix(backup)：审计链头从dump快照解析与恢复门同源（STEP3-11 AB1）
 
 **现状**：`backup.sh` 在 `pg_dump` 结束后另发 `SELECT ... audit_events` 写 `audit-head.txt`，dump 期间任意审计追加即令 `restore.sh` 链尾逐字比对自判红、DR 流程卡死。

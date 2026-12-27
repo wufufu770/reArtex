@@ -149,7 +149,13 @@ FOR UPDATE SKIP LOCKED`, limit)
 		}
 		out = append(out, r)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
