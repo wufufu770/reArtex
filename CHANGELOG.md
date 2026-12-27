@@ -1,3 +1,13 @@
+## 0.18.472 — fix(p3/db-evidence)：P3 数据/证据/晋升/调度批收口（CB5，A-16）
+
+**现状（独立审计 P3 db / 证据链 / agent / 外围批）**：影响行数与 Scan 吞错；task_intercept 正则不可编译即 fail-open；nuclei 模板 symlink 逃逸；伪造 `sha256:` 前缀；物化视图非并发刷新；`sql.ErrNoRows` 直接比较与 UTF-8 字节截断；共享消息 blocked 稀疏返回与 N+1；跨公司准入旁路；预算阈值跨档漏报；证据包 Merkle O(n²) 与重复算叶；索引单行超限即整次失败与 O_APPEND TOCTOU；`SetEnrich` 死接线；`CandidateIsolated` 路径校验与空生产路径交集；CVE 调度器 store 未关闭。
+
+**落地**：逐条补齐行数/错误判定、`regexp.Compile` 前置、`EvalSymlinks` 边界校验、`"unavailable"` 代替伪摘要、`REFRESH MATERIALIZED VIEW CONCURRENTLY`（唯一索引 `idx_strategy_utility_id` 已存在）、`errors.Is` 与 rune 对齐截断、blocked 条件下推与批量查询、跨公司双方均须同公司、按跨档逐档通知、map 索引复用叶哈希、进程内索引追加锁与有界行读取、`SetEnrich` 注释校准（保持行为）、`CandidateIsolated` 真实路径边界与 `ProductionPaths` 传入、调度器 store Stop/Close（A-16 留痕）。
+
+**验证**：`go build ./...`、`go vet ./db ./llmrec ./evidencebundle ./evidence ./agent ./internal/evolution`、`go test ./evidencebundle ./internal/evolution` 与 `reartex-cve-mcp` build/test-compile 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.471 — fix(limits/log)：P2 后端残余资源与状态收口（CB2，A-16）
 
 **现状（独立审计 P2 后端剩余 6 项）**：`logsink` 历史恢复 `s.seq++` 前插使历史 Seq 反向于时间序；图注 UPDATE `_, _ = Exec` 吞错；`llmpool`/`credbreaker` mirror 的 DB 操作不接 ctx，超时后旧 goroutine 仍续跑叠加；norma LLM 非 200 错误体与成功体无界读取；PTY 会话无并发上限；`asset_import` 软链校验路径与解析路径不一致（TOCTOU）。

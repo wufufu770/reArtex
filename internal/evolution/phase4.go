@@ -2,6 +2,8 @@ package evolution
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -19,27 +21,96 @@ import (
 // WorktreePathPrefix 是候选隔离根（CRSI-10 WorktreePath 同源）。
 const WorktreePathPrefix = ".evolution/worktrees/"
 
+// defaultProductionPaths 是晋升时默认受保护的生产路径。
+// 与隔离根 .evolution/worktrees/ 零交集，供 ApprovePhase4Promotion 在调用方
+// 未显式给出生产清单时兜底（不得传 nil 让交集检查形同虚设）。
+var defaultProductionPaths = []string{
+	"agent", "cmd", "config", "db", "docs", "enrich", "evidence",
+	"evidencebundle", "guard", "internal", "llmrec", "mcphttp",
+	"notify", "reartex-cve-mcp", "scripts", "server", "web",
+}
+
 // CandidateIsolated 验收句①结构面「kill candidate runner 不影响生产任务」：
-// 候选 worktree 必须在隔离根下，且与生产/保护路径零交集（两侧互不为前缀）。
-// 候选 runner 的全部可写面=其 worktree；杀掉它只丢候选态，生产面无涉。
+// 候选 worktree 必须在隔离根下（拒绝对路径 / .. / 符号链接逃逸），且与生产/
+// 保护路径零交集（两侧互不为前缀）。候选 runner 的全部可写面=其 worktree；
+// 杀掉它只丢候选态，生产面无涉。
 func CandidateIsolated(worktree string, productionPaths []string) error {
 	w := strings.TrimSpace(worktree)
+	if w == "" || filepath.IsAbs(w) || strings.ContainsRune(w, '\\') {
+		return fmt.Errorf("候选 worktree %q 不在隔离根 %s 下（kill 不影响生产的前提）", w, WorktreePathPrefix)
+	}
+	for _, seg := range strings.Split(strings.TrimSuffix(w, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("候选 worktree %q 含非法路径段（不允许 .. / 空段 / 绝对路径）", w)
+		}
+	}
 	if !strings.HasPrefix(w, WorktreePathPrefix) {
 		return fmt.Errorf("候选 worktree %q 不在隔离根 %s 下（kill 不影响生产的前提）", w, WorktreePathPrefix)
 	}
 	if strings.Count(strings.TrimPrefix(w, WorktreePathPrefix), "/") < 2 {
 		return fmt.Errorf("worktree 缺 run-id/candidate-id 两级（候选之间不共用目录）: %q", w)
 	}
+	// 符号链接边界：隔离根与候选路径都解析到真实路径（不存在的部分回退到最深
+	// 已存在祖先 + 剩余段），候选真实路径必须仍在隔离根真实路径之内。
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("解析工作目录失败（fail-closed）: %w", err)
+	}
+	rootReal, err := evalDeepestExisting(filepath.Join(cwd, filepath.FromSlash(strings.TrimSuffix(WorktreePathPrefix, "/"))))
+	if err != nil {
+		return fmt.Errorf("解析隔离根真实路径失败（fail-closed）: %w", err)
+	}
+	candReal, err := evalDeepestExisting(filepath.Join(cwd, filepath.FromSlash(strings.TrimSuffix(w, "/"))))
+	if err != nil {
+		return fmt.Errorf("解析候选 worktree 真实路径失败（fail-closed）: %w", err)
+	}
+	if candReal != rootReal && !strings.HasPrefix(candReal, rootReal+string(os.PathSeparator)) {
+		return fmt.Errorf("worktree %q 经符号链接越出隔离根（隔离失效）", w)
+	}
+	wn := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(w)), "/")
 	for _, p := range productionPaths {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
-		if strings.HasPrefix(w, p) || strings.HasPrefix(p, w) {
+		badSeg := false
+		for _, seg := range strings.Split(strings.TrimSuffix(p, "/"), "/") {
+			if seg == ".." {
+				badSeg = true
+				break
+			}
+		}
+		if filepath.IsAbs(p) || strings.ContainsRune(p, '\\') || badSeg {
+			return fmt.Errorf("生产路径 %q 含非法路径（fail-closed）", p)
+		}
+		pn := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(p)), "/")
+		if wn == pn || strings.HasPrefix(wn, pn+"/") || strings.HasPrefix(pn, wn+"/") {
 			return fmt.Errorf("worktree %q 与生产路径 %q 交集（隔离失效）", w, p)
 		}
 	}
 	return nil
+}
+
+// evalDeepestExisting 解析 path 上最深已存在祖先的符号链接，再拼回剩余段；
+// 路径整体不存在时返回「已存在祖先真实路径 + 未创建后缀」，不要求目录已建好。
+func evalDeepestExisting(path string) (string, error) {
+	probe := path
+	var tail []string
+	for {
+		real, err := filepath.EvalSymlinks(probe)
+		if err == nil {
+			return filepath.Join(append([]string{real}, tail...)...), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return "", err
+		}
+		tail = append([]string{filepath.Base(probe)}, tail...)
+		probe = parent
+	}
 }
 
 // Phase4Facts 是晋升事实面（各步产物，全部来自既有合同面类型）。
@@ -47,6 +118,7 @@ type Phase4Facts struct {
 	RunID            string
 	CandidateID      string
 	Worktree         string
+	ProductionPaths  []string // 可选：调用方补充的保护路径；默认始终并入 defaultProductionPaths
 	SelectorAccepted bool
 	Artifact         ImmutableArtifact
 	CanaryPolicy     CanaryPolicy
@@ -58,7 +130,9 @@ type Phase4Facts struct {
 // canary 策略→⑤分层观察窗四维齐备（task class/model version 分层）。任一步
 // 缺失/越序=拒（跳步不得晋升）。
 func ApprovePhase4Promotion(f Phase4Facts) error {
-	if err := CandidateIsolated(f.Worktree, nil); err != nil {
+	productionPaths := append([]string(nil), defaultProductionPaths...)
+	productionPaths = append(productionPaths, f.ProductionPaths...)
+	if err := CandidateIsolated(f.Worktree, productionPaths); err != nil {
 		return fmt.Errorf("①隔离 worktree: %w", err)
 	}
 	if err := PromoteGate(RolePromoter, f.SelectorAccepted); err != nil {

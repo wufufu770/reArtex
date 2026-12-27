@@ -265,8 +265,18 @@ func reproducedOf(verdict string) *bool {
 // 未探测/不可判（保持列 NULL——NULL 是合法状态，不与 FALSE 混淆）。幂等重写
 // 安全：探测是确定性重放，晚到的结论覆盖早到的空值。
 func (d *DB) SetFindingRetestBaseline(ctx context.Context, id int64, effect *bool) error {
-	_, err := d.ExecContext(ctx, `UPDATE finding_retests SET effect_pre_existed=$2 WHERE id=$1`, id, effect)
-	return err
+	res, err := d.ExecContext(ctx, `UPDATE finding_retests SET effect_pre_existed=$2 WHERE id=$1`, id, effect)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取复测 baseline 更新行数失败: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("复测记录 %d 不存在（baseline 结论未落库）", id)
+	}
+	return nil
 }
 
 // FinishFindingRetest seals the result. Cancellation/failure takes precedence
@@ -295,10 +305,19 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	// （此前真实原因被固定文案覆盖，只能翻会话记录）。取不到就只用固定文案。
 	var conversationID int64
 	var lastConvErr string
-	_ = tx.QueryRow(`SELECT COALESCE(conversation_id,0) FROM finding_retests WHERE id=$1`, id).Scan(&conversationID)
+	if err := tx.QueryRow(`SELECT COALESCE(conversation_id,0) FROM finding_retests WHERE id=$1`, id).Scan(&conversationID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // 复测记录已随 finding 删除，与上面的 FOR UPDATE 口径一致。
+		}
+		return err
+	}
 	if conversationID > 0 {
-		_ = tx.QueryRow(`SELECT left(summary,300) FROM conversation_activities
-WHERE conversation_id=$1 AND is_error AND COALESCE(summary,'')<>'' ORDER BY id DESC LIMIT 1`, conversationID).Scan(&lastConvErr)
+		// 无错误活动是常态（ErrNoRows），保持 lastConvErr 为空；其余读失败必须上抛，
+		// 不能吞掉后把真实失败原因替换成固定文案。
+		if err := tx.QueryRow(`SELECT left(summary,300) FROM conversation_activities
+WHERE conversation_id=$1 AND is_error AND COALESCE(summary,'')<>'' ORDER BY id DESC LIMIT 1`, conversationID).Scan(&lastConvErr); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 	}
 	err = tx.QueryRow(`UPDATE finding_retests SET
 	status=CASE WHEN $2='completed' AND verdict='' THEN 'failed' ELSE $2 END,

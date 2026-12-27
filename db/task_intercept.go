@@ -74,8 +74,28 @@ func normalizeRuleAction(action string) string {
 	return "block"
 }
 
+// validateTaskInterceptPattern 在写入前校验命令级规则的正则可编译性。
+// 拦截器遇到编译失败的 pattern 会静默跳过（fail-open）——装上了却不生效
+// 比拒掉更坏，所以所有写入口（含任务创建时的批量插入）统一先过这道闸。
+func validateTaskInterceptPattern(kind, pattern string) error {
+	if kind != TaskCommandRuleKind {
+		return nil
+	}
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return errors.New("拦截规则 pattern 不能为空")
+	}
+	if _, err := regexp.Compile(pattern); err != nil {
+		return fmt.Errorf("拦截规则 pattern 不是合法正则: %w", err)
+	}
+	return nil
+}
+
 // CreateTaskInterceptRule inserts a rule under a task.
 func (s *AssetStore) CreateTaskInterceptRule(taskID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
+	if err := validateTaskInterceptPattern(kind, pattern); err != nil {
+		return AssetInterceptRule{}, err
+	}
 	row := s.db.QueryRow(`
 INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
 VALUES ($1,$2,$3,$4,$5,$6)
@@ -87,6 +107,9 @@ RETURNING `+taskInterceptRuleCols,
 // UpdateTaskInterceptRule replaces the editable fields of a task's rule (scoped
 // by task_id so a rule can only be edited through its owning task).
 func (s *AssetStore) UpdateTaskInterceptRule(taskID, ruleID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
+	if err := validateTaskInterceptPattern(kind, pattern); err != nil {
+		return AssetInterceptRule{}, err
+	}
 	row := s.db.QueryRow(`
 UPDATE task_intercept_rules
    SET enabled=$3, action=$4, kind=$5, pattern=$6, note=$7
@@ -110,9 +133,20 @@ func (s *AssetStore) DeleteTaskInterceptRule(taskID, ruleID int64) (bool, error)
 }
 
 // ToggleTaskInterceptRule flips the enabled state of a task's rule.
+// 命中 0 行（规则不存在或不属于该任务）时报错，不静默成功。
 func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool) error {
-	_, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
-	return err
+	res, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取任务拦截规则启停行数失败: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("任务 %d 下不存在拦截规则 %d", taskID, ruleID)
+	}
+	return nil
 }
 
 // TaskCommandRuleKind 是 task_intercept_rules 里「命令级」规则的 kind。
@@ -235,11 +269,8 @@ func (s *AssetStore) AddTaskInterceptRule(taskID int64, name, pattern, message s
 		return fmt.Errorf("任务 id 非法: %d", taskID)
 	}
 	pattern = strings.TrimSpace(pattern)
-	if pattern == "" {
-		return errors.New("拦截规则 pattern 不能为空")
-	}
-	if _, err := regexp.Compile(pattern); err != nil {
-		return fmt.Errorf("拦截规则 pattern 不是合法正则: %w", err)
+	if err := validateTaskInterceptPattern(TaskCommandRuleKind, pattern); err != nil {
+		return err
 	}
 	if err := s.ensureCommandRuleKind(); err != nil {
 		return err
@@ -284,6 +315,9 @@ func (s *AssetStore) ListTaskCommandRules(taskID int64) ([]AssetInterceptRule, e
 // transaction (mirrors insertTaskCompanies).
 func insertTaskInterceptRules(tx *sql.Tx, taskID int64, rules []TaskInterceptRuleInput) error {
 	for _, r := range rules {
+		if err := validateTaskInterceptPattern(r.Kind, r.Pattern); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`
 INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
 VALUES ($1,$2,$3,$4,$5,$6)`, taskID, r.Enabled, normalizeRuleAction(r.Action), r.Kind, r.Pattern, r.Note); err != nil {

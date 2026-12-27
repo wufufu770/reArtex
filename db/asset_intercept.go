@@ -1,6 +1,13 @@
 package db
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ErrAssetInterceptRuleNotFound 表示目标拦截规则不存在（不静默成功）。
+var ErrAssetInterceptRuleNotFound = errors.New("资产拦截规则不存在")
 
 // AssetInterceptRule is one row of asset_intercept_rules — a global asset
 // blocklist entry. Unlike intercept_rules (which matches tool name / input),
@@ -68,13 +75,35 @@ RETURNING `+assetInterceptRuleCols,
 }
 
 // DeleteAssetInterceptRule removes a rule (built-in rules are deletable too).
+// 目标 id 不存在时返回 ErrAssetInterceptRuleNotFound，不静默成功。
 func (d *DB) DeleteAssetInterceptRule(id int64) error {
-	_, err := d.Exec(`DELETE FROM asset_intercept_rules WHERE id=$1`, id)
-	return err
+	res, err := d.Exec(`DELETE FROM asset_intercept_rules WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取资产拦截规则删除行数失败: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w (id=%d)", ErrAssetInterceptRuleNotFound, id)
+	}
+	return nil
 }
 
 // ToggleAssetInterceptRule flips the enabled state of a rule.
+// 目标 id 不存在时返回 ErrAssetInterceptRuleNotFound，不静默成功。
 func (d *DB) ToggleAssetInterceptRule(id int64, enabled bool) error {
-	_, err := d.Exec(`UPDATE asset_intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
-	return err
+	res, err := d.Exec(`UPDATE asset_intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取资产拦截规则启停行数失败: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w (id=%d)", ErrAssetInterceptRuleNotFound, id)
+	}
+	return nil
 }

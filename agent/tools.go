@@ -104,8 +104,13 @@ type ToolSet struct {
 	// 不能 import server，所以只能走回调)。nil = the mark_goal_unreachable tool
 	// 报告宿主未接线。
 	markGoalUnreachable func(goalID int64, reason string) error
-	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
-	// domain, HTTP probe for a site). nil = no engine enrichment.
+	// enrich is a reserved hook for async asset auto-completion (DNS resolve for
+	// a domain, HTTP probe for a site). Currently NO tool reads it — SetEnrich /
+	// Worker.execute only store the handle; worker-written assets do not trigger
+	// enrichment from the tool layer. Platform-side enrichment is wired separately
+	// in server/assets.go (enrichPlatformAssets). Keeping this unwired avoids
+	// introducing unplanned outbound DNS/HTTP work from agent tool calls; wiring
+	// it needs an explicit bounded enqueue path plus egress/concurrency review.
 	enrich EnrichTrigger
 	// notify, if set, wakes the task's planner after a graph change that should be
 	// re-planned promptly (currently: a new hint). nil = no wake (the hint is still
@@ -280,7 +285,9 @@ func (t *ToolSet) AddHintTool() actool.CoreTool            { return t.addHint() 
 // 没有任务就没有群、没有范围、没有配额。
 func (t *ToolSet) ProposeIntentTool() actool.CoreTool { return toolProposeIntent(t) }
 
-// SetEnrich wires the async enrichment engine (DNS/HTTP auto-completion).
+// SetEnrich stores the async enrichment handle (DNS/HTTP auto-completion).
+// NOTE: currently no tool in agent/ reads t.enrich — this is a reserved wiring
+// point, not an active enrichment path. See ToolSet.enrich for the tradeoff.
 func (t *ToolSet) SetEnrich(e EnrichTrigger) { t.enrich = e }
 
 // SetOwnerNode sets the exploration node that writes anchor to (worker: its

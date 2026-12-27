@@ -30,11 +30,13 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // OSVEventSchema 是本事件 metadata 的结构版本（增量演进锚点）。
@@ -195,7 +197,7 @@ RETURNING id`, in.TaskID, tk.ExplorationID, pkg, ver, vid).Scan(&ledgerID)
 		}
 		return actID, false, nil
 	}
-	if insertErr != sql.ErrNoRows {
+	if !errors.Is(insertErr, sql.ErrNoRows) {
 		return 0, false, fmt.Errorf("osv 事件台账写入失败: %w", insertErr)
 	}
 
@@ -226,7 +228,7 @@ UPDATE osv_event_dedup SET activity_id=$2
 WHERE id=$1 AND activity_id=0
 RETURNING activity_id`, existID, osvHealInFlight).Scan(&claimed)
 	if cErr != nil {
-		if cErr == sql.ErrNoRows {
+		if errors.Is(cErr, sql.ErrNoRows) {
 			return 0, true, nil // 被并发抢先（完成或占位）：按已存在处理
 		}
 		return 0, false, fmt.Errorf("osv 事件自愈占位失败: %w", cErr)
@@ -245,7 +247,7 @@ ORDER BY id DESC LIMIT 1`, tk.ExplorationID, fmt.Sprintf("%d|%s@%s|%s", in.TaskI
 		}
 		return probeID, true, nil
 	}
-	if pErr != sql.ErrNoRows {
+	if !errors.Is(pErr, sql.ErrNoRows) {
 		// 探测失败：带 AND activity_id=-1 条件释放本方占位并校验 RowsAffected，
 		// 绝不无条件释放他方状态或误报「已释放」。
 		return 0, false, releaseOSVHealPlaceholder(d, existID, pErr, "探测")
@@ -334,12 +336,33 @@ func osvCapList(in []string) []string {
 }
 
 // osvTruncate 超限截断带「…(截断)」（B-08A jsTruncateSpec 同纪律）。
+// max 按字节上界（调用方如 osvMaxReasonLen 的长度断言按 len() 计），但切点
+// 必须落在 UTF-8 rune 边界上，绝不把多字节字符切成非法序列。
 func osvTruncate(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
 	if len(s) <= max {
 		return s
 	}
-	if max <= len("…(截断)") {
-		return s[:max]
+	const suffix = "…(截断)"
+	if max <= len(suffix) {
+		return osvTruncateBytes(s, max)
 	}
-	return s[:max-len("…(截断)")] + "…(截断)"
+	return osvTruncateBytes(s, max-len(suffix)) + suffix
+}
+
+// osvTruncateBytes 取不超过 max 字节的前缀，且不截断 UTF-8 rune。
+func osvTruncateBytes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

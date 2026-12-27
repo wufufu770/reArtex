@@ -347,6 +347,12 @@ func (d *DB) PinnedStrategies(limit int) ([]*Strategy, error) {
 // 运行期角色（artex_app）刻意没有任何对象的所有权（db/role.go）⇒ 直接在
 // 运行期连接上刷必然报「must be owner of materialized view」。admin 池缺失
 // （单 DSN 部署）时运行期连接就是属主，直刷即可。
+//
+// 用 CONCURRENTLY：db/schema_strategy.sql:219 在视图上建了唯一索引
+// idx_strategy_utility_id(strategy_id)，满足 PG 并发刷新的前提；非并发刷新会
+// 持 ACCESS EXCLUSIVE 锁阻塞策略 utility 的只读查询。CONCURRENTLY 不能在事务
+// 块内执行，这里 pool.Exec 走 *sql.DB 单语句隐式事务之外的简单协议，调用方
+// 也不得在显式事务里调用本函数。
 func (d *DB) RefreshStrategyUtility() error {
 	if err := d.ensureStrategySchema(); err != nil {
 		return err
@@ -355,7 +361,7 @@ func (d *DB) RefreshStrategyUtility() error {
 	if d.admin != nil {
 		pool = d.admin
 	}
-	if _, err := pool.Exec(`REFRESH MATERIALIZED VIEW strategy_utility`); err != nil {
+	if _, err := pool.Exec(`REFRESH MATERIALIZED VIEW CONCURRENTLY strategy_utility`); err != nil {
 		return fmt.Errorf("刷新策略 utility 物化视图失败: %w", err)
 	}
 	return nil

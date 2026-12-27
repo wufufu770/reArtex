@@ -107,6 +107,14 @@ func verifyBundle(root string, key []byte, checkSignature bool) (*VerifyReport, 
 	if len(actual) != len(m.Files) {
 		return fail(fmt.Sprintf("成员文件集合不一致（清单 %d 个，磁盘 %d 个）", len(m.Files), len(actual)), errors.New("file count mismatch"))
 	}
+	// 一次建路径→下标索引 + 预计算全部叶哈希：消除逐叶 indexOfFile 的 O(n²)
+	// 线性查找与随后 MerkleRoot 对叶哈希的重复计算（校验口径零放宽）。
+	index := make(map[string]int, len(m.Files))
+	leaves := make([][]byte, len(m.Files))
+	for i, e := range m.Files {
+		index[e.Path] = i
+		leaves[i] = leafHash(e)
+	}
 	for _, e := range m.Files {
 		got, ok := actual[e.Path]
 		if !ok {
@@ -115,17 +123,17 @@ func verifyBundle(root string, key []byte, checkSignature bool) (*VerifyReport, 
 		if got.sha256 != e.SHA256 || got.length != e.Length {
 			return fail("成员 SHA-256/长度与清单不符: "+e.Path, errors.New("member hash mismatch"))
 		}
-		leaf := leafHash(e)
-		if err = verifyInclusionProof(leaf, m.Proofs[indexOfFile(m.Files, e.Path)], m.MerkleRoot); err != nil {
+		idx := index[e.Path]
+		if err = verifyInclusionProof(leaves[idx], m.Proofs[idx], m.MerkleRoot); err != nil {
 			return fail("Merkle 包含证明验证失败: "+e.Path, err)
 		}
 	}
-	// 除逐叶包含证明外，从全部实际叶重算全树根，防止重排/增删叶或伪造证明。
-	recomputed, err := MerkleRoot(m.Files)
+	// 除逐叶包含证明外，从已计算的全部叶重算全树根，防止重排/增删叶或伪造证明。
+	recomputed, _, err := merkleTreeFromLeaves(leaves)
 	if err != nil {
 		return fail("Merkle 根重算失败", err)
 	}
-	if recomputed != m.MerkleRoot {
+	if hex.EncodeToString(recomputed) != m.MerkleRoot {
 		return fail("Merkle 根与清单不一致", errors.New("merkle root mismatch"))
 	}
 
@@ -180,15 +188,6 @@ func isHexDigest(s string) bool {
 	}
 	_, err := hex.DecodeString(s)
 	return err == nil
-}
-
-func indexOfFile(files []FileEntry, p string) int {
-	for i := range files {
-		if files[i].Path == p {
-			return i
-		}
-	}
-	return -1
 }
 
 func verifyInclusionProof(leaf []byte, proof []ProofStep, expectedRoot string) error {

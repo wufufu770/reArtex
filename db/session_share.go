@@ -188,7 +188,7 @@ type SessionSharedContext struct {
 // 准入（fail-closed，任意一条不满足就报错、不落库）：
 //   - 消费方与供给方都存在、且不是同一个会话；
 //   - 至少一种请求的类型落在代码白名单里（否则没有任何东西可共享）；
-//   - 两个会话若都能解析出公司，则公司必须相同（跨公司拒绝）。
+//   - 两个会话都必须能解析出同一个公司（任一方无公司归属即拒绝，跨公司拒绝）。
 //
 // 额度归属在这一层就定死：**消费方付费**。供给方不被扣也不被加。
 func (d *DB) CreateSessionContextGrant(consumerID, sourceID int64, kinds []string, maxMessages int, createdBy string) (*SessionContextGrant, error) {
@@ -451,6 +451,32 @@ func (d *DB) sessionSharedContext(consumerID int64, record bool) (*SessionShared
 		return out, nil
 	}
 
+	// 一次性批量取所有 source 的展示名，替代按 source 逐个 GetSession 的 N+1。
+	// 读不到/被删的 source 保持空名（与原先 GetSession 失败时相同，非 fail-open）。
+	sourceIDs := make([]int64, 0, len(active))
+	for _, g := range active {
+		sourceIDs = append(sourceIDs, g.SourceSessionID)
+	}
+	sourceNames := map[int64]string{}
+	rows, err := d.Query(`SELECT id, COALESCE(name,''), COALESCE(title,'') FROM sessions WHERE id = ANY($1)`, sourceIDs)
+	if err != nil {
+		return nil, fmt.Errorf("批量查询共享源会话失败: %w", err)
+	}
+	for rows.Next() {
+		var id int64
+		var name, title string
+		if err := rows.Scan(&id, &name, &title); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("批量读取共享源会话失败: %w", err)
+		}
+		sourceNames[id] = sessionDisplayName(&Session{Name: name, Title: title})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("批量读取共享源会话失败: %w", err)
+	}
+	rows.Close()
+
 	// ① 额度归属：消费方所在群组的预算状态闸门。
 	if err := d.checkSessionShareQuotaGate(consumerID); err != nil {
 		return nil, err
@@ -482,9 +508,7 @@ func (d *DB) sessionSharedContext(consumerID int64, record bool) (*SessionShared
 			MessageCount:    len(items),
 			TokenEstimate:   sessionShareTokenEstimate(items),
 		}
-		if s, err := d.GetSession(g.SourceSessionID); err == nil && s != nil {
-			source.SourceName = sessionDisplayName(s)
-		}
+		source.SourceName = sourceNames[g.SourceSessionID]
 		out.Sources = append(out.Sources, source)
 		out.MessageCount += source.MessageCount
 		out.TokenEstimate += source.TokenEstimate
@@ -540,10 +564,14 @@ func (d *DB) readSharedContextItems(g SessionContextGrant) ([]SessionSharedConte
 	if len(kinds) == 0 {
 		return nil, nil
 	}
+	// 把 blocked（以及非白名单类型）过滤下推到 SQL：limit 直接取「合法消息」
+	// 的最近 limit 条，既不会在 blocked 密集时返回不足而漏掉更早的合法消息，
+	// 也保留确定性上界（不扩大扫描、不整表扫）。Go 侧 selectSharedContextItems
+	// 仍保留同款过滤作为纯规则纵深。
 	rows, err := d.Query(`SELECT id, session_id, from_agent, kind, body, created_at, status
 FROM session_messages
-WHERE session_id=$1 AND kind = ANY($2)
-ORDER BY id DESC LIMIT $3`, g.SourceSessionID, sessionShareKindList(kinds), limit*4)
+WHERE session_id=$1 AND kind = ANY($2) AND status <> $3
+ORDER BY id DESC LIMIT $4`, g.SourceSessionID, sessionShareKindList(kinds), SessionMessageBlocked, limit)
 	if err != nil {
 		return nil, fmt.Errorf("读共享上下文消息失败: %w", err)
 	}
@@ -687,13 +715,10 @@ func (d *DB) sessionChatGroupID(sessionID int64) (int64, error) {
 
 // sessionsShareableAcrossCompany 判定两个会话能不能共享上下文（公司维度）。
 //
-// 口径：**能解析出公司时才判**。两个会话都挂任务 ⇒ 任务的公司必须相同；
-// 有一个没挂任务 ⇒ 它没有公司归属 ⇒ 只能按「未归属」处理。
-//
-// ⚠️ 这个口径是**已知的不完备**：sessions 表本身没有公司列（公司维度在 tasks /
-// assets 上），所以「不挂任务的纯聊天会话」没有租户身份可言。平台是单租户
-// 部署，跨公司共享不是现实威胁；但这一条会写进审计载荷（tenant_check 字段）
-// ⇒ 事后能看出哪些共享发生在「未归属」判定上。
+// 口径（fail-closed）：**双方都必须解析出公司且公司相同**。sessions 表本身没有
+// 公司列，公司维度经 task_id → tasks.company_id 推导；不挂任务的纯聊天会话、
+// 或任务未挂公司 ⇒ 解析不出公司 ⇒ 没有可证明的租户身份 ⇒ 拒绝跨界共享，
+// 不能被当作「未归属」放行绕过公司闸门。本公司两个有归属会话的正常路径不受影响。
 func (d *DB) sessionsShareableAcrossCompany(consumerID, sourceID int64) (bool, error) {
 	c, err := d.sessionCompanyID(consumerID)
 	if err != nil {
@@ -704,7 +729,7 @@ func (d *DB) sessionsShareableAcrossCompany(consumerID, sourceID int64) (bool, e
 		return false, err
 	}
 	if c == nil || s == nil {
-		return true, nil
+		return false, nil
 	}
 	return *c == *s, nil
 }
@@ -713,7 +738,7 @@ func (d *DB) sessionsShareableAcrossCompany(consumerID, sourceID int64) (bool, e
 func (d *DB) sessionCompanyID(sessionID int64) (*int64, error) {
 	var taskID *int64
 	if err := d.QueryRow(`SELECT task_id FROM sessions WHERE id=$1`, sessionID).Scan(&taskID); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("查询会话任务失败: %w", err)
@@ -723,7 +748,7 @@ func (d *DB) sessionCompanyID(sessionID int64) (*int64, error) {
 	}
 	var companyID *int64
 	if err := d.QueryRow(`SELECT company_id FROM tasks WHERE id=$1`, *taskID).Scan(&companyID); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("查询任务公司失败: %w", err)

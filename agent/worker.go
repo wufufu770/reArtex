@@ -664,8 +664,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
-	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
-	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
+	tsx.SetOwnerNode(intent.ID) // assets this worker discovers anchor to its intent → visible to the task
+	// 保留 SetEnrich 接线点但当前不触发补全：ToolSet 内没有工具读取 t.enrich，
+	// 因此 enr 只是被存下（平台侧资产补全另由 server/assets.go 的
+	// enrichPlatformAssets 负责）。详见 ToolSet.enrich 的取舍说明。
+	tsx.SetEnrich(enr)
 	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement

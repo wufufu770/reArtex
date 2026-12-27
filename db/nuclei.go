@@ -392,18 +392,33 @@ func (d *DB) NucleiSourceTemplateIDs(sourceID int64) (map[string]bool, error) {
 }
 
 // GetNucleiTemplateBody 读模板正文（仓库内相对路径；Clean+前导 / 归零穿越，
-// Join 后前缀校验双保险）。找不到返回 os.ErrNotExist 由调用方转 404。
+// Join 后前缀校验 + EvalSymlinks 真实路径边界校验双保险）。
+// 被投毒的模板仓库里若有 symlink 指向 repoRoot 之外，解析后的真实路径会越界并
+// 被拒（os.ErrNotExist，由调用方转 404）；合法相对路径关系用 Rel 还原后读取。
 func (d *DB) GetNucleiTemplateBody(repoRoot, relPath string, maxRunes int) (string, error) {
 	clean := filepath.Clean("/" + relPath)
 	clean = strings.TrimPrefix(clean, "/")
 	if clean == "" {
 		return "", os.ErrNotExist
 	}
-	full := filepath.Join(repoRoot, filepath.FromSlash(clean))
-	if !strings.HasPrefix(full, filepath.Clean(repoRoot)+string(os.PathSeparator)) {
+	root := filepath.Clean(repoRoot)
+	full := filepath.Join(root, filepath.FromSlash(clean))
+	if !strings.HasPrefix(full, root+string(os.PathSeparator)) {
 		return "", os.ErrNotExist
 	}
-	raw, err := os.ReadFile(full)
+	rootReal, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	fullReal, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(rootReal, fullReal)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", os.ErrNotExist
+	}
+	raw, err := os.ReadFile(filepath.Join(rootReal, rel))
 	if err != nil {
 		return "", err
 	}

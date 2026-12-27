@@ -109,29 +109,35 @@ func (g *QuotaGate) noteThreshold(info db.QuotaSettleInfo) {
 	if remaining < 0 {
 		remaining = 0
 	}
-	level := ""
-	switch pct := float64(remaining) / float64(info.Budget); {
-	case pct <= 0.2:
-		level = "80"
-	case pct <= 0.5:
-		level = "50"
-	default:
-		return
+	// 一次结算可能跨越多档（例如从 >50% 直接跌到 ≤20%）：按跨越的档位逐档
+	// 补齐通知，不能互斥 switch 只报最高档而系统性漏报「50」档。
+	pct := float64(remaining) / float64(info.Budget)
+	levels := make([]string, 0, 2)
+	if pct <= 0.5 {
+		levels = append(levels, "50")
+	}
+	if pct <= 0.2 {
+		levels = append(levels, "80")
 	}
 	if g.warned == nil {
 		g.warned = map[string]struct{}{}
 	}
-	key := info.PeriodKey + "|" + strconv.FormatInt(info.GroupID, 10) + "|" + level
-	if _, done := g.warned[key]; done {
+	if len(levels) == 0 {
 		return
 	}
-	// 上限护栏：warned 只增不减（一天最多几十个键，正常部署远到不了），
-	// 但防呆——键数异常膨胀时整表重置，宁可多报一次也不无界吃内存。
-	if len(g.warned) > 4096 {
-		g.warned = map[string]struct{}{}
+	for _, level := range levels {
+		key := info.PeriodKey + "|" + strconv.FormatInt(info.GroupID, 10) + "|" + level
+		if _, done := g.warned[key]; done {
+			continue
+		}
+		// 上限护栏：warned 只增不减（一天最多几十个键，正常部署远到不了），
+		// 但防呆——键数异常膨胀时整表重置，宁可多报一次也不无界吃内存。
+		if len(g.warned) > 4096 {
+			g.warned = map[string]struct{}{}
+		}
+		g.warned[key] = struct{}{}
+		g.notif(info, level)
 	}
-	g.warned[key] = struct{}{}
-	g.notif(info, level)
 }
 
 // NewQuotaGate 建一个预算闸门。resolve 为 nil 时用 TaskGroupResolver（按 task

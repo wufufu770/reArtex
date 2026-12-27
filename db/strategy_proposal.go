@@ -581,7 +581,9 @@ RETURNING id`, v.StrategyID, v.TaskID, v.IntentID).Scan(&usageID)
 		if v.EvidenceRefType != "" && v.EvidenceRefID != "" {
 			digest := v.ContentDigest
 			if digest == "" {
-				digest = "sha256:" + fmt.Sprint(v.EvidenceRefType, ":", v.EvidenceRefID)
+				// 缺真实内容摘要时明确标「不可用」：绝不能伪造 sha256: 前缀的
+				// 伪哈希（带哈希前缀却非内容哈希，会让下游误以为做过完整性绑定）。
+				digest = "unavailable"
 			}
 			if _, err := tx.Exec(`
 INSERT INTO strategy_evidence(strategy_id, ref_type, ref_id, content_digest, role)

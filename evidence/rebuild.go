@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -25,6 +26,15 @@ import (
 
 // BlobIndexName 是 CAS 目录内的只读可追加索引文件名（每行一条 JSON）。
 const BlobIndexName = "index.jsonl"
+
+// maxBlobIndexLineBytes 是索引单行长度上界；超长行记 index_invalid 继续核查，
+// 不让一行毒数据使整次重建失败。
+const maxBlobIndexLineBytes = 1024 * 1024
+
+// blobIndexMu 串行化「读索引 → 计算 additions → 仅追加」临界区：
+// O_APPEND 只保证单次 write 不撕裂，不保证并发重建不会算出重复 additions
+// 并追加重复索引行（读-判-写 TOCTOU）。进程内单锁消除同进程重复追加。
+var blobIndexMu sync.Mutex
 
 // BlobIndexEntry 是经 SHA-256 与长度复核后的一条本地 CAS 索引。
 type BlobIndexEntry struct {
@@ -215,7 +225,9 @@ func VerifyAndRebuildIndexWithRefs(ctx context.Context, root string, dryRun bool
 		}
 	}
 
-	// 3) 索引核查与仅追加重建。
+	// 3) 索引核查与仅追加重建（读-判-写同一把锁，防并发重复索引行）。
+	blobIndexMu.Lock()
+	defer blobIndexMu.Unlock()
 	entries, invalidLines, err := readBlobIndex(report.IndexPath)
 	if err != nil {
 		return nil, err
@@ -378,12 +390,22 @@ func readBlobIndex(path string) ([]BlobIndexEntry, []string, error) {
 	defer f.Close()
 	entries := []BlobIndexEntry{}
 	invalid := []string{}
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	reader := bufio.NewReader(f)
 	lineNo := 0
-	for scanner.Scan() {
+	for {
+		line, tooLong, err := readBlobIndexLine(reader)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return entries, invalid, err
+		}
 		lineNo++
-		line := strings.TrimSpace(scanner.Text())
+		if tooLong {
+			invalid = append(invalid, fmt.Sprintf("第 %d 行超过 %d 字节上限（保留原行，不覆盖）", lineNo, maxBlobIndexLineBytes))
+			continue
+		}
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -398,7 +420,44 @@ func readBlobIndex(path string) ([]BlobIndexEntry, []string, error) {
 		}
 		entries = append(entries, entry)
 	}
-	return entries, invalid, scanner.Err()
+	return entries, invalid, nil
+}
+
+// readBlobIndexLine 读一行（不含 \n）。超过 maxBlobIndexLineBytes 的行只标记
+// tooLong 并丢弃其剩余字节（有界内存），不产生 bufio.ErrTooLong 中断整次重建。
+func readBlobIndexLine(r *bufio.Reader) (string, bool, error) {
+	var buf []byte
+	tooLong := false
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(chunk) > maxBlobIndexLineBytes {
+				tooLong = true
+				buf = nil
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		if err == nil {
+			if tooLong {
+				return "", true, nil
+			}
+			return strings.TrimSuffix(string(buf), "\n"), false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if tooLong {
+				return "", true, nil
+			}
+			if len(buf) == 0 {
+				return "", false, io.EOF
+			}
+			return string(buf), false, nil
+		}
+		return "", false, err
+	}
 }
 
 // appendBlobIndex 只追加新行：O_APPEND | O_EXCL 不使用，绝不截断或改写已有行。
