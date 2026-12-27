@@ -550,7 +550,12 @@ func (d *DB) ApproveDelete(ctx context.Context, id, humanActor string) error {
 	if err != nil {
 		return fmt.Errorf("批准删除审批: %w", err)
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		// 读不出受影响行数就绝不能当作「已批准」返回成功（AUTO-46 补充）。
+		return fmt.Errorf("读删除审批受影响行数: %w", err)
+	}
+	if n == 0 {
 		status, due, found, qerr := d.deleteApprovalState(ctx, id)
 		if qerr != nil {
 			return fmt.Errorf("读删除审批状态: %w", qerr)

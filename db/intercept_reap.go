@@ -25,6 +25,8 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -109,10 +111,29 @@ func (d *DB) HeartbeatOwnPendingIntercepts(ctx context.Context, owner string) (i
 	return res.RowsAffected()
 }
 
+// pendingReapStalePredicate 是「他人 owner + 心跳/创建仍 stale，或任务已终态
+// 不可能再有活等待者」的统一判定，选行与翻面 CAS 共用，杜绝选出后心跳刚被
+// 续上仍被回收的窗口。ownerParam 是 owner 的占位符名（$1 或 $2），$3/$4 为
+// 心跳/无心跳超时秒数，$5 为终态任务状态数组；调用方须按此编号绑参。
+func pendingReapStalePredicate(ownerParam string) string {
+	return `(ip.owner IS NULL OR ip.owner <> ` + ownerParam + `)
+  AND (
+    (ip.heartbeat_at IS NOT NULL AND ip.heartbeat_at < now() - $3 * interval '1 second')
+    OR (ip.heartbeat_at IS NULL AND ip.created_at < now() - $4 * interval '1 second')
+    OR (CASE WHEN ip.task_id ~ '^[0-9]{1,18}$' THEN NOT EXISTS (
+          SELECT 1 FROM tasks t
+          WHERE t.id = ip.task_id::bigint
+            AND t.deleted_at IS NULL
+            AND t.archived_at IS NULL
+            AND t.status <> ALL($5::text[]))
+        ELSE false END)
+  )`
+}
+
 // ListStalePendingIDs 选出一批可回收的 pending 行 id（最旧优先，单轮 limit 条）。
 //
 // 判定（全部在同一事务里用 FOR UPDATE SKIP LOCKED 取快照，事务在返回前提交，
-// 锁不跨到逐行 CAS 回收阶段）：
+// 锁不跨到逐行 CAS 回收阶段；与 ReapPendingIntercepts 的原子 CAS 同一口径）：
 //   - 永不选自己的 owner：本进程正在等待的审批只由它自己的超时/取消结案；
 //   - 他人 owner：心跳超过 5 分钟 ⇒ 等待者已死；
 //   - 无心跳：创建超过 24 小时（本特性上线前的存量形态）；
@@ -138,18 +159,7 @@ func (d *DB) ListStalePendingIDs(ctx context.Context, owner string, limit int) (
 SELECT ip.id
 FROM intercept_pending ip
 WHERE ip.status='pending'
-  AND (ip.owner IS NULL OR ip.owner <> $1)
-  AND (
-    (ip.heartbeat_at IS NOT NULL AND ip.heartbeat_at < now() - $3 * interval '1 second')
-    OR (ip.heartbeat_at IS NULL AND ip.created_at < now() - $4 * interval '1 second')
-    OR (CASE WHEN ip.task_id ~ '^[0-9]{1,18}$' THEN NOT EXISTS (
-          SELECT 1 FROM tasks t
-          WHERE t.id = ip.task_id::bigint
-            AND t.deleted_at IS NULL
-            AND t.archived_at IS NULL
-            AND t.status <> ALL($5::text[]))
-        ELSE false END)
-  )
+  AND `+pendingReapStalePredicate("$1")+`
 ORDER BY ip.created_at, ip.id
 LIMIT $2
 FOR UPDATE SKIP LOCKED`,
@@ -193,10 +203,15 @@ type ReapedIntercept struct {
 	HeartbeatAt    *time.Time
 }
 
-// ReapPendingIntercepts 逐行用 ResolveIntercept 的 CAS 把无等待者的 pending 行
-// 结案为 timeout/deny（decision_kind=auto，audit 合并 effective_action=deny、
+// ReapPendingIntercepts 逐行用**单语句原子 CAS**把无等待者的 pending 行结案为
+// timeout/deny（decision_kind=auto，audit 合并 effective_action=deny、
 // decision_reason=PendingReapReason、execution_status=not_executed；audit 为
-// NULL 时保持 NULL）。并发的人工裁决/超时与回收恰好一方成功。
+// NULL 时保持 NULL），语义与 ResolveIntercept 逐字对齐。
+//
+// P1-8：不再「先 SELECT owner/heartbeat，再只按 status='pending' 调
+// ResolveIntercept」——选出与回收之间心跳刚被续上或 owner 刚被本进程接管时
+// 会误杀活等待。现在 owner/心跳新鲜度、任务终态子集与翻面在同一条 UPDATE 里
+// 判定并 RETURNING 行信息；并发的人工裁决/超时/心跳续期与回收恰好一方成功。
 //
 // 返回成功翻面的行信息；单行失败不阻断其余行，错误为首个失败原因。
 func (d *DB) ReapPendingIntercepts(ctx context.Context, ids []int64) ([]ReapedIntercept, error) {
@@ -206,16 +221,38 @@ func (d *DB) ReapPendingIntercepts(ctx context.Context, ids []int64) ([]ReapedIn
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	patch, err := json.Marshal(map[string]any{
+		"effective_action": "deny", "decision_reason": PendingReapReason, "execution_status": "not_executed",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("回收结案 audit patch 序列化失败: %w", err)
+	}
+	if patch, err = CleanJSONB(patch); err != nil {
+		return nil, fmt.Errorf("回收结案 audit patch 清洗失败: %w", err)
+	}
+	owner := PendingOwner()
+	kind := resolveDecisionKind("timeout", PendingReapReason)
+	staleSecs := int64(pendingHeartbeatStaleAfter.Seconds())
+	noOwnerSecs := int64(pendingNoOwnerStaleAfter.Seconds())
+
 	var out []ReapedIntercept
 	var firstErr error
 	for _, id := range ids {
 		var row ReapedIntercept
+		var rowOwner sql.NullString
 		var heartbeat sql.NullTime
-		err := d.QueryRowContext(ctx, `SELECT id, COALESCE(task_id,''), COALESCE(conversation_id,0), created_at, COALESCE(owner,''), heartbeat_at
-FROM intercept_pending WHERE id=$1`, id).Scan(
-			&row.ID, &row.TaskID, &row.ConversationID, &row.CreatedAt, &row.Owner, &heartbeat)
-		if err == sql.ErrNoRows {
-			continue
+		err := d.QueryRowContext(ctx, `
+UPDATE intercept_pending ip
+   SET status='timeout', decided_at=NOW(), decision_kind=$6,
+       audit=CASE WHEN ip.audit IS NULL THEN NULL ELSE ip.audit || $7::jsonb END
+ WHERE ip.id=$1 AND ip.status='pending'
+   AND `+pendingReapStalePredicate("$2")+`
+ RETURNING ip.id, COALESCE(ip.task_id,''), COALESCE(ip.conversation_id,0),
+           ip.created_at, ip.owner, ip.heartbeat_at`,
+			id, owner, staleSecs, noOwnerSecs, terminalTaskStatuses, kind, patch).Scan(
+			&row.ID, &row.TaskID, &row.ConversationID, &row.CreatedAt, &rowOwner, &heartbeat)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // 已被人工裁决/超时结案，或心跳已续新/owner 已变更
 		}
 		if err != nil {
 			if firstErr == nil {
@@ -223,20 +260,12 @@ FROM intercept_pending WHERE id=$1`, id).Scan(
 			}
 			continue
 		}
+		row.Owner = rowOwner.String
 		if heartbeat.Valid {
 			hb := heartbeat.Time
 			row.HeartbeatAt = &hb
 		}
-		resolved, err := d.ResolveIntercept(id, "timeout", "deny", PendingReapReason)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if resolved {
-			out = append(out, row)
-		}
+		out = append(out, row)
 	}
 	return out, firstErr
 }

@@ -1,3 +1,13 @@
+## 0.18.457 — fix(approvals/leases/reap)：P1-6/7/8 行数读错与租约新鲜度CAS
+
+**现状（独立审计 P1-6/7/8 ✅）**：`ApproveDelete` 吞 `RowsAffected()` 错静默当成功；`validationLeaseOwners` 以 ctx 裸指针作 sync.Map 键且从不 Delete；`ReapPendingIntercepts` 两步读 owner/heartbeat 不参与 CAS 致误杀刚续心跳审批。
+
+**落地**：`ApproveDelete` 显式上抛行数读错；租约留痕改单调序号键 + 4096 上限 + 各路径 defer Delete 与多归属 fail-closed；回收改单语句 `UPDATE ... WHERE status='pending' AND <stalePredicate> RETURNING ...`，保留「任务不存在数字 task_id 仍回收」子集。
+
+**验证**：`gofmt` 无输出、`go build ./db ./server`、`go vet ./db` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.456 — fix(escalation/kb/attachments)：P1-2/3/5 CAS前置与multipart体上限
 
 **现状（独立审计 P1-2/5 ✅、P1-3 ⚠️ 已钉）**：升级审批与 KB 草稿审批先建任务/策略再 CAS，并发冲突留孤儿且冲突误报 500；`ParseMultipartForm` 的 maxMemory 只限内存驻留可打满临时盘。

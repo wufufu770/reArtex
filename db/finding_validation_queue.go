@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -163,11 +164,16 @@ func FindingValidationPriority(severity string) int {
 
 // LeaseDueValidations 收过期租约 → 判死信 → 发新租约（FOR UPDATE SKIP LOCKED，
 // 多实例安全：先到先得，撞锁的行跳过留给下轮）。
-func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, lease time.Duration) ([]*QueuedValidation, error) {
+func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, lease time.Duration) (out []*QueuedValidation, err error) {
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return nil, err
 	}
 	recordValidationLeaseOwner(d, ctx, owner)
+	defer func() {
+		if err != nil {
+			clearValidationLeaseOwner(d, ctx)
+		}
+	}()
 	if limit <= 0 {
 		limit = 10
 	}
@@ -213,7 +219,7 @@ func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, l
 		return nil, fmt.Errorf("取验证租约失败: %w", err)
 	}
 	defer rows.Close()
-	out := []*QueuedValidation{}
+	out = []*QueuedValidation{}
 	for rows.Next() {
 		v, err := scanValq(rows)
 		if err != nil {
@@ -226,9 +232,14 @@ func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, l
 
 // RenewValidationLeases 续租本实例名下全部 leased 行（retester 会话是异步的，
 // 队列行要在等待期间保活；崩溃后自然过期回队）。
-func (d *DB) RenewValidationLeases(ctx context.Context, owner string, lease time.Duration) error {
+func (d *DB) RenewValidationLeases(ctx context.Context, owner string, lease time.Duration) (err error) {
 	recordValidationLeaseOwner(d, ctx, owner)
-	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+	defer func() {
+		if err != nil {
+			clearValidationLeaseOwner(d, ctx)
+		}
+	}()
+	_, err = d.ExecContext(ctx, `UPDATE finding_validation_queue
  SET lease_until=now()+make_interval(secs=>$2), updated_at=now()
  WHERE status='leased' AND lease_owner=$1`, owner, lease.Seconds())
 	return err
@@ -238,38 +249,111 @@ func (d *DB) RenewValidationLeases(ctx context.Context, owner string, lease time
 type validationOwnerCtxKey struct{}
 
 // WithValidationOwner 把租约 owner 绑进 ctx，供终止性队列操作做归属 CAS。
-// 未显式传 owner 实参时优先取此值；执行器沿 s.ctx 调用 Lease/Renew 时也会
-// 自动登记该 ctx 对应的 owner（见 recordValidationLeaseOwner）。
+// 未显式传 owner 实参时优先取此值；此通道不依赖进程内全局表，执行器与测试
+// 均优先使用（见 C-P1-1）。未绑定的旧调用方才回落到取/续租留痕。
 func WithValidationOwner(ctx context.Context, owner string) context.Context {
 	return context.WithValue(ctx, validationOwnerCtxKey{}, owner)
 }
 
-// validationLeaseOwners 记录「DB 池 + ctx → 该 ctx 最近取/续的租约 owner」：
-// 既有执行器调用方沿用旧签名，所以由取租/续租原语在此留痕，收尾原语据此验归属。
-// 键带 DB 池身份，避免不同测试/不同实例串味。
-var validationLeaseOwners sync.Map
-
-type validationCtxOwnerKey struct {
+// validationLeaseKey 用「DB 池 + 进程内单调递增的唯一序号」作键，**不含 ctx
+// 地址**：Go 运行时会复用已释放对象的地址，裸指针不能当长期键。
+type validationLeaseKey struct {
 	db  *sql.DB
-	ctx uintptr
+	seq uint64
 }
 
-func makeValidationCtxOwnerKey(d *DB, ctx context.Context) validationCtxOwnerKey {
-	var ptr uintptr
-	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer {
-		ptr = v.Pointer()
+// validationLeaseRecord 是一条在途租约归属留痕。ctxKey 仅用于把同一 ctx 的
+// 取租/续租与结算关联（不作为键），随条目在结算/释放时一并 Delete。
+type validationLeaseRecord struct {
+	ctxKey uintptr
+	owner  string
+}
+
+// validationLeaseOwners 只为兼容「未显式传 owner、也未用 WithValidationOwner」
+// 的旧调用方留痕：取租/续租写一条，结算/释放（含错误路径）立即 Delete。
+// 键带 DB 池身份，避免不同测试/不同实例串味；条目数有硬上限兜底。
+var (
+	validationLeaseSeq    atomic.Uint64
+	validationLeaseOwners sync.Map // validationLeaseKey → validationLeaseRecord
+)
+
+// validationLeaseOwnerMaxEntries 是异常调用方（取租后永不结算）的防御性上限。
+const validationLeaseOwnerMaxEntries = 4096
+
+// validationCtxIdentity 只做同代关联，绝不作为 sync.Map 的键。
+func validationCtxIdentity(ctx context.Context) uintptr {
+	if ctx == nil {
+		return 0
 	}
-	return validationCtxOwnerKey{db: d.DB, ctx: ptr}
+	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer {
+		return v.Pointer()
+	}
+	return 0
+}
+
+// deleteValidationLeaseOwnerFor 删除该 DB 池 + 该 ctx 身份下的全部留痕（正常
+// 情况下至多一条），既用于新一代覆盖旧一代，也用于结算/释放清场。
+func deleteValidationLeaseOwnerFor(dbHandle *sql.DB, ctxKey uintptr) {
+	if dbHandle == nil {
+		return
+	}
+	validationLeaseOwners.Range(func(k, v any) bool {
+		rec, ok := v.(validationLeaseRecord)
+		if ok && rec.ctxKey == ctxKey && k.(validationLeaseKey).db == dbHandle {
+			validationLeaseOwners.Delete(k)
+		}
+		return true
+	})
+}
+
+// pruneValidationLeaseOwners 在超额时淘汰 seq 最小的旧条目，保证长跑进程有界。
+func pruneValidationLeaseOwners() {
+	count := 0
+	validationLeaseOwners.Range(func(_, _ any) bool { count++; return true })
+	for count > validationLeaseOwnerMaxEntries {
+		var oldestSeq uint64
+		var oldestKey any
+		validationLeaseOwners.Range(func(k, _ any) bool {
+			key := k.(validationLeaseKey)
+			if oldestKey == nil || key.seq < oldestSeq {
+				oldestSeq, oldestKey = key.seq, k
+			}
+			return true
+		})
+		if oldestKey == nil {
+			return
+		}
+		validationLeaseOwners.Delete(oldestKey)
+		count--
+	}
 }
 
 func recordValidationLeaseOwner(d *DB, ctx context.Context, owner string) {
 	if d == nil || d.DB == nil || ctx == nil || owner == "" {
 		return
 	}
-	validationLeaseOwners.Store(makeValidationCtxOwnerKey(d, ctx), owner)
+	ctxKey := validationCtxIdentity(ctx)
+	// 同 ctx 再次取/续租：先清掉上一代，避免地址复用后误读旧 owner，也避免
+	// 周期续租在同一键上不断堆积。
+	deleteValidationLeaseOwnerFor(d.DB, ctxKey)
+	seq := validationLeaseSeq.Add(1)
+	validationLeaseOwners.Store(validationLeaseKey{db: d.DB, seq: seq},
+		validationLeaseRecord{ctxKey: ctxKey, owner: owner})
+	pruneValidationLeaseOwners()
+}
+
+// clearValidationLeaseOwner 在租约结算/释放（含错误路径 defer）中清掉留痕，
+// 防止 ctx 地址被复用后把上一代 owner 串到下一代 CAS。
+func clearValidationLeaseOwner(d *DB, ctx context.Context) {
+	if d == nil || d.DB == nil || ctx == nil {
+		return
+	}
+	deleteValidationLeaseOwnerFor(d.DB, validationCtxIdentity(ctx))
 }
 
 // resolveValidationOwner 按「显式实参 > ctx 绑定 > 取/续租留痕」解析调用方归属。
+// 留痕若出现多归属（地址复用/并发未结算），一律返回空 owner 让 CAS 拒绝写入，
+// 绝不猜一个 lease_owner（C-P1-7）。
 func (d *DB) resolveValidationOwner(ctx context.Context, explicit []string) string {
 	if len(explicit) > 0 {
 		if owner := strings.TrimSpace(explicit[0]); owner != "" {
@@ -285,19 +369,35 @@ func (d *DB) resolveValidationOwner(ctx context.Context, explicit []string) stri
 	if d == nil || d.DB == nil {
 		return ""
 	}
-	if v, ok := validationLeaseOwners.Load(makeValidationCtxOwnerKey(d, ctx)); ok {
-		if owner, ok := v.(string); ok {
-			return owner
+	ctxKey := validationCtxIdentity(ctx)
+	var found string
+	var ambiguous bool
+	validationLeaseOwners.Range(func(k, v any) bool {
+		rec, ok := v.(validationLeaseRecord)
+		if !ok || rec.ctxKey != ctxKey || k.(validationLeaseKey).db != d.DB {
+			return true
 		}
+		if found == "" {
+			found = rec.owner
+		} else if found != rec.owner {
+			ambiguous = true
+			return false
+		}
+		return true
+	})
+	if ambiguous {
+		return ""
 	}
-	return ""
+	return found
 }
 
 // execValidationCAS 以归属 CAS 执行终止性状态迁移：仅当行仍在 leased 且
 // lease_owner 与当前 worker 一致时允许写入；RowsAffected==0 即租约已失效/被重租，
 // 与 SetValidationRetest 同口径拒绝覆盖（C-P2-1/C-P2-7）。setClause 中 $1=id、
 // $2=owner，其余参数从 $3 起。
+// 无论 CAS 成功、0 行还是报错，都在退出时清掉本 ctx 的取/续租留痕。
 func (d *DB) execValidationCAS(ctx context.Context, id int64, owner, setClause string, args ...any) error {
+	defer clearValidationLeaseOwner(d, ctx)
 	params := make([]any, 0, 2+len(args))
 	params = append(params, id, owner)
 	params = append(params, args...)
@@ -391,6 +491,8 @@ func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64) error 
 // 仅对 lease_owner=” 的无主 queued 行（退避中的旧失败行，无任何在途 worker）
 // 兼容历史调用，避免误拒。RowsAffected==0 明确报租约失效。
 func (d *DB) FailValidationConflictWithCode(ctx context.Context, id int64, code, reason string, owner ...string) error {
+	// 不经 execValidationCAS，故在此单独清场（含错误路径）。
+	defer clearValidationLeaseOwner(d, ctx)
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
