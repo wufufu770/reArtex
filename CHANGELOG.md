@@ -1,3 +1,13 @@
+## 0.18.462 — ci(governance)：nightly go test -race 竞态门
+
+**现状（独立审计 P3 工程治理 ✅）**：CI 与 precommit 完全没有 `-race`，对调度/租约/池类重并发代码缺少竞态覆盖。
+
+**落地**：`.github/workflows/ci.yml` 增 `schedule`/`workflow_dispatch` 触发与 `go-race-nightly` job（`go test -race -p 1 ./... -count=1 -timeout 120m` + PG service），与每次 push 的 go-test 分离不拖慢常规门。
+
+**验证**：`sh scripts/verify-readme-version.sh`、12/12 绕过单测绿；CI YAML 语法核对通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.461 — fix(sod/agents)：P1-15 tempPrefixes收窄与隔离注释校准（A-16）
 
 **现状（独立审计 P1-15 ⚠️ 已钉）**：worker/chat/planner 共用降权 UID 65534，`internal/sod/classifier.go:97` 把 `/app/data/tasks/`、`/app/data/sessions/` 整体列入 `tempPrefixes` 无条件豁免跨任务写。
