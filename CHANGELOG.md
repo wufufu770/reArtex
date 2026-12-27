@@ -1,3 +1,13 @@
+## 0.18.409 — fix(shellcmd)：紧贴重定向拆分与tar执行旗fail-closed（STEP3-13 AG1，A-16）
+
+**现状**：`parseSegment` 仅整 token 匹配重定向符，漏拆 `cat /etc/hosts x>/etc/cron.d/pwn` 的紧贴重定向致 `Redirs=[]`/假只读；`tar` 只读分支放过 `-I`/`--use-compress-program`/`--to-command` 与未知长短旗，借压缩程序执行任意命令。
+
+**落地**：新增引号/转义感知的 `splitSegmentTokens` 拆分紧贴重定向（前缀入 argv、目标入 Redirs）；`tarReadOnly` 改 fail-closed 只读模式与旗标白名单；新增 `internal/shellcmd/step3_13_regression_test.go` 定向断言（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；定向断言待全量回归窗口外补跑。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.408 — docs(invariants)：安全不变量清单绕过单测数与行号校准（STEP3-13 D-P2）
 
 **现状**：`docs/安全不变量清单.md:44,172,249` 仍写「8 条绕过单测」，遗漏 0.18.350/0.18.366/0.18.386 新增的 4 条精确理由/对称尾缀回归钉；`:44,162` 行号引用滞后。

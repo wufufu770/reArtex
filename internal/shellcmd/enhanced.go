@@ -8,10 +8,7 @@ package shellcmd
 // heredoc 的段由 HasSubst/HasHeredoc 显式标记，只读判定据此一律拒绝
 // （宁可少豁免，不可放行）。
 
-import (
-	"regexp"
-	"strings"
-)
+import "strings"
 
 // Redir 是一个重定向（Op 如 ">", ">>", "<", ">&", "<<", "<<<"；Target 是目标）。
 type Redir struct {
@@ -33,8 +30,6 @@ type Parsed struct {
 	Segments []Segment
 	OK       bool
 }
-
-var redirRe = regexp.MustCompile(`^(?:\d*|&)(>>|<<<|>&|&>|<<|<|>)(.*)$`)
 
 // Parse 解析命令链。
 func Parse(cmd string) Parsed {
@@ -199,6 +194,95 @@ func splitSegments(s string) ([]string, bool) {
 	return segs, true
 }
 
+// splitSegmentTokens 以引号/转义感知方式把一段原文拆成 argv 与重定向（A13-P1-1）。
+// 除独立重定向 token（>out / 2>&1 / &>out）外，还识别 token 内未加引号的
+// 紧贴式重定向（word>/path、x>>/tmp/y、2>/tmp/x）：操作符前的词前缀（剥掉紧邻
+// 的纯数字 fd）留作 argv，目标收进 Redirs；引号内与反斜杠转义后的 < > 保持字面。
+func splitSegmentTokens(raw string) (argv []string, redirs []Redir) {
+	r := []rune(raw)
+	sq, dq := false, false
+	var cur strings.Builder
+	started := false
+	redirOp := ""
+
+	at := func(k int) rune {
+		if k < len(r) {
+			return r[k]
+		}
+		return 0
+	}
+	flush := func() {
+		if redirOp != "" {
+			redirs = append(redirs, Redir{Op: redirOp, Target: cur.String()})
+			redirOp = ""
+		} else if started {
+			argv = append(argv, cur.String())
+		}
+		cur.Reset()
+		started = false
+	}
+
+	for i := 0; i < len(r); i++ {
+		c := r[i]
+		switch {
+		case c == '\'' && !dq:
+			sq = !sq
+			started = true
+			cur.WriteRune(c)
+		case c == '"' && !sq:
+			dq = !dq
+			started = true
+			cur.WriteRune(c)
+		case c == '\\' && !sq && i+1 < len(r):
+			cur.WriteRune(r[i+1])
+			i++
+			started = true
+		case !sq && !dq && isSpaceRune(c):
+			flush()
+		case !sq && !dq && redirOp == "" &&
+			(c == '<' || c == '>' || (c == '&' && at(i+1) == '>')):
+			// <(...) / >(...) 是进程替换，不是重定向（HasSubst 兜底拒绝）。
+			if (c == '<' || c == '>') && at(i+1) == '(' {
+				cur.WriteRune(c)
+				started = true
+				continue
+			}
+			// 词尾紧邻的纯数字按 fd 剥离；其余前缀仍作为 argv 词保留。
+			word := cur.String()
+			cut := len(word)
+			if c != '&' {
+				for cut > 0 && word[cut-1] >= '0' && word[cut-1] <= '9' {
+					cut--
+				}
+			}
+			if cut > 0 {
+				argv = append(argv, word[:cut])
+			}
+			cur.Reset()
+			started = false
+			switch {
+			case c == '&' && at(i+1) == '>':
+				redirOp, i = "&>", i+1
+			case c == '>' && at(i+1) == '>':
+				redirOp, i = ">>", i+1
+			case c == '>' && at(i+1) == '&':
+				redirOp, i = ">&", i+1
+			case c == '<' && at(i+1) == '<' && at(i+2) == '<':
+				redirOp, i = "<<<", i+2
+			case c == '<' && at(i+1) == '<':
+				redirOp, i = "<<", i+1
+			default:
+				redirOp = string(c)
+			}
+		default:
+			cur.WriteRune(c)
+			started = true
+		}
+	}
+	flush()
+	return argv, redirs
+}
+
 // parseSegment 把一段原文拆成 argv 与重定向。
 func parseSegment(raw string, heredoc bool) Segment {
 	seg := Segment{Raw: raw}
@@ -207,20 +291,7 @@ func parseSegment(raw string, heredoc bool) Segment {
 		strings.Contains(raw, "<(") || strings.Contains(raw, ">(") {
 		seg.HasSubst = true
 	}
-	toks := TokenizeArgvLegacy(raw)
-	for i := 0; i < len(toks); i++ {
-		tk := toks[i]
-		if m := redirRe.FindStringSubmatch(tk); m != nil {
-			op, target := m[1], m[2]
-			if target == "" && i+1 < len(toks) {
-				target = toks[i+1]
-				i++
-			}
-			seg.Redirs = append(seg.Redirs, Redir{Op: op, Target: target})
-			continue
-		}
-		seg.Argv = append(seg.Argv, tk)
-	}
+	seg.Argv, seg.Redirs = splitSegmentTokens(raw)
 	return seg
 }
 

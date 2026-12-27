@@ -449,21 +449,7 @@ func readonlyArgv(argv []string) (bool, string) {
 	case "git":
 		return gitReadOnly(argv)
 	case "tar":
-		// A-P2-1：补 --catenate / --concatenate（含 getopt 唯一缩写）写语义。
-		writeModes := []string{"--extract", "--create", "--append", "--update", "--delete", "--catenate", "--concatenate"}
-		for _, a := range argv[1:] {
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
-				if strings.ContainsAny(a, "xcruA") {
-					return false, "tar_mode"
-				}
-			}
-			for _, mode := range writeModes {
-				if a == mode || (strings.HasPrefix(a, "--") && len(a) > 2 && strings.HasPrefix(mode, a)) {
-					return false, "tar_mode"
-				}
-			}
-		}
-		return true, ""
+		return tarReadOnly(argv)
 	case "unzip":
 		if hasFlag(argv, "-l", "-t") {
 			return true, ""
@@ -824,6 +810,86 @@ func awkReadOnly(argv []string) (bool, string) {
 	}
 	if !awkProgramReadOnly(prog) {
 		return false, "awk_unsafe_program"
+	}
+	return true, ""
+}
+
+// ---------- tar：fail-closed 只读模式与旗标白名单（A13-P1-2）----------
+//
+// 旧实现只拒 xcruA 与 7 个写长旗，漏掉 -I / --use-compress-program /
+// --to-command 及未知长旗（可调用外部程序执行命令）。这里与 sedReadOnly /
+// awkReadOnly 同口径：仅放行明确只读的 -t / --list 与已知无害旗；
+// 凡 -I、外部程序长旗、写模式、未知短旗/长旗（含 getopt 缩写）一律 false。
+
+// tarSafeLongFlags 是不带值且明确无执行/写语义的 tar 长旗白名单（精确匹配）。
+var tarSafeLongFlags = map[string]bool{
+	"--list":               true,
+	"--verbose":            true,
+	"--gzip":               true,
+	"--bzip2":              true,
+	"--xz":                 true,
+	"--auto-compress":      true,
+	"--to-stdout":          true,
+	"--ignore-zeros":       true,
+	"--ignore-failed-read": true,
+	"--numeric-owner":      true,
+	"--absolute-names":     true,
+	"--block-number":       true,
+}
+
+func tarReadOnly(argv []string) (bool, string) {
+	readMode := false
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "--") {
+			name, _, hasVal := strings.Cut(a, "=")
+			if name == "--file" {
+				if !hasVal {
+					if i+1 >= len(argv) {
+						return false, "tar_missing_file"
+					}
+					i++
+				}
+				continue
+			}
+			if hasVal || !tarSafeLongFlags[name] {
+				// --use-compress-program / --to-command / --catenate 等及未知长旗、
+				// getopt 唯一缩写：fail-closed。
+				return false, "tar_unknown_flag"
+			}
+			if name == "--list" {
+				readMode = true
+			}
+			continue
+		}
+		if len(a) < 2 || a[0] != '-' {
+			continue // 归档名/成员名等操作数
+		}
+		chars := a[1:]
+		for j := 0; j < len(chars); j++ {
+			switch chars[j] {
+			case 't':
+				readMode = true
+			case 'f':
+				if j+1 == len(chars) {
+					if i+1 >= len(argv) {
+						return false, "tar_missing_file"
+					}
+					i++
+				}
+				j = len(chars) // -f 后紧贴的部分是归档名，不再当短旗解析
+			case 'v', 'z', 'j', 'J', 'Z', 'a', 'O', 'R', 'P':
+			default:
+				// -I（外部压缩程序）、-x/-c/-r/-u/-A 写模式与未知短旗：fail-closed。
+				return false, "tar_unknown_flag"
+			}
+		}
+	}
+	if !readMode {
+		return false, "tar_no_read_mode"
 	}
 	return true, ""
 }
