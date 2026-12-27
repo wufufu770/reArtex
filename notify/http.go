@@ -18,25 +18,27 @@ import (
 	"github.com/Autumn-27/artex/netguard"
 )
 
-// allowLocalTargets 决定是否允许把消息投递到环回 / 链路本地地址。
+// allowLocalTargets 决定是否允许把消息投递到环回地址。
 //
-// 默认拒绝。这几段地址不是 IM 机器人或公网邮件服务器会出现的地方，而它们能
-// 打到的东西很敏感：同机另一个服务的管理端口、以及云环境的元数据端点
-// （169.254.169.254，可读出实例凭据）。投递地址是管理员配的，但一个被 XSS/CSRF
-// 借用的管理会话、或共用同一 JWT 的第二个人，都能靠改配置把响应内容读回来
-// ——doJSON 会把 4xx/5xx 的响应体前 200 字节写进 last_error，而投递历史接口
-// 会把它回显出来，这就是一条半盲读原语。
+// 默认拒绝。环回地址不是 IM 机器人或公网邮件服务器会出现的地方，而它能
+// 打到的东西很敏感：同机另一个服务的管理端口。投递地址是管理员配的，但一个
+// 被 XSS/CSRF 借用的管理会话、或共用同一 JWT 的第二个人，都能靠改配置把响应
+// 内容读回来——doJSON 会把 4xx/5xx 的响应体前 200 字节写进 last_error，而
+// 投递历史接口会把它回显出来，这就是一条半盲读原语。
 //
 // 但「本机 SMTP 中继」（127.0.0.1:25 上的 postfix）是自建邮件的常见配置，
 // 一刀切会把人卡住。所以留一个显式逃生口而不是硬编码放行：
-// 设置 ARTEX_NOTIFY_ALLOW_LOCAL=1 即允许。
+// 设置 ARTEX_NOTIFY_ALLOW_LOCAL=1 即允许投递到环回地址。
+//
+// 逃生口**绝不放开** netguard.ForbiddenIP 恒拒黑面（链路本地/云元数据
+// 169.254.169.254/未指定/组播）：这些地址在任何开关下都必须先于逃生判断拦下。
 //
 // 导出为 AllowLocalTargetsEnv 是为了让测试能明确地打开它——本包与 server 包的
 // 用例大量使用 127.0.0.1 上的 httptest 假接收端，不打开就全部被守卫拦下。
 //
 // D-P2-8：值直接引用 netguard.NotifyAllowLocalEnv，与 netguard.NotifyDelivery
 // 的声明同口径（此前 Policy 里的 ARTEX_NOTIFY_ALLOW_LOOPBACK 只被测试引用、
-// 生产从不读取，属口径漂移）。该开关只放开环回/私网取舍，ForbiddenIP 恒拒
+// 生产从不读取，属口径漂移）。该开关只放开环回取舍，ForbiddenIP 恒拒
 // 黑面（链路本地/云元数据等）仍由 netguard 无条件拦下。
 const AllowLocalTargetsEnv = netguard.NotifyAllowLocalEnv
 
@@ -45,21 +47,25 @@ func allowLocalTargets() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
+// isForbiddenDialIP 是任何逃生开关都不放开的恒拒黑面（netguard.ForbiddenIP
+// 单一事实源：链路本地/云元数据、未指定、组播）。必须在 allowLocalTargets()
+// 之前判定，避免 ARTEX_NOTIFY_ALLOW_LOCAL=1 把元数据端点一起放开。
+func isForbiddenDialIP(ip net.IP) bool {
+	_, forbidden := netguard.ForbiddenIP(ip)
+	return forbidden
+}
+
 // isBlockedDialIP 报告目标 IP 是否属于「默认不允许投递」的地址段。
 //
-// 只拒绝环回、链路本地（含云元数据 169.254.169.254）、未指定与组播。
-// **不拒绝** RFC1918 私网：内网自建 Mattermost / SMTP 中继是很常见的合法用法，
-// 把它们一并挡掉会让功能在真实环境里直接不可用。这条取舍是刻意的——
-// 防护要挡住真正敏感的目标，同时不能把正常部署一起废掉。
+// 只拒绝恒拒黑面与环回；**不拒绝** RFC1918 私网：内网自建 Mattermost /
+// SMTP 中继是很常见的合法用法，把它们一并挡掉会让功能在真实环境里直接不可用。
+// 这条取舍是刻意的——防护要挡住真正敏感的目标，同时不能把正常部署一起废掉。
 //
 // T6（方案 v10 §6 三期）：恒拒段（黑面）不再自抄清单，引用 netguard.ForbiddenIP
 // 单一事实源（IPv4-mapped IPv6 归一也在那边统一做）；本函数只叠加通知侧自己的
 // 环回取舍（逃生口 ARTEX_NOTIFY_ALLOW_LOCAL）。
 func isBlockedDialIP(ip net.IP) bool {
-	if _, forbidden := netguard.ForbiddenIP(ip); forbidden {
-		return true
-	}
-	return netguard.NormalizeIP(ip).IsLoopback()
+	return isForbiddenDialIP(ip) || netguard.NormalizeIP(ip).IsLoopback()
 }
 
 // blockInternalDial 是 http.Transport 拨号器的 Control 钩子，在**连接建立时**
@@ -69,19 +75,25 @@ func isBlockedDialIP(ip net.IP) bool {
 // 它同时覆盖两种绕过配置校验的情形——DNS 重绑定（校验时解析到公网 IP、
 // 真正连接时解析到内网）与重定向（虽然我们已拒绝跨主机跳转，但同主机跳转
 // 仍可能把路径指到别处）。
+//
+// C-P2-2 / D-P2：恒拒黑面先于逃生开关判定，ARTEX_NOTIFY_ALLOW_LOCAL=1
+// 只放开环回（本机中继），绝不放开链路本地与云元数据端点。
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
-	if allowLocalTargets() {
-		return nil
-	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
 	}
-	ip := net.ParseIP(host)
+	ip := net.ParseIP(strings.Trim(host, "[]"))
 	if ip == nil {
 		return fmt.Errorf("无法解析目标地址 %q", host)
 	}
-	if isBlockedDialIP(ip) {
+	if isForbiddenDialIP(ip) {
+		return fmt.Errorf("拒绝投递到受限地址 %s（链路本地/云元数据等，任何开关都不放开）", ip)
+	}
+	if allowLocalTargets() {
+		return nil
+	}
+	if netguard.NormalizeIP(ip).IsLoopback() {
 		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
 	}
 	return nil

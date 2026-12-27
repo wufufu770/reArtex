@@ -971,6 +971,12 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// D-P2-1：先停 enrich 的 4 个 worker（Engine.Close 幂等且 nil 安全）——
+	// 本轮新增的 finalizer 不保证在进程退出前执行，必须在 pg.Close 之前显式
+	// 收掉，避免 worker 在池已关闭后继续写库。
+	if m.enrich != nil {
+		m.enrich.Close()
+	}
 	// L-04（0.15.242）：先停所有项目 MITM 代理——它们的录制索引还开着，必须
 	// 在 pg.Close 之前收掉（与全局 traffic 同一收尾顺序）。
 	m.closeMitmRuns()

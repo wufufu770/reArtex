@@ -153,8 +153,14 @@ func validateHTTPURL(raw string) error {
 	if u.Host == "" {
 		return errors.New("缺少主机名")
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && isBlockedDialIP(ip) && !allowLocalTargets() {
-		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
+	if ip := net.ParseIP(u.Hostname()); ip != nil {
+		// 恒拒黑面先于逃生开关：ARTEX_NOTIFY_ALLOW_LOCAL 绝不放开链路本地/云元数据。
+		if isForbiddenDialIP(ip) {
+			return fmt.Errorf("拒绝投递到受限地址 %s（链路本地/云元数据等，任何开关都不放开）", ip)
+		}
+		if isBlockedDialIP(ip) && !allowLocalTargets() {
+			return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
+		}
 	}
 	return nil
 }

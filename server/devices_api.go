@@ -26,6 +26,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -194,6 +195,14 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// D-P2-4：把宿主机 pcap 落点钉在 s.m.dir（绝对化）下的 device_captures，
+	// 避免 -data 或相对 data_dir 时 DroidBridge 回退到 config.DataDir()/CWD。
+	// 只需注入已导出的 CaptureDir，无需改动 device/bridge.go。
+	if d, ok := bridge.(*device.DroidBridge); ok && s.m != nil && s.m.dir != "" {
+		if abs, absErr := filepath.Abs(filepath.Join(s.m.dir, "device_captures")); absErr == nil {
+			d.CaptureDir = abs
+		}
 	}
 	ctx := r.Context()
 	var callErr error

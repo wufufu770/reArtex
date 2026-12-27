@@ -203,9 +203,13 @@ func monitorRepoParts(repoURL string) (string, string, error) {
 }
 
 // ghTransport 是带拨号闸的传输面（实例无关——闸只依赖包级校验函数）。
+//
+// D-P2-6：Proxy 必须为 nil。若沿用 http.ProxyFromEnvironment，环境代理开启时
+// net.Dialer.Control 只会看到代理地址而非真实目标，monitorNetGuardIP 拨号闸
+// 被绕过（与 0.18.334 netguard 出口代理口径一致）；直连才能逐一校验实际目标 IP。
 func ghTransport() http.RoundTripper {
 	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout: 10 * time.Second,
 			Control: func(_, address string, _ syscall.RawConn) error {

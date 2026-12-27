@@ -108,22 +108,31 @@ func telegramHTML(m Message) (string, int) {
 	var b strings.Builder
 	b.WriteString("<b>" + telegramEscape(markdownTitle(m)) + "</b>\n")
 	if m.Batch {
-		// Telegram 的上限是**字符数**，所以打包也按字符计量（runeSize）。
+		// Telegram 的上限是**字符数**，且最终正文是逐条 telegramEscape 后的 HTML：
+		// & < > 会被扩成 4~5 个字符，预算必须按转义后体积计（含每条前的换行），
+		// 否则尾部条目会在最终 TruncateHTML 时被静默切掉，而 kept 仍把它们标为已送达。
 		footer := ""
 		if m.HomeURL != "" {
 			footer = fmt.Sprintf("\n\n<a href=\"%s\">在平台中查看全部</a>", telegramEscapeAttr(m.HomeURL))
 		}
-		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, runeSize, func(it Item, idx int) string {
-			return telegramBatchLine(it, idx+1)
-		})
-		items := m.Items[:kept]
-		b.Reset()
-		b.WriteString("<b>" + telegramEscape(telegramBatchTitle(m, items, len(m.Items))) + "</b>")
-		for i, it := range items {
-			b.WriteString("\n" + telegramEscape(telegramBatchLine(it, i+1)))
+		line := func(it Item, idx int) string {
+			return "\n" + telegramEscape(telegramBatchLine(it, idx+1))
 		}
-		b.WriteString(footer)
-		return TruncateHTML(b.String(), telegramTextLimit), kept
+		render := func(items []Item) string {
+			var sb strings.Builder
+			sb.WriteString("<b>" + telegramEscape(telegramBatchTitle(m, items, len(m.Items))) + "</b>")
+			for i, it := range items {
+				sb.WriteString(line(it, i))
+			}
+			sb.WriteString(footer)
+			return sb.String()
+		}
+		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, runeSize, line)
+		// 标题/页脚等固定开销若超出 reserve，再逐条回退，确保前 kept 条全部完整出现。
+		for kept > 1 && runeSize(render(m.Items[:kept])) > telegramTextLimit {
+			kept--
+		}
+		return TruncateHTML(render(m.Items[:kept]), telegramTextLimit), kept
 	}
 	if len(m.Items) == 0 {
 		return b.String(), 0

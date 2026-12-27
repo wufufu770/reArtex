@@ -1,3 +1,13 @@
+## 0.18.339 — fix(notify+server)：黑面逃生/Telegram 转义/reporter 自定义触发/enrich Close/monitor 拨号守卫（STEP3-2 C/D-P2）
+
+**现状**：`ARTEX_NOTIFY_ALLOW_LOCAL=1` 连带放开 ForbiddenIP 恒拒黑面；Telegram 按未转义长度打包静默吞尾；失败 `report_finding` 全局 `continue` 吞自定义触发；`Manager.Close()` 未调 `m.enrich.Close()`；`monitor_github.go` 环境代理绕拨号守卫；pcap 落点未注入 `-data`。
+
+**落地**：黑面判断移到逃生开关之前；Telegram 按转义后体积计预算并复核 `kept`；失败跳过仅限 reporter agent；`Manager.Close()` 在 `m.pg.Close()` 前调 `enrich.Close()`；`ghTransport().Proxy=nil`；`devices_api.go` 注入绝对 `CaptureDir`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；11 包定向隔离回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.338 — fix(db+infra)：验证队列租约 CAS/改名同步/合并锁序/池重置/soffice 隔离（STEP3-2 C-P2）
 
 **现状**：验证队列三类收尾缺 `status='leased' AND lease_owner` CAS 致旧 worker 覆盖新结果；`SaveProfile` 改名失败仍同步 `role_models` 且吞错；发现合并互逆死锁；`ResetAll` 不删持久熔断；固定 soffice profile 并发互锁；小程序 artifacts 父目录越界符号链接假空态。

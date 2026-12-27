@@ -801,11 +801,6 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		if len(want) == 0 {
 			continue
 		}
-		// A failed finding write has no committed finding to report. Keep other
-		// tool-error triggers available for user-defined automation.
-		if e.ToolIsErr && e.Tool == "report_finding" {
-			continue
-		}
 		errTag := ""
 		if e.ToolIsErr {
 			errTag = "[error] "
@@ -814,6 +809,13 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
 		for _, tr := range want {
 			if !containsFold(tr.ToolNames, e.Tool) {
+				continue
+			}
+			// C-P2-11：失败的 report_finding 没有已提交的 finding，只跳过 reporter
+			// agent 自身的空转触发；用户另配的同工具自定义触发仍可停泊（与 CARD-05
+			// 证据门同口径：按 agent key 识别 reporter，不吞掉其它 agent）。
+			if e.ToolIsErr && e.Tool == "report_finding" &&
+				strings.Contains(strings.ToLower(tr.AgentKey), "reporter") {
 				continue
 			}
 			// CARD-05 / STEP3 A-P2-1：reporter 证据门只跳过该 reporter 触发器的
