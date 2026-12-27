@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +14,28 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 )
+
+// recoverBackgroundPanic 捕获常驻/异步 goroutine 的 panic 并记录调用栈，
+// 防止单个后台任务的意外 panic 拖垮整个 server 进程（S3NZ-GOROUTINE-RECOVER）。
+// 作为 defer 的目标直接调用：recover() 必须在被 defer 的函数体内直接执行。
+func recoverBackgroundPanic(label string) {
+	if v := recover(); v != nil {
+		log.Printf("[%s] 后台 goroutine panic（已恢复，不崩进程）: %v\n%s", label, v, debug.Stack())
+	}
+}
+
+// runGuardedGoroutine 在独立 goroutine 内跑 fn，panic 被捕获留栈；
+// reset 同时覆盖正常返回与 panic 路径（互斥位复位 / WaitGroup.Done 照常执行）。
+// defer 顺序：先注册 recover，再注册 reset ⇒ panic 时两层 defer 都会执行。
+func runGuardedGoroutine(label string, reset func(), fn func()) {
+	go func() {
+		defer recoverBackgroundPanic(label)
+		if reset != nil {
+			defer reset()
+		}
+		fn()
+	}()
+}
 
 // Scheduler drives P3 triggers: on each tick it fires due interval triggers and
 // scans for new findings / newly-met goals (any task) to fire event triggers.
@@ -282,7 +305,9 @@ func (sc *Scheduler) step() {
 	// 17,280 次/天空转）收敛为廉价前置门控；水位写仍只在 AmberCuratorObserve
 	// 内完成，语义/审计不变。
 	if sc.s.amberEnabled() && sc.amberCuratorDue() {
-		go sc.s.AmberCuratorObserve()
+		runGuardedGoroutine("scheduler:amber-curator", nil, func() {
+			sc.s.AmberCuratorObserve()
+		})
 	}
 	// 偏锋轮转唤醒（EDGE E7）：放在 triggers 提前返回之前——edge_exec 是内置
 	// agent，不能配 agent_triggers（HTTP 面对内置 400），它的轮间接力走这里。
@@ -354,10 +379,11 @@ func (sc *Scheduler) dispatchStrategyCurator() {
 	if !sc.curatorRunning.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
-		defer sc.curatorRunning.Store(false)
+	runGuardedGoroutine("scheduler:strategy-curator", func() {
+		sc.curatorRunning.Store(false)
+	}, func() {
 		sc.runStrategyCurator()
-	}()
+	})
 }
 
 // schedKeyLeaseSweep 是租约回收的调度水位键（30s 节流，形态同 schedKeyCVEMatchSweep）。
@@ -674,8 +700,9 @@ func (sc *Scheduler) maybeCVEMatch() {
 		_ = sc.pg.SetSchedState(schedKeyCVEMatchWindow, window)
 	}
 	if sc.cveMatchRunning.CompareAndSwap(false, true) {
-		go func() {
-			defer sc.cveMatchRunning.Store(false)
+		runGuardedGoroutine("scheduler:cve-match", func() {
+			sc.cveMatchRunning.Store(false)
+		}, func() {
 			w, err := time.Parse(time.RFC3339, window)
 			if err != nil {
 				log.Printf("[cve-batch] 水位 %q 非法，重置为当前时刻: %v", window, err)
@@ -702,7 +729,7 @@ func (sc *Scheduler) maybeCVEMatch() {
 				log.Printf("[cve-batch] swept=%d no_tokens=%d matched_assets=%d emitted=%d deduped=%d throttled=%d skipped=%d",
 					stats.Swept, stats.NoTokens, stats.MatchedAssets, stats.Emitted, stats.Deduped, stats.Throttled, stats.Skipped)
 			}
-		}()
+		})
 	}
 }
 

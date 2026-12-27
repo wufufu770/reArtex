@@ -8,26 +8,28 @@ package server
 //
 // 覆盖的入口（研究笔记 §35 逐条核对路由表后实测出来的、真正能扩权的 API 写入口）：
 //
-//	POST   /api/tasks/{id}/scope                        → 工具面 add_task_scope
-//	DELETE /api/tasks/{id}/scope/{sid}                  → 工具面 add_task_scope（删除侧）
-//	POST   /api/tasks/{id}/assets                       → 工具面 insert_assets
-//	POST/PUT/DELETE /api/tasks/{id}/intercept-rules(+/toggle) → 工具面无写面
+//	POST   /api/tasks/{id}/scope                        → 资产拦截闸门（EvaluateAssetGate，人工侧）
+//	DELETE /api/tasks/{id}/scope/{sid}                  → 归属判定（收窄侧）
+//	POST   /api/tasks/{id}/assets                       → 资产闸门 + 范围注入视图
+//	POST/PUT/DELETE /api/tasks/{id}/intercept-rules(+/toggle) → 命令级安全控制保护
 //
 // 三条纪律：
 //
 //  1. **复用工具面的判定代码路径**，不另写一份 —— 两份实现会漂移，比只有一份更坏。
-//     能直接调工具面用的那个函数就调它（AddAgentScope / CheckAssetsIntercept /
-//     EvaluateAssetGate / ScopedAssetIDs），判定语义与拒绝理由因此逐字一致。
-//  2. **判定失败一律拒绝**（fail closed）：范围查不到、规则读不到、策略读不到，
-//     都必须拒绝，绝不「出错就放行」。
+//     能直接调工具面用的那个函数就调它（EvaluateAssetGate / CheckAssetsIntercept /
+//     ScopedAssetIDs），判定语义与拒绝理由因此逐字一致。
+//  2. **判定失败一律拒绝**（fail closed）：范围查不到、规则读不到、策略读不到、
+//     候选解析失败/未知 kind，都必须拒绝，绝不「出错就放行」。
 //  3. **操作者侧与 agent 侧必须分得开**（详见下方各闸门的注释）：
 //     操作者声明走 AddManualScope / AddTaskScopeAsset（落库 source='manual'，
 //     不受 agent 扩权上限约束）；agent 侧走 AddAgentScope（source='agent'，
-//     受 kind 白名单 + 扩权条数上限约束）。两者在代码与数据上都可分辨。
+//     受 kind 白名单 + 扩权条数上限约束）。但**两侧都不可绕过资产拦截闸门**——
+//     /scope 写成 manual 也不得让 action=block 命中的目标通过。
 import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -37,50 +39,35 @@ import (
 // 1. 任务范围写入：POST /api/tasks/{id}/scope
 // =====================================================================
 
-// taskScopeAddRequest 是「给任务加一条范围」的入参。
-//
-// 为什么打包成一个类型：kind/value/reason 不是三个独立输入，而是同一条范围声明
-// 的三个字段（工具面 add_task_scope 的 entries 元素也是这个形状）；拆成三个
-// 位置参数会让调用点与工具面的调用点长得不一样，而「长得一样」正是这里要的。
+// taskScopeAddRequest 是「给任务加一条范围」的入参（kind/value/reason 三字段一体）。
 type taskScopeAddRequest struct {
 	Kind   string
 	Value  string
 	Reason string
 }
 
-// guardTaskScopeAdd 是「给任务加一条范围」的判定闸门。
+// guardTaskScopeAdd 是「给任务加一条范围」的判定闸门——由 server.go 的
+// taskScopeAdd 在 AddManualScope 写库之前强制调用（不再是死代码）。
 //
-// **判定路径直接复用工具面**：agent/tools_insert.go 的 add_task_scope 调的就是
-// db.(*AssetStore).AddAgentScope，这里调的是同一个函数 ⇒ 四项逐字一致：
+// **与工具面/资产面同一道闸门**：无论人工或 agent 侧声明范围，只要候选目标命中
+// action=block（或存在任务级白名单而不在允许范围），一律按 EvaluateAssetGate
+// 的同一句理由拒绝；与 POST /api/tasks/{id}/assets 的 scope 分支共用
+// guardTaskScopeInputs，判定语义与拒绝理由逐字一致。
 //
-//   - kind 白名单（scopepolicy.Policy.MaxAgentAddedKinds：不含 root_domain/company）
-//   - 扩权条数上限（db.AgentScopeExpansionCap()）
-//   - 拒绝理由（*db.ScopeExpansionDeniedError.Reason，原样中文，不二次包装）
-//   - 拒绝留痕（审计链 scope_expansion_denied 事件）
+// **operator vs agent**：这条入口属于【操作者侧】通道（db.AddManualScope，
+// 落库 source='manual'，不受 agent 扩权上限/kind 白名单约束，也不吃 agent
+// 的扩张预算——人工设范围是授权决定本身）。之前注释把它判为 agent 侧、
+// 调用 AddAgentScope 却没有任何生产调用点，导致 /scope 绕过了资产拦截闸；
+// 本闸门只补拦截闸，不引入 agent 预算约束。
 //
-// **operator vs agent**：这条入口判定为 **agent 侧**通道。
-//
-// 为什么不是操作者侧：这条 API 是工具面 add_task_scope 的孪生入口（kind/value/reason
-// 三个字段语义完全一致），而 db/task_scope.go 的注释把「agent 借『人工』名义绕过
-// 上限」点名为既有风险 —— API 侧无法证明调用者是操作者（单一 JWT、无角色区分），
-// 却能拿到「人工路径」的口径 ⇒ 它必须按 agent 侧判定。
-//
-// 操作者声明任务范围走另外两条【操作者侧】通道（落库 source='manual'，不受 agent
-// 扩权上限约束，与 db.AddTaskScopeAsset 的口径一致）：
-//
-//   - POST /api/tasks/{id}/assets（scope 分支）→ db.RegisterTaskAssetScopes
-//   - 任务大厅发布（POST /api/task-hall/tasks）→ db.AddTaskScopeAsset
-//
-// **失败即拒绝**：判定失败一律拒绝（不放行）。拒绝理由【原样透出】，不二次包装
-// —— 包装会改写工具面的拒绝理由，而「同一句理由」正是通道一致性要保证的东西。
-// （代价：底层数据库故障的原始错误文本也会原样透出；这与工具面把 err.Error()
-// 原样回给模型是同一口径。）
-func (s *Server) guardTaskScopeAdd(as *db.AssetStore, taskID int64, req taskScopeAddRequest) (db.TaskScope, error) {
+// **失败即拒绝**：候选解析失败、未知 kind、规则读不到一律 fail-closed 拒绝。
+func (s *Server) guardTaskScopeAdd(as *db.AssetStore, taskID int64, req taskScopeAddRequest) error {
 	if as == nil {
-		return db.TaskScope{}, errors.New("资产库未启用")
+		return errors.New("资产库未启用")
 	}
-	// 参数形态与工具面完全一致（kind 去空白、value/reason 原样传入）。
-	return as.AddAgentScope(taskID, strings.TrimSpace(req.Kind), req.Value, req.Reason, "agent")
+	return s.guardTaskScopeInputs(as, taskID, []db.ScopeInput{
+		{Kind: strings.TrimSpace(req.Kind), Value: req.Value},
+	})
 }
 
 // =====================================================================
@@ -211,6 +198,9 @@ func (s *Server) guardTaskAssetAttach(as *db.AssetStore, taskID int64, assetIDs 
 // 候选串的取法与工具面一致（agent/tools_insert.go 的 assetInterceptCandidates）：
 // 域名进 domains、IP 进 ips、URL 进 urls。这里登记的范围规则只会产生域名 / IP
 // 资产（icp / keyword 不产生资产），因此没有 urls。
+//
+// 覆盖 AddManualScope 支持的全部 kind（含 db.ParseScopeInput 不识别的
+// subdomain/root_domain/company），使 /scope 与 /assets scope 分支共用同一闸门。
 func (s *Server) guardTaskScopeInputs(as *db.AssetStore, taskID int64, inputs []db.ScopeInput) error {
 	if as == nil {
 		return errors.New("资产库未启用")
@@ -231,36 +221,102 @@ func (s *Server) guardTaskScopeInputs(as *db.AssetStore, taskID int64, inputs []
 
 	var domains, ips []string
 	for i, input := range inputs {
-		parsed, err := db.ParseScopeInput(input)
-		if err != nil {
-			return fmt.Errorf("%w：第 %d 条范围无效: %v", errTaskAssetGateDenied, i+1, err)
+		d, ip, cerr := scopeInputCandidates(as, input)
+		if cerr != nil {
+			return fmt.Errorf("%w：第 %d 条范围无效: %v", errTaskAssetGateDenied, i+1, cerr)
 		}
-		switch parsed.Kind {
-		case "domain":
-			if parsed.Domain != "" {
-				domains = append(domains, parsed.Domain)
-			}
-		case "ip":
-			// 候选必须是裸 IP：exact_ip / fuzzy_ip 规则按字面匹配，
-			// 传 "1.2.3.4/32" 会让精确匹配失效（判定被悄悄削弱）。
-			if ip := bareIP(parsed.Net); ip != "" {
-				ips = append(ips, ip)
-			}
-		case "cidr":
-			// 网段本身不是 IP 字面量，闸门按 IP 候选匹配 ⇒ 取网段起始地址做候选，
-			// 落在被拦截网段内的网段照样被拒（保守方向：宁可多拒）。
-			if ip := bareIP(parsed.Net); ip != "" {
-				ips = append(ips, ip)
-			}
-		case "icp", "keyword":
-			// 这两种范围不产生资产 ⇒ 没有闸门候选（与工具面 insert_assets 的
-			// assetInputCandidates 同口径：没有资产就没有可拦截的目标）。
-		}
+		domains = append(domains, d...)
+		ips = append(ips, ip...)
 	}
 	if decision := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, nil); !decision.Allowed {
 		return fmt.Errorf("%w：%s，已拒绝登记范围", errTaskAssetGateDenied, decision.Reason)
 	}
 	return nil
+}
+
+// scopeInputCandidates 提取一条范围声明用于资产拦截判定的域名/IP 候选。
+// 解析失败或未知 kind 一律返回错误（调用方 fail-closed 拒绝，不静默放行）。
+func scopeInputCandidates(as *db.AssetStore, input db.ScopeInput) (domains, ips []string, err error) {
+	kind := strings.ToLower(strings.TrimSpace(input.Kind))
+	switch kind {
+	case "subdomain", "root_domain":
+		// db.ParseScopeInput 只认 domain/ip/cidr/icp/keyword；这两种 kind 按
+		// domain 形状解析，取得归一化域名作为闸门候选（与 parseTaskScope 同口径）。
+		parsed, perr := db.ParseScopeInput(db.ScopeInput{Kind: "domain", Value: input.Value})
+		if perr != nil {
+			return nil, nil, perr
+		}
+		if parsed.Domain != "" {
+			domains = append(domains, parsed.Domain)
+			if kind == "root_domain" {
+				// parseTaskScope 会把 root_domain 归一化到 eTLD+1；同时把根域
+				// 纳入候选，防止 exact_domain 拦根域时只检子域造成绕过。
+				if root, _ := db.RootDomain(parsed.Domain); root != "" && root != parsed.Domain {
+					domains = append(domains, root)
+				}
+			}
+		}
+		return domains, ips, nil
+	case "company":
+		// company 解析为企业 ID/名称，实际授权目标是该企业的范围规则：
+		// 展开其 domain/net 规则做候选，防止被 block 的企业域经 /scope 混进任务。
+		store := as.Companies()
+		if store == nil {
+			return nil, nil, errors.New("company store 未启用")
+		}
+		val := strings.TrimSpace(input.Value)
+		if val == "" {
+			return nil, nil, errors.New("company 不能为空")
+		}
+		var comp *db.Company
+		if id, e := strconv.ParseInt(val, 10, 64); e == nil {
+			comp, err = store.GetCompany(id)
+		} else {
+			comp, err = store.GetCompanyByName(val)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if comp == nil {
+			return nil, nil, fmt.Errorf("company 不存在: %s", val)
+		}
+		rules, rerr := store.GetScope(comp.ID)
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		for _, rule := range rules {
+			if d := strings.TrimSpace(rule.Domain); d != "" {
+				domains = append(domains, d)
+			}
+			if ip := bareIP(rule.Net); ip != "" {
+				ips = append(ips, ip)
+			}
+		}
+		return domains, ips, nil
+	}
+	parsed, perr := db.ParseScopeInput(input)
+	if perr != nil {
+		return nil, nil, perr
+	}
+	switch parsed.Kind {
+	case "domain":
+		if parsed.Domain != "" {
+			domains = append(domains, parsed.Domain)
+		}
+	case "ip", "cidr":
+		// 候选必须是裸 IP：exact_ip / fuzzy_ip 规则按字面匹配，
+		// 传 "1.2.3.4/32" 会让精确匹配失效（判定被悄悄削弱）。
+		// 网段本身不是 IP 字面量，取网段起始地址做候选（保守方向：宁可多拒）。
+		if ip := bareIP(parsed.Net); ip != "" {
+			ips = append(ips, ip)
+		}
+	case "icp", "keyword":
+		// 这两种范围不产生资产 ⇒ 没有闸门候选（与工具面 insert_assets 的
+		// assetInputCandidates 同口径：没有资产就没有可拦截的目标）。
+	default:
+		return nil, nil, fmt.Errorf("不支持的范围类型: %s", kind)
+	}
+	return domains, ips, nil
 }
 
 // bareIP 把 CIDR 文本还原成裸 IP（"1.2.3.4/32" → "1.2.3.4"）。

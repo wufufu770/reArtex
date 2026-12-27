@@ -38,6 +38,21 @@ const (
 
 var errCombineTooLarge = errors.New("合并导出超过字节预算")
 
+// ZIP 归档帧头开销（S3NZ-ZIP-BUDGET）：archive/zip 使用 CreateHeader + 固定
+// Modified（额外 9 字节扩展字段）+ Store 模式 + data descriptor（16 字节，
+// 64 MiB 预算下不会触发 ZIP64）：
+//   - local header = 30 + 9 + len(name)
+//   - data descriptor = 16
+//   - central directory header = 46 + 9 + len(name)
+//   - end of central directory = 22
+//
+// 预算必须预留每成员的帧头与末尾 EOCD，否则成员数据刚好逼近 maxCombineBytes
+// 时会先发隐式 200，再由 combineBudgetWriter 中途截断吐半截归档。
+const (
+	zipMemberFrameOverhead = 30 + 9 + 16 + 46 + 9
+	zipEndRecordOverhead   = 22
+)
+
 type reportsCombineReq struct {
 	IDs               []int64 `json:"ids"`
 	Mode              string  `json:"mode"`               // single | zip（空=single）
@@ -335,8 +350,8 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 			return
 		}
 	}
-	// 先按字节预算备齐成员，再用 zip.NewWriter(w) 流式写出：
-	// 预算/渲染失败时仍能正常返回 4xx/5xx，不会先发 200 再吐半截归档。
+	// 先按「成员数据 + 确定帧头/manifest 开销」备齐成员，再用 zip.NewWriter(w) 流式写出：
+	// 任何超预算（含帧头/manifest）都在写响应头之前返回 413，绝不先发 200 再吐半截归档。
 	type zipMember struct {
 		name      string
 		data      []byte
@@ -345,12 +360,13 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 	}
 	members := make([]zipMember, 0, len(rps)*2+2)
 	entries := make([]exportManifestEntry, 0, len(rps)*2+2)
-	budget := int64(maxCombineBytes)
+	budget := int64(maxCombineBytes) - zipEndRecordOverhead
 	add := func(name string, data []byte, format string, sourceIDs []int64) error {
-		if int64(len(data)) > budget {
+		frame := int64(zipMemberFrameOverhead + 2*len(name))
+		if int64(len(data)) > budget-frame {
 			return errCombineTooLarge
 		}
-		budget -= int64(len(data))
+		budget -= int64(len(data)) + frame
 		if sourceIDs == nil {
 			sourceIDs = []int64{}
 		}
@@ -418,7 +434,7 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 		}
 	}
 	if err := zw.Close(); err != nil {
-		log.Printf("[reports-combine] 流式 ZIP 收尾失败: %v", err)
+		log.Printf("[reports-combine] 流式 ZIP 收尾失败（中央目录/manifest 写入）: %v", err)
 	}
 }
 

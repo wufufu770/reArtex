@@ -2502,6 +2502,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if v := strings.TrimSpace(req.ExecutionTopology); v != "" {
 		taskTopology = &v
 	}
+	// 任务授权面（0.15.26）：创建任务前先做零副作用校验——授权面是安全面，
+	// 坏值必须 400 且绝不留下已建/已启动的孤儿任务（此前校验晚于 CreateTaskWithOptions
+	// 与 launchTask，非法值会留下运行中的任务）。
+	engagementProfile := ""
+	if p := strings.TrimSpace(req.EngagementProfile); p != "" {
+		normalized, err := db.NormalizeEngagementProfile(p)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		engagementProfile = normalized
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
@@ -2546,15 +2558,14 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			agent.TaskDifficulty(req.Difficulty), agent.ExecutionMode(req.Mode))
 		s.engine.SetExecutionProfile(taskIDInt, agent.ResolveExecutionProfile(d, m))
 	}
-	// 任务授权面（0.15.26）：创建时点声明（省略=authorized_active）；切档走
-	// execution-profile PATCH 面。非法值 400——授权面坏值不静默回落。
-	if req.EngagementProfile != "" {
-		if _, err := db.NormalizeEngagementProfile(req.EngagementProfile); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
+	// 任务授权面（0.15.26）：合法值在 CreateTaskWithOptions 之前已归一化；这里写入，
+	// 写入失败则回滚刚建任务（launchTask 尚未执行），不留孤儿运行态。
+	if engagementProfile != "" {
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
-		if err := s.m.pg.SetTaskEngagementProfile(taskIDInt, req.EngagementProfile); err != nil {
+		if err := s.m.pg.SetTaskEngagementProfile(taskIDInt, engagementProfile); err != nil {
+			if _, derr := s.m.DeleteTask(t.ID, DeleteTaskOptions{}); derr != nil {
+				log.Printf("[task] 授权面写入失败且回滚任务 #%s 失败: %v", t.ID, derr)
+			}
 			writeErr(w, 500, "授权面写入失败: "+err.Error())
 			return
 		}
@@ -2990,6 +3001,14 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	// 写库前强制过资产拦截闸门（与 /assets scope 分支 / 工具面同一套判定）：
+	// 人工侧不吃 agent 扩权预算，但同样不许让 action=block 命中的目标进入范围。
+	if err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{
+		Kind: body.Kind, Value: body.Value, Reason: body.Reason,
+	}); err != nil {
+		writeTaskAssetError(w, err)
+		return
+	}
 	ts, err := as.AddManualScope(taskID, body.Kind, body.Value, body.Reason)
 	if err != nil {
 		writeErr(w, 400, err.Error())

@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -97,9 +98,28 @@ type nucleiYAMLMeta struct {
 
 // parseNucleiTemplateMeta 解析单模板文件的元数据。severity 校验沿用 nuclei 五档
 // （info/low/medium/high/critical）；tags 里的 CVE-xxxx 串提升进 cve_ids。
+//
+// 只读限长（S3NZ-NUCLEI-BOUND）：先 Lstat 拒符号链接/非普通文件，再 Open +
+// io.LimitReader(f, 512*1024+1) 限长读取——不再 os.ReadFile 全量吞进内存后
+// 才判 512KiB；超限记「模板文件过大」并由 collectNucleiTemplates 计入 failed++。
 func parseNucleiTemplateMeta(path string, relPath string) (db.NucleiTemplate, error) {
 	t := db.NucleiTemplate{Path: filepath.ToSlash(relPath)}
-	raw, err := os.ReadFile(path)
+	st, err := os.Lstat(path)
+	if err != nil {
+		return t, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return t, fmt.Errorf("模板文件不允许符号链接: %s", relPath)
+	}
+	if !st.Mode().IsRegular() {
+		return t, fmt.Errorf("模板文件不是普通文件: %s", relPath)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return t, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 512*1024+1))
 	if err != nil {
 		return t, err
 	}

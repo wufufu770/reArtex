@@ -75,7 +75,7 @@ func (s *Server) reconHTTPClient() *http.Client {
 func reconGet(ctx context.Context, c *http.Client, endpoint string, header map[string]string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New(redactExternalTransportError(err))
 	}
 	for k, v := range header {
 		req.Header.Set(k, v)
@@ -90,7 +90,7 @@ func reconPostJSON(ctx context.Context, c *http.Client, endpoint string, header 
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(b)))
 	if err != nil {
-		return nil, err
+		return nil, errors.New(redactExternalTransportError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range header {
@@ -104,15 +104,19 @@ func reconDo(ctx context.Context, c *http.Client, req *http.Request) ([]byte, er
 	defer c.CloseIdleConnections()
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, err // 代理挂/超时/DNS 失败——原样上抛（fail-closed，调用方转工具错误）
+		// S3NZ-RECON-LEAK：*url.Error 原样带出 FOFA ?email=&key=、Hunter ?api-key=
+		// 等完整端点 URL，经 verify_error/审计/HTTP 响应/LLM tool_result 落明文。
+		// 统一剥掉 URL 与 query/userinfo，只保留底层原因（fail-closed 不变）。
+		return nil, errors.New(redactExternalTransportError(err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return nil, err
+		return nil, errors.New(redactExternalTransportError(err))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, trunc(string(raw), 200))
+		// 非 200 响应片段可能回显带凭据的上游 URL——同样先脱敏再上抛。
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, redactExternalURLsInText(trunc(string(raw), 200)))
 	}
 	return raw, nil
 }
@@ -148,7 +152,7 @@ func (f *fofaClient) Verify(ctx context.Context) error {
 		return fmt.Errorf("响应不可解析: %w", err)
 	}
 	if out.Error {
-		return fmt.Errorf("FOFA 校验失败: %s", trunc(out.Reason, 200))
+		return fmt.Errorf("FOFA 校验失败: %s", redactExternalURLsInText(trunc(out.Reason, 200)))
 	}
 	return nil
 }
@@ -170,7 +174,7 @@ func (f *fofaClient) Search(ctx context.Context, query string, pageSize int) ([]
 		return nil, fmt.Errorf("响应不可解析: %w", err)
 	}
 	if out.Error {
-		return nil, fmt.Errorf("FOFA 查询失败: %s", trunc(out.Reason, 200))
+		return nil, fmt.Errorf("FOFA 查询失败: %s", redactExternalURLsInText(trunc(out.Reason, 200)))
 	}
 	// fields=true 时 results 是数组流：[host, ip, port, title, domain]——按 size
 	// 请求固定五字段（qbase64 检索的默认返回就是五列）。
@@ -229,7 +233,7 @@ func (q *quakeClient) Verify(ctx context.Context) error {
 		return fmt.Errorf("响应不可解析: %w", err)
 	}
 	if out.Code != 0 || len(out.Data) == 0 || string(out.Data) == "null" {
-		return fmt.Errorf("Quake 校验失败: %s", trunc(out.Message, 200))
+		return fmt.Errorf("Quake 校验失败: %s", redactExternalURLsInText(trunc(out.Message, 200)))
 	}
 	return nil
 }
@@ -260,7 +264,7 @@ func (q *quakeClient) Search(ctx context.Context, query string, pageSize int) ([
 		return nil, fmt.Errorf("响应不可解析: %w", err)
 	}
 	if out.Code != 0 {
-		return nil, fmt.Errorf("Quake 查询失败: %s", trunc(out.Message, 200))
+		return nil, fmt.Errorf("Quake 查询失败: %s", redactExternalURLsInText(trunc(out.Message, 200)))
 	}
 	hits := []ReconHit{}
 	for _, d := range out.Data {
@@ -325,7 +329,7 @@ func (h *hunterClient) search(ctx context.Context, query string, pageSize int) (
 		return nil, fmt.Errorf("响应不可解析: %w", err)
 	}
 	if out.Code != 0 {
-		return nil, fmt.Errorf("Hunter 失败: %s", trunc(out.Msg, 200))
+		return nil, fmt.Errorf("Hunter 失败: %s", redactExternalURLsInText(trunc(out.Msg, 200)))
 	}
 	hits := []ReconHit{}
 	for _, a := range out.Data.Arr {

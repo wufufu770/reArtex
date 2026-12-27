@@ -58,8 +58,7 @@ func (s *Server) startTaskArchiveWorker() {
 		return
 	}
 	s.archiveWG.Add(1)
-	go func() {
-		defer s.archiveWG.Done()
+	runGuardedGoroutine("task-archive", s.archiveWG.Done, func() {
 		ticker := time.NewTicker(taskArchivePollInterval)
 		defer ticker.Stop()
 		for {
@@ -73,7 +72,7 @@ func (s *Server) startTaskArchiveWorker() {
 			case <-ticker.C:
 			}
 		}
-	}()
+	})
 	s.notifyTaskArchiveWorker()
 }
 

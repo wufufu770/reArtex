@@ -59,124 +59,133 @@ func guardScopeRows(t *testing.T, m *Manager, taskID int64) []db.TaskScope {
 }
 
 // =====================================================================
-// 端点一：POST /api/tasks/{id}/scope（与工具面 add_task_scope 同副作用）
+// 端点一：POST /api/tasks/{id}/scope（人工侧范围声明，过资产拦截闸门）
 // =====================================================================
 
-// TestGuardTaskScopeAddAgreesWithToolSurfaceOnEveryVerdict 是通道一致性的主验收：
-// 同一批请求分别走工具面（直调 db.AddAgentScope —— agent/tools_insert.go 调的就是它）
-// 与 API 闸门，两边的接受/拒绝必须一致，拒绝时理由必须逐字相同。
-func TestGuardTaskScopeAddAgreesWithToolSurfaceOnEveryVerdict(t *testing.T) {
+// TestGuardTaskScopeAddAgreesWithAssetGateOnEveryVerdict 是通道一致性的主验收：
+// /scope 是操作者侧通道（AddManualScope / source='manual'，不吃 agent 扩权预算），
+// 但必须与 /assets scope 分支及工具面共用同一道资产拦截闸门：接受/拒绝一致，
+// 拒绝时理由逐字相同，解析失败/未知 kind 一律 fail-closed 拒绝。
+func TestGuardTaskScopeAddAgreesWithAssetGateOnEveryVerdict(t *testing.T) {
 	m := guardTestManager(t)
 	as := m.pg.Assets()
 	s := &Server{m: m}
+	tag := fmt.Sprint(time.Now().UnixNano())
+	blocked := fmt.Sprintf("blocked-%s.example.com", tag)
+	if _, err := m.pg.CreateAssetInterceptRule("exact_domain", blocked, "测试拦截", true); err != nil {
+		t.Fatalf("create intercept rule: %v", err)
+	}
+	companyName := "Guard公司-" + tag
+	companyDomain := fmt.Sprintf("company-%s.example.com", tag)
+	if _, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope(companyName, "",
+		[]db.ScopeInput{{Kind: "domain", Value: companyDomain}}, "guard"); err != nil {
+		t.Fatalf("create company: %v", err)
+	}
 
 	cases := []struct {
-		name string
-		kind string
-		// value 逐字传给两侧（工具面只 trim kind，不 trim value）。
-		value string
-		// policyDenied = 预期被 agent 侧扩权策略（kind 白名单）拒绝。
-		policyDenied bool
+		name       string
+		kind       string
+		value      string
+		gateDenied bool // 命中资产拦截闸门（EvaluateAssetGate）
+		invalid    bool // 解析失败/未知 kind ⇒ fail-closed 拒绝
+		domains    []string
+		ips        []string
 	}{
-		{name: "子域在白名单内", kind: "subdomain", value: "api.example.com"},
-		{name: "IP 在白名单内", kind: "ip", value: "203.0.113.10"},
-		{name: "关键词在白名单内", kind: "keyword", value: "Acme Security"},
-		{name: "ICP 在白名单内", kind: "icp", value: "京ICP备123号"},
-		{name: "根域必须人工确认", kind: "root_domain", value: "example.com", policyDenied: true},
-		{name: "公司必须人工确认", kind: "company", value: "Acme", policyDenied: true},
-		{name: "未知 kind", kind: "not_a_kind", value: "whatever"},
-		{name: "空值", kind: "subdomain", value: "   "},
+		{name: "子域放行", kind: "subdomain", value: "api.example.com"},
+		{name: "根域放行", kind: "root_domain", value: "example.com"},
+		{name: "企业放行", kind: "company", value: companyName, domains: []string{companyDomain}},
+		{name: "IP 放行", kind: "ip", value: "203.0.113.10", ips: []string{"203.0.113.10"}},
+		{name: "CIDR 放行", kind: "cidr", value: "203.0.113.0/24", ips: []string{"203.0.113.0"}},
+		{name: "关键词放行", kind: "keyword", value: "Acme Security"},
+		{name: "ICP 放行", kind: "icp", value: "京ICP备123号"},
+		{name: "子域命中拦截", kind: "subdomain", value: blocked, gateDenied: true, domains: []string{blocked}},
+		{name: "根域命中拦截", kind: "root_domain", value: blocked, gateDenied: true, domains: []string{blocked}},
+		{name: "未知 kind", kind: "not_a_kind", value: "whatever", invalid: true},
+		{name: "空值", kind: "subdomain", value: "   ", invalid: true},
+		{name: "未知企业", kind: "company", value: "不存在-" + tag, invalid: true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// 两个独立任务：两侧各写各的，扩权预算互不干扰。
-			toolTask := guardTestTask(t, m, "tool surface")
-			apiTask := guardTestTask(t, m, "api guard")
+			// 每个子用例用独立任务，避免前置断言的范围行干扰后续。
+			apiTask := guardTestTask(t, m, "scope gate case")
+			apiErr := s.guardTaskScopeAdd(as, apiTask, taskScopeAddRequest{Kind: tc.kind, Value: tc.value, Reason: "理由"})
 
-			_, toolErr := as.AddAgentScope(toolTask, strings.TrimSpace(tc.kind), tc.value, "理由", "agent")
-			_, apiErr := s.guardTaskScopeAdd(as, apiTask, taskScopeAddRequest{Kind: tc.kind, Value: tc.value, Reason: "理由"})
-
-			if (toolErr == nil) != (apiErr == nil) {
-				t.Fatalf("接受/拒绝不一致：工具面 err=%v，API 闸门 err=%v", toolErr, apiErr)
+			decision := db.EvaluateAssetGate(blockRulesOf(t, as), nil, tc.domains, tc.ips, nil)
+			if !tc.gateDenied && !tc.invalid && !decision.Allowed {
+				t.Fatal("前置条件不成立：工具面闸门竟拒绝")
 			}
-			if toolErr != nil {
-				if toolErr.Error() != apiErr.Error() {
-					t.Fatalf("拒绝理由不一致：\n工具面: %s\nAPI  : %s", toolErr.Error(), apiErr.Error())
+			if (decision.Allowed || tc.invalid) && apiErr == nil {
+				// 预期放行（含解析成功且未命中拦截）：确认人工写库真的成功且为 manual 来源。
+				if _, werr := as.AddManualScope(apiTask, strings.TrimSpace(tc.kind), tc.value, "理由"); werr != nil {
+					t.Fatalf("人工范围写库失败: %v", werr)
 				}
-				if tc.policyDenied {
-					var denied *db.ScopeExpansionDeniedError
-					if !errors.As(apiErr, &denied) {
-						t.Fatalf("必须是扩权策略拒绝（*db.ScopeExpansionDeniedError），实际: %v", apiErr)
-					}
-					if !strings.Contains(apiErr.Error(), "不得自行把范围扩到") {
-						t.Fatalf("拒绝理由必须是中文策略理由，实际: %s", apiErr.Error())
-					}
-				}
-				// 被拒 ⇒ 一行范围都不能落库。
-				if rows := guardScopeRows(t, m, apiTask); len(rows) != 0 {
-					t.Fatalf("被拒的请求落库了 %d 行范围", len(rows))
+				rows := guardScopeRows(t, m, apiTask)
+				if len(rows) != 1 || rows[0].Source != "manual" {
+					t.Fatalf("人工范围应落 1 行 manual，实际 %+v", rows)
 				}
 				return
 			}
-			// 被接受 ⇒ 两侧都要真的落一行，且 kind 一致。
-			toolRows := guardScopeRows(t, m, toolTask)
-			apiRows := guardScopeRows(t, m, apiTask)
-			if len(toolRows) != 1 || len(apiRows) != 1 {
-				t.Fatalf("接受后应各落 1 行：工具面 %d 行，API %d 行", len(toolRows), len(apiRows))
+			if apiErr == nil {
+				t.Fatalf("预期被拒却放行（decision.Allowed=%v invalid=%v）", decision.Allowed, tc.invalid)
 			}
-			if toolRows[0].Kind != apiRows[0].Kind {
-				t.Fatalf("kind 不一致：工具面 %s，API %s", toolRows[0].Kind, apiRows[0].Kind)
+			if !errors.Is(apiErr, errTaskAssetGateDenied) {
+				t.Fatalf("必须是资产闸门/fail-closed 拒绝，实际: %v", apiErr)
 			}
-			// 两侧都是 agent 侧来源 ⇒ 数据上可分辨（操作者声明是 source='manual'）。
-			if apiRows[0].Source != "agent" {
-				t.Fatalf("API 闸门应写 agent 侧来源，实际 source=%q", apiRows[0].Source)
+			if tc.gateDenied && !strings.Contains(apiErr.Error(), decision.Reason) {
+				t.Fatalf("拒绝理由与工具面不一致：\n工具面: %s\nAPI  : %s", decision.Reason, apiErr.Error())
+			}
+			if rows := guardScopeRows(t, m, apiTask); len(rows) != 0 {
+				t.Fatalf("被拒的请求落库了 %d 行范围", len(rows))
 			}
 		})
 	}
 }
 
-// TestGuardTaskScopeAddEnforcesSameExpansionCapAsToolSurface 钉住扩权条数上限：
-// 两侧都加满上限后，下一条必须以同一句中文理由被丢弃。
-func TestGuardTaskScopeAddEnforcesSameExpansionCapAsToolSurface(t *testing.T) {
+func blockRulesOf(t *testing.T, as *db.AssetStore) []db.AssetInterceptRule {
+	t.Helper()
+	rules, err := as.ListAssetInterceptRules()
+	if err != nil {
+		t.Fatalf("list intercept rules: %v", err)
+	}
+	return rules
+}
+
+// TestGuardTaskScopeAddDoesNotConsumeAgentBudget 钉住人工侧不吃 agent 扩权预算，
+// 且 agent 侧预算完整、超限时仍按同一句中文理由拒绝。
+func TestGuardTaskScopeAddDoesNotConsumeAgentBudget(t *testing.T) {
 	m := guardTestManager(t)
 	as := m.pg.Assets()
 	s := &Server{m: m}
-
-	toolTask := guardTestTask(t, m, "cap tool surface")
-	apiTask := guardTestTask(t, m, "cap api guard")
+	taskID := guardTestTask(t, m, "manual vs agent budget")
 	cap := db.AgentScopeExpansionCap()
 	if cap <= 0 {
 		t.Fatalf("扩权上限必须是正数，实际 %d", cap)
 	}
-
+	tag := fmt.Sprint(time.Now().UnixNano())
+	for i := 0; i < cap+2; i++ {
+		domain := fmt.Sprintf("manual-cap-%s-%d.example.com", tag, i)
+		if err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "subdomain", Value: domain, Reason: "理由"}); err != nil {
+			t.Fatalf("人工侧第 %d 条不该受 agent 上限约束: %v", i+1, err)
+		}
+		if _, err := as.AddManualScope(taskID, "subdomain", domain, "理由"); err != nil {
+			t.Fatalf("人工侧第 %d 条写库失败: %v", i+1, err)
+		}
+	}
 	for i := 0; i < cap; i++ {
-		domain := fmt.Sprintf("cap-%d-%d.example.com", time.Now().UnixNano(), i)
-		if _, err := as.AddAgentScope(toolTask, "subdomain", domain, "理由", "agent"); err != nil {
-			t.Fatalf("工具面第 %d 条被拒: %v", i+1, err)
-		}
-		if _, err := s.guardTaskScopeAdd(as, apiTask, taskScopeAddRequest{Kind: "subdomain", Value: domain, Reason: "理由"}); err != nil {
-			t.Fatalf("API 闸门第 %d 条被拒: %v", i+1, err)
+		domain := fmt.Sprintf("agent-cap-%s-%d.example.com", tag, i)
+		if _, err := as.AddAgentScope(taskID, "subdomain", domain, "理由", "agent"); err != nil {
+			t.Fatalf("agent 侧第 %d 条被人工声明吃掉预算: %v", i+1, err)
 		}
 	}
-
-	overTool := fmt.Sprintf("cap-over-tool-%d.example.com", time.Now().UnixNano())
-	overAPI := fmt.Sprintf("cap-over-api-%d.example.com", time.Now().UnixNano())
-	_, toolErr := as.AddAgentScope(toolTask, "subdomain", overTool, "理由", "agent")
-	_, apiErr := s.guardTaskScopeAdd(as, apiTask, taskScopeAddRequest{Kind: "subdomain", Value: overAPI, Reason: "理由"})
-	if toolErr == nil || apiErr == nil {
-		t.Fatalf("超限必须被拒：工具面 err=%v，API err=%v", toolErr, apiErr)
-	}
-	if toolErr.Error() != apiErr.Error() {
-		t.Fatalf("超限拒绝理由不一致：\n工具面: %s\nAPI  : %s", toolErr.Error(), apiErr.Error())
-	}
-	if !strings.Contains(apiErr.Error(), "已达单任务扩权上限") {
-		t.Fatalf("超限拒绝理由必须是中文上限理由，实际: %s", apiErr.Error())
+	_, apiErr := as.AddAgentScope(taskID, "subdomain", "agent-over-"+tag+".example.com", "理由", "agent")
+	if apiErr == nil || !strings.Contains(apiErr.Error(), "已达单任务扩权上限") {
+		t.Fatalf("agent 侧超限必须按中文上限理由拒绝，实际: %v", apiErr)
 	}
 }
 
 // TestGuardTaskScopeAddFailsClosedWhenScopeLookupFails 钉住 fail closed：
-// 范围/预算查不到（数据库故障）⇒ 拒绝写入，绝不「出错就放行」。
+// 规则查不到（数据库故障）⇒ 拒绝写入，绝不「出错就放行」。
 func TestGuardTaskScopeAddFailsClosedWhenScopeLookupFails(t *testing.T) {
 	m := guardTestManager(t)
 	as := m.pg.Assets()
@@ -186,7 +195,7 @@ func TestGuardTaskScopeAddFailsClosedWhenScopeLookupFails(t *testing.T) {
 	if err := m.pg.Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}
-	if _, err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "subdomain", Value: "fail-closed.example.com", Reason: "理由"}); err == nil {
+	if err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "subdomain", Value: "fail-closed.example.com", Reason: "理由"}); err == nil {
 		t.Fatal("数据库故障时必须拒绝写入（fail closed）")
 	}
 }
@@ -205,10 +214,10 @@ func TestGuardTaskScopeDeleteOnlyDeletesOwnRows(t *testing.T) {
 	owner := guardTestTask(t, m, "scope owner")
 	other := guardTestTask(t, m, "scope other")
 
-	if _, err := s.guardTaskScopeAdd(as, owner, taskScopeAddRequest{Kind: "subdomain", Value: "owned.example.com", Reason: "理由"}); err != nil {
+	if _, err := as.AddManualScope(owner, "subdomain", "owned.example.com", "理由"); err != nil {
 		t.Fatalf("owner scope add: %v", err)
 	}
-	if _, err := s.guardTaskScopeAdd(as, other, taskScopeAddRequest{Kind: "subdomain", Value: "foreign.example.com", Reason: "理由"}); err != nil {
+	if _, err := as.AddManualScope(other, "subdomain", "foreign.example.com", "理由"); err != nil {
 		t.Fatalf("other scope add: %v", err)
 	}
 	ownerRows := guardScopeRows(t, m, owner)
@@ -633,7 +642,8 @@ func TestTaskInterceptRuleHTTPMutationRejected(t *testing.T) {
 //     扩权上限约束 —— 人工设范围是授权决定本身。
 //   - 操作者侧声明不消耗 agent 的扩张预算 —— 否则人工设一次范围就把 agent 的
 //     额度吃光了。
-//   - agent 侧通道（add_task_scope / API 闸门）两者都受约束。
+//   - agent 侧通道（add_task_scope 工具面）两者都受约束；
+//   - 人工侧 API 闸门（/scope）不吃 agent 预算，但同样过资产拦截闸门。
 func TestOperatorScopeDeclarationIsNotCappedAndDoesNotConsumeAgentBudget(t *testing.T) {
 	m := guardTestManager(t)
 	as := m.pg.Assets()
@@ -663,21 +673,29 @@ func TestOperatorScopeDeclarationIsNotCappedAndDoesNotConsumeAgentBudget(t *test
 		t.Fatalf("操作者侧声明应落 13 行 manual 来源，实际 %d 行（共 %d 行）", manualRows, len(rows))
 	}
 
+	// 人工侧 /scope 闸门：不吃 agent 预算，仍可声明根域。
+	if err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "root_domain", Value: "api-root.example.com", Reason: "理由"}); err != nil {
+		t.Fatalf("人工侧 /scope 根域声明被 agent kind 白名单误拒: %v", err)
+	}
+	if _, err := as.AddManualScope(taskID, "root_domain", "api-root.example.com", "理由"); err != nil {
+		t.Fatalf("人工侧 /scope 根域写库失败: %v", err)
+	}
+
 	// agent 侧：预算没被操作者吃掉，仍能加满上限。
 	cap := db.AgentScopeExpansionCap()
 	for i := 0; i < cap; i++ {
 		domain := fmt.Sprintf("agent-%d-%d.example.com", time.Now().UnixNano(), i)
-		if _, err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "subdomain", Value: domain, Reason: "理由"}); err != nil {
+		if _, err := as.AddAgentScope(taskID, "subdomain", domain, "理由", "agent"); err != nil {
 			t.Fatalf("agent 侧第 %d 条被拒（操作者的声明不该占 agent 预算）: %v", i+1, err)
 		}
 	}
 	// 再加一条 ⇒ 上限拒绝。
-	if _, err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "subdomain", Value: "agent-over.example.com", Reason: "理由"}); err == nil {
+	if _, err := as.AddAgentScope(taskID, "subdomain", "agent-over.example.com", "理由", "agent"); err == nil {
 		t.Fatal("agent 侧超出上限必须被拒")
 	}
 
 	// agent 侧：kind 白名单仍生效（操作者侧能声明 root_domain，agent 侧不能）。
-	if _, err := s.guardTaskScopeAdd(as, taskID, taskScopeAddRequest{Kind: "root_domain", Value: "agent-root.example.com", Reason: "理由"}); err == nil {
+	if _, err := as.AddAgentScope(taskID, "root_domain", "agent-root.example.com", "理由", "agent"); err == nil {
 		t.Fatal("agent 侧不得自行把范围扩到 root_domain")
 	}
 }

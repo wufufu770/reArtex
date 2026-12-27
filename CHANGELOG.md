@@ -1,3 +1,13 @@
+## 0.18.479 — fix(server/n-z)：测绘凭据/范围闸/ZIP 预算/模板/后台恢复（S3-F3，A-16）
+
+**现状（Step3 server N–Z 只读审计）**：测绘源 FOFA/Hunter 传输错误把 `key`/`api-key` 明文落 `verify_error`/审计链/前端/LLM 转录；`/api/tasks/{id}/scope` 直调 `AddManualScope` 绕过资产拦截闸（`guardTaskScopeAdd` 死代码）；`createTask` 校验 `engagement_profile` 晚于建任务并启动；任务级信任规则 `tool_input` 违反 DB CHECK 恒 500 且绕 50 条上限；合并 ZIP 预算漏帧头致先发 200 吐半截归档；Nuclei 模板先全量 `os.ReadFile`；scheduler/归档 goroutine 无 recover。
+
+**落地**：`reconDo` 统一传输错误/响应片段脱敏；`taskScopeAdd` 写库前强制接 `EvaluateAssetGate`，`scopeInputCandidates` 覆盖 `AddManualScope` 全部 kind（A-16）；`engagement_profile` 前置归一化与失败回滚；任务级信任规则明确 400 并计入上限（A-16）；ZIP 预留帧头/清单预算、超限写头前 413；Nuclei `Lstat`+`LimitReader(512KiB+1)`；四处后台 goroutine `runGuardedGoroutine` 恢复 panic 并复位互斥/等组。逐项补钉回归测试，安全门零放宽。
+
+**验证**：`go build ./...`/`go vet ./server`/gofmt 与 `ARTEX_TEST_PG_DB=artex_s3_f3a scripts/test-isolated.sh ./server -run '^(TestS3NZ|TestRecon|TestGuard|...)'` 定向全绿（113.1s）；`TestStrategyCuratorTickDoesNotBlockTheTick` 在 HEAD 原始实现上亦因本机 PG 时序失败，属既有环境问题。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.478 — fix(server/a-m)：S3 回归与凭据面 9 项收口（S3-F2，A-16）
 
 **现状（Step3 server A–M 只读审计）**：`settleTask` 额度拦 `done` 时泄漏 `e.settling` 致补额度后永久卡收尾；0.18.464 `goals` 落库失败留 `running` 占并发槽；MCP 中心手动发现 / 多候选端点切换 / 诊断包二次扫描回显凭据；SoD 合并闸与情报源白名单读设置失败静默 fail-open；MCP `enabled` 缺省读后写 TOCTOU；`capture_stop` 不绑设备归属；0.18.471 `logsink` 历史重编号使旧 SSE cursor 重放。

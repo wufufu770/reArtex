@@ -55,12 +55,14 @@ func (s *Server) trustRuleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"rules": out, "count": len(out), "max": maxTrustRules})
 }
 
-// trustRuleCreate 创建一条信任规则。
+// trustRuleCreate 创建一条信任规则（仅支持全局）。
 // 体：{"tool":"Bash","pattern":"^grep .* /app/data/tasks/\\d+.*$","task_id":0,
 //
 //	"reason":"...","operator":"...","confirm":false}
 //
-// task_id>0 ⇒ 落任务级拦截规则（只对该任务生效）；否则全局。
+// task_id>0 明确 400 拒绝：任务级表 task_intercept_rules 的 kind CHECK 枚举
+// （db/task_intercept.go）不含 'tool_input'，任务级写入恒 500；且不扩展 kind
+// 枚举/求值链——信任规则短路线只走全局拦截规则，避免放宽 Tier3/基线/锁定护栏。
 func (s *Server) trustRuleCreate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -76,6 +78,11 @@ func (s *Server) trustRuleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "参数解析失败")
+		return
+	}
+	// 仅支持全局：任务级信任规则不受本接口支持，明确 400（不再撞 DB CHECK 500）。
+	if req.TaskID > 0 {
+		writeErr(w, 400, "信任规则仅支持全局（task_id 必须为 0 或省略）；任务级规则请使用任务拦截规则接口")
 		return
 	}
 	req.Tool = strings.TrimSpace(req.Tool)
@@ -113,7 +120,8 @@ func (s *Server) trustRuleCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "锁定基线特征（"+hit+"）不可信任化——删除/破坏面不存在信任放行")
 		return
 	}
-	// 闸 4：上限。
+	// 闸 4：上限——全局计数加上历史存在的任务级信任规则（若有），
+	// 防止任务级遗留规则绕过 50 条上限。
 	existing, err := pg.ListInterceptRules()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -125,27 +133,19 @@ func (s *Server) trustRuleCreate(w http.ResponseWriter, r *http.Request) {
 			count++
 		}
 	}
+	var taskTrustCount int
+	if err := pg.QueryRow(`SELECT count(*) FROM task_intercept_rules WHERE action='allow' AND note LIKE $1`,
+		trustRulePrefix+"%").Scan(&taskTrustCount); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	count += taskTrustCount
 	if count >= maxTrustRules {
 		writeErr(w, 409, fmt.Sprintf("信任规则已达上限 %d 条——先清理不再用的", maxTrustRules))
 		return
 	}
-	// 组装：具名 allow 规则（默认停用）。
+	// 组装：具名 allow 规则（默认停用，仅全局）。
 	name := fmt.Sprintf("%s %s %s", trustRulePrefix, req.Tool, pattern)
-	if req.TaskID > 0 {
-		// 任务级：落任务拦截规则表（kind='tool_input' 与全局 match_target 对齐）。
-		if as := s.m.Assets(); as != nil {
-			created, err := as.CreateTaskInterceptRule(req.TaskID, "allow", "tool_input", pattern,
-				fmt.Sprintf("%s by %s：%s", trustRulePrefix, req.Operator, strings.TrimSpace(req.Reason)), req.Confirm)
-			if err != nil {
-				writeErr(w, 500, "创建任务级信任规则失败: "+err.Error())
-				return
-			}
-			writeJSON(w, 200, map[string]any{"ok": true, "task_rule": created, "scope": "task", "enabled": req.Confirm})
-			return
-		}
-		writeErr(w, 503, "资产库未装配")
-		return
-	}
 	rule, err := pg.CreateInterceptRule(name, "tool_input", "regex", pattern, "allow",
 		fmt.Sprintf("信任规则：%s（by %s，%s）", req.Tool, req.Operator, strings.TrimSpace(req.Reason)),
 		40, req.Confirm, false, 0, "", nil)
