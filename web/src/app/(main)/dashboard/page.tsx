@@ -8,8 +8,11 @@ import {
   ActivityIcon,
   ArrowUpRightIcon,
   BugIcon,
+  CircleAlertIcon,
   ClockIcon,
   NetworkIcon,
+  RefreshCwIcon,
+  ShieldAlertIcon,
   ShieldCheckIcon,
   TargetIcon,
   ZapIcon,
@@ -18,6 +21,7 @@ import { Bar, BarChart, CartesianGrid, Tooltip as RechartsTooltip, XAxis, YAxis 
 
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
@@ -97,6 +101,21 @@ function statusBg(code: number): string {
   return "bg-red-400";
 }
 
+const READ_LABELS: Record<string, string> = {
+  tasks: "任务列表",
+  findings: "漏洞发现",
+  stats: "系统统计",
+  settings: "系统设置",
+  interceptPending: "待审批拦截",
+  activity: "活动记录",
+  conversationTokens: "会话用量",
+  traffic: "流量交互",
+  assetCounts: "资产计数",
+  usageStats: "用量统计",
+  loopMetrics: "调度指标",
+  llmProfiles: "LLM 配置",
+};
+
 // ── sub-components ────────────────────────────────────────────────────────────
 
 function LiveDot({ className }: { className?: string }) {
@@ -141,9 +160,41 @@ export default function DashboardPage() {
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
 
+  // 统一持久读失败标记:仅对应接口读成功才清除;失败期间不得把旧/空数据当成确定性结论。
+  const [readErrors, setReadErrors] = React.useState<Record<string, string>>({});
+  const [reloadTick, setReloadTick] = React.useState(0);
+
+  const markRead = React.useCallback((key: string, err?: unknown) => {
+    const message = err === undefined ? "" : (err as Error)?.message || "读取失败";
+    setReadErrors((prev) => {
+      if ((prev[key] ?? "") === message) return prev;
+      const next = { ...prev };
+      if (message) next[key] = message;
+      else delete next[key];
+      return next;
+    });
+  }, []);
+
+  // 逐项隔离错误:任一读面失败只标记该面,其它面板照常展示;返回 null 让调用方保留上次成功快照。
+  const read = React.useCallback(
+    async <T,>(key: string, fn: () => Promise<T>): Promise<T | null> => {
+      try {
+        const value = await fn();
+        markRead(key);
+        return value;
+      } catch (e) {
+        markRead(key, e);
+        return null;
+      }
+    },
+    [markRead],
+  );
+  const readFailed = (key: string) => Boolean(readErrors[key]);
+
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
   React.useEffect(() => {
+    void reloadTick; // 显式重试触发器
     let alive = true;
     let loading = false;
     let signature = "";
@@ -151,15 +202,13 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const tr = await api.tasks();
-        if (!alive) return;
+        const tr = await read("tasks", () => api.tasks());
+        if (!alive || !tr) return;
         const nextSignature = JSON.stringify(tr.tasks);
         if (nextSignature !== signature) {
           signature = nextSignature;
           setTasks(tr.tasks);
         }
-      } catch {
-        /* transient errors — next poll retries */
       } finally {
         loading = false;
       }
@@ -170,33 +219,35 @@ export default function DashboardPage() {
       alive = false;
       clearInterval(t);
     };
-  }, []);
+  }, [read, reloadTick]);
 
   // The remaining fast sources stay batched so one poll causes a single render,
   // but each query isolates its own errors so one failing endpoint cannot stall
   // the other panels; a failed source keeps its stale data until it recovers.
   React.useEffect(() => {
+    void reloadTick; // 显式重试触发器
     let alive = true;
     let loading = false;
     const load = async () => {
       if (loading) return;
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, conversationTokens] = await Promise.all([
-          api.findings().catch(() => null),
-          api.stats().catch(() => null),
-          api.settings().catch(() => null),
-          api.interceptPending().catch(() => null),
-          api.activity(undefined, { limit: 30 }).catch(() => null),
-          api.conversationTokens().catch(() => null),
-        ]);
+        const [findingsResult, statsResult, settingsResult, pendingResult, activityResult, conversationTokensResult] =
+          await Promise.all([
+            read("findings", () => api.findings()),
+            read("stats", () => api.stats()),
+            read("settings", () => api.settings()),
+            read("interceptPending", () => api.interceptPending()),
+            read("activity", () => api.activity(undefined, { limit: 30 })),
+            read("conversationTokens", () => api.conversationTokens()),
+          ]);
         if (!alive) return;
-        if (findings) setFindings(findings);
-        if (stats) setStats(stats);
-        if (settings) setSettings(settings);
-        if (pending) setPending(pending);
-        if (activity) setActivity(activity.items);
-        if (conversationTokens) setConvTokens(conversationTokens);
+        if (findingsResult) setFindings(findingsResult);
+        if (statsResult) setStats(statsResult);
+        if (settingsResult) setSettings(settingsResult);
+        if (pendingResult) setPending(pendingResult);
+        if (activityResult) setActivity(activityResult.items);
+        if (conversationTokensResult) setConvTokens(conversationTokensResult);
       } finally {
         loading = false;
       }
@@ -207,20 +258,21 @@ export default function DashboardPage() {
       alive = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [read, reloadTick]);
 
   // CARD-10：动态面（流量/资产计数/用量/循环指标）保持 15s 轮询；
   // 静态配置面（仅保留有实际消费的 llmProfiles）拆分到 30s 轮询，
   // 使 dashboard 对后端/DB 的读放大减半，且不影响实时发现/任务/审批 5s 刷新。
   // 逐项隔离错误，任一接口失败只影响对应面板。
   React.useEffect(() => {
+    void reloadTick; // 显式重试触发器
     let alive = true;
     const load = async () => {
       const [traf, counts, usage, loopMetrics] = await Promise.all([
-        api.traffic(0, 50).catch(() => null),
-        api.assetCounts().catch(() => null),
-        api.usageStats(365).catch(() => null),
-        api.loopMetrics().catch(() => null),
+        read("traffic", () => api.traffic(0, 50)),
+        read("assetCounts", () => api.assetCounts()),
+        read("usageStats", () => api.usageStats(365)),
+        read("loopMetrics", () => api.loopMetrics()),
       ]);
       if (!alive) return;
       if (traf) setTraffic(traf.exchanges ?? []);
@@ -234,13 +286,14 @@ export default function DashboardPage() {
       alive = false;
       clearInterval(t);
     };
-  }, []);
+  }, [read, reloadTick]);
 
   // 静态配置面：低频 30s，减少只读重复查询。
   React.useEffect(() => {
+    void reloadTick; // 显式重试触发器
     let alive = true;
     const load = async () => {
-      const profileList = await api.llmProfiles().catch(() => null);
+      const profileList = await read("llmProfiles", () => api.llmProfiles());
       if (!alive || !profileList) return;
       setLLMProfiles(profileList);
     };
@@ -250,7 +303,7 @@ export default function DashboardPage() {
       alive = false;
       clearInterval(t);
     };
-  }, []);
+  }, [read, reloadTick]);
 
   // ── derived ───────────────────────────────────────────────────────────────
 
@@ -497,6 +550,26 @@ export default function DashboardPage() {
         <h1 className="text-lg font-semibold tracking-tight">总览</h1>
       </div>
 
+      {/* 持久读失败横幅:失败项状态未知,不是「无数据/无风险」;重试立即重拉全部读面 */}
+      {Object.keys(readErrors).length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <div className="flex flex-wrap items-center gap-2">
+            <CircleAlertIcon className="size-4 shrink-0" />
+            <span>部分数据读取失败，状态未知（失败项不是「无数据 / 无待审批」）：</span>
+            {Object.entries(READ_LABELS)
+              .filter(([key]) => readErrors[key])
+              .map(([key, label]) => (
+                <Badge key={key} variant="outline" className="border-destructive/40 text-destructive">
+                  {label}
+                </Badge>
+              ))}
+          </div>
+          <Button size="sm" variant="outline" onClick={() => setReloadTick((n) => n + 1)}>
+            <RefreshCwIcon data-icon="inline-start" /> 重试
+          </Button>
+        </div>
+      )}
+
       {/* ── 出网治理状态（置于统计卡之前：出网未完全受管时，必须先看见这件事）── */}
 
       {/* ── Row 1: 5 stat cards ── */}
@@ -508,15 +581,29 @@ export default function DashboardPage() {
               <TargetIcon className="size-3" /> 活跃任务
             </div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
-              <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+              <span className="text-2xl font-semibold tabular-nums">
+                {readFailed("tasks") ? "—" : (tasksByStatus.running ?? 0)}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {readFailed("tasks") ? "状态未知" : `/ ${tasks.length}`}
+              </span>
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
-            {(tasksByStatus.running ?? 0) > 0 && <span className="text-blue-400">探索 {tasksByStatus.running}</span>}
-            {(tasksByStatus.paused ?? 0) > 0 && <span className="text-amber-400">暂停 {tasksByStatus.paused}</span>}
-            {(tasksByStatus.done ?? 0) > 0 && <span className="text-emerald-400">完成 {tasksByStatus.done}</span>}
-            {tasks.length === 0 && <span className="text-muted-foreground">暂无任务</span>}
+            {!readFailed("tasks") && (tasksByStatus.running ?? 0) > 0 && (
+              <span className="text-blue-400">探索 {tasksByStatus.running}</span>
+            )}
+            {!readFailed("tasks") && (tasksByStatus.paused ?? 0) > 0 && (
+              <span className="text-amber-400">暂停 {tasksByStatus.paused}</span>
+            )}
+            {!readFailed("tasks") && (tasksByStatus.done ?? 0) > 0 && (
+              <span className="text-emerald-400">完成 {tasksByStatus.done}</span>
+            )}
+            {readFailed("tasks") ? (
+              <span className="text-destructive">任务读取失败，状态未知</span>
+            ) : (
+              tasks.length === 0 && <span className="text-muted-foreground">暂无任务</span>
+            )}
           </CardContent>
         </Card>
 
@@ -526,13 +613,21 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <BugIcon className="size-3" /> 确认发现
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
+            <div className="text-2xl font-semibold tabular-nums">
+              {readFailed("findings") ? "状态未知" : findings.length}
+            </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
-            <span className="text-rose-500">严重 {findingsBySev.critical}</span>
-            <span className="text-red-400">高危 {findingsBySev.high}</span>
-            <span className="text-amber-400">中危 {findingsBySev.medium}</span>
-            <span className="text-slate-400">低危 {findingsBySev.low}</span>
+            {readFailed("findings") ? (
+              <span className="text-destructive">读取失败，状态未知（不是 0 发现）</span>
+            ) : (
+              <>
+                <span className="text-rose-500">严重 {findingsBySev.critical}</span>
+                <span className="text-red-400">高危 {findingsBySev.high}</span>
+                <span className="text-amber-400">中危 {findingsBySev.medium}</span>
+                <span className="text-slate-400">低危 {findingsBySev.low}</span>
+              </>
+            )}
           </CardContent>
         </Card>
 
@@ -878,7 +973,14 @@ export default function DashboardPage() {
 
           <div className="max-h-[36rem] divide-y overflow-y-auto pr-1">
             {recentActivity.length === 0 ? (
-              <div className="py-4 text-center text-xs text-muted-foreground">暂无活动记录</div>
+              <div
+                className={cn(
+                  "py-4 text-center text-xs",
+                  readFailed("activity") ? "text-destructive" : "text-muted-foreground",
+                )}
+              >
+                {readFailed("activity") ? "活动记录读取失败，状态未知（不是「暂无活动记录」）" : "暂无活动记录"}
+              </div>
             ) : (
               recentActivity.map((a) => (
                 <div key={a.seq} className="flex gap-2.5 py-2">
@@ -924,7 +1026,14 @@ export default function DashboardPage() {
           {/* 面板内上下滑动：自适应多列卡片网格，容器限高滚动（页面本身不被拉长） */}
           <div className="max-h-[36rem] overflow-y-auto pr-1">
             {sortedFindings.length === 0 ? (
-              <div className="py-4 text-center text-xs text-muted-foreground">暂无发现</div>
+              <div
+                className={cn(
+                  "py-4 text-center text-xs",
+                  readFailed("findings") ? "text-destructive" : "text-muted-foreground",
+                )}
+              >
+                {readFailed("findings") ? "漏洞读取失败，状态未知（不是「暂无发现」）" : "暂无发现"}
+              </div>
             ) : (
               <div className="grid grid-cols-1 gap-2 md:grid-cols-2 2xl:grid-cols-3">
                 {sortedFindings.map((f) => {
@@ -1015,8 +1124,14 @@ export default function DashboardPage() {
             <tbody>
               {sortedTasks.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">
-                    暂无任务
+                  <td
+                    colSpan={6}
+                    className={cn(
+                      "px-4 py-6 text-center text-xs",
+                      readFailed("tasks") ? "text-destructive" : "text-muted-foreground",
+                    )}
+                  >
+                    {readFailed("tasks") ? "任务读取失败，状态未知（不是「暂无任务」）" : "暂无任务"}
                   </td>
                 </tr>
               ) : (
@@ -1080,7 +1195,14 @@ export default function DashboardPage() {
           </SectionTitle>
 
           {assetByType.length === 0 ? (
-            <div className="py-6 text-center text-xs text-muted-foreground">暂无资产数据</div>
+            <div
+              className={cn(
+                "py-6 text-center text-xs",
+                readFailed("assetCounts") ? "text-destructive" : "text-muted-foreground",
+              )}
+            >
+              {readFailed("assetCounts") ? "资产读取失败，状态未知（不是「暂无资产数据」）" : "暂无资产数据"}
+            </div>
           ) : (
             <div className="flex flex-col gap-2">
               {assetByType.map(([type, count]) => (
@@ -1111,7 +1233,14 @@ export default function DashboardPage() {
 
           {/* bar chart */}
           {trafficByCodes.length === 0 ? (
-            <div className="py-6 text-center text-xs text-muted-foreground">暂无流量数据</div>
+            <div
+              className={cn(
+                "py-6 text-center text-xs",
+                readFailed("traffic") ? "text-destructive" : "text-muted-foreground",
+              )}
+            >
+              {readFailed("traffic") ? "流量读取失败，状态未知（不是「暂无流量数据」）" : "暂无流量数据"}
+            </div>
           ) : (
             <>
               <div className="mb-3 flex items-end gap-2" style={{ height: 52 }}>
@@ -1166,12 +1295,14 @@ export default function DashboardPage() {
                 variant="outline"
                 className={cn(
                   "text-[10px]",
-                  stats?.llm_configured
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                    : "border-red-500/30 bg-red-500/10 text-red-400",
+                  readFailed("stats")
+                    ? "text-destructive"
+                    : stats?.llm_configured
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                      : "border-red-500/30 bg-red-500/10 text-red-400",
                 )}
               >
-                {stats?.llm_configured ? "已配置" : "未配置"}
+                {readFailed("stats") ? "状态未知" : stats?.llm_configured ? "已配置" : "未配置"}
               </Badge>
             </div>
 
@@ -1181,12 +1312,14 @@ export default function DashboardPage() {
                 variant="outline"
                 className={cn(
                   "text-[10px]",
-                  settings?.traffic_capture
-                    ? "border-violet-500/30 bg-violet-500/10 text-violet-400"
-                    : "text-muted-foreground",
+                  readFailed("settings")
+                    ? "text-destructive"
+                    : settings?.traffic_capture
+                      ? "border-violet-500/30 bg-violet-500/10 text-violet-400"
+                      : "text-muted-foreground",
                 )}
               >
-                {settings?.traffic_capture ? "开启" : "关闭"}
+                {readFailed("settings") ? "状态未知" : settings?.traffic_capture ? "开启" : "关闭"}
               </Badge>
             </div>
 
@@ -1199,36 +1332,43 @@ export default function DashboardPage() {
           </div>
 
           {/* pending approvals */}
-          {pendingCount > 0 && (
-            <div className="mt-3">
-              <div className="mb-1.5 text-[10px] font-medium text-amber-400">待审批 ({pendingCount})</div>
-              <div className="flex flex-col gap-1.5">
-                {pending.slice(0, 3).map((p) => (
-                  <Link
-                    key={p.id}
-                    href="/system/intercept/approvals"
-                    className="flex items-center justify-between rounded-lg border border-amber-500/20 bg-amber-500/5 px-2.5 py-2 hover:bg-amber-500/10"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[10px] font-medium">{p.tool_name}</div>
-                      <div className="text-[9px] text-muted-foreground">{p.agent_name}</div>
-                    </div>
-                    <ArrowUpRightIcon className="size-3 shrink-0 text-amber-400" />
-                  </Link>
-                ))}
-                {pendingCount > 3 && (
-                  <Link
-                    href="/system/intercept/approvals"
-                    className="text-center text-[10px] text-muted-foreground hover:text-foreground"
-                  >
-                    还有 {pendingCount - 3} 条…
-                  </Link>
-                )}
-              </div>
+          {readFailed("interceptPending") ? (
+            <div className="mt-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-3 text-center text-[10px] text-destructive">
+              <ShieldAlertIcon className="mx-auto mb-1 size-4" />
+              待审批拦截读取失败，状态未知（不是「无待审批拦截」，请点顶部重试）
             </div>
+          ) : (
+            pendingCount > 0 && (
+              <div className="mt-3">
+                <div className="mb-1.5 text-[10px] font-medium text-amber-400">待审批 ({pendingCount})</div>
+                <div className="flex flex-col gap-1.5">
+                  {pending.slice(0, 3).map((p) => (
+                    <Link
+                      key={p.id}
+                      href="/system/intercept/approvals"
+                      className="flex items-center justify-between rounded-lg border border-amber-500/20 bg-amber-500/5 px-2.5 py-2 hover:bg-amber-500/10"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-medium">{p.tool_name}</div>
+                        <div className="text-[9px] text-muted-foreground">{p.agent_name}</div>
+                      </div>
+                      <ArrowUpRightIcon className="size-3 shrink-0 text-amber-400" />
+                    </Link>
+                  ))}
+                  {pendingCount > 3 && (
+                    <Link
+                      href="/system/intercept/approvals"
+                      className="text-center text-[10px] text-muted-foreground hover:text-foreground"
+                    >
+                      还有 {pendingCount - 3} 条…
+                    </Link>
+                  )}
+                </div>
+              </div>
+            )
           )}
 
-          {pendingCount === 0 && (
+          {!readFailed("interceptPending") && pendingCount === 0 && (
             <div className="mt-3 rounded-lg border bg-muted/10 px-3 py-3 text-center text-[10px] text-muted-foreground">
               <ShieldCheckIcon className="mx-auto mb-1 size-4 text-emerald-500/50" />
               无待审批拦截

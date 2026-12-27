@@ -2353,6 +2353,7 @@ function resourceModeLabel(mode: string | undefined): string {
 // ResourceModeCard（C-02C2）：资源模式覆盖。与上面的执行档不是同一件事。
 function ResourceModeCard({ taskId }: { taskId: string }) {
   const [view, setView] = React.useState<Task | null>(null);
+  const [err, setErr] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
   const aliveRef = React.useRef(true);
@@ -2368,6 +2369,7 @@ function ResourceModeCard({ taskId }: { taskId: string }) {
     taskIdRef.current = taskId;
     seqRef.current += 1;
     setView(null);
+    setErr("");
   }, [taskId]);
 
   const load = React.useCallback(() => {
@@ -2379,10 +2381,12 @@ function ResourceModeCard({ taskId }: { taskId: string }) {
       .then((r) => {
         if (!fresh()) return;
         setView(r);
+        setErr("");
       })
       .catch((e) => {
         if (!fresh()) return;
-        setView(null);
+        // 读失败保留上次成功快照并显式留错,不用一次性 toast 替代卡内错误态与重试。
+        setErr(formatApiError(e));
         toast.error(`读取资源模式失败：${formatApiError(e)}`);
       });
   }, [taskId]);
@@ -2400,6 +2404,17 @@ function ResourceModeCard({ taskId }: { taskId: string }) {
         <CardDescription>跟随任务难度，或手动指定。这不是上方的执行档。</CardDescription>
       </CardHeader>
       <CardContent className="grid gap-3">
+        {err && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1 text-destructive text-xs">
+            <span>
+              资源模式读取失败：{err}
+              {view ? "（以下为上次成功快照）" : "；读取失败，当前模式未知，请重试"}
+            </span>
+            <Button size="sm" variant="outline" onClick={load}>
+              重试
+            </Button>
+          </div>
+        )}
         <label className="grid gap-2 text-sm" htmlFor="resource-mode-edit">
           覆盖
           <select

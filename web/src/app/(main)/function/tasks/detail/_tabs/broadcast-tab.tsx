@@ -17,11 +17,13 @@ import {
   type LucideIcon,
   PauseIcon,
   PlayIcon,
+  RefreshCwIcon,
   SearchIcon,
   TargetIcon,
 } from "lucide-react";
 
 import { StatusBadge } from "@/components/status-badge";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
@@ -446,6 +448,8 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   const [assets, setAssets] = React.useState<Record<string, FindingAsset[]>>({});
   const [total, setTotal] = React.useState(0);
   const [loaded, setLoaded] = React.useState(false);
+  const [err, setErr] = React.useState("");
+  const [reloadTick, setReloadTick] = React.useState(0);
   const [freshIDs, setFreshIDs] = React.useState<Set<string>>(new Set());
   const [pending, setPending] = React.useState(0);
   const [now, setNow] = React.useState(0);
@@ -456,6 +460,23 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   // 只有「最新在前的第 1 页」才是真正的直播位；其余位置轮询只更新未读计数，
   // 不动列表，免得翻页/展开时内容在脚下变。
   const atLive = page === 1 && order === "desc";
+
+  // 换任务:清空上一任务的播报快照与错误态,禁止旧实体数据残留。
+  React.useEffect(() => {
+    void taskId; // 换任务触发器
+    setItems([]);
+    setEdges([]);
+    setRefs({});
+    setAssets({});
+    setTotal(0);
+    setLoaded(false);
+    setErr("");
+    setFreshIDs(new Set());
+    setPending(0);
+    seenRef.current = new Set();
+    baselineRef.current = null;
+    streamRef.current = "";
+  }, [taskId]);
 
   React.useEffect(() => {
     setNow(Date.now());
@@ -473,6 +494,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   }, [queryInput]);
 
   React.useEffect(() => {
+    void reloadTick; // 显式重试触发器
     let alive = true;
     let rendered = false; // 本次查询是否已经把内容渲染出来过
     // 换任务/筛选/排序 = 换了一条播报流:清掉「新」标记和未读基线。翻页不算换流,
@@ -489,6 +511,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         .explorationNodes(taskId, { page, size, kinds, q: query, order })
         .then((r) => {
           if (!alive) return;
+          setErr("");
           // 直播位每轮都刷新;其它位置只渲染第一次,之后轮询仅更新未读计数。
           if (atLive || !rendered) {
             rendered = true;
@@ -510,8 +533,10 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
           }
           setLoaded(true);
         })
-        .catch(() => {
-          // 轮询是尽力而为:保留上一次成功的播报内容,下一轮自动重试。
+        .catch((e) => {
+          if (!alive) return;
+          // 保留本任务上一次成功的播报内容,但必须显式留错,不得静默吞掉读失败。
+          setErr((e as Error).message || "读取播报失败");
         });
     void load();
     if (!live) {
@@ -524,7 +549,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
       alive = false;
       clearInterval(timer);
     };
-  }, [taskId, page, size, kinds, query, order, live, atLive]);
+  }, [taskId, page, size, kinds, query, order, live, atLive, reloadTick]);
 
   const toggleKind = (kind: ExploreKind) => {
     setKinds((cur) => (cur.includes(kind) ? cur.filter((k) => k !== kind) : [...cur, kind]));
@@ -566,6 +591,16 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
 
   return (
     <Card className="overflow-hidden py-0">
+      {err && (
+        <Alert variant="destructive" className="m-2 py-2">
+          <AlertDescription className="flex flex-wrap items-center gap-2 text-xs">
+            <span>播报读取失败：{err}（不是「暂无播报」，请重试）</span>
+            <Button size="sm" variant="outline" onClick={() => setReloadTick((n) => n + 1)}>
+              <RefreshCwIcon data-icon="inline-start" /> 重试
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
       {/* 工具条 */}
       <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
         <div className="relative w-full sm:w-64">
@@ -651,15 +686,19 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
       )}
 
       <CardContent className="px-4 py-0">
-        {!loaded ? (
+        {!loaded && !err ? (
           <div className="flex flex-col gap-3 py-4">
             {[0, 1, 2, 3].map((i) => (
               <Skeleton key={i} className="h-12 w-full" />
             ))}
           </div>
         ) : items.length === 0 ? (
-          <p className="py-10 text-center text-sm text-muted-foreground">
-            {query || kinds.length > 0 ? "没有符合条件的播报。" : "这个任务还没有产生探索节点。"}
+          <p className={cn("py-10 text-center text-sm", err ? "text-destructive" : "text-muted-foreground")}>
+            {err
+              ? "播报读取失败，状态未知（请点上方重试）"
+              : query || kinds.length > 0
+                ? "没有符合条件的播报。"
+                : "这个任务还没有产生探索节点。"}
           </p>
         ) : (
           groups.map((group) => (

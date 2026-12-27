@@ -665,16 +665,16 @@ function TaskDetailInner() {
           <OverviewTab key={id ?? ""} taskId={id} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
+          <GraphTab key={id ?? ""} taskId={id} />
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
-          <BroadcastTab taskId={id} />
+          <BroadcastTab key={id ?? ""} taskId={id} />
         </TabsContent>
         <TabsContent value="findings" className="mt-0">
           <FindingsTab taskId={id} />
         </TabsContent>
         <TabsContent value="retests" className="mt-0">
-          <RetestsTab key={id} taskId={id} />
+          <RetestsTab key={id ?? ""} taskId={id} />
         </TabsContent>
         <TabsContent value="assets" className="mt-0">
           <AssetsTab taskId={id} />

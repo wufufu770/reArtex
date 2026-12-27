@@ -1,3 +1,13 @@
+## 0.18.413 — fix(web/tabs/dashboard)：详情子Tab归属与仪表盘读失败状态未知（STEP3-13 AH1）
+
+**现状**：任务详情 `GraphTab`/`BroadcastTab`/`RetestsTab` 切任务不清旧快照且读失败静默；`ResourceModeCard` 单次读失败 `view=null` 永久禁用下拉；仪表盘 12 个读面 `.catch(() => null)` 把接口故障伪装成「无待审批拦截」/0 发现。
+
+**落地**：详情 4 个 Tab 统一 `key={id}`，三 Tab 补 taskId 变化清空与显式错误态+重试；`ResourceModeCard` 保留上次快照+卡内错误条与始终可用重试；仪表盘以统一 `readErrors` 持久留错、顶部错误横幅+重试，失败时将安全结论改为「读取失败，状态未知」。
+
+**验证**：`npx tsc --noEmit` 与 6 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.412 — fix(db/rows)：业务图/令牌/智能/边缘/意图行迭代错误上抛（STEP3-13 AF2b）
 
 **现状**：6 个 db 文件多处 `for rows.Next()` 漏检 `rows.Err()` 或吞 `rows.Scan`（含 `scanBizNodes`、`BoundSessionIDsForBroadcast`、`intent_conflicts` 吞错扫描），可静默返回截断列表。

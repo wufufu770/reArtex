@@ -39,8 +39,21 @@ export function RetestsTab({ taskId }: { taskId: string }) {
   const [data, setData] = React.useState<FindingsPage | null>(null);
   const [selectedId, setSelectedId] = React.useState("");
   const [error, setError] = React.useState("");
+  const [scopeError, setScopeError] = React.useState("");
+  const [retestScope, setRetestScope] = React.useState("");
   const [refreshVersion, setRefreshVersion] = React.useState(0);
   const refresh = React.useCallback(() => setRefreshVersion((version) => version + 1), []);
+
+  // 换任务:清空上一任务的漏洞快照与选中项,禁止旧 finding 可点进复测。
+  React.useEffect(() => {
+    void taskId; // 换任务触发器
+    setPage(1);
+    setData(null);
+    setSelectedId("");
+    setError("");
+    setScopeError("");
+    setRetestScope("");
+  }, [taskId]);
 
   // Only this task's own findings, including those without graph nodes.
   // Fetch history only for the selection, and wait for each poll to finish.
@@ -62,7 +75,12 @@ export function RetestsTab({ taskId }: { taskId: string }) {
         );
         setError("");
       } catch (e) {
-        if (!disposed) setError((e as Error).message);
+        if (!disposed) {
+          setError((e as Error).message || "读取漏洞列表失败");
+          // 读失败立刻清掉快照与选中项,不展示可能过期的旧 finding。
+          setData(null);
+          setSelectedId("");
+        }
       } finally {
         if (!disposed) timer = setTimeout(() => void load(), 3000);
       }
@@ -75,21 +93,24 @@ export function RetestsTab({ taskId }: { taskId: string }) {
     };
   }, [taskId, page, refreshVersion]);
 
-  const [retestScope, setRetestScope] = React.useState("");
   React.useEffect(() => {
+    void refreshVersion; // 与漏洞列表一同重试
     let disposed = false;
     api
       .task(taskId)
       .then((task) => {
-        if (!disposed) setRetestScope(task.retest_scope ?? "");
+        if (!disposed) {
+          setRetestScope(task.retest_scope ?? "");
+          setScopeError("");
+        }
       })
-      .catch(() => {
-        if (!disposed) setRetestScope("");
+      .catch((e) => {
+        if (!disposed) setScopeError((e as Error).message || "读取复测范围失败");
       });
     return () => {
       disposed = true;
     };
-  }, [taskId]);
+  }, [taskId, refreshVersion]);
 
   const loaded = data?.page === page;
   const findings = loaded ? data.items : [];
@@ -97,10 +118,15 @@ export function RetestsTab({ taskId }: { taskId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
-      {error ? (
+      {error || scopeError ? (
         <Alert variant="destructive">
-          <AlertDescription>
-            加载任务漏洞失败：{error}
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <span>
+              {error ? `加载任务漏洞失败：${error}` : ""}
+              {error && scopeError ? "；" : ""}
+              {scopeError ? `读取复测范围失败：${scopeError}` : ""}
+              （读取失败，状态未知；不是「暂无可复测漏洞」）
+            </span>
             <Button variant="outline" size="sm" onClick={refresh}>
               重试
             </Button>
@@ -114,7 +140,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             <CardDescription>查看本任务漏洞的复测记录，或发起新的复测。</CardDescription>
           </CardHeader>
           <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
-            {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
+            {!loaded && !error && !scopeError ? <Skeleton className="h-24 w-full" /> : null}
             {findings.map((finding, index) => (
               <React.Fragment key={finding.id}>
                 {index > 0 ? <Separator className="my-1" /> : null}
@@ -138,7 +164,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                 </Button>
               </React.Fragment>
             ))}
-            {loaded && findings.length === 0 ? (
+            {!error && !scopeError && loaded && findings.length === 0 ? (
               <Empty>
                 <EmptyHeader>
                   <EmptyTitle>暂无可复测漏洞</EmptyTitle>
