@@ -182,9 +182,14 @@ func (d *DB) ResolveException(id int64, resolution, resolvedBy string) error {
 	if resolvedBy == "" {
 		return fmt.Errorf("resolved_by 不能为空（处置必须留人）")
 	}
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("开异常处置事务失败: %w", err)
+	}
+	defer tx.Rollback()
 	var taskID int64
 	var kind string
-	err := d.QueryRow(
+	err = tx.QueryRow(
 		`UPDATE exceptions SET resolution=$2, resolved_by=$3, resolved_at=now(), status=$4
 		  WHERE id=$1 AND status IN ($5,$6)
 		  RETURNING task_id, kind`,
@@ -200,15 +205,14 @@ func (d *DB) ResolveException(id int64, resolution, resolvedBy string) error {
 	payload, _ := json.Marshal(map[string]any{
 		"exception_id": id, "task_id": taskID, "kind": kind,
 	})
-	if _, aerr := d.AppendAuditEvent(AuditEvent{
+	// 处置与审计同事务：审计写失败一并回滚，重试不会留下「已处置但永久缺审计」的行。
+	if _, aerr := d.AppendAuditEventTx(tx, AuditEvent{
 		Actor: resolvedBy, ToolName: "exception", Action: "exception.resolved",
 		Reason: resolution, Payload: payload, Source: "exception_center",
 	}); aerr != nil {
-		// 处置本身已生效；审计写失败只记错误返回给调用方裁决（不回滚处置——
-		// 但调用方必须知道审计链缺了这条）。
-		return fmt.Errorf("处置已落库但审计写入失败（必须人工核查）: %w", aerr)
+		return fmt.Errorf("处置写审计链失败（已回滚处置，可重试）: %w", aerr)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // OpenByTask 读任务的 open 异常（角标数=open 计数的来源；pending_review 不算

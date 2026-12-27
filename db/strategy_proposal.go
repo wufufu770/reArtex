@@ -401,9 +401,14 @@ func (d *DB) DecideStrategyProposal(id int64, status, decidedBy, reason string) 
 	if strings.TrimSpace(reason) == "" {
 		return errors.New("裁决必须写明理由")
 	}
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("开策略提议裁决事务失败: %w", err)
+	}
+	defer tx.Rollback()
 	var route string
 	var strategyID int64
-	if err := d.QueryRow(`UPDATE strategy_proposals
+	if err := tx.QueryRow(`UPDATE strategy_proposals
 SET status=$2, decided_by=$3, decided_reason=$4, decided_at=now()
 WHERE id=$1 AND status=$5
 RETURNING route, COALESCE(strategy_id,0)`, id, status, decidedBy, reason,
@@ -419,7 +424,8 @@ RETURNING route, COALESCE(strategy_id,0)`, id, status, decidedBy, reason,
 		"strategy_id": strategyID,
 		"status":      status,
 	})
-	if _, err := d.AppendAuditEvent(AuditEvent{
+	// 裁决状态与审计链同事务：审计失败则裁决回滚，不留无痕裁决。
+	if _, err := d.AppendAuditEventTx(tx, AuditEvent{
 		Actor:    decidedBy,
 		ToolName: "strategy_proposal",
 		Action:   "decide:" + status,
@@ -428,7 +434,7 @@ RETURNING route, COALESCE(strategy_id,0)`, id, status, decidedBy, reason,
 	}); err != nil {
 		return fmt.Errorf("裁决写审计链失败: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // RecordStrategyUsage 记一次策略注入与运行结果。

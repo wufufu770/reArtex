@@ -286,12 +286,12 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
-	if warning, err := restoreTaskScopes(tx, remappedTables["task_scope"]); err != nil {
+	if warning, err := restoreTaskScopesForTask(tx, taskID, remappedTables["task_scope"]); err != nil {
 		return nil, err
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	if warning, err := restoreTaskLLMProfiles(tx, remappedTables["task_llm_profiles"]); err != nil {
+	if warning, err := restoreTaskLLMProfilesForTask(tx, taskID, remappedTables["task_llm_profiles"]); err != nil {
 		return nil, err
 	} else {
 		warnings = append(warnings, warning...)
@@ -320,7 +320,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
-	if err := restoreInterceptRows(tx, remappedTables["intercept_pending"]); err != nil {
+	if err := restoreInterceptRowsForTask(tx, taskID, remappedTables["intercept_pending"]); err != nil {
 		return nil, err
 	}
 	warningsRaw, _ := json.Marshal(warnings)
@@ -701,14 +701,33 @@ func restoreTaskRelations(tx *sql.Tx, taskID int64, raw json.RawMessage) ([]stri
 	return warnings, nil
 }
 
+// restoreTaskScopes 是兼容旧调用的入口：从归档行推断统一 task_id，混装即拒绝。
 func restoreTaskScopes(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
+	return restoreTaskScopesForTask(tx, 0, raw)
+}
+
+// restoreTaskScopesForTask 逐行核验并绑定当前恢复任务的 task_id 后再整批插入：
+// 整行 json_populate_recordset 不再信任归档自带的 task_id，跨任务/混装范围行
+// 一律拒绝，防止恢复时把范围写到别的任务上。
+func restoreTaskScopesForTask(tx *sql.Tx, expectedTaskID int64, raw json.RawMessage) ([]string, error) {
 	rows, err := decodeArchiveRows(raw)
 	if err != nil {
 		return nil, err
 	}
 	warnings := []string{}
 	kept := make([]map[string]any, 0, len(rows))
+	boundTaskID := expectedTaskID
 	for _, row := range rows {
+		if rawTaskID, present := row["task_id"]; present && rawTaskID != nil {
+			archivedTaskID, ok := jsonInt64(rawTaskID)
+			if !ok || archivedTaskID <= 0 {
+				return nil, fmt.Errorf("归档 task_scope 行 task_id=%v 非法，拒绝恢复", rawTaskID)
+			}
+			if boundTaskID > 0 && archivedTaskID != boundTaskID {
+				return nil, fmt.Errorf("归档 task_scope 行 task_id=%d 与恢复任务 %d 不匹配，拒绝恢复", archivedTaskID, boundTaskID)
+			}
+			boundTaskID = archivedTaskID
+		}
 		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 {
 			exists, err := rowExists(tx, "companies", companyID)
 			if err != nil {
@@ -719,6 +738,7 @@ func restoreTaskScopes(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 				continue
 			}
 		}
+		row["task_id"] = boundTaskID
 		kept = append(kept, row)
 	}
 	if len(kept) == 0 {
@@ -729,14 +749,35 @@ func restoreTaskScopes(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	return warnings, err
 }
 
+// restoreTaskLLMProfiles 是兼容旧调用的入口：从归档行推断统一的 task_id。
 func restoreTaskLLMProfiles(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
+	return restoreTaskLLMProfilesForTask(tx, 0, raw)
+}
+
+// restoreTaskLLMProfilesForTask 逐行核验并绑定当前恢复任务的 task_id 后再插入：
+// 归档里混入其它任务的配置链项一律拒绝，不按行自带的 task_id 写到别的任务上。
+func restoreTaskLLMProfilesForTask(tx *sql.Tx, expectedTaskID int64, raw json.RawMessage) ([]string, error) {
 	rows, err := decodeArchiveRows(raw)
 	if err != nil {
 		return nil, err
 	}
 	warnings := []string{}
 	position := 0
+	boundTaskID := expectedTaskID
 	for _, row := range rows {
+		if rawTaskID, present := row["task_id"]; present && rawTaskID != nil {
+			archivedTaskID, ok := jsonInt64(rawTaskID)
+			if !ok || archivedTaskID <= 0 {
+				return nil, fmt.Errorf("归档 task_llm_profiles 行 task_id=%v 非法，拒绝恢复", rawTaskID)
+			}
+			if boundTaskID > 0 && archivedTaskID != boundTaskID {
+				return nil, fmt.Errorf("归档 task_llm_profiles 行 task_id=%d 与恢复任务 %d 不匹配，拒绝恢复", archivedTaskID, boundTaskID)
+			}
+			boundTaskID = archivedTaskID
+		}
+		if boundTaskID <= 0 {
+			return nil, fmt.Errorf("归档 task_llm_profiles 行缺少可绑定的 task_id，拒绝恢复")
+		}
 		profileID, ok := jsonInt64(row["profile_id"])
 		if !ok {
 			warnings = append(warnings, fmt.Sprintf("LLM 配置 %d 已删除，配置链项已跳过", profileID))
@@ -750,7 +791,6 @@ func restoreTaskLLMProfiles(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 			warnings = append(warnings, fmt.Sprintf("LLM 配置 %d 已删除，配置链项已跳过", profileID))
 			continue
 		}
-		taskID, _ := jsonInt64(row["task_id"])
 		status, _ := row["status"].(string)
 		lastError, _ := row["last_error"].(string)
 		exhaustedAt, _ := row["exhausted_at"].(string)
@@ -758,7 +798,7 @@ func restoreTaskLLMProfiles(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 		updatedAt, _ := row["updated_at"].(string)
 		if _, err := tx.Exec(`INSERT INTO task_llm_profiles(task_id,profile_id,position,status,last_error,exhausted_at,created_at,updated_at)
 	VALUES($1,$2,$3,$4,NULLIF($5,''),$6::timestamptz,COALESCE($7::timestamptz,now()),COALESCE($8::timestamptz,now()))
-	ON CONFLICT DO NOTHING`, taskID, profileID, position, status, lastError,
+	ON CONFLICT DO NOTHING`, boundTaskID, profileID, position, status, lastError,
 			nilIfEmptyString(exhaustedAt), nilIfEmptyString(createdAt), nilIfEmptyString(updatedAt)); err != nil {
 			return nil, err
 		}
@@ -767,12 +807,49 @@ func restoreTaskLLMProfiles(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	return warnings, nil
 }
 
+// restoreInterceptRows 是兼容旧调用的入口：从归档行推断统一的文本 task_id。
 func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
+	return restoreInterceptRowsForTask(tx, 0, raw)
+}
+
+// restoreInterceptRowsForTask 恢复审批行时逐行核验 task_id 并绑定当前恢复任务，
+// 防止归档里混入其它任务的审批行。
+func restoreInterceptRowsForTask(tx *sql.Tx, expectedTaskID int64, raw json.RawMessage) error {
 	rows, err := decodeArchiveRows(raw)
 	if err != nil {
 		return err
 	}
+	boundTaskID := ""
+	if expectedTaskID > 0 {
+		boundTaskID = strconv.FormatInt(expectedTaskID, 10)
+	}
 	for _, row := range rows {
+		if expectedTaskID > 0 {
+			// 生产恢复：归档行若自带 task_id，必须是当前恢复任务 id；缺列则补当前 id。
+			if rawTaskID, present := row["task_id"]; present && rawTaskID != nil {
+				archivedTaskID, ok := jsonInt64(rawTaskID)
+				if !ok || archivedTaskID != expectedTaskID {
+					return fmt.Errorf("归档 intercept_pending 行 task_id=%v 与恢复任务 %d 不匹配，拒绝恢复", rawTaskID, expectedTaskID)
+				}
+			}
+			row["task_id"] = boundTaskID
+		} else {
+			// 兼容旧调用：推断归档内统一的 task_id（允许历史文本形态），混装即拒绝。
+			if rawTaskID, present := row["task_id"]; present && rawTaskID != nil {
+				textID := fmt.Sprint(rawTaskID)
+				if n, ok := jsonInt64(rawTaskID); ok {
+					textID = strconv.FormatInt(n, 10)
+				}
+				if boundTaskID != "" && textID != boundTaskID {
+					return fmt.Errorf("归档 intercept_pending 行 task_id=%s 与 %s 不一致，拒绝恢复", textID, boundTaskID)
+				}
+				boundTaskID = textID
+			}
+			if boundTaskID == "" {
+				return fmt.Errorf("归档 intercept_pending 行缺少可绑定的 task_id，拒绝恢复")
+			}
+			row["task_id"] = boundTaskID
+		}
 		// Archives predating approval snapshots lack this NOT NULL column.
 		if source, _ := row["decision_source"].(string); source == "" {
 			source = "unknown"

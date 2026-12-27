@@ -404,28 +404,6 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	if ttl == 0 {
 		ttl = DeleteApprovalDefaultTTL // 零值兜底；负值=显式已过期（过期流测试用）
 	}
-	// A-08 防疲劳（AUTO-31）：先合并（同 task+digest 在途 pending 复用同一单
-	// ——一个在途 digest 恰一张单，一次一议不变；已裁决行不合并，拒绝后重新
-	// 申请照常新开），再限速（窗口内待审超限拒绝建单）。
-	// AUTO-59：复用条件**同时**要求 scope_version 与运行面三面相同——只按
-	// task+digest 复用会让 A 意图的在途单被 B 意图（或另一个目录上的一次执行）
-	// 借走，正是本卡要消灭的借用。身份不同 ⇒ 各自建单（防疲劳限速照常生效）。
-	if existing, err := d.pendingDeleteApprovalByDigest(ctx, req.TaskID, req.Digest); err != nil {
-		return nil, fmt.Errorf("查在途同 digest 审批: %w", err)
-	} else if existing != nil && existing.ScopeVersion == scopeVersion &&
-		existing.AgentKey == req.AgentKey &&
-		existing.IntentID == req.IntentID &&
-		existing.WorkingDir == req.WorkingDir {
-		return existing, nil
-	}
-	// AUTO-48：范围已变更的在途同 digest 单**不得**被合并复用（复用等于让旧审批
-	// 继续有效）⇒ 另开新单；防疲劳限速照常生效，旧单等裁决或过期。
-	if n, err := d.countPendingDeleteApprovalsSince(ctx, req.TaskID, time.Now().Add(-DeleteApprovalBurstWindow)); err != nil {
-		return nil, fmt.Errorf("查审批防疲劳窗口: %w", err)
-	} else if n >= DeleteApprovalBurstLimit {
-		return nil, fmt.Errorf("删除审批防疲劳：任务 %d 在 %s 窗口内待审删除已达 %d 张，拒绝新单（请等待既有审批裁决或换非删除路径）",
-			req.TaskID, DeleteApprovalBurstWindow, n)
-	}
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return nil, fmt.Errorf("生成审批 id: %w", err)
@@ -466,6 +444,35 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	if err != nil {
 		return nil, fmt.Errorf("开启删除审批事务: %w", err)
 	}
+	defer tx.Rollback()
+	// 合并查询、窗口计数与插入同事务，并以事务级 advisory lock 串行化建单：
+	// 并发请求不会各自数到 n < burst 后各插一张，也不会给同一 digest 插出两张
+	// pending（不放宽任何安全判定，只消除读-改-写窗口）。
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, deleteApprovalCreateLockKey); err != nil {
+		return nil, fmt.Errorf("获取删除审批建单锁失败: %w", err)
+	}
+	// A-08 防疲劳（AUTO-31）：先合并（同 task+digest 在途 pending 复用同一单
+	// ——一个在途 digest 恰一张单，一次一议不变；已裁决行不合并，拒绝后重新
+	// 申请照常新开），再限速（窗口内待审超限拒绝建单）。
+	// AUTO-59：复用条件**同时**要求 scope_version 与运行面三面相同——只按
+	// task+digest 复用会让 A 意图的在途单被 B 意图（或另一个目录上的一次执行）
+	// 借走，正是本卡要消灭的借用。身份不同 ⇒ 各自建单（防疲劳限速照常生效）。
+	if existing, err := pendingDeleteApprovalByDigestQ(ctx, tx, req.TaskID, req.Digest); err != nil {
+		return nil, fmt.Errorf("查在途同 digest 审批: %w", err)
+	} else if existing != nil && existing.ScopeVersion == scopeVersion &&
+		existing.AgentKey == req.AgentKey &&
+		existing.IntentID == req.IntentID &&
+		existing.WorkingDir == req.WorkingDir {
+		return existing, nil
+	}
+	// AUTO-48：范围已变更的在途同 digest 单**不得**被合并复用（复用等于让旧审批
+	// 继续有效）⇒ 另开新单；防疲劳限速照常生效，旧单等裁决或过期。
+	if n, err := countPendingDeleteApprovalsSinceQ(ctx, tx, req.TaskID, time.Now().Add(-DeleteApprovalBurstWindow)); err != nil {
+		return nil, fmt.Errorf("查审批防疲劳窗口: %w", err)
+	} else if n >= DeleteApprovalBurstLimit {
+		return nil, fmt.Errorf("删除审批防疲劳：任务 %d 在 %s 窗口内待审删除已达 %d 张，拒绝新单（请等待既有审批裁决或换非删除路径）",
+			req.TaskID, DeleteApprovalBurstWindow, n)
+	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO delete_approvals
 		   (id, task_id, session_id, tool_name, target_refs, action_payload,
@@ -495,10 +502,23 @@ func (d *DB) CreateDeleteApproval(ctx context.Context, req DeleteApprovalRequest
 	return row, nil
 }
 
+// deleteApprovalCreateLockKey 是建单合并+窗口限速的事务级 advisory 锁键
+// （与 schema/company/evidence/audit 等保留键不冲突）。
+const deleteApprovalCreateLockKey int64 = 7337741007
+
+// deleteApprovalQuerier 让合并查询与窗口计数既能走 *DB 也能走建单事务 *sql.Tx。
+type deleteApprovalQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // pendingDeleteApprovalByDigest 读同 task+digest 的在途 pending 单（防疲劳合并
 // 用；不存在返回 nil, nil）。
 func (d *DB) pendingDeleteApprovalByDigest(ctx context.Context, taskID int64, digest string) (*DeleteApproval, error) {
-	row, err := scanDeleteApproval(d.QueryRowContext(ctx,
+	return pendingDeleteApprovalByDigestQ(ctx, d, taskID, digest)
+}
+
+func pendingDeleteApprovalByDigestQ(ctx context.Context, q deleteApprovalQuerier, taskID int64, digest string) (*DeleteApproval, error) {
+	row, err := scanDeleteApproval(q.QueryRowContext(ctx,
 		`SELECT `+deleteApprovalColumns+`
 		   FROM delete_approvals WHERE task_id=$1 AND action_digest=$2 AND status='pending'
 		   ORDER BY requested_at DESC LIMIT 1`, taskID, digest))
@@ -514,8 +534,12 @@ func (d *DB) pendingDeleteApprovalByDigest(ctx context.Context, taskID int64, di
 // countPendingDeleteApprovalsSince 统计任务自 since 起的在途 pending 单数
 // （防疲劳限速窗口计数）。
 func (d *DB) countPendingDeleteApprovalsSince(ctx context.Context, taskID int64, since time.Time) (int, error) {
+	return countPendingDeleteApprovalsSinceQ(ctx, d, taskID, since)
+}
+
+func countPendingDeleteApprovalsSinceQ(ctx context.Context, q deleteApprovalQuerier, taskID int64, since time.Time) (int, error) {
 	var n int
-	if err := d.QueryRowContext(ctx,
+	if err := q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM delete_approvals WHERE task_id=$1 AND status='pending' AND requested_at >= $2`,
 		taskID, since).Scan(&n); err != nil {
 		return 0, err

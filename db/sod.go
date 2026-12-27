@@ -12,6 +12,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -337,37 +338,53 @@ func (d *DB) ResolveAdversarialReview(id int64, by, resolution, status string) e
 	default:
 		return fmt.Errorf("对抗复核状态只能是 pending/claimed/resolved/dismissed，收到 %q", status)
 	}
-	// 守卫：结案人不得等于提出人（见 ErrSoDReviewSelfCertification）。
-	//
-	// 写成 SQL 条件而不是先查后写，是为了避免「查出来是提出人 → 放行」的竞态：
-	// 并发下两个结案请求都可能读到同一份 source_agent。UPDATE 的 WHERE 里直接排除，
-	// 由数据库在同一条语句内判定 ⇒ 不存在检查与写入之间的窗口。
-	//
-	// 两边为空时（source_agent 与 by 都是 ''）不算自证：那是「拿不到身份」的降级
-	// 情形，不是「自己给自己盖章」，不该在这里硬失败。
-	res, err := d.Exec(`
+	// 状态 CAS + 自证守卫 + 审计入链全在同一事务：结案不可重复、不可无痕。
+	tx, err := d.BeginTx(context.Background(), nil)
+	if err != nil {
+		return fmt.Errorf("开对抗复核结案事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	// 守卫：结案人不得等于提出人（见 ErrSoDReviewSelfCertification）；提出人非空
+	// 而结案人为空时也必须拒绝（空身份不能绕过自证判定）。写成 SQL WHERE 条件
+	// 而不是先查后写，消除「查出来不是提出人 → 放行」的竞态。
+	// 两边都为空时保留「拿不到身份」的降级口径，不算自证。
+	var taskID int64
+	var sourceAgent, toolName string
+	err = tx.QueryRowContext(context.Background(), `
 UPDATE sod_adversarial_review_pending
    SET status=$2, claimed_by=$3, resolution=$4, updated_at=now()
  WHERE id=$1
-   AND NOT (source_agent <> '' AND $3 <> '' AND source_agent = $3)`, id, status, by, resolution)
-	if err != nil {
-		return fmt.Errorf("结案对抗复核项失败: %w", err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("读取对抗复核结案结果失败: %w", err)
-	}
-	if n == 0 {
-		// 0 行有两种原因，必须区分：项不存在，还是被自证守卫挡下。
-		// 调用方对这两种情况的处理完全不同（前者可重试，后者必须换对抗者）。
+   AND status IN ($5,$6)
+   AND (source_agent = '' OR $3 <> '')
+   AND NOT (source_agent <> '' AND source_agent = $3)
+ RETURNING COALESCE(task_id,0), source_agent, tool_name`,
+		id, status, by, resolution, SoDReviewPending, SoDReviewClaimed).
+		Scan(&taskID, &sourceAgent, &toolName)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 0 行要区分两种原因：项不存在/已终态（可重试或不处理），还是被自证守卫挡下
+		// （必须换对抗者，不能重试）。
 		var proposer string
-		if qerr := d.QueryRow(`SELECT source_agent FROM sod_adversarial_review_pending WHERE id=$1`, id).
-			Scan(&proposer); qerr == nil && proposer != "" && proposer == by {
+		if qerr := tx.QueryRowContext(context.Background(),
+			`SELECT source_agent FROM sod_adversarial_review_pending WHERE id=$1`, id).
+			Scan(&proposer); qerr == nil && proposer != "" && (by == "" || proposer == by) {
 			return ErrSoDReviewSelfCertification
 		}
 		return ErrSoDReviewNotFound
 	}
-	return nil
+	if err != nil {
+		return fmt.Errorf("结案对抗复核项失败: %w", err)
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"review_id": id, "task_id": taskID, "source_agent": sourceAgent,
+		"tool_name": toolName, "status": status,
+	})
+	if _, err := d.AppendAuditEventTx(tx, AuditEvent{
+		Actor: by, ToolName: "sod", Action: "adversarial_review:" + status,
+		Reason: resolution, Payload: payload, Source: "sod",
+	}); err != nil {
+		return fmt.Errorf("结案写审计链失败（已回滚结案）: %w", err)
+	}
+	return tx.Commit()
 }
 
 // DismissStaleAdversarialReviews 把挂起超过 ttl 的 needs_review 项批量结案为

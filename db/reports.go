@@ -224,9 +224,16 @@ func (d *DB) UpdateReport(id int64, title, content, tags *string) (int64, error)
 			return 0, fmt.Errorf("报告标题不能为空")
 		}
 	}
-	// 系统标签 forward-only：读原 tags，含系统标签则并入新集合。
+	// 系统标签 forward-only：在同一事务里 FOR UPDATE 锁住报告行后读原 tags，
+	// 含系统标签则并入新集合，再更新；并发两次改 tags 不会互相覆盖、也不会把
+	// reartex:report 洗掉。
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
 	var oldTags string
-	if err := d.QueryRow(`SELECT COALESCE(tags,'') FROM reports WHERE id=$1`, id).Scan(&oldTags); err != nil {
+	if err := tx.QueryRow(`SELECT COALESCE(tags,'') FROM reports WHERE id=$1 FOR UPDATE`, id).Scan(&oldTags); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, ErrReportNotFound
 		}
@@ -241,7 +248,7 @@ func (d *DB) UpdateReport(id int64, title, content, tags *string) (int64, error)
 		*tags = normalizeReportTags(merged)
 	}
 	var n int64
-	err := d.QueryRow(`
+	err = tx.QueryRow(`
 UPDATE reports SET
   title = COALESCE(NULLIF($2,''), title),
   content = COALESCE($3, content),
@@ -252,7 +259,13 @@ WHERE id=$1 RETURNING id`,
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrReportNotFound
 	}
-	return n, err
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // DeleteReport 删除一份报告；返回是否真的删了。

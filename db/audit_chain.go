@@ -6,9 +6,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // 审计链：平台自身的安全判定（deny / ask / timeout）按顺序追加成一条哈希链。
@@ -34,7 +37,8 @@ import (
 //
 // 链的每条都引用上一条的 digest，写入必须严格有序：两个 goroutine 同时追加会
 // 算出两条引用同一个 prev_digest 的记录，链当场断掉。用进程内的锁把写入排成
-// 单写者（对应审计要求里的「单写协程串行化」）。
+// 单写者（对应审计要求里的「单写协程串行化」）；跨进程由 pg_advisory_xact_lock
+// 串行化（见 AppendAuditEventTx）。
 var appendAuditMu sync.Mutex
 
 // auditKeyID 标记 HMAC 行（key_id 列）。空串 = 旧 SHA-256 行（存量/未配密钥）。
@@ -122,42 +126,113 @@ func canonicalJSON(payload []byte) []byte {
 	return out
 }
 
+// auditChainLockKey 是审计链 seq 分配的事务级 advisory 锁键（跨进程串行化，
+// 避免多实例各自读到同一个尾行、算出两个 seq 相同的条目）。
+// 与 schemaMigrationLockKey / findingEvidenceLockKey / companyScopeMutationLock
+// 等保留键不冲突。
+const auditChainLockKey int64 = 7337741006
+
+// auditAppendMaxRetries 是同一事务内遇到 seq 唯一键冲突时的重读重试上限。
+const auditAppendMaxRetries = 5
+
 // AppendAuditEvent 追加一条审计事件，返回它的 digest。
 //
 // best-effort 由调用方决定：这里返回错误，不吞。已配置审计密钥 ⇒ HMAC 行
 // （source 纳入摘要，key_id='hmac-v1'）；未配置 ⇒ 旧无密钥口径（存量部署过渡态，
 // server 装配时告警）。
+//
+// 链上 seq 的分配用事务级 advisory lock + 尾行 FOR UPDATE 串行化；并发冲突
+// （唯一键 23505 / 可序列化失败 40001）在同一事务内重读链尾重试。
+// 全程只 INSERT，append-only 哈希链口径不变。
 func (d *DB) AppendAuditEvent(ev AuditEvent) (string, error) {
-	appendAuditMu.Lock()
-	defer appendAuditMu.Unlock()
-
-	payload := canonicalJSON(ev.Payload)
-	var prevDigest string
-	var lastSeq int64
-	row := d.QueryRow(`SELECT seq, digest FROM audit_events ORDER BY seq DESC LIMIT 1`)
-	switch err := row.Scan(&lastSeq, &prevDigest); err {
-	case nil:
-	case sql.ErrNoRows:
-		lastSeq = 0
-		prevDigest = ""
-	default:
-		return "", err
-	}
-	seq := lastSeq + 1
-	keyID := ""
-	digest := auditDigest(prevDigest, seq, ev.Actor, ev.ToolName, ev.Action, ev.Reason, payload)
-	if len(d.auditKey) > 0 {
-		keyID = auditKeyID
-		digest = auditDigestHMAC(d.auditKey, prevDigest, seq, ev.Actor, ev.ToolName, ev.Action, ev.Reason, ev.Source, payload)
-	}
-	_, err := d.Exec(`
-INSERT INTO audit_events(seq, actor, tool_name, action, reason, payload, digest, prev_digest, source, key_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		seq, ev.Actor, ev.ToolName, ev.Action, ev.Reason, payload, digest, prevDigest, ev.Source, keyID)
+	tx, err := d.Begin()
 	if err != nil {
 		return "", err
 	}
+	defer tx.Rollback()
+	digest, err := d.AppendAuditEventTx(tx, ev)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
 	return digest, nil
+}
+
+// AppendAuditEventTx 在调用方事务内追加一条审计事件，返回它的 digest。
+//
+// 用于「状态写入 + 审计入链」必须原子的路径：状态改了而审计没写进去，或审计
+// 写了而状态回滚，都会让事后追责失真。appendAuditMu 与事务级 advisory lock
+// 共同保证进程内、跨进程都只有单一写者；digest 计算口径与 AppendAuditEvent 一致。
+func (d *DB) AppendAuditEventTx(tx *sql.Tx, ev AuditEvent) (string, error) {
+	if tx == nil {
+		return "", errors.New("审计链写入缺少事务")
+	}
+	appendAuditMu.Lock()
+	defer appendAuditMu.Unlock()
+
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, auditChainLockKey); err != nil {
+		return "", fmt.Errorf("获取审计链写锁失败: %w", err)
+	}
+	payload := canonicalJSON(ev.Payload)
+	const savepoint = "artex_audit_append_retry"
+
+	for attempt := 0; attempt < auditAppendMaxRetries; attempt++ {
+		var prevDigest string
+		var lastSeq int64
+		err := tx.QueryRow(`SELECT seq, digest FROM audit_events ORDER BY seq DESC LIMIT 1 FOR UPDATE`).
+			Scan(&lastSeq, &prevDigest)
+		switch {
+		case err == nil:
+		case errors.Is(err, sql.ErrNoRows):
+			lastSeq = 0
+			prevDigest = ""
+		default:
+			return "", err
+		}
+		seq := lastSeq + 1
+		keyID := ""
+		digest := auditDigest(prevDigest, seq, ev.Actor, ev.ToolName, ev.Action, ev.Reason, payload)
+		if d != nil && len(d.auditKey) > 0 {
+			keyID = auditKeyID
+			digest = auditDigestHMAC(d.auditKey, prevDigest, seq, ev.Actor, ev.ToolName, ev.Action, ev.Reason, ev.Source, payload)
+		}
+		if _, err := tx.Exec(`SAVEPOINT ` + savepoint); err != nil {
+			return "", err
+		}
+		_, err = tx.Exec(`
+INSERT INTO audit_events(seq, actor, tool_name, action, reason, payload, digest, prev_digest, source, key_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+			seq, ev.Actor, ev.ToolName, ev.Action, ev.Reason, payload, digest, prevDigest, ev.Source, keyID)
+		if err == nil {
+			if _, err := tx.Exec(`RELEASE SAVEPOINT ` + savepoint); err != nil {
+				return "", err
+			}
+			return digest, nil
+		}
+		if _, rbErr := tx.Exec(`ROLLBACK TO SAVEPOINT ` + savepoint); rbErr != nil {
+			return "", fmt.Errorf("回滚审计插入保存点失败: %w（原错误: %v）", rbErr, err)
+		}
+		if !auditAppendRetryable(err) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("审计链 seq 冲突重试 %d 次仍失败", auditAppendMaxRetries)
+}
+
+// auditAppendRetryable 判断审计插入是否是可重读链尾后重试的并发冲突。
+func auditAppendRetryable(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "23505", "40001", "40P01":
+		return true
+	default:
+		return false
+	}
 }
 
 // AuditChainTail 返回链上最后一条的 seq（空链为 0）。导出：锚点接口（server）

@@ -15,6 +15,7 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -134,13 +135,24 @@ func (d *DB) EnsureTaskStrategySnapshot(taskID int64) ([]StrategySnapshotEntry, 
 	if len(entries) > 0 {
 		return entries, nil
 	}
-	// 空快照：查收据，区分「已生成（当时库里没有可用策略）」与「还没生成」。
-	taken, err := d.strategySnapshotTaken(taskID)
+	// 抢占「已生成」收据：task_strategy_snapshot_meta.task_id 是主键，并发调用
+	// 只有一个能插入成功；其余调用在唯一索引上等赢家提交后直接读赢家的快照，
+	// 避免两份候选集合各写一部分形成「并集」（组内同版本约束被破坏）。
+	// 赢家中途失败 ⇒ 事务回滚、收据消失，后续调用可重新抢占。
+	tx, err := d.Begin()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("开任务策略快照事务失败: %w", err)
 	}
-	if taken {
-		return []StrategySnapshotEntry{}, nil
+	defer tx.Rollback()
+	var claimed int64
+	err = tx.QueryRow(`INSERT INTO task_strategy_snapshot_meta(task_id, strategy_count)
+		VALUES($1,0) ON CONFLICT (task_id) DO NOTHING RETURNING task_id`, taskID).Scan(&claimed)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 收据已由别的调用方落定（其事务已提交，READ COMMITTED 可见其快照）。
+		return d.TaskStrategySnapshot(taskID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("抢占任务策略快照收据失败: %w", err)
 	}
 	sig, err := d.Assets().TaskAssetSignature(taskID)
 	if err != nil {
@@ -150,8 +162,11 @@ func (d *DB) EnsureTaskStrategySnapshot(taskID int64) ([]StrategySnapshotEntry, 
 	if err != nil {
 		return nil, err
 	}
-	if err := d.writeTaskStrategySnapshot(taskID, matches); err != nil {
+	if err := writeTaskStrategySnapshotTx(tx, taskID, matches); err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("提交任务策略快照失败: %w", err)
 	}
 	return d.TaskStrategySnapshot(taskID)
 }
@@ -175,6 +190,17 @@ func (d *DB) writeTaskStrategySnapshot(taskID int64, matches []StrategyMatch) er
 		return fmt.Errorf("开事务失败: %w", err)
 	}
 	defer tx.Rollback()
+	if err := writeTaskStrategySnapshotTx(tx, taskID, matches); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交任务策略快照失败: %w", err)
+	}
+	return nil
+}
+
+// writeTaskStrategySnapshotTx 是已抢占 meta 收据后的事务内写入。
+func writeTaskStrategySnapshotTx(tx *sql.Tx, taskID int64, matches []StrategyMatch) error {
 	for _, m := range matches {
 		if _, err := tx.Exec(`
 INSERT INTO task_strategy_snapshot(task_id, strategy_id, version, summary)
@@ -183,13 +209,9 @@ VALUES($1,$2,$3,$4) ON CONFLICT (task_id, strategy_id) DO NOTHING`,
 			return fmt.Errorf("写任务策略快照失败: %w", err)
 		}
 	}
-	if _, err := tx.Exec(`
-INSERT INTO task_strategy_snapshot_meta(task_id, strategy_count)
-VALUES($1,$2) ON CONFLICT (task_id) DO NOTHING`, taskID, len(matches)); err != nil {
-		return fmt.Errorf("写任务策略快照收据失败: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("提交任务策略快照失败: %w", err)
+	if _, err := tx.Exec(`UPDATE task_strategy_snapshot_meta SET strategy_count=$2 WHERE task_id=$1`,
+		taskID, len(matches)); err != nil {
+		return fmt.Errorf("更新任务策略快照收据失败: %w", err)
 	}
 	return nil
 }

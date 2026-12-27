@@ -210,6 +210,8 @@ func (d *DB) SetNotificationChannelEnabled(ctx context.Context, id int64, enable
 			return ErrNotificationChannelNotFound
 		}
 		if !enabled {
+			// CAS 只覆盖在途状态 pending/sending：已 skipped / sent / failed / uncertain
+			// 的投递不得被回写，避免停用渠道把已终态投递翻成 skipped（或被后续流程复活）。
 			if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries SET state=$2, last_error=$3
 WHERE channel_id=$1 AND state IN ($4,$5)`,
 				id, NotifyStateSkipped, "渠道已停用", NotifyStatePending, NotifyStateSending); err != nil {

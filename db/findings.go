@@ -229,8 +229,17 @@ func (d *DB) writeFindingLevels(id int64, impact, evidence, requested int, reaso
 		return err
 	}
 	defer tx.Rollback()
+	if err := writeFindingLevelsTx(context.Background(), tx, id, impact, evidence, requested, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// writeFindingLevelsTx 是 writeFindingLevels 的事务内实现，供 ApplyFindingLevels
+// 在持有 findings 行锁的同一事务里复用（避免「读旧值 → 覆盖写」竞态）。
+func writeFindingLevelsTx(ctx context.Context, tx *sql.Tx, id int64, impact, evidence, requested int, reason string) error {
 	var nodeID sql.NullInt64
-	err = tx.QueryRow(`UPDATE findings
+	err := tx.QueryRowContext(ctx, `UPDATE findings
 		SET impact_level=$1, evidence_level=$2, evidence_level_requested=$3, evidence_level_reason=$4
 		WHERE id=$5 RETURNING node_id`, impact, evidence, requested, reason, id).Scan(&nodeID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -240,7 +249,7 @@ func (d *DB) writeFindingLevels(id int64, impact, evidence, requested int, reaso
 		return err
 	}
 	if nodeID.Valid {
-		if _, err := tx.Exec(`UPDATE exploration_nodes
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
 			SET payload = jsonb_set(
 				jsonb_set(
 					jsonb_set(
@@ -252,7 +261,7 @@ func (d *DB) writeFindingLevels(id int64, impact, evidence, requested int, reaso
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // resolveFindingLevels 把自报的两维收成可落库的四元组。
@@ -290,10 +299,18 @@ func (d *DB) ApplyFindingLevels(id int64, impact, evidence *int) error {
 	if err := d.EnsureFindingLevelsSchema(); err != nil {
 		return err
 	}
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// FOR UPDATE 锁住 finding 行：读旧 impact/自报/证据、查复测、写回四列与节点
+	// payload 全在同一事务内完成，并发调用不再互相覆盖。
 	var curImpact, requested int
 	var evidenceText string
-	err := d.QueryRow(`SELECT impact_level, evidence_level_requested, COALESCE(evidence,'')
-		FROM findings WHERE id=$1`, id).Scan(&curImpact, &requested, &evidenceText)
+	err = tx.QueryRowContext(ctx, `SELECT impact_level, evidence_level_requested, COALESCE(evidence,'')
+		FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&curImpact, &requested, &evidenceText)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrFindingNotFound
 	}
@@ -307,14 +324,17 @@ func (d *DB) ApplyFindingLevels(id int64, impact, evidence *int) error {
 		requested = *evidence
 	}
 	var reproduced bool
-	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_retests WHERE finding_id=$1 AND verdict='reproduced')`, id).Scan(&reproduced); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM finding_retests WHERE finding_id=$1 AND verdict='reproduced')`, id).Scan(&reproduced); err != nil {
 		return err
 	}
 	applied, reason, err := CapEvidenceLevel(requested, evidenceText, reproduced)
 	if err != nil {
 		return err
 	}
-	return d.writeFindingLevels(id, curImpact, applied, requested, reason)
+	if err := writeFindingLevelsTx(ctx, tx, id, curImpact, applied, requested, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RefreshFindingEvidenceLevel 按当前证据正文和是否已有 reproduced 复测，
@@ -611,6 +631,9 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 	if pageSize <= 0 {
 		pageSize = 20
 	}
+	if pageSize > findingPageMaxSize {
+		pageSize = findingPageMaxSize
+	}
 	f, err := d.applyAssetScope(f)
 	if err != nil {
 		return nil, 0, err
@@ -847,16 +870,27 @@ RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8C
 	return intentID, audit, nil
 }
 
+// 导出与分页的资源上限：防止无界 IN 列表、全表导出或超大 pageSize 打爆内存。
+const (
+	findingExportMaxIDs  = 500
+	findingExportMaxRows = 2000
+	findingPageMaxSize   = 200
+)
+
 // ListFindingsForExport returns findings for the 发现 page 导出功能，携带完整
-// report 字段、不分页。ids 非空时按这批 finding id 精确导出(勾选导出),忽略
-// filter;ids 为空时按 filter 导出(导出当前筛选/全部)。结果按严重等级降序、
-// 再按时间倒序,与「导出汇总报告」的分组顺序一致。
+// report 字段、有界导出（findingExportMaxRows / findingExportMaxIDs）。
+// ids 非空时按这批 finding id 精确导出(勾选导出),忽略 filter;ids 为空时按 filter
+// 导出(导出当前筛选/全部)。结果按严重等级降序、再按时间倒序,与「导出汇总报告」
+// 的分组顺序一致。
 func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, error) {
 	if err := d.EnsureFindingLevelsSchema(); err != nil {
 		return nil, err
 	}
 	if err := d.EnsureFindingReproductionSchema(); err != nil {
 		return nil, err
+	}
+	if len(ids) > findingExportMaxIDs {
+		return nil, fmt.Errorf("一次最多导出 %d 条指定 finding（收到 %d 条），请分批导出", findingExportMaxIDs, len(ids))
 	}
 	// 同事务批量写入的 created_at 可能完全相同，末尾以 f.id DESC 兜底保证行序确定。
 	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 WHEN 'info' THEN 0 ELSE 0 END DESC, f.created_at DESC, f.id DESC`
@@ -874,7 +908,9 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 			FROM findings f
 			` + findingSelectJoin + `
 			WHERE f.id IN (` + strings.Join(ph, ",") + `)
-			` + order
+			` + order + `
+			LIMIT $` + strconv.Itoa(len(ids)+1)
+		args = append(args, findingExportMaxRows)
 	} else {
 		scoped, err := d.applyAssetScope(f)
 		if err != nil {
@@ -884,8 +920,9 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		q = `SELECT ` + cols + `
 			FROM findings f
 			` + findingSelectJoin + where + `
-			` + order
-		args = wargs
+			` + order + `
+			LIMIT $` + strconv.Itoa(len(wargs)+1)
+		args = append(wargs, findingExportMaxRows)
 	}
 
 	rows, err := d.Query(q, args...)
@@ -1100,12 +1137,18 @@ func (d *DB) SetFindingReportByNodeID(nodeID int64, report string) (int64, error
 // setFindingCol updates one text column on the standalone finding row AND mirrors
 // the new value into the originating exploration node's payload under jsonKey, so the
 // per-task 发现 Tab (which reads the node payload, not this table) stays in sync.
-// Returns rows affected (0 when no finding has that id); the node sync is best-effort.
+// Returns rows affected (0 when no finding has that id); both writes share one
+// transaction and node sync errors propagate (rollback the column update).
 // col and jsonKey MUST be trusted constants (they are interpolated into SQL) — never
 // pass user input.
 func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
 	var nodeID *int64
-	err := d.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
+	err = tx.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -1113,9 +1156,14 @@ func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
 		return 0, err
 	}
 	if nodeID != nil {
-		_, _ = d.Exec(`UPDATE exploration_nodes
+		if _, err := tx.Exec(`UPDATE exploration_nodes
 			SET payload = jsonb_set(payload, '{`+jsonKey+`}', to_jsonb($1::text))
-			WHERE id = $2`, val, *nodeID)
+			WHERE id = $2`, val, *nodeID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return 1, nil
 }

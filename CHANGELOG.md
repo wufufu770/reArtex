@@ -1,3 +1,13 @@
+## 0.18.465 — fix(transactions)：P2事务与状态机一致性批量收口（独立审计 CA3，A-16）
+
+**现状（独立审计 P2）**：`ApplyFindingLevels`/`setFindingCol` 无锁读改写与吞错同步；删除审批限速在事务外；异常处置/共享上下文/策略裁决/对抗复核状态与审计不同事务；审计链 seq 仅进程内 mutex；策略快照首次冻结非原子；报告 tags 锁外覆盖；归档恢复不绑 taskID；通知状态可复活；导出/分页无上界。
+
+**落地**：`AppendAuditEventTx`（advisory lock + 尾行 FOR UPDATE + 冲突重试）并接线；行锁/事务 CAS/快照收据抢占/恢复 taskID 绑定/通知 `state='sending'` 守卫/导出与分页上限；append-only 哈希链与全部安全判定零放宽（A-16 留痕）。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./...` 全绿；`db/notification_test.go` 状态转换断言同步 CAS 口径。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.464 — fix(errors/fail-open)：P2错误吞没与fail-open批量收口（独立审计 CA2）
 
 **现状（独立审计 P2）**：`finding_workflow` 吞 `RowsAffected` 错；`goals` 零目标回退写失败仍启动任务；`GetDevice` 任意错误判未登记污染拒绝审计；`AppendMemoryEntryActive` 未翻译 `*MemoryCapError`；启动恢复熔断状态吞读库错；外部通道读设置/资产导入审计写静默吞错。

@@ -259,11 +259,11 @@ func (d *DB) claimDeliveries(ctx context.Context, lease time.Duration, cq claimQ
 	}
 	// 置 sending 并把 next_attempt_at 推到未来：这个未来时刻即租约到期时间，
 	// 「租约未到期」与「未到重试时间」因此共用同一个条件表达，不需要新增列。
-	ph, idArgs := placeholders(3, ids)
+	ph, idArgs := placeholders(5, ids)
 	if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, attempts=attempts+1, next_attempt_at=now()+make_interval(secs => $2)
-WHERE id IN (`+ph+`)`,
-		append([]any{NotifyStateSending, lease.Seconds()}, idArgs...)...); err != nil {
+WHERE id IN (`+ph+`) AND state IN ($3,$4)`,
+		append([]any{NotifyStateSending, lease.Seconds(), NotifyStatePending, NotifyStateSending}, idArgs...)...); err != nil {
 		return nil, err
 	}
 	if postClaim != nil {
@@ -320,7 +320,7 @@ func (d *DB) MarkDeliveriesSent(ctx context.Context, ids []int64) error {
 		return nil
 	}
 	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
-SET state=$1, sent_at=now(), last_error='' WHERE id IN (`+ph+`)`, append([]any{NotifyStateSent}, args...)...)
+SET state=$1, sent_at=now(), last_error='' WHERE id IN (`+ph+`) AND state='sending'`, append([]any{NotifyStateSent}, args...)...)
 	return err
 }
 
@@ -350,7 +350,7 @@ func (d *DB) RescheduleDeliveries(ctx context.Context, ids []int64, delay time.D
 	}
 	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, next_attempt_at=now()+make_interval(secs => $2), last_error=$3
-WHERE id IN (`+ph+`)`,
+WHERE id IN (`+ph+`) AND state='sending'`,
 		append([]any{NotifyStatePending, delay.Seconds(), truncateNotifyError(errMsg)}, args...)...)
 	return err
 }
@@ -371,7 +371,7 @@ func (d *DB) DeferDeliveries(ctx context.Context, ids []int64, reason string) er
 	}
 	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, attempts=GREATEST(attempts-1, 0), next_attempt_at=now(), last_error=$2
-WHERE id IN (`+ph+`)`,
+WHERE id IN (`+ph+`) AND state='sending'`,
 		append([]any{NotifyStatePending, truncateNotifyError(reason)}, args...)...)
 	return err
 }
@@ -383,7 +383,7 @@ func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) err
 	if len(args) == 0 {
 		return nil
 	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries SET state=$1, last_error=$2 WHERE id IN (`+ph+`)`,
+	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries SET state=$1, last_error=$2 WHERE id IN (`+ph+`) AND state='sending'`,
 		append([]any{NotifyStateFailed, truncateNotifyError(errMsg)}, args...)...)
 	return err
 }

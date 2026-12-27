@@ -245,8 +245,13 @@ func (d *DB) CreateSessionContextGrant(consumerID, sourceID int64, kinds []strin
 		Status:            SessionContextGrantActive,
 		CreatedBy:         strings.TrimSpace(createdBy),
 	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("开共享上下文授予事务失败: %w", err)
+	}
+	defer tx.Rollback()
 	var id int64
-	err = d.QueryRow(`INSERT INTO session_context_grants(consumer_session_id, source_session_id,
+	err = tx.QueryRow(`INSERT INTO session_context_grants(consumer_session_id, source_session_id,
   share_kinds, max_messages, status, created_by)
 VALUES ($1,$2,$3,$4,$5,$6)
 ON CONFLICT (consumer_session_id, source_session_id) DO UPDATE
@@ -263,8 +268,11 @@ RETURNING id`, consumerID, sourceID, strings.Join(effective, ","), maxMessages,
 	}
 	g.ID = id
 
-	if err := d.appendSessionShareAudit(sessionShareAuditGrantCreate, g, nil); err != nil {
+	if err := d.appendSessionShareAuditTx(tx, sessionShareAuditGrantCreate, g, nil); err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("提交共享上下文授予失败: %w", err)
 	}
 	return g, nil
 }
@@ -274,7 +282,12 @@ func (d *DB) RevokeSessionContextGrant(consumerID, sourceID int64) error {
 	if err := d.ensureSessionShareSchema(); err != nil {
 		return err
 	}
-	res, err := d.Exec(`UPDATE session_context_grants SET status='revoked', revoked_at=now()
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("开共享上下文撤销事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE session_context_grants SET status='revoked', revoked_at=now()
 WHERE consumer_session_id=$1 AND source_session_id=$2 AND status='active'`, consumerID, sourceID)
 	if err != nil {
 		return fmt.Errorf("撤销共享上下文授予失败: %w", err)
@@ -286,11 +299,16 @@ WHERE consumer_session_id=$1 AND source_session_id=$2 AND status='active'`, cons
 	if n == 0 {
 		return ErrSessionShareNotFound
 	}
-	g, err := d.SessionContextGrant(consumerID, sourceID)
+	g, err := scanSessionContextGrant(tx.QueryRow(`SELECT id, consumer_session_id, source_session_id, share_kinds, max_messages,
+  status, created_by, created_at, revoked_at
+FROM session_context_grants WHERE consumer_session_id=$1 AND source_session_id=$2`, consumerID, sourceID))
 	if err != nil {
+		return fmt.Errorf("读共享上下文授予失败: %w", err)
+	}
+	if err := d.appendSessionShareAuditTx(tx, sessionShareAuditGrantRevoke, g, nil); err != nil {
 		return err
 	}
-	return d.appendSessionShareAudit(sessionShareAuditGrantRevoke, g, nil)
+	return tx.Commit()
 }
 
 // SessionContextGrant 读一条授予（不存在时返回 nil, nil）。
@@ -438,6 +456,17 @@ func (d *DB) sessionSharedContext(consumerID int64, record bool) (*SessionShared
 		return nil, err
 	}
 
+	// 记账（读取账 + 审计链）与状态写入同事务：任一条失败就整体回滚，
+	// 不留「记了读取账却缺审计」或「只入链没账」的半写状态。
+	var tx *sql.Tx
+	if record {
+		tx, err = d.Begin()
+		if err != nil {
+			return nil, fmt.Errorf("开共享上下文记账事务失败: %w", err)
+		}
+		defer tx.Rollback()
+	}
+
 	for _, g := range active {
 		items, err := d.readSharedContextItems(g)
 		if err != nil {
@@ -471,18 +500,23 @@ func (d *DB) sessionSharedContext(consumerID int64, record bool) (*SessionShared
 		if err != nil {
 			return nil, fmt.Errorf("序列化共享消息 id 失败: %w", err)
 		}
-		if _, err := d.Exec(`INSERT INTO session_context_reads(grant_id, consumer_session_id,
+		if _, err := tx.Exec(`INSERT INTO session_context_reads(grant_id, consumer_session_id,
   source_session_id, message_count, token_estimate, message_ids)
 VALUES ($1,$2,$3,$4,$5,$6)`, g.ID, consumerID, g.SourceSessionID, len(items), source.TokenEstimate, raw); err != nil {
 			return nil, fmt.Errorf("写共享上下文读取账失败: %w", err)
 		}
-		// ③ 审计留痕：每次读取都进哈希链。
-		if err := d.appendSessionShareAudit(sessionShareAuditContextRead, &g, map[string]any{
+		// ③ 审计留痕：每次读取都进哈希链（与读取账同事务）。
+		if err := d.appendSessionShareAuditTx(tx, sessionShareAuditContextRead, &g, map[string]any{
 			"message_count":  len(items),
 			"token_estimate": source.TokenEstimate,
 			"message_ids":    ids,
 		}); err != nil {
 			return nil, err
+		}
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("提交共享上下文记账事务失败: %w", err)
 		}
 	}
 	return out, nil
@@ -710,11 +744,11 @@ func sessionDisplayName(s *Session) string {
 
 // ---------- 审计 ----------
 
-// appendSessionShareAudit 把共享上下文的一次动作写进审计哈希链。
+// sessionShareAuditEvent 组装一条共享上下文的审计事件。
 //
-// 用 db/audit_chain.go 的 AppendAuditEvent（平台自己的链）而不是另起一张表：
+// 用 db/audit_chain.go 的审计链（平台自己的链）而不是另起一张表：
 // 共享上下文的授予/撤销/读取都要经得起「事后有没有被动过手脚」的追问。
-func (d *DB) appendSessionShareAudit(action string, g *SessionContextGrant, extra map[string]any) error {
+func sessionShareAuditEvent(action string, g *SessionContextGrant, extra map[string]any) (AuditEvent, error) {
 	payload := map[string]any{}
 	if g != nil {
 		payload["grant_id"] = g.ID
@@ -729,15 +763,24 @@ func (d *DB) appendSessionShareAudit(action string, g *SessionContextGrant, extr
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("序列化共享上下文审计载荷失败: %w", err)
+		return AuditEvent{}, fmt.Errorf("序列化共享上下文审计载荷失败: %w", err)
 	}
-	if _, err := d.AppendAuditEvent(AuditEvent{
+	return AuditEvent{
 		Actor:    sessionShareAuditActor,
 		ToolName: sessionShareAuditTool,
 		Action:   action,
 		Reason:   "跨会话共享上下文",
 		Payload:  raw,
-	}); err != nil {
+	}, nil
+}
+
+// appendSessionShareAuditTx 在调用方事务内写共享上下文审计哈希链。
+func (d *DB) appendSessionShareAuditTx(tx *sql.Tx, action string, g *SessionContextGrant, extra map[string]any) error {
+	ev, err := sessionShareAuditEvent(action, g, extra)
+	if err != nil {
+		return err
+	}
+	if _, err := d.AppendAuditEventTx(tx, ev); err != nil {
 		return fmt.Errorf("写共享上下文审计失败: %w", err)
 	}
 	return nil
