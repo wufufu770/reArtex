@@ -1,3 +1,13 @@
+## 0.18.354 — fix(sod/shellcmd)：折叠键/文件越界/软链别名/jq 旗标闭合绕过（STEP3-4 G1，A-16）
+
+**现状**：`commandField`/`bashCommandForScope` 精确键匹配被 `COMMAND` 大小写折叠重复键欺骗（执行侧后值覆盖）；`FileToolLocalWrite` 未归一 `..` 致越界写获 `pass(local_task_dir)`；`BashLocalTaskDir` 忽略任务目录内软链别名；`jq --run-tests/--library-path` 与未知长旗漏只读判定；`ReadOnly`/`NoWriteSurface` 漏写语义与解释器写面。
+
+**落地**：两处 JSON 解码器改 `strings.EqualFold` 计折叠键、≥2 fail-closed；`FileToolLocalWrite` 加 `..` 拒绝 + `path.Clean` 边界；`BashLocalTaskDir` 最长存在前缀 `EvalSymlinks` 现形再判边界；jq 长旗白名单与写语义/解释器写面全部 fail-closed（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.353 — fix(web/mcp/findings/tray/tools/circuit/diffs)：跨实体串数据与fail-open展示闭环（STEP3-4 F3）
 
 **现状**：MCP 工具清单/findings 抽屉/技能托盘切换实体后旧响应串数据；系统工具页捕获关闭仍可启用流量工具且 Schema `null` 抛未捕获 TypeError；`sod/circuit` 与 `business-graph/diffs` 读失败展示旧数据或「一切正常放行」。

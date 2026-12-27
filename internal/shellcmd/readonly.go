@@ -9,6 +9,7 @@ package shellcmd
 // 非 fd 复制，一律拒绝豁免。
 
 import (
+	"path"
 	"regexp"
 	"strings"
 )
@@ -131,12 +132,36 @@ func knownCommand(head string) bool {
 }
 
 // jqDangerousFlags 是会让 jq 从文件/参数列表/库目录加载程序或数据的旗标；
-// 出现任一即 fail-closed 非只读（P1-1：jq -n -f /dev/stdin 绕过）。
+// 出现任一即 fail-closed 非只读（P1-1：jq -n -f /dev/stdin 绕过；
+// A-P1-3：补 --run-tests 执行 jq 测试文件与 -L 长别名 --library-path 加载模块）。
 var jqDangerousFlags = []string{
 	"--from-file", "--from_file", "--args", "--jsonargs", "--slurpfile", "--argfile", "--rawfile",
+	"--run-tests", "--library-path",
 }
 
-// jqDangerousFlagsPresent 检查 jq 旗标（含 --flag=value 与短旗组合 -nf/-Ldir）。
+// jqSafeLongFlags 是 jq 明确无执行/文件加载语义的长旗白名单；
+// 名单外（含未知长旗与 getopt 唯一缩写）一律 fail-closed 视作危险旗标。
+var jqSafeLongFlags = map[string]bool{
+	"--compact-output": true, "--color-output": true, "--monochrome-output": true,
+	"--ascii-output": true, "--raw-output": true, "--join-output": true,
+	"--slurp": true, "--null-input": true, "--exit-status": true,
+	"--sort-keys": true, "--tab": true, "--indent": true,
+	"--unbuffered": true, "--seq": true, "--stream": true,
+	"--raw-input": true, "--arg": true, "--argjson": true,
+}
+
+func jqSafeShortFlags(a string) bool {
+	for _, r := range a[1:] {
+		switch r {
+		case 'n', 'e', 's', 'r', 'j', 'c', 'S', 'C', 'M', 'a', 'R':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// jqDangerousFlagsPresent 检查 jq 旗标（含 --flag=value、getopt 缩写与短旗组合 -nf/-Ldir）。
 func jqDangerousFlagsPresent(argv []string) bool {
 	for _, a := range argv[1:] {
 		if !strings.HasPrefix(a, "-") || a == "-" {
@@ -148,17 +173,18 @@ func jqDangerousFlagsPresent(argv []string) bool {
 				name = a[:i]
 			}
 			for _, f := range jqDangerousFlags {
-				if name == f {
+				if name == f || strings.HasPrefix(name, f) || strings.HasPrefix(f, name) {
 					return true
 				}
+			}
+			if !jqSafeLongFlags[name] {
+				return true // 未知长旗：fail-closed
 			}
 			continue
 		}
 		// 短旗组合或紧贴参数：-f / -f/dev/stdin / -nf / -L / -Ldir。
-		for _, r := range a[1:] {
-			if r == 'f' || r == 'L' {
-				return true
-			}
+		if !jqSafeShortFlags(a) {
+			return true
 		}
 	}
 	return false
@@ -166,9 +192,10 @@ func jqDangerousFlagsPresent(argv []string) bool {
 
 // jqProgramDangerous 对 jq 程序体做 fail-closed 扫描：system/input/@uri/env/
 // $ENV/load/source/include/import 等内建可执行命令、读文件或外联，以及
-// -f/--from-file/--args/--jsonargs/--slurpfile/-L 等外部程序输入旗标，
-// 命中即不判严格只读，交上层锁定基线与拦截规则完整扫描
-// （闭合 jq -n 'system("iptables -F")' 与 jq -n -f /dev/stdin 绕过）。
+// -f/--from-file/--args/--jsonargs/--slurpfile/-L/--run-tests/--library-path
+// 等外部程序输入旗标与未知长旗，命中即不判严格只读，交上层锁定基线与拦截规则
+// 完整扫描（闭合 jq -n 'system("iptables -F")'、jq -n -f /dev/stdin 与
+// jq --run-tests / --library-path 绕过）。
 func jqProgramDangerous(argv []string) bool {
 	if jqDangerousFlagsPresent(argv) {
 		return true
@@ -178,9 +205,20 @@ func jqProgramDangerous(argv []string) bool {
 		"load", "source", "include", "import", "debug", "stderr", "halt", "halt_error", "error",
 		"getpath", "paths", "input_line_number", "input_filename",
 	}
-	for i, arg := range argv[1:] {
-		// 跳过纯选项名与文件名参数，只扫 jq 程序/参数文本。
-		if strings.HasPrefix(arg, "-") {
+	for _, arg := range argv[1:] {
+		// A-P1-3：已知无害选项名可跳过；`-` 开头的未知长旗不跳过，
+		// 直接保守判危险（结合 jqDangerousFlagsPresent 的双重守门）。
+		if strings.HasPrefix(arg, "--") {
+			name := arg
+			if i := strings.IndexByte(arg, '='); i >= 0 {
+				name = arg[:i]
+			}
+			if !jqSafeLongFlags[name] {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 && jqSafeShortFlags(arg) {
 			continue
 		}
 		low := strings.ToLower(arg)
@@ -189,7 +227,49 @@ func jqProgramDangerous(argv []string) bool {
 				return true
 			}
 		}
-		_ = i
+	}
+	return false
+}
+
+// scriptRuntimes 是能执行任意代码的解释器与 shell；对它们的内联代码参数做
+// 写/执行面保守扫描，避免 ClassBenign 无写面快路径误放行（A-P2-2）。
+var scriptRuntimes = map[string]bool{
+	"sh": true, "bash": true, "dash": true, "zsh": true, "ksh": true, "csh": true, "tcsh": true, "fish": true,
+	"python": true, "python3": true, "python3.11": true, "python3.12": true, "pypy": true, "pypy3": true,
+	"ruby": true, "perl": true, "php": true, "node": true, "nodejs": true, "deno": true, "bun": true,
+	"lua": true, "luajit": true, "tclsh": true, "Rscript": true, "pwsh": true, "powershell": true,
+}
+
+// scriptWriteRe 是解释器内联代码（-c/-e/-r）的写/执行面保守扫描：
+// open(..., "w") / .write( / 文件删除改名 / 子进程与动态执行 API 命中即
+// 判存在写面（fail-closed，不放宽任何既有只读放行）。
+var scriptWriteRe = regexp.MustCompile(`(?i)(?:\bopen\s*\([^)]*["'][wax+]|` +
+	`\.(?:write|writelines|write_text|write_bytes|writeFile|writeFileSync|appendFile|appendFileSync|truncate)\s*\(|` +
+	`\b(?:file_put_contents|fopen|fwrite|unlink|rmtree|makedirs|symlink|os\.remove|os\.rename|os\.replace|` +
+	`os\.chmod|os\.chown|os\.system|os\.popen|subprocess|Popen|exec|eval|__import__|importlib)\b)`)
+
+// scriptWriteSurface 报告解释器内联代码（含 -c/-e/-r 紧贴形态）是否含写/执行面。
+func scriptWriteSurface(argv []string) bool {
+	if len(argv) == 0 || !scriptRuntimes[path.Base(argv[0])] {
+		return false
+	}
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		var code string
+		switch {
+		case a == "-c" || a == "-e" || a == "-r":
+			if i+1 < len(argv) {
+				code = argv[i+1]
+			}
+		case (strings.HasPrefix(a, "-c") || strings.HasPrefix(a, "-e") || strings.HasPrefix(a, "-r")) && len(a) > 2:
+			code = a[2:]
+		}
+		if code == "" {
+			continue
+		}
+		if scriptWriteRe.MatchString(code) || cmdWriteIndicator.MatchString("; "+strings.TrimSpace(code)) {
+			return true
+		}
 	}
 	return false
 }
@@ -215,6 +295,9 @@ func NoWriteSurface(cmd string) (bool, string) {
 		}
 		if ok, _ := readonlyArgv(argv); ok {
 			continue
+		}
+		if scriptWriteSurface(argv) {
+			return false, "script_write_surface"
 		}
 		if knownCommand(argv[0]) {
 			return false, "known_command_write_surface"
@@ -251,6 +334,23 @@ func redirsHarmless(redirs []Redir) (bool, string) {
 	return true, ""
 }
 
+// shortFlagHasO 报告短旗（含组合与 --out 长旗缩写）是否带输出文件旗标 -o。
+// 用于 sort/tree 的 -oFILE 形态；保守拒绝，方向只收紧不新增放行。
+func shortFlagHasO(argv []string) bool {
+	for _, a := range argv[1:] {
+		if strings.HasPrefix(a, "--") {
+			if len(a) > 2 && strings.HasPrefix("--output", a) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 && strings.ContainsRune(a[1:], 'o') {
+			return true
+		}
+	}
+	return false
+}
+
 // readonlyArgv 判定单个 argv（已剥包装器）。
 func readonlyArgv(argv []string) (bool, string) {
 	head := argv[0]
@@ -262,7 +362,8 @@ func readonlyArgv(argv []string) (bool, string) {
 	}
 	switch head {
 	case "sort":
-		if hasFlag(argv, "-o", "--output") {
+		// A-P2-1：sort -oFILE / -noFILE 与 --output / --out 缩写均写文件。
+		if hasFlag(argv, "-o", "--output") || shortFlagHasO(argv) {
 			return false, "sort_output"
 		}
 		return true, ""
@@ -279,7 +380,8 @@ func readonlyArgv(argv []string) (bool, string) {
 		}
 		return true, ""
 	case "tree":
-		if hasFlag(argv, "-o") {
+		// A-P2-1：tree -oFILE（紧贴文件名）同样写输出文件。
+		if hasFlag(argv, "-o") || shortFlagHasO(argv) {
 			return false, "tree_output"
 		}
 		return true, ""
@@ -306,14 +408,18 @@ func readonlyArgv(argv []string) (bool, string) {
 	case "git":
 		return gitReadOnly(argv)
 	case "tar":
+		// A-P2-1：补 --catenate / --concatenate（含 getopt 唯一缩写）写语义。
+		writeModes := []string{"--extract", "--create", "--append", "--update", "--delete", "--catenate", "--concatenate"}
 		for _, a := range argv[1:] {
 			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
 				if strings.ContainsAny(a, "xcruA") {
 					return false, "tar_mode"
 				}
 			}
-			if a == "--extract" || a == "--create" || a == "--append" || a == "--update" || a == "--delete" {
-				return false, "tar_mode"
+			for _, mode := range writeModes {
+				if a == mode || (strings.HasPrefix(a, "--") && len(a) > 2 && strings.HasPrefix(mode, a)) {
+					return false, "tar_mode"
+				}
 			}
 		}
 		return true, ""
@@ -741,34 +847,49 @@ func gitReadOnly(argv []string) (bool, string) {
 		"grep": true, "rev-parse": true, "ls-files": true, "ls-tree": true,
 		"cat-file": true, "describe": true, "shortlog": true, "show-ref": true,
 		"for-each-ref": true, "merge-base": true, "name-rev": true, "diff-tree": true,
-		"diff-index": true, "diff-files": true, "fsck": true, "reflog": true,
+		"diff-index": true, "diff-files": true, "fsck": true,
 	}
 	if allowed[sub] {
 		return true, ""
 	}
 	switch sub {
+	case "reflog":
+		// A-P2-1：expire/delete 改写恢复历史，非只读；只放行无子命令与 show/exists。
+		if len(rest) == 0 || rest[0] == "show" || rest[0] == "exists" {
+			return true, ""
+		}
+		return false, "git_reflog_write"
 	case "stash":
 		if len(rest) > 0 && (rest[0] == "list" || rest[0] == "show") {
 			return true, ""
 		}
 	case "branch":
-		if gitShortFlagHas(rest, "dDmMcCfF") {
+		// A-P2-1：-u / --set-upstream-to / --unset-upstream 写上游配置。
+		if gitShortFlagHas(rest, "dDmMcCfFuU") {
 			return false, "git_branch_write"
 		}
 		for _, a := range rest {
-			switch a {
-			case "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-f", "--force":
+			switch {
+			case a == "-d" || a == "-D" || a == "--delete" || a == "-m" || a == "-M" ||
+				a == "--move" || a == "-c" || a == "-C" || a == "--copy" || a == "-f" || a == "--force" ||
+				a == "--set-upstream" || a == "--unset-upstream":
+				return false, "git_branch_write"
+			case strings.HasPrefix(a, "--set-upstream-to") || strings.HasPrefix(a, "--unset-upstream-to"):
 				return false, "git_branch_write"
 			}
 		}
 		return true, ""
 	case "tag":
-		if gitShortFlagHas(rest, "dDamfF") {
+		// A-P2-1：-s / --sign 创建签名标签，写语义。
+		if gitShortFlagHas(rest, "dDamfFsSuU") {
 			return false, "git_tag_write"
 		}
 		for _, a := range rest {
-			switch a {
-			case "-d", "--delete", "-a", "-m", "-f", "--force":
+			switch {
+			case a == "-d" || a == "--delete" || a == "-a" || a == "-m" || a == "-f" ||
+				a == "--force" || a == "-s" || a == "--sign":
+				return false, "git_tag_write"
+			case strings.HasPrefix(a, "--sign"):
 				return false, "git_tag_write"
 			}
 		}

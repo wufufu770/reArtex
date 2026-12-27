@@ -373,7 +373,10 @@ func clip(s string, n int) string {
 // 宁多判）。先按执行侧语义 json.Unmarshal 到 map[string]json.RawMessage 做真正
 // 解码（\uXXXX 转义会还原成真实命令），再用 Token 流逐键计数捕获重复键与
 // "\u0063ommand" 这类转义等价键。
-// 多个 command 键时 fail-closed 回退「全文 + 各解码值」，保证所有命令段都进破坏扫描；
+// A-P0-1：执行侧 third_party/norma/tool/bash.go 用 json.Unmarshal 到结构体，
+// 结构体字段匹配是大小写折叠且后值覆盖前值；故这里也用 strings.EqualFold
+// 统计所有大小写折叠键，≥2 一律 fail-closed 回退「原文 + 全部折叠键解码值」，
+// 绝不按执行侧规则挑后值，保证所有命令段都进破坏扫描。
 // 非 JSON / 无 command 键 / command 非字符串时回退原文。
 func commandField(text string) string {
 	var obj map[string]json.RawMessage
@@ -402,7 +405,7 @@ func commandField(text string) string {
 		if err := dec.Decode(&raw); err != nil {
 			return text
 		}
-		if key == "command" {
+		if strings.EqualFold(key, "command") {
 			raws = append(raws, raw)
 		}
 	}
@@ -413,7 +416,7 @@ func commandField(text string) string {
 		return text
 	}
 	if len(raws) > 1 {
-		// fail-closed：全文 + 每个重复键的解码值（覆盖键与值同时转义的情形）。
+		// fail-closed：原文 + 每个大小写折叠键的解码值（覆盖键与值同时转义的情形）。
 		var b strings.Builder
 		b.WriteString(text)
 		for _, raw := range raws {

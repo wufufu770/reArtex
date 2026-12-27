@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1507,8 +1509,11 @@ func commandTouchesNetwork(cmd string) bool {
 var networkIndicatorRe = regexp.MustCompile(`(?i)(?:https?|ftp|wss?)://|\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[a-z0-9.-]+\.[a-z]{2,}:\d{2,5}\b|(?:^|[^/A-Za-z0-9._\-])[a-z0-9-]+(?:\.[a-z0-9-]+)+\.[a-z]{2,}\b`)
 
 // bashCommandForScope 从 Bash 载荷 JSON 解码出真正的 command 字段。
-// 非 JSON 对象、无 command、重复键（含 \u0063ommand 转义等价键）或 command
-// 非字符串一律 fail-closed（ok=false），避免 \uXXXX 转义让范围检查看到假命令。
+// 非 JSON 对象、无 command、重复键（含 \u0063ommand 转义等价键与大小写折叠
+// 等价键如 COMMAND）或 command 非字符串一律 fail-closed（ok=false），避免
+// \uXXXX 转义或 json.Unmarshal 结构体大小写折叠后值覆盖让范围检查看到假命令。
+// A-P0-1：≥2 个大小写折叠键时返回「原文 + 所有折叠键解码值」复合串交严格扫描，
+// 绝不按执行侧规则挑后值。
 func bashCommandForScope(payload []byte) (string, bool) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &obj); err != nil || obj == nil {
@@ -1536,15 +1541,28 @@ func bashCommandForScope(payload []byte) (string, bool) {
 		if err := dec.Decode(&raw); err != nil {
 			return string(payload), false
 		}
-		if key == "command" {
+		if strings.EqualFold(key, "command") {
 			raws = append(raws, raw)
 		}
 	}
 	if _, err := dec.Token(); err != nil {
 		return string(payload), false
 	}
-	if len(raws) != 1 {
+	if len(raws) == 0 {
 		return string(payload), false
+	}
+	if len(raws) > 1 {
+		// fail-closed：原文 + 每个大小写折叠键的解码值，交严格扫描。
+		var b strings.Builder
+		b.Write(payload)
+		for _, raw := range raws {
+			var s string
+			if err := json.Unmarshal(raw, &s); err == nil {
+				b.WriteByte('\n')
+				b.WriteString(s)
+			}
+		}
+		return b.String(), false
 	}
 	var cmd string
 	if err := json.Unmarshal(raws[0], &cmd); err != nil {
@@ -1553,12 +1571,50 @@ func bashCommandForScope(payload []byte) (string, bool) {
 	return cmd, true
 }
 
+// resolveExistingPrefix 对绝对路径 p 按「最长存在前缀」做 filepath.EvalSymlinks
+// 现形，不存在段按原样拼回（A-P1-2）。EvalSymlinks 失败（软链环、悬空软链、
+// 权限异常等）、非绝对路径或结果非绝对路径一律 fail-closed 返回 ok=false。
+func resolveExistingPrefix(p string) (string, bool) {
+	if !path.IsAbs(p) {
+		return "", false
+	}
+	clean := path.Clean(p)
+	for cur := clean; ; {
+		if _, err := os.Lstat(cur); err == nil {
+			real, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", false
+			}
+			real = filepath.ToSlash(real)
+			if !path.IsAbs(real) {
+				return "", false
+			}
+			suffix := strings.TrimPrefix(clean, cur)
+			// cur 必是 clean 的整段前缀（或 "/"），suffix 为空或以 "/" 开头。
+			if suffix != "" && !strings.HasPrefix(suffix, "/") {
+				return "", false
+			}
+			return path.Clean(real + suffix), true
+		}
+		if cur == "/" {
+			return "", false // "/" 必然存在；走到这里说明无法现形
+		}
+		parent := path.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
+}
+
 // BashLocalTaskDir 判定一次 Bash 调用是否【只】引用本任务工作区内的绝对路径
 // （方案 v3 缺陷 B5）：先 JSON 解码出 command（P1-6），再对解码后的真实命令
 // 做网络指示符反向守卫、.. 归一检查（P2-5）与路径前缀判定；载荷里抽出的每个
 // 绝对路径 token 都必须落在 /app/data/tasks/<taskID>/ 前缀下；一个都没有
 // （纯相对路径/纯 flag 命令）、任何一个出界、或解码失败 ⇒ false（照旧走完整
 // scope 判定，宁多审不放松，不放宽任何 SoD 门）。
+// A-P1-2：词法前缀命中后再按最长存在前缀 EvalSymlinks 现形，软链别名指向
+// 任务真实目录外（如 tasks/10/e -> /etc）⇒ false；无法现形一律 fail-closed。
 //
 // 出界判定示例：/app/data/tasks/10 不放行任务 11（前缀必须整段命中，后随字符
 // 是串尾或 '/'）——防 /app/data/tasks/10-evil 这类前缀混淆。
@@ -1567,10 +1623,8 @@ func BashLocalTaskDir(taskID int64, payload []byte) bool {
 		return false
 	}
 	cmd, decoded := bashCommandForScope(payload)
-	if !decoded {
-		cmd = string(payload) // 解码失败/重复键：回退原文并 fail-closed
-	}
-	// 反向守卫先判：任何网络指示符 ⇒ 不豁免（宁多审不放松）。
+	// 解码失败/重复折叠键：使用解码器的 fail-closed 复合串（原文 + 全部折叠键
+	// 解码值）并直接拒绝豁免，交完整 scope / 严格扫描，绝不挑执行侧后值。
 	if !decoded || networkIndicatorRe.MatchString(cmd) {
 		return false
 	}
@@ -1579,6 +1633,10 @@ func BashLocalTaskDir(taskID int64, payload []byte) bool {
 		return false
 	}
 	prefix := taskDirBase + "/" + strconv.FormatInt(taskID, 10)
+	realPrefix, ok := resolveExistingPrefix(prefix)
+	if !ok {
+		return false
+	}
 	found := false
 	for _, m := range localPathTokenRe.FindAllStringSubmatch(cmd, -1) {
 		tok := m[1]
@@ -1588,6 +1646,10 @@ func BashLocalTaskDir(taskID int64, payload []byte) bool {
 		clean := path.Clean(tok)
 		if clean != prefix && !strings.HasPrefix(clean, prefix+"/") {
 			return false // 任何一个出界路径（含 .. 归一后越界）⇒ 整体不豁免
+		}
+		real, ok := resolveExistingPrefix(clean)
+		if !ok || (real != realPrefix && !strings.HasPrefix(real, realPrefix+"/")) {
+			return false // 软链别名现形后越界或无法现形 ⇒ fail-closed
 		}
 		found = true
 	}
@@ -1615,6 +1677,8 @@ func SetTaskDirPrefix(p string) {
 // （0.15.5，B5 的文件工具扩展）：Write/Edit 的 file_path 必须在前缀下。
 // 写文件动作本身不碰网络（脚本内容里的 URL 不算网络指示符——执行它的是
 // 后续 Bash，那条有自己的判定），所以反向守卫不适用于这类载荷。
+// A-P0-2：与 BashLocalTaskDir 同口径做 path.Clean + 整段前缀边界判定 +
+// 任何 ".." 片段拒绝（含 Edit 共用的同一函数），拒越界即 false（fail-closed）。
 func FileToolLocalWrite(taskID int64, toolName string, payload []byte) bool {
 	if taskID <= 0 || len(payload) == 0 {
 		return false
@@ -1636,8 +1700,13 @@ func FileToolLocalWrite(taskID int64, toolName string, payload []byte) bool {
 	if p == "" {
 		return false
 	}
+	// 任何 .. 片段都不做本地豁免（与 BashLocalTaskDir 同口径）。
+	if strings.Contains(p, "..") {
+		return false
+	}
 	prefix := taskDirBase + "/" + strconv.FormatInt(taskID, 10)
-	return p == prefix || strings.HasPrefix(p, prefix+"/")
+	clean := path.Clean(p)
+	return clean == prefix || strings.HasPrefix(clean, prefix+"/")
 }
 
 // GatedTool 报告该工具是否要进 SoD 链。
