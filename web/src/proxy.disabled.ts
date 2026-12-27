@@ -1,5 +1,11 @@
-// Proxy disabled.
-// Rename this file to `proxy.ts` to enable it.
+// Proxy disabled（P2 前端审计）。
+// 文件名以 `.disabled` 结尾，Next.js 不会把它加载为 proxy/middleware；
+// 生产静态导出（next.config.mjs: output="export"）也没有任何 Next 服务端运行时。
+// 因此本文件是死代码：既无导入/调用点，也不参与鉴权或路由跳转。
+// 鉴权边界在 Go 后端 `requireAuth`（server/auth.go）的 JWT 校验；
+// 前端 token 同步 cookie 的 middleware 读取前提不成立（见 web/src/lib/auth.ts 注释，
+// 由另一分片清理），不要把 cookie 当作服务端身份来源。
+// 仅当脱离静态导出、决定显式启用 Next proxy 时才改名为 `proxy.ts` 并重写逻辑。
 import { type NextRequest, NextResponse } from "next/server";
 
 /**

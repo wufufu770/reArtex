@@ -1,3 +1,13 @@
+## 0.18.468 — fix(web/actor)：P2前端轮询/注入面与权威actor派生（独立审计 CA6）
+
+**现状（独立审计 P2）**：dashboard 15s 轮询无重入守卫；`proxy.disabled.ts` 死代码误导；miniprogram iframe `allow-scripts allow-same-origin` 假隔离；`chart.tsx` CSS 注入；审批审计 actor 客户端自报可伪造。
+
+**落地**：15s 组在途守卫；禁用中间件与 iframe 风险显式声明；CSS key/color 白名单；后端 actor 改由 JWT 已认证身份派生，客户端自报仅落 `payload.reported_actor`；同步 `intercept_decide_audit_test.go` 断言。
+
+**验证**：`npx tsc --noEmit`/biome、`gofmt`/`go build ./...`/`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.467 — fix(ownership/concurrency)：P2归属校验与进程安全收口（独立审计 CA5，A-16）
 
 **现状（独立审计 P2）**：`gapClose` 不校验路径 taskID；附件插入/删除不查 finding 归属；群消息已读无群/收件人条件；能力证明 Seen→写库→Mark 非原子；复测 baseline goroutine 可因 `s.ctx==nil` panic；转换器探测缓存无锁；chat 主 Agent goroutine 无 recover；bg_task 仅凭 PID 误杀风险；`methodWord` 解析失败被当 GET。

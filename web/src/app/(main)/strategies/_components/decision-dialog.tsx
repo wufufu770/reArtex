@@ -18,23 +18,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { auth } from "@/lib/auth";
 
-// ACTOR_KEY 记住上一次的操作人 —— 裁决多半是同一个人连续做几笔，
-// 每次重打一遍名字只会让人不想填。
-const ACTOR_KEY = "artex_strategy_actor";
-
-export function recallActor(): string {
-  if (typeof window === "undefined") return "";
-  return window.localStorage.getItem(ACTOR_KEY) ?? "";
-}
-
-function rememberActor(actor: string): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(ACTOR_KEY, actor);
-  } catch {
-    // localStorage 不可用（隐私模式）时忽略：只是少一次免填，不影响裁决本身。
-  }
+// P2 前端：审计链 actor 不采信客户端自报 / localStorage 记忆（可任意伪造）。
+// 这里从已认证会话的 JWT sub 派生（单账号 ARTEX，与服务端 signJWT 一致）；
+// 客户端文本至多作展示备注，权威归因以服务端从同一 JWT 派生为准。
+function currentActor(): string {
+  return auth.getCurrentUser()?.username.trim() || "ARTEX";
 }
 
 // DecisionDialog 是策略库**所有人工写动作**的统一表单。
@@ -70,19 +60,19 @@ export function DecisionDialog({
   onDone?: () => void;
 }) {
   const [reason, setReason] = React.useState("");
-  const [actor, setActor] = React.useState("");
+  // 服务端/SSR 首帧恒为单账号 ARTEX；打开弹窗时按已认证身份刷新，避免 hydration 差异。
+  const [actor, setActor] = React.useState("ARTEX");
   const [acked, setAcked] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
 
   React.useEffect(() => {
-    if (open) setActor(recallActor());
+    if (open) setActor(currentActor());
   }, [open]);
 
   const canSubmit = reason.trim().length > 0 && actor.trim().length > 0 && (!acknowledge || acked) && !saving;
 
   function reset() {
     setReason("");
-    setActor("");
     setAcked(false);
   }
 
@@ -91,7 +81,6 @@ export function DecisionDialog({
     setSaving(true);
     try {
       await onConfirm(reason.trim(), actor.trim());
-      rememberActor(actor.trim());
       onOpenChange(false);
       reset();
       onDone?.();
@@ -128,14 +117,11 @@ export function DecisionDialog({
             <p className="text-muted-foreground text-xs">理由必填 —— 这一笔要进审计哈希链，没有理由事后追不回来。</p>
           </div>
           <div className="grid gap-1.5">
-            <Label htmlFor="decision-actor">操作人</Label>
-            <Input
-              id="decision-actor"
-              placeholder="如：张三 / zhangsan"
-              value={actor}
-              onChange={(e) => setActor(e.target.value)}
-            />
-            <p className="text-muted-foreground text-xs">操作人必填 —— 审计链要记下是谁做的。</p>
+            <Label htmlFor="decision-actor">操作人（已认证身份）</Label>
+            <Input id="decision-actor" value={actor} readOnly className="bg-muted text-muted-foreground" />
+            <p className="text-muted-foreground text-xs">
+              取自当前登录会话的 JWT sub，不接受手填或本地记忆；权威审计归因由服务端从同一身份派生。
+            </p>
           </div>
           {acknowledge && (
             <label

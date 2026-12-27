@@ -398,8 +398,8 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		// E1-5（方案 v10 §9）：批准时可选「同时放行本任务后续同类调用」——签发
 		// (task, tool, agent) 级 task_tool 通配凭据；仅限非基线工具，随任务终态过期。
 		TaskTool bool `json:"task_tool"`
-		// FEISHU-APPROVAL-1（0.18.88）：裁决者归因（如 feishu:<open_id>）。
-		// 只作审计归因；鉴权边界仍是 requireAuth 的通道身份，actor 不能扩权。
+		// P2 前端：客户端自报的裁决者文本（如 feishu:<open_id>）仅作可选显示备注，
+		// 不进权威审计链 Actor；鉴权边界与审计归因均来自 requireAuth 已验签身份。
 		Actor string `json:"actor"`
 	}
 	if err := decode(r, &req); err != nil {
@@ -438,19 +438,32 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// FEISHU-APPROVAL-1（0.18.88）：裁决归因写审计链。actor 缺省记 web-ui
-	// （网页审批面不带 actor）。审计失败只记日志，不回滚已原子的裁决。
+	// FEISHU-APPROVAL-1（0.18.88）：裁决归因写审计链，保留既有 AuditEvent 结构。
+	// P2 前端：权威 Actor 从已认证 JWT 的 sub 派生（单账号恒 ARTEX），绝不采信
+	// 请求体自报 actor（客户端 localStorage / 外部通道可任意伪造）；req.Actor 仅作
+	// 可选显示备注落在 payload.reported_actor，不参与权威归因。审计失败只记日志，
+	// 不回滚已原子的裁决。
 	if s.m != nil && s.m.pg != nil {
-		actor := strings.TrimSpace(req.Actor)
-		if actor == "" {
-			actor = "web-ui"
+		actor := runProfileOperator(r, s.jwtKey)
+		payload := map[string]any{
+			"pending_id":       id,
+			"task_tool_issued": issued,
 		}
-		if _, aerr := s.m.pg.AppendAuditEvent(db.AuditEvent{
+		if note := strings.TrimSpace(req.Actor); note != "" {
+			if runes := []rune(note); len(runes) > 128 {
+				note = string(runes[:128])
+			}
+			payload["reported_actor"] = note
+		}
+		payloadJSON, merr := json.Marshal(payload)
+		if merr != nil {
+			log.Printf("[intercept] 裁决审计载荷序列化失败 pending=%d: %v", id, merr)
+		} else if _, aerr := s.m.pg.AppendAuditEvent(db.AuditEvent{
 			Actor:    actor,
 			ToolName: "intercept_decide",
 			Action:   req.Decision,
 			Reason:   fmt.Sprintf("拦截审批人工裁决 #%d", id),
-			Payload:  json.RawMessage(fmt.Sprintf(`{"pending_id":%d,"task_tool_issued":%t}`, id, issued)),
+			Payload:  json.RawMessage(payloadJSON),
 			Source:   "server",
 		}); aerr != nil {
 			log.Printf("[intercept] 裁决审计写入失败 pending=%d: %v", id, aerr)

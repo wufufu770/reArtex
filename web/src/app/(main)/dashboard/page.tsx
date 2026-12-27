@@ -296,34 +296,43 @@ export default function DashboardPage() {
   React.useEffect(() => {
     void reloadTick; // 显式重试触发器
     let alive = true;
+    // 在途重入守卫：单组请求慢于 15s 时跳过本轮定时触发，避免同组接口叠加打后端；
+    // read() 内部吞掉异常，finally 必复位，不会把后续轮询永久锁死。
+    let loading = false;
     const load = async () => {
-      const [traf, counts, usage, loopMetrics] = await Promise.all([
-        read(
-          "traffic",
-          () => api.traffic(0, 50),
-          () => alive,
-        ),
-        read(
-          "assetCounts",
-          () => api.assetCounts(),
-          () => alive,
-        ),
-        read(
-          "usageStats",
-          () => api.usageStats(365),
-          () => alive,
-        ),
-        read(
-          "loopMetrics",
-          () => api.loopMetrics(),
-          () => alive,
-        ),
-      ]);
-      if (!alive) return;
-      if (traf) setTraffic(traf.exchanges ?? []);
-      if (counts) setAssetCounts(counts ?? {});
-      if (usage) setUsageStats(usage);
-      if (loopMetrics) setLoop(loopMetrics);
+      if (loading) return;
+      loading = true;
+      try {
+        const [traf, counts, usage, loopMetrics] = await Promise.all([
+          read(
+            "traffic",
+            () => api.traffic(0, 50),
+            () => alive,
+          ),
+          read(
+            "assetCounts",
+            () => api.assetCounts(),
+            () => alive,
+          ),
+          read(
+            "usageStats",
+            () => api.usageStats(365),
+            () => alive,
+          ),
+          read(
+            "loopMetrics",
+            () => api.loopMetrics(),
+            () => alive,
+          ),
+        ]);
+        if (!alive) return;
+        if (traf) setTraffic(traf.exchanges ?? []);
+        if (counts) setAssetCounts(counts ?? {});
+        if (usage) setUsageStats(usage);
+        if (loopMetrics) setLoop(loopMetrics);
+      } finally {
+        loading = false;
+      }
     };
     void load();
     const t = setInterval(load, 15000);

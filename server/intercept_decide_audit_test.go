@@ -54,8 +54,13 @@ func TestInterceptDecideWritesActorAudit(t *testing.T) {
 	if err := d.QueryRow(`SELECT actor, action FROM audit_events WHERE tool_name='intercept_decide' ORDER BY seq DESC LIMIT 1`).Scan(&gotActor, &gotAction); err != nil {
 		t.Fatalf("read audit event: %v", err)
 	}
-	if gotActor != actor || gotAction != "denied" {
-		t.Fatalf("audit mismatch: actor=%q action=%q", gotActor, gotAction)
+	// 权威 actor 由已认证 JWT 派生，客户端自报仅落 payload.reported_actor。
+	var payload string
+	if err := d.QueryRow(`SELECT payload FROM audit_events WHERE tool_name='intercept_decide' ORDER BY seq DESC LIMIT 1`).Scan(&payload); err != nil {
+		t.Fatalf("read audit payload: %v", err)
+	}
+	if gotActor != "ARTEX" || gotAction != "denied" || !strings.Contains(payload, `"reported_actor":"`+actor+`"`) {
+		t.Fatalf("audit mismatch: actor=%q action=%q payload=%q", gotActor, gotAction, payload)
 	}
 
 	// 缺省 actor（网页审批面不带）应记 web-ui。
@@ -74,7 +79,7 @@ func TestInterceptDecideWritesActorAudit(t *testing.T) {
 	if err := d.QueryRow(`SELECT actor FROM audit_events WHERE tool_name='intercept_decide' ORDER BY seq DESC LIMIT 1`).Scan(&gotActor); err != nil {
 		t.Fatalf("read audit event 2: %v", err)
 	}
-	if gotActor != "web-ui" {
-		t.Fatalf("default actor = %q, want web-ui", gotActor)
+	if gotActor != "ARTEX" {
+		t.Fatalf("default actor = %q, want ARTEX", gotActor)
 	}
 }
