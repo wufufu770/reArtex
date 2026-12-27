@@ -83,7 +83,10 @@ export default function NotifyPage() {
   const notifySeqRef = React.useRef(0);
   const settingsSeqRef = React.useRef(0);
   const metaSnapshotRef = React.useRef<NotificationMeta | null>(null);
+  // settingsSnapshotRef 保存「最近一次成功读取」的服务端快照；读失败不清空，
+  // 以免重试成功时误判为首次加载而全量覆盖其它卡片未保存的草稿。
   const settingsSnapshotRef = React.useRef<Settings | null>(null);
+  const settingsEverLoadedRef = React.useRef(false);
   const globalDraftRef = React.useRef({ baseURL, digestMin });
   const extDraftRef = React.useRef({ bridgeURL, bridgeSecret, wecomHook });
   const amberDraftRef = React.useRef({ amberEnabled, amberURL });
@@ -106,18 +109,19 @@ export default function NotifyPage() {
       .then((s) => {
         if (seq !== settingsSeqRef.current) return;
         const prev = settingsSnapshotRef.current;
+        const first = !settingsEverLoadedRef.current;
+        if (first) settingsEverLoadedRef.current = true;
         settingsSnapshotRef.current = s;
         setSettings(s);
         setSettingsError("");
-        // 首次/失败重试用服务端值重建表单；后台刷新只覆盖与上次服务端值一致的字段。
-        const first = prev === null;
+        // 仅首次成功用服务端值全量重建表单；失败后的重试恢复与后台刷新一样按快照判脏保护草稿。
         const ext = extDraftRef.current;
         const amber = amberDraftRef.current;
         if (first || ext.bridgeURL === (prev?.feishu_bridge_url ?? "")) {
           setBridgeURL(s.feishu_bridge_url ?? "");
         }
         if (first) {
-          // 掩码输入只写不读，仅首载/重试时清空；其它卡片的保存不得抹掉用户输入。
+          // 掩码输入只写不读，仅首次成功时清空；重试恢复与其它卡片的保存不得抹掉用户输入。
           setBridgeSecret("");
           setWecomHook("");
         }
@@ -132,7 +136,7 @@ export default function NotifyPage() {
         if (seq !== settingsSeqRef.current) return;
         const msg = (e as Error).message || "未知错误";
         setSettings(null);
-        settingsSnapshotRef.current = null;
+        // 保留已确认的服务端快照作为重试恢复时的判脏基线。
         setSettingsError(msg);
         toast.error("读取系统设置失败：" + msg);
       })

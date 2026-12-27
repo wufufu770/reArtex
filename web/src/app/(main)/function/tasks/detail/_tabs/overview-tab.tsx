@@ -171,8 +171,11 @@ function TaskSummaryCard({ taskId }: { taskId: string }) {
   if (!sum) {
     return loadErr ? (
       <Card className="border-destructive/40">
-        <CardContent className="p-3 text-xs text-destructive">
-          任务总结加载失败：{loadErr}（不是「无总结」，下次轮询自动重试）
+        <CardContent className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs text-destructive">
+          <span>任务总结加载失败：{loadErr}（不是「无总结」，点击重试）</span>
+          <Button size="sm" variant="outline" onClick={() => void load()}>
+            重试
+          </Button>
         </CardContent>
       </Card>
     ) : null;
@@ -780,6 +783,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     void loadTokens();
     void loadGoals();
     void loadConstraints();
+    // 测试范围不纳入 3s 轮询（避免持续失败放大）；失败由错误态显式「重试」触发。
     const timer = setInterval(() => {
       void load();
       void loadTokens();
@@ -1447,9 +1451,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               ))}
             </div>
           ) : scopeLoadErr ? (
-            <p className="text-destructive text-xs">
-              测试范围加载失败：{scopeLoadErr}（不是「暂无范围」，下次轮询自动重试）
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-destructive text-xs">
+                测试范围加载失败：{scopeLoadErr}（不是「暂无范围」，点击重试）
+              </p>
+              <Button size="sm" variant="outline" onClick={() => void loadScope()}>
+                重试
+              </Button>
+            </div>
           ) : (
             <p className="text-muted-foreground text-sm">暂无测试范围，添加后可作为资产覆盖度的分母。</p>
           )}

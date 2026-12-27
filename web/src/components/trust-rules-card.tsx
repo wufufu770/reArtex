@@ -16,7 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { api } from "@/lib/api";
+import { api, http } from "@/lib/api";
 import type { InterceptRule, Tool } from "@/lib/types";
 
 interface Preview {
@@ -28,7 +28,10 @@ interface Preview {
 
 export function TrustRulesCard({ tools }: { tools: Tool[] }) {
   const [rules, setRules] = React.useState<InterceptRule[]>([]);
-  const [max, _setMax] = React.useState(50);
+  // 上限取自后端 meta.max（默认 50 仅作为首屏占位），避免硬编码与后端漂移。
+  const [max, setMax] = React.useState(50);
+  const [loadError, setLoadError] = React.useState("");
+  const [loading, setLoading] = React.useState(true);
   const [tool, setTool] = React.useState("");
   const [pattern, setPattern] = React.useState("");
   const [reason, setReason] = React.useState("");
@@ -37,12 +40,19 @@ export function TrustRulesCard({ tools }: { tools: Tool[] }) {
   const [saving, setSaving] = React.useState(false);
 
   const load = React.useCallback(async () => {
+    setLoading(true);
     try {
-      const [rules, meta] = await Promise.all([api.trustRules(), api.interceptRules()]);
-      setRules(rules);
-      void meta;
+      // 直接用 http 保留响应的 max 字段（api.trustRules() 只返回 rules 数组）。
+      const meta = await http<{ rules: InterceptRule[]; count: number; max: number }>("/intercept/trust-rules");
+      setRules(meta.rules);
+      if (typeof meta.max === "number" && meta.max > 0) setMax(meta.max);
+      setLoadError("");
     } catch (e) {
-      toast.error(`读取信任规则失败：${(e as Error).message}`);
+      const msg = (e as Error).message;
+      setLoadError(msg);
+      toast.error(`读取信任规则失败：${msg}`);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -105,6 +115,17 @@ export function TrustRulesCard({ tools }: { tools: Tool[] }) {
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-3">
+        {loadError ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
+          >
+            <span>读取信任规则失败：{loadError}（不是「暂无规则」）</span>
+            <Button size="sm" variant="outline" disabled={loading} onClick={() => void load()}>
+              {loading ? "重试中…" : "重试"}
+            </Button>
+          </div>
+        ) : null}
         <div className="flex flex-wrap items-end gap-2">
           <div className="grid gap-1.5">
             <Label htmlFor="trust-tool">工具</Label>

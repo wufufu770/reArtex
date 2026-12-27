@@ -196,6 +196,7 @@ function JudgeCard() {
   const [loadError, setLoadError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [usage, setUsage] = React.useState<JudgeUsage | null>(null);
+  const loadSeqRef = React.useRef(0);
 
   // 审批用量统计:失败不打断配置页,仅在开启时拉取。
   const loadUsage = React.useCallback(async () => {
@@ -207,19 +208,23 @@ function JudgeCard() {
   }, []);
 
   // 读取失败时显式留错并禁止保存，避免 defaultJudge() 的关闭态/默认值写回后端。
+  // 序号守卫：保存后回读已完成时，迟到的首屏失败不得覆盖 cfg 或置 loadError。
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [j, ps] = await Promise.all([api.interceptGetJudgeConfig(), api.llmProfiles()]);
+      if (seq !== loadSeqRef.current) return;
       setCfg(j);
       setProfiles(ps);
       setLoadError("");
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       const msg = (e as Error).message || "加载模型兜底配置失败";
       setLoadError(msg);
       toast.error(`加载模型兜底配置失败: ${msg}`);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -260,10 +265,12 @@ function JudgeCard() {
       return;
     }
     // 清空提示词并保存 → 服务端下次返回内置模板全文,回填到输入框。
+    const seq = ++loadSeqRef.current;
     setSaving(true);
     try {
       await api.interceptSetJudgeConfig({ ...cfg, prompt: "" });
       const j = await api.interceptGetJudgeConfig();
+      if (seq !== loadSeqRef.current) return;
       setCfg(j);
       setLoadError("");
       toast.success("已恢复内置默认模板");
@@ -505,12 +512,16 @@ function AskTimeoutCard() {
   const [allowConfirm, setAllowConfirm] = React.useState(false);
   const [auditorAction, setAuditorAction] = React.useState<"retry_ask" | "retry_pass_lowrisk">("retry_ask");
   const [lowriskConfirm, setLowriskConfirm] = React.useState(false);
+  const loadSeqRef = React.useRef(0);
 
   // 读取失败时显式留错并置空 cfg，禁止用表单默认 60/deny/retry_ask 覆盖后端既有配置。
+  // 序号守卫：保存后回读已完成时，迟到的首屏失败不得把 cfg 置 null 锁死保存。
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const c = await api.interceptGetAskTimeoutConfig();
+      if (seq !== loadSeqRef.current) return;
       setCfg(c);
       setGlobalSeconds(String(c.global.seconds));
       setGlobalAction(c.global.action);
@@ -522,12 +533,13 @@ function AskTimeoutCard() {
       setLowriskConfirm(c.auditor.lowrisk_pass_confirmed);
       setLoadError("");
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       const msg = (e as Error).message || "加载超时/兜底配置失败";
       setCfg(null);
       setLoadError(msg);
       toast.error(`加载超时/兜底配置失败: ${msg}`);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -851,7 +863,11 @@ export default function InterceptPage() {
 
   // ---- tool scope dialog ----
   const [scopeOpen, setScopeOpen] = React.useState(false);
+  // allTools 首屏独立加载：信任规则卡的工具下拉与规则编辑候选都依赖它，
+  // 不能等到用户点「调整范围」才赋值（否则首屏永久为空）。
   const [allTools, setAllTools] = React.useState<Tool[]>([]);
+  const [toolsLoading, setToolsLoading] = React.useState(true);
+  const [toolsError, setToolsError] = React.useState("");
   const [enabledTools, setEnabledTools] = React.useState<Set<string>>(new Set());
   const [scopeLoading, setScopeLoading] = React.useState(false);
   const [scopeLoaded, setScopeLoaded] = React.useState(false);
@@ -870,6 +886,20 @@ export default function InterceptPage() {
     }
   }, []);
 
+  const loadTools = React.useCallback(async () => {
+    setToolsLoading(true);
+    try {
+      setAllTools(await api.tools());
+      setToolsError("");
+    } catch (e) {
+      const msg = (e as Error).message || "加载工具列表失败";
+      setToolsError(msg);
+      toast.error(`加载工具列表失败: ${msg}`);
+    } finally {
+      setToolsLoading(false);
+    }
+  }, []);
+
   const load = React.useCallback(async () => {
     try {
       const r = await api.interceptRules();
@@ -884,7 +914,8 @@ export default function InterceptPage() {
   React.useEffect(() => {
     void load();
     void loadScope();
-  }, [load, loadScope]);
+    void loadTools();
+  }, [load, loadScope, loadTools]);
 
   React.useEffect(() => {
     if (form.match_type !== "regex" || !form.pattern) {
@@ -1002,6 +1033,7 @@ export default function InterceptPage() {
     try {
       const [tools, cfg] = await Promise.all([api.tools(), api.interceptGetToolConfig()]);
       setAllTools(tools);
+      setToolsError("");
       setEnabledTools(new Set(cfg.enabled_tools));
       setScopeLoaded(true);
       setScopeError("");
@@ -1060,6 +1092,23 @@ export default function InterceptPage() {
       <div className="mb-4">
         <InterceptNav current="rules" />
       </div>
+      {toolsError ? (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+          role="alert"
+        >
+          <span>读取工具列表失败：{toolsError}；信任规则的工具下拉暂不可用</span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs"
+            disabled={toolsLoading}
+            onClick={loadTools}
+          >
+            {toolsLoading ? "重试中…" : "重试"}
+          </Button>
+        </div>
+      ) : null}
       {/* F2 信任规则：allow 通路上的具名视图（先预览再保存） */}
       <TrustRulesCard tools={allTools} />
       {/* v4.1 拦截种类与裁决策略：合并闸三态 + 种类表（种类表管「该拦什么」，与具名规则同层并列） */}

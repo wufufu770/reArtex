@@ -28,30 +28,48 @@ export function ExceptionList({
 }) {
   const [armedKey, setArmedKey] = React.useState<string>("");
   const [busyKey, setBusyKey] = React.useState<string>("");
-  const [actionErr, setActionErr] = React.useState<string>("");
-  const [receipt, setReceipt] = React.useState<ControlCenterExceptionResolveReceipt | null>(null);
+  const [actionErr, setActionErr] = React.useState<{ taskId: string; msg: string } | null>(null);
+  const [receipt, setReceipt] = React.useState<{
+    taskId: string;
+    value: ControlCenterExceptionResolveReceipt;
+  } | null>(null);
+  const taskIdRef = React.useRef(taskId);
+
+  // 组件按 taskId 复用不卸载：切任务时复位二次确认、错误与审计回执，
+  // 并屏蔽切任务后才返回的在途处置结果，防止任务 A 的状态串到任务 B。
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    setArmedKey("");
+    setBusyKey("");
+    setActionErr(null);
+    setReceipt(null);
+  }, [taskId]);
 
   const openCount = data?.open_count ?? items.length;
+  const visibleReceipt = receipt?.taskId === taskId ? receipt.value : null;
+  const visibleActionErr = actionErr?.taskId === taskId ? actionErr.msg : "";
 
   const handleAction = async (exceptionId: number, actionId: string, tier: number) => {
-    const key = `${exceptionId}:${actionId}`;
+    const key = `${taskId}:${exceptionId}:${actionId}`;
     // Tier 3 动作必须二次确认（防止误点高风险人工裁决）。
     if (tier >= 3 && armedKey !== key) {
       setArmedKey(key);
-      setActionErr("");
+      setActionErr(null);
       return;
     }
     setArmedKey("");
     setBusyKey(key);
-    setActionErr("");
+    setActionErr(null);
     try {
       const res = await api.controlCenterResolveException(taskId, exceptionId, actionId);
-      setReceipt(res);
+      if (taskIdRef.current !== taskId) return;
+      setReceipt({ taskId, value: res });
       onResolved();
     } catch (err) {
-      setActionErr(err instanceof Error ? err.message : String(err));
+      if (taskIdRef.current !== taskId) return;
+      setActionErr({ taskId, msg: err instanceof Error ? err.message : String(err) });
     } finally {
-      setBusyKey("");
+      if (taskIdRef.current === taskId) setBusyKey("");
     }
   };
 
@@ -69,10 +87,10 @@ export function ExceptionList({
       <CardContent className="space-y-3 text-xs">
         {error ? <p className="text-destructive">读取降级：{error}</p> : null}
 
-        {receipt ? (
+        {visibleReceipt ? (
           <div
             className={
-              receipt.action_error
+              visibleReceipt.action_error
                 ? "flex items-start gap-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-destructive"
                 : "flex items-start gap-2 rounded border border-emerald-500/40 bg-emerald-500/10 p-2 text-emerald-700 dark:text-emerald-300"
             }
@@ -80,23 +98,23 @@ export function ExceptionList({
             <CheckCircle2Icon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <div className="min-w-0 space-y-0.5">
               <div className="font-medium">
-                {receipt.action_error
-                  ? `异常 #${receipt.exception_id} 已结算，但动作 ${receipt.action} 未生效`
-                  : `审计回执：异常 #${receipt.exception_id} 已处置（${receipt.action}）`}
+                {visibleReceipt.action_error
+                  ? `异常 #${visibleReceipt.exception_id} 已结算，但动作 ${visibleReceipt.action} 未生效`
+                  : `审计回执：异常 #${visibleReceipt.exception_id} 已处置（${visibleReceipt.action}）`}
               </div>
-              {receipt.action_error ? (
-                <div className="[overflow-wrap:anywhere] text-[11px]">动作失败：{receipt.action_error}</div>
+              {visibleReceipt.action_error ? (
+                <div className="[overflow-wrap:anywhere] text-[11px]">动作失败：{visibleReceipt.action_error}</div>
               ) : null}
               <div className="truncate font-mono text-[11px] opacity-85">
-                {receipt.resolution} · by {receipt.resolved_by}
+                {visibleReceipt.resolution} · by {visibleReceipt.resolved_by}
               </div>
             </div>
           </div>
         ) : null}
 
-        {actionErr ? (
+        {visibleActionErr ? (
           <div className="rounded border border-destructive/40 bg-destructive/10 p-2 text-destructive">
-            处置失败：{actionErr}
+            处置失败：{visibleActionErr}
           </div>
         ) : null}
 
@@ -120,7 +138,7 @@ export function ExceptionList({
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {ex.actions.map((act) => {
-                    const key = `${ex.id}:${act.id}`;
+                    const key = `${taskId}:${ex.id}:${act.id}`;
                     const isArmed = armedKey === key;
                     const isBusy = busyKey === key;
                     const isTier3 = act.tier >= 3;
