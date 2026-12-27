@@ -111,7 +111,11 @@ ON CONFLICT (task_id, fingerprint) WHERE fingerprint <> '' DO NOTHING`,
 	if err != nil {
 		return 0, false, fmt.Errorf("insert hypothesis: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, false, fmt.Errorf("读取插入假设结果失败: %w", err)
+	}
+	if n > 0 {
 		// 新插入：取回自增 id（RETURNING 在 ON CONFLICT 分支拿不到，二次查询）。
 		err := d.QueryRow(`SELECT id FROM hypotheses WHERE task_id=$1 AND fingerprint=$2`,
 			h.TaskID, h.Fingerprint).Scan(&id)
@@ -208,7 +212,11 @@ func (d *DB) UpdateHypothesisStatus(id int64, status string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取更新假设状态结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("假设 #%d 不存在", id)
 	}
 	return nil
@@ -469,7 +477,11 @@ ON CONFLICT (idempotency_key) WHERE idempotency_key <> '' DO NOTHING`,
 	if err != nil {
 		return 0, false, fmt.Errorf("start capability execution: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, false, fmt.Errorf("读取启动能力执行结果失败: %w", err)
+	}
+	if n > 0 {
 		if err := d.QueryRow(`SELECT id FROM capability_executions WHERE execution_id=$1`,
 			e.ExecutionID).Scan(&id); err != nil {
 			return 0, false, err
@@ -509,7 +521,11 @@ WHERE execution_id=$1`, executionID, status, string(outputRefs), costTokens, dur
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取收尾能力执行结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("能力执行 %s 不存在", executionID)
 	}
 	return nil

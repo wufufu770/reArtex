@@ -136,7 +136,11 @@ func (d *DB) SetPersonalProjectDetail(id int64, name, description string) error 
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取更新项目详情结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("项目不存在")
 	}
 	return nil
@@ -226,7 +230,11 @@ func (d *DB) SetObjectiveDetail(id int64, title, criterion string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取更新目标详情结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("目标不存在")
 	}
 	return nil
@@ -478,7 +486,11 @@ func (d *DB) DeletePersonalProject(id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取删除项目结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("项目不存在")
 	}
 	return nil

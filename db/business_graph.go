@@ -817,7 +817,11 @@ func (d *DB) BatchUpdateBizDiffStatus(ids []int64, status, reason string) (appli
 			failed = append(failed, id)
 			continue
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		n, er := res.RowsAffected()
+		if er != nil {
+			return applied, failed, fmt.Errorf("读取批量更新差异结果失败(id=%d): %w", id, er)
+		}
+		if n == 0 {
 			failed = append(failed, id)
 			continue
 		}
@@ -888,7 +892,11 @@ UPDATE assets SET superseded_by=$2 WHERE id=$1 AND superseded_by IS NULL`, oldID
 	if err != nil {
 		return fmt.Errorf("supersede asset: %w", err)
 	}
-	if n, _ := tag.RowsAffected(); n == 0 {
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取失效旧资产结果失败: %w", err)
+	}
+	if n == 0 {
 		return errors.New("旧资产不存在或已被其他裁决失效")
 	}
 	return nil

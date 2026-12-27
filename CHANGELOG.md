@@ -1,3 +1,13 @@
+## 0.18.433 — fix(db/rowsaffected-rest)：22处RowsAffected错误显式上抛（STEP3-16 AO2）
+
+**现状**：8 个 db 文件共 22 处写路径吞 `RowsAffected()` 错误，误报业务状态；`db/legacy.go:264` 既有修复已核对不回退。
+
+**落地**：全部改显式错误检查与包装上抛，仅 `err==nil` 时按 n 判定业务语义；`db/business_graph.go` 逐条容错成功路径保留并在错误中带上已处理 applied/failed 计数。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.432 — fix(db/rowsaffected-high)：15处RowsAffected错误显式上抛（STEP3-16 AO1）
 
 **现状**：`db/sod.go`、`db/quota.go`、`db/intent_lease.go`、`db/memory.go`、`db/idscan.go`、`db/kb_ledger.go`、`db/strategy_snapshot.go` 共 15 处写路径吞 `RowsAffected()` 错误，驱动层读数失败被误判为 `n==0` 的业务哨兵（自证违规/无预算/租约未持有等），前后端状态分叉。

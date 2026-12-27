@@ -191,7 +191,11 @@ WHERE id=$1 AND (`+in+`)`, id, state, reviewer)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取评审经验结果失败: %w", err)
+	}
+	if n == 0 {
 		// 幂等：已在目标态（重复评审）。前态校验靠重读当前行。
 		var cur string
 		if err := d.QueryRow(`SELECT state FROM legacy_nodes WHERE id=$1`, id).Scan(&cur); err != nil {

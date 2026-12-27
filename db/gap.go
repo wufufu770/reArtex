@@ -78,7 +78,10 @@ RETURNING 1`, taskID)
 	if err != nil {
 		return 0, fmt.Errorf("compute gaps (open): %w", err)
 	}
-	n1, _ := res.RowsAffected()
+	n1, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("compute gaps (open rows): %w", err)
+	}
 
 	// 获得锚的资产：open → targeted。
 	res2, err := d.Exec(`
@@ -93,7 +96,10 @@ WHERE g.task_id=$1 AND g.state='open'
 	if err != nil {
 		return int(n1), fmt.Errorf("compute gaps (targeted): %w", err)
 	}
-	n2, _ := res2.RowsAffected()
+	n2, err := res2.RowsAffected()
+	if err != nil {
+		return int(n1), fmt.Errorf("compute gaps (targeted rows): %w", err)
+	}
 	return int(n1 + n2), nil
 }
 
@@ -106,7 +112,11 @@ func (d *DB) CloseCoverageGap(id int64) error {
 	if err != nil {
 		return fmt.Errorf("close gap: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("close gap: 读取受影响行数失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("缺口 #%d 不存在或已闭合", id)
 	}
 	return nil

@@ -398,7 +398,11 @@ WHERE id=$1 AND state IN ($3,$4,$5)`, id, NotifyStatePending, NotifyStateFailed,
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取重发投递结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("投递 %d 不存在或当前状态不允许重发", id)
 	}
 	return nil

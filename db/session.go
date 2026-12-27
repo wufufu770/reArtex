@@ -684,7 +684,11 @@ WHERE session_id=$1 AND agent_key=$2 AND left_at IS NULL`, sessionID, agentKey)
 	if err != nil {
 		return fmt.Errorf("退席失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取退席结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("成员 %q 不在会话里", agentKey)
 	}
 	return nil
@@ -714,7 +718,11 @@ WHERE session_id=$1 AND agent_key=$2`, sessionID, agentKey, presence, etaMinutes
 	if err != nil {
 		return fmt.Errorf("更新在场状态失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取更新在场状态结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("成员 %q 不在会话里", agentKey)
 	}
 	return nil
@@ -1188,7 +1196,11 @@ func (d *DB) UnbindSessionTask(sessionID int64) error {
 	if err != nil {
 		return fmt.Errorf("解绑任务失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取解绑任务结果失败: %w", err)
+	}
+	if n > 0 {
 		return nil
 	}
 	var one int

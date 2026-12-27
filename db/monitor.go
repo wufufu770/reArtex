@@ -315,7 +315,11 @@ func (d *DB) SetMonitorRepoEnabled(id int64, enabled bool) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("monitor: 读取启停配置结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("monitor: repo %d 不存在", id)
 	}
 	return nil
@@ -337,7 +341,11 @@ func (d *DB) UpdateMonitorRepoCursor(id int64, sha string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("monitor: 读取推进游标结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("monitor: repo %d 不存在", id)
 	}
 	return nil
@@ -356,7 +364,11 @@ func (d *DB) DeleteMonitorRepo(id int64) error {
 	if err != nil {
 		return fmt.Errorf("删除 monitor repo 失败（若存在 findings 挂靠需先显式处置）: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("monitor: 读取删除 repo 结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("monitor: repo %d 不存在", id)
 	}
 	return nil
@@ -472,7 +484,11 @@ func (d *DB) SetMonitorFindingStatus(id int64, status string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("monitor: 读取处置 finding 结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("monitor: finding %d 不存在", id)
 	}
 	return nil
