@@ -345,7 +345,10 @@ SELECT EXISTS (
   SELECT 1
   FROM task_scope ts
   JOIN context_tasks ctx ON ctx.task_id = ts.task_id
-  WHERE (ts.kind='root_domain' AND ($2 = lower(ts.domain) OR $2 LIKE '%.' || lower(ts.domain)))
+  WHERE (ts.kind='root_domain' AND (
+      $2 = lower(ts.domain) OR
+      right($2, length(lower(ts.domain)) + 1) = '.' || lower(ts.domain)
+  ))
      OR (ts.kind='subdomain'   AND $2 = lower(ts.domain))
      OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet($2))
      OR (ts.kind='keyword'     AND position(lower(ts.value) in $2) > 0)

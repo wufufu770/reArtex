@@ -1,3 +1,13 @@
+## 0.18.335 — fix(scope)：root_domain 后缀逐字比较防 LIKE 通配越界（STEP3-2 C-P1-1）
+
+**现状**：`db/scope.go scopeHostDirectHit` 用 `$2 LIKE '%.' || lower(ts.domain)`，PG 把 `api_test.local` 中的 `_` 解释为单字符通配，`x.apiXtest.local` 被误判在范围内 ⇒ SoD 授权越界。
+
+**落地**：改为字面后缀比较 `right($2, length(lower(ts.domain)) + 1) = '.' || lower(ts.domain)`；新增 `db/scope_host_literal_test.go` 覆盖精确、`_` 字面与越界用例。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `TestScopeHostRootDomainLiteralSuffix|^TestScopeDigest|^TestScopeVersion` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.334 — fix(netguard)：Policy.Transport 禁用环境代理防绕拨号守卫（STEP3-2 A-P1-4，A-16）
 
 **现状**：`netguard.Policy.Transport` 的 `base.Clone()` 保留 `ProxyFromEnvironment`，`server/recon_intel.go`/`customtool.go` 等经它建客户端后，拨号守卫只校验代理 IP，ForbiddenIP 与受限段被绕过。
