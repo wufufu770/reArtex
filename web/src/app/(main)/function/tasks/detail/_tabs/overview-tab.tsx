@@ -383,6 +383,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   } | null>(null);
   // 正在重跑的意图 id（含 "__all__" 表示批量），用于禁用按钮 + 转圈。
   const [rerunning, setRerunning] = React.useState<Set<string>>(new Set());
+  // 重跑写失败：留持久错误条目 + 重试，避免静默吞掉让用户误以为已生效。
+  const [rerunErr, setRerunErr] = React.useState<{ key: string; msg: string } | null>(null);
   // 测试范围列表 + 新增表单状态。
   const [scope, setScope] = React.useState<TaskScopeRow[]>([]);
   const [scopeKind, setScopeKind] = React.useState<TaskScopeRow["kind"]>("root_domain");
@@ -447,6 +449,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     goalsSeqRef.current += 1;
     constraintsSeqRef.current += 1;
     setMainLoadErr("");
+    setRerunErr(null);
     setTokensLoadErr("");
     setScopeLoadErr("");
     setGoalsLoadErr("");
@@ -699,12 +702,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
   // 重跑单条：置回 open（乐观更新本地 state，3s 轮询兜底），worker 会重新认领、从头再跑。
   const rerunOne = async (id: string) => {
+    setRerunErr(null);
     markRerun(id, true);
     try {
       await api.rerunIntent(taskId, id);
       setIntents((prev) => prev.map((i) => (i.id === id ? { ...i, state: "open" } : i)));
-    } catch {
-      // 失败忽略：下次轮询仍显示 blocked，用户可再点
+    } catch (e) {
+      const msg = `重跑意图 #${id} 失败：${formatApiError(e)}（未生效，可重试）`;
+      setRerunErr({ key: id, msg });
+      toast.error(msg);
     } finally {
       markRerun(id, false);
     }
@@ -712,12 +718,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
   // 批量重跑本任务全部 blocked。
   const rerunAll = async () => {
+    setRerunErr(null);
     markRerun("__all__", true);
     try {
       await api.rerunBlocked(taskId);
       setIntents((prev) => prev.map((i) => (i.state === "blocked" ? { ...i, state: "open" } : i)));
-    } catch {
-      // ignore
+    } catch (e) {
+      const msg = `全部重跑失败：${formatApiError(e)}（未生效，可重试）`;
+      setRerunErr({ key: "__all__", msg });
+      toast.error(msg);
     } finally {
       markRerun("__all__", false);
     }
@@ -1586,6 +1595,23 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </Button>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
+            {rerunErr && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs"
+              >
+                <span>{rerunErr.msg}</span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[11px]"
+                  disabled={rerunning.size > 0}
+                  onClick={() => void (rerunErr.key === "__all__" ? rerunAll() : rerunOne(rerunErr.key))}
+                >
+                  重试
+                </Button>
+              </div>
+            )}
             {blocked.slice(0, 20).map((i) => (
               <div key={i.id} className="flex items-center gap-2 text-sm">
                 <StatusBadge domain="intent" value={i.state} />

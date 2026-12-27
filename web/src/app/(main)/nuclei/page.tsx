@@ -151,12 +151,14 @@ export default function NucleiPage() {
   const [templates, setTemplates] = React.useState<NucleiTemplate[]>([]);
   const [total, setTotal] = React.useState(0);
   const [searching, setSearching] = React.useState(false);
+  const [searchError, setSearchError] = React.useState("");
   const [detail, setDetail] = React.useState<{ tpl: NucleiTemplate; body: string } | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
 
   // 订阅源管理面
   const [sources, setSources] = React.useState<NucleiSource[]>([]);
   const [sourceLoading, setSourceLoading] = React.useState(true);
+  const [sourceError, setSourceError] = React.useState("");
   const [syncing, setSyncing] = React.useState(0); // 正在手动同步的 source id
   const [addOpen, setAddOpen] = React.useState(false);
   const [form, setForm] = React.useState({ name: "", kind: "official", url: "", schedule: "" });
@@ -165,6 +167,7 @@ export default function NucleiPage() {
 
   // 同步记录面
   const [runs, setRuns] = React.useState<NucleiSyncRun[]>([]);
+  const [runsError, setRunsError] = React.useState("");
 
   // 卸载与四路异步请求序号守卫：迟到响应不得覆盖新快照，也不得在关闭详情后重新弹出弹窗。
   const aliveRef = React.useRef(true);
@@ -208,11 +211,16 @@ export default function NucleiPage() {
     const seq = ++sourcesSeqRef.current;
     const fresh = () => aliveRef.current && seq === sourcesSeqRef.current;
     setSourceLoading(true);
+    setSourceError("");
     try {
       const r = await http<{ subscriptions: unknown[] }>("/nuclei/subscriptions");
       if (fresh()) setSources(r.subscriptions.map(normalizeSource).filter((x): x is NucleiSource => x !== null));
     } catch (e) {
-      if (fresh()) toast.error(`订阅源加载失败：${errMsg(e)}`);
+      if (fresh()) {
+        const msg = errMsg(e);
+        setSourceError(msg);
+        toast.error(`订阅源加载失败：${msg}`);
+      }
     } finally {
       if (fresh()) setSourceLoading(false);
     }
@@ -221,6 +229,7 @@ export default function NucleiPage() {
   const loadRuns = React.useCallback(async () => {
     const seq = ++runsSeqRef.current;
     const fresh = () => aliveRef.current && seq === runsSeqRef.current;
+    setRunsError("");
     try {
       const r = await http<{ runs: unknown[] }>("/nuclei/sync-runs");
       if (fresh()) {
@@ -232,7 +241,11 @@ export default function NucleiPage() {
         );
       }
     } catch (e) {
-      if (fresh()) toast.error(`同步记录加载失败：${errMsg(e)}`);
+      if (fresh()) {
+        const msg = errMsg(e);
+        setRunsError(msg);
+        toast.error(`同步记录加载失败：${msg}`);
+      }
     }
   }, []);
 
@@ -240,6 +253,7 @@ export default function NucleiPage() {
     const seq = ++searchSeqRef.current;
     const fresh = () => aliveRef.current && seq === searchSeqRef.current;
     setSearching(true);
+    setSearchError("");
     try {
       const params = new URLSearchParams();
       if (f.q !== "") params.set("q", f.q);
@@ -252,7 +266,11 @@ export default function NucleiPage() {
       setTemplates(r.templates.map(normalizeTemplate).filter((x): x is NucleiTemplate => x !== null));
       setTotal(typeof r.total === "number" ? r.total : 0);
     } catch (e) {
-      if (fresh()) toast.error(`模板检索失败：${errMsg(e)}`);
+      if (fresh()) {
+        const msg = errMsg(e);
+        setSearchError(msg);
+        toast.error(`模板检索失败：${msg}`);
+      }
     } finally {
       if (fresh()) setSearching(false);
     }
@@ -394,12 +412,29 @@ export default function NucleiPage() {
               添加订阅源
             </Button>
           </div>
+          {sourceError && (
+            <div
+              role="alert"
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+            >
+              <span>订阅源读取失败，状态未知：{sourceError}（保留上次快照）</span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                disabled={sourceLoading}
+                onClick={() => void loadSources()}
+              >
+                {sourceLoading ? "重试中…" : "重试"}
+              </Button>
+            </div>
+          )}
           {sourceLoading && (
             <div className="flex items-center gap-2 py-6 text-muted-foreground text-sm">
               <Loader2Icon className="size-4 animate-spin" /> 加载中…
             </div>
           )}
-          {!sourceLoading && sources.length === 0 && (
+          {!sourceLoading && !sourceError && sources.length === 0 && (
             <p className="py-6 text-muted-foreground text-sm">
               还没有订阅源。添加官方源（https://github.com/projectdiscovery/nuclei-templates）或本地镜像目录后同步。
             </p>
@@ -455,7 +490,9 @@ export default function NucleiPage() {
       {/* 模板检索（只读，不走审批） */}
       <Card>
         <CardContent className="pt-4">
-          <h2 className="mb-3 font-semibold text-base">模板检索（共 {total} 条）</h2>
+          <h2 className="mb-3 font-semibold text-base">
+            {searchError ? "模板检索（读取失败，状态未知）" : `模板检索（共 ${total} 条）`}
+          </h2>
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <Input
               value={q}
@@ -506,9 +543,20 @@ export default function NucleiPage() {
               检索
             </Button>
           </div>
-          {templates.length === 0 ? (
+          {searchError && (
+            <div
+              role="alert"
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+            >
+              <span>模板读取失败，状态未知：{searchError}（保留上次快照）</span>
+              <Button size="sm" variant="outline" className="h-7 text-xs" disabled={searching} onClick={triggerSearch}>
+                {searching ? "重试中…" : "重试"}
+              </Button>
+            </div>
+          )}
+          {!searchError && templates.length === 0 ? (
             <p className="py-4 text-muted-foreground text-sm">没有命中的模板——换个关键词，或先同步订阅源。</p>
-          ) : (
+          ) : templates.length > 0 ? (
             <div className="max-h-[420px] overflow-y-auto rounded-md border">
               {templates.map((t) => (
                 <button
@@ -531,7 +579,7 @@ export default function NucleiPage() {
                 </button>
               ))}
             </div>
-          )}
+          ) : null}
         </CardContent>
       </Card>
 
@@ -544,9 +592,20 @@ export default function NucleiPage() {
               <RefreshCwIcon className="size-3" />
             </Button>
           </h2>
-          {runs.length === 0 ? (
+          {runsError && (
+            <div
+              role="alert"
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+            >
+              <span>同步记录读取失败，状态未知：{runsError}（保留上次快照）</span>
+              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void loadRuns()}>
+                重试
+              </Button>
+            </div>
+          )}
+          {!runsError && runs.length === 0 ? (
             <p className="py-4 text-muted-foreground text-sm">还没有同步记录。</p>
-          ) : (
+          ) : runs.length > 0 ? (
             <div className="space-y-1">
               {runs.map((r) => (
                 <div
@@ -568,7 +627,7 @@ export default function NucleiPage() {
                 </div>
               ))}
             </div>
-          )}
+          ) : null}
         </CardContent>
       </Card>
 

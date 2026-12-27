@@ -1,3 +1,13 @@
+## 0.18.451 — fix(web/overview/legacy/memory/nuclei)：写失败提示与读失败未知态（STEP3-18 AU2）
+
+**现状**：总览重跑失败静默吞错；legacy/memory/nuclei 多处读失败伪装「还没有…」/0 条；memory 切筛选无序号守卫。
+
+**落地**：重跑补 toast + 持久错误条与重试；三页读失败保留快照、标注「读取失败，状态未知」并补卡内重试；memory 加载加序号守卫；空态均由 `!*Error` 守卫。
+
+**验证**：`npx tsc --noEmit` 与 4 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.450 — fix(web/sod)：信任规则/影子/建议/审计事件/复核队列读失败状态未知（STEP3-18 AU1）
 
 **现状**：5 个 SoD 卡片/页面读失败仍渲染确定性 0 条、默认 off、永久「加载中…」或空队列结论，与持久错误条自相矛盾。

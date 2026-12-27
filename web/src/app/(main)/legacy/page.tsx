@@ -87,6 +87,8 @@ export default function LegacyPage() {
   const [nodes, setNodes] = React.useState<LegacyNode[]>([]);
   const [state, setState] = React.useState("");
   const [loaded, setLoaded] = React.useState(false);
+  const [loading, setLoading] = React.useState(true);
+  const [loadErr, setLoadErr] = React.useState("");
   const [busyId, setBusyId] = React.useState<number | null>(null);
   // 折叠状态（key = "s<id>" summary / "d<id>" detail）：默认收起、点开看全文。
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
@@ -123,12 +125,18 @@ export default function LegacyPage() {
   }
 
   const load = React.useCallback(async () => {
+    setLoading(true);
+    setLoadErr("");
     try {
       setNodes(await api.legacyNodes(state));
-    } catch (e) {
-      toast.error(`读取传承图失败：${(e as Error).message}`);
-    } finally {
       setLoaded(true);
+    } catch (e) {
+      // 读失败不置 loaded、不清空快照：留持久错误条 + 重试，绝不渲染「还没有经验沉淀」。
+      const msg = errText(e);
+      setLoadErr(msg);
+      toast.error(`读取传承图失败：${msg}`);
+    } finally {
+      setLoading(false);
     }
   }, [state]);
 
@@ -310,8 +318,25 @@ export default function LegacyPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-3">
-          {!loaded && <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>}
-          {loaded && nodes.length === 0 && (
+          {loadErr && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-sm"
+            >
+              <span>传承图读取失败，状态未知：{loadErr}（不渲染确定性空态）</span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[11px]"
+                disabled={loading}
+                onClick={() => void load()}
+              >
+                {loading ? "重试中…" : "重试"}
+              </Button>
+            </div>
+          )}
+          {loading && <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>}
+          {!loading && !loadErr && loaded && nodes.length === 0 && (
             <Empty className="border border-dashed">
               <EmptyHeader>
                 <EmptyTitle>还没有经验沉淀</EmptyTitle>

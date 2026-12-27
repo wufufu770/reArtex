@@ -32,20 +32,33 @@ export default function MemoryPage() {
   const [total, setTotal] = React.useState(0);
   const [state, setState] = React.useState<string>("");
   const [loading, setLoading] = React.useState(false);
+  const [loadErr, setLoadErr] = React.useState("");
+  const loadSeqRef = React.useRef(0);
   const [actor, setActor] = React.useState("");
   const [reason, setReason] = React.useState("");
   const [busyID, setBusyID] = React.useState<number | null>(null);
 
   const load = React.useCallback((s: string) => {
+    // 请求序号守卫：切筛选/重试后在途的旧响应不得覆盖新快照或误清错误态。
+    const seq = ++loadSeqRef.current;
     setLoading(true);
+    setLoadErr("");
     api
       .memoryEntries(s)
       .then((d) => {
+        if (seq !== loadSeqRef.current) return;
         setEntries(d.entries ?? []);
         setTotal(d.total ?? 0);
       })
-      .catch((e) => toast.error(`加载失败：${(e as Error).message}`))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (seq !== loadSeqRef.current) return;
+        const msg = (e as Error).message || "未知错误";
+        setLoadErr(msg);
+        toast.error(`加载失败：${msg}`);
+      })
+      .finally(() => {
+        if (seq === loadSeqRef.current) setLoading(false);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -82,7 +95,11 @@ export default function MemoryPage() {
     <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="text-lg font-semibold">记忆治理</h1>
-        <Badge variant="outline">{total} 条</Badge>
+        {loadErr ? (
+          <Badge variant="destructive">读取失败，状态未知</Badge>
+        ) : (
+          <Badge variant="outline">{total} 条</Badge>
+        )}
         <div className="ml-auto flex items-center gap-2">
           <Select value={state} onValueChange={setState}>
             <SelectTrigger className="h-8 w-52 text-xs">
@@ -131,7 +148,18 @@ export default function MemoryPage() {
 
       {/* 列表区视口内滚动（0.17.88） */}
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
-        {entries.length === 0 && !loading && (
+        {loadErr && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+          >
+            <span>读取记忆条目失败，状态未知：{loadErr}（保留上次快照，不显示「0 条/暂无记忆条目」）</span>
+            <Button size="sm" variant="outline" className="h-7 text-xs" disabled={loading} onClick={() => load(state)}>
+              {loading ? "重试中…" : "重试"}
+            </Button>
+          </div>
+        )}
+        {entries.length === 0 && !loading && !loadErr && (
           <div className="text-muted-foreground px-1 py-8 text-sm">暂无记忆条目</div>
         )}
         {entries.map((e) => (
