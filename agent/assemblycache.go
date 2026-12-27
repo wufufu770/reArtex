@@ -179,6 +179,18 @@ func GetOrBuildAssembly(key string, validate func(value any) bool, build func() 
 			continue
 		}
 		assemblyMu.Lock()
+		if assemblyGen.Load() != gen {
+			// 上面的代次检查与此处持锁之间的窗口里发生了 InvalidateAssembly：
+			// 缓存已被清空，若仍把旧代条目写进去，它永远不会被 lookupAssembly
+			// 命中，refcnt 也永不归零（缓存持有权无人归还）⇒ 连接泄漏。
+			// 与前面同样处理：这批连接本 goroutine 独占，当场关掉后按新一代重来。
+			assemblyMu.Unlock()
+			l.Unlock()
+			for _, c := range b.Closers {
+				_ = c.Close()
+			}
+			continue
+		}
 		old := assemblyCache[key]
 		e = &assemblyEntry{gen: gen, value: b.Value, closers: b.Closers, refcnt: 2} // 缓存 + 本 run
 		assemblyCache[key] = e

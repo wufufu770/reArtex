@@ -1,3 +1,13 @@
+## 0.18.449 — fix(agent)：装配缓存失效代际竞态与连接泄漏（STEP3-18 AT2）
+
+**现状**：`build()` 前置代次检查后在锁内未复核即写缓存，`InvalidateAssembly()` 落在两步之间会写入永不被命中的旧代条目，且 `releaseHold()` 不关 MCP 连接。
+
+**落地**：持 `assemblyMu` 后复核 `assemblyGen.Load() == gen`，不等即关本 goroutine 独占 `b.Closers` 并按新一代重试，不写缓存、不泄漏连接。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.448 — fix(sodpolicy/sod)：curl --json/动态方法/短旗外溢收口（STEP3-18 AT1，A-16）
 
 **现状**：curl `--json` 写面、`$(...)`/`${...}` 动态方法词与 `-d/-F/-T` 贴值正则外溢造成情报源白名单自动放行写请求或非 curl 命令误拒。
