@@ -136,6 +136,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     void loadGlobalResources();
   }, [loadGlobalResources]);
   const globalError = Object.values(globalErrors).join("；") || null;
+  const mcpUnknown = Boolean(globalErrors.mcp);
   const settingsUnknown = Boolean(globalErrors.settings);
   // global gates: traffic tools need 流量捕获, web search needs the master switch.
   // 系统配置读取失败时门控状态未知，不禁用开关、不报「未开启」，避免禁用态死锁。
@@ -951,13 +952,18 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       {/* Skill 可见性 */}
       <TabsContent value="skill" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
         <p className="text-muted-foreground mb-3 text-xs">勾选此 Agent 可见的 Skill。</p>
+        {mcpUnknown && (
+          <p className="text-muted-foreground mb-2 text-xs">
+            MCP 列表读取失败，状态未知；可点上方「重试」恢复后再判断依赖
+          </p>
+        )}
         <div className="grid gap-2">
           {skills.map((s) => {
             // skill 声明的 mcps（skill-gated 工具解锁的服务）里,没启用或缺席的要在行尾点名:
-            // 这类 skill 加载了也拿不到对应工具,只有启用并授权可见后才生效。
-            const missingMcps = (s.mcps ?? []).filter(
-              (name) => !mcp.some((server) => server.name === name && server.enabled),
-            );
+            // MCP 列表读失败时状态未知，不渲染误报徽章。
+            const missingMcps = mcpUnknown
+              ? []
+              : (s.mcps ?? []).filter((name) => !mcp.some((server) => server.name === name && server.enabled));
             return (
               <span key={s.name} className="flex items-center gap-2 rounded-md border p-2 text-sm">
                 <Checkbox checked={skillVisible.includes(s.name)} onCheckedChange={() => toggleSkill(s.name)} />

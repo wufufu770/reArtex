@@ -669,27 +669,36 @@ export default function FindingsPage() {
     return () => clearInterval(t);
   }, [loadStats]);
 
-  // 错误横幅的「重试」：重拉当前视图的失败读面 + 统计（首屏失败时也可一次恢复）。
+  // 错误横幅的「重试」：重拉所有曾失败的读面（含不轮询的资产树与已折叠分组）及当前视图/统计。
   const retryLoads = React.useCallback(async () => {
     setRetrying(true);
     try {
+      const failed = new Set(Object.keys(surfaceErrors));
+      const groupKeys = Array.from(
+        new Set([
+          ...(view === "grouped"
+            ? Array.from(expandedGroupsRef.current).filter((key) => visibleGroupKeysRef.current.has(key))
+            : []),
+          ...Array.from(failed)
+            .filter((surface) => surface.startsWith("group:"))
+            .map((surface) => surface.slice("group:".length)),
+        ]),
+      );
       await Promise.allSettled([
-        view === "flat" || view === "asset" ? loadFlat() : refreshGroups(),
+        view === "grouped" ? refreshGroups() : loadFlat(),
         loadStats(),
-        ...(view === "asset" ? [loadAssetTree()] : []),
-        ...(view === "grouped"
-          ? Array.from(expandedGroupsRef.current)
-              .filter((key) => visibleGroupKeysRef.current.has(key))
-              .map((key) => {
-                const state = groupFindingsRef.current[key];
-                return loadGroup(key, state?.page ?? 1, state?.pageSize ?? 10);
-              })
-          : []),
+        loadAssetTree(),
+        ...(failed.has("groups") && view !== "grouped" ? [refreshGroups()] : []),
+        ...(failed.has("flat") && view === "grouped" ? [loadFlat()] : []),
+        ...groupKeys.map((key) => {
+          const state = groupFindingsRef.current[key];
+          return loadGroup(key, state?.page ?? 1, state?.pageSize ?? 10);
+        }),
       ]);
     } finally {
       setRetrying(false);
     }
-  }, [loadAssetTree, loadFlat, loadGroup, loadStats, refreshGroups, view]);
+  }, [loadAssetTree, loadFlat, loadGroup, loadStats, refreshGroups, surfaceErrors, view]);
 
   React.useEffect(() => {
     if (!statsLoaded) return;

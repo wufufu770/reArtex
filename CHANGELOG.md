@@ -1,3 +1,13 @@
+## 0.18.439 — fix(web/findings/agent-editor/tools)：陈旧错误面与settingsUnknown（STEP3-17 AQ2）
+
+**现状**：发现页 `retryLoads` 不重拉未轮询的资产树/已折叠失败分组致错误横幅永久留存；AgentEditor MCP 列表失败误报「MCP 未启用」；系统工具页 settings 失败误禁流量工具并输出「共 0 个」。
+
+**落地**：`retryLoads` 按 `surfaceErrors` 重拉全部失败读面；AgentEditor 增 `mcpUnknown` 抑制误报；系统工具页增 `settingsUnknown`/`toolsUnknown`，读失败不误禁流量工具且不输出确定性 0。
+
+**验证**：`npx tsc --noEmit` 与 3 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.438 — fix(web/safety-cards)：合并闸/删除审批/拦截规则读失败禁误判（STEP3-17 AQ1）
 
 **现状**：合并闸读失败回落 `off` 且允许保存关掉 enforce；删除审批读失败同时显示错误与「暂无待审」；拦截规则/范围读失败伪装「暂无规则」「未启用任何工具」。

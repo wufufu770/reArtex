@@ -130,17 +130,20 @@ function ToolEditor({
   tool,
   agents,
   captureOn,
+  settingsUnknown,
   onSaved,
   onClose,
 }: {
   tool: Tool;
   agents: Agent[];
   captureOn: boolean;
+  settingsUnknown: boolean;
   onSaved: () => void;
   onClose: () => void;
 }) {
-  // traffic tools can't be bound/enabled until the global 流量捕获 switch is on.
-  const trafficGated = TRAFFIC_TOOL_KEYS.has(tool.key) && !captureOn;
+  // traffic tools can't be bound/enabled until the global 流量捕获 switch is on;
+  // 系统配置读失败时状态未知，不误禁绑定/启用，避免禁用态死锁。
+  const trafficGated = TRAFFIC_TOOL_KEYS.has(tool.key) && !captureOn && !settingsUnknown;
   const [description, setDescription] = React.useState(tool.description);
   const [bound, setBound] = React.useState<string[]>(tool.agents);
   const [enabled, setEnabled] = React.useState(tool.enabled);
@@ -194,6 +197,11 @@ function ToolEditor({
         {trafficGated && (
           <div className="border-amber-500/40 bg-amber-500/10 text-muted-foreground rounded-md border px-3 py-2 text-xs">
             该工具依赖<b>流量捕获</b>。请先在「系统配置」开启流量捕获，才能绑定给 Agent 并启用。
+          </div>
+        )}
+        {settingsUnknown && TRAFFIC_TOOL_KEYS.has(tool.key) && (
+          <div className="border-amber-500/40 bg-amber-500/10 text-muted-foreground rounded-md border px-3 py-2 text-xs">
+            系统配置读取失败，状态未知；暂不禁用流量工具绑定/启用，可先点上方「重试」恢复后确认
           </div>
         )}
         {/* binding + switch */}
@@ -350,6 +358,9 @@ export default function ToolsPage() {
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [captureOn, setCaptureOn] = React.useState(false);
+  // 读面未知态：失败时不把未知当成「未开启」或「共 0 个」，避免禁用态死锁与确定性空态结论。
+  const [toolsUnknown, setToolsUnknown] = React.useState(false);
+  const [settingsUnknown, setSettingsUnknown] = React.useState(false);
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
   const [customEdit, setCustomEdit] = React.useState<Tool | "new" | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -360,12 +371,22 @@ export default function ToolsPage() {
     setLoading(true);
     const [toolsRes, agentsRes, settingsRes] = await Promise.allSettled([api.tools(), api.agents(), api.settings()]);
     const errs: string[] = [];
-    if (toolsRes.status === "fulfilled") setTools(toolsRes.value);
-    else errs.push(`工具列表加载失败：${(toolsRes.reason as Error)?.message || "请重试"}`);
+    if (toolsRes.status === "fulfilled") {
+      setTools(toolsRes.value);
+      setToolsUnknown(false);
+    } else {
+      setToolsUnknown(true);
+      errs.push(`工具列表加载失败：${(toolsRes.reason as Error)?.message || "请重试"}`);
+    }
     if (agentsRes.status === "fulfilled") setAgents(agentsRes.value);
     else errs.push(`Agent 列表加载失败：${(agentsRes.reason as Error)?.message || "请重试"}`);
-    if (settingsRes.status === "fulfilled") setCaptureOn(!!settingsRes.value.traffic_capture);
-    else errs.push(`设置加载失败：${(settingsRes.reason as Error)?.message || "请重试"}`);
+    if (settingsRes.status === "fulfilled") {
+      setCaptureOn(!!settingsRes.value.traffic_capture);
+      setSettingsUnknown(false);
+    } else {
+      setSettingsUnknown(true);
+      errs.push(`系统配置读取失败，状态未知：${(settingsRes.reason as Error)?.message || "请重试"}`);
+    }
     if (errs.length) setError(errs.join("；"));
     setLoading(false);
   }, []);
@@ -396,6 +417,7 @@ export default function ToolsPage() {
   const openTool = (t: Tool) => (t.system ? setSelectedKey(t.key) : setCustomEdit(t));
   const emptyHint = (kind: "system" | "custom") => {
     if (loading) return "加载中…";
+    if (toolsUnknown) return "工具列表读取失败，状态未知，请点击上方「重试」";
     if (error) return "加载失败，请点击上方「重试」";
     if (query.trim()) return `没有匹配的${kind === "system" ? "系统" : "自定义"}工具`;
     return kind === "system" ? "（暂无系统工具，等待后端 seed）" : "（暂无自定义工具，点击右上角「新建自定义工具」）";
@@ -441,9 +463,11 @@ export default function ToolsPage() {
             <CardHeader>
               <CardTitle>系统工具</CardTitle>
               <CardDescription>
-                {query.trim()
-                  ? `${systemTools.length} / ${allSystemCount} 个匹配，点击卡片编辑描述、参数默认值与 Agent 绑定`
-                  : `共 ${allSystemCount} 个，点击卡片编辑描述、参数默认值与 Agent 绑定`}
+                {toolsUnknown
+                  ? "状态未知（工具列表读取失败，请点击上方「重试」）"
+                  : query.trim()
+                    ? `${systemTools.length} / ${allSystemCount} 个匹配，点击卡片编辑描述、参数默认值与 Agent 绑定`
+                    : `共 ${allSystemCount} 个，点击卡片编辑描述、参数默认值与 Agent 绑定`}
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -467,9 +491,11 @@ export default function ToolsPage() {
                 <div>
                   <CardTitle>自定义工具</CardTitle>
                   <CardDescription>
-                    {query.trim()
-                      ? `shell/command/script/http，${customTools.length} / ${allCustomCount} 个匹配，点击卡片编辑`
-                      : `shell(bash 声明) / command(命令) / script(Python) / http(API)，共 ${allCustomCount} 个，点击卡片编辑`}
+                    {toolsUnknown
+                      ? "状态未知（工具列表读取失败，请点击上方「重试」）"
+                      : query.trim()
+                        ? `shell/command/script/http，${customTools.length} / ${allCustomCount} 个匹配，点击卡片编辑`
+                        : `shell(bash 声明) / command(命令) / script(Python) / http(API)，共 ${allCustomCount} 个，点击卡片编辑`}
                   </CardDescription>
                 </div>
                 <Button size="sm" onClick={() => setCustomEdit("new")}>
@@ -505,6 +531,7 @@ export default function ToolsPage() {
                 tool={selected}
                 agents={agents}
                 captureOn={captureOn}
+                settingsUnknown={settingsUnknown}
                 onSaved={reload}
                 onClose={() => setSelectedKey(null)}
               />
