@@ -419,10 +419,11 @@ func (s *Server) probeFindingBaseline(ctx context.Context, findingID int64) (*bo
 	if err != nil {
 		// A-01C 纵深：无代理直连路径挂了 netguard 拨号守卫，拒绝要进审计链
 		// （「[agent 出网] …」前缀才进——别家错误不冒充守卫判定）。
+		// 目标与错误可能含 userinfo/查询凭据，入审计链与返回前统一脱敏。
 		if netguardDenialByPrefix(err, "agent 出网") {
-			s.auditNetguardDenial("agent 出网", req.URL.String(), err)
+			s.auditNetguardDenial("agent 出网", redactExternalURL(req.URL.String()), errors.New(redactExternalTransportError(err)))
 		}
-		return nil, fmt.Errorf("baseline 请求失败: %w", err)
+		return nil, fmt.Errorf("baseline 请求失败: %s", redactExternalTransportError(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, retestBaselineBodyLimit))

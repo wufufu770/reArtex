@@ -1,3 +1,13 @@
+## 0.18.480 — fix(notify/retest)：投递租约代次 CAS 生产接线与 baseline 审计脱敏（S3 收尾）
+
+**现状（S3-F1a/F1b 残留接线）**：`db/notification_delivery.go` 已提供可选 `DeliveryClaim` 租约代次 CAS，但 `server/notifier.go` 尚未把领取返回的 `(attempts, next_attempt_at)` 传入 5 个状态回调，生产路径仍仅按 `state='sending'` 判定，超租约重领后旧 dispatcher 可覆盖新认领；`server/finding_retests.go:423` 的 `auditNetguardDenial` 与错误返回仍带 `req.URL.String()` 原文凭据。
+
+**落地**：`stepRealtime`/`stepDigest`/`send` 统一提取 `db.DeliveryClaimsOf(deliveries)`，对 `MarkDeliveriesSent`/`MarkDeliveriesUncertain`/`DeferDeliveries`/`FailDeliveries`/`RescheduleDeliveries` 全部按分组传 `DeliveryClaimsSubset` 三元组 CAS；baseline 出网拒绝审计与错误文本统一 `redactExternalURL`/`redactExternalTransportError`。既有通知与状态机语义零放宽。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./server`、`ARTEX_TEST_PG_DB=artex_s3_notifier scripts/test-isolated.sh ./server -run '^(TestNotify|TestDigest|TestDelivery|TestFindingRetest|TestBaseline)' -count=1`（76.9s）全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.479 — fix(server/n-z)：测绘凭据/范围闸/ZIP 预算/模板/后台恢复（S3-F3，A-16）
 
 **现状（Step3 server N–Z 只读审计）**：测绘源 FOFA/Hunter 传输错误把 `key`/`api-key` 明文落 `verify_error`/审计链/前端/LLM 转录；`/api/tasks/{id}/scope` 直调 `AddManualScope` 绕过资产拦截闸（`guardTaskScopeAdd` 死代码）；`createTask` 校验 `engagement_profile` 晚于建任务并启动；任务级信任规则 `tool_input` 违反 DB CHECK 恒 500 且绕 50 条上限；合并 ZIP 预算漏帧头致先发 200 吐半截归档；Nuclei 模板先全量 `os.ReadFile`；scheduler/归档 goroutine 无 recover。

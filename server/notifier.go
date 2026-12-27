@@ -211,16 +211,17 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 	if len(deliveries) == 0 {
 		return
 	}
+	claims := db.DeliveryClaimsOf(deliveries)
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind))
+		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind), claims...)
 		return
 	}
 	for _, dl := range deliveries {
 		msg, err := n.renderSingle(ctx, dl, baseURL)
 		if err != nil {
 			// 渲染失败是本地数据问题，重试不会变好。
-			_ = n.pg.FailDeliveries(ctx, []int64{dl.ID}, err.Error())
+			_ = n.pg.FailDeliveries(ctx, []int64{dl.ID}, err.Error(), db.DeliveryClaimsOf([]*db.NotificationDelivery{dl})...)
 			continue
 		}
 		n.send(ctx, channel, cfg, msg, []*db.NotificationDelivery{dl})
@@ -255,14 +256,15 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 	if len(deliveries) == 0 {
 		return
 	}
+	claims := db.DeliveryClaimsOf(deliveries)
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind))
+		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("渠道类型 %q 未注册", ch.Kind), claims...)
 		return
 	}
 	msg, included, err := n.renderBatch(ctx, deliveries, baseURL, int(window.Minutes()))
 	if err != nil {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error())
+		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error(), claims...)
 		return
 	}
 	// 快照坏掉、没能进消息的那些投递要显式判失败。不这么做的话它们会留在
@@ -270,7 +272,7 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 	// 之后的批量标记漏掉，永远停在 sending 直到租约过期被反复领取。
 	if skipped := excludeDeliveries(deliveries, included); len(skipped) > 0 {
 		reason := "事件快照无法解析，本条漏洞无法渲染成消息"
-		if fErr := n.pg.FailDeliveries(ctx, deliveryIDs(skipped), reason); fErr != nil {
+		if fErr := n.pg.FailDeliveries(ctx, deliveryIDs(skipped), reason, db.DeliveryClaimsSubset(claims, deliveryIDs(skipped))...); fErr != nil {
 			log.Printf("[notify] 标记坏快照投递失败 channel=%s ids=%v: %v", ch.Kind, deliveryIDs(skipped), fErr)
 		}
 		log.Printf("[notify] 跳过 %d 条快照无法解析的投递 channel=%d", len(skipped), ch.ID)
@@ -289,6 +291,9 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 // 那么第 K+1 条起必须留到下一批，而不是跟着一起被标记成功。否则被截掉的
 // 那些漏洞既不在消息里、也不在失败列表里，彻底消失。
 func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[string]any, msg notify.Message, deliveries []*db.NotificationDelivery) {
+	// 带领取代次（attempts + next_attempt_at）回调：租约过期被别的 dispatcher
+	// 重领后，本轮的迟到结论 0 行命中，绝不覆盖新租约的在途状态。
+	claims := db.DeliveryClaimsOf(deliveries)
 	// 单次投递设上限，避免某个渠道卡住把这一轮剩余渠道全部拖住。
 	sendCtx, cancel := context.WithTimeout(ctx, notifySendTimeout)
 	defer cancel()
@@ -302,14 +307,14 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 			delivered = len(deliveries)
 		}
 		sent, rest := deliveries[:delivered], deliveries[delivered:]
-		if err := n.pg.MarkDeliveriesSent(ctx, deliveryIDs(sent)); err != nil {
+		if err := n.pg.MarkDeliveriesSent(ctx, deliveryIDs(sent), db.DeliveryClaimsSubset(claims, deliveryIDs(sent))...); err != nil {
 			// NOTIF-IDEM-1d（0.18.94）：消息已发出但标记失败。若放任行停在
 			// sending，租约到期会被重领重发。改用不受调用方取消影响的短超时
 			// 上下文，把行显式标为 uncertain（不自动重发，等待人工核对）。
 			log.Printf("[notify] 标记已送达失败 channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(sent), err)
 			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			if uErr := n.pg.MarkDeliveriesUncertain(markCtx, deliveryIDs(sent),
-				fmt.Sprintf("已发出但标记失败，可能已送达: %v", err)); uErr != nil {
+				fmt.Sprintf("已发出但标记失败，可能已送达: %v", err), db.DeliveryClaimsSubset(claims, deliveryIDs(sent))...); uErr != nil {
 				log.Printf("[notify] 标记 uncertain 也失败 channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(sent), uErr)
 			}
 			cancel()
@@ -319,7 +324,8 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 			// 用 DeferDeliveries 而非 RescheduleDeliveries —— 这不是失败，
 			// 不该消耗重试预算（领取时已经乐观 +1 了，那里会减回去）。
 			if err := n.pg.DeferDeliveries(ctx, deliveryIDs(rest),
-				fmt.Sprintf("本条消息已达渠道长度上限，仅送达前 %d 条，其余留待下一批", delivered)); err != nil {
+				fmt.Sprintf("本条消息已达渠道长度上限，仅送达前 %d 条，其余留待下一批", delivered),
+				db.DeliveryClaimsSubset(claims, deliveryIDs(rest))...); err != nil {
 				log.Printf("[notify] 分段续发排队失败 channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(rest), err)
 			}
 		}
@@ -353,20 +359,20 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 	}
 
 	if len(failIDs) > 0 {
-		if fErr := n.pg.FailDeliveries(ctx, failIDs, err.Error()); fErr != nil {
+		if fErr := n.pg.FailDeliveries(ctx, failIDs, err.Error(), db.DeliveryClaimsSubset(claims, failIDs)...); fErr != nil {
 			log.Printf("[notify] 标记失败状态出错 channel=%s ids=%v: %v", channel.Kind(), failIDs, fErr)
 		}
 	}
 	if len(exhaustedIDs) > 0 {
 		reason := fmt.Sprintf("重试 %d 次后仍失败: %s", db.MaxNotifyAttempts, err)
-		if fErr := n.pg.FailDeliveries(ctx, exhaustedIDs, reason); fErr != nil {
+		if fErr := n.pg.FailDeliveries(ctx, exhaustedIDs, reason, db.DeliveryClaimsSubset(claims, exhaustedIDs)...); fErr != nil {
 			log.Printf("[notify] 标记失败状态出错 channel=%s ids=%v: %v", channel.Kind(), exhaustedIDs, fErr)
 		}
 	}
 	// 按延迟分组重排：只有 3 档退避，分组数天然很小，不必为每条单独发一次
 	// UPDATE（那会让一个 500 条的批次产生 500 次往返）。
 	for delay, group := range byDelay {
-		if rErr := n.pg.RescheduleDeliveries(ctx, group, delay, err.Error()); rErr != nil {
+		if rErr := n.pg.RescheduleDeliveries(ctx, group, delay, err.Error(), db.DeliveryClaimsSubset(claims, group)...); rErr != nil {
 			log.Printf("[notify] 重排投递失败 channel=%s ids=%v: %v", channel.Kind(), group, rErr)
 		}
 	}
