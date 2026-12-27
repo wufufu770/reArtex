@@ -537,6 +537,9 @@ ORDER BY id DESC LIMIT $2`, explorationID, scanLimit)
 		}
 		outputs = append(outputs, normalizeEvidenceLine(d))
 	}
+	if err := dbRows.Err(); err != nil {
+		return "na", err
+	}
 	if len(outputs) == 0 {
 		return "na", nil
 	}

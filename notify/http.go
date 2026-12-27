@@ -124,10 +124,12 @@ var notifyTransport = func() *http.Transport {
 // 目标流量用的，常是不稳定的隧道，而通知的可用性不该被目标网络的抖动绑架。
 // IM 推送直连即可。超时设为 15 秒——比这更慢的对端实际上已经是故障状态。
 //
-// 拒绝跨主机重定向：本功能的投递地址都是「一个固定 endpoint」形态，正常不会
-// 重定向到别的主机；而这几家的凭据（钉钉的 access_token、企微的 key、Telegram 的
-// bot token）**就在 URL 里**，跟随跨主机跳转等于把凭据交给重定向目标。同主机
-// 的跳转（如末尾补斜杠）仍允许。
+// 拒绝跨主机重定向与 https→非 https 降级，并在非 https 目标上剥离凭据头：
+// 本功能的投递地址都是「一个固定 endpoint」形态，正常不会重定向到别的主机；
+// 而这几家的凭据（钉钉的 access_token、企微的 key、Telegram 的 bot token）
+// **就在 URL 里**，通用 Webhook 还可能配置 Authorization 等凭据头。跟随跨主机
+// 跳转或明文降级等于把凭据交给保护更弱的重定向目标。同主机同 https 的跳转
+// （如末尾补斜杠）仍允许。
 var httpClient = &http.Client{
 	Timeout:   15 * time.Second,
 	Transport: notifyTransport,
@@ -135,8 +137,19 @@ var httpClient = &http.Client{
 		if len(via) >= 5 {
 			return errors.New("重定向次数过多")
 		}
-		if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-			return fmt.Errorf("拒绝跨主机重定向（%s → %s）", via[0].URL.Host, req.URL.Host)
+		if len(via) > 0 {
+			first := via[0].URL
+			if req.URL.Host != first.Host {
+				return fmt.Errorf("拒绝跨主机重定向（%s → %s）", first.Host, req.URL.Host)
+			}
+			if strings.EqualFold(first.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("拒绝协议降级重定向（%s → %s，凭据不得降级到明文）", first.Scheme, req.URL.Scheme)
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") && req.Header != nil {
+				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
+				req.Header.Del("X-API-Key")
+			}
 		}
 		return nil
 	},

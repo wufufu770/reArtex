@@ -1,3 +1,13 @@
+## 0.18.396 — fix(notify/archives/evidence)：重定向降级与迭代rows.Err检查（STEP3-10 X2）
+
+**现状**：`notify/http.go CheckRedirect` 只比 Host 不比 Scheme，同源 `https→http` 外带凭据；`db/task_archives.go` 三处行迭代漏检 `rows.Err()` 可提交截断快照；`evidence/store.go VerifyEvidenceAgainstActivity` 漏 `dbRows.Err()`。
+
+**落地**：通知重定向拒 https 降级并对非 https 剥离凭据头；三处归档迭代与证据验证均检查 `rows.Err()` 并上抛触发回滚，不改 E-03 fail-closed 语义。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.395 — fix(scheduler)：事件水位播种前置门与节流读错跳过（STEP3-10 X1）
 
 **现状**：`init()` 只在启动时播种一次 5 个事件水位，DB 抖动跳过播种后首个健康 tick 以 `last=0`/`fired={}` 回放全史；3 处节流闸门仍用 `mustState` 吞水位读错。
