@@ -1,3 +1,13 @@
+## 0.18.391 — fix(shellcmd/pathguard)：NoWriteSurface重定向与目录型秘密枚举（STEP3-9 V1，A-16）
+
+**现状**：`NoWriteSurface` 在 `readonlyArgv` 快路径提前 `continue` 跳过 `redirsHarmless`，使 `cat /etc/hosts >&/tmp/pwn` 假无写面；`SearchFilterHitsSecretDir` 把 `secretRoots` 中 4 个文件型秘密当目录枚举，ENOTDIR fail-closed 误拒 `*.go` 宽根检索。
+
+**落地**：`NoWriteSurface` 与 `ReadOnly` 同序先判重定向写面；目录枚举前按 `os.Stat().IsDir()` 仅保留目录型条目（非 ENOENT stat 失败仍 fail-closed），文件型秘密与根 `"/"` 拒绝面不变；补 `internal/shellcmd/step3_9_regression_test.go` 与 `pathguard/step3_9_regression_test.go` 定向断言（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；定向测试待全量回归结束后补跑。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.390 — docs(governance)：绕过单测数与PR基线语义校准（STEP3-9 D，A-16）
 
 **现状**：`rsi_guard_bypass_test.py` 自 0.18.386 起为 12 条，但标准文档/CI step 名/precommit 注释仍写 11 条；标准文档仍称 PR 基线解析不出时「跳过区间硬锁」，与 0.18.375 的 PR fail-closed 修正不符。

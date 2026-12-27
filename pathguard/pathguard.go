@@ -501,7 +501,25 @@ func SearchFilterHitsSecretDir(root string, filters []string) bool {
 	dirs = append(dirs, dynamicSecretRoots...)
 	dynamicSecretMu.RUnlock()
 	for _, dir := range dirs {
-		if pathIsUnder(dir, root) && filterMatchesDirFiles(dir, filters, 0) {
+		if !pathIsUnder(dir, root) {
+			continue
+		}
+		// A9-P2：secretRoots 混有文件型秘密（/app/jwt.key、/app/.env、
+		// /app/config.json、/app/data/config.json），对它们 os.ReadDir 会 ENOTDIR
+		// 而 fail-closed 误拒宽根良性检索。目录枚举只保留真实目录条目；文件型
+		// 秘密仍由 searchComboCandidates + denyGlobPattern/globCouldMatch 覆盖，
+		// 拒绝面不放宽；stat 失败（非 ENOENT）仍 fail-closed 判命中。
+		fi, err := os.Stat(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return true
+		}
+		if !fi.IsDir() {
+			continue
+		}
+		if filterMatchesDirFiles(dir, filters, 0) {
 			return true
 		}
 	}
