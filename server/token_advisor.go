@@ -47,11 +47,17 @@ const (
 	advisorTopTasks            = 5 // 「调用量 Top-5」的 Top-N
 )
 
+// maxAdvisorDays 限制单次评估的窗口上界，避免手工传超大 days 扫爆分区表。
+const maxAdvisorDays = 90
+
 // EvaluateAdvisor 按规则逐条评估一个时间窗（days>0；建议全部来自 SQL 聚合与
 // 既有统计，零 LLM）。返回未落库的建议列表（持久化走 SaveAdvisorFindings）。
 func EvaluateAdvisor(ctx context.Context, d *db.DB, days int) ([]db.AdvisorFinding, error) {
 	if days <= 0 {
 		days = 7
+	}
+	if days > maxAdvisorDays {
+		days = maxAdvisorDays
 	}
 	interval := fmt.Sprintf("(%d || ' days')::interval", days)
 	var out []db.AdvisorFinding
@@ -305,6 +311,8 @@ func (s *Server) pgAdvisorRun(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
+	// 窗口上界在 EvaluateAdvisor 内 clamp 到 maxAdvisorDays（90），
+	// ?days=100000000 不会放大成全分区扫描。
 	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
 	if days <= 0 {
 		days = 7

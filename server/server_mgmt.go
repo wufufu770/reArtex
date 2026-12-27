@@ -1814,18 +1814,28 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid skill name")
 		return
 	}
-	if err := pg.DeleteSkillVisibility(name); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := os.RemoveAll(filepath.Join(s.skillDir, name)); err != nil {
+	// 先删目录，成功后再按实际结果清 DB/信任：任一前置 DB 失败都不会留下
+	// 「目录还在、可见性已清」的不一致状态。
+	skillPath := filepath.Join(s.skillDir, name)
+	if err := os.RemoveAll(skillPath); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	// G1（方案 v10 §15）：skill 删除 → 装配缓存翻代（同 fsCreateSkill）。
 	agent.InvalidateAssembly()
+	// 信任先于可见性清：目录已删而信任记录残留时，同名重建且内容相同会继承旧 trusted。
+	// 两项都尽力清理，失败一律 500 不吞，并留下日志供排障。
+	var cleanupErrs []string
 	if err := clearSkillTrust(s.db(), name); err != nil {
-		writeErr(w, 500, "清理信任记录失败: "+err.Error())
+		cleanupErrs = append(cleanupErrs, "清理信任记录失败: "+err.Error())
+	}
+	if err := pg.DeleteSkillVisibility(name); err != nil {
+		cleanupErrs = append(cleanupErrs, "清理可见性失败: "+err.Error())
+	}
+	if len(cleanupErrs) > 0 {
+		msg := strings.Join(cleanupErrs, "；")
+		log.Printf("[skills] 删除 %s 后清理 DB 失败: %s", name, msg)
+		writeErr(w, 500, msg)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": name})
@@ -2064,12 +2074,34 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fullPath := filepath.Join(s.skillDir, name, file)
-	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
+	fi, err := os.Stat(fullPath)
+	if os.IsNotExist(err) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// 单文件先留底，重钉信任失败时按 fsWriteFile 同口径回滚，避免 operator 自删
+	// 文件后树哈希失配把 skill 降级成 untrusted 并产生虚假审计事件。
+	var prev []byte
+	if !fi.IsDir() {
+		prev, err = os.ReadFile(fullPath)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	if err := os.RemoveAll(fullPath); err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := recordSkillTrust(s.db(), s.skillDir, name, skillTierTrusted, skillTrustWriterOperator); err != nil {
+		if !fi.IsDir() {
+			_ = os.WriteFile(fullPath, prev, 0o644)
+		}
+		writeErr(w, 500, "写入信任记录失败: "+err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": file})

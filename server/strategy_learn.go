@@ -157,9 +157,9 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "素材太短（<120 字），没有可学习的内容")
 		return
 	}
-	if len(material) > 200_000 {
-		material = material[:200_000]
-	}
+	// 按 UTF-8 rune 边界截到 200_000 字节：字节切片会把中文劈成非法 UTF-8
+	// 再送进 LLM，同时保留原有的字节上界不放松。
+	material = truncateUTF8Bytes(material, 200_000)
 
 	prov, ok := s.sodProviderFunc()(0)
 	if !ok || prov == nil {

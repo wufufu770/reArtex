@@ -232,7 +232,8 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
 	}
-	if err := decode(r, &req); err != nil {
+	// 与 authInit / authLogin 同口径：口令接口只需 4KiB，不用 8MiB 通用 decode。
+	if err := decodeMax(r, &req, maxAuthBodyBytes); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}

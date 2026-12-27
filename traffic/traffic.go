@@ -33,8 +33,8 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/google/uuid"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
-	"github.com/satori/go.uuid"
 	_ "modernc.org/sqlite"
 )
 
@@ -675,8 +675,8 @@ func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.tunnels, c.Id)
-	delete(s.channelsTunnels, c.Id)
+	delete(s.tunnels, uuid.UUID(c.Id))
+	delete(s.channelsTunnels, uuid.UUID(c.Id))
 }
 
 func (s *sink) setFlowTask(f *mproxy.Flow, taskID int64) {
@@ -710,7 +710,9 @@ func (s *sink) setTunnelTask(c *mproxy.ConnContext, taskID int64) {
 	if s.tunnels == nil {
 		s.tunnels = map[uuid.UUID]int64{}
 	}
-	s.tunnels[c.ClientConn.Id] = taskID
+	// go-mitmproxy 的 ConnContext.Id 是 satori/go.uuid.UUID；两者底层同为 [16]byte，
+	// 显式转到统一使用的 google/uuid.UUID，避免本包直接依赖已停更的 satori。
+	s.tunnels[uuid.UUID(c.ClientConn.Id)] = taskID
 }
 
 func (s *sink) tunnelTask(c *mproxy.ConnContext) int64 {
@@ -719,7 +721,7 @@ func (s *sink) tunnelTask(c *mproxy.ConnContext) int64 {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.tunnels[c.ClientConn.Id]
+	return s.tunnels[uuid.UUID(c.ClientConn.Id)]
 }
 
 func (s *sink) setFlowChannel(f *mproxy.Flow, name string) {
@@ -811,7 +813,7 @@ func (s *sink) setTunnelChannel(c *mproxy.ConnContext, name string) {
 	if s.channelsTunnels == nil {
 		s.channelsTunnels = map[uuid.UUID]string{}
 	}
-	s.channelsTunnels[c.ClientConn.Id] = name
+	s.channelsTunnels[uuid.UUID(c.ClientConn.Id)] = name
 }
 
 func (s *sink) tunnelChannel(c *mproxy.ConnContext) string {
@@ -820,7 +822,7 @@ func (s *sink) tunnelChannel(c *mproxy.ConnContext) string {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.channelsTunnels[c.ClientConn.Id]
+	return s.channelsTunnels[uuid.UUID(c.ClientConn.Id)]
 }
 
 func (s *sink) Response(f *mproxy.Flow) {

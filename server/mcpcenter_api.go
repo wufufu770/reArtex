@@ -207,16 +207,32 @@ func (s *Server) mcpPluginSaveHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	if strings.TrimSpace(body.Name) == "" {
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
 		writeErr(w, http.StatusBadRequest, "name 必填")
 		return
 	}
+	// 仅显式提供 enabled 才变更启用态；缺省更新已有插件时保持原值（新建默认 true），
+	// 否则更新一个已禁用插件会被静默重新启用。读失败按 fail-closed 拒绝，不回落 true。
 	enabled := true
 	if body.Enabled != nil {
 		enabled = *body.Enabled
+	} else {
+		all, err := pg.ListMCPPlugins()
+		if err != nil {
+			log.Printf("[mcp-center] 后端读操作失败: %v", err)
+			writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
+			return
+		}
+		for _, p := range all {
+			if p.Name == name {
+				enabled = p.Enabled
+				break
+			}
+		}
 	}
 	id, err := pg.SaveMCPPlugin(&db.MCPPlugin{
-		Name: strings.TrimSpace(body.Name), Version: strings.TrimSpace(body.Version),
+		Name: name, Version: strings.TrimSpace(body.Version),
 		ServerID: body.ServerID, FrontendEntry: strings.TrimSpace(body.FrontendEntry), Enabled: enabled,
 	})
 	if err != nil {

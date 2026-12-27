@@ -1,3 +1,13 @@
+## 0.18.473 — fix(p3/server-governance)：P3 server与工程治理批收口（CB4）
+
+**现状（独立审计 P3 server / 工程治理批）**：MCP 中心更新缺省 `enabled=true` 会重新启用禁用插件；改密用 8MiB 通用 decode；升级 goroutine 无 recover 且 `finish` 非 defer；`days` 无上界；`skill_usage`/`strategy_learn` 按字节截断切碎 UTF-8；nuclei 不可读子树未计入 failed；`fsDeleteSkill` 顺序导致旧信任残留；`fsDeletePath` 未重钉信任；Dockerfile 全局 `@latest`、NodeSource root 管道、无 USER、基础镜像未钉 digest；`satori/go.uuid` 仅 traffic 直接使用；CI 主测试并行与 nightly `-p 1` 口径不一致。
+
+**落地**：`enabled` 缺省读现态且读失败 fail-closed；改密 4KiB 上限；升级 goroutine `defer recover + updHub.finish` 复位 `running`；`maxAdvisorDays=90`；复用 `truncateRunes`/`truncateUTF8Bytes`；补 `failed++`；`fsDeleteSkill` 先删目录再清信任/可见性并汇错；`fsDeletePath` 成功重钉信任；Dockerfile 钉 playwright 三件套与 NodeSource 校验和及基础镜像 OCI index digest、写明 root/NT_RAW 约束与迁移方案；`traffic` 收敛到 `google/uuid` 并显式转换 go-mitmproxy 传来的 `[16]byte`，`go.mod` 降为 indirect；CI `go test -p 1` 对齐 nightly。
+
+**验证**：`go build ./...`/`go vet ./...`/`go mod verify`/gofmt、YAML 与 Dockerfile `sh -n`、定向非 DB 单测全绿；前端 lint 棘轮现状实测 9 errors / 216 warnings / 653 infos（CI `--changed` 棘轮仍有效，未动 `biome.json`）。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.472 — fix(p3/db-evidence)：P3 数据/证据/晋升/调度批收口（CB5，A-16）
 
 **现状（独立审计 P3 db / 证据链 / agent / 外围批）**：影响行数与 Scan 吞错；task_intercept 正则不可编译即 fail-open；nuclei 模板 symlink 逃逸；伪造 `sha256:` 前缀；物化视图非并发刷新；`sql.ErrNoRows` 直接比较与 UTF-8 字节截断；共享消息 blocked 稀疏返回与 N+1；跨公司准入旁路；预算阈值跨档漏报；证据包 Merkle O(n²) 与重复算叶；索引单行超限即整次失败与 O_APPEND TOCTOU；`SetEnrich` 死接线；`CandidateIsolated` 路径校验与空生产路径交集；CVE 调度器 store 未关闭。

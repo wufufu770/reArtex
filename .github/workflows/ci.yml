@@ -91,8 +91,11 @@ jobs:
       # （FanOutPendingEvents 的 LIMIT + FOR UPDATE SKIP LOCKED），会让后一个包的
       # 用例随机挂 —— 基线上一次挂 10 个、一次挂 16 个，测试名都不同。
       # 顺带的好处：测试不再往开发库里灌数据。
+      # 与 nightly go-race-nightly（go test -race -p 1）同口径串行跑包：
+      # 各包独立派生库，但并行编译/执行仍会争抢本地端口与共享测试资源；
+      # 统一 -p 1 让 CI 与本地 full_serial 口径一致，减少偶发竞态红。
       - name: go test
-        run: go test ./... -timeout 30m
+        run: go test -p 1 ./... -timeout 30m
 
   # ② 前端：静态构建 + lint 门
   #

@@ -75,9 +75,8 @@ func (m *meteredSkill) record(input json.RawMessage) {
 			}
 		}
 	}
-	if len(name) > maxLedgerSkillName {
-		name = name[:maxLedgerSkillName]
-	}
+	// 按 rune 截断：字节切片会劈开中文 UTF-8，写 PG TEXT 失败导致整条计量丢失。
+	name = truncateRunes(name, maxLedgerSkillName)
 	err := m.pg.InsertSkillUsage(&db.SkillUsage{
 		Skill:         name,
 		AgentKey:      m.agentKey,

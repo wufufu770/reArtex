@@ -143,7 +143,8 @@ func collectNucleiTemplates(root string) ([]db.NucleiTemplate, int, error) {
 	failed := 0
 	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			return nil // 不可读的子树跳过（run 里体现为计入 failed）
+			failed++ // 不可读的子树跳过并计入 failed
+			return nil
 		}
 		if d.IsDir() {
 			if d.Name() == ".git" {

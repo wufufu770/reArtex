@@ -14,7 +14,11 @@
 #   2) 二进制的版本号与 --build-arg ARTEX_BINARY_VERSION 一致
 #   3) 该版本号由 -ldflags "-X main.version=<版本>" 注入（否则版本是 "dev"，
 #      校验只能对到 "dev"，起不到区分新旧的作用）
-FROM python:3.12-slim-bookworm
+# 基础镜像按多架构 OCI index digest 钉死：2026-12-27 经 registry-1.docker.io 实时
+# 核验（python:3.12-slim-bookworm → 此 digest，含 linux/amd64 与 linux/arm64 两个
+# 清单，TARGETARCH 仍由 BuildKit 正常解析）。更新基础镜像必须重新核验 digest，
+# 不得凭猜测写摘要；若无法联网核验则保留本 digest 不动。
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 ARG TARGETARCH
 # Playwright 浏览器下载源（可选）：官方 CDN（cdn.playwright.dev）不可达的环境，
 # 构建时传 --build-arg PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright
@@ -25,18 +29,39 @@ ENV PLAYWRIGHT_DOWNLOAD_HOST=${PLAYWRIGHT_DOWNLOAD_HOST}
 # poppler-utils：F-09 附件 PDF→页图转换的后端（pdftoppm），不装则附件转换
 # 在镜像里永远 fail-visible（「pdftoppm 未安装」）——功能缺口非可选优化。
 # Node 从 NodeSource 装 20.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# 不再 `curl ... | bash -`：先落地到临时文件并校验 SHA-256 再执行，杜绝远端内容被
+# 篡改后以 root 直接执行。摘要为 2026-12-27 实测 setup_20.x 的 sha256；
+# NodeSource 更新脚本时必须先重新下载核对并同步改本 ARG，校验失败即构建失败。
+ARG NODESOURCE_SETUP_SHA256=2c4c6683a17b6f4128898a7b521e3c8bb725a99ffaf1b5e32ac97c6fa7d381be
+RUN set -eu; \
+    apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip poppler-utils \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/*
+      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap; \
+    ns_setup="$(mktemp)"; \
+    trap 'rm -f "$ns_setup"' EXIT; \
+    curl -fsSL https://deb.nodesource.com/setup_20.x -o "$ns_setup"; \
+    echo "${NODESOURCE_SETUP_SHA256}  ${ns_setup}" | sha256sum -c -; \
+    bash "$ns_setup"; \
+    apt-get install -y --no-install-recommends nodejs; \
+    rm -rf /var/lib/apt/lists/*
 # 预装 Playwright MCP 与 CLI（全局），运行时不再 npx 联网下载。
 # @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
 # @playwright/cli：提供 playwright-cli，装完顺带 --help 验证可执行。
 # 再装 playwright（提供浏览器管理），装完用 --with-deps 预置 chromium 及其系统依赖，
 # 这样容器内 MCP/CLI 首次启动即可用，不再联网下载浏览器。
-RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
+# 三件套均钉到确切版本，禁止 @latest（构建可复现 + 避免上游供应链变动）：
+# web/package-lock.json 仅含 @playwright/test ^1.51.1 的 peer 范围、无三件套锁版本，
+# 故版本来源为 2026-12-27 npm registry 元数据实查：@playwright/mcp@0.0.88 与
+# @playwright/cli@0.1.27 均依赖 playwright 1.67.0-alpha-2026-12-17；
+# playwright 也钉同一版本，确保 playwright install --with-deps chromium 装出的浏览器
+# 修订号与 MCP/CLI 内部依赖完全一致。升级时三者一起核验并同步 bump。
+ARG PLAYWRIGHT_MCP_VERSION=0.0.88
+ARG PLAYWRIGHT_CLI_VERSION=0.1.27
+ARG PLAYWRIGHT_VERSION=1.67.0-alpha-2026-12-17
+RUN npm install -g \
+      "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
+      "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
+      "playwright@${PLAYWRIGHT_VERSION}" \
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
@@ -89,6 +114,13 @@ RUN set -eu; \
     for d in api-recon playwright-cli scopesentry; do \
       test -d "/app/skills/$d" || { echo "镜像里缺少公开 skill: $d" >&2; exit 1; }; \
     done
+# 运行身份：当前保留 root，不新增 USER 指令——镜像内 nmap 的 SYN 扫描等原始报文
+# 探测需要 CAP_NET_RAW，/app/data（SQLite + jwt.key）与 start.sh 换装也需要对挂载目录
+# 的写权限；直接切非 root 会静默破坏 nmap 扫描与持久化语义（且 compose 现役配置以
+# 默认能力集运行，未单独授予非 root 该能力）。
+# 去 root 的可落地方案：新增专用非 root 用户并对 /app/data 做 chown，同时在容器运行
+# 时按最小权限补 `cap_add: [NET_RAW]`（或给 nmap 二进制设 file capability），并验证
+# playwright/chromium 与 start.sh 的非 root 行为后再加 `USER`。在本项落地前不要盲加 USER。
 # data/（SQLite + jwt.key）持久化点
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

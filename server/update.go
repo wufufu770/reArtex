@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -292,20 +293,29 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	go func() {
+		var err error
+		// 首层收尾：无论 Stage 正常返回还是 panic，updHub.finish 都必须执行，
+		// 否则 running 永久为 true，后续更新只能靠重启恢复。requestRestart 只在成功路径。
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("更新流程 panic: %v", p)
+				log.Printf("[update] 更新 goroutine panic：%v\n%s", p, debug.Stack())
+			}
+			updHub.finish(err)
+			if err != nil {
+				log.Printf("[update] 更新失败：%v", err)
+				return
+			}
+			log.Printf("[update] %s → %s 已暂存，即将退出以完成换装", current, rel.TagName)
+			// 留一点时间把最后一条进度推给前端，再触发退出。
+			time.Sleep(1500 * time.Millisecond)
+			requestRestart()
+		}()
 		// 刻意用 s.ctx 而不是请求的 ctx：HTTP 响应一返回请求就结束了，
 		// 挂在它上面下载会立刻被取消。
-		err := selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
+		err = selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
 			updHub.publish(ph, pct, msg)
 		})
-		updHub.finish(err)
-		if err != nil {
-			log.Printf("[update] 更新失败：%v", err)
-			return
-		}
-		log.Printf("[update] %s → %s 已暂存，即将退出以完成换装", current, rel.TagName)
-		// 留一点时间把最后一条进度推给前端，再触发退出。
-		time.Sleep(1500 * time.Millisecond)
-		requestRestart()
 	}()
 
 	writeJSON(w, 202, map[string]any{"ok": true, "target": rel.TagName})
