@@ -125,15 +125,14 @@ SEQ=$(printf '%s' "$HEAD" | cut -d' ' -f1)
 DIGEST=$(printf '%s' "$HEAD" | cut -d' ' -f2)
 KEYID=$(printf '%s' "$HEAD" | cut -d' ' -f3)
 
-# 1) 第二介质：append-only 文件（seq digest key_id ISO 时间），一行一次锚定。
-printf '%s %s %s %s\n' "$SEQ" "$DIGEST" "$KEYID" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$ANCHOR_DIR/audit-anchor.txt"
-
-# 2) 落库：audit_anchors 追加一行（平台 GET /api/audit/anchor 据此对外回报；
+# 1) 落库：audit_anchors 追加一行（平台 GET /api/audit/anchor 据此对外回报；
 #    VerifyAuditChain 逐行验链后核对最近锚点）。幂等：同 seq 已锚定则跳过。
+#    COUNT(*)=0 是首次锚定的合法值，仅拒绝非数字或空串。
 if ALREADY=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
   "SELECT COUNT(*) FROM audit_anchors WHERE seq = $SEQ" 2>"$ERR_FILE"); then
+  ALREADY="${ALREADY//[[:space:]]/}"
   case "$ALREADY" in
-    0|*[!0-9]*|'') echo "❌ 查询 audit_anchors 返回非法计数「$ALREADY」——拒绝继续锚定" >&2; exit 1 ;;
+    *[!0-9]*|'') echo "❌ 查询 audit_anchors 返回非法计数「$ALREADY」——拒绝继续锚定" >&2; exit 1 ;;
   esac
 else
   echo "❌ 查询 audit_anchors 失败——拒绝静默假定未锚定：$(cat "$ERR_FILE")" >&2
@@ -142,6 +141,16 @@ fi
 if [ "$ALREADY" = "0" ]; then
   docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -c \
     "INSERT INTO audit_anchors(seq, digest, key_id, note) VALUES ($SEQ, '$DIGEST', '$KEYID', 'audit-anchor.sh')" >/dev/null
+  DB_ANCHORED=1
+else
+  DB_ANCHORED=0
+fi
+
+# 2) 第二介质：append-only 文件（seq digest key_id ISO 时间），一行一次锚定。
+#    放在 DB 锚点确认成功之后追加，避免查询/写入失败时两侧分叉。
+printf '%s %s %s %s\n' "$SEQ" "$DIGEST" "$KEYID" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$ANCHOR_DIR/audit-anchor.txt"
+
+if [ "$DB_ANCHORED" = "1" ]; then
   echo "✅ 已锚定链尾 seq=$SEQ → $ANCHOR_DIR/audit-anchor.txt + audit_anchors（$(date '+%F %T')）"
 else
   echo "✅ 链尾 seq=$SEQ 已在 audit_anchors，外部介质已追加记录（$(date '+%F %T')）"

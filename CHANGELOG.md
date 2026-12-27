@@ -1,3 +1,14 @@
+## 0.18.405 — fix(scripts)：审计锚点合法0/ POSIX换行口令/seq_gt精度（STEP3-12 AE1）
+
+**现状**：`audit-anchor.sh` 把 `COUNT(*)=0` 判非法致 `INSERT INTO audit_anchors` 死代码、第二介质与库内锚点永久分叉；`agent-readonly-role.sh` 在 `/bin/sh` 下 `$'
+'` 失效致含换行口令不被拒；`backup.sh seq_gt` 同长数字串 awk strnum 走 double 丢精度。
+
+**落地**：非法模式移除 `0` 并把第二介质追加移到 DB 锚点成功之后；POSIX 哨兵法构造真实换行拒绝；`seq_gt` 同长纯数字改字符串字典序比较。
+
+**验证**：`bash -n`/`sh -n` 与 `git diff --check` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.404 — fix(sod/pathguard)：DNSQuery情报源与花括号溢出与多host降级（STEP3-12 AD1，A-16）
 
 **现状**：`case res.DNSQuery` 无条件判 `ClassIntelSource` 借 priority=80 pass 短路范围门；`braceAlts` >16 逗号备选返回 `(nil,false)` 静默丢弃可绕过平台凭据读；pass 种类多 host 一刀切降级误拒资产库写入/finding 登记等非出网平台内写。

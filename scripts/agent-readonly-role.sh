@@ -105,8 +105,12 @@ AGENT_PW="${ARTEX_AGENT_PG_PASSWORD:-}"
     echo "缺少 ARTEX_AGENT_PG_PASSWORD（agent 角色口令）" >&2
     exit 2
 }
+# POSIX sh（dash）不支持 $'\n'；$(printf '\n') 又会被命令替换吃掉尾部换行，
+# 故用哨兵字符保住一个字面换行用于 case 模式匹配。
+NL=$(printf '\nX')
+NL=${NL%X}
 case "$AGENT_PW" in
-    *$'\n'*)
+    *"$NL"*)
         echo "ARTEX_AGENT_PG_PASSWORD 不得包含换行" >&2
         exit 2
         ;;

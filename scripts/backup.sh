@@ -145,7 +145,7 @@ parse_dump_audit_head() {
   awk '
   function seq_gt(a, b) { # a/b 均为纯数字串，按位数+字典序做精确整数比较，不丢 BIGINT 精度
     if (length(a) != length(b)) return (length(a) > length(b))
-    return (a > b)
+    return (("" a) > ("" b))
   }
   /^-- PostgreSQL database dump complete[[:space:]]*$/ { trailer = 1 }
   /^COPY[[:space:]]+(["]?[A-Za-z_][A-Za-z0-9_]*["]?\.)?["]?audit_events["]?[[:space:]]*\(/ {
