@@ -1,3 +1,13 @@
+## 0.18.499 — fix(api/scheduler)：底层错误固定文案/日志恢复留痕/审批孤儿补偿（W4a）
+
+**现状（替换后审查报告 §3.4 P2-9/P2-10/P2-11/P2-12）**：`gap_api`/`escalation_api`/`memory_api`/`asset_import`/`kb_api` 底层 DB 错误原文回显客户端；`logsink` 历史读库失败静默；升级/KB 审批 CAS 认领后进程崩溃留下 `approved` 孤儿无补偿。
+
+**落地**：新增 `writeSourceErr` 统一固定 500 文案 + 服务端日志（400 参数面与 404/403 语义不变）；`logsink` 持锁恢复后在锁外记 `[logsink] 历史恢复读库失败` 避免重入死锁；`scheduler.go` 增 1min 节流/50 条上界/10min 宽限的 `sweepApprovedOrphans`，副作用证据查询后 CAS 退回 `pending`/`draft` 并写 `task_escalation.orphan_reverted`/`kb_draft.orphan_reverted` 审计，扫描失败不推进水位。
+
+**验证**：`TestW4A*` 与日志/升级/KB/记忆/调度回归批全绿（47.9s + 80.4s + 14.1s）；`go build ./...`/`go vet ./server`/gofmt 干净；审批 CAS 与审计链 fail-closed 零放宽。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.498 — fix(egress/compose)：平台通道身份/重定向/sidecar 来源闸与 capture 路径（W4c）
 
 **现状（替换后审查报告 §3.1 发现 1/2/8/9/10）**：采集代理 ON 时 enrich/peaksearch 无通道身份恒 403（enrich 还把 403 写回资产状态码）；peaksearch/cveintel 无 `CheckRedirect`；sidecar 默认 `:8400` 全网卡无鉴权；`capture_stop` 回显宿主机 pcap 绝对路径。

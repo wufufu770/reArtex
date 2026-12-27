@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -67,6 +68,9 @@ type Scheduler struct {
 	// curatorRunning 同款互斥语义）。
 	cveMatchRunning atomic.Bool
 
+	// orphanSweepRunning 保证同一时刻只有一轮 approved 孤儿补偿在跑（P2-12）。
+	orphanSweepRunning atomic.Bool
+
 	// seeded 记录 5 个事件水位键的播种结果（C10-P1-1）：init() 启动时只标记
 	// 成功写下水位的键；失败键由 step() 前置门按 tick 重试，成功前绝不进入
 	// 对应 fire*（避免把未播种的空水位当 0/{} 回放全史）。
@@ -88,6 +92,12 @@ const (
 	// 同款纪律，全量回扫属运维动作）。
 	schedKeyCVEMatchSweep  = "last_cve_match_sweep"  // unix sec
 	schedKeyCVEMatchWindow = "last_cve_match_window" // RFC3339 UTC
+
+	// P2-12：认领后崩溃窗口孤儿补偿的水位与有界参数。
+	schedKeyApprovedOrphanSweep = "last_approved_orphan_sweep" // unix sec：节流水位
+	approvedOrphanSweepInterval = time.Minute                  // 周期上限
+	approvedOrphanGraceWindow   = 10 * time.Minute             // 认领后宽限窗口
+	approvedOrphanSweepBatch    = 50                           // 单轮每类扫描上限
 )
 
 // cveMatchSweepInterval 批次节流间隔（15 分钟一轮；steady state 下新 CVE/轮
@@ -280,6 +290,7 @@ func (sc *Scheduler) step() {
 	// 放在 step() 最前面：step() 在「一个 trigger 都没有」时会提前返回，curator
 	// 不能被这个提前返回挡掉（否则没配 trigger 时策略永远不晋级）。
 	sc.dispatchStrategyCurator()
+	sc.sweepApprovedOrphans() // P2-12：认领后崩溃窗口孤儿补偿（1min 节流，10min 宽限）
 	sc.sweepStaleReviews()
 	sc.sweepExpiredLeases()                                    // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
 	sc.sweepKnowledgeCache()                                   // G-04（0.15.189）：知识缓存过期行清理（30min 节流，复用本调度器）
@@ -345,6 +356,268 @@ func (sc *Scheduler) step() {
 	if seeded[schedKeyLastTaskCreate] {
 		sc.fireTaskCreates(triggers)
 	}
+}
+
+// ── P2-12：认领后崩溃窗口 approved 孤儿补偿 ──────────────────────────────
+//
+// 缺口：人工批准先 CAS 抢占（task_escalation_proposals.status='approved' /
+// kb_drafts.state='approved'），随后才做 spawnTaskCore 落 task_id 或
+// CreateStrategy 建策略。CAS 与副作用之间进程崩溃会留下永久 approved 孤儿；
+// 审批状态机又禁止重复裁决，人工无法重试。
+//
+// 纪律：
+//   - CAS 写入的 decided_at / reviewed_at 即 claim 时刻；只对超过宽限窗口
+//     （10min）且尚无 task_id / 无策略证据的行做补偿，在途请求不受影响；
+//   - 优先只对明确未完成的行补偿：先查副作用证据（同描述任务 / 同名策略），
+//     命中则跳过补偿并留日志，避免重复执行已成功副作用；
+//   - 退回走与原请求补偿同谓词的 CAS，影响行数 0 即放弃（请求侧已收尾）；
+//   - 只对真正翻面成功的行写审计留痕；水位仅在两轮扫描都无查询失败时推进，
+//     失败下轮重试；单轮每类有界 50 行，不阻塞人工审批路径。
+
+// sweepApprovedOrphans 是有界周期孤儿补偿入口（复用 scheduler tick，1min 节流）。
+func (sc *Scheduler) sweepApprovedOrphans() {
+	if sc == nil || sc.pg == nil {
+		return
+	}
+	if !sc.orphanSweepRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer sc.orphanSweepRunning.Store(false)
+	lastRaw, err := sc.readState(schedKeyApprovedOrphanSweep)
+	if err != nil {
+		log.Printf("[approved-orphan] 水位读取失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
+	now := sc.now().Unix()
+	if now-last < int64(approvedOrphanSweepInterval/time.Second) {
+		return
+	}
+	// 惰性幂等建表（与请求侧同款 Ensure* 入口）：避免未开通过升级/KB 面的
+	// 部署在每轮 tick 上刷 42P01；失败时水位不推进，下轮重试。
+	if err := sc.pg.EnsureSelfLoopSchema(); err != nil {
+		log.Printf("[approved-orphan] 升级提议 schema 未就绪（下轮重试）: %v", err)
+		return
+	}
+	if err := sc.pg.EnsureKBSchema(); err != nil {
+		log.Printf("[approved-orphan] KB schema 未就绪（下轮重试）: %v", err)
+		return
+	}
+	escErr := sc.revertEscalationOrphans()
+	kbErr := sc.revertKBDraftOrphans()
+	if escErr != nil || kbErr != nil {
+		return // 扫描失败不推进水位，下轮重试
+	}
+	_ = sc.pg.SetSchedState(schedKeyApprovedOrphanSweep, strconv.FormatInt(now, 10))
+}
+
+// revertEscalationOrphans 补偿 approved AND task_id IS NULL 的升级提议孤儿。
+func (sc *Scheduler) revertEscalationOrphans() error {
+	const tag = "[approved-orphan:escalation]"
+	cutoff := sc.now().Add(-approvedOrphanGraceWindow)
+	rows, err := sc.pg.Query(`
+SELECT id, title, payload::text, decided_at
+  FROM task_escalation_proposals
+ WHERE status='approved' AND task_id IS NULL AND decided_at < $1
+ ORDER BY id LIMIT $2`, cutoff, approvedOrphanSweepBatch)
+	if err != nil {
+		log.Printf("%s 扫描超窗 approved 孤儿失败: %v", tag, err)
+		return err
+	}
+	type candidate struct {
+		id        int64
+		title     string
+		payload   string
+		claimedAt time.Time
+	}
+	var cands []candidate
+	for rows.Next() {
+		var c candidate
+		var claimedAt sql.NullTime
+		if err := rows.Scan(&c.id, &c.title, &c.payload, &claimedAt); err != nil {
+			_ = rows.Close()
+			log.Printf("%s 扫描行解析失败: %v", tag, err)
+			return err
+		}
+		if claimedAt.Valid {
+			c.claimedAt = claimedAt.Time
+		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		log.Printf("%s 扫描迭代失败: %v", tag, err)
+		return err
+	}
+	_ = rows.Close()
+
+	for _, c := range cands {
+		// 副作用证据：崩溃若发生在 CreateTaskWithOptions 提交之后、落 task_id
+		// 之前，库里已有同描述的任务；此时绝不重复建任务，留日志交人工核对。
+		desc := escalationEvidenceDescription(c.title, c.payload)
+		var hasTask bool
+		if err := sc.pg.QueryRow(`
+SELECT EXISTS(SELECT 1 FROM tasks
+               WHERE description=$1 AND created_at >= $2::timestamptz - interval '1 minute'
+                 AND deleted_at IS NULL)`, desc, c.claimedAt).Scan(&hasTask); err != nil {
+			log.Printf("%s 提议 #%d 副作用证据查询失败（下轮重试）: %v", tag, c.id, err)
+			return err
+		}
+		if hasTask {
+			log.Printf("%s 提议 #%d 已超窗但检出疑似已建任务，跳过补偿（避免重复副作用）", tag, c.id)
+			continue
+		}
+		res, err := sc.pg.Exec(`
+UPDATE task_escalation_proposals
+   SET status='pending', decided_at=NULL
+ WHERE id=$1 AND status='approved' AND task_id IS NULL AND decided_at < $2`, c.id, cutoff)
+		if err != nil {
+			log.Printf("%s 提议 #%d 退回 pending 失败: %v", tag, c.id, err)
+			continue
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			continue // 请求侧已收尾或并发裁决：CAS 输了就不留审计
+		}
+		auditPayload, _ := json.Marshal(map[string]any{
+			"proposal_id":   c.id,
+			"grace_minutes": int(approvedOrphanGraceWindow / time.Minute),
+			"claimed_at":    c.claimedAt,
+			"trigger":       "sweeper",
+		})
+		if _, err := sc.pg.AppendAuditEvent(db.AuditEvent{
+			Actor:    "system",
+			ToolName: "task_escalation",
+			Action:   "task_escalation.orphan_reverted",
+			Reason:   "认领后崩溃窗口 approved 孤儿补偿回 pending",
+			Payload:  auditPayload,
+			Source:   "server",
+		}); err != nil {
+			log.Printf("%s 提议 #%d 补偿审计写失败（不回滚补偿）: %v", tag, c.id, err)
+		}
+		log.Printf("%s 提议 #%d 已补偿回 pending", tag, c.id)
+	}
+	return nil
+}
+
+// revertKBDraftOrphans 补偿 state='approved' 但无策略证据的草稿孤儿。
+func (sc *Scheduler) revertKBDraftOrphans() error {
+	const tag = "[approved-orphan:kb-draft]"
+	cutoff := sc.now().Add(-approvedOrphanGraceWindow)
+	rows, err := sc.pg.Query(`
+SELECT id, payload::text, reviewed_at
+  FROM kb_drafts
+ WHERE state='approved' AND reviewed_at < $1
+ ORDER BY id LIMIT $2`, cutoff, approvedOrphanSweepBatch)
+	if err != nil {
+		log.Printf("%s 扫描超窗 approved 孤儿失败: %v", tag, err)
+		return err
+	}
+	type candidate struct {
+		id        int64
+		payload   string
+		claimedAt time.Time
+	}
+	var cands []candidate
+	for rows.Next() {
+		var c candidate
+		var claimedAt sql.NullTime
+		if err := rows.Scan(&c.id, &c.payload, &claimedAt); err != nil {
+			_ = rows.Close()
+			log.Printf("%s 扫描行解析失败: %v", tag, err)
+			return err
+		}
+		if claimedAt.Valid {
+			c.claimedAt = claimedAt.Time
+		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		log.Printf("%s 扫描迭代失败: %v", tag, err)
+		return err
+	}
+	_ = rows.Close()
+
+	for _, c := range cands {
+		// 副作用证据：strategies.name 唯一，若已存在同认领窗口内新建的同名策略，
+		// 说明 CreateStrategy 已成功提交，跳过补偿避免重审再撞唯一键。
+		name := kbEvidenceStrategyName(c.payload)
+		if name != "" {
+			var hasStrategy bool
+			if err := sc.pg.QueryRow(`
+SELECT EXISTS(SELECT 1 FROM strategies
+               WHERE name=$1 AND created_at >= $2::timestamptz - interval '1 minute')`,
+				name, c.claimedAt).Scan(&hasStrategy); err != nil {
+				log.Printf("%s 草稿 #%d 副作用证据查询失败（下轮重试）: %v", tag, c.id, err)
+				return err
+			}
+			if hasStrategy {
+				log.Printf("%s 草稿 #%d 已超窗但检出疑似已建策略，跳过补偿（避免重复副作用）", tag, c.id)
+				continue
+			}
+		}
+		res, err := sc.pg.Exec(`
+UPDATE kb_drafts
+   SET state='draft', reviewed_by='', reviewed_at=NULL
+ WHERE id=$1 AND state='approved' AND reviewed_at < $2`, c.id, cutoff)
+		if err != nil {
+			log.Printf("%s 草稿 #%d 退回 draft 失败: %v", tag, c.id, err)
+			continue
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			continue
+		}
+		auditPayload, _ := json.Marshal(map[string]any{
+			"draft_id":      c.id,
+			"grace_minutes": int(approvedOrphanGraceWindow / time.Minute),
+			"claimed_at":    c.claimedAt,
+			"trigger":       "sweeper",
+		})
+		if _, err := sc.pg.AppendAuditEvent(db.AuditEvent{
+			Actor:    "system",
+			ToolName: "kb_draft",
+			Action:   "kb_draft.orphan_reverted",
+			Reason:   "认领后崩溃窗口 approved 孤儿补偿回 draft",
+			Payload:  auditPayload,
+			Source:   "server",
+		}); err != nil {
+			log.Printf("%s 草稿 #%d 补偿审计写失败（不回滚补偿）: %v", tag, c.id, err)
+		}
+		log.Printf("%s 草稿 #%d 已补偿回 draft", tag, c.id)
+	}
+	return nil
+}
+
+// escalationEvidenceDescription 与 escalation_api.go / spawnTaskCore 同口径推导
+// 建任务描述，用于检出「已建任务但未落 task_id」的崩溃窗口行。
+func escalationEvidenceDescription(title, payloadText string) string {
+	var a spawnArgs
+	if len(payloadText) > 0 {
+		_ = json.Unmarshal([]byte(payloadText), &a)
+	}
+	desc := strings.TrimSpace(a.Description)
+	if desc == "" {
+		desc = strings.TrimSpace(title)
+	}
+	if desc == "" {
+		desc = "未命名任务"
+	}
+	return desc
+}
+
+// kbEvidenceStrategyName 与 kb_api.go 同口径从草稿 payload 推导策略名。
+func kbEvidenceStrategyName(payloadText string) string {
+	var m map[string]any
+	if len(payloadText) == 0 || json.Unmarshal([]byte(payloadText), &m) != nil {
+		return ""
+	}
+	name := strings.TrimSpace(kbPayloadString(m, "name"))
+	if name == "" {
+		name = strings.TrimSpace(kbPayloadString(m, "category"))
+	}
+	return name
 }
 
 // amberCuratorDue 前置水位判断（与 AmberCuratorObserve 内的水位同键同间隔）。

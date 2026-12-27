@@ -59,8 +59,9 @@ func (s *Server) memoryEntryList(w http.ResponseWriter, r *http.Request) {
 	}
 	entries, total, err := pg.ListMemoryEntriesByState(state, limit, offset)
 	if err != nil {
-		// DB 读失败属服务端故障（400 会把库错误误报成客户端参数问题）。
-		writeErr(w, 500, err.Error())
+		// DB 读失败属服务端故障（400 会把库错误误报成客户端参数问题）；
+		// 底层错误只记服务端日志，不回显客户端。
+		writeSourceErr(w, "memory-curation", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{
@@ -156,10 +157,11 @@ func (s *Server) memoryEntryPromote(w http.ResponseWriter, r *http.Request) {
 	entry, err := pg.PromoteMemoryEntry(id, actor)
 	if err != nil {
 		if errors.Is(err, db.ErrMemoryEntryNotFound) {
-			writeErr(w, 404, err.Error())
+			log.Printf("[memory-curation] 晋级 #%d 条目不存在", id)
+			writeErr(w, 404, db.ErrMemoryEntryNotFound.Error())
 			return
 		}
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "memory-curation", err)
 		return
 	}
 	appendMemoryCurationAudit(pg, actor, req.Actor, "memory_entry_promoted", strings.TrimSpace(req.Reason), id, map[string]any{
@@ -200,10 +202,11 @@ func (s *Server) memoryEntryRetire(w http.ResponseWriter, r *http.Request) {
 	actor := runProfileOperator(r, s.jwtKey)
 	if err := pg.RetireMemoryEntryHost(id, actor); err != nil {
 		if errors.Is(err, db.ErrMemoryEntryNotFound) {
-			writeErr(w, 404, err.Error())
+			log.Printf("[memory-curation] 退役 #%d 条目不存在", id)
+			writeErr(w, 404, db.ErrMemoryEntryNotFound.Error())
 			return
 		}
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "memory-curation", err)
 		return
 	}
 	appendMemoryCurationAudit(pg, actor, req.Actor, "memory_entry_retired", strings.TrimSpace(req.Reason), id, nil)

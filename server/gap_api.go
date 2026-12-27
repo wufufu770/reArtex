@@ -24,6 +24,16 @@ func (s *Server) registerGapRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/tasks/{id}/gaps/{gid}/close", s.gapClose)
 }
 
+// errSourceUnavailable 是 P2-10/P2-11 统一对外文案：底层 DB/文件系统错误只记
+// 服务端日志，绝不回显表名、SQL 或路径给客户端。
+const errSourceUnavailable = "数据源暂不可用"
+
+// writeSourceErr 把底层错误记录在服务端日志，并向客户端返回固定 500 文案。
+func writeSourceErr(w http.ResponseWriter, tag string, err error) {
+	log.Printf("[%s] 底层数据源错误（不回显客户端）: %v", tag, err)
+	writeErr(w, 500, errSourceUnavailable)
+}
+
 func (s *Server) gapList(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -36,7 +46,7 @@ func (s *Server) gapList(w http.ResponseWriter, r *http.Request) {
 	}
 	gaps, err := pg.ListCoverageGaps(taskID, r.URL.Query().Get("state"), 0)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "gap", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"gaps": gaps, "total": len(gaps)})
@@ -69,7 +79,7 @@ func (s *Server) gapClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.EnsureGapSchema(); err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "gap", err)
 		return
 	}
 	var ownerTaskID int64
@@ -78,7 +88,7 @@ func (s *Server) gapClose(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, fmt.Sprintf("缺口 #%d 不存在", gid))
 			return
 		}
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "gap", err)
 		return
 	}
 	if ownerTaskID != taskID {
@@ -89,12 +99,12 @@ func (s *Server) gapClose(w http.ResponseWriter, r *http.Request) {
 	res, err := pg.ExecContext(r.Context(), `UPDATE coverage_gaps SET state='closed', updated_at=now()
 		WHERE id=$1 AND task_id=$2 AND state IN ('open','targeted')`, gid, taskID)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "gap", err)
 		return
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "gap", err)
 		return
 	}
 	if n == 0 {

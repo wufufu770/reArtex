@@ -119,7 +119,8 @@ SELECT id, name, state, COALESCE(summary,'')
    AND (name ILIKE '%'||$1||'%' OR summary ILIKE '%'||$1||'%')
  ORDER BY id DESC LIMIT 10`, q)
 	if err != nil {
-		writeErr(w, 500, fmt.Sprintf("查重检索失败: %v", err))
+		log.Printf("[kb] 查重检索失败: %v", err)
+		writeErr(w, 500, errSourceUnavailable)
 		return
 	}
 	defer rows.Close()
@@ -128,13 +129,14 @@ SELECT id, name, state, COALESCE(summary,'')
 		var id int64
 		var name, state, summary string
 		if err := rows.Scan(&id, &name, &state, &summary); err != nil {
-			writeErr(w, 500, err.Error())
+			writeSourceErr(w, "kb", err)
 			return
 		}
 		items = append(items, map[string]any{"id": id, "name": name, "state": state, "summary": summary})
 	}
 	if err := rows.Err(); err != nil {
-		writeErr(w, 500, fmt.Sprintf("查重检索迭代失败: %v", err))
+		log.Printf("[kb] 查重检索迭代失败: %v", err)
+		writeErr(w, 500, errSourceUnavailable)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"query": q, "count": len(items), "strategies": items})
@@ -166,7 +168,7 @@ func (s *Server) kbCreateDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := pg.CreateKBDraft(req.Kind, req.Payload)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "kb", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "id": id, "state": db.KBDraftDraft})
@@ -184,7 +186,7 @@ func (s *Server) kbDraftList(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	drafts, err := pg.ListKBDrafts(strings.TrimSpace(r.URL.Query().Get("state")), limit)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "kb", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"count": len(drafts), "drafts": drafts})
@@ -234,7 +236,7 @@ func (s *Server) kbDraftDecide(w http.ResponseWriter, r *http.Request, state str
 	actor := runProfileOperator(r, s.jwtKey)
 	draft, err := pg.GetKBDraft(id)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "kb", err)
 		return
 	}
 	if draft == nil {
@@ -277,17 +279,18 @@ func (s *Server) kbDraftDecide(w http.ResponseWriter, r *http.Request, state str
 	// P1-3：与 SetKBDraftState 同谓词的原子 CAS 前置（draft → approved|rejected），
 	// 直接走 pg.Exec 是为了把「影响行数 0」精确映射为 409（并发/重复裁决），
 	// 不靠错误文案匹配、也不把 CAS 冲突误报成 500（SetKBDraftState 无哨兵错误）。
+	// reviewed_at 由下面的 CAS 原子写入，即本次认领时刻（P2-12 孤儿宽限窗口基准）。
 	tag, err := pg.Exec(`
 UPDATE kb_drafts
    SET state=$2, reviewed_by=$3, reviewed_at=now()
  WHERE id=$1 AND state=$4`, id, state, actor, db.KBDraftDraft)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "kb", err)
 		return
 	}
 	affected, err := tag.RowsAffected()
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "kb", err)
 		return
 	}
 	if affected == 0 {
@@ -306,13 +309,14 @@ UPDATE kb_drafts
    SET state=$2, reviewed_by='', reviewed_at=NULL
  WHERE id=$1 AND state=$3 AND reviewed_by=$4`,
 				id, db.KBDraftDraft, state, actor); rerr != nil {
-				log.Printf("[kb] 草稿 %d 策略入库失败后回退失败: %v", id, rerr)
-				writeErr(w, 500, fmt.Sprintf("策略入库被把关拒绝且草稿回退失败（需人工核对）: %v / %v", err, rerr))
+				log.Printf("[kb] 草稿 %d 策略入库失败 err=%v 回退失败: %v", id, err, rerr)
+				writeErr(w, 500, "策略入库被把关拒绝且草稿回退失败（需人工核对）")
 				return
 			}
 			// CreateStrategy 的把关（真实目标地址拒写 / 只写 quarantined）失败
-			// 如实回给审批人，草稿已退回 draft 可改后重审。
-			writeErr(w, 400, fmt.Sprintf("策略入库被把关拒绝（草稿已退回 draft）: %v", err))
+			// 只回固定文案，明细记服务端日志；草稿已退回 draft 可改后重审。
+			log.Printf("[kb] 草稿 %d 策略入库被把关拒绝（已退回 draft）: %v", id, err)
+			writeErr(w, 400, "策略入库被把关拒绝（草稿已退回 draft）")
 			return
 		}
 		strategyID = sid

@@ -168,6 +168,7 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		// 不回调 logSink，且此刻 s.dbCh 仍未开放、异步写 goroutine 未启动，
 		// 持锁不会与 add() 形成死锁。
 		s.mu.Lock()
+		var restoreErr error
 		// Restore last 100 rows from DB → prepend to ring as history context.
 		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
 			// 历史行分配 s.seq+1..s.seq+M（绝不复用启动期实时行已占用的 1..s.seq），
@@ -196,6 +197,8 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 				s.ring = s.ring[len(s.ring)-s.cap:]
 			}
 			s.seq = base + int64(len(logs)+len(live))
+		} else if err != nil {
+			restoreErr = err
 		}
 		s.dbCh = ch
 		s.mu.Unlock()
@@ -228,6 +231,12 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 				}
 			}
 		}()
+		// P2-9：历史恢复读库失败不得静默。必须在释放 s.mu 之后再调 log.Printf——
+		// StartLogCapture 已把标准 logger 接到 logSink，持锁调用会经 Write→add 重入
+		// s.mu 死锁；此处只记错误日志，不改 ring 与 s.seq 的单调序号口径。
+		if restoreErr != nil {
+			log.Printf("[logsink] 历史恢复读库失败: %v", restoreErr)
+		}
 	})
 }
 

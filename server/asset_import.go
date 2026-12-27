@@ -27,7 +27,8 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 		Path   string `json:"path"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+		log.Printf("[assets] 文件导入请求体解析失败: %v", err)
+		writeErr(w, 400, "请求格式错误")
 		return
 	}
 	taskID, err := strconv.ParseInt(strings.TrimSpace(req.TaskID), 10, 64)
@@ -45,7 +46,8 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 	// 仅 Clean + os.Stat 会跟随软链，工作区内指向工作区外的符号链接可越界读文件。
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		writeErr(w, 500, "工作目录不可用: "+err.Error())
+		log.Printf("[assets] 工作目录不可用 root=%s: %v", root, err)
+		writeSourceErr(w, "assets", err)
 		return
 	}
 	cur := root
@@ -56,17 +58,20 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 		cur = filepath.Join(cur, seg)
 		fi, err := os.Lstat(cur)
 		if err != nil {
-			writeErr(w, 400, "文件不存在: "+err.Error())
+			log.Printf("[assets] 导入路径 Lstat 失败 path=%s: %v", cur, err)
+			writeErr(w, 400, "文件不存在")
 			return
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			realCur, err := filepath.EvalSymlinks(cur)
 			if err != nil {
-				writeErr(w, 400, "符号链接目标不可用: "+err.Error())
+				log.Printf("[assets] 符号链接目标不可用 path=%s: %v", cur, err)
+				writeErr(w, 400, "符号链接目标不可用")
 				return
 			}
 			if realCur != realRoot && !strings.HasPrefix(realCur, realRoot+string(filepath.Separator)) {
-				writeErr(w, 400, "符号链接越界: "+cur+" -> "+realCur)
+				log.Printf("[assets] 符号链接越界 path=%s -> %s", cur, realCur)
+				writeErr(w, 400, "符号链接越界")
 				return
 			}
 			cur = realCur // 后续段在真实目标下继续校验
@@ -75,11 +80,13 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 	// 真实路径二次现形并复核仍在工作区内，消除逐段校验与解析之间的软链替换窗口。
 	realCur, err := filepath.EvalSymlinks(cur)
 	if err != nil {
-		writeErr(w, 400, "文件路径不可用: "+err.Error())
+		log.Printf("[assets] 文件路径不可用 path=%s: %v", cur, err)
+		writeErr(w, 400, "文件路径不可用")
 		return
 	}
 	if realCur != realRoot && !strings.HasPrefix(realCur, realRoot+string(filepath.Separator)) {
-		writeErr(w, 400, "文件路径越界: "+cur+" -> "+realCur)
+		log.Printf("[assets] 文件路径越界 path=%s -> %s", cur, realCur)
+		writeErr(w, 400, "文件路径越界")
 		return
 	}
 	cur = realCur
@@ -87,18 +94,21 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 	// 再经 /proc/self/fd 复核内核解析的真实路径仍落在 realRoot 内。
 	f, err := openReportControlledFile(cur, 10<<20)
 	if err != nil {
-		writeErr(w, 400, "文件不可读或不是普通文件: "+err.Error())
+		log.Printf("[assets] 文件不可读或不是普通文件 path=%s: %v", cur, err)
+		writeErr(w, 400, "文件不可读或不是普通文件")
 		return
 	}
 	defer f.Close()
 	if runtime.GOOS == "linux" {
 		fdReal, ferr := filepath.EvalSymlinks("/proc/self/fd/" + strconv.Itoa(int(f.Fd())))
 		if ferr != nil {
-			writeErr(w, 400, "文件路径校验失败: "+ferr.Error())
+			log.Printf("[assets] 文件路径校验失败 path=%s: %v", cur, ferr)
+			writeErr(w, 400, "文件路径校验失败")
 			return
 		}
 		if fdReal != realRoot && !strings.HasPrefix(fdReal, realRoot+string(filepath.Separator)) {
-			writeErr(w, 400, "文件路径越界: "+fdReal)
+			log.Printf("[assets] 文件路径越界 fd=%s root=%s", fdReal, realRoot)
+			writeErr(w, 400, "文件路径越界")
 			return
 		}
 	}
@@ -107,7 +117,8 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 	const assetImportMaxBytes = 10 << 20
 	tmp, err := os.CreateTemp("", "artex-asset-*"+strings.ToLower(filepath.Ext(cur)))
 	if err != nil {
-		writeErr(w, 500, "临时文件创建失败: "+err.Error())
+		log.Printf("[assets] 临时文件创建失败: %v", err)
+		writeSourceErr(w, "assets", err)
 		return
 	}
 	tmpName := tmp.Name()
@@ -117,7 +128,8 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 		err = cerr
 	}
 	if err != nil {
-		writeErr(w, 400, "文件读取失败: "+err.Error())
+		log.Printf("[assets] 文件读取失败 path=%s: %v", cur, err)
+		writeErr(w, 400, "文件读取失败")
 		return
 	}
 	if n > assetImportMaxBytes {
@@ -126,7 +138,8 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 	}
 	hits, err := agent.ParseTabularHosts(tmpName)
 	if err != nil {
-		writeErr(w, 400, "解析失败: "+err.Error())
+		log.Printf("[assets] 文件解析失败 path=%s: %v", cur, err)
+		writeErr(w, 400, "解析失败")
 		return
 	}
 	pg := s.pg(w)
@@ -149,8 +162,9 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			skipped++
+			log.Printf("[assets] 资产写入失败 task_id=%d host=%s: %v", taskID, h.Host, err)
 			if len(notes) < 5 {
-				notes = append(notes, h.Host+": "+err.Error())
+				notes = append(notes, h.Host+": 资产写入失败")
 			}
 			continue
 		}
@@ -167,7 +181,8 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{"ok": true, "imported": imported, "skipped": skipped, "notes": notes}
 	if auditErr != nil {
-		resp["audit_error"] = auditErr.Error()
+		// 可观测字段保留，但值固定；明细已在上面的服务端日志中留痕。
+		resp["audit_error"] = "审计链写入失败"
 	}
 	writeJSON(w, 200, resp)
 }

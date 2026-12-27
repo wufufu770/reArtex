@@ -37,7 +37,7 @@ func (s *Server) taskEscalationsList(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.m.pg.ListTaskEscalationProposals(r.URL.Query().Get("status"), 100)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "escalation", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"proposals": items, "count": len(items)})
@@ -64,7 +64,7 @@ func (s *Server) taskEscalationDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.m.pg.GetTaskEscalationProposal(id)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeSourceErr(w, "escalation", err)
 		return
 	}
 	if p == nil {
@@ -80,7 +80,7 @@ func (s *Server) taskEscalationDecide(w http.ResponseWriter, r *http.Request) {
 	case "reject":
 		changed, err := s.m.pg.DecideTaskEscalationProposal(id, "rejected", "")
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			writeSourceErr(w, "escalation", err)
 			return
 		}
 		if !changed {
@@ -93,7 +93,8 @@ func (s *Server) taskEscalationDecide(w http.ResponseWriter, r *http.Request) {
 		var a spawnArgs
 		if len(p.Payload) > 0 {
 			if jerr := json.Unmarshal(p.Payload, &a); jerr != nil {
-				writeErr(w, 500, "提议参数损坏: "+jerr.Error())
+				log.Printf("[escalation] 提议 #%d 参数损坏: %v", id, jerr)
+				writeErr(w, 500, "提议参数损坏")
 				return
 			}
 		}
@@ -111,13 +112,14 @@ func (s *Server) taskEscalationDecide(w http.ResponseWriter, r *http.Request) {
 		// 作为唯一抢占点：抢占失败直接 409，不拍快照、不建任务。
 		claimed, err := s.m.pg.DecideTaskEscalationProposal(id, "approved", "")
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			writeSourceErr(w, "escalation", err)
 			return
 		}
 		if !claimed {
 			writeErr(w, 409, "提议已被并发裁决")
 			return
 		}
+		// decided_at 由上面的 CAS 原子写入，即本次认领时刻（P2-12 孤儿宽限窗口基准）。
 		// 补偿：清理（若已建）任务并把认领态退回 pending，保留人工重审能力。
 		revert := func(createdTaskID string) error {
 			var errs []error
@@ -144,22 +146,24 @@ UPDATE task_escalation_proposals
 		// 人工看到原因后可再批/驳回；p.SessionID=0 表示无来源会话，放行。
 		if err := s.savePrePromoteSnapshot(p.SessionID); err != nil {
 			if compErr := revert(""); compErr != nil {
-				log.Printf("[escalation] 提议 #%d 快照失败后补偿异常: %v", id, compErr)
-				writeErr(w, 500, "交接前快照失败且补偿未完成（提议状态需人工核对，任务未建立）: "+err.Error()+" / "+compErr.Error())
+				log.Printf("[escalation] 提议 #%d 快照失败 err=%v 补偿异常: %v", id, err, compErr)
+				writeErr(w, 500, "交接前快照失败且补偿未完成（提议状态需人工核对，任务未建立）")
 				return
 			}
-			writeErr(w, 400, "交接前快照失败（提议保持待审）: "+err.Error())
+			log.Printf("[escalation] 提议 #%d 交接前快照失败（已退回待审）: %v", id, err)
+			writeErr(w, 400, "交接前快照失败（提议保持待审）")
 			return
 		}
 		t, err := s.spawnTaskCore(r.Context(), a)
 		if err != nil {
 			// 建任务失败 → 补偿回 pending（人工看到原因后可再批/驳回）。
 			if compErr := revert(""); compErr != nil {
-				log.Printf("[escalation] 提议 #%d 建任务失败后补偿异常: %v", id, compErr)
-				writeErr(w, 500, "批准执行失败且补偿未完成（提议状态需人工核对）: "+err.Error()+" / "+compErr.Error())
+				log.Printf("[escalation] 提议 #%d 建任务失败 err=%v 补偿异常: %v", id, err, compErr)
+				writeErr(w, 500, "批准执行失败且补偿未完成（提议状态需人工核对）")
 				return
 			}
-			writeErr(w, 400, "批准执行失败（提议保持待审）: "+err.Error())
+			log.Printf("[escalation] 提议 #%d 建任务失败（已退回待审）: %v", id, err)
+			writeErr(w, 400, "批准执行失败（提议保持待审）")
 			return
 		}
 		// 副作用完成：只把 task_id 落回本次认领行（不再做状态 CAS）。
@@ -169,17 +173,19 @@ UPDATE task_escalation_proposals
  WHERE id=$1 AND status='approved' AND task_id IS NULL`, id, t.ID)
 		if err != nil {
 			if compErr := revert(t.ID); compErr != nil {
-				log.Printf("[escalation] 提议 #%d 落 task_id 失败后补偿异常: %v", id, compErr)
+				log.Printf("[escalation] 提议 #%d 任务 %s 落 task_id 失败 err=%v 补偿异常: %v", id, t.ID, err, compErr)
+			} else {
+				log.Printf("[escalation] 提议 #%d 任务 %s 落 task_id 失败（已清理并退回待审）: %v", id, t.ID, err)
 			}
-			writeErr(w, 500, "批准已建任务 "+t.ID+" 但落库失败，已尝试清理任务并退回待审: "+err.Error())
+			writeErr(w, 500, "批准已建任务但落库失败，已尝试清理任务并退回待审")
 			return
 		}
 		n, nerr := tag.RowsAffected()
 		if nerr != nil || n == 0 {
 			if compErr := revert(t.ID); compErr != nil {
-				log.Printf("[escalation] 提议 #%d 落 task_id 影响行数异常后补偿异常: %v", id, compErr)
+				log.Printf("[escalation] 提议 #%d 任务 %s 落 task_id 影响行数异常 nerr=%v 补偿异常: %v", id, t.ID, nerr, compErr)
 			}
-			writeErr(w, 500, "批准已建任务 "+t.ID+" 但认领行已变化，已尝试清理任务并退回待审")
+			writeErr(w, 500, "批准已建任务但认领行已变化，已尝试清理任务并退回待审")
 			return
 		}
 		s.govRecord(p.TaskRef, "task_escalation_decide",
