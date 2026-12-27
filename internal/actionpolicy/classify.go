@@ -344,6 +344,11 @@ func envSplitBodies(argv []string) []string {
 // （卡面：不能解析的 shell 形态按 EffectExecute 留在执行守卫中处理）。
 // STEP3 P1-4：命令替换 $(...) / 反引号内的命令同样会真实执行，抽出后递归
 // 判定（echo "$(git branch -D main)" 不得落 ActionExec 直放行）。
+// P0-2（A-16）：分段/词法归一改用与执行面一致的 shellcmd.Parse 解码 argv
+// （P0-1 增加 ANSI-C $'...' 解码），消除「分类面见 $-D/$git、执行面见
+// -D/git」造成的删除闸绕过；解析失败或存在无法安全归一形态时回退完整
+// legacy 扫描，并对无法安全还原的 ANSI-C 引用 fail-closed 交删除审批，
+// 绝不降级为可直放的 ActionExec。
 // 返回 class=="" 表示文本不是可判定的 shell 形态（由调用方回落元数据）。
 func classifyShell(text string) (ActionClass, []string) {
 	if strings.TrimSpace(text) == "" {
@@ -351,16 +356,44 @@ func classifyShell(text string) (ActionClass, []string) {
 	}
 	var targets []string
 	deleted := false
-	if segments, ok := splitShellChain(text); ok {
-		for _, seg := range segments {
-			argv := tokenizeArgv(seg)
-			if len(argv) == 0 {
-				continue
+	scanArgv := func(argv []string) {
+		if len(argv) == 0 {
+			return
+		}
+		if ts, del := classifyArgv(argv); del {
+			deleted = true
+			targets = append(targets, ts...)
+		}
+	}
+
+	parsed := shellcmd.Parse(text)
+	safe := parsed.OK
+	if safe {
+		for _, seg := range parsed.Segments {
+			if seg.HasSubst || seg.HasHeredoc ||
+				(strings.TrimSpace(seg.Raw) != "" && len(seg.Argv) == 0) {
+				safe = false
+				break
 			}
-			if ts, del := classifyArgv(argv); del {
-				deleted = true
-				targets = append(targets, ts...)
+		}
+	}
+	if parsed.OK {
+		// 解码 argv 始终进判定，即使另有段带替换/heredoc 也不丢失已还原的删除腿。
+		for _, seg := range parsed.Segments {
+			scanArgv(seg.Argv)
+		}
+	}
+	if !safe {
+		// 解析失败或含无法安全归一的引用/替换形态：补跑完整 legacy 扫描不漏
+		// 任何段；若存在词法层无法安全还原的 ANSI-C 引用，则 fail-closed
+		// 交由删除审批（不降级为可被 Tier A 直放的 ActionExec）。
+		if segments, ok := splitShellChain(text); ok {
+			for _, seg := range segments {
+				scanArgv(tokenizeArgv(seg))
 			}
+		}
+		if unresolvedANSICQuote(text, parsed) {
+			return ActionDelete, targets
 		}
 	}
 	// 命令替换 / 反引号：外层可以是 echo 等无害命令，内部破坏动作仍真实执行。
@@ -375,6 +408,15 @@ func classifyShell(text string) (ActionClass, []string) {
 		return ActionDelete, targets
 	}
 	return ActionExec, nil // 含不能解析形态：留在执行守卫
+}
+
+// unresolvedANSICQuote 报告文本含 ANSI-C 引用起始 $' 但 shellcmd.Parse 未能
+// 安全归一（如 $'...' 不闭合）。执行面可能将其解释成真实的删除旗标或命令名，
+// 此时分类面 fail-closed 交删除审批，不降级为可直放类别；Parse 成功则所有
+// $'...' 已按执行面同一解码器还原，按解码 argv 判定即可（不误伤双引号内的
+// 字面 $'...'）。
+func unresolvedANSICQuote(text string, parsed shellcmd.Parsed) bool {
+	return !parsed.OK && strings.Contains(text, "$'")
 }
 
 // gitDeleteLegSubcommands 是本文件 case "git" 里**已有删除腿**的全部子命令名。
@@ -393,6 +435,9 @@ var gitDeleteLegSubcommands = map[string]bool{
 // 命令按基名归一（/bin/rm ≡ rm）——路径与前缀不改变删除语义；多判只会
 // 多等一次审批（fail-closed 方向），漏判才是删除直执行 bypass。
 func classifyArgv(argv []string) ([]string, bool) {
+	// 与执行面同源的词法归一：对残留的 ANSI-C 引用 token 调用 shellcmd.Parse
+	// 取解码词，防止递归/回放路径上的 $'-D' / $'git' 绕过既有删除腿。
+	argv = normalizeArgv(argv)
 	if len(argv) == 0 {
 		return nil, false
 	}
@@ -783,6 +828,30 @@ func classifyArgv(argv []string) ([]string, bool) {
 		}
 	}
 	return nil, false
+}
+
+// normalizeArgv 在删除腿判定前对每个含 "$'" 的 token 复用 shellcmd.Parse
+// 做词法归一（P0-1 ANSI-C 解码），只替换为单个解码词、不重新按空白切分；
+// 解析失败或形态不确定时原样保留 token（交由完整扫描与 fail-closed 兜底），
+// 绝不把删除旗标抹平成无害词。
+func normalizeArgv(argv []string) []string {
+	out := make([]string, len(argv))
+	copy(out, argv)
+	for i, tok := range out {
+		if !strings.Contains(tok, "$'") {
+			continue
+		}
+		p := shellcmd.Parse(tok)
+		if !p.OK || len(p.Segments) != 1 {
+			continue
+		}
+		seg := p.Segments[0]
+		if seg.HasSubst || seg.HasHeredoc || len(seg.Redirs) != 0 || len(seg.Argv) != 1 {
+			continue
+		}
+		out[i] = seg.Argv[0]
+	}
+	return out
 }
 
 // argvTargets 提取目标参数：跳过旗标（-x / --xx），"--" 之后的全部算目标

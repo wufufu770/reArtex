@@ -1,3 +1,13 @@
+## 0.18.447 — fix(actionpolicy)：ANSI-C解码argv对齐删除腿（STEP3-19 P0-2，A-16）
+
+**现状**：`git branch $'-D' main`、`$'git' branch -D main`、`git tag $'-d' v1` 等因词法层不解码落 `ActionExec` 且 `gitReadOnly` 判只读，形成「既非删除、又只读」双重放行，绕过 DeleteApproval。
+
+**落地**：`classifyShell`/`classifyArgv` 复用 `shellcmd.Parse` 解码 argv 进删除腿判定，无法解析的 `$'...'` fail-closed 交审批；新增 `internal/actionpolicy/step3_19_regression_test.go` 定向留痕，并校准 `mergedgate_lowrisk_test.go` 情报源前提（A-16 留痕）。
+
+**验证**：`./internal/actionpolicy ./internal/sod` 定向隔离回归全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.446 — fix(pathguard/guard)：ANSI-C就地解码扫描源闭合凭据护栏（STEP3-19 P0-1护栏层，A-16）
 
 **现状**：`cat $'/app/jwt\x2ekey'` 及同族 `.env`/`config.json`/`/proc/self/environ` 的原串经 `resolveLeftToRight` 字面拼回不命中秘密清单，宽松正则不含 `\`/`$`，四层同源漏判。
