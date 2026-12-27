@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,9 +177,9 @@ type Server struct {
 	quotaGate     *llmrec.QuotaGate
 
 	// quotaRefusals 记每任务的连续群组预算拒绝数（C2 预算僵尸闸）：连续 ≥3 次
-	// ⇒ 任务落终态 + 播报，不再无限重试。成功调用清零。
+	// ⇒ 任务落终态 + 播报，不再无限重试。成功调用清零；终态/forgetTaskStates 清 key。
 	quotaRefusalMu     sync.Mutex
-	quotaRefusalCounts map[string]*atomic.Int64
+	quotaRefusalCounts map[string]*quotaRefusalState
 
 	// denials 是 B6 升级路径的计数器：同一 (task, tool, reason_code) 连续被拒
 	// ≥3 ⇒ 在跑意图转 blocked + 会话播报，止损撞墙循环。
@@ -328,8 +327,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		deps.WebSearchScope = webSearchScope
 	}
 	s.installRuntimeDeps(deps)
-	// MEM-MAP-BOUND-1：终态清理联动侧问状态（server/engine.go StopTask 调 forgetTaskStates）。
-	forgetSideTaskHook = s.forgetSideTask
+	// MEM-MAP-BOUND-1：终态清理联动侧问状态与预算拒绝计数
+	// （server/engine.go StopTask → forgetTaskStates → 本钩子）。
+	forgetSideTaskHook = func(taskID string) {
+		s.forgetSideTask(taskID)
+		s.forgetQuotaRefusal(taskID)
+	}
 	// A-13（0.15.83）：MCP HTTP 客户端（含 SSE 握手与 ScopeSentry 同步）共享同一
 	// 凭据熔断器——进程级单例，nil 安全（mcphttp 未注入时行为与旧版一致）。
 	keepLegacyWiring(func() { mcphttp.SetCredBreaker(s.credBreaker) })
@@ -349,7 +352,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	keepLegacyWiring(func() { s.engine.DenialWatcher = denialWatcher })
 	// TIMEOUT-ENFORCE-1：终态提交即取消该任务仍在运行的执行（B 主修法）。
 	m.OnTerminalCommitted = func(taskID int64, status string) {
-		s.engine.cancelExec(strconv.FormatInt(taskID, 10), agent.AbortTaskTerminal)
+		id := strconv.FormatInt(taskID, 10)
+		s.engine.cancelExec(id, agent.AbortTaskTerminal)
+		// 终态路径即时清理预算拒绝计数（MEM-MAP-BOUND-1）。
+		s.forgetQuotaRefusal(id)
 	}
 	// C-ESC-1：工具成功调用后清掉该 (task, tool, intent) 的连续拒绝计数。
 	s.engine.ToolSuccessWatcher = func(taskID, toolName string, intentID int64) {

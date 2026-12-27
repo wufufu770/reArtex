@@ -1609,47 +1609,59 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
 // won status on the live handle. won=false means another terminal already stuck.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return false, err
-	}
-	status, err = m.rewriteDoneIfUnmet(n, status)
-	if err != nil {
-		return false, err
-	}
-	won, err = m.pg.SetTerminalStatusGuarded(n, status)
+	// P1-1：taskStateMu 只护「DB 终态 CAS + 内存镜像 + 快速取消」，落库后立即
+	// 放锁；评级与终态总结（含最长 30s 的 LLM 一句话生成）移到锁外做 best-effort，
+	// 避免模型卡顿把全站准入/暂停/恢复/状态同步串行冻结。外层 concMu 不扩大。
+	var n int64
+	var effective string
+	func() {
+		m.taskStateMu.Lock()
+		defer m.taskStateMu.Unlock()
+		n, err = strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return
+		}
+		effective, err = m.rewriteDoneIfUnmet(n, status)
+		if err != nil {
+			return
+		}
+		won, err = m.pg.SetTerminalStatusGuarded(n, effective)
+		if err != nil || !won {
+			return
+		}
+		m.mu.Lock()
+		if t := m.tasks[id]; t != nil {
+			t.updateLifecycle(func(state *taskLifecycleState) {
+				state.Status = effective
+				// Mirror the DB's completed_at rule (same as SetStatus): stamp once for a
+				// terminal incoming status, clear for a non-terminal one — the zero-output
+				// guard calls this with "paused", which must not show a finish time.
+				if pgdb.IsTerminal(effective) {
+					if state.CompletedAt == 0 {
+						state.CompletedAt = time.Now().Unix()
+					}
+				} else {
+					state.CompletedAt = 0
+				}
+			})
+		}
+		m.mu.Unlock()
+		// TIMEOUT-ENFORCE-1：终态已提交 ⇒ 取消仍在运行的执行（只做快速取消，不做 DB 工作）。
+		if pgdb.IsTerminal(effective) && m.OnTerminalCommitted != nil {
+			m.OnTerminalCommitted(n, effective)
+		}
+	}()
 	if err != nil || !won {
 		return won, err
 	}
-	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.Status = status
-			// Mirror the DB's completed_at rule (same as SetStatus): stamp once for a
-			// terminal incoming status, clear for a non-terminal one — the zero-output
-			// guard calls this with "paused", which must not show a finish time.
-			if pgdb.IsTerminal(status) {
-				if state.CompletedAt == 0 {
-					state.CompletedAt = time.Now().Unix()
-				}
-			} else {
-				state.CompletedAt = 0
-			}
-		})
-	}
-	m.mu.Unlock()
-	// TIMEOUT-ENFORCE-1：终态已提交 ⇒ 取消仍在运行的执行（只做快速取消，不做 DB 工作）。
-	if pgdb.IsTerminal(status) && m.OnTerminalCommitted != nil {
-		m.OnTerminalCommitted(n, status)
-	}
 	// 终态已经落库。评级失败不回滚状态。没抢到终态的写入不评级。
-	noteTaskGrade(m.pg, n, status)
+	// 以下两项均为 best-effort（失败只记日志），且 taskStateMu 已释放；
+	// effective 是 rewriteDoneIfUnmet 改写后的实际落库状态。
+	noteTaskGrade(m.pg, n, effective)
 	// J-05（0.15.223）：终态总结同点生成一次（与评级同守卫语义——只有抢到
 	// 终态的写入才生成；失败只记日志，不回滚状态）。人工编辑过的行在 db 层
 	// 被拒覆盖。
-	m.noteTaskSummary(n, status)
+	m.noteTaskSummary(n, effective)
 	return true, nil
 }
 

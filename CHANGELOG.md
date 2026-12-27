@@ -1,3 +1,13 @@
+## 0.18.455 — fix(manager/scheduler/quota)：P1-1/12/13 锁外LLM/CVE窗口/配额CAS
+
+**现状（独立审计 P1-1/12/13 ✅）**：`SetTaskStatusGuarded` 在全局 `taskStateMu` 持锁期间同步调 LLM 致全站准入冻结；CVE 反向匹配水位在批次结束后写 `now()` 丢 `(T0,T1)` 发布窗；`quotaRefusalCounts` 用 `CompareAndSwap(terminal,0)` 并发跳过阈值且 map 只增不删。
+
+**落地**：落库+内存镜像后立即放锁，`noteTaskGrade`/`noteTaskSummary` 移出锁；CVE 查询前取 `upper := now()` 成功后落水位；配额终态改 `>=` + `Swap(0)` 并在终态/forget 路径清理计数 key。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.454 — fix(server/tests)：镜像队列空DB竞态与peaksearch缺表兼容（C18回归）
 
 **现状**：`full_serial_427` 暴露 3 个 server 测试失败：`TestLLMHealthMirrorBoundedQueueAndClose`（`drainMu` 减慢入队致 worker 并发消费、队列长度 30≠64）与 `TestPeakSearchManualPathwayAndApprove`/`TestPeakSearchOverlapSuggestAndMerge`（`knowledge_entries` 未建表 42P01 被 0.18.411 上抛成 500）。

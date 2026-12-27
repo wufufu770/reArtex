@@ -96,19 +96,37 @@ func (s *Server) onQuotaThreshold(info db.QuotaSettleInfo, level string) {
 	}
 }
 
-// quotaRefusalCount 返回任务的连续预算拒绝计数器（惰性建）。
-func (s *Server) quotaRefusalCount(taskID string) *atomic.Int64 {
+// quotaRefusalState 是单任务的预算拒绝计数与终态触发守卫：
+//   - count：连续群组预算拒绝计数（成功调用清零）；
+//   - triggered：保证同一任务只触发一次终态落库 + 播报（并发越过阈值时唯一获胜者）。
+type quotaRefusalState struct {
+	count     atomic.Int64
+	triggered atomic.Bool
+}
+
+// quotaRefusalStateFor 返回任务的预算拒绝状态（惰性建）。
+func (s *Server) quotaRefusalStateFor(taskID string) *quotaRefusalState {
 	s.quotaRefusalMu.Lock()
 	defer s.quotaRefusalMu.Unlock()
 	if s.quotaRefusalCounts == nil {
-		s.quotaRefusalCounts = map[string]*atomic.Int64{}
+		s.quotaRefusalCounts = map[string]*quotaRefusalState{}
 	}
-	if c, ok := s.quotaRefusalCounts[taskID]; ok {
-		return c
+	if st, ok := s.quotaRefusalCounts[taskID]; ok {
+		return st
 	}
-	c := &atomic.Int64{}
-	s.quotaRefusalCounts[taskID] = c
-	return c
+	st := &quotaRefusalState{}
+	s.quotaRefusalCounts[taskID] = st
+	return st
+}
+
+// forgetQuotaRefusal 在任务终态清理预算拒绝计数（MEM-MAP-BOUND-1）。
+func (s *Server) forgetQuotaRefusal(taskID string) {
+	if s == nil || taskID == "" {
+		return
+	}
+	s.quotaRefusalMu.Lock()
+	delete(s.quotaRefusalCounts, taskID)
+	s.quotaRefusalMu.Unlock()
 }
 
 // noteTaskQuotaOutcome 记录一次任务模型调用的结局（C2 预算僵尸闸的计数点）：
@@ -121,18 +139,24 @@ func (s *Server) noteTaskQuotaOutcome(taskID string, err error) bool {
 	if taskID == "" {
 		return false
 	}
-	counter := s.quotaRefusalCount(taskID)
+	st := s.quotaRefusalStateFor(taskID)
 	if err == nil || !llmrec.IsGroupQuotaMessage(err.Error()) {
-		counter.Store(0)
+		st.count.Store(0)
 		return false
 	}
-	if n := counter.Add(1); n < quotaRefusalTerminal {
+	if st.count.Add(1) < quotaRefusalTerminal {
 		return false
 	}
-	// 只触发一次：计数继续增长时不会再走进来（终态任务已不再调用）。
-	if !counter.CompareAndSwap(quotaRefusalTerminal, 0) {
+	// P1-13：>= 阈值后 Swap(0) 复位计数并由 triggered 原子领取触发权。
+	// 旧版 CAS(quotaRefusalTerminal, 0) 在并发 Add 跨过阈值时全员失败，
+	// 任务永不落 failed；现在并发越过阈值的调用者只有唯一一个触发，其余直接返回 false。
+	st.count.Swap(0)
+	if st.triggered.Swap(true) {
 		return false
 	}
+	// 终态路径立即清 map key（MEM-MAP-BOUND-1）；持旧指针的并发者也会被
+	// triggered 守卫挡住，不会重复触发。
+	defer s.forgetQuotaRefusal(taskID)
 	body := fmt.Sprintf("【预算耗尽】任务连续 %d 次模型调用被群组预算闸拒绝，已停止运行。请上调群组预算后重跑。", quotaRefusalTerminal)
 	log.Printf("[quota] task %s 预算僵尸闸触发：%s", taskID, body)
 	if won, terr := s.m.SetTaskStatusGuarded(taskID, "failed"); terr != nil {

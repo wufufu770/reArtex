@@ -682,6 +682,10 @@ func (sc *Scheduler) maybeCVEMatch() {
 				_ = sc.pg.SetSchedState(schedKeyCVEMatchWindow, time.Now().UTC().Format(time.RFC3339))
 				return
 			}
+			// P1-12：查询前取水位上界 upper，成功后只推进到 upper（而非批次结束后的
+			// sc.now()）。否则 (upper, 批次结束] 期间发布、本轮来不及枚举到的 CVE
+			// 会被下轮 published_after=T1 永久排除。新窗与上轮略有重叠，由 Emit 台账幂等兜底。
+			upper := sc.now()
 			stats, err := sc.s.RunCVEMatchBatch(sc.ctxOrBackground(), w)
 			if err != nil {
 				// 失败不推进 window：下轮重试同一时间窗（绝不丢窗）。
@@ -693,7 +697,7 @@ func (sc *Scheduler) maybeCVEMatch() {
 				log.Printf("[cve-batch] CVE_MCP_URL 未配置，本轮静默跳过（swept=0）")
 				return
 			}
-			_ = sc.pg.SetSchedState(schedKeyCVEMatchWindow, sc.now().UTC().Format(time.RFC3339))
+			_ = sc.pg.SetSchedState(schedKeyCVEMatchWindow, upper.UTC().Format(time.RFC3339))
 			if stats.Swept > 0 || stats.Emitted > 0 {
 				log.Printf("[cve-batch] swept=%d no_tokens=%d matched_assets=%d emitted=%d deduped=%d throttled=%d skipped=%d",
 					stats.Swept, stats.NoTokens, stats.MatchedAssets, stats.Emitted, stats.Deduped, stats.Throttled, stats.Skipped)
