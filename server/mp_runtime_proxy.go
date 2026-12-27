@@ -13,7 +13,14 @@ package server
 //     恒等于配置值，不存在任意主机转发（与 WebFetch 的任意 URL 语义不同类）；
 //   - 运行时（wxa-runner dev server）部署在 artex 同机，环回目标是部署形态的
 //     必然形态（与 DB DSN、MCP stdio 的本机语义同类）；远端运行时同样支持
-//     （配置成远端 http URL 即可，此时目标在受管网段由部署方授权）。
+//     （配置成远端 http URL 即可，此时目标在受管网段由部署方授权）；
+//   - 鉴权与凭据隔离（P1-1）：路由在 requireAuth 之内，且转发前剥离 Cookie /
+//     Authorization / X-KB-Token / Proxy-Authorization 与 ?token=，避免同源
+//     iframe 携带的控制台 JWT 被反代到被测运行时；
+//   - 残留取舍：同源 iframe 使用 sandbox="allow-scripts allow-same-origin"
+//     （web/src/app/(main)/function/miniprogram/page.tsx），运行时页面脚本仍
+//     可能读取宿主同源 localStorage/cookie；彻底隔离需独立源部署 + postMessage
+//     桥接，属架构级改造，不在本卡强行改（反代层已不主动外带任何凭据）。
 
 import (
 	"net/http"
@@ -83,7 +90,34 @@ func mpRuntimeGetURL() string {
 	return mpRuntime.url.String()
 }
 
-// handler 反代到运行时目标：前缀 /mp-runtime 剥离后转发（路径/查询原样拼接）。
+// mpRuntimeStripCredentials 剥掉 artex 自身的鉴权凭据后再转发：
+// 同源 iframe 会自动带 artex_token cookie（web/src/lib/auth.ts path=/），
+// requireAuth 也接受 Authorization / ?token=；这些是 artex 控制台的 JWT，
+// 绝不能随反代落到被测运行时 dev server 上。X-KB-Token / Proxy-Authorization
+// 同理属于平台侧服务凭据，不让被测应用拿到。
+func mpRuntimeStripCredentials(r *http.Request) {
+	for _, k := range []string{"Cookie", "Authorization", "X-KB-Token", "Proxy-Authorization"} {
+		r.Header.Del(k)
+	}
+	// 按原始键值对过滤，仅剥 token，其余查询串（含编码形态与顺序）保持原样。
+	if raw := r.URL.RawQuery; raw != "" {
+		parts := strings.Split(raw, "&")
+		kept := make([]string, 0, len(parts))
+		for _, part := range parts {
+			key := part
+			if i := strings.IndexByte(part, '='); i >= 0 {
+				key = part[:i]
+			}
+			if k, err := url.QueryUnescape(key); err == nil && strings.EqualFold(k, "token") {
+				continue
+			}
+			kept = append(kept, part)
+		}
+		r.URL.RawQuery = strings.Join(kept, "&")
+	}
+}
+
+// handler 反代到运行时目标：前缀 /mp-runtime 剥离后转发（路径/非凭据查询原样拼接）。
 func (p *mpRuntimeProxy) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.mu.RLock()
@@ -99,6 +133,7 @@ func (p *mpRuntimeProxy) handler() http.Handler {
 		single.RawQuery = r.URL.RawQuery
 		r2 := r.Clone(r.Context())
 		r2.URL = &single
+		mpRuntimeStripCredentials(r2)
 		// Host 交给目标（wxa-runner 的路由对 Host 不敏感，但保留 Target.Host 是
 		// ReverseProxy 标准行为）。
 		r2.Host = target.Host

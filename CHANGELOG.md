@@ -1,3 +1,13 @@
+## 0.18.485 — fix(credentials)：mp-runtime 与 LLM/WebSearch 测试端点凭据外带闭合（W1a）
+
+**现状（替换后审查报告 §2 P1-1、P1-7、V1 新登记 P1-EXTRA）**：`/mp-runtime/` 公共反代不剥 `Cookie`/`Authorization`/`X-KB-Token`/`?token=`；`/api/llm/test` 无条件回落 profile 与全局已存 API Key 并发往请求方任意 base_url/proxy、错误原文回显；`/api/settings/web-search/test` 空 key 无条件回落已存 Brave/Tavily/DeepSeek key 并采信任意代理。
+
+**落地**：`mpRuntimeStripCredentials` 剥四类凭据头与 `token` 查询参数、`/mp-runtime/` 纳入 `s.requireAuth`；`/api/llm/test` 删除全局 key 回落且仅在实际出网端点与代理均与已存 profile 一致时复用 profile key，`llmProbeEgressGuard` + `redactLLMTestError` 覆盖 SSRF 与脱敏；`testWebSearch` 仅当代理为空或与已存一致才允许 key 回落，DeepSeek 同口径 fail-closed，`webSearchTestEgressGuard` 预检出网并脱敏错误。同源 iframe 的架构级独立源风险登记 IMO 取舍注释。
+
+**验证**：用 HEAD overlay 先跑红断言，修复后 `TestW1A*` 5/5 PASS，`go vet ./server`、gofmt、`npx tsc --noEmit` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.484 — fix(egress/llm)：LLM 三端点凭据外带与公共出网守卫收口（W1b，A-16）
 
 **现状（替换后审查报告 §2 P1-7 + §3.4 P2-4 + S3-22C 发现 3）**：`/api/llm/models` 空 key 直接回落 profile 已存 key 并发往请求方任意 base_url/proxy、无 netguard/CheckRedirect、错误回显 512B 响应体与 `*url.Error`；`agent/provider.go` `quotaAwareHTTPClient` 无拨号守卫与重定向守卫；norma `webfetch.go` 代理/直连路径无受限段与重定向守卫（红阶段实测 169.254.169.254 与跨主机跳转均直达）。

@@ -33,6 +33,7 @@ import (
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/Autumn-27/artex/netguard"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
@@ -1777,10 +1778,13 @@ func (s *Server) Handler() http.Handler {
 	api := cors(s.requireAuth(mux))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
-	// 小程序运行时反代（0.13.0 内嵌浏览器面板）：同源 iframe 数据面。公共路由——
-	// 它代理的是被测应用自身的 dev server（与直接访问运行时等价），artex 的
-	// JWT 不适用于 iframe 请求头；单固定目标（settings），SSRF 面已关闭。
-	root.Handle("/mp-runtime/", mpRuntime.handler())
+	// 小程序运行时反代（0.13.0 内嵌浏览器面板）：同源 iframe 数据面。与 /api/*
+	// 一致纳入 requireAuth（P1-1）：iframe 同为同源，自动携带 web/src/lib/auth.ts
+	// 写下的 artex_token cookie（path=/），故鉴权口径与 cookie 一致；反代层
+	// mpRuntimeStripCredentials 再剥掉全部凭据头与 ?token=，不把控制台 JWT
+	// 外带到被测运行时。目标仍是 settings 中的单固定地址，SSRF 面已关闭。
+	// 同源 iframe（allow-same-origin）的残留风险见 mp_runtime_proxy.go 注释。
+	root.Handle("/mp-runtime/", s.requireAuth(mpRuntime.handler()))
 	root.Handle("/", s.webuiHandler())
 	return root
 }
@@ -2286,6 +2290,55 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	s.getLLM(w, r)
 }
 
+// llmProbeEgressGuard 预检连接测试的目标与代理（netguard.AgentEgress 口径）：
+// 恒拒黑面与策略受限段不受环回/本地逃生开关放开；走代理时目标由代理端解析，
+// 拨号守卫看不到真实目的地，故目标与代理两侧都做 CheckHost + 代理字面预检。
+func llmProbeEgressGuard(ctx context.Context, baseURL, proxy string) error {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return errors.New("base_url 不是合法的 http(s) 地址")
+	}
+	if err := netguard.AgentEgress.CheckHost(ctx, u.Hostname()); err != nil {
+		return err
+	}
+	if p := strings.TrimSpace(proxy); p != "" {
+		if err := netguard.AgentEgress.CheckURLHost(p); err != nil {
+			return err
+		}
+		pu, err := url.Parse(p)
+		if err != nil || pu.Hostname() == "" {
+			return errors.New("proxy 不是合法的代理地址")
+		}
+		if err := netguard.AgentEgress.CheckHost(ctx, pu.Hostname()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// llmBasicAuthRe 匹配响应/代理回显里的 Basic 认证头（值为 base64 凭据）。
+var llmBasicAuthRe = regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/=]+`)
+
+// redactLLMTestError 去掉连接测试错误中的凭据与本次 base_url/proxy 原文。
+// 先由 redactExternalTransportError 拆掉 *url.Error 的完整地址，再走 /check 同
+// 款 llmRedactConfig，并补抹本次涉及的已存 profile key 与 Basic 认证头。
+func redactLLMTestError(err error, key, baseURL, proxy string, extraKeys ...string) string {
+	safe := llmRedactConfig(redactExternalTransportError(err), key, baseURL, proxy)
+	for _, k := range extraKeys {
+		safe = llmRedact(safe, k)
+	}
+	return llmBasicAuthRe.ReplaceAllString(safe, "Basic ***")
+}
+
+// redactLLMTestText 同上，用于成功回复文本（模型可能把 key/URL 回显出来）。
+func redactLLMTestText(text, key, baseURL, proxy string, extraKeys ...string) string {
+	safe := llmRedactConfig(text, key, baseURL, proxy)
+	for _, k := range extraKeys {
+		safe = llmRedact(safe, k)
+	}
+	return safe
+}
+
 // testLLM makes a real minimal completion to verify the config works.
 func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -2307,8 +2360,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// ⚠️ profile 回填必须在 ConfigFrom **之前**（v0.11.0 缺陷）：只传 profile_id 时
 	// provider/model/base_url 全空 ⇒ ConfigFrom 落到官方端点 ⇒ Minimax 等自定义
 	// 端点的 key 被官方拒 401——「测试失败」实为「测错了地方」。
+	var stored *db.LLMProfile
 	if req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+			stored = p
 			if req.Provider == "" {
 				req.Provider = p.Format
 			}
@@ -2347,22 +2402,31 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 见 TestConnection)。opencode zen 等强制要求 x-opencode-session 的端点，缺了它
 	// 直接 400，必须在测试路径上也带上，否则"对话通、测试 400"。
 	cfg.SessionHeaderKey = req.SessionHeaderKey
-	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
-	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
-	if req.ProfileID != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if cfg.APIKey == "" {
-				cfg.APIKey = p.APIKey
+	// API Key 解析（P1-7）：对齐 /api/llm/check 口径，绝不由请求方任意指定的
+	// base_url/proxy 外带平台已存 key。表单为空时仅当【实际出网端点与代理均和已存
+	// profile 一致】才使用该 profile 的 key（浏览器表单不回传已存 key，测试已存
+	// 配置时须能直接用）；全局 s.llmCfg.APIKey 一律不再回落。
+	var extraKeys []string
+	if stored != nil {
+		extraKeys = append(extraKeys, stored.APIKey)
+		if cfg.APIKey == "" {
+			profileCfg := agent.ConfigFrom(stored.Format, stored.Model, stored.BaseURL, "", "")
+			if cfg.BaseURL == profileCfg.BaseURL && cfg.Proxy == strings.TrimSpace(stored.Proxy) {
+				cfg.APIKey = stored.APIKey
 			}
 		}
 	}
 	if cfg.APIKey == "" {
-		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey
-		s.cfgMu.Unlock()
+		writeJSON(w, 200, map[string]any{
+			"ok":    false,
+			"error": "未提供 API Key：测试仅使用本次请求带来的 key；测已存 profile 时 base_url/proxy 须与该 profile 一致",
+		})
+		return
 	}
-	if cfg.APIKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
+	if err := llmProbeEgressGuard(r.Context(), cfg.BaseURL, cfg.Proxy); err != nil {
+		writeJSON(w, 200, map[string]any{
+			"ok": false, "error": redactLLMTestError(err, cfg.APIKey, cfg.BaseURL, cfg.Proxy, extraKeys...),
+		})
 		return
 	}
 	// 重试参数【不】带进连接测试:测试有 30s 硬超时,把配置的重试次数/长间隔叠上去
@@ -2370,12 +2434,15 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 是跑起来之后的事。
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, 200, map[string]any{
+			"ok": false, "error": redactLLMTestError(err, cfg.APIKey, cfg.BaseURL, cfg.Proxy, extraKeys...),
+		})
 		return
 	}
 	// 回传模型实际回复，让"测试通过"有据可查：看得见它确实说了话，而不只是 HTTP 200。
 	writeJSON(w, 200, map[string]any{
-		"ok": true, "latency_ms": lat.Milliseconds(), "model": cfg.Model, "reply": truncateReply(reply),
+		"ok": true, "latency_ms": lat.Milliseconds(), "model": cfg.Model,
+		"reply": redactLLMTestText(truncateReply(reply), cfg.APIKey, cfg.BaseURL, cfg.Proxy, extraKeys...),
 	})
 }
 
@@ -5055,11 +5122,48 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.settingsPayload())
 }
 
+// webSearchTestEgressGuard 预检 /api/settings/web-search/test 的请求方代理与目标
+// 后端（netguard.AgentEgress 口径）。走代理时拨号守卫看不到真实目标，故对代理做
+// 字面 + DNS 双查，并对后端固定主机做 CheckHost；DeepSeek 目标取已存 profile 的
+// BaseURL。固定端点与 third_party/norma/tool/websearch.go 保持一致。
+func webSearchTestEgressGuard(ctx context.Context, backend, proxy, dsBaseURL string) error {
+	if p := strings.TrimSpace(proxy); p != "" {
+		if err := netguard.AgentEgress.CheckURLHost(p); err != nil {
+			return err
+		}
+		pu, err := url.Parse(p)
+		if err != nil || pu.Hostname() == "" {
+			return errors.New("proxy 不是合法的代理地址")
+		}
+		if err := netguard.AgentEgress.CheckHost(ctx, pu.Hostname()); err != nil {
+			return err
+		}
+	}
+	target := "https://html.duckduckgo.com/html/"
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "brave-free":
+		target = "https://api.search.brave.com/res/v1/web/search"
+	case "tavily":
+		target = "https://api.tavily.com/search"
+	case deepSeekWebSearchBackend:
+		if strings.TrimSpace(dsBaseURL) == "" {
+			return nil // 缺 baseURL 由 WebSearchProbe fail-closed
+		}
+		target = dsBaseURL
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Hostname() == "" {
+		return errors.New("搜索后端地址无效")
+	}
+	return netguard.AgentEgress.CheckHost(ctx, u.Hostname())
+}
+
 // testWebSearch runs a real "test" search with the given (or currently saved)
 // backend/proxy/key to verify the config can actually reach a search backend —
 // mirroring testLLM. Backend/proxy come from the request (so the form's unsaved
-// edits are tested); empty API keys fall back to stored values so the user need
-// not retype them. Always 200 with {ok, error?, count?, backend?}.
+// edits are tested), but stored secrets are ONLY used when the request's proxy
+// matches the saved web_search_proxy (or is empty): an arbitrary form proxy must
+// never carry platform keys out. Always 200 with {ok, error?, count?, backend?}.
 func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Backend   string `json:"web_search_backend"`
@@ -5072,40 +5176,62 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
+	_, savedBackend, storedBraveKey, storedTavilyKey, storedProxy := s.m.WebSearch()
+	backend := savedBackend
 	if strings.TrimSpace(req.Backend) != "" {
-		backend = req.Backend
+		backend = strings.TrimSpace(req.Backend)
 	}
 	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
 	// what's shown — including an intentional "clear proxy to test direct" before saving.
 	proxy := strings.TrimSpace(req.Proxy)
-	// API keys are secrets the form omits when already saved, so fall back to stored.
-	braveKey := storedBraveKey
-	if strings.TrimSpace(req.BraveKey) != "" {
-		braveKey = req.BraveKey
+	// P1-EXTRA：表单代理与已存 web_search_proxy 不一致时，禁止回落任何已存密钥
+	// （Brave/Tavily/DeepSeek），防止凭据被请求方指定代理外带。
+	storedOK := proxy == "" || proxy == strings.TrimSpace(storedProxy)
+	braveKey := strings.TrimSpace(req.BraveKey)
+	if braveKey == "" && storedOK {
+		braveKey = storedBraveKey
 	}
-	tavilyKey := storedTavilyKey
-	if strings.TrimSpace(req.TavilyKey) != "" {
-		tavilyKey = req.TavilyKey
+	tavilyKey := strings.TrimSpace(req.TavilyKey)
+	if tavilyKey == "" && storedOK {
+		tavilyKey = storedTavilyKey
 	}
 	cfg := actool.WebSearchConfig{Backend: backend, BraveAPIKey: braveKey, TavilyAPIKey: tavilyKey, Proxy: proxy}
+	secrets := []string{storedBraveKey, storedTavilyKey, braveKey, tavilyKey}
 	// Hard cap so a slow/blocked proxy can't hang the request.
 	wall := 30 * time.Second
 	// deepseek 的凭据不在表单里，来自当前激活的 LLM 配置；同时它每次搜索都跑一次
 	// 模型推理，30s 的通用上限偏紧，单独放宽。这里不预判配置能不能用——测这一下
 	// 本来就是给用户自己确认的手段，真跑不通时下面的报错比预判更有信息量。
 	probeQuery := "test"
+	dsBase := ""
 	if strings.TrimSpace(backend) == deepSeekWebSearchBackend {
-		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
 		wall = 120 * time.Second
 		// 搜索词由 DeepSeek 端的模型自行决定，"test" 太空泛会让它跳过搜索直接作答。
 		probeQuery = "DeepSeek company official website"
+		if !storedOK {
+			writeJSON(w, 200, map[string]any{
+				"ok": false, "backend": backend,
+				"error": "DeepSeek 测试仅允许使用与已存配置一致的代理（不得外带已存 LLM Key）",
+			})
+			return
+		}
+		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
+		dsBase = cfg.DeepSeekBaseURL
+		secrets = append(secrets, cfg.DeepSeekAPIKey)
+	}
+	if err := webSearchTestEgressGuard(r.Context(), backend, proxy, dsBase); err != nil {
+		writeJSON(w, 200, map[string]any{
+			"ok": false, "backend": backend, "error": redactLLMTestError(err, "", proxy, dsBase, secrets...),
+		})
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wall)
 	defer cancel()
 	results, err := actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
+		writeJSON(w, 200, map[string]any{
+			"ok": false, "backend": backend, "error": redactLLMTestError(err, "", proxy, dsBase, secrets...),
+		})
 		return
 	}
 	if len(results) == 0 {
