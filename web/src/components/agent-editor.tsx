@@ -76,6 +76,12 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [prompt, setPrompt] = React.useState("");
   const [mcpVisible, setMcpVisible] = React.useState<number[]>([]);
   const [skillVisible, setSkillVisible] = React.useState<string[]>([]);
+  // 可见性串行提交 + 按功能键逐项回滚（P2-5）：后端是整数组 PUT，并发会互相覆盖；
+  // 每个键记在途序号，失败只撤销该次失败的键，不把其它开关退回旧快照。
+  const visRef = React.useRef({ mcp: [] as number[], skill: [] as string[] });
+  const visSeqRef = React.useRef(0);
+  const visPendingRef = React.useRef<Map<string, number>>(new Map());
+  const visQueueRef = React.useRef(Promise.resolve());
   const [preview, setPreview] = React.useState("");
   const [maxTurns, setMaxTurns] = React.useState("0");
   const [runSecs, setRunSecs] = React.useState("600");
@@ -131,6 +137,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const captureOn = !!settings?.traffic_capture;
   const webSearchGlobalOn = !!settings?.web_search_enabled;
 
+  const applyVisState = React.useCallback(
+    (updater: (cur: { mcp: number[]; skill: string[] }) => { mcp: number[]; skill: string[] }) => {
+      const next = updater(visRef.current);
+      visRef.current = next;
+      setMcpVisible(next.mcp);
+      setSkillVisible(next.skill);
+    },
+    [],
+  );
+
   const reload = React.useCallback(() => {
     setNotFound(false);
     setLoadError("");
@@ -141,8 +157,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setPrompt(d.prompt ?? "");
         setVariables(d.variables ?? []);
         setVersions(d.versions ?? []);
-        setMcpVisible(d.visibility?.mcp ?? []);
-        setSkillVisible(d.visibility?.skill ?? []);
+        applyVisState(() => ({ mcp: d.visibility?.mcp ?? [], skill: d.visibility?.skill ?? [] }));
         setMaxTurns(String(d.agent?.max_turns ?? 0));
         setRunSecs(String(d.agent?.run_seconds ?? 600));
         setLlmProfileId(d.agent?.llm_profile_id != null ? String(d.agent.llm_profile_id) : "");
@@ -170,7 +185,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setLoadError(e instanceof Error ? e.message : String(e));
       })
       .finally(() => setLoaded(true));
-  }, [agentKey]);
+  }, [agentKey, applyVisState]);
   // 绑定模型变化 → 查注册表刷新思考档位选项（批次 B）。绑定=该 profile 的模型；
   // 未绑定=default profile 的模型（近似「跟随任务/全局」时的真实落点）。
   const boundModel = React.useMemo(() => {
@@ -284,39 +299,59 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       toast.error("保存失败：" + (e as Error).message);
     }
   }
-  // applyVis optimistically updates, persists, and toasts success/failure. On
-  // failure it reverts to the prior selection so the UI never lies about state.
-  async function applyVis(nextMcp: number[], nextSkill: string[], okMsg: string) {
-    const prevMcp = mcpVisible;
-    const prevSkill = skillVisible;
-    setMcpVisible(nextMcp);
-    setSkillVisible(nextSkill);
-    try {
-      await api.setAgentVisibility(agentKey, nextMcp, nextSkill);
-      toast.success(okMsg);
-      onSaved?.(); // refresh the list so the card's MCP/Skill counts stay in sync
-    } catch (e) {
-      setMcpVisible(prevMcp);
-      setSkillVisible(prevSkill);
-      toast.error("保存失败：" + (e as Error).message);
-    }
+  // 按功能键排队提交：每次 PUT 基于最新权威快照，避免并发整数组 PUT 互相覆盖；
+  // 每键在途序号去重（同键连点以最后一次为准），失败只回滚本次失败的键。
+  function enqueueVisibility(group: "mcp" | "skill", item: number | string, on: boolean, okMsg: string) {
+    const key = `${group}:${String(item)}`;
+    const seq = ++visSeqRef.current;
+    visPendingRef.current.set(key, seq);
+    visQueueRef.current = visQueueRef.current.then(async () => {
+      if (visPendingRef.current.get(key) !== seq) return; // 同键已有更新的点击，跳过旧操作
+      const cur = visRef.current;
+      const next =
+        group === "mcp"
+          ? {
+              mcp: on ? [...new Set([...cur.mcp, item as number])] : cur.mcp.filter((x) => x !== item),
+              skill: cur.skill,
+            }
+          : {
+              mcp: cur.mcp,
+              skill: on ? [...new Set([...cur.skill, item as string])] : cur.skill.filter((x) => x !== item),
+            };
+      applyVisState(() => next);
+      try {
+        await api.setAgentVisibility(agentKey, next.mcp, next.skill);
+        if (visPendingRef.current.get(key) !== seq) return; // 在途期间被同键新点击取代
+        visPendingRef.current.delete(key);
+        toast.success(okMsg);
+        onSaved?.(); // refresh the list so the card's MCP/Skill counts stay in sync
+      } catch (e) {
+        if (visPendingRef.current.get(key) !== seq) return;
+        visPendingRef.current.delete(key);
+        // 仅回滚本次失败的键，保留其余已成功/在途的开关。
+        applyVisState((c) =>
+          group === "mcp"
+            ? {
+                mcp: on ? c.mcp.filter((x) => x !== item) : [...new Set([...c.mcp, item as number])],
+                skill: c.skill,
+              }
+            : {
+                mcp: c.mcp,
+                skill: on ? c.skill.filter((x) => x !== item) : [...new Set([...c.skill, item as string])],
+              },
+        );
+        toast.error("保存失败：" + (e as Error).message);
+      }
+    });
   }
   function toggleMcp(id: number) {
-    const on = mcpVisible.includes(id);
+    const on = !mcpVisible.includes(id);
     const name = mcp.find((m) => m.id === id)?.name ?? String(id);
-    void applyVis(
-      on ? mcpVisible.filter((x) => x !== id) : [...mcpVisible, id],
-      skillVisible,
-      `${on ? "已取消" : "已开启"} MCP「${name}」可见`,
-    );
+    enqueueVisibility("mcp", id, on, `${on ? "已开启" : "已取消"} MCP「${name}」可见`);
   }
   function toggleSkill(name: string) {
-    const on = skillVisible.includes(name);
-    void applyVis(
-      mcpVisible,
-      on ? skillVisible.filter((x) => x !== name) : [...skillVisible, name],
-      `${on ? "已取消" : "已开启"} Skill「${name}」可见`,
-    );
+    const on = !skillVisible.includes(name);
+    enqueueVisibility("skill", name, on, `${on ? "已开启" : "已取消"} Skill「${name}」可见`);
   }
   async function toggleTool(t: Tool) {
     const on = t.agents.includes(agentKey);

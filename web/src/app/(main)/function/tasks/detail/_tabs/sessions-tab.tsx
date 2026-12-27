@@ -1367,6 +1367,11 @@ export function SessionsTab({
     }
     return null;
   }, [activity]);
+  // 稳定 fetchDetail 身份并按 taskId 标注归属，使切任务后的旧轮询失效（P2-9）。
+  const fetchTodoDetail = React.useCallback(
+    (seq: number) => api.activityDetail(seq, taskId).then((r) => r.detail ?? ""),
+    [taskId],
+  );
 
   // Persisted result totals come from the backend's full activity history. Only
   // the latest unfinished usage frame is added client-side, so partial history
@@ -1816,10 +1821,7 @@ export function SessionsTab({
                 {/* Todo 悬浮框：全会话类型统一入口（0.15.23）。数据源是本会话活动流里
                 最近一次 TodoWrite 调用（capture 落库 detail 全 JSON），worker 会话同样
                 有效——之前只挂在非 worker 会话的输入区旁，Worker 执行会话看不到。 */}
-                <TodoPopover
-                  seq={latestTodoSeq}
-                  fetchDetail={(seq) => api.activityDetail(seq, taskId).then((r) => r.detail ?? "")}
-                />
+                <TodoPopover seq={latestTodoSeq} fetchDetail={fetchTodoDetail} scopeKey={taskId} />
                 {tokenTotal.any && (
                   <Tooltip>
                     {/* 手机端用短标签（入/缓/出）：长标签会把这一行撑成两行，进一步压缩记录区。 */}

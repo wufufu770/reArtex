@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
   Bot,
   Link2Icon,
@@ -15,8 +17,7 @@ import {
   UnlinkIcon,
   UserMinusIcon,
 } from "lucide-react";
-
-import Link from "next/link";
+import { toast } from "sonner";
 
 import {
   AlertDialog,
@@ -100,16 +101,38 @@ export function SessionHeader({
   // 绑定任务的候选列表（选择弹层打开时现拉）。
   const [pickOpen, setPickOpen] = React.useState(false);
   const [bindTasks, setBindTasks] = React.useState<Task[]>([]);
+  const [bindTasksErr, setBindTasksErr] = React.useState("");
+  const [bindTasksTick, setBindTasksTick] = React.useState(0);
+  const bindTasksErrToasted = React.useRef(false);
   const inputRef = React.useRef<HTMLInputElement>(null);
   const pinned = Boolean(session.pinned_at);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: bindTasksTick 是显式重试触发器
   React.useEffect(() => {
     if (!pickOpen) return;
+    let active = true;
     api
       .tasks()
-      .then((r) => setBindTasks(r.tasks))
-      .catch(() => setBindTasks([]));
-  }, [pickOpen]);
+      .then((r) => {
+        if (!active) return;
+        setBindTasks(r.tasks);
+        setBindTasksErr("");
+        bindTasksErrToasted.current = false;
+      })
+      .catch((e: unknown) => {
+        if (!active) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        setBindTasksErr(msg);
+        // 保留上次成功快照，不把读取失败伪装成「暂无可绑定的任务」；首错 toast 一次。
+        if (!bindTasksErrToasted.current) {
+          bindTasksErrToasted.current = true;
+          toast.error(`读取可绑定任务失败：${msg}`);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [pickOpen, bindTasksTick]);
 
   React.useEffect(() => {
     if (!editing) return;
@@ -321,7 +344,17 @@ export function SessionHeader({
             </DialogDescription>
           </DialogHeader>
           <div className="grid max-h-72 gap-1 overflow-y-auto">
-            {bindTasks.length === 0 && <p className="py-2 text-muted-foreground text-sm">暂无可绑定的任务</p>}
+            {bindTasksErr && (
+              <div role="alert" className="flex flex-wrap items-center gap-2 py-2 text-xs text-destructive">
+                <span>任务列表加载失败：{bindTasksErr}（不代表暂无可绑定的任务）</span>
+                <Button size="sm" variant="outline" onClick={() => setBindTasksTick((n) => n + 1)}>
+                  重试
+                </Button>
+              </div>
+            )}
+            {bindTasks.length === 0 && !bindTasksErr && (
+              <p className="py-2 text-muted-foreground text-sm">暂无可绑定的任务</p>
+            )}
             {bindTasks.map((t) => (
               <button
                 key={t.id}

@@ -232,6 +232,9 @@ function TaskDetailInner() {
   const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
   const interceptPendingCount = pendingIntercepts.length;
   const [openExceptionCount, setOpenExceptionCount] = React.useState(0);
+  const [openExceptionErr, setOpenExceptionErr] = React.useState("");
+  const [exceptionTick, setExceptionTick] = React.useState(0);
+  const exceptionErrToasted = React.useRef(false);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [profilesErr, setProfilesErr] = React.useState("");
   const [profilesTick, setProfilesTick] = React.useState(0);
@@ -257,25 +260,38 @@ function TaskDetailInner() {
     };
   }, [profilesTick]);
 
-  // D-12-W3：未处理异常角标（open 计数）。
+  // D-12-W3：未处理异常角标（open 计数）。读取失败保留上次成功计数并显式报错，不伪装成「0 个异常」。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: exceptionTick 是显式重试触发器
   React.useEffect(() => {
     if (!id) {
       setOpenExceptionCount(0);
+      setOpenExceptionErr("");
+      exceptionErrToasted.current = false;
       return;
     }
     let active = true;
     api
       .controlCenterExceptions(id)
       .then((res) => {
-        if (active) setOpenExceptionCount(res?.total ?? 0);
+        if (!active) return;
+        setOpenExceptionCount(res?.total ?? 0);
+        setOpenExceptionErr("");
+        exceptionErrToasted.current = false;
       })
-      .catch(() => {
-        if (active) setOpenExceptionCount(0);
+      .catch((e: unknown) => {
+        if (!active) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        setOpenExceptionErr(msg);
+        // 首错 toast 一次；重试失败只更新角标上的错误态与提示。
+        if (!exceptionErrToasted.current) {
+          exceptionErrToasted.current = true;
+          toast.error(`读取待处理异常失败：${msg}`);
+        }
       });
     return () => {
       active = false;
     };
-  }, [id]);
+  }, [id, exceptionTick]);
 
   React.useEffect(() => {
     let alive = true;
@@ -519,6 +535,19 @@ function TaskDetailInner() {
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          {openExceptionErr && (
+            <Badge
+              variant="outline"
+              className="gap-1 border-destructive/40 text-destructive"
+              title={`读取待处理异常失败：${openExceptionErr}；计数为上次成功读取的结果，不代表 0 个异常`}
+            >
+              <CircleAlertIcon className="size-3" />
+              异常数读取失败
+              <button type="button" className="underline" onClick={() => setExceptionTick((n) => n + 1)}>
+                重试
+              </button>
+            </Badge>
+          )}
           {openExceptionCount > 0 ? (
             <Link href="/control-center">
               <Badge variant="destructive" className="cursor-pointer">

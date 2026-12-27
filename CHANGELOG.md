@@ -1,3 +1,13 @@
+## 0.18.373 — fix(web/consistency)：通知/可见性/轮询/fail-open 与工具门禁（STEP3-5 L2/L3）
+
+**现状**：通知读失败保存可清空回链地址；Agent 可见性乐观回滚用过期闭包；升级提议被 2s 轮询复活；IDScan/Todo 切筛选或任务串数据；删除审批拒绝失败显示暗示；多处读失败伪装「无数据」；tools 恢复默认绕过流量门禁。
+
+**落地**：通知读失败禁保存；可见性按功能键串行队列；裁决屏障；筛选/任务归属守卫；拒绝反馈仅成功后设置；5 处读失败改显式错误态+保留快照+首错一次 toast+重试；`reset()` 纳入 `trafficGated`。
+
+**验证**：`npx tsc --noEmit` 与 19 文件 `biome check --diagnostic-level=error` 全绿；e2e 待最终构建复验。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.372 — fix(web/system)：Self-Evolve/业务图/Worklink 串数据与竞态（STEP3-5 L1）
 
 **现状**：Self-Evolve 读失败后保存可关闭外置记忆库并清空地址；业务图/Worklink 切实体无序号守卫且失败仍渲染旧画布；`sod/circuit` 轮询竞态；assets-tab DSL 残留错误条；sod-shadow-card 无序号守卫。

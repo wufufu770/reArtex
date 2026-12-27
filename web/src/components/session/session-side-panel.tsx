@@ -3,7 +3,9 @@
 import * as React from "react";
 
 import Link from "next/link";
+
 import { Link2Icon, TargetIcon, UnlinkIcon, UsersIcon } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -37,12 +39,34 @@ export function SessionSidePanel({
 }) {
   const attachments = session.attachments ?? [];
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [tasksErr, setTasksErr] = React.useState("");
+  const [tasksTick, setTasksTick] = React.useState(0);
+  const tasksErrToasted = React.useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tasksTick 是显式重试触发器
   React.useEffect(() => {
+    let active = true;
     api
       .tasks()
-      .then((r) => setTasks(r.tasks))
-      .catch(() => setTasks([]));
-  }, []);
+      .then((r) => {
+        if (!active) return;
+        setTasks(r.tasks);
+        setTasksErr("");
+        tasksErrToasted.current = false;
+      })
+      .catch((e: unknown) => {
+        if (!active) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        setTasksErr(msg);
+        // 保留上次成功快照，不把读取失败伪装成「无任务可绑定」；首错 toast 一次。
+        if (!tasksErrToasted.current) {
+          tasksErrToasted.current = true;
+          toast.error(`读取任务列表失败：${msg}`);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [tasksTick]);
   return (
     <div className="flex flex-col gap-4 p-4">
       {/* 上下文绑定（0.17.84）：会话↔任务绑定可见、可设、可换、可解。 */}
@@ -72,6 +96,14 @@ export function SessionSidePanel({
         ) : (
           <>
             <p className="text-muted-foreground text-xs">未绑定任务——绑定后 agent 处理时自动带上任务上下文</p>
+            {tasksErr && (
+              <p role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+                <span>任务列表加载失败：{tasksErr}（不代表没有可绑定任务）</span>
+                <button type="button" className="underline" onClick={() => setTasksTick((n) => n + 1)}>
+                  重试
+                </button>
+              </p>
+            )}
             <select
               className="rounded-md border bg-background px-2 py-1.5 text-xs"
               value=""

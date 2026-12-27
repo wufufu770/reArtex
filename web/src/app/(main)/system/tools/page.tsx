@@ -174,6 +174,10 @@ function ToolEditor({
     }
   }
   async function reset() {
+    if (trafficGated) {
+      toast.error("该工具依赖流量捕获，请先在「系统配置」开启流量捕获后再恢复默认（恢复默认会重新启用并绑定该工具）");
+      return;
+    }
     try {
       await api.resetTool(tool.key);
       toast.success(`已恢复「${tool.key}」为代码默认`);

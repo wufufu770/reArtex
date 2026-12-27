@@ -66,6 +66,9 @@ export function CreateSessionDialog({
   // 上下文绑定（0.17.84）：可选绑定已有任务（后端 createSession 早已支持 task_id）。
   const [bindTaskId, setBindTaskId] = React.useState("");
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [tasksErr, setTasksErr] = React.useState("");
+  const [tasksTick, setTasksTick] = React.useState(0);
+  const tasksErrToasted = React.useRef(false);
   const [submitting, setSubmitting] = React.useState(false);
 
   // 打开时回到默认形态（群聊），成员保留上次选择 —— 重开一次不必重新勾。
@@ -75,12 +78,35 @@ export function CreateSessionDialog({
       setGoal("");
       setSessionName("");
       setBindTaskId("");
-      api
-        .tasks()
-        .then((r) => setTasks(r.tasks))
-        .catch(() => setTasks([]));
     }
   }, [open]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tasksTick 是显式重试触发器
+  React.useEffect(() => {
+    if (!open) return;
+    let active = true;
+    api
+      .tasks()
+      .then((r) => {
+        if (!active) return;
+        setTasks(r.tasks);
+        setTasksErr("");
+        tasksErrToasted.current = false;
+      })
+      .catch((e: unknown) => {
+        if (!active) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        setTasksErr(msg);
+        // 保留上次成功快照，不把读取失败伪装成「无任务可绑定」；首错 toast 一次。
+        if (!tasksErrToasted.current) {
+          tasksErrToasted.current = true;
+          toast.error(`读取任务列表失败：${msg}`);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, tasksTick]);
 
   const toggleAgent = (key: string) => {
     setSelected((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
@@ -218,6 +244,14 @@ export function CreateSessionDialog({
                   </option>
                 ))}
               </select>
+              {tasksErr && (
+                <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+                  <span>任务列表加载失败：{tasksErr}（不代表没有可绑定任务）</span>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setTasksTick((n) => n + 1)}>
+                    重试
+                  </Button>
+                </div>
+              )}
               <span className="text-muted-foreground text-xs">
                 绑定后 @ 唤醒的 agent 自动带上任务上下文（工具/漏洞/联网按任务身份放行）
               </span>

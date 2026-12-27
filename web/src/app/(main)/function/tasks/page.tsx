@@ -363,6 +363,9 @@ export default function TasksPage() {
     if (handoff) window.history.replaceState(null, "", "/function/tasks");
   }, [handoff]);
   const [escalations, setEscalations] = React.useState<TaskEscalationProposal[]>([]);
+  // 裁决屏障（P2-6）：已裁决 id 永不复现；轮询序号使裁决前发出的 pending 响应作废。
+  const decidedEscalationsRef = React.useRef<Set<number>>(new Set());
+  const escalationPollSeqRef = React.useRef(0);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
   const [query, setQuery] = React.useState("");
@@ -545,9 +548,13 @@ export default function TasksPage() {
       });
     // 升级提议（0.15.44 #12）：pending 列表随轮询刷新——agent 提议后人工在
     // 这里批准/驳回（批准 = 后端确定性建任务）。
+    const escSeq = ++escalationPollSeqRef.current;
     api
       .taskEscalations("pending")
-      .then(setEscalations)
+      .then((list) => {
+        if (escSeq !== escalationPollSeqRef.current) return;
+        setEscalations(list.filter((p) => !decidedEscalationsRef.current.has(p.id)));
+      })
       .catch(() => {
         /* 与任务轮询同口径 best-effort */
       });
@@ -565,6 +572,8 @@ export default function TasksPage() {
         } else {
           toast.success(action === "approve" ? "已批准" : "已驳回");
         }
+        decidedEscalationsRef.current.add(id);
+        escalationPollSeqRef.current += 1; // 作废裁决前发出的轮询
         setEscalations((prev) => prev.filter((p) => p.id !== id));
         load();
       } catch (e) {

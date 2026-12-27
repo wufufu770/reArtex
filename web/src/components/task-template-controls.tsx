@@ -90,15 +90,37 @@ function TaskTemplateManager({
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
+  const [categoriesErr, setCategoriesErr] = React.useState("");
+  const [categoriesTick, setCategoriesTick] = React.useState(0);
+  const categoriesErrToasted = React.useRef(false);
   const wasOpen = React.useRef(false);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: categoriesTick 是显式重试触发器
   React.useEffect(() => {
     if (!open) return;
+    let active = true;
     api
       .taskCategories()
-      .then(setCategories)
-      .catch(() => setCategories([]));
-  }, [open]);
+      .then((r) => {
+        if (!active) return;
+        setCategories(r);
+        setCategoriesErr("");
+        categoriesErrToasted.current = false;
+      })
+      .catch((e: unknown) => {
+        if (!active) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        setCategoriesErr(msg);
+        // 保留上次成功分类快照，不把加载失败伪装成「未分类」；首错 toast 一次。
+        if (!categoriesErrToasted.current) {
+          categoriesErrToasted.current = true;
+          toast.error(`读取任务分类失败：${msg}`);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, categoriesTick]);
 
   React.useEffect(() => {
     if (open && !wasOpen.current) {
@@ -288,6 +310,14 @@ function TaskTemplateManager({
                       </NativeSelectOption>
                     ))}
                   </NativeSelect>
+                  {categoriesErr && (
+                    <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+                      <span>任务分类加载失败：{categoriesErr}（不代表没有可选分类）</span>
+                      <Button type="button" size="sm" variant="outline" onClick={() => setCategoriesTick((n) => n + 1)}>
+                        重试
+                      </Button>
+                    </div>
+                  )}
                   <FieldDescription>应用模板时预填此分类（可再改）。</FieldDescription>
                 </Field>
                 <Field>

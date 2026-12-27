@@ -23,34 +23,62 @@ const TODO_REFRESH_MS = 5000;
 export function TodoPopover({
   seq,
   fetchDetail,
+  scopeKey,
 }: {
   seq: number | null;
   fetchDetail: (seq: number) => Promise<string>;
+  scopeKey?: string; // 任务/会话归属：切换任务时旧轮询不得覆写新任务的 Todo
 }) {
   const [open, setOpen] = React.useState(false);
   const [todos, setTodos] = React.useState<{ content: string; status: string }[] | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [err, setErr] = React.useState("");
 
+  // 请求序号 + 归属守卫（P2-9）：5s 轮询的旧 seq/fetchDetail 迟到响应不得
+  // 覆写新任务的 Todo 列表与完成度。
+  const reqSeqRef = React.useRef(0);
+  const ownerRef = React.useRef({ seq, fetchDetail, scopeKey });
+  ownerRef.current = { seq, fetchDetail, scopeKey };
+
   const load = React.useCallback(async () => {
-    if (seq == null) {
+    const reqSeq = ++reqSeqRef.current;
+    const owner = ownerRef.current;
+    const fresh = () =>
+      reqSeq === reqSeqRef.current &&
+      owner.seq === ownerRef.current.seq &&
+      owner.fetchDetail === ownerRef.current.fetchDetail &&
+      owner.scopeKey === ownerRef.current.scopeKey;
+    if (owner.seq == null) {
       setTodos(null);
+      setErr("");
+      setLoading(false);
       return;
     }
     setLoading(true);
     setErr("");
     try {
-      const detail = await fetchDetail(seq);
+      const detail = await owner.fetchDetail(owner.seq);
+      if (!fresh()) return;
       const start = detail.indexOf("{"); // detail 可能带 "TodoWrite " 前缀
       const parsed = JSON.parse(start >= 0 ? detail.slice(start) : detail);
       setTodos(Array.isArray(parsed?.todos) ? parsed.todos : []);
     } catch {
+      if (!fresh()) return;
       setErr("解析 Todo 失败");
       setTodos(null);
     } finally {
-      setLoading(false);
+      if (fresh()) setLoading(false);
     }
-  }, [seq, fetchDetail]);
+  }, []);
+
+  // 切换任务/会话时立即作废在途请求并清掉上一任务的展示，避免切任务瞬间串数据。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 归属三元组变化时必须重置展示并作废旧请求
+  React.useEffect(() => {
+    reqSeqRef.current += 1;
+    setTodos(null);
+    setErr("");
+    setLoading(false);
+  }, [seq, fetchDetail, scopeKey]);
 
   // refetch on each open — todos change as the run progresses — and keep
   // refreshing while open so a live run's list stays current without manual

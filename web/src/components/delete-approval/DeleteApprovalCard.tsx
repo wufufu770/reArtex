@@ -68,7 +68,7 @@ export function DeleteApprovalCard({
   busy: boolean;
   error?: string;
   onApprove: (id: string) => void;
-  onDeny: (id: string, reason: string) => void;
+  onDeny: (id: string, reason: string) => Promise<boolean>;
 }) {
   const [denyReason, setDenyReason] = React.useState("");
   const [deniedNote, setDeniedNote] = React.useState("");
@@ -84,10 +84,12 @@ export function DeleteApprovalCard({
     setDeniedNote("");
     onApprove(approval.id);
   };
-  const handleDeny = () => {
+  const handleDeny = async () => {
     if (!view.actionable || !reasonTrimmed) return; // 理由必填（留痕纪律）
-    onDeny(approval.id, reasonTrimmed);
-    setDeniedNote(describeDenialFeedback(approval.tool_name, approval.target_refs));
+    // 仅在拒绝请求成功后给出拒绝反馈；失败时只显示父级错误，不暗示「已拒绝」。
+    if (await onDeny(approval.id, reasonTrimmed)) {
+      setDeniedNote(describeDenialFeedback(approval.tool_name, approval.target_refs));
+    }
   };
 
   return (
@@ -170,7 +172,7 @@ export function DeleteApprovalCard({
             size="sm"
             variant="outline"
             disabled={busy || !view.actionable || !reasonTrimmed}
-            onClick={handleDeny}
+            onClick={() => void handleDeny()}
           >
             拒绝
           </Button>
@@ -225,8 +227,8 @@ export function DeleteApprovalPanel() {
   }, [refresh]);
 
   // 按 decisionId 逐单加锁：单条裁决失败/完成只解除该单，不影响其它在途裁决。
-  const decide = async (id: string, action: "approve" | "deny", reason?: string) => {
-    if (decidingRef.current.has(id)) return;
+  const decide = async (id: string, action: "approve" | "deny", reason?: string): Promise<boolean> => {
+    if (decidingRef.current.has(id)) return false;
     decidingRef.current.add(id);
     setBusyIds((prev) => ({ ...prev, [id]: true }));
     setBusyErr((prev) => ({ ...prev, [id]: "" }));
@@ -245,12 +247,14 @@ export function DeleteApprovalPanel() {
         if (aliveRef.current) setNote("");
       }
       await refresh();
+      return true;
     } catch (err) {
-      if (!aliveRef.current) return;
+      if (!aliveRef.current) return false;
       setBusyErr((prev) => ({
         ...prev,
         [id]: err instanceof Error ? err.message : String(err),
       }));
+      return false;
     } finally {
       decidingRef.current.delete(id);
       if (aliveRef.current) {
@@ -283,7 +287,7 @@ export function DeleteApprovalPanel() {
               busy={!!busyIds[row.id]}
               error={busyErr[row.id]}
               onApprove={(id) => void decide(id, "approve")}
-              onDeny={(id, reason) => void decide(id, "deny", reason)}
+              onDeny={(id, reason) => decide(id, "deny", reason)}
             />
           ))}
         </div>

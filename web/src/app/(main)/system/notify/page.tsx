@@ -63,6 +63,10 @@ export default function NotifyPage() {
   const [globalSaving, setGlobalSaving] = React.useState(false);
   const [baseURL, setBaseURL] = React.useState("");
   const [digestMin, setDigestMin] = React.useState("");
+  // notifyMeta 读失败必须显式留错并禁用保存：baseURL 保持默认空值，一旦点
+  // 「保存全局设置」就会把 notify_public_base_url 抹空，所有通知都丢「查看详情」按钮。
+  const [metaError, setMetaError] = React.useState("");
+  const [metaLoading, setMetaLoading] = React.useState(true);
 
   // 外部通道（0.15.19/20 批次 D）：飞书桥 + 企微广播的出向目标（settings KV）。
   // settings 读失败必须显式留错并禁用保存：静默失败会让飞书地址/Amber 配置保持
@@ -81,6 +85,7 @@ export default function NotifyPage() {
 
   // 序号守卫 + 服务端基线：并发请求只认最后一次；后台刷新保留其它卡片未提交的草稿（P2-8）。
   const notifySeqRef = React.useRef(0);
+  const metaSeqRef = React.useRef(0);
   const settingsSeqRef = React.useRef(0);
   const metaSnapshotRef = React.useRef<NotificationMeta | null>(null);
   // settingsSnapshotRef 保存「最近一次成功读取」的服务端快照；读失败不清空，
@@ -145,23 +150,37 @@ export default function NotifyPage() {
       });
   }, []);
 
-  const load = React.useCallback(() => {
-    const seq = ++notifySeqRef.current;
+  // 独立入口便于推送配置错误态「重试」；与 load() 共用序号与快照判脏逻辑。
+  const loadMeta = React.useCallback(() => {
+    const seq = ++metaSeqRef.current;
+    setMetaLoading(true);
     api
       .notifyMeta()
       .then((m) => {
-        if (seq !== notifySeqRef.current) return;
+        if (seq !== metaSeqRef.current) return;
         const prev = metaSnapshotRef.current;
         metaSnapshotRef.current = m;
         setMeta(m);
+        setMetaError("");
         const first = prev === null;
         const d = globalDraftRef.current;
         if (first || d.baseURL === prev.public_base_url) setBaseURL(m.public_base_url);
         if (first || d.digestMin === prev.digest_interval_min) setDigestMin(m.digest_interval_min);
       })
       .catch((e) => {
-        if (seq === notifySeqRef.current) toast.error("读取推送配置失败：" + (e as Error).message);
+        if (seq !== metaSeqRef.current) return;
+        const msg = (e as Error).message || "未知错误";
+        setMeta(null);
+        setMetaError(msg);
+        toast.error("读取推送配置失败：" + msg);
+      })
+      .finally(() => {
+        if (seq === metaSeqRef.current) setMetaLoading(false);
       });
+  }, []);
+
+  const load = React.useCallback(() => {
+    const seq = ++notifySeqRef.current;
     // 渠道列表加载失败要报出来：静默失败会显示成「一个渠道都没有」，
     // 用户会以为配置丢了，比直接报错更让人慌。
     api
@@ -172,12 +191,14 @@ export default function NotifyPage() {
       .catch((e) => {
         if (seq === notifySeqRef.current) toast.error("读取渠道列表失败：" + (e as Error).message);
       });
+    loadMeta();
     loadSettings();
-  }, [loadSettings]);
+  }, [loadMeta, loadSettings]);
   React.useEffect(() => {
     load();
     return () => {
       notifySeqRef.current += 1;
+      metaSeqRef.current += 1;
       settingsSeqRef.current += 1;
     };
   }, [load]);
@@ -422,6 +443,10 @@ export default function NotifyPage() {
   }
 
   async function saveGlobal() {
+    if (!meta || metaError) {
+      toast.error("推送配置尚未成功读取，请先重试读取再保存");
+      return;
+    }
     setGlobalSaving(true);
     try {
       const patch: Record<string, unknown> = { notify_public_base_url: baseURL.trim() };
@@ -465,6 +490,20 @@ export default function NotifyPage() {
         )}
       </div>
 
+      {metaError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+        >
+          <span>
+            读取推送配置失败：{metaError}；已禁用「保存全局设置」，以免回链地址被清空导致所有通知丢失「查看详情」按钮
+          </span>
+          <Button variant="outline" size="sm" className="h-7 text-xs" disabled={metaLoading} onClick={loadMeta}>
+            {metaLoading ? "重试中…" : "重试"}
+          </Button>
+        </div>
+      )}
+
       {settingsError && (
         <div
           role="alert"
@@ -473,13 +512,7 @@ export default function NotifyPage() {
           <span>
             读取系统设置失败：{settingsError}；已禁用「保存外部通道」「保存记忆库配置」，以免默认空值覆盖既有配置
           </span>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7 text-xs"
-            disabled={settingsLoading}
-            onClick={loadSettings}
-          >
+          <Button variant="outline" size="sm" className="h-7 text-xs" disabled={settingsLoading} onClick={loadSettings}>
             {settingsLoading ? "重试中…" : "重试"}
           </Button>
         </div>
@@ -530,7 +563,15 @@ export default function NotifyPage() {
             <p className="text-muted-foreground text-xs">仅对「汇总」模式的渠道生效。</p>
           </div>
           <div className="sm:col-span-2">
-            <Button onClick={saveGlobal} disabled={globalSaving}>
+            <Button
+              onClick={saveGlobal}
+              disabled={globalSaving || !meta || Boolean(metaError)}
+              title={
+                !meta || metaError
+                  ? "请先成功读取推送配置后再保存，以免回链地址被置空导致通知丢失「查看详情」按钮"
+                  : undefined
+              }
+            >
               保存全局设置
             </Button>
           </div>
@@ -596,11 +637,7 @@ export default function NotifyPage() {
             <Button
               onClick={saveExternalChannels}
               disabled={extSaving || !settings || Boolean(settingsError)}
-              title={
-                !settings || settingsError
-                  ? "请先成功读取系统设置后再保存，以免默认空值覆盖既有配置"
-                  : undefined
-              }
+              title={!settings || settingsError ? "请先成功读取系统设置后再保存，以免默认空值覆盖既有配置" : undefined}
             >
               {extSaving ? "保存中…" : "保存外部通道"}
             </Button>
@@ -648,11 +685,7 @@ export default function NotifyPage() {
             <Button
               onClick={saveAmber}
               disabled={amberSaving || !settings || Boolean(settingsError)}
-              title={
-                !settings || settingsError
-                  ? "请先成功读取系统设置后再保存，以免默认空值覆盖既有配置"
-                  : undefined
-              }
+              title={!settings || settingsError ? "请先成功读取系统设置后再保存，以免默认空值覆盖既有配置" : undefined}
             >
               {amberSaving ? "保存中…" : "保存记忆库配置"}
             </Button>

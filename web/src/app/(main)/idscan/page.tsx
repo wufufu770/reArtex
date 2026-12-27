@@ -183,18 +183,33 @@ export default function IDScanPage() {
     }
   }, []);
 
-  const loadCandidates = React.useCallback(async () => {
-    const q = new URLSearchParams({ limit: "500" });
-    if (statusFilter !== "") q.set("status", statusFilter);
-    if (onlyNoTraffic) q.set("no_traffic", "1");
-    try {
-      const r = await http<{ candidates: Candidate[]; counts: Counts }>(`/idscan/candidates?${q.toString()}`);
-      setCandidates(Array.isArray(r.candidates) ? r.candidates : []);
-      setCounts(r.counts ?? { pending: 0, confirmed: 0, false_positive: 0, no_traffic: 0 });
-    } catch (e) {
-      toast.error(`候选加载失败：${errMsg(e)}`);
-    }
-  }, [statusFilter, onlyNoTraffic]);
+  // 请求序号 + 筛选/扫描代次归属守卫（P2-7）：切筛选或扫描后，迟到响应不得
+  // 用旧筛选的候选与 counts 覆盖新视图。
+  const candidateSeqRef = React.useRef(0);
+  const candidateOwnerRef = React.useRef("");
+  const scanEpochRef = React.useRef(0);
+
+  const loadCandidates = React.useCallback(
+    async (epoch = scanEpochRef.current) => {
+      const seq = ++candidateSeqRef.current;
+      const owner = `${statusFilter}|${onlyNoTraffic ? "1" : "0"}#${epoch}`;
+      candidateOwnerRef.current = owner;
+      const fresh = () => seq === candidateSeqRef.current && candidateOwnerRef.current === owner;
+      const q = new URLSearchParams({ limit: "500" });
+      if (statusFilter !== "") q.set("status", statusFilter);
+      if (onlyNoTraffic) q.set("no_traffic", "1");
+      try {
+        const r = await http<{ candidates: Candidate[]; counts: Counts }>(`/idscan/candidates?${q.toString()}`);
+        if (!fresh()) return;
+        setCandidates(Array.isArray(r.candidates) ? r.candidates : []);
+        setCounts(r.counts ?? { pending: 0, confirmed: 0, false_positive: 0, no_traffic: 0 });
+      } catch (e) {
+        if (!fresh()) return;
+        toast.error(`候选加载失败：${errMsg(e)}`);
+      }
+    },
+    [statusFilter, onlyNoTraffic],
+  );
 
   // 候选随筛选变化重拉；指纹库只在首屏拉一次（扫描不改指纹）。
   React.useEffect(() => {
@@ -214,7 +229,7 @@ export default function IDScanPage() {
       const r = await http<Summary>("/idscan/scan", { method: "POST" });
       setSummary(r);
       toast.success(`扫描完成：${r.candidates} 个候选（无流量覆盖 ${r.no_traffic} 个）`);
-      await loadCandidates();
+      await loadCandidates(++scanEpochRef.current);
     } catch (e) {
       toast.error(`扫描失败：${errMsg(e)}`);
     } finally {
