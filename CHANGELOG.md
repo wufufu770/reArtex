@@ -1,3 +1,13 @@
+## 0.18.389 — test(server)：Skill夹具注入派生库并对齐无来源untrusted策略（STEP3-8）
+
+**现状**：`full_serial_374` 暴露 4 个 Skill 用例以 `pg=nil` 构造 `Server`，与 A-02「信任写库失败 fail-closed」冲突；`TestReconcileSkillTrust` 仍断言无记录补钉 `trusted`。另 `TestBreakerIntentFailsSkipClaim` 在全量负载下偶发失败、隔离重跑通过。
+
+**落地**：`TestSkillTools`/`uploadZip` 改用 `trustTestDBScoped` 注入 `*Manager{pg}` 并清理信任键；`TestReconcileSkillTrust` 对齐无来源 skill fail-closed 补钉 `untrusted` 的新策略。
+
+**验证**：5 个用例定向隔离重跑全绿（25s）；`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.388 — fix(advisor)：规则4错误上抛与建议单事务幂等（STEP3-8 T2）
 
 **现状**：`EvaluateAdvisor` 规则 4 与 `ListKnowledgeCacheStats` 吞 DB 错误，叠加 7 天水位后置致静默漏整周建议；`SaveAdvisorFindings` 逐条自动提交且无业务键唯一约束，失败重试产生重复建议。

@@ -10,10 +10,11 @@ import (
 )
 
 // TestSkillTools functionally exercises create_skill + update_skill_file against a
-// temp skill dir (no DB needed — these tools only touch the filesystem).
+// temp skill dir；A-02 起信任记录必须落库，使用本包派生测试库。
 func TestSkillTools(t *testing.T) {
 	dir := t.TempDir()
-	s := &Server{skillDir: dir}
+	pg := trustTestDBScoped(t, "my-skill")
+	s := &Server{skillDir: dir, m: &Manager{pg: pg}}
 
 	// create_skill writes a spec-compliant SKILL.md.
 	in, _ := json.Marshal(map[string]any{

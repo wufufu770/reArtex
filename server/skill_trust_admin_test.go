@@ -107,7 +107,7 @@ func TestReconcileSkillTrust(t *testing.T) {
 
 	reconcileSkillTrust(pg, dir)
 
-	// none：补钉为 treeHash|trusted，档位展示与升级前（无记录=trusted）一致。
+	// none：来源不明（无信任记录且非镜像/预置/索引跟踪）fail-closed 补钉为 treeHash|untrusted。
 	rec, ok, err := pg.GetSetting(skillTrustKeyPrefix + none)
 	if err != nil || !ok {
 		t.Fatalf("无记录 skill 应被补钉: ok=%v err=%v", ok, err)
@@ -120,11 +120,11 @@ func TestReconcileSkillTrust(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum != want || tier != skillTierTrusted {
-		t.Fatalf("补钉内容不对：期望 %s|%s，实际 %s|%s", want, skillTierTrusted, sum, tier)
+	if sum != want || tier != skillTierUntrusted {
+		t.Fatalf("补钉内容不对：期望 %s|%s，实际 %s|%s", want, skillTierUntrusted, sum, tier)
 	}
-	if got := skillTrustTier(pg, dir, skOf(dir, none)); got != skillTierTrusted {
-		t.Fatalf("补钉后应为 trusted，得到 %s", got)
+	if got := skillTrustTier(pg, dir, skOf(dir, none)); got != skillTierUntrusted {
+		t.Fatalf("补钉后应为 untrusted，得到 %s", got)
 	}
 
 	// legacy：记录换成树哈希、档位原样保留（trusted）。
