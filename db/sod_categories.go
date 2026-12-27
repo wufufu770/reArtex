@@ -385,22 +385,25 @@ func (d *DB) ActiveTaskIDsForSupervision() ([]string, error) {
 
 // BoundSessionIDsForBroadcast 列全部绑定任务的会话 id（v5.3 G-B：配置级故障
 // 播报没有单一任务归属——打到所有绑定会话，运维在群聊里必然看到）。
-func (d *DB) BoundSessionIDsForBroadcast() []int64 {
+func (d *DB) BoundSessionIDsForBroadcast() ([]int64, error) {
 	rows, err := d.Query(`SELECT id FROM sessions WHERE task_id IS NOT NULL AND archived_at IS NULL ORDER BY id`)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("BoundSessionIDsForBroadcast 查询会话 id: %w", err)
 	}
 	defer rows.Close()
 	var out []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			panic(fmt.Errorf("BoundSessionIDsForBroadcast 扫描会话 id: %w", err))
+			return nil, fmt.Errorf("BoundSessionIDsForBroadcast 扫描会话 id: %w", err)
 		}
 		out = append(out, id)
 	}
 	if err := rows.Err(); err != nil {
-		panic(fmt.Errorf("BoundSessionIDsForBroadcast 迭代会话 id: %w", err))
+		return nil, fmt.Errorf("BoundSessionIDsForBroadcast 迭代会话 id: %w", err)
 	}
-	return out
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("BoundSessionIDsForBroadcast 关闭会话 id 结果集: %w", err)
+	}
+	return out, nil
 }

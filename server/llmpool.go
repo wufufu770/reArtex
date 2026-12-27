@@ -329,7 +329,13 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 			return
 		}
 		_ = s.m.pg.InsertLLMRecord(&db.LLMRecord{Worker: "governance", Model: memberName, Status: "error", Error: msg})
-		for _, sid := range s.m.pg.BoundSessionIDsForBroadcast() {
+		sids, err := s.m.pg.BoundSessionIDsForBroadcast()
+		if err != nil {
+			// 群播报是旁路：DB 抖动只记日志并跳过本轮广播，不拖垮 OnHardTrip 所在的 agent/harness goroutine。
+			log.Printf("[llmpool] G-B 群播报跳过：查询绑定会话 id 失败（%v）", err)
+			return
+		}
+		for _, sid := range sids {
 			s.say(sid, 0, "system", "system", msg)
 		}
 	}

@@ -1,3 +1,13 @@
+## 0.18.419 — fix(llmpool/broadcast)：移除DB迭代错误panic改日志跳过（STEP3-14 AJ2）
+
+**现状**：`db/sod_categories.go BoundSessionIDsForBroadcast` 在 `rows.Scan`/`rows.Err` 用 `panic` 而 Query 错误仅 `return nil`，调用链 `server/llmpool.go:332` 位于 agent/harness goroutine（服务端 recover 够不着），瞬时 PG 抖动可致进程崩溃。
+
+**落地**：改为 `([]int64, error)` 统一上抛 Query/Scan/Err/Close 错误；`server/llmpool.go` 记 `[llmpool]` 日志并跳过本轮广播，不 panic、不静默截断。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.418 — fix(amber)：客户端URL/传输错误凭据脱敏（STEP3-14 AJ1）
 
 **现状**：`amber_base_url` 含 userinfo/query 凭据时，`amber_client`/`amber_curator` 的解析与 `*url.Error` 原样写入审计链 reason/payload，`selfevolve_api` 502 返前端，`engine.go` 直记日志。
