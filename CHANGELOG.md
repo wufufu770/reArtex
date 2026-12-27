@@ -1,3 +1,13 @@
+## 0.18.404 — fix(sod/pathguard)：DNSQuery情报源与花括号溢出与多host降级（STEP3-12 AD1，A-16）
+
+**现状**：`case res.DNSQuery` 无条件判 `ClassIntelSource` 借 priority=80 pass 短路范围门；`braceAlts` >16 逗号备选返回 `(nil,false)` 静默丢弃可绕过平台凭据读；pass 种类多 host 一刀切降级误拒资产库写入/finding 登记等非出网平台内写。
+
+**落地**：DNSQuery 按 `allIntel` 收口且含非情报源 host 时清 `DNSQuery` 标志断开种类 pass；逗号备选超限改 `overflow=true` 走 `ConservativeGlobHitsSecret`；`egressPassCategory` 将多 host 降级收敛到出网类 pass，非出网 pass 仍贴全量 host 审计标记（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.403 — fix(web/reads)：任务/Skill/渠道/设备/档位读失败显式错误态（STEP3-11 AA1）
 
 **现状**：任务列表筛选读失败静默沿用旧筛选数据；Skill 调用明细失败谎报「还没有调用记录」；通知渠道、设备抓包、执行/运行档位读失败伪装空态或整卡隐去；设备 `load()` 无请求序号。

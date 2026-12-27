@@ -165,16 +165,17 @@ func (c *Chain) mergedVerdictWith(ctx context.Context, call chainCall, name stri
 	if cat != nil {
 		switch cat.Action {
 		case sodpolicy.CategoryActionPass:
-			// A11-P1/P2：多 host 不得被 pass 种类（默认生产配置下 priority=80 的
-			// 「情报源GET」）短路成单目标放行；降级既有 auditor/人工裁量通路并贴
-			// 全量 host 审计标记，不构造单目标 TargetHint。
-			if len(cls.Hosts) > 1 {
+			// A11-P1/P2 + A12-P2：多 host 仅在「出网类 pass 种类」下降级既有
+			// auditor/人工裁量通路（不构造单目标 TargetHint）。资产库写入、
+			// finding 登记等平台内非出网 pass 保持确定性 pass，但仍经
+			// withMultiHost 贴全量 host 审计标记。
+			if len(cls.Hosts) > 1 && egressPassCategory(cat, cls) {
 				return withMultiHost(c.auditorRoute(ctx, call, nil, cls, used, mk, execute))
 			}
 			d := mk("gate")
 			d.gateIn = c.gateInput(call, NormalizerResult{}, "category:"+cat.Name)
 			d.markers["category"] = cat.Name
-			return d
+			return withMultiHost(d)
 		case sodpolicy.CategoryActionHardDeny:
 			d := mk("deny")
 			d.reason = sodpolicy.ReasonCategoryDeny
@@ -227,6 +228,25 @@ func (c *Chain) mergedVerdictWith(ctx context.Context, call chainCall, name stri
 	}
 	// 其余（unclear / 种类行被停用的敏感面等）→ auditor 默认裁量岗。
 	return c.auditorRoute(ctx, call, nil, cls, used, mk, execute)
+}
+
+// egressPassCategory 报告该 pass 种类是否承载「出网拉取/查询」语义——
+// A11-P1（首链情报源+非情报源、DNSQuery+非情报源）借以短路范围判定的洞口
+// 只在出网类 pass 下存在。内置平台内写/本地安全/良性无目标 pass 不因载荷
+// 内嵌多个 URL 端点降级；自定义或其它 pass 行按出网形态保守降级（只收紧）。
+func egressPassCategory(cat *sodpolicy.SodCategory, cls ClassResult) bool {
+	if cat == nil {
+		return cls.HTTPGet || cls.DNSQuery || cls.Kind == ClassTargetKnown
+	}
+	switch cat.Pattern {
+	case sodpolicy.RecognizeIntelSource, sodpolicy.RecognizeDNSWhois:
+		return true
+	case sodpolicy.RecognizeAssetInsert, sodpolicy.RecognizeFindingWrite,
+		sodpolicy.RecognizeTaskDirLocal, sodpolicy.RecognizeBenignNoop:
+		return false
+	default:
+		return cls.HTTPGet || cls.DNSQuery || cls.Kind == ClassTargetKnown
+	}
 }
 
 // auditorRoute 是 action=auditor 的种类与未命中调用的共同通路：

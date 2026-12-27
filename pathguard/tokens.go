@@ -599,7 +599,14 @@ func braceAlts(inner string) ([]string, bool) {
 		}
 	}
 	out = append(out, inner[last:])
-	if len(out) < 2 || len(out) > 16 {
+	if len(out) > 16 {
+		// A12-P1：逗号备选超过 16 项时不得返回 (nil,false) 静默丢弃花括号
+		// （与整数范围超限返回 (nil,true) 矛盾，会令 `cat /app/{a,b,...,q}wt.key`
+		// 的双门放行）；改标 overflow=true，交 BraceVariantsBounded 返回保守
+		// 模式并 fail-closed 拒绝。
+		return nil, true
+	}
+	if len(out) < 2 {
 		return nil, false
 	}
 	return out, false

@@ -175,6 +175,10 @@ func globCredentialHit(input []byte, normalized string) bool {
 			if !pathguard.HasGlobMeta(chunk) {
 				continue
 			}
+			// A12-P1 同步确认：braceAlts 逗号备选 >16 项现也返回 overflow=true，
+			// BraceVariantsBounded 随之下发保守模式与 overflow；下方溢出分支
+			// 调用 ConservativeGlobHitsSecret 兜住 /app/{a,b,...,q}wt.key，
+			// 不放宽任何既有拒绝面。
 			variants, overflow := pathguard.BraceVariantsBounded(chunk)
 			for _, variant := range variants {
 				if pathguard.GlobHitsPlatformSecret(variant) {
@@ -189,7 +193,7 @@ func globCredentialHit(input []byte, normalized string) bool {
 					}
 				}
 			}
-			// A-P2-6：溢出不得按有界子集放行；与 denyGlobPattern 同口径，
+			// A-P2-6 / A12-P1：溢出不得按有界子集放行；与 denyGlobPattern 同口径，
 			// 按保守 globCouldMatch 判定命中，消除纵深口径漂移。
 			if overflow {
 				if pathguard.ConservativeGlobHitsSecret(chunk) {
