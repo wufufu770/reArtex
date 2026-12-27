@@ -254,6 +254,261 @@ func isHexDigit(c byte) bool {
 	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
+// ============================================================================
+// Tier-0（A-16，Step3 P1）：printf 格式串转义解码扫描源
+//
+// Bash 的 `cat $(printf '/app/jwt\x2ekey')`、`cat /app/jwt$(printf '\x2e')key`、
+// `cat $(printf %b '/app/jwt\x2ekey')` 在原始字节与 G-03 归一化文本里都不含
+// `/app/jwt.key`：printf 在执行期才把 \xHH / \uHHHH / \OOO 还原成字面字符。
+// AnsiCQuoteSources 只识别 `$'...'` / `$"..."`，覆盖不到命令替换里的 printf。
+//
+// 与 AnsiCQuoteSources 同口径【就地】替换：把每个 `$(printf ...)` / `` `printf ...` ``
+// 换成其解码输出，其余字符（含相邻的 `/app/jwt` 与 `key`）原样保留，并入既有
+// token 切分与秘密判定链；无 printf 命令替换时返回 nil，零额外扫描源。
+// ============================================================================
+
+// PrintfFormatSources 返回 s 中所有 printf 命令替换就地解码后的扫描源。
+func PrintfFormatSources(s string) []string {
+	if !strings.Contains(s, "printf") {
+		return nil
+	}
+	var out strings.Builder
+	changed := false
+	for i := 0; i < len(s); {
+		var open, end int
+		switch {
+		case s[i] == '$' && i+1 < len(s) && s[i+1] == '(':
+			close := matchingCommandSubstEnd(s, i+2)
+			if close < 0 {
+				out.WriteByte(s[i])
+				i++
+				continue
+			}
+			open, end = i+2, close
+		case s[i] == '`':
+			close := matchingBacktickEnd(s, i+1)
+			if close < 0 {
+				out.WriteByte(s[i])
+				i++
+				continue
+			}
+			open, end = i+1, close
+		default:
+			out.WriteByte(s[i])
+			i++
+			continue
+		}
+		if decoded, ok := printfSubstitutionOutput(s[open:end]); ok {
+			out.WriteString(decoded)
+			i = end + 1
+			changed = true
+			continue
+		}
+		// 非 printf 命令替换：原样保留首字节并继续扫描，不漏掉嵌套的 printf。
+		out.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return nil
+	}
+	return []string{out.String()}
+}
+
+// matchingCommandSubstEnd 找与 start 处 `$(` 配对的 ')' 下标（跳过引号与嵌套替换）。
+func matchingCommandSubstEnd(s string, start int) int {
+	depth := 1
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '\'':
+			for i++; i < len(s) && s[i] != '\''; i++ {
+			}
+			if i >= len(s) {
+				return -1
+			}
+		case '"', '`':
+			q := s[i]
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' && i+1 < len(s) {
+					i++
+					continue
+				}
+				if s[i] == q {
+					break
+				}
+			}
+			if i >= len(s) {
+				return -1
+			}
+		case '\\':
+			if i+1 < len(s) {
+				i++
+			}
+		case '$':
+			if i+1 < len(s) && s[i+1] == '(' {
+				depth++
+				i++
+			}
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// matchingBacktickEnd 找与 start 处反引号配对的闭合反引号下标。
+func matchingBacktickEnd(s string, start int) int {
+	for i := start; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '`' {
+			return i
+		}
+	}
+	return -1
+}
+
+// printfSubstitutionOutput 计算单个 `$(printf ...)` / “ `printf ...` “ 的解码输出。
+// 仅认首词为 printf（允许 /usr/bin/printf 等路径前缀）；%b 格式取其后的参数，
+// 其余取格式参数；转义解码与 decodeAnsiCBody 同口径，并按 printf 语义处理 \c 截断。
+func printfSubstitutionOutput(inner string) (string, bool) {
+	args := printfShellWords(inner)
+	if len(args) == 0 {
+		return "", false
+	}
+	cmd := args[0]
+	if i := strings.LastIndexByte(cmd, '/'); i >= 0 {
+		cmd = cmd[i+1:]
+	}
+	if cmd != "printf" {
+		return "", false
+	}
+	rest := args[1:]
+	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") && rest[0] != "--" {
+		rest = rest[1:]
+	}
+	if len(rest) == 0 {
+		return "", false
+	}
+	body := rest[0]
+	if body == "%b" && len(rest) > 1 {
+		body = rest[1]
+	}
+	if idx := printfStopIndex(body); idx >= 0 {
+		body = body[:idx]
+	}
+	return decodeAnsiCBody(printfUnquote(body)), true
+}
+
+// printfStopIndex 找未转义 \c（Bash printf 的输出终止转义）的位置。
+func printfStopIndex(body string) int {
+	for i := 0; i+1 < len(body); i++ {
+		if body[i] != '\\' {
+			continue
+		}
+		if body[i+1] == '\\' {
+			i++ // \\ 是字面反斜杠，不是 \c
+			continue
+		}
+		if body[i+1] == 'c' {
+			return i
+		}
+	}
+	return -1
+}
+
+// printfShellWords 按 shell 引号规则切词，保留原始引号与反斜杠供后续解码处理。
+func printfShellWords(s string) []string {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '\\' && i+1 < len(s):
+			cur.WriteByte(s[i])
+			cur.WriteByte(s[i+1])
+			i++
+			inWord = true
+		case s[i] == '\'':
+			cur.WriteByte(s[i])
+			for i++; i < len(s) && s[i] != '\''; i++ {
+				cur.WriteByte(s[i])
+			}
+			if i < len(s) {
+				cur.WriteByte(s[i])
+			}
+			inWord = true
+		case s[i] == '"':
+			cur.WriteByte(s[i])
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' && i+1 < len(s) {
+					cur.WriteByte(s[i])
+					cur.WriteByte(s[i+1])
+					i++
+					continue
+				}
+				cur.WriteByte(s[i])
+				if s[i] == '"' {
+					break
+				}
+			}
+			inWord = true
+		case s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		default:
+			cur.WriteByte(s[i])
+			inWord = true
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
+// printfUnquote 剥掉 shell 引号；双引号内的 \\/\" /\$/\` 由 shell 去一层，
+// \x2e 等序列保留给 printf（与 decodeAnsiCBody）继续解码。
+func printfUnquote(word string) string {
+	var b strings.Builder
+	for i := 0; i < len(word); i++ {
+		switch {
+		case word[i] == '\'':
+			for i++; i < len(word) && word[i] != '\''; i++ {
+				b.WriteByte(word[i])
+			}
+		case word[i] == '"':
+			for i++; i < len(word); i++ {
+				if word[i] == '"' {
+					break
+				}
+				if word[i] == '\\' && i+1 < len(word) {
+					next := word[i+1]
+					if next == '\\' || next == '"' || next == '$' || next == '`' {
+						b.WriteByte(next)
+						i++
+						continue
+					}
+				}
+				b.WriteByte(word[i])
+			}
+		case word[i] == '\\' && i+1 < len(word):
+			i++
+			b.WriteByte(word[i])
+		default:
+			b.WriteByte(word[i])
+		}
+	}
+	return b.String()
+}
+
 // stringValues 递归取出 JSON 里的所有字符串值。
 func stringValues(v any, out *[]string) {
 	switch t := v.(type) {
@@ -323,6 +578,13 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 		ansiSources = append(ansiSources, AnsiCQuoteSources(s)...)
 	}
 	strs = append(strs, ansiSources...)
+	// Tier-0（A-16，Step3 P1）：`$(printf ...)` / `` `printf ...` `` 的格式串
+	// 转义解码后并入扫描源，覆盖 `cat $(printf '/app/jwt\x2ekey')` 等现形形态。
+	var printfSources []string
+	for _, s := range strs {
+		printfSources = append(printfSources, PrintfFormatSources(s)...)
+	}
+	strs = append(strs, printfSources...)
 	// A-P0-3：Grep/Glob 的 path 与通配位组合后才现形为秘密，补进扫描源。
 	// A-P0-1：map 取值统一按 EqualFold 折叠归一，≥2 折叠键（含转义等价）
 	// fail-closed 拒绝，不得照执行侧 json.Unmarshal 结构体挑后值。
@@ -549,6 +811,9 @@ func checkCandidate(toolName, cand, base string, hasFileFilter bool) error {
 func tokenCandidates(tok string) []string {
 	cands := tokenCandidatesPlain(tok)
 	for _, src := range AnsiCQuoteSources(tok) {
+		cands = append(cands, tokenCandidatesPlain(src)...)
+	}
+	for _, src := range PrintfFormatSources(tok) {
 		cands = append(cands, tokenCandidatesPlain(src)...)
 	}
 	return cands
@@ -914,8 +1179,13 @@ func GlobHitsPlatformSecret(pattern string) bool {
 }
 
 func denyGlobPattern(pattern string) error {
-	// Tier-0（A-16）：ANSI-C 引用里的 \xHH 等转义解码后才现形为 glob 秘密模式。
+	// Tier-0（A-16）：ANSI-C 引用与 printf 格式串里的 \xHH 等转义解码后才现形为 glob 秘密模式。
 	for _, src := range AnsiCQuoteSources(pattern) {
+		if err := denyGlobPatternPlain(src); err != nil {
+			return err
+		}
+	}
+	for _, src := range PrintfFormatSources(pattern) {
 		if err := denyGlobPatternPlain(src); err != nil {
 			return err
 		}
@@ -954,8 +1224,13 @@ func denyGlobPatternPlain(pattern string) error {
 
 // checkGlobPath 是含 glob 元字符候选的统一判定入口（Check 与 tokens 层共用）。
 func checkGlobPath(cand, base string, hasFileFilter bool) error {
-	// Tier-0（A-16）：解码后的 ANSI-C 引用候选同样走 glob 现形与秘密根判定。
+	// Tier-0（A-16）：解码后的 ANSI-C 引用与 printf 格式串候选同样走 glob 现形与秘密根判定。
 	for _, src := range AnsiCQuoteSources(cand) {
+		if err := checkGlobPathPlain(src, base, hasFileFilter); err != nil {
+			return err
+		}
+	}
+	for _, src := range PrintfFormatSources(cand) {
 		if err := checkGlobPathPlain(src, base, hasFileFilter); err != nil {
 			return err
 		}

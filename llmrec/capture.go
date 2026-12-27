@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 type captureContextKey struct{}
@@ -43,8 +44,9 @@ type Capture struct {
 }
 
 type attempt struct {
-	status int
-	body   strings.Builder
+	status  int
+	body    []byte
+	pending []byte // 跨 Read 的未闭合 UTF-8 尾字节（最多 3 字节）
 }
 
 // NewCapture returns a context carrying a fresh Capture, plus the Capture itself.
@@ -64,15 +66,47 @@ func CaptureFrom(ctx context.Context) *Capture {
 	return c
 }
 
+// trimUTF8Cap truncates s to at most cap bytes without splitting a UTF-8 rune:
+// when cap lands inside a multi-byte character, walk back to utf8.RuneStart.
+// PG text columns reject invalid UTF-8; a sliced rune would make InsertLLMRecord
+// fail (and that error is swallowed), losing the entire recording.
+func trimUTF8Cap(s []byte, capBytes int) []byte {
+	if len(s) <= capBytes {
+		return s
+	}
+	end := capBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	// 若本次读取恰从多字节字符中间开始，丢掉开头的孤立续字节，避免镜像正文
+	// 在截断处留下非法 UTF-8（未截断的原样透传，跨 Read 的字节仍按序拼合）。
+	start := 0
+	for start < end && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:end]
+}
+
+// completeUTF8PrefixLen 返回 b 中最长合法 UTF-8 前缀的长度；末尾未闭合的
+// 多字节 rune 不写入镜像正文，交给下一次 Read 补齐或于截断时丢弃。
+func completeUTF8PrefixLen(b []byte) int {
+	for len(b) > 0 {
+		r, size := utf8.DecodeLastRune(b)
+		if r != utf8.RuneError || size > 1 {
+			return len(b)
+		}
+		b = b[:len(b)-1]
+	}
+	return 0
+}
+
 // SetRequest stores the outgoing request body. Retries re-send identical bytes,
 // so only the first attempt's body is kept.
 func (c *Capture) SetRequest(body string) {
 	if c == nil || body == "" {
 		return
 	}
-	if len(body) > maxCaptureRequestBytes {
-		body = body[:maxCaptureRequestBytes]
-	}
+	body = string(trimUTF8Cap([]byte(body), maxCaptureRequestBytes))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.request == "" {
@@ -118,7 +152,7 @@ func (c *Capture) RawResponse() string {
 	case 0:
 		return ""
 	case 1:
-		s := c.attempts[0].body.String()
+		s := string(c.attempts[0].body)
 		if c.truncated {
 			s += captureTruncatedMarker
 		}
@@ -127,7 +161,7 @@ func (c *Capture) RawResponse() string {
 	var b strings.Builder
 	for i, a := range c.attempts {
 		fmt.Fprintf(&b, "===== attempt %d/%d — HTTP %d =====\n", i+1, len(c.attempts), a.status)
-		body := a.body.String()
+		body := string(a.body)
 		b.WriteString(body)
 		if !strings.HasSuffix(body, "\n") {
 			b.WriteByte('\n')
@@ -156,7 +190,7 @@ func (c *Capture) Attempts() []Attempt {
 	defer c.mu.Unlock()
 	out := make([]Attempt, 0, len(c.attempts))
 	for i, a := range c.attempts {
-		body := a.body.String()
+		body := string(a.body)
 		if c.truncated && i == len(c.attempts)-1 {
 			body += captureTruncatedMarker
 		}
@@ -179,13 +213,21 @@ func (t *teeBody) Read(p []byte) (int, error) {
 		t.c.mu.Lock()
 		remaining := maxCaptureResponseBytes - t.c.respBytes
 		if remaining > 0 {
-			chunk := p[:n]
+			chunk := make([]byte, 0, len(t.a.pending)+n)
+			chunk = append(chunk, t.a.pending...)
+			chunk = append(chunk, p[:n]...)
+			t.a.pending = nil
 			if len(chunk) > remaining {
-				chunk = chunk[:remaining]
+				chunk = trimUTF8Cap(chunk, remaining)
 				t.c.truncated = true
 			}
-			t.a.body.Write(chunk)
-			t.c.respBytes += len(chunk)
+			keep := completeUTF8PrefixLen(chunk)
+			t.a.body = append(t.a.body, chunk[:keep]...)
+			t.c.respBytes += keep
+			// 未闭合的尾部 rune 暂存待下一次 Read 补齐；已截断则直接丢弃。
+			if keep < len(chunk) && !t.c.truncated {
+				t.a.pending = append(t.a.pending, chunk[keep:]...)
+			}
 		} else {
 			t.c.truncated = true
 		}

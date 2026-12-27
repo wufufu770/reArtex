@@ -1,3 +1,13 @@
+## 0.18.477 — fix(guard/credentials)：闭合 printf 转义绕过与录制/审计 URL 脱敏（S3-F1b，A-16）
+
+**现状（Step3 Tier-0 凭据与录制面只读审计）**：`cat $(printf '/app/jwt\x2ekey')` 等 `printf` 格式串转义现形绕过 `pathguard.CheckInputPaths` 与 `guard` 短路表 Tier-0 凭据硬拒（先钉 7 形态断言：pathguard 7/7 放行、guard 6/7 放行）；`llmrec` 2MiB 按字节截断劈碎中文 UTF-8 致录库失败；`mcphttp` 出网拒绝审计写明文凭据 URL；norma `webfetch` 代理/目标 URL 原样回显。
+
+**落地**：`pathguard/tokens.go` 新增 `PrintfFormatSources` 解码 `$(printf ...)`/反引号 `\xHH`/`\uHHHH`/`\OOO`/`\c` 并入四处扫描源，`guard/shortcircuit.go` 追加该扫描源（A-16）；`llmrec/capture.go` rune 边界截断 + 跨 Read 半字符暂存；`mcphttp/client.go` `redactEgressURL` 脱敏 target 与错误文本；`third_party/norma/tool/webfetch.go` `redactFetchURL`/`redactFetchText` 用于全部错误与响应头（A-16）。新增 5 个 `_test.go` 钉回归，安全门与 fail-closed 零放宽。
+
+**验证**：`go build ./...`、norma build/vet、`./pathguard ./guard ./llmrec ./mcphttp ./internal/actionpolicy`、`./agent` 定向门禁与 `norma ./tool` 定向全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.476 — fix(db/audit-chain)：消除审计锁 AB-BA 死锁与冷启动计数覆盖（S3-F1a，A-16）
 
 **现状（Step3 db 只读审计）**：`AppendAuditEventTx` 同时持进程内 `appendAuditMu` 与事务级 `pg_advisory_xact_lock`，在外层事务多次入链（如 `sessionSharedContext` 多 grant 循环）时与并发写者构成 AB-BA 永久死锁；`40001` 在 SAVEPOINT 内重试无法消除 SSI doomed 标记；熔断/经验冷启动 `FOR UPDATE` 空锁导致首波并发计数被覆盖；扩权预算两套互斥锁域；`CREATE DATABASE` 标识符拼接；通知投递回调缺租约代次 CAS。

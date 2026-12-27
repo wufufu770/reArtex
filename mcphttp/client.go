@@ -20,6 +20,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -167,8 +168,38 @@ var egressDenialAuditor func(target, detail string)
 // SetEgressDenialAuditor 注入守卫拒绝审计钩子（server 启动期调用一次）。
 func SetEgressDenialAuditor(fn func(target, detail string)) { egressDenialAuditor = fn }
 
+// egressURLRe 用于脱敏 err 原文里可能内嵌的完整 URL（如 url.Error 的
+// `Get "https://user:pass@host/path?api_key=...": ...`）。
+var egressURLRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]+`)
+
+// redactEgressURL 剥掉 URL 里的 userinfo / query / fragment（含空 query 的 '?'），
+// 保留 scheme/host/path 供审计定位；解析失败时保守返回占位符，绝不回显原文。
+func redactEgressURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "[URL 已脱敏]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// redactEgressURLsInText 对错误文本里出现的每个 URL 就地脱敏。
+func redactEgressURLsInText(s string) string {
+	return egressURLRe.ReplaceAllStringFunc(s, func(m string) string {
+		return redactEgressURL(strings.TrimRight(m, `.,;:!)]}'"`))
+	})
+}
+
 // noteEgressDenial 只放行本包策略（"["+egressPolicy.Name+"]" 前缀）的拒绝错误——
 // 别家的错误不进这里，不冒充守卫判定。
+//
+// Step3 P2：auditNetguardDenial 会把 target 写进 append-only audit_events.payload、
+// 把 reason 写进审计行，因此两处都先脱敏，防止 user:pass@ / ?api_key= 落盘。
+// 前缀过滤与拒绝留痕不变。
 func noteEgressDenial(target string, err error) {
 	if egressDenialAuditor == nil || err == nil {
 		return
@@ -177,7 +208,7 @@ func noteEgressDenial(target string, err error) {
 	if !strings.HasPrefix(msg, "["+egressPolicy.Name+"]") {
 		return
 	}
-	egressDenialAuditor(target, msg)
+	egressDenialAuditor(redactEgressURL(target), redactEgressURLsInText(msg))
 }
 
 // --- 凭据熔断（A-13，0.15.83）---

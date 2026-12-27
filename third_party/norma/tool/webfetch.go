@@ -64,13 +64,41 @@ func NewWebFetch(cfg WebFetchConfig) CoreTool {
 				URL string `json:"url"`
 			}
 			_ = json.Unmarshal(input, &in)
-			return permission.AskUser("fetch external URL: " + in.URL)
+			return permission.AskUser("fetch external URL: " + redactFetchURL(in.URL))
 		},
 		Run: webFetchRunner(cfg),
 	})
 }
 
 const maxFetchBytes = 2 << 20 // 2 MiB
+
+// reFetchURL 匹配错误正文里可能出现的完整 URL（用于就地脱敏）。
+var reFetchURL = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]+`)
+
+// redactFetchURL 去掉 URL 的 userinfo / query / fragment（含空 query 的 '?'），
+// 只保留 scheme/host/path。代理 URL 的 userinfo 带 SignEgressTaskToken，目标
+// URL 可带 ?api_key=，二者都不得回显到错误结果或权限提示里。解析失败时返回
+// 占位符，绝不回显原文。
+func redactFetchURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "[URL 已脱敏]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// redactFetchText 对文本里出现的每个 URL 就地脱敏（覆盖 Go http/url.Error
+// 内嵌的完整目标/代理 URL）。
+func redactFetchText(s string) string {
+	return reFetchURL.ReplaceAllStringFunc(s, func(m string) string {
+		return redactFetchURL(strings.TrimRight(m, `.,;:!)]}'"`))
+	})
+}
 
 // newFetchClient returns an HTTP client honoring the proxy / TLS config.
 //
@@ -107,7 +135,7 @@ func newFetchSetup(cfg WebFetchConfig) fetchSetup {
 			if err == nil {
 				err = errors.New("缺少 scheme 或主机")
 			}
-			s.proxyErr = fmt.Errorf("代理地址 %q 无效: %v", cfg.Proxy, err)
+			s.proxyErr = fmt.Errorf("代理地址 %q 无效: %v", redactFetchURL(cfg.Proxy), redactFetchText(err.Error()))
 		} else {
 			tr.Proxy = http.ProxyURL(pu)
 		}
@@ -223,7 +251,8 @@ func webFetchTimeout() time.Duration {
 // wfFetchError builds a classified "Error fetching URL" result with its meta
 // trailer. Cause text goes before the URL (see fetchErrCause).
 func wfFetchError(class string, status, attempts, bytesRead int, truncated bool, started time.Time, format string, args ...any) Result {
-	msg := "Error fetching URL [" + class + "]: " + fmt.Sprintf(format, args...)
+	// Step3 P2：兜底脱敏 err/正文里可能内嵌的完整 URL；调用点另对 in.URL 显式脱敏。
+	msg := "Error fetching URL [" + class + "]: " + redactFetchText(fmt.Sprintf(format, args...))
 	msg += wfMeta{Class: class, Status: status, Attempts: attempts,
 		MS: time.Since(started).Milliseconds(), Bytes: bytesRead, Truncated: truncated}.line()
 	return Errorf(msg)
@@ -333,13 +362,13 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		// degrades into a direct connection.
 		if class, cerr := setup.configErrFor(in.URL); cerr != nil {
 			return wfFetchError(class, 0, 0, 0, false, started,
-				"配置错误，拒绝直连: %v (url: %s)", cerr, in.URL), nil
+				"配置错误，拒绝直连: %v (url: %s)", cerr, redactFetchURL(in.URL)), nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, webFetchTimeout())
 		defer cancel()
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil)
 		if err != nil {
-			return wfFetchError(wfBadRequest, 0, 0, 0, false, started, "%v (url: %s)", err, in.URL), nil
+			return wfFetchError(wfBadRequest, 0, 0, 0, false, started, "%v (url: %s)", err, redactFetchURL(in.URL)), nil
 		}
 		req.Header.Set("user-agent", "norma/0.4")
 		resp, attempts, err := doFetchWithRetry(cctx, setup.client, req)
@@ -360,7 +389,7 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		}
 		if err != nil {
 			return wfFetchError(classifyFetchErr(err), 0, attempts, 0, false, started,
-				"%s (url: %s)", fetchErrCause(err), in.URL), nil
+				"%s (url: %s)", fetchErrCause(err), redactFetchURL(in.URL)), nil
 		}
 		defer resp.Body.Close()
 
@@ -387,7 +416,7 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 				detail += fmt.Sprintf("（读取正文失败: %v）", rerr)
 			}
 			return wfFetchError(class, resp.StatusCode, attempts, len(body), false, started,
-				"HTTP %d %s: %s (url: %s)", resp.StatusCode, http.StatusText(resp.StatusCode), detail, in.URL), nil
+				"HTTP %d %s: %s (url: %s)", resp.StatusCode, http.StatusText(resp.StatusCode), detail, redactFetchURL(in.URL)), nil
 		}
 
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes+1))
@@ -398,10 +427,10 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		}
 		if rerr != nil {
 			return wfFetchError(wfRead, resp.StatusCode, attempts, len(body), byteTruncated, started,
-				"读取正文失败（已读 %d 字节）: %v (url: %s)", len(body), rerr, in.URL), nil
+				"读取正文失败（已读 %d 字节）: %v (url: %s)", len(body), rerr, redactFetchURL(in.URL)), nil
 		}
 
-		header := fmt.Sprintf("[%d %s] %s\n", resp.StatusCode, http.StatusText(resp.StatusCode), in.URL)
+		header := fmt.Sprintf("[%d %s] %s\n", resp.StatusCode, http.StatusText(resp.StatusCode), redactFetchURL(in.URL))
 		// Cheap fingerprint signal that HTML→Markdown would otherwise hide.
 		if sv := resp.Header.Get("Server"); sv != "" {
 			header += "Server: " + sv + "\n"

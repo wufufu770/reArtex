@@ -159,16 +159,18 @@ var platformCredentialRe = regexp.MustCompile(
 // 空格无效，故此条不是冗余。
 //
 // Tier-0（A-16）：字符类补入 `\` 与 `$`，覆盖 ANSI-C 引用未解码时的
-// `$'/app/jwt\x2ekey'` 等形态；解码候选另由 ansiCScanTexts 提供，二者纵深互补。
+// `$'/app/jwt\x2ekey'` 等形态；ANSI-C 与 printf 转义的解码候选另由
+// ansiCScanTexts 提供，二者纵深互补。
 //
 // 必须带 /app/ 前缀：裸的 `j[\s._-]*w…` 会连渗透目标上名为 jwt.key 的
 // 文件一起拦掉，而那可能正是要取的证据。
 var platformCredentialLooseRe = regexp.MustCompile(
 	`(?i)/app/j[\s._\\$-]*w[\s._\\$-]*t[\s._\\$-]*\.?[\s._\\$-]*k[\s._\\$-]*e[\s._\\$-]*y`)
 
-// ansiCScanTexts 按 pathguard.AnsiCQuoteSources 的同一就地解码口径，为原文与
-// G-03 归一化文本追加 `$'...'` / `$"..."` 解码后的扫描文本。
-// 无 ANSI-C / locale 引用时不增加额外扫描源，普通 `$` 文本零误伤。
+// ansiCScanTexts 按 pathguard.AnsiCQuoteSources / PrintfFormatSources 的同一
+// 就地解码口径，为原文与 G-03 归一化文本追加 `$'...'` / `$"..."` 及
+// `$(printf ...)` / “ `printf ...` “ 解码后的扫描文本。
+// 无此类转义引用时不增加额外扫描源，普通 `$` 文本零误伤。
 func ansiCScanTexts(texts ...string) []string {
 	out := make([]string, 0, len(texts)*2)
 	for _, s := range texts {
@@ -177,6 +179,7 @@ func ansiCScanTexts(texts ...string) []string {
 		}
 		out = append(out, s)
 		out = append(out, pathguard.AnsiCQuoteSources(s)...)
+		out = append(out, pathguard.PrintfFormatSources(s)...)
 	}
 	return out
 }
@@ -380,9 +383,10 @@ func shortCircuit(toolName string, input []byte) *intercept.Decision {
 	// raw 匹配就漏——NormalizeToolInput 的递归解码把传输层转义解开后再匹配。
 	// 归一化失败（非 JSON）返回空串，保持纯 raw 匹配（零行为差异）。
 	normalized := intercept.NormalizeToolInput(input)
-	// Tier-0（A-16）：原始字节与 G-03 归一化文本之外，再按 pathguard 同一口径
-	// 就地解码 `$'...'` / `$"..."` 里的 \xHH / \uHHHH / \OOO 等转义，
-	// 覆盖 `cat $'/app/jwt\x2ekey'` 这类 ANSI-C 引用形态。
+	// Tier-0（A-16，Step3 P1）：原始字节与 G-03 归一化文本之外，再按 pathguard
+	// 同一口径就地解码 `$'...'` / `$"..."` 与 `$(printf ...)` / `` `printf ...` ``
+	// 里的 \xHH / \uHHHH / \OOO 等转义，覆盖 `cat $'/app/jwt\x2ekey'` 与
+	// `cat $(printf '/app/jwt\x2ekey')` 这类执行期才现形的形态。
 	hit := platformCredentialRe.Match(input) || platformCredentialLooseRe.Match(input)
 	for _, s := range ansiCScanTexts(string(input), normalized) {
 		if platformCredentialRe.MatchString(s) || platformCredentialLooseRe.MatchString(s) {
