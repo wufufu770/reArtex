@@ -371,9 +371,12 @@ func clip(s string, n int) string {
 // commandField 从载荷 JSON 里抠命令字段；抠不到退回全文（方向安全：宁多判）。
 // 轻量解析：找 "command":"..." 的值段（避免完整 JSON 解码——载荷可能不是 JSON）。
 func commandField(text string) string {
-	re := commandFieldRe.FindStringSubmatch(text)
-	if len(re) >= 2 {
-		return re[1]
+	// 执行侧（Go json.Unmarshal）对重复键取末值；若基线按首个键取，
+	// {"command":"echo ok","command":"shutdown -h now"} 会被误判只读放行。
+	// 出现多个 command 键时 fail-closed 回退全文，保证所有命令段都进破坏扫描。
+	matches := commandFieldRe.FindAllStringSubmatch(text, -1)
+	if len(matches) == 1 {
+		return matches[0][1]
 	}
 	return text
 }

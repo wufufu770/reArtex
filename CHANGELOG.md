@@ -1,3 +1,13 @@
+## 0.18.332 — fix(sodpolicy)：重复 command 键 fail-closed 回退全文扫描（STEP3-2 A-P1-2，A-16）
+
+**现状**：`commandField` 正则取首个 `"command"`，执行侧 `json.Unmarshal` 取末值；`{"command":"echo ok","command":"shutdown -h now"}` 被判只读并绕过 `baselineDestructiveRes`。
+
+**落地**：`internal/sodpolicy/baseline.go commandField` 仅在恰好一个 `command` 键时取该值，多个键 fail-closed 返回全文，确保所有命令段进入破坏扫描（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `./internal/sodpolicy ./internal/shellcmd ./guard` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.331 — fix(pathguard)：补 cd 后裸名通配符模式拒绝（STEP3-2 A-P1-1，A-16）
 
 **现状**：0.18.321 为修 SQL `count(*)` 误伤要求 glob 候选含 `/`，使 `cd /app && cat jwt.ke?`、`conf?g.json` 等裸名通配绕过真实路径层与字符串预筛，实际展开可读 `/app/jwt.key`。
