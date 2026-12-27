@@ -12,6 +12,7 @@ package sod
 
 import (
 	"encoding/json"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -89,12 +90,54 @@ var httpNotGetRe = regexp.MustCompile(sodpolicy.CurlWriteMethodPattern + `|` + s
 // urlRe 从任意文本里抠 URL 的 host 部分。
 var urlRe = regexp.MustCompile(`(?i)(?:https?|ftp|wss?)://([A-Za-z0-9._\-]+(?::\d{2,5})?)`)
 
-// tempPrefixes 是「平台内部区」：这些位置读写不构成宿主 FS 越界——
-// /tmp 与 /app/data/sessions 是工人 scratch（线上实锤 worker 全在这里写脚本
-// 跑脚本）；/app/data/tasks 是平台任务区（v6.1：跨任务读取任务间共享的收集
-// 产物是合理动作——任务 2 的 worker 读任务 1 的缓存目录不该问人，用户拍板
-// 「尽量不要让人工」）。真正的宿主敏感面与破坏由锁定基线/敏感面种类兜底。
-var tempPrefixes = []string{"/tmp/", "/app/data/sessions/", "/app/data/tasks/"}
+// tempPrefixes 只有共享临时区 /tmp 无条件豁免。
+//
+// P1-15 收口：/app/data/tasks/ 与 /app/data/sessions/ 不再整体当「平台内部区」
+// 无条件放行。所有任务/会话的工具子进程都降权到同一个 UID 65534
+// （internal/agentcred → third_party/norma/tool/privdrop），各工作目录 0755 归
+// 65534 ⇒ 任务间/会话间在 OS 层可互相写；若分类器再把 tasks/ 与 sessions/ 整棵
+// 目录豁免出 outsidePaths，跨任务/跨会话写就会落到 benign_noop pass（priority 80）
+// 而不经 outside_write 种类送审。本任务/本会话的合法 scratch 由 scopedScratch
+// 按前缀收口；跨任务只读仍由命令只读段过滤（readOnlyCommand）放行。
+var tempPrefixes = []string{"/tmp/"}
+
+// scopedScratch 报告路径 token 是否落在本次调用获准的 scratch 前缀内。
+//   - /tmp（共享临时区，破坏/敏感面仍由锁定基线与种类层兜底）；
+//   - 当前任务工作区 <taskDirBase>/<taskID>（含 i<intentID>/ 与任务下的
+//     sessions/<sessionID>/ 子目录）；
+//   - 结构化文件工具（Write/Edit）对 <dataDir>/sessions/<sessionID>/... 的历史
+//     scratch 兼容（classifier_golden_test.go 的 sessions 留痕样本钉住了该语义）；
+//     Bash 命令不享受此豁免，跨会话 shell 写按 outside_write 送审。
+//
+// 残余：Classify 无 sessionID 入参、mergedgate 亦未传会话身份，故结构化文件工具
+// 的跨会话写尚无法按 sessionID 精确收口（需架构级接线，见回报）。
+func scopedScratch(taskID int64, tool, tok string) bool {
+	if hasDotDotSegment(tok) {
+		return false // 段级 .. 不做任何豁免（与 BashLocalTaskDir/FileToolLocalWrite 同口径）
+	}
+	clean := path.Clean(tok)
+	for _, tp := range tempPrefixes {
+		if clean == strings.TrimSuffix(tp, "/") || strings.HasPrefix(clean, tp) {
+			return true
+		}
+	}
+	if taskID <= 0 {
+		return false
+	}
+	own := taskDirPrefix(taskID)
+	if clean == own || strings.HasPrefix(clean, own+"/") {
+		return true
+	}
+	if !commandBearer(tool) && pathBearer(tool) {
+		sessionBase := path.Join(path.Dir(taskDirBase), "sessions") + "/"
+		if rest, ok := strings.CutPrefix(clean, sessionBase); ok {
+			if id, tail, found := strings.Cut(rest, "/"); found && id != "" && tail != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // harmlessSystemPaths 是 shell 常态下的无害系统路径（v6.1 修复：线上实锤
 // `ls /app/data/tasks/2/i89 2>/dev/null` 的 stderr 重定向被当成「任务目录外
@@ -238,7 +281,7 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 
 	// --- ④ 路径出界分析（v6.2：读侧命令不判 outside_write——ls/cat/grep
 	// 等对任何路径都只是「看」，越界读交给敏感面种类与锁定基线兜底）。 ---
-	outside := outsidePaths(taskID, text)
+	outside := outsidePaths(taskID, tool, text)
 	if len(outside) > 0 && commandBearer(tool) && sodpolicy.SensitiveHitArgs(tool, []byte(text)) == "" {
 		// C-CL-1（0.18.115）：整条只读 ⇒ 全部丢弃；混合命令按段过滤。
 		cmd := extractCommandField(text)
@@ -441,26 +484,20 @@ func intelInfraHost(host string) bool {
 }
 
 // outsidePaths 返回任务工作区与临时区之外的绝对路径 token。
-func outsidePaths(taskID int64, text string) []string {
+// P1-15：仅 /tmp、当前任务前缀与受限历史会话 scratch 豁免，其余（含跨任务目录）
+// 一律按外部路径返回，供上游判 outside_write / 送审。
+func outsidePaths(taskID int64, tool, text string) []string {
 	if taskID <= 0 {
 		return nil
 	}
-	prefix := taskDirPrefix(taskID)
 	var out []string
 	for _, m := range localPathTokenRe.FindAllStringSubmatch(text, -1) {
 		tok := m[1]
-		if tok == prefix || strings.HasPrefix(tok, prefix+"/") {
+		if scopedScratch(taskID, tool, tok) || harmlessSystemPath(tok) {
 			continue
 		}
-		temp := false
-		for _, tp := range tempPrefixes {
-			if strings.HasPrefix(tok, tp) {
-				temp = true
-				break
-			}
-		}
-		if temp || harmlessSystemPath(tok) || dotSegmentToken(tok) {
-			continue
+		if !hasDotDotSegment(tok) && dotSegmentToken(tok) {
+			continue // 纯点段伪路径（sed 's#/.*##' 里的 /.）；含 .. 段不豁免
 		}
 		out = append(out, tok)
 	}

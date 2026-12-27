@@ -534,8 +534,14 @@ func workerSystemSegmentsDiagnosed(stable, runDir, intentTask, assetLine string,
 // failure, writes fail the same way an unwritable CWD would.
 //
 // 目录属主交给 agent 身份：工具子进程降权到非特权 UID 后，仍要在自己的工作
-// 目录里写中间产物（规约要求「一律写到本次意图的专属工作目录」）。父目录保持
-// 平台属主 —— agent 只能写自己的任务目录，动不了别人的。
+// 目录里写中间产物（规约要求「一律写到本次意图的专属工作目录」）。
+//
+// P1-15 更正：父目录保持平台属主 0755 **不构成任务间 OS 隔离**——所有任务/
+// 意图/会话的工具子进程都降权到同一个 UID 65534
+// （internal/agentcred → third_party/norma/tool/privdrop），本目录 0755 归 65534，
+// 父目录 0755 可遍历，因此任何 agent 都能写其它任务/会话的同属主目录；平台属主
+// 只挡住在父目录里增删目录项（rm/rename 他人目录）。跨任务写由 SoD 分类器
+// （internal/sod 的 scopedScratch/outside_write）与 pathguard 判定，非 FS 权限。
 func ensureRunDir(base string, taskID, intentID int64) string {
 	dir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
 	if intentID > 0 {

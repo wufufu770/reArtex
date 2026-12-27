@@ -5,6 +5,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -163,6 +165,16 @@ func WithRunInfoMerged(ctx context.Context, ri RunInfo) context.Context {
 	return WithRunInfo(ctx, ri)
 }
 
+// sessionDirSegment 把 sessionID 约束为工作目录下的单个路径段，防止会话名里
+// 的斜杠或 .. 逃逸出 <workDir>/sessions 或 <workDir>/tasks/<taskID>/sessions。
+func sessionDirSegment(sessionID string) string {
+	s := strings.NewReplacer("/", "_", `\`, "_", "..", "_").Replace(sessionID)
+	if s == "" || s == "." || s == ".." {
+		return "unnamed"
+	}
+	return s
+}
+
 // Chat runs ONE turn of a conversation with the agent identified by agentKey,
 // resuming prior history keyed by sessionID. maxTurns is the per-turn agent step
 // budget (0 = unlimited). maxDuration is the wall-clock run budget per turn
@@ -179,9 +191,22 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		ws.Enabled = false
 	}
 
-	// Per-session working directory: <workDir>/sessions/<sessionID>/
-	// Isolates file writes across conversations, mirroring how workers use i<intentID>/.
-	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
+	// Per-session working directory（路径分桶，非 OS 隔离）：
+	//   - 群聊成员会话带 TaskID ⇒ <workDir>/tasks/<taskID>/sessions/<sessionID>/
+	//     使本会话的 Bash 写产物落在 SoD 的「当前任务工作区」前缀内（P1-15）；
+	//   - 纯独立聊天会话无任务身份 ⇒ <workDir>/sessions/<sessionID>/。
+	//
+	// P1-15 更正：这里并不「隔离跨会话文件写」。所有工具子进程降权到同一个
+	// UID 65534（internal/agentcred → third_party/norma/tool/privdrop），各会话
+	// 目录 0755 归 65534、父目录 0755 可遍历 ⇒ 65534 可写其它会话目录内的文件；
+	// 平台属主父目录只阻止在父目录增删目录项。跨会话写由 SoD 分类器与 pathguard
+	// 判定，而非文件系统权限。
+	taskID := egressTaskID(ctx, 0)
+	sessionSeg := sessionDirSegment(sessionID)
+	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionSeg)
+	if taskID > 0 {
+		sessionWorkDir = filepath.Join(c.workDir, "tasks", strconv.FormatInt(taskID, 10), "sessions", sessionSeg)
+	}
 	_ = os.MkdirAll(sessionWorkDir, 0o755)
 	// 目录属主交给 agent 身份：工具子进程降权后仍要在自己的工作目录里写东西。
 	if err := agentcred.ChownToAgent(sessionWorkDir); err != nil {
@@ -230,7 +255,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	}
 	// 会话的任务身份决定 WebFetch 是否可用：没有任务身份时录制代理会按
 	// 「未归属」拒绝（A-01 翻转），装上也只会得到 403 噪声；直接关掉并留一行日志。
-	taskID := egressTaskID(ctx, 0)
+	// taskID 已在会话工作目录装配前从 ctx 取出，同源复用。
 	webFetchOK := webFetchAvailable(taskID)
 	if !webFetchOK {
 		log.Printf("[chat] WebFetch 关闭：会话无任务身份（proxy=%q）", c.proxyAddr)

@@ -818,6 +818,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tools = dropNamedTools(tools, "add_intent", "propose_intent")
 	}
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
+	// P1-15：ensureRunDir 把目录交给共享 agent UID 65534 仅为执行期可写，
+	// 并非任务间 OS 隔离；跨任务写由 SoD 分类器按当前 taskID 前缀收口。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody, sysDynamic := plannerSystem(goal, p.workDir, taskDir)

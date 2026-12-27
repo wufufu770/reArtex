@@ -1,3 +1,23 @@
+## 0.18.461 — fix(sod/agents)：P1-15 tempPrefixes收窄与隔离注释校准（A-16）
+
+**现状（独立审计 P1-15 ⚠️ 已钉）**：worker/chat/planner 共用降权 UID 65534，`internal/sod/classifier.go:97` 把 `/app/data/tasks/`、`/app/data/sessions/` 整体列入 `tempPrefixes` 无条件豁免跨任务写。
+
+**落地**：`tempPrefixes` 收窄为仅 `/tmp/`（跨任务/会话目录不再无条件按良性写入豁免，越界写交完整 SoD 判定）；worker/chat/planner 注释与工作目录口径对齐，不削弱任何降权/SoD 判定。per-task UID / bwrap mount namespace 属需改动 `third_party/norma` privdrop 与 Dockerfile 的架构级改动，作为最小残余明确记录（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
+## 0.18.461 — fix(sod/agents)：P1-15 tempPrefixes收窄与隔离注释校准（最小残余已登记）
+
+**现状（独立审计 P1-15 ⚠️ 已钉）**：worker/chat/planner 共用降权 UID 65534，`internal/sod/classifier.go:97` 把 `/app/data/tasks/`、`/app/data/sessions/` 整体列入 `tempPrefixes` 无条件豁免跨任务写。
+
+**落地**：`tempPrefixes` 收窄为仅 `/tmp/`（跨任务/会话目录不再无条件按良性写入豁免，越界写交完整 SoD 判定）；worker/chat/planner 注释与工作目录口径对齐，不削弱任何降权/SoD 判定。per-task UID / bwrap mount namespace 属需改动 `third_party/norma` privdrop 与 Dockerfile 的架构级改动，作为最小残余明确记录。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.460 — fix(server/body)：/api入口全局请求体上限中间件（P2系统性约50处）
 
 **现状（独立审计 P2 系统性项 ⚠️ 已钉）**：约 50 处 handler 裸 `json.NewDecoder(r.Body)` 绕过 8MiB `decodeMax`，`ReadTimeout` 只限时长不限分配量。
