@@ -1,3 +1,13 @@
+## 0.18.427 — fix(legacy)：DeleteLegacyNode 显式检查RowsAffected错误（STEP3-15 AM2）
+
+**现状**：`db/legacy.go:260-262` 吞 `RowsAffected()` 错误并按 n==0 返回 `ErrLegacyAcceptedPin`，删除实际成功却报 409 语义、前后端状态分叉。
+
+**落地**：显式上抛 RowsAffected 错误，仅 `err==nil && n==0` 才返回 `ErrLegacyAcceptedPin`；SQL/事务/既有语义不变。
+
+**验证**：`gofmt` 无输出、`go build ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.426 — fix(session-mirror/logsink/boot)：合并键含taskID/Seq单调/启动日志（STEP3-15 AM1）
 
 **现状**：会话镜像合并键不含 taskID 致跨任务播报错投；`loadTaskSessionBindings` 返回 error 后启动仍无条件打印 ok；`logSink.SetDB` 恢复历史 Seq 反超并发实时行致 SSE 丢行。

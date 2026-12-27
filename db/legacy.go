@@ -257,7 +257,11 @@ func (d *DB) DeleteLegacyNode(id int64, operator string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("删除经验 #%d 后读取受影响行数失败: %w", id, err)
+	}
+	if n == 0 {
 		// 并发下状态变成了 accepted——审计快照已写但不回滚（多一条无害快照）。
 		return ErrLegacyAcceptedPin
 	}
