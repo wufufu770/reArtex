@@ -1,3 +1,13 @@
+## 0.18.374 — test(agent)：对抗自检夹具对齐非反射 RCE 语义并补纯反射拒绝回归（STEP3-5）
+
+**现状**：`agent/adversarial_test.go` 旧夹具把任意 `q` 原样回显当作 RCE 通过条件，与 0.18.368 新增的「纯 token 对照不回显」防假通过口径冲突，致 3 个对抗用例失败。
+
+**落地**：夹具改为仅解析 `; echo <token> ;` 命令包装输出 token；新增 `TestRCEEchoRejectsPlainReflection` 钉住纯反射页不得判 `OraclePass`。
+
+**验证**：`gofmt` 无输出；`scripts/test-isolated.sh ./agent -run '^TestAdversarial|^TestRCEEchoRejectsPlainReflection'` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.373 — fix(web/consistency)：通知/可见性/轮询/fail-open 与工具门禁（STEP3-5 L2/L3）
 
 **现状**：通知读失败保存可清空回链地址；Agent 可见性乐观回滚用过期闭包；升级提议被 2s 轮询复活；IDScan/Todo 切筛选或任务串数据；删除审批拒绝失败显示暗示；多处读失败伪装「无数据」；tools 恢复默认绕过流量门禁。

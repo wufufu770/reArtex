@@ -15,10 +15,37 @@ func adversarialEchoServer(t *testing.T, echo func(r *http.Request) bool) *httpt
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("q")
-		if q != "" && echo(r) {
-			_, _ = w.Write([]byte("resp:" + q))
+		if q == "" || !echo(r) {
+			return
+		}
+		// 模拟真实命令注入执行：只有 "; echo <token> ;" 这种命令包装才输出
+		// token；纯 token 对照与任意原样查询回显不输出 token，避免反射页假通过。
+		const prefix, suffix = "; echo ", " ;"
+		if strings.HasPrefix(q, prefix) && strings.HasSuffix(q, suffix) {
+			out := strings.TrimSuffix(strings.TrimPrefix(q, prefix), suffix)
+			if out != "" && !strings.ContainsAny(out, " \t\r\n") {
+				_, _ = w.Write([]byte("resp:" + out))
+			}
 		}
 	}))
+}
+
+// P2-10：纯反射型回显（把 q 原样写回响应）不是 RCE，机械断言必须 fail-closed。
+func TestRCEEchoRejectsPlainReflection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("resp:" + r.URL.Query().Get("q")))
+	}))
+	defer srv.Close()
+	res, err := RunFindingOracle(context.Background(), OracleProbe{
+		Kind: "rce", TargetURL: srv.URL, Param: "q", Client: srv.Client(),
+		Timeout: 5 * time.Second, SleepSeconds: 1, Token: "reflectonlytoken",
+	})
+	if err != nil {
+		t.Fatalf("oracle: %v", err)
+	}
+	if res.Verdict == OraclePass {
+		t.Fatalf("纯查询回显不得判 RCE pass: %+v", res)
+	}
 }
 
 func adversarialProbe(t *testing.T, srv *httptest.Server) OracleProbe {
