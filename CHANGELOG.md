@@ -1,3 +1,13 @@
+## 0.18.399 — docs(security)：A-16 指针枚举校准（STEP3-11 D-P3）
+
+**现状**：`docs/SECURITY-HARDENING.md` 指针枚举列 `0.18.340`（无 Tier-0 触碰、无登记行），却漏 `0.18.335` 两条错误校正行；门禁精确理由集合不受影响。
+
+**落地**：指针枚举改为 `0.18.335 校正行`、去 `0.18.340`，与追加登记表实际行一致。
+
+**验证**：12/12 绕过单测与 `verify-readme-version.sh`、`rsi_guard --base origin/main` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.398 — fix(web/aux-reads)：工具/设备/任务/角色绑定读面fail-open与序号（STEP3-10 Y2）
 
 **现状**：系统 MCP 工具清单、设备列表、SoD 任务下拉、触发器工具下拉读失败伪装空数据；角色绑定 `roleModels()` 无序号可被首屏迟到 GET 覆盖；`sod/page.tsx`/`agent-editor.tsx` 含既有 biome error 诊断会使本地/CI lint 门失败。
