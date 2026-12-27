@@ -157,21 +157,25 @@ GROUP BY 1 HAVING COALESCE(SUM(cache_write)::float / NULLIF(SUM(input_tokens),0)
 
 	// 规则 4：知识缓存某 scope 写入 ≥5 条从未命中 → 键与查询重复度不匹配
 	//（G-04 统计面；hit_count 全 0 说明重复查询没走上同一键）。
-	if stats, err := d.ListKnowledgeCacheStats(); err == nil {
-		for _, s := range stats {
-			scope, _ := s["scope"].(string)
-			entries, _ := s["entries"].(int64)
-			hits, _ := s["hits"].(int64)
-			if scope == "" || entries < advisorKnowledgeMinEntries || hits > 0 {
-				continue
-			}
-			out = append(out, db.AdvisorFinding{
-				RuleID: advisorRuleKnowledgeZero, ProfileName: scope,
-				MetricValue: float64(entries), Threshold: advisorKnowledgeMinEntries,
-				Suggestion: fmt.Sprintf("知识缓存 scope=%s 已存 %d 条但命中 0 次：重复查询未走上同一键，检查 G-04 键归一化与查询重复度",
-					scope, entries),
-			})
+	// C8-P2-1：统计查询错误必须上抛（与规则 1/2/3/5 一致），否则 sweepTokenAdvisor
+	// 会带着缺失的规则 4 建议推进 7 天水位、静默漏掉整周建议。
+	stats, err := d.ListKnowledgeCacheStats()
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range stats {
+		scope, _ := s["scope"].(string)
+		entries, _ := s["entries"].(int64)
+		hits, _ := s["hits"].(int64)
+		if scope == "" || entries < advisorKnowledgeMinEntries || hits > 0 {
+			continue
 		}
+		out = append(out, db.AdvisorFinding{
+			RuleID: advisorRuleKnowledgeZero, ProfileName: scope,
+			MetricValue: float64(entries), Threshold: advisorKnowledgeMinEntries,
+			Suggestion: fmt.Sprintf("知识缓存 scope=%s 已存 %d 条但命中 0 次：重复查询未走上同一键，检查 G-04 键归一化与查询重复度",
+				scope, entries),
+		})
 	}
 
 	// 规则 5：判官成本占比 >20%（priceOf 计价，db.UsageLanesByWindow 同口径）。

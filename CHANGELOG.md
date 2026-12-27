@@ -1,3 +1,13 @@
+## 0.18.388 — fix(advisor)：规则4错误上抛与建议单事务幂等（STEP3-8 T2）
+
+**现状**：`EvaluateAdvisor` 规则 4 与 `ListKnowledgeCacheStats` 吞 DB 错误，叠加 7 天水位后置致静默漏整周建议；`SaveAdvisorFindings` 逐条自动提交且无业务键唯一约束，失败重试产生重复建议。
+
+**落地**：规则 4 与 Scan/Err 错误上抛；表达式唯一索引 `uq_token_advisor_finding`（COALESCE 归一 NULL）+ 历史重复行备份去重 DDL；`SaveAdvisorFindings` 改单事务 `ON CONFLICT DO NOTHING`，手工与定时入口共用幂等语义。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.387 — fix(pathguard/shellcmd/sodpolicy)：根过滤P0与>&file/grep -f口径（STEP3-8 T1，A-16）
 
 **现状**：0.18.382 恢复根 `"/"` 过滤位分支后被证可直接读取目录型秘密后代（`/app/data/traffic/_ca/*.pem`），且 Grep `glob` 否定式与 `type` 追加并集可绕过根与非根过滤门；`shellcmd.redirsHarmless` 把 `>&file` 当 fd 复制；`sodpolicy.fileConsumingArgs` 漏 `grep -f FILE`。

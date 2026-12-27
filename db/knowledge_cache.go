@@ -215,10 +215,12 @@ func (d *DB) ListKnowledgeCacheStats() ([]map[string]any, error) {
 	for rows.Next() {
 		var scope string
 		var n, hits int64
+		// C8-P2-1：扫描错误不得吞掉——返回后 EvaluateAdvisor 规则 4 上抛，
+		// sweepTokenAdvisor 因错误不推进水位、下轮重试。
 		if err := rows.Scan(&scope, &n, &hits); err != nil {
-			continue
+			return nil, err
 		}
 		out = append(out, map[string]any{"scope": scope, "entries": n, "hits": hits})
 	}
-	return out, nil
+	return out, rows.Err()
 }
