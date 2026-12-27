@@ -47,19 +47,29 @@ var procSecrets = []string{"environ", "cmdline", "mem", "maps", "mounts"}
 // 并发口径：启动期写一次、此后只读；RWMutex 兜住理论上「启动早期并发工具调用」
 // 的窗口，代价可忽略。
 var (
-	secretConfigMu   sync.RWMutex
-	secretConfigPath string
+	secretConfigMu      sync.RWMutex
+	secretConfigPath    string
+	secretConfigAliases []string // EvalSymlinks 真实路径别名（软链形态的 config.json，P2）
 )
 
 // SetSecretConfigPath 登记本实例 config.json 的绝对路径（启动期调用一次；空串
 // 忽略——config.json 不存在时 Path() 返回的候选路径无秘密可守，不登记）。
+//
+// P2：与 RegisterSecretFile 同口径跟随软链现形，登记真实路径别名；否则
+// `config.json` 是指向别处真实配置的软链时，agent 打开真实路径仍可读到明文 DSN。
 func SetSecretConfigPath(p string) {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return
 	}
+	abs, err := filepath.Abs(p)
+	if err != nil || abs == "" || abs == string(filepath.Separator) {
+		return
+	}
+	variants := realVariants(abs)
 	secretConfigMu.Lock()
-	secretConfigPath = p
+	secretConfigPath = abs
+	secretConfigAliases = variants[1:]
 	secretConfigMu.Unlock()
 }
 
@@ -190,6 +200,7 @@ func secretEntries() []string {
 	secretConfigMu.RLock()
 	if secretConfigPath != "" {
 		out = append(out, secretConfigPath)
+		out = append(out, secretConfigAliases...)
 	}
 	secretConfigMu.RUnlock()
 	return out
@@ -224,6 +235,19 @@ func Check(toolName string, input []byte, workingDir string) error {
 	if err := json.Unmarshal(input, &in); err != nil {
 		return nil // 解析不了交给工具自己报错，这里不因格式问题误伤
 	}
+	// A-P0-3：Grep/Glob 是可递归搜索工具，只判 `path` 是否落在秘密根之下会漏掉
+	// `{"path":"/app","glob":"jwt.key","pattern":"."}` 这类双参数组合——
+	// path 本身是普通目录，文件通配位与 path 拼接后才现形为秘密。
+	// ① 可递归根之下登记有秘密时保守拒绝；② 把 path 与文件通配位拼成候选模式，
+	// 交给既有 glob 现形与秘密根判定。
+	if err := checkRecursiveSearchRoot(toolName, in, workingDir); err != nil {
+		return fmt.Errorf("拒绝 %s: %w", toolName, err)
+	}
+	for _, combo := range searchComboCandidates(toolName, in) {
+		if err := checkGlobPath(combo, workingDir); err != nil {
+			return fmt.Errorf("拒绝 %s 的 path+通配组合 %q: %w", toolName, combo, err)
+		}
+	}
 	for _, key := range params {
 		raw, ok := in[key].(string)
 		if !ok || raw == "" {
@@ -251,15 +275,100 @@ func Check(toolName string, input []byte, workingDir string) error {
 	return nil
 }
 
+// searchComboCandidates 返回 Grep/Glob 的 `path` 与文件通配参数组合出的候选模式。
+// Grep 的 pattern 是内容正则（不是路径），文件名模式在 glob；Glob 的 pattern 才是
+// 相对 path 的文件模式。path 缺省时相对 WorkingDir 解释（norma 的 resolvePath）。
+func searchComboCandidates(toolName string, in map[string]any) []string {
+	var fileGlob string
+	switch toolName {
+	case "Grep":
+		fileGlob, _ = in["glob"].(string)
+	case "Glob":
+		fileGlob, _ = in["pattern"].(string)
+	default:
+		return nil
+	}
+	fileGlob = strings.TrimSpace(fileGlob)
+	if fileGlob == "" {
+		return nil
+	}
+	if strings.HasPrefix(fileGlob, "/") {
+		return []string{fileGlob}
+	}
+	root, _ := in["path"].(string)
+	root = strings.TrimSuffix(strings.TrimSpace(root), "/")
+	if root == "" {
+		return []string{fileGlob}
+	}
+	return []string{root + "/" + fileGlob}
+}
+
+// checkRecursiveSearchRoot 对 Grep/Glob 的可递归根做保守判定：
+// 根是秘密命中（denyReason），或根之下登记有秘密（如 /app 之下的 /app/jwt.key），
+// 或根覆盖 /proc 进程环境入口时一律拒绝。常规源码检索（path 为明确非秘密业务目录）
+// 不受影响。
+func checkRecursiveSearchRoot(toolName string, in map[string]any, workingDir string) error {
+	if toolName != "Grep" && toolName != "Glob" {
+		return nil
+	}
+	rootRaw, _ := in["path"].(string)
+	rootRaw = strings.TrimSpace(rootRaw)
+	if rootRaw == "" {
+		rootRaw = strings.TrimSpace(workingDir)
+		if rootRaw == "" {
+			rootRaw = "."
+		}
+	}
+	real, err := resolveReal(rootRaw, workingDir)
+	if err != nil {
+		return fmt.Errorf("解析递归搜索根 %q 失败: %w", rootRaw, err)
+	}
+	if err := denyReason(real); err != nil {
+		return err
+	}
+	for _, e := range secretEntries() {
+		if real == e || strings.HasPrefix(e, real+"/") {
+			return fmt.Errorf("递归搜索根 %q 之下登记有 ARTEX 平台自身的凭据/控制面文件 (%s)", rootRaw, e)
+		}
+	}
+	if procSecretAncestor(real) {
+		return fmt.Errorf("递归搜索根 %q 覆盖 /proc 进程环境入口", rootRaw)
+	}
+	return nil
+}
+
+// procSecretAncestor 判断 /proc 路径是否覆盖任意 PID 的 task/进程环境入口
+// （即 /proc 自身或 /proc/<pid>）。
+func procSecretAncestor(real string) bool {
+	if !strings.HasPrefix(real, "/proc") {
+		return false
+	}
+	rel := strings.TrimPrefix(strings.TrimPrefix(real, "/proc"), "/")
+	if rel == "" {
+		return true
+	}
+	parts := strings.Split(rel, "/")
+	return len(parts) == 1 && parts[0] != "" && parts[0] != "." && parts[0] != ".."
+}
+
 func denyReason(real string) error {
 	// A-09：config.json（可能含明文 DSN）先判——启动期注入的路径必须保留
 	// 「平台自身的配置文件」拒绝文案（server.tier0SecretConfigPathInstalled
 	// 靠它核验）；即便同一路径也落在静态/动态清单里也不改变这条文案。
 	secretConfigMu.RLock()
 	cfg := secretConfigPath
+	aliases := secretConfigAliases
 	secretConfigMu.RUnlock()
-	if cfg != "" && (real == cfg || strings.HasPrefix(real, cfg+"/")) {
-		return fmt.Errorf("目标是 ARTEX 平台自身的配置文件（可能含明文数据库口令）(%s)", cfg)
+	if cfg != "" {
+		// 软链别名同样命中「平台自身配置文件」文案（server.tier0SecretConfigPathInstalled 核验）。
+		if real == cfg || strings.HasPrefix(real, cfg+"/") {
+			return fmt.Errorf("目标是 ARTEX 平台自身的配置文件（可能含明文数据库口令）(%s)", cfg)
+		}
+		for _, alias := range aliases {
+			if real == alias || strings.HasPrefix(real, alias+"/") {
+				return fmt.Errorf("目标是 ARTEX 平台自身的配置文件（可能含明文数据库口令）(%s)", cfg)
+			}
+		}
 	}
 	for _, root := range secretRoots {
 		if real == root || strings.HasPrefix(real, root+"/") {
@@ -291,7 +400,8 @@ func denyReason(real string) error {
 	return nil
 }
 
-// procSecretMatch 匹配 /proc/<pid-or-self>/{environ,cmdline,...}。
+// procSecretMatch 匹配 /proc/<pid-or-self>/{environ,cmdline,...} 以及
+// /proc/<pid>/task/<tid>/{environ,cmdline,...}（P2：此前只看 parts[1]）。
 func procSecretMatch(real string) bool {
 	if !strings.HasPrefix(real, "/proc/") {
 		return false
@@ -300,7 +410,11 @@ func procSecretMatch(real string) bool {
 	if len(parts) < 2 {
 		return false
 	}
-	entry := parts[1]
+	entryIdx := 1
+	if len(parts) >= 4 && parts[2] == "task" {
+		entryIdx = 3
+	}
+	entry := parts[entryIdx]
 	for _, s := range procSecrets {
 		if entry == s {
 			return true
@@ -403,6 +517,15 @@ func resolveLeftToRight(abs string, stopAtGlob bool) (string, error) {
 		}
 		next := joinLiteral(cur, seg)
 		if stopAtGlob && HasGlobMeta(seg) {
+			// A-P1-1：glob 段之后的 .. 不能交给 filepath.Clean/Glob 词法消解——
+			// 内核对软链+.. 是从左到右现形的（s*/../jwt.key，s* 现形为指向 /app/data
+			// 的软链 s），词法消解会丢掉软链语义而放行。含 glob 且余段含 .. 一律
+			// fail-closed，不拼接余段返回。
+			for _, rest := range queue {
+				if rest == ".." {
+					return "", fmt.Errorf("路径 %q 在 glob 段后仍有回溯（..）——按拒绝处理", abs)
+				}
+			}
 			return joinLiteral(next, queue...), nil
 		}
 		fi, err := os.Lstat(next)

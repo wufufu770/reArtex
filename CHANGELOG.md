@@ -1,3 +1,13 @@
+## 0.18.355 — fix(pathguard/guard)：双参数检索/花括号范围/file:// 绕过闭合（STEP3-4 G2，A-16）
+
+**现状**：`Grep/Glob` 的 `path` + `glob`/`pattern` 从不拼接致递归秘密目录绕过；`braceAlts` 仅认整数范围，`{a..z}` 静默忽略；glob 段在 `..` 前经 `filepath.Clean` 词法消解丢软链语义；`urlLikeRe` 剥离 `file://` 绕过动态登记秘密；另漏 `grep -f`、`/proc/PID/task/TID/entry` 与软链配置别名。
+
+**落地**：搜索双参数组合与递归根下秘密保守拒绝；非整数花括号范围标 overflow fail-closed；glob 后含 `..` 直接拒绝；`file://` 提取路径作候选判定；3 项 P2 一并收紧（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./pathguard ./guard ./agent ./server` 通过、`go vet` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.354 — fix(sod/shellcmd)：折叠键/文件越界/软链别名/jq 旗标闭合绕过（STEP3-4 G1，A-16）
 
 **现状**：`commandField`/`bashCommandForScope` 精确键匹配被 `COMMAND` 大小写折叠重复键欺骗（执行侧后值覆盖）；`FileToolLocalWrite` 未归一 `..` 致越界写获 `pass(local_task_dir)`；`BashLocalTaskDir` 忽略任务目录内软链别名；`jq --run-tests/--library-path` 与未知长旗漏只读判定；`ReadOnly`/`NoWriteSurface` 漏写语义与解释器写面。

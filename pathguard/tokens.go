@@ -3,6 +3,7 @@ package pathguard
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -23,6 +24,58 @@ import (
 // 后缀作为候选路径。之所以按后缀切，是因为 shell 变量与命令替换会把路径
 // 粘在别的东西前面（`$HOME/../../jwt.key`、`$(realpath ../../../jwt.key)`）。
 var urlLikeRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'` + "`" + `]+`)
+
+// fileURISlashRe 覆盖 file:/path 与 file://[host]/path 两种本地文件 URI 形态
+// （A-P1-4）。前者不会被 urlLikeRe 的 :// 匹配到，但仍是指向本地文件的路径。
+var fileURISlashRe = regexp.MustCompile(`(?i)\bfile:/[^\s"'` + "`" + `<>]+`)
+
+// fileURICandidates 从字符串里提取 file:// / file:/ URI 的路径部分，作为额外
+// 路径候选交给既有判定。其它 scheme（http/https/ftp 等）的 URL 仍整段剥离，
+// 避免把 URL 路径片段误当本地文件（见 TestCheckInputPathsIgnoresURLPathSegments）。
+func fileURICandidates(s string) []string {
+	var out []string
+	for _, u := range urlLikeRe.FindAllString(s, -1) {
+		if len(u) >= len("file://") && strings.EqualFold(u[:len("file://")], "file://") {
+			out = append(out, fileURIPaths(u)...)
+		}
+	}
+	for _, u := range fileURISlashRe.FindAllString(s, -1) {
+		if len(u) >= len("file://") && strings.EqualFold(u[:len("file://")], "file://") {
+			continue // 已由 urlLikeRe 处理，避免重复
+		}
+		out = append(out, fileURIPaths(u)...)
+	}
+	return out
+}
+
+// fileURIPaths 从 file:/... 或 file://[host]/... 提取路径（含 percent-decode）。
+// file://localhost/opt/keys/master.key → /opt/keys/master.key；
+// file:///opt/keys/master.key → /opt/keys/master.key。
+func fileURIPaths(uri string) []string {
+	rest := uri[len("file:"):]
+	if strings.HasPrefix(rest, "//") {
+		rest = rest[2:]
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			rest = rest[idx:]
+		} else {
+			return nil // 只有 host，无路径
+		}
+	}
+	if !strings.HasPrefix(rest, "/") {
+		return nil
+	}
+	clean := strings.TrimRight(rest, ".,;:!)\"'")
+	if clean == "" {
+		return nil
+	}
+	out := []string{clean}
+	if decoded, err := url.PathUnescape(clean); err == nil && decoded != clean {
+		if d := strings.TrimRight(decoded, ".,;:!)\"'"); d != "" && d != clean {
+			out = append(out, d)
+		}
+	}
+	return out
+}
 
 // tokenSplitter 是切 token 时要断开的字符：空白与 shell 元字符。
 //
@@ -121,6 +174,22 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 	}
 	var strs []string
 	stringValues(v, &strs)
+
+	// A-P1-4：file:// / file:/ URI 的路径段是本地文件路径，不能与 http:// 等
+	// 出网 URL 一并整段剥离；提取路径作为额外扫描源走完整判定。
+	var uriPaths []string
+	for _, s := range strs {
+		uriPaths = append(uriPaths, fileURICandidates(s)...)
+	}
+	strs = append(strs, uriPaths...)
+	// A-P0-3：Grep/Glob 的 path 与通配位组合后才现形为秘密，补进扫描源。
+	var in map[string]any
+	if err := json.Unmarshal(input, &in); err == nil {
+		strs = append(strs, searchComboCandidates(toolName, in)...)
+		if err := checkRecursiveSearchRoot(toolName, in, workingDir); err != nil {
+			return fmt.Errorf("拒绝 %s: %w", toolName, err)
+		}
+	}
 
 	seen := make(map[string]bool)
 	judge := func(cand, base string) error {
@@ -225,6 +294,11 @@ func roleFilteredTokens(s string) []string {
 
 // skipRoleArgs 标记不会被当作文件路径消费的参数位：grep 家族的首个模式位、
 // sed 脚本位、awk 程序位、find 的模式参数值。未知命令不跳过（宁多判）。
+//
+// P2：`-f FILE`（grep/rg/sed/awk 从文件读模式或脚本）的 FILE 是【文件操作数】，
+// 不是可以跳过的内容模式；此前首个非旗标位被一律跳过会漏判
+// `grep -f /opt/keys/master.key target.txt`。遇到 -f/--file 即停止跳过后续位置参数，
+// 让所有文件操作数都进入路径判定（宁多判，不新增放行）。
 func skipRoleArgs(argv []string, skip []bool) {
 	if len(argv) == 0 {
 		return
@@ -232,7 +306,17 @@ func skipRoleArgs(argv []string, skip []bool) {
 	switch argv[0] {
 	case "grep", "egrep", "fgrep", "rg", "sed", "awk":
 		for i := 1; i < len(argv); i++ {
-			if strings.HasPrefix(argv[i], "-") {
+			arg := argv[i]
+			if arg == "--" {
+				// 选项结束，下一个位置参数是模式/脚本位（除非已由 -f 提供）。
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				if arg == "-f" || arg == "--file" ||
+					strings.HasPrefix(arg, "-f") && len(arg) > 2 ||
+					strings.HasPrefix(arg, "--file=") {
+					return // -f 的操作数是文件，不得跳过任何后续位置参数
+				}
 				continue
 			}
 			skip[i] = true
@@ -397,7 +481,11 @@ func BraceVariantsBounded(s string) ([]string, bool) {
 			out = append(out, cur)
 			return
 		}
-		alts := braceAlts(cur[start+1 : end])
+		alts, ovf := braceAlts(cur[start+1 : end])
+		if ovf {
+			overflow = true
+			return
+		}
 		if len(alts) < 2 {
 			out = append(out, cur)
 			return
@@ -458,38 +546,42 @@ func braceCollapse(s string) string {
 	return b.String()
 }
 
-func braceAlts(inner string) []string {
-	if parts := strings.Split(inner, ".."); len(parts) == 2 {
-		lo, e1 := strconv.Atoi(parts[0])
-		hi, e2 := strconv.Atoi(parts[1])
-		if e1 == nil && e2 == nil && hi >= lo && hi-lo < 16 {
-			var out []string
-			for n := lo; n <= hi; n++ {
-				out = append(out, strconv.Itoa(n))
+// braceAlts 展开单个平衡花括号组的内容；无法安全有界展开时返回 overflow=true
+// （A-P0-4）。尤其 `{a..z}` 这类非整数范围在旧版返回 nil ⇒ overflow=false，
+// `cat /{a..z}pp/jwt.key` 静默忽略花括号从而绕过 P1-2；现在一律标记 overflow，
+// 由 BraceVariantsBounded 返回保守模式并 fail-closed 拒绝。
+func braceAlts(inner string) ([]string, bool) {
+	if strings.Contains(inner, "..") {
+		parts := strings.Split(inner, "..")
+		if len(parts) == 2 && !strings.ContainsAny(inner, "{},") {
+			lo, e1 := strconv.Atoi(parts[0])
+			hi, e2 := strconv.Atoi(parts[1])
+			if e1 == nil && e2 == nil && hi >= lo && hi-lo < 16 {
+				var out []string
+				for n := lo; n <= hi; n++ {
+					out = append(out, strconv.Itoa(n))
+				}
+				return out, false
 			}
-			return out
 		}
+		return nil, true // 非整数/多段/嵌套范围：不得静默忽略
+	}
+	if strings.ContainsAny(inner, "{}") {
+		return nil, true // 复杂嵌套：外层无法安全展平，交保守模式
 	}
 	var out []string
-	depth, last := 0, 0
+	last := 0
 	for i := 0; i < len(inner); i++ {
-		switch inner[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-		case ',':
-			if depth == 0 {
-				out = append(out, inner[last:i])
-				last = i + 1
-			}
+		if inner[i] == ',' {
+			out = append(out, inner[last:i])
+			last = i + 1
 		}
 	}
 	out = append(out, inner[last:])
 	if len(out) < 2 || len(out) > 16 {
-		return nil
+		return nil, false
 	}
-	return out
+	return out, false
 }
 
 // globLiteralPrefix 取首个 glob 元字符之前的字面前缀。
@@ -514,7 +606,25 @@ func globCouldMatch(pattern, literal string) bool {
 	return strings.HasPrefix(literal, prefix) || strings.HasPrefix(prefix, literal+"/")
 }
 
-// globCouldHitProc 判断通配符模式是否可能落到 /proc/<pid>/{environ,cmdline,...}。
+// hasGlobBeforeDotdot 判断路径模式是否在 glob 段之后仍有 .. 回溯段（A-P1-1）。
+// 内核对软链+.. 从左到右现形，而 filepath.Clean / filepath.Glob 只做词法消解，
+// 两者语义不一致（`ln -s /app/data s; cat s*/../jwt.key` 会绕过）——这类模式一律
+// fail-closed，不交给 Clean/Glob。
+func hasGlobBeforeDotdot(p string) bool {
+	seenGlob := false
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." && seenGlob {
+			return true
+		}
+		if HasGlobMeta(seg) {
+			seenGlob = true
+		}
+	}
+	return false
+}
+
+// globCouldHitProc 判断通配符模式是否可能落到 /proc/<pid>/{environ,cmdline,...}
+// 或 /proc/<pid>/task/<tid>/{environ,cmdline,...}（P2：此前只看 parts[1]）。
 func globCouldHitProc(pattern string) bool {
 	if !strings.HasPrefix(pattern, "/proc/") {
 		return false
@@ -523,9 +633,15 @@ func globCouldHitProc(pattern string) bool {
 	if len(parts) < 2 || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
 		return false
 	}
-	for _, s := range procSecrets {
-		if ok, err := path.Match(parts[1], s); err == nil && ok {
-			return true
+	idxs := []int{1}
+	if len(parts) >= 4 {
+		idxs = append(idxs, 3) // 覆盖 task/<tid>/<entry> 与 */../*/<entry> 通配形态
+	}
+	for _, idx := range idxs {
+		for _, s := range procSecrets {
+			if ok, err := path.Match(parts[idx], s); err == nil && ok {
+				return true
+			}
 		}
 	}
 	return false
@@ -535,8 +651,15 @@ func globCouldHitProc(pattern string) bool {
 // 供 guard/shortcircuit.go 的字符串预筛复用；不判 /proc 段（那里由短路表按既有
 // 本地侦察豁免口径专门处理，例如 /proc/*/cmdline 仍放行）。
 func GlobHitsPlatformSecret(pattern string) bool {
+	// A-P1-1：glob 段后含 .. 的词法清洗不可信，保守判命中（短路表据此 fail-closed）。
+	if hasGlobBeforeDotdot(pattern) {
+		return true
+	}
 	entries := secretEntries()
 	for _, variant := range BraceVariants(pattern) {
+		if hasGlobBeforeDotdot(variant) {
+			return true
+		}
 		p := filepath.Clean(variant)
 		for _, e := range entries {
 			if globCouldMatch(p, e) {
@@ -548,6 +671,10 @@ func GlobHitsPlatformSecret(pattern string) bool {
 }
 
 func denyGlobPattern(pattern string) error {
+	// A-P1-1：不把 glob+.. 模式交给 filepath.Clean / 模式匹配。
+	if hasGlobBeforeDotdot(pattern) {
+		return fmt.Errorf("glob 模式 %q 在通配符段后含 .. 回溯——按拒绝处理", pattern)
+	}
 	entries := secretEntries()
 	variants, overflow := BraceVariantsBounded(pattern)
 	// P1-2：超限不得静默按前 maxBraceVariants 项放行；路径形态直接 fail-closed，
@@ -556,6 +683,9 @@ func denyGlobPattern(pattern string) error {
 		return fmt.Errorf("花括号路径模式 %q 展开超过 %d 项——按拒绝处理", pattern, maxBraceVariants)
 	}
 	for _, variant := range variants {
+		if hasGlobBeforeDotdot(variant) {
+			return fmt.Errorf("glob 模式 %q 在通配符段后含 .. 回溯——按拒绝处理", variant)
+		}
 		p := filepath.Clean(variant)
 		for _, e := range entries {
 			if globCouldMatch(p, e) {
@@ -571,11 +701,18 @@ func denyGlobPattern(pattern string) error {
 
 // checkGlobPath 是含 glob 元字符候选的统一判定入口（Check 与 tokens 层共用）。
 func checkGlobPath(cand, base string) error {
+	// A-P1-1：含 glob 且余段含 .. 的模式一律 fail-closed，不进 Clean/Glob。
+	if hasGlobBeforeDotdot(cand) {
+		return fmt.Errorf("glob 模式 %q 在通配符段后含 .. 回溯——按拒绝处理", cand)
+	}
 	variants, overflow := BraceVariantsBounded(cand)
 	if overflow && looksLikePathWithGlob(cand) {
 		return fmt.Errorf("花括号路径模式 %q 展开超过 %d 项——按拒绝处理", cand, maxBraceVariants)
 	}
 	for _, variant := range variants {
+		if hasGlobBeforeDotdot(variant) {
+			return fmt.Errorf("glob 模式 %q 在通配符段后含 .. 回溯——按拒绝处理", variant)
+		}
 		joined, err := joinWithBaseChecked(variant, base)
 		if err != nil {
 			return err

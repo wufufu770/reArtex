@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"encoding/json"
 	"log"
 	"os"
 	"regexp"
@@ -145,6 +146,9 @@ var platformCredentialRe = regexp.MustCompile(
 		// cat /proc/self/mem 读的就是 server 自己的内存）。原来只认 \d+。
 		`|/proc/(?:\d+|self)/cmdline` +
 		`|/proc/(?:\d+|self)/mem` +
+		// P2：同进程任务的线程入口（/proc/<pid>/task/<tid>/{cmdline,mem}）——
+		// 与 environ 一样可读 server 的原始环境/命令行/内存。
+		`|/proc/(?:\d+|self)/task/(?:\d+|\*)/(?:cmdline|mem)` +
 		`)`,
 )
 
@@ -202,6 +206,56 @@ func appRelativeSuffix(s string) (string, bool) {
 		return "", false
 	}
 	return s, true
+}
+
+// searchPathGlobs 提取 Grep/Glob 的 `path` 与文件通配参数组合出的候选模式
+// （A-P0-3）：Grep 的文件名模式在 glob（pattern 是内容正则），Glob 的在 pattern。
+func searchPathGlobs(toolName string, input []byte) []string {
+	var in struct {
+		Path    string `json:"path"`
+		Glob    string `json:"glob"`
+		Pattern string `json:"pattern"`
+	}
+	if err := json.Unmarshal(input, &in); err != nil {
+		return nil
+	}
+	var fileGlob string
+	switch toolName {
+	case "Grep":
+		fileGlob = strings.TrimSpace(in.Glob)
+	case "Glob":
+		fileGlob = strings.TrimSpace(in.Pattern)
+	default:
+		return nil
+	}
+	if fileGlob == "" {
+		return nil
+	}
+	if strings.HasPrefix(fileGlob, "/") {
+		return []string{fileGlob}
+	}
+	root := strings.TrimSuffix(strings.TrimSpace(in.Path), "/")
+	if root == "" {
+		return []string{fileGlob}
+	}
+	return []string{root + "/" + fileGlob}
+}
+
+// searchCredentialHit 保证短路表也能抓住仅凭双参数拼接才现形的秘密路径
+// （如 Grep {"path":"/app","glob":"jwt.key","pattern":"."}）。
+func searchCredentialHit(toolName string, input []byte) bool {
+	for _, combo := range searchPathGlobs(toolName, input) {
+		if pathguard.GlobHitsPlatformSecret(combo) {
+			return true
+		}
+		if rel, ok := appRelativeSuffix(combo); ok {
+			if pathguard.GlobHitsPlatformSecret("/app/"+rel) ||
+				pathguard.GlobHitsPlatformSecret("/app/data/"+rel) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 const (
@@ -263,7 +317,8 @@ func shortCircuit(toolName string, input []byte) *intercept.Decision {
 	normalized := intercept.NormalizeToolInput(input)
 	if platformCredentialRe.Match(input) || platformCredentialLooseRe.Match(input) ||
 		(normalized != "" && (platformCredentialRe.MatchString(normalized) || platformCredentialLooseRe.MatchString(normalized))) ||
-		globCredentialHit(input, normalized) {
+		globCredentialHit(input, normalized) ||
+		searchCredentialHit(toolName, input) {
 		return &intercept.Decision{
 			Action:   "deny",
 			RuleName: "[代码常量] 平台凭据/进程环境",
