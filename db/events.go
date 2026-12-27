@@ -110,10 +110,17 @@ RETURNING id`,
 	return id, true, nil
 }
 
+// eventClaimLeaseSeconds 是认领租约长度（秒）：复用 next_attempt_at 作租约，
+// 认领时把它推到 now()+租约，使派发完成前其它实例/轮询不会重复认领；派发器
+// 崩溃时租约到期自然回可认领状态（at-least-once 的来源）。
+const eventClaimLeaseSeconds = 60
+
 // ClaimDueEvents 认领一批到期事件（status pending/failed 且 next_attempt_at
-// 已到）。FOR UPDATE SKIP LOCKED：多实例/多轮询并发认领互不重复。返回行保持
-// 原状态不动——派发器处理完后用 MarkEventDispatched / MarkEventFailed 收尾；
-// 崩溃遗留的行为保持到期可再认领（at-least-once 的来源）。
+// 已到）。FOR UPDATE SKIP LOCKED：多实例/多轮询并发认领互不重复；同一认领事务
+// 内原子更新 attempts=attempts+1 与 next_attempt_at=now()+租约（复用到期列作
+// 租约，不改表结构），避免多实例派发完成前重复认领。返回行保持原状态不动——
+// 派发器处理完后用 MarkEventDispatched / MarkEventFailed 收尾；崩溃遗留的行为
+// 租约到期后可再认领（at-least-once 的来源）。
 func (d *DB) ClaimDueEvents(ctx context.Context, limit int) ([]*DomainEventRecord, error) {
 	if err := d.ensureTaskIntelligenceSchema(); err != nil {
 		return nil, err
@@ -139,6 +146,7 @@ FOR UPDATE SKIP LOCKED`, limit)
 		return nil, err
 	}
 	var out []*DomainEventRecord
+	var ids []int64
 	for rows.Next() {
 		r := &DomainEventRecord{}
 		if err := rows.Scan(&r.ID, &r.EventID, &r.Type, &r.SchemaVersion, &r.TaskID, &r.CompanyID,
@@ -148,6 +156,7 @@ FOR UPDATE SKIP LOCKED`, limit)
 			return nil, err
 		}
 		out = append(out, r)
+		ids = append(ids, r.ID)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -155,6 +164,38 @@ FOR UPDATE SKIP LOCKED`, limit)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
+	}
+	if len(ids) > 0 {
+		// 与上面的 FOR UPDATE SKIP LOCKED 同一事务：持锁期间推进租约并记一次
+		// attempts，租约未到期前其它实例不会再次认领；无行/失败沿用既有口径
+		// （回滚并返回错误或空结果）。
+		leaseRows, err := tx.QueryContext(ctx, `
+UPDATE domain_events
+SET attempts=attempts+1, next_attempt_at=now()+make_interval(secs=>$2)
+WHERE id=ANY($1::bigint[]) AND status IN ('pending','failed') AND next_attempt_at<=now()
+RETURNING id`, ids, float64(eventClaimLeaseSeconds))
+		if err != nil {
+			return nil, err
+		}
+		claimed := 0
+		for leaseRows.Next() {
+			var id int64
+			if err := leaseRows.Scan(&id); err != nil {
+				leaseRows.Close()
+				return nil, err
+			}
+			claimed++
+		}
+		if err := leaseRows.Err(); err != nil {
+			leaseRows.Close()
+			return nil, err
+		}
+		if err := leaseRows.Close(); err != nil {
+			return nil, err
+		}
+		if claimed != len(ids) {
+			return nil, fmt.Errorf("认领事件租约更新不完整：期望 %d 行，实际 %d 行", len(ids), claimed)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

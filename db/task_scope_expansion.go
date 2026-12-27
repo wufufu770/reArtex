@@ -6,7 +6,11 @@
 package db
 
 import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -54,21 +58,83 @@ func (s *AssetStore) checkAgentScopeKind(taskID int64, kind, value, toolName str
 // （source='auto'/'agent'）不得超过 scopepolicy.Policy.MaxAgentAddedScope —— 与
 // db.AgentScopeExpansionCap() 读的是同一个值。人工写的行（source='manual'）不消耗
 // 预算：否则人工设一次范围就把 agent 的额度吃光了。
-func (s *AssetStore) checkAgentScopeBudget(taskID int64, ts TaskScope, toolName string) error {
+//
+// 本函数只判定、不写审计：必须先按 taskID 锁住任务（见 withAgentScopeBudget），
+// 让 COUNT 与后续 INSERT 在同一事务内串行化；拒绝审计由调用方在回滚后独立事务补写。
+func (s *AssetStore) checkAgentScopeBudget(taskID int64, ts TaskScope) (*ScopeExpansionDeniedError, error) {
 	limit := AgentScopeExpansionCap()
 	used, exists, err := s.agentScopeUsage(taskID, ts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if exists {
-		return nil // 同一行已经在库里（幂等重加）⇒ 不消耗预算
+		return nil, nil // 同一行已经在库里（幂等重加）⇒ 不消耗预算
 	}
 	if used >= limit {
 		reason := fmt.Sprintf("已达单任务扩权上限（%d 条），本次扩权被丢弃", limit)
-		s.recordScopeExpansionDenied(taskID, ts.Kind, scopeRowValue(ts), toolName, reason)
-		return &ScopeExpansionDeniedError{TaskID: taskID, Kind: ts.Kind, Value: scopeRowValue(ts), Reason: reason}
+		return &ScopeExpansionDeniedError{TaskID: taskID, Kind: ts.Kind, Value: scopeRowValue(ts), Reason: reason}, nil
 	}
-	return nil
+	return nil, nil
+}
+
+// withAgentScopeBudget 在同一事务里完成「按任务串行化 → 预算判定 → 写范围行」，
+// 消除 checkAgentScopeBudget 与 upsertTaskScope 分离时的 COUNT+INSERT 竞态：
+// 并发扩权不会同时读到 used < limit 后各插一行突破 MaxAgentAddedScope。
+//
+// s.tx == nil：新建事务，先 SELECT id FROM tasks WHERE id=$1 FOR UPDATE 锁住
+// 任务行，再 COUNT + write + Commit；s.tx != nil：复用调用方事务并用按 taskID
+// 的事务级 advisory lock 串行化（不嵌套 BEGIN）。超限拒绝时返回
+// *ScopeExpansionDeniedError，拒绝审计在回滚后/独立事务补写，避免审计随写入
+// 事务一起回滚。
+func (s *AssetStore) withAgentScopeBudget(taskID int64, ts TaskScope, toolName string, write func(*AssetStore) error) error {
+	if s.tx != nil {
+		if _, err := s.tx.Exec(`SELECT pg_advisory_xact_lock($1)`, agentScopeBudgetLockKey(taskID)); err != nil {
+			return fmt.Errorf("获取扩权预算锁失败: %w", err)
+		}
+		denied, err := s.checkAgentScopeBudget(taskID, ts)
+		if err != nil {
+			return err
+		}
+		if denied != nil {
+			// 独立事务补写拒绝审计；本函数未写范围行，调用方事务状态不变。
+			s.recordScopeExpansionDenied(taskID, ts.Kind, scopeRowValue(ts), toolName, denied.Reason)
+			return denied
+		}
+		return write(s)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var lockedID int64
+	if err := tx.QueryRow(`SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("任务不存在: %d", taskID)
+		}
+		return fmt.Errorf("锁定任务扩权预算失败: %w", err)
+	}
+	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
+	denied, err := scoped.checkAgentScopeBudget(taskID, ts)
+	if err != nil {
+		return err
+	}
+	if denied != nil {
+		_ = tx.Rollback()
+		s.recordScopeExpansionDenied(taskID, ts.Kind, scopeRowValue(ts), toolName, denied.Reason)
+		return denied
+	}
+	if err := write(scoped); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// agentScopeBudgetLockKey 把 taskID 映射成正数事务级 advisory 锁键，供调用方
+// 已持有事务（s.tx != nil）时按任务串行化扩权预算。
+func agentScopeBudgetLockKey(taskID int64) int64 {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("artex.agent_scope_budget:%d", taskID)))
+	return int64(binary.BigEndian.Uint64(sum[:8]) >> 1)
 }
 
 // agentScopeUsage 返回该任务里 agent 侧已写的范围行数，以及本次要写的这条是否已在库里。

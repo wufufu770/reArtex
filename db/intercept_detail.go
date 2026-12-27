@@ -3,9 +3,14 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
+
+// ErrInterceptCompletionMismatch 表示 CompleteIntercept 的目标行不存在或状态
+// 守卫不匹配（run_id / tool_use_id / effective_action / awaiting_result）。
+var ErrInterceptCompletionMismatch = errors.New("审批结果不匹配或已完成")
 
 // InterceptContextEntry is a bounded, recorded session event, not model reasoning.
 type InterceptContextEntry struct {
@@ -106,6 +111,8 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 
 // CompleteIntercept only updates the exact recorded call after it was allowed.
 // A blocked tool_result must never be presented as a failed execution.
+// 守卫不匹配（run_id / tool_use_id / effective_action / awaiting_result）或行
+// 不存在时返回 ErrInterceptCompletionMismatch，不再静默成功。
 func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error {
 	patch, err := json.Marshal(map[string]any{
 		"execution_status": status, "output": output, "output_truncated": truncated,
@@ -117,9 +124,20 @@ func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string
 	if patch, err = CleanJSONB(patch); err != nil {
 		return fmt.Errorf("审批结果 audit patch 清洗失败: %w", err)
 	}
-	_, err = d.Exec(`UPDATE intercept_pending SET audit=audit || $4::jsonb
+	res, err := d.Exec(`UPDATE intercept_pending SET audit=audit || $4::jsonb
 		WHERE id=$1 AND audit->>'run_id'=$2 AND audit->>'tool_use_id'=$3
 		AND audit->>'effective_action'='allow' AND audit->>'execution_status'='awaiting_result'`,
 		id, runID, toolUseID, patch)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取审批结果更新行数失败: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w (id=%d, run_id=%q, tool_use_id=%q；要求 effective_action='allow' 且 execution_status='awaiting_result')",
+			ErrInterceptCompletionMismatch, id, runID, toolUseID)
+	}
+	return nil
 }

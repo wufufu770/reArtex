@@ -153,14 +153,16 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 		}
 		return err
 	}
-	if err := s.checkAgentScopeBudget(taskID, ts, "insert_assets"); err != nil {
+	if err := s.withAgentScopeBudget(taskID, ts, "insert_assets", func(scoped *AssetStore) error {
+		return scoped.upsertTaskScope(ts)
+	}); err != nil {
 		var denied *ScopeExpansionDeniedError
 		if errors.As(err, &denied) {
-			return nil // 截断：同上
+			return nil // 截断：同上（拒绝审计已在回滚后补写）
 		}
 		return err
 	}
-	return s.upsertTaskScope(ts)
+	return nil
 }
 
 // autoScopeRow 算出「这一项资产隐含的保守范围」，不写库。
@@ -230,10 +232,9 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	if err != nil {
 		return ts, err
 	}
-	if err := s.checkAgentScopeBudget(taskID, ts, "add_task_scope"); err != nil {
-		return ts, err
-	}
-	if err := s.upsertTaskScope(ts); err != nil {
+	if err := s.withAgentScopeBudget(taskID, ts, "add_task_scope", func(scoped *AssetStore) error {
+		return scoped.upsertTaskScope(ts)
+	}); err != nil {
 		return ts, err
 	}
 	return ts, nil
@@ -303,14 +304,22 @@ func (d *DB) AddTaskScopeAsset(taskID, assetID int64) error {
 	}
 	// ON CONFLICT DO NOTHING 不带冲突目标 ⇒ 覆盖任意唯一冲突。去重键是表达式唯一
 	// 索引（带 COALESCE），带列名反而会被表达式索引卡住。
-	if _, err := d.Exec(`
+	// scope 行与 scope_configured 同事务提交，避免吞掉标记失败留下不一致横幅。
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("开启任务资产范围事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`
 INSERT INTO task_scope(task_id, kind, asset_id, source, reason)
 VALUES ($1, 'asset', $2, 'manual', '任务大厅按资产发布')
 ON CONFLICT DO NOTHING`, taskID, assetID); err != nil {
 		return fmt.Errorf("写入任务资产范围失败: %w", err)
 	}
-	d.MarkTaskScopeConfigured(taskID)
-	return nil
+	if _, err := tx.Exec(`UPDATE tasks SET scope_configured=true WHERE id=$1 AND NOT scope_configured`, taskID); err != nil {
+		return fmt.Errorf("标记任务范围已配置失败: %w", err)
+	}
+	return tx.Commit()
 }
 
 // parseTaskScope 把 (kind,value) 解析成一条 task_scope 行（不写库）。

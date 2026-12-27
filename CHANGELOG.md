@@ -1,3 +1,13 @@
+## 0.18.469 — fix(db/tx)：扩权预算/事件认领租约/拦截完成与范围标记闭合（CB1）
+
+**现状（独立审计 P2 事务与状态机剩余 3 项 + P3-23）**：`AddAgentScope`/`AddAutoScope` 预算 COUNT 与 INSERT 分离无锁；`ClaimDueEvents` 提交后不推进状态与租约、多实例可重复派发；`CompleteIntercept` 忽略 `RowsAffected()` 使 0 行静默成功；`AddTaskScopeAsset` 在事务外吞掉 `scope_configured` 标记错误。
+
+**落地**：`withAgentScopeBudget` 以 `tasks` 行锁 / `pg_advisory_xact_lock` 把预算判定与写入收进同一事务，超限回滚后独立事务补拒绝审计（严守 `MaxAgentAddedScope=8`，`manual` 不计费）；`ClaimDueEvents` 同事务原子 `UPDATE ... next_attempt_at=now()+60s` 复用为认领租约（不改表结构）；`CompleteIntercept` 检查 `RowsAffected()`，0 行返回 `ErrInterceptCompletionMismatch` 并同步测试契约；`AddTaskScopeAsset` 将范围行与 `scope_configured=true` 同事务提交并上抛标记失败。
+
+**验证**：`gofmt`/`go build ./db`/`go vet ./db`/测试二进制编译均绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.468 — fix(web/actor)：P2前端轮询/注入面与权威actor派生（独立审计 CA6）
 
 **现状（独立审计 P2）**：dashboard 15s 轮询无重入守卫；`proxy.disabled.ts` 死代码误导；miniprogram iframe `allow-scripts allow-same-origin` 假隔离；`chart.tsx` CSS 注入；审批审计 actor 客户端自报可伪造。

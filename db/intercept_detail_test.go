@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,8 +67,8 @@ func TestInterceptDetails(t *testing.T) {
 		if err != nil || ok {
 			t.Fatal("timeout overwrote decision")
 		}
-		if err := d.CompleteIntercept(id, "different-run", "call", "succeeded", "WRONG", false); err != nil {
-			t.Fatal(err)
+		if err := d.CompleteIntercept(id, "different-run", "call", "succeeded", "WRONG", false); !errors.Is(err, ErrInterceptCompletionMismatch) {
+			t.Fatalf("跨 run 结果必须报错，实际 %v", err)
 		}
 		got, _ := d.GetInterceptDetail(id)
 		if got.Audit.Output != "" {
@@ -80,8 +81,8 @@ func TestInterceptDetails(t *testing.T) {
 		if err != nil || got.Status != "allowed" || got.Audit.InitialAction != "ask" || got.Audit.ExecutionStatus != "failed" || !got.Audit.OutputTruncated {
 			t.Fatalf("wrong details: %+v %v", got, err)
 		}
-		if err := d.CompleteIntercept(id, "run", "call", "succeeded", "late duplicate", false); err != nil {
-			t.Fatal(err)
+		if err := d.CompleteIntercept(id, "run", "call", "succeeded", "late duplicate", false); !errors.Is(err, ErrInterceptCompletionMismatch) {
+			t.Fatalf("重复完成必须报错，实际 %v", err)
 		}
 		got, _ = d.GetInterceptDetail(id)
 		if got.Audit.Output != "permission denied" {
