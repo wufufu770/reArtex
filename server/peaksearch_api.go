@@ -145,7 +145,12 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 		chain = peaksearch.NewChain(&peaksearch.ManualRetriever{})
 		q = req.Text
 	} else {
-		chain = peaksearch.NewChain(s.peakNetworkRetrievers()...)
+		retrievers, err := s.peakNetworkRetrievers()
+		if err != nil {
+			writeErr(w, 500, "检索链装配失败: "+err.Error())
+			return
+		}
+		chain = peaksearch.NewChain(retrievers...)
 	}
 	docs, pathway, err := chain.Fetch(r.Context(), q)
 	if err != nil {
@@ -159,7 +164,11 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 	draft := s.peakDistill(req.Query, docs, repo)
 
 	// ③ 写前重叠检测（I-04 增量②）：目标库已有高度相似条目 ⇒ 提议带「建议合并」。
-	overlaps := s.peakOverlaps(repo, draft.Title, draft.Body)
+	overlaps, err := s.peakOverlaps(repo, draft.Title, draft.Body)
+	if err != nil {
+		writeErr(w, 500, "写前重叠检测失败: "+err.Error())
+		return
+	}
 
 	// ④ 提议入队（先做 TTL/容量淘汰，保证待审池有界）。
 	peakState.mu.Lock()
@@ -190,46 +199,57 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 //  2. MCP 故障转移（可选：mcp_servers 表注册了 enabled + http/sse + 检索类
 //     关键字的 MCP 才装配；本机未注册 ⇒ 不在链上，链=3 路，差异登记）；
 //  3. 目标域直取（录制代理口径客户端 + 授权范围 host 白名单，空范围 = 本路关）。
-func (s *Server) peakNetworkRetrievers() []peaksearch.Retriever {
+func (s *Server) peakNetworkRetrievers() ([]peaksearch.Retriever, error) {
 	// 三条网络路径共用同一个受治理出口客户端（带超时；无代理时过 netguard 段守卫）。
 	// 0.18.2：WebFetchRetriever 不再允许 nil 客户端回落 http.DefaultClient——那是
 	// 绕开全部出网治理的带回显 SSRF（正文随 proposal 回显给调用方）。
 	client := s.peakProxyClient()
 	out := []peaksearch.Retriever{&peaksearch.WebFetchRetriever{Client: client}}
-	if mr := s.peakMCPRetriever(); mr != nil {
+	mr, err := s.peakMCPRetriever()
+	if err != nil {
+		return nil, err
+	}
+	if mr != nil {
 		out = append(out, mr)
 	}
-	return append(out, &peaksearch.DomainRetriever{Client: client, AllowedHosts: s.peakScopeHosts()})
+	hosts, err := s.peakScopeHosts()
+	if err != nil {
+		return nil, err
+	}
+	return append(out, &peaksearch.DomainRetriever{Client: client, AllowedHosts: hosts}), nil
 }
 
 // peakMCPRetriever 找检索类 MCP（可选路径）。判定口径（确定性关键字，登记）：
 // enabled 且 transport http/sse 且 name/url 命中检索类关键字。
-func (s *Server) peakMCPRetriever() peaksearch.Retriever {
+func (s *Server) peakMCPRetriever() (peaksearch.Retriever, error) {
 	pg := s.m.pg
 	if pg == nil {
-		return nil
+		return nil, nil
 	}
 	rows, err := pg.Query(`
 SELECT name, COALESCE(url,'') FROM mcp_servers
  WHERE enabled AND transport IN ('http','sse')`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	keywords := []string{"search", "fetch", "searx", "brave", "tavily", "exa", "firecrawl"}
 	for rows.Next() {
 		var name, endpoint string
 		if err := rows.Scan(&name, &endpoint); err != nil {
-			continue
+			return nil, err
 		}
 		hay := strings.ToLower(name + " " + endpoint)
 		for _, kw := range keywords {
 			if strings.Contains(hay, kw) {
-				return &peaksearch.MCPRetriever{NameStr: "mcp:" + name, Endpoint: endpoint, Client: s.peakProxyClient()}
+				return &peaksearch.MCPRetriever{NameStr: "mcp:" + name, Endpoint: endpoint, Client: s.peakProxyClient()}, nil
 			}
 		}
 	}
-	return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 // peakProxyClient 录制代理口径出口客户端（与 retestBaselineClient 同一取舍）：
@@ -253,22 +273,22 @@ func (s *Server) peakProxyClient() *http.Client {
 
 // peakScopeHosts 授权目标域范围：资产库里已发现的 host（去重截断）。人工直取
 // 只允许落在已授权发现过的域内——范围外一律本路拒绝（fail-closed）。
-func (s *Server) peakScopeHosts() []string {
+func (s *Server) peakScopeHosts() ([]string, error) {
 	pg := s.m.pg
 	if pg == nil {
-		return nil
+		return nil, nil
 	}
 	rows, err := pg.Query(`SELECT COALESCE(url,'') FROM assets WHERE COALESCE(url,'') <> '' LIMIT 500`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
 	hosts := []string{}
 	for rows.Next() {
 		var raw string
-		if rows.Scan(&raw) != nil {
-			continue
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
 		}
 		u, err := url.Parse(strings.TrimSpace(raw))
 		if err != nil || u.Hostname() == "" {
@@ -283,7 +303,10 @@ func (s *Server) peakScopeHosts() []string {
 			break
 		}
 	}
-	return hosts
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hosts, nil
 }
 
 // peakOverlapHit 是一条重叠候选（建议合并目标）。
@@ -298,15 +321,15 @@ type peakOverlapHit struct {
 // （knowledge_entries + strategies/legacy_nodes 同库对照；PG FTS 索引不建——
 // 量小不值，差异登记）。命中即给「建议合并到 <slug>」提示；最终合并与否仍是
 // 人工裁决。
-func (s *Server) peakOverlaps(repo, title, body string) []peakOverlapHit {
+func (s *Server) peakOverlaps(repo, title, body string) ([]peakOverlapHit, error) {
 	pg := s.m.pg
 	if pg == nil {
-		return nil
+		return nil, nil
 	}
 	// 标题分词取 ≥2 rune 的显著词（中文按整串 + ASCII 按词），ILIKE 任一命中即算。
 	tokens := peakTitleTokens(title)
 	if len(tokens) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := []peakOverlapHit{}
 	like := func(col string) string {
@@ -318,44 +341,73 @@ func (s *Server) peakOverlaps(repo, title, body string) []peakOverlapHit {
 	}
 	// 知识条目索引（主本文件的去重面）。
 	rows, err := pg.Query(`SELECT slug, title, repo FROM knowledge_entries WHERE ` + like("title") + ` ORDER BY updated_at DESC LIMIT 5`)
-	if err == nil {
-		for rows.Next() {
-			var h peakOverlapHit
-			if rows.Scan(&h.Slug, &h.Title, &h.Repo) == nil {
-				h.Hint = "建议合并到 " + h.Slug
-				out = append(out, h)
-			}
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var h peakOverlapHit
+		if err := rows.Scan(&h.Slug, &h.Title, &h.Repo); err != nil {
+			rows.Close()
+			return nil, err
 		}
+		h.Hint = "建议合并到 " + h.Slug
+		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
 		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
 	}
 	// 策略库（repo=strategy 的对照面）：同名/同摘要 ⇒ 打法已在，不必新建。
-	if rows, err := pg.Query(`SELECT name, COALESCE(summary,'') FROM strategies
-WHERE state IN ('active','quarantined') AND ` + like("name") + ` LIMIT 5`); err == nil {
-		for rows.Next() {
-			var name, summary string
-			if rows.Scan(&name, &summary) == nil {
-				out = append(out, peakOverlapHit{Slug: "strategy:" + name, Title: name, Repo: "strategy",
-					Hint: "策略库已有相似条目，建议合并/复用：" + name})
-			}
+	rows, err = pg.Query(`SELECT name, COALESCE(summary,'') FROM strategies
+WHERE state IN ('active','quarantined') AND ` + like("name") + ` LIMIT 5`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var name, summary string
+		if err := rows.Scan(&name, &summary); err != nil {
+			rows.Close()
+			return nil, err
 		}
+		out = append(out, peakOverlapHit{Slug: "strategy:" + name, Title: name, Repo: "strategy",
+			Hint: "策略库已有相似条目，建议合并/复用：" + name})
+	}
+	if err := rows.Err(); err != nil {
 		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
 	}
 	// 遗留知识库（repo=legacy 的对照面）。
-	if rows, err := pg.Query(`SELECT COALESCE(title,''), COALESCE(summary,'') FROM legacy_nodes
-WHERE ` + like("title") + ` LIMIT 5`); err == nil {
-		for rows.Next() {
-			var title2, summary string
-			if rows.Scan(&title2, &summary) == nil {
-				out = append(out, peakOverlapHit{Slug: "legacy:" + title2, Title: title2, Repo: "legacy",
-					Hint: "遗留知识库已有相似条目，建议合并/复用：" + title2})
-			}
+	rows, err = pg.Query(`SELECT COALESCE(title,''), COALESCE(summary,'') FROM legacy_nodes
+WHERE ` + like("title") + ` LIMIT 5`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var title2, summary string
+		if err := rows.Scan(&title2, &summary); err != nil {
+			rows.Close()
+			return nil, err
 		}
+		out = append(out, peakOverlapHit{Slug: "legacy:" + title2, Title: title2, Repo: "legacy",
+			Hint: "遗留知识库已有相似条目，建议合并/复用：" + title2})
+	}
+	if err := rows.Err(); err != nil {
 		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
 	}
 	if len(out) > 5 {
 		out = out[:5]
 	}
-	return out
+	return out, nil
 }
 
 // peakTitleTokens 标题分词：ASCII 词（≥3 字符）+ 中文整串（≥2 rune，截 40）。

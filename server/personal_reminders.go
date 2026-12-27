@@ -416,7 +416,8 @@ func (sc *Scheduler) remindBlockedDelegations() {
 		var id int64
 		var proj, task *int64
 		if err := rows.Scan(&id, &proj, &task); err != nil {
-			continue
+			log.Printf("[personal] 阻塞委派扫描行解析失败: %v", err)
+			return
 		}
 		if reminderRecent(sc.pg, "task_blocked", proj, task) {
 			continue
@@ -424,6 +425,10 @@ func (sc *Scheduler) remindBlockedDelegations() {
 		sc.emitReminder("task_blocked", proj, task,
 			"任务阻塞",
 			"委派 #"+strconv.FormatInt(id, 10)+" 处于阻塞状态（等审批/等人工/环境失败）——需要 Owner 关注。")
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("[personal] 阻塞委派扫描迭代失败: %v", err)
+		return
 	}
 }
 
@@ -445,7 +450,8 @@ ORDER BY t.id`)
 		var name string
 		var proj *int64
 		if err := rows.Scan(&taskID, &name, &proj, &delegID); err != nil {
-			continue
+			log.Printf("[personal] 逾期任务扫描行解析失败: %v", err)
+			return
 		}
 		task := &taskID
 		if reminderRecent(sc.pg, "task_blocked", proj, task) {
@@ -458,6 +464,10 @@ ORDER BY t.id`)
 		sc.emitReminder("task_blocked", proj, task,
 			"任务逾期",
 			"委派 #"+strconv.FormatInt(delegID, 10)+" 的任务「"+label+"」已过截止时间仍未完成。")
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("[personal] 逾期任务扫描迭代失败: %v", err)
+		return
 	}
 }
 
@@ -480,7 +490,8 @@ ORDER BY f.id DESC LIMIT 100`, int(sla))
 		var taskID *int64
 		var label string
 		if err := rows.Scan(&findingID, &taskID, &label); err != nil {
-			continue
+			log.Printf("[personal] 待复核发现扫描行解析失败: %v", err)
+			return
 		}
 		// 发现 → 委派 → 项目（发现的提醒带项目锚，Owner 能定位到哪个项目出的事）。
 		var proj *int64
@@ -496,6 +507,10 @@ ORDER BY f.id DESC LIMIT 100`, int(sla))
 			"发现待复核",
 			"发现 #"+strconv.FormatInt(findingID, 10)+"（"+label+"）落库已超过 "+
 				strconv.FormatInt(sla, 10)+" 小时无人复核。")
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("[personal] 待复核发现扫描迭代失败: %v", err)
+		return
 	}
 }
 
@@ -520,7 +535,8 @@ ORDER BY p.id`, int(days))
 		var id int64
 		var name string
 		if err := rows.Scan(&id, &name); err != nil {
-			continue
+			log.Printf("[personal] 闲置项目扫描行解析失败: %v", err)
+			return
 		}
 		proj := &id
 		if reminderRecent(sc.pg, "project_idle", proj, nil) {
@@ -529,5 +545,9 @@ ORDER BY p.id`, int(days))
 		sc.emitReminder("project_idle", proj, nil,
 			"项目闲置",
 			"渗透测试项目「"+name+"」已超过 "+strconv.FormatInt(days, 10)+" 天无任务活动——确认是否暂停或收尾。")
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("[personal] 闲置项目扫描迭代失败: %v", err)
+		return
 	}
 }

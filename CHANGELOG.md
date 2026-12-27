@@ -1,3 +1,13 @@
+## 0.18.411 — fix(server/rows)：读面Scan与rows.Err批量上抛（STEP3-13 AF2a）
+
+**现状**：`kb_api.go`、`intent_arbitration.go`、`arbiter_tools.go`、`personal_reminders.go`、`peaksearch_api.go` 共 14 处行迭代存在 `rows.Scan` 静默 `continue` 或漏检 `rows.Err()`，DB 迭代错误被当部分成功返回（含 200 + 截断结果、部分信号喂给冲突仲裁）。
+
+**落地**：全部补齐 Scan 错误上抛与 `rows.Err()`/`rows.Close()` 检查；`buildIntentSignals`/`listOpenConflictsForArbitration` 改返回 error 由调用点记日志跳过，HTTP 读面错误统一 5xx；正常查询形态不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.410 — fix(external_channels/selfheal)：日志凭据脱敏与释放错误可观测（STEP3-13 AF1）
 
 **现状**：`postExternal` 错误以 `%v` 直记 `*url.Error` 泄露企微 `?key=` 与飞书桥 URL 凭据；`selfHealReleaseRequeueStep` 对 BeginTx/ReleaseRunStepTx/Commit 全静默吞错，残留 claimed 行可卡死结算轮重试。

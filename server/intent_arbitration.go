@@ -27,7 +27,7 @@ import (
 
 // buildIntentSignals 从探索图提取检测信号（payload 结构化不足的意图被过滤——
 // 宁漏勿误）。
-func (s *Server) buildIntentSignals(explorationID int64) []intent.Signal {
+func (s *Server) buildIntentSignals(explorationID int64) ([]intent.Signal, error) {
 	pg := s.m.pg
 	rows, err := pg.Query(`
 SELECT n.id, COALESCE(n.payload,'{}'::jsonb)
@@ -35,7 +35,7 @@ FROM exploration_nodes n
 WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state='open'`, explorationID)
 	if err != nil {
 		log.Printf("[arbitration] 读 open intents 失败: %v", err)
-		return nil
+		return nil, err
 	}
 	type rawIntent struct {
 		id      int64
@@ -47,15 +47,25 @@ WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state='open'`, explorationID
 		var rawJSON []byte
 		var r rawIntent
 		if err := rows.Scan(&r.id, &rawJSON); err != nil {
-			continue
+			rows.Close()
+			log.Printf("[arbitration] 解析 open intents 行失败 exploration=%d: %v", explorationID, err)
+			return nil, err
 		}
 		_ = json.Unmarshal(rawJSON, &r.payload)
 		raws = append(raws, r)
 		nodeIDs = append(nodeIDs, r.id)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		log.Printf("[arbitration] 迭代 open intents 失败 exploration=%d: %v", explorationID, err)
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		log.Printf("[arbitration] 关闭 open intents 游标失败 exploration=%d: %v", explorationID, err)
+		return nil, err
+	}
 	if len(raws) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// 锚资产：node_id → asset ids（数组参数用文本字面量 '{1,2,3}'——自家 int64
@@ -69,16 +79,27 @@ WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state='open'`, explorationID
 		aRows, err := pg.Query(`
 SELECT node_id, asset_id FROM exploration_anchors WHERE node_id = ANY($1::bigint[])`,
 			"{"+strings.Join(parts, ",")+"}")
-		if err == nil {
-			for aRows.Next() {
-				var nodeID, assetID int64
-				if aRows.Scan(&nodeID, &assetID) == nil {
-					anchorMap[nodeID] = append(anchorMap[nodeID], assetID)
-				}
-			}
-			aRows.Close()
-		} else {
+		if err != nil {
 			log.Printf("[arbitration] 读锚资产失败: %v", err)
+			return nil, err
+		}
+		for aRows.Next() {
+			var nodeID, assetID int64
+			if err := aRows.Scan(&nodeID, &assetID); err != nil {
+				aRows.Close()
+				log.Printf("[arbitration] 解析锚资产行失败 exploration=%d: %v", explorationID, err)
+				return nil, err
+			}
+			anchorMap[nodeID] = append(anchorMap[nodeID], assetID)
+		}
+		if err := aRows.Err(); err != nil {
+			aRows.Close()
+			log.Printf("[arbitration] 迭代锚资产失败 exploration=%d: %v", explorationID, err)
+			return nil, err
+		}
+		if err := aRows.Close(); err != nil {
+			log.Printf("[arbitration] 关闭锚资产游标失败 exploration=%d: %v", explorationID, err)
+			return nil, err
 		}
 	}
 
@@ -110,7 +131,7 @@ SELECT node_id, asset_id FROM exploration_anchors WHERE node_id = ANY($1::bigint
 		}
 		out = append(out, sig)
 	}
-	return out
+	return out, nil
 }
 
 // mustExplorationID 读任务的 exploration_id（派生挂点用；查不到返回 0——
@@ -129,7 +150,12 @@ func (s *Server) scanAndRecordConflicts(taskID, explorationID int64) {
 	if explorationID <= 0 {
 		return
 	}
-	signals := s.buildIntentSignals(explorationID)
+	signals, err := s.buildIntentSignals(explorationID)
+	if err != nil {
+		// 信号读取不完整时放弃本轮冲突检测，绝不把部分意图喂给冲突仲裁（漏判风险）。
+		log.Printf("[arbitration] 意图信号读取失败 task=%d exploration=%d: %v", taskID, explorationID, err)
+		return
+	}
 	if len(signals) < 2 {
 		return
 	}

@@ -77,7 +77,7 @@ type conflictArbitrationOverview struct {
 }
 
 // listOpenConflictsForArbitration 读全部 open 冲突（调度器每 tick 的候选流）。
-func (s *Server) listOpenConflictsForArbitration() []conflictArbitrationOverview {
+func (s *Server) listOpenConflictsForArbitration() ([]conflictArbitrationOverview, error) {
 	pg := s.m.pg
 	rows, err := pg.Query(`
 SELECT c.id, c.exploration_id, COALESCE(t.id,0), c.detect_rule, c.a_node_id, c.b_node_id
@@ -86,18 +86,24 @@ LEFT JOIN tasks t ON t.exploration_id = c.exploration_id AND t.deleted_at IS NUL
 WHERE c.state = 'open'
 ORDER BY c.id`)
 	if err != nil {
-		return nil
+		log.Printf("[arbitration] 读 open 冲突失败: %v", err)
+		return nil, err
 	}
 	defer rows.Close()
 	var out []conflictArbitrationOverview
 	for rows.Next() {
 		var o conflictArbitrationOverview
 		if err := rows.Scan(&o.ConflictID, &o.ExplorationID, &o.TaskID, &o.RuleID, &o.ANodeID, &o.BNodeID); err != nil {
-			continue
+			log.Printf("[arbitration] 解析 open 冲突行失败: %v", err)
+			return nil, err
 		}
 		out = append(out, o)
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		log.Printf("[arbitration] 迭代 open 冲突失败: %v", err)
+		return nil, err
+	}
+	return out, nil
 }
 
 // conflictRescanKey 是周期重扫的全局水位键（60s 一轮——planner/edge/bizmodeler
@@ -144,7 +150,12 @@ func (sc *Scheduler) fireConflictArbitration() {
 			}
 		}
 	}
-	overviews := sc.s.listOpenConflictsForArbitration()
+	overviews, err := sc.s.listOpenConflictsForArbitration()
+	if err != nil {
+		// 候选流不完整时放弃本 tick 唤醒，避免基于部分冲突漏判/误推进水位。
+		log.Printf("[arbitration] open 冲突候选流读取失败: %v", err)
+		return
+	}
 	if len(overviews) == 0 {
 		return
 	}

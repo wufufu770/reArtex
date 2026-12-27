@@ -133,6 +133,10 @@ SELECT id, name, state, COALESCE(summary,'')
 		}
 		items = append(items, map[string]any{"id": id, "name": name, "state": state, "summary": summary})
 	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, 500, fmt.Sprintf("查重检索迭代失败: %v", err))
+		return
+	}
 	writeJSON(w, 200, map[string]any{"query": q, "count": len(items), "strategies": items})
 }
 
