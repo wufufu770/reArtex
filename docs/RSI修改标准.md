@@ -1,4 +1,4 @@
-# RSI 修改标准（0.15.18 建标，现行口径 0.18.247（以 VERSION 为准））
+# RSI 修改标准（0.15.18 建标，现行口径 0.18.386（以 VERSION 为准））
 
 > 来源：外部实现工具包 phase4 `MODIFICATION_STANDARDS.md`，按本仓文件树重写。
 > 执行器：`scripts/rsi_guard.py`——**脚本默认仍为观察模式**（不带 `--enforce` 只

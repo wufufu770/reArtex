@@ -284,8 +284,31 @@ def commit_messages_in_range(base: str | None) -> str:
         return run_git(["log", "-1", "--pretty=%B"])
 
 
+# 惯例尾缀只允许剥离最后一处（历史行可能重复拼接两次），正文含「提交信息」字样时不误剥。
+# 登记列与提交理由行两侧同等规范化，避免「提交理由含尾缀、登记列只写一次」死锁。
+_TAIL_RE = re.compile(
+    r"——此串原样出现在(?:(?!——此串原样出现在)[^\n|])*?"
+    r"提交信息「Tier-0 例外理由：」行"
+    r"(?:，即 `--allow-tier0` 匹配串)?\s*$"
+)
+
+
+def strip_convention_tail(reason: str) -> str:
+    """剥离理由末尾所有 A-16 登记惯例尾缀（登记列与提交理由行同口径）。
+
+    历史 append-only 校正行可能重复拼接两遍尾缀，循环剥离至稳定点，
+    使单次/两次尾缀与无尾缀形态统一归一为同一精确理由串。
+    """
+    cur = reason.strip()
+    while True:
+        nxt = _TAIL_RE.sub("", cur).strip()
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
 def tier0_reason_lines_in_range(base: str | None) -> list[str]:
-    """抽取区间每个提交里的「Tier-0 例外理由：」行全文（A-16 留痕逐条校验用）。
+    """抽取区间每个提交里的「Tier-0 例外理由：」规范化理由（A-16 留痕逐条校验用）。
 
     --base 取 base..HEAD；区间不可得时退回最新一条（与 commit_messages_in_range 同口径，
     从宽但绝不静默跳过）。--staged 没有提交信息，返回空列表。
@@ -297,23 +320,16 @@ def tier0_reason_lines_in_range(base: str | None) -> list[str]:
         raw = run_git(["log", "--pretty=%B", f"{base}..HEAD"])
     except Exception:
         raw = run_git(["log", "-1", "--pretty=%B"])
-    return [line.strip()[len(marker):].strip() for line in raw.splitlines()
+    return [strip_convention_tail(line.strip()[len(marker):]) for line in raw.splitlines()
             if line.strip().startswith(marker)]
 
 
 def registered_tier0_reasons() -> set[str]:
     """A-16 append-only 例外登记表中逐条登记的精确理由集合（fail-closed）。
 
-    只解析表格第 4 列（理由列），剥离「——此串原样出现在...「Tier-0 例外理由：」行」
-    惯例尾缀后整串相等比较；不做全文子串匹配，避免理由前缀被当作已登记放行。
-    缺失/不可读时返回空集合。
+    只解析表格第 4 列（理由列），与提交理由行同等剥离登记惯例尾缀后整串相等比较；
+    不做全文子串匹配，避免理由前缀被当作已登记放行。缺失/不可读时返回空集合。
     """
-    # 尾缀只允许剥离最后一处（历史行可能重复拼接两次），正文含「提交信息」字样时不误剥。
-    tail_re = re.compile(
-        r"——此串原样出现在(?:(?!——此串原样出现在)[^\n|])*?"
-        r"提交信息「Tier-0 例外理由：」行"
-        r"(?:，即 `--allow-tier0` 匹配串)?\s*$"
-    )
     reasons: set[str] = set()
     try:
         with open("docs/SECURITY-HARDENING.md", encoding="utf-8") as f:
@@ -323,7 +339,7 @@ def registered_tier0_reasons() -> set[str]:
                 cols = [c.strip() for c in line.strip().strip("|").split("|")]
                 if len(cols) < 5:
                     continue
-                reason = tail_re.sub("", cols[3]).strip()
+                reason = strip_convention_tail(cols[3])
                 if len(reason) > 10:
                     reasons.add(reason)
     except OSError:
@@ -428,12 +444,13 @@ def main() -> int:
         messages = commit_messages_in_range(args.base)
         reason_lines = tier0_reason_lines_in_range(args.base)
         registry = registered_tier0_reasons()
+        allow_reason = strip_convention_tail(args.allow_tier0.strip())
         if args.allow_tier0.strip() not in messages:
             violations.append(
                 "[Tier-0 例外留痕缺失] --allow-tier0 的理由未出现在区间提交信息中——"
                 "把同一段理由写进本次提交的 message（git commit -m）后再推。"
             )
-        elif args.allow_tier0.strip() not in reason_lines:
+        elif allow_reason not in reason_lines:
             violations.append(
                 "[Tier-0 例外留痕缺失] --allow-tier0 的理由不是区间任何提交的"
                 "「Tier-0 例外理由：」行——禁止用无关通用串充当例外理由。"
@@ -467,8 +484,9 @@ def main() -> int:
         return 0
 
     if tier0_exceptions and args.enforce:
+        note = ("理由已校验留痕" if args.base else "留痕将在 CI --base 校验")
         print(
-            f"rsi_guard[强制] 通过（Tier-0 例外 {len(tier0_exceptions)} 条，理由已校验留痕；"
+            f"rsi_guard[强制] 通过（Tier-0 例外 {len(tier0_exceptions)} 条，{note}；"
             "请确认 docs/SECURITY-HARDENING.md 例外登记已更新）。"
         )
         return 0

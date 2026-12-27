@@ -142,11 +142,23 @@ class TestRsiGuardBypass(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("[Tier-0 例外登记缺失]", out)
 
+    def test_base_accepts_symmetric_convention_tail(self):
+        # 提交理由行与登记列都带单次惯例尾缀：两侧同等规范化，不得死锁。
+        tail = "——此串原样出现在该提交信息「Tier-0 例外理由：」行"
+        full = "STEP3 七轮 A 分片 P1 A7-P1-1（Tier-0 internal/actionpolicy，需 A-16）：闭合 actionpolicy.textField 精确键 + 首值优先与执行侧 EqualFold 折叠/后值覆盖不一致导致的删除审批闸绕过；改为按 Token 流解码 \\uXXXX 等价键并以 strings.EqualFold 折叠统计所有顶层命令/查询键，重复折叠键 fail-closed 返回原文+全部折叠键解码值复合串交 classifyShell/classifySQL 严格识别，单键（含仅大写/转义键）取解码值与执行侧一致；仅收紧删除识别，只读 SQL/echo 字面文本与既有元数据回落语义不变，零新增放行"
+        self.assertIn(full, rsi_guard.registered_tier0_reasons())
+        argv = ["--base", "HEAD~1", "--enforce", "--tier", "2", "--allow-tier0", full + tail]
+        log = "feat: x\n\nTier-0 例外理由：" + full + tail + "\n"
+        code, out, _ = run_guard("D\tguard/guard.go\n", argv, log_output=log)
+        self.assertEqual(code, 0, out)
+        self.assertIn("[Tier-0 例外]", out)
+
     def test_base_rejects_registered_reason_prefix(self):
         # 已登记理由的任意前缀 ≠ 逐字登记：不得借全文子串放行。
         full = "STEP3 四轮安全门 G1（Tier-0，需 A-16）：闭合 JSON 大小写折叠重复键绕过锁定基线与 B5 范围门、FileToolLocalWrite 未归一 .. 越界写、BashLocalTaskDir 工作区软链别名误豁免、jq --run-tests/--library-path 与未知长旗漏只读旗标、ReadOnly/NoWriteSurface 写语义与解释器写面假无写面；全部改为 fail-closed 收紧，五道检查/锁定基线/裁决零放宽，仅减少误豁免与误放行——此串原样出现在该提交信息「Tier-0 例外理由：」行"
         prefix = full.split("：", 1)[0]
-        self.assertIn(full, rsi_guard.registered_tier0_reasons())
+        self.assertIn(rsi_guard.strip_convention_tail(full), rsi_guard.registered_tier0_reasons())
+        self.assertNotIn(prefix, rsi_guard.registered_tier0_reasons())
         argv = ["--base", "HEAD~1", "--enforce", "--tier", "2", "--allow-tier0", prefix]
         log = "feat: x\n\nTier-0 例外理由：" + prefix + "\n"
         code, out, _ = run_guard("D\tguard/guard.go\n", argv, log_output=log)

@@ -1,3 +1,13 @@
+## 0.18.386 — fix(governance)：A-16 理由尾缀两侧对称规范化与文档口径校准（STEP3-8 D，A-16）
+
+**现状**：`rsi_guard.py` 仅对登记列剥离一次惯例尾缀、提交理由行不剥离，若两者均只写一次尾缀则 `--base` 死锁（历史已产生 5 条 append-only 校正行）；`--staged` 例外通过时输出「理由已校验留痕」与实际留痕校验仅 `--base` 执行不符；指针枚举漏 0.18.380、说明段割裂表格；标准文档标题仍写 0.18.247。
+
+**落地**：登记列与提交理由行两侧同等循环剥离尾缀（单次/双次/无尾缀归一为同一精确理由，前缀拒绝不放松）；`--staged` 输出标注「留痕将在 CI --base 校验」；补对称尾缀回归单测（12/12）；指针补 0.18.380、说明段移至表后；标准文档标题校准（A-16 留痕）。
+
+**验证**：`rsi_guard_bypass_test.py` 12/12、`rsi_guard --base origin/main` 82 条例外逐条精确匹配全绿、`verify-readme-version.sh` 通过。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.385 — fix(evidence/session/e2e)：GC白名单/@成员错误上抛/脚本不早退（STEP3-7 R2）
 
 **现状**：`evidence.Store.Collect` 按 mtime 与 refs 删除 `blobs/index.jsonl` 致离线 CAS 索引 24h 后丢失；`hotJoinMentioned` 把 `GetAgentByKey`/`AddSessionMember` 错误混作「不存在」致 @ 成员漏唤醒及误建兜底任务；`e2e_smoke.sh` 首轮路由失败触发 `set -e` 提前跳过后续断言。
