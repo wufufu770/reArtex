@@ -165,8 +165,10 @@ pre{background:#f5f5f5;padding:.75rem;border-radius:4px;overflow-x:auto;font-siz
 	fmt.Fprintf(&b, "<h1>reArtex 渗透测试发现报告</h1><p class=\"meta\">生成时间 %s · %d 条发现</p>",
 		generatedAt.Format("2006-01-02 15:04:05"), len(fs))
 	for _, f := range fs {
+		// 存量乱值可能落在 Severity/Status 上：class 属性与正文同样必须转义，
+		// 避免破坏标记或注入可执行内容。
 		fmt.Fprintf(&b, `<div class="finding"><span class="sev sev-%s">%s</span> <strong>%s</strong> <span class="meta">[%s]</span>`,
-			f.Severity, severityCN(f.Severity), htmlEscape(findingTitle(f)), statusCN(f.Status))
+			htmlEscape(f.Severity), htmlEscape(severityCN(f.Severity)), htmlEscape(findingTitle(f)), htmlEscape(statusCN(f.Status)))
 		if label := findingDimensionLabel(f); label != "" {
 			fmt.Fprintf(&b, `<div class="meta">%s</div>`, htmlEscape(label))
 		}

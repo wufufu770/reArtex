@@ -526,19 +526,27 @@ FROM group_quota_reservations WHERE id=$1`, reservationID).Scan(&input, &output)
 	return input, output, nil
 }
 
-// MarkQuotaReservationDispatched 标记"请求确实发出去了"。
+// MarkQuotaReservationDispatched 标记"请求确实发出去了"，返回标记是否真正
+// 落在仍处于 held 的预扣上。
 //
 // 必须在请求发出前调用：崩在 dispatch 与 settle 之间时，预扣仍留在"已计费"
 // 状态，不会被误当成"没发出"而释放（= 白嫖供应商的计费窗口）。
-func (d *DB) MarkQuotaReservationDispatched(reservationID int64) error {
+// 只改 held 行并返回受影响行数：已结算/已释放的预扣不得被回写 dispatched=true，
+// 以免调用点与清扫器（只扫 held 行）口径脱节。
+func (d *DB) MarkQuotaReservationDispatched(reservationID int64) (bool, error) {
 	if err := d.ensureQuotaSchema(); err != nil {
-		return err
+		return false, err
 	}
-	if _, err := d.Exec(`UPDATE group_quota_reservations SET dispatched = true WHERE id = $1`,
-		reservationID); err != nil {
-		return fmt.Errorf("标记预扣已发出失败: %w", err)
+	res, err := d.Exec(`UPDATE group_quota_reservations SET dispatched = true WHERE id = $1 AND status = 'held'`,
+		reservationID)
+	if err != nil {
+		return false, fmt.Errorf("标记预扣已发出失败: %w", err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取预扣发出标记结果失败: %w", err)
+	}
+	return n > 0, nil
 }
 
 // QuotaSettleInfo 是一次结算后的群组额度快照（方案 v3 缺陷 C2：50%/80% 预算

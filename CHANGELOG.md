@@ -1,3 +1,13 @@
+## 0.18.328 — fix(report/notify/quota)：HTML 转义/飞书体积/failover 留痕与派发一致（STEP3 B-P2-6 / D-P2-9/10/13）
+
+**现状**：HTML 导出 `severity`/`status` 未转义；飞书批次仅按纯文本体积估算漏 JSON 转义膨胀；`llmpool.Complete` 故障转移漏 `OnFailover`；quota `MarkDispatched` 与本地 `dispatched` 语义冲突。
+
+**落地**：severity/status 统一 `htmlEscape`；飞书按最终 JSON 编码体积计预算；Complete 补 `OnFailover`；`MarkQuotaReservationDispatched` 加 `status='held'` 守卫并返回生效标志，本地 `dispatched` 与之同源。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；19 包定向隔离回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.327 — fix(agent)：指纹 Schema 形状/凭证消费/压缩隔离/缓存计数（STEP3 B-P2-2..5）
 
 **现状**：指纹 memo 形状键漏 InputSchema 致同代热改误报命中；ActionGate 在动作识别前无条件消费一次性回放凭证；冷图压缩 fail-fast 全局单键使单任务失败拖垮全进程、兜底后清 `blockFails` 致毒丸出队失效；ResultCache 并发 `size` 双减下溢。

@@ -256,6 +256,9 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			n := order[i+1]
 			log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
 				m.Name, m.Model, n.Name, n.Model, trimErr(err))
+			if p.OnFailover != nil {
+				p.OnFailover(m.Name+"/"+m.Model, n.Name+"/"+n.Model, trimErr(err))
+			}
 		}
 	}
 	if lastErr == nil {

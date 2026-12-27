@@ -112,9 +112,23 @@ func feishuSeverityTemplate(severity string) string {
 	}
 }
 
-// feishuMaxCardBytes 是卡片内容的保守上限。飞书对卡片有体积限制，超了整条被拒；
-// 取一个明显低于官方上限的值，把 JSON 包装开销也算进来。
+// feishuMaxCardBytes 是最终 JSON 请求体的保守上限。飞书对卡片有体积限制，
+// 超了整条被拒；取一个明显低于官方上限的值。
 const feishuMaxCardBytes = 24000
+
+// feishuReservedBytes 预留给卡片外壳（msg_type/config/header/title/加签）、
+// 汇总开头行与「查看全部」按钮的**最终 JSON 编码体积**。
+const feishuReservedBytes = 1024
+
+// feishuElementBytes 按单个 div 元素**最终 JSON 编码体积**计量，
+// 含 div 外壳、元素间逗号与内容中 \、"、<>& 的 json.Marshal 转义膨胀。
+func feishuElementBytes(content string) int {
+	b, err := json.Marshal(feishuMarkdownDiv(content))
+	if err != nil {
+		return jsonByteSize(content) + feishuReservedBytes
+	}
+	return len(b) + 1 // 元素间逗号
+}
 
 // feishuCard 构造交互式卡片，返回卡片与**实际写入的条目数**。
 // kept 的用途同 markdownBody：只有真正进了卡片的条目才该被标记为已送达。
@@ -123,8 +137,8 @@ func feishuCard(m Message) (map[string]any, int) {
 	kept := 0
 	if m.Batch {
 		// 先按整条打包再拼头部：头部要写「其余 N 条将在下一条消息继续」，
-		// N 必须来自实际装下的条数。
-		kept = packItemCount(m.Items, feishuMaxCardBytes, markdownReservedBytes, "", byteSize, func(it Item, idx int) string {
+		// N 必须来自实际装下的条数。预算按最终 JSON 编码体积计。
+		kept = packItemCount(m.Items, feishuMaxCardBytes, feishuReservedBytes, "", feishuElementBytes, func(it Item, idx int) string {
 			return feishuBatchLine(it, idx+1)
 		})
 		items := m.Items[:kept]

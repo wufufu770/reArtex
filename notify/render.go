@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"encoding/json"
 	"strings"
 	"unicode/utf8"
 )
@@ -123,6 +124,19 @@ func packItemCount(items []Item, maxSize, reserve int, footer string, size func(
 // 出现裸的 func(s string) int 闭包，否则很难一眼看出用的是哪种口径。
 func byteSize(s string) int { return len(s) }
 func runeSize(s string) int { return utf8.RuneCountInString(s) }
+
+// jsonByteSize 返回 s 经 json.Marshal 编码后的字节数（含首尾引号与转义膨胀）。
+//
+// JSON 编码会把 \、" 各扩成一倍，把 <、>、& 扩成 \u003c/\u003e/\u0026（6 倍）；
+// 以卡片 JSON 投递的渠道必须按最终编码体积计预算，否则纯文本长度合格的批次
+// 在序列化后会超出平台上限而被整条拒收。
+func jsonByteSize(s string) int {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return len(s) + 2
+	}
+	return len(b)
+}
 
 // assetLine 把资产列表渲染成一行展示文本，超过 limit 个时省略其余并标注总数。
 // 一个漏洞可能锚定几十个资产，全列出来会挤爆消息。
