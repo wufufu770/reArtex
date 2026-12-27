@@ -351,22 +351,37 @@ func (r *BgTaskRegistry) OnFinished(ctx context.Context, info actool.TaskInfo) {
 		// 被显式停掉（TaskStop）：不是「被回收」，所以是 failed 而不是 lost。
 		state = db.BgTaskStateFailed
 	}
+	// 已离开 running 的行（例如已被回收器闭合为 lost）不播报、不覆写。
+	if row.State != db.BgTaskStateRunning {
+		return
+	}
 	notice := bgCompletionNotice(info)
 	code := info.ExitCode
-	// 先 CAS 关账，再播报完成：提醒先投会让已被回收器闭合为 lost 的命令
-	// 收到「已完成」提醒（账本终态与播报不一致）。CAS 失败一律不播报。
-	// notified 在此表示「CAS 成功后随即投递提醒」；投递失败仅记日志，账本已闭合。
-	if err := store.UpdateBgTaskState(ctx, row.ID, state, &code, notice, r.now(), r.remind != nil); err != nil {
+	// 播报口径必须是关账后的终态：row 是读时的 running 行，不能原样递给 Deliver
+	// （否则 hint 里的 state 会停在 running，与账本终态不一致）。
+	deliverRow := *row
+	deliverRow.State = state
+	deliverRow.ExitCode = &code
+	deliverRow.Notice = notice
+
+	// notified_at 只能在 UpdateBgTaskState 的 CAS 里落库，因此「提醒是否投递成功」
+	// 必须先于 CAS 确定：先播报再按结果关账，投递失败时 notified=false（不把
+	// 未送达的提醒误记成已通知），投递成功才盖 notified_at。CAS 的 state='running'
+	// 仍负责排他与防覆写（ErrBgTaskStateChanged 静默返回）。
+	notified := false
+	if r.remind != nil {
+		if err := r.remind.Deliver(ctx, deliverRow, notice); err != nil {
+			log.Printf("[bg_task] 完成提醒投递失败（%s）: %v", info.ID, err)
+		} else {
+			notified = true
+		}
+	}
+	if err := store.UpdateBgTaskState(ctx, row.ID, state, &code, notice, r.now(), notified); err != nil {
 		if errors.Is(err, db.ErrBgTaskStateChanged) {
-			return // 已被回收器闭合为 lost：不再覆写、不播报，也不报错误日志
+			return // 已被回收器闭合为 lost：不再覆写、不报错误日志
 		}
 		log.Printf("[bg_task] 收尾后台命令 %s 失败（不播报）: %v", info.ID, err)
 		return
-	}
-	if r.remind != nil {
-		if err := r.remind.Deliver(ctx, *row, notice); err != nil {
-			log.Printf("[bg_task] 完成提醒投递失败（%s）: %v", info.ID, err)
-		}
 	}
 }
 

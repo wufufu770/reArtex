@@ -65,9 +65,16 @@ func main() {
 }
 
 func run() int {
+	// 配置损坏不得静默回落默认 data 目录：DataDirErr 把 LoadErr 的解析/读取错误
+	// 明确上抛，启动期直接失败退出。
+	defaultDataDir, err := config.DataDirErr()
+	if err != nil {
+		log.Printf("[config] 读取 data_dir 失败: %v", err)
+		return 1
+	}
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
-		dataDir = flag.String("data", config.DataDir(), "data/work directory (precedence: -data flag > ARTEX_DATA_DIR env > config.json data_dir > data/ next to the binary; never deleted on version updates)")
+		dataDir = flag.String("data", defaultDataDir, "data/work directory (precedence: -data flag > ARTEX_DATA_DIR env > config.json data_dir > data/ next to the binary; never deleted on version updates)")
 		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
 		showVer = flag.Bool("version", false, "print build version and exit")
 	)
@@ -112,7 +119,11 @@ func run() int {
 
 	// surface which config file the binary reads (absolute, so `go run`'s relative
 	// "config.json" — resolved against the CWD — is unambiguous).
-	cfgPath := config.Path()
+	cfgPath, err := config.PathErr()
+	if err != nil {
+		log.Printf("[config] 确定配置文件路径失败: %v", err)
+		return 1
+	}
 	if abs, e := filepath.Abs(cfgPath); e == nil {
 		cfgPath = abs
 	}
@@ -148,7 +159,12 @@ func run() int {
 	settle := time.AfterFunc(selfupdate.SettleDelay, selfupdate.Settle)
 	defer settle.Stop()
 
-	skillDir := config.SkillDir()
+	skillDir, err := config.SkillDirErr()
+	if err != nil {
+		// 目录建不出来或配置损坏 ⇒ 拒绝继续启动（不静默用不可用的技能目录）。
+		log.Printf("[config] 技能目录初始化失败: %v", err)
+		return 1
+	}
 	if abs, err := filepath.Abs(skillDir); err == nil {
 		skillDir = abs
 	}

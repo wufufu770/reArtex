@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,7 +118,12 @@ func tier0WrapHookRunnerInstalled() bool {
 // （嵌入式 / 测试）同样满足冻结自检，避免出现「同进程里有的 Server 装了、
 // 有的没装」的漂移。
 func installTier0SecretConfigPath() {
-	cfg := config.Path()
+	cfg, err := config.PathErr()
+	if err != nil {
+		// server.New 不能改签名，沿用它在 checkTier0HooksInstalled 失败时的
+		// fail-closed 口径：路径算不清 ⇒ 秘密清单无法登记 ⇒ 拒绝启动。
+		log.Fatalf("[tier0] 确定配置文件路径失败，拒绝启动: %v", err)
+	}
 	if abs, err := filepath.Abs(cfg); err == nil {
 		cfg = abs
 	}
@@ -131,7 +137,10 @@ func installTier0SecretConfigPath() {
 // 无需登记（不存在无秘密可守）。pathguard 没有导出读面，这里以只读路径探针
 // （不读文件内容）观察它是否会拒绝本实例的配置文件路径。
 func tier0SecretConfigPathInstalled() bool {
-	cfg := config.Path()
+	cfg, err := config.PathErr()
+	if err != nil {
+		return false // 路径算不清 ⇒ 无法证明秘密路径已登记，fail-closed
+	}
 	if abs, err := filepath.Abs(cfg); err == nil {
 		cfg = abs
 	}

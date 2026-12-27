@@ -2044,7 +2044,12 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 	return t.readExpTool("list_goals", "列出本任务的目标节点及其状态（open/met），用于判断是否达成。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
-			g, _ := t.ts.ListByKind(db.KindGoal, 100)
+			g, err := t.ts.ListByKind(db.KindGoal, 100)
+			if err != nil {
+				// DB 读失败必须返回错误结果；否则 "null" 会被当成成功结果
+				// 缓存 15 分钟（投毒），并让 planner 误判目标为空。
+				return actool.Errorf(fmt.Sprintf("读取目标列表失败：%v", err)), nil
+			}
 			return jsonResult(g)
 		})
 }
@@ -2930,7 +2935,7 @@ func (t *ToolSet) markGoalUnreachableTool() actool.CoreTool {
 			}
 			// 写后失效：list_goals 有 15 分钟结果缓存且键不含 content_version，不淘汰
 			// 的话 planner 同参重读会拿到标记前的旧目标状态。
-			invalidateResultCache("list_goals", t.taskID)
+			invalidateResultCache("list_goals", t.scopeTaskID())
 			return actool.Text(fmt.Sprintf("目标 %d 已标记为不可达并暂停任务等待人工裁定；原因：%s", id, reason)), nil
 		})
 }

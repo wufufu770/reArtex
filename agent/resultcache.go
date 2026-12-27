@@ -100,6 +100,8 @@ func resultCacheOutputHasSecret(output []byte) bool {
 
 // resultCacheEntry 是一条缓存（完整内容块的 JSON + 时间 + TTL + 身份副本）。
 // TaskID/AgentKey 在 get 时与调用身份二次比对，防御键构建遗漏导致的串用。
+// Gen 是写入时该任务的缓存代际号：evict 先翻代再删条目，get 拒绝代际过期的
+// 陈旧条目，杜绝「evict 前开始的读在 evict 后 put 把旧状态写回」。
 type resultCacheEntry struct {
 	Tool     string          `json:"tool"`
 	Content  json.RawMessage `json:"content"`
@@ -107,6 +109,7 @@ type resultCacheEntry struct {
 	TTL      time.Duration   `json:"ttl"`
 	TaskID   int64           `json:"task_id"`
 	AgentKey string          `json:"agent_key"`
+	Gen      uint64          `json:"gen"`
 }
 
 // resultCacheIdentity 是缓存键的运行身份：任务身份 + 调用方角色。
@@ -142,6 +145,13 @@ type ResultCache struct {
 	size  atomic.Int64
 	hits  sync.Map // tool -> *atomic.Int64（命中计数）
 	drops sync.Map // tool -> *atomic.Int64（秘密丢弃计数）
+	gen   sync.Map // taskID -> *atomic.Uint64（写后失效的代际号）
+}
+
+// generation 返回某任务的当前缓存代际号（首次访问时建 0 代）。
+func (c *ResultCache) generation(taskID int64) *atomic.Uint64 {
+	v, _ := c.gen.LoadOrStore(taskID, &atomic.Uint64{})
+	return v.(*atomic.Uint64)
 }
 
 func (c *ResultCache) key(tool string, id resultCacheIdentity, args json.RawMessage) string {
@@ -178,6 +188,13 @@ func (c *ResultCache) get(tool string, id resultCacheIdentity, args json.RawMess
 	if e.TaskID != id.TaskID || e.AgentKey != id.AgentKey {
 		return nil, "", false // 身份二次比对：键构建遗漏/损坏条目不得出货
 	}
+	if e.Gen != c.generation(id.TaskID).Load() {
+		// 代际已翻（evict 后旧读的迟到写入）：删掉陈旧条目，重新执行。
+		if _, loaded := c.m.LoadAndDelete(k); loaded {
+			c.size.Add(-1)
+		}
+		return nil, "", false
+	}
 	if time.Since(e.CachedAt) > e.TTL {
 		// 仅当确实从 map 删掉了条目才递减 size：与 evict 并发命中同键时
 		// LoadAndDelete 只有一方 loaded=true，杜绝双减下溢与 512 上限失守。
@@ -198,10 +215,17 @@ func (c *ResultCache) get(tool string, id resultCacheIdentity, args json.RawMess
 }
 
 // put 写一条缓存（身份缺失/白名单外/错误结果/带 Extra 注入的结果/命中秘密
-// 模式均不写）。
-func (c *ResultCache) put(tool string, id resultCacheIdentity, args json.RawMessage, res actool.Result) {
+// 模式均不写）。可选的 gen 是读开始前抓到的代际号；evict 已翻代则拒绝写入旧状态。
+func (c *ResultCache) put(tool string, id resultCacheIdentity, args json.RawMessage, res actool.Result, gen ...uint64) {
 	if !id.valid() || classifyResultCache(tool) != ResultCacheCacheable || res.IsError || len(res.Extra) > 0 {
 		return
+	}
+	entryGen := c.generation(id.TaskID).Load()
+	if len(gen) > 0 {
+		entryGen = gen[0]
+	}
+	if c.generation(id.TaskID).Load() != entryGen {
+		return // 读在 evict 前开始：旧状态不得回写
 	}
 	b, err := json.Marshal(res.Content)
 	if err != nil {
@@ -223,6 +247,7 @@ func (c *ResultCache) put(tool string, id resultCacheIdentity, args json.RawMess
 		TTL:      resultCacheAllowlist[tool],
 		TaskID:   id.TaskID,
 		AgentKey: id.AgentKey,
+		Gen:      entryGen,
 	}); !loaded {
 		c.size.Add(1)
 	}
@@ -239,6 +264,9 @@ func (c *ResultCache) drop(tool string) {
 // 其它失效通道；planner 标完目标不可达后若同参重读 list_goals 会拿到旧状态并
 // 重新派活。drop() 只是计数 meter，不是淘汰，所以这里单独做 Range+Delete。
 func (c *ResultCache) evict(tool string, taskID int64) {
+	// 先翻代再删条目：此后任何旧代际的 put 都不得把写前读到的旧状态写回；
+	// 即使极端竞态下旧条目漏进 map，get 也会按 Gen 拒绝并清掉。
+	c.generation(taskID).Add(1)
 	c.m.Range(func(k, v any) bool {
 		e, ok := v.(resultCacheEntry)
 		if !ok {
@@ -260,6 +288,12 @@ func invalidateResultCache(tool string, taskID int64) {
 		return
 	}
 	globalResultCache.evict(tool, taskID)
+}
+
+// InvalidateGoalsResultCache 供 server 人工 CRUD 改 goal 节点后调用，幂等淘汰
+// 指定任务的 list_goals 结果缓存（15 分钟 TTL，键不含 content_version）。
+func InvalidateGoalsResultCache(taskID int64) {
+	invalidateResultCache("list_goals", taskID)
 }
 
 // globalResultCache 是进程级唯一实例；条目按 (taskID, role, 工具, 参数) 隔离，
@@ -312,12 +346,14 @@ func (w *resultCachedTool) Call(ctx context.Context, in json.RawMessage, tc *act
 		// fail-closed：缺 taskID 或角色 ⇒ 不读不写，直接真执行。
 		return w.CoreTool.Call(ctx, in, tc)
 	}
+	// 读开始前抓代际号：若其后发生写后失效，这次真执行的结果不得回写缓存。
+	gen := globalResultCache.generation(id.TaskID).Load()
 	if blocks, key8, ok := globalResultCache.get(w.Name(), id, in); ok {
 		return actool.Result{Content: append(blocks, cachedResultMarker(key8))}, nil
 	}
 	res, err := w.CoreTool.Call(ctx, in, tc)
 	if err == nil && !res.IsError {
-		globalResultCache.put(w.Name(), id, in, res)
+		globalResultCache.put(w.Name(), id, in, res, gen)
 	}
 	return res, err
 }

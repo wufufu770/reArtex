@@ -1,3 +1,13 @@
+## 0.18.371 — fix(config/goals/bg-task)：*Err启动接线/目标缓存代际/通知账本（STEP3-5 M2）
+
+**现状**：config `*Err` 变体未接启动路径仍吞错；人工 goal CRUD 不失效 `list_goals` 缓存、`ListByKind` 读错投毒 `"null"` 15 分钟、get→put 与 evict 无代际；bg_task 先 CAS 后播报致 `notified_at` 语义偏移；`cmd/artex` 契约测试硬编码匹配 `_ = httpSrv.Shutdown(...)`。
+
+**落地**：启动路径改 `*Err` 失败退出；`InvalidateGoalsResultCache` 接四处 CRUD、错误不缓存、`scopeTaskID` 失效与缓存代际号；bg_task 以终态播报并按投递结果唯一一次 CAS；契约测试改语义匹配并钉住 `httpSrv.Close()`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；`./cmd/artex` 单测通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.370 — fix(cve/reminders/reports/scheduler)：error透传/预算max口径/清理假500/先读后写（STEP3-5 K2）
 
 **现状**：`syncStatusContract` 丢 `SyncStatus` 的 error 字段；全局预算 worst 用两维使用率和排序可漏报 critical 且 `LIMIT 200` 漏峰值；报告事务提交后清理隔离副本失败返 500；`sweepExpiredLeases` 先写水位后读。

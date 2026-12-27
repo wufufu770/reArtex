@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -13,6 +14,17 @@ import (
 // 但入口是人类在 UI 上直接增删改;新增/修改后复用「复活任务」逻辑(admitTask resume:
 // 终态→running、解除暂停、必要时排队),删除不复活(按产品决策)。每个变更 handler 都走
 // beginTaskOperation/decInflight,避免与任务删除竞态(与意图 CRUD 一致)。
+
+// invalidateGoalsCache 按 Task.ID（PG 任务 id 的字符串形态）淘汰 agent 侧
+// list_goals 结果缓存；解析不出合法任务号则不动作（幂等、不影响 CRUD 主流程）。
+func invalidateGoalsCache(t *Task) {
+	if t == nil {
+		return
+	}
+	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		agent.InvalidateGoalsResultCache(id)
+	}
+}
 
 // listGoals 返回本任务的全部目标(text/vulnclass/state 拆好),供目标管理卡片渲染。
 func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +77,7 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	invalidateGoalsCache(t) // 人工改 goal ⇒ 淘汰 agent 侧 list_goals 缓存
 	if of, _ := t.Store.OriginFactID(); of > 0 && id > 0 {
 		_ = t.Store.Link(of, db.RelSpawns, id) // goal descends from the task root (origin fact)
 	}
@@ -124,6 +137,7 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	invalidateGoalsCache(t)                                // 人工改 goal ⇒ 淘汰 agent 侧 list_goals 缓存
 	t.NotifyGoalEdited(oldText, text)                      // 记「人修改了目标由 old 变为 new」触发并唤醒 planner
 	s.exceptionCenter().RaiseGoalChanged(t, oldText, text) // D-12-W2（0.15.151）：人工改目标 → goal_changed 异常立案（open 去重，best-effort 不阻断改目标）
 	s.reviveTask(t)                                        // 与新增一致:复活任务据新目标重判
@@ -206,6 +220,7 @@ func (s *Server) markGoalUnreachable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	invalidateGoalsCache(t) // goal 的 blocked_reason 已变 ⇒ 淘汰 list_goals 缓存
 	updated, err := t.Store.GetNode(gid)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -251,6 +266,7 @@ func (s *Server) deleteGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	invalidateGoalsCache(t)   // 人工删 goal ⇒ 淘汰 agent 侧 list_goals 缓存
 	t.NotifyGoalDeleted(text) // 记「人删除了该目标:…」触发并唤醒 planner(不复活任务)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
