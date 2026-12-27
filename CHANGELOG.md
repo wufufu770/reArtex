@@ -1,3 +1,13 @@
+## 0.18.340 — fix(scripts/governance)：空链恢复/e2e trap/废弃脚本防护/A-16 登记对齐（STEP3-2 D-P2）
+
+**现状**：`restore.sh` 空链占位与空串比对必失败且吞 psql 错；`e2e_smoke.sh` EXIT trap 在 `SRV` 赋值前等价于 `kill 0`；`prepare-norma.sh` 默认 `rm -rf` 230 个 Tier-0 跟踪文件；`docs/SECURITY-HARDENING.md:462` 0.18.309 理由串与实际提交信息失配、0.18.313 缺独立登记行。
+
+**落地**：restore 归一化空链占位并 fail-closed 真实查询错误；trap 仅 kill 非空 `SRV`；prepare-norma 默认拒绝执行（需 `FORCE_NORMA_REBUILD=1`）并同步 `.gitignore`；A-16 登记理由列校正为与提交信息逐字一致并补 0.18.313 独立行。
+
+**验证**：`bash -n` 三脚本全绿；A-16 理由串机器比对 exact match。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.339 — fix(notify+server)：黑面逃生/Telegram 转义/reporter 自定义触发/enrich Close/monitor 拨号守卫（STEP3-2 C/D-P2）
 
 **现状**：`ARTEX_NOTIFY_ALLOW_LOCAL=1` 连带放开 ForbiddenIP 恒拒黑面；Telegram 按未转义长度打包静默吞尾；失败 `report_finding` 全局 `continue` 吞自定义触发；`Manager.Close()` 未调 `m.enrich.Close()`；`monitor_github.go` 环境代理绕拨号守卫；pcap 落点未注入 `-data`。

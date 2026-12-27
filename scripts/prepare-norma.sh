@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# ⚠⚠ 已废弃 / 破坏性警告（0.18.335，Step 3 二轮 D-P2-5）⚠⚠
+# third_party/norma/ 现为随仓库分发的 230 个受 Tier-0 保护的跟踪文件（go.mod
+# replace 直接指向它，含领先模块缓存 v0.4.4 的字段与既有补丁）；.github/workflows/ci.yml
+# 已移除本脚本步骤并明确其有害。本脚本会 `rm -rf third_party/norma` 再从 go.mod
+# 指定版本重新生成并打补丁，将抹掉入库树里的修复、打回编译失败。
+# 默认拒绝执行；仅在显式 FORCE_NORMA_REBUILD=1 时才允许（自担破坏 Tier-0 跟踪文件后果）。
+# 保留本脚本只为不破坏外部引用，正常构建/测试绝不需要运行它。
+#
+# ── 以下为历史背景（重建路径，现已废弃）────────────────────────────────────
 # 把 norma 从只读的 Go 模块缓存复制到 third_party/norma，并应用仓库里的降权补丁。
 #
 # 为什么要这一步：norma 是上游依赖，模块缓存里的 v0.4.4 是只读共享的，不能直接改；
@@ -7,10 +16,21 @@
 # 打上仓库里可评审的补丁 patches/norma-privilege-drop.patch，再用 go.mod 的
 # replace 指向这份本地树。
 #
-# 幂等：每次都从模块缓存重新复制后再打补丁，所以重复跑结果一致。
+# 幂等（仅强制重建时）：每次都从模块缓存重新复制后再打补丁，所以重复跑结果一致。
 # 失败即报错：补丁打不上就非零退出，绝不留下半打的状态。
 
 set -euo pipefail
+
+if [ "${FORCE_NORMA_REBUILD:-}" != "1" ]; then
+  cat >&2 <<'EOF'
+⛔ scripts/prepare-norma.sh 已废弃并默认拒绝执行（0.18.335，D-P2-5）：
+   third_party/norma/ 是 230 个受 Tier-0 保护的跟踪文件，go.mod replace 直接指向它；
+   本脚本会 rm -rf third_party/norma 并从 go.mod 版本重新生成，抹掉入库树的修复与补丁。
+   CI 已移除该步骤并明确其有害；正常构建/测试无需运行本脚本。
+   确需强制重建（自担破坏 Tier-0 跟踪文件的后果）请显式设置 FORCE_NORMA_REBUILD=1。
+EOF
+  exit 1
+fi
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
@@ -20,10 +40,11 @@ MODULE_PATH="github.com/Autumn-27/norma"
 TARGET_DIR="third_party/norma"
 # 补丁集合：patches/ 下所有 norma-*.patch，按文件名排序依次应用。
 #
-# 为什么支持多个：本地依赖树（third_party/norma）是 gitignore 的生成物，每次都要
-# 重新生成 ⇒ 任何对它的改动都必须以**可评审的补丁**形式落在仓库里，否则会被下一次
-# 生成悄悄冲掉。原来只支持一个补丁，于是每加一处改动就只能改脚本或手改生成目录 ——
-# 两者都会在重新生成时丢失。
+# 为什么支持多个（历史口径，仅 FORCE_NORMA_REBUILD=1 强制重建时适用）：早期
+# third_party/norma 是从模块缓存重新生成的 gitignore 生成物 ⇒ 任何对它的改动都必须
+# 以**可评审的补丁**形式落在仓库里，否则会被下一次生成悄悄冲掉。当时只支持一个补丁，
+# 于是每加一处改动就只能改脚本或手改生成目录 —— 两者都会在重新生成时丢失。
+# 现行口径：third_party/norma 已入库并受 Tier-0 保护，不再重新生成。
 #
 # 顺序即依赖顺序：靠后的补丁可以假定靠前的已应用。
 PATCH_GLOB="patches/norma-*.patch"

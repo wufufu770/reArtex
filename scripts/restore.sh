@@ -58,9 +58,25 @@ psql_in() {
   fi
 }
 
-db_tail_query() { # 库内链尾 "seq digest"（空链输出空串），与 backup.sh 同一条查询
-  psql_in "$RESTORE_DB" -tAc \
-    "SELECT seq || ' ' || digest FROM audit_events ORDER BY seq DESC LIMIT 1" 2>/dev/null || true
+db_tail_query() { # 库内链尾 "seq digest"（空链/表未建输出空串），与 backup.sh 同一条查询
+  # stderr 落临时文件而不是 2>/dev/null || true：真实 psql 错误绝不能归一为空串
+  # （否则链头核对把「查询失败」当成「空链」而放行）；仅 audit_events 表不存在
+  # 与 backup.sh 的「（审计链为空：audit_events 表不存在）」等价，按空链处理。
+  local err_file="$1" out
+  if out="$(psql_in "$RESTORE_DB" -tAc \
+      "SELECT seq || ' ' || digest FROM audit_events ORDER BY seq DESC LIMIT 1" 2>"$err_file")"; then
+    printf '%s' "$out"
+    return 0
+  else
+    local rc=$?
+    if grep -qiE 'relation "[^"]*audit_events" does not exist' "$err_file" 2>/dev/null; then
+      printf ''
+      return 0
+    fi
+    echo "⛔ 审计链尾查询失败（不是「链为空」），恢复校验不能继续：" >&2
+    cat "$err_file" >&2
+    return "$rc"
+  fi
 }
 
 echo "── [1/4] 预检"
@@ -74,9 +90,20 @@ fi
 [ -r "$HEAD_TXT" ] || { echo "✗ 缺 $HEAD_TXT——审计链头没备份过，跨介质校验做不成，停止（校验没做成≠恢复成功）"; exit 2; }
 
 echo "── [2/4] 审计链头预读（破坏性动作之前，只读备份）"
-# 归一化：折叠空白串为单个空格（不删除——seq 与 digest 之间的分隔空格若删掉，
+# 归一化（stdin → stdout）：backup.sh 对空链写「（审计链为空）」、对 audit_events
+# 表不存在写「（审计链为空：audit_events 表不存在）」，两者与空串等价（空链），
+# 否则 restore 会把这三个等价表示比成「不一致」而误判恢复失败。
+# 非空链头仍折叠空白为单个空格（不删除——seq 与 digest 之间的分隔空格若删掉，
 # 「7 abc」和「79 bc」会比较相等，链头核对就被打穿了）。
-norm_head() { awk 'NF{$1=$1;print}' "$1"; }
+norm_head_text() {
+  local text
+  text="$(awk 'NF{$1=$1;print}')"
+  case "$text" in
+    ""|"（审计链为空）"|"（审计链为空：audit_events 表不存在）") printf '' ;;
+    *) printf '%s\n' "$text" ;;
+  esac
+}
+norm_head() { norm_head_text < "$1"; }
 EXPECT_HEAD="$(norm_head "$HEAD_TXT")"
 echo "   备份链头：${EXPECT_HEAD:-（空）}"
 
@@ -124,7 +151,9 @@ else
 fi
 
 echo "── [4/4] 审计链头核对"
-ACTUAL_HEAD="$(db_tail_query | awk 'NF{$1=$1;print}')"
+AUDIT_ERR_FILE="$(mktemp)"
+trap 'rm -f "$AUDIT_ERR_FILE"' EXIT
+ACTUAL_HEAD="$(db_tail_query "$AUDIT_ERR_FILE" | norm_head_text)"
 if [ "$EXPECT_HEAD" != "$ACTUAL_HEAD" ]; then
   echo "⛔ 审计链头不一致——数据没有还原到备份时刻的状态，停止："
   echo "   备份：${EXPECT_HEAD:-（空）}"
@@ -133,7 +162,7 @@ if [ "$EXPECT_HEAD" != "$ACTUAL_HEAD" ]; then
   echo "   排查结论与处置记进 docs/OPS-RUNBOOK.md「演练记录」或事件记录。"
   exit 1
 fi
-echo "   一致：$ACTUAL_HEAD"
+echo "   一致：${ACTUAL_HEAD:-（空链一致）}"
 
 if [ -n "${SMOKE_BINARY:-}" ]; then
   echo "── 冒烟：scripts/e2e_smoke.sh（恢复验证的最后一环）"

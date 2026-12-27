@@ -14,7 +14,10 @@ PORT="${2:-8791}"
 BASE="http://127.0.0.1:${PORT}"
 
 TMP=$(mktemp -d)
-trap 'kill "${SRV:-0}" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+# SRV 在后台启动赋值前不能 kill "${SRV:-0}"：0 是进程组，等价于 kill 0 自杀整个进程组。
+# 因此只在 SRV 已赋值（非空）时清理该子进程。
+SRV=""
+trap 'if [ -n "$SRV" ]; then kill "$SRV" 2>/dev/null || true; fi; rm -rf "$TMP"' EXIT
 
 export ARTEX_DATA_DIR="$TMP/data"
 export ARTEX_ADDR="127.0.0.1:${PORT}"
