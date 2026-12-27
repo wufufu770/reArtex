@@ -22,21 +22,55 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
   const [channelID, setChannelID] = React.useState<number | undefined>(undefined);
   const [state, setState] = React.useState<string | undefined>(undefined);
   const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState("");
   const pageSize = 50;
 
+  // 请求序号 + (channelID, state, page) 归属守卫：切筛选/翻页或重发后的并发响应不得串数据。
+  const fetchSeq = React.useRef(0);
+  const filtersRef = React.useRef({ channelID, state, page });
+  React.useEffect(() => {
+    filtersRef.current = { channelID, state, page };
+  }, [channelID, state, page]);
+
   const load = React.useCallback(() => {
+    const seq = ++fetchSeq.current;
+    const expected = { channelID, state, page };
+    const owned = () => {
+      const cur = filtersRef.current;
+      return (
+        seq === fetchSeq.current &&
+        cur.channelID === expected.channelID &&
+        cur.state === expected.state &&
+        cur.page === expected.page
+      );
+    };
     setLoading(true);
+    setError("");
     api
-      .notifyDeliveries({ channelId: channelID, state, page, pageSize })
+      .notifyDeliveries({ channelId: expected.channelID, state: expected.state, page: expected.page, pageSize })
       .then((r) => {
+        if (!owned()) return;
         setRows(r.deliveries);
         setTotal(r.total);
       })
-      .catch((e) => toast.error("读取投递记录失败：" + (e as Error).message))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (!owned()) return;
+        // 失败时清空旧渠道行，不把上一筛选条件的结果当成当前结果。
+        setRows([]);
+        setTotal(0);
+        const msg = (e as Error).message || "读取投递记录失败";
+        setError(msg);
+        toast.error("读取投递记录失败：" + msg);
+      })
+      .finally(() => {
+        if (seq === fetchSeq.current) setLoading(false);
+      });
   }, [channelID, state, page]);
   React.useEffect(() => {
     load();
+    return () => {
+      fetchSeq.current++;
+    };
   }, [load]);
 
   async function retry(id: number) {
@@ -95,6 +129,11 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
         <Button size="sm" variant="outline" onClick={load} disabled={loading}>
           <RefreshCwIcon className={loading ? "animate-spin" : ""} /> 刷新
         </Button>
+        {error && (
+          <Button size="sm" variant="outline" onClick={load} disabled={loading}>
+            重试
+          </Button>
+        )}
         <span className="text-muted-foreground ml-auto text-xs">共 {total} 条</span>
       </div>
 
@@ -114,7 +153,13 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.length === 0 ? (
+              {error ? (
+                <TableRow>
+                  <TableCell colSpan={7} className="text-destructive py-8 text-center">
+                    读取投递记录失败：{error}
+                  </TableCell>
+                </TableRow>
+              ) : rows.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={7} className="text-muted-foreground py-8 text-center">
                     {loading ? "加载中…" : "暂无投递记录"}

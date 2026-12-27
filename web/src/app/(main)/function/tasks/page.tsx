@@ -368,6 +368,7 @@ export default function TasksPage() {
   const escalationPollSeqRef = React.useRef(0);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
+  const [categoriesErr, setCategoriesErr] = React.useState("");
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [difficultyFilter, setDifficultyFilter] = React.useState<DifficultyFilter>("all");
@@ -532,11 +533,25 @@ export default function TasksPage() {
   // POLL_MS but usually comes back unchanged, and setTasks on an identical payload would
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
+  // 轮询与筛选重拉加请求序号 + 筛选条件归属守卫：慢 poll A 与快 poll B 乱序时
+  // 丢弃旧视图响应，避免已删任务复活或旧筛选覆盖新视图。
+  const listFetchSeqRef = React.useRef(0);
+  const filterRef = React.useRef({ difficulty: difficultyFilter, grade: gradeFilter });
+  React.useEffect(() => {
+    filterRef.current = { difficulty: difficultyFilter, grade: gradeFilter };
+  }, [difficultyFilter, gradeFilter]);
 
   const load = React.useCallback(() => {
+    const seq = ++listFetchSeqRef.current;
+    const expected = { difficulty: difficultyFilter, grade: gradeFilter };
+    const owned = () => {
+      const cur = filterRef.current;
+      return seq === listFetchSeqRef.current && cur.difficulty === expected.difficulty && cur.grade === expected.grade;
+    };
     api
-      .tasks({ difficulty: difficultyFilter, grade: gradeFilter })
+      .tasks({ difficulty: expected.difficulty, grade: expected.grade })
       .then((r) => {
+        if (!owned()) return;
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
@@ -544,6 +559,7 @@ export default function TasksPage() {
         setTasks(next);
       })
       .catch(() => {
+        if (!owned()) return;
         // Polling is best-effort; the next interval retries automatically.
       });
     // 升级提议（0.15.44 #12）：pending 列表随轮询刷新——agent 提议后人工在
@@ -586,15 +602,21 @@ export default function TasksPage() {
     [load],
   );
 
+  const categoriesFetchSeqRef = React.useRef(0);
   const loadCategories = React.useCallback(() => {
+    const seq = ++categoriesFetchSeqRef.current;
     api
       .taskCategories()
       .then((next) => {
+        if (seq !== categoriesFetchSeqRef.current) return;
         setCategories(next);
+        setCategoriesErr("");
         setCategoriesLoaded(true);
       })
-      .catch(() => {
-        // Category management remains retryable without blocking the task list.
+      .catch((e) => {
+        if (seq !== categoriesFetchSeqRef.current) return;
+        // 读失败保留上次成功快照并展示显式错误态，不把失败伪装成「还没有任何分类」。
+        setCategoriesErr((e as Error).message || "读取分类失败");
       });
   }, []);
 
@@ -602,7 +624,11 @@ export default function TasksPage() {
     load();
     loadCategories();
     const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
+    return () => {
+      clearInterval(i);
+      listFetchSeqRef.current++;
+      categoriesFetchSeqRef.current++;
+    };
   }, [load, loadCategories]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
@@ -1091,6 +1117,8 @@ export default function TasksPage() {
                     )}
                     <MoveTasksCategoryDialog
                       categories={categories}
+                      categoriesErr={categoriesErr}
+                      onRetryCategories={loadCategories}
                       count={selectedIds.size}
                       moving={movingCategory}
                       onMove={moveSelectedTasksCategory}
@@ -1112,6 +1140,16 @@ export default function TasksPage() {
                   autoHandoff={handoff}
                 />
               </div>
+              {categoriesErr && (
+                <div className="mx-4 flex items-center justify-between gap-3 rounded-md border px-3 py-2 lg:mx-6">
+                  <p className="text-destructive text-xs">
+                    分类读取失败：{categoriesErr}（分类筛选与分类管理可能不是最新数据）
+                  </p>
+                  <Button size="sm" variant="outline" onClick={loadCategories}>
+                    重试
+                  </Button>
+                </div>
+              )}
 
               {/* 表区视口内滚动（0.17.88），分页留在下方不动 */}
               <div className="min-h-0 flex-1 overflow-auto">
@@ -2544,11 +2582,15 @@ function DeleteTaskDialog({
 // in for "no category" because Select rejects an empty string value.
 function MoveTasksCategoryDialog({
   categories,
+  categoriesErr,
+  onRetryCategories,
   count,
   moving,
   onMove,
 }: {
   categories: TaskCategory[];
+  categoriesErr: string;
+  onRetryCategories: () => void;
   count: number;
   moving: boolean;
   onMove: (categoryID?: number) => Promise<void>;
@@ -2591,7 +2633,16 @@ function MoveTasksCategoryDialog({
               </SelectGroup>
             </SelectContent>
           </Select>
-          {categories.length === 0 && <FieldDescription>还没有任何分类，先用「分类管理」创建一个。</FieldDescription>}
+          {categoriesErr ? (
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-destructive text-xs">分类读取失败：{categoriesErr}</p>
+              <Button size="sm" variant="outline" onClick={onRetryCategories}>
+                重试
+              </Button>
+            </div>
+          ) : (
+            categories.length === 0 && <FieldDescription>还没有任何分类，先用「分类管理」创建一个。</FieldDescription>
+          )}
         </Field>
         <DialogFooter>
           <DialogClose asChild>

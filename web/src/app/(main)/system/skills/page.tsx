@@ -361,6 +361,8 @@ export default function SkillsPage() {
   // 最近调用明细。missing = 被点名但不存在的 skill（想用但没有）。
   const [usageCalls, setUsageCalls] = React.useState<SkillCall[]>([]);
   const [usageLoading, setUsageLoading] = React.useState(false);
+  const usageReadSeq = React.useRef(0);
+  const selectedRef = React.useRef<Selected | null>(null);
   const [missing, setMissing] = React.useState<MissingSkill[]>([]);
 
   // 文件清单核验（GET /skills/{name}/files）与 operator 显式授信（POST /skills/{name}/trust）。
@@ -451,6 +453,10 @@ export default function SkillsPage() {
     }
   }, [creating]);
 
+  React.useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
+
   // Sync detail-panel MCP state when the selected skill changes.
   React.useEffect(() => {
     if (!selected || selected.path !== null) return;
@@ -459,21 +465,38 @@ export default function SkillsPage() {
   }, [selected, skills]);
 
   // Recent calls for the selected skill (detail panel only).
+  // 用请求序号 + selected 名称归属守卫，防止 A 的迟到响应串进 B 详情或清掉 B 的 loading。
   React.useEffect(() => {
+    const seq = ++usageReadSeq.current;
     if (!selected || selected.path !== null) {
       setUsageCalls([]);
+      setUsageLoading(false);
       return;
     }
     const name = selected.skill;
+    const owned = () => {
+      const cur = selectedRef.current;
+      return seq === usageReadSeq.current && cur?.skill === name && cur.path === null;
+    };
     setUsageLoading(true);
     api
       .skillUsage(name, 20)
-      .then((calls) => setUsageCalls(calls))
+      .then((calls) => {
+        if (!owned()) return;
+        setUsageCalls(calls);
+      })
       .catch((e) => {
+        if (!owned()) return;
         setUsageCalls([]);
         toast.error(`读取调用记录失败：${errText(e)}`);
       })
-      .finally(() => setUsageLoading(false));
+      .finally(() => {
+        if (seq === usageReadSeq.current) setUsageLoading(false);
+      });
+    return () => {
+      // 选中项变化或卸载时作废旧请求
+      usageReadSeq.current++;
+    };
   }, [selected]);
 
   const loadFile = React.useCallback(async (skill: string, path: string) => {

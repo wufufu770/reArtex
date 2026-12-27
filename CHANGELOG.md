@@ -1,3 +1,13 @@
+## 0.18.397 — fix(web/skills/tasks/notify)：调用明细归属/轮询筛选守卫/投递错误态（STEP3-10 Y1）
+
+**现状**：Skill 调用明细 `skillUsage` 无序号/选中项守卫；任务列表 10s 轮询无序号致已删任务复活与筛选串数据、分类读失败伪装「还没有任何分类」；通知投递记录筛选/翻页无代次守卫。
+
+**落地**：三处均加请求序号与实体/筛选归属守卫，then/catch/finally 丢弃陈旧响应与 cleanup 作废旧请求；分类与投递失败改显式错误态+重试，不伪装空数据。
+
+**验证**：`npx tsc --noEmit` 与 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.396 — fix(notify/archives/evidence)：重定向降级与迭代rows.Err检查（STEP3-10 X2）
 
 **现状**：`notify/http.go CheckRedirect` 只比 Host 不比 Scheme，同源 `https→http` 外带凭据；`db/task_archives.go` 三处行迭代漏检 `rows.Err()` 可提交截断快照；`evidence/store.go VerifyEvidenceAgainstActivity` 漏 `dbRows.Err()`。
