@@ -94,6 +94,17 @@ export default function LLMWizardPage() {
   const [checking, setChecking] = React.useState(false);
   const [checkRes, setCheckRes] = React.useState<LLMCheckResult | null>(null);
   const [saving, setSaving] = React.useState(false);
+  // 连通结果只对应发起检查时的连接参数：参数变化或切换步骤立即作废在途检查与结果。
+  const checkSeqRef = React.useRef(0);
+  const connectionKey = JSON.stringify([
+    vendor,
+    model.trim(),
+    baseUrl.trim(),
+    preset ? "" : format,
+    apiKey.trim(),
+    proxy.trim(),
+  ]);
+  const checkedKeyRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     api
@@ -124,7 +135,21 @@ export default function LLMWizardPage() {
     };
   }, [vendor, model]);
 
+  // 作废连通结论与在途检查，避免过期「连通」放行失效配置。
+  function invalidateCheck() {
+    checkSeqRef.current += 1;
+    checkedKeyRef.current = null;
+    setCheckRes(null);
+    setChecking(false);
+  }
+
+  function goStep(next: number) {
+    invalidateCheck();
+    setStep(next);
+  }
+
   function pickVendor(p: LLMVendorPreset | null) {
+    invalidateCheck();
     setPreset(p);
     setVendor(p?.vendor ?? "");
     setModel(p?.default_model ?? "");
@@ -134,7 +159,6 @@ export default function LLMWizardPage() {
     setApiKey("");
     setProxy("");
     setMeta(null);
-    setCheckRes(null);
     setStep(2);
   }
 
@@ -143,6 +167,8 @@ export default function LLMWizardPage() {
 
   async function runCheck() {
     if (checking) return;
+    const seq = ++checkSeqRef.current;
+    const key = connectionKey;
     setChecking(true);
     setCheckRes(null);
     try {
@@ -154,18 +180,21 @@ export default function LLMWizardPage() {
         api_key: apiKey.trim(),
         proxy: proxy.trim() || undefined,
       });
+      if (seq !== checkSeqRef.current) return;
+      checkedKeyRef.current = key;
       setCheckRes(r);
       if (r.status === "ok") toast.success(`连通 · ${r.latency_ms}ms`);
       else toast.error(`未连通（${STATUS_META[r.status]?.label ?? r.status}）`);
     } catch (e) {
+      if (seq !== checkSeqRef.current) return;
       toast.error(`检查出错：${(e as Error).message}`);
     } finally {
-      setChecking(false);
+      if (seq === checkSeqRef.current) setChecking(false);
     }
   }
 
   async function save() {
-    if (saving || checkRes?.status !== "ok") return;
+    if (saving || checkRes?.status !== "ok" || checkedKeyRef.current !== connectionKey) return;
     setSaving(true);
     try {
       await api.saveLLMProfile({
@@ -281,7 +310,13 @@ export default function LLMWizardPage() {
               <div className="space-y-1.5">
                 <Label htmlFor="wiz-model">模型</Label>
                 {preset ? (
-                  <Select value={model} onValueChange={setModel}>
+                  <Select
+                    value={model}
+                    onValueChange={(v) => {
+                      invalidateCheck();
+                      setModel(v);
+                    }}
+                  >
                     <SelectTrigger id="wiz-model" aria-label="模型">
                       <SelectValue placeholder="选择模型" />
                     </SelectTrigger>
@@ -299,7 +334,10 @@ export default function LLMWizardPage() {
                     id="wiz-model"
                     aria-label="模型"
                     value={model}
-                    onChange={(e) => setModel(e.target.value)}
+                    onChange={(e) => {
+                      invalidateCheck();
+                      setModel(e.target.value);
+                    }}
                     placeholder="服务端模型名，如 glm-5.3-flash"
                   />
                 )}
@@ -311,14 +349,23 @@ export default function LLMWizardPage() {
                   id="wiz-base"
                   aria-label="Base URL"
                   value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
+                  onChange={(e) => {
+                    invalidateCheck();
+                    setBaseUrl(e.target.value);
+                  }}
                   placeholder="https://…"
                 />
               </div>
               {!preset && (
                 <div className="space-y-1.5">
                   <Label>请求形态（format）</Label>
-                  <Select value={format} onValueChange={setFormat}>
+                  <Select
+                    value={format}
+                    onValueChange={(v) => {
+                      invalidateCheck();
+                      setFormat(v);
+                    }}
+                  >
                     <SelectTrigger aria-label="请求形态">
                       <SelectValue />
                     </SelectTrigger>
@@ -339,7 +386,10 @@ export default function LLMWizardPage() {
                   aria-label="API Key"
                   type="password"
                   value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
+                  onChange={(e) => {
+                    invalidateCheck();
+                    setApiKey(e.target.value);
+                  }}
                   placeholder="只保存在本平台；连通检查只用本次填的 key"
                   autoComplete="off"
                 />
@@ -350,7 +400,10 @@ export default function LLMWizardPage() {
                   id="wiz-proxy"
                   aria-label="代理"
                   value={proxy}
-                  onChange={(e) => setProxy(e.target.value)}
+                  onChange={(e) => {
+                    invalidateCheck();
+                    setProxy(e.target.value);
+                  }}
                   placeholder="http://127.0.0.1:7890"
                 />
               </div>
@@ -384,10 +437,10 @@ export default function LLMWizardPage() {
             </div>
 
             <div className="flex items-center gap-2">
-              <Button variant="outline" onClick={() => setStep(1)}>
+              <Button variant="outline" onClick={() => goStep(1)}>
                 <ArrowLeftIcon /> 上一步
               </Button>
-              <Button disabled={!step2Ready} onClick={() => setStep(3)}>
+              <Button disabled={!step2Ready} onClick={() => goStep(3)}>
                 下一步
               </Button>
             </div>
@@ -408,7 +461,7 @@ export default function LLMWizardPage() {
             </div>
 
             <div className="flex items-center gap-2">
-              <Button variant="outline" onClick={() => setStep(2)}>
+              <Button variant="outline" onClick={() => goStep(2)}>
                 <ArrowLeftIcon /> 上一步
               </Button>
               <Button variant="outline" onClick={runCheck} disabled={checking}>
@@ -441,7 +494,10 @@ export default function LLMWizardPage() {
             )}
 
             <div className="flex items-center gap-2">
-              <Button onClick={save} disabled={checkRes?.status !== "ok" || saving}>
+              <Button
+                onClick={save}
+                disabled={checkRes?.status !== "ok" || checkedKeyRef.current !== connectionKey || saving}
+              >
                 {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
                 {saving ? "保存中…" : "保存配置"}
               </Button>

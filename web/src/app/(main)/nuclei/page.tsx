@@ -166,69 +166,139 @@ export default function NucleiPage() {
   // 同步记录面
   const [runs, setRuns] = React.useState<NucleiSyncRun[]>([]);
 
+  // 卸载与四路异步请求序号守卫：迟到响应不得覆盖新快照，也不得在关闭详情后重新弹出弹窗。
+  const aliveRef = React.useRef(true);
+  const sourcesSeqRef = React.useRef(0);
+  const runsSeqRef = React.useRef(0);
+  const searchSeqRef = React.useRef(0);
+  const detailSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  type SearchFilters = { q: string; severity: string; tag: string; cve: string };
+  const currentFilters = (): SearchFilters => ({
+    q: q.trim(),
+    severity,
+    tag: tag.trim(),
+    cve: cve.trim(),
+  });
+  // 输入防抖：敲检索框不再每键触发订阅源/同步记录/模板三路重拉。
+  const [filters, setFilters] = React.useState<SearchFilters>(currentFilters);
+  const searchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(() => {
+    const next: SearchFilters = { q: q.trim(), severity, tag: tag.trim(), cve: cve.trim() };
+    searchTimerRef.current = setTimeout(() => {
+      searchTimerRef.current = null;
+      setFilters((prev) =>
+        prev.q === next.q && prev.severity === next.severity && prev.tag === next.tag && prev.cve === next.cve
+          ? prev
+          : next,
+      );
+    }, 300);
+    return () => {
+      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    };
+  }, [q, severity, tag, cve]);
+
   const loadSources = React.useCallback(async () => {
+    const seq = ++sourcesSeqRef.current;
+    const fresh = () => aliveRef.current && seq === sourcesSeqRef.current;
     setSourceLoading(true);
     try {
       const r = await http<{ subscriptions: unknown[] }>("/nuclei/subscriptions");
-      setSources(r.subscriptions.map(normalizeSource).filter((x): x is NucleiSource => x !== null));
+      if (fresh()) setSources(r.subscriptions.map(normalizeSource).filter((x): x is NucleiSource => x !== null));
     } catch (e) {
-      toast.error(`订阅源加载失败：${errMsg(e)}`);
+      if (fresh()) toast.error(`订阅源加载失败：${errMsg(e)}`);
     } finally {
-      setSourceLoading(false);
+      if (fresh()) setSourceLoading(false);
     }
   }, []);
 
   const loadRuns = React.useCallback(async () => {
+    const seq = ++runsSeqRef.current;
+    const fresh = () => aliveRef.current && seq === runsSeqRef.current;
     try {
       const r = await http<{ runs: unknown[] }>("/nuclei/sync-runs");
-      setRuns(
-        r.runs
-          .map(normalizeRun)
-          .filter((x): x is NucleiSyncRun => x !== null)
-          .slice(0, 20),
-      );
+      if (fresh()) {
+        setRuns(
+          r.runs
+            .map(normalizeRun)
+            .filter((x): x is NucleiSyncRun => x !== null)
+            .slice(0, 20),
+        );
+      }
     } catch (e) {
-      toast.error(`同步记录加载失败：${errMsg(e)}`);
+      if (fresh()) toast.error(`同步记录加载失败：${errMsg(e)}`);
     }
   }, []);
 
-  const search = React.useCallback(async () => {
+  const search = React.useCallback(async (f: SearchFilters) => {
+    const seq = ++searchSeqRef.current;
+    const fresh = () => aliveRef.current && seq === searchSeqRef.current;
     setSearching(true);
     try {
       const params = new URLSearchParams();
-      if (q.trim() !== "") params.set("q", q.trim());
-      if (severity !== "") params.set("severity", severity);
-      if (tag.trim() !== "") params.set("tag", tag.trim());
-      if (cve.trim() !== "") params.set("cve", cve.trim());
+      if (f.q !== "") params.set("q", f.q);
+      if (f.severity !== "") params.set("severity", f.severity);
+      if (f.tag !== "") params.set("tag", f.tag);
+      if (f.cve !== "") params.set("cve", f.cve);
       params.set("limit", "50");
       const r = await http<{ templates: unknown[]; total: number }>(`/nuclei/templates?${params.toString()}`);
+      if (!fresh()) return;
       setTemplates(r.templates.map(normalizeTemplate).filter((x): x is NucleiTemplate => x !== null));
       setTotal(typeof r.total === "number" ? r.total : 0);
     } catch (e) {
-      toast.error(`模板检索失败：${errMsg(e)}`);
+      if (fresh()) toast.error(`模板检索失败：${errMsg(e)}`);
     } finally {
-      setSearching(false);
+      if (fresh()) setSearching(false);
     }
-  }, [q, severity, tag, cve]);
+  }, []);
 
+  // Enter / 检索按钮立即检索并取消在途防抖，避免 300ms 后再发一次相同请求。
+  const triggerSearch = () => {
+    if (searchTimerRef.current) {
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+    void search(currentFilters());
+  };
+
+  // 订阅源 / 同步记录仅挂载时拉一次；模板检索随防抖后的筛选条件单独触发。
   React.useEffect(() => {
     void loadSources();
     void loadRuns();
-    void search(); // 首屏给全量前 50 条
-  }, [loadSources, loadRuns, search]);
+  }, [loadSources, loadRuns]);
+
+  React.useEffect(() => {
+    void search(filters); // 首屏给全量前 50 条
+  }, [filters, search]);
 
   const openDetail = async (tpl: NucleiTemplate) => {
+    const seq = ++detailSeqRef.current;
+    const fresh = () => aliveRef.current && seq === detailSeqRef.current;
     setDetailLoading(true);
     setDetail(null);
     try {
       const r = await http<{ template: unknown; body: string }>(`/nuclei/templates/${encodeURIComponent(tpl.id)}`);
+      if (!fresh()) return;
       const t = normalizeTemplate(r.template) ?? tpl;
       setDetail({ tpl: t, body: typeof r.body === "string" ? r.body : "" });
     } catch (e) {
-      toast.error(`模板详情加载失败：${errMsg(e)}`);
+      if (fresh()) toast.error(`模板详情加载失败：${errMsg(e)}`);
     } finally {
-      setDetailLoading(false);
+      if (fresh()) setDetailLoading(false);
     }
+  };
+
+  // 加载中也可关闭弹窗；作废旧详情请求，避免迟到响应把弹窗重新打开或串入别的模板数据。
+  const closeDetail = () => {
+    detailSeqRef.current += 1;
+    setDetail(null);
+    setDetailLoading(false);
   };
 
   const saveSource = async () => {
@@ -391,7 +461,7 @@ export default function NucleiPage() {
               value={q}
               onChange={(e) => setQ(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void search();
+                if (e.key === "Enter") triggerSearch();
               }}
               placeholder="关键词（模板 id 或名称，全文检索）"
               className="w-64"
@@ -413,7 +483,7 @@ export default function NucleiPage() {
               value={tag}
               onChange={(e) => setTag(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void search();
+                if (e.key === "Enter") triggerSearch();
               }}
               placeholder="标签（精确）"
               className="w-36"
@@ -422,12 +492,12 @@ export default function NucleiPage() {
               value={cve}
               onChange={(e) => setCve(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void search();
+                if (e.key === "Enter") triggerSearch();
               }}
               placeholder="CVE 前缀（如 CVE-2024）"
               className="w-44 font-mono"
             />
-            <Button size="sm" disabled={searching} onClick={() => void search()}>
+            <Button size="sm" disabled={searching} onClick={triggerSearch}>
               {searching ? (
                 <Loader2Icon className="mr-1 size-4 animate-spin" />
               ) : (
@@ -594,7 +664,7 @@ export default function NucleiPage() {
       </Dialog>
 
       {/* 模板详情（元数据 + 正文摘要；完整正文只读留在仓库） */}
-      <Dialog open={detail !== null || detailLoading} onOpenChange={(v) => !v && setDetail(null)}>
+      <Dialog open={detail !== null || detailLoading} onOpenChange={(v) => !v && closeDetail()}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 font-mono text-sm">

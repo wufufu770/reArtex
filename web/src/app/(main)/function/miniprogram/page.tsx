@@ -52,12 +52,15 @@ export default function MiniprogramPage() {
   const [auditBusy, setAuditBusy] = React.useState(false);
   const [auditResult, setAuditResult] = React.useState<MiniappAuditResult | null>(null);
   const [auditHistory, setAuditHistory] = React.useState<MiniprogramAudit[]>([]);
+  // 历史列表归属的 AppID（发起时快照，不随当前输入框漂移）。
+  const [historyAppId, setHistoryAppId] = React.useState("");
   const [historyError, setHistoryError] = React.useState("");
   const [unpackFiles, setUnpackFiles] = React.useState<string[]>([]);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   // 卸载/请求序号守卫：丢弃在途旧响应，避免旧失败或迟到成功覆盖新成功态与用户编辑。
   const aliveRef = React.useRef(true);
   const loadSeqRef = React.useRef(0);
+  const historySeqRef = React.useRef(0);
   // 与 runtimeDirty 同步的 ref：load 回调不随输入重订阅，但需同步感知用户是否正在编辑。
   const runtimeDirtyRef = React.useRef(false);
   React.useEffect(() => {
@@ -221,8 +224,11 @@ export default function MiniprogramPage() {
   };
 
   const loadHistory = React.useCallback((appid: string) => {
+    const seq = ++historySeqRef.current;
+    const fresh = () => aliveRef.current && seq === historySeqRef.current;
     if (!appid) {
       setAuditHistory([]);
+      setHistoryAppId("");
       setHistoryError("");
       return;
     }
@@ -230,10 +236,14 @@ export default function MiniprogramPage() {
     api
       .mpAudits(appid)
       .then((r) => {
+        if (!fresh()) return;
+        setHistoryAppId(appid);
         setAuditHistory(r.audits ?? []);
         setHistoryError("");
       })
       .catch((e: unknown) => {
+        if (!fresh()) return;
+        setHistoryAppId(appid);
         setAuditHistory([]);
         setHistoryError(errText(e));
       });
@@ -572,7 +582,7 @@ export default function MiniprogramPage() {
 
           {(auditHistory.length > 0 || historyError) && (
             <div className="rounded-lg border">
-              <div className="border-b px-3 py-2 font-medium text-sm">审计历史（{auditAppId.trim() || "—"}）</div>
+              <div className="border-b px-3 py-2 font-medium text-sm">审计历史（{historyAppId || "—"}）</div>
               <div className="divide-y">
                 {historyError && (
                   <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-3 text-destructive text-xs">

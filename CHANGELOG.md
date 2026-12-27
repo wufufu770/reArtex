@@ -1,3 +1,13 @@
+## 0.18.324 — fix(web)：记录/小程序/LLM 向导/Nuclei 交互修复（STEP3 C-P2-7/9/13/14）
+
+**现状**：删除 LLM 记录后统计与任务下拉不刷新；小程序历史切 AppID 串数据；LLM 新建向导改连接参数后保留过期「连通」结果可保存失效配置；Nuclei 每敲一键三路无守卫请求且详情加载中不可关闭。
+
+**落地**：`llm-records` 删除后重拉统计与任务下拉；`miniprogram` `loadHistory` 序号守卫与标题绑定实际 AppID；`llm/new` 连接参数/步骤变化即清 `checkRes` 并在保存前校验一致性；`nuclei` 300ms 防抖 + 四路序号守卫 + 详情弹窗可关闭。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.323 — fix(web)：会话/聊天/通知交互与草稿保护（STEP3 C-P2-6/8/10/12）
 
 **现状**：会话输入死「停止」按钮且运行态 Enter 可重复发送；已绑定会话「换绑任务」必然 409；切换 Agent/Profile 仍发进旧会话；通知页后台刷新抹掉其它卡片未保存草稿。

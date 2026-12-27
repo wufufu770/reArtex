@@ -173,6 +173,14 @@ export default function LLMRecordsPage() {
   const [deleting, setDeleting] = React.useState(false);
   const [deleteError, setDeleteError] = React.useState("");
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
+  // 统计卡与任务下拉的异步刷新序号：删除成功后重拉两者，旧响应不得回写新快照。
+  const statsSeqRef = React.useRef(0);
+  React.useEffect(
+    () => () => {
+      statsSeqRef.current += 1;
+    },
+    [],
+  );
 
   // Load recording toggle state on mount.
   React.useEffect(() => {
@@ -212,10 +220,11 @@ export default function LLMRecordsPage() {
 
   React.useEffect(() => {
     let alive = true;
+    const seq = ++statsSeqRef.current;
     api
       .llmStats()
       .then((r) => {
-        if (alive) setStats(r);
+        if (alive && seq === statsSeqRef.current) setStats(r);
       })
       .catch(() => {
         /* 统计失败不打扰主列表 */
@@ -314,6 +323,17 @@ export default function LLMRecordsPage() {
         setPickedTask("");
         setPage(0);
         setReloadTick((t) => t + 1);
+        // 删除后同步刷新任务下拉与统计卡：否则统计数停留旧值、已删任务仍可重复选中删除。
+        setTasksReloadTick((t) => t + 1);
+        const seq = ++statsSeqRef.current;
+        api
+          .llmStats()
+          .then((r) => {
+            if (seq === statsSeqRef.current) setStats(r);
+          })
+          .catch(() => {
+            /* 统计失败不打扰删除结果 */
+          });
       })
       .catch((e) => {
         // 失败保留弹窗与所选任务，直接展示原因供重试。
