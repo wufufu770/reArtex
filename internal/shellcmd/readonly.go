@@ -28,7 +28,7 @@ var pureReadOnly = map[string]bool{
 	"unexpand": true, "fmt": true, "jq": true, "grep": true, "egrep": true,
 	"fgrep": true, "rg": true, "pwd": true, "echo": true, "printf": true,
 	"true": true, "false": true, "test": true, "[": true, "expr": true,
-	"date": true, "id": true, "whoami": true, "uname": true, "hostname": true,
+	"id": true, "whoami": true, "uname": true, "hostname": true,
 	"env": true, "printenv": true, "which": true, "type": true, "cd": true,
 	"pushd": true, "popd": true, "dirname": true, "basename": true,
 	"realpath": true, "readlink": true, "seq": true, "tty": true, "sleep": true,
@@ -130,7 +130,7 @@ func knownCommand(head string) bool {
 		return true
 	}
 	switch head {
-	case "sort", "uniq", "tree", "xxd", "sed", "awk", "find", "git", "tar", "unzip":
+	case "date", "sort", "uniq", "tree", "xxd", "sed", "awk", "find", "git", "tar", "unzip":
 		return true
 	}
 	return false
@@ -397,6 +397,116 @@ func shortFlagHasO(argv []string) bool {
 	return false
 }
 
+// sortSafeLongFlags 是 GNU sort 明确无外部程序执行与出界写面的长旗白名单
+// （精确匹配，不接受 =value 与 getopt 唯一缩写；未知长旗一律 fail-closed）。
+var sortSafeLongFlags = map[string]bool{
+	"--ignore-leading-blanks": true, "--dictionary-order": true,
+	"--ignore-case": true, "--general-numeric-sort": true,
+	"--ignore-nonprinting": true, "--month-sort": true,
+	"--human-numeric-sort": true, "--numeric-sort": true,
+	"--random-sort": true, "--reverse": true, "--check": true,
+	"--stable": true, "--unique": true, "--zero-terminated": true,
+	"--debug": true, "--help": true, "--version": true,
+}
+
+// sortReadOnly 对 sort 做逐旗白名单判定（A15-P1-1）：-o/--output 写文件、
+// --compress-program=PROG 执行外部程序、-T/--temporary-directory=DIR 指定
+// 临时目录，连同 = 贴值与 getopt 缩写一律 fail-closed 非只读；保留
+// `sort file`、`sort -n file` 等纯只读形态。
+func sortReadOnly(argv []string) (bool, string) {
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "--") {
+			name, _, hasVal := strings.Cut(a, "=")
+			if hasVal || !sortSafeLongFlags[name] {
+				return false, "sort_unknown_flag"
+			}
+			continue
+		}
+		if len(a) < 2 || a[0] != '-' {
+			continue // 输入文件操作数
+		}
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 'b', 'd', 'f', 'g', 'i', 'M', 'h', 'n', 'R', 'r', 'c', 'C', 's', 'u', 'z':
+				continue
+			case 'k', 't':
+				j = len(a) // -kKEY / -tSEP 的剩余部分是选项值，不再按短旗解析
+			default:
+				// -o/-T 贴值或组合短旗、未知短旗：fail-closed。
+				return false, "sort_unknown_flag"
+			}
+		}
+	}
+	return true, ""
+}
+
+// dateSafeLongFlags 是 date 明确无系统时钟写入语义的无值长旗白名单
+// （精确匹配，不接受 =value 与 getopt 缩写；--set 及其缩写一律 fail-closed）。
+var dateSafeLongFlags = map[string]bool{
+	"--utc": true, "--universal": true, "--rfc-email": true,
+	"--debug": true, "--help": true, "--version": true,
+}
+
+// dateSafeValueLongFlags 是 date 带值的只读长旗白名单（= 贴值或空格分隔值）。
+var dateSafeValueLongFlags = map[string]bool{
+	"--date": true, "--reference": true, "--file": true, "--iso-8601": true,
+}
+
+// dateReadOnly 对 date 做逐旗白名单判定（A15-P2-3）：-s/--set= 写系统时钟，
+// 连同缩写与贴值一律 fail-closed 非只读；`date`、`date -u` 仍只读。
+func dateReadOnly(argv []string) (bool, string) {
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "--") {
+			name, _, hasVal := strings.Cut(a, "=")
+			if dateSafeLongFlags[name] && !hasVal {
+				continue
+			}
+			if dateSafeValueLongFlags[name] {
+				if !hasVal && name != "--iso-8601" {
+					if i+1 >= len(argv) {
+						return false, "date_missing_value"
+					}
+					i++
+				}
+				continue
+			}
+			// --set / --set= / --s 缩写等：fail-closed。
+			return false, "date_unknown_flag"
+		}
+		if len(a) < 2 || a[0] != '-' {
+			continue // +FORMAT 等操作数
+		}
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 'u', 'R':
+				continue
+			case 'd', 'r', 'f':
+				if j+1 == len(a) {
+					if i+1 >= len(argv) {
+						return false, "date_missing_value"
+					}
+					i++
+				}
+				j = len(a) // 紧贴值是日期串/文件名，不再按短旗解析
+			case 'I':
+				j = len(a) // -I[TIMESPEC] 的可选紧贴值
+			default:
+				// -s / -sSTRING / 组合短旗里的 s：写系统时钟，fail-closed。
+				return false, "date_unknown_flag"
+			}
+		}
+	}
+	return true, ""
+}
+
 // readonlyArgv 判定单个 argv（已剥包装器）。
 func readonlyArgv(argv []string) (bool, string) {
 	head := argv[0]
@@ -407,12 +517,12 @@ func readonlyArgv(argv []string) (bool, string) {
 		return true, ""
 	}
 	switch head {
+	case "date":
+		return dateReadOnly(argv)
 	case "sort":
-		// A-P2-1：sort -oFILE / -noFILE 与 --output / --out 缩写均写文件。
-		if hasFlag(argv, "-o", "--output") || shortFlagHasO(argv) {
-			return false, "sort_output"
-		}
-		return true, ""
+		// A15-P1-1：逐旗白名单；-o/--output、-T/--temporary-directory、
+		// --compress-program 及其 = 贴值与 getopt 缩写均 fail-closed。
+		return sortReadOnly(argv)
 	case "uniq":
 		// uniq [in [out]]：第二个操作数是输出文件。
 		operands := 0

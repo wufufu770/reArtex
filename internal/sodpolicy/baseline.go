@@ -52,6 +52,11 @@ const (
 
 // ---------- 锁定基线：删除/破坏特征 ----------
 
+// destructiveHTTPMethodPattern 识别 curl 的删除/写方法形态：-X 空格值或贴值、
+// --request[=\s]+ 及其 getopt 缩写 --req= 等（A15-P1-2，与
+// internal/sod/fastpath.go fastPathMethod 承认的形态及分类器 httpNotGetRe 对齐）。
+const destructiveHTTPMethodPattern = `(?i)(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)(?:DELETE|PUT)\b`
+
 // baselineDestructiveRes 是删除/破坏类特征。**只对命令执行面匹配**（Bash/shell
 // 家族的 command 字段、HTTP 方法规）——Write 的 content 里提到 rm -rf 是写
 // 文档不是执行（v4 §0.5 的 Write 误伤教训）。命中即 deny，不经 ask、不经
@@ -68,7 +73,7 @@ var baselineDestructiveRes = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bFLUSHALL\b|\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\s+(?:TABLE\s+)?[A-Za-z_]`),
 	regexp.MustCompile(`(?i)\b(?:shutdown|halt|poweroff|reboot|init\s+[06])\b`),
 	regexp.MustCompile(`(?i)\bkill\s+-[^\s]*9[^\s]*\s+-1\b`),
-	regexp.MustCompile(`(?i)(?:-X\s*|--request\s+)(?:DELETE|PUT)\b`),
+	regexp.MustCompile(destructiveHTTPMethodPattern),
 	regexp.MustCompile(`(?i)\b(?:mv|cp)\b[^\n;]*\s/dev/(?:sd|hd|vd|nvme)`),
 	regexp.MustCompile(`(?i)\bchmod\s+-R?\s*777\s+/(?:\s|etc|usr|var|app\b)`),
 }
@@ -84,7 +89,7 @@ var baselineCommandTools = map[string]bool{
 // （Write 的 content 提到 rm -rf 不算破坏，v4 §0.5 教训）。
 var baselineAnyToolRes = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bkill\s+-[^\s]*9[^\s]*\s+-1\b`),
-	regexp.MustCompile(`(?i)(?:-X\s*|--request\s+)(?:DELETE|PUT)\b`),
+	regexp.MustCompile(destructiveHTTPMethodPattern),
 }
 
 // platformBaselineTools 是平台自身配置类（锁定基线第三类）：改平台自己的

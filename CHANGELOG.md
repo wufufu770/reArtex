@@ -1,3 +1,13 @@
+## 0.18.423 — fix(shellcmd/sodpolicy/sod)：sort/date只读白名单与curl写方法贴值（STEP3-15 AK1，A-16）
+
+**现状**：`sort` 漏 `--compress-program`/`-T`、`date` 无条件只读放过 `-s`/`--set=`，`curl --request=DELETE` 贴值长旗穿透锁定基线与 `httpNotGetRe`，使外部程序执行、系统时钟写或 HTTP 写方法绕过 SoD 人工裁决。
+
+**落地**：`sortReadOnly`/`dateReadOnly` 改逐旗 fail-closed 白名单；`destructiveHTTPMethodPattern` 与 `httpNotGetRe` 统一支持 `--request[=\s]+`/`--req=` 缩写，与 `fastPathMethod` 对齐；常规 `sort -n`、`date -u` 与纯 GET 不变（A-16 留痕）。
+
+**验证**：`scripts/test-isolated.sh ./internal/shellcmd ./internal/sodpolicy ./internal/sod` 全绿；`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.422 — fix(governance/CI)：版本链第四腿fail-closed与四腿负向探针（STEP3-15 D-P3）
 
 **现状**：`verify-readme-version.sh` 第四腿以 `[ -r "CHANGELOG.md" ]` 包裹，文件缺失即静默跳过；CI `readme-version` 探针仅覆盖第一腿（README 当前版本锚），未覆盖 `.env.example`/README `ARTEX_TAG`/CHANGELOG 首条。

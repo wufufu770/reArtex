@@ -78,7 +78,12 @@ var scopeExpansionInnerTools = map[string]bool{
 var dnsQueryCmdRe = regexp.MustCompile(`(?i)^(?:sudo\s+)?(?:env\s+\S+=\S+\s+)*(?:dig|host|nslookup|whois|getent)\b`)
 
 // httpNotGetRe：curl/wget 命令里出现任何一个 ⇒ 不是纯 GET（带 body/方法/上传）。
-var httpNotGetRe = regexp.MustCompile(`(?:-X|--request)\s*(?:POST|PUT|DELETE|PATCH)|(?:--data(?:-raw|-binary)?|-d|-F|--form|-T|--upload-file)\b`)
+// A15-P1-2：方法分支统一支持 -X 贴值、--request[=\s]+ 与 getopt 缩写 --req=
+// （与 internal/sod/fastpath.go fastPathMethod 及 sodpolicy 锁定基线同口径），
+// 只收紧方法识别，不把 curl -f（--fail）等只读短旗误判为 -F（--form）。
+var httpNotGetRe = regexp.MustCompile(
+	`(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)(?i:POST|PUT|DELETE|PATCH)|` +
+		`(?:--data(?:-raw|-binary)?|-d|-F|--form|-T|--upload-file)\b`)
 
 // urlRe 从任意文本里抠 URL 的 host 部分。
 var urlRe = regexp.MustCompile(`(?i)(?:https?|ftp|wss?)://([A-Za-z0-9._\-]+(?::\d{2,5})?)`)
