@@ -63,12 +63,23 @@ echo "── [5/6] 前端 tsc + 回归护栏（12 项历史事故防线）"
 echo "── [6/6] 前端 biome（相对基线改动的文件，含未跟踪新文件；扩展名对齐 CI）"
 # 与 ci.yml:140-150 同款扩展名集合，并纳入未 git add 的新文件（否则新增前端
 # 文件或 .json/.css 改动会静默绕过本地 biome 门）。
-CHANGED=$( { git diff --name-only HEAD -- web 2>/dev/null; git ls-files --others --exclude-standard -- web 2>/dev/null; } \
+CHANGED_LIST=$( { git diff --name-only --diff-filter=ACMRT HEAD -- web 2>/dev/null; git ls-files --others --exclude-standard -- web 2>/dev/null; } \
   | sed 's|^web/||' \
-  | grep -E '\.(ts|tsx|js|jsx|mjs|cjs|json|css)$' \
   | sort -u || true)
-if [ -n "$CHANGED" ]; then
-  (cd web && npx biome check $CHANGED)
+# 已删文件不传给 biome（--diff-filter=ACMRT + 逐文件存在性检查），并用数组传参
+# 避免含空格路径被词分割（C-P2-12）。
+CHANGED=()
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  case "$f" in
+    *.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.json|*.css) ;;
+    *) continue ;;
+  esac
+  [ -f "web/$f" ] || continue
+  CHANGED+=("$f")
+done <<< "$CHANGED_LIST"
+if [ "${#CHANGED[@]}" -gt 0 ]; then
+  (cd web && npx biome check "${CHANGED[@]}")
 else
   echo "   （无未提交的 web 改动，跳过）"
 fi

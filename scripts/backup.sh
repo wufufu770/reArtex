@@ -171,6 +171,10 @@ else
 fi
 
 # 来源清单：容器/库/时间/产物 sha256。
+# 先写临时 manifest（自哈希不可能成立，故只列除 manifest.txt 外的实际产物，
+# 让 sha256sum -c manifest.txt 可验证），再原子 mv 落位；sha256sum 失败不再
+# 被 || true 吞掉（C-P2-14）。
+MANIFEST_TMP=$(mktemp "$OUT/.manifest.XXXXXX") || exit 1
 {
   echo "# reArtex 备份来源清单"
   echo "created_at: $(date -Iseconds)"
@@ -180,8 +184,17 @@ fi
   echo "data_dir: $DATA_DIR"
   echo "master_key: $MASTER_KEY_STATE"
   echo "--- sha256 ---"
-  (cd "$OUT" && sha256sum ./* 2>/dev/null || true)
-} > "$OUT/manifest.txt"
+  manifest_files=()
+  for f in "$OUT"/*; do
+    [ -f "$f" ] || continue
+    if [ "$f" = "$OUT/manifest.txt" ]; then continue; fi
+    manifest_files+=("$(basename "$f")")
+  done
+  if [ "${#manifest_files[@]}" -gt 0 ]; then
+    (cd "$OUT" && sha256sum "${manifest_files[@]}")
+  fi
+} > "$MANIFEST_TMP" || { rm -f "$MANIFEST_TMP"; exit 1; }
+mv "$MANIFEST_TMP" "$OUT/manifest.txt"
 
 echo "✅ 备份完成：$OUT"
 ls -la "$OUT"

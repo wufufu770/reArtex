@@ -1,3 +1,13 @@
+## 0.18.360 — fix(scripts)：扫描口令脱敏/compose权威锚点/precommit删文件/备份清单（STEP3-4 H4）
+
+**现状**：`scan-sensitive.sh` 把明文混合口令 DSN 原样打印到 CI 日志；`audit-anchor.sh` 硬编码 `artex-pg` 可锚定游离容器；precommit 把已删 web 文件传给 biome；`restore.sh` pipefail SIGPIPE 误判；`backup.sh` manifest 自哈希写空文件并吞错；e2e trap 缺 INT/TERM、bootstrap 兜底路径不一致。
+
+**落地**：`mask()` 覆盖 `scheme://user:password@` 任意字符口令；锚点改 compose 权威容器+标签与库名校验，失败 exit 2；precommit `--diff-filter=ACMRT` + 逐文件存在性检查 + 数组安全传参；备份清单临时文件原子落位；其余逐项对齐。
+
+**验证**：`bash -n`/`sh -n` 7 脚本全绿、`git diff --check` 通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.359 — fix(llmpool/quota/scheduler)：熔断重复广播/镜像代际/配额重试/触发风暴（STEP3-4 H3）
 
 **现状**：已开闸仍 `Trip` 累加并重复 `OnHardTrip` 广播、last-resort 绕过凭据熔断；镜像单 FIFO 可乱序恢复旧黑名单；配额结算/释放静默吞错；`TouchTriggerFire` 失败仍启动致 5s 触发风暴、预算 sweep 先写游标后读且缺 `rows.Err()`。

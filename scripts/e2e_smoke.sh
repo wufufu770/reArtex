@@ -17,7 +17,15 @@ TMP=$(mktemp -d)
 # SRV 在后台启动赋值前不能 kill "${SRV:-0}"：0 是进程组，等价于 kill 0 自杀整个进程组。
 # 因此只在 SRV 已赋值（非空）时清理该子进程。
 SRV=""
-trap 'if [ -n "$SRV" ]; then kill "$SRV" 2>/dev/null || true; fi; rm -rf "$TMP"' EXIT
+cleanup() {
+  if [ -n "$SRV" ]; then kill "$SRV" 2>/dev/null || true; SRV=""; fi
+  if [ -n "$TMP" ]; then rm -rf "$TMP"; TMP=""; fi
+}
+# INT/TERM 也必须清理后台服务与 $TMP（C-P2-15）；统一走 EXIT 清理，退出码保持 0/1，
+# 信号中断按惯例 130/143。
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
 
 export ARTEX_DATA_DIR="$TMP/data"
 export ARTEX_ADDR="127.0.0.1:${PORT}"

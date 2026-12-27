@@ -64,7 +64,17 @@ DATA_DIR="${DATA_DIR:-./data}"
 psql_in() {
   local db="$1"; shift
   if [ -n "$PG_CONTAINER" ]; then
-    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$PG_CONTAINER"; then
+    # 逐行比对而非管道 grep -q：pipefail 下 grep -q 命中早退会让上游吃 SIGPIPE(141)
+    # 误判「未运行」（与 backup.sh:32-45 同款口径，C-P2-13）。
+    local listing line running=0
+    listing="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+    while IFS= read -r line; do
+      if [ "$line" = "$PG_CONTAINER" ]; then
+        running=1
+        break
+      fi
+    done <<< "$listing"
+    if [ "$running" != "1" ]; then
       echo "✗ 备份来源容器 $PG_CONTAINER 未运行——拒绝回落本机 psql（防 DROP 错库）" >&2
       exit 1
     fi

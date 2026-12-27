@@ -55,6 +55,7 @@ ENV_FILE="${ARTEX_ENV_FILE:-$REPO_DIR/.env}"
 
 ROLE="${ARTEX_PG_APP_ROLE:-artex_app}"
 SECRET_FILE="${ARTEX_RUNTIME_DSN_SECRET:-$REPO_DIR/secrets/pg_dsn}"
+ADMIN_SECRET_FILE="${ARTEX_ADMIN_DSN_SECRET:-$REPO_DIR/secrets/pg_dsn_admin}"
 DSN_HOST="${ARTEX_PG_DSN_HOST:-postgres}"
 DSN_PORT="${ARTEX_PG_DSN_PORT:-5432}"
 
@@ -98,8 +99,10 @@ if [ -z "${PGPASSWORD:-}" ]; then
     PGPASSWORD=$(getenv_from_env_file POSTGRES_PASSWORD || true)
     # 兜底：.env 里没有口令时，从已有的迁移 secret 里取回超级用户口令
     # （那份文件装的就是超级用户口令；口令随 .env 走，库卷重建后需同步刷新）。
-    if [ -z "${PGPASSWORD:-}" ] && [ -r "${ARTEX_ADMIN_DSN_SECRET:-/nonexistent}" ]; then
-        PGPASSWORD=$(sed -n 's#.*://[^:]*:\([^@]*\)@.*#\1#p' "${ARTEX_ADMIN_DSN_SECRET}" | tail -n 1)
+    # 兜底路径与下方写迁移 secret 的路径统一（默认 $REPO_DIR/secrets/pg_dsn_admin），
+    # 不再用 /nonexistent 导致默认路径下的已有口令读不回来（C-P2-15）。
+    if [ -z "${PGPASSWORD:-}" ] && [ -r "$ADMIN_SECRET_FILE" ]; then
+        PGPASSWORD=$(sed -n 's#.*://[^:]*:\([^@]*\)@.*#\1#p' "$ADMIN_SECRET_FILE" | tail -n 1)
     fi
     [ -n "${PGPASSWORD:-}" ] && export PGPASSWORD
 fi
@@ -238,7 +241,6 @@ unset APP_PW
 # （轮换换的是受限角色 artex_app 的口令）⇒ 每次重写只会无谓地动这个文件。
 # 应用启动读走它之后会立刻抹掉磁盘上那份（只读挂载抹不掉时告警但不阻断）⇒
 # 超级用户凭据只在启动那一瞬间存在于内存里。
-ADMIN_SECRET_FILE="${ARTEX_ADMIN_DSN_SECRET:-$REPO_DIR/secrets/pg_dsn_admin}"
 # ⚠️ 每次都重写（不只在缺失时写）：这份文件装的是**超级用户**口令，而超级用户
 # 口令跟着 .env 走 —— 库卷被重建后集群会用新的 .env 口令重新初始化，此时若还留着
 # 旧文件，应用启动时就会用旧口令连迁移库 ⇒ 认证失败 ⇒ 容器起不来。

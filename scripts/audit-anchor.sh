@@ -19,7 +19,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-PG_CONTAINER="${PG_CONTAINER:-artex-pg}"
 PG_USER="${PG_USER:-artex}"
 PG_DB="${PG_DB:-artex}"
 # 锚点目录必须指向备份目录之外的第二介质（另一块盘/对象存储挂载点）。
@@ -34,6 +33,81 @@ mkdir -p "$ANCHOR_DIR"
 
 ERR_FILE=$(mktemp)
 trap 'rm -f "$ERR_FILE"' EXIT
+
+# PG 实例身份探测（对照 backup.sh:32-91 / restore.sh:35-52）：
+# 绝不默认写死 artex-pg（实测存在游离的同名 postgres 容器，会把锚点写到错误实例）。
+# 权威来源 = 当前 compose 项目的 postgres 服务；显式 ARTEX_PG_CONTAINER（或兼容的
+# PG_CONTAINER）也必须校验为同一 compose 项目的 postgres 容器且含目标库，
+# 任何一项无法确认即 fail-closed 拒绝锚定。
+container_has_db() {
+  local listing line db
+  listing="$(docker exec "$1" psql -U "$PG_USER" -lqt 2>/dev/null || true)"
+  [ -n "$listing" ] || return 1
+  while IFS= read -r line; do
+    db="${line%%|*}"
+    db="${db// /}"
+    [ "$db" = "$PG_DB" ] && return 0
+  done <<< "$listing"
+  return 1
+}
+
+resolve_pg_container() {
+  local compose_id proj service name explicit_name explicit_id explicit_proj explicit_service
+  local in_project=0 cid
+
+  # ① 当前 compose 项目的 postgres 服务（权威）
+  compose_id="$(docker compose ps -q postgres 2>/dev/null || true)"
+  compose_id="${compose_id%%$'\n'*}"
+  if [ -z "$compose_id" ]; then
+    echo "❌ 无法从当前 compose 项目解析 postgres 服务容器——拒绝锚定（不回落 artex-pg）" >&2
+    return 1
+  fi
+  proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$compose_id" 2>/dev/null || true)"
+  service="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$compose_id" 2>/dev/null || true)"
+  if [ -z "$proj" ] || [ "$service" != "postgres" ]; then
+    echo "❌ compose postgres 容器缺少项目/服务标签（project=$proj service=$service）——拒绝锚定" >&2
+    return 1
+  fi
+
+  # ② 显式指定：只允许同一 compose 项目的 postgres 容器（逐行比对，避免 pipefail + grep -q 早退误判）
+  explicit_name="${ARTEX_PG_CONTAINER:-${PG_CONTAINER:-}}"
+  if [ -n "$explicit_name" ]; then
+    explicit_id="$(docker inspect -f '{{.Id}}' "$explicit_name" 2>/dev/null || true)"
+    explicit_proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$explicit_name" 2>/dev/null || true)"
+    explicit_service="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$explicit_name" 2>/dev/null || true)"
+    if [ -z "$explicit_id" ] || [ "$explicit_proj" != "$proj" ] || [ "$explicit_service" != "postgres" ]; then
+      echo "❌ 显式容器 $explicit_name 不属于当前 compose 项目 $proj 的 postgres 服务——拒绝锚定" >&2
+      return 1
+    fi
+    while IFS= read -r cid; do
+      if [ "$cid" = "$explicit_id" ]; then
+        in_project=1
+        break
+      fi
+    done <<< "$(docker compose ps -q 2>/dev/null || true)"
+    if [ "$in_project" != "1" ]; then
+      echo "❌ 显式容器 $explicit_name 不在当前 compose 项目 $proj 的运行列表——拒绝锚定" >&2
+      return 1
+    fi
+    compose_id="$explicit_id"
+  fi
+
+  name="$(docker inspect -f '{{.Name}}' "$compose_id" 2>/dev/null | sed 's#^/##' || true)"
+  if [ -z "$name" ]; then
+    echo "❌ 无法解析目标容器名称——拒绝锚定" >&2
+    return 1
+  fi
+  if ! container_has_db "$name"; then
+    echo "❌ 容器 $name 中找不到数据库 $PG_DB——拒绝锚定" >&2
+    return 1
+  fi
+  PG_CONTAINER="$name"
+}
+
+if ! resolve_pg_container; then
+  exit 2
+fi
+echo "── 目标容器：$PG_CONTAINER（库 $PG_DB）"
 
 # 区分「查询成功但链为空」（显式跳过）与「查询失败」（DB/docker 故障，必须报错非零）。
 if HEAD=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
