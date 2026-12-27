@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -313,6 +314,10 @@ func (d *DB) Close() error {
 	return err
 }
 
+// createDBNameRe 是 CREATE DATABASE 标识符的白名单：避免把 DSN 路径段里的
+// 引号/分号拼进 DDL（url.Parse 会解码 %22 等字符）。
+var createDBNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
 func ensureDatabase(dsn string) error {
@@ -323,6 +328,9 @@ func ensureDatabase(dsn string) error {
 	dbName := strings.TrimPrefix(u.Path, "/")
 	if dbName == "" || dbName == "postgres" {
 		return nil
+	}
+	if !createDBNameRe.MatchString(dbName) {
+		return fmt.Errorf("数据库名 %q 不合法（只允许字母/数字/下划线且以字母或下划线开头），拒绝建库", dbName)
 	}
 	// connect to the postgres maintenance database instead
 	adminDSN := *u

@@ -34,6 +34,9 @@ var ErrDeviceInvalidPlatform = errors.New("devices: 非法平台（只允许 and
 // ErrDeviceNotFound 是设备未登记的错误（服务层据此拒绝并记审计）。
 var ErrDeviceNotFound = errors.New("devices: 设备未登记")
 
+// ErrDeviceCaptureNotFound 是抓包会话不存在的错误（capture_stop 归属闸据此拒绝）。
+var ErrDeviceCaptureNotFound = errors.New("devices: 抓包会话不存在")
+
 // DeviceRow 是 devices 表的一行（与 device.Device 传输形态对齐，带登记元数据）。
 type DeviceRow struct {
 	ID           string    `json:"id"`
@@ -158,6 +161,20 @@ func (d *DB) FinishDeviceCapture(captureID, status, pcapPath string) error {
 	_, err := d.Exec(`UPDATE device_captures SET status=$2, pcap_path=$3, stopped_at=now() WHERE id=$1`,
 		captureID, status, pcapPath)
 	return err
+}
+
+// DeviceCaptureOwner 返回抓包会话所属设备 id；不存在返回 ErrDeviceCaptureNotFound。
+// 供 capture_stop 在触碰桥接前校验 captureID 归属，防止跨设备停止抓包。
+func (d *DB) DeviceCaptureOwner(captureID string) (string, error) {
+	if err := d.EnsureDevicesSchema(); err != nil {
+		return "", err
+	}
+	var deviceID string
+	err := d.QueryRow(`SELECT device_id FROM device_captures WHERE id=$1`, captureID).Scan(&deviceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrDeviceCaptureNotFound
+	}
+	return deviceID, err
 }
 
 // ListDeviceCaptures 列某设备的抓包会话（新→旧）。

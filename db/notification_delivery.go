@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -313,46 +314,134 @@ func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*Notifica
 	return out, rows.Err()
 }
 
-// MarkDeliveriesSent 把一批投递标记为已送达。
-func (d *DB) MarkDeliveriesSent(ctx context.Context, ids []int64) error {
-	ph, args := placeholders(2, ids)
-	if len(args) == 0 {
+// DeliveryClaim 是一次领取返回的租约代次（attempts + next_attempt_at）。
+// 状态流转回调带上它作 CAS 谓词，避免租约过期的旧 dispatcher 写回新认领的行。
+type DeliveryClaim struct {
+	ID            int64
+	Attempts      int
+	NextAttemptAt time.Time
+}
+
+// DeliveryClaimsOf 从领取返回的投递行提取租约代次，供各状态流转回调作 CAS 使用。
+func DeliveryClaimsOf(deliveries []*NotificationDelivery) []DeliveryClaim {
+	claims := make([]DeliveryClaim, 0, len(deliveries))
+	for _, dl := range deliveries {
+		if dl == nil {
+			continue
+		}
+		claims = append(claims, DeliveryClaim{
+			ID: dl.ID, Attempts: dl.Attempts, NextAttemptAt: dl.NextAttemptAt,
+		})
+	}
+	return claims
+}
+
+// DeliveryClaimsSubset 从领取代次中按 id 取子集，供按成败/退避分组的回调使用。
+func DeliveryClaimsSubset(claims []DeliveryClaim, ids []int64) []DeliveryClaim {
+	if len(ids) == 0 {
 		return nil
 	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
-SET state=$1, sent_at=now(), last_error='' WHERE id IN (`+ph+`) AND state='sending'`, append([]any{NotifyStateSent}, args...)...)
-	return err
+	want := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	out := make([]DeliveryClaim, 0, len(ids))
+	for _, c := range claims {
+		if want[c.ID] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// deliveryClaimPredicate 构造回调 UPDATE 的行匹配谓词与参数。
+// 带 claims 时按 (id, attempts, next_attempt_at) 三元组逐行 CAS：领取后只要被
+// 别的 dispatcher 重领过，attempts / next_attempt_at 就会变，旧回调 0 行命中；
+// 未传 claims 时退化为旧的 id IN (...)（兼容不经领取的直调与既有测试契约）。
+func deliveryClaimPredicate(ids []int64, claims []DeliveryClaim, start int) (string, []any) {
+	if len(claims) == 0 {
+		ph, args := placeholders(start, ids)
+		return `id IN (` + ph + `)`, args
+	}
+	tuples := make([]string, 0, len(claims))
+	args := make([]any, 0, len(claims)*3)
+	for i, c := range claims {
+		b := start + i*3
+		tuples = append(tuples, fmt.Sprintf("($%d::bigint,$%d::int,$%d::timestamptz)", b, b+1, b+2))
+		args = append(args, c.ID, c.Attempts, c.NextAttemptAt)
+	}
+	return `EXISTS (SELECT 1 FROM (VALUES ` + strings.Join(tuples, ",") + `) AS c(id,attempts,next_attempt_at)
+ WHERE c.id=notification_deliveries.id
+   AND c.attempts=notification_deliveries.attempts
+   AND c.next_attempt_at=notification_deliveries.next_attempt_at)`, args
+}
+
+// checkDeliveryCallbackAffected 核对回调影响行数：0 行表示行已被新租约认领或
+// 已离开 sending，记日志而不报错，保持既有回调的 best-effort 错误契约。
+func checkDeliveryCallbackAffected(res sql.Result, action string, ids []int64) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取%s通知投递结果失败: %w", action, err)
+	}
+	if n == 0 && len(ids) > 0 {
+		log.Printf("[notify] %s跳过 %d 条非当前租约的投递: %v", action, len(ids), ids)
+	}
+	return nil
+}
+
+// MarkDeliveriesSent 把一批投递标记为已送达。
+// 可选 claims 为领取返回的租约代次（DeliveryClaimsOf）；传入后仅更新仍属于本次认领的行。
+func (d *DB) MarkDeliveriesSent(ctx context.Context, ids []int64, claims ...DeliveryClaim) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	pred, predArgs := deliveryClaimPredicate(ids, claims, 2)
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries
+SET state=$1, sent_at=now(), last_error='' WHERE state='sending' AND `+pred,
+		append([]any{NotifyStateSent}, predArgs...)...)
+	if err != nil {
+		return err
+	}
+	return checkDeliveryCallbackAffected(res, "标记送达", ids)
 }
 
 // MarkDeliveriesUncertain 把一批可能已发出的投递标记为 uncertain（不自动重发）。
 // 只在「发送成功但标记写失败」的降级路径调用：宁可停住等人工核对，也不要自动
 // 重领重发造成重复消息。使用独立短超时上下文（不受调用方取消影响）。
-func (d *DB) MarkDeliveriesUncertain(ctx context.Context, ids []int64, reason string) error {
-	ph, args := placeholders(3, ids)
-	if len(args) == 0 {
+// 可选 claims 为领取返回的租约代次，传入后仅更新仍属于本次认领的行。
+func (d *DB) MarkDeliveriesUncertain(ctx context.Context, ids []int64, reason string, claims ...DeliveryClaim) error {
+	if len(ids) == 0 {
 		return nil
 	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
+	pred, predArgs := deliveryClaimPredicate(ids, claims, 3)
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, last_error=$2
-WHERE id IN (`+ph+`) AND state='sending'`,
-		append([]any{NotifyStateUncertain, truncateNotifyError(reason)}, args...)...)
-	return err
+WHERE state='sending' AND `+pred,
+		append([]any{NotifyStateUncertain, truncateNotifyError(reason)}, predArgs...)...)
+	if err != nil {
+		return err
+	}
+	return checkDeliveryCallbackAffected(res, "标记 uncertain", ids)
 }
 
 // RescheduleDeliveries 把一批投递退回 pending 并推后重试时间。
 //
 // 退回 pending 而不是引入新的中间状态，是为了让「还剩几次机会」只由一个地方
 // 表达（MaxNotifyAttempts），避免状态机的分支随重试策略膨胀。
-func (d *DB) RescheduleDeliveries(ctx context.Context, ids []int64, delay time.Duration, errMsg string) error {
-	ph, args := placeholders(4, ids)
-	if len(args) == 0 {
+// 可选 claims 为领取返回的租约代次，传入后仅更新仍属于本次认领的行。
+func (d *DB) RescheduleDeliveries(ctx context.Context, ids []int64, delay time.Duration, errMsg string, claims ...DeliveryClaim) error {
+	if len(ids) == 0 {
 		return nil
 	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
+	pred, predArgs := deliveryClaimPredicate(ids, claims, 4)
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, next_attempt_at=now()+make_interval(secs => $2), last_error=$3
-WHERE id IN (`+ph+`) AND state='sending'`,
-		append([]any{NotifyStatePending, delay.Seconds(), truncateNotifyError(errMsg)}, args...)...)
-	return err
+WHERE state='sending' AND `+pred,
+		append([]any{NotifyStatePending, delay.Seconds(), truncateNotifyError(errMsg)}, predArgs...)...)
+	if err != nil {
+		return err
+	}
+	return checkDeliveryCallbackAffected(res, "重排", ids)
 }
 
 // DeferDeliveries 把一批投递退回 pending、立即可再领，并**撤销领取时计的那一次尝试**。
@@ -363,29 +452,37 @@ WHERE id IN (`+ph+`) AND state='sending'`,
 // 尾部条目在第 3 段就被 MaxNotifyAttempts 判成 failed，而它们从未出过任何错。
 //
 // GREATEST(...,0) 兜住「有人手工重发把 attempts 清零后又走到这里」的情况，
-// 不让计数变成负数。
-func (d *DB) DeferDeliveries(ctx context.Context, ids []int64, reason string) error {
-	ph, args := placeholders(3, ids)
-	if len(args) == 0 {
+// 不让计数变成负数。可选 claims 为领取返回的租约代次，传入后仅更新仍属于本次认领的行。
+func (d *DB) DeferDeliveries(ctx context.Context, ids []int64, reason string, claims ...DeliveryClaim) error {
+	if len(ids) == 0 {
 		return nil
 	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
+	pred, predArgs := deliveryClaimPredicate(ids, claims, 3)
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, attempts=GREATEST(attempts-1, 0), next_attempt_at=now(), last_error=$2
-WHERE id IN (`+ph+`) AND state='sending'`,
-		append([]any{NotifyStatePending, truncateNotifyError(reason)}, args...)...)
-	return err
+WHERE state='sending' AND `+pred,
+		append([]any{NotifyStatePending, truncateNotifyError(reason)}, predArgs...)...)
+	if err != nil {
+		return err
+	}
+	return checkDeliveryCallbackAffected(res, "分段续发排队", ids)
 }
 
 // FailDeliveries 把一批投递标记为最终失败，等待人工在投递历史里重发。
-func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) error {
-	// 占位符从 $3 开始：$1 是 state、$2 是 last_error。
-	ph, args := placeholders(3, ids)
-	if len(args) == 0 {
+// 可选 claims 为领取返回的租约代次，传入后仅更新仍属于本次认领的行。
+func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string, claims ...DeliveryClaim) error {
+	if len(ids) == 0 {
 		return nil
 	}
-	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries SET state=$1, last_error=$2 WHERE id IN (`+ph+`) AND state='sending'`,
-		append([]any{NotifyStateFailed, truncateNotifyError(errMsg)}, args...)...)
-	return err
+	// 占位符从 $3 开始：$1 是 state、$2 是 last_error。
+	pred, predArgs := deliveryClaimPredicate(ids, claims, 3)
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries SET state=$1, last_error=$2
+WHERE state='sending' AND `+pred,
+		append([]any{NotifyStateFailed, truncateNotifyError(errMsg)}, predArgs...)...)
+	if err != nil {
+		return err
+	}
+	return checkDeliveryCallbackAffected(res, "标记失败", ids)
 }
 
 // RetryNotificationDelivery 手动重发一条投递：重置为 pending、清零重试计数、

@@ -1,3 +1,13 @@
+## 0.18.476 — fix(db/audit-chain)：消除审计锁 AB-BA 死锁与冷启动计数覆盖（S3-F1a，A-16）
+
+**现状（Step3 db 只读审计）**：`AppendAuditEventTx` 同时持进程内 `appendAuditMu` 与事务级 `pg_advisory_xact_lock`，在外层事务多次入链（如 `sessionSharedContext` 多 grant 循环）时与并发写者构成 AB-BA 永久死锁；`40001` 在 SAVEPOINT 内重试无法消除 SSI doomed 标记；熔断/经验冷启动 `FOR UPDATE` 空锁导致首波并发计数被覆盖；扩权预算两套互斥锁域；`CREATE DATABASE` 标识符拼接；通知投递回调缺租约代次 CAS。
+
+**落地**：移除 `appendAuditMu` 统一由事务级 advisory lock 串行化（A-16）；`auditAppendRetryable` 仅保留 `23505`/`40P01`；两处冷启动先主键占位再 `FOR UPDATE`；扩权预算两分支统一 advisory lock；`createDBNameRe` 白名单；通知回调新增可选 `DeliveryClaim` 三元组 CAS 与影响行数检查（待 `server/notifier.go` 接线）。append-only/HMAC/五道检查零放宽。
+
+**验证**：`gofmt`/`go build ./db`/`go vet ./db`、`ARTEX_TEST_PG_DB=artex_s3_f1a scripts/test-isolated.sh ./db -run '<审计链/熔断/扩权/通知/拦截>' -count=1`（62.8s）全绿，另含 6 组并发/CAS 回归探针。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.475 — test(db)：对齐 CompleteIntercept 守卫与通知重排租约断言（full_serial_475）
 
 **现状（全量串行回归 `full_serial_475` 暴露）**：`0.18.469` 让 `CompleteIntercept` 对 0 行返回 `ErrInterceptCompletionMismatch` 后，`TestInterceptDetails/denied output and timeout allow` 仍期望人工拒绝路径静默成功；`0.18.465` 补的 `TestDeliveryStateTransitions` 重排后立即重领未考虑 `next_attempt_at=now()+1s`。

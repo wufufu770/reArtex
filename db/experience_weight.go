@@ -229,16 +229,21 @@ func (d *DB) recordExperienceOutcome(patternKey string, win bool, now time.Time)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// 读事件前状态（无行 ⇒ 全零；wins/hits 从零只增）。
+	// 冷启动占位行（与 db/sod.go / db/quota.go 同口径）：无行时 FOR UPDATE
+	// 不锁任何行，并发首波会各自用 EXCLUDED.hits/wins 覆盖计数。先按主键
+	// DO NOTHING 建零卡，再锁行读改写；prior 初值仍由单一公式算出。
+	if _, err := tx.Exec(`
+INSERT INTO experience_weight(pattern_key, hits, wins, prior, day_key, day_wins)
+VALUES ($1, 0, 0, $2, '', 0)
+ON CONFLICT (pattern_key) DO NOTHING`, patternKey, ExperienceDefaultPrior()); err != nil {
+		return false, 0, fmt.Errorf("建立经验权重卡失败: %w", err)
+	}
+	// 读事件前状态（wins/hits 从零只增）。
 	var winsOld, hitsOld int64
 	var dayKey string
 	var dayWins int
-	err = tx.QueryRow(`SELECT wins, hits, day_key, day_wins FROM experience_weight
- WHERE pattern_key=$1 FOR UPDATE`, patternKey).Scan(&winsOld, &hitsOld, &dayKey, &dayWins)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		winsOld, hitsOld, dayKey, dayWins = 0, 0, "", 0
-	case err != nil:
+	if err := tx.QueryRow(`SELECT wins, hits, day_key, day_wins FROM experience_weight
+ WHERE pattern_key=$1 FOR UPDATE`, patternKey).Scan(&winsOld, &hitsOld, &dayKey, &dayWins); err != nil {
 		return false, 0, fmt.Errorf("读经验权重卡失败: %w", err)
 	}
 
@@ -261,23 +266,17 @@ func (d *DB) recordExperienceOutcome(patternKey string, win bool, now time.Time)
 
 	newWins := winsOld + dw
 	newHits := hitsOld + 1
-	// 计胜 ⇒ last_win_at 刷新为本次事件；未计胜 ⇒ last_win_at 保持原值
-	//（INSERT 侧给 NULL/now 由 ON CONFLICT 分支是否携带 last_win_at 决定：
-	// DO UPDATE 没列出的列自动保留旧行值）。
-	var lastWinArg any
+	// 计胜 ⇒ last_win_at 刷新为本次事件；未计胜 ⇒ UPDATE 不列出该列，
+	// 自动保留旧行值。
+	args := []any{patternKey, newHits, newWins, prior, dayKey, dayWins}
 	lastWinSet := ""
 	if dw == 1 {
-		lastWinArg = now
 		lastWinSet = ", last_win_at=$7"
-	} else {
-		lastWinArg = nil
+		args = append(args, now)
 	}
-	_, err = tx.Exec(`INSERT INTO experience_weight
- (pattern_key, hits, wins, prior, day_key, day_wins, last_win_at)
- VALUES ($1,$2,$3,$4,$5,$6,$7)
- ON CONFLICT (pattern_key) DO UPDATE SET
-   hits=$2, wins=$3, prior=$4, day_key=$5, day_wins=$6`+lastWinSet+`, updated_at=now()`,
-		patternKey, newHits, newWins, prior, dayKey, dayWins, lastWinArg)
+	_, err = tx.Exec(`UPDATE experience_weight
+   SET hits=$2, wins=$3, prior=$4, day_key=$5, day_wins=$6`+lastWinSet+`, updated_at=now()
+ WHERE pattern_key=$1`, args...)
 	if err != nil {
 		return false, 0, fmt.Errorf("写经验权重卡失败: %w", err)
 	}

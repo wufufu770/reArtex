@@ -468,8 +468,9 @@ func (d *DB) ToolCircuitState(toolKey string) (string, error) {
 //	half_open（= 已过期的 open）+ 成功 ⇒ closed
 //	half_open + 失败 ⇒ 重新 open，窗口重新起算
 //
-// 用事务 + FOR UPDATE 做读改写：两个并发失败各自 +1 会互相覆盖计数，
-// 熔断就会迟到触发。
+// 用事务 + 主键占位 + FOR UPDATE 做读改写：无行时 FOR UPDATE 不锁任何行，
+// 并发首波失败会各自用 EXCLUDED.fail_count 互相覆盖 ⇒ 计数丢失、熔断迟到；
+// 先按主键 DO NOTHING 建行，再锁行读改写，确保并发写者串行累加。
 func (d *DB) RecordToolCallOutcome(toolKey string, failed bool) error {
 	if err := d.ensureSoDSchema(); err != nil {
 		return err
@@ -483,17 +484,22 @@ func (d *DB) RecordToolCallOutcome(toolKey string, failed bool) error {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	// 冷启动占位行：与 db/quota.go 的周期行同口径。并发下第二个事务等首个
+	// 事务提交后走 DO NOTHING 分支，随后 FOR UPDATE 锁到同一行读到最新计数；
+	// 本事务回滚时占位一并回滚，不留半写状态。
+	if _, err := tx.Exec(`
+INSERT INTO sod_tool_circuit(tool_key, state, fail_count, opened_at, updated_at)
+VALUES($1,$2,0,NULL,now())
+ON CONFLICT (tool_key) DO NOTHING`, toolKey, sodpolicy.CircuitClosed); err != nil {
+		return fmt.Errorf("建立工具熔断行失败: %w", err)
+	}
 	var (
 		state     string
 		failCount int
 		openedAt  *time.Time
 	)
-	err = tx.QueryRow(`SELECT state, fail_count, opened_at FROM sod_tool_circuit
-WHERE tool_key=$1 FOR UPDATE`, toolKey).Scan(&state, &failCount, &openedAt)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		state, failCount, openedAt = sodpolicy.CircuitClosed, 0, nil
-	case err != nil:
+	if err := tx.QueryRow(`SELECT state, fail_count, opened_at FROM sod_tool_circuit
+WHERE tool_key=$1 FOR UPDATE`, toolKey).Scan(&state, &failCount, &openedAt); err != nil {
 		return fmt.Errorf("读取工具熔断状态失败: %w", err)
 	}
 
@@ -527,12 +533,9 @@ WHERE tool_key=$1 FOR UPDATE`, toolKey).Scan(&state, &failCount, &openedAt)
 	}
 
 	if _, err := tx.Exec(`
-INSERT INTO sod_tool_circuit(tool_key, state, fail_count, opened_at, updated_at)
-VALUES($1,$2,$3,$4,now())
-ON CONFLICT (tool_key) DO UPDATE
-   SET state=EXCLUDED.state, fail_count=EXCLUDED.fail_count,
-       opened_at=EXCLUDED.opened_at, updated_at=now()`,
-		toolKey, newState, newFails, newOpened); err != nil {
+UPDATE sod_tool_circuit
+   SET state=$2, fail_count=$3, opened_at=$4, updated_at=now()
+ WHERE tool_key=$1`, toolKey, newState, newFails, newOpened); err != nil {
 		return fmt.Errorf("写工具熔断状态失败: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

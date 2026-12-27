@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -32,14 +31,6 @@ import (
 // digest，见 MigrateAuditChainToHMAC）。配套外部锚点（audit_anchors 表 +
 // scripts/audit-anchor.sh 写第二介质）：链尾被整体截断（删行重写）也能与锚点
 // 对不上而现形——VerifyAuditChain 报断裂位置与锚点不一致两种告警。
-
-// appendAuditMu 串行化审计写入。
-//
-// 链的每条都引用上一条的 digest，写入必须严格有序：两个 goroutine 同时追加会
-// 算出两条引用同一个 prev_digest 的记录，链当场断掉。用进程内的锁把写入排成
-// 单写者（对应审计要求里的「单写协程串行化」）；跨进程由 pg_advisory_xact_lock
-// 串行化（见 AppendAuditEventTx）。
-var appendAuditMu sync.Mutex
 
 // auditKeyID 标记 HMAC 行（key_id 列）。空串 = 旧 SHA-256 行（存量/未配密钥）。
 const auditKeyID = "hmac-v1"
@@ -141,9 +132,10 @@ const auditAppendMaxRetries = 5
 // （source 纳入摘要，key_id='hmac-v1'）；未配置 ⇒ 旧无密钥口径（存量部署过渡态，
 // server 装配时告警）。
 //
-// 链上 seq 的分配用事务级 advisory lock + 尾行 FOR UPDATE 串行化；并发冲突
-// （唯一键 23505 / 可序列化失败 40001）在同一事务内重读链尾重试。
-// 全程只 INSERT，append-only 哈希链口径不变。
+// 链上 seq 的分配由事务级 advisory lock + 尾行 FOR UPDATE 串行化（进程内与
+// 跨进程同一锁域）；唯一键冲突（23505）与死锁（40P01）在同一事务内重读链尾
+// 重试。SERIALIZABLE/SSI 序列化失败（40001）不能靠 ROLLBACK TO SAVEPOINT 清除
+// doomed 标记，留给调用方整事务重试。全程只 INSERT，append-only 哈希链口径不变。
 func (d *DB) AppendAuditEvent(ev AuditEvent) (string, error) {
 	tx, err := d.Begin()
 	if err != nil {
@@ -163,15 +155,13 @@ func (d *DB) AppendAuditEvent(ev AuditEvent) (string, error) {
 // AppendAuditEventTx 在调用方事务内追加一条审计事件，返回它的 digest。
 //
 // 用于「状态写入 + 审计入链」必须原子的路径：状态改了而审计没写进去，或审计
-// 写了而状态回滚，都会让事后追责失真。appendAuditMu 与事务级 advisory lock
-// 共同保证进程内、跨进程都只有单一写者；digest 计算口径与 AppendAuditEvent 一致。
+// 写了而状态回滚，都会让事后追责失真。进程内与跨进程都由事务级 advisory lock
+// 串行化（同一外层事务内多次调用不会与进程内互斥锁构成 AB-BA 死锁）；digest
+// 计算口径与 AppendAuditEvent 一致。
 func (d *DB) AppendAuditEventTx(tx *sql.Tx, ev AuditEvent) (string, error) {
 	if tx == nil {
 		return "", errors.New("审计链写入缺少事务")
 	}
-	appendAuditMu.Lock()
-	defer appendAuditMu.Unlock()
-
 	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, auditChainLockKey); err != nil {
 		return "", fmt.Errorf("获取审计链写锁失败: %w", err)
 	}
@@ -222,13 +212,15 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 }
 
 // auditAppendRetryable 判断审计插入是否是可重读链尾后重试的并发冲突。
+// 不含 40001：SERIALIZABLE/SSI 下事务已被标为 doomed，保存点回滚清不掉，
+// 必须由调用方整事务重试。
 func auditAppendRetryable(err error) bool {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return false
 	}
 	switch pgErr.Code {
-	case "23505", "40001", "40P01":
+	case "23505", "40P01":
 		return true
 	default:
 		return false

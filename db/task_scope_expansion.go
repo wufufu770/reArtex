@@ -81,11 +81,15 @@ func (s *AssetStore) checkAgentScopeBudget(taskID int64, ts TaskScope) (*ScopeEx
 // 消除 checkAgentScopeBudget 与 upsertTaskScope 分离时的 COUNT+INSERT 竞态：
 // 并发扩权不会同时读到 used < limit 后各插一行突破 MaxAgentAddedScope。
 //
-// s.tx == nil：新建事务，先 SELECT id FROM tasks WHERE id=$1 FOR UPDATE 锁住
-// 任务行，再 COUNT + write + Commit；s.tx != nil：复用调用方事务并用按 taskID
-// 的事务级 advisory lock 串行化（不嵌套 BEGIN）。超限拒绝时返回
-// *ScopeExpansionDeniedError，拒绝审计在回滚后/独立事务补写，避免审计随写入
-// 事务一起回滚。
+// 两条分支统一取按 taskID 的事务级 advisory lock（agentScopeBudgetLockKey），
+// 保证 s.tx == nil 与 s.tx != nil 在同一锁域串行化，不会各自 COUNT 到 used <
+// limit 后突破 MaxAgentAddedScope：
+//   - s.tx == nil：新建事务，先取 advisory lock，再 SELECT id FROM tasks
+//     WHERE id=$1 FOR UPDATE 校验任务存在，然后 COUNT + write + Commit；
+//   - s.tx != nil：复用调用方事务取同一 advisory lock（不嵌套 BEGIN）。
+//
+// 超限拒绝时返回 *ScopeExpansionDeniedError，拒绝审计在回滚后/独立事务补写，
+// 避免审计随写入事务一起回滚。
 func (s *AssetStore) withAgentScopeBudget(taskID int64, ts TaskScope, toolName string, write func(*AssetStore) error) error {
 	if s.tx != nil {
 		if _, err := s.tx.Exec(`SELECT pg_advisory_xact_lock($1)`, agentScopeBudgetLockKey(taskID)); err != nil {
@@ -107,6 +111,9 @@ func (s *AssetStore) withAgentScopeBudget(taskID int64, ts TaskScope, toolName s
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, agentScopeBudgetLockKey(taskID)); err != nil {
+		return fmt.Errorf("获取扩权预算锁失败: %w", err)
+	}
 	var lockedID int64
 	if err := tx.QueryRow(`SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&lockedID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -130,8 +137,8 @@ func (s *AssetStore) withAgentScopeBudget(taskID int64, ts TaskScope, toolName s
 	return tx.Commit()
 }
 
-// agentScopeBudgetLockKey 把 taskID 映射成正数事务级 advisory 锁键，供调用方
-// 已持有事务（s.tx != nil）时按任务串行化扩权预算。
+// agentScopeBudgetLockKey 把 taskID 映射成正数事务级 advisory 锁键，供两条
+// withAgentScopeBudget 分支共用同一锁域按任务串行化扩权预算。
 func agentScopeBudgetLockKey(taskID int64) int64 {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("artex.agent_scope_budget:%d", taskID)))
 	return int64(binary.BigEndian.Uint64(sum[:8]) >> 1)
