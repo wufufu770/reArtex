@@ -1,3 +1,13 @@
+## 0.18.501 — fix(agent/bg-task)：身份持久化/哨兵计数/chatSID 净化/429 流式扫描（W4d）
+
+**现状（替换后审查报告 §3.2 发现 2a/2b/2c/6/7）**：后台任务 PID 身份账纯内存态致重启后旧 running 行只标 lost、孤儿进程组常驻；`killBgProcess` 身份分支 `return nil` 被记成已杀且错误 `%w` 包错变量；`sessionID` 净化只覆盖会话目录，noa/transcript 可路径穿越；429 错误体只读 64KiB 漏判后续配额提示。
+
+**落地**：不动表结构，将 `(pid, boot_id, starttime, pgid)` 以 `[bgproc-identity v1]` 受控信封持久化在 `bg_task.notice` 的 running 期，重启后 `Reap` 精确复核并回灌内存账再按 `-pgid` kill，不匹配仍 fail-closed；定义 `errBgProcessIdentitySkip` 哨兵与 `BgReapResult.Skipped`，修正 `%w` 包装 `perr`；`Chat` 入口统一白名单净化 `chatSID` 贯穿目录/RunInfo/记忆/noa/transcript；429 正文改 1MiB 流式逐块扫描 + 64KiB 有界回传，单调负向否决与 402 归一化语义一致。
+
+**验证**：先红后绿 `TestW4D*` 14/14（含真实独立进程组模拟重启精确 kill 与篡改 fail-closed）与既有后台任务/chat/provider 套件全绿；`go build ./...`/`go vet ./agent`/gofmt 干净。历史无信封遗留行维持 fail-closed 跳过，已登记折中。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.500 — fix(egress/combine)：代理分支逐请求守卫与 ZIP 精确预算（W4e）
 
 **现状（替换后审查报告 §3.4 P2-4/P2-8）**：`customtool`/`recon_intel`/`finding_retests` 代理分支无 `CheckRedirect`/逐请求目标主机守卫、baseline 无条件 `InsecureSkipVerify: true`，且 `customtool.go:423` 录制代理双 scheme 拼接导致 `http://http://…`；`reports_combine` 流式兜底触顶仅记日志，可能先发 200 再吐半截 ZIP。

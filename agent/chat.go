@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -165,14 +166,48 @@ func WithRunInfoMerged(ctx context.Context, ri RunInfo) context.Context {
 	return WithRunInfo(ctx, ri)
 }
 
-// sessionDirSegment 把 sessionID 约束为工作目录下的单个路径段，防止会话名里
-// 的斜杠或 .. 逃逸出 <workDir>/sessions 或 <workDir>/tasks/<taskID>/sessions。
-func sessionDirSegment(sessionID string) string {
+// chatSessionIDMaxLen 与 chatSessionIDRe 定义 chat 会话键的白名单
+// ^[A-Za-z0-9._-]{1,64}$：单个路径段，安全用作目录名、transcript 文件名、
+// noa 归档段与记忆 scope 句柄。
+const chatSessionIDMaxLen = 64
+
+const chatSessionIDChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+
+var chatSessionIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+func validChatSessionID(s string) bool {
+	return s != "." && s != ".." && chatSessionIDRe.MatchString(s)
+}
+
+// sanitizeChatSessionID 把 Chat 入口的 sessionID 净化为白名单内的单个路径段。
+// 合法值（含生产口径 "conv-<id>"）逐字不动；非法字符替换为 '_'，超过 64 截断，
+// 空 / "." / ".." 回退 "unnamed"。
+func sanitizeChatSessionID(sessionID string) string {
+	if validChatSessionID(sessionID) {
+		return sessionID
+	}
 	s := strings.NewReplacer("/", "_", `\`, "_", "..", "_").Replace(sessionID)
-	if s == "" || s == "." || s == ".." {
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= chatSessionIDMaxLen {
+			break
+		}
+		if strings.ContainsRune(chatSessionIDChars, r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if !validChatSessionID(out) {
 		return "unnamed"
 	}
-	return s
+	return out
+}
+
+// sessionDirSegment 是目录段的兼容入口：与 Chat 入口净化完全同口径。
+func sessionDirSegment(sessionID string) string {
+	return sanitizeChatSessionID(sessionID)
 }
 
 // Chat runs ONE turn of a conversation with the agent identified by agentKey,
@@ -185,6 +220,9 @@ func sessionDirSegment(sessionID string) string {
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
+	// W4D-6：入口一次白名单净化，统一贯通会话目录、RunInfo、记忆 scope、
+	// 单循环锁、noa 归档目录、transcript 与自动快照；"conv-<id>" 逐字不回归。
+	chatSID := sanitizeChatSessionID(sessionID)
 	// gate the global web-search opts by this agent's own flag.
 	ws := c.webSearch
 	if !webSearch {
@@ -202,7 +240,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// 平台属主父目录只阻止在父目录增删目录项。跨会话写由 SoD 分类器与 pathguard
 	// 判定，而非文件系统权限。
 	taskID := egressTaskID(ctx, 0)
-	sessionSeg := sessionDirSegment(sessionID)
+	sessionSeg := chatSID
 	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionSeg)
 	if taskID > 0 {
 		sessionWorkDir = filepath.Join(c.workDir, "tasks", strconv.FormatInt(taskID, 10), "sessions", sessionSeg)
@@ -220,7 +258,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	base := actool.DefaultTools()
 	// 合并而不是覆盖：调用方（群聊成员会话）可能已经把 TaskID/ExplorationID 放进
 	// ctx，覆盖掉会让群聊里的 agent 拿不到任务上下文（report_finding 会直接拒）。
-	ctx = WithAgentKey(WithRunInfoMerged(ctx, RunInfo{SessionID: sessionID}), agentKey)
+	ctx = WithAgentKey(WithRunInfoMerged(ctx, RunInfo{SessionID: chatSID}), agentKey)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
@@ -311,7 +349,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// 历史轮次字节稳定、前缀缓存保得住，只有本轮增量进上下文；块随本轮消息
 	// 留档，回放可见。无记忆/句柄未接线时 MemoryPromptBlock 返回空串（不塞空段）。
 	if c.memoryDB != nil {
-		if mb := MemoryPromptBlock(c.memoryDB, memoryScopeOfChatSession(sessionID)); mb != "" {
+		if mb := MemoryPromptBlock(c.memoryDB, memoryScopeOfChatSession(chatSID)); mb != "" {
 			message += "\n\n" + mb
 		}
 	}
@@ -322,7 +360,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// Disallowed——工具面剥离在装配层已做（ToolResolve），这里是第二道闸：
 	// 若装配路径漏剥，permission.Evaluate 在钩子之前确定性拒绝。singleLoop
 	// 变量同时供钩子层的单循环守卫复用（H-03 接线）。
-	singleLoop := c.singleLoopFn != nil && c.singleLoopFn(sessionID)
+	singleLoop := c.singleLoopFn != nil && c.singleLoopFn(chatSID)
 	sessionMode := SessionMode("")
 	if singleLoop {
 		sessionMode = SessionModeSingleLoop
@@ -376,10 +414,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	}
 	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
 		opts.Transcript = c.tx
-		opts.SessionID = sessionID
+		opts.SessionID = chatSID
 	}
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
-	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+chatSID, noaWarn("chat-"+chatSID))
 	// H-07（0.15.203）：noa 未启用时换上并行块摘要 Compactor——压缩策略仍是
 	// norma compaction（阈值/尾部保留/续跑前导不变），只把「一次全量摘要」换成
 	// 「轮次块并行摘要+确定性合并（三样 verbatim 保留）」。meter 回调预留 G-08。
@@ -387,10 +425,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// snapshotCompactor 返回原 msgs 拒绝本轮压缩（「无快照不压缩」，卡面验收 1）；
 	// db 未接（memoryDB nil）时不挂回调，压缩语义与既有一致。
 	var preCompactSave func([]llm.Message) error
-	if c.memoryDB != nil && sessionID != "" {
+	if c.memoryDB != nil && chatSID != "" {
 		unlockNames := def.Unlock.List()
 		preCompactSave = func(msgs []llm.Message) error {
-			_, err := SaveMessagesSnapshot(c.memoryDB, sessionID,
+			_, err := SaveMessagesSnapshot(c.memoryDB, chatSID,
 				"pre-compact-"+time.Now().UTC().Format("20060102-150405"),
 				"pre_compact", "system", msgs, unlockNames)
 			return err
@@ -409,7 +447,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// reload prior conversation so the agent has context across turns (each Chat is
 	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.
 	if c.tx != nil {
-		_ = s.Resume(sessionID)
+		_ = s.Resume(chatSID)
 	}
 	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
 	// revealed tools stay callable across the fresh session.
@@ -422,7 +460,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	})
 	// H-12（0.15.209）：每轮结束 auto 快照（自动检查点；每会话至多保留 20 个，
 	// 超量删最旧）。db 未接静默跳过；快照失败只留痕不拦对话主路径。
-	c.saveAutoSnapshot(sessionID, s.Messages(), def.Unlock)
+	c.saveAutoSnapshot(chatSID, s.Messages(), def.Unlock)
 	return text, err
 }
 

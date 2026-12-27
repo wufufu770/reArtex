@@ -27,6 +27,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -164,19 +165,42 @@ type bgTaskNotifier interface {
 	MarkBgTaskNotified(id int64) error
 }
 
+// errBgProcessIdentitySkip 是「身份校验未通过 / 复核期间身份已变，跳过 kill」的
+// 显式哨兵错误：Reap 据此按类型记 Skipped，绝不把 return nil 误记成 Killed++。
+var errBgProcessIdentitySkip = errors.New("后台进程身份校验不通过，跳过杀进程")
+
 // BgTaskKiller 杀掉一个后台进程。生产实现按**进程组**杀（见 bg_task_unix.go）。
 type BgTaskKiller func(pid int) error
 
 // ---------- PID 身份账（防重启 / PID 复用误杀） ----------
 //
 // 仅凭账本里的 PID 发 kill 有严重风险：进程重启后 DB 里的 running 行还在而
-// PID 已分给无关进程，janitor 会误杀别人的进程组。这里在 OnBackgrounded 时
-// 记录 /proc/<pid>/stat 的 starttime（开机 tick）+ boot_id，kill 前必须复核
-// 同一 (sessionID, sdkTaskID) 的 PID 与 starttime 仍一致；无记录 / 读不到
-// /proc ⇒ fail-closed，绝不发 kill，行按既有逻辑标 lost。
+// PID 已分给无关进程，janitor 会误杀别人的进程组。这里为每条后台命令精确记录
+// (boot_id, starttime, pgid)：
+//   - 内存账 bgProcIdentities 提供「复核 → kill」之间的秒级二次校验；
+//   - 同一身份以受控 JSON 信封写进 running 行的 notice 列（见
+//     bgProcIdentityNoticePrefix；终态时 notice 会被人类可读提醒正文覆写），
+//     使宿主进程重启、内存账归零后 Reap 仍能按精确身份复核再 kill。
+//
+// 无记录 / /proc 读不到 / boot_id、starttime、pgid 任一不匹配 ⇒ fail-closed，
+// 绝不发 kill，行按既有逻辑标 lost，绝不恢复「仅凭 PID 盲杀」。
 type bgProcIdentity struct {
 	pid       int
+	bootID    string
 	starttime string
+	pgid      int
+}
+
+// bgProcIdentityNoticePrefix 是 running 行 notice 列里的机器可读身份信封前缀。
+// 不改表结构：bg_task.notice 是 TEXT，仅在 running 期间由本单元写入；OnFinished /
+// Reap 关账时都会被提醒正文覆写，身份不会带进终态行。
+const bgProcIdentityNoticePrefix = "[bgproc-identity v1] "
+
+type bgProcIdentityPayload struct {
+	PID       int    `json:"pid"`
+	BootID    string `json:"boot_id"`
+	Starttime string `json:"starttime"`
+	PGID      int    `json:"pgid"`
 }
 
 var (
@@ -186,43 +210,79 @@ var (
 
 func bgProcKey(sessionID, sdkTaskID string) string { return sessionID + "\x00" + sdkTaskID }
 
-// bgProcessStarttime 返回 "<boot_id>:<starttime>" 形式的进程实例身份。
+// bgProcessIdentityOf 从 /proc 读出进程实例的精确身份 (boot_id, starttime, pgid)。
 // stat 的 comm 字段可能含空格或括号 ⇒ 从最后一个 ')' 之后数字段，
-// 字段 3 是 state，字段 22 是 starttime（下标 22-3=19）。
-func bgProcessStarttime(pid int) (string, bool) {
+// 字段 3 是 state，字段 5 是 pgrp，字段 22 是 starttime（下标 22-3=19）。
+func bgProcessIdentityOf(pid int) (bgProcIdentity, bool) {
 	if pid <= 0 {
-		return "", false
+		return bgProcIdentity{}, false
 	}
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return "", false
+		return bgProcIdentity{}, false
 	}
 	closeIdx := bytes.LastIndexByte(raw, ')')
 	if closeIdx < 0 || closeIdx+2 >= len(raw) {
-		return "", false
+		return bgProcIdentity{}, false
 	}
 	fields := strings.Fields(string(raw[closeIdx+2:]))
 	if len(fields) <= 19 {
-		return "", false
+		return bgProcIdentity{}, false
+	}
+	pgid, err := strconv.Atoi(fields[2])
+	if err != nil || pgid <= 0 {
+		return bgProcIdentity{}, false
 	}
 	if _, err := strconv.ParseUint(fields[19], 10, 64); err != nil {
-		return "", false
+		return bgProcIdentity{}, false
 	}
-	boot := ""
-	if b, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
-		boot = strings.TrimSpace(string(b))
+	bootBytes, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return bgProcIdentity{}, false
 	}
-	return boot + ":" + fields[19], true
+	boot := strings.TrimSpace(string(bootBytes))
+	if boot == "" {
+		return bgProcIdentity{}, false
+	}
+	return bgProcIdentity{pid: pid, bootID: boot, starttime: fields[19], pgid: pgid}, true
 }
 
-func recordBgProcessIdentity(sessionID, sdkTaskID string, pid int) {
-	start, ok := bgProcessStarttime(pid)
+// bgProcessStarttime 返回 "<boot_id>:<starttime>" 形式的进程实例身份。
+func bgProcessStarttime(pid int) (string, bool) {
+	cur, ok := bgProcessIdentityOf(pid)
 	if !ok {
-		log.Printf("[bg_task] 无法读取后台进程 %d 的 /proc starttime；该行回收时将跳过 kill", pid)
-		return
+		return "", false
 	}
+	return cur.bootID + ":" + cur.starttime, true
+}
+
+func encodeBgProcIdentityNotice(id bgProcIdentity) string {
+	b, err := json.Marshal(bgProcIdentityPayload{
+		PID: id.pid, BootID: id.bootID, Starttime: id.starttime, PGID: id.pgid,
+	})
+	if err != nil {
+		return ""
+	}
+	return bgProcIdentityNoticePrefix + string(b)
+}
+
+func decodeBgProcIdentityNotice(notice string) (bgProcIdentity, bool) {
+	if !strings.HasPrefix(notice, bgProcIdentityNoticePrefix) {
+		return bgProcIdentity{}, false
+	}
+	var p bgProcIdentityPayload
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(notice, bgProcIdentityNoticePrefix)), &p); err != nil {
+		return bgProcIdentity{}, false
+	}
+	if p.PID <= 0 || p.BootID == "" || p.Starttime == "" || p.PGID <= 0 {
+		return bgProcIdentity{}, false
+	}
+	return bgProcIdentity{pid: p.PID, bootID: p.BootID, starttime: p.Starttime, pgid: p.PGID}, true
+}
+
+func recordBgProcessIdentity(sessionID, sdkTaskID string, ident bgProcIdentity) {
 	bgProcIdentityMu.Lock()
-	bgProcIdentities[bgProcKey(sessionID, sdkTaskID)] = bgProcIdentity{pid: pid, starttime: start}
+	bgProcIdentities[bgProcKey(sessionID, sdkTaskID)] = ident
 	bgProcIdentityMu.Unlock()
 }
 
@@ -233,34 +293,48 @@ func forgetBgProcessIdentity(sessionID, sdkTaskID string) {
 }
 
 // bgProcessIdentityMatches 判定账本行绑定的是不是当前仍活着的同一个进程实例。
+// 内存账与持久化信封（任一或两者）都必须与当前 /proc 身份逐项一致；复核通过时
+// 把持久化身份回灌内存账，供 killBgProcess 的二次校验使用（重启后的回收路径）。
 func bgProcessIdentityMatches(row db.BgTask) bool {
 	if row.PID <= 0 {
 		return false
 	}
-	bgProcIdentityMu.Lock()
-	rec, ok := bgProcIdentities[bgProcKey(row.SessionID, row.SdkTaskID)]
-	bgProcIdentityMu.Unlock()
-	if !ok || rec.pid != row.PID {
+	cur, ok := bgProcessIdentityOf(row.PID)
+	// killBgProcess 按 -pid 杀进程组 ⇒ 仅当 pid 是自己的组长时才允许发信号。
+	if !ok || cur.pgid != row.PID {
 		return false
 	}
-	cur, ok := bgProcessStarttime(row.PID)
-	return ok && cur == rec.starttime
+	key := bgProcKey(row.SessionID, row.SdkTaskID)
+	bgProcIdentityMu.Lock()
+	mem, memOK := bgProcIdentities[key]
+	bgProcIdentityMu.Unlock()
+	persisted, persistedOK := decodeBgProcIdentityNotice(row.Notice)
+	if memOK && mem != cur {
+		return false
+	}
+	if persistedOK && persisted != cur {
+		return false
+	}
+	if !memOK && !persistedOK {
+		return false
+	}
+	if !memOK {
+		recordBgProcessIdentity(row.SessionID, row.SdkTaskID, cur)
+	}
+	return true
 }
 
 // bgPIDHasVerifiedIdentity 供底层 kill 二次校验：PID 必须在身份账中且
-// starttime 与当前 /proc 一致，防止检查与 kill 之间发生 PID 复用。
+// (boot_id, starttime, pgid) 与当前 /proc 一致，防止检查与 kill 之间发生 PID 复用。
 func bgPIDHasVerifiedIdentity(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	cur, ok := bgProcessStarttime(pid)
-	if !ok {
+	cur, ok := bgProcessIdentityOf(pid)
+	if !ok || cur.pgid != pid {
 		return false
 	}
 	bgProcIdentityMu.Lock()
 	defer bgProcIdentityMu.Unlock()
 	for _, rec := range bgProcIdentities {
-		if rec.pid == pid && rec.starttime == cur {
+		if rec == cur {
 			return true
 		}
 	}
@@ -433,13 +507,20 @@ func (r *BgTaskRegistry) OnBackgrounded(ctx context.Context, info actool.TaskInf
 		TTLSeconds:   int(ttl / time.Second),
 		StartedAt:    r.now(),
 	}
+	// 在 INSERT 前读 /proc 精确身份，随 running 行一起落账本；读不到 ⇒
+	// notice 留空、内存账也不记，回收时 fail-closed 跳过 kill。
+	if ident, ok := bgProcessIdentityOf(info.PID); ok && ident.pgid == info.PID {
+		row.Notice = encodeBgProcIdentityNotice(ident)
+		recordBgProcessIdentity(info.SessionID, info.ID, ident)
+	} else {
+		log.Printf("[bg_task] 无法读取后台进程 %d 的完整身份（boot_id/starttime/pgid）；该行回收时将跳过 kill", info.PID)
+	}
 	if _, err := store.InsertBgTask(ctx, row); err != nil {
-		// 记账失败 ⇒ 不持久。没有账本就没有回收者 ⇒ 持久 = 泄漏。
+		// 记账失败 ⇒ 不持久，并释放身份账。没有账本就没有回收者 ⇒ 持久 = 泄漏。
+		forgetBgProcessIdentity(info.SessionID, info.ID)
 		log.Printf("[bg_task] 登记后台命令失败（%s），该命令不持久: %v", info.ID, err)
 		return ""
 	}
-	// 记录进程实例身份（starttime + boot_id），供回收 / kill 前复核 PID 未复用。
-	recordBgProcessIdentity(info.SessionID, info.ID, info.PID)
 	// 回收者从这一刻起必须有人跑：这一行是 running，而进程会活过本 session。
 	r.StartJanitor(context.WithoutCancel(ctx))
 	return ownerKey
@@ -570,6 +651,8 @@ type BgReapResult struct {
 	Reaped int
 	// Killed 是真正发出过 kill 的进程数。
 	Killed int
+	// Skipped 是因 PID 身份校验不通过而 fail-closed 跳过 kill 的次数。
+	Skipped int
 	// Errors 是回收过程中的错误（杀不掉、状态写不进去等）。
 	Errors []string
 }
@@ -618,18 +701,27 @@ func (r *BgTaskRegistry) Reap(ctx context.Context) (BgReapResult, error) {
 		if row.PID > 0 && r.kill != nil {
 			switch {
 			case r.pidVerify != nil && !r.pidVerify(row):
-				// 无身份记录（如重启后的旧 running 行）或 /proc starttime 已变 ⇒
-				// PID 可能复用：绝不发 kill，行已在上一步标 lost，留告警可见。
+				// 无身份记录或 /proc 身份已变 ⇒ PID 可能复用：绝不发 kill，
+				// 行已在上一步标 lost，按 skip 计数并留告警可见。
+				result.Skipped++
 				msg := fmt.Sprintf("跳过杀后台进程 %d（%s）：PID 身份校验不通过（可能重启后复用），行已标 lost", row.PID, row.SdkTaskID)
 				result.Errors = append(result.Errors, msg)
 				log.Printf("[bg_task] %s", msg)
 			default:
-				if err := r.kill(row.PID); err != nil {
+				killErr := r.kill(row.PID)
+				switch {
+				case killErr == nil:
+					result.Killed++
+				case errors.Is(killErr, errBgProcessIdentitySkip):
+					// 底层 kill 复核到身份变更/进程已退：显式哨兵 ⇒ 记 skip，绝不记 Killed。
+					result.Skipped++
+					msg := fmt.Sprintf("跳过杀后台进程 %d（%s）：%v，行已标 lost", row.PID, row.SdkTaskID, killErr)
+					result.Errors = append(result.Errors, msg)
+					log.Printf("[bg_task] %s", msg)
+				default:
 					// 账本已闭合，杀不掉也不会被每轮重复扫；错误照记，运维看得见。
 					result.Errors = append(result.Errors,
-						fmt.Sprintf("杀后台进程 %d 失败（%s）: %v", row.PID, row.SdkTaskID, err))
-				} else {
-					result.Killed++
+						fmt.Sprintf("杀后台进程 %d 失败（%s）: %v", row.PID, row.SdkTaskID, killErr))
 				}
 			}
 		}
@@ -711,8 +803,8 @@ func logBgReapResult(res BgReapResult) {
 		log.Printf("[bg_task] 回收告警：到期 %d 条，0 条闭合，错误 %d 条（账本仍留在 running）",
 			res.Examined, len(res.Errors))
 	} else {
-		log.Printf("[bg_task] 回收：扫描 %d 条 running，回收 %d 条，杀进程 %d 个，错误 %d 条",
-			res.Examined, res.Reaped, res.Killed, len(res.Errors))
+		log.Printf("[bg_task] 回收：扫描 %d 条 running，回收 %d 条，杀进程 %d 个，身份跳过 %d 个，错误 %d 条",
+			res.Examined, res.Reaped, res.Killed, res.Skipped, len(res.Errors))
 	}
 	for _, e := range res.Errors {
 		log.Printf("[bg_task] 回收错误明细: %s", e)

@@ -631,25 +631,34 @@ var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
 
 func IsQuotaExhaustedMessage(message string) bool {
-	message = strings.ToLower(message)
+	return isQuotaExhaustedLower(strings.ToLower(message))
+}
+
+// isQuotaVetoMessage 收集所有单调的负向否决条件：一旦在扫描前缀上命中，
+// 后续追加字节不可能翻案，流式扫描可立即停止。
+func isQuotaVetoMessage(lower string) bool {
 	// 群组预算豁免：任务大厅的群组 token 预算用尽时，错误是**平台自己**抛出的，
 	// 与供应商额度无关。若不豁免，markers 里的「额度不足 / 额度已用尽」会把它
 	// 误判成供应商额度耗尽 → 当前 profile 被标 quota_exhausted 并切走，
 	// 既污染 task_llm_profiles（别的任务也失去这个供应商），也让群组预算的语义
 	// 与供应商额度混在一起。这道检查放在最前面：标记是平台自己注入的权威信号，
 	// 优先级高于任何供应商文案。
-	if llmrec.IsGroupQuotaMessage(message) {
-		return false
+	if llmrec.IsGroupQuotaMessage(lower) {
+		return true
 	}
 	// Authentication/authorization and provider-side 5xx failures never rotate,
 	// even when a gateway happens to echo a quota-looking phrase in the body.
-	if nonFailoverHTTPStatus.MatchString(message) {
-		return false
+	if nonFailoverHTTPStatus.MatchString(lower) {
+		return true
 	}
 	// Provider APIs frequently describe an ordinary rate limit as "quota
 	// exceeded", especially Google-style responses containing a quota metric.
 	// These limits recover with time and must stay on the current provider.
-	if transientQuotaLimit.MatchString(message) {
+	return transientQuotaLimit.MatchString(lower)
+}
+
+func isQuotaExhaustedLower(lower string) bool {
+	if isQuotaVetoMessage(lower) {
 		return false
 	}
 	markers := []string{
@@ -660,16 +669,16 @@ func IsQuotaExhaustedMessage(message string) bool {
 		"余额不足", "额度不足", "额度已用尽", "欠费",
 	}
 	for _, marker := range markers {
-		if strings.Contains(message, marker) {
+		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
 	// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
 	// request-rate limiting. Preserve it as an explicit exhaustion signal only
 	// when the same error does not identify a transient rate limit.
-	return strings.Contains(message, "resource_exhausted") &&
-		!strings.Contains(message, "rate limit") &&
-		!strings.Contains(message, "too many requests")
+	return strings.Contains(lower, "resource_exhausted") &&
+		!strings.Contains(lower, "rate limit") &&
+		!strings.Contains(lower, "too many requests")
 }
 
 // quotaAwareTransport preserves Norma's normal retry behavior except for a 429
@@ -677,9 +686,46 @@ func IsQuotaExhaustedMessage(message string) bool {
 // retry loop treats every 429 as transient; normalizing only that response to
 // 402 lets a task router fail over immediately while retaining the original
 // response body for provider-specific classification and audit logs.
-// maxQuotaErrorBodyBytes 是 429 分支读取响应体的上界：配额判定只需错误文本，
-// 不让异常大的网关响应体无限占用内存。
-const maxQuotaErrorBodyBytes = 64 << 10
+// W4D-7：429 分支流式扫描上界提到 1MiB — 部分网关在错误 JSON 前塞入大段
+// HTML/调试信息，只读 64KiB 会漏掉真正的配额文案。扫描从第一块起即按
+// IsQuotaExhaustedMessage 的完整语义匹配关键字（含负向否决），但只保留前
+// quotaErrorBodyHeadBytes（64KiB）作为替换后的响应体，内存有界，绝不 OOM。
+const (
+	maxQuotaErrorBodyBytes   = 1 << 20
+	quotaErrorBodyHeadBytes  = 64 << 10
+	quotaErrorScanChunkBytes = 8 << 10
+)
+
+// scanQuotaErrorBody 流式扫描 429 响应体，最多读 maxQuotaErrorBodyBytes：
+// 从第一块起逐块对已扫前缀做配额判定，跨块关键字与负向条件都能正确识别；
+// 只回传前 quotaErrorBodyHeadBytes 字节作为替换后的响应体。
+func scanQuotaErrorBody(rc io.ReadCloser) (head []byte, quota bool, readErr error) {
+	defer rc.Close()
+	limited := io.LimitReader(rc, maxQuotaErrorBodyBytes)
+	chunk := make([]byte, quotaErrorScanChunkBytes)
+	var scanned bytes.Buffer
+	for {
+		n, err := limited.Read(chunk)
+		if n > 0 {
+			if remain := quotaErrorBodyHeadBytes - len(head); remain > 0 {
+				head = append(head, chunk[:min(n, remain)]...)
+			}
+			scanned.Write(chunk[:n])
+			lower := strings.ToLower(scanned.String())
+			if isQuotaVetoMessage(lower) {
+				// 负向否决单调：后续字节不可能翻案，立即停读。
+				return head, false, nil
+			}
+			quota = isQuotaExhaustedLower(lower)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return head, quota, nil
+			}
+			return head, false, err
+		}
+	}
+}
 
 type quotaAwareTransport struct {
 	base http.RoundTripper
@@ -731,14 +777,13 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxQuotaErrorBodyBytes))
-	_ = resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
+	head, quota, readErr := scanQuotaErrorBody(resp.Body)
+	resp.Body = io.NopCloser(bytes.NewReader(head))
+	resp.ContentLength = int64(len(head))
 	if readErr != nil {
 		return resp, nil
 	}
-	if IsQuotaExhaustedMessage(string(body)) {
+	if quota {
 		resp.StatusCode = http.StatusPaymentRequired
 		resp.Status = "402 Payment Required"
 	}
