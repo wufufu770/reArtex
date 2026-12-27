@@ -26,6 +26,9 @@ import (
 // mpUnpackHandler POST /api/miniprogram/unpack?app_id=<id>——原始 wxapkg 字节
 // 入体（Content-Type 不限），解包进产物目录并返回文件清单。防炸弹上限由
 // miniprogram 包硬编码闸（输入 256MB/文件数 2 万/总量 512MB）。
+// mpTmpPathHook 仅供回归测试捕获上传临时目录/文件路径与权限。
+var mpTmpPathHook func(dir, path string)
+
 func (s *Server) mpUnpackHandler(w http.ResponseWriter, r *http.Request) {
 	appID := strings.TrimSpace(r.URL.Query().Get("app_id"))
 	if appID == "" || len(appID) > 128 || strings.ContainsAny(appID, "/\\..") {
@@ -37,14 +40,34 @@ func (s *Server) mpUnpackHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "产物目录不可用")
 		return
 	}
-	// wxapkg 先落临时文件再解包（miniprogram.UnpackInto 校验扩展名/魔数/上限）。
-	tmp, err := os.CreateTemp("", "mp-upload-*.wxapkg")
+	// P2-13：wxapkg 不再落全局 /tmp——写到平台数据目录下的私有 0700 临时目录，
+	// 单次请求独享，失败/返回即整目录清理（miniprogram.UnpackInto 校验扩展名/魔数/上限）。
+	if strings.TrimSpace(s.dataDir) == "" {
+		writeErr(w, 503, "平台数据目录不可用")
+		return
+	}
+	tmpRoot := filepath.Join(s.dataDir, ".mp-upload-tmp")
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+		writeErr(w, 503, "临时目录创建失败")
+		return
+	}
+	_ = os.Chmod(tmpRoot, 0o700)
+	tmpDir, err := os.MkdirTemp(tmpRoot, "upload-*")
+	if err != nil {
+		writeErr(w, 503, "临时目录创建失败")
+		return
+	}
+	_ = os.Chmod(tmpDir, 0o700)
+	defer os.RemoveAll(tmpDir)
+	tmp, err := os.OpenFile(filepath.Join(tmpDir, "payload.wxapkg"), os.O_WRONLY|os.O_CREATE|os.O_EXCL|openNoFollow, 0o600)
 	if err != nil {
 		writeErr(w, 503, "临时文件创建失败")
 		return
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	if mpTmpPathHook != nil {
+		mpTmpPathHook(tmpDir, tmpPath)
+	}
 	// 上限 = 解包层 MaxInputBytes；写超即断（防上传面炸弹）。
 	if _, err := io.Copy(tmp, io.LimitReader(r.Body, miniprogram.MaxInputBytes+1)); err != nil {
 		tmp.Close()

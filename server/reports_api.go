@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"mime"
@@ -434,31 +435,53 @@ func (s *Server) reportsDownload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 403, "报告产物文件名不在白名单")
 			return
 		}
-		f, err := openReportControlledFile(real, 0)
+		// P2-7：按 meta.ArtifactSize（或 20MiB 硬顶）在 fd 级设上限，
+		// 有界读校验体积与 SHA256 后再从头流式输出，绝不把整份产物读进内存。
+		const downloadMaxBytes = 20 << 20
+		limit := int64(downloadMaxBytes)
+		if meta.ArtifactSize > 0 && meta.ArtifactSize < limit {
+			limit = meta.ArtifactSize
+		}
+		f, err := openReportControlledFile(real, limit)
+		if err != nil {
+			if errors.Is(err, errReportFileTooLarge) {
+				writeErr(w, 500, "报告产物超过大小上限")
+				return
+			}
+			writeErr(w, 500, "读取报告产物失败: "+err.Error())
+			return
+		}
+		defer f.Close()
+		var verify io.Writer = io.Discard
+		var hasher hash.Hash
+		if meta.ArtifactSHA256 != "" {
+			hasher = sha256.New()
+			verify = hasher
+		}
+		n, err := io.Copy(verify, io.LimitReader(f, limit+1))
 		if err != nil {
 			writeErr(w, 500, "读取报告产物失败: "+err.Error())
 			return
 		}
-		data, err := io.ReadAll(f)
-		_ = f.Close()
-		if err != nil {
-			writeErr(w, 500, "读取报告产物失败: "+err.Error())
+		if n > limit {
+			writeErr(w, 500, "报告产物超过大小上限")
 			return
 		}
-		if meta.ArtifactSize > 0 && int64(len(data)) != meta.ArtifactSize {
+		if meta.ArtifactSize > 0 && n != meta.ArtifactSize {
 			writeErr(w, 500, "报告产物体积与记录不符")
 			return
 		}
-		if meta.ArtifactSHA256 != "" {
-			sum := sha256.Sum256(data)
-			if hex.EncodeToString(sum[:]) != meta.ArtifactSHA256 {
-				writeErr(w, 500, "报告产物 SHA-256 校验失败")
-				return
-			}
+		if hasher != nil && hex.EncodeToString(hasher.Sum(nil)) != meta.ArtifactSHA256 {
+			writeErr(w, 500, "报告产物 SHA-256 校验失败")
+			return
 		}
 		ct, ok := reportMimeByExt(filepath.Ext(wantName))
 		if !ok {
 			writeErr(w, 500, "报告产物扩展名不在白名单")
+			return
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			writeErr(w, 500, "读取报告产物失败: "+err.Error())
 			return
 		}
 		ext := "." + format
@@ -467,7 +490,7 @@ func (s *Server) reportsDownload(w http.ResponseWriter, r *http.Request) {
 			mime.FormatMediaType("attachment", map[string]string{"filename": reportAttachmentName(rp.Title, ext)}))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Report-SHA256", meta.ArtifactSHA256)
-		_, _ = w.Write(data)
+		_, _ = io.Copy(w, f)
 		return
 	}
 	name := strings.TrimSpace(rp.Title)

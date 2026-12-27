@@ -1,3 +1,13 @@
+## 0.18.495 — fix(workspace/auth/intercept)：NOFOLLOW/限速/下载上界与拦截错误留痕（W3d，A-16）
+
+**现状（替换后审查报告 §3.4 P2-5/P2-6/P2-7/P2-13 与 §6 尾）**：workspace 校验后按词法路径二次读写删可被软链替换越界；登录每请求无限制 bcrypt；报告下载 `io.ReadAll` 无上限；小程序上传落全局 `/tmp`；`intercept/intercept.go:1426,1460` 与 `trace.go:188` 静默丢弃 `CompleteIntercept` 错误。
+
+**落地**：`workspace.go` 统一 `openWorkspaceControlled`/`openRoot`-based fd 操作（`O_NOFOLLOW` + `/proc/self/fd` 实路径复核），四个 handler 与目录删除全改受控 fd；`auth.go` 增按 IP+用户名的有界令牌桶/失败指数退避（429 + `Retry-After` + 日志）；`reports_api.go` 按 `min(ArtifactSize,20MiB)` 有界流式校验与下载；`miniprogram_audit_api.go` 改 `s.dataDir/.mp-upload-tmp` 下 0700 私有目录与 0600 `O_EXCL|O_NOFOLLOW`；`intercept` 三处接 `err` 并分类记录 mismatch/存储失败（A-16）。既有鉴权与安全门零放宽。
+
+**验证**：先红后绿，`TestW3D*` 5/5 + `./intercept` 2/2 与既有报告/小程序/intercept 套件全 PASS；`go build ./...`/`go vet` 与 gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.494 — fix(traffic/export)：blob 权限/ID 回绕/LIKE/审计脱敏与导出截断显式化（W3e）
 
 **现状（替换后审查报告 §3.1 发现 4/5/6、§3.3 D3/D4、S3-22D F5）**：traffic blob 落盘 0755/0644 与 evidence 0700/0600 不一致；`recordExchange` `%d-%04d` 同秒 >10000 回绕 `INSERT OR REPLACE` 覆盖取证；`DeleteHost` LIKE 未转义 `%`/`_`；出网拒绝审计写明文 URL；未归属分支字面 IP 不查受限段；`[mcp]` 部分日志裸打 EnvFile/err；发现导出 2000 与资产树 20k 静默截断。

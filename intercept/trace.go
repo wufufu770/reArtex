@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"log"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -179,13 +181,30 @@ func auditFor(ctx context.Context, dec Decision, input []byte, status string) *d
 	return &a
 }
 
+// logCompleteInterceptErr 显式记录 CompleteIntercept 的失败，不再静默丢弃。
+// mismatch（守卫不匹配/已完成）与存储层错误分开分类：前者说明待办行状态与工具
+// 结果对不上（跨 run、拒绝、超时或重复完成），后者是 DB 故障；两者都不改变
+// db.CompleteIntercept 的 fail-closed 语义（不写入错配结果）。
+func logCompleteInterceptErr(id int64, err error) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, db.ErrInterceptCompletionMismatch) {
+		log.Printf("[intercept] CompleteIntercept 完成失败（mismatch：审批结果与记录不匹配或已完成，按 fail-closed 拒绝写入）id=%d: %v", id, err)
+		return
+	}
+	log.Printf("[intercept] CompleteIntercept 完成失败（存储层错误）id=%d: %v", id, err)
+}
+
 func (i *Interceptor) bindResult(ctx context.Context, id int64, audit *db.InterceptAudit) {
 	t, _ := ctx.Value(traceKey{}).(*Trace)
 	if t == nil || audit.Correlation != "exact" || audit.ToolUseID == "" {
 		return
 	}
 	t.bind(audit.ToolUseID, func(status, output string, cut bool) {
-		_ = i.db.CompleteIntercept(id, audit.RunID, audit.ToolUseID, status, output, cut)
+		if err := i.db.CompleteIntercept(id, audit.RunID, audit.ToolUseID, status, output, cut); err != nil {
+			logCompleteInterceptErr(id, err)
+		}
 	})
 }
 

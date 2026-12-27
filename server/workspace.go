@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -9,7 +10,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -18,11 +21,19 @@ import (
 // shared work dir (s.m.dir), where all agents write their artifacts. Every path is
 // confined to the work dir root (traversal via ".." is neutralised). All routes sit
 // behind requireAuth (see Handler()).
+//
+// P2-5：wsResolve 的 EvalSymlinks 与后续 Stat/ReadFile/RemoveAll 之间存在
+// TOCTOU（叶节点或中间目录换链可逃逸工作区）。所有读写删下载改走 os.Root +
+// O_NOFOLLOW 的 fd 操作，并在已打开 fd 上用 /proc/self/fd 复核内核解析的真实
+// 路径仍落在真实工作区内，且校验 fd 是常规文件/目录。
 
 const (
 	maxWorkspaceRead   = 2 << 20   // 2 MiB: files bigger than this aren't inlined for view/edit (download instead)
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
 )
+
+// wsPostResolveHook 仅供回归测试在 wsResolve 校验通过后、受控打开前注入叶节点换链。
+var wsPostResolveHook func()
 
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
 // dir. It returns ok=false if the path would escape the root. filepath.Clean on a
@@ -54,6 +65,34 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	return abs, true
 }
 
+// wsResolveChecked 在 wsResolve 的词法路径基础上再次解析真实路径并复核工作区边界；
+// 若在校验后发生换链则拒绝。测试钩子 wsPostResolveHook 模拟「校验后、受控打开前」
+// 的叶节点替换窗口。
+func (s *Server) wsResolveChecked(rel string) (string, bool) {
+	abs, ok := s.wsResolve(rel)
+	if !ok {
+		return "", false
+	}
+	if wsPostResolveHook != nil {
+		wsPostResolveHook()
+	}
+	realBase, err := filepath.EvalSymlinks(filepath.Clean(s.m.dir))
+	if err != nil {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		real, err = resolveExistingAncestor(abs)
+		if err != nil {
+			return "", false
+		}
+	}
+	if !withinDir(real, realBase) {
+		return "", false
+	}
+	return abs, true
+}
+
 func resolveExistingAncestor(path string) (string, error) {
 	cur := path
 	for {
@@ -78,6 +117,82 @@ func (s *Server) wsRel(abs string) string {
 	return filepath.ToSlash(rel)
 }
 
+// checkWorkspaceFD 在已打开的 fd 上做最终防线：类型（常规文件/目录）与
+// /proc/self/fd 内核解析出的真实路径必须仍落在真实工作区内（Linux）。
+func (s *Server) checkWorkspaceFD(f *os.File, wantDir bool) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if wantDir {
+		if !info.IsDir() {
+			return errors.New("工作区目标不是目录")
+		}
+	} else if !info.Mode().IsRegular() {
+		return errors.New("工作区目标不是常规文件")
+	}
+	if runtime.GOOS == "linux" {
+		realBase, err := filepath.EvalSymlinks(filepath.Clean(s.m.dir))
+		if err != nil {
+			return err
+		}
+		fdReal, err := filepath.EvalSymlinks("/proc/self/fd/" + strconv.Itoa(int(f.Fd())))
+		if err != nil {
+			return fmt.Errorf("工作区 fd 实路径校验失败: %w", err)
+		}
+		if !withinDir(fdReal, realBase) {
+			return fmt.Errorf("工作区 fd 实路径越界: %s", fdReal)
+		}
+	}
+	return nil
+}
+
+// openWorkspaceControlled 统一受控打开工作区常规文件：os.Root.OpenFile 对每级
+// 父目录用 openat(O_NOFOLLOW|O_DIRECTORY)、叶节点带 O_NOFOLLOW，再经
+// checkWorkspaceFD 做 /proc/self/fd 实路径与常规文件复核。
+func (s *Server) openWorkspaceControlled(abs string, flags int) (*os.File, error) {
+	rel := s.wsRel(abs)
+	if rel == "" {
+		return nil, errors.New("不能在工作区根上执行文件操作")
+	}
+	root, err := os.OpenRoot(filepath.Clean(s.m.dir))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := root.OpenFile(rel, flags|openNoFollow, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkWorkspaceFD(f, false); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// openWorkspaceDirControlled 受控打开工作区目录句柄并做 fd 实路径复核。
+func (s *Server) openWorkspaceDirControlled(abs string) (*os.File, error) {
+	root, err := os.OpenRoot(filepath.Clean(s.m.dir))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	rel := s.wsRel(abs)
+	if rel == "" {
+		rel = "."
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkWorkspaceFD(f, true); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 type wsEntry struct {
 	Name  string `json:"name"`
 	Path  string `json:"path"`
@@ -88,21 +203,18 @@ type wsEntry struct {
 
 // GET /api/workspace/list?path=<rel>
 func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
+	abs, ok := s.wsResolveChecked(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	fi, err := os.Stat(abs)
+	f, err := s.openWorkspaceDirControlled(abs)
 	if err != nil {
-		writeErr(w, 404, "路径不存在")
+		writeErr(w, 404, "路径不存在或不是目录")
 		return
 	}
-	if !fi.IsDir() {
-		writeErr(w, 400, "不是目录")
-		return
-	}
-	ents, err := os.ReadDir(abs)
+	defer f.Close()
+	ents, err := f.ReadDir(-1)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -134,25 +246,27 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 // GET /api/workspace/read?path=<rel> — inline text for view/edit. Binary or oversize
 // files return {binary:true}/{too_large:true} with no content (use download instead).
 func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
+	abs, ok := s.wsResolveChecked(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	fi, err := os.Stat(abs)
+	f, err := s.openWorkspaceControlled(abs, os.O_RDONLY)
 	if err != nil {
-		writeErr(w, 404, "文件不存在")
+		writeErr(w, 404, "文件不存在或不可读")
 		return
 	}
-	if fi.IsDir() {
-		writeErr(w, 400, "是目录，不能作为文件读取")
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		writeErr(w, 500, err.Error())
 		return
 	}
 	if fi.Size() > maxWorkspaceRead {
 		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "too_large": true, "binary": true})
 		return
 	}
-	data, err := os.ReadFile(abs)
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceRead))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -174,21 +288,41 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	abs, ok := s.wsResolve(req.Path)
-	if !ok || abs == filepath.Clean(s.m.dir) {
+	abs, ok := s.wsResolveChecked(req.Path)
+	rel := s.wsRel(abs)
+	if !ok || rel == "" {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	if fi, err := os.Stat(abs); err == nil && fi.IsDir() {
-		writeErr(w, 400, "目标是目录")
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	root, err := os.OpenRoot(filepath.Clean(s.m.dir))
+	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.WriteFile(abs, []byte(req.Content), 0o644); err != nil {
+	defer root.Close()
+	if st, err := root.Lstat(rel); err == nil {
+		if st.IsDir() {
+			writeErr(w, 400, "目标是目录")
+			return
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			writeErr(w, 400, "不允许写入符号链接")
+			return
+		}
+	}
+	if err := root.MkdirAll(filepath.ToSlash(filepath.Dir(rel)), 0o755); err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	f, err := s.openWorkspaceControlled(abs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		writeErr(w, 400, "目标文件不可写或命中安全策略: "+err.Error())
+		return
+	}
+	_, werr := io.WriteString(f, req.Content)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		writeErr(w, 500, "写入失败")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(abs)})
@@ -203,12 +337,19 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	abs, ok := s.wsResolve(req.Path)
-	if !ok || abs == filepath.Clean(s.m.dir) {
+	abs, ok := s.wsResolveChecked(req.Path)
+	rel := s.wsRel(abs)
+	if !ok || rel == "" {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	root, err := os.OpenRoot(filepath.Clean(s.m.dir))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer root.Close()
+	if err := root.MkdirAll(rel, 0o755); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -218,21 +359,60 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/workspace/delete?path=<rel> — removes a file or a directory tree
 // (confined to the work dir; the root itself can't be deleted).
 func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
-	if !ok {
+	abs, ok := s.wsResolveChecked(r.URL.Query().Get("path"))
+	rel := s.wsRel(abs)
+	if !ok || rel == "" {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	if abs == filepath.Clean(s.m.dir) {
-		writeErr(w, 400, "不能删除工作区根目录")
+	root, err := os.OpenRoot(filepath.Clean(s.m.dir))
+	if err != nil {
+		writeErr(w, 500, err.Error())
 		return
 	}
-	if _, err := os.Stat(abs); err != nil {
+	defer root.Close()
+	st, err := root.Lstat(rel)
+	if err != nil {
 		writeErr(w, 404, "路径不存在")
 		return
 	}
-	if err := os.RemoveAll(abs); err != nil {
-		writeErr(w, 500, err.Error())
+	if st.Mode()&os.ModeSymlink != 0 {
+		writeErr(w, 400, "不允许删除符号链接")
+		return
+	}
+	if st.IsDir() {
+		// Root.OpenRoot / Root.RemoveAll 在 Linux 上通过 openat(O_NOFOLLOW|O_DIRECTORY)
+		// 逐段打开目录并以 unlinkat 受控删除，绝不跟随换出的软链。
+		droot, err := root.OpenRoot(rel)
+		if err != nil {
+			writeErr(w, 400, "目录不可删除或命中安全策略")
+			return
+		}
+		_ = droot.Close()
+		f, err := s.openWorkspaceDirControlled(abs)
+		if err != nil {
+			writeErr(w, 400, "目录实路径越界或命中安全策略")
+			return
+		}
+		_ = f.Close()
+		if err := root.RemoveAll(rel); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	} else if st.Mode().IsRegular() {
+		// fd 级 O_NOFOLLOW + /proc/self/fd 复核，拒绝校验后叶节点换链。
+		f, err := s.openWorkspaceControlled(abs, os.O_RDONLY)
+		if err != nil {
+			writeErr(w, 400, "文件不可删除或命中安全策略")
+			return
+		}
+		_ = f.Close()
+		if err := root.Remove(rel); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	} else {
+		writeErr(w, 400, "不支持删除该类型")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -240,33 +420,42 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/workspace/download?path=<rel> — stream a file as an attachment.
 func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
+	abs, ok := s.wsResolveChecked(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	fi, err := os.Stat(abs)
-	if err != nil || fi.IsDir() {
+	f, err := s.openWorkspaceControlled(abs, os.O_RDONLY)
+	if err != nil {
+		writeErr(w, 404, "文件不存在")
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
 		writeErr(w, 404, "文件不存在")
 		return
 	}
 	name := filepath.Base(abs)
 	// RFC 5987 filename* keeps non-ASCII names intact; plain filename is the fallback.
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(name)+"\"; filename*=UTF-8''"+url.PathEscape(name))
-	http.ServeFile(w, r, abs)
+	// 直接复用已受控打开的 fd，不再按路径重开（http.ServeFile 会重新按路径打开，留 TOCTOU 窗口）。
+	http.ServeContent(w, r, name, fi.ModTime(), f)
 }
 
 // POST /api/workspace/upload?path=<dir> — multipart form field "file" (one or more).
 func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
-	dirAbs, ok := s.wsResolve(r.URL.Query().Get("path"))
+	dirAbs, ok := s.wsResolveChecked(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	if fi, err := os.Stat(dirAbs); err != nil || !fi.IsDir() {
-		writeErr(w, 400, "目标目录不存在")
+	dirF, err := s.openWorkspaceDirControlled(dirAbs)
+	if err != nil {
+		writeErr(w, 400, "目标目录不存在或命中安全策略")
 		return
 	}
+	_ = dirF.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkspaceUpload)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeErr(w, 400, "解析上传失败或超出大小限制："+err.Error())
@@ -287,13 +476,30 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		if !okd {
 			continue
 		}
-		if err := saveUpload(hdr, destAbs); err != nil {
+		if err := s.saveWorkspaceUpload(hdr, destAbs); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 		saved++
 	}
 	writeJSON(w, 200, map[string]any{"uploaded": saved})
+}
+
+// saveWorkspaceUpload 走统一受控打开（os.Root openat O_NOFOLLOW|O_DIRECTORY +
+// /proc/self/fd 复核），消除 wsResolve 与上传落盘之间的换链窗口。
+func (s *Server) saveWorkspaceUpload(hdr *multipart.FileHeader, dest string) error {
+	src, err := hdr.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	out, err := s.openWorkspaceControlled(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, src)
+	return err
 }
 
 func saveUpload(hdr *multipart.FileHeader, dest string) error {

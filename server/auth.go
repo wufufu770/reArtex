@@ -4,11 +4,15 @@ import (
 	"crypto/rand"
 	"fmt"
 	"log"
+	"math"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -33,6 +37,143 @@ const (
 // 把"读不到"当成"没有设置"：authInit 曾因此在数据库报错时放行，让未认证请求覆盖
 // 掉已有的管理员密码。
 const errDataSourceUnavailable = "数据源暂时不可用，请稍后重试"
+
+// 登录限流参数（包级变量便于测试用短窗口确定性触发；生产默认保守）。
+var (
+	loginBucketCapacity = 5
+	loginRefillEvery    = 20 * time.Second
+	loginBackoffBase    = 1 * time.Second
+	loginBackoffMax     = 5 * time.Minute
+	loginLimiterTTL     = 15 * time.Minute
+)
+
+const (
+	loginLimiterMaxKeys    = 4096            // 有界键数，防伪造 RemoteAddr 打爆内存
+	loginLimiterSweepEvery = 2 * time.Minute // TTL 清扫周期
+	loginBackoffMaxShift   = 6               // 指数退避最大位移
+)
+
+type loginRateEntry struct {
+	tokens       float64
+	lastRefill   time.Time
+	fails        int
+	blockedUntil time.Time
+	lastSeen     time.Time
+}
+
+// loginLimiter 是进程内按 IP+用户名分桶的登录限流账本（有界 map + TTL 清扫）。
+// 不信任 X-Forwarded-For（可伪造），只按内核给出的 RemoteAddr 主机部分归桶。
+var loginLimiter = struct {
+	mu        sync.Mutex
+	entries   map[string]*loginRateEntry
+	lastSweep time.Time
+}{entries: make(map[string]*loginRateEntry)}
+
+// loginRateKey 去掉端口：同一 IP 换源端口不能绕过限流预算。
+func loginRateKey(remoteAddr, username string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	return host + "\x00" + username
+}
+
+func loginLimiterSweepLocked(now time.Time, keepKey string) {
+	if !loginLimiter.lastSweep.IsZero() && now.Sub(loginLimiter.lastSweep) < loginLimiterSweepEvery {
+		return
+	}
+	loginLimiter.lastSweep = now
+	for k, e := range loginLimiter.entries {
+		if k != keepKey && !now.Before(e.blockedUntil) && now.Sub(e.lastSeen) > loginLimiterTTL {
+			delete(loginLimiter.entries, k)
+		}
+	}
+	for len(loginLimiter.entries) >= loginLimiterMaxKeys {
+		var oldestKey string
+		var oldest time.Time
+		for k, e := range loginLimiter.entries {
+			if k == keepKey {
+				continue
+			}
+			if oldestKey == "" || e.lastSeen.Before(oldest) {
+				oldestKey, oldest = k, e.lastSeen
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(loginLimiter.entries, oldestKey)
+	}
+}
+
+// allowLogin 返回是否放行及需等待时间（令牌桶 + 失败退避窗口）。
+func allowLogin(key string, now time.Time) (bool, time.Duration) {
+	loginLimiter.mu.Lock()
+	defer loginLimiter.mu.Unlock()
+	loginLimiterSweepLocked(now, key)
+	e := loginLimiter.entries[key]
+	if e == nil {
+		e = &loginRateEntry{tokens: float64(loginBucketCapacity), lastRefill: now}
+		loginLimiter.entries[key] = e
+	}
+	e.lastSeen = now
+	if now.Before(e.blockedUntil) {
+		return false, e.blockedUntil.Sub(now)
+	}
+	if now.After(e.lastRefill) {
+		e.tokens += now.Sub(e.lastRefill).Seconds() / loginRefillEvery.Seconds()
+		if e.tokens > float64(loginBucketCapacity) {
+			e.tokens = float64(loginBucketCapacity)
+		}
+	}
+	e.lastRefill = now
+	if e.tokens < 1 {
+		need := (1 - e.tokens) * loginRefillEvery.Seconds()
+		wait := time.Duration(math.Ceil(need)) * time.Second
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return false, wait
+	}
+	e.tokens--
+	return true, 0
+}
+
+func recordLoginFailure(key string, now time.Time) {
+	loginLimiter.mu.Lock()
+	defer loginLimiter.mu.Unlock()
+	e := loginLimiter.entries[key]
+	if e == nil {
+		e = &loginRateEntry{tokens: float64(loginBucketCapacity), lastRefill: now}
+		loginLimiter.entries[key] = e
+	}
+	e.lastSeen = now
+	e.fails++
+	if e.fails < 2 {
+		return // 首次输错只扣令牌，不立刻退避，避免误伤合法重试
+	}
+	shift := e.fails - 2
+	if shift > loginBackoffMaxShift {
+		shift = loginBackoffMaxShift
+	}
+	backoff := loginBackoffBase << shift
+	if backoff <= 0 || backoff > loginBackoffMax {
+		backoff = loginBackoffMax
+	}
+	if until := now.Add(backoff); until.After(e.blockedUntil) {
+		e.blockedUntil = until
+	}
+}
+
+func recordLoginSuccess(key string) {
+	loginLimiter.mu.Lock()
+	defer loginLimiter.mu.Unlock()
+	if e := loginLimiter.entries[key]; e != nil {
+		e.fails = 0
+		e.blockedUntil = time.Time{}
+		e.lastSeen = time.Now()
+	}
+}
 
 // validatePassword 返回空串表示通过，否则返回可直接展示给用户的中文原因。
 func validatePassword(pw string) string {
@@ -288,6 +429,20 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
+	// P2-6：未认证登录每次一次 bcrypt，先按 IP+用户名做令牌桶/失败退避，
+	// 超限直接 429，不再进入 bcrypt；有界 map + TTL 清扫防内存泄漏。
+	key := loginRateKey(r.RemoteAddr, req.Username)
+	if allowed, wait := allowLogin(key, time.Now()); !allowed {
+		secs := int(math.Ceil(wait.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		log.Printf("[auth][audit] 登录被限流（IP+用户名令牌桶/失败指数退避）remote=%q user=%q retry_after=%ds",
+			r.RemoteAddr, req.Username, secs)
+		writeErr(w, 429, "登录尝试过于频繁，请稍后重试")
+		return
+	}
 	if req.Username != "ARTEX" {
 		writeErr(w, 401, "用户名或密码错误")
 		return
@@ -302,9 +457,11 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
+		recordLoginFailure(key, time.Now())
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
+	recordLoginSuccess(key)
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
