@@ -23,6 +23,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -90,8 +91,9 @@ func (s *Server) runValidationWorker() {
 // reapLeasedValidations 对名下 leased 且挂了会话句柄的项查会话状态：完结则汇总
 // 回写，仍在跑则继续等（租约已在主循环续过）。
 func (s *Server) reapLeasedValidations(pg *db.DB, owner string) {
+	ctx := db.WithValidationOwner(s.ctx, owner)
 	// CARD-05：收租循环只读活跃项，避免 dead 历史项每 10s 反复占用 200 条窗口。
-	items, err := pg.ListActiveValidationQueue(s.ctx, 200)
+	items, err := pg.ListActiveValidationQueue(ctx, 200)
 	if err != nil {
 		log.Printf("[validation-queue] 读队列失败: %v", err)
 		return
@@ -119,14 +121,14 @@ func (s *Server) reapLeasedValidations(pg *db.DB, owner string) {
 		case "pending", "running":
 			continue // 会话还在跑
 		case "completed":
-			s.aggregateValidation(pg, it, latest.Verdict)
+			s.aggregateValidation(ctx, pg, it, latest.Verdict)
 		default: // failed / stopped：基础设施失败，退避重试
 			code, detail := db.RetestFailureClass(latest)
 			reason := fmt.Sprintf("%s（status=%s, retest_id=%d）", detail, latest.Status, latest.ID)
 			if detail == "" {
 				reason = fmt.Sprintf("retester 会话未正常完结（status=%s, retest_id=%d）", latest.Status, latest.ID)
 			}
-			if err := pg.FinishValidationWithCode(s.ctx, it.ID, false, code, reason); err != nil {
+			if err := pg.FinishValidationWithCode(ctx, it.ID, false, code, reason); err != nil {
 				log.Printf("[validation-queue] 失败收尾（queue=%d finding=%d retest_id=%d code=%s status=%s）: %v",
 					it.ID, it.FindingID, latest.ID, code, latest.Status, err)
 				continue
@@ -140,33 +142,34 @@ func (s *Server) reapLeasedValidations(pg *db.DB, owner string) {
 // validateOne 执行一项：证据门 → oracle → retester 会话（spawn 或挂靠）。
 // 任何一步失败都走 FinishValidation(false) 退避；成功 spawn 后返回等待收割。
 func (s *Server) validateOne(pg *db.DB, owner string, it *db.QueuedValidation) {
+	ctx := db.WithValidationOwner(s.ctx, owner)
 	f, err := pg.GetFinding(it.FindingID)
 	if err != nil || f == nil {
-		s.validationFailure(pg, it, "finding_missing", "finding 读取失败或不存在")
+		s.validationFailure(ctx, pg, it, "finding_missing", "finding 读取失败或不存在")
 		return
 	}
 	// 人工优先：排队期间已被人工处置的不再自动验证（重放不覆盖人工裁决）。
 	if f.Status != db.FindingPending && f.Status != db.FindingInProgress {
-		_ = pg.FinishValidationWithCode(s.ctx, it.ID, true, "human_status_skip", "")
+		_ = pg.FinishValidationWithCode(ctx, it.ID, true, "human_status_skip", "")
 		return
 	}
 	// 证据门：unverified 退回队列等补证据（补通过由 SetFindingEvidenceStatus 触发补入队）。
 	if f.EvidenceStatus == "unverified" {
-		s.validationFailure(pg, it, "evidence_unverified", "evidence_status=unverified，等待补证据")
+		s.validationFailure(ctx, pg, it, "evidence_unverified", "evidence_status=unverified，等待补证据")
 		return
 	}
-	s.runOracleStage(pg, it, f)
-	if code, reason := s.spawnValidationRetest(pg, it, f); reason != "" {
-		s.validationFailure(pg, it, code, reason)
+	s.runOracleStage(ctx, pg, it, f)
+	if code, reason := s.spawnValidationRetest(ctx, pg, it, f); reason != "" {
+		s.validationFailure(ctx, pg, it, code, reason)
 	}
 }
 
 // validationFailure 统一失败收尾：落 reason_code + 退避/死信，并留分类日志（不打印原始入参）。
-func (s *Server) validationFailure(pg *db.DB, it *db.QueuedValidation, code, reason string) {
+func (s *Server) validationFailure(ctx context.Context, pg *db.DB, it *db.QueuedValidation, code, reason string) {
 	if code == "" {
 		code = "spawn_failed"
 	}
-	if err := pg.FinishValidationWithCode(s.ctx, it.ID, false, code, reason); err != nil {
+	if err := pg.FinishValidationWithCode(ctx, it.ID, false, code, reason); err != nil {
 		log.Printf("[validation-queue] 失败收尾（queue=%d finding=%d code=%s）: %v", it.ID, it.FindingID, code, err)
 		return
 	}
@@ -175,7 +178,7 @@ func (s *Server) validationFailure(pg *db.DB, it *db.QueuedValidation, code, rea
 
 // runOracleStage E-02 oracle（仅适用类别跑探针；台账只落已知 kind——表的 CHECK
 // 不收空 kind，聚合层把「无 run」当 unsupported=不参与共识，语义一致）。
-func (s *Server) runOracleStage(pg *db.DB, it *db.QueuedValidation, f *db.DBFinding) {
+func (s *Server) runOracleStage(ctx context.Context, pg *db.DB, it *db.QueuedValidation, f *db.DBFinding) {
 	kind := agent.OracleKindForClass(f.VulnClass, f.Name)
 	if kind == "" {
 		return
@@ -185,7 +188,7 @@ func (s *Server) runOracleStage(pg *db.DB, it *db.QueuedValidation, f *db.DBFind
 	param := firstQueryParamName(target)
 	if target == "" || param == "" {
 		run.Detail = "证据无可注入的 URL/参数，oracle 不跑（不虚构结论）"
-		_, _ = pg.InsertFindingOracleRun(s.ctx, run)
+		_, _ = pg.InsertFindingOracleRun(ctx, run)
 		return
 	}
 	var client *http.Client
@@ -194,16 +197,16 @@ func (s *Server) runOracleStage(pg *db.DB, it *db.QueuedValidation, f *db.DBFind
 	}
 	if client == nil {
 		run.Detail = "任务守卫客户端不可用，oracle 不跑"
-		_, _ = pg.InsertFindingOracleRun(s.ctx, run)
+		_, _ = pg.InsertFindingOracleRun(ctx, run)
 		return
 	}
-	res, err := agent.RunFindingOracle(s.ctx, agent.OracleProbe{
+	res, err := agent.RunFindingOracle(ctx, agent.OracleProbe{
 		FindingID: f.ID, Kind: kind, TargetURL: target, Param: param, Client: client,
 	})
 	if err != nil {
 		run.Verdict = string(agent.OracleFail)
 		run.Detail = "oracle 执行失败: " + err.Error()
-		_, _ = pg.InsertFindingOracleRun(s.ctx, run)
+		_, _ = pg.InsertFindingOracleRun(ctx, run)
 		return
 	}
 	run.Verdict = string(res.Verdict)
@@ -212,12 +215,12 @@ func (s *Server) runOracleStage(pg *db.DB, it *db.QueuedValidation, f *db.DBFind
 	run.Token = res.Token
 	run.EffectPreExisted = res.EffectPreExisted
 	run.ElapsedMs = res.ElapsedMs
-	_, _ = pg.InsertFindingOracleRun(s.ctx, run)
+	_, _ = pg.InsertFindingOracleRun(ctx, run)
 }
 
 // spawnValidationRetest 挂靠/发起 retester 会话。返回非空 reason 表示失败（调用方退避），
 // code 为机器可读失败分类。
-func (s *Server) spawnValidationRetest(pg *db.DB, it *db.QueuedValidation, f *db.DBFinding) (code, reason string) {
+func (s *Server) spawnValidationRetest(ctx context.Context, pg *db.DB, it *db.QueuedValidation, f *db.DBFinding) (code, reason string) {
 	if st, c, r := s.findingRetestPrecondition(pg); st != 0 {
 		if c == "" {
 			c = "spawn_failed"
@@ -228,16 +231,16 @@ func (s *Server) spawnValidationRetest(pg *db.DB, it *db.QueuedValidation, f *db
 	// 上下文，派发只会白烧一次 attempts（会话跑完也必被拒）。在工具绑定等前置
 	// 条件校验之后直接判死转人工，不再自动重试。
 	if f.TaskID == nil && it.ID > 0 {
-		if err := pg.AbandonValidation(s.ctx, it.ID, "taskless_finding", "finding 未绑定任务，无法建立 SoD 任务上下文"); err != nil {
+		if err := pg.AbandonValidation(ctx, it.ID, "taskless_finding", "finding 未绑定任务，无法建立 SoD 任务上下文"); err != nil {
 			log.Printf("[validation-queue] 判死失败（queue=%d finding=%d）: %v", it.ID, it.FindingID, err)
 		}
 		return "", ""
 	}
-	retest, conv, created, err := pg.CreateFindingRetest(s.ctx, f.ID, "自动验证队列派发（无人工发起）")
+	retest, conv, created, err := pg.CreateFindingRetest(ctx, f.ID, "自动验证队列派发（无人工发起）")
 	if err != nil {
 		return "spawn_failed", "创建复测会话失败: " + err.Error()
 	}
-	if err := pg.SetValidationRetest(s.ctx, it.ID, retest.ID); err != nil {
+	if err := pg.SetValidationRetest(ctx, it.ID, retest.ID); err != nil {
 		// 本次新建的会话没能登记到队列行（行已不在 leased）→ 立即封口为 failed，
 		// 避免遗留无主 pending 会话占住 finding 的在途复测幂等位。
 		if created {
@@ -285,9 +288,9 @@ func validationConsensus(verdict string, oracle agent.OracleVerdict) (string, st
 // unsupported=不参与共识）；retester verdict 来自完结会话。结论落 Findings 状态
 // 走 E-01 ApplyRetestVerdict（reproduced→confirmed、fixed→fixed；inconclusive
 // 零操作）。冲突 → failed 待人工（终态，重试无意义）。
-func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict string) {
+func (s *Server) aggregateValidation(ctx context.Context, pg *db.DB, it *db.QueuedValidation, verdict string) {
 	oracle := agent.OracleUnsupported
-	if runs, err := pg.ListFindingOracleRuns(s.ctx, it.FindingID, 1); err == nil && len(runs) > 0 {
+	if runs, err := pg.ListFindingOracleRuns(ctx, it.FindingID, 1); err == nil && len(runs) > 0 {
 		oracle = agent.OracleVerdict(runs[0].Verdict)
 	} else if err != nil {
 		log.Printf("[validation-queue] 读 oracle 台账失败（finding=%d）: %v", it.FindingID, err)
@@ -295,7 +298,7 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 	action, reason := validationConsensus(verdict, oracle)
 	switch action {
 	case "conflict":
-		if err := pg.FailValidationConflictWithCode(s.ctx, it.ID, "validation_conflict", reason); err != nil {
+		if err := pg.FailValidationConflictWithCode(ctx, it.ID, "validation_conflict", reason); err != nil {
 			log.Printf("[validation-queue] 冲突置 failed 失败（queue=%d）: %v", it.ID, err)
 		}
 		log.Printf("[validation-queue] finding=%d %s", it.FindingID, reason)
@@ -304,11 +307,11 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 		// 人工优先：回写前再查一次处置状态（排队/等待期间可能已被人工裁决）。
 		f, err := pg.GetFinding(it.FindingID)
 		if err != nil || f == nil {
-			_ = pg.FinishValidation(s.ctx, it.ID, false, "回写前读取 finding 失败")
+			_ = pg.FinishValidation(ctx, it.ID, false, "回写前读取 finding 失败")
 			return
 		}
 		if f.Status != db.FindingPending && f.Status != db.FindingInProgress {
-			_ = pg.FinishValidationWithCode(s.ctx, it.ID, true, "done_human_priority", "")
+			_ = pg.FinishValidationWithCode(ctx, it.ID, true, "done_human_priority", "")
 			return
 		}
 		// E-07 对抗性自检阶段：oracle 适用类别在升 confirmed 前先过变体矩阵
@@ -317,7 +320,7 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 		if verdict == "reproduced" && s.adversarialGateBlocked(pg, f) {
 			// 自检未过是确定性结论（done，重试无意义）：finding 保持 pending，
 			// 失败变体在 finding_adversarial_checks 台账+日志供人工裁决。
-			_ = pg.FinishValidationWithCode(s.ctx, it.ID, true, "done_adversarial_blocked", "")
+			_ = pg.FinishValidationWithCode(ctx, it.ID, true, "done_adversarial_blocked", "")
 			return
 		}
 		var nodeID int64
@@ -325,14 +328,14 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 			nodeID = *f.NodeID
 		}
 		if err := agent.ApplyRetestVerdict(pg, it.FindingID, nodeID, verdict); err != nil {
-			_ = pg.FinishValidationWithCode(s.ctx, it.ID, false, "apply_verdict_failed", "回写验证结论失败: "+err.Error())
+			_ = pg.FinishValidationWithCode(ctx, it.ID, false, "apply_verdict_failed", "回写验证结论失败: "+err.Error())
 			return
 		}
 		// I-02（0.15.212）Playbook 沉淀：reproduced（→confirmed）且过 oracle 的
 		// critical/high finding 自动快照攻击链。best-effort：失败只记日志，
 		// 不影响验证闭环；资格判定（confirmed+severity+oracle pass）在门面内。
 		if verdict == "reproduced" {
-			if _, _, err := NewPlaybook(pg).SnapshotFromFinding(s.ctx, it.FindingID); err != nil {
+			if _, _, err := NewPlaybook(pg).SnapshotFromFinding(ctx, it.FindingID); err != nil {
 				log.Printf("[playbook] finding=%d 沉淀跳过: %v", it.FindingID, err)
 			}
 			// I-03（0.15.213）KB hit 记账：确认即兑现——沿 yields 边回溯产出意图，
@@ -352,7 +355,7 @@ func (s *Server) aggregateValidation(pg *db.DB, it *db.QueuedValidation, verdict
 			doneCode = "done_applied_reproduced"
 		}
 	}
-	_ = pg.FinishValidationWithCode(s.ctx, it.ID, true, doneCode, "")
+	_ = pg.FinishValidationWithCode(ctx, it.ID, true, doneCode, "")
 }
 
 // adversarialGateBlocked E-07 升级门：oracle 适用类别（有 pass 台账 run）才跑

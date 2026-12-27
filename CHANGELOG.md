@@ -1,3 +1,13 @@
+## 0.18.342 — fix(validation)：owner CAS 统一走 WithValidationOwner ctx（STEP3-3 C-P1-1）
+
+**现状**：0.18.338 引入 `validationLeaseOwners` ctx 指针侧信道隐式解析 owner，仅在生产共享 `s.ctx` 时成立；任何「租约 ctx ≠ 收尾 ctx」的调用方（含 3 个 server 用例）解析出空 owner，CAS 影响 0 行、收尾被拒。
+
+**落地**：`server/finding_validation_queue.go` 在 `validateOne`/`reapLeasedValidations` 入口用 `db.WithValidationOwner(s.ctx, owner)` 显式构造 ctx，并贯穿 `runOracleStage`/`validationFailure`/`spawnValidationRetest`/`aggregateValidation` 全部收尾调用；同步更新 `TestSpawnValidationRetestSealsWhenSetHandleFails` 调用签名。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`；4 个定向 server 用例全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.341 — fix(ops)：恢复脚本解包基目录与 PG 实例身份防错库（STEP3-3 D-P1-1/2）
 
 **现状**：`restore.sh` 与 `backup.sh` 的 tar 基目录不一致（非默认 `DATA_DIR` 解到仓库根却报恢复完成）；`PG_CONTAINER` 硬默认 `artex-pg` 且容器不在时静默回落本机 psql并执行 `DROP DATABASE`，compose 项目名非 artex 时可 DROP 宿主机同名库。

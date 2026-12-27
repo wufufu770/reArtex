@@ -112,7 +112,7 @@ func TestSpawnValidationRetestSealsWhenSetHandleFails(t *testing.T) {
 	if err != nil || f == nil {
 		t.Fatalf("读 finding: %v %+v", err, f)
 	}
-	code, reason := s.spawnValidationRetest(s.m.pg, &db.QueuedValidation{ID: 0, FindingID: fid}, f)
+	code, reason := s.spawnValidationRetest(context.Background(), s.m.pg, &db.QueuedValidation{ID: 0, FindingID: fid}, f)
 	if code != "spawn_failed" || reason == "" {
 		t.Fatalf("SetValidationRetest 失败应返回 spawn_failed: code=%q reason=%q", code, reason)
 	}
