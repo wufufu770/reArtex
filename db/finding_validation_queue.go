@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -177,37 +178,45 @@ func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, l
 	if limit <= 0 {
 		limit = 10
 	}
-	// 1) 崩了租约过期即回 queued（回队列不清 attempts——无进展的重试也计费）。
-	// 仅当 last_error 为空时填默认文案，不覆盖上一次已知失败原因。
-	if _, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+	// 三步必须在同一事务内完成（S3-22A D2）：任意一步失败整体回滚，且其他实例
+	// 不会在「已收过期/已判死信但尚未发租约」的中间态插队领走达上限的行。
+	// WithEvidenceTx 的事务级咨询锁同时串行化多实例的租约轮转。
+	var items []*QueuedValidation
+	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		// 1) 崩了租约过期即回 queued（回队列不清 attempts——无进展的重试也计费）。
+		// 仅当 last_error 为空时填默认文案，不覆盖上一次已知失败原因。
+		if _, err := tx.ExecContext(ctx, `UPDATE finding_validation_queue
  SET status='queued', lease_owner='', lease_until=NULL,
      reason_code='lease_expired',
      last_error=CASE WHEN last_error='' THEN '验证租约过期，已回队列重试' ELSE last_error END,
      updated_at=now()
  WHERE status='leased' AND lease_until < now()`); err != nil {
-		return nil, fmt.Errorf("收回过期租约失败: %w", err)
-	}
-	// 2) 重试预算耗尽 → 死信（人工处理，卡面验收）。
-	if _, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+			return fmt.Errorf("收回过期租约失败: %w", err)
+		}
+		// 2) 重试预算耗尽 → 死信（人工处理，卡面验收）。
+		if _, err := tx.ExecContext(ctx, `UPDATE finding_validation_queue
  SET status='dead', lease_owner='', lease_until=NULL,
      reason_code='attempts_exhausted',
      last_error=CASE WHEN last_error='' THEN '重试预算耗尽，转人工处理' ELSE last_error END,
      updated_at=now()
  WHERE status='queued' AND attempts >= max_attempts`); err != nil {
-		return nil, fmt.Errorf("死信判定失败: %w", err)
-	}
-	// 3) 发租约：到期的 queued 行按优先级/先进先出，SKIP LOCKED 防多实例抢同行。
-	// LOOP-VALID-1（0.18.91）：所属任务暂停的行不领取（findings.task_id 可空；
-	// 无任务/NULL 不受影响）。谓词必须在子查询内、LIMIT 之前，否则暂停行仍会被
-	// FOR UPDATE 锁住并占掉批次名额。不领取 = 不消耗 attempts（attempts 只在
-	// 本语句 +1），恢复后下一轮自动继续。`paused` 布尔列是暂停的权威标志，
-	// 兼容旧版本遗留的 status='paused'。
-	rows, err := d.QueryContext(ctx, `UPDATE finding_validation_queue q
+			return fmt.Errorf("死信判定失败: %w", err)
+		}
+		// 3) 发租约：到期的 queued 行按优先级/先进先出，SKIP LOCKED 防多实例抢同行。
+		// attempts < max_attempts 必须在发租约子查询内兜底（D2）：即便并发窗口里
+		// 第 2 步尚未对某个达上限行落死信，也绝不发租约、绝不继续消耗 attempts。
+		// LOOP-VALID-1（0.18.91）：所属任务暂停的行不领取（findings.task_id 可空；
+		// 无任务/NULL 不受影响）。谓词必须在子查询内、LIMIT 之前，否则暂停行仍会被
+		// FOR UPDATE 锁住并占掉批次名额。不领取 = 不消耗 attempts（attempts 只在
+		// 本语句 +1），恢复后下一轮自动继续。`paused` 布尔列是暂停的权威标志，
+		// 兼容旧版本遗留的 status='paused'。
+		rows, err := tx.QueryContext(ctx, `UPDATE finding_validation_queue q
  SET status='leased', lease_owner=$1, lease_until=now()+make_interval(secs=>$2),
      attempts=attempts+1, updated_at=now()
  WHERE q.id IN (
    SELECT q2.id FROM finding_validation_queue q2
    WHERE q2.status='queued' AND q2.next_run_at <= now()
+     AND q2.attempts < q2.max_attempts
      AND NOT EXISTS (
        SELECT 1 FROM findings f JOIN tasks t ON t.id = f.task_id
        WHERE f.id = q2.finding_id AND (t.paused OR t.status = 'paused'))
@@ -215,19 +224,24 @@ func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, l
    LIMIT $3
    FOR UPDATE SKIP LOCKED)
  RETURNING `+valqCols, owner, lease.Seconds(), limit)
-	if err != nil {
-		return nil, fmt.Errorf("取验证租约失败: %w", err)
-	}
-	defer rows.Close()
-	out = []*QueuedValidation{}
-	for rows.Next() {
-		v, err := scanValq(rows)
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("取验证租约失败: %w", err)
 		}
-		out = append(out, v)
+		defer rows.Close()
+		items = []*QueuedValidation{}
+		for rows.Next() {
+			v, err := scanValq(rows)
+			if err != nil {
+				return err
+			}
+			items = append(items, v)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	return items, nil
 }
 
 // RenewValidationLeases 续租本实例名下全部 leased 行（retester 会话是异步的，
@@ -414,6 +428,21 @@ func (d *DB) execValidationCAS(ctx context.Context, id int64, owner, setClause s
 	return nil
 }
 
+// truncateValidationError 按 UTF-8 字符边界把失败原因截到 limit 字节以内。
+// 直接按字节切片会在多字节汉字中间劈碎码点，PG（UTF8 编码）报 22021
+// invalid byte sequence，导致状态迁移失败、行滞留在 leased（S3-22A P2-3）。
+// 从 limit 向前回退到 utf8.RuneStart 边界，保留合法的字节上界。
+func truncateValidationError(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	n := limit
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 // FinishValidation 收尾：ok → done；失败且还有重试预算 → queued+退避；
 // 预算耗尽 → dead（死信，人工处理）。last_error 永远落最新原因。
 // 兼容旧签名：不携带分类码时 code 记空串（成功后清空 reason_code）。
@@ -438,9 +467,7 @@ func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, co
 		}
 		return nil
 	}
-	if len(errMsg) > 2000 {
-		errMsg = errMsg[:2000]
-	}
+	errMsg = truncateValidationError(errMsg, 2000)
 	// 退避 2^attempts 分钟封顶 32（attempts 在取租约时已 +1，首次失败 attempts=1 → 2 分钟）。
 	if err := d.execValidationCAS(ctx, id, curOwner,
 		`SET status=CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
@@ -459,9 +486,7 @@ func (d *DB) AbandonValidation(ctx context.Context, id int64, code, errMsg strin
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
-	if len(errMsg) > 2000 {
-		errMsg = errMsg[:2000]
-	}
+	errMsg = truncateValidationError(errMsg, 2000)
 	if err := d.execValidationCAS(ctx, id, d.resolveValidationOwner(ctx, owner),
 		`SET status='dead', lease_owner='', lease_until=NULL, last_error=$3, reason_code=$4, updated_at=now()`,
 		errMsg, code); err != nil {
@@ -471,19 +496,15 @@ func (d *DB) AbandonValidation(ctx context.Context, id int64, code, errMsg strin
 }
 
 // SetValidationRetest 记 spawn 的 retester 会话句柄（崩溃重租后靠它重新挂会话）。
-// 行不在 leased（句柄已失效/被回收）时必须报错，调用方据此封口新会话避免僵尸。
-func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64) error {
-	res, err := d.ExecContext(ctx, `UPDATE finding_validation_queue SET retest_id=$2, updated_at=now()
- WHERE id=$1 AND status='leased'`, id, retestID)
-	if err != nil {
+// 行不在 leased（句柄已失效/被回收）或归属已切到新 worker 时必须报错，调用方据此
+// 封口新会话避免僵尸。owner 为可选租约归属；省略时按 resolveValidationOwner 解析
+// 并做与 FinishValidation/AbandonValidation 同口径的归属 CAS（S3-22A D1）。
+func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64, owner ...string) error {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
-		return fmt.Errorf("验证队列行 %d 不在 leased 状态，无法登记 retest_id", id)
-	}
-	return nil
+	return d.execValidationCAS(ctx, id, d.resolveValidationOwner(ctx, owner),
+		"SET retest_id=$3, updated_at=now()", retestID)
 }
 
 // FailValidationConflictWithCode 同 FailValidationConflict，额外落机器可读 reason_code。
@@ -496,9 +517,7 @@ func (d *DB) FailValidationConflictWithCode(ctx context.Context, id int64, code,
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
-	if len(reason) > 2000 {
-		reason = reason[:2000]
-	}
+	reason = truncateValidationError(reason, 2000)
 	res, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
  SET status='failed', lease_owner='', lease_until=NULL, last_error=$3, reason_code=$4, updated_at=now()
  WHERE id=$1 AND status IN ('leased','queued')

@@ -1,3 +1,13 @@
+## 0.18.493 — fix(validation)：租约归属 CAS/预算原子轮转/worker 恢复/UTF-8 截断（W3a）
+
+**现状（替换后审查报告 §3.3 D1/D2、§3.4 P2-3、S3-22A 发现 3）**：`SetValidationRetest` 只判 `status='leased'` 漏 `lease_owner`，旧 worker 可覆写新租约；`LeaseDueValidations` 三步非同事务且缺 `attempts < max_attempts`；自动验证 worker 无 recover；三处 `last_error` 2000B 字节截断劈碎 UTF-8 致 22021、状态滞留 `leased`。
+
+**落地**：`SetValidationRetest` 加可选 owner 并走 `execValidationCAS`；`LeaseDueValidations` 三步包进同一 `WithEvidenceTx` 并补预算守卫；worker 由 `runGuardedGoroutine` 托管且每 tick `defer recoverBackgroundPanic`；抽 `truncateValidationError` 按 `utf8.RuneStart` 回退保留 2000B 上界。自动验证队列保持启用、`ApplyRetestVerdict` 默认路径零改变。
+
+**验证**：先钉 5 条红断言（含 UTF-8 22021、worker panic 打断进程）后改绿；`./db` 与 `./server` 定向队列/归属/退避/死信套件全绿；`go build`/`go vet`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.492 — fix(norma)：孤儿 tool-slot 与 PTY 抢占僵尸回收（W3c，A-16）
 
 **现状（替换后审查报告 §3.2 发现 1/3）**：`harness/query.go` 对 `SEToolInputJSON` 无条件 `acc.Add(ev)`，`llm/accumulate.go` 对未知非空槽回退 `toolInputs[n-1]`，孤儿 delta 污染 transcript 与实际派发参数（先红实测 transcript 输入退化为 `{}`）；PTY 并发上限二次检查 `treeKill` 后未 `cmd.Wait()`，抢占子进程成僵尸（先红实测残留 30 僵尸）。

@@ -39,10 +39,12 @@ import (
 )
 
 const (
-	validationPollInterval = 10 * time.Second
-	validationLease        = 5 * time.Minute
-	validationBatch        = 10
+	validationLease = 5 * time.Minute
+	validationBatch = 10
 )
+
+// validationPollInterval 为 var 以便定向测试注入短轮询周期（生产恒 10s）。
+var validationPollInterval = 10 * time.Second
 
 // validationWorkerOwner 本实例租约标识：hostname+pid（多实例互不踩租约）。
 func validationWorkerOwner() string {
@@ -53,8 +55,18 @@ func validationWorkerOwner() string {
 	return host + ":" + strconv.Itoa(os.Getpid())
 }
 
-// runValidationWorker 后台轮询主循环（服务启动时 goroutine 拉起，随 s.ctx 退出）。
+// runValidationWorker 后台轮询主循环启动点（服务启动时 goroutine 拉起，随 s.ctx 退出）。
+// S3-22A P2-3：用既有 runGuardedGoroutine 托管常驻 goroutine，server.go 的
+// `go s.runValidationWorker()` 调用点不变；本函数把实际主循环交给守卫 goroutine，
+// panic 被捕获留栈、不拖垮进程。
 func (s *Server) runValidationWorker() {
+	runGuardedGoroutine("validation-queue", nil, func() {
+		s.runValidationWorkerLoop()
+	})
+}
+
+// runValidationWorkerLoop 轮询主循环；单轮异常由 validationWorkerTick 兜底 recover。
+func (s *Server) runValidationWorkerLoop() {
 	owner := validationWorkerOwner()
 	log.Printf("[validation-queue] 执行器启动（owner=%s，轮询 %v）", owner, validationPollInterval)
 	ticker := time.NewTicker(validationPollInterval)
@@ -65,26 +77,32 @@ func (s *Server) runValidationWorker() {
 			return
 		case <-ticker.C:
 		}
-		pg := s.m.pg
-		if pg == nil {
-			continue
-		}
-		// 1) 在途项续租（retester 会话是异步的，队列行要在等待期间保活；
-		//    崩溃后无人续租，自然过期回队）。
-		if err := pg.RenewValidationLeases(s.ctx, owner, validationLease); err != nil {
-			log.Printf("[validation-queue] 续租失败: %v", err)
-		}
-		// 2) 收割已完结的 retester 会话（停租约等会话的项）。
-		s.reapLeasedValidations(pg, owner)
-		// 3) 取新租约执行。
-		items, err := pg.LeaseDueValidations(s.ctx, owner, validationBatch, validationLease)
-		if err != nil {
-			log.Printf("[validation-queue] 取租约失败: %v", err)
-			continue
-		}
-		for _, it := range items {
-			s.validateOne(pg, owner, it)
-		}
+		s.validationWorkerTick(owner)
+	}
+}
+
+// validationWorkerTick 单轮轮询：panic 被吞并记录栈，循环继续。
+func (s *Server) validationWorkerTick(owner string) {
+	defer recoverBackgroundPanic("validation-queue")
+	pg := s.m.pg
+	if pg == nil {
+		return
+	}
+	// 1) 在途项续租（retester 会话是异步的，队列行要在等待期间保活；
+	//    崩溃后无人续租，自然过期回队）。
+	if err := pg.RenewValidationLeases(s.ctx, owner, validationLease); err != nil {
+		log.Printf("[validation-queue] 续租失败: %v", err)
+	}
+	// 2) 收割已完结的 retester 会话（停租约等会话的项）。
+	s.reapLeasedValidations(pg, owner)
+	// 3) 取新租约执行。
+	items, err := pg.LeaseDueValidations(s.ctx, owner, validationBatch, validationLease)
+	if err != nil {
+		log.Printf("[validation-queue] 取租约失败: %v", err)
+		return
+	}
+	for _, it := range items {
+		s.validateOne(pg, owner, it)
 	}
 }
 
