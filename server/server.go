@@ -2248,6 +2248,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	// saveLLMConfig→SaveProfile 时 p.APIKey 必非空——未配主密钥时 SaveProfile
 	// 会把明文 key 重写回 api_key 列。若像入口 ③ 那样只在请求体带新 key 时判闸，
 	// 「只改模型、不重输 key」的请求会漏过并把既有 key 明文重写。
+	// requireMasterKeyBlocked 读设置失败 fail-closed（未知=拒绝）。
 	if requireMasterKeyBlocked(s) {
 		writeErr(w, 409, "已开启凭据强制加密模式（require_master_key）：未配置主密钥（ARTEX_MASTER_KEY_FILE），请先配置主密钥再写入 api_key")
 		return

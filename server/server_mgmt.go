@@ -2142,7 +2142,8 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 凭据强制加密模式（0.14.6 E2）：开启后未配置主密钥时拒绝携带明文凭据的
-	// 写入——降级必须显式选择，不能是默认。
+	// 写入——降级必须显式选择，不能是默认。requireMasterKeyBlocked 读设置失败
+	// fail-closed（未知=拒绝），不吞错成「未开启」。
 	if strings.TrimSpace(body.APIKey) != "" && requireMasterKeyBlocked(s) {
 		writeErr(w, 409, "已开启凭据强制加密模式（require_master_key）：未配置主密钥（ARTEX_MASTER_KEY_FILE），请先配置主密钥再写入 api_key")
 		return

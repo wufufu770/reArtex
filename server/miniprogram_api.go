@@ -201,8 +201,15 @@ func (s *Server) mpArtifactsHandler(w http.ResponseWriter, r *http.Request) {
 
 // requireMasterKeyBlocked 报告「凭据强制加密模式」是否阻断明文凭据写入：
 // settings 键 require_master_key=true 且主密钥未配置时为真（0.14.6 E2）。
+// C18-P2-3（P1-4）：GetSetting 读失败=未知，按 fail-closed 返回 true 并明确日志，
+// 复用 4 个写入口（REST token / REST llm_profiles / mp_token_save 工具 / legacy setLLM）。
 func requireMasterKeyBlocked(s *Server) bool {
-	if v, _, _ := s.m.pg.GetSetting("require_master_key"); v != "true" {
+	v, _, err := s.m.pg.GetSetting("require_master_key")
+	if err != nil {
+		log.Printf("[mp] 读取 require_master_key 设置失败，按未知/强制加密开启处理（阻断明文凭据写入）: %v", err)
+		return true
+	}
+	if v != "true" {
 		return false
 	}
 	key, err := config.MasterKey()
@@ -212,15 +219,19 @@ func requireMasterKeyBlocked(s *Server) bool {
 // mpEncryptionHandler 处理 GET /api/miniprogram/encryption：主密钥配置状态。
 // 0.13.2 加密告知面——未配置主密钥时 token 池明文落库（过渡列），前端据此在
 // 小程序页与系统设置页挂持久告警。0.14.6 起回传 require_master_key 开关值。
+// 读设置失败返回 500（未知），绝不伪装成「未开启」。
 func (s *Server) mpEncryptionHandler(w http.ResponseWriter, r *http.Request) {
 	configured := false
 	if key, err := config.MasterKey(); err == nil && len(key) > 0 {
 		configured = true
 	}
-	enforced := false
-	if v, _, _ := s.m.pg.GetSetting("require_master_key"); v == "true" {
-		enforced = true
+	v, _, err := s.m.pg.GetSetting("require_master_key")
+	if err != nil {
+		log.Printf("[mp] 读取 require_master_key 设置失败，加密状态按未知处理: %v", err)
+		writeErr(w, 500, "读取凭据强制加密设置失败（状态未知，按拒绝明文写入处理）: "+err.Error())
+		return
 	}
+	enforced := v == "true"
 	writeJSON(w, 200, map[string]any{"master_key_configured": configured, "require_master_key": enforced})
 }
 

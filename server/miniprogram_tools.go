@@ -67,6 +67,7 @@ func (s *Server) toolMpTokenSave() actool.CoreTool {
 			_ = json.Unmarshal(in, &a)
 			// 凭据强制加密模式（0.14.6 E2）：与 REST 入口 ①（POST /api/miniprogram/tokens）
 			// 同口径——开启后未配置主密钥时拒绝明文凭据写入；命中时不落库、不写审计。
+			// requireMasterKeyBlocked 对 GetSetting 读失败 fail-closed（未知=拒绝）。
 			if requireMasterKeyBlocked(s) {
 				return actool.Errorf("已开启凭据强制加密模式（require_master_key）：未配置主密钥（ARTEX_MASTER_KEY_FILE），请先配置主密钥再保存 token"), nil
 			}

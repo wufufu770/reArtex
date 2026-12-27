@@ -5,6 +5,8 @@ package server
 // 全部实时求值（无状态缓存）：每一项都是廉价检查（env/LookPath/一条 count SQL）。
 
 import (
+	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -35,14 +37,20 @@ func (s *Server) diagnosticsHandler(w http.ResponseWriter, _ *http.Request) {
 		add("master_key", true, "已配置——凭据 AES-256-GCM 加密落库")
 	} else {
 		enforced := false
-		if v, _, _ := s.m.pg.GetSetting("require_master_key"); v == "true" {
+		readFailed := ""
+		if v, _, err := s.m.pg.GetSetting("require_master_key"); err != nil {
+			// 读失败=未知/拒绝：绝不可把强制加密开关展示为「未开启」。
+			enforced = true
+			readFailed = fmt.Sprintf("；读取 require_master_key 设置失败（状态未知，按强制加密处理）: %v", err)
+			log.Printf("[diag]%s", readFailed)
+		} else if v == "true" {
 			enforced = true
 		}
 		msg := "未配置——凭据明文落过渡列（token_plain / api_key）"
 		if enforced {
 			msg += "；凭据强制加密模式已开启，明文凭据写入被拒绝"
 		}
-		add("master_key", false, msg)
+		add("master_key", false, msg+readFailed)
 	}
 
 	// ② agent-desktop MCP（桌面控制）。

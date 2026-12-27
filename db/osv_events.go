@@ -246,14 +246,13 @@ ORDER BY id DESC LIMIT 1`, tk.ExplorationID, fmt.Sprintf("%d|%s@%s|%s", in.TaskI
 		return probeID, true, nil
 	}
 	if pErr != sql.ErrNoRows {
-		// 探测失败：释放占位，按可重试错误返回。
-		_, _ = d.Exec(`UPDATE osv_event_dedup SET activity_id=0 WHERE id=$1`, existID)
-		return 0, false, fmt.Errorf("osv 事件自愈探测失败（已释放占位，可重试）: %w", pErr)
+		// 探测失败：带 AND activity_id=-1 条件释放本方占位并校验 RowsAffected，
+		// 绝不无条件释放他方状态或误报「已释放」。
+		return 0, false, releaseOSVHealPlaceholder(d, existID, pErr, "探测")
 	}
 	actID2, aerr := appendOSVActivity(store, summary, clean)
 	if aerr != nil {
-		_, _ = d.Exec(`UPDATE osv_event_dedup SET activity_id=0 WHERE id=$1`, existID) // 释放占位，可重试
-		return 0, false, fmt.Errorf("osv 事件自愈落时间线失败（占位已释放，可重试）: %w", aerr)
+		return 0, false, releaseOSVHealPlaceholder(d, existID, aerr, "落时间线")
 	}
 	if _, uerr := d.Exec(`UPDATE osv_event_dedup SET activity_id=$2 WHERE id=$1`, existID, actID2); uerr != nil {
 		// 同上：activity 已落但台账仍为 -1，释放占位后上抛，重试时探测兜底不双写。

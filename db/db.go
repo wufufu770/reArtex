@@ -1426,8 +1426,9 @@ const curlWgetDeleteMethod = `['"\\$]*D['"\\$]*E['"\\$]*L['"\\$]*E['"\\$]*T['"\\
 // internal/sod/classifier.go 的 httpNotGetRe 同口径。
 // 前缀排除集保留 |/\n/&/; 分隔，仅允许紧邻方法旗/方法值的引号（含原始
 // tool_input JSON 里的 \" 转义引号），避免跨命令段或跨 JSON 字段误命中；
-// 导出为包级常量供 V4 迁移与单测共用同一正则。
-const curlWgetDeletePattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)` + curlWgetDeleteMethod + `|\bwget\b[^|\n&;"]{0,300}--meth(?:o(?:d)?)?[=\s]+` + curlWgetDeleteMethod
+// 旗前 \\?['"]? 必须保留（两分支）——C18-P1/AS2 曾漏掉它致 `curl "-XDELETE"`
+// 等旗被引号包裹的形态绕过 deny；导出为包级常量供 V4 迁移与单测共用同一正则。
+const curlWgetDeletePattern = `(?i)\bcurl\b[^|\n&;"]{0,300}\\?['"]?(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)` + curlWgetDeleteMethod + `|\bwget\b[^|\n&;"]{0,300}\\?['"]?--meth(?:o(?:d)?)?[=\s]+` + curlWgetDeleteMethod
 
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
 // first startup. The seed is gated by a settings flag so user edits (disable,
@@ -1716,18 +1717,21 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 // enabled / priority / action / message / timeout columns remain unchanged.
 // Idempotency comes from the exact-pattern WHERE (not the v4 setting): DBs that
 // already ran v4 with the older quote-only factory pattern also pick up the
-// A-P1-1 shell-quoting upgrade on next startup.
+// A-P1-1 shell-quoting upgrade on next startup, and DBs that landed AS2's
+// flag-unquoted pattern pick up the C18-P1 pre-flag quote fix.
 func (d *DB) seedDefaultInterceptRulesV4() error {
 	const name = "[内置] curl / wget 发送 DELETE 请求"
-	// v1 seed before AK2 (0.18.424), AK2's --req/--meth pattern, then the
-	// quote-only V4 pattern before A-P1-1 (shell quoting / concatenation).
+	// v1 seed before AK2 (0.18.424), AK2's --req/--meth pattern, the
+	// quote-only V4 pattern before A-P1-1 (shell quoting / concatenation),
+	// and AS2's pattern missing the pre-flag \\?['"]? (C18-P1).
 	const legacyV1Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`
 	const legacyAK2Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)DELETE\b|\bwget\b[^|\n&;"]{0,300}--meth(?:o(?:d)?)?[=\s]+DELETE\b`
 	const legacyV4Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}\\?['"]?(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)\\?['"]?DELETE\b\\?['"]?|\bwget\b[^|\n&;"]{0,300}\\?['"]?--meth(?:o(?:d)?)?[=\s]+\\?['"]?DELETE\b\\?['"]?`
+	const legacyAS2Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)` + curlWgetDeleteMethod + `|\bwget\b[^|\n&;"]{0,300}--meth(?:o(?:d)?)?[=\s]+` + curlWgetDeleteMethod
 	if _, err := d.Exec(`
 UPDATE intercept_rules SET pattern = $1
-WHERE name = $2 AND pattern IN ($3, $4, $5)`,
-		curlWgetDeletePattern, name, legacyV1Pattern, legacyAK2Pattern, legacyV4Pattern,
+WHERE name = $2 AND pattern IN ($3, $4, $5, $6)`,
+		curlWgetDeletePattern, name, legacyV1Pattern, legacyAK2Pattern, legacyV4Pattern, legacyAS2Pattern,
 	); err != nil {
 		return fmt.Errorf("migrate rule %q pattern: %w", name, err)
 	}

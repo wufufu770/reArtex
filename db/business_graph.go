@@ -814,8 +814,10 @@ func (d *DB) BatchUpdateBizDiffStatus(ids []int64, status, reason string) (appli
 	for _, id := range ids {
 		res, e := d.Exec(`UPDATE biz_layer_diffs SET status=$2 WHERE id=$1`, id, status)
 		if e != nil {
-			failed = append(failed, id)
-			continue
+			// Exec 错误只可能是真实 DB 故障（不存在的 id 由 RowsAffected=0 表达）。
+			// 前 len(applied) 条 UPDATE 已各自提交：与 RowsAffected 错误分支同构上抛，
+			// 返回已应用/失败清单供调用方落「部分应用 + 中断」审计并返 400。
+			return applied, failed, fmt.Errorf("批量更新差异结果失败(id=%d，前 %d 条已提交): %w", id, len(applied), e)
 		}
 		n, er := res.RowsAffected()
 		if er != nil {

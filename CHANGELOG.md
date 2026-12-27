@@ -1,3 +1,13 @@
+## 0.18.453 — fix(intercept/osv/biz/miniprogram)：C十八轮1P1+3P2（AV1）
+
+**现状**：AS2 新正则缺旗前引号容忍致内置 DELETE deny 回退；批量差异裁决 `d.Exec` 错误被当普通 failed 吞掉；OSV 自愈两处失败分支无条件释放占位；`requireMasterKeyBlocked` 吞 `GetSetting` 错误致强制加密闸 fail-open。
+
+**落地**：补旗前 `\?['"]?` 与 V4 `IN` 列表纳入 AS2 正则（17/17 样本验证）；Exec 错误上抛落「部分应用+中断」审计；OSV 四条失败分支统一 `releaseOSVHealPlaceholder`；`requireMasterKeyBlocked` 读错 fail-closed 返回 true + 展示/诊断标未知（含用户清单 P1-4）。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./db ./server` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.452 — fix(web/recon/tools)：读失败未知态与agentsUnknown（STEP3-18 AU3）
 
 **现状**：`system/recon` 读失败列表全空白无提示；`system/tools` `api.agents()` 失败输出确定性「（无 Agent）」。
