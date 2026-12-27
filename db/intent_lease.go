@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -43,7 +44,11 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND clai
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取续租结果失败: %w", err)
+	}
+	if n == 0 {
 		return ErrLeaseNotHeld
 	}
 	return nil

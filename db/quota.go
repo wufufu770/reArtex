@@ -252,7 +252,11 @@ func (d *DB) SetGroupQuotaState(groupID int64, state QuotaState) error {
 	if err != nil {
 		return fmt.Errorf("设置群组预算状态失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取设置群组预算状态结果失败: %w", err)
+	}
+	if n == 0 {
 		return ErrQuotaNoBudget
 	}
 	return nil
@@ -436,7 +440,11 @@ UPDATE group_quota_periods p
 	if err != nil {
 		return 0, fmt.Errorf("预扣预算失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取预扣预算结果失败: %w", err)
+	}
+	if n == 0 {
 		// 0 行 = 预算不够 / 状态不是 active / 没有预算行。事务回滚，计数没动。
 		return 0, d.classifyReserveFailure(groupID)
 	}

@@ -353,7 +353,11 @@ UPDATE sod_adversarial_review_pending
 	if err != nil {
 		return fmt.Errorf("结案对抗复核项失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取对抗复核结案结果失败: %w", err)
+	}
+	if n == 0 {
 		// 0 行有两种原因，必须区分：项不存在，还是被自证守卫挡下。
 		// 调用方对这两种情况的处理完全不同（前者可重试，后者必须换对抗者）。
 		var proposer string
@@ -391,7 +395,10 @@ UPDATE sod_adversarial_review_pending
 	if err != nil {
 		return 0, fmt.Errorf("过期对抗复核项结案失败: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取过期对抗复核项结案结果失败: %w", err)
+	}
 	return n, nil
 }
 

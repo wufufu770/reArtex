@@ -217,7 +217,11 @@ func (d *DB) SetStrategyPinned(id int64, pinned bool, actor, reason string) erro
 	if err != nil {
 		return fmt.Errorf("设置策略 pin 失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取设置策略 pin 结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("策略 %d 不存在", id)
 	}
 	payload, _ := json.Marshal(map[string]any{"strategy_id": id, "pinned": pinned})
@@ -261,7 +265,11 @@ UPDATE strategies
 	if err != nil {
 		return fmt.Errorf("人工退役策略失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取人工退役策略结果失败: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("策略 %d 不存在或当前状态不可退役", id)
 	}
 	payload, _ := json.Marshal(map[string]any{"strategy_id": id, "state": StrategyRetired})

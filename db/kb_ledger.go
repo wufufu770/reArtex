@@ -61,7 +61,7 @@ type KBLedgerEntry struct {
 	StrategyID int64     `json:"strategy_id"`
 	TaskID     int64     `json:"task_id"`
 	IntentID   int64     `json:"intent_id"`
-	Outcome    string    `json:"outcome"` // "hit" | "miss"
+	Outcome    string    `json:"outcome"`    // "hit" | "miss"
 	FindingID  int64     `json:"finding_id"` // hit 时关联的 finding；miss 时为 0
 	CreatedAt  time.Time `json:"created_at"`
 }
@@ -123,7 +123,11 @@ ON CONFLICT (strategy_id, intent_id, outcome) DO NOTHING`,
 	if err != nil {
 		return 0, fmt.Errorf("写 kb_ledger miss 失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取 kb_ledger miss 记账结果失败: %w", err)
+	}
+	if n > 0 {
 		if _, err := d.Exec(`
 UPDATE strategies
    SET miss_count = miss_count + 1,
@@ -165,13 +169,13 @@ SELECT outcome FROM kb_ledger WHERE strategy_id=$1 ORDER BY id DESC LIMIT 50`,
 
 // KBDraft 是一条待人工审批的新打法草稿。
 type KBDraft struct {
-	ID         int64             `json:"id"`
-	Kind       string            `json:"kind"`
-	Payload    map[string]any    `json:"payload"`
-	State      string            `json:"state"`
-	ReviewedBy string            `json:"reviewed_by"`
-	CreatedAt  time.Time         `json:"created_at"`
-	ReviewedAt *time.Time        `json:"reviewed_at,omitempty"`
+	ID         int64          `json:"id"`
+	Kind       string         `json:"kind"`
+	Payload    map[string]any `json:"payload"`
+	State      string         `json:"state"`
+	ReviewedBy string         `json:"reviewed_by"`
+	CreatedAt  time.Time      `json:"created_at"`
+	ReviewedAt *time.Time     `json:"reviewed_at,omitempty"`
 }
 
 // KBDraftStates 是 kb_drafts.state 的合法值。
@@ -296,7 +300,11 @@ UPDATE kb_drafts
 	if err != nil {
 		return fmt.Errorf("迁移草稿 %d 状态失败: %w", id, err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取迁移草稿 %d 状态结果失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("草稿 %d 不存在或已审结（state 不再是 draft）", id)
 	}
 	return nil
@@ -320,7 +328,11 @@ UPDATE strategies
 	if err != nil {
 		return fmt.Errorf("复活策略 %d 失败: %w", id, err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取复活策略 %d 结果失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("策略 %d 不存在或当前状态不可复活（只有 retired 可复活）", id)
 	}
 	if _, err := d.Exec(`DELETE FROM kb_ledger WHERE strategy_id=$1 AND outcome=$2`,

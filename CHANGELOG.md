@@ -1,3 +1,13 @@
+## 0.18.432 — fix(db/rowsaffected-high)：15处RowsAffected错误显式上抛（STEP3-16 AO1）
+
+**现状**：`db/sod.go`、`db/quota.go`、`db/intent_lease.go`、`db/memory.go`、`db/idscan.go`、`db/kb_ledger.go`、`db/strategy_snapshot.go` 共 15 处写路径吞 `RowsAffected()` 错误，驱动层读数失败被误判为 `n==0` 的业务哨兵（自证违规/无预算/租约未持有等），前后端状态分叉。
+
+**落地**：全部改 `n, err := res.RowsAffected()` + 显式错误包装上抛，仅 `err==nil` 时按 n 判定业务语义；成功路径、事务与哨兵语义不变。
+
+**验证**：`gofmt` 无输出（含既有格式对齐）、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.431 — fix(web/findings/agent-editor/chat)：发现页fail-open与历史读失败（STEP3-16 AN1）
 
 **现状**：全局发现页三类主读面静默吞错致统计全 0 与「没有匹配的发现」；AgentEditor 四项全局读面空 catch 且 settings 失败误禁用开关；旧聊天页历史读失败伪装全新空会话。

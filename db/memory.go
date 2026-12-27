@@ -491,7 +491,11 @@ func (d *DB) RetireMemoryEntry(scope MemoryScope, id int64, actor string) error 
 	if err != nil {
 		return fmt.Errorf("退役记忆条目失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取退役记忆条目结果失败: %w", err)
+	}
+	if n == 0 {
 		return ErrMemoryEntryNotFound
 	}
 	if err := appendMemoryLog(tx, scope, MemoryOpRetire, actor, &id, map[string]any{}); err != nil {
@@ -881,7 +885,11 @@ RETURNING `+memoryEntryCols,
 		if err != nil {
 			return nil, fmt.Errorf("闭合记忆有效区间失败: %w", err)
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("读取闭合记忆有效区间结果失败: %w", err)
+		}
+		if n == 0 {
 			return nil, ErrMemoryEntryNotFound
 		}
 	}

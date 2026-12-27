@@ -16,6 +16,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -215,7 +216,11 @@ VALUES ($1,$2,$3,$4,$5) ON CONFLICT (product, field, pattern) DO NOTHING`,
 		if err != nil {
 			return inserted, err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return inserted, fmt.Errorf("读取内置指纹入库结果失败: %w", err)
+		}
+		if n > 0 {
 			inserted++
 		}
 	}
@@ -263,7 +268,11 @@ WHERE id=$1`, s.ID, s.Product, s.Field, s.Pattern, s.Confidence, s.Source)
 		if err != nil {
 			return 0, err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("读取更新指纹结果失败: %w", err)
+		}
+		if n == 0 {
 			return 0, ErrIDScanSignatureNotFound
 		}
 		return s.ID, nil
@@ -458,7 +467,11 @@ func (d *DB) ReviewIDScanCandidate(id int64, status string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取复核候选结果失败: %w", err)
+	}
+	if n == 0 {
 		return ErrIDScanAlreadyReviewed
 	}
 	return nil
