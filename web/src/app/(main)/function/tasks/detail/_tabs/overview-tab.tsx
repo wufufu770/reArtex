@@ -108,16 +108,42 @@ const SUMMARY_SEVERITY_LABELS: Record<string, string> = {
 
 function TaskSummaryCard({ taskId }: { taskId: string }) {
   const [sum, setSum] = React.useState<TaskSummaryView | null>(null);
+  const [loadErr, setLoadErr] = React.useState("");
   const [editing, setEditing] = React.useState(false);
   const [draft, setDraft] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const seqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    seqRef.current += 1;
+    setSum(null);
+    setLoadErr("");
+    setEditing(false);
+  }, [taskId]);
+
   const load = React.useCallback(async () => {
+    const id = taskId;
+    const seq = ++seqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === seqRef.current;
     try {
-      setSum(await api.taskSummary(taskId));
-    } catch {
-      // 总结读失败不打断详情页主面（主面有自己的错误呈现）。
+      const data = await api.taskSummary(id);
+      if (!fresh()) return;
+      setSum(data);
+      setLoadErr("");
+    } catch (e) {
+      if (!fresh()) return;
+      // 总结读失败不打断详情页主面，但必须显式留错，不能伪装成「无总结」。
       setSum(null);
+      setLoadErr(e instanceof Error ? e.message : String(e));
     }
   }, [taskId]);
 
@@ -142,7 +168,15 @@ function TaskSummaryCard({ taskId }: { taskId: string }) {
     }
   };
 
-  if (!sum) return null;
+  if (!sum) {
+    return loadErr ? (
+      <Card className="border-destructive/40">
+        <CardContent className="p-3 text-xs text-destructive">
+          任务总结加载失败：{loadErr}（不是「无总结」，下次轮询自动重试）
+        </CardContent>
+      </Card>
+    ) : null;
+  }
   const prog = sum.progress ?? null;
   const res = sum.result ?? null;
   const sevRows = Object.entries(sum.progress?.findings_by_severity ?? {}).sort((a, b) => b[1] - a[1]);
@@ -380,30 +414,95 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
 
+  // 子加载器读失败必须留错，不得吞成「暂无…」的假空态；alive/任务/序号三重守卫
+  // 防止 A 任务迟到响应写进 B 任务（taskId 变化时先失效所有在途请求）。
+  const [mainLoadErr, setMainLoadErr] = React.useState("");
+  const [tokensLoadErr, setTokensLoadErr] = React.useState("");
+  const [scopeLoadErr, setScopeLoadErr] = React.useState("");
+  const [goalsLoadErr, setGoalsLoadErr] = React.useState("");
+  const [constraintsLoadErr, setConstraintsLoadErr] = React.useState("");
+  const [reloadTick, setReloadTick] = React.useState(0);
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const mainSeqRef = React.useRef(0);
+  const tokensSeqRef = React.useRef(0);
+  const scopeSeqRef = React.useRef(0);
+  const goalsSeqRef = React.useRef(0);
+  const constraintsSeqRef = React.useRef(0);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    mainSeqRef.current += 1;
+    tokensSeqRef.current += 1;
+    scopeSeqRef.current += 1;
+    goalsSeqRef.current += 1;
+    constraintsSeqRef.current += 1;
+    setMainLoadErr("");
+    setTokensLoadErr("");
+    setScopeLoadErr("");
+    setGoalsLoadErr("");
+    setConstraintsLoadErr("");
+    setTask(null);
+    setStats(null);
+    setIntents([]);
+    setFindings([]);
+    setCoverage(null);
+    setModelTokens([]);
+    setScope([]);
+    setGoals([]);
+    setConstraints([]);
+    setEditingGoalId(null);
+    setEditingConId(null);
+  }, [taskId]);
+
   const loadTokens = React.useCallback(async () => {
+    const id = taskId;
+    const seq = ++tokensSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === tokensSeqRef.current;
     try {
-      const resp = await api.tokensByModel(taskId);
+      const resp = await api.tokensByModel(id);
+      if (!fresh()) return;
       setModelTokens(resp.models);
-    } catch {
-      // 忽略：无 PG 时接口报错，卡片自然为空
+      setTokensLoadErr("");
+    } catch (e) {
+      if (!fresh()) return;
+      setTokensLoadErr(e instanceof Error ? e.message : String(e));
     }
   }, [taskId]);
 
   const loadScope = React.useCallback(async () => {
+    const id = taskId;
+    const seq = ++scopeSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === scopeSeqRef.current;
     try {
-      const resp = await api.taskScope(taskId);
+      const resp = await api.taskScope(id);
+      if (!fresh()) return;
       setScope(resp.scope);
-    } catch {
-      // 忽略：无 asset store 时接口 503，范围卡片自然为空
+      setScopeLoadErr("");
+    } catch (e) {
+      if (!fresh()) return;
+      setScopeLoadErr(e instanceof Error ? e.message : String(e));
     }
   }, [taskId]);
 
   const loadGoals = React.useCallback(async () => {
+    const id = taskId;
+    const seq = ++goalsSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === goalsSeqRef.current;
     try {
-      const resp = await api.taskGoals(taskId);
+      const resp = await api.taskGoals(id);
+      if (!fresh()) return;
       setGoals(resp.goals);
-    } catch {
-      // 忽略：瞬时错误，下次轮询重试
+      setGoalsLoadErr("");
+    } catch (e) {
+      if (!fresh()) return;
+      setGoalsLoadErr(e instanceof Error ? e.message : String(e));
     }
   }, [taskId]);
 
@@ -495,11 +594,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   };
 
   const loadConstraints = React.useCallback(async () => {
+    const id = taskId;
+    const seq = ++constraintsSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === constraintsSeqRef.current;
     try {
-      const resp = await api.taskConstraints(taskId);
+      const resp = await api.taskConstraints(id);
+      if (!fresh()) return;
       setConstraints(resp.constraints);
-    } catch {
-      // 忽略：瞬时错误，下次轮询重试
+      setConstraintsLoadErr("");
+    } catch (e) {
+      if (!fresh()) return;
+      setConstraintsLoadErr(e instanceof Error ? e.message : String(e));
     }
   }, [taskId]);
 
@@ -615,6 +720,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick 是显式重试触发器
   React.useEffect(() => {
     let cancelled = false;
     let loading = false;
@@ -622,14 +728,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     const load = async () => {
       if (loading) return;
       loading = true;
+      const id = taskId;
+      const seq = ++mainSeqRef.current;
+      const fresh = () => !cancelled && aliveRef.current && id === taskIdRef.current && seq === mainSeqRef.current;
       try {
         const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
-          api.task(taskId),
-          api.stats(taskId),
-          api.intents(taskId),
-          api.findings(taskId),
+          api.task(id),
+          api.stats(id),
+          api.intents(id),
+          api.findings(id),
         ]);
-        if (cancelled) return;
+        if (!fresh()) return;
         const activeTask = statsResp.active_task;
         setTask(
           activeTask
@@ -646,18 +755,21 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
+        setMainLoadErr("");
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
-          .taskCoverage(taskId)
+          .taskCoverage(id)
           .then((c) => {
-            if (!cancelled) setCoverage(c);
+            if (fresh()) setCoverage(c);
           })
           .catch(() => {
             // A transient coverage failure is retried by the next poll.
           });
-      } catch {
-        // transient errors are ignored; the next poll will retry
+      } catch (e) {
+        if (!fresh()) return;
+        // 主面读失败不得静默成「无任务/无意图/无发现」的假空态；3s 轮询会自动重试。
+        setMainLoadErr(e instanceof Error ? e.message : String(e));
       } finally {
         loading = false;
       }
@@ -678,7 +790,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints, reloadTick]);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
@@ -702,6 +814,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
+      {mainLoadErr ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <span>总览主数据加载失败：{mainLoadErr}（下方空态不可信，3 秒后自动重试）</span>
+          <Button size="sm" variant="outline" onClick={() => setReloadTick((n) => n + 1)}>
+            重试
+          </Button>
+        </div>
+      ) : null}
       {/* J-05（0.15.223）顶部总结卡片：跑动=确定性进度面，终态=结果面（一句话
           headline + 结构化数字）。与 Delegations 抽屉同源（/tasks/{id}/summary）。 */}
       <TaskSummaryCard taskId={taskId} />
@@ -881,6 +1001,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <PlusIcon className="size-3.5" /> 添加
             </Button>
             {goalErr && <span className="text-red-500 text-xs">{goalErr}</span>}
+            {goalsLoadErr && <span className="text-destructive text-xs">目标列表读取失败：{goalsLoadErr}</span>}
           </div>
           {/* 目标列表 */}
           {goals.length > 0 ? (
@@ -989,6 +1110,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 ),
               )}
             </div>
+          ) : goalsLoadErr ? (
+            <p className="text-destructive text-xs">
+              目标列表加载失败：{goalsLoadErr}（不是「暂无目标」，下次轮询自动重试）
+            </p>
           ) : (
             <p className="text-muted-foreground text-sm">暂无目标，添加后规划者会据此派发探索意图并判定达成。</p>
           )}
@@ -1036,6 +1161,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <PlusIcon className="size-3.5" /> 添加
             </Button>
             {conErr && <span className="text-red-500 text-xs">{conErr}</span>}
+            {constraintsLoadErr && (
+              <span className="text-destructive text-xs">约束列表读取失败：{constraintsLoadErr}</span>
+            )}
           </div>
           {/* 约束列表 */}
           {constraints.length > 0 ? (
@@ -1116,6 +1244,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 ),
               )}
             </div>
+          ) : constraintsLoadErr ? (
+            <p className="text-destructive text-xs">
+              操作约束加载失败：{constraintsLoadErr}（不是「暂无约束」，下次轮询自动重试）
+            </p>
           ) : (
             <p className="text-muted-foreground text-sm">
               暂无操作约束。建任务时会自动从描述/目标抽取；也可在此手动增删改，用来框定「允许/禁止做哪些操作」。
@@ -1223,6 +1355,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 </table>
               </div>
             </>
+          ) : tokensLoadErr ? (
+            <p className="text-destructive text-xs">
+              LLM 用量加载失败：{tokensLoadErr}（不是「暂无用量」，下次轮询自动重试）
+            </p>
           ) : (
             <p className="text-muted-foreground text-sm">暂无 LLM 用量（任务尚未产生调用，或记录仍在写入）。</p>
           )}
@@ -1310,6 +1446,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 </div>
               ))}
             </div>
+          ) : scopeLoadErr ? (
+            <p className="text-destructive text-xs">
+              测试范围加载失败：{scopeLoadErr}（不是「暂无范围」，下次轮询自动重试）
+            </p>
           ) : (
             <p className="text-muted-foreground text-sm">暂无测试范围，添加后可作为资产覆盖度的分母。</p>
           )}

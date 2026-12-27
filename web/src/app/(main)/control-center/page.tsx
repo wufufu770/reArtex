@@ -28,9 +28,12 @@ import { WorkerPoolCard } from "./_components/worker-pool-card";
 
 const POLL_INTERVAL_MS = 5000;
 const SSE_DEBOUNCE_MS = 1000;
+// 异常清单比摘要变化慢：SSE 高频信号下按此间隔节流，避免每次事件都打异常接口刷屏。
+const EXCEPTIONS_THROTTLE_MS = 10_000;
 
 export default function ControlCenterPage() {
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [tasksErr, setTasksErr] = React.useState<string>("");
   const [taskId, setTaskId] = React.useState<string>("");
   const [summary, setSummary] = React.useState<ControlCenterSummary | null>(null);
   const [summaryErr, setSummaryErr] = React.useState<string>("");
@@ -53,6 +56,7 @@ export default function ControlCenterPage() {
   const summarySeqRef = React.useRef(0);
   const dagSeqRef = React.useRef(0);
   const exceptionsSeqRef = React.useRef(0);
+  const profileSeqRef = React.useRef(0);
   React.useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -61,27 +65,26 @@ export default function ControlCenterPage() {
   }, []);
 
   // 1. 加载任务列表并默认选中第一个运行中任务（或首条任务）。
-  React.useEffect(() => {
-    let active = true;
-    api
-      .tasks()
-      .then((res) => {
-        if (!active) return;
-        const list = Array.isArray(res?.tasks) ? res.tasks : [];
-        setTasks(list);
-        if (list.length > 0) {
-          const preferred = res.active && list.some((t) => t.id === res.active) ? res.active : list[0].id;
-          setTaskId((cur) => cur || preferred);
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        setSummaryErr(err instanceof Error ? err.message : String(err));
-      });
-    return () => {
-      active = false;
-    };
+  // 独立 tasksErr：任务列表读失败不得被写成摘要错误，也不得让页面变成无重试入口的死页面。
+  const loadTasks = React.useCallback(async () => {
+    setTasksErr("");
+    try {
+      const res = await api.tasks();
+      if (!aliveRef.current) return;
+      const list = Array.isArray(res?.tasks) ? res.tasks : [];
+      setTasks(list);
+      if (list.length > 0) {
+        const preferred = res.active && list.some((t) => t.id === res.active) ? res.active : list[0].id;
+        setTaskId((cur) => cur || preferred);
+      }
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setTasksErr(err instanceof Error ? err.message : String(err));
+    }
   }, []);
+  React.useEffect(() => {
+    void loadTasks();
+  }, [loadTasks]);
 
   // 2. 拉取当前任务的 summary 与 DAG 首屏。
   const refreshSummary = React.useCallback(async (id: string) => {
@@ -115,6 +118,10 @@ export default function ControlCenterPage() {
       if (!fresh()) return;
       // 读失败保留上次成功快照，不把接口错误伪装成空 DAG
       setDagErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      // 首屏重拉（含重试/筛选/SSE 触发）会让翻页请求的 dagSeq 失效，
+      // 此时翻页的 finally 因 fresh()=false 不会复位 loadingMore，必须在这里兜底解锁。
+      if (fresh()) setLoadingMore(false);
     }
   }, []);
 
@@ -133,9 +140,33 @@ export default function ControlCenterPage() {
     }
   }, []);
 
+  // D-10-W3：控制中心写操作（暂停/恢复/人工中止/改运行档），全部带审计回执。
+  const [actionBusy, setActionBusy] = React.useState(false);
+  const [actionErr, setActionErr] = React.useState("");
+  const [abortOpen, setAbortOpen] = React.useState(false);
+  const [profileOpen, setProfileOpen] = React.useState(false);
+  // 改档弹窗绑定的任务与乐观锁版本：切任务必须整体重置，禁止跨任务复用 version。
+  const [profileTaskId, setProfileTaskId] = React.useState("");
+  const [profileVersion, setProfileVersion] = React.useState<number | null>(null);
+  const [profileLevel, setProfileLevel] = React.useState<"L1" | "L2" | "L3">("L1");
+  const [profileLoading, setProfileLoading] = React.useState(false);
+
+  // 切任务：先更新序号守卫并关闭写操作弹窗，避免 A 任务迟到的 openProfileDialog
+  // 响应把 A 的乐观锁 version 写进 B 的改档弹窗，或把操作打到上一个任务。
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    profileSeqRef.current += 1;
+    setProfileOpen(false);
+    setAbortOpen(false);
+    setProfileVersion(null);
+    setProfileTaskId("");
+    setProfileLoading(false);
+    setActionBusy(false);
+    setActionErr("");
+  }, [taskId]);
+
   React.useEffect(() => {
     if (!taskId) return;
-    taskIdRef.current = taskId;
     setSummaryErr("");
     setDagErr("");
     setExceptionsErr("");
@@ -146,17 +177,28 @@ export default function ControlCenterPage() {
   }, [taskId, dagStatus, refreshSummary, refreshDAG, refreshExceptions]);
 
   // 3. SSE 增量信号（复用 /api/logs/stream），断线自动回退 5s 轮询。
+  // 摘要每次信号都刷；异常清单按 EXCEPTIONS_THROTTLE_MS 节流，避免角标涨了行数据却 stale，
+  // 同时防止 SSE 高频事件把异常接口打爆。
   React.useEffect(() => {
     if (!taskId) return;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let es: EventSource | null = null;
+    // 进入任务时刚由 taskId effect 全量拉过一次异常，避免建连瞬间重复拉。
+    let lastExceptionsAt = Date.now();
+
+    const maybeRefreshExceptions = () => {
+      if (Date.now() - lastExceptionsAt < EXCEPTIONS_THROTTLE_MS) return;
+      lastExceptionsAt = Date.now();
+      void refreshExceptions(taskId);
+    };
 
     const startPolling = () => {
       setSyncMode("poll");
       if (pollTimer) return;
       pollTimer = setInterval(() => {
         void refreshSummary(taskId);
+        maybeRefreshExceptions();
       }, POLL_INTERVAL_MS);
     };
 
@@ -175,6 +217,7 @@ export default function ControlCenterPage() {
           debounceTimer = setTimeout(() => {
             debounceTimer = null;
             void refreshSummary(taskId);
+            maybeRefreshExceptions();
           }, SSE_DEBOUNCE_MS);
         };
         es.onerror = () => {
@@ -192,7 +235,7 @@ export default function ControlCenterPage() {
       if (pollTimer) clearInterval(pollTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
     };
-  }, [taskId, refreshSummary]);
+  }, [taskId, refreshSummary, refreshExceptions]);
 
   const handleLoadMoreDAG = React.useCallback(async () => {
     const id = taskId;
@@ -220,15 +263,6 @@ export default function ControlCenterPage() {
       if (fresh()) setLoadingMore(false);
     }
   }, [taskId, dagHasMore, dagNextBefore, loadingMore, dagStatus, dagTotal]);
-
-  // D-10-W3：控制中心写操作（暂停/恢复/人工中止/改运行档），全部带审计回执。
-  const [actionBusy, setActionBusy] = React.useState(false);
-  const [actionErr, setActionErr] = React.useState("");
-  const [abortOpen, setAbortOpen] = React.useState(false);
-  const [profileOpen, setProfileOpen] = React.useState(false);
-  const [profileVersion, setProfileVersion] = React.useState<number | null>(null);
-  const [profileLevel, setProfileLevel] = React.useState<"L1" | "L2" | "L3">("L1");
-  const [profileLoading, setProfileLoading] = React.useState(false);
 
   const runTaskAction = React.useCallback(
     async (action: "pause" | "resume" | "abort") => {
@@ -263,40 +297,53 @@ export default function ControlCenterPage() {
   );
 
   const openProfileDialog = React.useCallback(async () => {
-    if (!taskId) return;
+    const id = taskId;
+    if (!id) return;
+    const seq = ++profileSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === profileSeqRef.current;
     setActionErr("");
     setProfileOpen(true);
     setProfileLoading(true);
+    setProfileTaskId(id);
     setProfileVersion(null);
     try {
-      const p = await api.runProfile(taskId);
+      const p = await api.runProfile(id);
+      if (!fresh()) return;
       setProfileVersion(p.version);
       setProfileLevel(p.level === "L2" || p.level === "L3" ? p.level : "L1");
     } catch (e) {
+      if (!fresh()) return;
       setActionErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setProfileLoading(false);
+      if (fresh()) setProfileLoading(false);
     }
   }, [taskId]);
 
   const submitProfile = React.useCallback(async () => {
-    if (!taskId || profileVersion === null) return;
+    const id = profileTaskId;
+    // 乐观锁版本只属于打开弹窗时的那个任务；切任务或版本未就绪时不得提交。
+    if (!id || id !== taskId || profileVersion === null) return;
+    const seq = profileSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === profileSeqRef.current;
     setActionBusy(true);
     setActionErr("");
     try {
-      const r = await api.controlCenterTaskProfile(taskId, profileLevel, profileVersion);
+      const r = await api.controlCenterTaskProfile(id, profileLevel, profileVersion);
+      if (!fresh()) return;
       if (r.error) throw new Error(r.error);
-      toast.success(`任务 #${taskId} 运行档位已改为 ${profileLevel}`);
+      toast.success(`任务 #${id} 运行档位已改为 ${profileLevel}`);
       setProfileOpen(false);
-      await refreshSummary(taskId);
+      await refreshSummary(id);
     } catch (e) {
+      if (!fresh()) return;
       const msg = e instanceof Error ? e.message : String(e);
       setActionErr(msg);
       toast.error(`改档失败：${msg}`);
     } finally {
-      setActionBusy(false);
+      // 切任务时上面的 taskId effect 也会复位 actionBusy，这里只需防止卸载后写状态。
+      if (aliveRef.current) setActionBusy(false);
     }
-  }, [taskId, profileVersion, profileLevel, refreshSummary]);
+  }, [taskId, profileTaskId, profileVersion, profileLevel, refreshSummary]);
 
   const errs = summary?.errors ?? {};
 
@@ -322,11 +369,15 @@ export default function ControlCenterPage() {
           <select
             aria-label="选择任务"
             value={taskId}
-            onChange={(e) => setTaskId(e.target.value)}
+            onChange={(e) => {
+              // 同步更新守卫，覆盖「切换同一帧内点击改档/提交」的竞态。
+              taskIdRef.current = e.target.value;
+              setTaskId(e.target.value);
+            }}
             className="h-8 rounded-md border bg-background px-2 text-xs"
           >
             {tasks.length === 0 ? (
-              <option value="">暂无任务</option>
+              <option value="">{tasksErr ? "任务列表加载失败" : "暂无任务"}</option>
             ) : (
               tasks.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -360,9 +411,17 @@ export default function ControlCenterPage() {
         </div>
       </div>
 
+      {tasksErr ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>任务列表加载失败：{tasksErr}</span>
+          <Button size="sm" variant="outline" onClick={() => void loadTasks()}>
+            重试加载任务列表
+          </Button>
+        </div>
+      ) : null}
       {summaryErr ? (
         <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-          摘要拉取失败：{summaryErr}
+          任务摘要加载失败：{summaryErr}
         </div>
       ) : null}
       {dagErr ? (
@@ -452,12 +511,18 @@ export default function ControlCenterPage() {
       <Dialog
         open={profileOpen}
         onOpenChange={(open) => {
-          if (!open && !actionBusy) setProfileOpen(false);
+          if (!open && !actionBusy) {
+            profileSeqRef.current += 1;
+            setProfileOpen(false);
+            setProfileLoading(false);
+            setProfileVersion(null);
+            setProfileTaskId("");
+          }
         }}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>修改任务 #{taskId} 运行档位</DialogTitle>
+            <DialogTitle>修改任务 #{profileTaskId || taskId} 运行档位</DialogTitle>
             <DialogDescription>
               运行档位由乐观锁保护；提交失败（如并发改档）请关闭后重新打开刷新版本。
             </DialogDescription>

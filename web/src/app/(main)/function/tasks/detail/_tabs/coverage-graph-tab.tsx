@@ -454,6 +454,27 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   const [selectedAsset, setSelectedAsset] = React.useState<CoverageGraphNode | null>(null);
   const [selectedFoldId, setSelectedFoldId] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
+  const [graphErr, setGraphErr] = React.useState("");
+
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const graphSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  // 切任务先失效在途图请求并清空旧图/选中态，防止 A 任务迟到响应写进 B。
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    graphSeqRef.current += 1;
+    setData(null);
+    setGraphErr("");
+    setExpanded(new Map());
+    setSelectedAsset(null);
+    setSelectedFoldId(null);
+  }, [taskId]);
 
   const containerRef = React.useRef<HTMLDivElement>(null);
   const graphRef = React.useRef<G6Graph | null>(null);
@@ -465,19 +486,28 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   });
 
   const fetchGraph = React.useCallback(() => {
+    const id = taskId;
+    const seq = ++graphSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === graphSeqRef.current;
     setLoading(true);
     api
-      .taskCoverageGraph(taskId)
+      .taskCoverageGraph(id)
       .then((g) => {
+        if (!fresh()) return;
         // 资产覆盖度功能关闭(B1)：仍出图(范围内资产/company 关联依旧可见)，但抹平
         // tested 状态——不显示测试进度、不做已测高亮。
         const nodes = coverageEnabled ? (g.nodes ?? []) : (g.nodes ?? []).map((n) => ({ ...n, tested: false }));
         setData({ nodes, edges: g.edges ?? [] });
+        setGraphErr("");
       })
-      .catch(() => {
-        /* 保留上一次数据 */
+      .catch((e) => {
+        if (!fresh()) return;
+        // 保留上一次成功数据；无数据时由 overlay 展示失败提示，不伪装成「暂无资产」。
+        setGraphErr(e instanceof Error ? e.message : String(e));
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (fresh()) setLoading(false);
+      });
   }, [taskId, coverageEnabled]);
 
   React.useEffect(() => {
@@ -645,6 +675,8 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
                 </>
               )}
             </span>
+          ) : graphErr ? (
+            <span className="text-destructive">覆盖图加载失败：{graphErr}（不是「暂无资产」，请点刷新重试）</span>
           ) : (
             <span className="text-muted-foreground">{loading ? "加载中…" : "暂无范围内资产（先锚定任务范围）"}</span>
           )}
@@ -652,6 +684,9 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
             <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
           </Button>
         </div>
+        {graphErr && total > 0 && (
+          <p className="text-destructive text-[11px]">刷新失败：{graphErr}（当前展示上次成功快照）</p>
+        )}
         <div className="flex flex-wrap gap-x-3 gap-y-1.5">
           {(Object.keys(kindMeta) as Kind[]).map((k) => {
             const m = kindMeta[k];

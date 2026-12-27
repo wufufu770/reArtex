@@ -233,14 +233,29 @@ function TaskDetailInner() {
   const interceptPendingCount = pendingIntercepts.length;
   const [openExceptionCount, setOpenExceptionCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profilesErr, setProfilesErr] = React.useState("");
+  const [profilesTick, setProfilesTick] = React.useState(0);
   const [archiving, setArchiving] = React.useState(false);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: profilesTick 是显式重试触发器
   React.useEffect(() => {
+    let alive = true;
     api
       .llmProfiles()
-      .then(setProfiles)
-      .catch(() => setProfiles([]));
-  }, []);
+      .then((r) => {
+        if (!alive) return;
+        setProfiles(r);
+        setProfilesErr("");
+      })
+      .catch((e) => {
+        if (!alive) return;
+        setProfiles([]);
+        setProfilesErr(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [profilesTick]);
 
   // D-12-W3：未处理异常角标（open 计数）。
   React.useEffect(() => {
@@ -558,6 +573,18 @@ function TaskDetailInner() {
             </Button>
           )}
         </div>
+        {profilesErr && (
+          <Alert variant="destructive" className="py-2">
+            <CircleAlertIcon />
+            <AlertTitle className="text-sm">LLM 配置链列表加载失败</AlertTitle>
+            <AlertDescription className="flex flex-wrap items-center gap-2 text-xs">
+              <span>{profilesErr}；当前配置选择可能不完整，不代表任务未绑定配置。</span>
+              <Button size="sm" variant="outline" onClick={() => setProfilesTick((n) => n + 1)}>
+                <RefreshCwIcon data-icon="inline-start" /> 重试
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
         {loadError && (
           <Alert variant="destructive" className="py-2">
             <CircleAlertIcon />

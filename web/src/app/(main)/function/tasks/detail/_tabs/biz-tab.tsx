@@ -30,6 +30,25 @@ const _CELL_STATE_TONE: Record<EdgeCell["state"], "blue" | "amber" | "green" | "
   folded: "slate",
 };
 
+type SubKey = "bizGraph" | "diffs" | "edge" | "hostTargets" | "conflicts" | "gaps";
+
+const SUB_LABELS: Record<SubKey, string> = {
+  bizGraph: "业务图",
+  diffs: "差异清单",
+  edge: "偏锋判据",
+  hostTargets: "宿主授权集合",
+  conflicts: "意图冲突",
+  gaps: "覆盖缺口",
+};
+
+// 逐请求收口：任一子请求失败都要带错误回传，而不是吞成 null 伪装空数据。
+function settled<T>(p: Promise<T>): Promise<{ ok: true; data: T } | { ok: false; err: unknown }> {
+  return p.then(
+    (data) => ({ ok: true as const, data }),
+    (err: unknown) => ({ ok: false as const, err }),
+  );
+}
+
 export function BizTab({ taskId }: { taskId: string }) {
   const [summary, setSummary] = React.useState<{
     design_nodes: number;
@@ -61,36 +80,79 @@ export function BizTab({ taskId }: { taskId: string }) {
   const [gaps, setGaps] = React.useState<CoverageGap[]>([]);
   const [closeGapID, setCloseGapID] = React.useState<number | null>(null);
   const [closeGapReason, setCloseGapReason] = React.useState("");
+  const [subErrors, setSubErrors] = React.useState<Partial<Record<SubKey, string>>>({});
+
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const loadSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  // 切任务先失效在途请求并清空上一任务快照，避免 A 任务迟到响应写进 B。
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    loadSeqRef.current += 1;
+    setSummary(null);
+    setNodes([]);
+    setEdgesCount(0);
+    setDiffs([]);
+    setEdge(null);
+    setEdgeMeta(null);
+    setConflicts([]);
+    setGaps([]);
+    setHostTargets([]);
+    setHostInput("");
+    setHostDirty(false);
+    setHostTargetsError("");
+    setSubErrors({});
+    setReopenID(null);
+    setCloseGapID(null);
+  }, [taskId]);
 
   const load = React.useCallback(() => {
+    const id = taskId;
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === loadSeqRef.current;
     setLoading(true);
-    Promise.all([
-      api.taskBizGraph(taskId).catch(() => null),
-      api.bizDiffs({ task_id: Number(taskId), limit: 100 }).catch(() => null),
-      api.taskEdgeCoverage(taskId).catch(() => null),
-      api.taskHostTargets(taskId).then(
-        (r) => ({ ok: true as const, r }),
-        (e: unknown) => ({ ok: false as const, err: e }),
-      ),
-      api.intentConflicts(taskId).catch(() => null),
-      api.coverageGaps(taskId).catch(() => null),
+    void Promise.all([
+      settled(api.taskBizGraph(id)),
+      settled(api.bizDiffs({ task_id: Number(id), limit: 100 })),
+      settled(api.taskEdgeCoverage(id)),
+      settled(api.taskHostTargets(id)),
+      settled(api.intentConflicts(id)),
+      settled(api.coverageGaps(id)),
     ])
       .then(([g, ds, ec, ht, cf, gp]) => {
+        if (!fresh()) return;
+        const errs: Partial<Record<SubKey, string>> = {};
+        const record = (key: SubKey, r: { ok: boolean; err?: unknown }) => {
+          if (!r.ok) errs[key] = r.err instanceof Error ? r.err.message : String(r.err);
+        };
+        record("bizGraph", g);
+        record("diffs", ds);
+        record("edge", ec);
+        record("hostTargets", ht);
+        record("conflicts", cf);
+        record("gaps", gp);
+        setSubErrors(errs);
         // HOST-TARGETS-ERR-UI-1：GET 失败不得吞成空授权集合（否则可能误导覆盖
         // 服务端已有授权）；失败时展示错误并禁用保存，直到重试成功。
         if (!ht.ok) {
-          setHostTargetsError(ht.err instanceof Error ? ht.err.message : String(ht.err));
+          setHostTargetsError(errs.hostTargets ?? "读取失败");
         } else {
-          const targets = ht.r.targets ?? [];
+          const targets = ht.data.targets ?? [];
           setHostTargets(targets);
           setHostInput(targets.join(", "));
           setHostTargetsError("");
           setHostDirty(false);
         }
-        if (g) {
-          setSummary(g.summary);
+        if (g.ok) {
+          setSummary(g.data.summary);
           setNodes(
-            (g.nodes ?? []).slice(0, 200).map((n) => ({
+            (g.data.nodes ?? []).slice(0, 200).map((n) => ({
               id: n.id,
               name: n.name,
               node_type: n.node_type,
@@ -98,23 +160,24 @@ export function BizTab({ taskId }: { taskId: string }) {
               confidence: n.confidence,
             })),
           );
-          setEdgesCount((g.edges ?? []).length);
+          setEdgesCount((g.data.edges ?? []).length);
         }
-        if (ds) setDiffs(ds.diffs ?? []);
-        if (ec) {
-          setEdge(ec.cells ?? []);
+        if (ds.ok) setDiffs(ds.data.diffs ?? []);
+        if (ec.ok) {
+          setEdge(ec.data.cells ?? []);
           setEdgeMeta({
-            edge_mode: ec.edge_mode,
-            methodology_id: ec.methodology_id,
-            criterion_progress: ec.criterion_progress,
-            stop_stats: ec.stop_stats ?? {},
+            edge_mode: ec.data.edge_mode,
+            methodology_id: ec.data.methodology_id,
+            criterion_progress: ec.data.criterion_progress,
+            stop_stats: ec.data.stop_stats ?? {},
           });
         }
-        if (cf) setConflicts(cf.conflicts ?? []);
-        if (gp) setGaps(gp.gaps ?? []);
+        if (cf.ok) setConflicts(cf.data.conflicts ?? []);
+        if (gp.ok) setGaps(gp.data.gaps ?? []);
       })
-      .finally(() => setLoading(false))
-      .catch(() => setLoading(false)); // 各请求已自带 catch 兜底；这里的 catch 只兜 finally 链本身
+      .finally(() => {
+        if (fresh()) setLoading(false);
+      });
   }, [taskId]);
 
   const reopenConflict = async (id: number) => {
@@ -161,6 +224,14 @@ export function BizTab({ taskId }: { taskId: string }) {
         </Button>
         <span className="text-muted-foreground text-xs" />
       </div>
+
+      {Object.keys(subErrors).length > 0 && (
+        <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          部分业务数据加载失败：
+          {(Object.entries(subErrors) as [SubKey, string][]).map(([k, v]) => `${SUB_LABELS[k]}（${v}）`).join("；")}
+          （失败项不是空数据，请点「刷新」重试；宿主授权错误见下方）
+        </div>
+      )}
 
       {/* 摘要 chips */}
       <div className="grid gap-2 sm:grid-cols-4">
@@ -322,6 +393,8 @@ export function BizTab({ taskId }: { taskId: string }) {
                 </Badge>
               ))}
             </div>
+          ) : subErrors.edge ? (
+            <div className="text-destructive text-xs">偏锋判据加载失败：{subErrors.edge}（不是「尚无格点」）</div>
           ) : (
             <div className="text-muted-foreground text-xs">尚无格点（edge_run / edge_activate 初始化坐标系）。</div>
           )}
@@ -341,7 +414,13 @@ export function BizTab({ taskId }: { taskId: string }) {
         <div className="border-b px-3 py-2 font-medium text-sm">本任务差异（biz_layer_diffs）</div>
         <div className="divide-y">
           {diffs.length === 0 && (
-            <div className="px-3 py-6 text-center text-muted-foreground text-xs">本任务暂无差异记录。</div>
+            <div className="px-3 py-6 text-center text-muted-foreground text-xs">
+              {subErrors.diffs ? (
+                <span className="text-destructive">差异清单加载失败：{subErrors.diffs}（不是「暂无差异」）</span>
+              ) : (
+                "本任务暂无差异记录。"
+              )}
+            </div>
           )}
           {diffs.map((d) => (
             <div key={d.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">

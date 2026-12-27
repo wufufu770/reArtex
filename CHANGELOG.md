@@ -1,3 +1,13 @@
+## 0.18.322 — fix(web)：控制中心与任务详情子页错误态及跨任务守卫（STEP3 C-P2-1..4/17）
+
+**现状**：控制中心加载更多在 refreshDAG 重试后永久禁用、异常清单 stale、改档弹窗跨任务串用乐观锁版本、任务列表失败成死页；任务详情多子 tab 吞错假空态与跨任务串数据。
+
+**落地**：`control-center/page.tsx` 修 `loadingMore` 解锁、异常清单 10s 节流轮询、改档弹窗序号/任务守卫与独立 `tasksErr`+重试；`overview-tab`/`biz-tab`/`governance-tab`/`coverage-graph-tab`/`detail/page.tsx` 加 alive/taskId/序号守卫与显式错误态+重试。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.321 — fix(pathguard)：glob 保护限定真实路径形态防误伤 SQL（STEP3 D-P1-6-FOLLOWUP，A-16）
 
 **现状**：全量串行回归 `agent TestAcceptanceNonDeleteNoApprovalRows` 抓出 0.18.318 回归：`psql {"query":"SELECT count(*) FROM acc_logs"}` 中的 `count(*)` 被当 glob 模式展开当前目录，超 256 项被误拒。

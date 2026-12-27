@@ -13,6 +13,7 @@ import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
@@ -164,8 +165,13 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
   const [overrides, setOverrides] = React.useState<SodGovernanceOverride[]>([]);
   const [systemEvents, setSystemEvents] = React.useState<SodSystemEvent[]>([]);
   const [loaded, setLoaded] = React.useState(false);
+  const [govErr, setGovErr] = React.useState("");
   const [hook, setHook] = React.useState<SodHookChain | null>(null);
   const [hookLoaded, setHookLoaded] = React.useState(false);
+  const [hookErr, setHookErr] = React.useState("");
+  const [reloadTick, setReloadTick] = React.useState(0);
+  const govSeqRef = React.useRef(0);
+  const hookSeqRef = React.useRef(0);
   // note 展开的裁决 id 集合：默认截 60 字符，点「展开」看全文。
   const [expandedNotes, setExpandedNotes] = React.useState<Set<number>>(() => new Set());
 
@@ -178,13 +184,17 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
     });
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick 是显式重试触发器
   React.useEffect(() => {
     let alive = true;
+    const seq = ++govSeqRef.current;
+    const fresh = () => alive && seq === govSeqRef.current;
     setLoaded(false);
+    setGovErr("");
     api
       .sodGovernance(taskId)
       .then((r) => {
-        if (!alive) return;
+        if (!fresh()) return;
         setDecisions(r.decisions);
         setOverrides(r.overrides);
         setSystemEvents(r.system_events);
@@ -200,33 +210,44 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
         );
       })
       .catch((e) => {
-        if (alive) toast.error(`读取任务治理视图失败：${(e as Error).message}`);
+        if (!fresh()) return;
+        const msg = (e as Error).message;
+        // 失败必须留错：下方空态绝不代表「真的没有裁决/改判/事件」。
+        setGovErr(msg);
+        toast.error(`读取任务治理视图失败：${msg}`);
       })
       .finally(() => {
-        if (alive) setLoaded(true);
+        if (fresh()) setLoaded(true);
       });
     return () => {
       alive = false;
     };
-  }, [taskId]);
+  }, [taskId, reloadTick]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick 是显式重试触发器
   React.useEffect(() => {
     let alive = true;
+    const seq = ++hookSeqRef.current;
+    const fresh = () => alive && seq === hookSeqRef.current;
+    setHookErr("");
     api
       .hookChain()
       .then((r) => {
-        if (alive) setHook(r);
+        if (fresh()) setHook(r);
       })
       .catch((e) => {
-        if (alive) toast.error(`读取生效 hook 链失败：${(e as Error).message}`);
+        if (!fresh()) return;
+        const msg = (e as Error).message;
+        setHookErr(msg);
+        toast.error(`读取生效 hook 链失败：${msg}`);
       })
       .finally(() => {
-        if (alive) setHookLoaded(true);
+        if (fresh()) setHookLoaded(true);
       });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [reloadTick]);
 
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
@@ -234,6 +255,20 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
+      {govErr || hookErr ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <span>
+            治理数据加载失败：
+            {[govErr ? `任务治理视图（${govErr}）` : "", hookErr ? `生效 hook 链（${hookErr}）` : ""]
+              .filter(Boolean)
+              .join("；")}
+            （下方空态不可信，不得据此认定无记录）
+          </span>
+          <Button size="sm" variant="outline" onClick={() => setReloadTick((n) => n + 1)}>
+            重试
+          </Button>
+        </div>
+      ) : null}
       {/* ⓪ 观测计数（M2/M4，方案 v10 §6 二期）：唤醒计次 + 意图观测 */}
       <Card>
         <CardHeader>
@@ -254,7 +289,11 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
               意图认领 <span className="text-foreground font-semibold">{intentCounts.attempts_total ?? 0}</span> 次
             </span>
           )}
-          {!wakeStats && !intentCounts && <span className="text-muted-foreground">暂无观测数据</span>}
+          {!wakeStats && !intentCounts && (
+            <span className={govErr ? "text-destructive text-xs" : "text-muted-foreground"}>
+              {govErr ? "观测计数读取失败（不是「暂无观测数据」）" : "暂无观测数据"}
+            </span>
+          )}
         </CardContent>
       </Card>
       {/* ① 裁决流：本任务的 sod_decisions（近 100 条，倒序） */}
@@ -269,8 +308,14 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
         </CardHeader>
         <CardContent>
           {decisions.length === 0 ? (
-            <p className="py-6 text-center text-muted-foreground text-sm">
-              本任务还没有裁决记录——闸门只对真的发生过的工具调用记账。
+            <p
+              className={
+                govErr ? "py-6 text-center text-destructive text-sm" : "py-6 text-center text-muted-foreground text-sm"
+              }
+            >
+              {govErr
+                ? "裁决流读取失败，无法判断是否有记录（请重试）"
+                : "本任务还没有裁决记录——闸门只对真的发生过的工具调用记账。"}
             </p>
           ) : (
             <div className="overflow-hidden rounded-md border">
@@ -309,8 +354,14 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
         </CardHeader>
         <CardContent>
           {overrides.length === 0 ? (
-            <p className="py-6 text-center text-muted-foreground text-sm">
-              没有人工改判凭据——这个任务的放行全部来自闸门自动裁决。
+            <p
+              className={
+                govErr ? "py-6 text-center text-destructive text-sm" : "py-6 text-center text-muted-foreground text-sm"
+              }
+            >
+              {govErr
+                ? "人工改判凭据读取失败，无法判断是否有凭据（请重试）"
+                : "没有人工改判凭据——这个任务的放行全部来自闸门自动裁决。"}
             </p>
           ) : (
             <div className="overflow-hidden rounded-md border">
@@ -344,7 +395,13 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
         </CardHeader>
         <CardContent>
           {systemEvents.length === 0 ? (
-            <p className="py-6 text-center text-muted-foreground text-sm">没有系统事件——运行平稳，平台没有介入过。</p>
+            <p
+              className={
+                govErr ? "py-6 text-center text-destructive text-sm" : "py-6 text-center text-muted-foreground text-sm"
+              }
+            >
+              {govErr ? "系统事件读取失败，无法判断是否介入过（请重试）" : "没有系统事件——运行平稳，平台没有介入过。"}
+            </p>
           ) : (
             <div className="overflow-hidden rounded-md border">
               <Table>
@@ -378,7 +435,9 @@ export function GovernanceTab({ taskId }: { taskId: string }) {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          {!hookLoaded || !hook ? (
+          {hookErr ? (
+            <p className="py-6 text-center text-destructive text-sm">生效 hook 链加载失败：{hookErr}（请点上方重试）</p>
+          ) : !hookLoaded || !hook ? (
             <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>
           ) : (
             <div className="grid gap-4 lg:grid-cols-2">
