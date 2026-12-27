@@ -662,7 +662,7 @@ function TaskDetailInner() {
           <SessionsTab taskId={id} pendingIntercepts={pendingIntercepts} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab key={id ?? ""} taskId={id} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />

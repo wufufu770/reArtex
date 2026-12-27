@@ -3418,6 +3418,9 @@ function CreateTaskSheet({
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [companies, setCompanies] = React.useState<Company[]>([]);
+  const [profilesErr, setProfilesErr] = React.useState("");
+  const [companiesErr, setCompaniesErr] = React.useState("");
+  const [loadingConfig, setLoadingConfig] = React.useState(false);
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
@@ -3452,17 +3455,36 @@ function CreateTaskSheet({
     setOpen(true);
   }, [autoHandoff]);
 
-  // load LLM profiles once for the create-task profile picker.
-  React.useEffect(() => {
-    api
-      .llmProfiles()
-      .then(setProfiles)
-      .catch(() => setProfiles([]));
-    api
-      .companies()
-      .then(setCompanies)
-      .catch(() => setCompanies([]));
+  // 读取新建任务抽屉的企业与 LLM 配置：读失败保留持久错误态与重试入口，
+  // 不把空列表伪装成「无企业 / 无 LLM 配置」。
+  const loadConfig = React.useCallback(async () => {
+    setLoadingConfig(true);
+    try {
+      const [profilesResult, companiesResult] = await Promise.allSettled([api.llmProfiles(), api.companies()]);
+      if (profilesResult.status === "fulfilled") {
+        setProfiles(profilesResult.value);
+        setProfilesErr("");
+      } else {
+        setProfilesErr(
+          profilesResult.reason instanceof Error ? profilesResult.reason.message : String(profilesResult.reason),
+        );
+      }
+      if (companiesResult.status === "fulfilled") {
+        setCompanies(companiesResult.value);
+        setCompaniesErr("");
+      } else {
+        setCompaniesErr(
+          companiesResult.reason instanceof Error ? companiesResult.reason.message : String(companiesResult.reason),
+        );
+      }
+    } finally {
+      setLoadingConfig(false);
+    }
   }, []);
+
+  React.useEffect(() => {
+    void loadConfig();
+  }, [loadConfig]);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
@@ -3574,6 +3596,24 @@ function CreateTaskSheet({
 
         <div className="flex-1 overflow-y-auto p-6">
           <div className="grid gap-5">
+            {(profilesErr || companiesErr) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+                <span>
+                  配置读取失败：
+                  {[
+                    companiesErr ? `企业资产范围（${companiesErr}）` : "",
+                    profilesErr ? `LLM 配置链（${profilesErr}）` : "",
+                  ]
+                    .filter(Boolean)
+                    .join("；")}
+                  ；空列表不代表无可用企业或 LLM 配置，请重试后再创建。
+                </span>
+                <Button size="sm" variant="outline" onClick={() => void loadConfig()} disabled={loadingConfig}>
+                  {loadingConfig && <Loader2Icon className="mr-1 size-3.5 animate-spin" />}
+                  重试
+                </Button>
+              </div>
+            )}
             <TaskTemplateControls
               description={description}
               goal={goal}

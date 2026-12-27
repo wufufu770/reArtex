@@ -410,13 +410,16 @@ export default function DevicesPage() {
           )}
           {capturesFor === callDevice?.id && capturesErr && (
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-destructive text-xs">
-              <span>抓包会话读取失败：{capturesErr}（保留上次结果）</span>
+              <span>
+                抓包会话读取失败：{capturesErr}
+                {captures.length > 0 ? "（保留上次结果）" : ""}
+              </span>
               <Button size="sm" variant="outline" onClick={retryCaptures}>
                 重试
               </Button>
             </div>
           )}
-          {capturesFor === callDevice?.id && !capturesErr && captures.length > 0 && (
+          {capturesFor === callDevice?.id && captures.length > 0 && (
             <div className="mt-2 text-muted-foreground text-xs">
               抓包会话：
               {captures.map((c) => (

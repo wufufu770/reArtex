@@ -1,3 +1,13 @@
+## 0.18.407 — fix(web/tasks)：总览子卡跨任务归属与抽屉配置错误态（STEP3-12 AC1）
+
+**现状**：`<OverviewTab>` 未加 `key={id}` 且执行/运行档位等 4 子卡无 `taskIdRef`/序号守卫，A 的迟到响应可粘性污染 B 的档位/授权面与错误横幅；新建任务抽屉企业/LLM 配置读失败静默置空；设备抓包「保留上次结果」文案与空态不符。
+
+**落地**：`<OverviewTab key={id ?? ""}>` 强制重挂载，4 子卡补 `aliveRef`/`taskIdRef`/`seqRef` 归属守卫；新建任务抽屉改持久错误态+重试；设备抓包按 `captures.length > 0` 区分文案。
+
+**验证**：`npx tsc --noEmit` 与 4 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.406 — fix(biz_tools/notification)：预览JSON安全与fan-out同事务快照（STEP3-12 AE2）
 
 **现状**：`previewJSON` 按字节截断塞进 `json.RawMessage` 致 `read_design_artifacts` 组包失败；`notification.go` fan-out 在事务内锁行却从连接池另读团队/路由，配置并发改动可致混合快照分派，且含重复判错死代码。

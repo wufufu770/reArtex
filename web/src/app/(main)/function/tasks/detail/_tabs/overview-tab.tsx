@@ -1700,10 +1700,33 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const [editPattern, setEditPattern] = React.useState("");
   const [editNote, setEditNote] = React.useState("");
 
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const seqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    seqRef.current += 1;
+    setRules([]);
+    setErr("");
+    setEditId(null);
+  }, [taskId]);
+
   const load = React.useCallback(async () => {
+    const id = taskId;
+    const seq = ++seqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === seqRef.current;
     try {
-      setRules(await api.taskInterceptRules(taskId));
+      const data = await api.taskInterceptRules(id);
+      if (!fresh()) return;
+      setRules(data);
     } catch (e) {
+      if (!fresh()) return;
       toast.error(`读取任务级拦截规则失败：${formatApiError(e)}`);
     }
   }, [taskId]);
@@ -1973,20 +1996,47 @@ function ExecutionProfileCard({ taskId }: { taskId: string }) {
   const [err, setErr] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const seqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    seqRef.current += 1;
+    setProfile(null);
+    setAutoScaling(false);
+    setEngagement("authorized_active");
+    setLoaded(false);
+    setErr("");
+  }, [taskId]);
+
   const load = React.useCallback(() => {
+    const id = taskId;
+    const seq = ++seqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === seqRef.current;
     api
-      .executionProfile(taskId)
+      .executionProfile(id)
       .then((r) => {
+        if (!fresh()) return;
         setProfile(r.profile);
         setAutoScaling(r.auto_scaling);
         setEngagement(r.engagement_profile ?? "authorized_active");
         setErr("");
       })
       .catch((e) => {
+        if (!fresh()) return;
         // 读失败保留上次成功快照并显式留错，不把授权面收紧入口静默隐去。
         setErr((e as Error).message || "读取执行档位失败");
       })
-      .finally(() => setLoaded(true));
+      .finally(() => {
+        if (!fresh()) return;
+        setLoaded(true);
+      });
   }, [taskId]);
 
   React.useEffect(() => {
@@ -2135,18 +2185,43 @@ function RunProfileCard({ taskId }: { taskId: string }) {
   const [err, setErr] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const seqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    seqRef.current += 1;
+    setProf(null);
+    setLoaded(false);
+    setErr("");
+  }, [taskId]);
+
   const load = React.useCallback(() => {
+    const id = taskId;
+    const seq = ++seqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === seqRef.current;
     api
-      .runProfile(taskId)
+      .runProfile(id)
       .then((r) => {
+        if (!fresh()) return;
         setProf(r);
         setErr("");
       })
       .catch((e) => {
+        if (!fresh()) return;
         // 读失败保留上次成功快照并显式留错，不让运行档位与授权收紧入口静默消失。
         setErr((e as Error).message || "读取运行档位失败");
       })
-      .finally(() => setLoaded(true));
+      .finally(() => {
+        if (!fresh()) return;
+        setLoaded(true);
+      });
   }, [taskId]);
 
   React.useEffect(() => {
@@ -2280,11 +2355,33 @@ function ResourceModeCard({ taskId }: { taskId: string }) {
   const [view, setView] = React.useState<Task | null>(null);
   const [saving, setSaving] = React.useState(false);
 
+  const aliveRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  const seqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  React.useEffect(() => {
+    taskIdRef.current = taskId;
+    seqRef.current += 1;
+    setView(null);
+  }, [taskId]);
+
   const load = React.useCallback(() => {
+    const id = taskId;
+    const seq = ++seqRef.current;
+    const fresh = () => aliveRef.current && id === taskIdRef.current && seq === seqRef.current;
     api
-      .task(taskId)
-      .then(setView)
+      .task(id)
+      .then((r) => {
+        if (!fresh()) return;
+        setView(r);
+      })
       .catch((e) => {
+        if (!fresh()) return;
         setView(null);
         toast.error(`读取资源模式失败：${formatApiError(e)}`);
       });
