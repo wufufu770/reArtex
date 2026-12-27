@@ -1,3 +1,13 @@
+## 0.18.379 — fix(server)：调度水位/镜像满队互斥/上传备份回滚/预算读面/隔离GC（STEP3-6 O1/O2）
+
+**现状**：`sweepKnowledgeCache`/`sweepStaleReviews` 仍先写水位后读；`llmHealthMirror.enqueue` 满队列 drain+回填无互斥可丢最新代际；`fsUploadSkill` overwrite 写库失败过度删除且吞还原错误；`personalTokenBudget` 吞单行评估错误；报告隔离副本无后续清扫。
+
+**落地**：两处调度水位移至读成功后；镜像满队列加 `drainMu`；上传覆盖先 rename 旧目录备份、失败还原并显式记日志；预算评估错误返 500；报告编辑入口与提交后回收 24h/失败残留隔离副本。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.378 — fix(bg_task)：两阶段通知账本消除收尾/播报竞态（STEP3-6 P2）
 
 **现状**：`OnFinished` 先 `Deliver` 再 CAS 关账，回收器在投递期间把行闭为 `lost` 时 CAS 失败静默退出，却已按 done/failed 投出提醒，账本与提醒不一致；CAS 先写 `notified=true` 又会让投递失败的行错标已通知。

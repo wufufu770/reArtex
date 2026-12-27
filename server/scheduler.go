@@ -322,12 +322,14 @@ func (sc *Scheduler) sweepKnowledgeCache() {
 	if now-last < int64(knowledgeCacheSweepInterval/time.Second) {
 		return
 	}
-	_ = sc.pg.SetSchedState(schedKeyKnowledgeCacheSweep, strconv.FormatInt(now, 10))
+	// C6-P2-1：先读后写水位（同 sweepExpiredLeases / sweepTokenBudgets）——
+	// 清理失败不推进游标，下轮仍能重试，不会静默漏掉一整轮过期缓存行。
 	n, err := sc.pg.PurgeExpiredKnowledgeCache()
 	if err != nil {
-		log.Printf("[knowledge-cache] 过期行清理失败（下轮重试）: %v", err)
+		log.Printf("[knowledge-cache] 过期行清理失败（水位不推进，下轮重试）: %v", err)
 		return
 	}
+	_ = sc.pg.SetSchedState(schedKeyKnowledgeCacheSweep, strconv.FormatInt(now, 10))
 	if n > 0 {
 		log.Printf("[knowledge-cache] 清理过期缓存行 %d 条", n)
 	}
@@ -480,7 +482,8 @@ func (sc *Scheduler) sweepStaleReviews() {
 	if now-last < int64(time.Hour/time.Second) {
 		return
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastRevSweep, strconv.FormatInt(now, 10))
+	// C6-P2-1：先读后写水位（同 sweepExpiredLeases / sweepTokenBudgets）——
+	// 读取 TTL/过期结案失败不推进游标，下轮仍能重试，不会静默漏掉一整轮结案。
 	// TTL 可配（settings.sod_review_ttl_hours，小时；默认 24，下限 1）——运维按
 	// 积压承受度调（0.15.5 靶场实测一天积 120 条 pending）。扫描间隔仍为 1h。
 	ttlHours := sc.pg.GetInt(settingSodReviewTtlHours, 24)
@@ -489,9 +492,10 @@ func (sc *Scheduler) sweepStaleReviews() {
 	}
 	n, err := sc.pg.DismissStaleAdversarialReviews(time.Duration(ttlHours) * time.Hour)
 	if err != nil {
-		log.Printf("[scheduler] needs_review 过期结案失败: %v", err)
+		log.Printf("[scheduler] needs_review 过期结案失败（水位不推进，下轮重试）: %v", err)
 		return
 	}
+	_ = sc.pg.SetSchedState(schedKeyLastRevSweep, strconv.FormatInt(now, 10))
 	if n > 0 {
 		log.Printf("[scheduler] needs_review 过期闸：自动结案 %d 条挂起超 %dh 的复核项", n, ttlHours)
 	}

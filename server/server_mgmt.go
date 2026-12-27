@@ -1646,19 +1646,99 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// reserveSwapPath 在同父目录预留一个不存在的隐藏路径，供 os.Rename 原子换入/还原。
+	reserveSwapPath := func(prefix string) (string, error) {
+		p, err := os.MkdirTemp(s.skillDir, prefix+"-*")
+		if err != nil {
+			return "", err
+		}
+		if err := os.Remove(p); err != nil {
+			if rmErr := os.RemoveAll(p); rmErr != nil {
+				log.Printf("[skills] 清理临时占位目录 %s 失败: %v", p, rmErr)
+			}
+			return "", err
+		}
+		return p, nil
+	}
+	// C6-P2-3：覆盖安装前不删除原目录，先 rename 到同父目录的隐藏备份；
+	// 信任记录落库成功后再删备份，任一失败均 rename 还原原已授信 skill。
+	var backup string
 	if overwrite {
-		_ = os.RemoveAll(skillPath)
+		if _, err := os.Stat(skillPath); err == nil {
+			backup, err = reserveSwapPath(".backup-" + name)
+			if err != nil {
+				writeErr(w, 500, "备份原 skill 失败："+err.Error())
+				return
+			}
+			if err := os.Rename(skillPath, backup); err != nil {
+				if rmErr := os.Remove(backup); rmErr != nil {
+					log.Printf("[skills] 清理未使用的备份占位 %s 失败: %v", backup, rmErr)
+				}
+				backup = ""
+				writeErr(w, 500, "备份原 skill 失败："+err.Error())
+				return
+			}
+		} else if !os.IsNotExist(err) {
+			writeErr(w, 500, "检查原 skill 失败："+err.Error())
+			return
+		}
 	}
 	if err := os.Rename(tmp, skillPath); err != nil {
+		if backup != "" {
+			if rerr := os.Rename(backup, skillPath); rerr != nil {
+				log.Printf("[skills] 安装失败后还原 %s 原目录（备份 %s）失败: %v", name, backup, rerr)
+			}
+		}
 		writeErr(w, 500, "安装失败："+err.Error())
 		return
 	}
 	if err := recordSkillTrust(s.db(), s.skillDir, name, skillTierTrusted, skillTrustWriterOperator); err != nil {
 		// 回滚安装目录：无信任记录的上传 skill 在重启 reconcile 时不得被误补钉为
 		// trusted（C-P1-1），也不得在失败响应后继续生效。
-		_ = os.RemoveAll(skillPath)
+		if backup != "" {
+			// 覆盖分支：先挪走新装目录，再 rename 还原原已授信 skill，最后清理新装目录。
+			discard, derr := reserveSwapPath(".rollback-" + name)
+			if derr != nil {
+				log.Printf("[skills] 预留 %s 回滚路径失败: %v", name, derr)
+			} else if rerr := os.Rename(skillPath, discard); rerr != nil {
+				log.Printf("[skills] 移走新装 %s 目录失败: %v", name, rerr)
+				if rmErr := os.Remove(discard); rmErr != nil {
+					log.Printf("[skills] 清理回滚占位 %s 失败: %v", discard, rmErr)
+				}
+				discard = ""
+			}
+			var restoreErr error
+			if discard != "" {
+				restoreErr = os.Rename(backup, skillPath)
+			} else {
+				restoreErr = fmt.Errorf("新装目录仍在 %s，无法还原备份 %s", skillPath, backup)
+			}
+			if restoreErr != nil {
+				log.Printf("[skills] 还原 %s 原目录（备份 %s）失败: %v", name, backup, restoreErr)
+				if discard != "" {
+					if cerr := os.RemoveAll(discard); cerr != nil {
+						log.Printf("[skills] 清理 %s 回滚的新装目录 %s 失败: %v", name, discard, cerr)
+					}
+				}
+				writeErr(w, 500, "写入信任记录失败: "+err.Error()+"；还原原 skill 失败: "+restoreErr.Error())
+				return
+			}
+			if cerr := os.RemoveAll(discard); cerr != nil {
+				log.Printf("[skills] 清理 %s 回滚的新装目录 %s 失败: %v", name, discard, cerr)
+			}
+			writeErr(w, 500, "写入信任记录失败: "+err.Error())
+			return
+		}
+		if rerr := os.RemoveAll(skillPath); rerr != nil {
+			log.Printf("[skills] 清理 %s 新装目录失败: %v", name, rerr)
+		}
 		writeErr(w, 500, "写入信任记录失败: "+err.Error())
 		return
+	}
+	if backup != "" {
+		if berr := os.RemoveAll(backup); berr != nil {
+			log.Printf("[skills] 删除 %s 覆盖前备份 %s 失败: %v", name, backup, berr)
+		}
 	}
 	// G1（方案 v10 §15）：skill 安装/覆盖 → 装配缓存翻代（同 fsCreateSkill）。
 	agent.InvalidateAssembly()

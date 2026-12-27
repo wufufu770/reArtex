@@ -1682,7 +1682,7 @@ func (s *Server) personalTokenDaily(w http.ResponseWriter, r *http.Request) {
 // （TokenRatio/CostRatio，与 db.EvaluateTokenBudget 同口径），页面按占比上色
 // （≥80% 黄、≥100% 红，只提示不停任务——停任务是 H-05 的职责）。全局行不把
 // TaskID="" 喂给归因层，而是按实际有用量的具体任务取最紧水位。预算未配行返回
-// 空表（不是错误）。
+// 空表（不是错误）；单行评估读库失败上抛 500（与 personalBudgetPaused fail-closed 一致）。
 func (s *Server) personalTokenBudget(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1713,7 +1713,13 @@ func (s *Server) personalTokenBudget(w http.ResponseWriter, r *http.Request) {
 		// 归因取最紧水位，不得把 "" 喂给 attributionRows（恒 0 用量/ok）。
 		u, err := evaluatePersonalBudgetRow(pg, b)
 		if err != nil {
-			continue // 单行评估失败不拖垮整个预算面（缺行=页面少一条，不是错数）
+			// C6-P2-4：与 personalBudgetPaused 的 fail-closed 一致，DB 评估失败
+			// 不得静默抹掉预算行并伪装成 200「没有该预算」，直接上抛 500。
+			writeErr(w, 500, "评估预算行失败: "+err.Error())
+			return
+		}
+		if u == nil {
+			continue // 正常 (nil,nil) 无预算行语义不变
 		}
 		row := budgetRow{
 			ID: b.ID, Scope: b.Scope, TaskID: b.TaskID, Period: b.Period,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -46,6 +47,9 @@ type llmHealthMirror struct {
 	pg      *db.DB
 	jobs    chan llmHealthMirrorJob
 	lastSeq map[int64]uint64
+	// drainMu 串行化 enqueue（含快路径入队与满队列 drain+回填），避免两个并发
+	// enqueue 交错排空/回填导致淘汰最新代际状态；run() 只从 jobs 收，不碰此锁。
+	drainMu sync.Mutex
 }
 
 func newLLMHealthMirror(pg *db.DB) *llmHealthMirror {
@@ -65,6 +69,11 @@ func newLLMHealthMirror(pg *db.DB) *llmHealthMirror {
 func (m *llmHealthMirror) Close() { m.cancel() }
 
 func (m *llmHealthMirror) enqueue(job llmHealthMirrorJob) {
+	// C6-P2-2：整个入队过程持 drainMu，使满队列 drain+回填成为原子临界区，
+	// 并发 enqueue 不再交错覆盖彼此的代际最优解；所有 channel 操作均非阻塞，
+	// worker 亦不获取 drainMu，故不会与 run()/apply() 死锁。
+	m.drainMu.Lock()
+	defer m.drainMu.Unlock()
 	select {
 	case <-m.ctx.Done():
 		return

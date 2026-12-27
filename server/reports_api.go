@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"mime"
@@ -189,6 +190,9 @@ func (s *Server) reportsUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Title = &title
 	}
+	// 低优先｜同报告下次编辑入口顺带回收过期的旧产物隔离副本（>24h），
+	// 避免此前「留待下次清理」却无 GC 导致无限累积；清理失败仅记日志。
+	s.sweepReportEditQuarantines(id, "")
 	tx, err := pg.BeginTx(r.Context(), nil)
 	if err != nil {
 		writeErr(w, 500, "开启报告更新事务失败: "+err.Error())
@@ -263,13 +267,71 @@ WHERE id=$1`, id, title, req.Content, tags, invalidate); err != nil {
 		return
 	}
 	if quarantine != "" {
-		// C-P2-3：事务已提交、DB 已更新，隔离副本清理失败仅记日志（留待下次清理），
-		// 不再返回 500 误导调用方重试并造成「已成功却报失败」的不一致。
-		if err := os.Remove(quarantine); err != nil {
+		// C-P2-3：事务已提交、DB 已更新，隔离副本清理失败仅记日志，
+		// 不再返回 500 误导调用方重试并造成「已成功却报失败」的不一致；
+		// 本次失败残留由 sweepReportEditQuarantines 立即重试，其余留待下次编辑回收。
+		s.sweepReportEditQuarantines(id, quarantine)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+const (
+	reportEditQuarantineSuffix = ".report-edit-quarantine-"
+	reportEditQuarantineTTL    = 24 * time.Hour
+)
+
+// sweepReportEditQuarantines 回收旧产物隔离副本，杜绝无限累积：
+//   - immediate 非空时先无条件重试删除本次编辑失败残留（原 C-P2-3 语义）；
+//   - 随后只扫受控产物目录内、report-<id>- 前缀（与 reportSafeFilename 同前缀）
+//     且带 .report-edit-quarantine-<UnixNano> 后缀的常规文件，删除超过 24h 的副本。
+//
+// 现行产物不带隔离后缀，绝不会被碰到；任何读取/删除错误仅记日志，不影响编辑主流程。
+func (s *Server) sweepReportEditQuarantines(id int64, immediate string) {
+	if immediate != "" {
+		if err := os.Remove(immediate); err != nil && !os.IsNotExist(err) {
 			log.Printf("[reports] 旧产物隔离副本清理失败 id=%d（已提交，留待下次清理）: %v", id, err)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	if id <= 0 || s.m == nil {
+		return
+	}
+	dirAbs, _, ok := s.resolveReportControlledPath(reportArtifactDirRel, reportArtifactDirRel)
+	if !ok {
+		return
+	}
+	entries, err := os.ReadDir(dirAbs)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("[reports] 隔离副本目录读取失败 id=%d: %v", id, err)
+		}
+		return
+	}
+	prefix := fmt.Sprintf("report-%d-", id)
+	cutoff := time.Now().Add(-reportEditQuarantineTTL)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		idx := strings.LastIndex(name, reportEditQuarantineSuffix)
+		if idx < 0 {
+			continue // 现行产物，不碰
+		}
+		ns, perr := strconv.ParseInt(name[idx+len(reportEditQuarantineSuffix):], 10, 64)
+		if perr != nil {
+			continue // 非本机制产生的文件，不碰
+		}
+		if time.Unix(0, ns).After(cutoff) {
+			continue // 未过期
+		}
+		path := filepath.Join(dirAbs, name)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Printf("[reports] 过期隔离副本清理失败 id=%d name=%s: %v", id, name, err)
+		}
+	}
 }
 
 // reportsDelete DELETE /api/reports/{id}。
