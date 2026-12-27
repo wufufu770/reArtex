@@ -1,3 +1,14 @@
+## 0.18.392 — fix(mcp/strategies)：iframe同源控制字符校验与跨实体串数据（STEP3-9 U1）
+
+**现状**：插件 `frontend_entry` 同源校验仅拒 `" 	"`，`
+`/`` 经 WHATWG URL 剥离后可嵌入外部 iframe；策略详情页按 `id` 切换无序号/归属守卫可驱动旧实体写；系统 MCP 页工具清单异步无代次守卫可串数据。
+
+**落地**：客户端与服务端双端拒一切控制字符并以 URL 同源复核；策略详情加 `detailSeqRef + activeIdRef` 并在切换时清空；系统 MCP 工具清单加 `toolsReqRef` 与 `editing.id` 归属守卫，关闭统一作废旧请求。
+
+**验证**：`npx tsc --noEmit` 与 3 文件 `biome check --diagnostic-level=error` 全绿；`gofmt`/`go build ./...`/`go vet ./db ./server` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.391 — fix(shellcmd/pathguard)：NoWriteSurface重定向与目录型秘密枚举（STEP3-9 V1，A-16）
 
 **现状**：`NoWriteSurface` 在 `readonlyArgv` 快路径提前 `continue` 跳过 `redirsHarmless`，使 `cat /etc/hosts >&/tmp/pwn` 假无写面；`SearchFilterHitsSecretDir` 把 `secretRoots` 中 4 个文件型秘密当目录枚举，ENOTDIR fail-closed 误拒 `*.go` 宽根检索。

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -249,11 +250,31 @@ func (s *Server) mcpPluginFrontendHandler(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusForbidden, "插件已停用——前端入口不放行")
 		return
 	}
-	if verr := db.ValidatePluginFrontendEntry(entry); verr != nil || entry == "" {
+	if verr := db.ValidatePluginFrontendEntry(entry); verr != nil || !sameOriginPluginEntry(entry) {
 		writeErr(w, http.StatusForbidden, "插件前端入口不可用（空或非站内相对路径）")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entry": entry})
+}
+
+// sameOriginPluginEntry 是 /frontend 加载门的独立复核（与 db.ValidatePluginFrontendEntry 同规则）：
+// 单 / 开头的站内相对路径、拒控制字符与穿越，并用 net/url.Parse 确认无 scheme/host。
+func sameOriginPluginEntry(entry string) bool {
+	e := strings.TrimSpace(entry)
+	if e == "" || strings.HasPrefix(e, "//") || strings.Contains(e, "..") ||
+		strings.Contains(e, "\\") || strings.ContainsAny(e, " \t") {
+		return false
+	}
+	for _, r := range e {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if !strings.HasPrefix(e, "/") {
+		return false
+	}
+	u, err := url.Parse(e)
+	return err == nil && u.Scheme == "" && u.Host == "" && u.Opaque == "" && u.User == nil
 }
 
 // auditMCP 落中心配置面的审计链（手动发现/插件增改删）。

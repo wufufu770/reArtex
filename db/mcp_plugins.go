@@ -14,6 +14,7 @@ package db
 import (
 	_ "embed"
 	"errors"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -51,7 +52,7 @@ type MCPPlugin struct {
 }
 
 // ValidatePluginFrontendEntry 前端入口必须是站内相对路径：拒绝 http(s)://、//
-// 与 .. 穿越（卡面骨架逐字语义，另拒反斜杠变体与空白）。
+// 与 .. 穿越（卡面骨架逐字语义，另拒反斜杠变体、空白与控制字符）。
 func ValidatePluginFrontendEntry(entry string) error {
 	e := strings.TrimSpace(entry)
 	if e == "" {
@@ -62,8 +63,19 @@ func ValidatePluginFrontendEntry(entry string) error {
 		strings.Contains(e, "\\") || strings.ContainsAny(e, " \t") {
 		return errors.New("插件前端入口只允许站内相对路径")
 	}
+	// WHATWG URL 会剥离 \r/\n 等控制字符（/\n/evil.com → 外链），一律拒绝。
+	for _, r := range e {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("插件前端入口只允许站内相对路径")
+		}
+	}
 	if !strings.HasPrefix(e, "/") {
 		return errors.New("插件前端入口必须以 / 开头（站内绝对路径）")
+	}
+	// net/url.Parse 复核同源相对路径：无 scheme/host。
+	u, err := url.Parse(e)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.User != nil {
+		return errors.New("插件前端入口只允许站内相对路径")
 	}
 	return nil
 }

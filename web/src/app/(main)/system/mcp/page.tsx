@@ -64,6 +64,9 @@ export default function MCPPage() {
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  // 工具清单请求代次 + 当前编辑服务器归属：切换/关闭时作废旧响应，防止串清单。
+  const toolsReqRef = React.useRef(0);
+  const editingIdRef = React.useRef<number | null>(null);
 
   const loadServerList = React.useCallback(() => {
     setListLoading(true);
@@ -130,15 +133,32 @@ export default function MCPPage() {
       .join("\n");
   }
 
+  function closeSheet(v: boolean) {
+    if (!v) {
+      toolsReqRef.current += 1;
+      editingIdRef.current = null;
+      setTools([]);
+      setToolsLoading(false);
+      setRefreshing(false);
+    }
+    setOpen(v);
+  }
+
   function openAdd() {
+    toolsReqRef.current += 1;
+    editingIdRef.current = null;
     setEditing(null);
     setForm(emptyForm);
     setTools([]);
+    setToolsLoading(false);
+    setRefreshing(false);
     setTab("config");
     setOpen(true);
   }
 
   function openEdit(s: MCPServer) {
+    toolsReqRef.current += 1;
+    editingIdRef.current = s.id;
     setEditing(s);
     setForm({
       name: s.name,
@@ -150,19 +170,27 @@ export default function MCPPage() {
       envFile: s.env_file ?? "",
       insecure: s.insecure ?? false,
     });
+    setTools([]);
+    setToolsLoading(false);
+    setRefreshing(false);
     setTab("config");
     setOpen(true);
     void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
+    const seq = ++toolsReqRef.current;
+    setTools([]);
     setToolsLoading(true);
     try {
-      setTools(await api.mcpTools(id));
+      const t = await api.mcpTools(id);
+      if (seq !== toolsReqRef.current || editingIdRef.current !== id) return;
+      setTools(t);
     } catch {
+      if (seq !== toolsReqRef.current || editingIdRef.current !== id) return;
       setTools([]);
     } finally {
-      setToolsLoading(false);
+      if (seq === toolsReqRef.current && editingIdRef.current === id) setToolsLoading(false);
     }
   }
 
@@ -208,7 +236,7 @@ export default function MCPPage() {
         ...base,
       });
       toast.success(editing ? "已保存" : "已添加 MCP 服务器");
-      if (!editing) setOpen(false);
+      if (!editing) closeSheet(false);
       load();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
@@ -218,17 +246,21 @@ export default function MCPPage() {
   }
 
   async function refreshTools() {
-    if (!editing) return;
+    const id = editing?.id;
+    if (id === undefined) return;
+    const seq = ++toolsReqRef.current;
     setRefreshing(true);
     try {
-      const t = await api.refreshMcpServer(editing.id);
+      const t = await api.refreshMcpServer(id);
+      if (seq !== toolsReqRef.current || editingIdRef.current !== id) return;
       setTools(t);
       toast.success(`发现 ${t.length} 个工具`);
       load();
     } catch (e) {
+      if (seq !== toolsReqRef.current || editingIdRef.current !== id) return;
       toast.error("刷新失败：" + (e as Error).message);
     } finally {
-      setRefreshing(false);
+      if (seq === toolsReqRef.current && editingIdRef.current === id) setRefreshing(false);
     }
   }
 
@@ -236,7 +268,7 @@ export default function MCPPage() {
     try {
       await api.deleteMcpServer(s.id);
       toast.success(`已删除：${s.name}`);
-      setOpen(false);
+      closeSheet(false);
       load();
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
@@ -561,7 +593,7 @@ export default function MCPPage() {
         </CardContent>
       </Card>
 
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={closeSheet}>
         <SheetContent side="right" className="w-full data-[side=right]:sm:max-w-lg">
           <SheetHeader>
             <SheetTitle>{editing ? editing.name : "添加 MCP 服务器"}</SheetTitle>

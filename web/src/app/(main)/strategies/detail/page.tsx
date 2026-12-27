@@ -49,26 +49,39 @@ function StrategyDetailInner() {
     };
   }, []);
 
+  // 序号 + 归属 id：切换 id 时立即作废旧请求，迟到响应不得覆盖新实体（含 DecisionTab 写操作）。
+  const detailSeqRef = React.useRef(0);
+  const activeIdRef = React.useRef(id);
+
   const load = React.useCallback(async () => {
     if (!Number.isFinite(id) || id <= 0) return;
+    const seq = ++detailSeqRef.current;
+    const stale = () => !aliveRef.current || seq !== detailSeqRef.current || activeIdRef.current !== id;
     try {
       const d = await api.strategy(id);
-      if (!aliveRef.current) return;
+      if (stale()) return;
       setDetail(d);
       setError(null);
     } catch (e) {
-      if (!aliveRef.current) return;
+      if (stale()) return;
       setError((e as Error).message);
     } finally {
-      if (aliveRef.current) setLoaded(true);
+      if (!stale()) setLoaded(true);
     }
   }, [id]);
 
   React.useEffect(() => {
+    if (activeIdRef.current !== id) {
+      activeIdRef.current = id;
+      detailSeqRef.current += 1;
+      setDetail(null);
+      setLoaded(false);
+      setError(null);
+    }
     void load();
     const t = setInterval(() => void load(), POLL_MS);
     return () => clearInterval(t);
-  }, [load]);
+  }, [id, load]);
 
   if (!Number.isFinite(id) || id <= 0) {
     return (

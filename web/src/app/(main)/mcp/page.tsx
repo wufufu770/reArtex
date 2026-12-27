@@ -52,7 +52,17 @@ type MCPPlugin = {
 // 站内同源相对路径判定（客户端双保险；服务端 Save 与 /frontend 端点同规则硬校验）。
 function sameOriginEntry(entry: string): boolean {
   const e = entry.trim();
-  return e.startsWith("/") && !e.startsWith("//") && !e.includes("..") && !e.includes("\\");
+  if (!e.startsWith("/") || e.startsWith("//") || e.includes("..") || e.includes("\\")) return false;
+  // WHATWG URL 会剥离 \r/\n 等控制字符（/\n/evil.com → https://evil.com/），一律拒绝。
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: 安全校验必须显式覆盖全部 ASCII 控制字符
+  if (/[\x00-\x1f\x7f]/.test(e)) return false;
+  // SSR/无 window 时保守拒绝，不做同源复判。
+  if (typeof window === "undefined") return false;
+  try {
+    return new URL(e, window.location.origin).origin === window.location.origin;
+  } catch {
+    return false;
+  }
 }
 
 function errMsg(e: unknown): string {
