@@ -94,6 +94,11 @@ func ReadOnly(cmd string) (bool, string) {
 		return false, "parse_failed"
 	}
 	for _, seg := range p.Segments {
+		// P0-1 词法层：ANSI-C 引用 $'...' 的解码与执行面 bash -c 对齐后，
+		// 仍在词法层一律 fail-closed（ansi_c_quoting），不放宽任何既有只读形态。
+		if seg.HasAnsiC {
+			return false, "ansi_c_quoting"
+		}
 		argv := stripWrappers(seg.Argv)
 		if len(argv) == 0 {
 			// A14-P0：空 argv 段（未闭合引号/命令替换/heredoc）同样须过替换与
@@ -308,6 +313,10 @@ func NoWriteSurface(cmd string) (bool, string) {
 		return false, "parse_failed"
 	}
 	for _, seg := range p.Segments {
+		// 与 ReadOnly 同口径：HasAnsiC 段一律 fail-closed，不进只读 argv 快路径。
+		if seg.HasAnsiC {
+			return false, "ansi_c_quoting"
+		}
 		argv := stripWrappers(seg.Argv)
 		if len(argv) == 0 {
 			// P2-6：空 argv 段（纯重定向/替换/heredoc）同样过写面检查。

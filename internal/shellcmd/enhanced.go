@@ -23,6 +23,7 @@ type Segment struct {
 	Redirs     []Redir
 	HasSubst   bool // 含 $() / 反引号 / <() / >()
 	HasHeredoc bool // 含 << 或 <<< 的正文形态
+	HasAnsiC   bool // 含 $'...' ANSI-C 引用（解码后一律 fail-closed）
 }
 
 // Parsed 是 Parse 的结果。OK=false 表示无法解析（引号/替换不闭合等）。
@@ -56,6 +57,18 @@ func blankHeredocBodies(cmd string) (string, bool) {
 	for i < len(r) {
 		ch := r[i]
 		switch {
+		case !sq && !dq && ch == '$' && i+1 < len(r) && r[i+1] == '\'':
+			// $'...' 整体原样保留，避免 \' 误切 heredoc 正文边界。
+			_, end, ok := decodeAnsiCQuoted(r, i)
+			if ok {
+				for k := i; k <= end; k++ {
+					out.WriteRune(r[k])
+				}
+				i = end + 1
+			} else {
+				out.WriteRune(ch)
+				i++
+			}
 		case ch == '\'' && !dq:
 			sq = !sq
 			out.WriteRune(ch)
@@ -138,6 +151,16 @@ func splitSegments(s string) ([]string, bool) {
 			next = r[i+1]
 		}
 		switch {
+		case !sq && !dq && depth == 0 && !bt && ch == '$' && next == '\'':
+			// $'...' 内的 \' 不是单引号结束；整段原样保留，分隔符不切段。
+			_, end, ok := decodeAnsiCQuoted(r, i)
+			if !ok {
+				return nil, false
+			}
+			for k := i; k <= end; k++ {
+				cur.WriteRune(r[k])
+			}
+			i = end
 		case ch == '\'' && !dq && depth == 0 && !bt:
 			sq = !sq
 			cur.WriteRune(ch)
@@ -194,11 +217,13 @@ func splitSegments(s string) ([]string, bool) {
 	return segs, true
 }
 
-// splitSegmentTokens 以引号/转义感知方式把一段原文拆成 argv 与重定向（A13-P1-1）。
+// splitSegmentTokens 以引号/转义感知方式把一段原文拆成 argv 与重定向（A13-P1-1，
+// P0-1 词法层补 $'...' ANSI-C 解码与 $"..." 双引号处理）。
 // 除独立重定向 token（>out / 2>&1 / &>out）外，还识别 token 内未加引号的
-// 紧贴式重定向（word>/path、x>>/tmp/y、2>/tmp/x）：操作符前的词前缀（剥掉紧邻
-// 的纯数字 fd）留作 argv，目标收进 Redirs；引号内与反斜杠转义后的 < > 保持字面。
-func splitSegmentTokens(raw string) (argv []string, redirs []Redir) {
+// 紧贴式重定向（word>/path、x>>/tmp/y、2>/tmp/x）：仅整词全数字的 fd 被剥离，
+// 其余词前缀（如 file1）完整留作 argv，目标收进 Redirs；引号内与反斜杠转义后的
+// < > 保持字面。第三个返回值报告本段是否命中 $'...'（供上层 fail-closed）。
+func splitSegmentTokens(raw string) (argv []string, redirs []Redir, hasAnsiC bool) {
 	r := []rune(raw)
 	sq, dq := false, false
 	var cur strings.Builder
@@ -225,6 +250,23 @@ func splitSegmentTokens(raw string) (argv []string, redirs []Redir) {
 	for i := 0; i < len(r); i++ {
 		c := r[i]
 		switch {
+		case !sq && !dq && c == '$' && at(i+1) == '\'':
+			// ANSI-C 引用 $'...'：与 TokenizeArgvLegacyWithAnsiC 共用解码器，
+			// 解码结果拼入当前词（相邻引号片段自然拼接），并置 HasAnsiC。
+			decoded, end, ok := decodeAnsiCQuoted(r, i)
+			if !ok {
+				hasAnsiC = true
+				return nil, redirs, hasAnsiC
+			}
+			cur.WriteString(decoded)
+			started = true
+			hasAnsiC = true
+			i = end
+		case !sq && !dq && c == '$' && at(i+1) == '"':
+			// $"..." 按双引号处理（locale 翻译），不做 ANSI-C 解码、不置 HasAnsiC。
+			dq = true
+			started = true
+			i++
 		case c == '\'' && !dq:
 			// 与 TokenizeArgvLegacy 同口径：引号只切换状态，不进 argv。
 			sq = !sq
@@ -250,14 +292,18 @@ func splitSegmentTokens(raw string) (argv []string, redirs []Redir) {
 				started = true
 				continue
 			}
-			// 词尾紧邻的纯数字按 fd 剥离；其余前缀仍作为 argv 词保留。
+			// 仅整词全数字才按 fd 剥离（2>/tmp/x、2>&1）；
+			// 其余词前缀（如 file1>out 的 file1）完整作为 argv 词保留。
 			word := cur.String()
-			cut := len(word)
-			for cut > 0 && word[cut-1] >= '0' && word[cut-1] <= '9' {
-				cut--
+			allDigits := word != ""
+			for j := 0; j < len(word); j++ {
+				if word[j] < '0' || word[j] > '9' {
+					allDigits = false
+					break
+				}
 			}
-			if cut > 0 {
-				argv = append(argv, word[:cut])
+			if !allDigits && word != "" {
+				argv = append(argv, word)
 			}
 			cur.Reset()
 			started = false
@@ -282,9 +328,9 @@ func splitSegmentTokens(raw string) (argv []string, redirs []Redir) {
 	}
 	flush()
 	if sq || dq {
-		return nil, redirs // 与 TokenizeArgvLegacy 同口径：未闭合引号不产出 argv
+		return nil, redirs, hasAnsiC // 与 TokenizeArgvLegacy 同口径：未闭合引号不产出 argv
 	}
-	return argv, redirs
+	return argv, redirs, hasAnsiC
 }
 
 // parseSegment 把一段原文拆成 argv 与重定向。
@@ -295,7 +341,7 @@ func parseSegment(raw string, heredoc bool) Segment {
 		strings.Contains(raw, "<(") || strings.Contains(raw, ">(") {
 		seg.HasSubst = true
 	}
-	seg.Argv, seg.Redirs = splitSegmentTokens(raw)
+	seg.Argv, seg.Redirs, seg.HasAnsiC = splitSegmentTokens(raw)
 	return seg
 }
 
