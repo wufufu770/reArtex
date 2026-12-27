@@ -1414,15 +1414,20 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 	return nil
 }
 
+// curlWgetDeleteMethod 覆盖 shell 对方法字面量的拆分形态：$'DELETE' / $"DELETE"
+// 的 ANSI-C / 本地化引用、相邻引号片段拼接（"DE"LETE 与两段单引号）与反斜杠
+// 转义（D\ELETE）；词尾 \b 仍要求词界，避免 -X DELETEALL 等词界外方法误命中。
+const curlWgetDeleteMethod = `['"\\$]*D['"\\$]*E['"\\$]*L['"\\$]*E['"\\$]*T['"\\$]*E\b['"\\$]*`
+
 // curlWgetDeletePattern 匹配显式声明 HTTP DELETE 方法的 curl/wget 命令：
 // -X 贴值/空格值、--request[=\s]+ 及其 getopt 缩写 --req=、wget --meth[od]=，
-// 方法值允许带单/双引号（'DELETE' / "DELETE"），与
+// 方法值允许引号、ANSI-C 引用、相邻引号拼接与反斜杠转义（见上），与
 // internal/sodpolicy/baseline.go 的 destructiveHTTPMethodPattern 及
 // internal/sod/classifier.go 的 httpNotGetRe 同口径。
 // 前缀排除集保留 |/\n/&/; 分隔，仅允许紧邻方法旗/方法值的引号（含原始
 // tool_input JSON 里的 \" 转义引号），避免跨命令段或跨 JSON 字段误命中；
 // 导出为包级常量供 V4 迁移与单测共用同一正则。
-const curlWgetDeletePattern = `(?i)\bcurl\b[^|\n&;"]{0,300}\\?['"]?(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)\\?['"]?DELETE\b\\?['"]?|\bwget\b[^|\n&;"]{0,300}\\?['"]?--meth(?:o(?:d)?)?[=\s]+\\?['"]?DELETE\b\\?['"]?`
+const curlWgetDeletePattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)` + curlWgetDeleteMethod + `|\bwget\b[^|\n&;"]{0,300}--meth(?:o(?:d)?)?[=\s]+` + curlWgetDeleteMethod
 
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
 // first startup. The seed is gated by a settings flag so user edits (disable,
@@ -1706,22 +1711,23 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 //
 // There is no user-modified column on intercept_rules, so the guard is the
 // pattern itself: only rows whose name is the built-in rule and whose pattern is
-// still one of the two exact factory patterns are updated. A user-edited pattern
+// still one of the three exact factory patterns are updated. A user-edited pattern
 // (or a deleted rule) is left alone, and the UPDATE touches only `pattern` —
 // enabled / priority / action / message / timeout columns remain unchanged.
-// Gated by intercept_default_rules_v4=done so repeated startups are idempotent.
+// Idempotency comes from the exact-pattern WHERE (not the v4 setting): DBs that
+// already ran v4 with the older quote-only factory pattern also pick up the
+// A-P1-1 shell-quoting upgrade on next startup.
 func (d *DB) seedDefaultInterceptRulesV4() error {
-	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
-		return nil
-	}
 	const name = "[内置] curl / wget 发送 DELETE 请求"
-	// v1 seed before AK2 (0.18.424), then AK2's --req/--meth pattern.
+	// v1 seed before AK2 (0.18.424), AK2's --req/--meth pattern, then the
+	// quote-only V4 pattern before A-P1-1 (shell quoting / concatenation).
 	const legacyV1Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`
 	const legacyAK2Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)DELETE\b|\bwget\b[^|\n&;"]{0,300}--meth(?:o(?:d)?)?[=\s]+DELETE\b`
+	const legacyV4Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}\\?['"]?(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)\\?['"]?DELETE\b\\?['"]?|\bwget\b[^|\n&;"]{0,300}\\?['"]?--meth(?:o(?:d)?)?[=\s]+\\?['"]?DELETE\b\\?['"]?`
 	if _, err := d.Exec(`
 UPDATE intercept_rules SET pattern = $1
-WHERE name = $2 AND pattern IN ($3, $4)`,
-		curlWgetDeletePattern, name, legacyV1Pattern, legacyAK2Pattern,
+WHERE name = $2 AND pattern IN ($3, $4, $5)`,
+		curlWgetDeletePattern, name, legacyV1Pattern, legacyAK2Pattern, legacyV4Pattern,
 	); err != nil {
 		return fmt.Errorf("migrate rule %q pattern: %w", name, err)
 	}

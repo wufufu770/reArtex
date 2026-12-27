@@ -1,3 +1,13 @@
+## 0.18.437 — fix(intercept-seed)：V4迁移兼容ANSI-C引用/拼接DELETE规则（STEP3-17 AS2）
+
+**现状**：`curlWgetDeletePattern` 仅允许方法值前后一个普通引号，覆盖不了 `$'DELETE'`/`"DE"LETE`/`D\ELETE`；V4 守卫 `intercept_default_rules_v4=done` 早退使已迁移存量库无法收到新正则。
+
+**落地**：新增 `curlWgetDeleteMethod` 保守 glue 覆盖 ANSI-C 引用、相邻引号拼接与反斜杠转义（`DELETE` 词界防误命中）；V4 迁移改为精确出厂正则 `IN` 三家出厂版本且不再因旗标早退，只更新 pattern 列，用户自定义规则不覆盖不复活。
+
+**验证**：16 组命中/12 组负样本 RE2 检验通过；`gofmt`/`go build ./...`/`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.436 — fix(sodpolicy/sod)：curl argv级写方法与贴值写面识别（STEP3-17 AS1，A-16）
 
 **现状**：`$'DELETE'`/`"DE"LETE`/`D\ELETE` 与 `-dfoo`/`-Ffile=@/etc/passwd`/`-Tlocalfile` 穿透原始串正则，`httpNotGetRe` 判 HTTPGet=true 致情报源白名单 priority=80 pass 自动放行写请求。
