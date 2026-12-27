@@ -852,6 +852,7 @@ function AskTimeoutCard() {
 export default function InterceptPage() {
   const [rules, setRules] = React.useState<InterceptRule[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [rulesError, setRulesError] = React.useState("");
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<InterceptRule | null>(null);
   const [form, setForm] = React.useState<RuleForm>(defaultForm());
@@ -872,17 +873,22 @@ export default function InterceptPage() {
   const [scopeLoading, setScopeLoading] = React.useState(false);
   const [scopeLoaded, setScopeLoaded] = React.useState(false);
   const [scopeError, setScopeError] = React.useState("");
+  const [scopeLoadError, setScopeLoadError] = React.useState("");
   const [scopeSaving, setScopeSaving] = React.useState(false);
   const [scopeTools, setScopeTools] = React.useState<string[]>([]); // 页头信息条:当前进入拦截的工具
 
   // ---- data ----
 
+  // 读取失败留持久错误态 + 重试，不把「未读到」伪装成「未启用任何工具」。
   const loadScope = React.useCallback(async () => {
     try {
       const cfg = await api.interceptGetToolConfig();
       setScopeTools(cfg.enabled_tools);
-    } catch {
-      // 信息条非关键,失败静默
+      setScopeLoadError("");
+    } catch (e) {
+      const msg = (e as Error).message || "读取拦截范围失败";
+      setScopeLoadError(msg);
+      toast.error(`读取拦截范围失败: ${msg}`);
     }
   }, []);
 
@@ -904,8 +910,11 @@ export default function InterceptPage() {
     try {
       const r = await api.interceptRules();
       setRules(r);
-    } catch {
-      toast.error("加载拦截规则失败");
+      setRulesError("");
+    } catch (e) {
+      const msg = (e as Error).message || "加载拦截规则失败";
+      setRulesError(msg);
+      toast.error(`加载拦截规则失败: ${msg}`);
     } finally {
       setLoading(false);
     }
@@ -1098,13 +1107,7 @@ export default function InterceptPage() {
           role="alert"
         >
           <span>读取工具列表失败：{toolsError}；信任规则的工具下拉暂不可用</span>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7 text-xs"
-            disabled={toolsLoading}
-            onClick={loadTools}
-          >
+          <Button variant="outline" size="sm" className="h-7 text-xs" disabled={toolsLoading} onClick={loadTools}>
             {toolsLoading ? "重试中…" : "重试"}
           </Button>
         </div>
@@ -1125,15 +1128,32 @@ export default function InterceptPage() {
       </div>
 
       {/* ---- 拦截范围信息条（规则匹配与模型兜底共用：不在范围内的工具两者都不介入）---- */}
+      {scopeLoadError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+        >
+          <span>读取拦截范围失败：{scopeLoadError}（不是「未启用任何工具」）</span>
+          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadScope()}>
+            重试
+          </Button>
+        </div>
+      )}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
-          scopeTools.length === 0 ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20" : "bg-muted/40"
+          scopeLoadError
+            ? "border-destructive/40 bg-destructive/10"
+            : scopeTools.length === 0
+              ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20"
+              : "bg-muted/40"
         }`}
       >
         <div className="flex min-w-0 items-center gap-2 text-sm">
           <ListFilterIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
           <span className="shrink-0 font-medium">拦截范围</span>
-          {scopeTools.length === 0 ? (
+          {scopeLoadError ? (
+            <span className="text-destructive">当前范围未知（读取失败），不展示为「未启用任何工具」</span>
+          ) : scopeTools.length === 0 ? (
             <span className="text-amber-700 dark:text-amber-500">未启用任何工具 — 拦截规则与模型兜底均不会生效</span>
           ) : (
             <>
@@ -1147,7 +1167,7 @@ export default function InterceptPage() {
           )}
         </div>
         <Button
-          variant={scopeTools.length === 0 ? "default" : "outline"}
+          variant={!scopeLoadError && scopeTools.length === 0 ? "default" : "outline"}
           size="sm"
           className="shrink-0"
           onClick={openScope}
@@ -1175,17 +1195,30 @@ export default function InterceptPage() {
 
           <Card>
             <CardContent className="p-0">
+              {rulesError && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-4 py-2 text-destructive text-sm"
+                >
+                  <span>读取拦截规则失败：{rulesError}（不是「暂无规则」）</span>
+                  <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void load()}>
+                    重试
+                  </Button>
+                </div>
+              )}
               {loading && <p className="p-6 text-muted-foreground text-sm">加载中…</p>}
               {!loading &&
                 (rules.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
-                    <ShieldAlertIcon className="h-8 w-8 text-muted-foreground/40" />
-                    <p className="text-muted-foreground text-sm">暂无规则</p>
-                    <Button size="sm" variant="outline" onClick={openNew}>
-                      <PlusIcon className="h-4 w-4" />
-                      新建第一条规则
-                    </Button>
-                  </div>
+                  !rulesError && (
+                    <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
+                      <ShieldAlertIcon className="h-8 w-8 text-muted-foreground/40" />
+                      <p className="text-muted-foreground text-sm">暂无规则</p>
+                      <Button size="sm" variant="outline" onClick={openNew}>
+                        <PlusIcon className="h-4 w-4" />
+                        新建第一条规则
+                      </Button>
+                    </div>
+                  )
                 ) : (
                   <Table>
                     <TableHeader>

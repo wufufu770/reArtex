@@ -276,9 +276,18 @@ export function DeleteApprovalPanel() {
         </Button>
       </CardHeader>
       <CardContent className="space-y-2">
-        {error && <div className="text-sm text-destructive">{error}</div>}
+        {error && (
+          <div className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+            <span>读取待审删除请求失败：{error}（不是「暂无待审删除请求」）</span>
+            <Button size="sm" variant="outline" onClick={() => void refresh()}>
+              重试
+            </Button>
+          </div>
+        )}
         {note && <div className="text-sm text-muted-foreground">{note}</div>}
-        {loaded && items.length === 0 && <div className="text-sm text-muted-foreground">暂无待审删除请求。</div>}
+        {loaded && !error && items.length === 0 && (
+          <div className="text-sm text-muted-foreground">暂无待审删除请求。</div>
+        )}
         <div className="space-y-2">
           {items.map((row) => (
             <DeleteApprovalCard

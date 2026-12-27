@@ -59,14 +59,23 @@ function MergedGateBar() {
   const [operator, setOperator] = React.useState("sir");
   const [armed, setArmed] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+  const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState("");
 
+  // 读取失败时显式留错并禁用保存，避免把后端 enforce 误当成 off 写回。
   const load = React.useCallback(async () => {
+    setLoading(true);
     try {
       const m = await api.sodMergedGate();
       setCurrent(m);
       setMode(m);
+      setLoadError("");
     } catch (e) {
-      toast.error(`读取合并闸状态失败：${(e as Error).message}`);
+      const msg = (e as Error).message || "读取合并闸状态失败";
+      setLoadError(msg);
+      toast.error(`读取合并闸状态失败：${msg}`);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -80,6 +89,10 @@ function MergedGateBar() {
   }
 
   async function save() {
+    if (loadError) {
+      toast.error("合并闸状态尚未成功读取，请先重试读取再保存");
+      return;
+    }
     if (!operator.trim()) {
       toast.error("先填操作者身份（审计留痕）");
       return;
@@ -129,11 +142,13 @@ function MergedGateBar() {
           onChange={(e) => setOperator(e.target.value)}
         />
       </div>
-      <Button size="sm" onClick={() => void save()} disabled={saving}>
+      <Button size="sm" onClick={() => void save()} disabled={saving || loading || Boolean(loadError)}>
         保存
       </Button>
       <p className="min-w-0 flex-1 text-xs">
-        {armed ? (
+        {loadError ? (
+          <span className="text-destructive">当前生效状态未知（读取失败），不展示为 off</span>
+        ) : armed ? (
           <span className="font-medium text-amber-600">新链将接管裁决，可随时切回 off —— 再点一次「保存」确认</span>
         ) : (
           <span className="text-muted-foreground">
@@ -141,6 +156,17 @@ function MergedGateBar() {
           </span>
         )}
       </p>
+      {loadError && (
+        <div
+          role="alert"
+          className="flex w-full flex-wrap items-center gap-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
+        >
+          <span>读取合并闸状态失败：{loadError}；已禁用保存，避免把既有 enforce 误写为 off</span>
+          <Button size="sm" variant="outline" className="h-7 text-xs" disabled={loading} onClick={() => void load()}>
+            {loading ? "重试中…" : "重试"}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -355,17 +381,25 @@ export function SodCategoryCard() {
   const [categories, setCategories] = React.useState<SodCategory[]>([]);
   const [version, setVersion] = React.useState("");
   const [loaded, setLoaded] = React.useState(false);
+  const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState("");
   const [creating, setCreating] = React.useState(false);
   const [form, setForm] = React.useState<NewForm>(defaultNewForm);
 
   const load = React.useCallback(async () => {
+    setLoading(true);
     try {
       const r = await api.sodCategories();
       setCategories(r.categories);
       setVersion(r.version);
       setLoaded(true);
+      setLoadError("");
     } catch (e) {
-      toast.error(`读取拦截种类失败：${(e as Error).message}`);
+      const msg = (e as Error).message || "读取拦截种类失败";
+      setLoadError(msg);
+      toast.error(`读取拦截种类失败：${msg}`);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -426,17 +460,30 @@ export function SodCategoryCard() {
       </CardHeader>
       <CardContent className="grid gap-3">
         <MergedGateBar />
+        {loadError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
+          >
+            <span>读取拦截种类失败：{loadError}（不是「0 个种类」）</span>
+            <Button size="sm" variant="outline" className="h-7 text-xs" disabled={loading} onClick={() => void load()}>
+              {loading ? "重试中…" : "重试"}
+            </Button>
+          </div>
+        )}
         <div className="flex items-center justify-between">
           <p className="font-medium text-sm">
-            现有种类（{categories.length}）
-            {version && <span className="ml-2 font-normal text-muted-foreground text-xs">表版本 {version}</span>}
+            {loadError ? "现有种类（读取失败，数量未知）" : `现有种类（${categories.length}）`}
+            {!loadError && version && (
+              <span className="ml-2 font-normal text-muted-foreground text-xs">表版本 {version}</span>
+            )}
           </p>
-          <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => void load()}>
+          <Button size="sm" variant="ghost" className="h-7 text-xs" disabled={loading} onClick={() => void load()}>
             <RefreshCwIcon /> 刷新
           </Button>
         </div>
-        {!loaded && <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>}
-        {loaded && categories.length === 0 && (
+        {!loaded && !loadError && <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>}
+        {loaded && !loadError && categories.length === 0 && (
           <p className="py-6 text-center text-muted-foreground text-sm">
             还没有拦截种类——后端启动时会自动播种默认配置（删除/破坏 🔒、情报源 GET、出网新主机等）。
           </p>

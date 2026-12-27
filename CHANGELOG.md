@@ -1,3 +1,13 @@
+## 0.18.438 — fix(web/safety-cards)：合并闸/删除审批/拦截规则读失败禁误判（STEP3-17 AQ1）
+
+**现状**：合并闸读失败回落 `off` 且允许保存关掉 enforce；删除审批读失败同时显示错误与「暂无待审」；拦截规则/范围读失败伪装「暂无规则」「未启用任何工具」。
+
+**落地**：`MergedGateBar` 与种类卡加 `loadError`/`loading` + 重试，读失败禁保存且不显示「当前生效：off」；删除审批错误态与空态互斥并补重试；拦截页 `rulesError`/`scopeLoadError` 持久错误条+重试，失败不渲染确定性「暂无规则」或「未启用任何工具」。
+
+**验证**：`npx tsc --noEmit` 与 3 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.437 — fix(intercept-seed)：V4迁移兼容ANSI-C引用/拼接DELETE规则（STEP3-17 AS2）
 
 **现状**：`curlWgetDeletePattern` 仅允许方法值前后一个普通引号，覆盖不了 `$'DELETE'`/`"DE"LETE`/`D\ELETE`；V4 守卫 `intercept_default_rules_v4=done` 早退使已迁移存量库无法收到新正则。
