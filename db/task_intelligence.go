@@ -184,6 +184,9 @@ func (d *DB) ListHypothesesByTask(taskID int64, limit int) ([]*Hypothesis, error
 		}
 		out = append(out, h)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if out == nil {
 		out = []*Hypothesis{}
 	}
@@ -300,6 +303,9 @@ FROM facts WHERE task_id=$1 ORDER BY id DESC LIMIT $2`, taskID, limit)
 		}
 		out = append(out, f)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if out == nil {
 		out = []*Fact{}
 	}
@@ -390,6 +396,9 @@ FROM evidence_refs WHERE task_id=$1 ORDER BY id DESC LIMIT $2`, taskID, limit)
 			return nil, err
 		}
 		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if out == nil {
 		out = []*EvidenceRef{}
@@ -534,6 +543,9 @@ FROM capability_executions WHERE task_id=$1 ORDER BY id DESC LIMIT $2`, taskID, 
 			return nil, err
 		}
 		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if out == nil {
 		out = []*CapabilityExecution{}

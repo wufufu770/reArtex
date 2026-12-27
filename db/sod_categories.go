@@ -394,9 +394,13 @@ func (d *DB) BoundSessionIDsForBroadcast() []int64 {
 	var out []int64
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err == nil {
-			out = append(out, id)
+		if err := rows.Scan(&id); err != nil {
+			panic(fmt.Errorf("BoundSessionIDsForBroadcast 扫描会话 id: %w", err))
 		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		panic(fmt.Errorf("BoundSessionIDsForBroadcast 迭代会话 id: %w", err))
 	}
 	return out
 }

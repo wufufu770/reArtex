@@ -212,9 +212,12 @@ GROUP BY n.exploration_id ORDER BY n.exploration_id`)
 	for rows.Next() {
 		var o OpenIntentExploration
 		if err := rows.Scan(&o.ExplorationID, &o.TaskID); err != nil {
-			continue
+			return nil, err
 		}
 		out = append(out, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -233,9 +236,13 @@ ORDER BY l.task_id`)
 	out := []int64{}
 	for rows.Next() {
 		var id int64
-		if rows.Scan(&id) == nil {
-			out = append(out, id)
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -302,6 +309,9 @@ FROM intent_conflicts WHERE exploration_id=$1`
 			return nil, err
 		}
 		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

@@ -523,6 +523,9 @@ WHERE company_id=$1 AND superseded_by IS NULL
 		}
 		out = append(out, e)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if out == nil {
 		out = []*BizEdge{}
 	}
@@ -551,6 +554,9 @@ func (d *DB) fillBizAnchors(nodes []*BizNode) error {
 		}
 		byNode[nid] = append(byNode[nid], aid)
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	for _, n := range nodes {
 		n.AssetIDs = byNode[n.ID]
 		if n.AssetIDs == nil {
@@ -578,6 +584,9 @@ func (d *DB) bizNodesAnchors(nodeIDs []int64) (map[int64][]int64, error) {
 			return nil, err
 		}
 		out[nid] = append(out[nid], aid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -677,6 +686,9 @@ FROM biz_layer_diffs`
 			return nil, err
 		}
 		out = append(out, df)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if out == nil {
 		out = []*BizLayerDiff{}
@@ -917,6 +929,9 @@ func scanBizNodes(rows *sql.Rows) ([]*BizNode, error) {
 			return nil, err
 		}
 		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if out == nil {
 		out = []*BizNode{}

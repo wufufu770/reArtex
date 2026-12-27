@@ -448,6 +448,9 @@ FROM edge_cells WHERE task_id=$1 ORDER BY cell_id`, taskID)
 		}
 		out = append(out, c)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if out == nil {
 		out = []*EdgeCell{}
 	}
@@ -586,6 +589,9 @@ FROM edge_runs WHERE stop_reason='' ORDER BY id`)
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

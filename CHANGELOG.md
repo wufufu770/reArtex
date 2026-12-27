@@ -1,3 +1,13 @@
+## 0.18.412 — fix(db/rows)：业务图/令牌/智能/边缘/意图行迭代错误上抛（STEP3-13 AF2b）
+
+**现状**：6 个 db 文件多处 `for rows.Next()` 漏检 `rows.Err()` 或吞 `rows.Scan`（含 `scanBizNodes`、`BoundSessionIDsForBroadcast`、`intent_conflicts` 吞错扫描），可静默返回截断列表。
+
+**落地**：`db/business_graph.go` 5 处、`db/task_intelligence.go` 4 处、`db/edge_run.go` 2 处、`db/intent_conflicts.go` 2 处吞错改返回+3 处 `rows.Err()`、`db/miniprogram_tokens.go` 1 处、`db/sod_categories.go` 丢行扫描改上抛；正常查询结果与签名不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.411 — fix(server/rows)：读面Scan与rows.Err批量上抛（STEP3-13 AF2a）
 
 **现状**：`kb_api.go`、`intent_arbitration.go`、`arbiter_tools.go`、`personal_reminders.go`、`peaksearch_api.go` 共 14 处行迭代存在 `rows.Scan` 静默 `continue` 或漏检 `rows.Err()`，DB 迭代错误被当部分成功返回（含 200 + 截断结果、部分信号喂给冲突仲裁）。

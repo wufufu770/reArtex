@@ -137,6 +137,9 @@ FROM miniprogram_tokens WHERE task_id=$1`
 		}
 		out = append(out, t)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
