@@ -6,10 +6,12 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -70,16 +72,59 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 			cur = realCur // 后续段在真实目标下继续校验
 		}
 	}
-	fi, err := os.Stat(cur)
+	// 真实路径二次现形并复核仍在工作区内，消除逐段校验与解析之间的软链替换窗口。
+	realCur, err := filepath.EvalSymlinks(cur)
 	if err != nil {
-		writeErr(w, 400, "文件不存在: "+err.Error())
+		writeErr(w, 400, "文件路径不可用: "+err.Error())
 		return
 	}
-	if !fi.Mode().IsRegular() {
-		writeErr(w, 400, "path 必须是普通文件")
+	if realCur != realRoot && !strings.HasPrefix(realCur, realRoot+string(filepath.Separator)) {
+		writeErr(w, 400, "文件路径越界: "+cur+" -> "+realCur)
 		return
 	}
-	hits, err := agent.ParseTabularHosts(clean)
+	cur = realCur
+	// O_NOFOLLOW 打开并在 fd 上 Stat 普通文件（10MB 上限与解析器一致），
+	// 再经 /proc/self/fd 复核内核解析的真实路径仍落在 realRoot 内。
+	f, err := openReportControlledFile(cur, 10<<20)
+	if err != nil {
+		writeErr(w, 400, "文件不可读或不是普通文件: "+err.Error())
+		return
+	}
+	defer f.Close()
+	if runtime.GOOS == "linux" {
+		fdReal, ferr := filepath.EvalSymlinks("/proc/self/fd/" + strconv.Itoa(int(f.Fd())))
+		if ferr != nil {
+			writeErr(w, 400, "文件路径校验失败: "+ferr.Error())
+			return
+		}
+		if fdReal != realRoot && !strings.HasPrefix(fdReal, realRoot+string(filepath.Separator)) {
+			writeErr(w, 400, "文件路径越界: "+fdReal)
+			return
+		}
+	}
+	// 解析阶段不再按路径重开文件：只把受控 fd 读出的字节复制进私有临时文件
+	//（保留扩展名供 CSV/XLSX 判定），彻底消除校验与打开之间的 TOCTOU 换链。
+	const assetImportMaxBytes = 10 << 20
+	tmp, err := os.CreateTemp("", "artex-asset-*"+strings.ToLower(filepath.Ext(cur)))
+	if err != nil {
+		writeErr(w, 500, "临时文件创建失败: "+err.Error())
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	n, err := io.Copy(tmp, io.LimitReader(f, assetImportMaxBytes+1))
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		writeErr(w, 400, "文件读取失败: "+err.Error())
+		return
+	}
+	if n > assetImportMaxBytes {
+		writeErr(w, 400, "文件超过 10MB 上限")
+		return
+	}
+	hits, err := agent.ParseTabularHosts(tmpName)
 	if err != nil {
 		writeErr(w, 400, "解析失败: "+err.Error())
 		return

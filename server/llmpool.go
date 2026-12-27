@@ -38,16 +38,19 @@ type llmHealthMirrorJob struct {
 	seq       uint64 // Registry 持锁分配的代际号：用于丢弃逆序旧镜像（C-P2-4）
 }
 
-// llmHealthMirror 用单条串行 worker 承接 DB 镜像写：并发恒为 1、待决队列
-// 有界，替代原先每个回调 detach 一个无上限 goroutine（DB 慢/挂起时会堆积）。
-// ctx 可取消耗 worker；队列满时按代际号保留每个 profile 的最新状态。
-// lastSeq 只在 run() 这条 worker 上读写，无需加锁。
+// llmHealthMirror 用单条串行 worker 承接 DB 镜像写，并以单槽在飞闸门约束
+// DB goroutine：待决队列有界，替代原先每个回调 detach 一个无上限 goroutine
+// （DB 慢/挂起时会堆积）。ctx 可取消耗 worker；队列满时按代际号保留每个
+// profile 的最新状态。lastSeq 只在 run() 这条 worker 上读写，无需加锁。
 type llmHealthMirror struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	pg      *db.DB
 	jobs    chan llmHealthMirrorJob
 	lastSeq map[int64]uint64
+	// inflight 单槽令牌：DB 方法不接 ctx，apply 超时返回后旧 goroutine 仍在飞；
+	// 只有它完成释放令牌后才允许启动下一条 DB goroutine（在飞恒 ≤ 1）。
+	inflight chan struct{}
 	// drainMu 串行化 enqueue（含快路径入队与满队列 drain+回填），避免两个并发
 	// enqueue 交错排空/回填导致淘汰最新代际状态；run() 只从 jobs 收，不碰此锁。
 	drainMu sync.Mutex
@@ -56,10 +59,11 @@ type llmHealthMirror struct {
 func newLLMHealthMirror(pg *db.DB) *llmHealthMirror {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &llmHealthMirror{
-		ctx:    ctx,
-		cancel: cancel,
-		pg:     pg,
-		jobs:   make(chan llmHealthMirrorJob, llmHealthMirrorQueueSize),
+		ctx:      ctx,
+		cancel:   cancel,
+		pg:       pg,
+		jobs:     make(chan llmHealthMirrorJob, llmHealthMirrorQueueSize),
+		inflight: make(chan struct{}, 1),
 	}
 	go m.run()
 	return m
@@ -140,7 +144,8 @@ func (m *llmHealthMirror) run() {
 }
 
 // apply 在带超时的 ctx 下同步执行单条 DB 操作。DB 方法不接收 ctx，用
-// goroutine + select 限定时长；串行 worker 保证在飞 goroutine 至多 1 个。
+// goroutine + select 限定时长；inflight 单槽闸门保证在飞 DB goroutine 至多 1 个，
+// 上一条超时未结束时直接丢弃本条，不叠加新的 DB goroutine。
 func (m *llmHealthMirror) apply(job llmHealthMirrorJob) {
 	if m.pg == nil {
 		return
@@ -160,10 +165,17 @@ func (m *llmHealthMirror) apply(job llmHealthMirrorJob) {
 	if job.kind == "clear" {
 		label = "清除"
 	}
+	select {
+	case m.inflight <- struct{}{}:
+	default:
+		log.Printf("[llmpool] 熔断状态%s丢弃：上一条 DB 操作超时仍未结束（在飞上限 1）", label)
+		return
+	}
 	opCtx, cancel := context.WithTimeout(m.ctx, llmHealthMirrorOpTimeout)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
+		defer func() { <-m.inflight }() // 仅在 DB 操作真正结束后释放令牌
 		switch job.kind {
 		case "save":
 			saveErr := m.pg.SaveLLMHealth(job.health)
@@ -193,7 +205,7 @@ func (m *llmHealthMirror) apply(job llmHealthMirrorJob) {
 			log.Printf("[llmpool] 熔断状态%s失败: %v", label, err)
 		}
 	case <-opCtx.Done():
-		log.Printf("[llmpool] 熔断状态%s超时/取消: %v", label, opCtx.Err())
+		log.Printf("[llmpool] 熔断状态%s超时/取消: %v（旧 DB 操作仍在飞，期间新操作将丢弃）", label, opCtx.Err())
 	}
 }
 

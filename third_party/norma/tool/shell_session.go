@@ -33,6 +33,10 @@ const (
 	sessDefReadLine = 200
 	sessDefReadByte = 8192
 	sessWaitCapMs   = 120000 // default hard wait ceiling for shell_send(wait)
+	// maxPTYSessions 是单 Manager 并发交互会话上限：每个会话占 1 个 PTY FD、
+	// 1 棵 shell 进程树与最多 256KiB 滚动缓冲；16 个约 4MiB 缓冲 + 16 套
+	// PTY/进程，足以覆盖常规多会话交互，同时限制被注入 agent 耗尽资源。
+	maxPTYSessions = 16
 )
 
 // InteractiveShellDisabled reports whether interactive shell sessions are turned off
@@ -305,7 +309,15 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	if !ptySupported() {
 		return nil, fmt.Errorf("交互式 shell(PTY) 在当前平台不支持")
 	}
+	// 先回收过期/退出会话再查并发上限，防止被注入 agent 反复 openSession 耗尽
+	// FD、进程与滚动缓冲；上限检查与最终登记均在 sessMu 下完成。
 	m.reapSessions()
+	m.sessMu.Lock()
+	if len(m.sessions) >= maxPTYSessions {
+		m.sessMu.Unlock()
+		return nil, fmt.Errorf("交互式 shell 会话已达上限 %d（请关闭或等待旧会话回收）", maxPTYSessions)
+	}
+	m.sessMu.Unlock()
 	if rows <= 0 {
 		rows = sessDefRows
 	}
@@ -325,18 +337,24 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	if err != nil {
 		return nil, err
 	}
-	m.sessMu.Lock()
-	m.sessSeq++
-	id := fmt.Sprintf("sh_%d", m.sessSeq)
-	m.sessMu.Unlock()
-
 	s := &ptySession{
-		id: id, command: command, rows: rows, cols: cols, mode: mode, prompt: prompt,
+		command: command, rows: rows, cols: cols, mode: mode, prompt: prompt,
 		cmd: cmd, ptmx: ptmx, state: "running", lastOut: time.Now(),
 		notifyCh: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	m.sessMu.Lock()
-	m.sessions[id] = s
+	if len(m.sessions) >= maxPTYSessions {
+		// startPTY 期间被并发 openSession 占满名额：回收刚启动的进程/PTY，不启动 readLoop。
+		m.sessMu.Unlock()
+		_ = ptmx.Close()
+		if cmd.Process != nil {
+			treeKill(cmd.Process)
+		}
+		return nil, fmt.Errorf("交互式 shell 会话已达上限 %d（请关闭或等待旧会话回收）", maxPTYSessions)
+	}
+	m.sessSeq++
+	s.id = fmt.Sprintf("sh_%d", m.sessSeq)
+	m.sessions[s.id] = s
 	m.sessMu.Unlock()
 
 	go m.readLoop(s)

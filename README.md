@@ -6,7 +6,7 @@ reArtex 是基于 ARTEX 演进的独立安全加固分支。项目采用 Go 单�
 Agent 能力由随仓库维护的 `norma` SDK 提供。它围绕任务规划、工具执行、资产与探索图、发现管理、
 业务逻辑验证、流量留证和可审计的操作控制构建完整工作流，并在 Agent 与底层工具之间建立独立的执行控制面。
 
-> **当前版本：`v0.18.470`**  
+> **当前版本：`v0.18.471`**  
 > 当前版本号以仓库根目录 `VERSION` 文件及 GitHub Release 为准。  
 > **项目仍在快速演进中。** README 中的「当前能力」对应仓库已发布实现；「后续演进方向」是架构路线，不代表已经合并到当前版本。
 
@@ -63,7 +63,7 @@ reArtex 维护自己的版本与发布线，不自动跟随上游 ARTEX 的代�
 
 ## 当前能力
 
-以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.470` 发布说明。
+以下能力来自当前仓库代码、`CHANGELOG.md` 和 `v0.18.471` 发布说明。
 
 ### 1. 任务编排与 Agent 执行
 
@@ -434,7 +434,7 @@ cp .env.example .env
 ```dotenv
 # 版本建议跟仓库根目录 VERSION 文件一致（发版时由 CI 的 scripts/verify-readme-version.sh 校验）；
 # 或见 Releases 页最新 tag。建议固定版本，不要用可变的 latest——出问题没法确定跑的是哪一版。
-ARTEX_TAG=v0.18.470
+ARTEX_TAG=v0.18.471
 
 POSTGRES_USER=artex
 POSTGRES_PASSWORD=请替换为强随机密码

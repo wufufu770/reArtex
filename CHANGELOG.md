@@ -1,3 +1,13 @@
+## 0.18.471 — fix(limits/log)：P2 后端残余资源与状态收口（CB2，A-16）
+
+**现状（独立审计 P2 后端剩余 6 项）**：`logsink` 历史恢复 `s.seq++` 前插使历史 Seq 反向于时间序；图注 UPDATE `_, _ = Exec` 吞错；`llmpool`/`credbreaker` mirror 的 DB 操作不接 ctx，超时后旧 goroutine 仍续跑叠加；norma LLM 非 200 错误体与成功体无界读取；PTY 会话无并发上限；`asset_import` 软链校验路径与解析路径不一致（TOCTOU）。
+
+**落地**：历史占小号段 `1..M`、实时行整体后移使 Seq 单调；图注同步失败记日志；mirror 加容量 1 的 `inflight` 单槽闸门，超时丢弃新操作并日志留痕；`readCappedBody` 非 200 错误体 64KiB、成功体 4MiB 有界；`maxPTYSessions=16` 持锁复核登记；`asset_import` 用 `O_NOFOLLOW` 受控 fd + `/proc/self/fd` 实路径复核并复制私有临时文件供解析。熔断、代际丢弃、`restoreFailed`、SSE/状态分类语义零放宽（A-16 留痕）。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./...`、norma 子模块 build/vet 与定向 `go test`（`./llm/...`、`./tool` 定向、`server` `TestLogSink|TestLLMHealthMirrorBoundedQueueAndClose`）全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.470 — perf(web/polling)：全站轮询可见性暂停与误导注释校准（CB3）
 
 **现状（独立审计 P2 前端剩余 2 项）**：全仓 41 处真实 `setInterval`（27 个文件）中仅 `sod/screen` 用 `visibilitychange` 暂停，后台标签页仍全量轮询（仪表盘每 5s 打 6 个接口，多标签页读放大）；`web/src/lib/auth.ts` 仍注释「供 Next.js middleware 读取」，但 `next.config.mjs` 为 `output: "export"` 且 `proxy.disabled.ts` 不加载。

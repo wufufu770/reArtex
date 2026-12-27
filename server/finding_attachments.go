@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -133,7 +134,11 @@ func (s *Server) applyAttachmentCaption(att *db.FindingAttachment, pages []attac
 		if current != "" && current != autoDefault {
 			continue // 人工编辑过的值不被覆盖
 		}
-		_, _ = s.m.pg.Exec(`UPDATE render_images SET summary=$1 WHERE id=$2 AND finding_id=$3`, derived, page.ImageID, att.FindingID)
+		if _, err := s.m.pg.Exec(`UPDATE render_images SET summary=$1 WHERE id=$2 AND finding_id=$3`, derived, page.ImageID, att.FindingID); err != nil {
+			// 图注同步是旁路，失败不中断上传/转换主流程，但必须留痕。
+			log.Printf("[finding-attachments] 图注同步失败 finding_id=%d attachment=%s page=%d image_id=%d: %v",
+				att.FindingID, att.Name, page.Page, page.ImageID, err)
+		}
 	}
 }
 

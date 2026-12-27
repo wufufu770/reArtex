@@ -280,9 +280,13 @@ func (p *openaiResponsesProvider) Complete(ctx context.Context, req CompletionRe
 		return Message{}, "", Usage{}, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	// 成功体同样加硬上限（复用 SSE 单事件 4MiB 口径），防上游无界响应耗尽内存。
+	raw, truncated, err := readCappedBody(resp.Body, maxSSEEventBytes)
 	if err != nil {
 		return Message{}, "", Usage{}, err
+	}
+	if truncated {
+		return Message{}, "", Usage{}, fmt.Errorf("openai-responses: 响应体超过 %d 字节上限（已截断）", maxSSEEventBytes)
 	}
 	return parseResponsesResponse(raw)
 }

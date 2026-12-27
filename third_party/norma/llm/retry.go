@@ -10,6 +10,22 @@ import (
 	"time"
 )
 
+const (
+	// maxErrBodyBytes 是非 200 错误体的读取上限，防异常/恶意上游用超大响应体
+	// 撑爆内存或把错误文本 / 错误分类（“status NNN: …”）撑到不可读。
+	maxErrBodyBytes = 64 << 10 // 64 KiB
+)
+
+// readCappedBody 以 cap 为硬上限读取响应体，返回已读内容、是否触顶与读错误；
+// 触顶时多读 1 字节用于判定，因此调用方拿到的内容绝不超过 cap。
+func readCappedBody(r io.Reader, cap int64) ([]byte, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(r, cap+1))
+	if int64(len(data)) > cap {
+		return data[:cap], true, err
+	}
+	return data, false, err
+}
+
 // doStream sends the streaming request with retries on transient failures and
 // returns a 200 response (caller reads + closes the body). Only the request
 // establishment phase is retried — connection reset / timeout / 429 / 5xx before
@@ -52,9 +68,13 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 			if err != nil {
 				return nil, err
 			}
-			data, _ := io.ReadAll(resp.Body)
+			data, truncated, _ := readCappedBody(resp.Body, maxErrBodyBytes)
 			resp.Body.Close()
-			return nil, fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, strings.TrimSpace(string(data)))
+			msg := strings.TrimSpace(string(data))
+			if truncated {
+				msg += " [错误体超过 64KiB 已截断]"
+			}
+			return nil, fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, msg)
 		}
 		if resp != nil {
 			resp.Body.Close()

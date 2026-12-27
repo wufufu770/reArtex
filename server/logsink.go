@@ -163,18 +163,22 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		ch := make(chan dbWriteReq, 2000)
 
 		// 先完成历史恢复与 seq 对齐，再开放 s.dbCh：在 s.mu 下串行完成 DB 读、
-		// seq 分配与 ring 前插，杜绝期间 add() 分配到更小 Seq 造成 ring 非单调、
+		// seq 分配与 ring 重排，杜绝期间 add() 分配到更小 Seq 造成 ring 非单调、
 		// recent().cursor 过滤掉启动期实时行。pg.RecentLogs 仅做数据库查询，
 		// 不回调 logSink，且此刻 s.dbCh 仍未开放、异步写 goroutine 未启动，
 		// 持锁不会与 add() 形成死锁。
 		s.mu.Lock()
 		// Restore last 100 rows from DB → prepend to ring as history context.
 		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
-			restored := make([]LogLine, 0, len(logs))
-			for _, l := range logs {
-				s.seq++
+			// 历史占最小号段，已存在的启动期实时行按原时间序整体后移重排：
+			// ring 的 Seq 单调递增且历史 < 实时，s.seq 只增不减（不回退
+			// recent().cursor），持旧 seq 的 SSE 客户端不会再把历史当新行重放、
+			// 也不会因 cursor 过滤掉启动期实时行。
+			live := s.ring
+			restored := make([]LogLine, 0, len(logs)+len(live))
+			for i, l := range logs {
 				restored = append(restored, LogLine{
-					Seq:   s.seq,
+					Seq:   int64(i + 1),
 					DBID:  l.ID,
 					TS:    l.CreatedAt.Format(time.RFC3339),
 					Level: l.Level,
@@ -182,11 +186,15 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 					Text:  l.Text,
 				})
 			}
-			// Prepend history before any in-memory startup logs already in ring.
-			s.ring = append(restored, s.ring...)
+			for i, l := range live {
+				l.Seq = int64(len(logs) + i + 1)
+				restored = append(restored, l)
+			}
+			s.ring = restored
 			if len(s.ring) > s.cap {
 				s.ring = s.ring[len(s.ring)-s.cap:]
 			}
+			s.seq += int64(len(logs))
 		}
 		s.dbCh = ch
 		s.mu.Unlock()
