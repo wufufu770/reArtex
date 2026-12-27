@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -17,10 +18,37 @@ import type { SodReviewItem, SodReviewQueue } from "@/lib/types";
 import { fmtDateTime, fmtDigest, fmtJSON } from "../_components/sod-format";
 import { SodNav } from "../_components/sod-nav";
 
-// ReviewList 是复核队列的渲染：加载中 / 空态 / 表格三种。
+// ReviewList 是复核队列的渲染：读取失败（状态未知）/ 加载中 / 空态 / 表格四种。
 //
 // ⚠️ 这个列表**没有**操作列：这一页不提供「同意 / 拒绝」这种按钮，也不该有。
-function ReviewList({ rows, loaded }: { rows: SodReviewItem[]; loaded: boolean }) {
+function ReviewList({
+  rows,
+  loaded,
+  error,
+  onRetry,
+}: {
+  rows: SodReviewItem[];
+  loaded: boolean;
+  error: string | null;
+  onRetry: () => void;
+}) {
+  if (error) {
+    return (
+      <div
+        role="alert"
+        className="mx-4 flex flex-col items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-4 py-5 lg:mx-6"
+      >
+        <p className="font-semibold text-destructive text-sm">对抗复核队列读取失败，状态未知</p>
+        <p className="text-muted-foreground text-xs">
+          读取对抗复核队列失败：{error}
+          。重新读取成功前，不显示「队列是空的 / 现在没有待证伪的动作」，也不把三个计数当成 0。
+        </p>
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          重试
+        </Button>
+      </div>
+    );
+  }
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -108,6 +136,7 @@ function ReviewList({ rows, loaded }: { rows: SodReviewItem[]; loaded: boolean }
 export default function SodReviewQueuePage() {
   const [data, setData] = React.useState<SodReviewQueue | null>(null);
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
 
   const lastRef = React.useRef<string>("");
   const reportedRef = React.useRef(false);
@@ -116,19 +145,30 @@ export default function SodReviewQueuePage() {
     try {
       const q = await api.sodReviewQueue();
       const sig = JSON.stringify(q);
-      if (sig === lastRef.current) return;
+      if (sig === lastRef.current) {
+        setError(null);
+        return;
+      }
       lastRef.current = sig;
       setData(q);
+      setError(null);
       reportedRef.current = false;
     } catch (e) {
+      const msg = (e as Error).message || "未知错误";
+      setError(msg); // 持久错误态，保留上次成功快照，不渲染确定性 0 / 空态
       if (!reportedRef.current) {
         reportedRef.current = true;
-        toast.error(`读取对抗复核队列失败：${(e as Error).message}`);
+        toast.error(`读取对抗复核队列失败：${msg}`);
       }
     } finally {
       setLoaded(true);
     }
   }, []);
+
+  const retry = React.useCallback(() => {
+    reportedRef.current = false;
+    void load();
+  }, [load]);
 
   React.useEffect(() => {
     void load();
@@ -163,25 +203,25 @@ export default function SodReviewQueuePage() {
         <Card size="sm" className="gap-1">
           <CardContent>
             <p className="text-muted-foreground text-xs">队列</p>
-            <p className="font-semibold text-lg tabular-nums">{queue.length}</p>
+            <p className="font-semibold text-lg tabular-nums">{error ? "状态未知" : queue.length}</p>
           </CardContent>
         </Card>
         <Card size="sm" className="gap-1">
           <CardContent>
             <p className="text-muted-foreground text-xs">待证伪</p>
-            <p className="font-semibold text-lg tabular-nums">{pendingCount}</p>
+            <p className="font-semibold text-lg tabular-nums">{error ? "状态未知" : pendingCount}</p>
           </CardContent>
         </Card>
         <Card size="sm" className="gap-1">
           <CardContent>
             <p className="text-muted-foreground text-xs">已认领</p>
-            <p className="font-semibold text-lg tabular-nums">{claimedCount}</p>
+            <p className="font-semibold text-lg tabular-nums">{error ? "状态未知" : claimedCount}</p>
           </CardContent>
         </Card>
         <Card size="sm" className="gap-1">
           <CardContent>
             <p className="text-muted-foreground text-xs">消费者</p>
-            <p className="font-semibold text-lg">{data?.consumer || "—"}</p>
+            <p className="font-semibold text-lg">{error ? "状态未知" : data?.consumer || "—"}</p>
           </CardContent>
         </Card>
       </div>
@@ -190,11 +230,13 @@ export default function SodReviewQueuePage() {
         <CardHeader>
           <CardTitle>待证伪清单</CardTitle>
           <CardDescription>
-            共 {queue.length} 项 · {data?.note ?? "这一页只读：结案是 redteam 的动作，不在 UI 里"}
+            {error
+              ? "状态未知（读取失败，不是共 0 项）"
+              : `共 ${queue.length} 项 · ${data?.note ?? "这一页只读：结案是 redteam 的动作，不在 UI 里"}`}
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <ReviewList rows={queue} loaded={loaded} />
+          <ReviewList rows={queue} loaded={loaded} error={error} onRetry={retry} />
         </CardContent>
       </Card>
     </div>

@@ -27,8 +27,34 @@ function fmtPayload(text: string): string {
   return `${text.slice(0, PAYLOAD_LIMIT)}…`;
 }
 
-// AuditEventList 是明细表的渲染：加载中 / 空态 / 表格三种。
-function AuditEventList({ events, loaded }: { events: AuditEvent[]; loaded: boolean }) {
+// AuditEventList 是明细表的渲染：读取失败（状态未知）/ 加载中 / 空态 / 表格四种。
+function AuditEventList({
+  events,
+  loaded,
+  error,
+  onRetry,
+}: {
+  events: AuditEvent[];
+  loaded: boolean;
+  error: string | null;
+  onRetry: () => void;
+}) {
+  if (error) {
+    return (
+      <div
+        role="alert"
+        className="mx-4 flex flex-col items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-4 py-5 lg:mx-6"
+      >
+        <p className="font-semibold text-destructive text-sm">审计事件读取失败，状态未知</p>
+        <p className="text-muted-foreground text-xs">
+          读取审计事件失败：{error}。与上方「审计链状态未知」一致，重新读取成功前不显示「共 0 条 / 链上还没有事件」。
+        </p>
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          重试
+        </Button>
+      </div>
+    );
+  }
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -101,28 +127,39 @@ export default function SodChainPage() {
   const [total, setTotal] = React.useState(0);
   const [page, setPage] = React.useState(1);
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const lastPage = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
-  React.useEffect(() => {
-    let alive = true;
-    api
-      .auditEvents(page, PAGE_SIZE)
-      .then((r) => {
-        if (!alive) return;
-        setEvents(r.items);
-        setTotal(r.total);
-      })
-      .catch((e) => {
-        if (alive) toast.error(`读取审计事件失败：${(e as Error).message}`);
-      })
-      .finally(() => {
-        if (alive) setLoaded(true);
-      });
-    return () => {
-      alive = false;
-    };
+  const load = React.useCallback(async () => {
+    setLoaded(false);
+    setError(null);
+    try {
+      const r = await api.auditEvents(page, PAGE_SIZE);
+      if (!aliveRef.current) return;
+      setEvents(r.items);
+      setTotal(r.total);
+    } catch (e) {
+      if (!aliveRef.current) return;
+      // 读失败保留上次成功快照，但以持久错误态+重试替代确定性 0 / 空态结论。
+      const msg = (e as Error).message || "未知错误";
+      setError(msg);
+      toast.error(`读取审计事件失败：${msg}`);
+    } finally {
+      if (aliveRef.current) setLoaded(true);
+    }
   }, [page]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -185,20 +222,22 @@ export default function SodChainPage() {
         <CardHeader>
           <CardTitle>审计事件（哈希链明细）</CardTitle>
           <CardDescription>
-            与上方链校验同源，append-only · 共 {total} 条，按 seq 倒序 · payload 只保留写入时的前 240 字
+            与上方链校验同源，append-only ·{" "}
+            {error ? "条数未知（读取失败，不是共 0 条）" : loaded ? `共 ${total} 条` : "条数读取中…"}
+            ，按 seq 倒序 · payload 只保留写入时的前 240 字
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          <AuditEventList events={events} loaded={loaded} />
+          <AuditEventList events={events} loaded={loaded} error={error} onRetry={() => void load()} />
           <div className="flex items-center gap-2">
             <span className="text-muted-foreground text-xs tabular-nums">
-              第 {page} / {lastPage} 页 · 每页 {PAGE_SIZE} 条
+              {error ? "页码未知（读取失败）" : `第 ${page} / ${lastPage} 页 · 每页 ${PAGE_SIZE} 条`}
             </span>
             <div className="ml-auto flex gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                disabled={!loaded || page <= 1}
+                disabled={!!error || !loaded || page <= 1}
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
               >
                 <ChevronLeftIcon /> 上一页
@@ -206,7 +245,7 @@ export default function SodChainPage() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={!loaded || page >= lastPage}
+                disabled={!!error || !loaded || page >= lastPage}
                 onClick={() => setPage((p) => p + 1)}
               >
                 下一页 <ChevronRightIcon />

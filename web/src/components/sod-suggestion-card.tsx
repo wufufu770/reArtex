@@ -68,26 +68,47 @@ export function SodSuggestionCard() {
   const [items, setItems] = React.useState<SodCategorySuggestion[]>([]);
   const [categories, setCategories] = React.useState<SodCategory[]>([]);
   const [loaded, setLoaded] = React.useState(false);
+  const [loadError, setLoadError] = React.useState("");
   const [operator, setOperator] = React.useState("sir");
   const [busyId, setBusyId] = React.useState(0);
+  const loadSeqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    // 序号守卫：快速切「待裁决 / 已采纳」时丢弃上一页签的迟到响应，避免串列表。
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     try {
       // 已采纳页要按 suggestion_id 反查种类表，顺便把种类列表拉上；其它页签用不到。
       const [suggestions, cats] = await Promise.all([
         api.sodCategorySuggestions(tab),
         tab === "adopted" ? api.sodCategories().then((r) => r.categories) : Promise.resolve<SodCategory[]>([]),
       ]);
+      if (!fresh()) return;
       setItems(suggestions);
       setCategories(cats);
+      setLoadError("");
       setLoaded(true);
     } catch (e) {
-      toast.error(`读取建议队列失败：${(e as Error).message}`);
+      if (!fresh()) return;
+      const msg = (e as Error).message || "未知错误";
+      setLoadError(msg);
+      setLoaded(true); // 失败也算加载结束，避免首屏失败永久「加载中…」
+      toast.error(`读取建议队列失败：${msg}`);
     }
   }, [tab]);
 
   React.useEffect(() => {
     setLoaded(false);
+    setLoadError("");
+    setItems([]);
+    setCategories([]);
     void load();
   }, [load]);
 
@@ -165,7 +186,21 @@ export function SodSuggestionCard() {
           </Button>
         </div>
         {!loaded && <p className="py-4 text-center text-muted-foreground text-sm">加载中…</p>}
-        {loaded && items.length === 0 && (
+        {loaded && loadError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          >
+            <span>读取建议队列失败：{loadError}（状态未知，不是「暂无建议」）</span>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void load()}>
+              重试
+            </Button>
+          </div>
+        )}
+        {loaded && loadError && items.length > 0 && (
+          <p className="text-muted-foreground text-xs">上次成功快照（非当前数据）</p>
+        )}
+        {loaded && !loadError && items.length === 0 && (
           <p className="py-4 text-center text-muted-foreground text-xs">{EMPTY_TEXT[tab]}</p>
         )}
         {loaded && items.length > 0 && (

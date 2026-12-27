@@ -42,7 +42,8 @@ function fmtTime(iso?: string | null): string {
 }
 
 export function SodShadowCard() {
-  const [mode, setMode] = React.useState<SodMergedGateMode>("off");
+  // null = 尚未读到合并闸模式；失败时绝不按默认 off 渲染确定性结论。
+  const [mode, setMode] = React.useState<SodMergedGateMode | null>(null);
   const [diffs, setDiffs] = React.useState<ShadowDiff[]>([]);
   const [loaded, setLoaded] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -100,11 +101,27 @@ export function SodShadowCard() {
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <GitCompareArrowsIcon className="size-4" /> 影子对照
-          <Badge variant={MODE_META[mode].variant} className="text-[10px]">
-            {MODE_META[mode].label}
-          </Badge>
+          {error ? (
+            <Badge variant="outline" className="border-destructive/40 text-[10px] text-destructive">
+              读取失败，状态未知
+            </Badge>
+          ) : mode ? (
+            <Badge variant={MODE_META[mode].variant} className="text-[10px]">
+              {MODE_META[mode].label}
+            </Badge>
+          ) : (
+            <Badge variant="outline" className="text-[10px]">
+              读取中…
+            </Badge>
+          )}
         </CardTitle>
-        <CardDescription>{MODE_DESCRIPTION[mode]}</CardDescription>
+        <CardDescription>
+          {error
+            ? "读取失败，状态未知（不是「合并闸关闭，新旧链对照未启用」），请点击刷新重试。"
+            : mode
+              ? MODE_DESCRIPTION[mode]
+              : "正在读取合并闸状态…"}
+        </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-2">
         <div className="flex items-center justify-end">
@@ -118,7 +135,7 @@ export function SodShadowCard() {
             role="alert"
             className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
           >
-            <span>读取影子对照失败：{error}</span>
+            <span>读取影子对照失败：{error}（状态未知，不是「合并闸关闭，新旧链对照未启用」）</span>
             <Button size="sm" variant="outline" className="h-7 text-xs" onClick={refresh}>
               刷新
             </Button>

@@ -28,8 +28,8 @@ interface Preview {
 
 export function TrustRulesCard({ tools }: { tools: Tool[] }) {
   const [rules, setRules] = React.useState<InterceptRule[]>([]);
-  // 上限取自后端 meta.max（默认 50 仅作为首屏占位），避免硬编码与后端漂移。
-  const [max, setMax] = React.useState(50);
+  // 上限取自后端 meta.max；读不到时为未知，不回落硬编码 50（保留上次成功值）。
+  const [max, setMax] = React.useState<number | null>(null);
   const [loadError, setLoadError] = React.useState("");
   const [loading, setLoading] = React.useState(true);
   const [tool, setTool] = React.useState("");
@@ -45,10 +45,11 @@ export function TrustRulesCard({ tools }: { tools: Tool[] }) {
       // 直接用 http 保留响应的 max 字段（api.trustRules() 只返回 rules 数组）。
       const meta = await http<{ rules: InterceptRule[]; count: number; max: number }>("/intercept/trust-rules");
       setRules(meta.rules);
-      if (typeof meta.max === "number" && meta.max > 0) setMax(meta.max);
+      setMax(typeof meta.max === "number" && meta.max > 0 ? meta.max : null);
       setLoadError("");
     } catch (e) {
-      const msg = (e as Error).message;
+      // 读失败保留上次成功快照与 max，不把错误伪装成「0 条 / 暂无规则」。
+      const msg = (e as Error).message || "未知错误";
       setLoadError(msg);
       toast.error(`读取信任规则失败：${msg}`);
     } finally {
@@ -108,10 +109,15 @@ export function TrustRulesCard({ tools }: { tools: Tool[] }) {
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <ShieldCheckIcon className="size-4" /> 信任规则
+          {loadError && (
+            <Badge variant="outline" className="border-destructive/40 text-[10px] text-destructive">
+              读取失败，状态未知
+            </Badge>
+          )}
         </CardTitle>
         <CardDescription>
           命中即放行（先于职责分离链）。pattern 必须 ^ 开头 $ 结尾；Tier3 高危工具不可信任化；默认停用，确认后启用；上限{" "}
-          {max} 条。
+          {max ?? "未知（读取失败）"} 条。
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-3">
@@ -120,7 +126,7 @@ export function TrustRulesCard({ tools }: { tools: Tool[] }) {
             role="alert"
             className="flex flex-wrap items-center gap-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
           >
-            <span>读取信任规则失败：{loadError}（不是「暂无规则」）</span>
+            <span>读取信任规则失败：{loadError}（状态未知，不是「0 条 / 暂无规则」）</span>
             <Button size="sm" variant="outline" disabled={loading} onClick={() => void load()}>
               {loading ? "重试中…" : "重试"}
             </Button>
@@ -193,9 +199,14 @@ export function TrustRulesCard({ tools }: { tools: Tool[] }) {
         )}
         <div className="grid gap-1.5">
           <p className="font-medium text-sm">
-            现有信任规则（{rules.length}/{max}）
+            现有信任规则（{loadError ? "读取失败，状态未知" : `${rules.length}/${max ?? "未知"}`}）
           </p>
-          {rules.length === 0 ? (
+          {loadError && rules.length > 0 && <p className="text-muted-foreground text-xs">上次成功快照（非当前数据）</p>}
+          {loadError ? (
+            <p className="text-muted-foreground text-xs">
+              读取失败，状态未知（不是 0 条 / 暂无规则），请点上方「重试」。
+            </p>
+          ) : rules.length === 0 ? (
             <p className="text-muted-foreground text-xs">
               还没有信任规则。高频被人工批准/反复误拒的动作适合沉淀到这里。
             </p>
