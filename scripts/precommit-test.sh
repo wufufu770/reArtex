@@ -60,8 +60,13 @@ echo "── [5/6] 前端 tsc + 回归护栏（12 项历史事故防线）"
 (cd web && npx tsc --noEmit)
 (cd web && npm run test:guards)
 
-echo "── [6/6] 前端 biome（相对基线改动的文件）"
-CHANGED=$(git diff --name-only HEAD -- web 2>/dev/null | sed 's|^web/||' | grep -E '\.(ts|tsx|js|jsx)$' || true)
+echo "── [6/6] 前端 biome（相对基线改动的文件，含未跟踪新文件；扩展名对齐 CI）"
+# 与 ci.yml:140-150 同款扩展名集合，并纳入未 git add 的新文件（否则新增前端
+# 文件或 .json/.css 改动会静默绕过本地 biome 门）。
+CHANGED=$( { git diff --name-only HEAD -- web 2>/dev/null; git ls-files --others --exclude-standard -- web 2>/dev/null; } \
+  | sed 's|^web/||' \
+  | grep -E '\.(ts|tsx|js|jsx|mjs|cjs|json|css)$' \
+  | sort -u || true)
 if [ -n "$CHANGED" ]; then
   (cd web && npx biome check $CHANGED)
 else

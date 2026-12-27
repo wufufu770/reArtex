@@ -19,6 +19,7 @@ package device
 import (
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 )
 
@@ -67,23 +68,25 @@ func scopeEntries(scope string) []string {
 	return out
 }
 
-// PathInScope 做 pathguard 式前缀匹配：path 必须落在 scope 中至少一个
+// PathInScope 做 pathguard 式前缀匹配：目标路径必须落在 scope 中至少一个
 // 路径前缀条目之内。scope 为空 = 未授权任何路径 = 全拒。
-// 匹配规则：前缀逐字节相等，且 path 在前缀结束处是边界（前缀尾或 '/'），
-// 避免 /data/data/com.a 放行 /data/data/com.ab。
-func PathInScope(scope, path string) bool {
-	clean := strings.TrimSpace(path)
-	if clean == "" {
+// 匹配规则：先用 path.Clean 消解 '.'/'..' 与重复分隔符（词法归一，不做设备端
+// symlink 解析），再要求前缀逐字节相等且目标在前缀结束处是边界（前缀尾或 '/'），
+// 避免 /data/data/com.a 放行 /data/data/com.ab；任何经 '..' 上溯出 scope 的路径
+// （如 /data/data/com.a/../../etc/passwd → /etc/passwd）归一后不再落在任一前缀内，
+// 一律拒绝（fail-closed）。
+func PathInScope(scope, p string) bool {
+	clean := path.Clean(strings.TrimSpace(p))
+	if !strings.HasPrefix(clean, "/") {
 		return false
 	}
 	for _, e := range scopeEntries(scope) {
 		if !strings.HasPrefix(e, "/") {
 			continue
 		}
-		if strings.HasPrefix(clean, e) {
-			if len(clean) == len(e) || clean[len(e)] == '/' {
-				return true
-			}
+		root := path.Clean(e)
+		if root == "/" || clean == root || strings.HasPrefix(clean, root+"/") {
+			return true
 		}
 	}
 	return false

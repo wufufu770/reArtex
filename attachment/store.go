@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/Autumn-27/artex/db"
@@ -28,6 +29,18 @@ const (
 	MaxFileSizeDefault    = 50 << 20
 	MaxFindingTotalAppend = 200 << 20
 )
+
+// findingLockStripes 是进程内按 findingID 分片的互斥路数（固定上界，无无界 map 增长）。
+const findingLockStripes = 64
+
+// findingLocks 让同一 finding 的 Save/Delete 串行：消除「并发预检都看到旧 used ⇒
+// 同时放行」穿透 MaxFindingTotal 的窗口，也避免 Delete 的 SHA 引用对账与 Save 落盘
+// 竞争。跨进程并发仍需 DB 侧事务预占兜底（本进程内互斥的已知局限）。
+var findingLocks [findingLockStripes]sync.Mutex
+
+func lockFinding(findingID int64) *sync.Mutex {
+	return &findingLocks[uint64(findingID)%findingLockStripes]
+}
 
 // 可区分错误：allowlist 拒绝 / 配额超限 / 文件名非法 / 同名冲突——调用方
 // （端点）按错误类型映射 415/413/400/409，不靠字符串匹配。
@@ -117,6 +130,10 @@ func (s *Store) Save(ctx context.Context, findingID int64, name string, r io.Rea
 	if kind == "" {
 		return nil, fmt.Errorf("%w: %s", ErrTypeNotAllowed, filepath.Ext(name))
 	}
+	// 同 finding 串行：配额预检 + 落盘 + DB 行插入全程在锁内，防并发预检穿透。
+	mu := lockFinding(findingID)
+	mu.Lock()
+	defer mu.Unlock()
 	// 同名预检先于一切写盘动作（并发窗口由 UNIQUE 约束兜底再拒一次）。
 	if exists, err := s.DB.HasFindingAttachment(findingID, name); err != nil {
 		return nil, err
@@ -242,11 +259,26 @@ func (s *Store) Resolve(ctx context.Context, findingID int64, name string) (stri
 	return "", nil, os.ErrNotExist
 }
 
-// Delete 删附件行与字节文件；render_images 的页图不删（证据链不断，卡面验收）。
+// Delete 删附件行与字节文件；同 finding 不同名同字节的附件共享
+// <finding_id>/<sha256> 文件，仅当该 (finding_id, sha256) 已不再被任何附件行
+// 引用时才移除字节文件（与 Orphans 的 SHA 引用集对账口径一致），避免误删存活
+// 附件的字节。render_images 的页图不删（证据链不断，卡面验收）。
 func (s *Store) Delete(ctx context.Context, findingID, id int64) error {
+	mu := lockFinding(findingID)
+	mu.Lock()
+	defer mu.Unlock()
 	att, err := s.DB.DeleteFindingAttachment(findingID, id)
 	if err != nil {
 		return err
+	}
+	atts, err := s.DB.ListFindingAttachments(findingID)
+	if err != nil {
+		return err
+	}
+	for _, a := range atts {
+		if a.SHA256 == att.SHA256 {
+			return nil // 仍有行引用共享内容寻址文件
+		}
 	}
 	if err := os.Remove(s.fileFor(findingID, att.SHA256)); err != nil && !os.IsNotExist(err) {
 		return err

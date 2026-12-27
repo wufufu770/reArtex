@@ -32,6 +32,13 @@ set -eu
 MODE="${1:-apply}"
 CHAIN="ARTEX-EGRESS"
 CHAIN6="ARTEX-EGRESS6"
+# apply 的临时构建链与旧链暂存名（均 ≤28 字符，iptables 链名上限）：
+# 先在 TMP* 上完整构建并逐条校验全部规则，成功后再原子替换 OUTPUT hook；
+# 任一步失败均不动现役 hook（fail-closed，绝不「先拆后建」）。
+TMP4="${CHAIN}-NEW"
+TMP6="${CHAIN6}-NEW"
+OLD4="${CHAIN}-OLD"
+OLD6="${CHAIN6}-OLD"
 PLATFORM_UID="${ARTEX_EGRESS_GUARD_PLATFORM_UID:-0}"
 PROXY_PORT="${ARTEX_EGRESS_PROXY_PORT:-8788}"
 ALLOW_CIDRS="${ARTEX_EGRESS_ALLOW_CIDRS:-}"
@@ -42,6 +49,50 @@ if [ "$(id -u)" != "0" ]; then
   exit 1
 fi
 
+# add_rule 逐条 -A 并立刻 -C 复核（规则/目标/CIDR/端口非法即报错退出）。
+add_rule() {
+  tool=$1
+  shift
+  "$tool" -A "$@"
+  "$tool" -C "$@"
+}
+
+# cleanup_family 清残留临时链，并恢复 apply 中断时的现役守卫：
+# 只动未挂钩的链；已挂钩的链必是完整守卫，绝不摘 hook 或清空规则（fail-closed）。
+cleanup_family() {
+  tool=$1
+  chain=$2
+  tmp=$3
+  old=$4
+  if "$tool" -C OUTPUT -m state --state NEW -j "$old" 2>/dev/null; then
+    if "$tool" -C OUTPUT -m state --state NEW -j "$chain" 2>/dev/null; then
+      # 新链已挂上：只摘旧 hook、清旧链。
+      while "$tool" -D OUTPUT -m state --state NEW -j "$old" 2>/dev/null; do :; done
+      "$tool" -F "$old" 2>/dev/null || true
+      "$tool" -X "$old" 2>/dev/null || true
+    else
+      # 仅旧链在挂钩：把未挂钩的现役名链清掉，旧链原子改回现役名（hook 随之更新）。
+      "$tool" -F "$chain" 2>/dev/null || true
+      "$tool" -X "$chain" 2>/dev/null || true
+      "$tool" -E "$old" "$chain"
+    fi
+  fi
+  for c in "$old" "$tmp"; do
+    if "$tool" -C OUTPUT -m state --state NEW -j "$c" 2>/dev/null; then
+      continue
+    fi
+    "$tool" -F "$c" 2>/dev/null || true
+    "$tool" -X "$c" 2>/dev/null || true
+  done
+}
+
+cleanup_temps() {
+  cleanup_family iptables "$CHAIN" "$TMP4" "$OLD4"
+  cleanup_family ip6tables "$CHAIN6" "$TMP6" "$OLD6"
+}
+
+trap cleanup_temps EXIT
+
 teardown() {
   while iptables -D OUTPUT -m state --state NEW -j "$CHAIN" 2>/dev/null; do :; done
   iptables -F "$CHAIN" 2>/dev/null || true
@@ -49,42 +100,70 @@ teardown() {
   while ip6tables -D OUTPUT -m state --state NEW -j "$CHAIN6" 2>/dev/null; do :; done
   ip6tables -F "$CHAIN6" 2>/dev/null || true
   ip6tables -X "$CHAIN6" 2>/dev/null || true
+  cleanup_temps
   echo "egress-guard 已拆除（hook 删除，OUTPUT 默认策略从未改动）"
 }
 
 apply() {
-  teardown
+  cleanup_temps
 
-  iptables -N "$CHAIN"
+  # ① 在临时链完整构建并逐条校验：任一步失败即退出，现役 OUTPUT hook 全程未动。
+  iptables -N "$TMP4"
   # 平台主进程：一切出网放行（代理上游/LLM/MCP HTTP/自更新/DNS——它就是判定面
   # 本体），同时覆盖本机互通（docker 内嵌 DNS 127.0.0.11）。
-  iptables -A "$CHAIN" -m owner --uid-owner "$PLATFORM_UID" -j ACCEPT
+  add_rule iptables "$TMP4" -m owner --uid-owner "$PLATFORM_UID" -j ACCEPT
   # agent 子进程在 loopback 上的唯一合法去处：进程内录制代理（出网必经判定面）。
-  iptables -A "$CHAIN" -o lo -p tcp --dport "$PROXY_PORT" -j ACCEPT
-  # 显式登记的平台通道扩展（CIDR 级，部署配置，不可热改）。
+  add_rule iptables "$TMP4" -o lo -p tcp --dport "$PROXY_PORT" -j ACCEPT
+  # 显式登记的平台通道扩展（CIDR 级，部署配置，不可热改）；按地址族分流，
+  # 非法 CIDR 直接失败（不再静默吞错），保证新链完整才允许切换。
   for cidr in $(echo "$ALLOW_CIDRS" | tr ',' ' ' | tr -s ' ' '\n'); do
     [ -n "$cidr" ] || continue
-    iptables -A "$CHAIN" -d "$cidr" -j ACCEPT
+    case "$cidr" in
+      *:*) ;;
+      *) add_rule iptables "$TMP4" -d "$cidr" -j ACCEPT ;;
+    esac
   done
   if [ "$LOG_DENIES" = "1" ]; then
-    iptables -A "$CHAIN" -m limit --limit 10/minute -j LOG --log-prefix "artex-egress-deny "
+    add_rule iptables "$TMP4" -m limit --limit 10/minute -j LOG --log-prefix "artex-egress-deny "
   fi
-  iptables -A "$CHAIN" -j REJECT
-  iptables -A OUTPUT -m state --state NEW -j "$CHAIN"
+  add_rule iptables "$TMP4" -j REJECT
 
   # IPv6 同构（Docker v6 出网常由宿主管理，但容器内能发起就不该放过去）。
-  ip6tables -N "$CHAIN6"
-  ip6tables -A "$CHAIN6" -m owner --uid-owner "$PLATFORM_UID" -j ACCEPT
-  ip6tables -A "$CHAIN6" -o lo -p tcp --dport "$PROXY_PORT" -j ACCEPT
+  ip6tables -N "$TMP6"
+  add_rule ip6tables "$TMP6" -m owner --uid-owner "$PLATFORM_UID" -j ACCEPT
+  add_rule ip6tables "$TMP6" -o lo -p tcp --dport "$PROXY_PORT" -j ACCEPT
   for cidr in $(echo "$ALLOW_CIDRS" | tr ',' ' ' | tr -s ' ' '\n'); do
     [ -n "$cidr" ] || continue
-    ip6tables -A "$CHAIN6" -d "$cidr" -j ACCEPT 2>/dev/null || true
+    case "$cidr" in
+      *:*) add_rule ip6tables "$TMP6" -d "$cidr" -j ACCEPT ;;
+      *) ;;
+    esac
   done
   if [ "$LOG_DENIES" = "1" ]; then
-    ip6tables -A "$CHAIN6" -m limit --limit 10/minute -j LOG --log-prefix "artex-egress-deny6 "
+    add_rule ip6tables "$TMP6" -m limit --limit 10/minute -j LOG --log-prefix "artex-egress-deny6 "
   fi
-  ip6tables -A "$CHAIN6" -j REJECT
-  ip6tables -A OUTPUT -m state --state NEW -j "$CHAIN6"
+  add_rule ip6tables "$TMP6" -j REJECT
+
+  # ② 原子替换：旧链改名 OLD（-E 原子更新 OUTPUT 中指向它的 hook，旧守卫不撤），
+  #    新临时链改名接任现役名，OUTPUT 顶部挂新链，再摘旧 hook、清旧链。
+  #    旧 hook 保留至新链完整就绪并挂上；中途失败仍保留现役守卫（fail-closed）。
+  if iptables -L "$CHAIN" >/dev/null 2>&1; then
+    iptables -E "$CHAIN" "$OLD4"
+  fi
+  iptables -E "$TMP4" "$CHAIN"
+  iptables -I OUTPUT 1 -m state --state NEW -j "$CHAIN"
+  while iptables -D OUTPUT -m state --state NEW -j "$OLD4" 2>/dev/null; do :; done
+  iptables -F "$OLD4" 2>/dev/null || true
+  iptables -X "$OLD4" 2>/dev/null || true
+
+  if ip6tables -L "$CHAIN6" >/dev/null 2>&1; then
+    ip6tables -E "$CHAIN6" "$OLD6"
+  fi
+  ip6tables -E "$TMP6" "$CHAIN6"
+  ip6tables -I OUTPUT 1 -m state --state NEW -j "$CHAIN6"
+  while ip6tables -D OUTPUT -m state --state NEW -j "$OLD6" 2>/dev/null; do :; done
+  ip6tables -F "$OLD6" 2>/dev/null || true
+  ip6tables -X "$OLD6" 2>/dev/null || true
 
   echo "egress-guard 已生效：平台 UID=$PLATFORM_UID 出网放行；其余 UID 仅可经 loopback:${PROXY_PORT}（进程内代理）；其余新建出网一律 REJECT"
 }

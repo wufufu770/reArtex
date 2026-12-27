@@ -1,3 +1,13 @@
+## 0.18.347 — fix(ops/governance)：出网脚本原子替换/设备 scope/附件共享 SHA/治理登记（STEP3-3）
+
+**现状**：`egress-guard-rules.sh` 先拆后建失败即 fail-open；`device.PathInScope` 未清 `..`；`attachment.Delete` 误删共享内容寻址文件且并发上传可穿透配额；A-16 历史 2 行理由串失配；precommit biome 漏检未跟踪新文件与 `.json`/`.css`。
+
+**落地**：出网脚本临时链构建校验后原子替换 hook；`PathInScope` 用 `path.Clean` 归一并拒上溯；附件删除按 SHA 引用集对账 + 64 路分片锁；A-16 append-only 校正行；precommit 对齐 CI 扩展名与未跟踪文件。
+
+**验证**：`bash -n`/`sh -n`、`gofmt`/`go build ./...`/`go vet ./...`；隔离库 `./device ./attachment` 全绿；两条校正理由串与提交信息精确匹配。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.346 — fix(actionpolicy/ingestsanitize)：删除识别与消毒顺序闭合绕过（STEP3-3 P1-4/5，A-16）
 
 **现状**：ActionGate 删除识别漏 `bash -lc 'git branch -D main'`、`env -S`、命令替换与 `SELECT 1; DROP TABLE` / `WITH ... DELETE`；外部数据先扫描注入再剥零宽字符致 `ig\u200bnore previous instructions` 绕过 HIGH。
