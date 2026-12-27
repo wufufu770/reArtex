@@ -350,11 +350,14 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [query, setQuery] = React.useState("");
   const [loading, setLoading] = React.useState(false);
   const [dslError, setDslError] = React.useState("");
+  const [loadError, setLoadError] = React.useState("");
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [addOpen, setAddOpen] = React.useState(false);
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
   const assetsRequestRef = React.useRef(0);
+  // 10s 轮询失败首错播报一次 + 显式错误条，保留上次成功快照。
+  const reportedRef = React.useRef(false);
   const dslMode = query.trim() !== "";
 
   React.useEffect(() => {
@@ -396,6 +399,10 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         setTotal(current.total);
         setCounts(nextCounts ?? {});
         setDslError("");
+        if (!dsl) {
+          setLoadError("");
+          reportedRef.current = false;
+        }
       } catch (reason) {
         if (!active || assetsRequestRef.current !== request) return;
         const message = String((reason as Error)?.message ?? reason);
@@ -404,7 +411,12 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           setRows([]);
           setTotal(0);
         } else {
-          toast.error(`加载任务资产失败：${message}`);
+          // 非 DSL 失败保留上次快照，仅首错 toast 一次；后续由显式错误条展示。
+          setLoadError(`加载任务资产失败：${message}`);
+          if (!reportedRef.current) {
+            reportedRef.current = true;
+            toast.error(`加载任务资产失败：${message}`);
+          }
         }
       } finally {
         if (active && assetsRequestRef.current === request) {
@@ -485,6 +497,26 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           新增测试资产
         </Button>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"
+        >
+          <span>{loadError}（已保留上次成功数据，不是「无资产」）</span>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              reportedRef.current = false;
+              setLoadError("");
+              refresh();
+            }}
+          >
+            重试
+          </Button>
+        </div>
+      )}
 
       <Tabs
         value={tab}

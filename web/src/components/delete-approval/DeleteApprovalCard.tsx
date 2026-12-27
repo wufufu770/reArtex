@@ -185,20 +185,36 @@ export function DeleteApprovalCard({
 export function DeleteApprovalPanel() {
   const [items, setItems] = React.useState<DeleteApproval[]>([]);
   const [error, setError] = React.useState("");
-  const [busyId, setBusyId] = React.useState("");
+  const [busyIds, setBusyIds] = React.useState<Record<string, boolean>>({});
   const [busyErr, setBusyErr] = React.useState<Record<string, string>>({});
   const [loaded, setLoaded] = React.useState(false);
   const [note, setNote] = React.useState("");
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  const decidingRef = React.useRef(new Set<string>());
 
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
+  // 序号/alive 守卫：5s 轮询的迟到响应不得覆盖裁决后的 refresh 结果。
   const refresh = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     try {
       const res = await api.deleteApprovals("pending");
+      if (!fresh()) return;
       setItems(res.approvals ?? []);
       setError("");
     } catch (err) {
+      if (!fresh()) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoaded(true);
+      if (fresh()) setLoaded(true);
     }
   }, []);
 
@@ -208,29 +224,42 @@ export function DeleteApprovalPanel() {
     return () => clearInterval(timer);
   }, [refresh]);
 
+  // 按 decisionId 逐单加锁：单条裁决失败/完成只解除该单，不影响其它在途裁决。
   const decide = async (id: string, action: "approve" | "deny", reason?: string) => {
-    setBusyId(id);
+    if (decidingRef.current.has(id)) return;
+    decidingRef.current.add(id);
+    setBusyIds((prev) => ({ ...prev, [id]: true }));
     setBusyErr((prev) => ({ ...prev, [id]: "" }));
     try {
       if (action === "approve") {
         const receipt = await api.deleteApprovalApprove(id);
         // 批准 ≠ 执行：本面板只列待审单，批准后该单离开列表；真实执行状态以
         // 台账为准，这里只回显服务端返回的状态，不承诺任何尚未发生的结果。
-        setNote(
-          `已批准 #${digestShort(id)}：台账状态 ${statusView(receipt.status).label}——批准不等于执行，删除尚未被执行；真实执行状态以台账为准（本面板只列待审单）。`,
-        );
+        if (aliveRef.current) {
+          setNote(
+            `已批准 #${digestShort(id)}：台账状态 ${statusView(receipt.status).label}——批准不等于执行，删除尚未被执行；真实执行状态以台账为准（本面板只列待审单）。`,
+          );
+        }
       } else {
         await api.deleteApprovalDeny(id, reason ?? "");
-        setNote("");
+        if (aliveRef.current) setNote("");
       }
       await refresh();
     } catch (err) {
+      if (!aliveRef.current) return;
       setBusyErr((prev) => ({
         ...prev,
         [id]: err instanceof Error ? err.message : String(err),
       }));
     } finally {
-      setBusyId("");
+      decidingRef.current.delete(id);
+      if (aliveRef.current) {
+        setBusyIds((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
     }
   };
 
@@ -251,7 +280,7 @@ export function DeleteApprovalPanel() {
             <DeleteApprovalCard
               key={row.id}
               approval={row}
-              busy={busyId === row.id}
+              busy={!!busyIds[row.id]}
               error={busyErr[row.id]}
               onApprove={(id) => void decide(id, "approve")}
               onDeny={(id, reason) => void decide(id, "deny", reason)}

@@ -41,29 +41,41 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
   });
   const [workerBackup, setWorkerBackup] = React.useState("");
 
+  const loadSeqRef = React.useRef(0);
+
   const load = React.useCallback(() => {
+    const seq = ++loadSeqRef.current;
     api
       .rolePolicy()
       .then((rawJson) => {
+        if (seq !== loadSeqRef.current) return;
         try {
-          const parsed = JSON.parse(rawJson || "{}") as Record<Lane, { primary?: number; backup?: number }>;
+          const parsed: unknown = JSON.parse(rawJson || "{}");
+          // 非对象/数组 JSON 同样拒绝：后端把 {} 视为合法空策略，坏值不可回显成空再保存覆盖
+          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("角色策略不是 JSON 对象");
+          }
+          const byLane = parsed as Record<Lane, { primary?: number; backup?: number } | undefined>;
           setLanes({
-            planner: parsed.planner?.primary ? String(parsed.planner.primary) : "",
-            worker: parsed.worker?.primary ? String(parsed.worker.primary) : "",
-            mainagent: parsed.mainagent?.primary ? String(parsed.mainagent.primary) : "",
-            normalizer: parsed.normalizer?.primary ? String(parsed.normalizer.primary) : "",
+            planner: byLane.planner?.primary ? String(byLane.planner.primary) : "",
+            worker: byLane.worker?.primary ? String(byLane.worker.primary) : "",
+            mainagent: byLane.mainagent?.primary ? String(byLane.mainagent.primary) : "",
+            normalizer: byLane.normalizer?.primary ? String(byLane.normalizer.primary) : "",
           });
-          setWorkerBackup(parsed.worker?.backup ? String(parsed.worker.backup) : "");
+          setWorkerBackup(byLane.worker?.backup ? String(byLane.worker.backup) : "");
           setLoadError("");
-        } catch {
-          /* 坏配置回显原样，保存时后端会拒 */
+        } catch (e) {
+          setLoadError(`角色策略 JSON 无效：${e instanceof Error ? e.message : String(e)}`);
         }
       })
       .catch((e) => {
+        if (seq !== loadSeqRef.current) return;
         // 读失败保留卡片（及上次成功值）并给出错误态，不只剩一条 toast
         setLoadError(e instanceof Error ? e.message : String(e));
       })
-      .finally(() => setLoaded(true));
+      .finally(() => {
+        if (seq === loadSeqRef.current) setLoaded(true);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -72,6 +84,10 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
 
   async function save() {
     if (saving) return;
+    if (loadError) {
+      toast.error("角色策略读取失败，请先重试读取再保存，以免空策略覆盖原配置");
+      return;
+    }
     // 组装 JSON；空 lane 不写入（未配置=回退任务链/全局）。
     const policy: Record<string, { primary: number; backup?: number }> = {};
     const entries: [Lane, string, string | undefined][] = [
@@ -114,7 +130,7 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
       <CardContent className="grid gap-4">
         {loadError && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
-            <span>读取角色策略失败：{loadError}</span>
+            <span>读取角色策略失败：{loadError}（已禁用编辑与保存，以免空策略覆盖原配置）</span>
             <Button size="sm" variant="outline" onClick={load}>
               重试
             </Button>
@@ -128,6 +144,7 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
               inputMode="numeric"
               placeholder={`profile id（留空=跟随任务链/全局）`}
               value={lanes[lane.key]}
+              disabled={!!loadError}
               onChange={(e) => setLanes((prev) => ({ ...prev, [lane.key]: e.target.value }))}
             />
             <p className="text-muted-foreground text-xs">{lane.hint}</p>
@@ -141,6 +158,7 @@ export function RolePolicyCard({ profiles, onSaved }: { profiles: LLMProfile[]; 
                   inputMode="numeric"
                   placeholder="primary 额度耗尽后自动轮换到它"
                   value={workerBackup}
+                  disabled={!!loadError}
                   onChange={(e) => setWorkerBackup(e.target.value)}
                 />
               </>

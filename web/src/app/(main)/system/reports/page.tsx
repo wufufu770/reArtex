@@ -552,7 +552,11 @@ export default function ReportsPage() {
       .then((r) => {
         toast.success("已创建");
         load();
-        return api.reportGet(r.id).then(openEditor);
+        // 回读/打开编辑器失败与创建失败分开报，避免把已创建误报为「创建失败」。
+        api
+          .reportGet(r.id)
+          .then(openEditor)
+          .catch((e) => toast.error(`已创建，但打开编辑器失败：${(e as Error).message}`));
       })
       .catch((e) => toast.error(`创建失败：${(e as Error).message}`));
   }
@@ -672,7 +676,11 @@ export default function ReportsPage() {
         toast.success(`已导入「${r.title}」`);
         setImportOpen(false);
         load();
-        return api.reportGet(r.id).then(openEditor);
+        // 回读/打开编辑器失败单独报，不误报为「导入失败」。
+        api
+          .reportGet(r.id)
+          .then(openEditor)
+          .catch((e) => toast.error(`已导入「${r.title}」，但打开编辑器失败：${(e as Error).message}`));
       })
       .catch((e) => toast.error(`导入失败：${(e as Error).message}`))
       .finally(() => setImporting(""));
@@ -1085,7 +1093,8 @@ export default function ReportsPage() {
             </Button>
           </div>
           <CardDescription>
-            全局单例；命名模板留空的字段回退这里 · Logo 仅允许 png，≤8MB（DOCX 封面只嵌 PNG），服务端做 realpath 逃逸校验
+            全局单例；命名模板留空的字段回退这里 · Logo 仅允许 png，≤8MB（DOCX 封面只嵌 PNG），服务端做 realpath
+            逃逸校验
           </CardDescription>
           {settingsError && (
             <div className="flex flex-wrap items-center gap-2 text-destructive text-sm">

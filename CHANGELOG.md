@@ -1,3 +1,13 @@
+## 0.18.351 — fix(web/reports/assets/approval/role-policy)：回读误报/轮询toast/抢单/坏JSON覆盖（STEP3-4 F1）
+
+**现状**：报告创建/导入成功后回读失败被误报失败；`assets-tab` 每 10s 重复错误 toast；删除审批 5s 轮询抢单且单一 `busyId` 并发串位；`role-policy-card` 坏 JSON 静默显示空策略并可保存 `{}` 覆盖原配置。
+
+**落地**：拆分写与回读两段 catch；资产页首错一次 toast + 显式错误条与重试；审批卡请求序号/alive 守卫 + 按 `decisionId` 逐单在途锁；角色策略解析校验必须为对象且 `loadError` 时禁用编辑与保存。
+
+**验证**：`npx tsc --noEmit` 无错误；14 个前端改动文件 `biome check --diagnostic-level=error` 全绿；`git diff --check` 通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.350 — fix(governance)：rsi_guard --base 逐条留痕校验闭合假通过门禁（STEP3-4 D-P2）
 
 **现状**：`rsi_guard.py --base` 的例外留痕仅做一次全区间子串匹配，一个 `--allow-tier0` 理由串即可放行 `base..HEAD` 全部 Tier-0 改动；`docs/SECURITY-HARDENING.md` 登记指针滞后于 0.18.340。
