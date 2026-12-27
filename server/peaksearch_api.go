@@ -342,6 +342,11 @@ func (s *Server) peakOverlaps(repo, title, body string) ([]peakOverlapHit, error
 	// 知识条目索引（主本文件的去重面）。
 	rows, err := pg.Query(`SELECT slug, title, repo FROM knowledge_entries WHERE ` + like("title") + ` ORDER BY updated_at DESC LIMIT 5`)
 	if err != nil {
+		// 知识条目索引尚未建表时按「无重叠」处理（与 db.ListKnowledgeCacheStats 的
+		// isUndefinedTableErr 同口径），其余真实 DB 错误仍上抛，不放宽 fail-closed。
+		if strings.Contains(err.Error(), "42P01") {
+			return nil, nil
+		}
 		return nil, err
 	}
 	for rows.Next() {

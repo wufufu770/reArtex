@@ -1,3 +1,13 @@
+## 0.18.454 — fix(server/tests)：镜像队列空DB竞态与peaksearch缺表兼容（C18回归）
+
+**现状**：`full_serial_427` 暴露 3 个 server 测试失败：`TestLLMHealthMirrorBoundedQueueAndClose`（`drainMu` 减慢入队致 worker 并发消费、队列长度 30≠64）与 `TestPeakSearchManualPathwayAndApprove`/`TestPeakSearchOverlapSuggestAndMerge`（`knowledge_entries` 未建表 42P01 被 0.18.411 上抛成 500）。
+
+**落地**：`llmHealthMirror.run()` 在 `pg==nil` 时不消费 jobs 保留有界淘汰语义；`peakOverlaps` 对 42P01 按「无重叠」兼容（其余真实 DB 错误仍上抛）。
+
+**验证**：`scripts/test-isolated.sh ./server -run '^TestLLMHealthMirrorBoundedQueueAndClose$|^TestPeakSearchManualPathwayAndApprove$|^TestPeakSearchOverlapSuggestAndMerge$'` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.453 — fix(intercept/osv/biz/miniprogram)：C十八轮1P1+3P2（AV1）
 
 **现状**：AS2 新正则缺旗前引号容忍致内置 DELETE deny 回退；批量差异裁决 `d.Exec` 错误被当普通 failed 吞掉；OSV 自愈两处失败分支无条件释放占位；`requireMasterKeyBlocked` 吞 `GetSetting` 错误致强制加密闸 fail-open。

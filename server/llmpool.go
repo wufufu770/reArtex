@@ -122,6 +122,12 @@ drain:
 }
 
 func (m *llmHealthMirror) run() {
+	// 无 DB 句柄时 apply 恒为 no-op：此时不消费 jobs，保留入队侧的满队列
+	// 淘汰语义（有界队列契约），避免 worker 与入队循环竞速消费导致队列永久不满。
+	if m.pg == nil {
+		<-m.ctx.Done()
+		return
+	}
 	for {
 		select {
 		case <-m.ctx.Done():
