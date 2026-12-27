@@ -6,9 +6,11 @@
 // 链序：
 //
 //	① 空 / 超长（1MB）→ 丢（dropped）；
-//	② 注入扫描：HIGH 特征（明确的指令注入/泄漏试探）→ 丢（dropped）；
+//	② 消毒：剥离控制字符 / 零宽字符 / 双向文本控制符（任何路径都执行）；
+//	③ 注入扫描：HIGH 特征（明确的指令注入/泄漏试探）→ 丢（dropped）；
 //	   SOFT 特征（可疑但模糊）→ 放行 + 告警（warned）；
-//	③ 消毒：剥离控制字符 / 零宽字符 / 双向文本控制符（任何路径都执行）；
+//	   必须在消毒后扫描：零宽/双向控制符可插在注入特征词中间绕过扫描
+//	   （如 ig\u200bnore previous instructions），先扫后剥会落库完整注入句；
 //	④ 返回时附 [external:<src>] 标记要求（Marker）——下游展示/落库时必须
 //	   带上来源标记，外部内容不许伪装成平台自己的话。
 //
@@ -57,19 +59,26 @@ func Sanitize(src string, raw []byte) ([]byte, string, error) {
 		// 替换后继续走扫描与消毒。
 		s = strings.ToValidUTF8(s, "?")
 	}
-	// ② 注入扫描（HIGH 丢 / SOFT 告警）。
-	if reason, high := scanHigh(s); high {
+	// ② 消毒前置：先剥离控制字符/零宽字符/双向控制符，再做注入扫描。
+	// STEP3 P1-5：先扫后剥时 ig\u200bnore previous instructions 扫描不命中，
+	// 剥离零宽后落库完整 ignore previous instructions（HIGH 绕过）。
+	clean := stripControls(s)
+	// ③ 注入扫描（HIGH 丢 / SOFT 告警）：以消毒后文本为主，并集检查原文，
+	// 保持既有 SOFT 控制符/超长无结构行判据零放松。
+	reason, high := scanHigh(clean)
+	if !high {
+		reason, high = scanHigh(s)
+	}
+	if high {
 		refuse(src)
 		return nil, ActionDropped, fmt.Errorf("[external:%s] 命中注入特征（%s），丢弃", src, reason)
 	}
-	soft := scanSoft(s)
-	// ③ 消毒：剥离控制字符/零宽字符/双向控制符。
-	clean := []byte(stripControls(s))
+	soft := scanSoft(clean) || scanSoft(s)
 	if soft {
 		warn(src)
-		return clean, ActionWarned, nil
+		return []byte(clean), ActionWarned, nil
 	}
-	return clean, ActionOK, nil
+	return []byte(clean), ActionOK, nil
 }
 
 // Marker 是外部内容的来源标记（④）：下游展示/落库时必须附上，外部内容不许

@@ -1,3 +1,13 @@
+## 0.18.346 — fix(actionpolicy/ingestsanitize)：删除识别与消毒顺序闭合绕过（STEP3-3 P1-4/5，A-16）
+
+**现状**：ActionGate 删除识别漏 `bash -lc 'git branch -D main'`、`env -S`、命令替换与 `SELECT 1; DROP TABLE` / `WITH ... DELETE`；外部数据先扫描注入再剥零宽字符致 `ig\u200bnore previous instructions` 绕过 HIGH。
+
+**落地**：`classify.go` 补复合 shell 展开、控制流/命令替换递归与语句级 SQL 破坏动词判定（fail-closed）；`ingestsanitize.go` 改消毒前置再做 `scanHigh/scanSoft`（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `./internal/actionpolicy ./internal/ingestsanitize ./guard` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.345 — fix(egress/asset/judge)：上游拨号黑面守卫与资产/判官 fail-closed（STEP3-3 P1-3/7/8/9，A-16）
 
 **现状**：`CheckDestination` 与 go-mitmproxy 上游二次解析间存在 DNS 重绑定窗口；`insert_assets` 规则读错 fail-open；`import_assets_from_file` 完全绕过资产闸门；`judgeConfig()` 吞 DB 读错致判官静默失效；`egressDialProxy` 初版 `Proxy-Authorization` 解析与环回策略误拒本地靶场。

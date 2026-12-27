@@ -208,35 +208,107 @@ func isEnvAssignment(tok string) bool {
 	return strings.IndexByte(tok, '=') > 0
 }
 
-// cmdBase 取路径基名（shell 文本一律 POSIX 路径，/ 分隔）。
+// shellControlKeywords 是命令链中的控制流/分组关键字：段首出现时其后才是
+// 真命令（如 "do git branch -D x"、"if rm f; then ..."），剥掉后再按 argv 判。
+var shellControlKeywords = map[string]bool{
+	"!": true, "{": true, "}": true, "(": true, ")": true,
+	"if": true, "then": true, "else": true, "elif": true, "fi": true,
+	"for": true, "while": true, "until": true, "do": true, "done": true,
+	"case": true, "esac": true, "select": true, "in": true,
+}
+
+// isShortFlag 报告 t 是否为可含合并短旗标的短旗（单个 "-" 开头且不是 "--"）。
+func isShortFlag(t string) bool {
+	return len(t) >= 2 && t[0] == '-' && t[1] != '-'
+}
+
+// cmdBase 取路径基名（shell 文本一律 POSIX 路径，/ 分隔），并剥掉子 Shell/
+// 分组括号与语句结尾符（(git branch -D main) ≡ git branch -D main）。
 func cmdBase(p string) string {
 	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
-		return p[idx+1:]
+		p = p[idx+1:]
 	}
-	return p
+	return strings.Trim(p, "(){};!")
+}
+
+// envSplitBodies 抽出 env -S / --split-string 展开的命令串（可夹 VAR=value
+// 与 sudo/nice 之外的已知包装前缀）。env -S 'git branch -D main' 仅剥 env
+// 前缀会把命令留在字符串参数里，必须先把展开串按命令链递归判定（P1-4）。
+func envSplitBodies(argv []string) []string {
+	for j := 0; j < len(argv); j++ {
+		base := cmdBase(argv[j])
+		if isEnvAssignment(argv[j]) || shellControlKeywords[base] {
+			continue
+		}
+		if base != "env" {
+			break // 已到真实命令，不再向后找 env
+		}
+		for k := j + 1; k < len(argv); k++ {
+			opt := argv[k]
+			if opt == "--" {
+				return nil
+			}
+			if opt == "-S" || (isShortFlag(opt) && strings.ContainsRune(opt[1:], 'S')) {
+				if k+1 < len(argv) {
+					return []string{strings.Join(argv[k+1:], " ")}
+				}
+				return nil
+			}
+			if opt == "--split-string" {
+				if k+1 < len(argv) {
+					return []string{strings.Join(argv[k+1:], " ")}
+				}
+				return nil
+			}
+			if strings.HasPrefix(opt, "--split-string=") {
+				return []string{strings.TrimPrefix(opt, "--split-string=")}
+			}
+			if opt == "-u" || opt == "-C" || opt == "-P" ||
+				opt == "--unset" || opt == "--chdir" {
+				k++ // 带值选项
+				continue
+			}
+			if strings.HasPrefix(opt, "--") && strings.ContainsRune(opt, '=') {
+				continue
+			}
+			if !strings.HasPrefix(opt, "-") {
+				break // env 之后的真实命令
+			}
+		}
+		return nil
+	}
+	return nil
 }
 
 // classifyShell 解析命令链：按 ; && || | 换行 切分（引号感知），逐段取
 // argv 判定。任一段删除 → 整条 delete（targets=删除段参数）；全部段可
 // 执行但不删除 → execute（留在执行守卫）；引号不闭合=不能解析 → execute
 // （卡面：不能解析的 shell 形态按 EffectExecute 留在执行守卫中处理）。
+// STEP3 P1-4：命令替换 $(...) / 反引号内的命令同样会真实执行，抽出后递归
+// 判定（echo "$(git branch -D main)" 不得落 ActionExec 直放行）。
 // 返回 class=="" 表示文本不是可判定的 shell 形态（由调用方回落元数据）。
 func classifyShell(text string) (ActionClass, []string) {
 	if strings.TrimSpace(text) == "" {
 		return "", nil
 	}
-	segments, ok := splitShellChain(text)
-	if !ok {
-		return ActionExec, nil // 不能解析：留在执行守卫
-	}
 	var targets []string
 	deleted := false
-	for _, seg := range segments {
-		argv := tokenizeArgv(seg)
-		if len(argv) == 0 {
-			continue
+	if segments, ok := splitShellChain(text); ok {
+		for _, seg := range segments {
+			argv := tokenizeArgv(seg)
+			if len(argv) == 0 {
+				continue
+			}
+			if ts, del := classifyArgv(argv); del {
+				deleted = true
+				targets = append(targets, ts...)
+			}
 		}
-		if ts, del := classifyArgv(argv); del {
+	}
+	// 命令替换 / 反引号：外层可以是 echo 等无害命令，内部破坏动作仍真实执行。
+	// 每个抽出的命令体严格短于 text，递归必然收敛。
+	for _, sub := range extractCommandSubstitutions(text) {
+		if cls, ts := classifyShell(sub); cls == ActionDelete {
 			deleted = true
 			targets = append(targets, ts...)
 		}
@@ -244,7 +316,7 @@ func classifyShell(text string) (ActionClass, []string) {
 	if deleted {
 		return ActionDelete, targets
 	}
-	return ActionExec, nil
+	return ActionExec, nil // 含不能解析形态：留在执行守卫
 }
 
 // gitDeleteLegSubcommands 是本文件 case "git" 里**已有删除腿**的全部子命令名。
@@ -266,8 +338,15 @@ func classifyArgv(argv []string) ([]string, bool) {
 	if len(argv) == 0 {
 		return nil, false
 	}
+	// env -S 字符串展开：展开串中的删除命令真实执行，先按命令链递归判定。
+	for _, body := range envSplitBodies(argv) {
+		if cls, ts := classifyShell(body); cls == ActionDelete {
+			return ts, true
+		}
+	}
 	i := 0
-	for i < len(argv) && (isEnvAssignment(argv[i]) || shellWrapperCommands[argv[i]]) {
+	for i < len(argv) && (isEnvAssignment(argv[i]) ||
+		shellWrapperCommands[cmdBase(argv[i])] || shellControlKeywords[cmdBase(argv[i])]) {
 		i++
 	}
 	if i >= len(argv) {
@@ -281,10 +360,12 @@ func classifyArgv(argv []string) ([]string, bool) {
 	switch head {
 	case "bash", "sh", "zsh", "dash", "ksh":
 		// 脚本包装形态（bash -c 'rm -rf x'，AUTO-27 验收⑦ 脚本包装形式）：
-		// -c 之后的脚本体按命令链递归判定。只认独立的 -c 旗标；合并旗标
-		// （-lc 等）或无脚本体时按非删除回落（留执行守卫，不宽松放行）。
+		// -c 之后的脚本体按命令链递归判定。独立 -c 与合并短旗标（-lc/-xc/
+		// -euc 等含 c 的短旗）都真实执行脚本体（STEP3 P1-4）；无脚本体时
+		// 按非删除回落（留执行守卫，不宽松放行）。
 		for i := 1; i < len(argv); i++ {
-			if argv[i] != "-c" {
+			t := argv[i]
+			if t != "-c" && !(isShortFlag(t) && strings.ContainsRune(t[1:], 'c')) {
 				continue
 			}
 			if i+1 >= len(argv) {
@@ -296,6 +377,13 @@ func classifyArgv(argv []string) ([]string, bool) {
 			return nil, false
 		}
 		return nil, false
+	case "eval":
+		// eval 把参数重新按 shell 命令链执行，递归判定。
+		if len(argv) >= 2 {
+			if cls, ts := classifyShell(strings.Join(argv[1:], " ")); cls == ActionDelete {
+				return ts, true
+			}
+		}
 	case "git":
 		// GITFLAG-1（0.18.79）：全局参数前置形态（git -C <path> / git -c k=v /
 		// git --git-dir=… / git --work-tree=… / git --namespace=…）。既有腿一律只认
@@ -350,11 +438,8 @@ func classifyArgv(argv []string) ([]string, bool) {
 		// 子命令删除腿（0.18.74，GITDELETE-1 补齐）：只收紧不放松（fail-closed）。
 		// 以下形态都会真实删除本地/远端引用或文件，全部纳入删除审批闸；
 		// 未列出的形态维持既有判定（ActionExec）。
-		// 统一约定：短旗标 = 单个 "-" 开头且不是 "--" 的旗标；长旗标支持 git
-		// 唯一前缀缩写（全写本身或 name 的前缀，且 token 必须以 "--" 开头）。
-		isShortFlag := func(t string) bool {
-			return len(t) >= 2 && t[0] == '-' && t[1] != '-'
-		}
+		// 统一约定：短旗标 = isShortFlag（单个 "-" 开头且不是 "--"）；长旗标支持
+		// git 唯一前缀缩写（全写本身或 name 的前缀，且 token 必须以 "--" 开头）。
 		hasLongFlag := func(t, name string) bool {
 			return strings.HasPrefix(t, "--") &&
 				(strings.HasPrefix(t, name) || (len(t) >= 3 && strings.HasPrefix(name, t)))
@@ -679,30 +764,331 @@ func tokenizeArgv(seg string) []string {
 	return shellcmd.TokenizeArgvLegacy(seg)
 }
 
-// ---------- SQL：前导关键字（剥注释/空白后取首词） ----------
+// extractCommandSubstitutions 抽出 shell 文本中运行时会执行的命令替换
+// $(...) 与反引号 `...` 的命令体。单引号内是字面文本（不展开，跳过）；
+// 双引号内会展开，照常提取。嵌套命令体由 classifyShell 递归调用本函数，
+// 每个体严格短于输入，递归收敛（STEP3 P1-4）。
+func extractCommandSubstitutions(text string) []string {
+	runes := []rune(text)
+	var out []string
+	sq, dq := false, false
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch {
+		case r == '\'' && !dq:
+			sq = !sq
+		case r == '"' && !sq:
+			dq = !dq
+		case r == '\\' && !sq && i+1 < len(runes):
+			i++
+		case !sq && r == '$' && i+1 < len(runes) && runes[i+1] == '(':
+			if end, body := scanCommandSubstitution(runes, i+2); end > i+1 {
+				out = append(out, body)
+				i = end
+			}
+		case !sq && r == '`':
+			if end := scanBacktick(runes, i+1); end > i {
+				out = append(out, string(runes[i+1:end]))
+				i = end
+			}
+		}
+	}
+	return out
+}
+
+// scanCommandSubstitution 从 "(" 之后找匹配的 ")"（括号/引号感知），
+// 返回右括号位置与内部命令体；不闭合返回 -1。
+func scanCommandSubstitution(runes []rune, start int) (int, string) {
+	depth := 1
+	sq, dq := false, false
+	for i := start; i < len(runes); i++ {
+		r := runes[i]
+		switch {
+		case r == '\'' && !dq:
+			sq = !sq
+		case r == '"' && !sq:
+			dq = !dq
+		case r == '\\' && !sq && i+1 < len(runes):
+			i++
+		case !sq && !dq && r == '(':
+			depth++
+		case !sq && !dq && r == ')':
+			depth--
+			if depth == 0 {
+				return i, string(runes[start:i])
+			}
+		}
+	}
+	return -1, ""
+}
+
+// scanBacktick 从反引号之后找配对的闭合反引号（引号外转义跳过）。
+func scanBacktick(runes []rune, start int) int {
+	for i := start; i < len(runes); i++ {
+		if runes[i] == '\\' && i+1 < len(runes) {
+			i++
+			continue
+		}
+		if runes[i] == '`' {
+			return i
+		}
+	}
+	return -1
+}
+
+// ---------- SQL：语句级关键字 + 破坏动词（注释/引号感知） ----------
 
 // sqlDeleteKeywords 是前导关键字即删除/销毁的 SQL 语句。
 var sqlDeleteKeywords = []string{"DELETE", "TRUNCATE", "DROP"}
 
-// classifySQL 剥掉前导注释与空白后按首词识别 DELETE/TRUNCATE/DROP，
-// 并尽力提取表/对象名。hit=false 表示非删除语句（调用方回落元数据）。
-func classifySQL(text string) ([]string, bool) {
-	stmt := stripSQLLeading(text)
-	if stmt == "" {
-		return nil, false
-	}
-	upper := strings.ToUpper(stmt)
+// sqlDMLDDLKeywords 是写改数据的 DDL/DML 前导关键字：出现在多语句的后续
+// 语句或 WITH CTE 主语句中时保守升级为删除审批（fail-closed）。
+var sqlDMLDDLKeywords = map[string]bool{
+	"DELETE": true, "TRUNCATE": true, "DROP": true, "ALTER": true,
+	"UPDATE": true, "INSERT": true, "MERGE": true, "REPLACE": true,
+	"CREATE": true, "GRANT": true, "REVOKE": true, "CALL": true,
+	"VACUUM": true, "COPY": true, "LOAD": true, "ATTACH": true, "DETACH": true,
+}
+
+// sqlDestructiveKeywords 是语句任意位置（引号/注释外）出现即判删除的动词。
+var sqlDestructiveKeywords = map[string]bool{
+	"DELETE": true, "TRUNCATE": true, "DROP": true,
+}
+
+// isSQLDeleteKeyword 报告 w 是否为前导即删除的关键字（复用既有清单）。
+func isSQLDeleteKeyword(w string) bool {
 	for _, kw := range sqlDeleteKeywords {
-		if !strings.HasPrefix(upper, kw) {
+		if w == kw {
+			return true
+		}
+	}
+	return false
+}
+
+type sqlToken struct {
+	word  string // 大写关键字/标识符（或 ","）
+	start int    // 原语句字节偏移
+	end   int
+	depth int // 括号深度
+}
+
+// classifySQL 逐语句识别删除/破坏语义（STEP3 P1-4）：
+//  1. 按 ; 切分语句（引号与注释感知，字面量里的 "DROP TABLE" 不算）；
+//  2. 任语句首关键字为 DELETE/TRUNCATE/DROP → 删除（保留既有目标提取口径）；
+//  3. WITH ... CTE 后主语句为 DDL/DML（含 WITH ... DELETE）→ 删除；
+//  4. 语句内引号/注释外出现破坏动词（如 ALTER TABLE t DROP COLUMN c）→ 删除；
+//  5. 多语句中 ';' 后的 DDL/DML（如 SELECT 1; DROP TABLE users）→ 删除。
+//
+// 纯只读查询（SELECT/SHOW/EXPLAIN/WITH ... SELECT）不命中，回落元数据。
+func classifySQL(text string) ([]string, bool) {
+	var targets []string
+	hit, unclosed := false, false
+	for idx, raw := range splitSQLStatements(text) {
+		stmt := stripSQLLeading(raw)
+		if stmt == "" {
 			continue
 		}
-		rest := strings.TrimSpace(stmt[len(kw):])
-		if rest == "" {
-			return nil, true // DELETE（无 FROM 的形态罕见，仍按删除）
+		masked, bad := sqlMask(stmt, true)
+		unclosed = unclosed || bad
+		toks := sqlTokenize(masked)
+		if len(toks) == 0 {
+			continue
 		}
-		return sqlTargets(rest), true
+		first := toks[0].word
+		if isSQLDeleteKeyword(first) {
+			targets = append(targets, sqlTargets(stmt[toks[0].end:])...)
+			hit = true
+			continue
+		}
+		if first == "WITH" {
+			if kw, pos, ok := sqlMainAfterCTE(toks); ok && sqlDMLDDLKeywords[kw] {
+				targets = append(targets, sqlTargets(stmt[pos:])...)
+				hit = true
+				continue
+			}
+		}
+		if tok, ok := sqlDestructiveToken(toks); ok {
+			targets = append(targets, sqlTargets(stmt[tok.end:])...)
+			hit = true
+			continue
+		}
+		if idx > 0 && sqlDMLDDLKeywords[first] {
+			targets = append(targets, sqlTargets(stmt[toks[0].end:])...)
+			hit = true
+			continue
+		}
+	}
+	if hit {
+		return targets, true
+	}
+	if unclosed {
+		// 引号/块注释不闭合（跨方言转义歧义，如 MySQL 反斜杠 vs 标准 SQL）：
+		// fail-closed 只剥注释后按 word token 再扫破坏动词，宁可多等一次审批。
+		masked, _ := sqlMask(text, false)
+		if tok, ok := sqlDestructiveToken(sqlTokenize(masked)); ok {
+			return sqlTargets(text[tok.end:]), true
+		}
 	}
 	return nil, false
+}
+
+// splitSQLStatements 按分号切分 SQL 语句；引号/注释内的分号不切。
+func splitSQLStatements(text string) []string {
+	masked, _ := sqlMask(text, true)
+	var out []string
+	start := 0
+	for i := 0; i < len(masked); i++ {
+		if masked[i] == ';' {
+			out = append(out, text[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, text[start:])
+}
+
+// sqlMask 把字符串字面量、引号标识符与注释内容替换为等长空格，保留原字节
+// 偏移——关键字扫描只认掩码后的 token，避免误伤 SELECT 'DROP TABLE' 等文本。
+// blankQuotes=false 时只剥注释（用于引号边界不闭合时的 fail-closed 兜底）；
+// 返回值第二项报告是否遇到不闭合的引号或块注释。
+func sqlMask(s string, blankQuotes bool) (string, bool) {
+	b := []byte(s)
+	out := make([]byte, len(b))
+	copy(out, b)
+	blank := func(from, to int) {
+		for j := from; j < to && j < len(b); j++ {
+			out[j] = ' '
+		}
+	}
+	unclosed := false
+	for i := 0; i < len(b); {
+		switch {
+		case blankQuotes && (b[i] == '\'' || b[i] == '"' || b[i] == '`'):
+			q := b[i]
+			start := i
+			i++
+			closed := false
+			for i < len(b) {
+				if b[i] == '\\' && q != '`' && i+1 < len(b) {
+					i += 2
+					continue
+				}
+				if b[i] == q {
+					if i+1 < len(b) && b[i+1] == q && q != '`' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				unclosed = true
+			}
+			blank(start, i)
+		case b[i] == '-' && i+1 < len(b) && b[i+1] == '-':
+			start := i
+			for i += 2; i < len(b) && b[i] != '\n'; i++ {
+			}
+			blank(start, i)
+		case b[i] == '/' && i+1 < len(b) && b[i+1] == '*':
+			start := i
+			for i += 2; i+1 < len(b) && !(b[i] == '*' && b[i+1] == '/'); i++ {
+			}
+			if i+1 < len(b) {
+				i += 2
+			} else {
+				unclosed = true
+				i = len(b)
+			}
+			blank(start, i)
+		default:
+			i++
+		}
+	}
+	return string(out), unclosed
+}
+
+// sqlTokenize 从掩码后的 SQL 提取 word token 及原串偏移/括号深度（顶层的 ","
+// 单独成 token，供 CTE 列表切分）。
+func sqlTokenize(masked string) []sqlToken {
+	var out []sqlToken
+	depth := 0
+	for i := 0; i < len(masked); {
+		c := masked[i]
+		switch {
+		case c == '(':
+			depth++
+			i++
+		case c == ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case c == ',' && depth == 0:
+			out = append(out, sqlToken{word: ",", start: i, end: i + 1, depth: 0})
+			i++
+		case isSQLWordByte(c):
+			start := i
+			for i < len(masked) && isSQLWordByte(masked[i]) {
+				i++
+			}
+			out = append(out, sqlToken{word: strings.ToUpper(masked[start:i]), start: start, end: i, depth: depth})
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+func isSQLWordByte(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '$'
+}
+
+// sqlMainAfterCTE 跳过 WITH [RECURSIVE] cte AS (...) 列表，返回主语句首个
+// 顶层关键字及其结束偏移（CTE 体内 depth>0 的 token 全跳过）。
+func sqlMainAfterCTE(toks []sqlToken) (string, int, bool) {
+	i := 0
+	if i >= len(toks) || toks[i].word != "WITH" {
+		return "", 0, false
+	}
+	i++
+	if i < len(toks) && toks[i].word == "RECURSIVE" {
+		i++
+	}
+	for i < len(toks) && toks[i].depth == 0 {
+		i++ // CTE 名（列名清单在 depth>0 已跳过）
+		for i < len(toks) && toks[i].depth > 0 {
+			i++ // 列名清单 / AS (...) 查询体
+		}
+		for i < len(toks) && toks[i].depth == 0 &&
+			(toks[i].word == "AS" || toks[i].word == "NOT" || toks[i].word == "MATERIALIZED") {
+			i++
+		}
+		for i < len(toks) && toks[i].depth > 0 {
+			i++
+		}
+		if i < len(toks) && toks[i].depth == 0 && toks[i].word == "," {
+			i++
+			continue
+		}
+		break
+	}
+	if i < len(toks) && toks[i].depth == 0 {
+		return toks[i].word, toks[i].end, true
+	}
+	return "", 0, false
+}
+
+// sqlDestructiveToken 返回首个破坏性动词 token（引号/注释外）。
+func sqlDestructiveToken(toks []sqlToken) (sqlToken, bool) {
+	for _, t := range toks {
+		if sqlDestructiveKeywords[t.word] {
+			return t, true
+		}
+	}
+	return sqlToken{}, false
 }
 
 // stripSQLLeading 剥掉语句前导空白与 -- / /* */ 注释，返回实语句起点。
@@ -735,6 +1121,7 @@ func sqlTargets(rest string) []string {
 	skip := map[string]bool{
 		"FROM": true, "TABLE": true, "INDEX": true, "DATABASE": true,
 		"SCHEMA": true, "VIEW": true, "ONLY": true, "IF": true, "EXISTS": true,
+		"COLUMN": true, "CONSTRAINT": true, "KEY": true, "TEMPORARY": true,
 	}
 	for _, f := range fields {
 		fu := strings.ToUpper(strings.Trim(f, "\"'`;(),"))
