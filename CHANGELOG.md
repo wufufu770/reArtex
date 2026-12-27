@@ -1,3 +1,23 @@
+## 0.18.458 — fix(convert/nuclei/sod)：P1-9/10/11 解码炸弹/模板详情/once原子占用（A-16）
+
+**现状（独立审计 P1-10/11 ✅、P1-9 ⚠️ 已钉）**：JPEG/PDF 转换无像素页数输出上限且重复追加 render_images；`SearchNucleiTemplates(limit<=0)` 回退 50 致详情/工具仅前 50 可查；SoD once 人工改判先 SELECT 后 DELETE 非原子、调用处吞错且 use_count 从不更新。
+
+**落地**：图片 DecodeConfig 像素/体积上限、pdfinfo 页数预检与单页/累计输出上限及幂等替换；新增 `GetNucleiTemplateByID` 精确查询并修正过滤 count；once 凭据改原子占用（0 行 fail-closed）并同步 use_count/last_used_at（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
+## 0.18.458 — fix(convert/nuclei/sod)：P1-9/10/11 解码炸弹/模板详情/once原子占用
+
+**现状（独立审计 P1-10/11 ✅、P1-9 ⚠️ 已钉）**：JPEG/PDF 转换无像素页数输出上限且重复追加 render_images；`SearchNucleiTemplates(limit<=0)` 回退 50 致详情/工具仅前 50 可查；SoD once 人工改判先 SELECT 后 DELETE 非原子、调用处吞错且 use_count 从不更新。
+
+**落地**：图片 DecodeConfig 像素/体积上限、pdfinfo 页数预检与单页/累计输出上限及幂等替换；新增 `GetNucleiTemplateByID` 精确查询并修正过滤 count；once 凭据改原子占用（0 行 fail-closed）并同步 use_count/last_used_at。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.457 — fix(approvals/leases/reap)：P1-6/7/8 行数读错与租约新鲜度CAS
 
 **现状（独立审计 P1-6/7/8 ✅）**：`ApproveDelete` 吞 `RowsAffected()` 错静默当成功；`validationLeaseOwners` 以 ctx 裸指针作 sync.Map 键且从不 Delete；`ReapPendingIntercepts` 两步读 owner/heartbeat 不参与 CAS 致误杀刚续心跳审批。

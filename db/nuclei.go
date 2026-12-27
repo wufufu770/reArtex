@@ -10,6 +10,7 @@ package db
 //   - 同步 run 三步制：任何一步失败都 RecordNucleiSyncRun（error 字段），不静默。
 
 import (
+	"database/sql"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -147,15 +148,12 @@ func (d *DB) DeleteNucleiSubscription(id int64) error {
 	return err
 }
 
-// SearchNucleiTemplates 检索模板：q（FTS on id+name）、severity、tag、cve 可组合；
-// 全空 = 全量（limit 封顶）。只读。
-func (d *DB) SearchNucleiTemplates(q, severity, tag, cve string, limit int) ([]NucleiTemplate, error) {
-	if err := d.EnsureNucleiSchema(); err != nil {
-		return nil, err
-	}
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
+const nucleiTemplateCols = `id, COALESCE(name,''), COALESCE(severity,''),
+	COALESCE(array_to_string(tags,','),''), COALESCE(array_to_string(cve_ids,','),''),
+	COALESCE(source_id,0), path`
+
+// nucleiTemplateWhere 构造检索与计数共用的过滤条件（防 total 与列表条件漂移）。
+func nucleiTemplateWhere(q, severity, tag, cve string) (string, []any) {
 	where := []string{"1=1"}
 	args := []any{}
 	if strings.TrimSpace(q) != "" {
@@ -174,9 +172,53 @@ func (d *DB) SearchNucleiTemplates(q, severity, tag, cve string, limit int) ([]N
 		args = append(args, "%"+strings.ToUpper(strings.TrimSpace(cve))+"%")
 		where = append(where, fmt.Sprintf("EXISTS (SELECT 1 FROM unnest(cve_ids) c WHERE c LIKE $%d)", len(args)))
 	}
+	return strings.Join(where, " AND "), args
+}
+
+// splitNucleiList 把 array_to_string 结果拆回 []string（nuclei 的 tag/CVE
+// 不含逗号，安全）；空数组给空表不吐 null。
+func splitNucleiList(raw string) []string {
+	if raw == "" {
+		return []string{}
+	}
+	return strings.Split(raw, ",")
+}
+
+// GetNucleiTemplateByID 按主键精确取单条模板；无行返回 (nil, nil)。
+// 详情端点与 agent nuclei_lookup 用它，避免先取 limit=50 再线性扫描漏掉
+// 排序靠后的模板（P1-10）。
+func (d *DB) GetNucleiTemplateByID(id string) (*NucleiTemplate, error) {
+	if err := d.EnsureNucleiSchema(); err != nil {
+		return nil, err
+	}
+	var t NucleiTemplate
+	var tagsRaw, cvesRaw string
+	err := d.QueryRow(`SELECT `+nucleiTemplateCols+` FROM nuclei_templates WHERE id=$1`, id).
+		Scan(&t.ID, &t.Name, &t.Severity, &tagsRaw, &cvesRaw, &t.SourceID, &t.Path)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	t.Tags = splitNucleiList(tagsRaw)
+	t.CVEIDs = splitNucleiList(cvesRaw)
+	return &t, nil
+}
+
+// SearchNucleiTemplates 检索模板：q（FTS on id+name）、severity、tag、cve 可组合；
+// 全空 = 全量（limit 封顶）。只读。
+func (d *DB) SearchNucleiTemplates(q, severity, tag, cve string, limit int) ([]NucleiTemplate, error) {
+	if err := d.EnsureNucleiSchema(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	where, args := nucleiTemplateWhere(q, severity, tag, cve)
 	args = append(args, limit)
-	qry := `SELECT id, COALESCE(name,''), COALESCE(severity,''), COALESCE(array_to_string(tags,','),''), COALESCE(array_to_string(cve_ids,','),''), COALESCE(source_id,0), path
-FROM nuclei_templates WHERE ` + strings.Join(where, " AND ") +
+	qry := `SELECT ` + nucleiTemplateCols + `
+FROM nuclei_templates WHERE ` + where +
 		` ORDER BY severity='critical' DESC, severity='high' DESC, id LIMIT $` + fmt.Sprint(len(args))
 	rows, err := d.Query(qry, args...)
 	if err != nil {
@@ -190,21 +232,23 @@ FROM nuclei_templates WHERE ` + strings.Join(where, " AND ") +
 		if err := rows.Scan(&t.ID, &t.Name, &t.Severity, &tagsRaw, &cvesRaw, &t.SourceID, &t.Path); err != nil {
 			return nil, err
 		}
-		// pgx stdlib 下 text[] 不直接进 []string——array_to_string 转逗号串再拆
-		//（nuclei 的 tag/CVE 不含逗号，安全）；空数组给空表不吐 null。
-		if tagsRaw != "" {
-			t.Tags = strings.Split(tagsRaw, ",")
-		} else {
-			t.Tags = []string{}
-		}
-		if cvesRaw != "" {
-			t.CVEIDs = strings.Split(cvesRaw, ",")
-		} else {
-			t.CVEIDs = []string{}
-		}
+		t.Tags = splitNucleiList(tagsRaw)
+		t.CVEIDs = splitNucleiList(cvesRaw)
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// CountNucleiTemplatesByFilter 按与 SearchNucleiTemplates 完全一致的过滤条件
+// 统计命中总数（返回给检索端点的 total，不再用 CountNucleiTemplates(0) 全库数）。
+func (d *DB) CountNucleiTemplatesByFilter(q, severity, tag, cve string) (int64, error) {
+	if err := d.EnsureNucleiSchema(); err != nil {
+		return 0, err
+	}
+	where, args := nucleiTemplateWhere(q, severity, tag, cve)
+	var n int64
+	err := d.QueryRow(`SELECT count(*) FROM nuclei_templates WHERE `+where, args...).Scan(&n)
+	return n, err
 }
 
 // CountNucleiTemplates 数某源（或全库 sourceID<=0）的模板行数。

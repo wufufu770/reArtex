@@ -67,7 +67,10 @@ func (s *Server) nucleiSearchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// NUCLEI-TOTAL-ERR-1：总数读失败不得返回 200 total:0（前端会渲染「共 0 条」并锁死分页）。
-	total, err := pg.CountNucleiTemplates(0)
+	// P1-10：total 必须与本次 q/severity/tag/cve 过滤条件一致。
+	total, err := pg.CountNucleiTemplatesByFilter(
+		r.URL.Query().Get("q"), r.URL.Query().Get("severity"),
+		r.URL.Query().Get("tag"), r.URL.Query().Get("cve"))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "统计模板总数失败: "+err.Error())
 		return
@@ -86,17 +89,11 @@ func (s *Server) nucleiGetHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid template id")
 		return
 	}
-	metas, err := pg.SearchNucleiTemplates("", "", "", "", 0)
+	// P1-10：主键精确查询，不经过 limit=50 的检索清单再线性扫描。
+	found, err := pg.GetNucleiTemplateByID(tplID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	var found *db.NucleiTemplate
-	for i := range metas {
-		if metas[i].ID == tplID {
-			found = &metas[i]
-			break
-		}
 	}
 	if found == nil {
 		writeErr(w, http.StatusNotFound, "template not found")
@@ -404,16 +401,10 @@ func (s *Server) toolNucleiLookup() actool.CoreTool {
 				return actool.Errorf("id 必填"), nil
 			}
 			pg := s.m.PG()
-			templates, err := pg.SearchNucleiTemplates("", "", "", "", 0)
+			// P1-10：主键精确查询，不经过 limit=50 的检索清单再线性扫描。
+			found, err := pg.GetNucleiTemplateByID(a.ID)
 			if err != nil {
 				return actool.Errorf("模板读取失败: " + err.Error()), nil
-			}
-			var found *db.NucleiTemplate
-			for i := range templates {
-				if templates[i].ID == a.ID {
-					found = &templates[i]
-					break
-				}
 			}
 			if found == nil {
 				return actool.Errorf("模板不存在: " + a.ID), nil

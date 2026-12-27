@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"image/png"
 	"net/url"
@@ -37,9 +38,37 @@ import (
 // 状态呈现「工具未装」而不是「文件坏了」。
 var ErrConverterUnavailable = errors.New("转换器后端不可用")
 
+// ErrImageTooLarge 图片解码/出图超过资源上限（解码炸弹或超大 PDF 防护）。
+var ErrImageTooLarge = errors.New("图片像素或体积超限")
+
 // ConvertTimeoutDefault 单附件转换超时（卡面默认 120 秒；超时记失败不阻塞
 // 上传——异步化由调用方负责）。
 const ConvertTimeoutDefault = 120 * time.Second
+
+// 转换资源上限（P1-9）：先校验头信息/页数再分配解码缓冲或启动出图，
+// 防「极小字节声明巨大像素」的解码炸弹与批量出图耗尽内存/磁盘。
+const (
+	maxImagePixels      = 16_000_000 // 单图 16MP（解码后 RGBA ≈ 64MB）
+	maxImageDimension   = 8192       // 单边上限
+	maxPageBytes        = 32 << 20   // 单页 PNG 上限 32MB
+	maxTotalOutputBytes = 128 << 20  // 单次转换页图总量上限 128MB
+	maxPDFPages         = 50         // PDF 转换页数上限
+)
+
+// checkImageLimits 统一校验单图尺寸与字节体积（PNG IHDR / JPEG DecodeConfig 后调用）。
+func checkImageLimits(w, h int, size int64) error {
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("图片尺寸非法：%dx%d", w, h)
+	}
+	if w > maxImageDimension || h > maxImageDimension || int64(w)*int64(h) > maxImagePixels {
+		return fmt.Errorf("%w：%dx%d 超过上限（单边 %d px / 总像素 %d）",
+			ErrImageTooLarge, w, h, maxImageDimension, maxImagePixels)
+	}
+	if size > maxPageBytes {
+		return fmt.Errorf("%w：单图 %d 字节超过上限 %d", ErrImageTooLarge, size, maxPageBytes)
+	}
+	return nil
+}
 
 // Converter 是单类附件的转换器：输入源文件路径，输出每页一张 PNG 的路径列表
 // （页序 1 基）。实现不写死命令：pdftoppm / soffice / 纯 Go 后端都实现同一
@@ -122,9 +151,43 @@ func (c pdftoppmConverter) Kind() string { return "pdf" }
 
 var pdfPageRe = regexp.MustCompile(`-(\d+)\.png$`)
 
+// parsePDFPageCount 从 pdfinfo 输出提取 Pages 字段。
+func parsePDFPageCount(out []byte) (int, error) {
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "Pages:") {
+			n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "Pages:")))
+			if err != nil || n <= 0 {
+				return 0, fmt.Errorf("pdfinfo 页数解析失败: %q", line)
+			}
+			return n, nil
+		}
+	}
+	return 0, fmt.Errorf("pdfinfo 输出缺少 Pages 字段")
+}
+
 func (c pdftoppmConverter) Convert(ctx context.Context, src, outDir string) ([]string, error) {
+	// pdfinfo 页数预检：超大 PDF 在出图前即拒；pdfinfo 与 pdftoppm 同属
+	// poppler-utils，缺失时由下方 -f/-l 与产出页数/体积复核兜底。
+	if infoBin, err := exec.LookPath("pdfinfo"); err == nil {
+		cmd := exec.CommandContext(ctx, infoBin, src)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("PDF 页数预检超时/取消: %w", ctx.Err())
+			}
+			return nil, fmt.Errorf("pdfinfo 失败: %v: %s", err, clipOut(out))
+		} else {
+			n, err := parsePDFPageCount(out)
+			if err != nil {
+				return nil, err
+			}
+			if n > maxPDFPages {
+				return nil, fmt.Errorf("%w：PDF 共 %d 页，超过上限 %d 页", ErrImageTooLarge, n, maxPDFPages)
+			}
+		}
+	}
 	prefix := filepath.Join(outDir, "page")
-	cmd := exec.CommandContext(ctx, c.bin, "-png", "-r", "110", src, prefix)
+	// -f 1 -l maxPDFPages 是页数硬上界（即便 pdfinfo 不可用或页数谎报）。
+	cmd := exec.CommandContext(ctx, c.bin, "-png", "-r", "110", "-f", "1", "-l", fmt.Sprint(maxPDFPages), src, prefix)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("PDF 转换超时/取消: %w", ctx.Err())
@@ -138,21 +201,50 @@ func (c pdftoppmConverter) Convert(ctx context.Context, src, outDir string) ([]s
 	type pageFile struct {
 		page int
 		path string
+		size int64
 	}
 	var pages []pageFile
+	var totalBytes int64
 	for _, e := range entries {
 		if m := pdfPageRe.FindStringSubmatch(e.Name()); m != nil {
+			info, err := e.Info()
+			if err != nil {
+				return nil, err
+			}
 			n, _ := strconv.Atoi(m[1])
-			pages = append(pages, pageFile{n, filepath.Join(outDir, e.Name())})
+			sz := info.Size()
+			totalBytes += sz
+			if sz > maxPageBytes || totalBytes > maxTotalOutputBytes {
+				return nil, fmt.Errorf("%w：PDF 出图体积超限（单页 %d / 累计 %d 字节）",
+					ErrImageTooLarge, sz, totalBytes)
+			}
+			pages = append(pages, pageFile{n, filepath.Join(outDir, e.Name()), sz})
 		}
 	}
 	if len(pages) == 0 {
 		return nil, fmt.Errorf("pdftoppm 未产出页图（源可能损坏）")
 	}
+	if len(pages) > maxPDFPages {
+		return nil, fmt.Errorf("%w：PDF 产出 %d 页，超过上限 %d 页", ErrImageTooLarge, len(pages), maxPDFPages)
+	}
 	// 页序稳定输出。
 	for i := 1; i < len(pages); i++ {
 		for j := i; j > 0 && pages[j].page < pages[j-1].page; j-- {
 			pages[j], pages[j-1] = pages[j-1], pages[j]
+		}
+	}
+	// 逐页按 IHDR 校验单页像素上限（超大页面在读入内存前拦下）。
+	for _, pf := range pages {
+		png, err := os.ReadFile(pf.path)
+		if err != nil {
+			return nil, err
+		}
+		w, h, err := renderstore.PNGDimensions(png)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 页产物不是合法 PNG: %w", pf.page, err)
+		}
+		if err := checkImageLimits(w, h, pf.size); err != nil {
+			return nil, fmt.Errorf("第 %d 页: %w", pf.page, err)
 		}
 	}
 	out := make([]string, len(pages))
@@ -217,11 +309,27 @@ func (c imageConverter) Convert(ctx context.Context, src, outDir string) ([]stri
 	}
 	switch {
 	case len(raw) >= 8 && string(raw[1:4]) == "PNG":
-		if _, _, err := renderstore.PNGDimensions(raw); err != nil {
+		w, h, err := renderstore.PNGDimensions(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkImageLimits(w, h, int64(len(raw))); err != nil {
 			return nil, err
 		}
 		return []string{src}, nil // PNG 原样直通
 	case len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xD8:
+		// 解码炸弹防护：先只解析头信息取宽高并钉死像素上限，再允许
+		// jpeg.Decode 分配完整解码缓冲。
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("JPEG 头解析失败: %w", err)
+		}
+		if format != "jpeg" {
+			return nil, fmt.Errorf("不是 PNG/JPEG 图片")
+		}
+		if err := checkImageLimits(cfg.Width, cfg.Height, int64(len(raw))); err != nil {
+			return nil, err
+		}
 		img, err := jpeg.Decode(bytes.NewReader(raw))
 		if err != nil {
 			return nil, fmt.Errorf("JPEG 解码失败: %w", err)
@@ -353,7 +461,15 @@ func (p *Pipeline) convert(ctx context.Context, att *db.FindingAttachment) ([]Co
 	if err != nil {
 		return nil, err
 	}
-	out := make([]ConvertedPage, 0, len(pagePaths))
+	// 所有页先完成尺寸/体积校验，再落盘与写库——任一步失败保留既有页图行
+	// （fail-visible），不留半套新行。
+	type readyPage struct {
+		png  []byte
+		w, h int
+		hash string
+	}
+	ready := make([]readyPage, 0, len(pagePaths))
+	var totalBytes int64
 	for i, pp := range pagePaths {
 		png, err := os.ReadFile(pp)
 		if err != nil {
@@ -363,25 +479,47 @@ func (p *Pipeline) convert(ctx context.Context, att *db.FindingAttachment) ([]Co
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 页产物不是合法 PNG: %w", i+1, err)
 		}
+		if err := checkImageLimits(w, h, int64(len(png))); err != nil {
+			return nil, fmt.Errorf("第 %d 页: %w", i+1, err)
+		}
+		totalBytes += int64(len(png))
+		if totalBytes > maxTotalOutputBytes {
+			return nil, fmt.Errorf("%w：单次转换输出总量超限 %d 字节", ErrImageTooLarge, totalBytes)
+		}
 		hash, err := p.Images.Save(png)
 		if err != nil {
 			return nil, err
 		}
-		id, err := p.Store.DB.InsertRenderImage(db.InsertRenderImageInput{
-			FindingID:  att.FindingID,
-			Kind:       db.RenderImageAttachmentPage,
-			Summary:    fmt.Sprintf("附件 %s 第 %d 页", att.Name, i+1),
-			Hash:       hash,
-			Width:      w,
-			Height:     h,
-			Size:       int64(len(png)),
-			Page:       i + 1,
-			SourceName: att.Name,
-		})
+		ready = append(ready, readyPage{png: png, w: w, h: h, hash: hash})
+	}
+	// 重复转换幂等：按 (finding_id, source_name, kind) 清理旧页图索引行后，
+	// 在同一事务内插入新页序，绝不重复追加行；旧行仅在本次转换成功后才移除。
+	tx, err := p.Store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec(`DELETE FROM render_images
+		WHERE finding_id=$1 AND source_name=$2 AND kind=$3`,
+		att.FindingID, att.Name, db.RenderImageAttachmentPage); err != nil {
+		return nil, fmt.Errorf("清理旧附件页图索引失败: %w", err)
+	}
+	out := make([]ConvertedPage, 0, len(ready))
+	for i, pg := range ready {
+		var id int64
+		err := tx.QueryRow(`INSERT INTO render_images
+			(finding_id, kind, side, snapshot_id, summary, hash, width, height, size, page, source_name)
+			VALUES ($1,$2,'','',$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+			att.FindingID, db.RenderImageAttachmentPage,
+			fmt.Sprintf("附件 %s 第 %d 页", att.Name, i+1),
+			pg.hash, pg.w, pg.h, int64(len(pg.png)), i+1, att.Name).Scan(&id)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("登记渲染图失败: %w", err)
 		}
-		out = append(out, ConvertedPage{Page: i + 1, ImageID: id, Source: att.Name, SHA256: hash})
+		out = append(out, ConvertedPage{Page: i + 1, ImageID: id, Source: att.Name, SHA256: pg.hash})
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

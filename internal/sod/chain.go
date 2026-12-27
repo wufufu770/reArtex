@@ -658,6 +658,18 @@ func (c *Chain) PreToolUse(ctx context.Context, name string, input []byte) (bool
 			log.Printf("[sod] 查人工改判凭据失败（按无凭据继续）: %v", oerr)
 		}
 		if oerr == nil && ovr != nil {
+			// P1-11：先原子占用凭据再铸执行凭证。once 走单条 DELETE ... RETURNING，
+			// task/task_tool 走原子 UPDATE(use_count+1, last_used_at=now())；
+			// 0 行（并发已被占用/过期）即 fail-closed 拒绝，不吞错、不铸凭证。
+			if ovr.Scope == "once" {
+				if cerr := c.deps.DB.ConsumeSodManualOverride(ovr.ID); cerr != nil {
+					log.Printf("[sod] 占用 once 人工改判凭据失败（fail-closed）override=%d: %v", ovr.ID, cerr)
+					return c.deny(ctx, call, sodpolicy.ReasonTokenInvalid, "人工改判凭据已消费或不可用，按失败关闭处理")
+				}
+			} else if uerr := c.deps.DB.RecordSodManualOverrideUse(ovr.ID); uerr != nil {
+				log.Printf("[sod] 登记人工改判凭据使用失败（fail-closed）override=%d: %v", ovr.ID, uerr)
+				return c.deny(ctx, call, sodpolicy.ReasonTokenInvalid, "人工改判凭据已过期或不可用，按失败关闭处理")
+			}
 			if c.deps.Tokens == nil {
 				return c.deny(ctx, call, sodpolicy.ReasonTokenInvalid, "执行凭证存储未装配，按失败关闭处理")
 			}
@@ -670,9 +682,6 @@ func (c *Chain) PreToolUse(ctx context.Context, name string, input []byte) (bool
 			// needs_review 不铸）。
 			if _, ierr := c.mintDeferredInnerToken(call); ierr != nil {
 				return c.deny(ctx, call, sodpolicy.ReasonTokenInvalid, "无法生成内层执行凭证，按失败关闭处理")
-			}
-			if ovr.Scope == "once" {
-				_ = c.deps.DB.ConsumeSodManualOverride(ovr.ID) // 用后即焚（焚不掉最多多放一次，凭证本身仍是一次性）
 			}
 			rec := &DecisionRecord{
 				TaskID:         call.taskID,

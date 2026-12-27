@@ -681,13 +681,42 @@ ORDER BY id DESC LIMIT 1`, toolKey, taskID, agentKey).
 	return &o, nil
 }
 
-// ConsumeSodManualOverride once 型改判的用后即焚：删除该行（消费即焚的语义
-// 与执行凭证一致——行存在即代表还有一次放行额度）。
+// ErrSodOverrideUnavailable 人工改判凭据已被占用/过期（原子占用 0 行）——
+// 调用方必须 fail-closed 拒绝，不得放行或忽略。
+var ErrSodOverrideUnavailable = errors.New("人工改判凭据不可用（已消费或已过期）")
+
+// ConsumeSodManualOverride once 型改判的原子用后即焚：单条 DELETE ... RETURNING
+// 占用该行，返回 0 行（已被并发消费/过期/非 once）即报错，绝不静默成功。
+// 「行存在即代表还有一次放行额度」的语义由 DELETE 的行级锁与 RETURNING 保证。
 func (d *DB) ConsumeSodManualOverride(id int64) error {
 	if err := d.ensureSoDSchema(); err != nil {
 		return err
 	}
-	_, err := d.Exec(`DELETE FROM sod_manual_overrides WHERE id=$1 AND scope='once'`, id)
+	var consumedID int64
+	err := d.QueryRow(`DELETE FROM sod_manual_overrides
+		WHERE id=$1 AND scope='once' AND (expires_at IS NULL OR expires_at > now())
+		RETURNING id`, id).Scan(&consumedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: once override #%d", ErrSodOverrideUnavailable, id)
+	}
+	return err
+}
+
+// RecordSodManualOverrideUse 对 task / task_tool 型改判原子盖章：递增
+// use_count 并更新 last_used_at；未命中（已过期/已消费/非该 scope）返回
+// ErrSodOverrideUnavailable，调用方 fail-closed 拒绝。
+func (d *DB) RecordSodManualOverrideUse(id int64) error {
+	if err := d.ensureSoDSchema(); err != nil {
+		return err
+	}
+	var usedID int64
+	err := d.QueryRow(`UPDATE sod_manual_overrides
+		SET use_count = use_count + 1, last_used_at = now()
+		WHERE id=$1 AND scope IN ('task','task_tool') AND (expires_at IS NULL OR expires_at > now())
+		RETURNING id`, id).Scan(&usedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: override #%d", ErrSodOverrideUnavailable, id)
+	}
 	return err
 }
 
