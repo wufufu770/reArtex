@@ -19,6 +19,15 @@ import (
 	"strings"
 )
 
+// xlsx 解压/提取上界：zip 压缩比可极高（zip bomb），必须按解压后的字节数封顶。
+const (
+	maxXLSXUncompressedEntry = 16 << 20 // 单个 xml entry 解压上限 16 MiB
+	maxXLSXTotalUncompressed = 32 << 20 // 所有已读 entry 解压上限 32 MiB
+	maxXLSXSharedStrings     = 50000    // sharedStrings 条目上限
+	maxXLSXSheetCells        = 100000   // 提取单元格上限
+	maxXLSXCellTextBytes     = 4096     // 单个单元格/共享字符串文本上限
+)
+
 // hostHit 是从表格里提取出的一个候选资产。
 type HostHit struct {
 	Kind string `json:"kind"` // domain | ip | url
@@ -115,6 +124,15 @@ func readCSVCells(path string) ([]string, error) {
 	return out, nil
 }
 
+// safeXLSXEntryName 拒绝含 ".."、绝对路径或反斜杠的 zip entry，防路径穿越。
+func safeXLSXEntryName(name string) bool {
+	if name == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) ||
+		strings.Contains(name, "..") || strings.Contains(name, `\`) {
+		return false
+	}
+	return true
+}
+
 // readXLSXCells 直读 xlsx（zip）：sharedStrings + 第一个 worksheet 的全部单元格。
 func readXLSXCells(path string) ([]string, error) {
 	zr, err := zip.OpenReader(path)
@@ -124,18 +142,49 @@ func readXLSXCells(path string) ([]string, error) {
 	defer zr.Close()
 	var shared []string
 	var sheetData []byte
+	totalUncompressed := 0
 	for _, f := range zr.File {
+		if !safeXLSXEntryName(f.Name) {
+			return nil, fmt.Errorf("xlsx zip entry 路径非法: %q", f.Name)
+		}
 		switch f.Name {
 		case "xl/sharedStrings.xml":
-			if rc, e := f.Open(); e == nil {
-				shared = parseSharedStrings(rc)
-				rc.Close()
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			rc, e := f.Open()
+			if e != nil {
+				continue
+			}
+			// LimitReader 封顶单 entry 的解压字节数；多读 1 字节用于判定超限。
+			limited := &io.LimitedReader{R: rc, N: maxXLSXUncompressedEntry + 1}
+			shared = parseSharedStrings(limited)
+			rc.Close()
+			totalUncompressed += maxXLSXUncompressedEntry + 1 - int(limited.N)
+			if totalUncompressed > maxXLSXTotalUncompressed {
+				return nil, fmt.Errorf("xlsx 解压内容超过 %d 字节上限", maxXLSXTotalUncompressed)
 			}
 		case "xl/worksheets/sheet1.xml", "xl/worksheets/sheet.xml":
-			if rc, e := f.Open(); e == nil {
-				sheetData, _ = io.ReadAll(rc)
-				rc.Close()
+			if f.FileInfo().IsDir() {
+				continue
 			}
+			rc, e := f.Open()
+			if e != nil {
+				continue
+			}
+			data, rerr := io.ReadAll(io.LimitReader(rc, maxXLSXUncompressedEntry+1))
+			rc.Close()
+			if rerr != nil {
+				return nil, fmt.Errorf("读取 xlsx sheet 失败: %w", rerr)
+			}
+			if len(data) > maxXLSXUncompressedEntry {
+				return nil, fmt.Errorf("xlsx sheet1.xml 解压超过 %d 字节上限", maxXLSXUncompressedEntry)
+			}
+			totalUncompressed += len(data)
+			if totalUncompressed > maxXLSXTotalUncompressed {
+				return nil, fmt.Errorf("xlsx 解压内容超过 %d 字节上限", maxXLSXTotalUncompressed)
+			}
+			sheetData = data
 		}
 	}
 	if sheetData == nil {
@@ -144,14 +193,17 @@ func readXLSXCells(path string) ([]string, error) {
 	return parseSheetCells(sheetData, shared), nil
 }
 
-// parseSharedStrings 抽 <si><t>…</t></si> 文本。
+// parseSharedStrings 抽 <si><t>…</t></si> 文本（输入与条目数均有上界）。
 func parseSharedStrings(r io.Reader) []string {
 	out := []string{}
-	dec := xml.NewDecoder(r)
+	dec := xml.NewDecoder(io.LimitReader(r, maxXLSXUncompressedEntry))
 	inSI := false
 	var buf strings.Builder
 	inT := false
 	for {
+		if len(out) >= maxXLSXSharedStrings {
+			break
+		}
 		tok, err := dec.Token()
 		if err != nil {
 			break
@@ -177,7 +229,11 @@ func parseSharedStrings(r io.Reader) []string {
 				inT = false
 			}
 		case xml.CharData:
-			if inSI && inT {
+			if inSI && inT && buf.Len() < maxXLSXCellTextBytes {
+				room := maxXLSXCellTextBytes - buf.Len()
+				if len(t) > room {
+					t = t[:room]
+				}
 				buf.Write(t)
 			}
 		}
@@ -210,7 +266,7 @@ func parseSheetCells(data []byte, shared []string) []string {
 		inC, inV, isShared = false, false, false
 		val = strings.Builder{}
 	}
-	for {
+	for len(out) < maxXLSXSheetCells {
 		tok, err := dec.Token()
 		if err != nil {
 			break
@@ -236,7 +292,11 @@ func parseSheetCells(data []byte, shared []string) []string {
 				inV = false
 			}
 		case xml.CharData:
-			if inC && inV {
+			if inC && inV && val.Len() < maxXLSXCellTextBytes {
+				room := maxXLSXCellTextBytes - val.Len()
+				if len(t) > room {
+					t = t[:room]
+				}
 				val.Write(t)
 			}
 		}

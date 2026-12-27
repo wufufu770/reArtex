@@ -34,6 +34,33 @@ import (
 const protocolVersion = "2025-06-18"
 const legacySSEProtocolVersion = "2024-11-05"
 
+const (
+	// MCP 响应体资源上界：SSE 单行/单事件与 JSON 响应体都不得无限增长。
+	maxMCPSSELineBytes      = 1 << 20  // 1 MiB
+	maxMCPSSEEventBytes     = 4 << 20  // 4 MiB（跨行累积）
+	maxMCPJSONResponseBytes = 16 << 20 // 16 MiB
+)
+
+// readBoundedLine 以固定上界读取一行（含 '\n'），替代无界的 ReadString。
+// 到达 EOF 时返回已读到的部分行与 io.EOF，保持原调用方语义。
+func readBoundedLine(r *bufio.Reader, max int) (string, error) {
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(line)+len(chunk) > max {
+			return "", fmt.Errorf("mcp sse 单行超过 %d 字节上限", max)
+		}
+		line = append(line, chunk...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return string(line), err
+		}
+		return string(line), nil
+	}
+}
+
 // egressPolicy 是 MCP 客户端的出网策略：与 reArtex 自定义工具同一套 netguard
 // 策略类型、同一套判据（同样的段规则、同样的私网放行），只是逃生口独立。
 //
@@ -408,7 +435,7 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 		return "", err
 	}
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readBoundedLine(r, maxMCPSSELineBytes)
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint: %w", err)
 		}
@@ -456,7 +483,7 @@ func sameOriginEndpoint(base, u *url.URL) error {
 func (c *Client) readLegacySSE(r *bufio.Reader) {
 	defer close(c.streamDone)
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readBoundedLine(r, maxMCPSSELineBytes)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				select {
@@ -740,7 +767,7 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 		return parseSSE(resp.Body, body.ID)
 	}
 	var out rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMCPJSONResponseBytes)).Decode(&out); err != nil {
 		return nil, fmt.Errorf("mcp: decode json response: %w", err)
 	}
 	return &out, nil
@@ -809,7 +836,7 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 // response matching wantID (server-to-client requests/notifications are skipped).
 func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), maxMCPSSELineBytes)
 	var dataBuf strings.Builder
 	flush := func() (*rpcResponse, bool) {
 		if dataBuf.Len() == 0 {
@@ -835,7 +862,11 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
-			dataBuf.WriteString(strings.TrimSpace(line[len("data:"):]))
+			part := strings.TrimSpace(line[len("data:"):])
+			if dataBuf.Len()+len(part) > maxMCPSSEEventBytes {
+				return nil, fmt.Errorf("mcp sse 事件缓冲超过 %d 字节上限", maxMCPSSEEventBytes)
+			}
+			dataBuf.WriteString(part)
 		}
 	}
 	if resp, ok := flush(); ok {

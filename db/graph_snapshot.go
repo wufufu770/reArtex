@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -110,6 +111,10 @@ WHERE graph_snapshots.version < EXCLUDED.version`, taskID, version, snapshot); e
 	return nil
 }
 
+// maxChangedSinceNodes 是单次增量读的行数上界。触顶时调用方应按「需要全量重算」
+// 处理，避免一次增量查询把整任务节点拖进内存。
+const maxChangedSinceNodes = 20000
+
 // ChangedSince 拉本任务某 kind 的增量行（增量重算的输入——只拉变了的节点，
 // 不重扫全量）：content_version > sinceCv（旧节点被 bump）或 id > sinceID
 // （新建节点）。按 id 降序（最新在前，与 ListByKindPageWithSourcesVisible 同序）。
@@ -128,7 +133,7 @@ func (s *ExplorationStore) ChangedSince(taskID int64, kind string, sinceCv int, 
 	}
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
 WHERE exploration_id=$1 AND kind=$2 AND (content_version > $3 OR id > $4)
-ORDER BY id DESC`, s.expID, kind, sinceCv, sinceID)
+ORDER BY id DESC LIMIT `+strconv.Itoa(maxChangedSinceNodes), s.expID, kind, sinceCv, sinceID)
 	if err != nil {
 		return nil, fmt.Errorf("graph snapshot: 增量读 %s: %w", kind, err)
 	}

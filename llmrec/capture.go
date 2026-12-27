@@ -10,6 +10,14 @@ import (
 
 type captureContextKey struct{}
 
+const (
+	// 录制总字节上限：流式响应可能极长，镜像超过预算后只透传、不再缓存，
+	// 保证单条 llm_records 不会无限膨胀。
+	maxCaptureResponseBytes = 2 << 20 // 2 MiB（所有 attempt 合计）
+	maxCaptureRequestBytes  = 2 << 20 // 2 MiB（请求体快照）
+	captureTruncatedMarker  = "\n[llmrec: 响应录制超出字节上限，已截断]\n"
+)
+
 // Capture collects the untouched wire bodies of one logical LLM call. The
 // Recorder creates it and puts it on the context; the HTTP transport that norma
 // dials through (agent.quotaAwareTransport) finds it there and fills it in.
@@ -27,9 +35,11 @@ type captureContextKey struct{}
 // The transport writes from norma's stream-reading goroutine while the Recorder
 // snapshots at stream end, so all state is mutex-guarded.
 type Capture struct {
-	mu       sync.Mutex
-	request  string
-	attempts []*attempt
+	mu        sync.Mutex
+	request   string
+	attempts  []*attempt
+	respBytes int  // 已镜像的响应字节总数（所有 attempt 合计）
+	truncated bool // 响应体是否因超过总字节上限被截断
 }
 
 type attempt struct {
@@ -59,6 +69,9 @@ func CaptureFrom(ctx context.Context) *Capture {
 func (c *Capture) SetRequest(body string) {
 	if c == nil || body == "" {
 		return
+	}
+	if len(body) > maxCaptureRequestBytes {
+		body = body[:maxCaptureRequestBytes]
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -105,7 +118,11 @@ func (c *Capture) RawResponse() string {
 	case 0:
 		return ""
 	case 1:
-		return c.attempts[0].body.String()
+		s := c.attempts[0].body.String()
+		if c.truncated {
+			s += captureTruncatedMarker
+		}
+		return s
 	}
 	var b strings.Builder
 	for i, a := range c.attempts {
@@ -115,6 +132,9 @@ func (c *Capture) RawResponse() string {
 		if !strings.HasSuffix(body, "\n") {
 			b.WriteByte('\n')
 		}
+	}
+	if c.truncated {
+		b.WriteString(captureTruncatedMarker)
 	}
 	return b.String()
 }
@@ -135,8 +155,12 @@ func (c *Capture) Attempts() []Attempt {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]Attempt, 0, len(c.attempts))
-	for _, a := range c.attempts {
-		out = append(out, Attempt{Status: a.status, Body: a.body.String()})
+	for i, a := range c.attempts {
+		body := a.body.String()
+		if c.truncated && i == len(c.attempts)-1 {
+			body += captureTruncatedMarker
+		}
+		out = append(out, Attempt{Status: a.status, Body: body})
 	}
 	return out
 }
@@ -153,7 +177,18 @@ func (t *teeBody) Read(p []byte) (int, error) {
 	n, err := t.rc.Read(p)
 	if n > 0 {
 		t.c.mu.Lock()
-		t.a.body.Write(p[:n])
+		remaining := maxCaptureResponseBytes - t.c.respBytes
+		if remaining > 0 {
+			chunk := p[:n]
+			if len(chunk) > remaining {
+				chunk = chunk[:remaining]
+				t.c.truncated = true
+			}
+			t.a.body.Write(chunk)
+			t.c.respBytes += len(chunk)
+		} else {
+			t.c.truncated = true
+		}
 		t.c.mu.Unlock()
 	}
 	return n, err

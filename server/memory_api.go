@@ -28,6 +28,9 @@ import (
 // memoryCurationSource 是本组治理动作的审计来源标记。
 const memoryCurationSource = "memory-curation"
 
+// maxMemoryEntryPageSize 与 db.ListMemoryEntriesByState 的分页上界保持一致。
+const maxMemoryEntryPageSize = 200
+
 // registerMemoryCurationRoutes 注册记忆治理路由（server.go 的路由装配点调用）。
 func (s *Server) registerMemoryCurationRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/memory/entries", s.memoryEntryList)
@@ -47,13 +50,17 @@ func (s *Server) memoryEntryList(w http.ResponseWriter, r *http.Request) {
 	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 {
 		limit = v
 	}
+	if limit > maxMemoryEntryPageSize {
+		limit = maxMemoryEntryPageSize
+	}
 	offset := 0
 	if v, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && v > 0 {
 		offset = v
 	}
 	entries, total, err := pg.ListMemoryEntriesByState(state, limit, offset)
 	if err != nil {
-		writeErr(w, 400, err.Error())
+		// DB 读失败属服务端故障（400 会把库错误误报成客户端参数问题）。
+		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{

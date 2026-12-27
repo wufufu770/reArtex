@@ -2,9 +2,17 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	// 分页上界：防 size 任意大导致单次拖出全表，以及 page*size 整数溢出回绕。
+	maxCommandPageSize = 200
+	maxCommandOffset   = 1 << 31
 )
 
 // CommandRecord is a paired tool_use + tool_result from the activity table
@@ -95,10 +103,16 @@ func (d *DB) ListCommands(expID *int64, q, status string, page, size int) ([]Com
 	if size <= 0 {
 		size = 50
 	}
+	if size > maxCommandPageSize {
+		size = maxCommandPageSize
+	}
 	if page < 0 {
 		page = 0
 	}
-	offset := page * size
+	offset := maxCommandOffset
+	if page <= maxCommandOffset/size {
+		offset = page * size
+	}
 
 	where, args, argN := commandFilter(expID, q, status)
 
@@ -250,10 +264,16 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 	if size <= 0 {
 		size = 50
 	}
+	if size > maxCommandPageSize {
+		size = maxCommandPageSize
+	}
 	if page < 0 {
 		page = 0
 	}
-	offset := page * size
+	offset := maxCommandOffset
+	if page <= maxCommandOffset/size {
+		offset = page * size
+	}
 
 	where := `WHERE true`
 	args := []any{}
@@ -344,6 +364,9 @@ WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 // DeleteLLMRecords removes every LLM record for one exact task_id — the same
 // match the page's task picker/filter uses. Returns rows deleted.
 func (d *DB) DeleteLLMRecords(task string) (int64, error) {
+	if strings.TrimSpace(task) == "" {
+		return 0, errors.New("DeleteLLMRecords 拒绝空 task_id（禁止全表删除）")
+	}
 	res, err := d.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
 	if err != nil {
 		return 0, err

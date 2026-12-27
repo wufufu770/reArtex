@@ -1,3 +1,13 @@
+## 0.18.466 — fix(limits/DoS)：P2资源上界与DoS批量收口（独立审计 CA4，A-16）
+
+**现状（独立审计 P2）**：分页/DSL 递归/资产树/导出/SSE/MCP 响应/xlsx 解压/429 响应体/录制/报告合并/同步 Bash 多处无上界或可溢出，可 OOM、爆栈或超时后孙进程持管道阻塞。
+
+**落地**：全链常亮上限（分页 200、DSL 深度 32、SSE 1MiB/4MiB、捕获 2MiB、ZIP 流式 64MiB、xlsx 32MiB、Bash 1MiB + Setpgid 杀进程组等）；仅防 DoS 不改正常命令/工具语义（A-16 留痕）。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./...` 与 `third_party/norma` 定向 build/vet 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.465 — fix(transactions)：P2事务与状态机一致性批量收口（独立审计 CA3，A-16）
 
 **现状（独立审计 P2）**：`ApplyFindingLevels`/`setFindingCol` 无锁读改写与吞错同步；删除审批限速在事务外；异常处置/共享上下文/策略裁决/对抗复核状态与审计不同事务；审计链 seq 仅进程内 mutex；策略快照首次冻结非原子；报告 tags 锁外覆盖；归档恢复不绑 taskID；通知状态可复活；导出/分页无上界。

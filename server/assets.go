@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -583,6 +584,8 @@ type platformEnrichJob struct {
 // best-effort：单独 goroutine + 5s 超时兜底，enrich 未装配/超时/panic 一律只 log，
 // 不影响入库响应。句柄取 Manager.Enrich()（manager.go 装配的唯一实例）——不再另挂
 // Server 字段，避免同一引擎出现两个可达入口。
+const platformEnrichTimeout = 5 * time.Second
+
 func (s *Server) enrichPlatformAssets(taskID int64, jobs []platformEnrichJob) {
 	eng := s.m.Enrich()
 	if eng == nil || s.m.pg == nil || len(jobs) == 0 {
@@ -594,40 +597,54 @@ func (s *Server) enrichPlatformAssets(taskID int64, jobs []platformEnrichJob) {
 				log.Printf("[enrich] 平台侧补全 panic: %v", r)
 			}
 		}()
-		// 5s 超时兜底：补全是入队即返回的异步作业，慢只可能慢在 activity 留痕的
-		// DB 写——超时只放弃等待并留日志，goroutine 随调用自然结束。
+		// 真正的 5s 预算：ctx 传给工作 goroutine，每个步骤前检查；到期后
+		// 本 goroutine 与工作 goroutine 均退出，不再额外常驻看门狗 goroutine。
+		ctx, cancel := context.WithTimeout(context.Background(), platformEnrichTimeout)
+		defer cancel()
 		done := make(chan struct{})
-		defer close(done)
 		go func() {
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				log.Printf("[enrich] 平台侧补全留痕超时(>5s)，放弃等待")
+			defer close(done)
+			var domains, urls int
+			for _, j := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if j.domain != "" {
+					eng.ResolveDomain(j.id, j.domain)
+					domains++
+				}
+				if j.url != "" {
+					eng.ProbeSite(j.id, j.url)
+					urls++
+				}
+			}
+			if ctx.Err() != nil || taskID <= 0 {
+				return // 无任务上下文：activity FK 挂 exploration，留不了痕
+			}
+			// DB 留痕也带 ctx：连接/查询卡住时会在 5s 截止被取消，worker goroutine 随之退出。
+			var expID int64
+			err := s.m.pg.QueryRowContext(ctx,
+				`SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&expID)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil || expID <= 0 {
+				if err != nil {
+					log.Printf("[enrich] 平台侧补全留痕查任务失败（task %d）: %v", taskID, err)
+				}
+				return
+			}
+			summary := fmt.Sprintf("平台侧补全：已触发 DNS 解析 %d 个域名、HTTP 探测 %d 个 URL", domains, urls)
+			if _, err := s.m.pg.ExecContext(ctx,
+				`INSERT INTO activity(exploration_id, worker, kind, summary, metadata)
+				 VALUES ($1,'system','note',$2,'{}'::jsonb)`, expID, summary); err != nil {
+				log.Printf("[enrich] 平台侧补全留痕失败（task %d）: %v", taskID, err)
 			}
 		}()
-		var domains, urls int
-		for _, j := range jobs {
-			if j.domain != "" {
-				eng.ResolveDomain(j.id, j.domain)
-				domains++
-			}
-			if j.url != "" {
-				eng.ProbeSite(j.id, j.url)
-				urls++
-			}
-		}
-		if taskID <= 0 {
-			return // 无任务上下文：activity FK 挂 exploration，留不了痕
-		}
-		t, err := s.m.pg.GetTask(taskID)
-		if err != nil || t == nil || t.ExplorationID <= 0 {
-			return
-		}
-		if _, err := s.m.pg.Exploration(t.ExplorationID).AppendActivity(db.Activity{
-			Worker: "system", Kind: "note",
-			Summary: fmt.Sprintf("平台侧补全：已触发 DNS 解析 %d 个域名、HTTP 探测 %d 个 URL", domains, urls),
-		}); err != nil {
-			log.Printf("[enrich] 平台侧补全留痕失败（task %d）: %v", taskID, err)
+		select {
+		case <-done:
+		case <-ctx.Done():
+			log.Printf("[enrich] 平台侧补全超时(>5s)，放弃等待并中止后续步骤")
 		}
 	}()
 }

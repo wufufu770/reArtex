@@ -79,6 +79,15 @@ const (
 	tkEOF   = "EOF"
 )
 
+const (
+	// DSL 解析/查询资源上界：防超长表达式耗尽 token/AST，及深层括号递归爆栈。
+	maxDSLInputBytes = 16 << 10 // 16 KiB
+	maxDSLTokens     = 1024
+	maxDSLDepth      = 32
+	maxDSLPageSize   = 200
+	maxDSLIDCount    = 1000
+)
+
 type tok struct {
 	kind string
 	expr *Expr // set for tkField and tkBare
@@ -86,6 +95,13 @@ type tok struct {
 
 func tokenize(s string) ([]tok, error) {
 	var tokens []tok
+	add := func(t tok) error {
+		if len(tokens) >= maxDSLTokens {
+			return fmt.Errorf("DSL 表达式过长（token 超过 %d）", maxDSLTokens)
+		}
+		tokens = append(tokens, t)
+		return nil
+	}
 	i := 0
 	for i < len(s) {
 		for i < len(s) && unicode.IsSpace(rune(s[i])) {
@@ -96,14 +112,20 @@ func tokenize(s string) ([]tok, error) {
 		}
 		switch s[i] {
 		case '(':
-			tokens = append(tokens, tok{kind: tkLP})
+			if err := add(tok{kind: tkLP}); err != nil {
+				return nil, err
+			}
 			i++
 		case ')':
-			tokens = append(tokens, tok{kind: tkRP})
+			if err := add(tok{kind: tkRP}); err != nil {
+				return nil, err
+			}
 			i++
 		default:
 			if expr, end, ok := tryParseFieldExpr(s, i); ok {
-				tokens = append(tokens, tok{kind: tkField, expr: &expr})
+				if err := add(tok{kind: tkField, expr: &expr}); err != nil {
+					return nil, err
+				}
 				i = end
 				continue
 			}
@@ -114,17 +136,25 @@ func tokenize(s string) ([]tok, error) {
 			}
 			switch strings.ToUpper(word) {
 			case "AND":
-				tokens = append(tokens, tok{kind: tkAnd})
+				if err := add(tok{kind: tkAnd}); err != nil {
+					return nil, err
+				}
 			case "OR":
-				tokens = append(tokens, tok{kind: tkOr})
+				if err := add(tok{kind: tkOr}); err != nil {
+					return nil, err
+				}
 			default:
 				e := Expr{Field: "", Op: "=", Value: word}
-				tokens = append(tokens, tok{kind: tkBare, expr: &e})
+				if err := add(tok{kind: tkBare, expr: &e}); err != nil {
+					return nil, err
+				}
 			}
 			i = end
 		}
 	}
-	tokens = append(tokens, tok{kind: tkEOF})
+	if err := add(tok{kind: tkEOF}); err != nil {
+		return nil, err
+	}
 	return tokens, nil
 }
 
@@ -139,6 +169,7 @@ func tokenize(s string) ([]tok, error) {
 type dslParser struct {
 	tokens []tok
 	pos    int
+	depth  int // 当前括号嵌套深度，防递归下降爆栈
 }
 
 func (p *dslParser) peek() tok {
@@ -201,8 +232,13 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 		p.consume()
 		return leafNode(*t.expr), nil
 	case tkLP:
+		if p.depth >= maxDSLDepth {
+			return nil, fmt.Errorf("DSL 语法错误：括号嵌套超过 %d 层", maxDSLDepth)
+		}
 		p.consume()
+		p.depth++
 		node, err := p.parseOr()
+		p.depth--
 		if err != nil {
 			return nil, err
 		}
@@ -233,6 +269,9 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 func ParseDSL(s string) (*astNode, error) {
 	if strings.TrimSpace(s) == "" {
 		return nil, nil
+	}
+	if len(s) > maxDSLInputBytes {
+		return nil, fmt.Errorf("DSL 表达式过长（超过 %d 字节）", maxDSLInputBytes)
 	}
 	tokens, err := tokenize(s)
 	if err != nil {
@@ -522,6 +561,9 @@ func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int) 
 	if limit <= 0 {
 		limit = 50
 	}
+	if limit > maxDSLPageSize {
+		limit = maxDSLPageSize
+	}
 	if offset < 0 {
 		offset = 0
 	}
@@ -580,6 +622,9 @@ func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offse
 	if limit <= 0 {
 		limit = 50
 	}
+	if limit > maxDSLPageSize {
+		limit = maxDSLPageSize
+	}
 	if offset < 0 {
 		offset = 0
 	}
@@ -636,6 +681,9 @@ func (s *AssetStore) GetByIDsInScope(taskID int64, ids []int64) ([]*Asset, error
 	if len(ids) == 0 {
 		return nil, nil
 	}
+	if len(ids) > maxDSLIDCount {
+		ids = ids[:maxDSLIDCount]
+	}
 	fragment, err := s.ScopeFragmentFor(taskID)
 	if err != nil {
 		return nil, err
@@ -675,6 +723,9 @@ func (s *AssetStore) GetByIDsInScope(taskID int64, ids []int64) ([]*Asset, error
 func (s *AssetStore) ScopedAssetIDs(taskID int64, ids []int64) ([]int64, error) {
 	if len(ids) == 0 {
 		return nil, nil
+	}
+	if len(ids) > maxDSLIDCount {
+		ids = ids[:maxDSLIDCount]
 	}
 	fragment, err := s.ScopeFragmentFor(taskID)
 	if err != nil {

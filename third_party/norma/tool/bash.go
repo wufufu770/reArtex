@@ -184,6 +184,39 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 	return Errorf(Capture(tc, out) + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
 }
 
+// maxSyncBashOutputBytes 是同步 Bash 的 stdout/stderr 合并缓冲上限，防单条命令
+// 狂吐输出耗尽宿主内存。
+const maxSyncBashOutputBytes = 1 << 20 // 1 MiB
+
+// cappedBuffer 有界地收集子进程输出。超限时丢弃多余字节但返回 len(p)，
+// 以免 os/exec 的 io.Copy 收到短写错误而提前停止读取管道、阻塞子进程。
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	room := maxSyncBashOutputBytes - b.buf.Len()
+	if room <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > room {
+		_, _ = b.buf.Write(p[:room])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	if !b.truncated {
+		return b.buf.String()
+	}
+	return b.buf.String() + "\n[output truncated]"
+}
+
 // runBashSync is the original blocking implementation, used when no task manager
 // is available (background execution disabled).
 func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout time.Duration) (Result, error) {
@@ -203,10 +236,29 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 	} else {
 		cmd.Env = withEnv(nil)
 	}
-	var buf bytes.Buffer
+	// 单独进程组：超时可连子进程一起 SIGKILL，不让孙进程继续占着管道阻塞 Wait。
+	setDetached(cmd)
+	var buf cappedBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return Errorf(fmt.Sprintf("[failed to run: %v]", err)), nil
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	var err error
+	select {
+	case err = <-waitCh:
+	case <-cctx.Done():
+		select {
+		case err = <-waitCh: // 进程刚好退出，无需再杀
+		default:
+			if cmd.Process != nil {
+				treeKill(cmd.Process)
+			}
+			err = <-waitCh // 等子进程被回收后再读输出，避免竞态
+		}
+	}
 
 	out := Capture(tc, buf.String())
 	if cctx.Err() == context.DeadlineExceeded {

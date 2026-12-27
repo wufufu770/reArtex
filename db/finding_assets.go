@@ -23,7 +23,12 @@ const FindingUnassignedAsset = "__none__"
 
 // findingAssetTreeMaxNodes 是返回给前端的节点上限。超出时自底向上丢弃整层
 // (endpoint 优先,其次 service):它们的计数已经累加进父节点,丢节点不丢数字。
-const findingAssetTreeMaxNodes = 3000
+const (
+	findingAssetTreeMaxNodes = 3000
+	// 构树输入上界:发现明细与资产行都要有界,防超大库下全表读入内存。
+	findingAssetMaxHits = 100000
+	findingAssetMaxRows = 20000
+)
 
 // FindingAssetNode 是资产树的一个节点。Key 与覆盖图同构:资产行是 "a:<id>"、
 // 企业是 "c:<id>"、没有资产行的根域名是合成的 "r:<domain>"、未关联桶是 "__none__"。
@@ -142,7 +147,8 @@ func (d *DB) buildFindingAssetTree(f FindingFilter, maxNodes int) (*FindingAsset
 
 	rows, err := d.Query(`SELECT COALESCE(f.severity,''), f.created_at,
        COALESCE(f.asset_ids::text,'[]')
-FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
+FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where+
+		` LIMIT `+strconv.Itoa(findingAssetMaxHits), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -170,6 +176,10 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 	rows.Close()
 
 	tree := &FindingAssetTree{Nodes: []FindingAssetNode{}, FindingTotal: len(hits)}
+	if len(hits) >= findingAssetMaxHits {
+		tree.Truncated = true
+		tree.DroppedKinds = append(tree.DroppedKinds, "overflow")
+	}
 	byID, err := d.loadFindingAssetRows(assetIDs)
 	if err != nil {
 		return nil, err
@@ -254,6 +264,9 @@ func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, erro
 	idList := make([]int64, 0, len(ids))
 	for id := range ids {
 		idList = append(idList, id)
+	}
+	if len(idList) > findingAssetMaxRows {
+		idList = idList[:findingAssetMaxRows]
 	}
 	rows, err := d.Query(`SELECT `+findingAssetSelectCols+` FROM assets a WHERE a.id = ANY($1::bigint[])`, idList)
 	if err != nil {
@@ -389,8 +402,11 @@ func isIPLiteral(host string) bool {
 func (d *DB) loadAssetsByHost(want missingHosts, byID map[int64]*assetRow) (int, error) {
 	added := 0
 	load := func(q string, arg []string) error {
-		if len(arg) == 0 {
+		if len(arg) == 0 || len(byID) >= findingAssetMaxRows {
 			return nil
+		}
+		if len(arg) > findingAssetMaxRows {
+			arg = arg[:findingAssetMaxRows]
 		}
 		rows, err := d.Query(q, arg)
 		if err != nil {
@@ -401,6 +417,9 @@ func (d *DB) loadAssetsByHost(want missingHosts, byID map[int64]*assetRow) (int,
 			return err
 		}
 		for _, a := range found {
+			if len(byID) >= findingAssetMaxRows {
+				break
+			}
 			if _, ok := byID[a.id]; ok {
 				continue
 			}
@@ -533,6 +552,9 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 	for id := range want {
 		ids = append(ids, id)
 	}
+	if len(ids) > findingAssetMaxRows {
+		ids = ids[:findingAssetMaxRows]
+	}
 	rows, err := d.Query(`SELECT id, COALESCE(name,'') FROM companies WHERE id = ANY($1::bigint[])`, ids)
 	if err != nil {
 		return err
@@ -613,6 +635,11 @@ func truncateFindingAssetTree(tree *FindingAssetTree, maxNodes int) {
 			return
 		}
 	}
+	// 最终硬帽：整层丢弃后仍超限（例如海量子域名/根域名）时按排序截断，
+	// 保证导出体积严格受 maxNodes 约束。
+	tree.Nodes = tree.Nodes[:maxNodes]
+	tree.Truncated = true
+	tree.DroppedKinds = append(tree.DroppedKinds, "overflow")
 }
 
 // applyAssetScope 把 AssetScope(节点 key)解析成可用于 SQL 的资产 id 集合。选中
@@ -661,6 +688,9 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 	}
 	if len(f.assetIDs) == 0 {
 		f.assetMiss = true
+	}
+	if len(f.assetIDs) > findingAssetMaxRows {
+		f.assetIDs = f.assetIDs[:findingAssetMaxRows]
 	}
 	return f, nil
 }

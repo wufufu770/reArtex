@@ -16,7 +16,7 @@ package server
 
 import (
 	"archive/zip"
-	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -30,11 +30,50 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
+const (
+	// 单次合并导出的输入/输出上界，防超大 ids 列表或报告正文拖垮服务。
+	maxCombineReports = 50
+	maxCombineBytes   = 64 << 20 // 64 MiB
+)
+
+var errCombineTooLarge = errors.New("合并导出超过字节预算")
+
 type reportsCombineReq struct {
 	IDs               []int64 `json:"ids"`
 	Mode              string  `json:"mode"`               // single | zip（空=single）
 	Format            string  `json:"format"`             // single: md|docx（空=md）；zip: 成员格式 md|docx（空=md）
 	IncludeDiagnostic bool    `json:"include_diagnostic"` // zip 模式附加脱敏诊断包
+}
+
+// combineBudgetWriter 限制流式写出的总字节数；触顶后返回 errCombineTooLarge。
+type combineBudgetWriter struct {
+	w    io.Writer
+	left int64
+}
+
+func (bw *combineBudgetWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > bw.left {
+		bw.left = 0
+		return 0, errCombineTooLarge
+	}
+	n, err := bw.w.Write(p)
+	bw.left -= int64(n)
+	return n, err
+}
+
+// checkCombineContentBudget 在响应头写出前检查所有来源报告的正文预算。
+func checkCombineContentBudget(rps []*db.Report) error {
+	var total int64
+	for _, rp := range rps {
+		if rp == nil {
+			continue
+		}
+		total += int64(len(rp.Title)) + int64(len(rp.Content)) + 1024
+		if total > maxCombineBytes {
+			return errCombineTooLarge
+		}
+	}
+	return nil
 }
 
 // reportsCombineDerivedTime 由输入报告的最大 CreatedAt/UpdatedAt 确定性派生导出时间；
@@ -71,6 +110,10 @@ func (s *Server) reportsCombine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "合并至少需要 2 份报告")
 		return
 	}
+	if len(req.IDs) > maxCombineReports {
+		writeErr(w, 400, fmt.Sprintf("合并最多支持 %d 份报告", maxCombineReports))
+		return
+	}
 	rps := make([]*db.Report, 0, len(req.IDs))
 	seen := map[int64]bool{}
 	for _, id := range req.IDs {
@@ -95,6 +138,10 @@ func (s *Server) reportsCombine(w http.ResponseWriter, r *http.Request) {
 		}
 		rps = append(rps, rp)
 	}
+	if err := checkCombineContentBudget(rps); err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
 	now := reportsCombineDerivedTime(rps)
 	switch req.Mode {
 	case "", "single":
@@ -118,17 +165,32 @@ func setDownloadHeaders(w http.ResponseWriter, contentType, filename string, siz
 	w.Header().Set("Cache-Control", "no-store")
 }
 
+// setStreamDownloadHeaders 用于流式 ZIP：长度未知，不写 Content-Length。
+func setStreamDownloadHeaders(w http.ResponseWriter, contentType, filename string) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Cache-Control", "no-store")
+}
+
 // reportsCombineSingle 单文档合并：md（合并 Markdown）| docx（pro 版式）。
 func (s *Server) reportsCombineSingle(w http.ResponseWriter, rps []*db.Report, format string, now time.Time) {
 	switch format {
 	case "", "md":
 		body := mergeReportsMarkdown(rps, now)
+		if len(body) > maxCombineBytes {
+			writeErr(w, http.StatusRequestEntityTooLarge, errCombineTooLarge.Error())
+			return
+		}
 		setDownloadHeaders(w, "text/markdown; charset=utf-8", "reports-combine-"+reportsCombineStamp(now)+".md", len(body))
 		_, _ = w.Write([]byte(body))
 	case "docx":
 		body, err := mergeReportsDocx(rps, now)
 		if err != nil {
 			writeErr(w, 500, err.Error())
+			return
+		}
+		if len(body) > maxCombineBytes {
+			writeErr(w, http.StatusRequestEntityTooLarge, errCombineTooLarge.Error())
 			return
 		}
 		setDownloadHeaders(w, "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -273,42 +335,53 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 			return
 		}
 	}
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	// 先按字节预算备齐成员，再用 zip.NewWriter(w) 流式写出：
+	// 预算/渲染失败时仍能正常返回 4xx/5xx，不会先发 200 再吐半截归档。
+	type zipMember struct {
+		name      string
+		data      []byte
+		format    string
+		sourceIDs []int64
+	}
+	members := make([]zipMember, 0, len(rps)*2+2)
 	entries := make([]exportManifestEntry, 0, len(rps)*2+2)
+	budget := int64(maxCombineBytes)
 	add := func(name string, data []byte, format string, sourceIDs []int64) error {
-		// 固定合法 DOS 时间戳：逐字节确定且可被 Python zipfile 解析。
-		h := &zip.FileHeader{Name: name, Modified: exportZipModified}
-		fw, err := zw.CreateHeader(h)
-		if err != nil {
-			return err
+		if int64(len(data)) > budget {
+			return errCombineTooLarge
 		}
-		if _, err := fw.Write(data); err != nil {
-			return err
-		}
+		budget -= int64(len(data))
 		if sourceIDs == nil {
 			sourceIDs = []int64{}
 		}
+		members = append(members, zipMember{name: name, data: data, format: format, sourceIDs: sourceIDs})
 		entries = append(entries, exportManifestEntry{
 			Name: name, SHA256: sha256Hex(data), Size: int64(len(data)),
 			Format: format, SourceReportIDs: sourceIDs,
 		})
 		return nil
 	}
+	fail := func(err error) {
+		if errors.Is(err, errCombineTooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
+		writeErr(w, 500, err.Error())
+	}
 	for _, rp := range rps {
 		// 每份报告的 .md（卡面强制成员）。
 		if err := add(fmt.Sprintf("report-%d.md", rp.ID), []byte(rp.Content), "md", []int64{rp.ID}); err != nil {
-			writeErr(w, 500, err.Error())
+			fail(err)
 			return
 		}
 		if format == "docx" {
 			body, err := s.reportZipDocxMember(rp, metas[rp.ID])
 			if err != nil {
-				writeErr(w, 500, err.Error())
+				fail(err)
 				return
 			}
 			if err := add(fmt.Sprintf("report-%d.docx", rp.ID), body, "docx", []int64{rp.ID}); err != nil {
-				writeErr(w, 500, err.Error())
+				fail(err)
 				return
 			}
 		}
@@ -316,24 +389,37 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 	if req.IncludeDiagnostic {
 		diag, err := s.buildDiagnosticsBundle()
 		if err != nil {
-			writeErr(w, 500, "诊断包生成失败: "+err.Error())
+			fail(fmt.Errorf("诊断包生成失败: %w", err))
 			return
 		}
 		if err := add("artex-diagnostics.zip", diag, "zip", nil); err != nil {
-			writeErr(w, 500, err.Error())
+			fail(err)
 			return
 		}
 	}
 	if err := add("manifest.json", buildExportManifest(entries), "json", nil); err != nil {
-		writeErr(w, 500, err.Error())
+		fail(err)
 		return
+	}
+
+	setStreamDownloadHeaders(w, "application/zip", "reports-combine-"+reportsCombineStamp(now)+".zip")
+	bw := &combineBudgetWriter{w: w, left: maxCombineBytes}
+	zw := zip.NewWriter(bw)
+	for _, m := range members {
+		// 固定合法 DOS 时间戳：逐字节确定且可被 Python zipfile 解析。
+		fw, err := zw.CreateHeader(&zip.FileHeader{Name: m.name, Modified: exportZipModified})
+		if err != nil {
+			log.Printf("[reports-combine] 流式 ZIP 写头失败: %v", err)
+			return
+		}
+		if _, err := fw.Write(m.data); err != nil {
+			log.Printf("[reports-combine] 流式 ZIP 写成员失败: %v", err)
+			return
+		}
 	}
 	if err := zw.Close(); err != nil {
-		writeErr(w, 500, err.Error())
-		return
+		log.Printf("[reports-combine] 流式 ZIP 收尾失败: %v", err)
 	}
-	setDownloadHeaders(w, "application/zip", "reports-combine-"+reportsCombineStamp(now)+".zip", buf.Len())
-	_, _ = w.Write(buf.Bytes())
 }
 
 // reportZipDocxMember 合并 ZIP 的 docx 成员与单份下载保持同一产物身份：
@@ -353,7 +439,7 @@ func (s *Server) reportZipDocxMember(rp *db.Report, meta reportArtifactMeta) ([]
 			} else if f, err := openReportControlledFile(real, 0); err != nil {
 				log.Printf("[reports-combine] 报告 %d 产物读取失败（%v），回退渲染", rp.ID, err)
 			} else {
-				data, rerr := io.ReadAll(f)
+				data, rerr := io.ReadAll(io.LimitReader(f, maxCombineBytes))
 				_ = f.Close()
 				if rerr != nil {
 					log.Printf("[reports-combine] 报告 %d 产物读取失败（%v），回退渲染", rp.ID, rerr)
