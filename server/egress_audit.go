@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -47,10 +48,7 @@ func (s *Server) auditNetguardDenial(policyName, target string, err error) {
 	if merr != nil {
 		payload = []byte("{}")
 	}
-	reason := err.Error()
-	if len(reason) > 300 {
-		reason = reason[:300] + "…"
-	}
+	reason := egressTruncateReason(err.Error(), 300)
 	if _, aerr := s.m.pg.AppendAuditEvent(db.AuditEvent{
 		Actor:    "netguard",
 		ToolName: policyName,
@@ -60,4 +58,38 @@ func (s *Server) auditNetguardDenial(policyName, target string, err error) {
 	}); aerr != nil {
 		log.Printf("[netguard-audit] 守卫拒绝留痕失败: %v", aerr)
 	}
+}
+
+// egressTruncateReason 按 UTF-8 rune 边界把 reason 截到 <= max 字节（含省略号），
+// 绝不劈碎多字节字符；PG UTF8 列遇半个字符报 22021，会让 append-only deny
+// 审计整条丢失。非法输入先归一为可见替换符，保证 reason 始终可落链。
+func egressTruncateReason(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	if len(s) <= max {
+		return s
+	}
+	const suffix = "…"
+	if max <= len(suffix) {
+		return egressTruncateBytes(s, max)
+	}
+	return egressTruncateBytes(s, max-len(suffix)) + suffix
+}
+
+func egressTruncateBytes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

@@ -106,14 +106,18 @@ func (s *Server) reconVerifyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	client, err := s.buildReconClient(name, "", "")
 	if err != nil {
-		_ = pg.MarkReconSourceVerified(name, err.Error())
+		if merr := pg.MarkReconSourceVerified(name, err.Error()); merr != nil {
+			log.Printf("[recon] 验证失败态落库失败 source=%s: %v", name, merr)
+		}
 		s.auditRecon("recon_verify_failed", map[string]any{"source": name, "error": trunc(err.Error(), 200)})
 		agent.InvalidateAssembly()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	if verr := client.Verify(r.Context()); verr != nil {
-		_ = pg.MarkReconSourceVerified(name, verr.Error())
+		if merr := pg.MarkReconSourceVerified(name, verr.Error()); merr != nil {
+			log.Printf("[recon] 验证失败态落库失败 source=%s: %v", name, merr)
+		}
 		s.auditRecon("recon_verify_failed", map[string]any{"source": name, "error": trunc(verr.Error(), 200)})
 		agent.InvalidateAssembly()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": verr.Error()})

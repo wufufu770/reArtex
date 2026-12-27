@@ -1,3 +1,13 @@
+## 0.18.496 — fix(utf8/sod)：验证错误与出网审计 rune 截断及建议采纳 42P18（W3b）
+
+**现状（S3-22A 发现 1/2 + W1c 范围外发现）**：`db/recon_sources.go:188` `verify_error[:500]` 与 `server/egress_audit.go:51` `reason[:300]` 按字节截断劈碎中文 UTF-8 → PG 22021 分别导致测绘源验证门 fail-open（失效源仍可用）与 append-only 安全 deny 审计丢失；`db/sod_categories.go:322` SQL 占位符 `$3` 跳号缺 `$2` → 42P18 使 `sodSuggestionDecide` adopted 分支恒 500。
+
+**落地**：两处截断改 rune 边界回退（复用 `osvTruncateBytes` 同口径，`strings.ToValidUTF8` 归一并保留字节上界）；`server/recon_api.go` 对 `MarkReconSourceVerified` 错误显式判错记日志而非 `_ =` 丢弃；`db/sod_categories.go:322` 改 `decided_by=$2`。审计链结构与 fail-closed 零放宽。
+
+**验证**：先钉 3 组红断言（22021/42P18/审计缺失）后 `TestW3B*` 在 `./db` 与 `./server` 全 PASS；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.495 — fix(workspace/auth/intercept)：NOFOLLOW/限速/下载上界与拦截错误留痕（W3d，A-16）
 
 **现状（替换后审查报告 §3.4 P2-5/P2-6/P2-7/P2-13 与 §6 尾）**：workspace 校验后按词法路径二次读写删可被软链替换越界；登录每请求无限制 bcrypt；报告下载 `io.ReadAll` 无上限；小程序上传落全局 `/tmp`；`intercept/intercept.go:1426,1460` 与 `trace.go:188` 静默丢弃 `CompleteIntercept` 错误。

@@ -319,7 +319,7 @@ func (d *DB) AdoptSodCategorySuggestion(id int64, cat sodpolicy.SodCategory, by 
 	defer tx.Rollback() //nolint:errcheck
 	// 先抢占：PostgreSQL 行锁 + CAS 条件保证并发采纳串行，仅第一个请求命中 1 行。
 	res, err := tx.Exec(`
-		UPDATE sod_category_suggestions SET status='adopted', decided_at=NOW(), decided_by=$3
+		UPDATE sod_category_suggestions SET status='adopted', decided_at=NOW(), decided_by=$2
 		WHERE id=$1 AND status='pending'`, id, by)
 	if err != nil {
 		return SodCategoryRow{}, err

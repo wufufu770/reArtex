@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/config"
 )
@@ -184,11 +185,23 @@ func (d *DB) MarkReconSourceVerified(name string, errMsg string) error {
 		_, err := d.Exec(`UPDATE recon_sources SET verified_at=now(), verify_error='', updated_at=now() WHERE name=$1`, name)
 		return err
 	}
-	if len(errMsg) > 500 {
-		errMsg = errMsg[:500]
-	}
+	errMsg = reconTruncateError(errMsg, 500)
 	_, err := d.Exec(`UPDATE recon_sources SET verified_at=NULL, verify_error=$2, updated_at=now() WHERE name=$1`, name, errMsg)
 	return err
+}
+
+// reconTruncateError 取不超过 max 字节的前缀，切点落在 UTF-8 rune 边界
+// （与 db/osv_events.go:osvTruncateBytes 同口径）；非法输入先归一为可见替换符。
+// 直接按字节切会把多字节字符劈成半个字符，PG UTF8 列报 22021 令验证态
+// 更新失败，进而让失效源仍留在可用名单（验证门 fail-open）。
+func reconTruncateError(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	return osvTruncateBytes(s, max)
 }
 
 // ListUsableReconSources 读「可用源」名单（verified_at 非空且 enabled）——
