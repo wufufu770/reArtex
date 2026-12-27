@@ -1,3 +1,13 @@
+## 0.18.435 — fix(governance/CI)：README当前能力说明版本纳入版本链门禁（STEP3-17 D-P2）
+
+**现状**：`README.md:66`「和 `vX.Y.Z` 发布说明」属 README 三处定点之一，但 `verify-readme-version.sh` 未校验该处，换版漏改会出现同页版本自相矛盾而门禁仍绿。
+
+**落地**：无参仓库实跑腿补该处定点校验（缺失/不一致均非零退出）；CI 负向探针循环增 `readme_capability` 分支钉住；本地负向探针 REJECT_OK。
+
+**验证**：`bash -n`、无参 `verify-readme-version.sh` 与 `readme_capability` 负向探针全绿；12/12 绕过单测绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.434 — fix(scripts/migration)：分区月份截断优先保留当前月与次月（STEP3-16 AO3）
 
 **现状**：`migrate-llm-usage-partition.sh` `sort -u | head -12` 升序截断丢排最后的当前月与次月，演练分区不含最新月份。

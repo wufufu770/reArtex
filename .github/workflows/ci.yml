@@ -211,15 +211,16 @@ jobs:
           if sh scripts/verify-readme-version.sh "$probe/缺文件.md" "$probe/VERSION"; then
             echo "读不到文件竟被放行"; exit 1
           fi
-          # 四件套第二/三/四腿的负向探针（无参形态在临时四件套目录执行，
-          # 覆盖 .env.example、README ARTEX_TAG 与 CHANGELOG 首条）。
+          # 版本链各定点腿的负向探针（无参形态在临时四件套目录执行，
+          # 覆盖 .env.example、README ARTEX_TAG、README 能力说明与 CHANGELOG 首条）。
           script="$(pwd)/scripts/verify-readme-version.sh"
-          for leg in env_example readme_tag changelog_head missing_changelog; do
+          for leg in env_example readme_tag readme_capability changelog_head missing_changelog; do
             full=$(mktemp -d)
             cp README.md VERSION .env.example CHANGELOG.md "$full/"
             case "$leg" in
               env_example) sed -i 's/^ARTEX_TAG=.*/ARTEX_TAG=v0.0.0/' "$full/.env.example" ;;
               readme_tag) sed -i 's/^ARTEX_TAG=.*/ARTEX_TAG=v0.0.0/' "$full/README.md" ;;
+              readme_capability) sed -i 's/和 `v[0-9]*\.[0-9]*\.[0-9]*` 发布说明/和 `v0.0.0` 发布说明/' "$full/README.md" ;;
               changelog_head) sed -i '1s/^## .*/## 0.0.0 — probe/' "$full/CHANGELOG.md" ;;
               missing_changelog) rm -f "$full/CHANGELOG.md" ;;
             esac

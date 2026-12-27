@@ -92,6 +92,16 @@ if [ "$#" -eq 0 ]; then
 		echo "README 的 ARTEX_TAG=$readme_tag 与 VERSION=$want 不一致——新用户照抄会装到旧镜像" >&2
 		exit 1
 	fi
+	# README 当前能力说明的版本号（README 三处定点之一；仅无参仓库实跑）。
+	capability_tag="$(grep -oE '和 `v[0-9]+\.[0-9]+\.[0-9]+` 发布说明' "$readme" | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+	if [ -z "$capability_tag" ]; then
+		echo "README 里找不到「和 \`vX.Y.Z\` 发布说明」能力说明锚——文档结构漂移，人工核对" >&2
+		exit 1
+	fi
+	if [ "$capability_tag" != "$want" ]; then
+		echo "README 当前能力说明的版本 $capability_tag 与 VERSION=$want 不一致——请同步更新该处" >&2
+		exit 1
+	fi
 	# CHANGELOG 首条版本与 VERSION 一致性（四件套的第四腿；仅无参仓库实跑）。
 	# 文件缺失/不可读同样 fail-closed（与 README/VERSION/.env.example 同口径），
 	# 不得让第四腿因文件丢失而静默消失。
