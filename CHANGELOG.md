@@ -1,3 +1,13 @@
+## 0.18.428 — docs(governance)：CI/脚本行号锚点与A-16指针标题校准（STEP3-16 D-P3）
+
+**现状**：0.18.422 在 `ci.yml` 插入 17 行四腿探针后，`docs/安全不变量清单.md` 两处 CI 行号与 `TIER_0_EXACT` 行号滞后；`docs/SECURITY-HARDENING.md` 指针标题仍写 0.18.414 而正文已含 0.18.423。
+
+**落地**：清单锚点同步为 `ci.yml:250-307`/`:304,306` 与 `rsi_guard.py:81-116`；指针标题对齐 0.18.423。无门禁逻辑改动。
+
+**验证**：`verify-readme-version.sh`、12/12 绕过单测与 `--base origin/main` 86 条例外全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.427 — fix(legacy)：DeleteLegacyNode 显式检查RowsAffected错误（STEP3-15 AM2）
 
 **现状**：`db/legacy.go:260-262` 吞 `RowsAffected()` 错误并按 n==0 返回 `ErrLegacyAcceptedPin`，删除实际成功却报 409 语义、前后端状态分叉。
