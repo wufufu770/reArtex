@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,8 +40,10 @@ type job struct {
 	arg  string // host (DNS) or url (HTTP)
 }
 
-// Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
-type Engine struct {
+// engineCore owns the resolver, the proxy-routed HTTP client, and the worker pool.
+// Worker goroutines hold only this core — never the *Engine handle — so a dropped
+// Engine can be finalized and its workers shut down instead of leaking forever.
+type engineCore struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
 	client *http.Client
@@ -51,6 +54,11 @@ type Engine struct {
 	coolSweptAt time.Time
 	once        sync.Once
 	closed      chan struct{}
+}
+
+// Engine is the public handle to the enrichment worker pool.
+type Engine struct {
+	core *engineCore
 }
 
 const (
@@ -66,6 +74,8 @@ const (
 // probes through (so they land in the traffic store), evaluated per request so the
 // runtime traffic-capture toggle takes effect live; "" = direct. Returns a usable
 // engine even if the resolver fails to init (DNS becomes a no-op).
+// Callers should call Close on shutdown; a finalizer is registered as a fallback
+// so abandoned engines still stop their worker goroutines.
 func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	if workers <= 0 {
 		workers = 4
@@ -80,7 +90,7 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		log.Printf("[enrich] dnsx 初始化失败，DNS 解析停用：%v", err)
 		resolv = nil
 	}
-	e := &Engine{
+	c := &engineCore{
 		as:     as,
 		resolv: resolv,
 		client: buildClient(proxy),
@@ -89,8 +99,12 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		closed: make(chan struct{}),
 	}
 	for i := 0; i < workers; i++ {
-		go e.worker()
+		go c.worker()
 	}
+	e := &Engine{core: c}
+	// 兜底收口：workers 只持有 core，不持有 Engine ⇒ Engine 不可达时最终器
+	// 触发 Close() 关停 worker；显式 Close() 仍然幂等且立即生效。
+	runtime.SetFinalizer(e, func(eng *Engine) { eng.Close() })
 	return e
 }
 
@@ -123,17 +137,27 @@ func buildClient(proxy func() string) *http.Client {
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
 // FQDN. No-op for an empty engine.
-func (e *Engine) ResolveDomain(id int64, host string) { e.enqueue(job{jobDNS, id, host}) }
+func (e *Engine) ResolveDomain(id int64, host string) {
+	if e == nil || e.core == nil {
+		return
+	}
+	e.core.enqueue(job{jobDNS, id, host})
+}
 
 // ProbeSite enqueues an HTTP probe for a web-asset (site). rawURL is the site URL.
-func (e *Engine) ProbeSite(id int64, rawURL string) { e.enqueue(job{jobHTTP, id, rawURL}) }
+func (e *Engine) ProbeSite(id int64, rawURL string) {
+	if e == nil || e.core == nil {
+		return
+	}
+	e.core.enqueue(job{jobHTTP, id, rawURL})
+}
 
-func (e *Engine) enqueue(j job) {
-	if e == nil || id0(j.id) || j.arg == "" {
+func (c *engineCore) enqueue(j job) {
+	if c == nil || id0(j.id) || j.arg == "" {
 		return
 	}
 	select {
-	case e.jobs <- j:
+	case c.jobs <- j:
 	default: // queue full → drop (best-effort enrichment)
 		log.Printf("[enrich] 队列已满，丢弃任务 kind=%d id=%d", j.kind, j.id)
 	}
@@ -143,26 +167,26 @@ func id0(id int64) bool { return id <= 0 }
 
 // Close stops the workers (idempotent).
 func (e *Engine) Close() {
-	if e == nil {
+	if e == nil || e.core == nil {
 		return
 	}
-	e.once.Do(func() { close(e.closed) })
+	e.core.once.Do(func() { close(e.core.closed) })
 }
 
-func (e *Engine) worker() {
+func (c *engineCore) worker() {
 	for {
 		select {
-		case <-e.closed:
+		case <-c.closed:
 			return
-		case j := <-e.jobs:
-			if e.onCooldown(j) {
+		case j := <-c.jobs:
+			if c.onCooldown(j) {
 				continue
 			}
 			switch j.kind {
 			case jobDNS:
-				e.doDNS(j.id, j.arg)
+				c.doDNS(j.id, j.arg)
 			case jobHTTP:
-				e.doHTTP(j.id, j.arg)
+				c.doHTTP(j.id, j.arg)
 			}
 		}
 	}
@@ -171,48 +195,48 @@ func (e *Engine) worker() {
 // onCooldown returns true (skip) if this (kind,id) ran within the cooldown window.
 // Expired entries are swept on write and the map is hard-capped at coolMaxEntries,
 // so long-running engines cannot accumulate one key per asset ever created.
-func (e *Engine) onCooldown(j job) bool {
+func (c *engineCore) onCooldown(j job) bool {
 	key := string(rune(j.kind)) + ":" + itoa(j.id)
 	now := time.Now()
-	e.coolMu.Lock()
-	defer e.coolMu.Unlock()
-	if e.cool == nil {
-		e.cool = map[string]time.Time{}
+	c.coolMu.Lock()
+	defer c.coolMu.Unlock()
+	if c.cool == nil {
+		c.cool = map[string]time.Time{}
 	}
-	if t, ok := e.cool[key]; ok && now.Sub(t) < cooldown {
+	if t, ok := c.cool[key]; ok && now.Sub(t) < cooldown {
 		return true
 	}
-	e.sweepCoolLocked(now)
-	e.cool[key] = now
+	c.sweepCoolLocked(now)
+	c.cool[key] = now
 	return false
 }
 
 // sweepCoolLocked removes entries past the cooldown window (TTL) and, if still
-// over capacity, evicts the oldest ones. Caller must hold e.coolMu.
-func (e *Engine) sweepCoolLocked(now time.Time) {
-	if now.Sub(e.coolSweptAt) >= cooldown || len(e.cool) >= coolMaxEntries {
-		for k, t := range e.cool {
+// over capacity, evicts the oldest ones. Caller must hold c.coolMu.
+func (c *engineCore) sweepCoolLocked(now time.Time) {
+	if now.Sub(c.coolSweptAt) >= cooldown || len(c.cool) >= coolMaxEntries {
+		for k, t := range c.cool {
 			if now.Sub(t) >= cooldown {
-				delete(e.cool, k)
+				delete(c.cool, k)
 			}
 		}
-		e.coolSweptAt = now
+		c.coolSweptAt = now
 	}
-	if len(e.cool) < coolMaxEntries {
+	if len(c.cool) < coolMaxEntries {
 		return
 	}
 	type entry struct {
 		key string
 		at  time.Time
 	}
-	entries := make([]entry, 0, len(e.cool))
-	for k, t := range e.cool {
+	entries := make([]entry, 0, len(c.cool))
+	for k, t := range c.cool {
 		entries = append(entries, entry{key: k, at: t})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].at.Before(entries[j].at) })
 	cut := len(entries) - (coolMaxEntries - 1)
 	for _, item := range entries[:cut] {
-		delete(e.cool, item.key)
+		delete(c.cool, item.key)
 	}
 }
 
@@ -220,39 +244,39 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 // ---- DNS ----
 
-func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil {
+func (c *engineCore) doDNS(id int64, host string) {
+	if c.resolv == nil {
 		return
 	}
-	data, err := e.resolv.QueryMultiple(host)
+	data, err := c.resolv.QueryMultiple(host)
 	if err != nil || data == nil {
 		return
 	}
 	ips := uniq(append(append([]string{}, data.A...), data.AAAA...))
 	// Upsert resolved IPs into the asset store.
 	for _, ip := range ips {
-		_, _ = e.as.UpsertIP(db.UpsertIPReq{
+		_, _ = c.as.UpsertIP(db.UpsertIPReq{
 			IP:           ip,
 			BoundDomains: []string{host},
 		})
 	}
 	// Record A records as subdomains if host looks like a subdomain.
 	for _, a := range data.A {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+		_, _ = c.as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "A",
 			RecordValue: []string{a},
 		})
 	}
 	for _, aaaa := range data.AAAA {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+		_, _ = c.as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "AAAA",
 			RecordValue: []string{aaaa},
 		})
 	}
 	for _, cname := range data.CNAME {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+		_, _ = c.as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "CNAME",
 			RecordValue: []string{cname},
@@ -264,7 +288,7 @@ func (e *Engine) doDNS(id int64, host string) {
 
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
-func (e *Engine) doHTTP(id int64, rawURL string) {
+func (c *engineCore) doHTTP(id int64, rawURL string) {
 	host := hostOf(rawURL)
 	if host == "" {
 		return
@@ -274,7 +298,7 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 		return
 	}
 	req.Header.Set("User-Agent", "artex-enrich/1.0")
-	resp, err := e.client.Do(req)
+	resp, err := c.client.Do(req)
 	if err != nil {
 		return
 	}
@@ -283,7 +307,7 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)
-	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+	_, _ = c.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL:           rawURL,
 		StatusCode:    &statusCode,
 		ContentLength: &bodyLen,

@@ -56,16 +56,6 @@ func NewChain(retrievers ...Retriever) *Chain {
 
 // Fetch 按优先级试路径；失败/空结果自动下探；熔断中的提供者跳过。
 func (c *Chain) Fetch(ctx context.Context, query string) ([]SourceDocument, string, error) {
-	c.mu.Lock()
-	var order []string
-	for _, r := range c.retrievers {
-		if t, cooling := c.cooldown[r.Name()]; cooling && time.Now().Before(t) {
-			continue
-		}
-		order = append(order, r.Name())
-	}
-	c.mu.Unlock()
-
 	var lastErr error
 	for _, r := range c.retrievers {
 		cooling := false
@@ -263,7 +253,7 @@ func (d *DomainRetriever) Fetch(ctx context.Context, query string) ([]SourceDocu
 
 // MCPRetriever 调 http/sse 传输的检索类 MCP（SearXNG/Brave/Tavily/Exa/Firecrawl
 // 形态）：POST {"query": q}，宽容解析 {"results":[{url,title,snippet|content}]}
-//（兼容 results 缺省时把响应当单文档原文）。是否装配由 server 侧按 mcp_servers
+// （兼容 results 缺省时把响应当单文档原文）。是否装配由 server 侧按 mcp_servers
 // 表（enabled + http/sse + 检索类关键字）决定——未注册 ⇒ 本路径不在链上。
 type MCPRetriever struct {
 	NameStr  string // 注册名（熔断窗口径）

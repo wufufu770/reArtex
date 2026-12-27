@@ -21,8 +21,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-export PATH="/home/analyst/sdk/go1.26.3/bin:$PATH"
-GO_BIN="${GO:-/home/analyst/sdk/go1.26.3/bin/go}"
+# D-P2-4：不硬编码单一机器的 Go 路径，优先 GO 覆盖 / PATH 中的 go。
+GO_BIN_DIR="${GO_BIN_DIR:-/home/analyst/sdk/go1.26.3/bin}"
+if [ -x "$GO_BIN_DIR/go" ]; then
+  export PATH="$GO_BIN_DIR:$PATH"
+fi
+if [ -n "${GO:-}" ]; then
+  GO_BIN="$GO"
+elif command -v go >/dev/null 2>&1; then
+  GO_BIN="$(command -v go)"
+else
+  echo "错误：找不到 go；请将 go 加入 PATH 或通过 GO=/path/to/go 指定" >&2
+  exit 1
+fi
 export GOFLAGS=-mod=readonly GOPROXY=off
 
 DRY_RUN="${DRY_RUN:-1}"

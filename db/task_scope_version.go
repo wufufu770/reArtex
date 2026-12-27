@@ -41,7 +41,9 @@ var taskScopeVersionSchemaReady sync.Map
 // scopeVersionRelationsReady 标记 CARD-08 补充触发器已就位。
 var scopeVersionRelationsReady sync.Map
 
-// EnsureScopeVersionRelations 幂等补上 task_relations / 来源任务软删触发器。
+// EnsureScopeVersionRelations 幂等补上 task_relations / 任务自身与来源任务软删触发器。
+// tasks.deleted_at 变更时既 bump 任务自身版本（自身从 context_tasks 消失/回来），
+// 也 bump 依赖它的目标任务版本（fail-closed；归档恢复的整任务删+回填照常兼容）。
 func (d *DB) EnsureScopeVersionRelations() error {
 	if d == nil || d.DB == nil {
 		return errors.New("数据库未装配")
@@ -95,7 +97,9 @@ func (d *DB) EnsureTaskScopeVersionSchema() error {
 // 不覆盖撤销，**审批侧禁止使用**。
 //
 // 本接口只判「tasks 行是否存在」：软删（deleted_at 非空）与归档中的任务
-// 仍返回版本值——审批侧若要对已软删任务 fail-closed，需自行判 deleted_at。
+// 仍返回版本值——但软删/恢复会 bump 该任务（及来源该任务的目标任务）的版本，
+// 让旧审批与旧 scopeDigest 失效；审批侧若要对已软删任务 fail-closed，
+// 需自行判 deleted_at。
 func (d *DB) ScopeVersionOf(ctx context.Context, taskID int64) (int64, error) {
 	if d == nil || d.DB == nil {
 		return 0, errors.New("数据库未装配")

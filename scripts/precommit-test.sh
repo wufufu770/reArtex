@@ -6,8 +6,12 @@
 # 变量覆盖）；任何一步失败即非零退出——不通过不提交。
 #
 # 用法：
-#   ./scripts/precommit-test.sh            # 全量
-#   ./scripts/precommit-test.sh --quick    # 跳过 go 全量测试（快速语法面）
+#   ./scripts/precommit-test.sh            # 全量（含跨模型 harness 契约门禁，需 PG 派生库）
+#   ./scripts/precommit-test.sh --quick    # 跳过 go 全量测试（快速语法面）；
+#                                          # 未提供 ARTEX_PG_DSN/PRECOMMIT_PG_DSN 时
+#                                          # 显式跳过契约门禁，不硬编码单一 PG 主机
+# 全量模式的 PG 端点由 ARTEX_PG_DSN 优先指定，否则用 PRECOMMIT_PG_DSN
+# （默认 127.0.0.1:5434），契约门禁与 go test ./... 共用同一端点。
 #
 # A-16（0.15.92）：本地也过 Tier-0 硬锁（与 CI 的 rsi-guard job 同款，先本地拦、
 # 再 CI 拦）。确需修改 Tier-0 文件时用例外通道：
@@ -38,14 +42,18 @@ $GO_BIN build ./...
 echo "── [3/6] go vet ./..."
 $GO_BIN vet ./...
 
-echo "── [3.5/6] 跨模型 harness 契约门禁（D 组 4B/5C；只读/零出网/零 LLM）"
-bash scripts/verify-harness-contract.sh
+echo "── [3.5/6] 跨模型 harness 契约门禁（D 组 4B/5C；零 LLM/无靶场；复用显式派生库 DSN）"
+if [ "${1:-}" = "--quick" ] && [ -z "${ARTEX_PG_DSN:-}" ] && [ -z "${PRECOMMIT_PG_DSN:-}" ]; then
+  echo "   （--quick：显式跳过契约门禁；未设置 ARTEX_PG_DSN/PRECOMMIT_PG_DSN，不硬编码单一 PG 主机；全量模式强制门禁）"
+else
+  ARTEX_PG_DSN="${ARTEX_PG_DSN:-$PG_DSN}" bash scripts/verify-harness-contract.sh
+fi
 
 echo "── [4/6] go test ./... （CI 同款；--quick 跳过）"
 if [ "${1:-}" = "--quick" ]; then
   echo "   （--quick：跳过）"
 else
-  ARTEX_PG_DSN="$PG_DSN" $GO_BIN test ./... -timeout 30m
+  ARTEX_PG_DSN="${ARTEX_PG_DSN:-$PG_DSN}" $GO_BIN test ./... -timeout 30m
 fi
 
 echo "── [5/6] 前端 tsc + 回归护栏（12 项历史事故防线）"

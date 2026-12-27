@@ -6,9 +6,13 @@ package device
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // DefaultShellAllow 是 DroidBridge.Shell 的命令白名单（首个 token 精确
@@ -23,6 +27,9 @@ var DefaultShellAllow = []string{
 type DroidBridge struct {
 	// ShellAllow 是 Shell 的命令白名单；nil 时用 DefaultShellAllow。
 	ShellAllow []string
+	// CaptureDir 是宿主机 pcap 落盘目录（注入口）；空时用本地数据目录下的
+	// device_captures（config.DataDir()，与进程 CWD 脱钩）。
+	CaptureDir string
 }
 
 // NewDroidBridge 构造默认桥。
@@ -198,7 +205,13 @@ func (b *DroidBridge) StopCapture(ctx context.Context, deviceID, captureID strin
 	if _, err := b.adb(ctx, "-s", deviceID, "shell", "su", "-c", fmt.Sprintf("pkill -f %s", remote)); err != nil {
 		return "", fmt.Errorf("停止设备端 tcpdump: %w", err)
 	}
-	localPath := fmt.Sprintf("%s.pcap", captureID)
+	// pcap 落到本地数据目录（或注入的 CaptureDir），绝不写进程 CWD；
+	// captureID 已过 32 位小写 hex 闸，拼出的文件名无穿越风险。
+	dir := b.captureLocalDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("创建本地抓包目录 %s: %w", dir, err)
+	}
+	localPath := filepath.Join(dir, captureID+".pcap")
 	// pull 允许短暂重试（设备端落盘需要一点时间）；总上限 5s，避免挂死。
 	var lastErr error
 	for i := 0; i < 5; i++ {
@@ -218,6 +231,16 @@ func (b *DroidBridge) StopCapture(ctx context.Context, deviceID, captureID strin
 
 func (b *DroidBridge) captureRemotePath(captureID string) string {
 	return fmt.Sprintf("/sdcard/artex_capture_%s.pcap", captureID)
+}
+
+// captureLocalDir 返回宿主机 pcap 落盘目录：注入优先，否则绑定本地数据目录。
+func (b *DroidBridge) captureLocalDir() string {
+	if b != nil {
+		if dir := strings.TrimSpace(b.CaptureDir); dir != "" {
+			return dir
+		}
+	}
+	return filepath.Join(config.DataDir(), "device_captures")
 }
 
 // DebugApp 以 am start 拉起授权包的调试入口（root 前置由服务层闸）。

@@ -32,12 +32,19 @@ if [ -z "$ANCHOR_DIR" ]; then
 fi
 mkdir -p "$ANCHOR_DIR"
 
-HEAD=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
-  "SELECT seq || ' ' || digest || ' ' || COALESCE(key_id,'') FROM audit_events ORDER BY seq DESC LIMIT 1" 2>/dev/null || true)
+ERR_FILE=$(mktemp)
+trap 'rm -f "$ERR_FILE"' EXIT
 
-if [ -z "$HEAD" ]; then
-  echo "（审计链为空，本轮跳过锚定——$(date '+%F %T')）"
-  exit 0
+# 区分「查询成功但链为空」（显式跳过）与「查询失败」（DB/docker 故障，必须报错非零）。
+if HEAD=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
+  "SELECT seq || ' ' || digest || ' ' || COALESCE(key_id,'') FROM audit_events ORDER BY seq DESC LIMIT 1" 2>"$ERR_FILE"); then
+  if [ -z "$HEAD" ]; then
+    echo "（审计链为空，本轮跳过锚定——$(date '+%F %T')）"
+    exit 0
+  fi
+else
+  echo "❌ 读取审计链头失败（容器 $PG_CONTAINER / 库 $PG_DB 不可达或表缺失）——拒绝静默跳过锚定：$(cat "$ERR_FILE")" >&2
+  exit 1
 fi
 
 SEQ=$(printf '%s' "$HEAD" | cut -d' ' -f1)
@@ -49,8 +56,15 @@ printf '%s %s %s %s\n' "$SEQ" "$DIGEST" "$KEYID" "$(date -u '+%Y-%m-%dT%H:%M:%SZ
 
 # 2) 落库：audit_anchors 追加一行（平台 GET /api/audit/anchor 据此对外回报；
 #    VerifyAuditChain 逐行验链后核对最近锚点）。幂等：同 seq 已锚定则跳过。
-ALREADY=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
-  "SELECT COUNT(*) FROM audit_anchors WHERE seq = $SEQ" 2>/dev/null || echo 0)
+if ALREADY=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
+  "SELECT COUNT(*) FROM audit_anchors WHERE seq = $SEQ" 2>"$ERR_FILE"); then
+  case "$ALREADY" in
+    0|*[!0-9]*|'') echo "❌ 查询 audit_anchors 返回非法计数「$ALREADY」——拒绝继续锚定" >&2; exit 1 ;;
+  esac
+else
+  echo "❌ 查询 audit_anchors 失败——拒绝静默假定未锚定：$(cat "$ERR_FILE")" >&2
+  exit 1
+fi
 if [ "$ALREADY" = "0" ]; then
   docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -c \
     "INSERT INTO audit_anchors(seq, digest, key_id, note) VALUES ($SEQ, '$DIGEST', '$KEYID', 'audit-anchor.sh')" >/dev/null

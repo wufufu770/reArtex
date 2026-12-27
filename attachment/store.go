@@ -165,12 +165,28 @@ func (s *Store) Save(ctx context.Context, findingID int64, name string, r io.Rea
 	}
 	dst := s.fileFor(findingID, shaHex)
 	if _, err := os.Stat(dst); err != nil {
-		tmp := dst + ".tmp"
-		if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		// 唯一临时文件：并发同内容 Save 不共用固定 .tmp（否则互相覆盖/重命名竞态）。
+		tmp, err := os.CreateTemp(fdir, "."+shaHex+".*.tmp")
+		if err != nil {
 			return nil, err
 		}
-		if err := os.Rename(tmp, dst); err != nil {
-			os.Remove(tmp)
+		tmpName := tmp.Name()
+		if _, err := tmp.Write(raw); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return nil, err
+		}
+		if err := tmp.Chmod(0o644); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return nil, err
+		}
+		if err := tmp.Close(); err != nil {
+			os.Remove(tmpName)
+			return nil, err
+		}
+		if err := os.Rename(tmpName, dst); err != nil {
+			os.Remove(tmpName)
 			return nil, err
 		}
 	}

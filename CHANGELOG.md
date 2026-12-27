@@ -1,3 +1,13 @@
+## 0.18.330 — fix(scripts/infra)：脚本原子安全与多池缓存/版本/工具链杂项（STEP3 D-P2-1..6/15..18）
+
+**现状**：DSN 迁移先删后写可丢口令、审计锚定 DB 故障假「链为空」退出 0、契约门硬编码单一 PG 主机、分区脚本硬编码 Go 路径；scopeDigest 缓存不含连接池身份；任务自身软删不 bump 版本；MCP serve 启动错误退出 0、PoC CVE 正则不一致、pcap 写 CWD、worker 泄漏、固定 `.tmp` 竞争。
+
+**落地**：脚本改为先写后删/`set -eu`/区分空链与查询失败/复用或 fail-closed DSN/回退 PATH 的 go；scopeDigestKey 纳入 `*sql.DB`、软删/恢复 bump 版本；MCP bind/serve 错误非零退出并关 DB、正则对齐、pcap 落数据目录、删 `order` 死代码、finalizer 兜底 Close、唯一临时文件。
+
+**验证**：`gofmt`/`bash -n`/`go build ./...`/`go vet ./...`、嵌套模块 build/vet、分区脚本 dry-run 与 19 包定向隔离回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.329 — fix(netguard/intercept)：环境代理防绕守卫与拦截 fail-closed/竞态（STEP3 D-P2-7/8/11/12/14，A-16）
 
 **现状**：MCP/通知 HTTP Transport 保留 `ProxyFromEnvironment` 使拨号守卫只校验代理地址；通知逃生口双口径；拦截非法正则/设置读错静默 fail-open 且 `askListener` 无锁读；外部文本双向控制符未剥离（Trojan Source）。

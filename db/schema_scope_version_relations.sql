@@ -48,8 +48,12 @@ BEGIN
 END
 $trg$;
 
--- 来源任务软删/恢复会改变 directTaskContextCTE 中 context_tasks 的存活集合，
--- 故对依赖该来源任务的所有目标任务递增版本（确定性升序加锁）。
+-- 任务自身软删/恢复会让它从自己的 context_tasks 消失/回来；来源任务软删/恢复
+-- 则会改变依赖它的所有目标任务的 context_tasks 存活集合。两者都改变
+-- ScopeDigestForTask 的输入，故统一 incorporate 自身 id + 目标任务 id，去重后
+-- 按 task_id 升序原子加锁（fail-closed：宁可多失效一次，不漏一次范围变化）。
+-- 归档恢复流程照常兼容：该函数只写 task_scope_version，不碰 tasks / task_scope；
+-- 硬删 tasks 不触发 AFTER UPDATE，因此也不会引发外键回写失败。
 CREATE OR REPLACE FUNCTION task_scope_version_bump_source_deleted() RETURNS trigger
 LANGUAGE plpgsql AS $fn$
 DECLARE
@@ -58,8 +62,14 @@ BEGIN
     IF OLD.deleted_at IS NOT DISTINCT FROM NEW.deleted_at THEN
         RETURN NULL;
     END IF;
-    FOR tid IN SELECT DISTINCT task_id FROM task_relations
-                WHERE source_task_id = NEW.id ORDER BY 1 LOOP
+    FOR tid IN
+        SELECT DISTINCT u FROM unnest(
+            ARRAY[NEW.id] ||
+            ARRAY(SELECT task_id FROM task_relations WHERE source_task_id = NEW.id)
+        ) AS u
+        WHERE u IS NOT NULL
+        ORDER BY 1
+    LOOP
         INSERT INTO task_scope_version(task_id, version, updated_at)
         VALUES (tid, 1, now())
         ON CONFLICT (task_id) DO UPDATE

@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -14,12 +15,15 @@ import (
 )
 
 // CARD-08：ScopeDigestForTask 有界版本键缓存（进程内）。
-// 键 = (taskID, ScopeVersionOf)，版本由 task_scope + task_relations + 来源任务
-// 软删的 AFTER 行级触发器原子递增；版本读失败或任务不存在一律 fail-closed 直算，
-// 不写缓存。五道检查仍每次实时执行，缓存的只是 scopeDigest 字符串。
+// 键 = (*sql.DB, taskID, ScopeVersionOf)，池指针与同包 *Ready sync.Map 口径一致：
+// 不同连接池（含测试派生库 / 多池连同一库）即便 taskID 与版本相同，也不得串用
+// digest。版本由 task_scope + task_relations + 任务自身/来源任务软删的 AFTER 行级
+// 触发器原子递增；版本读失败或任务不存在一律 fail-closed 直算，不写缓存。
+// 五道检查仍每次实时执行，缓存的只是 scopeDigest 字符串。
 const scopeDigestCacheMax = 1024
 
 type scopeDigestKey struct {
+	pool    *sql.DB
 	taskID  int64
 	version int64
 }
@@ -252,7 +256,11 @@ func (s *AssetStore) ScopeDigestForTask(taskID int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	key := scopeDigestKey{taskID: taskID, version: ver}
+	var pool *sql.DB
+	if s.db != nil {
+		pool = s.db.DB
+	}
+	key := scopeDigestKey{pool: pool, taskID: taskID, version: ver}
 	scopeDigestCacheMu.Lock()
 	if el, ok := scopeDigestCacheMap[key]; ok {
 		scopeDigestCacheOrder.MoveToBack(el)
