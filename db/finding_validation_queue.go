@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -166,6 +167,7 @@ func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, l
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return nil, err
 	}
+	recordValidationLeaseOwner(d, ctx, owner)
 	if limit <= 0 {
 		limit = 10
 	}
@@ -225,29 +227,113 @@ func (d *DB) LeaseDueValidations(ctx context.Context, owner string, limit int, l
 // RenewValidationLeases 续租本实例名下全部 leased 行（retester 会话是异步的，
 // 队列行要在等待期间保活；崩溃后自然过期回队）。
 func (d *DB) RenewValidationLeases(ctx context.Context, owner string, lease time.Duration) error {
+	recordValidationLeaseOwner(d, ctx, owner)
 	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
  SET lease_until=now()+make_interval(secs=>$2), updated_at=now()
  WHERE status='leased' AND lease_owner=$1`, owner, lease.Seconds())
 	return err
 }
 
+// validationOwnerCtxKey 让调用方把当前租约归属 owner 绑进 ctx。
+type validationOwnerCtxKey struct{}
+
+// WithValidationOwner 把租约 owner 绑进 ctx，供终止性队列操作做归属 CAS。
+// 未显式传 owner 实参时优先取此值；执行器沿 s.ctx 调用 Lease/Renew 时也会
+// 自动登记该 ctx 对应的 owner（见 recordValidationLeaseOwner）。
+func WithValidationOwner(ctx context.Context, owner string) context.Context {
+	return context.WithValue(ctx, validationOwnerCtxKey{}, owner)
+}
+
+// validationLeaseOwners 记录「DB 池 + ctx → 该 ctx 最近取/续的租约 owner」：
+// 既有执行器调用方沿用旧签名，所以由取租/续租原语在此留痕，收尾原语据此验归属。
+// 键带 DB 池身份，避免不同测试/不同实例串味。
+var validationLeaseOwners sync.Map
+
+type validationCtxOwnerKey struct {
+	db  *sql.DB
+	ctx uintptr
+}
+
+func makeValidationCtxOwnerKey(d *DB, ctx context.Context) validationCtxOwnerKey {
+	var ptr uintptr
+	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer {
+		ptr = v.Pointer()
+	}
+	return validationCtxOwnerKey{db: d.DB, ctx: ptr}
+}
+
+func recordValidationLeaseOwner(d *DB, ctx context.Context, owner string) {
+	if d == nil || d.DB == nil || ctx == nil || owner == "" {
+		return
+	}
+	validationLeaseOwners.Store(makeValidationCtxOwnerKey(d, ctx), owner)
+}
+
+// resolveValidationOwner 按「显式实参 > ctx 绑定 > 取/续租留痕」解析调用方归属。
+func (d *DB) resolveValidationOwner(ctx context.Context, explicit []string) string {
+	if len(explicit) > 0 {
+		if owner := strings.TrimSpace(explicit[0]); owner != "" {
+			return owner
+		}
+	}
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(validationOwnerCtxKey{}).(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	if d == nil || d.DB == nil {
+		return ""
+	}
+	if v, ok := validationLeaseOwners.Load(makeValidationCtxOwnerKey(d, ctx)); ok {
+		if owner, ok := v.(string); ok {
+			return owner
+		}
+	}
+	return ""
+}
+
+// execValidationCAS 以归属 CAS 执行终止性状态迁移：仅当行仍在 leased 且
+// lease_owner 与当前 worker 一致时允许写入；RowsAffected==0 即租约已失效/被重租，
+// 与 SetValidationRetest 同口径拒绝覆盖（C-P2-1/C-P2-7）。setClause 中 $1=id、
+// $2=owner，其余参数从 $3 起。
+func (d *DB) execValidationCAS(ctx context.Context, id int64, owner, setClause string, args ...any) error {
+	params := make([]any, 0, 2+len(args))
+	params = append(params, id, owner)
+	params = append(params, args...)
+	res, err := d.ExecContext(ctx, `UPDATE finding_validation_queue `+setClause+
+		` WHERE id=$1 AND status='leased' AND lease_owner=$2`, params...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("检查验证队列行 %d 租约归属失败: %w", id, err)
+	} else if n == 0 {
+		return fmt.Errorf("验证队列行 %d 租约已失效（非 leased 或归属不为 %q），拒绝覆盖结果", id, owner)
+	}
+	return nil
+}
+
 // FinishValidation 收尾：ok → done；失败且还有重试预算 → queued+退避；
 // 预算耗尽 → dead（死信，人工处理）。last_error 永远落最新原因。
 // 兼容旧签名：不携带分类码时 code 记空串（成功后清空 reason_code）。
-func (d *DB) FinishValidation(ctx context.Context, id int64, ok bool, errMsg string) error {
-	return d.FinishValidationWithCode(ctx, id, ok, "", errMsg)
+// owner 为可选租约归属；省略时按 resolveValidationOwner 解析并做归属 CAS。
+func (d *DB) FinishValidation(ctx context.Context, id int64, ok bool, errMsg string, owner ...string) error {
+	return d.FinishValidationWithCode(ctx, id, ok, "", errMsg, owner...)
 }
 
 // FinishValidationWithCode 与 FinishValidation 同语义，额外落机器可读 reason_code。
-func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, code, errMsg string) error {
+// 带 status='leased' AND lease_owner=$owner 归属 CAS（C-P2-1/C-P2-7）：租约过期
+// 重租给别的 worker 后，旧 worker 的迟到收尾不再覆盖新租约的结果。
+func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, code, errMsg string, owner ...string) error {
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
+	curOwner := d.resolveValidationOwner(ctx, owner)
 	if ok {
-		_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
- SET status='done', lease_owner='', lease_until=NULL, last_error='', reason_code=$2, updated_at=now()
- WHERE id=$1`, id, code)
-		if err != nil {
+		if err := d.execValidationCAS(ctx, id, curOwner,
+			`SET status='done', lease_owner='', lease_until=NULL, last_error='', reason_code=$3, updated_at=now()`,
+			code); err != nil {
 			return fmt.Errorf("验证收尾失败: %w", err)
 		}
 		return nil
@@ -256,13 +342,11 @@ func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, co
 		errMsg = errMsg[:2000]
 	}
 	// 退避 2^attempts 分钟封顶 32（attempts 在取租约时已 +1，首次失败 attempts=1 → 2 分钟）。
-	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
- SET status=CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
-     lease_owner='', lease_until=NULL, last_error=$2, reason_code=$3,
+	if err := d.execValidationCAS(ctx, id, curOwner,
+		`SET status=CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+     lease_owner='', lease_until=NULL, last_error=$3, reason_code=$4,
      next_run_at=now()+make_interval(mins=>LEAST(power(2, attempts)::int, 32)),
-     updated_at=now()
- WHERE id=$1`, id, errMsg, code)
-	if err != nil {
+     updated_at=now()`, errMsg, code); err != nil {
 		return fmt.Errorf("验证失败收尾失败: %w", err)
 	}
 	return nil
@@ -270,17 +354,17 @@ func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, co
 
 // AbandonValidation 把一行直接判死（不再自动重试）：用于「重试也不可能成功」的
 // 确定性失败（RETEST-TASKLESS-1：finding 无任务身份时永远拿不到 SoD 任务
-// 上下文）。attempts 不变，status='dead'，等待人工处理。
-func (d *DB) AbandonValidation(ctx context.Context, id int64, code, errMsg string) error {
+// 上下文）。attempts 不变，status='dead'，等待人工处理；同样受归属 CAS 约束。
+func (d *DB) AbandonValidation(ctx context.Context, id int64, code, errMsg string, owner ...string) error {
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
 	if len(errMsg) > 2000 {
 		errMsg = errMsg[:2000]
 	}
-	if _, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
-SET status='dead', lease_owner='', lease_until=NULL, last_error=$2, reason_code=$3, updated_at=now()
-WHERE id=$1`, id, errMsg, code); err != nil {
+	if err := d.execValidationCAS(ctx, id, d.resolveValidationOwner(ctx, owner),
+		`SET status='dead', lease_owner='', lease_until=NULL, last_error=$3, reason_code=$4, updated_at=now()`,
+		errMsg, code); err != nil {
 		return fmt.Errorf("验证判死失败: %w", err)
 	}
 	return nil
@@ -303,14 +387,30 @@ func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64) error 
 }
 
 // FailValidationConflictWithCode 同 FailValidationConflict，额外落机器可读 reason_code。
-func (d *DB) FailValidationConflictWithCode(ctx context.Context, id int64, code, reason string) error {
+// 冲突终态受归属 CAS 保护：已被任何 worker 租走的 leased 行必须精确匹配 $owner；
+// 仅对 lease_owner=” 的无主 queued 行（退避中的旧失败行，无任何在途 worker）
+// 兼容历史调用，避免误拒。RowsAffected==0 明确报租约失效。
+func (d *DB) FailValidationConflictWithCode(ctx context.Context, id int64, code, reason string, owner ...string) error {
+	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
+		return err
+	}
 	if len(reason) > 2000 {
 		reason = reason[:2000]
 	}
-	_, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
- SET status='failed', lease_owner='', lease_until=NULL, last_error=$2, reason_code=$3, updated_at=now()
- WHERE id=$1`, id, reason, code)
-	return err
+	res, err := d.ExecContext(ctx, `UPDATE finding_validation_queue
+ SET status='failed', lease_owner='', lease_until=NULL, last_error=$3, reason_code=$4, updated_at=now()
+ WHERE id=$1 AND status IN ('leased','queued')
+   AND (lease_owner=$2 OR (status='queued' AND lease_owner=''))`,
+		id, d.resolveValidationOwner(ctx, owner), reason, code)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("检查验证队列行 %d 租约归属失败: %w", id, err)
+	} else if n == 0 {
+		return fmt.Errorf("验证队列行 %d 租约已失效（非 leased 或归属不匹配），拒绝覆盖结果", id)
+	}
+	return nil
 }
 
 // ListValidationQueue 队列读面（最新在前）。

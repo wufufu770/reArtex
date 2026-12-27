@@ -106,22 +106,60 @@ func (s *Server) mpTokenDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// mpArtifactsPathCheck 逐段 Lstat 校验 data_dir/artifacts/miniprogram 的路径边界。
+// 返回 missing=true 仅当所有已存在父段均在工作目录内、首个缺失段尚未创建（合法空态）；
+// 任一父段是越界/悬空符号链接、非目录或 I/O 故障都返回明确错误（500），
+// 不因叶目录缺失而把越界伪装成空列表（C-P2-10）。
+func (s *Server) mpArtifactsPathCheck() (bool, error) {
+	base := filepath.Clean(s.m.dir)
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return false, fmt.Errorf("工作目录不可用: %w", err)
+	}
+	cur := base
+	for _, seg := range strings.Split(filepath.ToSlash(mpArtifactRootRel), "/") {
+		if seg == "" {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, fmt.Errorf("校验 %s 失败: %w", seg, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			realCur, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return false, fmt.Errorf("符号链接 %s 目标不可用或越界: %w", cur, err)
+			}
+			if realCur != realBase && !strings.HasPrefix(realCur, realBase+string(os.PathSeparator)) {
+				return false, fmt.Errorf("符号链接越界: %s -> %s", cur, realCur)
+			}
+			cur = realCur // 后续段在真实目标下继续校验
+		} else if !fi.IsDir() {
+			return false, fmt.Errorf("路径不是目录: %s", cur)
+		}
+	}
+	return false, nil
+}
+
 // mpArtifactsHandler 处理 GET /api/miniprogram/artifacts：列解包产物目录
 // （data_dir/artifacts/miniprogram/<appid>/），每目录给产物文件名清单。
 func (s *Server) mpArtifactsHandler(w http.ResponseWriter, r *http.Request) {
+	missing, err := s.mpArtifactsPathCheck()
+	if err != nil {
+		writeErr(w, 500, "产物目录校验失败: "+err.Error())
+		return
+	}
+	if missing {
+		writeJSON(w, 200, map[string]any{"apps": []any{}})
+		return
+	}
 	base, ok := s.wsResolve(mpArtifactRootRel)
 	if !ok {
-		// wsResolve 只回 bool，须区分「产物目录尚未创建（合法空态）」与真实
-		// I/O 故障或符号链接越界：按词法路径探针还原底层 os 错误。
-		probe := filepath.Join(filepath.Clean(s.m.dir), mpArtifactRootRel)
-		if _, err := os.Lstat(probe); err == nil {
-			writeErr(w, 500, "产物目录校验失败：符号链接越界或工作目录不可用")
-			return
-		} else if !errors.Is(err, os.ErrNotExist) {
-			writeErr(w, 500, "产物目录校验失败: "+err.Error())
-			return
-		}
-		writeJSON(w, 200, map[string]any{"apps": []any{}})
+		writeErr(w, 500, "产物目录校验失败：符号链接越界或工作目录不可用")
 		return
 	}
 	entries, err := os.ReadDir(base)

@@ -304,14 +304,29 @@ func (d *DB) SetPoolMembers(ids []int64) error {
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	// ROLE-1（0.18.108）：改名时同步 role_models 的展示绑定，避免悬空静默回退。
+	// C-P2-8：旧名读取出错不可吞；同步只在改名 UPDATE 成功且实际改动了一行后执行，
+	// 同步失败必须上抛（否则 profile 已改名而 role_models 仍指向旧名，形成悬空绑定）。
 	oldName := ""
 	if p.ID > 0 {
-		_ = d.QueryRow(`SELECT name FROM llm_profiles WHERE id=$1`, p.ID).Scan(&oldName)
-	}
-	syncRoleModelName := func() {
-		if oldName != "" && oldName != p.Name {
-			_, _ = d.Exec(`UPDATE role_models SET profile_name=$1 WHERE profile_name=$2`, p.Name, oldName)
+		if err := d.QueryRow(`SELECT name FROM llm_profiles WHERE id=$1`, p.ID).Scan(&oldName); err != nil {
+			return p.ID, fmt.Errorf("读取 profile %d 旧名称失败（改名同步中止）: %w", p.ID, err)
 		}
+	}
+	syncRoleModelName := func(res sql.Result, updateErr error) error {
+		if updateErr != nil {
+			return updateErr
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("检查 profile %d 改名更新行数失败: %w", p.ID, err)
+		}
+		if n == 0 || oldName == "" || oldName == p.Name {
+			return nil
+		}
+		if _, err := d.Exec(`UPDATE role_models SET profile_name=$1 WHERE profile_name=$2`, p.Name, oldName); err != nil {
+			return fmt.Errorf("同步 role_models.profile_name（%s → %s）失败（profile 已改名，需人工核查）: %w", oldName, p.Name, err)
+		}
+		return nil
 	}
 	hint := p.APIKeyHint
 	if len(p.APIKey) >= 4 {
@@ -379,17 +394,15 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6,$7,NULLIF($8,''),NULLIF($9,''),$
 		if err := d.reencryptProfileKey(p.ID, p.Name); err != nil {
 			return p.ID, err
 		}
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,rate_per_second=$7,rate_per_minute=$8,context_window_k=$9,reasoning_effort=$10,priority=$11,pool_exclude=$12,thinking_type=$13,streaming=$14,max_tokens=$15,max_tokens_field=$16,session_header_key=$17,retry_connect_attempts=$18,retry_connect_interval_ms=$19,retry_empty_attempts=$20,retry_empty_interval_ms=$21,retry_stream_attempts=$22,retry_stream_interval_ms=$23 WHERE id=$24`,
+		res, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,rate_per_second=$7,rate_per_minute=$8,context_window_k=$9,reasoning_effort=$10,priority=$11,pool_exclude=$12,thinking_type=$13,streaming=$14,max_tokens=$15,max_tokens_field=$16,session_header_key=$17,retry_connect_attempts=$18,retry_connect_interval_ms=$19,retry_empty_attempts=$20,retry_empty_interval_ms=$21,retry_stream_attempts=$22,retry_stream_interval_ms=$23 WHERE id=$24`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, string(modelsJSON), p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
-		syncRoleModelName()
-		return p.ID, err
+		return p.ID, syncRoleModelName(res, err)
 	}
-	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,api_key=$7,api_key_hint=$8,rate_per_second=$9,rate_per_minute=$10,context_window_k=$11,reasoning_effort=$12,priority=$13,pool_exclude=$14,thinking_type=$15,streaming=$16,max_tokens=$17,max_tokens_field=$18,session_header_key=$19,retry_connect_attempts=$20,retry_connect_interval_ms=$21,retry_empty_attempts=$22,retry_empty_interval_ms=$23,retry_stream_attempts=$24,retry_stream_interval_ms=$25,api_key_cipher=NULLIF($26,'') WHERE id=$27`,
+	res, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,api_key=$7,api_key_hint=$8,rate_per_second=$9,rate_per_minute=$10,context_window_k=$11,reasoning_effort=$12,priority=$13,pool_exclude=$14,thinking_type=$15,streaming=$16,max_tokens=$17,max_tokens_field=$18,session_header_key=$19,retry_connect_attempts=$20,retry_connect_interval_ms=$21,retry_empty_attempts=$22,retry_empty_interval_ms=$23,retry_stream_attempts=$24,retry_stream_interval_ms=$25,api_key_cipher=NULLIF($26,'') WHERE id=$27`,
 		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, string(modelsJSON), plainColumn, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, cipherText, p.ID)
-	syncRoleModelName()
-	return p.ID, err
+	return p.ID, syncRoleModelName(res, err)
 }
 
 var (

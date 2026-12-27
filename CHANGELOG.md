@@ -1,3 +1,13 @@
+## 0.18.338 — fix(db+infra)：验证队列租约 CAS/改名同步/合并锁序/池重置/soffice 隔离（STEP3-2 C-P2）
+
+**现状**：验证队列三类收尾缺 `status='leased' AND lease_owner` CAS 致旧 worker 覆盖新结果；`SaveProfile` 改名失败仍同步 `role_models` 且吞错；发现合并互逆死锁；`ResetAll` 不删持久熔断；固定 soffice profile 并发互锁；小程序 artifacts 父目录越界符号链接假空态。
+
+**落地**：`db/finding_validation_queue.go` 统一 `execValidationCAS` 归属 CAS；`db/config.go` 仅 UPDATE 成功后同步并上抛；`db/finding_dedup.go` 单条 `ORDER BY id FOR UPDATE` 固定锁序；`llmpool/health.go ResetAll` 逐 id `forget`；`attachment/convert.go` 唯一临时 profile；`server/miniprogram_api.go` 逐段 Lstat 越界 500。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；11 包定向隔离回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.337 — fix(web)：重试文案/草稿保护/确认态复位/信任规则工具下拉（STEP3-2 B-P2）
 
 **现状**：`overview-tab` 错误文案谎称「下次轮询自动重试」但无轮询/按钮；`notify` 失败清 `settingsSnapshotRef` 致下次恢复覆盖其它卡片草稿；`ExceptionList` 跨任务复用确认态与回执；信任规则工具下拉首屏为空死状态、上限硬编码；JudgeCard/AskTimeoutCard 无序号守卫可被迟到失败锁死。

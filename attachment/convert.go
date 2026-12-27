@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"image/jpeg"
 	"image/png"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,7 +42,7 @@ var ErrConverterUnavailable = errors.New("转换器后端不可用")
 const ConvertTimeoutDefault = 120 * time.Second
 
 // Converter 是单类附件的转换器：输入源文件路径，输出每页一张 PNG 的路径列表
-//（页序 1 基）。实现不写死命令：pdftoppm / soffice / 纯 Go 后端都实现同一
+// （页序 1 基）。实现不写死命令：pdftoppm / soffice / 纯 Go 后端都实现同一
 // 接口，运行时探测选择；未安装的后端返回 ErrConverterUnavailable。
 type Converter interface {
 	Convert(ctx context.Context, src, outDir string) ([]string, error)
@@ -171,9 +172,16 @@ type officeConverter struct {
 func (c officeConverter) Kind() string { return c.kind }
 
 func (c officeConverter) Convert(ctx context.Context, src, outDir string) ([]string, error) {
-	// LibreOffice 强制独立 profile：不碰用户配置，也避免并发转换互锁。
+	// C-P2-5：每次转换独立临时 LibreOffice profile（固定路径会让并发 soffice
+	// 共用同一把 profile 锁互锁/串配置）；结束（含失败/超时）后一律清理。
+	profileDir, err := os.MkdirTemp("", "artex-soffice-profile-*")
+	if err != nil {
+		return nil, fmt.Errorf("创建 LibreOffice 临时 profile 失败: %w", err)
+	}
+	defer os.RemoveAll(profileDir) //nolint:errcheck
+	profileURL := (&url.URL{Scheme: "file", Path: profileDir}).String()
 	cmd := exec.CommandContext(ctx, c.bin, "--headless", "--norestore",
-		"-env:UserInstallation=file:///tmp/artex-soffice-profile",
+		"-env:UserInstallation="+profileURL,
 		"--convert-to", "pdf", "--outdir", outDir, src)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		if ctx.Err() != nil {
@@ -294,14 +302,14 @@ func clipOut(b []byte) string {
 
 // ConvertedPage 是一页转换结果（卡面口径）。
 type ConvertedPage struct {
-	Page    int    `json:"page"`    // 页码（1 基）
+	Page    int    `json:"page"`     // 页码（1 基）
 	ImageID int64  `json:"image_id"` // render_images id
-	Source  string `json:"source"`  // 源附件名
-	SHA256  string `json:"sha256"`  // 页图内容哈希
+	Source  string `json:"source"`   // 源附件名
+	SHA256  string `json:"sha256"`   // 页图内容哈希
 }
 
 // ConvertAttachment 自动转换入口：按附件 kind 分发 → 逐页内容寻址入库
-//（render_images kind='attachment_page'，page/source_name 记来源）→ 成功置
+// （render_images kind='attachment_page'，page/source_name 记来源）→ 成功置
 // converted=true，失败置 convert_error（附件行不删，错误可见）。
 // 超时用 p.Timeout（零值默认 120s）。返回页清单；失败时 error 非空且状态行
 // 已更新。

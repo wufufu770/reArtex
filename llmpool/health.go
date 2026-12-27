@@ -166,8 +166,20 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 // 调用——401 拉黑立即解除，主链路无需重启即恢复）。
 func (r *Registry) ResetAll() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	ids := make([]int64, 0, len(r.m))
+	for id := range r.m {
+		ids = append(ids, id)
+	}
 	r.m = map[int64]*State{}
+	forget := r.forget
+	r.mu.Unlock()
+	// C-P2-6：与 Reset/Pass 同口径——清内存的同时删除持久化 open_until，
+	// 否则重启后从 DB Restore 又会拉黑刚恢复的 profile。
+	if forget != nil {
+		for _, id := range ids {
+			forget(id)
+		}
+	}
 }
 
 func (r *Registry) Reset(id int64) {

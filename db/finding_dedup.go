@@ -221,13 +221,42 @@ func (d *DB) MergeFindingIntoParent(ctx context.Context, childID, parentID int64
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	child, err := scanMergeRow(tx.QueryRow(`SELECT `+mergeSelectCols+` FROM findings WHERE id=$1 FOR UPDATE`, childID))
+	// C-P2-9：单条 SELECT ... WHERE id IN ($1,$2) ORDER BY id FOR UPDATE 固定锁序，
+	// 互逆合并（A→B 与 B→A 并发）不会因相反加锁顺序死锁；取回后再分派 child/parent。
+	rows, err := tx.Query(`SELECT `+mergeSelectCols+` FROM findings
+ WHERE id IN ($1, $2) ORDER BY id FOR UPDATE`, childID, parentID)
 	if err != nil {
-		return nil, 0, fmt.Errorf("子 finding %d 不存在: %w", childID, err)
+		return nil, 0, fmt.Errorf("锁定合并双方 finding 失败: %w", err)
 	}
-	parent, err := scanMergeRow(tx.QueryRow(`SELECT `+mergeSelectCols+` FROM findings WHERE id=$1 FOR UPDATE`, parentID))
-	if err != nil {
-		return nil, 0, fmt.Errorf("父 finding %d 不存在: %w", parentID, err)
+	var locked []mergeRow
+	for rows.Next() {
+		r, err := scanMergeRow(rows)
+		if err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		locked = append(locked, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, fmt.Errorf("读取合并双方 finding 失败: %w", err)
+	}
+	rows.Close()
+	var child, parent mergeRow
+	var hasChild, hasParent bool
+	for _, r := range locked {
+		switch r.id {
+		case childID:
+			child, hasChild = r, true
+		case parentID:
+			parent, hasParent = r, true
+		}
+	}
+	if !hasChild {
+		return nil, 0, fmt.Errorf("子 finding %d 不存在: %w", childID, sql.ErrNoRows)
+	}
+	if !hasParent {
+		return nil, 0, fmt.Errorf("父 finding %d 不存在: %w", parentID, sql.ErrNoRows)
 	}
 	if err := dedupGuard(child, parent, allowSeverityConflict); err != nil {
 		return nil, 0, err
