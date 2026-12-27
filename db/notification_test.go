@@ -437,7 +437,10 @@ func TestDeliveryStateTransitions(t *testing.T) {
 		t.Fatalf("重排后应为 pending 并记录原因，得到 state=%s err=%q", state, lastErr)
 	}
 
-	// 重排后行回到 pending，需重新领取进入 sending 才能按 CAS 判失败。
+	// 重排把 next_attempt_at 推后 1s；模拟延迟到期后重新领取进入 sending，才能按 CAS 判失败。
+	if _, err := d.Exec(`UPDATE notification_deliveries SET next_attempt_at=now() WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
 	got, err = d.ClaimRealtimeDeliveries(ctx, ch.ID, 10, time.Minute)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("重排后重新领取失败: %v (%d)", err, len(got))

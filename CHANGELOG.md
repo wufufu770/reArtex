@@ -1,3 +1,13 @@
+## 0.18.475 — test(db)：对齐 CompleteIntercept 守卫与通知重排租约断言（full_serial_475）
+
+**现状（全量串行回归 `full_serial_475` 暴露）**：`0.18.469` 让 `CompleteIntercept` 对 0 行返回 `ErrInterceptCompletionMismatch` 后，`TestInterceptDetails/denied output and timeout allow` 仍期望人工拒绝路径静默成功；`0.18.465` 补的 `TestDeliveryStateTransitions` 重排后立即重领未考虑 `next_attempt_at=now()+1s`。
+
+**落地**：拒绝路径断言改为 `ErrInterceptCompletionMismatch`（保持「被拦工具结果不伪造成失败执行」的 fail-closed 语义）；重排用例显式把 `next_attempt_at` 置为 `now()` 模拟延迟到期后再重领，确定性免 sleep。
+
+**验证**：`go test -count=1 -run '^TestInterceptDetails$|^TestDeliveryStateTransitions$' ./db` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.474 — docs(ci)：同步前端 lint 棘轮基线实测数字（P3）
 
 **现状**：`ci.yml` 注释仍写旧基线 134 errors / 138 warnings，与实测漂移。

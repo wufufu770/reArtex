@@ -94,8 +94,10 @@ func TestInterceptDetails(t *testing.T) {
 		if _, err := d.ResolveIntercept(id, "denied", "deny", "人工拒绝"); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.CompleteIntercept(id, "run", "call", "failed", "Blocked by hook", false); err != nil {
-			t.Fatal(err)
+		// 人工拒绝不满足 effective_action='allow' + awaiting_result 守卫：
+		// 被拦工具结果不能伪造成执行失败，应显式返回不匹配而非静默成功。
+		if err := d.CompleteIntercept(id, "run", "call", "failed", "Blocked by hook", false); !errors.Is(err, ErrInterceptCompletionMismatch) {
+			t.Fatalf("拒绝结果不应写入执行输出，实际 %v", err)
 		}
 		got, _ := d.GetInterceptDetail(id)
 		if got.Audit.ExecutionStatus != "not_executed" || got.Audit.Output != "" {
