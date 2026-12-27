@@ -50,13 +50,21 @@ func (s *Server) convertPipeline() *attachment.Pipeline {
 
 // uploadFindingAttachment multipart 上传：类型 allowlist / 文件名清洗 / 配额
 // 在 attachment.Store.Save 强制（错误类型映射 415/413/409/400）；入库成功即
-// 200，转换异步（不等）。单请求体上限 50MB+1MB（multipart 开销）。
+// 200，转换异步（不等）。单请求体硬上限 50MB+1MB（multipart 开销）：
+// ParseMultipartForm 的 maxMemory 只限内存驻留、超出部分落临时盘，故先用
+// http.MaxBytesReader 截断整个 body，超限返回 413。
 func (s *Server) uploadFindingAttachment(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.findingTrafficAccess(w, r, true)
 	if !ok {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, attachment.MaxFileSizeDefault+1<<20)
 	if err := r.ParseMultipartForm(attachment.MaxFileSizeDefault + 1<<20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "上传请求体超过 50MB 上限")
+			return
+		}
 		writeErr(w, 400, "multipart 解析失败（或超 50MB）: "+err.Error())
 		return
 	}

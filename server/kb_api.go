@@ -202,8 +202,9 @@ func (s *Server) kbDraftReject(w http.ResponseWriter, r *http.Request) {
 
 // kbDraftDecide 是 approve/reject 的共同实现（人工 JWT 才能到这一步）。
 // 审批硬门槛（卡面第 5 点）：通用性声明（applies_to 非空）—— 打法必须写清
-// 适用条件，否则不予通过。通过后以 quarantined 态写 strategies（CreateStrategy，
-// 晋级仍归 Curator），草稿状态机推进 draft -> approved。
+// 适用条件，否则不予通过。先原子 CAS 抢占 draft -> approved|rejected（冲突 409），
+// 胜者再以 quarantined 态写 strategies（CreateStrategy，晋级仍归 Curator）；
+// 入库失败则补偿把草稿退回 draft，可改后重审。
 func (s *Server) kbDraftDecide(w http.ResponseWriter, r *http.Request, state string) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -242,7 +243,8 @@ func (s *Server) kbDraftDecide(w http.ResponseWriter, r *http.Request, state str
 		writeErr(w, 409, fmt.Sprintf("草稿已审结（%s），不可重复审批", draft.State))
 		return
 	}
-	strategyID := int64(0)
+	// 纯校验/构造先行：无副作用，硬门槛不过则草稿保持 draft（与既有 400 语义一致）。
+	var st *db.Strategy
 	if state == db.KBDraftApproved {
 		applies := kbPayloadAppliesTo(draft.Payload)
 		if len(applies) == 0 {
@@ -260,7 +262,7 @@ func (s *Server) kbDraftDecide(w http.ResponseWriter, r *http.Request, state str
 		// activation={}：草稿的适用条件落在 applies_to 列（自由文本声明），
 		// 结构路径按「不声明即不约束」把它当全量候选池，取舍交给打分排序；
 		// 与 knowledgeActivationJSON 全空组时的退化形状一致。
-		st := &db.Strategy{
+		st = &db.Strategy{
 			Name:       name,
 			Summary:    strings.TrimSpace(kbPayloadString(draft.Payload, "template")),
 			Activation: json.RawMessage("{}"),
@@ -268,18 +270,50 @@ func (s *Server) kbDraftDecide(w http.ResponseWriter, r *http.Request, state str
 			AppliesTo:  knowledgeMustJSON(applies),
 			State:      db.StrategyQuarantined,
 		}
+	}
+
+	// P1-3：与 SetKBDraftState 同谓词的原子 CAS 前置（draft → approved|rejected），
+	// 直接走 pg.Exec 是为了把「影响行数 0」精确映射为 409（并发/重复裁决），
+	// 不靠错误文案匹配、也不把 CAS 冲突误报成 500（SetKBDraftState 无哨兵错误）。
+	tag, err := pg.Exec(`
+UPDATE kb_drafts
+   SET state=$2, reviewed_by=$3, reviewed_at=now()
+ WHERE id=$1 AND state=$4`, id, state, actor, db.KBDraftDraft)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	affected, err := tag.RowsAffected()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if affected == 0 {
+		writeErr(w, 409, "草稿已被并发审结或不存在，不可重复审批")
+		return
+	}
+
+	strategyID := int64(0)
+	if st != nil {
 		sid, err := pg.CreateStrategy(st)
 		if err != nil {
+			// 补偿：把本次 CAS 认领的草稿退回 draft（清审批人/时间），
+			// 保留「CreateStrategy 把关失败 → 草稿留 draft 可改后重审」语义。
+			if _, rerr := pg.Exec(`
+UPDATE kb_drafts
+   SET state=$2, reviewed_by='', reviewed_at=NULL
+ WHERE id=$1 AND state=$3 AND reviewed_by=$4`,
+				id, db.KBDraftDraft, state, actor); rerr != nil {
+				log.Printf("[kb] 草稿 %d 策略入库失败后回退失败: %v", id, rerr)
+				writeErr(w, 500, fmt.Sprintf("策略入库被把关拒绝且草稿回退失败（需人工核对）: %v / %v", err, rerr))
+				return
+			}
 			// CreateStrategy 的把关（真实目标地址拒写 / 只写 quarantined）失败
-			// 如实回给审批人，草稿留 draft 态可改后重审。
-			writeErr(w, 400, fmt.Sprintf("策略入库被把关拒绝: %v", err))
+			// 如实回给审批人，草稿已退回 draft 可改后重审。
+			writeErr(w, 400, fmt.Sprintf("策略入库被把关拒绝（草稿已退回 draft）: %v", err))
 			return
 		}
 		strategyID = sid
-	}
-	if err := pg.SetKBDraftState(id, state, actor); err != nil {
-		writeErr(w, 500, err.Error())
-		return
 	}
 	resp := map[string]any{"ok": true, "id": id, "state": state}
 	if strategyID > 0 {

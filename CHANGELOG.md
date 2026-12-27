@@ -1,3 +1,13 @@
+## 0.18.456 — fix(escalation/kb/attachments)：P1-2/3/5 CAS前置与multipart体上限
+
+**现状（独立审计 P1-2/5 ✅、P1-3 ⚠️ 已钉）**：升级审批与 KB 草稿审批先建任务/策略再 CAS，并发冲突留孤儿且冲突误报 500；`ParseMultipartForm` 的 maxMemory 只限内存驻留可打满临时盘。
+
+**落地**：两处审批改 CAS 前置（冲突 409 零副作用，失败补偿回待审/draft）；附件入口先 `http.MaxBytesReader` 限 51MB，`*http.MaxBytesError` → 413。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.455 — fix(manager/scheduler/quota)：P1-1/12/13 锁外LLM/CVE窗口/配额CAS
 
 **现状（独立审计 P1-1/12/13 ✅）**：`SetTaskStatusGuarded` 在全局 `taskStateMu` 持锁期间同步调 LLM 致全站准入冻结；CVE 反向匹配水位在批次结束后写 `now()` 丢 `(T0,T1)` 发布窗；`quotaRefusalCounts` 用 `CompareAndSwap(terminal,0)` 并发跳过阈值且 map 只增不删。
