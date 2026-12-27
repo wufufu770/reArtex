@@ -847,7 +847,11 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查目标更新影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("目标不存在")
 	}
 	return nil
@@ -919,7 +923,11 @@ WHERE id=$3 AND exploration_id=$4 AND kind='goal'`, evidenceID, strings.TrimSpac
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查目标达成更新影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("目标不存在")
 	}
 	return nil
@@ -947,7 +955,11 @@ WHERE id=$2 AND exploration_id=$3 AND kind='goal' AND state='open'`, val, goalID
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查目标阻塞原因更新影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("目标不存在或不是 open 状态")
 	}
 	return nil
@@ -962,7 +974,11 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查目标删除影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("目标不存在")
 	}
 	return nil
@@ -979,7 +995,10 @@ WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取重置 running 意图影响行数: %w", err)
+	}
 	return n, nil
 }
 
@@ -995,7 +1014,10 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取重开意图影响行数: %w", err)
+	}
 	return n > 0, nil
 }
 
@@ -1008,7 +1030,10 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取批量重开意图影响行数: %w", err)
+	}
 	return n, nil
 }
 
@@ -1307,7 +1332,11 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		if err != nil {
 			return out, err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return out, fmt.Errorf("读取 activity 清理影响行数: %w", err)
+		}
+		if n > 0 {
 			out.Activities += n
 		}
 		for _, bucket := range tokenBuckets {
@@ -1351,7 +1380,11 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		if err != nil {
 			return out, err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return out, fmt.Errorf("读取节点删除影响行数: %w", err)
+		}
+		if n > 0 {
 			removed += n
 		}
 	}
@@ -2467,7 +2500,10 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`,
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取意图认领影响行数: %w", err)
+	}
 	return n == 1, nil
 }
 
@@ -3384,7 +3420,11 @@ func (s *ExplorationStore) LinkNodeToFinding(nodeID, findingID int64, trafficIDs
 	if err != nil {
 		return fmt.Errorf("回写 finding 引用失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取回写 finding 引用影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("节点不存在或不属于本探索: %d", nodeID)
 	}
 	return nil
@@ -3477,7 +3517,11 @@ WHERE id=$1 AND kind=$3 AND state='candidate'`, factID, state, KindFact)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取 fact 状态迁移影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("fact #%d 不存在、不是 fact、或不在 candidate 态（只允许 candidate → verified/refuted）", factID)
 	}
 	_ = reviewer

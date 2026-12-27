@@ -74,7 +74,11 @@ func (d *DB) SetConversationSingleLoop(convID int64, on bool) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := tag.RowsAffected(); n == 0 {
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查会话单循环更新影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("会话不存在")
 	}
 	return nil
@@ -272,6 +276,9 @@ WHERE id=$1 AND status='pending'`, id, status, taskID)
 	if err != nil {
 		return false, err
 	}
-	n, _ := tag.RowsAffected()
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("检查升级提议裁决影响行数: %w", err)
+	}
 	return n > 0, nil
 }

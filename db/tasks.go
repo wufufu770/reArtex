@@ -692,7 +692,11 @@ SELECT $1, id FROM tasks WHERE id=$2 AND deleted_at IS NULL`, taskID, sourceID)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("检查 source task %d 关系插入影响行数: %w", sourceID, err)
+		}
+		if n != 1 {
 			return fmt.Errorf("source task %d not found", sourceID)
 		}
 	}
@@ -1091,7 +1095,10 @@ UPDATE tasks
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取终态更新影响行数: %w", err)
+	}
 	return n > 0, nil
 }
 
@@ -1212,27 +1219,43 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		if err != nil {
 			return result, err
 		}
-		result.AssetsDeleted, _ = res.RowsAffected()
+		assetsDeleted, err := res.RowsAffected()
+		if err != nil {
+			return result, fmt.Errorf("读取删除资产影响行数: %w", err)
+		}
+		result.AssetsDeleted = assetsDeleted
 
 		res, err = tx.Exec(`UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE $1 = ANY(task_ids)`, id)
 		if err != nil {
 			return result, err
 		}
-		result.AssetsDetached, _ = res.RowsAffected()
+		assetsDetached, err := res.RowsAffected()
+		if err != nil {
+			return result, fmt.Errorf("读取资产解绑影响行数: %w", err)
+		}
+		result.AssetsDetached = assetsDetached
 	}
 	if deleteFindings {
 		res, err := tx.Exec(`DELETE FROM findings WHERE task_id = $1`, id)
 		if err != nil {
 			return result, err
 		}
-		result.FindingsDeleted, _ = res.RowsAffected()
+		findingsDeleted, err := res.RowsAffected()
+		if err != nil {
+			return result, fmt.Errorf("读取删除发现影响行数: %w", err)
+		}
+		result.FindingsDeleted = findingsDeleted
 	}
 	if deleteLLMRecords {
 		res, err := tx.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
 		if err != nil {
 			return result, err
 		}
-		result.LLMRecordsDeleted, _ = res.RowsAffected()
+		llmRecordsDeleted, err := res.RowsAffected()
+		if err != nil {
+			return result, fmt.Errorf("读取删除 LLM 记录影响行数: %w", err)
+		}
+		result.LLMRecordsDeleted = llmRecordsDeleted
 	}
 	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
 	// task — it is kept as historical accounting even after the task is gone.
@@ -1360,7 +1383,10 @@ WHERE id=$1 AND deleted_at IS NULL AND status IN ('done','failed','timeout')`
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取任务评级更新影响行数: %w", err)
+	}
 	if n > 0 {
 		return true, nil
 	}

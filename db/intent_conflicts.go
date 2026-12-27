@@ -120,7 +120,11 @@ WHERE id=$1 AND state IN ('open','frozen')`, id, verdict, reason, resolvedBy)
 	if err != nil {
 		return fmt.Errorf("resolve conflict: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("resolve conflict 影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("冲突 #%d 不存在或不在可裁决态", id)
 	}
 	return nil
@@ -135,7 +139,11 @@ func (d *DB) FreezeConflict(id int64) error {
 	if err != nil {
 		return fmt.Errorf("freeze conflict: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("freeze conflict 影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("冲突 #%d 不存在或不在 open 态", id)
 	}
 	return nil
@@ -154,7 +162,11 @@ WHERE id=$1 AND state IN ('adjudicated','frozen')`, id)
 	if err != nil {
 		return fmt.Errorf("reopen conflict: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("reopen conflict 影响行数: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("冲突 #%d 不存在或不在可重开态", id)
 	}
 	return nil

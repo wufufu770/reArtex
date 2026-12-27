@@ -1,3 +1,13 @@
+## 0.18.441 — fix(db/rowsaffected-critical)：26处高影响RowsAffected显式上抛（STEP3-17 AR2）
+
+**现状**：`intent_conflicts`/`exploration`/`task_archives_restore`/`tasks`/`escalation` 共 26 处吞 `RowsAffected()` 错误，驱动读数失败误报 404/冲突/计数归零/错绑候选。
+
+**落地**：全部改显式 `err` 检查并 `%w` 包装上抛，仅 `err==nil` 时按 n 判业务哨兵；成功路径、事务与既有哨兵不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.440 — fix(osv/manager/biz)：自愈占位释放/CAS读错/批量部分写审计（STEP3-17 AR1）
 
 **现状**：OSV 去重自愈尾写吞错致 `activity_id=-1` 永久卡死；`claimIntentInTx` CAS 吞 `RowsAffected()` 误判被领走；批量差异裁决中途报错部分已提交却跳过审计链。

@@ -546,7 +546,10 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 		if err != nil {
 			return nil, nil, err
 		}
-		inserted, _ := res.RowsAffected()
+		inserted, err := res.RowsAffected()
+		if err != nil {
+			return nil, nil, fmt.Errorf("读取资产恢复插入影响行数: %w", err)
+		}
 		if inserted == 0 {
 			existing, found, findErr := findArchiveAssetNaturalID(tx, row)
 			if findErr != nil || !found {
@@ -831,7 +834,10 @@ WHERE archive.id=$1 AND archive.task_id=task.id AND task.deleted_at IS NULL AND 
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查任务归档清理影响行数: %w", err)
+	}
 	if n != 1 {
 		return ErrTaskArchiveState
 	}
