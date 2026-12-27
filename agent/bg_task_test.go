@@ -48,6 +48,18 @@ func (f *fakeBgStore) UpdateBgTaskState(_ context.Context, id int64, state strin
 	return nil
 }
 
+// 两阶段通知账本：CAS 关账时 notified=false，Deliver 成功后单独置位。
+func (f *fakeBgStore) MarkBgTaskNotified(id int64) error {
+	if len(f.notified) > 0 {
+		f.notified[len(f.notified)-1] = true
+	}
+	if row, ok := f.rows[id]; ok {
+		now := time.Now()
+		row.NotifiedAt = &now
+	}
+	return nil
+}
+
 func (f *fakeBgStore) GetBgTaskBySessionTask(_ context.Context, sessionID, sdkTaskID string) (*db.BgTask, error) {
 	for _, row := range f.rows {
 		if row.SessionID == sessionID && row.SdkTaskID == sdkTaskID {

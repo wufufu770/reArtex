@@ -152,6 +152,16 @@ type BgTaskStore interface {
 	ListRunningBgTasks(ctx context.Context) ([]db.BgTask, error)
 }
 
+// 可选能力接口：只供 Deliver 成功后补盖 notified_at，不进 BgTaskStore，
+// 保证既有实现方与测试 mock 零签名破坏（两种签名都兼容）。
+type bgTaskNotifierCtx interface {
+	MarkBgTaskNotified(ctx context.Context, id int64) error
+}
+
+type bgTaskNotifier interface {
+	MarkBgTaskNotified(id int64) error
+}
+
 // BgTaskKiller 杀掉一个后台进程。生产实现按**进程组**杀（见 bg_task_unix.go）。
 type BgTaskKiller func(pid int) error
 
@@ -357,6 +367,21 @@ func (r *BgTaskRegistry) OnFinished(ctx context.Context, info actool.TaskInfo) {
 	}
 	notice := bgCompletionNotice(info)
 	code := info.ExitCode
+
+	// 两阶段通知账本（A6-P2-2）：**先 CAS 关账、后播报**。
+	// CAS 先以 notified=false 把行定为 done/failed；只有 CAS 成功（我们真正赢下了
+	// 终态）才允许播报，因此回收器竞态把行闭成 lost 时绝不投出按 done/failed
+	// 写成的提醒。CAS 失败不覆写、不播报、不报错误日志。
+	if err := store.UpdateBgTaskState(ctx, row.ID, state, &code, notice, r.now(), false); err != nil {
+		if errors.Is(err, db.ErrBgTaskStateChanged) {
+			return // 已被回收器闭合为 lost：不播报、不覆写
+		}
+		log.Printf("[bg_task] 收尾后台命令 %s 失败（不播报）: %v", info.ID, err)
+		return
+	}
+	if r.remind == nil {
+		return
+	}
 	// 播报口径必须是关账后的终态：row 是读时的 running 行，不能原样递给 Deliver
 	// （否则 hint 里的 state 会停在 running，与账本终态不一致）。
 	deliverRow := *row
@@ -364,24 +389,20 @@ func (r *BgTaskRegistry) OnFinished(ctx context.Context, info actool.TaskInfo) {
 	deliverRow.ExitCode = &code
 	deliverRow.Notice = notice
 
-	// notified_at 只能在 UpdateBgTaskState 的 CAS 里落库，因此「提醒是否投递成功」
-	// 必须先于 CAS 确定：先播报再按结果关账，投递失败时 notified=false（不把
-	// 未送达的提醒误记成已通知），投递成功才盖 notified_at。CAS 的 state='running'
-	// 仍负责排他与防覆写（ErrBgTaskStateChanged 静默返回）。
-	notified := false
-	if r.remind != nil {
-		if err := r.remind.Deliver(ctx, deliverRow, notice); err != nil {
-			log.Printf("[bg_task] 完成提醒投递失败（%s）: %v", info.ID, err)
-		} else {
-			notified = true
-		}
+	if err := r.remind.Deliver(ctx, deliverRow, notice); err != nil {
+		log.Printf("[bg_task] 完成提醒投递失败（%s）: %v", info.ID, err)
+		return // 不置位 notified_at：账本与实际投递成功保持一致
 	}
-	if err := store.UpdateBgTaskState(ctx, row.ID, state, &code, notice, r.now(), notified); err != nil {
-		if errors.Is(err, db.ErrBgTaskStateChanged) {
-			return // 已被回收器闭合为 lost：不再覆写、不报错误日志
+	// 投递成功后再幂等补盖 notified_at（只动 notified_at，不改终态/退出码/正文）。
+	switch m := store.(type) {
+	case bgTaskNotifierCtx:
+		if err := m.MarkBgTaskNotified(ctx, row.ID); err != nil {
+			log.Printf("[bg_task] 标记完成提醒已投递失败（%s）: %v", info.ID, err)
 		}
-		log.Printf("[bg_task] 收尾后台命令 %s 失败（不播报）: %v", info.ID, err)
-		return
+	case bgTaskNotifier:
+		if err := m.MarkBgTaskNotified(row.ID); err != nil {
+			log.Printf("[bg_task] 标记完成提醒已投递失败（%s）: %v", info.ID, err)
+		}
 	}
 }
 

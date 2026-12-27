@@ -165,6 +165,8 @@ RETURNING id`,
 // 且多实例回收会重复杀同一 PID）。行已离开 running 时返回 ErrBgTaskStateChanged。
 //
 // notified 决定要不要同时盖上提醒投递时间（完成提醒投出去了没有）。
+// 两阶段通知账本下 OnFinished 的 CAS 恒传 false，投递成功后再由
+// MarkBgTaskNotified 单独置位，保证 notified_at 只反映实际投递成功。
 func (d *DB) UpdateBgTaskState(ctx context.Context, id int64, state string, exitCode *int, notice string, endedAt time.Time, notified bool) error {
 	if err := d.ensureBgTaskSchema(); err != nil {
 		return err
@@ -196,6 +198,31 @@ UPDATE bg_task
 	}
 	if n == 0 {
 		return ErrBgTaskStateChanged
+	}
+	return nil
+}
+
+// MarkBgTaskNotified 在完成提醒确实投递成功后盖上 notified_at=now()（幂等）。
+//
+// 两阶段通知账本（A6-P2-2）：OnFinished 先 CAS 关账（notified=false），再用已
+// 确定的终态播报，投递成功才调本方法。WHERE 要求 state <> 'running' 且
+// notified_at IS NULL —— 只写 notified_at/updated_at，绝不改 state/exit_code/
+// notice；行已通知或仍为 running 时影响 0 行并直接返回 nil（重复调用无副作用）。
+func (d *DB) MarkBgTaskNotified(id int64) error {
+	return d.markBgTaskNotified(context.Background(), id)
+}
+
+func (d *DB) markBgTaskNotified(ctx context.Context, id int64) error {
+	if err := d.ensureBgTaskSchema(); err != nil {
+		return err
+	}
+	_, err := d.ExecContext(ctx, `
+UPDATE bg_task
+   SET notified_at = now(),
+       updated_at = now()
+ WHERE id = $1 AND state <> 'running' AND notified_at IS NULL`, id)
+	if err != nil {
+		return fmt.Errorf("标记后台任务提醒已投递失败: %w", err)
 	}
 	return nil
 }

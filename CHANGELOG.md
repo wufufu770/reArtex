@@ -1,3 +1,13 @@
+## 0.18.378 — fix(bg_task)：两阶段通知账本消除收尾/播报竞态（STEP3-6 P2）
+
+**现状**：`OnFinished` 先 `Deliver` 再 CAS 关账，回收器在投递期间把行闭为 `lost` 时 CAS 失败静默退出，却已按 done/failed 投出提醒，账本与提醒不一致；CAS 先写 `notified=true` 又会让投递失败的行错标已通知。
+
+**落地**：先以 `notified=false` CAS 关账（冲突绝不播报），再按确定终态构造 `deliverRow` 投递；`db.MarkBgTaskNotified` 仅在投递成功后单独置位 `notified_at`（不改 state/exit_code/notice）；`agent/bg_task_test.go` `fakeBgStore` 同步实现该可选接口。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.377 — fix(intercept/pathguard/shellcmd)：折叠键豁免/根边界/解释器写面闭合（STEP3-6 P1，A-16）
 
 **现状**：`intercept.decodedCommandField` 精确键取值被 `COMMAND` 折叠重复键欺骗跳过内置破坏规则；递归搜索根 `"/"` 因 `"//"` 前缀失配与组合候选丢根可读取 `/app/jwt.key`；`globCouldMatch` 收窄漏秘密目录前段通配写面；解释器名单漏版本化解释器。
