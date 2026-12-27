@@ -1,3 +1,13 @@
+## 0.18.492 — fix(norma)：孤儿 tool-slot 与 PTY 抢占僵尸回收（W3c，A-16）
+
+**现状（替换后审查报告 §3.2 发现 1/3）**：`harness/query.go` 对 `SEToolInputJSON` 无条件 `acc.Add(ev)`，`llm/accumulate.go` 对未知非空槽回退 `toolInputs[n-1]`，孤儿 delta 污染 transcript 与实际派发参数（先红实测 transcript 输入退化为 `{}`）；PTY 并发上限二次检查 `treeKill` 后未 `cmd.Wait()`，抢占子进程成僵尸（先红实测残留 30 僵尸）。
+
+**落地**：`query.go` 仅对空槽或已匹配 `builders[slot]` 的 delta 入累加器，并在后续 `SEToolUseStart` 到达时按槽回放先到 delta；`accumulate.go` 仅空槽允许回退，未知非空槽直接丢弃；`shell_session.go` 在 `treeKill` 后补 `cmd.Wait()` 回收僵尸（A-16）。安全判定面、放行清单、密钥与出网面零改动。
+
+**验证**：`cd third_party/norma && go build ./... && go vet ./... && go test ./harness ./llm ./tool -count=1` 全绿，僵尸与 FD 泄漏断言 0；gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.491 — fix(scope/mcp)：人工范围有效资产闸与主路由脱敏（W2e，A-16）
 
 **现状（S3-22C P1 + S3-22B P1/P2）**：`guardTaskScopeInputs` 只检声明串代表点，而 `scopeTargetCTE` 按企业/root_domain/CIDR 拉入全量资产，`action=block` 可被 `root_domain: example.com` 等绕过；MCP 主刷新/env_file 保存与 `[mcp]` 日志仍回显 URL/`?key=`/env_file 路径；failover 透传原始 provider 错误经 planner 日志泄露 base_url/proxy 凭据。

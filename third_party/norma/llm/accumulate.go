@@ -65,10 +65,14 @@ func (a *Accumulator) Add(ev StreamEvent) {
 		}
 	case SEToolInputJSON:
 		if ev.ToolSlot != "" {
+			// 未知非空槽属于尚未 SEToolUseStart 的调用（或彻底孤立的 delta），
+			// 直接丢弃；不能回退到 toolInputs[n-1] 污染最后一个工具的参数。
+			// 上层 harness 会对匹配的先到 delta 在 start 后按槽回放，并对
+			// 未匹配槽发出告警。
 			if pos, ok := a.toolBySlot[ev.ToolSlot]; ok {
 				a.toolInputs[pos].WriteString(ev.Text)
-				return
 			}
+			return
 		}
 		if n := len(a.toolInputs); n > 0 {
 			a.toolInputs[n-1].WriteString(ev.Text)

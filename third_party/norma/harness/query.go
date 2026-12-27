@@ -884,21 +884,29 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			if slot == "" {
 				slot = activeSlot
 			}
-			if ev.Type == llm.SEToolInputJSON && ev.Text != "" {
-				if b := builders[slot]; b != nil {
-					b.input.WriteString(ev.Text)
-				} else if ev.ToolSlot != "" {
-					if ob := orphans[ev.ToolSlot]; ob != nil {
-						ob.WriteString(ev.Text)
-					} else {
-						ob := &strings.Builder{}
-						ob.WriteString(ev.Text)
-						orphans[ev.ToolSlot] = ob
-						orphanOrder = append(orphanOrder, ev.ToolSlot)
+			if ev.Type == llm.SEToolInputJSON {
+				if ev.Text != "" {
+					if b := builders[slot]; b != nil {
+						b.input.WriteString(ev.Text)
+					} else if ev.ToolSlot != "" {
+						if ob := orphans[ev.ToolSlot]; ob != nil {
+							ob.WriteString(ev.Text)
+						} else {
+							ob := &strings.Builder{}
+							ob.WriteString(ev.Text)
+							orphans[ev.ToolSlot] = ob
+							orphanOrder = append(orphanOrder, ev.ToolSlot)
+						}
 					}
 				}
+				// 未知非空槽只缓存到 orphans，绝不喂给累加器：否则累加器会把它
+				// 追加到最后一个在飞工具上，使 transcript 与实际派发参数分叉。
+				if ev.ToolSlot == "" || builders[slot] != nil {
+					acc.Add(ev)
+				}
+			} else {
+				acc.Add(ev)
 			}
-			acc.Add(ev)
 			continue
 		}
 		// 带槽键的并行工具不能被后续 SEToolUseStart 提前结算：
@@ -911,6 +919,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		} else if !finalizeAll() {
 			return asst, exec, "", nil, true, false
 		}
+		var replay string
 		switch ev.Type {
 		case llm.SETextDelta:
 			if ev.Text != "" && !l.emit(Event{Kind: KindText, Text: ev.Text}) {
@@ -927,13 +936,19 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			}
 			b := &pendingTool{id: ev.ToolID, name: ev.ToolName}
 			if ob := orphans[activeSlot]; ob != nil {
-				b.input.WriteString(ob.String())
+				replay = ob.String()
+				b.input.WriteString(replay)
 				delete(orphans, activeSlot)
 				warnSlot(activeSlot, "argument delta arrived before tool_use_start; buffered into matching slot")
 			}
 			builders[activeSlot] = b
 		}
 		acc.Add(ev)
+		if replay != "" {
+			// 先到的 delta 当时未入累加器；对应 SEToolUseStart 之后按槽回放，
+			// 保持 transcript 与实际派发参数逐字一致。
+			acc.Add(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: replay, ToolSlot: activeSlot})
+		}
 	}
 	for _, slot := range orphanOrder {
 		if orphans[slot] != nil {

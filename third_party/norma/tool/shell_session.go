@@ -350,6 +350,7 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 		if cmd.Process != nil {
 			treeKill(cmd.Process)
 		}
+		_ = cmd.Wait() // 回收被抢占的子进程，避免僵尸
 		return nil, fmt.Errorf("交互式 shell 会话已达上限 %d（请关闭或等待旧会话回收）", maxPTYSessions)
 	}
 	m.sessSeq++
