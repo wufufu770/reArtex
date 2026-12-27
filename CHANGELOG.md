@@ -1,3 +1,13 @@
+## 0.18.467 — fix(ownership/concurrency)：P2归属校验与进程安全收口（独立审计 CA5，A-16）
+
+**现状（独立审计 P2）**：`gapClose` 不校验路径 taskID；附件插入/删除不查 finding 归属；群消息已读无群/收件人条件；能力证明 Seen→写库→Mark 非原子；复测 baseline goroutine 可因 `s.ctx==nil` panic；转换器探测缓存无锁；chat 主 Agent goroutine 无 recover；bg_task 仅凭 PID 误杀风险；`methodWord` 解析失败被当 GET。
+
+**落地**：归属 CAS 与行数校验；能力证明原子认领；WaitGroup/recover/探测锁；`/proc/<pid>/stat` starttime+boot_id 复核后才 SIGKILL；`methodWord` 改 `(string,bool)` fail-closed 与 `curl -sI` 独立 HEAD 形态键（A-16 留痕）。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./...` 与定向非 DB 单测全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.466 — fix(limits/DoS)：P2资源上界与DoS批量收口（独立审计 CA4，A-16）
 
 **现状（独立审计 P2）**：分页/DSL 递归/资产树/导出/SSE/MCP 响应/xlsx 解压/429 响应体/录制/报告合并/同步 Bash 多处无上界或可溢出，可 OOM、爆栈或超时后孙进程持管道阻塞。

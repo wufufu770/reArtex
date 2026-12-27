@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -169,6 +170,10 @@ type Server struct {
 	// 附件异步转换（F-09）：上传接口立即返回，转换在后台带超时执行；
 	// attWG 供测试/关闭路径等待在途转换收尾。
 	attWG sync.WaitGroup
+
+	// retestBaselineWG 跟踪复测 baseline 异步探测 goroutine，关闭期可等待在途
+	// 探测收尾，避免 ctx 已取消后仍访问已释放资源。
+	retestBaselineWG sync.WaitGroup
 
 	// quotaGate 是共享的群组预算闸门（C2）：所有 profile 的 provider 链共用同一个
 	// 实例——阈值预警的「已发过」记录与「预算耗尽」判定都靠它的持续记忆，每条
@@ -5208,6 +5213,13 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		// steps + final answer stream back live via SSE (worker="mainagent"), so the
 		// handler returns immediately and the browser never needs to hold the request.
 		go func() {
+			// 先注册 recover：兜住整条后台 turn（含 finishTaskChat），
+			// 防止主 Agent / 工具链的 panic 打崩整个服务进程。
+			defer func() {
+				if v := recover(); v != nil {
+					log.Printf("[chat] 主 Agent 后台 goroutine panic（已恢复，不崩进程）task=%s: %v\n%s", t.ID, v, debug.Stack())
+				}
+			}()
 			defer func() {
 				s.finishTaskChat(t.ID, cancel)
 			}()
@@ -5225,8 +5237,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
+			defer s.engine.EndLLMCall(t.ID) // panic 时也配平 LLM 在途计数
 			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
-			s.engine.EndLLMCall(t.ID)
 			if err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）", MainSeg: segPtr})
 			}

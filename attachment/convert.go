@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -84,6 +85,7 @@ type Pipeline struct {
 	Store    *Store
 	Images   *renderstore.Store
 	Timeout  time.Duration // 零值 = ConvertTimeoutDefault
+	probeMu  sync.RWMutex  // 保护 pdftoppm/soffice 探测缓存的并发读写
 	pdftoppm string        // 探测缓存；"-" = 负缓存（已探测未装）
 	soffice  string
 }
@@ -109,36 +111,52 @@ func (p *Pipeline) converterFor(kind string) (Converter, error) {
 	return nil, fmt.Errorf("未知附件 kind: %s", kind)
 }
 
-// lookup 探测 pdftoppm（LookPath 负缓存）。
+// lookup 探测 pdftoppm（LookPath 负缓存，读写全程持 probeMu）。
 func (p *Pipeline) lookup(bin string) (string, error) {
 	_ = bin
-	if p.pdftoppm == "" {
-		path, err := exec.LookPath("pdftoppm")
-		if err != nil {
-			p.pdftoppm = "-" // 负缓存
-		} else {
-			p.pdftoppm = path
+	p.probeMu.RLock()
+	cached := p.pdftoppm
+	p.probeMu.RUnlock()
+	if cached == "" {
+		p.probeMu.Lock()
+		if p.pdftoppm == "" {
+			path, err := exec.LookPath("pdftoppm")
+			if err != nil {
+				p.pdftoppm = "-" // 负缓存
+			} else {
+				p.pdftoppm = path
+			}
 		}
+		cached = p.pdftoppm
+		p.probeMu.Unlock()
 	}
-	if p.pdftoppm == "-" {
+	if cached == "-" {
 		return "", fmt.Errorf("%w: pdftoppm 未安装（poppler-utils）", ErrConverterUnavailable)
 	}
-	return p.pdftoppm, nil
+	return cached, nil
 }
 
 func (p *Pipeline) lookupSoffice() (string, error) {
-	if p.soffice == "" {
-		path, err := exec.LookPath("soffice")
-		if err != nil {
-			p.soffice = "-" // 负缓存
-		} else {
-			p.soffice = path
+	p.probeMu.RLock()
+	cached := p.soffice
+	p.probeMu.RUnlock()
+	if cached == "" {
+		p.probeMu.Lock()
+		if p.soffice == "" {
+			path, err := exec.LookPath("soffice")
+			if err != nil {
+				p.soffice = "-" // 负缓存
+			} else {
+				p.soffice = path
+			}
 		}
+		cached = p.soffice
+		p.probeMu.Unlock()
 	}
-	if p.soffice == "-" {
+	if cached == "-" {
 		return "", fmt.Errorf("%w: LibreOffice（soffice）未安装——Office 转图工具链选型待定（附录 N-11），接口已定换后端零改动", ErrConverterUnavailable)
 	}
-	return p.soffice, nil
+	return cached, nil
 }
 
 // ── 各转换器实现 ─────────────────────────────────────────────────────────────

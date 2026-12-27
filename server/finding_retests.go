@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -331,8 +332,21 @@ func (s *Server) runFindingRetestBaseline(r *db.FindingRetest) {
 	if s == nil || s.m == nil || s.m.pg == nil || r == nil {
 		return
 	}
+	// s.ctx 在部分装配/测试路径下可能为 nil：WithTimeout(nil, ...) 会 panic；
+	// 非空时从 s.ctx 派生以随服务关闭取消，空时退回 Background 由超时兜底。
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	s.retestBaselineWG.Add(1)
 	go func() {
-		ctx, cancel := context.WithTimeout(s.ctx, retestBaselineTimeout+5*time.Second)
+		defer s.retestBaselineWG.Done()
+		defer func() {
+			if v := recover(); v != nil {
+				log.Printf("[retest %d] baseline 探测 goroutine panic（已恢复，不崩进程）: %v\n%s", r.ID, v, debug.Stack())
+			}
+		}()
+		ctx, cancel := context.WithTimeout(parent, retestBaselineTimeout+5*time.Second)
 		defer cancel()
 		effect, err := s.probeFindingBaseline(ctx, r.FindingID)
 		if err != nil {
@@ -347,6 +361,9 @@ func (s *Server) runFindingRetestBaseline(r *db.FindingRetest) {
 		}
 	}()
 }
+
+// retestBaselineWait 供关闭 / 测试路径等待在途 baseline 探测收尾。
+func (s *Server) retestBaselineWait() { s.retestBaselineWG.Wait() }
 
 // probeFindingBaseline 的机械口径：
 //   - 目标 = proof 快照 URL 去掉 query（GET 干净页面）——攻击载荷的主要落点是

@@ -25,12 +25,14 @@ package agent
 // key（= 允许持久）」之前 —— 账本写不进去 ⇒ 任务不持久 ⇒ 不会留下没人管的进程。
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -165,6 +167,106 @@ type bgTaskNotifier interface {
 // BgTaskKiller 杀掉一个后台进程。生产实现按**进程组**杀（见 bg_task_unix.go）。
 type BgTaskKiller func(pid int) error
 
+// ---------- PID 身份账（防重启 / PID 复用误杀） ----------
+//
+// 仅凭账本里的 PID 发 kill 有严重风险：进程重启后 DB 里的 running 行还在而
+// PID 已分给无关进程，janitor 会误杀别人的进程组。这里在 OnBackgrounded 时
+// 记录 /proc/<pid>/stat 的 starttime（开机 tick）+ boot_id，kill 前必须复核
+// 同一 (sessionID, sdkTaskID) 的 PID 与 starttime 仍一致；无记录 / 读不到
+// /proc ⇒ fail-closed，绝不发 kill，行按既有逻辑标 lost。
+type bgProcIdentity struct {
+	pid       int
+	starttime string
+}
+
+var (
+	bgProcIdentityMu sync.Mutex
+	bgProcIdentities = map[string]bgProcIdentity{}
+)
+
+func bgProcKey(sessionID, sdkTaskID string) string { return sessionID + "\x00" + sdkTaskID }
+
+// bgProcessStarttime 返回 "<boot_id>:<starttime>" 形式的进程实例身份。
+// stat 的 comm 字段可能含空格或括号 ⇒ 从最后一个 ')' 之后数字段，
+// 字段 3 是 state，字段 22 是 starttime（下标 22-3=19）。
+func bgProcessStarttime(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "", false
+	}
+	closeIdx := bytes.LastIndexByte(raw, ')')
+	if closeIdx < 0 || closeIdx+2 >= len(raw) {
+		return "", false
+	}
+	fields := strings.Fields(string(raw[closeIdx+2:]))
+	if len(fields) <= 19 {
+		return "", false
+	}
+	if _, err := strconv.ParseUint(fields[19], 10, 64); err != nil {
+		return "", false
+	}
+	boot := ""
+	if b, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
+		boot = strings.TrimSpace(string(b))
+	}
+	return boot + ":" + fields[19], true
+}
+
+func recordBgProcessIdentity(sessionID, sdkTaskID string, pid int) {
+	start, ok := bgProcessStarttime(pid)
+	if !ok {
+		log.Printf("[bg_task] 无法读取后台进程 %d 的 /proc starttime；该行回收时将跳过 kill", pid)
+		return
+	}
+	bgProcIdentityMu.Lock()
+	bgProcIdentities[bgProcKey(sessionID, sdkTaskID)] = bgProcIdentity{pid: pid, starttime: start}
+	bgProcIdentityMu.Unlock()
+}
+
+func forgetBgProcessIdentity(sessionID, sdkTaskID string) {
+	bgProcIdentityMu.Lock()
+	delete(bgProcIdentities, bgProcKey(sessionID, sdkTaskID))
+	bgProcIdentityMu.Unlock()
+}
+
+// bgProcessIdentityMatches 判定账本行绑定的是不是当前仍活着的同一个进程实例。
+func bgProcessIdentityMatches(row db.BgTask) bool {
+	if row.PID <= 0 {
+		return false
+	}
+	bgProcIdentityMu.Lock()
+	rec, ok := bgProcIdentities[bgProcKey(row.SessionID, row.SdkTaskID)]
+	bgProcIdentityMu.Unlock()
+	if !ok || rec.pid != row.PID {
+		return false
+	}
+	cur, ok := bgProcessStarttime(row.PID)
+	return ok && cur == rec.starttime
+}
+
+// bgPIDHasVerifiedIdentity 供底层 kill 二次校验：PID 必须在身份账中且
+// starttime 与当前 /proc 一致，防止检查与 kill 之间发生 PID 复用。
+func bgPIDHasVerifiedIdentity(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	cur, ok := bgProcessStarttime(pid)
+	if !ok {
+		return false
+	}
+	bgProcIdentityMu.Lock()
+	defer bgProcIdentityMu.Unlock()
+	for _, rec := range bgProcIdentities {
+		if rec.pid == pid && rec.starttime == cur {
+			return true
+		}
+	}
+	return false
+}
+
 // BgTaskReminder 是完成提醒的投递口。
 type BgTaskReminder interface {
 	// Deliver 把一条完成提醒投给拥有该任务的 agent。
@@ -182,12 +284,13 @@ type BgTaskReminder interface {
 //
 // store/ttl/now/kill 都可注入 ⇒ 判定逻辑可以脱离数据库与活进程单测。
 type BgTaskRegistry struct {
-	store   BgTaskStore
-	remind  BgTaskReminder
-	ttl     time.Duration
-	now     func() time.Time
-	kill    BgTaskKiller
-	janitor sync.Once
+	store     BgTaskStore
+	remind    BgTaskReminder
+	ttl       time.Duration
+	now       func() time.Time
+	kill      BgTaskKiller
+	pidVerify func(db.BgTask) bool // 生产默认校验 /proc starttime；注入测试 killer 时可关闭
+	janitor   sync.Once
 }
 
 // BgTaskRegistryOption 是注册表的可选项。
@@ -202,11 +305,13 @@ func WithBgTaskClock(now func() time.Time) BgTaskRegistryOption {
 	}
 }
 
-// WithBgTaskKiller 换杀进程的实现（测试用）。
+// WithBgTaskKiller 换杀进程的实现（测试用）。注入的杀器不再套 /proc 身份校验
+// （测试使用合成 PID，无真实 /proc 条目），生产默认 killer 恒受身份守卫保护。
 func WithBgTaskKiller(kill BgTaskKiller) BgTaskRegistryOption {
 	return func(r *BgTaskRegistry) {
 		if kill != nil {
 			r.kill = kill
+			r.pidVerify = nil
 		}
 	}
 }
@@ -221,10 +326,11 @@ func WithBgTaskReminder(remind BgTaskReminder) BgTaskRegistryOption {
 // NewBgTaskRegistry 建一个注册表。store 为 nil 时用宿主自己的连接（按需打开）。
 func NewBgTaskRegistry(store BgTaskStore, opts ...BgTaskRegistryOption) *BgTaskRegistry {
 	r := &BgTaskRegistry{
-		store: store,
-		ttl:   bgTaskTTL(),
-		now:   time.Now,
-		kill:  killBgProcess,
+		store:     store,
+		ttl:       bgTaskTTL(),
+		now:       time.Now,
+		kill:      killBgProcess,
+		pidVerify: bgProcessIdentityMatches,
 	}
 	for _, o := range opts {
 		o(r)
@@ -332,6 +438,8 @@ func (r *BgTaskRegistry) OnBackgrounded(ctx context.Context, info actool.TaskInf
 		log.Printf("[bg_task] 登记后台命令失败（%s），该命令不持久: %v", info.ID, err)
 		return ""
 	}
+	// 记录进程实例身份（starttime + boot_id），供回收 / kill 前复核 PID 未复用。
+	recordBgProcessIdentity(info.SessionID, info.ID, info.PID)
 	// 回收者从这一刻起必须有人跑：这一行是 running，而进程会活过本 session。
 	r.StartJanitor(context.WithoutCancel(ctx))
 	return ownerKey
@@ -379,6 +487,7 @@ func (r *BgTaskRegistry) OnFinished(ctx context.Context, info actool.TaskInfo) {
 		log.Printf("[bg_task] 收尾后台命令 %s 失败（不播报）: %v", info.ID, err)
 		return
 	}
+	forgetBgProcessIdentity(row.SessionID, row.SdkTaskID) // 终态行释放身份账
 	if r.remind == nil {
 		return
 	}
@@ -507,14 +616,24 @@ func (r *BgTaskRegistry) Reap(ctx context.Context) (BgReapResult, error) {
 		}
 		result.Reaped++
 		if row.PID > 0 && r.kill != nil {
-			if err := r.kill(row.PID); err != nil {
-				// 账本已闭合，杀不掉也不会被每轮重复扫；错误照记，运维看得见。
-				result.Errors = append(result.Errors,
-					fmt.Sprintf("杀后台进程 %d 失败（%s）: %v", row.PID, row.SdkTaskID, err))
-			} else {
-				result.Killed++
+			switch {
+			case r.pidVerify != nil && !r.pidVerify(row):
+				// 无身份记录（如重启后的旧 running 行）或 /proc starttime 已变 ⇒
+				// PID 可能复用：绝不发 kill，行已在上一步标 lost，留告警可见。
+				msg := fmt.Sprintf("跳过杀后台进程 %d（%s）：PID 身份校验不通过（可能重启后复用），行已标 lost", row.PID, row.SdkTaskID)
+				result.Errors = append(result.Errors, msg)
+				log.Printf("[bg_task] %s", msg)
+			default:
+				if err := r.kill(row.PID); err != nil {
+					// 账本已闭合，杀不掉也不会被每轮重复扫；错误照记，运维看得见。
+					result.Errors = append(result.Errors,
+						fmt.Sprintf("杀后台进程 %d 失败（%s）: %v", row.PID, row.SdkTaskID, err))
+				} else {
+					result.Killed++
+				}
 			}
 		}
+		forgetBgProcessIdentity(row.SessionID, row.SdkTaskID)
 	}
 	return result, nil
 }

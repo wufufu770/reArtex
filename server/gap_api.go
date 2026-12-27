@@ -8,7 +8,10 @@ package server
 // 计算面在调度器重扫轮（ComputeCoverageGaps，60s 水位），REST 只读账 + 人工闭合。
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -44,6 +47,12 @@ func (s *Server) gapClose(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
+	// 路径 {id} 是请求的归属任务：缺口必须属于它，不能只凭 gid 跨任务闭合。
+	taskID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		writeErr(w, 400, "task id 非法")
+		return
+	}
 	gid, err := strconv.ParseInt(r.PathValue("gid"), 10, 64)
 	if err != nil || gid <= 0 {
 		writeErr(w, 400, "gid 非法")
@@ -59,8 +68,37 @@ func (s *Server) gapClose(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "闭合理由必填（写审计链）")
 		return
 	}
-	if err := pg.CloseCoverageGap(gid); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := pg.EnsureGapSchema(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	var ownerTaskID int64
+	if err := pg.QueryRowContext(r.Context(), `SELECT task_id FROM coverage_gaps WHERE id=$1`, gid).Scan(&ownerTaskID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, fmt.Sprintf("缺口 #%d 不存在", gid))
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if ownerTaskID != taskID {
+		writeErr(w, 403, fmt.Sprintf("缺口 #%d 不属于任务 %d", gid, taskID))
+		return
+	}
+	// 条件 UPDATE 把归属判据与状态机收尾并成一条原子语句，杜绝读后改 TOCTOU。
+	res, err := pg.ExecContext(r.Context(), `UPDATE coverage_gaps SET state='closed', updated_at=now()
+		WHERE id=$1 AND task_id=$2 AND state IN ('open','targeted')`, gid, taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if n == 0 {
+		writeErr(w, 400, fmt.Sprintf("缺口 #%d 不存在或已闭合", gid))
 		return
 	}
 	b, _ := json.Marshal(map[string]any{"gap_id": gid, "reason": req.Reason})

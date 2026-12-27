@@ -5,7 +5,9 @@ package db
 // 拒绝不静默覆盖；附件删除只删行与字节，render_images 页图不动（证据链不断）。
 
 import (
+	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -57,6 +59,10 @@ type InsertFindingAttachmentInput struct {
 
 // InsertFindingAttachment 登记附件。同 finding 同名冲突返回可识别错误
 // （unique 约束兜底，调用方先查后插也行——并发下以约束为准）。
+//
+// 归属守卫：findings.task_id 是附件任务归属的唯一权威。入参给了 TaskID 时
+// 必须与 finding 所属任务一致；未给时直接从 finding 继承，绝不写进与 finding
+// 冲突的任务 id。INSERT 自带 WHERE EXISTS 条件，避免读后写的归属竞态。
 func (d *DB) InsertFindingAttachment(in InsertFindingAttachmentInput) (*FindingAttachment, error) {
 	if err := d.ensureFindingAttachmentsSchema(); err != nil {
 		return nil, err
@@ -69,18 +75,35 @@ func (d *DB) InsertFindingAttachment(in InsertFindingAttachmentInput) (*FindingA
 	default:
 		return nil, fmt.Errorf("kind 只能是 image|word|excel|ppt|pdf，得到 %q", in.Kind)
 	}
+	var owner sql.NullInt64
+	if err := d.QueryRow(`SELECT task_id FROM findings WHERE id=$1`, in.FindingID).Scan(&owner); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("finding %d 不存在，拒绝登记附件", in.FindingID)
+		}
+		return nil, fmt.Errorf("校验 finding 归属失败: %w", err)
+	}
+	taskID := in.TaskID
+	if in.TaskID != nil {
+		if !owner.Valid || owner.Int64 != *in.TaskID {
+			return nil, fmt.Errorf("附件 task_id=%d 与 finding %d 所属任务不一致", *in.TaskID, in.FindingID)
+		}
+	} else if owner.Valid {
+		v := owner.Int64
+		taskID = &v
+	}
 	var att FindingAttachment
-	var taskID *int64
+	var storedTaskID *int64
 	err := d.QueryRow(`INSERT INTO finding_attachments (task_id, finding_id, name, sha256, size, kind)
-		VALUES ($1,$2,$3,$4,$5,$6)
+		SELECT $1,$2,$3,$4,$5,$6
+		WHERE EXISTS (SELECT 1 FROM findings f WHERE f.id=$2 AND f.task_id IS NOT DISTINCT FROM $1::bigint)
 		RETURNING id, task_id, finding_id, name, sha256, size, kind, converted, convert_error, created_at`,
-		in.TaskID, in.FindingID, in.Name, in.SHA256, in.Size, in.Kind).
-		Scan(&att.ID, &taskID, &att.FindingID, &att.Name, &att.SHA256, &att.Size,
+		taskID, in.FindingID, in.Name, in.SHA256, in.Size, in.Kind).
+		Scan(&att.ID, &storedTaskID, &att.FindingID, &att.Name, &att.SHA256, &att.Size,
 			&att.Kind, &att.Converted, &att.ConvertError, &att.CreatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("登记附件失败: %w", err)
 	}
-	att.TaskID = taskID
+	att.TaskID = storedTaskID
 	return &att, nil
 }
 
@@ -160,17 +183,23 @@ func (d *DB) MarkFindingAttachmentConverted(findingID, id int64, convertErr stri
 }
 
 // DeleteFindingAttachment 删单行（调用方按返回的 sha256 自行删字节文件）。
+// 条件 DELETE ... RETURNING 单语句完成归属判定与删除并检查影响行数，
+// 不再 Get+DELETE 两步竞态；行不存在或不属于该 finding 返回 sql.ErrNoRows。
 func (d *DB) DeleteFindingAttachment(findingID, id int64) (*FindingAttachment, error) {
 	if err := d.ensureFindingAttachmentsSchema(); err != nil {
 		return nil, err
 	}
-	att, err := d.GetFindingAttachment(findingID, id)
+	var att FindingAttachment
+	err := d.QueryRow(`DELETE FROM finding_attachments WHERE finding_id = $1 AND id = $2
+		RETURNING id, task_id, finding_id, name, sha256, size, kind, converted, convert_error, created_at`,
+		findingID, id).
+		Scan(&att.ID, &att.TaskID, &att.FindingID, &att.Name, &att.SHA256, &att.Size,
+			&att.Kind, &att.Converted, &att.ConvertError, &att.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("附件 #%d 不属于 finding %d 或已删除: %w", id, findingID, sql.ErrNoRows)
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("删除附件失败: %w", err)
 	}
-	if _, err := d.Exec(`DELETE FROM finding_attachments WHERE finding_id = $1 AND id = $2`,
-		findingID, id); err != nil {
-		return nil, err
-	}
-	return att, nil
+	return &att, nil
 }

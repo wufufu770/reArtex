@@ -552,7 +552,30 @@ func (d *DB) CountChatGroupMessages(groupID int64) (int, error) {
 	return n, nil
 }
 
+// MarkChatGroupMessagesReadScoped 在明确的群与收件人范围内标已读：
+// 只影响该群内发给该收件人（to_agent 空串广播或 to_agent=toAgent 定向）且仍是
+// unread 的消息——跨群 / 跨收件人的 id 一律不动。
+func (d *DB) MarkChatGroupMessagesReadScoped(groupID int64, toAgent string, ids []int64) error {
+	if err := d.ensureChatGroupSchema(); err != nil {
+		return err
+	}
+	if len(ids) == 0 || groupID <= 0 {
+		return nil
+	}
+	if _, err := d.Exec(`UPDATE chat_group_messages SET status='read', read_at=now()
+WHERE id = ANY($1) AND group_id = $2 AND (to_agent = '' OR to_agent = $3) AND status='unread'`,
+		ids, groupID, toAgent); err != nil {
+		return fmt.Errorf("标记群消息已读失败: %w", err)
+	}
+	return nil
+}
+
 // MarkChatGroupMessagesRead 把给定消息标为已读（只影响仍是 unread 的）。
+//
+// 归属守卫：保持 agent.GroupMailbox 的既有签名，从给定消息反推群与定向收件人，
+// 拒绝跨群或跨收件人混投的 ids（收件 agent 还须是该群在册成员），再用带群与
+// 收件人条件的 UPDATE 落库；正确调用路径（UnreadChatGroupMessages 的输出）天然
+// 同群同收件人，不受影响。
 func (d *DB) MarkChatGroupMessagesRead(ids []int64) error {
 	if err := d.ensureChatGroupSchema(); err != nil {
 		return err
@@ -560,11 +583,55 @@ func (d *DB) MarkChatGroupMessagesRead(ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := d.Exec(`UPDATE chat_group_messages SET status='read', read_at=now()
-WHERE id = ANY($1) AND status='unread'`, ids); err != nil {
-		return fmt.Errorf("标记群消息已读失败: %w", err)
+	rows, err := d.Query(`SELECT group_id, to_agent FROM chat_group_messages WHERE id = ANY($1)`, ids)
+	if err != nil {
+		return fmt.Errorf("查询群消息归属失败: %w", err)
 	}
-	return nil
+	var groupID int64
+	var toAgent string
+	seen := false
+	for rows.Next() {
+		var gid int64
+		var to string
+		if err := rows.Scan(&gid, &to); err != nil {
+			rows.Close()
+			return err
+		}
+		if !seen {
+			groupID, seen = gid, true
+		} else if gid != groupID {
+			rows.Close()
+			return fmt.Errorf("拒绝跨群标记已读（涉及群 %d 与 %d）", groupID, gid)
+		}
+		if to == "" {
+			continue // 广播：收件人为全群，不约束 toAgent
+		}
+		if toAgent == "" {
+			toAgent = to
+		} else if toAgent != to {
+			rows.Close()
+			return fmt.Errorf("拒绝跨收件人标记已读（涉及 %q 与 %q）", toAgent, to)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !seen {
+		return nil // 给定 id 全不存在，无影响行
+	}
+	if toAgent != "" {
+		var isMember bool
+		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM chat_group_members WHERE group_id=$1 AND agent_key=$2)`,
+			groupID, toAgent).Scan(&isMember); err != nil {
+			return fmt.Errorf("校验群消息收件人失败: %w", err)
+		}
+		if !isMember {
+			return fmt.Errorf("收件 agent %q 不是群 %d 成员，拒绝标记已读", toAgent, groupID)
+		}
+	}
+	return d.MarkChatGroupMessagesReadScoped(groupID, toAgent, ids)
 }
 
 // GroupDisabledTools 读群内工具**禁列表**。

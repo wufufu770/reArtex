@@ -37,10 +37,11 @@ import (
 // fastPathDenyChars 是快路径的一票否决字符：shell 复合 / 重定向 / 替换 / 展开
 // 指示符。`>` `<` 重定向（写文件 / 吃文件）；`|` 管道；`;` `&` 复合命令（后半段
 // 没被判定过）；反引号与 `$` 命令替换 / 变量展开（命令面被藏起来，scope 判的
-// host 可能不是真正会连的 host）；换行是多命令；`!` 历史扩展。URL 查询串里的
-// `&`、带 `$` 的口令会被误伤 —— 那类命令只是【不命中】快路径，照旧走 LLM
-// 规整，方向保守。
-const fastPathDenyChars = "><|;&`$\n\r!"
+// host 可能不是真正会连的 host）；换行是多命令；`!` 历史扩展；`\` 转义与 `"`
+// 引号会改变 shell 词法（如 `curl -X P\OST`、`-X "P"OST`），不让词法歧义进入
+// 快路径。URL 查询串里的 `&`、带 `$` 的口令会被误伤 —— 那类命令只是【不命中】
+// 快路径，照旧走 LLM 规整，方向保守。
+const fastPathDenyChars = "><|;&`$\n\r!\\\""
 
 // fastPathDenyWordRe 是写/破坏词的词边界否决面（方案 §14 R1：含 tee / rm /
 // mv / chmod 等写/破坏词不算）。词边界防止误伤普通子串；即便误伤到 URL 路径
@@ -182,7 +183,10 @@ func patternShape(toolName string, payload []byte) (string, bool) {
 		}
 		switch fields[0] {
 		case "curl":
-			method := fastPathMethod(toolName, payload)
+			method, ok := fastPathMethodChecked(toolName, payload)
+			if !ok {
+				return "", false
+			}
 			if method == "HEAD" {
 				return "bash:curl:HEAD", true
 			}
@@ -195,7 +199,10 @@ func patternShape(toolName string, payload []byte) (string, bool) {
 		}
 		return "", false
 	case "WebFetch":
-		method := fastPathMethod(toolName, payload)
+		method, ok := fastPathMethodChecked(toolName, payload)
+		if !ok {
+			return "", false
+		}
 		if method == "" {
 			return "webfetch:GET", true
 		}
@@ -259,10 +266,11 @@ func fastPathTargetHint(toolName string, payload []byte) string {
 	}
 }
 
-// fastPathMethod 提取载荷的确定性「方法」分量（方案 v10 §14 R2 模式键）：
-// 结构化 HTTP 工具读 payload 的 method 字段；Bash 从命令面读 -X/--request
-// （含 -I/--head ⇒ HEAD），其余 ⇒ ""（curl 不带方法旗即默认 GET 形态）。
-func fastPathMethod(toolName string, payload []byte) string {
+// fastPathMethodChecked 提取载荷的确定性「方法」分量，并区分「无方法旗
+// （curl 默认 GET）」与「方法词解析失败」：解析失败返回 ("", false)，绝不
+// 被当成「无方法⇒GET」放行。Bash 从命令面读 -X/--request，含 -I/--head 及
+// 短旗 bundle 中的 -I（如 -sI）⇒ HEAD；WebFetch 读 payload 的 method 字段。
+func fastPathMethodChecked(toolName string, payload []byte) (string, bool) {
 	switch toolName {
 	case "Bash":
 		cmd := jsonStringField(payload, "command")
@@ -271,38 +279,48 @@ func fastPathMethod(toolName string, payload []byte) string {
 			tok := fields[i]
 			switch {
 			case tok == "-X" || tok == "--request":
-				if i+1 < len(fields) {
-					return methodWord(fields[i+1])
+				if i+1 >= len(fields) {
+					return "", false
 				}
-				return ""
+				return methodWord(fields[i+1])
 			case strings.HasPrefix(tok, "-X") && len(tok) > 2:
 				return methodWord(tok[2:])
 			case strings.HasPrefix(tok, "--request="):
 				return methodWord(strings.TrimPrefix(tok, "--request="))
-			case tok == "-I" || tok == "--head":
-				return "HEAD"
+			case tok == "-I" || tok == "--head" || strings.HasPrefix(tok, "--head="):
+				return "HEAD", true
+			case strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") &&
+				strings.ContainsRune(tok[1:], 'I'): // -sI / -Is 等 bundle ⇒ HEAD
+				return "HEAD", true
 			}
 		}
-		return ""
+		return "", true // 无方法旗 ⇒ 默认 GET 形态
 	case "WebFetch":
-		return strings.ToUpper(strings.TrimSpace(jsonStringField(payload, "method")))
+		return strings.ToUpper(strings.TrimSpace(jsonStringField(payload, "method"))), true
 	default:
-		return ""
+		return "", true
 	}
 }
 
-// methodWord 把方法词归一成大写字母串；形态不明 ⇒ ""。
-func methodWord(s string) string {
+// fastPathMethod 是 fastPathMethodChecked 的字符串兼容口（R2 缓存键分量消费）。
+func fastPathMethod(toolName string, payload []byte) string {
+	m, _ := fastPathMethodChecked(toolName, payload)
+	return m
+}
+
+// methodWord 把方法词归一成大写字母串；含不可解析字符 / 空串 ⇒ ("", false)
+// （不得被上游当作默认 GET 放行）。
+func methodWord(s string) (string, bool) {
 	s = strings.ToUpper(strings.TrimSpace(stripWrappingQuotes(s)))
 	if s == "" {
-		return ""
+		return "", false
 	}
 	for _, r := range s {
 		if r < 'A' || r > 'Z' {
-			return ""
+			return "", false
 		}
 	}
-	return s
+	return s, true
 }
 
 // ---- 基础提取 ----
@@ -584,7 +602,11 @@ func curlFastPathTarget(fields []string) (string, bool) {
 					url = value
 					urlCount++
 				case "--request":
-					method = methodWord(value)
+					m, ok := methodWord(value)
+					if !ok {
+						return "", false
+					}
+					method = m
 				case "--header":
 					if strings.HasPrefix(value, "@") {
 						return "", false
@@ -602,9 +624,17 @@ func curlFastPathTarget(fields []string) (string, bool) {
 					return "", false
 				}
 				i++
-				method = methodWord(fields[i])
+				m, ok := methodWord(fields[i])
+				if !ok {
+					return "", false
+				}
+				method = m
 			case strings.HasPrefix(tok, "-X"): // -XGET 贴值形态
-				method = methodWord(tok[2:])
+				m, ok := methodWord(tok[2:])
+				if !ok {
+					return "", false
+				}
+				method = m
 			case tok == "-I":
 				head = true
 			case tok == "-H" || tok == "-A" || tok == "-e" || tok == "-u" || tok == "-m":

@@ -17,6 +17,8 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"iter"
 	"log"
 	"net/http"
@@ -166,22 +168,23 @@ const (
 )
 
 var (
-	capabilityProofMemoMu sync.Mutex
-	capabilityProofMemo   = map[capabilityProofKey]time.Time{}
+	capabilityProofMemoMu   sync.Mutex
+	capabilityProofMemo     = map[capabilityProofKey]time.Time{}
+	capabilityProofInflight = map[capabilityProofKey]bool{} // 在途写独占，消除 Seen→写库→Mark 竞态
 )
+
+func capabilityProofSeenLocked(k capabilityProofKey, now time.Time) bool {
+	at, ok := capabilityProofMemo[k]
+	return ok && now.Sub(at) < capabilityProofMemoTTL
+}
 
 func capabilityProofSeen(k capabilityProofKey, now time.Time) bool {
 	capabilityProofMemoMu.Lock()
 	defer capabilityProofMemoMu.Unlock()
-	if at, ok := capabilityProofMemo[k]; ok && now.Sub(at) < capabilityProofMemoTTL {
-		return true
-	}
-	return false
+	return capabilityProofSeenLocked(k, now)
 }
 
-func capabilityProofMark(k capabilityProofKey, now time.Time) {
-	capabilityProofMemoMu.Lock()
-	defer capabilityProofMemoMu.Unlock()
+func capabilityProofMarkLocked(k capabilityProofKey, now time.Time) {
 	if len(capabilityProofMemo) >= capabilityProofMemoMax {
 		for key, at := range capabilityProofMemo {
 			if now.Sub(at) >= capabilityProofMemoTTL {
@@ -202,6 +205,33 @@ func capabilityProofMark(k capabilityProofKey, now time.Time) {
 	capabilityProofMemo[k] = now
 }
 
+func capabilityProofMark(k capabilityProofKey, now time.Time) {
+	capabilityProofMemoMu.Lock()
+	defer capabilityProofMemoMu.Unlock()
+	capabilityProofMarkLocked(k, now)
+}
+
+// capabilityProofClaim 在同一把锁下完成「判重 + 占位」：TTL 内或已有在途写时
+// 直接返回 false；否则标记在途并返回 done(success)，由调用方无论成功失败都调用
+// done 释放占位（仅成功才写去重账，失败下轮可重试）。并发同 key 只会有一个写者。
+func capabilityProofClaim(k capabilityProofKey, now time.Time) (bool, func(bool)) {
+	capabilityProofMemoMu.Lock()
+	if capabilityProofInflight[k] || capabilityProofSeenLocked(k, now) {
+		capabilityProofMemoMu.Unlock()
+		return false, nil
+	}
+	capabilityProofInflight[k] = true
+	capabilityProofMemoMu.Unlock()
+	return true, func(success bool) {
+		capabilityProofMemoMu.Lock()
+		defer capabilityProofMemoMu.Unlock()
+		delete(capabilityProofInflight, k)
+		if success {
+			capabilityProofMarkLocked(k, now)
+		}
+	}
+}
+
 func (p *capabilityProbeProvider) record(proofs ...capabilityProof) {
 	if p.pg == nil || len(proofs) == 0 {
 		return
@@ -212,15 +242,35 @@ func (p *capabilityProbeProvider) record(proofs ...capabilityProof) {
 			continue
 		}
 		key := capabilityProofKey{p.profile, p.endpoint, p.model, proof.Capability, proof.Provenance}
-		if capabilityProofSeen(key, now) {
+		claimed, done := capabilityProofClaim(key, now)
+		if !claimed {
 			continue
 		}
-		if err := p.pg.RecordProvenModelCapability(p.profile, p.endpoint, p.model, proof.Capability, proof.Provenance); err != nil {
+		// 单语句写库判重：在途占位管进程内并发，PK 冲突条款管跨进程 / 多实例并发；
+		// 仅当行不存在或已过期时才真正写入并返回 1，活动证明不重复写。
+		if err := p.pg.EnsureModelCapabilities(); err != nil {
+			log.Printf("[capability_probe] 能力契约表未就绪（capability=%s provenance=%s）: %v",
+				proof.Capability, proof.Provenance, err)
+			done(false)
+			continue
+		}
+		var inserted int
+		err := p.pg.QueryRow(`INSERT INTO model_capabilities
+			(profile, endpoint, model, capability, provenance, last_verified, expires)
+			VALUES ($1,$2,$3,$4,$5, now(), $6)
+			ON CONFLICT (profile, endpoint, model, capability) DO UPDATE
+				SET provenance=EXCLUDED.provenance, last_verified=now(), expires=EXCLUDED.expires
+				WHERE model_capabilities.expires IS NULL OR model_capabilities.expires <= now()
+			RETURNING 1`,
+			p.profile, p.endpoint, p.model, proof.Capability, proof.Provenance,
+			now.Add(db.DefaultModelCapabilityTTL)).Scan(&inserted)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			log.Printf("[capability_probe] 证明落库失败（capability=%s provenance=%s evidence=%s）: %v",
 				proof.Capability, proof.Provenance, proof.Evidence, err)
+			done(false)
 			continue
 		}
-		capabilityProofMark(key, now)
+		done(true)
 	}
 }
 
