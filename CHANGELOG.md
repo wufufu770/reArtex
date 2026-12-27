@@ -1,3 +1,13 @@
+## 0.18.381 — fix(web/agent-editor)：reload与可见性PUT互斥/触发器隔离（STEP3-7 Q1）
+
+**现状**：`reload()` GET 响应可在晚于在途可见性 PUT 返回时覆盖 UI 与 `visRef`，后续整数组 PUT 抹掉已保存项；`AgentTriggersTab` 跨 `agentKey` 复用且读失败清空成「（暂无）」，可误改删旧 Agent 触发器。
+
+**落地**：GET 发出前记录 `visStartSeq`，`.then` 先排空可见性队列并复查 `visSeqRef`/代次，仅在无新提交时应用快照；`<AgentTriggersTab key={agentKey}>` 强制重挂载，补 `loadSeqRef`/`aliveRef` 与显式错误态+重试，失败保留上次快照。
+
+**验证**：`npx tsc --noEmit` 与 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.380 — docs(governance/CI)：对齐A-16理由口径/绕过单测数/指针正文（STEP3-7 D-P3）
 
 **现状**：A-16 指针正文仍写「至 0.18.375」与标题 0.18.377 矛盾；CI/precommit/标准文档写「8 条绕过单测」而实际 11 条；多处仍表述为「理由出现在提交信息」而非现行「Tier-0 例外理由：行逐字登记」；`--base` 区间逐提交归属缺口未明示取舍。

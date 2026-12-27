@@ -171,17 +171,28 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     const gen = visGenRef.current;
     const key = agentKey;
     if (gen !== visGenRef.current || key !== visAgentRef.current) return;
+    const visStartSeq = visSeqRef.current;
     setNotFound(false);
     setLoadError("");
     api
       .getAgent(key)
-      .then((d) => {
+      .then(async (d) => {
+        // GET 发出后仍可能入队可见性 PUT：应用快照前再次排空当前队列，
+        // 再按代次/序号判新，避免 GET 晚于 PUT 返回时把已保存结果写回旧快照。
+        for (let i = 0; i < 8; i++) {
+          const seqBefore = visSeqRef.current;
+          await visQueueRef.current.catch(() => {});
+          if (seqBefore === visSeqRef.current) break;
+        }
         if (gen !== visGenRef.current || key !== visAgentRef.current) return;
         setDetail(d);
         setPrompt(d.prompt ?? "");
         setVariables(d.variables ?? []);
         setVersions(d.versions ?? []);
-        applyVisState(() => ({ mcp: d.visibility?.mcp ?? [], skill: d.visibility?.skill ?? [] }));
+        // 仅当 GET 期间没有新的可见性提交时才用 GET 快照回写可见性
+        if (visSeqRef.current === visStartSeq && visGenRef.current === gen) {
+          applyVisState(() => ({ mcp: d.visibility?.mcp ?? [], skill: d.visibility?.skill ?? [] }));
+        }
         setMaxTurns(String(d.agent?.max_turns ?? 0));
         setRunSecs(String(d.agent?.run_seconds ?? 600));
         setLlmProfileId(d.agent?.llm_profile_id != null ? String(d.agent.llm_profile_id) : "");
@@ -1008,7 +1019,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       {/* 触发(P3, 仅自定义 agent) */}
       {isCustom && (
         <TabsContent value="triggers" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-          <AgentTriggersTab agentKey={agentKey} agent={detail?.agent} />
+          <AgentTriggersTab key={agentKey} agentKey={agentKey} agent={detail?.agent} />
         </TabsContent>
       )}
     </Tabs>
@@ -1111,14 +1122,34 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
   const [taskCreateMsg, setTaskCreateMsg] = React.useState("");
   const [toolNames, setToolNames] = React.useState<string[]>([]);
   const [saving, setSaving] = React.useState(false);
+  const [loadError, setLoadError] = React.useState("");
   // null = 新增模式；非 null = 正在编辑该 id 的触发器。
   const [editingId, setEditingId] = React.useState<number | null>(null);
+  // 读取归属序号 + 卸载标记：切 Agent/重挂载后旧读取结果一律丢弃，不覆盖新列表。
+  const loadSeqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, [agentKey]);
 
   const reload = React.useCallback(() => {
+    const seq = ++loadSeqRef.current;
     api
       .agentTriggers(agentKey)
-      .then(setTriggers)
-      .catch(() => setTriggers([]));
+      .then((xs) => {
+        if (seq !== loadSeqRef.current || !aliveRef.current) return;
+        setTriggers(xs);
+        setLoadError("");
+      })
+      .catch((e) => {
+        if (seq !== loadSeqRef.current || !aliveRef.current) return;
+        // 读取失败保留上次成功快照，不伪装成空列表「（暂无）」
+        setLoadError(e instanceof Error ? e.message : String(e));
+      });
   }, [agentKey]);
   React.useEffect(() => {
     reload();
@@ -1506,7 +1537,15 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
       {/* 已有触发器 */}
       <div className="grid gap-2">
         <Label className="text-muted-foreground text-xs">已有触发器</Label>
-        {triggers.length === 0 && <span className="text-muted-foreground text-xs">（暂无）</span>}
+        {loadError && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+            <span>触发器读取失败：{loadError}（保留上次结果）</span>
+            <Button size="sm" variant="outline" onClick={reload}>
+              重试
+            </Button>
+          </div>
+        )}
+        {triggers.length === 0 && !loadError && <span className="text-muted-foreground text-xs">（暂无）</span>}
         {triggers.map((t) => (
           <div
             key={t.id}
