@@ -45,16 +45,30 @@ type Registry struct {
 	mu sync.Mutex
 	m  map[int64]*State
 
+	// mirrorSeq 是镜像操作的单调递增代际号，在持 r.mu 期间分配（与内存状态变更
+	// 顺序严格一致）。镜像侧据此丢弃逆序到达的旧 save/clear，避免旧 save 排在
+	// clear 之后、重启后把刚恢复的 profile 又拉黑（C-P2-4）。
+	mirrorSeq uint64
+
 	// persist / forget mirror state to the DB so a cooling-off window survives a
 	// restart. Both may be nil (no DB); both are called off the hot path.
-	persist func(id int64, st State)
-	forget  func(id int64)
+	// 带 seq 的变体供镜像侧做版本校验；二选一，不会同时设置。
+	persist  func(id int64, st State)
+	forget   func(id int64)
+	persistV func(id int64, st State, seq uint64)
+	forgetV  func(id int64, seq uint64)
 
 	// softTrip / cooldown are the operator-set overrides (0 = use the built-in
 	// default / ladder). They live here rather than being read per failure because
 	// Trip runs on the failure path of every request.
 	softTrip int
 	cooldown time.Duration
+}
+
+// nextSeq 分配下一个镜像代际号。调用方必须持有 r.mu。
+func (r *Registry) nextSeq() uint64 {
+	r.mirrorSeq++
+	return r.mirrorSeq
 }
 
 // SetPolicy overrides the breaker's two knobs. softTrip: how many consecutive
@@ -93,6 +107,13 @@ func NewRegistry(persist func(id int64, st State), forget func(id int64)) *Regis
 	return &Registry{m: map[int64]*State{}, persist: persist, forget: forget}
 }
 
+// NewVersionedRegistry 与 NewRegistry 同构，但镜像回调带一个在持锁期间分配的
+// 单调递增序号 seq：调用方（镜像 worker）可据此丢弃逆序到达的旧操作，保证 DB
+// 最终态与内存状态一致（C-P2-4）。persist/forget 可为 nil。
+func NewVersionedRegistry(persist func(id int64, st State, seq uint64), forget func(id int64, seq uint64)) *Registry {
+	return &Registry{m: map[int64]*State{}, persistV: persist, forgetV: forget}
+}
+
 // Restore seeds state loaded from the DB at startup (bypasses persistence).
 func (r *Registry) Restore(id int64, st State) {
 	r.mu.Lock()
@@ -124,9 +145,12 @@ func (r *Registry) Pass(id int64) {
 		return // already clean — nothing to write
 	}
 	delete(r.m, id)
-	forget := r.forget
+	seq := r.nextSeq()
+	forget, forgetV := r.forget, r.forgetV
 	r.mu.Unlock()
-	if forget != nil {
+	if forgetV != nil {
+		forgetV(id, seq)
+	} else if forget != nil {
 		forget(id)
 	}
 }
@@ -142,20 +166,30 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 		st = &State{}
 		r.m[id] = st
 	}
+	now := time.Now()
+	// 已开闸：不再累加 Trips / 刷新冷却窗，也不再回写镜像或触发 OnHardTrip 广播
+	//（C-P1-8：全链故障期兜底探测会让每请求重复开闸，造成写库与群播风暴）。
+	if now.Before(st.OpenUntil) {
+		r.mu.Unlock()
+		return false
+	}
 	st.Fails++
 	st.LastError = errMsg
-	st.LastAt = time.Now()
+	st.LastAt = now
 	softTrip := r.tripAfter()
 	if hard || (softTrip > 0 && st.Fails >= softTrip) {
 		st.Trips++
-		st.OpenUntil = time.Now().Add(r.coolFor(st.Trips))
+		st.OpenUntil = now.Add(r.coolFor(st.Trips))
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
 	}
 	snap := *st
-	persist := r.persist
+	seq := r.nextSeq()
+	persist, persistV := r.persist, r.persistV
 	r.mu.Unlock()
-	if persist != nil {
+	if persistV != nil {
+		persistV(id, snap, seq)
+	} else if persist != nil {
 		persist(id, snap)
 	}
 	return tripped
@@ -171,11 +205,21 @@ func (r *Registry) ResetAll() {
 		ids = append(ids, id)
 	}
 	r.m = map[int64]*State{}
-	forget := r.forget
+	// 每个被清成员的 clear 都取一个新代际号（持锁分配），排在它之前的旧 save
+	// 即使后入队也会被镜像侧按 seq 丢弃（C-P2-4）。
+	seqs := make([]uint64, len(ids))
+	for i := range ids {
+		seqs[i] = r.nextSeq()
+	}
+	forget, forgetV := r.forget, r.forgetV
 	r.mu.Unlock()
 	// C-P2-6：与 Reset/Pass 同口径——清内存的同时删除持久化 open_until，
 	// 否则重启后从 DB Restore 又会拉黑刚恢复的 profile。
-	if forget != nil {
+	if forgetV != nil {
+		for i, id := range ids {
+			forgetV(id, seqs[i])
+		}
+	} else if forget != nil {
 		for _, id := range ids {
 			forget(id)
 		}
@@ -185,9 +229,12 @@ func (r *Registry) ResetAll() {
 func (r *Registry) Reset(id int64) {
 	r.mu.Lock()
 	delete(r.m, id)
-	forget := r.forget
+	seq := r.nextSeq()
+	forget, forgetV := r.forget, r.forgetV
 	r.mu.Unlock()
-	if forget != nil {
+	if forgetV != nil {
+		forgetV(id, seq)
+	} else if forget != nil {
 		forget(id)
 	}
 }

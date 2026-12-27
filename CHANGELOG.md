@@ -1,3 +1,13 @@
+## 0.18.359 — fix(llmpool/quota/scheduler)：熔断重复广播/镜像代际/配额重试/触发风暴（STEP3-4 H3）
+
+**现状**：已开闸仍 `Trip` 累加并重复 `OnHardTrip` 广播、last-resort 绕过凭据熔断；镜像单 FIFO 可乱序恢复旧黑名单；配额结算/释放静默吞错；`TouchTriggerFire` 失败仍启动致 5s 触发风暴、预算 sweep 先写游标后读且缺 `rows.Err()`。
+
+**落地**：`Trip` 仅关闭→开闸跃迁返回 true，last-resort 遵守 `credAllow`；镜像加持锁单调 `seq` 丢弃逆序旧操作；配额 3 次有界重试+失败日志；调度失败 `continue`、先读后写游标并补 `rows.Err()`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.358 — fix(server/trust/validation/budget)：授信fail-open/oracle退避/abort屏障/全局预算（STEP3-4 H2）
 
 **现状**：Skill 授信/降级吞 DB 错误返 200 且双哈希 TOCTOU；`adversarialGateBlocked` 台账读错被当自检未过永久跳过验证；控制中心 abort 未取消 chat turn、未守删除屏障；4 处 `EvaluateTokenBudgetRow("")` 使全局预算恒 0。

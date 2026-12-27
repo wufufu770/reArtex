@@ -41,6 +41,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -676,6 +677,13 @@ UPDATE group_quota_periods
 	return nil
 }
 
+const (
+	// C-P2-5：清扫事务遇到瞬时 DB 抖动时做有界重试并记明确日志，避免未结预扣
+	// 长期滞留后只能按输入估算补记（输出 token 永久漏记）。
+	quotaSweepMaxAttempts   = 3
+	quotaSweepRetryBaseWait = 10 * time.Millisecond
+)
+
 // SweepExpiredQuotaReservations 回收过期未结的预扣（孤儿清扫器）。
 //
 // 触发场景：模型调用发出后进程崩了/机器挂了，既没结算也没释放 —— 预扣会一直
@@ -689,6 +697,22 @@ UPDATE group_quota_periods
 // 顺序：按预扣 id 升序（同一批的处置顺序固定 ⇒ 行为可复算），单批上限 limit。
 // 幂等：已结算/已释放的预扣不再被选中，重复清扫不会二次动账。
 func (d *DB) SweepExpiredQuotaReservations(now time.Time, limit int) (int, error) {
+	var err error
+	for attempt := 1; attempt <= quotaSweepMaxAttempts; attempt++ {
+		var n int
+		n, err = d.sweepExpiredQuotaReservationsOnce(now, limit)
+		if err == nil {
+			return n, nil
+		}
+		log.Printf("[quota] 过期预扣清扫第 %d/%d 次失败: %v", attempt, quotaSweepMaxAttempts, err)
+		if attempt < quotaSweepMaxAttempts {
+			time.Sleep(time.Duration(attempt) * quotaSweepRetryBaseWait)
+		}
+	}
+	return 0, err
+}
+
+func (d *DB) sweepExpiredQuotaReservationsOnce(now time.Time, limit int) (int, error) {
 	if err := d.ensureQuotaSchema(); err != nil {
 		return 0, err
 	}

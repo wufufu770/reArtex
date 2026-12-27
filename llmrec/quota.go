@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,34 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 )
+
+const (
+	// C-P2-5：结算/释放是请求收尾的唯一一次落账机会，瞬时 DB 抖动不能静默吞掉
+	//（否则 output tokens 永久漏记，直到 10 分钟后清扫器只按输入估算补记）。
+	quotaOpMaxAttempts   = 3
+	quotaOpRetryBaseWait = 10 * time.Millisecond
+)
+
+// withQuotaRetry 对结算/释放做有界重试，并把最终错误返回给调用方记日志。
+// 确定性错误（预扣已不存在/已终态）不重试；正常一次成功时零额外开销。
+func withQuotaRetry[T any](op func() (T, error)) (T, error) {
+	var zero T
+	var err error
+	for attempt := 1; attempt <= quotaOpMaxAttempts; attempt++ {
+		var v T
+		v, err = op()
+		if err == nil {
+			return v, nil
+		}
+		if errors.Is(err, db.ErrQuotaReservationNotHeld) {
+			return zero, err
+		}
+		if attempt < quotaOpMaxAttempts {
+			time.Sleep(time.Duration(attempt) * quotaOpRetryBaseWait)
+		}
+	}
+	return zero, err
+}
 
 // QuotaResolver 把一次模型调用解析到它所属的群组。
 //
@@ -188,53 +217,72 @@ func (g *QuotaGate) newRequestID(taskID string) string {
 // 口径：total = input + output（缓存已含在 input 里，不重复计）。
 // 结算成功后检查群组剩余额度，跨过 80%/50% 消耗线时各发一次预警（见
 // SetBudgetNotifier——每群组每周期每档至多一次）。
-func (g *QuotaGate) Settle(reservationID int64, usage llm.Usage) {
+// 有界重试后仍失败则落明确错误日志并返回错误（C-P2-5：绝不静默吞掉 output tokens）。
+func (g *QuotaGate) Settle(reservationID int64, usage llm.Usage) error {
 	if g == nil || g.pg == nil || reservationID == 0 {
-		return
+		return nil
 	}
 	in, out := int64(usage.InputTokens), int64(usage.OutputTokens)
-	info, err := g.pg.SettleGroupQuota(reservationID, db.QuotaUsage{
-		InputTokens:  in,
-		OutputTokens: out,
-		CacheRead:    int64(usage.CacheReadTokens),
-		CacheWrite:   int64(usage.CacheWriteTokens),
-		TotalTokens:  in + out,
+	info, err := withQuotaRetry(func() (db.QuotaSettleInfo, error) {
+		return g.pg.SettleGroupQuota(reservationID, db.QuotaUsage{
+			InputTokens:  in,
+			OutputTokens: out,
+			CacheRead:    int64(usage.CacheReadTokens),
+			CacheWrite:   int64(usage.CacheWriteTokens),
+			TotalTokens:  in + out,
+		})
 	})
 	if err != nil {
-		return
+		log.Printf("[quota] 群组预算结算失败（input=%d output=%d，已重试 %d 次，未记账）: reservation=%d err=%v",
+			in, out, quotaOpMaxAttempts, reservationID, err)
+		return fmt.Errorf("群组预算结算失败(reservation=%d): %w", reservationID, err)
 	}
 	g.noteThreshold(info)
+	return nil
 }
 
 // SettleDispatchedFailure 结算"请求已发出但没有 usage"的调用。
 //
 // 按**输入估算**结算而不是记 0：请求确实发出去了，供应商已经计了输入侧，记 0
 // 等于白嫖计费窗口。估算优先从预扣行反查（以库里的为准），读不到才用调用点
-// 带来的估算。
-func (g *QuotaGate) SettleDispatchedFailure(reservationID int64, estimate QuotaEstimate) {
+// 带来的估算。失败时记日志并返回错误（C-P2-5）。
+func (g *QuotaGate) SettleDispatchedFailure(reservationID int64, estimate QuotaEstimate) error {
 	if g == nil || g.pg == nil || reservationID == 0 {
-		return
+		return nil
 	}
 	input, _, err := g.pg.QuotaReservationEstimate(reservationID)
 	if err != nil || input <= 0 {
 		input = estimate.InputTokens
 	}
-	info, err := g.pg.SettleGroupQuota(reservationID, db.QuotaUsage{
-		InputTokens: input,
-		TotalTokens: input,
+	info, err := withQuotaRetry(func() (db.QuotaSettleInfo, error) {
+		return g.pg.SettleGroupQuota(reservationID, db.QuotaUsage{
+			InputTokens: input,
+			TotalTokens: input,
+		})
 	})
 	if err != nil {
-		return
+		log.Printf("[quota] 已发出调用的输入估算结算失败（input=%d，已重试 %d 次）: reservation=%d err=%v",
+			input, quotaOpMaxAttempts, reservationID, err)
+		return fmt.Errorf("群组预算估算结算失败(reservation=%d): %w", reservationID, err)
 	}
 	g.noteThreshold(info)
+	return nil
 }
 
-// Release 释放一次预扣（确定没有花出去）。
-func (g *QuotaGate) Release(reservationID int64) {
+// Release 释放一次预扣（确定没有花出去）。有界重试并落日志/返回错误（C-P2-5）。
+func (g *QuotaGate) Release(reservationID int64) error {
 	if g == nil || g.pg == nil || reservationID == 0 {
-		return
+		return nil
 	}
-	_ = g.pg.ReleaseGroupQuota(reservationID)
+	_, err := withQuotaRetry(func() (struct{}, error) {
+		return struct{}{}, g.pg.ReleaseGroupQuota(reservationID)
+	})
+	if err != nil {
+		log.Printf("[quota] 群组预算释放失败（已重试 %d 次，预扣继续占用额度）: reservation=%d err=%v",
+			quotaOpMaxAttempts, reservationID, err)
+		return fmt.Errorf("群组预算释放失败(reservation=%d): %w", reservationID, err)
+	}
+	return nil
 }
 
 // quotaRefusalReason 把预扣失败映射成机器可读的原因码（不含额度数字）。
@@ -373,16 +421,20 @@ func (p *QuotaProvider) reserve(ctx context.Context, req llm.CompletionRequest) 
 }
 
 // settle 按三种结局收尾：真实 usage / 输入估算（已发出但没 usage）/ 释放。
+// 调用已返回/即将返回，不能改写响应；三路结算的失败均由 QuotaGate 有界重试
+// 并落 [quota] 明确日志（C-P2-5），这里不再重复记日志。
 func (p *QuotaProvider) settle(reservationID int64, estimate QuotaEstimate, dispatched bool, usage llm.Usage) {
 	if reservationID == 0 || p.gate == nil {
 		return
 	}
+	var err error
 	switch {
 	case dispatched && (usage.InputTokens > 0 || usage.OutputTokens > 0):
-		p.gate.Settle(reservationID, usage)
+		err = p.gate.Settle(reservationID, usage)
 	case dispatched:
-		p.gate.SettleDispatchedFailure(reservationID, estimate)
+		err = p.gate.SettleDispatchedFailure(reservationID, estimate)
 	default:
-		p.gate.Release(reservationID)
+		err = p.gate.Release(reservationID)
 	}
+	_ = err // 已由 QuotaGate 记录日志；收尾失败不影响已经产生的模型响应
 }

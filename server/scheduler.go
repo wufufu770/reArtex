@@ -362,10 +362,11 @@ func (sc *Scheduler) sweepTokenBudgets() {
 	if now-last < int64(tokenBudgetSweepInterval/time.Second) {
 		return
 	}
-	_ = sc.pg.SetSchedState(schedKeyTokenBudgetSweep, strconv.FormatInt(now, 10))
+	// C-P2-7：先读后写水位——读取失败不推进游标，下轮仍能重试，不会静默漏掉
+	// 一整小时的预算告警。
 	budgets, err := sc.pg.TokenBudgets()
 	if err != nil {
-		log.Printf("[budget] 预算配置读取失败（下轮重试）: %v", err)
+		log.Printf("[budget] 预算配置读取失败（水位不推进，下轮重试）: %v", err)
 		return
 	}
 	hasGlobal := false
@@ -383,27 +384,39 @@ func (sc *Scheduler) sweepTokenBudgets() {
 		}
 		sc.recordBudgetAlert(usage, budgetAlertStateKey("task", b.TaskID, b.Period))
 	}
-	if !hasGlobal {
-		return
-	}
 	// 全局兜底：上次 sweep 以来有用量、且无任务级行的任务。
-	since := time.Unix(last, 0)
-	if last == 0 {
-		since = sc.now().Add(-tokenBudgetSweepInterval) // 首跑只看最近一小时，不回扫全史
-	}
-	rows, err := sc.pg.Query(`
+	var activeTasks []string
+	if hasGlobal {
+		since := time.Unix(last, 0)
+		if last == 0 {
+			since = sc.now().Add(-tokenBudgetSweepInterval) // 首跑只看最近一小时，不回扫全史
+		}
+		rows, err := sc.pg.Query(`
 SELECT DISTINCT task_id FROM llm_usage
 WHERE COALESCE(task_id,'') <> '' AND ts >= $1`, since)
-	if err != nil {
-		log.Printf("[budget] 活跃任务扫描失败（下轮重试）: %v", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var taskID string
-		if err := rows.Scan(&taskID); err != nil {
-			continue
+		if err != nil {
+			log.Printf("[budget] 活跃任务扫描失败（水位不推进，下轮重试）: %v", err)
+			return
 		}
+		for rows.Next() {
+			var taskID string
+			if err := rows.Scan(&taskID); err != nil {
+				log.Printf("[budget] 活跃任务扫描行解析失败（水位不推进，下轮重试）: %v", err)
+				rows.Close()
+				return
+			}
+			activeTasks = append(activeTasks, taskID)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			log.Printf("[budget] 活跃任务扫描迭代失败（水位不推进，下轮重试）: %v", err)
+			return
+		}
+		rows.Close()
+	}
+	// 所有读取均成功后才推进节流水位。
+	_ = sc.pg.SetSchedState(schedKeyTokenBudgetSweep, strconv.FormatInt(now, 10))
+	for _, taskID := range activeTasks {
 		if ownRows[taskID] {
 			continue // 任务有自己的行 → 上面逐行评估已覆盖
 		}
@@ -571,7 +584,12 @@ func (sc *Scheduler) fireIntervals(triggers []*db.AgentTrigger) {
 		if !due {
 			continue
 		}
-		_ = sc.pg.TouchTriggerFire(tr.ID)
+		// C-P2-6：last_fire 推进失败却照常 StartTriggeredRun 会让每 5s 的调度
+		// 反复判定到期、重复发火（触发风暴）。失败时记日志并跳过本轮，下轮重试。
+		if err := sc.pg.TouchTriggerFire(tr.ID); err != nil {
+			log.Printf("[trigger] 定时触发 #%d 推进 last_fire 失败（跳过本轮，避免重复触发）: %v", tr.ID, err)
+			continue
+		}
 		ctx := "\n\n【本次为定时触发】" + now.Format(" 2006-01-02 15:04:05 MST")
 		sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("定时触发 · %s", now.Format("15:04")), tr.IntervalMessage+ctx, 0, false, "", "")
 	}

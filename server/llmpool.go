@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -31,17 +32,20 @@ type llmHealthMirrorJob struct {
 	health    db.LLMHealth
 	profileID int64
 	state     llmpool.State
-	trip      bool // save 后是否补一条 breaker_trip 留痕
+	trip      bool   // save 后是否补一条 breaker_trip 留痕
+	seq       uint64 // Registry 持锁分配的代际号：用于丢弃逆序旧镜像（C-P2-4）
 }
 
 // llmHealthMirror 用单条串行 worker 承接 DB 镜像写：并发恒为 1、待决队列
 // 有界，替代原先每个回调 detach 一个无上限 goroutine（DB 慢/挂起时会堆积）。
-// ctx 可取消耗 worker；队列满时淘汰最旧未决项，优先保留最新状态。
+// ctx 可取消耗 worker；队列满时按代际号保留每个 profile 的最新状态。
+// lastSeq 只在 run() 这条 worker 上读写，无需加锁。
 type llmHealthMirror struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	pg     *db.DB
-	jobs   chan llmHealthMirrorJob
+	ctx     context.Context
+	cancel  context.CancelFunc
+	pg      *db.DB
+	jobs    chan llmHealthMirrorJob
+	lastSeq map[int64]uint64
 }
 
 func newLLMHealthMirror(pg *db.DB) *llmHealthMirror {
@@ -71,15 +75,40 @@ func (m *llmHealthMirror) enqueue(job llmHealthMirrorJob) {
 		return
 	default:
 	}
-	// 队列满：丢弃最旧未决项，让最新状态入队。
-	select {
-	case <-m.jobs:
-	default:
+	// 队列满：从待决项中按 profile 保留代际号最大的操作（同代际保留较新入队项），
+	// 再按代际号升序回队，避免淘汰掉较新的 clear 而留下旧 save（C-P2-4）。
+	pending := make([]llmHealthMirrorJob, 0, cap(m.jobs))
+drain:
+	for {
+		select {
+		case j := <-m.jobs:
+			pending = append(pending, j)
+		default:
+			break drain
+		}
 	}
-	select {
-	case m.jobs <- job:
-	default:
-		log.Printf("[llmpool] 熔断状态镜像队列满，丢弃新操作: %s", job.kind)
+	pending = append(pending, job)
+	best := make(map[int64]int, len(pending))
+	kept := make([]int, 0, len(pending))
+	for i, j := range pending {
+		if idx, ok := best[j.profileID]; !ok {
+			best[j.profileID] = i
+			kept = append(kept, i)
+		} else if j.seq >= pending[idx].seq {
+			best[j.profileID] = i
+		}
+	}
+	// kept 按入队顺序生成；按 seq 稳定排序后，同 seq 仍保持先入队在前。
+	sort.SliceStable(kept, func(a, b int) bool { return pending[kept[a]].seq < pending[kept[b]].seq })
+	if len(kept) > cap(m.jobs) {
+		kept = kept[len(kept)-cap(m.jobs):] // 淘汰最旧代际，同代际淘汰最早入队
+	}
+	for _, idx := range kept {
+		select {
+		case m.jobs <- pending[idx]:
+		default:
+			log.Printf("[llmpool] 熔断状态镜像队列满，丢弃操作: %s", pending[idx].kind)
+		}
 	}
 }
 
@@ -99,6 +128,17 @@ func (m *llmHealthMirror) run() {
 func (m *llmHealthMirror) apply(job llmHealthMirrorJob) {
 	if m.pg == nil {
 		return
+	}
+	// C-P2-4：镜像回调在解锁 r.mu 后才入队，可能逆序到达（旧 save 排在新
+	// clear 之后）。按持锁分配的代际号丢弃已被更新的操作，保证最终态不逆序。
+	if job.seq > 0 {
+		if m.lastSeq == nil {
+			m.lastSeq = make(map[int64]uint64)
+		}
+		if job.seq <= m.lastSeq[job.profileID] {
+			return // 已被更新代际覆盖，跳过
+		}
+		m.lastSeq[job.profileID] = job.seq
 	}
 	label := "落库"
 	if job.kind == "clear" {
@@ -155,21 +195,21 @@ func newLLMHealthRegistryWithMirror(pg *db.DB) (*llmpool.Registry, *llmHealthMir
 		return llmpool.NewRegistry(nil, nil), nil
 	}
 	mirror := newLLMHealthMirror(pg)
-	persist := func(id int64, st llmpool.State) {
+	persist := func(id int64, st llmpool.State, seq uint64) {
 		h := db.LLMHealth{ProfileID: id, Fails: st.Fails, Trips: st.Trips, LastError: st.LastError}
 		if !st.OpenUntil.IsZero() {
 			t := st.OpenUntil
 			h.OpenUntil = &t
 		}
 		mirror.enqueue(llmHealthMirrorJob{
-			kind: "save", health: h, profileID: id, state: st,
+			kind: "save", health: h, profileID: id, state: st, seq: seq,
 			trip: !st.OpenUntil.IsZero(),
 		})
 	}
-	forget := func(id int64) {
-		mirror.enqueue(llmHealthMirrorJob{kind: "clear", profileID: id})
+	forget := func(id int64, seq uint64) {
+		mirror.enqueue(llmHealthMirrorJob{kind: "clear", profileID: id, seq: seq})
 	}
-	reg := llmpool.NewRegistry(persist, forget)
+	reg := llmpool.NewVersionedRegistry(persist, forget)
 	// Restore only windows that haven't expired (LoadLLMHealth filters), so a
 	// profile that finished cooling while we were down comes back healthy.
 	if rows, err := pg.LoadLLMHealth(); err == nil {

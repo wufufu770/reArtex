@@ -270,9 +270,11 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 
 // order picks the members to try, in order: skip those in a cooling-off window
 // and those whose context window can't hold this request, then rotate within each
-// equal-priority group so same-priority profiles share the load. Never returns an
-// empty slice — if everything is filtered out, the head of the chain is tried
-// anyway, since stalling the engine is worse than one more failed request.
+// equal-priority group so same-priority profiles share the load. When everything
+// is filtered out, the head of the chain is probed as a last resort — but never
+// through an open credential breaker (C-P1-8): if every credential is broken,
+// return an empty chain so the caller fails with ErrExhausted instead of hammering
+// a known-bad key on every request.
 func (p *Pool) order(req llm.CompletionRequest) []*Member {
 	est := estimateTokens(req)
 	var open []*Member
@@ -289,7 +291,14 @@ func (p *Pool) order(req llm.CompletionRequest) []*Member {
 		open = append(open, m)
 	}
 	if len(open) == 0 {
-		return p.members[:1] // last resort: probe the head rather than stall
+		// 兜底探测仍须遵守凭据熔断：只从凭据未断路的成员里挑第一个，
+		// 不再无条件返回 p.members[:1] 绕过 credAllow。
+		for _, m := range p.members {
+			if p.credAllow(m) {
+				return []*Member{m}
+			}
+		}
+		return nil // 全部凭据已断路：不发请求，避免写库/群播风暴
 	}
 	return rotateGroups(open, p.rr.Add(1)-1)
 }
