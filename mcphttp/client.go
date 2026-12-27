@@ -72,8 +72,14 @@ var closeTimeout = 3 * time.Second
 // TLS 握手超时/空闲连接回收/ExpectContinue 超时（拨号超时由 netguard 的
 // guardedDialer 补，10s）。Clone 后 netguard.Transport 会再覆写 DialContext，
 // 其余默认值全部保留。
+//
+// D-P2-7：显式清掉 Clone 带来的 ProxyFromEnvironment。设置 HTTP(S)_PROXY 后
+// net/http 只与代理建连，拨号守卫看到的只是代理地址，CheckURLHost 又只认 URL
+// 字面量主机名，DNS 重绑定/受限段防护会被整条绕过。与 agent/provider.go 的
+// 出口代理口径一致：直连，让 ResolveOnceDialContext 真正校验目标 IP。
 func newHTTPClient(timeout time.Duration, insecure bool) *http.Client {
 	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil // 不回退 HTTP_PROXY/HTTPS_PROXY 环境变量，守卫必须看到真实目标
 	if insecure {
 		base.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // 刻意保留：MCP 自签证书是常态
 	}

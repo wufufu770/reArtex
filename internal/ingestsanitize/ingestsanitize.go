@@ -173,19 +173,14 @@ func isSuspiciousControl(r rune) bool {
 	if r >= 0x80 && r <= 0x9F {
 		return true
 	}
-	if r >= 0x202A && r <= 0x202E { // LRE/RLE/PDF/LRO/RLO
-		return true
-	}
-	if r >= 0x2066 && r <= 0x2069 { // LRI/RLI/FSI/PDI
-		return true
-	}
-	return false
+	return isBidiControl(r)
 }
 
 // ---------- ③ 消毒 ----------
 
-// stripControls 剥离控制字符与零宽字符，保留可读结构（\t \n \r 空格系）。
-// 返回值保证不含：Cc（除 \t\n\r）、Cf 的零宽/双向成员、非字符（替换为 '?'）。
+// stripControls 剥离控制字符、零宽字符与双向文本控制符，保留可读结构
+// （\t \n \r 空格系）。返回值保证不含：Cc（除 \t\n\r）、Cf 的零宽/双向成员、
+// 非字符（替换为 '?'）。
 func stripControls(s string) string {
 	if !strings.ContainsFunc(s, needsStrip) {
 		return s
@@ -200,8 +195,10 @@ func stripControls(s string) string {
 			b.WriteRune(r)
 		case r == utf8.RuneError:
 			b.WriteByte('?')
-		case isZeroWidth(r) || (unicode.IsControl(r) && r < 0x80):
-			// 零宽字符与 ASCII 控制符：剥离（不替换，不留痕迹位）。
+		case isZeroWidth(r) || isBidiControl(r) || (unicode.IsControl(r) && r < 0x80):
+			// 零宽字符、双向文本控制符与 ASCII 控制符：剥离（不替换，不留痕迹位）。
+			// 双向控制符属 Cf 而非 Cc，unicode.IsControl 抓不到，但会重排展示
+			// 顺序（Trojan Source），必须与零宽字符一样彻底剥离。
 		case unicode.IsControl(r):
 			b.WriteByte('?') // 其余控制符（C1 残余）替换为 '?'，保留长度线索
 		default:
@@ -215,6 +212,13 @@ func stripControls(s string) string {
 // U+00AD 软连字符）。它们不可见但会改变检索/比较语义，入库前一律剥离。
 func isZeroWidth(r rune) bool {
 	return (r >= 0x200B && r <= 0x200F) || (r >= 0x2060 && r <= 0x2064) || r == 0xFEFF || r == 0x00AD
+}
+
+// isBidiControl 报告 rune 是否双向文本控制符（U+202A-U+202E LRE/RLE/PDF/LRO/RLO、
+// U+2066-U+2069 LRI/RLI/FSI/PDI）。它们属 Cf 而非 Cc，unicode.IsControl 不认，
+// 却能反转/嵌套显示顺序伪装代码与指令（Trojan Source），入库前一律剥离。
+func isBidiControl(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
 }
 
 // needsStrip 是 stripControls 的快速预判（无脏字符时零拷贝返回）。

@@ -1,3 +1,13 @@
+## 0.18.329 — fix(netguard/intercept)：环境代理防绕守卫与拦截 fail-closed/竞态（STEP3 D-P2-7/8/11/12/14，A-16）
+
+**现状**：MCP/通知 HTTP Transport 保留 `ProxyFromEnvironment` 使拨号守卫只校验代理地址；通知逃生口双口径；拦截非法正则/设置读错静默 fail-open 且 `askListener` 无锁读；外部文本双向控制符未剥离（Trojan Source）。
+
+**落地**：`base.Proxy = nil` 让拨号守卫校验真实目标；统一 `netguard.NotifyAllowLocalEnv`；非法正则/设置读错记日志并上走 fail-closed，缓存仅完整成功后发布，`HandleAsk` 加读锁；`stripControls` 剥离 U+202A–U+202E/U+2066–U+2069（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；19 包定向隔离回归全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.328 — fix(report/notify/quota)：HTML 转义/飞书体积/failover 留痕与派发一致（STEP3 B-P2-6 / D-P2-9/10/13）
 
 **现状**：HTML 导出 `severity`/`status` 未转义；飞书批次仅按纯文本体积估算漏 JSON 转义膨胀；`llmpool.Complete` 故障转移漏 `OnFailover`；quota `MarkDispatched` 与本地 `dispatched` 语义冲突。

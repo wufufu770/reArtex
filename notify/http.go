@@ -33,7 +33,12 @@ import (
 //
 // 导出为 AllowLocalTargetsEnv 是为了让测试能明确地打开它——本包与 server 包的
 // 用例大量使用 127.0.0.1 上的 httptest 假接收端，不打开就全部被守卫拦下。
-const AllowLocalTargetsEnv = "ARTEX_NOTIFY_ALLOW_LOCAL"
+//
+// D-P2-8：值直接引用 netguard.NotifyAllowLocalEnv，与 netguard.NotifyDelivery
+// 的声明同口径（此前 Policy 里的 ARTEX_NOTIFY_ALLOW_LOOPBACK 只被测试引用、
+// 生产从不读取，属口径漂移）。该开关只放开环回/私网取舍，ForbiddenIP 恒拒
+// 黑面（链路本地/云元数据等）仍由 netguard 无条件拦下。
+const AllowLocalTargetsEnv = netguard.NotifyAllowLocalEnv
 
 func allowLocalTargets() bool {
 	v := strings.TrimSpace(os.Getenv(AllowLocalTargetsEnv))
@@ -83,14 +88,20 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 }
 
 // notifyTransport 在默认 Transport 的基础上只加一个拨号守卫。
-// 用 Clone 保留默认的全部调优（连接池、HTTP/2、超时、proxy 等），
+// 用 Clone 保留默认的全部调优（连接池、HTTP/2、超时等），
 // 避免为了加一个检查而改动其它行为。
+//
+// D-P2-7：显式清掉 Clone 带来的 ProxyFromEnvironment。设置 HTTP(S)_PROXY 后
+// net/http 只与代理建连，blockInternalDial 看到的不再是真实接收端，DNS 重绑定
+// 与环回/链路本地防护会被绕过；直连才能让 Control 钩子校验连接时刻的真实 IP。
+// 与 agent/provider.go 的出口代理口径一致。
 var notifyTransport = func() *http.Transport {
 	t, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return &http.Transport{}
 	}
 	clone := t.Clone()
+	clone.Proxy = nil // 不回退 HTTP_PROXY/HTTPS_PROXY 环境变量
 	clone.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
 	return clone
 }()

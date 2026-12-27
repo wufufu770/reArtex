@@ -352,34 +352,45 @@ func (i *Interceptor) loadLocked() error {
 		if r.MatchType == "regex" {
 			re, err := regexp.Compile(r.Pattern)
 			if err != nil {
-				continue // skip rules with bad regex rather than crashing
+				// D-P2-11：非法正则不再 continue 静默丢弃该规则——跳过拦截规则
+				// 等于这条策略静默失效（fail-open）。记日志并上抛，让
+				// rules()/IsToolEnabled() 走与读库失败同一条 fail-closed 路径。
+				log.Printf("[intercept][error] 规则 %q(id=%d) 正则非法，拒绝加载规则表（fail-closed）: %v",
+					r.Name, r.ID, err)
+				return fmt.Errorf("拦截规则 %q(id=%d) 正则非法（fail-closed）: %w", r.Name, r.ID, err)
 			}
 			cr.re = re
 		}
 		out = append(out, cr)
 	}
-	i.cached = out
 
-	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
+	// Load enabled-tools set from settings, falling back to hard-coded defaults
+	// only when the setting has never been saved.
+	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		// D-P2-12：读设置失败不得吞错回落默认名单（那会让管理员已改的名单失效）。
+		log.Printf("[intercept][error] 读取 intercept_enabled_tools 失败，拒绝加载规则表（fail-closed）: %v", err)
+		return fmt.Errorf("读取 intercept_enabled_tools 失败（fail-closed）: %w", err)
+	}
+	enabled := make(map[string]bool)
 	if !ok {
-		m := make(map[string]bool, len(defaultEnabledTools))
 		for _, n := range defaultEnabledTools {
-			m[n] = true
+			enabled[n] = true
 		}
-		i.enabledTools = m
 	} else {
 		var names []string
-		if json.Unmarshal([]byte(val), &names) != nil {
-			i.enabledTools = map[string]bool{}
+		if err := json.Unmarshal([]byte(val), &names); err != nil {
+			// 已保存但内容非法：保持空名单（不回落默认名单），与 GetEnabledTools 一致。
+			log.Printf("[intercept][warn] intercept_enabled_tools 内容非法 JSON，按空名单处理: %v", err)
 		} else {
-			m := make(map[string]bool, len(names))
 			for _, n := range names {
-				m[n] = true
+				enabled[n] = true
 			}
-			i.enabledTools = m
 		}
 	}
+	// 两项都加载成功才发布缓存，避免失败后留下半套缓存。
+	i.cached = out
+	i.enabledTools = enabled
 	return nil
 }
 
@@ -1234,8 +1245,12 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	}
 	// 外部通道广播挂点（0.15.19 飞书桥）：pending 行已落库即推，异步 best-effort
 	// ——回调兜底不阻塞主链（等待人工裁决的 goroutine 自己会等，广播晚到无害）。
-	if i.askListener != nil {
-		listener := i.askListener
+	// D-P2-12：SetAskListener 在 i.mu.Lock() 下写，此处须在 RLock 下读，
+	// 与 reviewer 的读取口径一致，避免与 SetAskListener 并发时的数据竞争。
+	i.mu.RLock()
+	listener := i.askListener
+	i.mu.RUnlock()
+	if listener != nil {
 		agentName := pendingAgentName(agentName, sodKey)
 		go listener(pendingID, convID, taskID, agentName, toolName, input, dec.Message)
 	}

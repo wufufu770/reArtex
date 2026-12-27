@@ -431,10 +431,18 @@ var AgentEgress = Policy{
 	LoopbackEscapeEnv: "ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK",
 }
 
+// NotifyAllowLocalEnv 是通知投递侧环回/本地逃生口的单一事实源变量名。
+// 生产 notify/http.go 经 AllowLocalTargetsEnv 别名读取它，与 NotifyDelivery 的
+// EscapeEnv/LoopbackEscapeEnv 同口径——此前声明的 ARTEX_NOTIFY_ALLOW_LOOPBACK
+// 只被测试引用、生产从不读取，属口径漂移。该开关只作用于环回/私网取舍，
+// 绝不放开 ForbiddenIP 恒拒黑面（链路本地/云元数据等仍由 checkForbiddenIP
+// 无条件拒绝）。
+const NotifyAllowLocalEnv = "ARTEX_NOTIFY_ALLOW_LOCAL"
+
 // NotifyDelivery 是通知投递策略，语义与 agent 侧一致但逃生口独立。
 var NotifyDelivery = Policy{
 	Name:              "通知投递",
 	AllowPrivate:      true,
-	EscapeEnv:         "ARTEX_NOTIFY_ALLOW_LOCAL",
-	LoopbackEscapeEnv: "ARTEX_NOTIFY_ALLOW_LOOPBACK",
+	EscapeEnv:         NotifyAllowLocalEnv,
+	LoopbackEscapeEnv: NotifyAllowLocalEnv,
 }
