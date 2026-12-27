@@ -1,3 +1,13 @@
+## 0.18.387 — fix(pathguard/shellcmd/sodpolicy)：根过滤P0与>&file/grep -f口径（STEP3-8 T1，A-16）
+
+**现状**：0.18.382 恢复根 `"/"` 过滤位分支后被证可直接读取目录型秘密后代（`/app/data/traffic/_ca/*.pem`），且 Grep `glob` 否定式与 `type` 追加并集可绕过根与非根过滤门；`shellcmd.redirsHarmless` 把 `>&file` 当 fd 复制；`sodpolicy.fileConsumingArgs` 漏 `grep -f FILE`。
+
+**落地**：递归根 `"/"` 与 `denyReason("/")` 恢复无条件 fail-closed（安全优先取代 0.18.382 良性根搜索）；`RecursiveFileFilters` 并入 `type`（未知 `*.<typ>`）、否定 glob 视为无有效收窄，目录型秘密按真实文件名枚举判定，短路表同口径；`>&file` 复用 `IsHarmlessRedirTarget`；`fileConsumingArgs` 遇 `-f`/`--file` 停止跳过并收文件操作数（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；9 包定向隔离回归运行中。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.386 — fix(governance)：A-16 理由尾缀两侧对称规范化与文档口径校准（STEP3-8 D，A-16）
 
 **现状**：`rsi_guard.py` 仅对登记列剥离一次惯例尾缀、提交理由行不剥离，若两者均只写一次尾缀则 `--base` 死锁（历史已产生 5 条 append-only 校正行）；`--staged` 例外通过时输出「理由已校验留痕」与实际留痕校验仅 `--base` 执行不符；指针枚举漏 0.18.380、说明段割裂表格；标准文档标题仍写 0.18.247。

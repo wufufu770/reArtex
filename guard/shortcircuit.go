@@ -224,64 +224,66 @@ func appRelativeSuffix(s string) (string, bool) {
 	return s, true
 }
 
-// searchPathGlobs 提取 Grep/Glob 的 `path` 与文件通配参数组合出的候选模式
-// （A-P0-3）：Grep 的文件名模式在 glob（pattern 是内容正则），Glob 的在 pattern。
-// A-P0-1：入参 map 统一按 strings.EqualFold 折叠归一；≥2 折叠键（含 \uXXXX
-// 转义等价）时 dup=true，调用方必须 fail-closed 拒绝，绝不按执行侧
+// searchPathGlobs 提取 Grep/Glob 的 `path` 与文件通配/type 参数组合出的候选模式
+// （A-P0-3）：Grep 的文件名模式在 glob/type（pattern 是内容正则），Glob 的在
+// pattern。A-P0-1：入参 map 统一按 strings.EqualFold 折叠归一；≥2 折叠键（含
+// \uXXXX 转义等价）时 dup=true，调用方必须 fail-closed 拒绝，绝不按执行侧
 // json.Unmarshal 结构体的「大小写折叠 + 后值覆盖」挑后值。
-// A6-P0-2 / A7-P2-1：递归根为 "/" 时保留根前缀拼接（"//"+fileGlob），同时返回
-// rootAllFilter 交由 pathguard.RootSearchFilterHitsSecret / RootFilterHitsProc
-// 判定覆盖全部分支的秘密与 /proc 凭据入口。
-func searchPathGlobs(toolName string, input []byte) (combos []string, dup bool, rootAllFilter string, rootAll bool) {
+// A8-P0-1 / A8-P0-2：root="/" 一律 fail-closed（rootAll=true），停用过滤位
+// 末段放行与 RootFilterHitsProc 推算；Grep 的 glob 与 type 在执行侧是并集，
+// 各自独立进入候选；否定 glob（! 开头）不产生正向候选，按无有效过滤收口。
+func searchPathGlobs(toolName string, input []byte) (combos []string, dup bool, rootAll bool) {
 	in, dup := pathguard.FoldedInputMap(input)
 	if dup {
-		return nil, true, "", false
+		return nil, true, false
 	}
 	if in == nil {
-		return nil, false, "", false
+		return nil, false, false
 	}
 	val := func(k string) string {
 		s, _ := in[k].(string)
 		return s
 	}
-	var fileGlob string
-	switch toolName {
-	case "Grep":
-		fileGlob = strings.TrimSpace(val("glob"))
-	case "Glob":
-		fileGlob = strings.TrimSpace(val("pattern"))
-	default:
-		return nil, false, "", false
-	}
 	root := strings.TrimSpace(val("path"))
 	if root == "/" {
-		return []string{"//" + fileGlob}, false, fileGlob, true
+		return nil, false, true
 	}
-	if fileGlob == "" {
-		return nil, false, "", false
+	patterns := pathguard.RecursiveFileFilters(toolName, in)
+	if len(patterns) == 0 {
+		return nil, false, false
 	}
-	if strings.HasPrefix(fileGlob, "/") {
-		return []string{fileGlob}, false, "", false
+	if root != "" && root != "/" {
+		root = strings.TrimSuffix(root, "/")
 	}
-	root = strings.TrimSuffix(root, "/")
-	if root == "" {
-		return []string{fileGlob}, false, "", false
+	for _, fileGlob := range patterns {
+		if strings.HasPrefix(fileGlob, "/") || root == "" {
+			combos = append(combos, fileGlob)
+			continue
+		}
+		combos = append(combos, root+"/"+fileGlob)
 	}
-	return []string{root + "/" + fileGlob}, false, "", false
+	return combos, false, false
 }
 
 // searchCredentialHit 保证短路表也能抓住仅凭双参数拼接才现形的秘密路径
-// （如 Grep {"path":"/app","glob":"jwt.key","pattern":"."}）、root="/" 覆盖
-// 全部分支的递归搜索（A6-P0-2 / A7-P2-1，含 /proc 过滤位口径对齐），并对
-// 大小写折叠/转义等价重复键 fail-closed 拒绝。
+// （如 Grep {"path":"/app","glob":"jwt.key","pattern":"."}）、glob/type 并集、
+// 目录型秘密下真实文件名、以及 root="/" 的无条件拒绝（A6-P0-2 / A8-P0-1 /
+// A8-P0-2），并对大小写折叠/转义等价重复键 fail-closed 拒绝。
 func searchCredentialHit(toolName string, input []byte) bool {
-	combos, dup, rootAllFilter, rootAll := searchPathGlobs(toolName, input)
-	if dup {
+	combos, dup, rootAll := searchPathGlobs(toolName, input)
+	if dup || rootAll {
 		return true
 	}
-	if rootAll && (pathguard.RootSearchFilterHitsSecret(rootAllFilter) ||
-		pathguard.RootFilterHitsProc(rootAllFilter)) {
-		return true
+	in, _ := pathguard.FoldedInputMap(input)
+	if in != nil {
+		root, _ := in["path"].(string)
+		root = strings.TrimSpace(root)
+		if strings.HasPrefix(root, "/") {
+			filters := pathguard.RecursiveFileFilters(toolName, in)
+			if len(filters) > 0 && pathguard.SearchFilterHitsSecretDir(root, filters) {
+				return true
+			}
+		}
 	}
 	for _, combo := range combos {
 		if pathguard.GlobHitsPlatformSecret(combo) {

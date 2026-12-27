@@ -336,13 +336,16 @@ func NoWriteSurface(cmd string) (bool, string) {
 	return true, ""
 }
 
-// redirsHarmless 只允许 /dev/null 与 fd 复制（>&N）。
+// redirsHarmless 只允许 /dev/null 与 fd 复制（>&N）；`>&file` 是真实写文件，
+// 与 enhanced.go IsHarmlessRedirTarget 同口径，不豁免。
 func redirsHarmless(redirs []Redir) (bool, string) {
 	for _, rd := range redirs {
 		switch rd.Op {
 		case ">&":
-			// fd 复制：2>&1 / >&2。
-			continue
+			// 仅 fd 复制/关闭（2>&1 / >&2 / >&-）无害；>&/tmp/x 判非只读。
+			if strings.TrimSpace(rd.Target) == "" || !IsHarmlessRedirTarget(rd.Op, rd.Target) {
+				return false, "redirect_to_file"
+			}
 		case ">", ">>", "<":
 			if rd.Target == "/dev/null" {
 				continue

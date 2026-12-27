@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -300,11 +301,12 @@ func Check(toolName string, input []byte, workingDir string) error {
 	if in == nil {
 		return nil // 解析不了交给工具自己报错，这里不因格式问题误伤
 	}
-	// A-P0-3：Grep/Glob 是可递归搜索工具，只判 `path` 是否落在秘密根之下会漏掉
-	// `{"path":"/app","glob":"jwt.key","pattern":"."}` 这类双参数组合——
-	// path 本身是普通目录，文件通配位与 path 拼接后才现形为秘密。
-	// ① 无文件过滤位且根之下登记有秘密时保守拒绝；② 把 path 与文件通配位拼成
-	// 候选模式，交给既有 glob 现形与秘密根判定（宽根带 *.go 等过滤位不再一刀切拒）。
+	// A-P0-3 / A8-P0-1 / A8-P0-2：Grep/Glob 是可递归搜索工具，只判 `path`
+	// 是否落在秘密根之下会漏掉 `{"path":"/app","glob":"jwt.key","pattern":"."}`
+	// 这类双参数组合，以及 `glob` 与 `type` 并集、否定 glob 放大的搜索面。
+	// ① 根 "/" 与无有效过滤位（含否定 glob）时按秘密根保守拒绝；② 把 path 与
+	// glob/type 正向过滤模式拼成候选模式，交给既有 glob 现形与目录型秘密判定
+	// （非根宽根带 *.go 等过滤位不再一刀切拒）。
 	if err := checkRecursiveSearchRoot(toolName, in, workingDir); err != nil {
 		return fmt.Errorf("拒绝 %s: %w", toolName, err)
 	}
@@ -341,109 +343,204 @@ func Check(toolName string, input []byte, workingDir string) error {
 	return nil
 }
 
-// searchComboCandidates 返回 Grep/Glob 的 `path` 与文件通配参数组合出的候选模式。
-// Grep 的 pattern 是内容正则（不是路径），文件名模式在 glob；Glob 的 pattern 才是
-// 相对 path 的文件模式。path 缺省时相对 WorkingDir 解释（norma 的 resolvePath）。
-func searchComboCandidates(toolName string, in map[string]any) []string {
-	var fileGlob string
+// grepKnownTypes 与执行侧 third_party/norma/tool/search.go rgFileTypes 同口径；
+// 未知类型按 *.<typ> 处理（ripgrep.go:135-141 的 --type / --glob 回退）。
+var grepKnownTypes = map[string][]string{
+	"go":       {"*.go"},
+	"py":       {"*.py", "*.pyi"},
+	"python":   {"*.py", "*.pyi"},
+	"js":       {"*.js", "*.jsx", "*.mjs", "*.cjs", "*.vue"},
+	"ts":       {"*.ts", "*.tsx", "*.mts", "*.cts"},
+	"rust":     {"*.rs"},
+	"java":     {"*.java"},
+	"kotlin":   {"*.kt", "*.kts"},
+	"c":        {"*.c", "*.h"},
+	"cpp":      {"*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"},
+	"cs":       {"*.cs"},
+	"rb":       {"*.rb"},
+	"ruby":     {"*.rb"},
+	"php":      {"*.php"},
+	"swift":    {"*.swift"},
+	"sh":       {"*.sh", "*.bash", "*.zsh"},
+	"html":     {"*.html", "*.htm"},
+	"css":      {"*.css", "*.scss", "*.sass", "*.less"},
+	"json":     {"*.json"},
+	"yaml":     {"*.yaml", "*.yml"},
+	"toml":     {"*.toml"},
+	"xml":      {"*.xml"},
+	"md":       {"*.md", "*.markdown"},
+	"markdown": {"*.md", "*.markdown"},
+	"sql":      {"*.sql"},
+	"proto":    {"*.proto"},
+}
+
+// GrepTypeFilterPatterns 把 Grep.type 解析为等价文件通配模式（未知类型 *.<typ>）。
+// A8-P0-2：执行侧把 --glob 与 --type 同时追加形成并集，故两者必须各自独立
+// 作为候选，不得只看 glob。
+func GrepTypeFilterPatterns(typ string) []string {
+	typ = strings.TrimSpace(typ)
+	if typ == "" {
+		return nil
+	}
+	if pats, ok := grepKnownTypes[strings.ToLower(typ)]; ok {
+		return pats
+	}
+	return []string{"*." + typ}
+}
+
+// negatedGlobFilter 报告文件过滤位是否含 ripgrep `--glob '!...'` 否定语义。
+// 否定模式不收窄搜索面，不得当正向末段匹配，一律视为「无有效收窄过滤」。
+func negatedGlobFilter(s string) bool {
+	for _, part := range strings.Split(strings.TrimSpace(s), ",") {
+		if strings.HasPrefix(strings.TrimSpace(part), "!") {
+			return true
+		}
+	}
+	return false
+}
+
+// RecursiveFileFilters 返回 Grep/Glob 的全部正向文件过滤模式（含 Grep.type 并集）。
+// Grep 的 pattern 是内容正则（不是路径），文件名模式在 glob/type；Glob 的 pattern
+// 是文件路径模式。以 ! 开头的否定 glob 不产生正向模式，由调用方按无过滤位收口。
+func RecursiveFileFilters(toolName string, in map[string]any) []string {
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || negatedGlobFilter(s) {
+			return
+		}
+		out = append(out, s)
+	}
 	switch toolName {
 	case "Grep":
-		fileGlob, _ = in["glob"].(string)
+		g, _ := in["glob"].(string)
+		add(g)
+		t, _ := in["type"].(string)
+		out = append(out, GrepTypeFilterPatterns(t)...)
 	case "Glob":
-		fileGlob, _ = in["pattern"].(string)
-	default:
-		return nil
+		p, _ := in["pattern"].(string)
+		add(p)
 	}
-	fileGlob = strings.TrimSpace(fileGlob)
-	if fileGlob == "" {
+	return out
+}
+
+// searchComboCandidates 返回 Grep/Glob 的 `path` 与文件过滤模式组合出的候选模式。
+// path 缺省时相对 WorkingDir 解释（norma 的 resolvePath）；否定 glob 不产生候选。
+func searchComboCandidates(toolName string, in map[string]any) []string {
+	patterns := RecursiveFileFilters(toolName, in)
+	if len(patterns) == 0 {
 		return nil
-	}
-	if strings.HasPrefix(fileGlob, "/") {
-		return []string{fileGlob}
 	}
 	root, _ := in["path"].(string)
 	root = strings.TrimSpace(root)
-	if root == "" {
-		return []string{fileGlob}
-	}
 	// A6-P0-2：root="/" 不可 TrimSuffix 成 ""，否则 <root>/<glob> 丢失根前缀
 	// （{"path":"/","glob":"jwt.key"} 退化为 "/jwt.key"）。保留 "/" 前缀拼接，
 	// 覆盖全部分支的秘密判定由 checkRecursiveSearchRoot / denyReason 收口。
-	if root != "/" {
+	if root != "" && root != "/" {
 		root = strings.TrimSuffix(root, "/")
 	}
-	return []string{root + "/" + fileGlob}
+	var out []string
+	for _, fileGlob := range patterns {
+		if strings.HasPrefix(fileGlob, "/") || root == "" {
+			out = append(out, fileGlob)
+			continue
+		}
+		out = append(out, root+"/"+fileGlob)
+	}
+	return out
 }
 
-// recursiveFileFilter 返回 Grep/Glob 的文件过滤位字符串（空串表示未设置）：
-// Grep 的 pattern 是内容正则，glob 才是文件过滤位；Glob 的 pattern 是文件路径模式。
+// recursiveFileFilter 返回 Grep/Glob 的首个正向文件过滤位（空串表示无有效收窄过滤）。
 func recursiveFileFilter(toolName string, in map[string]any) string {
-	var s string
-	switch toolName {
-	case "Grep":
-		s, _ = in["glob"].(string)
-	case "Glob":
-		s, _ = in["pattern"].(string)
+	filters := RecursiveFileFilters(toolName, in)
+	if len(filters) == 0 {
+		return ""
 	}
-	return strings.TrimSpace(s)
+	return filters[0]
 }
 
-// hasRecursiveFileFilter 报告 Grep/Glob 是否带「文件过滤位」。
+// hasRecursiveFileFilter 报告 Grep/Glob 是否有有效收窄过滤（正向 glob/pattern 或 type）。
 func hasRecursiveFileFilter(toolName string, in map[string]any) bool {
-	return recursiveFileFilter(toolName, in) != ""
+	return len(RecursiveFileFilters(toolName, in)) > 0
 }
 
-// RootSearchFilterHitsSecret 判断以 "/" 为递归搜索根时，文件过滤位是否可能命中
-// 任意已登记的平台秘密（A6-P0-2，pathguard 与 guard 短路表共用口径）。
-// Grep.glob 作用于 basename、Glob.pattern 作用于相对路径，故 "/" 根下只要
-// 过滤位末段能匹配任何秘密的末段，或模式本身可能覆盖秘密，即保守判命中；
-// 空过滤位（无过滤位）必然覆盖全部分支。不判 /proc 段（由短路表按既有
-// 本地侦察豁免口径专管，根 "/" 的 /proc 防护见 rootFilterHitsProc）。
-func RootSearchFilterHitsSecret(filter string) bool {
-	filter = strings.TrimSpace(filter)
-	if filter == "" {
+// RootSearchFilterHitsSecret 为 A8-P0-1 后的 fail-closed 兼容桩：根 "/" 覆盖
+// 全部目录，含未在 secretEntries 逐条登记的目录型秘密下的文件（如 _ca/*.pem），
+// 过滤位末段匹配不可靠，一律判命中；根 "/" 的拒绝由 checkRecursiveSearchRoot /
+// denyReason / guard 短路表无条件收口，三处口径一致。
+func RootSearchFilterHitsSecret(_ string) bool {
+	return true
+}
+
+// RootFilterHitsProc 为 A8-P0-1 后的 fail-closed 兼容桩：根 "/" 无条件拒绝，
+// 不再按过滤位末段推定 /proc 凭据入口是否命中（调用方已停用该放行分支）。
+func RootFilterHitsProc(_ string) bool {
+	return true
+}
+
+const (
+	maxSecretDirScanDepth   = 2
+	maxSecretDirScanEntries = 256
+)
+
+// SearchFilterHitsSecretDir 判断递归文件过滤位是否可能命中落在 root 之下的
+// 【目录型】秘密条目里的真实文件（A8-P0-1 / A8-P0-2）。目录条目（如
+// /app/data/traffic/_ca）自身末段不是私钥名，仅拿过滤位与条目末段比对会漏
+// 掉其下 *.pem；这里对目录型秘密做有界枚举，用过滤位末段与真实文件名做保守
+// 匹配。读目录失败或条目/深度超限一律 fail-closed 判命中。
+func SearchFilterHitsSecretDir(root string, filters []string) bool {
+	if len(filters) == 0 {
 		return true
 	}
-	for _, e := range secretEntries() {
-		base := lastPathSegment(e)
-		rel := strings.TrimPrefix(e, "/")
-		for _, variant := range BraceVariants(filter) {
-			p := filepath.Clean(variant)
-			if procSegmentCouldBe(lastPathSegment(p), base) ||
-				globCouldMatch(p, e) || globCouldMatch(p, rel) {
-				return true
-			}
+	root = strings.TrimSuffix(root, "/")
+	if root == "" {
+		root = "/"
+	}
+	dynamicSecretMu.RLock()
+	dirs := append([]string(nil), secretRoots...)
+	dirs = append(dirs, dynamicSecretRoots...)
+	dynamicSecretMu.RUnlock()
+	for _, dir := range dirs {
+		if pathIsUnder(dir, root) && filterMatchesDirFiles(dir, filters, 0) {
+			return true
 		}
 	}
 	return false
 }
 
-// RootFilterHitsProc 判断 "/" 递归根的文件过滤位是否可能命中 /proc 凭据入口
-// （A7-P2-1，pathguard 与 guard 短路表共用口径）。
-func RootFilterHitsProc(filter string) bool {
-	filter = strings.TrimSpace(filter)
-	if filter == "" {
+func filterMatchesDirFiles(dir string, filters []string, depth int) bool {
+	if depth > maxSecretDirScanDepth {
 		return true
 	}
-	for _, variant := range BraceVariants(filter) {
-		seg := lastPathSegment(filepath.Clean(variant))
-		for _, s := range procSecrets {
-			if procSegmentCouldBe(seg, s) {
-				return true
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) > maxSecretDirScanEntries {
+		return true
+	}
+	for _, e := range entries {
+		name := e.Name()
+		for _, f := range filters {
+			for _, variant := range BraceVariants(f) {
+				// Grep.glob / type 按 basename 生效；Glob.pattern 的相对路径
+				// 只取末段做保守匹配（多匹配只会多拒）；非法模式 fail-closed。
+				if ok, err := path.Match(lastPathSegment(variant), name); err != nil || ok {
+					return true
+				}
 			}
+		}
+		if e.IsDir() && filterMatchesDirFiles(filepath.Join(dir, name), filters, depth+1) {
+			return true
 		}
 	}
 	return false
 }
 
-// checkRecursiveSearchRoot 对 Grep/Glob 的可递归根做保守判定（A-P2-5 收窄宽根）：
-//  1. 根本身是/含秘密根，或落在 /proc 保护段（含 /proc/<pid>/{task,fd} 等
-//     可经软链读明文文件的递归根）一律拒绝；
-//  2. 无文件过滤位的递归内容检索（Grep 未给 glob）若根之下登记有秘密，
-//     必然会把秘密内容纳入搜索面，继续保守拒绝；
-//  3. 带文件过滤位时不再对 /app、/app/data 这类宽根一刀切拒，改由
-//     checkRecursiveSearchRoot 之后 searchComboCandidates 的 <path>/<glob|pattern>
-//     现形命中判定（P0-3 双参数组合仍必拒），恢复普通 **/*.go 宽根检索。
+// checkRecursiveSearchRoot 对 Grep/Glob 的可递归根做保守判定（A-P2-5 收窄宽根，
+// A8-P0-1 根 "/" fail-closed，A8-P0-2 并入 type 与否定 glob 口径）：
+//  1. 根本身是/含秘密根、根 "/"、或落在 /proc 保护段一律拒绝；
+//  2. 无有效收窄过滤（含 `glob:"!..."` 否定式）若根之下登记有秘密，保守拒绝；
+//  3. 有正向过滤位时，除 checkRecursiveSearchRoot 之后 searchComboCandidates
+//     的 <path>/<glob|type> 现形命中判定外，再查目录型秘密下真实文件名是否被
+//     过滤位命中，恢复普通 **/*.go 宽根检索同时闭合目录型秘密绕过。
 func checkRecursiveSearchRoot(toolName string, in map[string]any, workingDir string) error {
 	if toolName != "Grep" && toolName != "Glob" {
 		return nil
@@ -460,17 +557,20 @@ func checkRecursiveSearchRoot(toolName string, in map[string]any, workingDir str
 	if err != nil {
 		return fmt.Errorf("解析递归搜索根 %q 失败: %w", rootRaw, err)
 	}
-	hasFilter := hasRecursiveFileFilter(toolName, in)
-	if err := denyReason(real, hasFilter); err != nil {
+	// A8-P0-1：与 denyReason 根 "/" 无条件拒绝同口径，停用过滤位放行分支与
+	// RootFilterHitsProc 推算，彻底消除未登记目录型秘密下的文件读取面。
+	if real == "/" {
+		return fmt.Errorf("递归搜索根 %q 覆盖全部目录（含 ARTEX 平台自身的凭据/控制面文件及其下未逐条登记的文件）", rootRaw)
+	}
+	if err := denyReason(real, false); err != nil {
 		return err
 	}
 	if procSecretAncestor(real) {
 		return fmt.Errorf("递归搜索根 %q 覆盖 /proc 进程环境/描述符入口", rootRaw)
 	}
-	// A6-P0-2：real+"/" 在 real=="/" 时是 "//"，任何 "/app/..." 秘密都失配。
-	// 以 strings.TrimSuffix(real, "/")+"/" 作段边界：real=="/" 时边界为 "/"，
-	// 视为覆盖全部分支；A7-P2-1：无文件过滤位时 denyReason("/") 保守拒，
-	// 带过滤位的 "/" 由下方分支按过滤位命中判定，恢复设计意图。
+	hasFilter := hasRecursiveFileFilter(toolName, in)
+	// A6-P0-2：real+"/" 在 real=="/" 时是 "//"，任何 "/app/..." 秘密都失配；
+	// real 已保证非 "/"，以 strings.TrimSuffix(real, "/")+"/" 作段边界。
 	realPrefix := strings.TrimSuffix(real, "/") + "/"
 	if !hasFilter {
 		for _, e := range secretEntries() {
@@ -478,16 +578,8 @@ func checkRecursiveSearchRoot(toolName string, in map[string]any, workingDir str
 				return fmt.Errorf("递归搜索根 %q 之下登记有 ARTEX 平台自身的凭据/控制面文件 (%s)", rootRaw, e)
 			}
 		}
-	} else if real == "/" {
-		// 带文件过滤位的 "/" 根仍覆盖全部分支（Grep.glob 按 basename 匹配），
-		// 仅当过滤位不可能命中任何秘密与 /proc 凭据入口时放行。
-		filter := recursiveFileFilter(toolName, in)
-		if RootSearchFilterHitsSecret(filter) {
-			return fmt.Errorf("递归搜索根 %q 覆盖全部目录，文件过滤位 %q 可能命中 ARTEX 平台自身的凭据/控制面文件", rootRaw, filter)
-		}
-		if RootFilterHitsProc(filter) {
-			return fmt.Errorf("递归搜索根 %q 覆盖全部目录，文件过滤位 %q 可能命中 /proc 进程环境/描述符入口", rootRaw, filter)
-		}
+	} else if SearchFilterHitsSecretDir(real, RecursiveFileFilters(toolName, in)) {
+		return fmt.Errorf("递归搜索根 %q 的文件过滤位可能命中其下目录型凭据/控制面文件", rootRaw)
 	}
 	return nil
 }
@@ -537,13 +629,13 @@ func pathIsUnder(child, parent string) bool {
 
 // denyReason 判定解析后的真实路径是否命中平台秘密或进程环境入口。
 //
-// hasFileFilter 表示当前 Grep/Glob 入参是否带文件过滤位（Grep.glob /
-// Glob.pattern）；带过滤位时根目录 "/" 的覆盖判定交给 checkRecursiveSearchRoot
-// 按过滤位是否可能命中秘密或 /proc 凭据入口收口，避免无条件拒使过滤位分支成死代码。
-func denyReason(real string, hasFileFilter bool) error {
-	// A6-P0-2 / A7-P2-1：根目录 "/" 是全部秘密分支的祖先；无文件过滤位时
-	// 保守拒绝（避免 real+"/"=="//" 令所有 "/app/..." 秘密前缀失配）。
-	if real == "/" && !hasFileFilter {
+// A8-P0-1：根目录 "/" 无条件拒绝，与 checkRecursiveSearchRoot 同口径；
+// hasFileFilter 仅为兼容既有调用保留（忽略），避免过滤位末段推算漏掉未逐条
+// 登记的目录型秘密下的文件（如 /app/data/traffic/_ca/*.pem）。
+func denyReason(real string, _ bool) error {
+	// 根目录 "/" 是全部秘密分支的祖先（避免 real+"/"=="//" 令所有
+	// "/app/..." 秘密前缀失配）；有过滤位也不再放行。
+	if real == "/" {
 		return fmt.Errorf("目标是根目录 /（覆盖 ARTEX 平台自身的凭据/控制面文件）")
 	}
 	// A-09：config.json（可能含明文 DSN）先判——启动期注入的路径必须保留

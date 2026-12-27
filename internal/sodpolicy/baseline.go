@@ -280,10 +280,29 @@ func fileConsumingArgs(seg shellcmd.Segment) []string {
 			skipFirstOperand := false
 			switch argv[0] {
 			case "grep", "egrep", "fgrep", "rg", "sed", "awk":
-				skipFirstOperand = true // 第一个非旗标是 pattern/脚本/程序
+				skipFirstOperand = true // 第一个非旗标通常是 pattern/脚本/程序
 			}
 			for _, a := range argv[1:] {
+				if a == "--" {
+					continue // 选项结束；首个位置参数仍是模式/脚本位（除非已见 -f）
+				}
 				if strings.HasPrefix(a, "-") {
+					// A8-P2-1：与 pathguard/tokens.go skipRoleArgs 同口径——
+					// -f/--file/-fFILE/--file=FILE 的操作数是模式/脚本文件，
+					// 停止跳过后续位置参数，并把附着形态的文件名并入候选。
+					if a == "-f" || a == "--file" ||
+						strings.HasPrefix(a, "-f") && len(a) > 2 ||
+						strings.HasPrefix(a, "--file=") {
+						skipFirstOperand = false
+						switch {
+						case a == "-f", a == "--file":
+							// 下一位置参数即模式/脚本文件名，不再跳过
+						case strings.HasPrefix(a, "--file="):
+							out = append(out, strings.TrimPrefix(a, "--file="))
+						default:
+							out = append(out, strings.TrimPrefix(a, "-f"))
+						}
+					}
 					continue
 				}
 				if skipFirstOperand {
