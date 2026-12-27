@@ -366,13 +366,18 @@ func (sc *Scheduler) sweepTokenBudgets() {
 	if now-last < int64(tokenBudgetSweepInterval/time.Second) {
 		return
 	}
-	// C-P2-7：先读后写水位——读取失败不推进游标，下轮仍能重试，不会静默漏掉
-	// 一整小时的预算告警。
+	// C-P2-7 / C7-P3-2：先读后写水位——读取/评估任一失败即返回，不推进游标，
+	// 下轮仍能重试，不吞错（与 personalTokenBudget 的 fail-closed 口径一致）。
 	budgets, err := sc.pg.TokenBudgets()
 	if err != nil {
 		log.Printf("[budget] 预算配置读取失败（水位不推进，下轮重试）: %v", err)
 		return
 	}
+	type budgetAlert struct {
+		usage *db.TokenBudgetUsage
+		key   string
+	}
+	var alerts []budgetAlert
 	hasGlobal := false
 	ownRows := map[string]bool{}
 	for _, b := range budgets {
@@ -383,10 +388,10 @@ func (sc *Scheduler) sweepTokenBudgets() {
 		ownRows[b.TaskID] = true
 		usage, err := sc.pg.EvaluateTokenBudgetRow(b)
 		if err != nil {
-			log.Printf("[budget] task %s 预算评估失败: %v", b.TaskID, err)
-			continue
+			log.Printf("[budget] task %s 预算评估失败（水位不推进，下轮重试）: %v", b.TaskID, err)
+			return
 		}
-		sc.recordBudgetAlert(usage, budgetAlertStateKey("task", b.TaskID, b.Period))
+		alerts = append(alerts, budgetAlert{usage, budgetAlertStateKey("task", b.TaskID, b.Period)})
 	}
 	// 全局兜底：上次 sweep 以来有用量、且无任务级行的任务。
 	var activeTasks []string
@@ -418,21 +423,26 @@ WHERE COALESCE(task_id,'') <> '' AND ts >= $1`, since)
 		}
 		rows.Close()
 	}
-	// 所有读取均成功后才推进节流水位。
-	_ = sc.pg.SetSchedState(schedKeyTokenBudgetSweep, strconv.FormatInt(now, 10))
 	for _, taskID := range activeTasks {
 		if ownRows[taskID] {
 			continue // 任务有自己的行 → 上面逐行评估已覆盖
 		}
 		usage, err := sc.pg.EvaluateTokenBudget(taskID) // 全局兜底解析 + 任务用量评估
 		if err != nil {
-			log.Printf("[budget] task %s 兜底评估失败: %v", taskID, err)
-			continue
+			log.Printf("[budget] task %s 兜底评估失败（水位不推进，下轮重试）: %v", taskID, err)
+			return
 		}
 		if usage == nil {
 			continue
 		}
-		sc.recordBudgetAlert(usage, budgetAlertStateKey("global_default", taskID, usage.Period))
+		alerts = append(alerts, budgetAlert{usage, budgetAlertStateKey("global_default", taskID, usage.Period)})
+	}
+	// 所有读取与评估均成功后才推进节流水位；失败上面已直接返回，下轮重试。
+	if err := sc.pg.SetSchedState(schedKeyTokenBudgetSweep, strconv.FormatInt(now, 10)); err != nil {
+		log.Printf("[budget] 节流水位写入失败（下轮重试）: %v", err)
+	}
+	for _, a := range alerts {
+		sc.recordBudgetAlert(a.usage, a.key)
 	}
 }
 
@@ -449,7 +459,6 @@ func (sc *Scheduler) recordBudgetAlert(usage *db.TokenBudgetUsage, alertKey stri
 	if prev == usage.Level {
 		return // 同档只报一次
 	}
-	_ = sc.pg.SetSchedState(alertKey, usage.Level)
 	target := usage.TaskID
 	if target == "" {
 		target = "(全局默认)"
@@ -465,7 +474,12 @@ func (sc *Scheduler) recordBudgetAlert(usage *db.TokenBudgetUsage, alertKey stri
 		Payload: payload,
 		Source:  "token-budget",
 	}); err != nil {
-		log.Printf("[budget] 告警落审计链失败: %v", err)
+		log.Printf("[budget] 告警落审计链失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
+	// C7-P2-2：仅在审计链落库成功后写告警档位水位；写水位失败宁可下轮重复审计也不丢链。
+	if err := sc.pg.SetSchedState(alertKey, usage.Level); err != nil {
+		log.Printf("[budget] 告警水位写入失败（下轮可能重复审计）: %v", err)
 	}
 	log.Printf("[budget] %s", reason)
 }

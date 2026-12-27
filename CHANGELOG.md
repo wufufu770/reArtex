@@ -1,3 +1,13 @@
+## 0.18.384 — fix(scheduler/advisor)：水位后置与审计链优先（STEP3-7 R1）
+
+**现状**：`sweepTokenAdvisor` 先写 7 天水位致评估失败整周不重试；`recordBudgetAlert` 先写告警档位水位后落审计链，审计失败同档永久不进链；`sweepTokenBudgets` 评估错误 `log+continue` 且水位已先推进。
+
+**落地**：Advisor 两步均成功后才写水位；预算告警先 `AppendAuditEvent` 成功再写档位；预算 sweep 读取/评估全部成功后才推进节流水位，失败记日志直接返回下轮重试。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.383 — fix(actionpolicy)：textField 折叠键与执行侧同口径（STEP3-7 S2，A-16）
 
 **现状**：`textField` 精确键取 `"command"`，执行侧 `bash.go` 结构体 `json.Unmarshal` 大小写折叠且后值覆盖；`{"command":"echo ok","COMMAND":"git reset --hard"}` 通过 schema 与执行，却让 `ClassifyAction` 判 `ActionExec` 不建删除审批单。

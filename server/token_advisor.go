@@ -39,12 +39,12 @@ const (
 
 // 规则阈值（代码常量；卡面口径：50% 命中率 / 60% 单角色占比 / 20% 判官成本）。
 const (
-	advisorCacheHitRateMin   = 0.5
-	advisorRoleDominanceMax  = 0.6
-	advisorCacheWriteMax     = 0.5
-	advisorJudgeCostMax      = 0.2
+	advisorCacheHitRateMin     = 0.5
+	advisorRoleDominanceMax    = 0.6
+	advisorCacheWriteMax       = 0.5
+	advisorJudgeCostMax        = 0.2
 	advisorKnowledgeMinEntries = 5
-	advisorTopTasks          = 5 // 「调用量 Top-5」的 Top-N
+	advisorTopTasks            = 5 // 「调用量 Top-5」的 Top-N
 )
 
 // EvaluateAdvisor 按规则逐条评估一个时间窗（days>0；建议全部来自 SQL 聚合与
@@ -222,29 +222,32 @@ func (sc *Scheduler) sweepTokenAdvisor() {
 	if now-last < int64(advisorRunInterval/time.Second) {
 		return
 	}
-	_ = sc.pg.SetSchedState(schedKeyAdvisorRun, strconv.FormatInt(now, 10))
 	findings, err := EvaluateAdvisor(context.Background(), sc.pg, 7)
 	if err != nil {
-		log.Printf("[advisor] 规则评估失败（下轮重试）: %v", err)
+		log.Printf("[advisor] 规则评估失败（水位不推进，下轮重试）: %v", err)
 		return
 	}
-	if len(findings) == 0 {
-		return
+	if len(findings) > 0 {
+		start := findings[0].PeriodStart
+		end := findings[0].PeriodEnd
+		n, err := sc.pg.SaveAdvisorFindings(start, end, findings)
+		if err != nil {
+			log.Printf("[advisor] 建议落库失败（水位不推进，下轮重试）: %v", err)
+			return
+		}
+		log.Printf("[advisor] 本周建议 %d 条（period %s ~ %s）", n, start, end)
 	}
-	start := findings[0].PeriodStart
-	end := findings[0].PeriodEnd
-	n, err := sc.pg.SaveAdvisorFindings(start, end, findings)
-	if err != nil {
-		log.Printf("[advisor] 建议落库失败（下轮重试）: %v", err)
-		return
+	// C7-P2-1：评估与落库均成功后才写 7 天水位（同 RunCuratorIfDue），
+	// 任一步失败不推进水位 ⇒ 下轮立即重试，不会静默漏掉整周建议。
+	if err := sc.pg.SetSchedState(schedKeyAdvisorRun, strconv.FormatInt(now, 10)); err != nil {
+		log.Printf("[advisor] 写水位失败（下轮重试）: %v", err)
 	}
-	log.Printf("[advisor] 本周建议 %d 条（period %s ~ %s）", n, start, end)
 }
 
 // ── 管理接口 ─────────────────────────────────────────────────────────
 
 // pgAdvisorReports GET /api/advisor/reports?status=open&limit=100 —— 建议清单
-//（J-06 Token Intelligence 页消费）。
+// （J-06 Token Intelligence 页消费）。
 func (s *Server) pgAdvisorReports(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -286,7 +289,7 @@ func (s *Server) pgAdvisorReportStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgAdvisorRun POST /api/advisor/run?days=7 —— 手动触发一次评估+落库
-//（operator/排障；每周自动作业之外的入口）。
+// （operator/排障；每周自动作业之外的入口）。
 func (s *Server) pgAdvisorRun(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
