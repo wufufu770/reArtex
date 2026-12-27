@@ -1,3 +1,13 @@
+## 0.18.336 — fix(web)：偏锋轮询/自进化首屏/SoD 屏/日志更早按钮四条 P1（STEP3-2 B-P1）
+
+**现状**：`pianfeng` 0.18.325 回归致 5s 轮询重复 toast 且清空快照；`self-evolve` 首屏 `items` 不触发拉取显示「暂无正式记忆」且检索重试空 query 卡错误态；`sod/screen` feed 读失败呈「没有裁决/永久加载中」且无序号守卫；`system/logs` 加载更早日志按钮因 `minDbId>1` 反复重开永不解锁。
+
+**落地**：四页分别加首错报一次/保留快照、首屏主动 `loadBrowse("items")` 与上次查询词重试、显式错误态+alive/序号守卫、服务端 `has_more:false` 会话级耗尽标志。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.335 — fix(scope)：root_domain 后缀逐字比较防 LIKE 通配越界（STEP3-2 C-P1-1）
 
 **现状**：`db/scope.go scopeHostDirectHit` 用 `$2 LIKE '%.' || lower(ts.domain)`，PG 把 `api_test.local` 中的 `_` 解释为单字符通配，`x.apiXtest.local` 被误判在范围内 ⇒ SoD 授权越界。

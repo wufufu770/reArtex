@@ -92,6 +92,9 @@ export default function LogsPage() {
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
   const seenSeqRef = React.useRef<Set<number>>(new Set());
+  // 服务端显式返回 has_more:false 后，不允许 minDbId > 1 的本地 cursor 推断再把按钮翻回 true
+  // （否则「加载更早日志」永不解锁）；仅在首次挂载 / 清空重开会话时做推断。
+  const historyExhaustedRef = React.useRef(false);
   pausedRef.current = paused;
 
   // Minimum db_id seen — used as the cursor for loading older history.
@@ -131,8 +134,9 @@ export default function LogsPage() {
     return () => es.close();
   }, []);
 
-  // Mark "has more" once we have any db_id in view.
+  // 仅在尚未收到服务端显式 has_more 结论时，按首个 db_id 推断可能还有更早日志。
   React.useEffect(() => {
+    if (historyExhaustedRef.current) return;
     if (minDbId > 1) setHasMore(true);
   }, [minDbId]);
 
@@ -174,7 +178,9 @@ export default function LogsPage() {
           return deduped;
         });
       }
-      setHasMore(data.has_more ?? false);
+      const more = data.has_more ?? false;
+      historyExhaustedRef.current = !more;
+      setHasMore(more);
     } catch (e) {
       setHistoryError(`加载更早日志失败：${(e as Error).message || "网络错误"}`);
     } finally {
@@ -269,6 +275,8 @@ export default function LogsPage() {
             className="h-8"
             onClick={() => {
               seenSeqRef.current.clear();
+              historyExhaustedRef.current = false;
+              setHasMore(false);
               setHistoryError("");
               setVisibleCount(MAX_RENDER_LINES);
               setLines([]);

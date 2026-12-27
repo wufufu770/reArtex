@@ -143,6 +143,9 @@ export default function PianfengPage() {
   const [error, setError] = React.useState("");
   const seqRef = React.useRef(0);
   const aliveRef = React.useRef(true);
+  // 首错播报一次：hasOpen 时 5s 轮询反复失败只保留横幅，不重复弹 toast，
+  // 也不清空上一次成功快照（把后端抖动伪装成「方法论/运行记录被清空」）。
+  const reportedRef = React.useRef(false);
 
   React.useEffect(() => {
     aliveRef.current = true;
@@ -154,26 +157,29 @@ export default function PianfengPage() {
 
   const load = React.useCallback(async () => {
     const seq = ++seqRef.current;
-    setError("");
     const [mr, tr] = await Promise.allSettled([api.edgeMethodologies(), api.edgeTasks()]);
     if (!aliveRef.current || seq !== seqRef.current) return;
     const errs: string[] = [];
     if (mr.status === "fulfilled") {
       setMeths((mr.value.methodologies ?? []) as MethRow[]);
     } else {
-      setMeths([]);
       errs.push(`读取方法论失败：${(mr.reason as Error).message}`);
     }
     if (tr.status === "fulfilled") {
       setTasks(tr.value.tasks ?? []);
     } else {
-      setTasks([]);
       errs.push(`读取运行记录失败：${(tr.reason as Error).message}`);
     }
     if (errs.length) {
       const msg = errs.join("；");
       setError(msg);
-      toast.error(msg);
+      if (!reportedRef.current) {
+        reportedRef.current = true;
+        toast.error(msg);
+      }
+    } else {
+      reportedRef.current = false;
+      setError("");
     }
   }, []);
 
@@ -405,7 +411,14 @@ export default function PianfengPage() {
       {error && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive">
           <span>{error}</span>
-          <Button size="sm" variant="outline" onClick={() => void load()}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              reportedRef.current = false;
+              void load();
+            }}
+          >
             重试
           </Button>
         </div>

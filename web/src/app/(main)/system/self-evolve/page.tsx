@@ -48,7 +48,8 @@ export default function SelfEvolvePage() {
   const [quarantine, setQuarantine] = React.useState<AmberMemoryItem[]>([]);
   const [query, setQuery] = React.useState("");
   const [hits, setHits] = React.useState<AmberMemoryHit[] | null>(null);
-  const [browsing, setBrowsing] = React.useState(false);
+  // 首屏 loadBrowse("items") 在 effect 里发起，初值 true 避免首帧先闪出「暂无正式记忆」。
+  const [browsing, setBrowsing] = React.useState(true);
   const [activeTab, setActiveTab] = React.useState("items");
   // 409（未启用）是预期态，与 502 等真实读取失败分开呈现，避免伪装成空目录。
   const [browseError, setBrowseError] = React.useState("");
@@ -59,6 +60,8 @@ export default function SelfEvolvePage() {
   // 卸载/请求序号守卫：迟到的旧失败不覆盖新成功态，卸载不 setState。
   const aliveRef = React.useRef(true);
   const browseSeqRef = React.useRef(0);
+  // 记住最后一次提交的检索词：失败后清空输入框再点「重试」仍可重放原检索。
+  const lastQueryRef = React.useRef("");
   React.useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -95,8 +98,8 @@ export default function SelfEvolvePage() {
     void loadExports();
   }, [loadStatus, loadExports]);
 
-  // loadBrowse 按当前 tab 拉数据（切换/刷新时调用）。
-  const loadBrowse = async (tab: string) => {
+  // loadBrowse 按当前 tab 拉数据（切换/刷新/首屏时调用）。
+  const loadBrowse = React.useCallback(async (tab: string) => {
     const seq = ++browseSeqRef.current;
     const fresh = () => aliveRef.current && seq === browseSeqRef.current;
     setBrowsing(true);
@@ -111,9 +114,9 @@ export default function SelfEvolvePage() {
         const r = await api.amberQuarantine();
         if (!fresh()) return;
         setQuarantine(r.items ?? []);
-      } else if (tab === "search" && hits === null) {
+      } else if (tab === "search") {
         if (!fresh()) return;
-        setHits([]);
+        setHits((prev) => prev ?? []);
       }
     } catch (e) {
       if (!fresh()) return;
@@ -130,17 +133,25 @@ export default function SelfEvolvePage() {
     } finally {
       if (fresh()) setBrowsing(false);
     }
-  };
+  }, []);
 
-  const searchMemories = async () => {
-    if (!query.trim()) return;
+  // 首屏按默认 tab 主动拉一次：Tabs defaultValue 不触发 onValueChange，
+  // 否则首屏 items=[] 会伪装成「暂无正式记忆」。
+  React.useEffect(() => {
+    void loadBrowse("items");
+  }, [loadBrowse]);
+
+  const searchMemories = async (term?: string) => {
+    const q = (term ?? query).trim();
+    if (!q) return;
+    lastQueryRef.current = q;
     const seq = ++browseSeqRef.current;
     const fresh = () => aliveRef.current && seq === browseSeqRef.current;
     setBrowsing(true);
     setBrowseError("");
     setAmberDisabled(false);
     try {
-      const r = await api.amberMemorySearch(query.trim(), 10);
+      const r = await api.amberMemorySearch(q, 10);
       if (!fresh()) return;
       setHits(r.hits ?? []);
     } catch (e) {
@@ -172,8 +183,21 @@ export default function SelfEvolvePage() {
             size="sm"
             className="ml-auto"
             onClick={() => {
-              if (activeTab === "search") void searchMemories();
-              else void loadBrowse(activeTab);
+              if (activeTab === "search") {
+                // 检索失败后输入框可能被清空；优先重放上次查询词，
+                // 若从未提交过检索则回落为清常态（不残留错误横幅）。
+                const term = query.trim() || lastQueryRef.current;
+                if (term) {
+                  setQuery(term);
+                  void searchMemories(term);
+                } else {
+                  setBrowseError("");
+                  setAmberDisabled(false);
+                  setHits(null);
+                }
+              } else {
+                void loadBrowse(activeTab);
+              }
             }}
           >
             重试

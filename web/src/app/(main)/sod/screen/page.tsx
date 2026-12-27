@@ -264,8 +264,11 @@ function Column({
   );
 }
 
-// RecentList 是左列的渲染：加载中 / 空态 / 行列表（与决策账本页 DecisionList 同一套结构）。
-function RecentList({ rows, loaded }: { rows: SodFeedRow[]; loaded: boolean }) {
+// RecentList 是左列的渲染：读取失败 / 加载中 / 空态 / 行列表（与决策账本页 DecisionList 同一套结构）。
+function RecentList({ rows, loaded, error }: { rows: SodFeedRow[]; loaded: boolean; error: string }) {
+  if (error) {
+    return <p className="py-6 text-center text-destructive text-sm">读取失败，请点上方「重试」</p>;
+  }
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -283,18 +286,23 @@ function RecentList({ rows, loaded }: { rows: SodFeedRow[]; loaded: boolean }) {
   );
 }
 
-// PendingList 是中列的渲染：加载中 / 空态 / 卡片列表。decidingId 对应的卡按钮置灰。
+// PendingList 是中列的渲染：读取失败 / 加载中 / 空态 / 卡片列表。decidingId 对应的卡按钮置灰。
 function PendingList({
   items,
   loaded,
+  error,
   decidingId,
   onDecide,
 }: {
   items: SodFeedPending[];
   loaded: boolean;
+  error: string;
   decidingId: number | null;
   onDecide: (id: number, decision: "allowed" | "denied", taskTool?: boolean) => void;
 }) {
+  if (error) {
+    return <p className="py-6 text-center text-destructive text-sm">读取失败，请点上方「重试」</p>;
+  }
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -319,8 +327,19 @@ function PendingList({
   );
 }
 
-// StatsPanel 是右列的渲染：加载中 / 数字卡组。blocked 意图与硬拦非零时红色。
-function StatsPanel({ stats, loaded }: { stats: SodFeedStats | null | undefined; loaded: boolean }) {
+// StatsPanel 是右列的渲染：读取失败 / 加载中 / 数字卡组。blocked 意图与硬拦非零时红色。
+function StatsPanel({
+  stats,
+  loaded,
+  error,
+}: {
+  stats: SodFeedStats | null | undefined;
+  loaded: boolean;
+  error: string;
+}) {
+  if (error) {
+    return <p className="py-6 text-center text-destructive text-sm">读取失败，请点上方「重试」</p>;
+  }
   if (!loaded || !stats) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -358,6 +377,8 @@ function StatsPanel({ stats, loaded }: { stats: SodFeedStats | null | undefined;
 
 export default function SodScreenPage() {
   const [feed, setFeed] = React.useState<SodFeed | null>(null);
+  // 显式 error 态：读取失败不视为空 feed，也不让右列永久停在「加载中…」。
+  const [error, setError] = React.useState("");
   const [loaded, setLoaded] = React.useState(false);
   const [syncedAt, setSyncedAt] = React.useState("");
   const [visible, setVisible] = React.useState(true);
@@ -368,10 +389,23 @@ export default function SodScreenPage() {
   const decidedRef = React.useRef<Set<number>>(new Set());
   // 首屏失败报一次，之后轮询失败静默（下一轮自动重试）——与决策账本页同一套做法。
   const reportedRef = React.useRef(false);
+  // 卸载/序号守卫：2s 轮询的迟到响应不回滚用户在重试/决策后更新的状态。
+  const aliveRef = React.useRef(true);
+  const loadSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const fresh = () => aliveRef.current && seq === loadSeqRef.current;
     try {
       const r = await api.sodFeed();
+      if (!fresh()) return;
       setFeed({
         recent: (r.recent ?? []).slice(0, MAX_RECENT),
         pending: (r.pending ?? []).filter((p) => !decidedRef.current.has(p.id)),
@@ -386,16 +420,26 @@ export default function SodScreenPage() {
         mode: r.mode ?? "off",
       });
       setSyncedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      setError("");
+      setLoaded(true);
       reportedRef.current = false;
     } catch (e) {
+      if (!fresh()) return;
+      const msg = (e as Error).message || "未知错误";
+      setError(msg);
+      // 仅在成功读取后 loaded 才置 true；失败保留上一次成功快照，不伪造空态。
       if (!reportedRef.current) {
         reportedRef.current = true;
-        toast.error(`读取裁决 feed 失败：${(e as Error).message}`);
+        toast.error(`读取裁决 feed 失败：${msg}`);
       }
-    } finally {
-      setLoaded(true);
     }
   }, []);
+
+  const retry = React.useCallback(() => {
+    reportedRef.current = false;
+    setError("");
+    void load();
+  }, [load]);
 
   React.useEffect(() => {
     void load();
@@ -477,6 +521,18 @@ export default function SodScreenPage() {
         </div>
       </header>
 
+      {error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+        >
+          <span>读取裁决 feed 失败（fail-closed，不视为空数据）：{error}</span>
+          <Button variant="outline" size="sm" className="ml-auto" onClick={retry}>
+            重试
+          </Button>
+        </div>
+      )}
+
       <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 gap-3 md:grid-cols-3 md:gap-3 lg:gap-4">
         {/* 左列 · 实时裁决流 */}
         <Column
@@ -489,7 +545,7 @@ export default function SodScreenPage() {
           }
           right={<span className="text-[11px] text-muted-foreground tabular-nums">{recent.length} 条</span>}
         >
-          <RecentList rows={recent} loaded={loaded} />
+          <RecentList rows={recent} loaded={loaded} error={error} />
         </Column>
 
         {/* 中列 · 待人工裁决（核心交互区） */}
@@ -510,6 +566,7 @@ export default function SodScreenPage() {
           <PendingList
             items={pending}
             loaded={loaded}
+            error={error}
             decidingId={decidingId}
             onDecide={(id, d, taskTool) => void decide(id, d, taskTool)}
           />
@@ -517,7 +574,7 @@ export default function SodScreenPage() {
 
         {/* 右列 · 统计与上下文 */}
         <Column icon={<PieChartIcon className="size-4 text-violet-500" />} title="统计与上下文">
-          <StatsPanel stats={stats} loaded={loaded} />
+          <StatsPanel stats={stats} loaded={loaded} error={error} />
         </Column>
       </div>
     </div>
