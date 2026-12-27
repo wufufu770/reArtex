@@ -261,6 +261,29 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, err
 	}
 
+	// 本事务允许归档行引用的资产 ID：仅限当前任务已恢复/已持有的资产。
+	allowedAssetIDs := make(map[int64]bool, len(assetMap))
+	for _, id := range assetMap {
+		allowedAssetIDs[id] = true
+	}
+	ownedAssets, err := tx.Query(`SELECT id FROM assets WHERE $1=ANY(task_ids)`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	for ownedAssets.Next() {
+		var id int64
+		if err := ownedAssets.Scan(&id); err != nil {
+			ownedAssets.Close()
+			return nil, err
+		}
+		allowedAssetIDs[id] = true
+	}
+	if err := ownedAssets.Err(); err != nil {
+		ownedAssets.Close()
+		return nil, err
+	}
+	ownedAssets.Close()
+
 	remappedTables, err := remapArchiveAssetReferences(snapshot.Tables, assetMap)
 	if err != nil {
 		return nil, err
@@ -272,7 +295,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
 	for _, table := range []string{"exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints", "activity"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+		if err := bindArchiveRowsForTask(tx, table, remappedTables[table], taskID, expID, allowedAssetIDs); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
@@ -282,7 +305,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		warnings = append(warnings, warning...)
 	}
 	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+		if err := bindArchiveRowsForTask(tx, table, remappedTables[table], taskID, expID, allowedAssetIDs); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
@@ -297,7 +320,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		warnings = append(warnings, warning...)
 	}
 	for _, table := range []string{"task_asset_links", "findings"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+		if err := bindArchiveRowsForTask(tx, table, remappedTables[table], taskID, expID, allowedAssetIDs); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
@@ -305,18 +328,18 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
 	}
 	if streamedLLMRecords != "" {
-		count, err := insertArchiveJSONSequenceRows(tx, "llm_records", llmRecords)
+		count, err := insertArchiveJSONSequenceRows(tx, "llm_records", llmRecords, taskID)
 		if err != nil {
 			return nil, fmt.Errorf("restore llm_records: %w", err)
 		}
 		if expected := snapshot.DataCounts["llm_records"]; count != expected {
 			return nil, fmt.Errorf("restore llm_records: row count %d does not match manifest %d", count, expected)
 		}
-	} else if err := insertArchiveRows(tx, "llm_records", remappedTables["llm_records"]); err != nil {
+	} else if err := bindArchiveRowsForTask(tx, "llm_records", remappedTables["llm_records"], taskID, expID, allowedAssetIDs); err != nil {
 		return nil, fmt.Errorf("restore llm_records: %w", err)
 	}
 	for _, table := range []string{"llm_usage", "skill_usage", "tool_usage"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+		if err := bindArchiveRowsForTask(tx, table, remappedTables[table], taskID, expID, allowedAssetIDs); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
@@ -417,6 +440,335 @@ func rowExists(tx *sql.Tx, table string, id int64) (bool, error) {
 	return exists, nil
 }
 
+// bindArchiveRowsForTask 逐行解码并校验归档行的任务/探索归属，再按原表插入。
+// 混装其它任务行、缺归属列、非法归属值或指向非本事务已插入 ID 的间接引用一律
+// 显式报错拒绝整单恢复，绝不静默改写归档自带的归属值。
+func bindArchiveRowsForTask(
+	tx *sql.Tx,
+	table string,
+	raw json.RawMessage,
+	taskID, expID int64,
+	allowedAssetIDs map[int64]bool,
+) error {
+	if !archiveOwnerCheckableTable(table) {
+		return fmt.Errorf("archive restore table %q is not allowed", table)
+	}
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return insertArchiveRows(tx, table, raw)
+	}
+	textTaskID := strconv.FormatInt(taskID, 10)
+	batchFindingIDs := map[int64]bool{}
+	if table == "findings" {
+		for _, row := range rows {
+			if id, ok := jsonInt64(row["id"]); ok && id > 0 {
+				batchFindingIDs[id] = true
+			}
+		}
+	}
+	for i, row := range rows {
+		if err := assertArchiveRowOwner(tx, table, row, taskID, expID, textTaskID, allowedAssetIDs, batchFindingIDs); err != nil {
+			return fmt.Errorf("归档表 %s 第 %d 行归属校验失败: %w", table, i+1, err)
+		}
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	return insertArchiveRows(tx, table, encoded)
+}
+
+func archiveOwnerCheckableTable(table string) bool {
+	switch table {
+	case "exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints", "activity",
+		"side_question_sessions", "side_question_requests", "task_asset_links", "findings",
+		"llm_records", "llm_usage", "skill_usage", "tool_usage":
+		return true
+	default:
+		return false
+	}
+}
+
+func assertArchiveRowOwner(
+	tx *sql.Tx,
+	table string,
+	row map[string]any,
+	taskID, expID int64,
+	textTaskID string,
+	allowedAssetIDs map[int64]bool,
+	batchFindingIDs map[int64]bool,
+) error {
+	expectExplorationID := func(key string) error {
+		value, present := row[key]
+		if !present || value == nil {
+			return fmt.Errorf("缺少 %s 归属列", key)
+		}
+		id, ok := jsonInt64(value)
+		if !ok || id != expID {
+			return fmt.Errorf("%s=%v 与当前探索 %d 不匹配", key, value, expID)
+		}
+		return nil
+	}
+	expectTaskBigint := func(key string) error {
+		value, present := row[key]
+		if !present || value == nil {
+			return fmt.Errorf("缺少 %s 归属列", key)
+		}
+		id, ok := jsonInt64(value)
+		if !ok || id != taskID {
+			return fmt.Errorf("%s=%v 与当前任务 %d 不匹配", key, value, taskID)
+		}
+		return nil
+	}
+	expectOwnedNode := func(key string, required bool) error {
+		value, present := row[key]
+		if !present {
+			if required {
+				return fmt.Errorf("缺少 %s 归属列", key)
+			}
+			return nil
+		}
+		if value == nil {
+			return nil
+		}
+		id, ok := jsonInt64(value)
+		if !ok || id <= 0 {
+			return fmt.Errorf("%s=%v 非法", key, value)
+		}
+		exists, err := archiveNodeInExploration(tx, id, expID)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%s=%d 不属于当前探索 %d 已插入节点", key, id, expID)
+		}
+		return nil
+	}
+	expectOwnedAsset := func(key string, required bool) error {
+		value, present := row[key]
+		if !present {
+			if required {
+				return fmt.Errorf("缺少 %s 归属列", key)
+			}
+			return nil
+		}
+		if value == nil {
+			return nil
+		}
+		id, ok := jsonInt64(value)
+		if !ok || id <= 0 || !allowedAssetIDs[id] {
+			return fmt.Errorf("%s=%v 不属于当前任务资产集合", key, value)
+		}
+		return nil
+	}
+	expectOwnedAssetIDs := func(container map[string]any, key string) error {
+		value, present := container[key]
+		if !present || value == nil {
+			return nil
+		}
+		values, ok := value.([]any)
+		if !ok {
+			return fmt.Errorf("%s 非 JSON 数组", key)
+		}
+		for _, item := range values {
+			id, ok := jsonInt64(item)
+			if !ok || id <= 0 || !allowedAssetIDs[id] {
+				return fmt.Errorf("%s 含非法或非本任务资产 %v", key, item)
+			}
+		}
+		return nil
+	}
+	switch table {
+	case "exploration_nodes":
+		if err := expectExplorationID("exploration_id"); err != nil {
+			return err
+		}
+		if payload, ok := row["payload"].(map[string]any); ok {
+			return expectOwnedAssetIDs(payload, "asset_ids")
+		}
+		return nil
+	case "exploration_edges":
+		if err := expectExplorationID("exploration_id"); err != nil {
+			return err
+		}
+		if err := expectOwnedNode("src_id", true); err != nil {
+			return err
+		}
+		return expectOwnedNode("dst_id", true)
+	case "exploration_anchors":
+		if err := expectOwnedNode("node_id", true); err != nil {
+			return err
+		}
+		return expectOwnedAsset("asset_id", true)
+	case "task_constraints":
+		return expectExplorationID("exploration_id")
+	case "activity":
+		if err := expectExplorationID("exploration_id"); err != nil {
+			return err
+		}
+		return expectOwnedNode("node_id", false)
+	case "side_question_sessions":
+		if err := expectTaskBigint("task_id"); err != nil {
+			return err
+		}
+		if err := expectExplorationID("exploration_id"); err != nil {
+			return err
+		}
+		if err := expectOwnedNode("intent_id", false); err != nil {
+			return err
+		}
+		key, present := row["session_key"]
+		if !present {
+			return fmt.Errorf("缺少 session_key 归属列")
+		}
+		if _, ok := key.(string); !ok || key == "" {
+			return fmt.Errorf("session_key=%v 非法", key)
+		}
+		return nil
+	case "side_question_requests":
+		rawKey, present := row["session_key"]
+		if !present || rawKey == nil {
+			return fmt.Errorf("缺少 session_key 归属列")
+		}
+		key, ok := rawKey.(string)
+		if !ok || key == "" {
+			return fmt.Errorf("session_key=%v 非法", rawKey)
+		}
+		exists, err := archiveSessionInTask(tx, key, taskID, expID)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("session_key=%q 不属于当前任务已插入会话", key)
+		}
+		return nil
+	case "task_asset_links":
+		if err := expectTaskBigint("task_id"); err != nil {
+			return err
+		}
+		if err := expectOwnedAsset("asset_id", true); err != nil {
+			return err
+		}
+		return expectOwnedNode("source_node_id", false)
+	case "findings":
+		if err := expectTaskBigint("task_id"); err != nil {
+			return err
+		}
+		if err := expectOwnedNode("node_id", false); err != nil {
+			return err
+		}
+		if rawParent, present := row["parent_finding_id"]; present && rawParent != nil {
+			parentID, ok := jsonInt64(rawParent)
+			if !ok || parentID <= 0 {
+				return fmt.Errorf("parent_finding_id=%v 非法", rawParent)
+			}
+			if !batchFindingIDs[parentID] {
+				exists, err := archiveFindingInTask(tx, parentID, taskID)
+				if err != nil {
+					return err
+				}
+				if !exists {
+					return fmt.Errorf("parent_finding_id=%d 不属于当前任务已插入发现", parentID)
+				}
+			}
+		}
+		return expectOwnedAssetIDs(row, "asset_ids")
+	case "llm_records":
+		return assertArchiveTextTaskID(row, "task_id", textTaskID)
+	case "llm_usage":
+		return assertArchiveUsageOwner(row, "text", taskID, expID, textTaskID)
+	case "skill_usage", "tool_usage":
+		return assertArchiveUsageOwner(row, "bigint", taskID, expID, textTaskID)
+	default:
+		return fmt.Errorf("archive restore table %q is not allowed", table)
+	}
+}
+
+func assertArchiveTextTaskID(row map[string]any, key, textTaskID string) error {
+	value, present := row[key]
+	if !present || value == nil {
+		return fmt.Errorf("缺少 %s 归属列", key)
+	}
+	text, ok := value.(string)
+	if !ok || text != textTaskID {
+		return fmt.Errorf("%s=%v 与当前任务 %s 不匹配", key, value, textTaskID)
+	}
+	return nil
+}
+
+// assertArchiveUsageOwner 接受按 task_id 或 exploration_id 归属的账本行，
+// 但两列都不得指向其它任务/探索，且至少一列必须绑定当前任务。
+func assertArchiveUsageOwner(row map[string]any, taskKind string, taskID, expID int64, textTaskID string) error {
+	rawTaskID, hasTask := row["task_id"]
+	rawExpID, hasExp := row["exploration_id"]
+	if !hasTask || !hasExp {
+		return fmt.Errorf("缺少 task_id/exploration_id 归属列")
+	}
+	taskMatched, expMatched := false, false
+	if rawTaskID != nil {
+		if taskKind == "text" {
+			text, ok := rawTaskID.(string)
+			if !ok || text == "" {
+				return fmt.Errorf("task_id=%v 非法", rawTaskID)
+			}
+			if text != textTaskID {
+				return fmt.Errorf("task_id=%s 与当前任务 %s 不匹配", text, textTaskID)
+			}
+		} else {
+			id, ok := jsonInt64(rawTaskID)
+			if !ok || id <= 0 {
+				return fmt.Errorf("task_id=%v 非法", rawTaskID)
+			}
+			if id != taskID {
+				return fmt.Errorf("task_id=%d 与当前任务 %d 不匹配", id, taskID)
+			}
+		}
+		taskMatched = true
+	}
+	if rawExpID != nil {
+		id, ok := jsonInt64(rawExpID)
+		if !ok || id <= 0 {
+			return fmt.Errorf("exploration_id=%v 非法", rawExpID)
+		}
+		if id != expID {
+			return fmt.Errorf("exploration_id=%d 与当前探索 %d 不匹配", id, expID)
+		}
+		expMatched = true
+	}
+	if !taskMatched && !expMatched {
+		return fmt.Errorf("缺少可绑定的 task_id/exploration_id 归属值")
+	}
+	return nil
+}
+
+func archiveNodeInExploration(tx *sql.Tx, nodeID, expID int64) (bool, error) {
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2)`, nodeID, expID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("检查探索节点 %d 归属失败: %w", nodeID, err)
+	}
+	return exists, nil
+}
+
+func archiveSessionInTask(tx *sql.Tx, sessionKey string, taskID, expID int64) (bool, error) {
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM side_question_sessions WHERE session_key=$1 AND task_id=$2 AND exploration_id=$3)`,
+		sessionKey, taskID, expID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("检查会话 %q 归属失败: %w", sessionKey, err)
+	}
+	return exists, nil
+}
+
+func archiveFindingInTask(tx *sql.Tx, findingID, taskID int64) (bool, error) {
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1 AND task_id=$2)`, findingID, taskID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("检查发现 %d 归属失败: %w", findingID, err)
+	}
+	return exists, nil
+}
+
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
 	// defaults. Preserve compatibility with v3 archives predating side memory.
@@ -460,7 +812,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	return err
 }
 
-func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (int64, error) {
+func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader, taskID int64) (int64, error) {
 	if table != "llm_records" {
 		return 0, fmt.Errorf("archive streamed restore table %q is not allowed", table)
 	}
@@ -470,6 +822,7 @@ func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (
 	}
 	defer statement.Close()
 	decoder := json.NewDecoder(reader)
+	textTaskID := strconv.FormatInt(taskID, 10)
 	var count int64
 	for {
 		var raw json.RawMessage
@@ -481,6 +834,15 @@ func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return 0, errors.New("streamed archive row must be a JSON object")
+		}
+		rowDecoder := json.NewDecoder(bytes.NewReader(trimmed))
+		rowDecoder.UseNumber()
+		var row map[string]any
+		if err := rowDecoder.Decode(&row); err != nil {
+			return 0, err
+		}
+		if err := assertArchiveTextTaskID(row, "task_id", textTaskID); err != nil {
+			return 0, fmt.Errorf("流式归档 llm_records 行归属校验失败: %w", err)
 		}
 		if _, err := statement.Exec(string(trimmed)); err != nil {
 			return 0, err
@@ -565,21 +927,9 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 	return mapping, warnings, nil
 }
 
+// mergeJSONTaskID 只绑定当前恢复任务，绝不并入归档 task_ids 里的其它任务 ID。
 func mergeJSONTaskID(value any, taskID int64) []int64 {
-	out := []int64{}
-	seen := map[int64]bool{}
-	if values, ok := value.([]any); ok {
-		for _, item := range values {
-			if id, ok := jsonInt64(item); ok && id > 0 && !seen[id] {
-				seen[id] = true
-				out = append(out, id)
-			}
-		}
-	}
-	if !seen[taskID] {
-		out = append(out, taskID)
-	}
-	return out
+	return []int64{taskID}
 }
 
 func findArchiveAssetNaturalID(tx *sql.Tx, row map[string]any) (int64, bool, error) {

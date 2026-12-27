@@ -1,3 +1,13 @@
+## 0.18.489 — fix(archive/ownership)：归档恢复 13 表逐行归属绑定（W2a）
+
+**现状（替换后审查报告 §2 P1-4）**：`db/task_archives_restore.go` 仅对 `task_scope`/`task_llm_profiles`/`intercept_pending` 逐行重绑归属，其余 13 张表与流式 `llm_records` 走 `insertArchiveRows` 裸 `INSERT ... SELECT * FROM json_populate_recordset(...)` 原样信任归档行 `task_id/exploration_id`；`mergeJSONTaskID` 还会保留归档内其它任务 ID。先钉红断言实测 6 张表混装行、流式混装与外来 `task_ids` 均被旧实现接受并提交。
+
+**落地**：新增 `bindArchiveRowsForTask` + `assertArchiveRowOwner`（直接归属 `exploration_id`/BIGINT 与 TEXT `task_id`、间接归属节点/会话/发现/资产 ID 集合按本事务已插入行校验），13 张表生产恢复路径全部改走逐行校验，混装/缺列/非法值一律报错回滚整单；流式 `insertArchiveJSONSequenceRows` 逐行断言 `task_id`；`mergeJSONTaskID` 只保留当前 `taskID`。不改表结构、不放宽恢复门槛。
+
+**验证**：先红后绿，`TestArchiveOwnerMixedRowsRejected`（15 子例）、`TestArchiveOwnerMissingOrInvalidColumnsRejected`（22 子例）、`TestArchiveValidOwnerRowsBoundToTask` 与全部既有归档恢复套件全绿；`go build ./db`/`go vet ./db`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.488 — fix(compact)：scratchpad 写入 O_NOFOLLOW 与终态归属复核（W2c）
 
 **现状（替换后审查报告 §2 P1-6）**：`agent/compact.go:753` `os.WriteFile(tmp, ..., 0o644)` 落在已 `ChownToAgent(65534)` 的 `scope.RunDir`，agent 可预置 `context-scratchpad.md.tmp` 软链指向任意 root 可写文件；`:758` 还会误删预置 `.tmp`。红测试实测敏感目标被覆写、预置 `.tmp` 被删、终态软链被 rename 替换。
