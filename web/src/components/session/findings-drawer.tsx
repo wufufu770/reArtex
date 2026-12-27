@@ -39,6 +39,22 @@ export function FindingsDrawer({
   const [items, setItems] = React.useState<Finding[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const reqRef = React.useRef(0);
+  const prevOpenRef = React.useRef(open);
+  const prevBoundRef = React.useRef(boundTaskId);
+
+  // 关闭抽屉或会话绑定任务变化时复位手动选择与列表，并作废在途请求，避免跨会话串数据。
+  React.useEffect(() => {
+    if (prevOpenRef.current === open && prevBoundRef.current === boundTaskId) return;
+    prevOpenRef.current = open;
+    prevBoundRef.current = boundTaskId;
+    reqRef.current += 1;
+    setManual(false);
+    setTaskId("");
+    setItems([]);
+    setLoading(false);
+    setError(null);
+  }, [open, boundTaskId]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -57,18 +73,30 @@ export function FindingsDrawer({
   }, [open, manual, boundTaskId]);
 
   React.useEffect(() => {
-    if (!open || !taskId) {
+    const seq = ++reqRef.current;
+    // 绑定跟随模式下尚未把 taskId 同步到新绑定任务时，不向旧任务发请求。
+    if (!open || !taskId || (!manual && boundTaskId != null && taskId !== String(boundTaskId))) {
       setItems([]);
+      setLoading(false);
       return;
     }
     setLoading(true);
     setError(null);
     api
       .findingsPage({ page: 1, pageSize: 50, task: taskId, sort: "severity" })
-      .then((p) => setItems(p.items))
-      .catch((e) => setError((e as Error).message))
-      .finally(() => setLoading(false));
-  }, [open, taskId]);
+      .then((p) => {
+        if (seq !== reqRef.current) return;
+        setItems(p.items);
+      })
+      .catch((e) => {
+        if (seq !== reqRef.current) return;
+        setItems([]);
+        setError((e as Error).message);
+      })
+      .finally(() => {
+        if (seq === reqRef.current) setLoading(false);
+      });
+  }, [open, taskId, manual, boundTaskId]);
 
   if (!open) return null;
   return (

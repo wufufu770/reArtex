@@ -66,6 +66,7 @@ export default function BizDiffsPage() {
   const [batchAction, setBatchAction] = React.useState("confirmed");
   const [batchTemplate, setBatchTemplate] = React.useState(REASON_TEMPLATES[0]);
   const [batchBusy, setBatchBusy] = React.useState(false);
+  const reqRef = React.useRef(0);
 
   const loadCompanies = React.useCallback(() => {
     api
@@ -86,7 +87,14 @@ export default function BizDiffsPage() {
   }, [loadCompanies]);
 
   const load = React.useCallback(() => {
-    if (!companyId) return;
+    const seq = ++reqRef.current;
+    if (!companyId) {
+      setDiffs([]);
+      setTotal(0);
+      setSelected(new Set());
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     api
       .bizDiffs({
@@ -99,17 +107,26 @@ export default function BizDiffsPage() {
         limit: PAGE_SIZE,
       })
       .then((r) => {
+        if (seq !== reqRef.current) return;
         setDiffs(r.diffs ?? []);
         setTotal(r.total ?? 0);
         setSelected(new Set());
         setDiffsErr("");
       })
       .catch((e) => {
+        if (seq !== reqRef.current) return;
         const msg = e instanceof Error ? e.message : String(e);
+        // 失败时清空实体数据与计数，绝不把上一实体/上一次成功的清单留作当前结果。
+        setDiffs([]);
+        setTotal(0);
+        setSelected(new Set());
+        setReasonFor(null);
         setDiffsErr(msg);
         toast.error(`差异清单加载失败：${msg}`);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (seq === reqRef.current) setLoading(false);
+      });
   }, [companyId, severity, status, wstg, stride, page]);
 
   React.useEffect(() => {
@@ -245,7 +262,7 @@ export default function BizDiffsPage() {
           {loading ? "加载中…" : "刷新"}
         </Button>
         <span className="ml-auto text-muted-foreground text-xs">
-          共 {total} 条 · 第 {page + 1}/{totalPages} 页
+          {diffsErr ? "加载失败" : `共 ${total} 条 · 第 ${page + 1}/${totalPages} 页`}
         </span>
         <Button
           variant="ghost"

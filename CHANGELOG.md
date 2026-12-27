@@ -1,3 +1,13 @@
+## 0.18.353 — fix(web/mcp/findings/tray/tools/circuit/diffs)：跨实体串数据与fail-open展示闭环（STEP3-4 F3）
+
+**现状**：MCP 工具清单/findings 抽屉/技能托盘切换实体后旧响应串数据；系统工具页捕获关闭仍可启用流量工具且 Schema `null` 抛未捕获 TypeError；`sod/circuit` 与 `business-graph/diffs` 读失败展示旧数据或「一切正常放行」。
+
+**落地**：请求序号/实体归属守卫与切实体复位；工具页门禁禁开关+save 校验、Schema 必须为非 null 非数组对象；熔断页失败清 `data` 并展示显式错误态与重试；业务图差异页序号守卫+失败清空实体数据。
+
+**验证**：`npx tsc --noEmit` 无错误；`biome check --diagnostic-level=error` 全绿；`git diff --check` 通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.352 — fix(web/settings/sod-shadow/skills/devices)：草稿保护/首屏错误态/乐观可见性/在途锁（STEP3-4 F2）
 
 **现状**：设置页开关切换回填全量字段抹掉其它卡片未保存草稿且失败静默盲回滚；`sod-shadow-card` 轮询重复 toast 且首屏失败永久「加载中…」；技能可见性回读抖动误报「操作失败」；设备能力调用/撤销无在途保护可重复下发。

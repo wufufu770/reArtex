@@ -91,6 +91,7 @@ export default function SodCircuitPage() {
     note: string;
   } | null>(null);
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
 
   const [query, setQuery] = React.useState("");
   const [probe, setProbe] = React.useState<SodCircuit | null>(null);
@@ -103,11 +104,16 @@ export default function SodCircuitPage() {
     try {
       const q = await api.sodCircuits();
       const sig = JSON.stringify(q);
+      setError(null);
       if (sig === lastRef.current) return;
       lastRef.current = sig;
       setData(q);
       reportedRef.current = false;
     } catch (e) {
+      // 失败时清空旧数据与签名：轮询不得把失败静默化成「没有任何工具被熔断」。
+      lastRef.current = "";
+      setData(null);
+      setError((e as Error).message);
       if (!reportedRef.current) {
         reportedRef.current = true;
         toast.error(`读取工具熔断状态失败：${(e as Error).message}`);
@@ -161,36 +167,52 @@ export default function SodCircuitPage() {
         </AlertDescription>
       </Alert>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-        <Card size="sm" className="gap-1">
-          <CardContent>
-            <p className="text-muted-foreground text-xs">开路 · 拒绝一切调用</p>
-            <p className="font-semibold text-lg tabular-nums">{states.open ?? 0}</p>
-          </CardContent>
-        </Card>
-        <Card size="sm" className="gap-1">
-          <CardContent>
-            <p className="text-muted-foreground text-xs">半开 · 放行一次试探</p>
-            <p className="font-semibold text-lg tabular-nums">{states.half_open ?? 0}</p>
-          </CardContent>
-        </Card>
-        <Card size="sm" className="gap-1">
-          <CardContent>
-            <p className="text-muted-foreground text-xs">有记录的工具</p>
-            <p className="font-semibold text-lg tabular-nums">{circuits.length}</p>
-          </CardContent>
-        </Card>
-      </div>
+      {!error && (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+          <Card size="sm" className="gap-1">
+            <CardContent>
+              <p className="text-muted-foreground text-xs">开路 · 拒绝一切调用</p>
+              <p className="font-semibold text-lg tabular-nums">{states.open ?? 0}</p>
+            </CardContent>
+          </Card>
+          <Card size="sm" className="gap-1">
+            <CardContent>
+              <p className="text-muted-foreground text-xs">半开 · 放行一次试探</p>
+              <p className="font-semibold text-lg tabular-nums">{states.half_open ?? 0}</p>
+            </CardContent>
+          </Card>
+          <Card size="sm" className="gap-1">
+            <CardContent>
+              <p className="text-muted-foreground text-xs">有记录的工具</p>
+              <p className="font-semibold text-lg tabular-nums">{circuits.length}</p>
+            </CardContent>
+          </Card>
+        </div>
+      )}
 
       <Card>
         <CardHeader>
           <CardTitle>熔断清单</CardTitle>
           <CardDescription>
-            共 {circuits.length} 条{data?.note ? ` · ${data.note}` : ""}
+            {error ? "状态读取失败" : `共 ${circuits.length} 条${data?.note ? ` · ${data.note}` : ""}`}
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          <CircuitList rows={circuits} loaded={loaded} />
+          {error ? (
+            <div className="flex flex-col items-start gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-4 text-destructive text-sm">
+              <div>
+                <p className="font-medium">读取熔断状态失败：{error}</p>
+                <p className="mt-1 text-muted-foreground text-xs">
+                  当前无法确认熔断情况，空白清单不代表「一切正常放行」。
+                </p>
+              </div>
+              <Button size="sm" variant="outline" onClick={() => void load()}>
+                重试
+              </Button>
+            </div>
+          ) : (
+            <CircuitList rows={circuits} loaded={loaded} />
+          )}
         </CardContent>
       </Card>
 

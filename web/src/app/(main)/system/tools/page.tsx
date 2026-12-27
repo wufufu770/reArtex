@@ -152,6 +152,10 @@ function ToolEditor({
   const toggleAgent = (k: string) => setBound((b) => (b.includes(k) ? b.filter((x) => x !== k) : [...b, k]));
 
   async function save() {
+    if (trafficGated) {
+      toast.error("该工具依赖流量捕获，请先在「系统配置」开启流量捕获后再绑定或启用");
+      return;
+    }
     setSaving(true);
     try {
       await api.saveTool(tool.key, {
@@ -208,7 +212,7 @@ function ToolEditor({
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <Switch checked={enabled} onCheckedChange={setEnabled} id={`en-${tool.key}`} />
+            <Switch checked={enabled} onCheckedChange={setEnabled} disabled={trafficGated} id={`en-${tool.key}`} />
             <Label htmlFor={`en-${tool.key}`} className="text-sm">
               启用
             </Label>
@@ -665,7 +669,12 @@ function CustomToolDialog({
     let schema: Record<string, unknown> = {};
     if (schemaText.trim()) {
       try {
-        schema = JSON.parse(schemaText);
+        const parsed: unknown = JSON.parse(schemaText);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          toast.error("参数 JSON Schema 必须是 JSON 对象（不能是 null、数组或标量）");
+          return;
+        }
+        schema = parsed as Record<string, unknown>;
       } catch {
         toast.error("参数 JSON Schema 格式错误");
         return;

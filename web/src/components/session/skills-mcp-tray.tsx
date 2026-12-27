@@ -13,22 +13,47 @@ import type { AgentDetail } from "@/lib/types";
 // 纯展示组件：不注册/不改任何工具面（工具注册硬锁属 H-01/0.15.44 #12 既有层）。
 export function SkillsMcpTray({ agentKey }: { agentKey: string }) {
   const [open, setOpen] = React.useState(false);
-  const [detail, setDetail] = React.useState<AgentDetail | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
+  // 数据与错误按 agentKey 归属，避免切换 Agent 会话时闪出上一个 agent 的托盘。
+  const [detail, setDetail] = React.useState<{ agent: string; data: AgentDetail } | null>(null);
+  const [error, setError] = React.useState<{ agent: string; message: string } | null>(null);
+  const reqRef = React.useRef(0);
+  const prevAgentRef = React.useRef(agentKey);
+
+  const fetchDetail = React.useCallback(() => {
+    const seq = ++reqRef.current;
+    api
+      .getAgent(agentKey)
+      .then((d) => {
+        if (seq !== reqRef.current) return;
+        setDetail({ agent: agentKey, data: d });
+      })
+      .catch((e) => {
+        if (seq !== reqRef.current) return;
+        setError({ agent: agentKey, message: (e as Error).message });
+      });
+  }, [agentKey]);
+
+  // 切换 Agent 会话时清空上一个 agent 的缓存；展开态直接重拉，收起态等下次展开再拉。
+  React.useEffect(() => {
+    if (prevAgentRef.current === agentKey) return;
+    prevAgentRef.current = agentKey;
+    reqRef.current += 1;
+    setDetail(null);
+    setError(null);
+    if (open) fetchDetail();
+  }, [agentKey, open, fetchDetail]);
+
+  const currentDetail = detail?.agent === agentKey ? detail.data : null;
+  const currentError = error?.agent === agentKey ? error.message : null;
 
   const toggle = () => {
     const next = !open;
     setOpen(next);
-    if (next && !detail && !error) {
-      api
-        .getAgent(agentKey)
-        .then((d) => setDetail(d))
-        .catch((e) => setError((e as Error).message));
-    }
+    if (next && !currentDetail && !currentError) fetchDetail();
   };
 
-  const skills = detail?.visibility?.skill ?? [];
-  const mcpCount = detail?.visibility?.mcp?.length ?? null;
+  const skills = currentDetail?.visibility?.skill ?? [];
+  const mcpCount = currentDetail?.visibility?.mcp?.length ?? null;
 
   return (
     <div className="border-b px-4 py-1.5 text-xs">
@@ -47,9 +72,9 @@ export function SkillsMcpTray({ agentKey }: { agentKey: string }) {
       </button>
       {open && (
         <div className="mt-1.5 max-h-40 overflow-y-auto">
-          {error && <div className="py-1 text-destructive">加载失败：{error}</div>}
-          {!error && !detail && <div className="py-1 text-muted-foreground">加载中…</div>}
-          {detail && (
+          {currentError && <div className="py-1 text-destructive">加载失败：{currentError}</div>}
+          {!currentError && !currentDetail && <div className="py-1 text-muted-foreground">加载中…</div>}
+          {currentDetail && (
             <>
               {skills.length === 0 ? (
                 <div className="py-1 text-muted-foreground">本 agent 未绑定 skill</div>

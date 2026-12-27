@@ -86,6 +86,7 @@ export default function MCPCenterPage() {
   const [expanded, setExpanded] = React.useState<number>(0);
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
+  const toolsReqRef = React.useRef(0);
   const [discovering, setDiscovering] = React.useState(0);
   const [mounted, setMounted] = React.useState<MCPPlugin | null>(null);
   const [mountedSrc, setMountedSrc] = React.useState("");
@@ -112,19 +113,25 @@ export default function MCPCenterPage() {
   }, [load]);
 
   const openTools = async (id: number) => {
+    const seq = ++toolsReqRef.current;
     if (expanded === id) {
       setExpanded(0);
+      setTools([]);
+      setToolsLoading(false);
       return;
     }
     setExpanded(id);
+    setTools([]);
     setToolsLoading(true);
     try {
       const r = await http<{ tools: MCPTool[] }>(`/mcp/${id}/tools`);
+      if (seq !== toolsReqRef.current) return;
       setTools(Array.isArray(r.tools) ? r.tools : []);
     } catch (e) {
+      if (seq !== toolsReqRef.current) return;
       toast.error(`工具清单加载失败：${errMsg(e)}`);
     } finally {
-      setToolsLoading(false);
+      if (seq === toolsReqRef.current) setToolsLoading(false);
     }
   };
 
