@@ -397,7 +397,7 @@ func shortFlagHasO(argv []string) bool {
 	return false
 }
 
-// sortSafeLongFlags 是 GNU sort 明确无外部程序执行与出界写面的长旗白名单
+// sortSafeLongFlags 是 GNU sort 明确无外部程序执行与出界写面的无值长旗白名单
 // （精确匹配，不接受 =value 与 getopt 唯一缩写；未知长旗一律 fail-closed）。
 var sortSafeLongFlags = map[string]bool{
 	"--ignore-leading-blanks": true, "--dictionary-order": true,
@@ -409,10 +409,19 @@ var sortSafeLongFlags = map[string]bool{
 	"--debug": true, "--help": true, "--version": true,
 }
 
-// sortReadOnly 对 sort 做逐旗白名单判定（A15-P1-1）：-o/--output 写文件、
-// --compress-program=PROG 执行外部程序、-T/--temporary-directory=DIR 指定
-// 临时目录，连同 = 贴值与 getopt 缩写一律 fail-closed 非只读；保留
-// `sort file`、`sort -n file` 等纯只读形态。
+// sortSafeValueLongFlags 是 GNU sort 明确仅调内存/排序参数、无写面与执行面的
+// 带值长旗白名单（A16-P2-2；精确匹配，= 贴值或空格分隔值，均正确消费一个值）。
+// --compress-program / --temporary-directory / --output 及其缩写不在此列。
+var sortSafeValueLongFlags = map[string]bool{
+	"--buffer-size": true, "--parallel": true, "--batch-size": true,
+	"--key": true,
+}
+
+// sortReadOnly 对 sort 做逐旗白名单判定（A15-P1-1 / A16-P2-2）：-o/--output
+// 写文件、--compress-program=PROG 执行外部程序、-T/--temporary-directory=DIR
+// 指定临时目录，连同 = 贴值与 getopt 缩写一律 fail-closed 非只读；仅放行明确的
+// 纯只读带值旗（-S/--buffer-size、--parallel 等），保留 `sort file`、
+// `sort -n file`、`sort -S 64M x` 等纯只读形态。
 func sortReadOnly(argv []string) (bool, string) {
 	for i := 1; i < len(argv); i++ {
 		a := argv[i]
@@ -421,10 +430,19 @@ func sortReadOnly(argv []string) (bool, string) {
 		}
 		if strings.HasPrefix(a, "--") {
 			name, _, hasVal := strings.Cut(a, "=")
-			if hasVal || !sortSafeLongFlags[name] {
-				return false, "sort_unknown_flag"
+			if sortSafeLongFlags[name] && !hasVal {
+				continue
 			}
-			continue
+			if sortSafeValueLongFlags[name] {
+				if !hasVal {
+					if i+1 >= len(argv) {
+						return false, "sort_missing_value"
+					}
+					i++
+				}
+				continue
+			}
+			return false, "sort_unknown_flag"
 		}
 		if len(a) < 2 || a[0] != '-' {
 			continue // 输入文件操作数
@@ -435,6 +453,17 @@ func sortReadOnly(argv []string) (bool, string) {
 				continue
 			case 'k', 't':
 				j = len(a) // -kKEY / -tSEP 的剩余部分是选项值，不再按短旗解析
+			case 'S':
+				// -S SIZE / -SSIZE：仅内存缓冲大小，无写/执行面；
+				// 紧贴值不再按短旗解析，空格分隔值消费下一 token。
+				if j+1 < len(a) {
+					j = len(a)
+				} else {
+					if i+1 >= len(argv) {
+						return false, "sort_missing_value"
+					}
+					i++
+				}
 			default:
 				// -o/-T 贴值或组合短旗、未知短旗：fail-closed。
 				return false, "sort_unknown_flag"
@@ -451,13 +480,16 @@ var dateSafeLongFlags = map[string]bool{
 	"--debug": true, "--help": true, "--version": true,
 }
 
-// dateSafeValueLongFlags 是 date 带值的只读长旗白名单（= 贴值或空格分隔值）。
+// dateSafeValueLongFlags 是 date 带值的只读长旗白名单（A16-P2-2；
+// = 贴值或空格分隔值，--iso-8601 的值可选）。
 var dateSafeValueLongFlags = map[string]bool{
 	"--date": true, "--reference": true, "--file": true, "--iso-8601": true,
+	"--rfc-3339": true, "--format": true,
 }
 
-// dateReadOnly 对 date 做逐旗白名单判定（A15-P2-3）：-s/--set= 写系统时钟，
-// 连同缩写与贴值一律 fail-closed 非只读；`date`、`date -u` 仍只读。
+// dateReadOnly 对 date 做逐旗白名单判定（A15-P2-3 / A16-P2-2）：-s/--set=
+// 写系统时钟，连同缩写与贴值一律 fail-closed 非只读；`date`、`date -u`、
+// `date --rfc-3339=seconds` 仍只读。
 func dateReadOnly(argv []string) (bool, string) {
 	for i := 1; i < len(argv); i++ {
 		a := argv[i]
@@ -520,8 +552,9 @@ func readonlyArgv(argv []string) (bool, string) {
 	case "date":
 		return dateReadOnly(argv)
 	case "sort":
-		// A15-P1-1：逐旗白名单；-o/--output、-T/--temporary-directory、
-		// --compress-program 及其 = 贴值与 getopt 缩写均 fail-closed。
+		// A15-P1-1 / A16-P2-2：逐旗白名单；-o/--output、-T/--temporary-directory、
+		// --compress-program 及其 = 贴值与 getopt 缩写均 fail-closed；
+		// -S/--buffer-size、--parallel 等纯只读带值旗正常放行。
 		return sortReadOnly(argv)
 	case "uniq":
 		// uniq [in [out]]：第二个操作数是输出文件。

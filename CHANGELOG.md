@@ -1,3 +1,13 @@
+## 0.18.429 — fix(sodpolicy/sod/shellcmd)：curl方法引号与sort/date只读旗（STEP3-16 AP1，A-16）
+
+**现状**：curl 方法值带单/双引号（`-X 'DELETE'`、`--request="DELETE"`）穿透锁定基线与 `httpNotGetRe`，情报源白名单下可自动放行 DELETE；sort `-S`/`--buffer-size`/`--parallel`、date `--rfc-3339` 等纯只读带值旗被误拒；三项修复缺定向断言。
+
+**落地**：两处方法正则允许方法值前后引号；sort/date 白名单仅补明确无写/无执行面带值旗（`-o`/`-T`/`--compress-program`/`-s`/`--set=` 及未知旗仍 fail-closed）；新增 `internal/shellcmd/step3_16_regression_test.go` 跨三层定向断言（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；定向断言待全量窗口外补跑。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.428 — docs(governance)：CI/脚本行号锚点与A-16指针标题校准（STEP3-16 D-P3）
 
 **现状**：0.18.422 在 `ci.yml` 插入 17 行四腿探针后，`docs/安全不变量清单.md` 两处 CI 行号与 `TIER_0_EXACT` 行号滞后；`docs/SECURITY-HARDENING.md` 指针标题仍写 0.18.414 而正文已含 0.18.423。

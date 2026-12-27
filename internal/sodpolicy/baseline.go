@@ -53,9 +53,10 @@ const (
 // ---------- 锁定基线：删除/破坏特征 ----------
 
 // destructiveHTTPMethodPattern 识别 curl 的删除/写方法形态：-X 空格值或贴值、
-// --request[=\s]+ 及其 getopt 缩写 --req= 等（A15-P1-2，与
-// internal/sod/fastpath.go fastPathMethod 承认的形态及分类器 httpNotGetRe 对齐）。
-const destructiveHTTPMethodPattern = `(?i)(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)(?:DELETE|PUT)\b`
+// --request[=\s]+ 及其 getopt 缩写 --req= 等，并允许方法值前后带引号
+// （A15-P1-2 / A16-P1-1，与 internal/sod/fastpath.go fastPathMethod 承认的
+// 形态及分类器 httpNotGetRe 对齐；不把 curl -f/--fail 等只读短旗误判）。
+const destructiveHTTPMethodPattern = `(?i)(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)['"]?(?:DELETE|PUT)\b`
 
 // baselineDestructiveRes 是删除/破坏类特征。**只对命令执行面匹配**（Bash/shell
 // 家族的 command 字段、HTTP 方法规）——Write 的 content 里提到 rm -rf 是写
