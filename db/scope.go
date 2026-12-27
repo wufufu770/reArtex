@@ -369,7 +369,11 @@ func (s *AssetStore) assetIDsForHost(host string) ([]int64, error) {
 WHERE lower(COALESCE(domain,'')) = $1
    OR COALESCE(ip,'') = $1
    OR lower(COALESCE(root_domain,'')) = $1
-   OR strpos(lower(COALESCE(url,'')), $1) > 0`, host)
+   -- STEP3-3 C-P2-27：只取 URL 的 host 部分精确比较，禁止用 strpos 子串匹配
+   -- path/query（否则 https://api.example.com/?next=https://evil.outside.com 会把
+   -- evil.outside.com 误判在范围内，绕过 SoD 资产腿）。
+   OR lower(split_part(split_part(regexp_replace(lower(COALESCE(url,'')),
+        '^[a-z][a-z0-9+.-]*://([^/@]*@)?', ''), '/', 1), ':', 1)) = $1`, host)
 	if err != nil {
 		return nil, fmt.Errorf("查询 host 对应资产失败: %w", err)
 	}

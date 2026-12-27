@@ -1,3 +1,13 @@
+## 0.18.349 — fix(db)：全局预算归因/改名重加密事务/URL host 精确匹配（STEP3-3 C-P1-9/10/P2-27）
+
+**现状**：全局预算行 `TaskID=""` 致 `EvaluateTokenBudget` 归因 `WHERE task_id=''` 恒匹配 NULL 落库用量、告警失效；`SaveProfile` 先独立提交重加密再改名，改名失败使行名与 AAD 永久脱钩；`assetIDsForHost` 用 `strpos(url, host)` 把 path/query 外部域名误判范围内。
+
+**落地**：全局预算评估改用入参 taskID 归因；新增 `renameProfilePreservingKeyTx` 单事务完成改名与重加密（失败整体回滚）；URL 资产腿改按解析后的 host 精确比较；新增 `db/step3_3_regression_test.go` 覆盖全局预算与 URL host。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `./db` 与两项新回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.348 — fix(engine)：barge_in 租约接管/SettleOrderly 可取消/abort 真收敛/oracle 证据门（STEP3-3 C-P1-2/3/4/8）
 
 **现状**：barge_in `paused→running` 不清 `claimed_by`/租约致首轮心跳被杀与并发双写；`SettleOrderly` 用 `context.Background()` 无 LLM 时永久卡 settling；控制中心 abort 只内存 StopTask 留僵尸任务占并发槽重启复活；oracle 台账写/读吞错致 fail-open 自动确认。

@@ -388,15 +388,10 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6,$7,NULLIF($8,''),NULLIF($9,''),$
 		return id, err
 	}
 	if p.APIKey == "" {
-		// 保留原 key。但 AAD 绑的是行名：改名后旧密文解不开，
-		// 故取旧名解出明文、用新名重加密（必须在改名的 UPDATE 之前做，
-		// 否则旧名就丢了）。
-		if err := d.reencryptProfileKey(p.ID, p.Name); err != nil {
-			return p.ID, err
-		}
-		res, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,rate_per_second=$7,rate_per_minute=$8,context_window_k=$9,reasoning_effort=$10,priority=$11,pool_exclude=$12,thinking_type=$13,streaming=$14,max_tokens=$15,max_tokens_field=$16,session_header_key=$17,retry_connect_attempts=$18,retry_connect_interval_ms=$19,retry_empty_attempts=$20,retry_empty_interval_ms=$21,retry_stream_attempts=$22,retry_stream_interval_ms=$23 WHERE id=$24`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, string(modelsJSON), p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
+		// STEP3-3 C-P1-10：AAD 绑行名，改名与重加密必须在同一事务内完成；
+		// 旧实现先独立提交重加密再改名，改名撞 UNIQUE 失败时行仍是旧名而
+		// api_key_cipher 已按新名加密 ⇒ 永久解密失败且空 key 保存无法自愈。
+		res, err := d.renameProfilePreservingKeyTx(p, string(modelsJSON), r)
 		return p.ID, syncRoleModelName(res, err)
 	}
 	res, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,api_key=$7,api_key_hint=$8,rate_per_second=$9,rate_per_minute=$10,context_window_k=$11,reasoning_effort=$12,priority=$13,pool_exclude=$14,thinking_type=$15,streaming=$16,max_tokens=$17,max_tokens_field=$18,session_header_key=$19,retry_connect_attempts=$20,retry_connect_interval_ms=$21,retry_empty_attempts=$22,retry_empty_interval_ms=$23,retry_stream_attempts=$24,retry_stream_interval_ms=$25,api_key_cipher=NULLIF($26,'') WHERE id=$27`,
@@ -1383,6 +1378,52 @@ func resolveProfileAPIKey(p *LLMProfile) error {
 // reencryptProfileKey 在行名变化时用新名重加密该行的 key。
 //
 // AAD 绑的是行名，故改名后旧密文解不开；这里取旧名解出明文、用新名重加密。
+// renameProfilePreservingKeyTx 在同一事务内完成「改名 UPDATE → 用新名重加密密文」，
+// 任一步失败即整体回滚，保证行名与 AAD 永不脱钩（STEP3-3 C-P1-10）。
+func (d *DB) renameProfilePreservingKeyTx(p *LLMProfile, modelsJSON string, r RetryOverride) (sql.Result, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var oldName, cipherText string
+	if err := tx.QueryRow(`SELECT name, COALESCE(api_key_cipher,'') FROM llm_profiles WHERE id=$1`, p.ID).Scan(&oldName, &cipherText); err != nil {
+		return nil, err
+	}
+	res, err := tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,models=$6,rate_per_second=$7,rate_per_minute=$8,context_window_k=$9,reasoning_effort=$10,priority=$11,pool_exclude=$12,thinking_type=$13,streaming=$14,max_tokens=$15,max_tokens_field=$16,session_header_key=$17,retry_connect_attempts=$18,retry_connect_interval_ms=$19,retry_empty_attempts=$20,retry_empty_interval_ms=$21,retry_stream_attempts=$22,retry_stream_interval_ms=$23 WHERE id=$24`,
+		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, modelsJSON, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return nil, fmt.Errorf("profile #%d 改名未生效（可能影响 %d 行）: %w", p.ID, n, err)
+	}
+	if cipherText != "" && oldName != p.Name {
+		key, err := config.MasterKey()
+		if err != nil {
+			return nil, err
+		}
+		if len(key) > 0 {
+			plain, err := decryptSecret(cipherText, key, oldName)
+			if err != nil {
+				return nil, fmt.Errorf("profile %q 改名失败：旧名下的密文解不开: %w", oldName, err)
+			}
+			newCipher, err := encryptSecret(plain, key, p.Name)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`UPDATE llm_profiles SET api_key_cipher=$2 WHERE id=$1`, p.ID, newCipher); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 func (d *DB) reencryptProfileKey(id int64, newName string) error {
 	var oldName, cipherText string
 	err := d.QueryRow(`SELECT name, COALESCE(api_key_cipher,'') FROM llm_profiles WHERE id=$1`, id).Scan(&oldName, &cipherText)

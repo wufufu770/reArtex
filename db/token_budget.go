@@ -348,7 +348,14 @@ func (d *DB) EvaluateTokenBudget(taskID string) (*TokenBudgetUsage, error) {
 	if b == nil {
 		return nil, nil
 	}
-	u, err := d.EvaluateTokenBudgetRow(*b)
+	// STEP3-3 C-P1-9：全局预算行的 TaskID 固定为 ""（llm_usage 落库为 NULL），
+	// 直接按 b.TaskID 归因恒匹配不到任何用量 ⇒ 全局告警静默失效。
+	// 评估时改用入参 taskID 做归因，b.TaskID 仅作预算行标识。
+	eval := *b
+	if eval.Scope == BudgetScopeGlobal && eval.TaskID == "" {
+		eval.TaskID = taskID
+	}
+	u, err := d.EvaluateTokenBudgetRow(eval)
 	if err != nil {
 		return nil, err
 	}
