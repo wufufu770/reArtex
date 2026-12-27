@@ -229,8 +229,17 @@ function TaskDetailInner() {
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [tab, setTab] = React.useState("sessions");
   // 待办拦截项只在此处轮询一次，页面角标与会话 Tab 的待办提示共享同一份数据。
-  const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
+  // 快照按 id 绑定：切换任务当帧即视为空状态，杜绝上一任务数量/待办标记残留。
+  const [interceptState, setInterceptState] = React.useState<{
+    id: string;
+    rows: InterceptApprovalRow[];
+    error: string;
+  }>({ id, rows: [], error: "" });
+  const pendingIntercepts = interceptState.id === id ? interceptState.rows : [];
+  const interceptErr = interceptState.id === id ? interceptState.error : "";
   const interceptPendingCount = pendingIntercepts.length;
+  const interceptSeqRef = React.useRef(0);
+  const [interceptTick, setInterceptTick] = React.useState(0);
   const [openExceptionCount, setOpenExceptionCount] = React.useState(0);
   const [openExceptionErr, setOpenExceptionErr] = React.useState("");
   const [exceptionTick, setExceptionTick] = React.useState(0);
@@ -293,16 +302,23 @@ function TaskDetailInner() {
     };
   }, [id, exceptionTick]);
 
+  // 读失败记持久错误态并标注「拦截读取失败，状态未知」，不保留/冒充 0 或上一任务数量。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: interceptTick 是显式重试触发器
   React.useEffect(() => {
+    if (!id) return;
+    const seq = ++interceptSeqRef.current;
     let alive = true;
     const load = () =>
       api
         .interceptTask(id)
         .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+          if (!alive || interceptSeqRef.current !== seq) return;
+          setInterceptState({ id, rows: rows.filter((r) => r.status === "pending"), error: "" });
         })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
+        .catch((e: unknown) => {
+          if (!alive || interceptSeqRef.current !== seq) return;
+          const msg = e instanceof Error ? e.message : String(e);
+          setInterceptState({ id, rows: [], error: msg });
         });
     void load();
     const t = setInterval(load, 5000);
@@ -310,7 +326,7 @@ function TaskDetailInner() {
       alive = false;
       clearInterval(t);
     };
-  }, [id]);
+  }, [id, interceptTick]);
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
@@ -555,6 +571,19 @@ function TaskDetailInner() {
               </Badge>
             </Link>
           ) : null}
+          {interceptErr && (
+            <Badge
+              variant="outline"
+              className="gap-1 border-destructive/40 text-destructive"
+              title={`拦截读取失败，状态未知：${interceptErr}`}
+            >
+              <CircleAlertIcon className="size-3" />
+              拦截读取失败，状态未知
+              <button type="button" className="underline" onClick={() => setInterceptTick((n) => n + 1)}>
+                重试
+              </button>
+            </Badge>
+          )}
           {/* 软截止可见化（0.15.42 A3）：徽章 + 一键恢复派发 */}
           {drained && !terminal && (
             <>
@@ -645,7 +674,7 @@ function TaskDetailInner() {
             {TABS.map((t) => (
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
-                {t.value === "intercept" && interceptPendingCount > 0 && (
+                {t.value === "intercept" && !interceptErr && interceptPendingCount > 0 && (
                   <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none">
                     {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
                   </span>

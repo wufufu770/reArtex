@@ -335,6 +335,10 @@ export function AssetDslSearch({
 
   const cursorPos = () => inputRef.current?.selectionStart ?? query.length;
 
+  let statusLine: React.ReactNode = `找到 ${count ?? 0} 条`;
+  if (error) statusLine = <span className="text-destructive">{error}</span>;
+  else if (loading) statusLine = "搜索中…";
+
   return (
     <div className="flex flex-col gap-1">
       <div className="relative max-w-lg">
@@ -373,11 +377,7 @@ export function AssetDslSearch({
           </div>
         )}
       </div>
-      {query.trim() && !open && (
-        <p className="pl-1 text-[11px] text-muted-foreground">
-          {loading ? "搜索中…" : error ? <span className="text-destructive">{error}</span> : `找到 ${count ?? 0} 条`}
-        </p>
-      )}
+      {(error || (query.trim() && !open)) && <p className="pl-1 text-[11px] text-muted-foreground">{statusLine}</p>}
     </div>
   );
 }

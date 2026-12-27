@@ -142,6 +142,7 @@ function Row({
 
 export function FindingsTab({ taskId }: { taskId: string }) {
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState("");
   const [retryTick, setRetryTick] = React.useState(0);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
@@ -154,6 +155,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
   React.useEffect(() => {
     let active = true;
     void retryTick; // 显式重试触发器
+    setLoading(true);
     setFindings([]);
     setLoadError("");
     const load = () => {
@@ -163,10 +165,13 @@ export function FindingsTab({ taskId }: { taskId: string }) {
           if (!active) return;
           setFindings(fs);
           setLoadError("");
+          setLoading(false);
         })
         .catch((e) => {
           // 持久错误态：读取失败不得降级成「暂无确认发现」。
-          if (active) setLoadError((e as Error)?.message || "读取失败");
+          if (!active) return;
+          setLoadError((e as Error)?.message || "读取失败");
+          setLoading(false);
         });
     };
     load();
@@ -224,7 +229,9 @@ export function FindingsTab({ taskId }: { taskId: string }) {
         </div>
         {/* 行内列表限高滚动：页面不被拉长（0.17.88） */}
         <div className="max-h-[36rem] overflow-y-auto pr-1">
-          {loadError ? (
+          {loading ? (
+            <p className="px-4 py-8 text-center text-sm text-muted-foreground">加载中…</p>
+          ) : loadError ? (
             <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-sm text-destructive">
               <span>读取失败，状态未知（不是「暂无确认发现」）：{loadError}</span>
               <Button size="sm" variant="outline" onClick={() => setRetryTick((n) => n + 1)}>

@@ -121,8 +121,11 @@ export default function AssetsPage() {
   const [page, setPage] = React.useState(0);
   const [size, setSize] = React.useState(50);
   const [dslError, setDslError] = React.useState("");
+  const [listError, setListError] = React.useState("");
+  const [metaError, setMetaError] = React.useState("");
   const [refreshKey, setRefreshKey] = React.useState(0);
   const assetsRequestRef = React.useRef(0);
+  const metaRequestRef = React.useRef(0);
   const [rowsTab, setRowsTab] = React.useState("");
 
   // asset selection & delete
@@ -146,19 +149,18 @@ export default function AssetsPage() {
   const [importErr, setImportErr] = React.useState("");
 
   // Companies + per-type counts (tab badges) — loaded on demand, no background polling.
+  // 读失败保留上次成功快照，并记持久错误态：顶部统计与角标不得伪装成「共 0 项资产」。
   const loadMeta = React.useCallback(() => {
-    api
-      .companies()
-      .then(setCompanies)
-      .catch(() => {
-        /* Keep the last successful company snapshot on a transient failure. */
-      });
-    api
-      .assetCounts()
-      .then(setCounts)
-      .catch(() => {
-        /* Keep the last successful counters on a transient failure. */
-      });
+    const request = ++metaRequestRef.current;
+    void Promise.allSettled([api.companies(), api.assetCounts()]).then(([companiesRes, countsRes]) => {
+      if (metaRequestRef.current !== request) return;
+      const errors: string[] = [];
+      if (companiesRes.status === "fulfilled") setCompanies(companiesRes.value);
+      else errors.push(String((companiesRes.reason as Error)?.message ?? companiesRes.reason));
+      if (countsRes.status === "fulfilled") setCounts(countsRes.value);
+      else errors.push(String((countsRes.reason as Error)?.message ?? countsRes.reason));
+      setMetaError(errors.length > 0 ? errors.join("；") : "");
+    });
   }, []);
 
   // Manual refresh: reload counts/companies and re-fetch the current page.
@@ -293,6 +295,7 @@ export default function AssetsPage() {
   React.useEffect(() => {
     setQuery("");
     setDslError("");
+    setListError("");
     setSelected(new Set());
     setRows([]);
     setRowsTab("");
@@ -321,12 +324,20 @@ export default function AssetsPage() {
         setRowsTab(tab);
         setTotal(r.total);
         setDslError("");
+        setListError("");
       } catch (e) {
         if (assetsRequestRef.current !== request) return;
-        setDslError(String((e as Error)?.message ?? e));
-        setRows([]);
-        setRowsTab(tab);
-        setTotal(0);
+        const message = String((e as Error)?.message ?? e);
+        if (dsl) {
+          setDslError(message);
+          setRows([]);
+          setRowsTab(tab);
+          setTotal(0);
+        } else {
+          // 普通列表读失败不得伪装成「暂无数据」：保留上次成功快照并展示持久错误条 + 重试。
+          setDslError("");
+          setListError(`读取资产列表失败：${message}`);
+        }
       } finally {
         if (assetsRequestRef.current === request) {
           setLoading(false);
@@ -364,13 +375,26 @@ export default function AssetsPage() {
   const slice = <T,>(list: T[]) => list;
 
   const searchBox = (
-    <AssetDslSearch
-      query={query}
-      onChange={setQuery}
-      loading={loading}
-      error={dslError}
-      count={dslMode ? total : undefined}
-    />
+    <div className="flex flex-col gap-2">
+      <AssetDslSearch
+        query={query}
+        onChange={setQuery}
+        loading={loading}
+        error={dslError}
+        count={dslMode ? total : undefined}
+      />
+      {listError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"
+        >
+          <span>{listError}（已保留上次成功数据，状态未知，不是「暂无数据」）</span>
+          <Button variant="outline" size="sm" onClick={refresh}>
+            重试
+          </Button>
+        </div>
+      )}
+    </div>
   );
 
   return (
@@ -380,9 +404,18 @@ export default function AssetsPage() {
           <h1 className="text-xl font-semibold tracking-tight">资产</h1>
         </div>
         <div className="flex items-center gap-3">
-          <span className="text-sm text-muted-foreground">
-            共 <span className="tabular-nums">{totalAssets}</span> 项资产
-          </span>
+          {metaError ? (
+            <span className="inline-flex items-center gap-2 text-sm text-destructive">
+              <span title={metaError}>读取失败，状态未知</span>
+              <button type="button" className="underline" onClick={refresh}>
+                重试
+              </button>
+            </span>
+          ) : (
+            <span className="text-sm text-muted-foreground">
+              共 <span className="tabular-nums">{totalAssets}</span> 项资产
+            </span>
+          )}
           {selected.size > 0 && (
             <Button variant="destructive" size="sm" onClick={() => openDelete(Array.from(selected) as number[])}>
               <Trash2Icon className="size-3.5" /> 删除已选 ({selected.size})
@@ -405,7 +438,7 @@ export default function AssetsPage() {
               <TabsTrigger key={t.key} value={t.key}>
                 <t.icon className="size-3.5" />
                 {t.label}
-                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[t.key]}</span>
+                <span className="ml-1 tabular-nums text-muted-foreground">{metaError ? "?" : tabCounts[t.key]}</span>
               </TabsTrigger>
             ))}
           </TabsList>
@@ -476,7 +509,9 @@ export default function AssetsPage() {
                   {companies.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
-                        还没有企业。点击右上角「新增企业」并填写资产范围，系统会自动认领命中的资产。
+                        {metaError
+                          ? "读取失败，状态未知"
+                          : "还没有企业。点击右上角「新增企业」并填写资产范围，系统会自动认领命中的资产。"}
                       </TableCell>
                     </TableRow>
                   )}
@@ -492,6 +527,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "域名", "ICP 备案", "归属企业", ""]}
             loaded={loaded}
+            emptyError={listError || dslError}
             total={total}
             page={page}
             size={size}
@@ -533,6 +569,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "IP", "C段", "绑定域名", "开放端口", ""]}
             loaded={loaded}
+            emptyError={listError || dslError}
             total={total}
             page={page}
             size={size}
@@ -580,6 +617,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "域名", "根域名", "解析类型", "解析值", ""]}
             loaded={loaded}
+            emptyError={listError || dslError}
             total={total}
             page={page}
             size={size}
@@ -622,6 +660,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "应用名", "Bundle ID", "分类", "ICP 备案", ""]}
             loaded={loaded}
+            emptyError={listError || dslError}
             total={total}
             page={page}
             size={size}
@@ -662,6 +701,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", ""]}
             loaded={loaded}
+            emptyError={listError || dslError}
             total={total}
             page={page}
             size={size}
@@ -758,6 +798,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "方法", "完整地址", "参数", ""]}
             loaded={loaded}
+            emptyError={listError || dslError}
             total={total}
             page={page}
             size={size}
@@ -941,6 +982,7 @@ export default function AssetsPage() {
 function AssetCard({
   cols,
   loaded,
+  emptyError,
   total,
   page,
   size,
@@ -953,6 +995,7 @@ function AssetCard({
 }: {
   cols: string[];
   loaded: boolean;
+  emptyError?: string;
   total: number;
   page: number;
   size: number;
@@ -971,6 +1014,9 @@ function AssetCard({
   const pageIds = dataRows?.map((r) => r.id) ?? [];
   const allSelected = pageIds.length > 0 && selected != null && pageIds.every((id) => selected.has(id));
   const someSelected = selected != null && pageIds.some((id) => selected.has(id));
+  let emptyLabel = "暂无数据。";
+  if (!loaded) emptyLabel = "加载中…";
+  else if (emptyError) emptyLabel = "读取失败，状态未知";
 
   return (
     <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
@@ -998,7 +1044,7 @@ function AssetCard({
             ) : (
               <TableRow>
                 <TableCell colSpan={cols.length} className="py-12 text-center text-sm text-muted-foreground">
-                  {loaded ? "暂无数据。" : "加载中…"}
+                  {emptyLabel}
                 </TableCell>
               </TableRow>
             )}

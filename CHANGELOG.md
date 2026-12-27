@@ -1,3 +1,13 @@
+## 0.18.425 — fix(web/assets/tasks)：资产页fail-open与pendingIntercepts/loading守卫（STEP3-15 AL）
+
+**现状**：全局资产页读失败伪装「共 0 项资产/暂无数据」且错误完全不可见；任务详情 `pendingIntercepts` 跨任务残留并静默吞错；`FindingsTab` 重试期间闪现「暂无确认发现」。
+
+**落地**：资产页拆 `listError`/`metaError` 并展示持久错误条+重试，失败保留快照与「状态未知」；`pendingIntercepts` 按 `id` 绑定+序号守卫与失败徽章；`FindingsTab` 增 `loading` 态优先渲染加载提示。
+
+**验证**：`npx tsc --noEmit` 与 4 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.424 — fix(intercept-seed)：内置curl/wget DELETE规则覆盖长旗贴值（STEP3-15 AK2）
 
 **现状**：`db/db.go:1559` `[内置] curl / wget 发送 DELETE 请求` 正则仅 `--request\s+DELETE`，漏 `--request=DELETE`/`--req=DELETE` 与 getopt 缩写。
