@@ -93,16 +93,20 @@ if [ "$#" -eq 0 ]; then
 		exit 1
 	fi
 	# CHANGELOG 首条版本与 VERSION 一致性（四件套的第四腿；仅无参仓库实跑）。
-	if [ -r "CHANGELOG.md" ]; then
-		changelog_head="$(grep -m1 -oE '^## v?[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
-		if [ -z "$changelog_head" ]; then
-			echo "CHANGELOG.md 找不到首条「## X.Y.Z」版本条目——文档结构漂移，人工核对" >&2
-			exit 1
-		fi
-		if [ "$changelog_head" != "$want" ]; then
-			echo "CHANGELOG.md 首条版本 $changelog_head 与 VERSION=$want 不一致——请同步更新 CHANGELOG 首条" >&2
-			exit 1
-		fi
+	# 文件缺失/不可读同样 fail-closed（与 README/VERSION/.env.example 同口径），
+	# 不得让第四腿因文件丢失而静默消失。
+	if [ ! -r "CHANGELOG.md" ]; then
+		echo "读不到 CHANGELOG.md：版本链第四腿无法校验" >&2
+		exit 2
+	fi
+	changelog_head="$(grep -m1 -oE '^## v?[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+	if [ -z "$changelog_head" ]; then
+		echo "CHANGELOG.md 找不到首条「## X.Y.Z」版本条目——文档结构漂移，人工核对" >&2
+		exit 1
+	fi
+	if [ "$changelog_head" != "$want" ]; then
+		echo "CHANGELOG.md 首条版本 $changelog_head 与 VERSION=$want 不一致——请同步更新 CHANGELOG 首条" >&2
+		exit 1
 	fi
 fi
 

@@ -1,3 +1,13 @@
+## 0.18.422 — fix(governance/CI)：版本链第四腿fail-closed与四腿负向探针（STEP3-15 D-P3）
+
+**现状**：`verify-readme-version.sh` 第四腿以 `[ -r "CHANGELOG.md" ]` 包裹，文件缺失即静默跳过；CI `readme-version` 探针仅覆盖第一腿（README 当前版本锚），未覆盖 `.env.example`/README `ARTEX_TAG`/CHANGELOG 首条。
+
+**落地**：CHANGELOG 不可读改为 `exit 2` fail-closed；CI 新增无参临时四件套目录的四项负向探针（env_example/readme_tag/changelog_head/missing_changelog），本地四项均 REJECT_OK。
+
+**验证**：`bash -n`、无参 `verify-readme-version.sh` 与四项负向探针全绿；12/12 绕过单测绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.421 — fix(logs/gap/restore)：3处rows.Err与恢复主密钥原子先置（STEP3-14 AJ3b）
 
 **现状**：`db/logs.go`（2 处）、`db/gap.go`、`db/edge_methodology.go` 漏检 `rows.Err()` 致分页/列表静默截断；`scripts/restore.sh` 在 `DROP DATABASE`/导入后才落位 `master_key`，密钥目标不可写时库已回滚而密文与审计链 HMAC 全失效。

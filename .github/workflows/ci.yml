@@ -211,6 +211,23 @@ jobs:
           if sh scripts/verify-readme-version.sh "$probe/缺文件.md" "$probe/VERSION"; then
             echo "读不到文件竟被放行"; exit 1
           fi
+          # 四件套第二/三/四腿的负向探针（无参形态在临时四件套目录执行，
+          # 覆盖 .env.example、README ARTEX_TAG 与 CHANGELOG 首条）。
+          script="$(pwd)/scripts/verify-readme-version.sh"
+          for leg in env_example readme_tag changelog_head missing_changelog; do
+            full=$(mktemp -d)
+            cp README.md VERSION .env.example CHANGELOG.md "$full/"
+            case "$leg" in
+              env_example) sed -i 's/^ARTEX_TAG=.*/ARTEX_TAG=v0.0.0/' "$full/.env.example" ;;
+              readme_tag) sed -i 's/^ARTEX_TAG=.*/ARTEX_TAG=v0.0.0/' "$full/README.md" ;;
+              changelog_head) sed -i '1s/^## .*/## 0.0.0 — probe/' "$full/CHANGELOG.md" ;;
+              missing_changelog) rm -f "$full/CHANGELOG.md" ;;
+            esac
+            if (cd "$full" && sh "$script"); then
+              echo "版本链 $leg 失配/缺失竟被放行"; rm -rf "$full"; exit 1
+            fi
+            rm -rf "$full"
+          done
 
   # A-16（0.15.92）：Tier-0 不可变安全边界的 CI 门——每次提交（人工或自动化）都校验，
   # 触碰 Tier-0 清单即失败。例外流程：--allow-tier0 <理由>（理由必须已记入区间提交
