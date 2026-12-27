@@ -95,6 +95,8 @@ services:
     command: ["serve", ":8400"]
     environment:
       CVE_MCP_DB: /app/data/cve-mcp.db
+      # compose 独立内网（未映射宿主端口）放行同网容器访问；独立部署默认仅环回/token。
+      CVE_MCP_ALLOW_PRIVATE_NET: "1"
       # 同步凭据（可选）只经 .env 注入，不写 compose 明文：
       NVD_API_KEY: ${NVD_API_KEY:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}

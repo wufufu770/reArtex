@@ -281,7 +281,9 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 				if err := pg.FinishDeviceCapture(captureID, "stopped", p); err != nil {
 					callErr = err
 				} else {
-					result = map[string]any{"pcap_path": p}
+					// 只回 capture_id 与文件名：宿主机 pcap 落盘目录属内部部署细节，
+					// 不随能力调用回显；DB 内仍保存宿主机路径供运维取证。
+					result = captureStopResult(captureID, p)
 				}
 			}
 		}
@@ -331,6 +333,16 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 		result = map[string]any{"ok": true}
 	}
 	writeJSON(w, 200, result)
+}
+
+// captureStopResult 构造 capture_stop 的对外回显：只含 capture_id 与 pcap 文件名，
+// 绝不回显宿主机内部目录（filepath.Base 剥掉一切路径前缀）。
+func captureStopResult(captureID, pcapPath string) map[string]any {
+	name := ""
+	if pcapPath != "" {
+		name = filepath.Base(pcapPath)
+	}
+	return map[string]any{"capture_id": captureID, "pcap_file": name}
 }
 
 // devicesCapturesHandler GET /api/devices/{id}/captures — 抓包会话列表。

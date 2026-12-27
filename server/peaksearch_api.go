@@ -252,9 +252,38 @@ SELECT name, COALESCE(url,'') FROM mcp_servers
 	return nil, nil
 }
 
+// Peak Search 无任务身份（人工面）：与 enrich 共用启动期登记的受限平台通道
+// （traffic/platform_channels.go 的 ARTEX_PLATFORM_CHANNELS 机制，合法名 "enrich"）。
+// 通道头只是声明；放行裁决由 operator 为该通道配置的最小主机表完成，绝不登记
+// 通配/全放主机，也不放宽 MITM 出网闸与范围校验；X-Peak-Search-UI 与人工批准门槛不变。
+const (
+	peakPlatformChannelHeader = "X-Artex-Channel"
+	peakPlatformChannel       = "enrich"
+)
+
+// peakChannelTransport 为检索请求注入平台通道声明头（含 CONNECT 的
+// ProxyConnectHeader；Go 不把内层头复制到 CONNECT）。
+type peakChannelTransport struct {
+	base    http.RoundTripper
+	channel string
+}
+
+func (t peakChannelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	out := req.Clone(req.Context())
+	out.Header.Set(peakPlatformChannelHeader, t.channel)
+	return t.base.RoundTrip(out)
+}
+
+func (t peakChannelTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 // peakProxyClient 录制代理口径出口客户端（与 retestBaselineClient 同一取舍）：
 // 代理在 → 走录制代理（MITM 重签 + 靶标自签 ⇒ 跳过 TLS 校验）；代理不在 →
-// 直连仍过 netguard 段守卫。Peak Search 无任务身份（人工面），不带任务 userinfo。
+// 直连仍过 netguard 段守卫。三条网络检索路径共用本客户端：平台通道身份 +
+// netguard.CheckRedirect（拒绝跨主机重定向与协议降级）。
 func (s *Server) peakProxyClient() *http.Client {
 	tr := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
@@ -264,11 +293,16 @@ func (s *Server) peakProxyClient() *http.Client {
 	if proxyAddr := s.m.ProxyAddr(); proxyAddr != "" {
 		if pu, perr := url.Parse(proxyAddr); perr == nil && (pu.Scheme == "http" || pu.Scheme == "https") {
 			tr.Proxy = http.ProxyURL(pu)
+			tr.ProxyConnectHeader = http.Header{peakPlatformChannelHeader: []string{peakPlatformChannel}}
 		}
 	} else {
 		tr.DialContext = netguard.AgentEgress.Transport(nil).DialContext
 	}
-	return &http.Client{Timeout: 20 * time.Second, Transport: tr}
+	return &http.Client{
+		Timeout:       20 * time.Second,
+		Transport:     peakChannelTransport{base: tr, channel: peakPlatformChannel},
+		CheckRedirect: netguard.AgentEgress.CheckRedirect,
+	}
 }
 
 // peakScopeHosts 授权目标域范围：资产库里已发现的 host（去重截断）。人工直取

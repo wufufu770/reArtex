@@ -88,6 +88,35 @@ var enrichEgress = netguard.Policy{
 	LoopbackEscapeEnv: "ARTEX_ENRICH_EGRESS_ALLOW_LOOPBACK",
 }
 
+// enrichPlatformChannel 是平台通道白名单（traffic/platform_channels.go、
+// ARTEX_PLATFORM_CHANNELS 启动期装载）中登记的「enrich」无任务通道名。
+// 头部只是声明、不是防伪边界：放行裁决取决于 operator 为该通道登记的最小主机表；
+// 本处不写任何通配/全放主机、不放宽 MITM 出网闸、不伪造任务范围身份。
+const (
+	platformChannelHeader = "X-Artex-Channel"
+	enrichPlatformChannel = "enrich"
+)
+
+// channelTransport 在请求发出前注入平台通道声明头。
+// 明文代理请求与 CONNECT 隧道分别由 RoundTrip 和 Transport.ProxyConnectHeader
+// 覆盖（Go 不会把内层请求头复制到 CONNECT）。
+type channelTransport struct {
+	base    http.RoundTripper
+	channel string
+}
+
+func (t channelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	out := req.Clone(req.Context())
+	out.Header.Set(platformChannelHeader, t.channel)
+	return t.base.RoundTrip(out)
+}
+
+func (t channelTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 // New builds the engine. proxy() returns the recording-proxy address to route HTTP
 // probes through (so they land in the traffic store), evaluated per request so the
 // runtime traffic-capture toggle takes effect live; "" = direct. Returns a usable
@@ -138,6 +167,8 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 // performs CheckDestination + CheckURLHost on the real target before dialing.
 // TLS verification stays off (MITM proxy re-signs; pentest targets are often
 // self-signed) and redirects are never followed, keeping probes within one hop.
+// Requests carry the registered platform channel declaration so capture-proxy
+// egress gating can match the operator-configured minimal host table.
 func buildClient(proxyAddr string, timeout time.Duration) *http.Client {
 	base := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
@@ -154,9 +185,12 @@ func buildClient(proxyAddr string, timeout time.Duration) *http.Client {
 		}
 		tr = base
 		tr.Proxy = http.ProxyURL(pu)
+		// HTTPS 经 HTTP 代理的 CONNECT 由代理的 authProxy 闸判定，必须带通道声明；
+		// 未被 operator 登记或主机不在最小主机表内仍由出网闸拒绝（fail-closed）。
+		tr.ProxyConnectHeader = http.Header{platformChannelHeader: []string{enrichPlatformChannel}}
 	}
 	return &http.Client{
-		Transport: tr,
+		Transport: channelTransport{base: tr, channel: enrichPlatformChannel},
 		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -385,6 +419,12 @@ func (c *engineCore) doHTTP(id int64, rawURL string) {
 		return
 	}
 	defer resp.Body.Close()
+	// 出网闸拒绝（403 + X-Artex-Egress-Decision: deny）是平台判定，不是目标站
+	// 响应；跳过 UpsertHTTPService，避免把 403 写成资产状态污染资产图。
+	if resp.StatusCode == http.StatusForbidden &&
+		strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Artex-Egress-Decision")), "deny") {
+		return
+	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody)) // cap 1 MiB
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))

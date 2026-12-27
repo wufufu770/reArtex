@@ -232,6 +232,17 @@ func (d *DomainRetriever) Fetch(ctx context.Context, query string) ([]SourceDocu
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// 重定向后的最终 URL 必须复验范围：即使调用方注入的客户端跟随了跨主机
+	// 跳转，也不得把范围外主机正文当作授权来源回显。
+	final := u
+	if resp.Request != nil && resp.Request.URL != nil {
+		final = resp.Request.URL.String()
+		if !d.inScope(resp.Request.URL.Hostname()) {
+			return nil, fmt.Errorf("最终 URL %q 的 host %s 不在授权目标域范围", final, resp.Request.URL.Hostname())
+		}
+	} else if !d.inScope(req.URL.Hostname()) {
+		return nil, fmt.Errorf("最终 URL %q 的 host 不在授权目标域范围", final)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -244,7 +255,7 @@ func (d *DomainRetriever) Fetch(ctx context.Context, query string) ([]SourceDocu
 		return nil, fmt.Errorf("空响应")
 	}
 	return []SourceDocument{{
-		URL: u, RetrievedAt: time.Now().UTC().Format(time.RFC3339),
+		URL: final, RetrievedAt: time.Now().UTC().Format(time.RFC3339),
 		PathwayUsed: "domain_direct", RawText: text,
 	}}, nil
 }

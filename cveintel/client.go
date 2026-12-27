@@ -38,6 +38,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/netguard"
 )
 
 // 契约与上限常量。
@@ -110,8 +112,10 @@ func New(baseURL string) (*Client, error) {
 		return nil, fmt.Errorf("cveintel: base URL 不得含 userinfo/query/fragment")
 	}
 	return &Client{
-		base:  strings.TrimRight(raw, "/"),
-		hc:    &http.Client{Timeout: DefaultTimeout},
+		base: strings.TrimRight(raw, "/"),
+		// 不自动跟随重定向（拒绝跨主机与协议降级）；请求本身零凭据头，
+		// 因而不会因重定向泄漏任何认证信息。
+		hc:    &http.Client{Timeout: DefaultTimeout, CheckRedirect: netguard.AgentEgress.CheckRedirect},
 		max:   MaxResponseBytes,
 		cache: &resultCache{entries: make(map[string]cacheEntry)},
 		now:   time.Now,
@@ -127,7 +131,7 @@ func URLFromEnv() string {
 // WithTimeout 返回带自定义超时的副本（测试与特殊调用用；常规路径用 ctx）。
 func (c *Client) WithTimeout(d time.Duration) *Client {
 	cp := *c
-	cp.hc = &http.Client{Timeout: d}
+	cp.hc = &http.Client{Timeout: d, CheckRedirect: netguard.AgentEgress.CheckRedirect}
 	return &cp
 }
 

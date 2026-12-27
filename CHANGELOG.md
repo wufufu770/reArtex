@@ -1,3 +1,13 @@
+## 0.18.498 — fix(egress/compose)：平台通道身份/重定向/sidecar 来源闸与 capture 路径（W4c）
+
+**现状（替换后审查报告 §3.1 发现 1/2/8/9/10）**：采集代理 ON 时 enrich/peaksearch 无通道身份恒 403（enrich 还把 403 写回资产状态码）；peaksearch/cveintel 无 `CheckRedirect`；sidecar 默认 `:8400` 全网卡无鉴权；`capture_stop` 回显宿主机 pcap 绝对路径。
+
+**落地**：enrich 与 peaksearch 改用受限平台通道声明 `X-Artex-Channel: enrich`（含 CONNECT 头与最小主机表约束，不放宽任何出网闸；enrich 对 `X-Artex-Egress-Decision: deny` 403 跳过资产回写）；peaksearch/cveintel 补 `netguard.AgentEgress.CheckRedirect` 与终点 `inScope` 复验；sidecar 默认 `127.0.0.1:8400` + `localOrTokenGate`（token 或显式 `CVE_MCP_ALLOW_PRIVATE_NET=1` 私有内网，compose 同步显式开关避免内网调用 403）；`capture_stop` 只回 `capture_id` 与文件名。
+
+**验证**：6 组先红后绿断言全过；`./enrich ./peaksearch ./cveintel`、`reartex-cve-mcp ./...`、`./server` 定向（含假 adb 实跑）全绿；`go build ./...`/`go vet`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.497 — perf(resources)：渲染/附件转换并发闸与 PNG 有界读（W4b）
 
 **现状（替换后审查报告 §3.1 发现 3a/3b）**：`renderpipeline/render.go` 每次请求新建 renderer 无并发闸、`os.ReadFile(shot)` 无字节上限、超时只杀直接子进程；`server/finding_attachments.go:104-109` `go ConvertAttachment` 无并发上限，`attachment/convert.go` 页图整份常驻内存。先钉断言实测第 4 个渲染请求放行、17MiB 截图全量读入、4 槽满第 5 个转换仍放行。
