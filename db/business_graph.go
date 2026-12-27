@@ -819,7 +819,9 @@ func (d *DB) BatchUpdateBizDiffStatus(ids []int64, status, reason string) (appli
 		}
 		n, er := res.RowsAffected()
 		if er != nil {
-			return applied, failed, fmt.Errorf("读取批量更新差异结果失败(id=%d): %w", id, er)
+			// 前 len(applied) 条 UPDATE 已各自提交：返回已应用/失败清单供调用方落
+			// 「部分应用 + 中断」审计，绝不静默丢失已生效事实。
+			return applied, failed, fmt.Errorf("读取批量更新差异结果失败(id=%d，前 %d 条已提交，部分应用): %w", id, len(applied), er)
 		}
 		if n == 0 {
 			failed = append(failed, id)

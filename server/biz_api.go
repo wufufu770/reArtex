@@ -170,23 +170,36 @@ func (s *Server) bizDiffBatchDecisionHandler(w http.ResponseWriter, r *http.Requ
 		writeErr(w, 400, "ids 必填")
 		return
 	}
+	// 审计口径统一：正常完成与「部分应用 + 中断」都落一次审计链（含 applied/
+	// failed）；中断时另记 partial=1 与错误摘要，绝不静默丢失已提交裁决。
+	appendAudit := func(applied, failed []int64, partialErr error) {
+		body := map[string]any{"ids": req.IDs, "status": req.Status,
+			"reason": req.Reason, "applied": applied, "failed": failed}
+		reason := fmt.Sprintf("status=%s applied=%d failed=%d", req.Status, len(applied), len(failed))
+		if partialErr != nil {
+			body["partial"] = true
+			body["error"] = partialErr.Error()
+			reason += fmt.Sprintf(" partial=1 err=%s", partialErr.Error())
+		}
+		auditBody, _ := json.Marshal(body)
+		if _, err := pg.AppendAuditEvent(db.AuditEvent{
+			Actor:    "operator",
+			ToolName: "biz",
+			Action:   "diff-batch-decision",
+			Reason:   reason,
+			Payload:  auditBody,
+			Source:   "biz-diff",
+		}); err != nil {
+			log.Printf("[biz] 批量裁决审计链写入失败（忽略）: %v", err)
+		}
+	}
 	applied, failed, berr := pg.BatchUpdateBizDiffStatus(req.IDs, req.Status, req.Reason)
 	if berr != nil {
+		appendAudit(applied, failed, berr)
 		writeErr(w, 400, berr.Error())
 		return
 	}
-	auditBody, _ := json.Marshal(map[string]any{"ids": req.IDs, "status": req.Status,
-		"reason": req.Reason, "applied": applied, "failed": failed})
-	if _, err := pg.AppendAuditEvent(db.AuditEvent{
-		Actor:    "operator",
-		ToolName: "biz",
-		Action:   "diff-batch-decision",
-		Reason:   fmt.Sprintf("status=%s applied=%d failed=%d", req.Status, len(applied), len(failed)),
-		Payload:  auditBody,
-		Source:   "biz-diff",
-	}); err != nil {
-		log.Printf("[biz] 批量裁决审计链写入失败（忽略）: %v", err)
-	}
+	appendAudit(applied, failed, nil)
 	writeJSON(w, 200, map[string]any{"ok": len(failed) == 0, "applied": applied, "failed": failed})
 }
 

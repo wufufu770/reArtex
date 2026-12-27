@@ -31,6 +31,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -238,7 +239,9 @@ WHERE exploration_id=$1 AND kind='note' AND metadata->>'dedup_key'=$2
 ORDER BY id DESC LIMIT 1`, tk.ExplorationID, fmt.Sprintf("%d|%s@%s|%s", in.TaskID, pkg, ver, vid)).Scan(&probeID)
 	if pErr == nil {
 		if _, uerr := d.Exec(`UPDATE osv_event_dedup SET activity_id=$2 WHERE id=$1`, existID, probeID); uerr != nil {
-			return probeID, true, nil
+			// 尾写失败绝不可按成功返回：占位 -1 若残留，同键此后恒命中「他方自愈
+			// 进行中」永不重试。释放占位并上抛可重试错误。
+			return 0, false, releaseOSVHealPlaceholder(d, existID, uerr, "探测回填台账")
 		}
 		return probeID, true, nil
 	}
@@ -253,9 +256,29 @@ ORDER BY id DESC LIMIT 1`, tk.ExplorationID, fmt.Sprintf("%d|%s@%s|%s", in.TaskI
 		return 0, false, fmt.Errorf("osv 事件自愈落时间线失败（占位已释放，可重试）: %w", aerr)
 	}
 	if _, uerr := d.Exec(`UPDATE osv_event_dedup SET activity_id=$2 WHERE id=$1`, existID, actID2); uerr != nil {
-		return actID2, true, nil
+		// 同上：activity 已落但台账仍为 -1，释放占位后上抛，重试时探测兜底不双写。
+		return 0, false, releaseOSVHealPlaceholder(d, existID, uerr, "补落回填台账")
 	}
 	return actID2, true, nil
+}
+
+// releaseOSVHealPlaceholder 自愈尾写失败时释放 -1 占位（仅当仍是本方占位），
+// 记明确日志并包装原错上抛，确保同键可重试且分叉可观测。
+func releaseOSVHealPlaceholder(d *DB, existID int64, cause error, stage string) error {
+	res, rerr := d.Exec(`UPDATE osv_event_dedup SET activity_id=0 WHERE id=$1 AND activity_id=$2`,
+		existID, osvHealInFlight)
+	if rerr != nil {
+		log.Printf("[osv] 自愈%s失败，释放占位失败 ledger=%d: cause=%v release=%v", stage, existID, cause, rerr)
+		return fmt.Errorf("osv 事件自愈%s失败（释放占位失败 %v，占位可能残留 -1，可重试）: %w", stage, rerr, cause)
+	}
+	n, nerr := res.RowsAffected()
+	if nerr != nil || n == 0 {
+		log.Printf("[osv] 自愈%s失败，占位释放未确认 ledger=%d: cause=%v rows=%d rowsErr=%v",
+			stage, existID, cause, n, nerr)
+		return fmt.Errorf("osv 事件自愈%s失败（占位释放未确认 rows=%d err=%v，可重试）: %w", stage, n, nerr, cause)
+	}
+	log.Printf("[osv] 自愈%s失败，已释放占位 ledger=%d: %v", stage, existID, cause)
+	return fmt.Errorf("osv 事件自愈%s失败（已释放占位，可重试）: %w", stage, cause)
 }
 
 // appendOSVActivity 经既有通道落一条 note（Worker=system——平台侧留痕先例）。

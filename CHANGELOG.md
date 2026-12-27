@@ -1,3 +1,13 @@
+## 0.18.440 — fix(osv/manager/biz)：自愈占位释放/CAS读错/批量部分写审计（STEP3-17 AR1）
+
+**现状**：OSV 去重自愈尾写吞错致 `activity_id=-1` 永久卡死；`claimIntentInTx` CAS 吞 `RowsAffected()` 误判被领走；批量差异裁决中途报错部分已提交却跳过审计链。
+
+**落地**：OSV 尾写失败释放占位并包装上抛可重试；`claimIntentInTx` 显式判错上抛；`biz_api` 抽统一 `appendAudit`，中断分支先落「部分应用 + 中断」审计再返 400。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.439 — fix(web/findings/agent-editor/tools)：陈旧错误面与settingsUnknown（STEP3-17 AQ2）
 
 **现状**：发现页 `retryLoads` 不重拉未轮询的资产树/已折叠失败分组致错误横幅永久留存；AgentEditor MCP 列表失败误报「MCP 未启用」；系统工具页 settings 失败误禁流量工具并输出「共 0 个」。

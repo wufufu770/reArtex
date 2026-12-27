@@ -2410,7 +2410,11 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`,
 	if err != nil {
 		return false, fmt.Errorf("认领意图失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取认领意图影响行数失败: %w", err)
+	}
+	if n != 1 {
 		return false, nil // 已被别人领走（或已经不是 open）
 	}
 	if err := tx.Commit(); err != nil {
