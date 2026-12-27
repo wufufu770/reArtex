@@ -32,22 +32,41 @@ type mpRuntimeProxy struct {
 
 var mpRuntime = &mpRuntimeProxy{}
 
-// mpRuntimeSetURL 更新反代目标（REST 设置时调用；空串=清除）。
-func mpRuntimeSetURL(raw string) error {
+// parseRuntimeURL 校验并解析反代目标（空串=清除）。REST 写路径先校验、
+// 落库成功后再切内存目标，两者共用同一校验口径（C-P2-10）。
+func parseRuntimeURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
-	mpRuntime.mu.Lock()
-	defer mpRuntime.mu.Unlock()
 	if raw == "" {
-		mpRuntime.url = nil
-		mpRuntime.proxy = nil
-		return nil
+		return nil, nil
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return errRuntimeScheme
+		return nil, errRuntimeScheme
+	}
+	return u, nil
+}
+
+// mpRuntimeValidateURL 只校验不改内存目标（先落库前的输入闸）。
+func mpRuntimeValidateURL(raw string) error {
+	_, err := parseRuntimeURL(raw)
+	return err
+}
+
+// mpRuntimeSetURL 更新反代目标（REST 设置时调用；空串=清除）。
+func mpRuntimeSetURL(raw string) error {
+	u, err := parseRuntimeURL(raw)
+	if err != nil {
+		return err
+	}
+	mpRuntime.mu.Lock()
+	defer mpRuntime.mu.Unlock()
+	if u == nil {
+		mpRuntime.url = nil
+		mpRuntime.proxy = nil
+		return nil
 	}
 	mpRuntime.url = u
 	mpRuntime.proxy = httputil.NewSingleHostReverseProxy(u)

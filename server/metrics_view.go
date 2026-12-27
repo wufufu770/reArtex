@@ -126,10 +126,14 @@ FROM llm_usage WHERE latency_ms > 0 GROUP BY 1 ORDER BY 2 DESC LIMIT 12`)
 		hitRate = float64(cacheRead) / float64(inputSum)
 	}
 	var share *db.CacheShareStat
-	if sh, err := pg.CacheShareGlobal(); err == nil {
-		share = sh
-		sharedRatio = sh.SharedRatio
+	sh, err := pg.CacheShareGlobal()
+	if err != nil {
+		// METRICS-ERR-VIS-1：不得把缓存共享统计失败吞成 0 冒充真实值。
+		writeErr(w, 500, "缓存共享统计失败: "+logMetricError("llmStats CacheShareGlobal", err).Error())
+		return
 	}
+	share = sh
+	sharedRatio = sh.SharedRatio
 	writeJSON(w, 200, map[string]any{
 		"total_calls": total, "errors": errN,
 		"input_tokens": inputSum, "output_tokens": outputSum,

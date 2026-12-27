@@ -1,3 +1,13 @@
+## 0.18.363 — fix(server)：先校验后落库/软链导入/反代回滚/指标预算不伪造0（STEP3-4 J1）
+
+**现状**：`execution_profile_api` 先落库后校验；`asset_import` 仅 Clean+Stat 可随软链越界；小程序反代先切内存后写 DB，失败回显已切；`metrics_view`/`token_budget_api` 吞错用 0 冒充真实值。
+
+**落地**：先归一化校验再落库；`asset_import` 逐段 `Lstat`/`EvalSymlinks` 现形并拒越界；反代先 `SetSetting` 后切内存且异常回滚；指标/预算错误记日志并返回 500。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.361 — fix(agent/config)：目标缓存失效/可靠性/XSS上下文/CSP与错误上抛（STEP3-4 G4）
 
 **现状**：`prove_goal`/`set_goals` 后 `list_goals` 15 分钟旧缓存；bg_task 完成提醒先于 CAS 关账；http_probe 无总上限；XSS 机械断言可假通过；`batch_tools` 绕过角色闸与 panic 兜底；文件导入缺 `AddAutoScope`/`InvalidateEgressHosts`；config 包 `Getwd`/`Unmarshal`/`MkdirAll` 吞错与 panic。

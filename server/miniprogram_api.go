@@ -264,15 +264,25 @@ func (s *Server) mpRuntimeSetHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求体非法")
 		return
 	}
-	if err := mpRuntimeSetURL(req.URL); err != nil {
+	// C-P2-10：先校验、再落库、最后切内存反代目标——写失败时内存与 GET 回显
+	// 保持旧值，不出现「500 但目标已切新值」的分裂。
+	clean := strings.TrimSpace(req.URL)
+	if err := mpRuntimeValidateURL(clean); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := s.m.pg.SetSetting("miniprogram_runtime_url", strings.TrimSpace(req.URL)); err != nil {
+	prev, _, _ := s.m.pg.GetSetting("miniprogram_runtime_url")
+	if err := s.m.pg.SetSetting("miniprogram_runtime_url", clean); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "url": strings.TrimSpace(req.URL)})
+	if err := mpRuntimeSetURL(clean); err != nil {
+		// 理论上已被上方校验拦下；万一失败则回滚 settings，保持持久化与内存一致。
+		_ = s.m.pg.SetSetting("miniprogram_runtime_url", prev)
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "url": clean})
 }
 
 // taskHostTargetsHandler 处理 PUT /api/tasks/{id}/host-targets：任务级宿主授权

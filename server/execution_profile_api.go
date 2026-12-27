@@ -100,13 +100,9 @@ func (s *Server) executionProfilePatch(w http.ResponseWriter, r *http.Request) {
 	diff, mode = agent.AssessAutoProfile(t.Goal, t.Description, 0, 0, diff, mode)
 	// 显式非法值在 Resolve 里回落默认（档位是运营旋钮，坏输入不炸任务）。
 	p := agent.ResolveExecutionProfile(diff, mode)
-	// 算力档只在请求真带了 difficulty/mode 时才写入与播报——只切授权面的
-	// 请求不应重置既有档位，更不该播一条误导性的「执行档位切换」。
-	profileChanged := req.Difficulty != nil || req.Mode != nil
-	if profileChanged {
-		s.engine.SetExecutionProfile(taskIDInt, p)
-	}
-	// 任务授权面（0.15.26）：独立于算力档，只传了 engagement 时算力档保持不变。
+	// 先校验全部输入，再落库与写活动流（C-P2-8）：此前先 SetExecutionProfile
+	// 后校验 engagement_profile，非法值返 400 但算力档已被改。非法输入零写入。
+	// 任务授权面（0.15.26）：独立于算力档，只传了 engagement 时算力档保持不变；
 	// 非法值 400（授权面坏值不静默回落，与 createTask 同口径）。
 	engagementChanged := ""
 	if req.EngagementProfile != nil {
@@ -119,13 +115,21 @@ func (s *Server) executionProfilePatch(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, "数据库未装配")
 			return
 		}
-		if err := s.m.pg.SetTaskEngagementProfile(taskIDInt, normalized); err != nil {
+		engagementChanged = normalized
+	}
+	// 算力档只在请求真带了 difficulty/mode 时才写入与播报——只切授权面的
+	// 请求不应重置既有档位，更不该播一条误导性的「执行档位切换」。
+	profileChanged := req.Difficulty != nil || req.Mode != nil
+	if profileChanged {
+		s.engine.SetExecutionProfile(taskIDInt, p)
+	}
+	if engagementChanged != "" {
+		if err := s.m.pg.SetTaskEngagementProfile(taskIDInt, engagementChanged); err != nil {
 			writeErr(w, 500, "授权面写入失败: "+err.Error())
 			return
 		}
-		engagementChanged = normalized
 		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-			Summary: "任务授权面切换：" + engagementLabel(normalized) +
+			Summary: "任务授权面切换：" + engagementLabel(engagementChanged) +
 				"（合并闸自动放行出口按档收紧；审计与审批页可查每次确认）"})
 	}
 	if profileChanged {

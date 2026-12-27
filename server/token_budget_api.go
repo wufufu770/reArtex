@@ -103,11 +103,20 @@ func (s *Server) pgTaskAttribution(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	resp := map[string]any{"attribution": rows}
-	if total, err := pg.TotalTokensForTask(taskID); err == nil {
-		resp["total_tokens"] = total
+	// METRICS-ERR-VIS-1：用量/预算评估失败必须记日志并暴露错误，不得吞成
+	// 缺字段或 0 冒充真实值（C-P2-11）。
+	total, err := pg.TotalTokensForTask(taskID)
+	if err != nil {
+		writeErr(w, 500, "任务 token 用量统计失败: "+logMetricError("pgTaskAttribution TotalTokensForTask", err).Error())
+		return
 	}
-	if usage, err := pg.EvaluateTokenBudget(taskID); err == nil && usage != nil {
+	usage, err := pg.EvaluateTokenBudget(taskID)
+	if err != nil {
+		writeErr(w, 500, "任务预算评估失败: "+logMetricError("pgTaskAttribution EvaluateTokenBudget", err).Error())
+		return
+	}
+	resp := map[string]any{"attribution": rows, "total_tokens": total}
+	if usage != nil {
 		resp["budget"] = usage
 	}
 	writeJSON(w, 200, resp)

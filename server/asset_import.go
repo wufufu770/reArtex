@@ -38,8 +38,44 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "path 必须在工作区内")
 		return
 	}
-	if _, err := os.Stat(clean); err != nil {
+	// 逐段 Lstat/EvalSymlinks 现形并拒越界（C-P2-9，口径同 mpArtifactsPathCheck）：
+	// 仅 Clean + os.Stat 会跟随软链，工作区内指向工作区外的符号链接可越界读文件。
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		writeErr(w, 500, "工作目录不可用: "+err.Error())
+		return
+	}
+	cur := root
+	for _, seg := range strings.Split(filepath.ToSlash(strings.TrimPrefix(clean, root+string(filepath.Separator))), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			writeErr(w, 400, "文件不存在: "+err.Error())
+			return
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			realCur, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				writeErr(w, 400, "符号链接目标不可用: "+err.Error())
+				return
+			}
+			if realCur != realRoot && !strings.HasPrefix(realCur, realRoot+string(filepath.Separator)) {
+				writeErr(w, 400, "符号链接越界: "+cur+" -> "+realCur)
+				return
+			}
+			cur = realCur // 后续段在真实目标下继续校验
+		}
+	}
+	fi, err := os.Stat(cur)
+	if err != nil {
 		writeErr(w, 400, "文件不存在: "+err.Error())
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		writeErr(w, 400, "path 必须是普通文件")
 		return
 	}
 	hits, err := agent.ParseTabularHosts(clean)
