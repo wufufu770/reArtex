@@ -1,3 +1,13 @@
+## 0.18.434 — fix(scripts/migration)：分区月份截断优先保留当前月与次月（STEP3-16 AO3）
+
+**现状**：`migrate-llm-usage-partition.sh` `sort -u | head -12` 升序截断丢排最后的当前月与次月，演练分区不含最新月份。
+
+**落地**：改 `sort -ru | head -12 | sort`，先取最新 12 个月再升序恢复分区边界顺序；当前月与次月作为最大值必入选，≤12 月时集合不变。
+
+**验证**：`bash -n` 与 `git diff --check` 全绿，月份集合静态推演通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.433 — fix(db/rowsaffected-rest)：22处RowsAffected错误显式上抛（STEP3-16 AO2）
 
 **现状**：8 个 db 文件共 22 处写路径吞 `RowsAffected()` 错误，误报业务状态；`db/legacy.go:264` 既有修复已核对不回退。

@@ -145,6 +145,7 @@ for TABLE in llm_usage llm_records activity; do
 done
 
 # 演练月份：三表现有月份的并集 + 当前月与次月（最多 12 个月，避免长历史一次铺开）。
+# 先按 YYYY-MM 降序取最新的 12 个月以保证当前月与次月始终保留，再升序恢复分区边界顺序。
 RAW_MONTHS="$(psql_query -c "
 SELECT to_char(date_trunc('month', ts AT TIME ZONE 'UTC'), 'YYYY-MM') FROM llm_usage WHERE ts IS NOT NULL
 UNION
@@ -156,7 +157,7 @@ SELECT to_char(date_trunc('month', now() AT TIME ZONE 'UTC'), 'YYYY-MM')
 UNION
 SELECT to_char(date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month', 'YYYY-MM');
 ")"
-mapfile -t MONTHS < <(printf '%s\n' "$RAW_MONTHS" | grep -E '^[0-9]{4}-(0[1-9]|1[0-2])$' | sort -u | head -12)
+mapfile -t MONTHS < <(printf '%s\n' "$RAW_MONTHS" | grep -E '^[0-9]{4}-(0[1-9]|1[0-2])$' | sort -ru | head -12 | sort)
 if [ "${#MONTHS[@]}" -eq 0 ]; then
   echo "错误：无法从派生库推导合法演练月份" >&2
   exit 4
