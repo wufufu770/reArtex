@@ -183,33 +183,41 @@ export default function IDScanPage() {
     }
   }, []);
 
-  // 请求序号 + 筛选/扫描代次归属守卫（P2-7）：切筛选或扫描后，迟到响应不得
-  // 用旧筛选的候选与 counts 覆盖新视图。
+  // 请求序号 + 筛选/扫描代次归属守卫（P2-7）：归属在渲染期同步当前筛选与扫描代次
+  // （业务图/Worklink 同口径），不由 loadCandidates 写入；切筛选或扫描后，迟到响应
+  // 不得用旧筛选的候选与 counts 覆盖新视图，复核在途切筛选也不劫持归属。
   const candidateSeqRef = React.useRef(0);
-  const candidateOwnerRef = React.useRef("");
-  const scanEpochRef = React.useRef(0);
+  const [scanEpoch, setScanEpoch] = React.useState(0);
+  const candidateOwnerRef = React.useRef({ statusFilter, onlyNoTraffic, epoch: scanEpoch });
+  candidateOwnerRef.current = { statusFilter, onlyNoTraffic, epoch: scanEpoch };
 
-  const loadCandidates = React.useCallback(
-    async (epoch = scanEpochRef.current) => {
-      const seq = ++candidateSeqRef.current;
-      const owner = `${statusFilter}|${onlyNoTraffic ? "1" : "0"}#${epoch}`;
-      candidateOwnerRef.current = owner;
-      const fresh = () => seq === candidateSeqRef.current && candidateOwnerRef.current === owner;
-      const q = new URLSearchParams({ limit: "500" });
-      if (statusFilter !== "") q.set("status", statusFilter);
-      if (onlyNoTraffic) q.set("no_traffic", "1");
-      try {
-        const r = await http<{ candidates: Candidate[]; counts: Counts }>(`/idscan/candidates?${q.toString()}`);
-        if (!fresh()) return;
-        setCandidates(Array.isArray(r.candidates) ? r.candidates : []);
-        setCounts(r.counts ?? { pending: 0, confirmed: 0, false_positive: 0, no_traffic: 0 });
-      } catch (e) {
-        if (!fresh()) return;
-        toast.error(`候选加载失败：${errMsg(e)}`);
-      }
-    },
-    [statusFilter, onlyNoTraffic],
-  );
+  const loadCandidates = React.useCallback(async () => {
+    const owner = candidateOwnerRef.current;
+    if (statusFilter !== owner.statusFilter || onlyNoTraffic !== owner.onlyNoTraffic || scanEpoch !== owner.epoch) {
+      return; // 旧筛选/旧代次闭包：不改写归属，也不作废当前视图的请求
+    }
+    const seq = ++candidateSeqRef.current;
+    const fresh = () =>
+      seq === candidateSeqRef.current &&
+      statusFilter === candidateOwnerRef.current.statusFilter &&
+      onlyNoTraffic === candidateOwnerRef.current.onlyNoTraffic &&
+      scanEpoch === candidateOwnerRef.current.epoch;
+    const q = new URLSearchParams({ limit: "500" });
+    if (statusFilter !== "") q.set("status", statusFilter);
+    if (onlyNoTraffic) q.set("no_traffic", "1");
+    try {
+      const r = await http<{ candidates: Candidate[]; counts: Counts }>(`/idscan/candidates?${q.toString()}`);
+      if (!fresh()) return;
+      setCandidates(Array.isArray(r.candidates) ? r.candidates : []);
+      setCounts(r.counts ?? { pending: 0, confirmed: 0, false_positive: 0, no_traffic: 0 });
+    } catch (e) {
+      if (!fresh()) return;
+      toast.error(`候选加载失败：${errMsg(e)}`);
+    }
+  }, [statusFilter, onlyNoTraffic, scanEpoch]);
+  // 复核后始终按当前筛选/代次刷新，不调用触发复核时捕获的旧闭包。
+  const loadCandidatesRef = React.useRef(loadCandidates);
+  loadCandidatesRef.current = loadCandidates;
 
   // 候选随筛选变化重拉；指纹库只在首屏拉一次（扫描不改指纹）。
   React.useEffect(() => {
@@ -229,7 +237,7 @@ export default function IDScanPage() {
       const r = await http<Summary>("/idscan/scan", { method: "POST" });
       setSummary(r);
       toast.success(`扫描完成：${r.candidates} 个候选（无流量覆盖 ${r.no_traffic} 个）`);
-      await loadCandidates(++scanEpochRef.current);
+      setScanEpoch((e) => e + 1); // 渲染期同步新代次并触发按当前筛选重拉
     } catch (e) {
       toast.error(`扫描失败：${errMsg(e)}`);
     } finally {
@@ -244,10 +252,10 @@ export default function IDScanPage() {
       toast.success(
         status === "confirmed" ? `已确认「${c.product}」（未产生 finding）` : `已标记「${c.product}」为误报`,
       );
-      await loadCandidates();
+      await loadCandidatesRef.current();
     } catch (e) {
       toast.error(`复核失败：${errMsg(e)}`);
-      await loadCandidates(); // 多半是被别人先复核了：刷新到最新状态
+      await loadCandidatesRef.current(); // 多半是被别人先复核了：刷新到最新状态
     } finally {
       setReviewing(0);
     }

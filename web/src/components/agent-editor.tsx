@@ -78,10 +78,15 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [skillVisible, setSkillVisible] = React.useState<string[]>([]);
   // 可见性串行提交 + 按功能键逐项回滚（P2-5）：后端是整数组 PUT，并发会互相覆盖；
   // 每个键记在途序号，失败只撤销该次失败的键，不把其它开关退回旧快照。
+  // visGen/visAgent 代次归属：reload 与 agentKey 切换作废旧队列项与在途 PUT，
+  // 避免旧 Agent 的可见性 PUT 或迟到回写覆盖新 Agent 与新快照。
   const visRef = React.useRef({ mcp: [] as number[], skill: [] as string[] });
   const visSeqRef = React.useRef(0);
   const visPendingRef = React.useRef<Map<string, number>>(new Map());
   const visQueueRef = React.useRef(Promise.resolve());
+  const visGenRef = React.useRef(0);
+  const visAgentRef = React.useRef(agentKey);
+  visAgentRef.current = agentKey;
   const [preview, setPreview] = React.useState("");
   const [maxTurns, setMaxTurns] = React.useState("0");
   const [runSecs, setRunSecs] = React.useState("600");
@@ -147,12 +152,31 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     [],
   );
 
-  const reload = React.useCallback(() => {
+  // agentKey 切换：递增可见性代次并清空旧队列/在途标记，旧 Agent 的 PUT 与
+  // 成功/失败回写一律失效，不与新 Agent 共享 visRef。
+  React.useEffect(() => {
+    visGenRef.current += 1;
+    visSeqRef.current = 0;
+    visPendingRef.current.clear();
+    visQueueRef.current = Promise.resolve();
+    visRef.current = { mcp: [], skill: [] };
+    setMcpVisible([]);
+    setSkillVisible([]);
+  }, [agentKey]);
+
+  const reload = React.useCallback(async () => {
+    // 先等可见性队列排空，避免 GET 与在途 PUT 竞态把 UI 写回旧快照；
+    // agentKey 切换时上方 effect 已把队列重置为已决，不会阻塞。
+    await visQueueRef.current.catch(() => {});
+    const gen = visGenRef.current;
+    const key = agentKey;
+    if (gen !== visGenRef.current || key !== visAgentRef.current) return;
     setNotFound(false);
     setLoadError("");
     api
-      .getAgent(agentKey)
+      .getAgent(key)
       .then((d) => {
+        if (gen !== visGenRef.current || key !== visAgentRef.current) return;
         setDetail(d);
         setPrompt(d.prompt ?? "");
         setVariables(d.variables ?? []);
@@ -176,6 +200,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setTtTurnsDefault(d.task_timeout_wrapup_max_turns_default ?? 5);
       })
       .catch((e) => {
+        if (gen !== visGenRef.current || key !== visAgentRef.current) return;
         if (e instanceof ApiError && e.status === 404) {
           setNotFound(true);
           setDetail(null);
@@ -184,7 +209,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         // 非 404 读取失败：保留上次成功的 detail，不伪装成「未找到 Agent」
         setLoadError(e instanceof Error ? e.message : String(e));
       })
-      .finally(() => setLoaded(true));
+      .finally(() => {
+        if (gen === visGenRef.current && key === visAgentRef.current) setLoaded(true);
+      });
   }, [agentKey, applyVisState]);
   // 绑定模型变化 → 查注册表刷新思考档位选项（批次 B）。绑定=该 profile 的模型；
   // 未绑定=default profile 的模型（近似「跟随任务/全局」时的真实落点）。
@@ -211,7 +238,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     };
   }, [boundModel]);
   React.useEffect(() => {
-    reload();
+    void reload();
   }, [reload]);
 
   async function doPreview() {
@@ -304,8 +331,11 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   function enqueueVisibility(group: "mcp" | "skill", item: number | string, on: boolean, okMsg: string) {
     const key = `${group}:${String(item)}`;
     const seq = ++visSeqRef.current;
+    const gen = visGenRef.current;
+    const keyAgent = agentKey;
     visPendingRef.current.set(key, seq);
     visQueueRef.current = visQueueRef.current.then(async () => {
+      if (gen !== visGenRef.current || keyAgent !== visAgentRef.current) return; // 代次失效/已切 Agent
       if (visPendingRef.current.get(key) !== seq) return; // 同键已有更新的点击，跳过旧操作
       const cur = visRef.current;
       const next =
@@ -320,12 +350,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
             };
       applyVisState(() => next);
       try {
-        await api.setAgentVisibility(agentKey, next.mcp, next.skill);
+        await api.setAgentVisibility(keyAgent, next.mcp, next.skill);
+        // 按代次判断：在途期间 reload/切 Agent 则不作废新视图，也不回写旧快照
+        if (gen !== visGenRef.current || keyAgent !== visAgentRef.current) return;
         if (visPendingRef.current.get(key) !== seq) return; // 在途期间被同键新点击取代
         visPendingRef.current.delete(key);
+        applyVisState(() => next); // 成功分支回写本次后端确认的权威快照
         toast.success(okMsg);
         onSaved?.(); // refresh the list so the card's MCP/Skill counts stay in sync
       } catch (e) {
+        if (gen !== visGenRef.current || keyAgent !== visAgentRef.current) return;
         if (visPendingRef.current.get(key) !== seq) return;
         visPendingRef.current.delete(key);
         // 仅回滚本次失败的键，保留其余已成功/在途的开关。

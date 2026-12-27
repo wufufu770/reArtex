@@ -1,3 +1,13 @@
+## 0.18.376 — fix(web)：Self-Evolve 首屏门禁/IDScan 归属/AgentEditor 队列代次（STEP3-6 N1）
+
+**现状**：Self-Evolve 首屏 GET 返回前可空值保存抹掉 Amber 配置；IDScan 复核旧闭包可覆写 `candidateOwnerRef` 劫持筛选归属；AgentEditor 可见性队列与 `reload()`/`agentKey` 切换无互斥，可 UI/后端不一致与跨 Agent 覆盖。
+
+**落地**：Self-Evolve 保存按钮与 `saveAmber` 同时门禁 `!status || statusLoading || statusError`；IDScan 归属渲染期同步且 `review()` 走 `loadCandidatesRef`；AgentEditor 增加 `visGenRef`/`visAgentRef`，`reload()` 排空队列、切 Agent 作废旧队列、成功分支按后端权威快照回写。
+
+**验证**：`npx tsc --noEmit` 与 3 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.375 — fix(governance/CI)：A-16 理由尾缀校正与前端 lint 基线 fail-closed（STEP3-6 D-P1/P2/P3）
 
 **现状**：0.18.367 登记理由尾缀一次而提交理由行含尾缀一次，`rsi_guard` 逐条精确集合剥离登记尾缀后失配，致 `--base` CI 例外通道死锁；CI `frontend` lint 在 BASE 不可解析时把 git diff 128 吞成「无前端改动」静默假通过；A-16 指针正文与追加表标题版本号漂移、留痕说明仍写「子串匹配」。

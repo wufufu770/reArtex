@@ -37,7 +37,7 @@ function fmtTime(v?: string | number | null): string {
 export default function SelfEvolvePage() {
   const [status, setStatus] = React.useState<SelfEvolveStatus | null>(null);
   const [statusLoading, setStatusLoading] = React.useState(false);
-  // 状态读失败时禁用保存：表单仍是默认空值，提交会抹掉既有外置记忆库配置。
+  // 状态未读到/读取中/读取失败时禁用保存：表单仍是默认空值，提交会抹掉既有外置记忆库配置。
   const [statusError, setStatusError] = React.useState("");
 
   // Amber 配置表单（与通知推送页同 settings 面；两处任一保存即时生效）。
@@ -227,7 +227,8 @@ export default function SelfEvolvePage() {
   const hasBrowseNotice = Boolean(browseError || amberDisabled);
 
   async function saveAmber() {
-    if (statusError) return;
+    // 首屏 GET 返回前 status=null、表单为空值；此时保存会清空既有 Amber 配置。
+    if (!status || statusLoading || statusError) return;
     setAmberSaving(true);
     try {
       await api.setSettings({ amber_enabled: amberEnabled, amber_base_url: amberURL.trim() });
@@ -328,7 +329,15 @@ export default function SelfEvolvePage() {
                 onChange={(e) => setAmberURL(e.target.value)}
               />
             </div>
-            <Button onClick={saveAmber} disabled={amberSaving || Boolean(statusError)}>
+            <Button
+              onClick={saveAmber}
+              disabled={amberSaving || !status || statusLoading || Boolean(statusError)}
+              title={
+                !status || statusLoading || statusError
+                  ? "请先成功读取运行总览后再保存，以免默认空值清空既有外置记忆库配置"
+                  : undefined
+              }
+            >
               {amberSaving ? "保存中…" : "保存配置"}
             </Button>
           </div>
