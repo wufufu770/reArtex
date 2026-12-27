@@ -1,3 +1,13 @@
+## 0.18.410 — fix(external_channels/selfheal)：日志凭据脱敏与释放错误可观测（STEP3-13 AF1）
+
+**现状**：`postExternal` 错误以 `%v` 直记 `*url.Error` 泄露企微 `?key=` 与飞书桥 URL 凭据；`selfHealReleaseRequeueStep` 对 BeginTx/ReleaseRunStepTx/Commit 全静默吞错，残留 claimed 行可卡死结算轮重试。
+
+**落地**：`redactExternalTransportError` 按 `notify/http.go` 同口径结构化拆错并脱敏 URL/query/userinfo（含同函数另两处 URL 回显）；`selfHealReleaseRequeueStep` 改为返回 error 并对每处失败记 `[selfheal]` 日志，调用点记录释放错误。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.409 — fix(shellcmd)：紧贴重定向拆分与tar执行旗fail-closed（STEP3-13 AG1，A-16）
 
 **现状**：`parseSegment` 仅整 token 匹配重定向符，漏拆 `cat /etc/hosts x>/etc/cron.d/pwn` 的紧贴重定向致 `Redirs=[]`/假只读；`tar` 只读分支放过 `-I`/`--use-compress-program`/`--to-command` 与未知长短旗，借压缩程序执行任意命令。

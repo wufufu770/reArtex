@@ -189,17 +189,18 @@ var externalChannelClient = &http.Client{
 
 // postExternal 统一出向：http(s) scheme 强制（防误配成非 http 面）、共享口令可选、
 // 有界超时、失败只记日志（增值面不为外部通道买单）。
-func (s *Server) postExternal(url, secret string, body []byte, label string, pendingID int64) {
-	url = strings.TrimSpace(url)
-	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-		log.Printf("[channels] %s 目标 URL 非法（必须是 http/https，当前 %q），跳过", label, url)
+func (s *Server) postExternal(target, secret string, body []byte, label string, pendingID int64) {
+	target = strings.TrimSpace(target)
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		log.Printf("[channels] %s 目标 URL 非法（必须是 http/https，当前 %s），跳过", label, redactExternalURL(target))
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), channelBroadcastTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		log.Printf("[channels] %s 广播请求构造失败 pending=%d: %v", label, pendingID, err)
+		// url.Parse 错误文本会回显完整地址（含企微 ?key= 等凭据），必须脱敏。
+		log.Printf("[channels] %s 广播请求构造失败 pending=%d: %s", label, pendingID, redactExternalTransportError(err))
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -208,13 +209,75 @@ func (s *Server) postExternal(url, secret string, body []byte, label string, pen
 	}
 	resp, err := externalChannelClient.Do(req)
 	if err != nil {
-		log.Printf("[channels] %s 广播失败 pending=%d（侧车未启动/网络不可达，不影响审批主链）: %v", label, pendingID, err)
+		// 不吞掉错误本身，但绝不把 *url.Error 里的完整 URL（企微 key、飞书桥
+		// URL 凭据）落进日志；与 notify/http.go 的 redactTransportError 同口径。
+		log.Printf("[channels] %s 广播失败 pending=%d（侧车未启动/网络不可达，不影响审批主链）: %s", label, pendingID, redactExternalTransportError(err))
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		log.Printf("[channels] %s 广播被拒 pending=%d: http %d", label, pendingID, resp.StatusCode)
 	}
+}
+
+// redactExternalURL 把外部通道地址压成「scheme://host/…」，只保留 scheme 与 host。
+// 与 notify/http.go 的 redactRequestTarget 同一粗暴口径：企微凭据在 query
+// （?key=xxx）、飞书桥凭据可能在路径末段、URL 也可能带 userinfo，任何「只删 query」
+// 的精细脱敏都会漏掉其中一家；不可解析时返回固定占位符，绝不回显原始串。
+func redactExternalURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "[REDACTED]"
+	}
+	return u.Scheme + "://" + u.Host + "/…"
+}
+
+// redactExternalTransportError 剥掉传输层错误中的完整地址后返回可记日志的文本。
+// http.Client.Do 返回 *url.Error，其 Error() 形如 `Post "完整URL": 底层错误`；
+// 这里显式拆出 Op/URL/Err，绕开 Error() 对原始 URL 的回显，并对非结构化错误
+// 的正文兜底扫描 http(s) 地址，保证错误原因不丢、凭据不进日志。
+func redactExternalTransportError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		op := uerr.Op
+		if op == "" {
+			op = "请求失败"
+		}
+		target := "[REDACTED]"
+		if uerr.URL != "" {
+			target = redactExternalURL(uerr.URL)
+		}
+		cause := "[REDACTED]"
+		if uerr.Err != nil {
+			cause = redactExternalTransportError(uerr.Err)
+		}
+		return fmt.Sprintf("%s %s: %s", op, target, cause)
+	}
+	return redactExternalURLsInText(err.Error())
+}
+
+// redactExternalURLsInText 把错误文本里出现的 http(s) 地址替换成脱敏形态，
+// 兜底第三方库自定义错误、重定向策略错误等拿不到结构化字段的场景。
+func redactExternalURLsInText(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		rest := s[i:]
+		if strings.HasPrefix(rest, "http://") || strings.HasPrefix(rest, "https://") {
+			end := len(rest)
+			if j := strings.IndexAny(rest, " \t\n\"'"); j >= 0 {
+				end = j
+			}
+			b.WriteString(redactExternalURL(rest[:end]))
+			i += end
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }
 
 // putExternalChannelURL 是 settings PUT 面的 URL 归一（http(s) 强制 + 去尾斜杠；

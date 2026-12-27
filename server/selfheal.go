@@ -165,8 +165,11 @@ func (e *Engine) selfHealOnSettlement(t *Task, intent *db.Node, state string, re
 	//（D-03 Gate/SoD/出网）+ 熔断闸（D-09-W1）+ 检查点注入（认领侧）。
 	if err := transitionIntentState(t.Store, intent.ID, state, "open"); err != nil {
 		if claimed {
-			// 补偿释放旁挂台账认领，避免「未入队却占位」。
-			e.selfHealReleaseRequeueStep(t, wfID, stepKey)
+			// 补偿释放旁挂台账认领，避免「未入队却占位」；释放失败必须可观测，
+			// 残留 status='claimed' 会让下一轮 ClaimRunStepTx 返回 claimed=false。
+			if relErr := e.selfHealReleaseRequeueStep(t, wfID, stepKey); relErr != nil {
+				log.Printf("[selfheal] task %s 意图 #%d requeue 失败后补偿释放台账亦失败（可能残留 claimed 阻塞后续 requeue）: %v", t.ID, intent.ID, relErr)
+			}
 		}
 		log.Printf("[selfheal] task %s 意图 #%d requeue 失败（可能已被租约回收/并发接管）: %v", t.ID, intent.ID, err)
 		return
@@ -252,22 +255,38 @@ func (e *Engine) selfHealCompleteRequeueStep(t *Task, wfID, stepKey string, resu
 	}
 }
 
-func (e *Engine) selfHealReleaseRequeueStep(t *Task, wfID, stepKey string) {
+// selfHealReleaseRequeueStep 在 requeue 失败后补偿释放旁挂台账的 claimed 认领。
+// 每处失败都记 [selfheal] 明确日志并返回 error 给调用点（绝不静默吞错）：
+// 残留 status='claimed' 的 run_steps 会让下一轮 ClaimRunStepTx 返回 claimed=false
+// 并跳过 requeue；不放宽任何 requeue 判定，仅提升失败可观测性。
+func (e *Engine) selfHealReleaseRequeueStep(t *Task, wfID, stepKey string) error {
 	pg := e.selfHealRunStepsDB(t)
 	if pg == nil {
-		return
+		err := errors.New("run steps 数据库未装配")
+		log.Printf("[selfheal] task %s 幂等台账释放失败（step=%s）: %v", t.ID, stepKey, err)
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := pg.BeginTx(ctx, nil)
 	if err != nil {
-		return
+		log.Printf("[selfheal] task %s 幂等台账释放事务开启失败（step=%s）: %v", t.ID, stepKey, err)
+		return fmt.Errorf("幂等台账释放事务开启失败: %w", err)
 	}
-	if _, err := db.ReleaseRunStepTx(ctx, tx, wfID, stepKey); err != nil {
+	released, err := db.ReleaseRunStepTx(ctx, tx, wfID, stepKey)
+	if err != nil {
 		_ = tx.Rollback()
-		return
+		log.Printf("[selfheal] task %s 幂等台账释放失败（step=%s）: %v", t.ID, stepKey, err)
+		return fmt.Errorf("幂等台账释放失败: %w", err)
 	}
-	_ = tx.Commit()
+	if !released {
+		log.Printf("[selfheal] task %s 幂等台账释放未命中 claimed 行（step=%s，可能已被并发处置）", t.ID, stepKey)
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("[selfheal] task %s 幂等台账释放提交失败（step=%s）: %v", t.ID, stepKey, err)
+		return fmt.Errorf("幂等台账释放提交失败: %w", err)
+	}
+	return nil
 }
 
 // planRetryBudget 读意图的（retries_used, max_retries）。镜像行缺失（旧意图/
