@@ -1,3 +1,13 @@
+## 0.18.430 — fix(intercept-seed)：V4迁移存量库curl/wget DELETE规则（STEP3-16 AP2）
+
+**现状**：AK2 更新 v1 种子正则但 `intercept_default_rules_v1=done` 使存量库仍保留旧正则，修复不落到既有部署。
+
+**落地**：抽出 `curlWgetDeletePattern` 单一正则来源（含方法值引号与 `--req`/`--meth` 缩写）；新增幂等 V4 迁移 `seedDefaultInterceptRulesV4`（`intercept_default_rules_v4=done` 守卫），仅更新仍为出厂正则的该条规则 pattern，用户自定义/删除的规则不覆盖不复活。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；16 组正则样本命中与负样本无误命中。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.429 — fix(sodpolicy/sod/shellcmd)：curl方法引号与sort/date只读旗（STEP3-16 AP1，A-16）
 
 **现状**：curl 方法值带单/双引号（`-X 'DELETE'`、`--request="DELETE"`）穿透锁定基线与 `httpNotGetRe`，情报源白名单下可自动放行 DELETE；sort `-S`/`--buffer-size`/`--parallel`、date `--rfc-3339` 等纯只读带值旗被误拒；三项修复缺定向断言。

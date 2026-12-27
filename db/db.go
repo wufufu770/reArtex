@@ -1306,6 +1306,9 @@ ON CONFLICT DO NOTHING`); err != nil {
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	// ask 超时默认 300→60 的存量数据迁移（SD-2，0.18.32）：旧写入面把 300 写进了
 	// intercept_rules 与 settings.llm_judge_ask_timeout_seconds，代码默认改小之后
 	// 不迁移这两处，存量实例仍然要白等 300s。两个守卫键保证重复启动不再改写；
@@ -1410,6 +1413,16 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 	}
 	return nil
 }
+
+// curlWgetDeletePattern 匹配显式声明 HTTP DELETE 方法的 curl/wget 命令：
+// -X 贴值/空格值、--request[=\s]+ 及其 getopt 缩写 --req=、wget --meth[od]=，
+// 方法值允许带单/双引号（'DELETE' / "DELETE"），与
+// internal/sodpolicy/baseline.go 的 destructiveHTTPMethodPattern 及
+// internal/sod/classifier.go 的 httpNotGetRe 同口径。
+// 前缀排除集保留 |/\n/&/; 分隔，仅允许紧邻方法旗/方法值的引号（含原始
+// tool_input JSON 里的 \" 转义引号），避免跨命令段或跨 JSON 字段误命中；
+// 导出为包级常量供 V4 迁移与单测共用同一正则。
+const curlWgetDeletePattern = `(?i)\bcurl\b[^|\n&;"]{0,300}\\?['"]?(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)\\?['"]?DELETE\b\\?['"]?|\bwget\b[^|\n&;"]{0,300}\\?['"]?--meth(?:o(?:d)?)?[=\s]+\\?['"]?DELETE\b\\?['"]?`
 
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
 // first startup. The seed is gated by a settings flag so user edits (disable,
@@ -1556,7 +1569,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] curl / wget 发送 DELETE 请求",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)DELETE\b|\bwget\b[^|\n&;"]{0,300}--meth(?:o(?:d)?)?[=\s]+DELETE\b`,
+			pattern:  curlWgetDeletePattern,
 			action:   "deny",
 			message:  "禁止通过 curl/wget 发送 HTTP DELETE 请求，可能删除目标系统数据",
 			priority: 80,
@@ -1683,4 +1696,34 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// seedDefaultInterceptRulesV4 upgrades the pattern of the single built-in
+// curl/wget DELETE rule on existing DBs. Editing the v1 seed (including AK2's
+// --req/--meth upgrade) had no effect on already-seeded DBs because v1 is gated
+// by intercept_default_rules_v1=done and inserts with ON CONFLICT DO NOTHING —
+// the same reason V3 exists (see above).
+//
+// There is no user-modified column on intercept_rules, so the guard is the
+// pattern itself: only rows whose name is the built-in rule and whose pattern is
+// still one of the two exact factory patterns are updated. A user-edited pattern
+// (or a deleted rule) is left alone, and the UPDATE touches only `pattern` —
+// enabled / priority / action / message / timeout columns remain unchanged.
+// Gated by intercept_default_rules_v4=done so repeated startups are idempotent.
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	const name = "[内置] curl / wget 发送 DELETE 请求"
+	// v1 seed before AK2 (0.18.424), then AK2's --req/--meth pattern.
+	const legacyV1Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`
+	const legacyAK2Pattern = `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)DELETE\b|\bwget\b[^|\n&;"]{0,300}--meth(?:o(?:d)?)?[=\s]+DELETE\b`
+	if _, err := d.Exec(`
+UPDATE intercept_rules SET pattern = $1
+WHERE name = $2 AND pattern IN ($3, $4)`,
+		curlWgetDeletePattern, name, legacyV1Pattern, legacyAK2Pattern,
+	); err != nil {
+		return fmt.Errorf("migrate rule %q pattern: %w", name, err)
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }
