@@ -102,6 +102,7 @@ interface GroupFindingsState {
   pageSize: number;
   loaded: boolean;
   loading: boolean;
+  failed: boolean;
 }
 
 // 平铺视图的页码单独放 state(而非塞进快照),筛选一变就能连带重置并触发重新加载。
@@ -110,9 +111,10 @@ interface FlatFindingsState {
   total: number;
   loaded: boolean;
   loading: boolean;
+  failed: boolean;
 }
 
-const EMPTY_FLAT_STATE: FlatFindingsState = { items: [], total: 0, loaded: false, loading: false };
+const EMPTY_FLAT_STATE: FlatFindingsState = { items: [], total: 0, loaded: false, loading: false, failed: false };
 
 function findingGroupKey(group: FindingGroup) {
   return group.task_id === null ? UNASSIGNED_TASK : String(group.task_id);
@@ -153,6 +155,36 @@ export default function FindingsPage() {
   const [total, setTotal] = React.useState(0);
   const [stats, setStats] = React.useState<FindingStats>(EMPTY_STATS);
   const [statsLoaded, setStatsLoaded] = React.useState(false);
+  const [statsFailed, setStatsFailed] = React.useState(false);
+  const [groupsFailed, setGroupsFailed] = React.useState(false);
+  // 各读面持久错误态（按面汇总）：轮询/重试成功才清错，失败保留上次成功快照但不给确定性空态结论。
+  const [surfaceErrors, setSurfaceErrors] = React.useState<Record<string, string>>({});
+  const [retrying, setRetrying] = React.useState(false);
+  const setSurfaceError = React.useCallback((surface: string, message: string | null) => {
+    setSurfaceErrors((current) => {
+      if (message === null) {
+        if (!(surface in current)) return current;
+        const next = { ...current };
+        delete next[surface];
+        return next;
+      }
+      if (current[surface] === message) return current;
+      return { ...current, [surface]: message };
+    });
+  }, []);
+  const loadError = React.useMemo(() => {
+    const labels: Record<string, string> = {
+      flat: "发现列表",
+      groups: "任务分组",
+      stats: "统计汇总",
+      assetTree: "资产树",
+    };
+    const parts = Object.entries(surfaceErrors).map(([surface, message]) => {
+      const label = labels[surface] ?? (surface.startsWith("group:") ? "组内发现" : surface);
+      return `${label}读取失败：${message}`;
+    });
+    return parts.length ? parts.join("；") : null;
+  }, [surfaceErrors]);
   const [preferencesHydrated, setPreferencesHydrated] = React.useState(false);
   // 存量重评（E1-7）：两段式——dry-run 只列候选，确认后才 apply 落库。
   const [rerateCands, setRerateCands] = React.useState<number | null>(null);
@@ -351,13 +383,27 @@ export default function FindingsPage() {
         assetScope: activeAssetScope ?? undefined,
       });
       if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
-      setFlat({ items: result.items, total: result.total, loaded: true, loading: false });
-    } catch {
+      setSurfaceError("flat", null);
+      setFlat({ items: result.items, total: result.total, loaded: true, loading: false, failed: false });
+    } catch (e) {
       if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
-      // Polling keeps the last successful snapshot visible.
-      setFlat((current) => ({ ...current, loading: false }));
+      // Polling keeps the last successful snapshot visible, but records an explicit error.
+      setSurfaceError("flat", (e as Error).message || "请求失败");
+      setFlat((current) => ({ ...current, loading: false, failed: true }));
     }
-  }, [activeAssetScope, filterFingerprint, flatPage, flatPageSize, severity, status, vulnclass, task, query, sort]);
+  }, [
+    activeAssetScope,
+    filterFingerprint,
+    flatPage,
+    flatPageSize,
+    severity,
+    status,
+    vulnclass,
+    task,
+    query,
+    setSurfaceError,
+    sort,
+  ]);
 
   // loadAssetTree 取整棵资产树。树不随选中节点变化(否则选一下就塌成一条链),
   // 所以这里不带 assetScope。
@@ -369,6 +415,7 @@ export default function FindingsPage() {
     try {
       const result = await api.findingAssetTree({ severity, status, vulnclass, task, query, sort });
       if (request !== assetTreeRequest.current || activeFilterFingerprint.current !== requestFilter) return;
+      setSurfaceError("assetTree", null);
       setAssetTree({
         nodes: result.nodes ?? [],
         findingTotal: result.finding_total ?? 0,
@@ -379,10 +426,12 @@ export default function FindingsPage() {
       });
     } catch (e) {
       if (request !== assetTreeRequest.current || activeFilterFingerprint.current !== requestFilter) return;
+      const message = (e as Error).message || "请求失败";
+      setSurfaceError("assetTree", message);
       setAssetTree((current) => ({ ...current, loading: false }));
-      toast.error(`资产树加载失败：${(e as Error).message}`);
+      toast.error(`资产树加载失败：${message}`);
     }
-  }, [filterFingerprint, severity, status, vulnclass, task, query, sort]);
+  }, [filterFingerprint, severity, status, vulnclass, task, query, setSurfaceError, sort]);
 
   const refreshGroups = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
@@ -400,13 +449,18 @@ export default function FindingsPage() {
         sort,
       });
       if (request !== groupsRequest.current || activeFilterFingerprint.current !== requestFilter) return;
+      setSurfaceError("groups", null);
+      setGroupsFailed(false);
       setGroups(result.items);
       setGroupTotal(result.total);
       setTotal(result.finding_total);
-    } catch {
-      // Polling keeps the last successful snapshot visible.
+    } catch (e) {
+      if (request !== groupsRequest.current || activeFilterFingerprint.current !== requestFilter) return;
+      // Polling keeps the last successful snapshot visible, but records an explicit error.
+      setSurfaceError("groups", (e as Error).message || "请求失败");
+      setGroupsFailed(true);
     }
-  }, [filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, sort]);
+  }, [filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, setSurfaceError, sort]);
 
   const loadGroup = React.useCallback(
     async (key: string, groupPage: number, groupPageSize: number) => {
@@ -423,6 +477,7 @@ export default function FindingsPage() {
           pageSize: groupPageSize,
           loaded: current[key]?.loaded ?? false,
           loading: true,
+          failed: current[key]?.failed ?? false,
         },
       }));
       try {
@@ -437,6 +492,7 @@ export default function FindingsPage() {
           sort,
         });
         if (groupRequests.current[key] !== request || activeFilterFingerprint.current !== requestFilter) return;
+        setSurfaceError(`group:${key}`, null);
         setGroupFindings((current) => ({
           ...current,
           [key]: {
@@ -446,10 +502,12 @@ export default function FindingsPage() {
             pageSize: result.page_size,
             loaded: true,
             loading: false,
+            failed: false,
           },
         }));
-      } catch {
+      } catch (e) {
         if (groupRequests.current[key] !== request || activeFilterFingerprint.current !== requestFilter) return;
+        setSurfaceError(`group:${key}`, (e as Error).message || "请求失败");
         setGroupFindings((current) => ({
           ...current,
           [key]: {
@@ -461,11 +519,12 @@ export default function FindingsPage() {
               loaded: false,
             }),
             loading: false,
+            failed: true,
           },
         }));
       }
     },
-    [filterFingerprint, severity, status, vulnclass, query, sort],
+    [filterFingerprint, severity, status, vulnclass, query, setSurfaceError, sort],
   );
 
   React.useEffect(() => {
@@ -524,11 +583,16 @@ export default function FindingsPage() {
     setExpanded(null);
     setExpandedGroups(new Set());
     setGroupFindings({});
+    setGroupsFailed(false);
     setFlatPage(1);
     setFlat(EMPTY_FLAT_STATE);
     // 筛选变了树也会变,原先选中的节点可能已经不在树里,退回「全部资产」。
     setAssetScope(null);
     setAssetTree(EMPTY_ASSET_TREE);
+    // 旧筛选下的列表/分组错误不再适用；统计汇总与资产树各自随轮询/重拉清错。
+    setSurfaceErrors((current) =>
+      Object.fromEntries(Object.entries(current).filter(([surface]) => surface === "stats" || surface === "assetTree")),
+    );
   }, [filterFingerprint]);
 
   // 换资产节点等于换了一份结果集,回到第一页。
@@ -581,29 +645,51 @@ export default function FindingsPage() {
   }, [flat.loaded, flat.total, flatPage, flatPageSize]);
 
   // Whole-table aggregates (stat cards + vuln-class options) — independent of the
-  // current page, so they stay exact.
+  // current page, so they stay exact. 失败留持久错误态，不把全 0 当成统计结论。
+  const statsRequest = React.useRef(0);
+  const loadStats = React.useCallback(async () => {
+    const request = ++statsRequest.current;
+    try {
+      const s = await api.findingStats();
+      if (request !== statsRequest.current) return;
+      setStats(s);
+      setStatsLoaded(true);
+      setStatsFailed(false);
+      setSurfaceError("stats", null);
+    } catch (e) {
+      if (request !== statsRequest.current) return;
+      setStatsFailed(true);
+      setSurfaceError("stats", (e as Error).message || "请求失败");
+    }
+  }, [setSurfaceError]);
+
   React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .findingStats()
-        .then((s) => {
-          if (alive) {
-            setStats(s);
-            setStatsLoaded(true);
-          }
-        })
-        .catch(() => {
-          // Keep the previous aggregate snapshot until the next poll.
-        });
-    };
-    load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
+    void loadStats();
+    const t = setInterval(() => void loadStats(), 5000);
+    return () => clearInterval(t);
+  }, [loadStats]);
+
+  // 错误横幅的「重试」：重拉当前视图的失败读面 + 统计（首屏失败时也可一次恢复）。
+  const retryLoads = React.useCallback(async () => {
+    setRetrying(true);
+    try {
+      await Promise.allSettled([
+        view === "flat" || view === "asset" ? loadFlat() : refreshGroups(),
+        loadStats(),
+        ...(view === "asset" ? [loadAssetTree()] : []),
+        ...(view === "grouped"
+          ? Array.from(expandedGroupsRef.current)
+              .filter((key) => visibleGroupKeysRef.current.has(key))
+              .map((key) => {
+                const state = groupFindingsRef.current[key];
+                return loadGroup(key, state?.page ?? 1, state?.pageSize ?? 10);
+              })
+          : []),
+      ]);
+    } finally {
+      setRetrying(false);
+    }
+  }, [loadAssetTree, loadFlat, loadGroup, loadStats, refreshGroups, view]);
 
   React.useEffect(() => {
     if (!statsLoaded) return;
@@ -635,12 +721,7 @@ export default function FindingsPage() {
         await api.setFindingStatus(f.finding_id, next);
         toast.success(`已标记为「${statusMeta("finding", next).label}」`);
         // refresh stat cards (pending count) and drop the row if it no longer matches the status filter
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The row update remains valid even if the aggregate refresh fails.
-          });
+        void loadStats();
         if (status !== "all" && next !== status) {
           setFindings((cur) => cur.filter((x) => !isSameFinding(x, f)));
           setTotal((t) => Math.max(0, t - 1));
@@ -652,7 +733,7 @@ export default function FindingsPage() {
         toast.error(`更新失败：${(e as Error).message}`);
       }
     },
-    [refreshAfterMutation, setFindings, status],
+    [loadStats, refreshAfterMutation, setFindings, status],
   );
 
   // 行内展开的详细报告缓存按全局稳定行键存。report 是大段 Markdown,列表查询不带它,
@@ -705,12 +786,7 @@ export default function FindingsPage() {
           ),
         );
         toast.success("已保存");
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The edit remains valid even if the aggregate refresh fails.
-          });
+        void loadStats();
         refreshAfterMutation(f);
       } catch (e) {
         toast.error(`保存失败：${(e as Error).message}`);
@@ -718,7 +794,7 @@ export default function FindingsPage() {
         setSaving(false);
       }
     },
-    [edit, refreshAfterMutation, setFindings],
+    [edit, loadStats, refreshAfterMutation, setFindings],
   );
 
   // runRerate 存量重评（E1-7）：确定性规则出候选（severity 乱值/纯信息泄露虚高），
@@ -736,10 +812,7 @@ export default function FindingsPage() {
         void loadFlat();
         // 资产视图无轮询，改判后需主动重算资产树计数（失败由 loadAssetTree 自行提示）。
         void loadAssetTree();
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => undefined);
+        void loadStats();
       }
     } catch (e) {
       toast.error(`重评失败：${(e as Error).message}`);
@@ -765,18 +838,13 @@ export default function FindingsPage() {
         const rowKey = findingRowKey(f);
         setExpanded((cur) => (cur === rowKey ? null : cur));
         toast.success("已删除漏洞");
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The deletion remains valid even if the aggregate refresh fails.
-          });
+        void loadStats();
         refreshAfterMutation(f, true);
       } catch (e) {
         toast.error(`删除失败：${(e as Error).message}`);
       }
     },
-    [refreshAfterMutation, setFindings],
+    [loadStats, refreshAfterMutation, setFindings],
   );
 
   const openDeepen = React.useCallback((f: Finding) => {
@@ -842,9 +910,10 @@ export default function FindingsPage() {
         activeRetests={activeRetests}
         onRetest={setRetestFinding}
         onDeepen={openDeepen}
+        failed={flat.failed}
       />
     ) : (
-      <FindingsTable items={flat.items} selectAllLabel="选择当前页全部" {...rowProps} />
+      <FindingsTable items={flat.items} selectAllLabel="选择当前页全部" failed={flat.failed} {...rowProps} />
     );
 
   const flatListCard = (
@@ -857,6 +926,11 @@ export default function FindingsPage() {
           </div>
         ) : (
           <>
+            {flat.failed && flat.items.length > 0 && (
+              <p className="text-muted-foreground border-b px-4 py-1.5 text-xs">
+                读取失败，以下为上次成功读取的快照，状态未知
+              </p>
+            )}
             <div className="min-h-0 flex-1 overflow-auto">{flatListBody}</div>
             <TablePagination
               page={flatPage}
@@ -913,7 +987,27 @@ export default function FindingsPage() {
         </Tabs>
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-4 md:gap-6">
-        <FindingStatsCards stats={stats} />
+        <FindingStatsCards stats={stats} failed={statsFailed} />
+        {loadError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"
+          >
+            <span>
+              {loadError}
+              {statsFailed || flat.failed || groupsFailed ? "；失败时保留上次成功快照，状态未知" : ""}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              disabled={retrying}
+              onClick={() => void retryLoads()}
+            >
+              {retrying ? "重试中…" : "重试"}
+            </Button>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <InputGroup className="w-full sm:w-72">
@@ -1072,7 +1166,7 @@ export default function FindingsPage() {
                     </button>
                   </React.Fragment>
                 ))}
-                <span className="ml-auto shrink-0 text-xs tabular-nums">共 {flat.total} 条</span>
+                <span className="ml-auto shrink-0 text-xs tabular-nums">共 {flat.failed ? "—" : flat.total} 条</span>
               </div>
               {flatListCard}
             </div>
@@ -1094,6 +1188,7 @@ export default function FindingsPage() {
                   pageSize: 10,
                   loaded: false,
                   loading: false,
+                  failed: false,
                 };
                 return (
                   <Card key={key} className="gap-0 py-0">
@@ -1160,7 +1255,12 @@ export default function FindingsPage() {
                           </div>
                         ) : (
                           <>
-                            <FindingsTable items={state.items} selectAllLabel="选择本组当前页全部" {...rowProps} />
+                            <FindingsTable
+                              items={state.items}
+                              selectAllLabel="选择本组当前页全部"
+                              failed={state.failed}
+                              {...rowProps}
+                            />
                             <TablePagination
                               page={state.page}
                               pageSize={state.pageSize}
@@ -1175,7 +1275,14 @@ export default function FindingsPage() {
                   </Card>
                 );
               })}
-              {groups.length === 0 && (
+              {groups.length === 0 && groupsFailed && (
+                <Card>
+                  <CardContent className="py-12 text-center text-muted-foreground text-sm">
+                    读取失败，状态未知，请点击上方「重试」
+                  </CardContent>
+                </Card>
+              )}
+              {groups.length === 0 && !groupsFailed && (
                 <Card>
                   <CardContent className="py-12 text-center text-muted-foreground text-sm">
                     没有匹配的发现。

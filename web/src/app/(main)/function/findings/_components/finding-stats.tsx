@@ -10,7 +10,21 @@ import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/ca
 import type { FindingStats } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-export function FindingStatsCards({ stats }: { stats: FindingStats }) {
+export function FindingStatsCards({ stats, failed = false }: { stats: FindingStats; failed?: boolean }) {
+  // 统计读取失败时不得把 EMPTY_STATS 的全 0 当成确定性结论展示。
+  if (failed) {
+    return (
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-7">
+        <Card className="col-span-full gap-1 py-4">
+          <CardHeader className="px-4">
+            <CardDescription>发现统计</CardDescription>
+            <CardTitle className="text-destructive text-sm">读取失败，状态未知</CardTitle>
+          </CardHeader>
+        </Card>
+      </div>
+    );
+  }
+
   const statCards = [
     { label: "发现总数", value: stats.total, icon: BugIcon },
     { label: "待处理", value: stats.pending, tone: "text-amber-500", icon: ClockIcon },

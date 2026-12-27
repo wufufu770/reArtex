@@ -21,14 +21,20 @@ interface FindingsCardsProps {
   activeRetests: Record<string, ActiveFindingRetest>;
   onRetest: (finding: Finding) => void;
   onDeepen: (finding: Finding) => void;
+  /** 列表读取失败时隐藏确定性的「没有匹配的发现。」结论（可展示上次成功快照）。 */
+  failed?: boolean;
 }
 
 // FindingsCards 是发现列表的卡片形态：自适应多列网格、页面自然【上下滚动】
 //（用户拍板：要上下滑，不要左右滑）。与 FindingsTable 消费同一页数据、同一批
 // 回调；分页与筛选仍在外层页面。
-export function FindingsCards({ items, activeRetests, onRetest, onDeepen }: FindingsCardsProps) {
+export function FindingsCards({ items, activeRetests, onRetest, onDeepen, failed = false }: FindingsCardsProps) {
   if (items.length === 0) {
-    return <p className="py-12 text-center text-muted-foreground text-sm">没有匹配的发现。</p>;
+    return (
+      <p className="py-12 text-center text-muted-foreground text-sm">
+        {failed ? "读取失败，状态未知，请点击上方「重试」" : "没有匹配的发现。"}
+      </p>
+    );
   }
 
   return (

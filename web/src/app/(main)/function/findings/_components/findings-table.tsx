@@ -112,6 +112,8 @@ interface FindingsTableProps {
   onDelete: (finding: Finding) => void;
   /** 全选框的无障碍标签,平铺视图与分组视图措辞不同。 */
   selectAllLabel?: string;
+  /** 列表读取失败时隐藏确定性的「没有匹配的发现。」结论（可展示上次成功快照）。 */
+  failed?: boolean;
 }
 
 // FindingsTable 是发现列表的表格主体,平铺视图与按任务分组视图共用同一份行渲染
@@ -134,6 +136,7 @@ export function FindingsTable({
   onDeepen,
   onDelete,
   selectAllLabel = "选择当前页全部",
+  failed = false,
 }: FindingsTableProps) {
   const selectableIds = items.map((finding) => finding.finding_id).filter((id): id is string => Boolean(id));
   const selectedCount = selectableIds.filter((id) => selectedIds.has(id)).length;
@@ -483,7 +486,7 @@ export function FindingsTable({
         {items.length === 0 && (
           <TableRow>
             <TableCell colSpan={COLUMN_COUNT} className="py-12 text-center text-sm text-muted-foreground">
-              没有匹配的发现。
+              {failed ? "读取失败，状态未知，请点击上方「重试」" : "没有匹配的发现。"}
             </TableCell>
           </TableRow>
         )}

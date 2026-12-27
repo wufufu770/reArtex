@@ -1,3 +1,13 @@
+## 0.18.431 — fix(web/findings/agent-editor/chat)：发现页fail-open与历史读失败（STEP3-16 AN1）
+
+**现状**：全局发现页三类主读面静默吞错致统计全 0 与「没有匹配的发现」；AgentEditor 四项全局读面空 catch 且 settings 失败误禁用开关；旧聊天页历史读失败伪装全新空会话。
+
+**落地**：发现页按面持久错误态 + 错误横幅/重试，失败显示「状态未知」不显示确定性 0/空态；AgentEditor 改 `Promise.allSettled` + `settingsUnknown` 不误禁用；旧聊天页持久 `historyError` + 重试，不渲染「开始对话」空态。
+
+**验证**：`npx tsc --noEmit` 与 6 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.430 — fix(intercept-seed)：V4迁移存量库curl/wget DELETE规则（STEP3-16 AP2）
 
 **现状**：AK2 更新 v1 种子正则但 `intercept_default_rules_v1=done` 使存量库仍保留旧正则，修复不落到既有部署。

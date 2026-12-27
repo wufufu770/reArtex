@@ -111,34 +111,34 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [ttTurns, setTtTurns] = React.useState("0");
   const [ttTurnsDefault, setTtTurnsDefault] = React.useState(5);
   const [settings, setSettings] = React.useState<Settings | null>(null);
-
-  React.useEffect(() => {
-    api
-      .mcpServers()
-      .then(setMcp)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
-    api
-      .skills()
-      .then(setSkills)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
-    api
-      .tools()
-      .then(setTools)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
-    api
-      .settings()
-      .then(setSettings)
-      .catch(() => {
-        /* 失败忽略：保留现值 */
-      });
+  // 四项全局读面（MCP / Skill / Tools / 系统配置）按 Promise.allSettled 汇总，
+  // 与 system/tools/page.tsx 口径一致：失败留持久错误态 + 重试，不把未读到伪装成空列表或「未开启」。
+  const [globalErrors, setGlobalErrors] = React.useState<Record<string, string>>({});
+  const loadGlobalResources = React.useCallback(async () => {
+    const [mcpRes, skillsRes, toolsRes, settingsRes] = await Promise.allSettled([
+      api.mcpServers(),
+      api.skills(),
+      api.tools(),
+      api.settings(),
+    ]);
+    const errs: Record<string, string> = {};
+    if (mcpRes.status === "fulfilled") setMcp(mcpRes.value);
+    else errs.mcp = `MCP 列表加载失败：${(mcpRes.reason as Error)?.message || "请重试"}`;
+    if (skillsRes.status === "fulfilled") setSkills(skillsRes.value);
+    else errs.skills = `Skill 列表加载失败：${(skillsRes.reason as Error)?.message || "请重试"}`;
+    if (toolsRes.status === "fulfilled") setTools(toolsRes.value);
+    else errs.tools = `工具列表加载失败：${(toolsRes.reason as Error)?.message || "请重试"}`;
+    if (settingsRes.status === "fulfilled") setSettings(settingsRes.value);
+    else errs.settings = `系统配置读取失败，状态未知：${(settingsRes.reason as Error)?.message || "请重试"}`;
+    setGlobalErrors(errs);
   }, []);
+  React.useEffect(() => {
+    void loadGlobalResources();
+  }, [loadGlobalResources]);
+  const globalError = Object.values(globalErrors).join("；") || null;
+  const settingsUnknown = Boolean(globalErrors.settings);
   // global gates: traffic tools need 流量捕获, web search needs the master switch.
+  // 系统配置读取失败时门控状态未知，不禁用开关、不报「未开启」，避免禁用态死锁。
   const captureOn = !!settings?.traffic_capture;
   const webSearchGlobalOn = !!settings?.web_search_enabled;
 
@@ -416,12 +416,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     } catch (e) {
       toast.error("保存工具绑定失败：" + (e as Error).message);
       void reload();
-      api
-        .tools()
-        .then(setTools)
-        .catch(() => {
-          /* 失败忽略：保留现值 */
-        });
+      void loadGlobalResources();
     }
   }
 
@@ -463,10 +458,20 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
   return (
     <Tabs defaultValue="prompt" className="flex min-h-0 flex-1 flex-col">
-      {loadError && (
-        <div className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
-          <span>Agent 详情读取失败：{loadError}</span>
-          <Button size="sm" variant="outline" onClick={reload}>
+      {(loadError || globalError) && (
+        <div
+          role="alert"
+          className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"
+        >
+          <span>{[loadError ? `Agent 详情读取失败：${loadError}` : "", globalError].filter(Boolean).join("；")}</span>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              if (loadError) void reload();
+              if (globalError) void loadGlobalResources();
+            }}
+          >
             重试
           </Button>
         </div>
@@ -583,7 +588,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   <Switch
                     id="web-search"
                     checked={webSearch}
-                    disabled={!webSearchGlobalOn}
+                    disabled={!webSearchGlobalOn && !settingsUnknown}
                     onCheckedChange={setWebSearch}
                   />
                   <div className="grid gap-0.5">
@@ -591,9 +596,11 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                       网络搜索
                     </Label>
                     <span className="text-muted-foreground text-xs">
-                      {webSearchGlobalOn
-                        ? "为该 Agent 开启后（点上方保存生效），可用 web_search 联网检索"
-                        : "需先在「系统配置」开启网络搜索并配置后端，才能在此启用"}
+                      {settingsUnknown
+                        ? "系统配置读取失败，状态未知；可先点上方「重试」，或仍点「保存配置」生效"
+                        : webSearchGlobalOn
+                          ? "为该 Agent 开启后（点上方保存生效），可用 web_search 联网检索"
+                          : "需先在「系统配置」开启网络搜索并配置后端，才能在此启用"}
                     </span>
                   </div>
                 </div>
@@ -935,7 +942,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
               <span className="text-muted-foreground ml-auto text-xs">{m.transport}</span>
             </span>
           ))}
-          {mcp.length === 0 && <span className="text-muted-foreground text-xs">（暂无 MCP）</span>}
+          {mcp.length === 0 && (
+            <span className="text-muted-foreground text-xs">{globalErrors.mcp ?? "（暂无 MCP）"}</span>
+          )}
         </div>
       </TabsContent>
 
@@ -969,7 +978,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
               </span>
             );
           })}
-          {skills.length === 0 && <span className="text-muted-foreground text-xs">（暂无 Skill）</span>}
+          {skills.length === 0 && (
+            <span className="text-muted-foreground text-xs">{globalErrors.skills ?? "（暂无 Skill）"}</span>
+          )}
         </div>
       </TabsContent>
 
@@ -979,7 +990,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         <div className="grid gap-2">
           {tools.map((t) => {
             const isTraffic = TRAFFIC_TOOL_KEYS.has(t.key);
-            const gated = isTraffic && !captureOn; // traffic tools need 流量捕获 on
+            // 系统配置读取失败时门控状态未知，不禁用勾选，避免禁用态死锁。
+            const gated = isTraffic && !captureOn && !settingsUnknown; // traffic tools need 流量捕获 on
             return (
               <span
                 key={t.key}
@@ -1003,6 +1015,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 )}
                 {gated ? (
                   <span className="text-muted-foreground ml-auto text-xs">需开启流量捕获</span>
+                ) : settingsUnknown && isTraffic ? (
+                  <span className="text-muted-foreground ml-auto text-xs">系统配置读取失败，状态未知</span>
                 ) : (
                   t.description && (
                     <span className="text-muted-foreground ml-auto line-clamp-1 max-w-[55%] text-xs">
@@ -1013,7 +1027,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
               </span>
             );
           })}
-          {tools.length === 0 && <span className="text-muted-foreground text-xs">（暂无工具）</span>}
+          {tools.length === 0 && (
+            <span className="text-muted-foreground text-xs">{globalErrors.tools ?? "（暂无工具）"}</span>
+          )}
         </div>
       </TabsContent>
 

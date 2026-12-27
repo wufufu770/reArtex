@@ -639,6 +639,10 @@ function ChatView({
   const hasMoreRef = React.useRef(false); // older history remains above the loaded window
   const loadingMoreRef = React.useRef(false); // guard: one scroll-up load at a time
   const [historyLoaded, setHistoryLoaded] = React.useState(false);
+  // 显式历史读取错误态：读失败不能伪装成全新空会话（P2-11，同 session-view 口径）。
+  const [historyError, setHistoryError] = React.useState("");
+  const [historyLoading, setHistoryLoading] = React.useState(false);
+  const historyLoadSeqRef = React.useRef(0);
   const [hasMore, setHasMore] = React.useState(false); // drives the "load earlier" hint
   const agent = agents.find((a) => a.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
@@ -670,6 +674,29 @@ function ChatView({
   // page shows it immediately (issue #3: opening/refresh used to load the oldest
   // page, so the completed result was missing until another message advanced the
   // cursor). Older history streams in on scroll-up (loadEarlier below).
+  const loadHistory = React.useCallback(async () => {
+    const seq = ++historyLoadSeqRef.current;
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const r = await api.conversationHistory(conv.id, 0, HISTORY_PAGE);
+      if (seq !== historyLoadSeqRef.current) return;
+      setMessages((current) => mergeActivities(r.items, current));
+      cursorRef.current = Math.max(cursorRef.current, r.cursor);
+      earliestRef.current = r.items.length ? r.items[0].seq : 0;
+      hasMoreRef.current = r.hasMore;
+      setHasMore(r.hasMore);
+      setRunning((current) => current || r.running);
+      setHistoryLoaded(true);
+    } catch (e) {
+      if (seq !== historyLoadSeqRef.current) return;
+      setHistoryError((e as Error).message || "未知错误");
+      setHistoryLoaded(false);
+    } finally {
+      if (seq === historyLoadSeqRef.current) setHistoryLoading(false);
+    }
+  }, [conv.id]);
+
   React.useEffect(() => {
     cursorRef.current = 0;
     earliestRef.current = 0;
@@ -677,29 +704,13 @@ function ChatView({
     setHasMore(false);
     setMessages([]);
     setHistoryLoaded(false);
+    setHistoryError("");
     setRunning(false);
-    let live = true;
-    api
-      .conversationHistory(conv.id, 0, HISTORY_PAGE)
-      .then((r) => {
-        if (!live) return;
-        setMessages((current) => mergeActivities(r.items, current));
-        cursorRef.current = Math.max(cursorRef.current, r.cursor);
-        earliestRef.current = r.items.length ? r.items[0].seq : 0;
-        hasMoreRef.current = r.hasMore;
-        setHasMore(r.hasMore);
-        setRunning((current) => current || r.running);
-        setHistoryLoaded(true);
-      })
-      .catch(() => {
-        // A source link can retry history through its locator; ordinary chats
-        // retain the existing usable empty state on a transient failure.
-        if (live) setHistoryLoaded(true);
-      });
+    void loadHistory();
     return () => {
-      live = false;
+      historyLoadSeqRef.current += 1; // 丢弃切会话/卸载后的在途响应
     };
-  }, [conv.id]);
+  }, [loadHistory]);
 
   // A trigger or another tab may start a turn while this conversation is open.
   // A false list snapshot must not stop the tail before its final messages load.
@@ -906,6 +917,21 @@ function ChatView({
     }
   }
 
+  const historyErrorNode = historyError ? (
+    <div role="alert" className="flex flex-col items-start gap-2 px-4 py-10 text-xs">
+      <span className="text-destructive">会话消息读取失败，未显示空白消息流：{historyError}</span>
+      <Button
+        variant="outline"
+        size="sm"
+        className="h-6 px-2 text-xs"
+        disabled={historyLoading}
+        onClick={() => void loadHistory()}
+      >
+        {historyLoading ? "重试中…" : "重试"}
+      </Button>
+    </div>
+  ) : null;
+
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
       {/* header: which agent + live + token meta */}
@@ -956,12 +982,15 @@ function ChatView({
       <div className="relative flex min-h-0 min-w-0 flex-1">
         <ScrollArea type="auto" className="[&_[data-slot=scroll-area-viewport]>div]:block! min-h-0 min-w-0 flex-1">
           <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
-            {messages.length === 0 && !running ? (
+            {historyError && messages.length === 0 ? (
+              historyErrorNode
+            ) : messages.length === 0 && !running ? (
               <div className="py-10 text-center text-muted-foreground text-sm">
                 开始和「{agent?.name ?? conv.agent_key}」对话
               </div>
             ) : (
               <>
+                {historyErrorNode}
                 {hasMore && (
                   <div className="pb-2 text-center text-[11px] text-muted-foreground/70">向上滚动加载更早的消息…</div>
                 )}
