@@ -98,59 +98,86 @@ func (sc *Scheduler) ctxOrBackground() context.Context {
 
 // init seeds the watermarks on first run so pre-existing findings/goals don't all
 // fire at once — only events created AFTER the scheduler first starts count.
+// C9-P1：水位读取（非 sql.ErrNoRows 的真实 DB 错误）或历史事件查询失败时跳过
+// 该键播种，绝不把水位种成 0 / {} 导致首个 tick 回放全部历史事件（触发风暴）。
 func (sc *Scheduler) init() {
-	if sc.mustState(schedKeyLastFinding) == "" {
-		var maxID int64
-		if evs, err := sc.pg.NewFindingsSince(0); err == nil {
+	if raw, err := sc.readState(schedKeyLastFinding); err != nil {
+		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyLastFinding, err)
+	} else if raw == "" {
+		evs, err := sc.pg.NewFindingsSince(0)
+		if err != nil {
+			log.Printf("[scheduler] 播种查询 finding 失败（不写水位）: %v", err)
+		} else {
+			var maxID int64
 			for _, e := range evs {
 				if e.NodeID > maxID {
 					maxID = e.NodeID
 				}
 			}
+			_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
 	}
-	if sc.mustState(schedKeyFiredGoals) == "" {
-		set := map[int64]bool{}
-		if evs, err := sc.pg.MetGoals(); err == nil {
+	if raw, err := sc.readState(schedKeyFiredGoals); err != nil {
+		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyFiredGoals, err)
+	} else if raw == "" {
+		evs, err := sc.pg.MetGoals()
+		if err != nil {
+			log.Printf("[scheduler] 播种查询 met goals 失败（不写水位）: %v", err)
+		} else {
+			set := map[int64]bool{}
 			for _, e := range evs {
 				set[e.NodeID] = true
 			}
+			sc.saveFiredGoalSet(set)
 		}
-		sc.saveFiredGoalSet(set)
 	}
-	if sc.mustState(schedKeyLastTimeout) == "" {
-		var maxID int64
-		if evs, err := sc.pg.TimedOutTasksSince(0); err == nil {
+	if raw, err := sc.readState(schedKeyLastTimeout); err != nil {
+		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyLastTimeout, err)
+	} else if raw == "" {
+		evs, err := sc.pg.TimedOutTasksSince(0)
+		if err != nil {
+			log.Printf("[scheduler] 播种查询超时任务失败（不写水位）: %v", err)
+		} else {
+			var maxID int64
 			for _, e := range evs {
 				if e.NodeID > maxID {
 					maxID = e.NodeID
 				}
 			}
+			_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
 	}
-	if sc.mustState(schedKeyLastToolCall) == "" {
-		var maxID int64
-		if evs, err := sc.pg.NewToolCallsSince(0); err == nil {
+	if raw, err := sc.readState(schedKeyLastToolCall); err != nil {
+		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyLastToolCall, err)
+	} else if raw == "" {
+		evs, err := sc.pg.NewToolCallsSince(0)
+		if err != nil {
+			log.Printf("[scheduler] 播种查询工具调用失败（不写水位）: %v", err)
+		} else {
+			var maxID int64
 			for _, e := range evs {
 				if e.NodeID > maxID {
 					maxID = e.NodeID
 				}
 			}
+			_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
 	}
-	if sc.mustState(schedKeyLastTaskCreate) == "" {
-		var maxID int64
-		if evs, err := sc.pg.NewTasksSince(0); err == nil {
+	if raw, err := sc.readState(schedKeyLastTaskCreate); err != nil {
+		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyLastTaskCreate, err)
+	} else if raw == "" {
+		evs, err := sc.pg.NewTasksSince(0)
+		if err != nil {
+			log.Printf("[scheduler] 播种查询任务创建失败（不写水位）: %v", err)
+		} else {
+			var maxID int64
 			for _, e := range evs {
 				if e.NodeID > maxID {
 					maxID = e.NodeID
 				}
 			}
+			_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
 	}
 	// B-09F：Monitor poller 节流水位无条件随每次调度器启动重种——首轮 poll
 	// 固定落在启动后 15 分钟（生产：避开启动风暴；测试：Server 生命周期远短
@@ -277,7 +304,12 @@ func (sc *Scheduler) sweepExpiredLeases() {
 	if sc.pg == nil || sc.s == nil || sc.s.m == nil {
 		return
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLeaseSweep), 10, 64)
+	lastRaw, err := sc.readState(schedKeyLeaseSweep)
+	if err != nil {
+		log.Printf("[lease] 水位读取失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	now := sc.now().Unix()
 	if now-last < int64(leaseSweepInterval/time.Second) {
 		return
@@ -317,7 +349,12 @@ func (sc *Scheduler) sweepKnowledgeCache() {
 	if sc.pg == nil {
 		return
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyKnowledgeCacheSweep), 10, 64)
+	lastRaw, err := sc.readState(schedKeyKnowledgeCacheSweep)
+	if err != nil {
+		log.Printf("[knowledge-cache] 水位读取失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	now := sc.now().Unix()
 	if now-last < int64(knowledgeCacheSweepInterval/time.Second) {
 		return
@@ -361,7 +398,12 @@ func (sc *Scheduler) sweepTokenBudgets() {
 	if sc.pg == nil {
 		return
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyTokenBudgetSweep), 10, 64)
+	lastRaw, err := sc.readState(schedKeyTokenBudgetSweep)
+	if err != nil {
+		log.Printf("[budget] 节流水位读取失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	now := sc.now().Unix()
 	if now-last < int64(tokenBudgetSweepInterval/time.Second) {
 		return
@@ -449,7 +491,11 @@ WHERE COALESCE(task_id,'') <> '' AND ts >= $1`, since)
 // recordBudgetAlert 按升级水位发告警（同档只报一次，warn→critical 升档再报，
 // 回落 ok 清水位）。告警 = 审计链事件 + 日志。
 func (sc *Scheduler) recordBudgetAlert(usage *db.TokenBudgetUsage, alertKey string) {
-	prev := sc.mustState(alertKey)
+	prev, err := sc.readState(alertKey)
+	if err != nil {
+		log.Printf("[budget] 告警水位读取失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
 	if usage.Level == db.BudgetLevelOK {
 		if prev != "" {
 			_ = sc.pg.SetSchedState(alertKey, "") // 回落清水位
@@ -491,7 +537,12 @@ func (sc *Scheduler) sweepStaleReviews() {
 	if sc.pg == nil {
 		return
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastRevSweep), 10, 64)
+	lastRaw, err := sc.readState(schedKeyLastRevSweep)
+	if err != nil {
+		log.Printf("[scheduler] needs_review 节流水位读取失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	now := time.Now().Unix()
 	if now-last < int64(time.Hour/time.Second) {
 		return
@@ -524,13 +575,22 @@ func (sc *Scheduler) maybeCVEMatch() {
 	if sc.pg == nil {
 		return
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyCVEMatchSweep), 10, 64)
+	lastRaw, err := sc.readState(schedKeyCVEMatchSweep)
+	if err != nil {
+		log.Printf("[cve-batch] 节流闸水位读取失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	now := sc.now().Unix()
 	if now-last < int64(cveMatchSweepInterval/time.Second) {
 		return
 	}
+	window, err := sc.readState(schedKeyCVEMatchWindow)
+	if err != nil {
+		log.Printf("[cve-batch] 时间窗水位读取失败（不推进节流闸，下轮重试）: %v", err)
+		return
+	}
 	_ = sc.pg.SetSchedState(schedKeyCVEMatchSweep, strconv.FormatInt(now, 10))
-	window := sc.mustState(schedKeyCVEMatchWindow)
 	if window == "" {
 		window = sc.now().UTC().Format(time.RFC3339)
 		_ = sc.pg.SetSchedState(schedKeyCVEMatchWindow, window)
@@ -624,7 +684,12 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastFinding), 10, 64)
+	lastRaw, err := sc.readState(schedKeyLastFinding)
+	if err != nil {
+		log.Printf("[trigger] finding 水位读取失败（跳过本轮，避免回放历史事件）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	events, err := sc.pg.NewFindingsSince(last)
 	if err != nil || len(events) == 0 {
 		return
@@ -685,7 +750,11 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 	}
 	// Mark goals as consumed whether or not a trigger is active, so enabling an
 	// on_goal_met trigger later doesn't replay every already-met goal.
-	fired := sc.firedGoalSet()
+	fired, err := sc.readFiredGoalSet()
+	if err != nil {
+		log.Printf("[trigger] 已触发目标集合读取失败（跳过本轮，避免回放历史事件）: %v", err)
+		return
+	}
 	changed := false
 	for _, e := range events {
 		if fired[e.NodeID] {
@@ -736,7 +805,12 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTimeout), 10, 64)
+	lastRaw, err := sc.readState(schedKeyLastTimeout)
+	if err != nil {
+		log.Printf("[trigger] 超时水位读取失败（跳过本轮，避免回放历史事件）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	events, err := sc.pg.TimedOutTasksSince(last)
 	if err != nil || len(events) == 0 {
 		return
@@ -780,7 +854,12 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTaskCreate), 10, 64)
+	lastRaw, err := sc.readState(schedKeyLastTaskCreate)
+	if err != nil {
+		log.Printf("[trigger] 任务创建水位读取失败（跳过本轮，避免回放历史事件）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	events, err := sc.pg.NewTasksSince(last)
 	if err != nil || len(events) == 0 {
 		return
@@ -825,7 +904,12 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastToolCall), 10, 64)
+	lastRaw, err := sc.readState(schedKeyLastToolCall)
+	if err != nil {
+		log.Printf("[trigger] 工具调用水位读取失败（跳过本轮，避免回放历史事件）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	events, err := sc.pg.NewToolCallsSince(last)
 	if err != nil || len(events) == 0 {
 		return
@@ -900,22 +984,44 @@ func trunc(s string, max int) string {
 	return string(r[:max]) + fmt.Sprintf("…(已截断,共 %d 字)", len(r))
 }
 
+// readState 读取 scheduler_state 水位。db.GetSchedState 已把 sql.ErrNoRows 归一为
+// "", nil，因此 err != nil 即真实 DB 读错（与 strategy_curator.ShouldRunCurator 同口径）。
+// 发火 / 预算 / 播种等水位敏感路径必须使用该返回值：读错时跳过本轮，既不回放历史
+// 事件也不推进水位，避免 DB 抖动触发触发风暴或漏预算告警。
+func (sc *Scheduler) readState(key string) (string, error) {
+	return sc.pg.GetSchedState(key)
+}
+
+// mustState 是非水位敏感路径与既有测试沿用的 best-effort 包装；读错归一空串，
+// 不得用于发火 / 预算 / 播种（请改用 readState 显式处理错误）。
 func (sc *Scheduler) mustState(key string) string {
-	v, _ := sc.pg.GetSchedState(key)
+	v, _ := sc.readState(key)
 	return v
 }
 
-func (sc *Scheduler) firedGoalSet() map[int64]bool {
+// readFiredGoalSet 是 firedGoalSet 的显式错误版本，供 fireGoals 在读错时跳过本轮。
+func (sc *Scheduler) readFiredGoalSet() (map[int64]bool, error) {
 	out := map[int64]bool{}
-	raw := sc.mustState(schedKeyFiredGoals)
+	raw, err := sc.readState(schedKeyFiredGoals)
+	if err != nil {
+		return nil, err
+	}
 	if raw == "" {
-		return out
+		return out, nil
 	}
 	var ids []int64
 	if json.Unmarshal([]byte(raw), &ids) == nil {
 		for _, id := range ids {
 			out[id] = true
 		}
+	}
+	return out, nil
+}
+
+func (sc *Scheduler) firedGoalSet() map[int64]bool {
+	out, _ := sc.readFiredGoalSet()
+	if out == nil {
+		return map[int64]bool{}
 	}
 	return out
 }

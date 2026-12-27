@@ -121,18 +121,26 @@ func (sc *Scheduler) fireConflictArbitration() {
 		}
 	}
 	if needRescan {
+		// C9-P2：先读成功 → 再写水位（同 scheduler.go sweepTokenBudgets 等）——
+		// 两处列表任一失败即记日志直接返回，不推进 60s 重扫水位，下轮立即重试。
+		exps, err := sc.pg.ListExplorationsWithOpenIntents()
+		if err != nil {
+			log.Printf("[arbitration] 持有 open 意图的探索列表读取失败（水位不推进，下轮重试）: %v", err)
+			return
+		}
+		taskIDs, err := sc.pg.ListTasksWithLinkedAssets()
+		if err != nil {
+			log.Printf("[arbitration] 链接资产的任务列表读取失败（水位不推进，下轮重试）: %v", err)
+			return
+		}
 		_ = sc.pg.SetSchedState(conflictRescanKey, strconv.FormatInt(now, 10))
-		if exps, err := sc.pg.ListExplorationsWithOpenIntents(); err == nil {
-			for _, e := range exps {
-				sc.s.scanAndRecordConflicts(e.TaskID, e.ExplorationID)
-			}
+		for _, e := range exps {
+			sc.s.scanAndRecordConflicts(e.TaskID, e.ExplorationID)
 		}
 		// 缺口对账覆盖全部链接了资产的活动任务（无 open 意图的任务恰是缺口主体）。
-		if taskIDs, err := sc.pg.ListTasksWithLinkedAssets(); err == nil {
-			for _, tid := range taskIDs {
-				if _, err := sc.pg.ComputeCoverageGaps(tid); err != nil {
-					log.Printf("[arbitration] 缺口对账失败 task=%d: %v", tid, err)
-				}
+		for _, tid := range taskIDs {
+			if _, err := sc.pg.ComputeCoverageGaps(tid); err != nil {
+				log.Printf("[arbitration] 缺口对账失败 task=%d: %v", tid, err)
 			}
 		}
 	}

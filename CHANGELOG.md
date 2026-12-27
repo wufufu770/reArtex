@@ -1,7 +1,18 @@
+## 0.18.393 — fix(scheduler/arbiter/edge)：水位读错不回放历史与先读后写（STEP3-9 W1）
+
+**现状**：`mustState` 吞 `GetSchedState` 真实 DB 错误，瞬时抖动即 `last=0`/`fired={}` 回放全部历史触发器、发触发风暴或漏预算告警；`fireConflictArbitration`/`reconcileStaleEdgeCells` 仍先写节流水位后读且吞错。
+
+**落地**：新增 `readState`/`readFiredGoalSet` 显式错误通道，init 播种与 5 个 fire*、预算及全部 sweep 水位读错时跳过本轮不推进、不回放；两处仲裁/边缘清扫改为列表查询成功后才写水位，失败记日志下轮立即重试。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.392 — fix(mcp/strategies)：iframe同源控制字符校验与跨实体串数据（STEP3-9 U1）
 
 **现状**：插件 `frontend_entry` 同源校验仅拒 `" 	"`，`
-`/`` 经 WHATWG URL 剥离后可嵌入外部 iframe；策略详情页按 `id` 切换无序号/归属守卫可驱动旧实体写；系统 MCP 页工具清单异步无代次守卫可串数据。
+`/`
+` 经 WHATWG URL 剥离后可嵌入外部 iframe；策略详情页按 `id` 切换无序号/归属守卫可驱动旧实体写；系统 MCP 页工具清单异步无代次守卫可串数据。
 
 **落地**：客户端与服务端双端拒一切控制字符并以 URL 同源复核；策略详情加 `detailSeqRef + activeIdRef` 并在切换时清空；系统 MCP 工具清单加 `toolsReqRef` 与 `editing.id` 归属守卫，关闭统一作废旧请求。
 

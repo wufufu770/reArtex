@@ -330,12 +330,15 @@ func (sc *Scheduler) reconcileStaleEdgeCells(taskID int64) {
 				return
 			}
 		}
-		_ = sc.pg.SetSchedState(edgeReconcileSweepKey, strconv.FormatInt(now, 10))
+		// C9-P2：先读成功 → 再写水位（同 scheduler.go sweepTokenBudgets 等）——
+		// 全量扫描失败不推进 30s 节流游标，下轮立即重试。
 		var err error
 		cells, err = sc.pg.ListStaleDispatchedEdgeCells(edgeReconcileSweepLimit)
 		if err != nil {
+			log.Printf("[edge] 滞留 dispatched 格点全量扫描失败（水位不推进，下轮重试）: %v", err)
 			return
 		}
+		_ = sc.pg.SetSchedState(edgeReconcileSweepKey, strconv.FormatInt(now, 10))
 	} else {
 		var err error
 		cells, err = sc.pg.ListStaleDispatchedEdgeCellsForTask(taskID, edgeReconcileTaskLimit)
