@@ -226,18 +226,21 @@ func splitSegmentTokens(raw string) (argv []string, redirs []Redir) {
 		c := r[i]
 		switch {
 		case c == '\'' && !dq:
+			// 与 TokenizeArgvLegacy 同口径：引号只切换状态，不进 argv。
 			sq = !sq
 			started = true
-			cur.WriteRune(c)
 		case c == '"' && !sq:
 			dq = !dq
 			started = true
-			cur.WriteRune(c)
 		case c == '\\' && !sq && i+1 < len(r):
 			cur.WriteRune(r[i+1])
 			i++
 			started = true
 		case !sq && !dq && isSpaceRune(c):
+			// 重定向操作符与其目标之间的空白只是分隔符，不得先 flush 出空目标。
+			if redirOp != "" && cur.Len() == 0 {
+				continue
+			}
 			flush()
 		case !sq && !dq && redirOp == "" &&
 			(c == '<' || c == '>' || (c == '&' && at(i+1) == '>')):
@@ -250,10 +253,8 @@ func splitSegmentTokens(raw string) (argv []string, redirs []Redir) {
 			// 词尾紧邻的纯数字按 fd 剥离；其余前缀仍作为 argv 词保留。
 			word := cur.String()
 			cut := len(word)
-			if c != '&' {
-				for cut > 0 && word[cut-1] >= '0' && word[cut-1] <= '9' {
-					cut--
-				}
+			for cut > 0 && word[cut-1] >= '0' && word[cut-1] <= '9' {
+				cut--
 			}
 			if cut > 0 {
 				argv = append(argv, word[:cut])
@@ -280,6 +281,9 @@ func splitSegmentTokens(raw string) (argv []string, redirs []Redir) {
 		}
 	}
 	flush()
+	if sq || dq {
+		return nil, redirs // 与 TokenizeArgvLegacy 同口径：未闭合引号不产出 argv
+	}
 	return argv, redirs
 }
 

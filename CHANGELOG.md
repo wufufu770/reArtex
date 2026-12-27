@@ -1,3 +1,13 @@
+## 0.18.414 — fix(shellcmd)：紧贴重定向解析器三处回归修复（STEP3-13，A-16）
+
+**现状**：0.18.409 `splitSegmentTokens` 在重定向操作符后遇空白先 `flush()` 出空目标致 `cat x > out 2>&1` 的 `out` 落入 argv；引号字符未剥离（与 `TokenizeArgvLegacy` 不一致）致 `sed -n '1,20p'`、`awk '{print $1}'` 误判；`2>&1` 的 fd `2` 未剥离致 `>/dev/null` 等黄金用例失败。
+
+**落地**：操作符后空白跳过空 flush；引号只切换状态不进 argv；fd 数字统一剥离；未闭合引号仍返回 nil argv 但保留已解析 Redirs（A-16 留痕）。
+
+**验证**：`scripts/test-isolated.sh ./internal/shellcmd` 全绿（含既有黄金与 A13 新增断言）；`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.413 — fix(web/tabs/dashboard)：详情子Tab归属与仪表盘读失败状态未知（STEP3-13 AH1）
 
 **现状**：任务详情 `GraphTab`/`BroadcastTab`/`RetestsTab` 切任务不清旧快照且读失败静默；`ResourceModeCard` 单次读失败 `view=null` 永久禁用下拉；仪表盘 12 个读面 `.catch(() => null)` 把接口故障伪装成「无待审批拦截」/0 发现。
