@@ -213,11 +213,18 @@ func (e *Engine) SettleOrderly(t *Task) bool {
 	return true
 }
 
+// finalPlannerRoundOf 是终局一轮 planner 的调用入口；生产恒为默认实现，
+// 单测可注入伪实现以驱动终局判定分支（不改变生产语义）。
+var finalPlannerRoundOf = (*Engine).runFinalPlannerRound
+
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥).
 func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	if !e.markSettling(t.ID) {
 		return
 	}
+	// 所有非成功退出（含额度守卫拦 done 的提前 return）统一清 settling：
+	// 该标记只由本函数置位，若残留则补额度恢复后的 worker/planner 永远跳过。
+	defer e.settling.Delete(t.ID)
 	// 总超时 + 可取消 base：drain 与 runFinalPlannerRound 的 2s 轮询都挂在这条 ctx 上。
 	ctx, cancel := context.WithTimeout(ctx, settleMaxDuration)
 	defer cancel()
@@ -268,7 +275,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	}
 
 	// ⑤ 终局一轮 planner(任务超时词,最后目标判定,不产新意图)。
-	met := e.runFinalPlannerRound(ctx, t)
+	met := finalPlannerRoundOf(e, ctx, t)
 	if ctx.Err() != nil {
 		return // 同上：取消/超时不按超时判定落 timeout，落明确 failed
 	}
@@ -288,6 +295,8 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	status := "timeout"
 	if met {
 		if e.refuseDoneIfQuotaBlocked(t, "超时收尾判定达成") {
+			// 转自动暂停、不落 done：显式清收尾门，保证补额度 resume 后可继续跑。
+			e.settling.Delete(t.ID)
 			return
 		}
 		status = "done"

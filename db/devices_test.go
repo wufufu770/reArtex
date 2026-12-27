@@ -79,6 +79,14 @@ func TestDevicesCRUDAndGates(t *testing.T) {
 	if caps[0].Status != "stopped" || caps[0].PcapPath != "/tmp/k10.pcap" || caps[0].StoppedAt == nil {
 		t.Fatalf("抓包会话收尾字段不符: %+v", caps[0])
 	}
+	// F2A-8：抓包会话归属查询（capture_stop 设备归属闸的 DB 侧依据）。
+	owner, err := d.DeviceCaptureOwner("cap-k10")
+	if err != nil || owner != "SERIAL-K10" {
+		t.Fatalf("DeviceCaptureOwner = %q, %v; want SERIAL-K10", owner, err)
+	}
+	if _, err := d.DeviceCaptureOwner("cap-nonexistent"); !errors.Is(err, ErrDeviceCaptureNotFound) {
+		t.Fatalf("不存在抓包会话应 ErrDeviceCaptureNotFound, got %v", err)
+	}
 	// 级联清理：撤登记后抓包会话一并消失。
 	if err := d.DeleteDevice("SERIAL-K10"); err != nil {
 		t.Fatal(err)

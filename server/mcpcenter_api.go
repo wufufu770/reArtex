@@ -19,9 +19,11 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -165,13 +167,38 @@ func (s *Server) mcpDiscoverCenterHandler(w http.ResponseWriter, r *http.Request
 	// 连接失败冷却，否则发现成功后 agent 装配仍会把它跳过到冷却窗自然到期。
 	mcpFailUntil.Delete(target.Name)
 	if err := s.discoverAndCacheMCP(r.Context(), target); err != nil {
-		log.Printf("[mcp-center] 工具发现失败（%s）: %v", redactExternalURL(target.URL), err)
-		writeErr(w, http.StatusBadGateway, "工具发现失败："+llmRedact(err.Error(), ""))
+		// env_file 路径与传输层错误里的完整 URL（?key=、userinfo）都不得进日志/502。
+		safeErr := mcpRedactDiscoverError(err, target)
+		log.Printf("[mcp-center] 工具发现失败（%s）: %s", redactExternalURL(target.URL), safeErr)
+		writeErr(w, http.StatusBadGateway, "工具发现失败："+safeErr)
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
 	s.auditMCP("mcp_discovered", map[string]any{"server": target.Name, "tools": len(tools)})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tools": tools})
+}
+
+var (
+	// mcpEnvFileErrRe 兜底抹掉 `env_file "/path"` / `env_file=/path` 形态的路径原文
+	// （resolveMCPEnv 等错误带文件全路径，常含凭据标识）。
+	mcpEnvFileErrRe = regexp.MustCompile(`(?i)(env_file\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;)]+)`)
+	// mcpQueryKeyRe 抹掉 llmCredQueryRe 未覆盖的 ?key= 查询凭据。
+	mcpQueryKeyRe = regexp.MustCompile(`(?i)([?&]key=)[^&\s"'<>]+`)
+)
+
+// mcpRedactDiscoverError 统一脱敏手动发现错误后再用于日志与 502 响应：
+// 传输层原文走 redactExternalTransportError（剥完整 URL），再抹掉 target.EnvFile
+// 原文与 env_file 路径形态，最后过 llmRedact（凭据查询参数/userinfo + 600 字截断）。
+func mcpRedactDiscoverError(err error, target *db.MCPServer) string {
+	msg := redactExternalTransportError(err)
+	if target != nil {
+		if f := strings.TrimSpace(target.EnvFile); f != "" {
+			msg = strings.ReplaceAll(msg, f, "[REDACTED]")
+		}
+	}
+	msg = mcpEnvFileErrRe.ReplaceAllString(msg, "${1}[REDACTED]")
+	msg = mcpQueryKeyRe.ReplaceAllString(msg, "${1}***")
+	return llmRedact(msg, "")
 }
 
 // mcpPluginsHandler 处理 GET /api/mcp/plugins。
@@ -212,29 +239,10 @@ func (s *Server) mcpPluginSaveHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name 必填")
 		return
 	}
-	// 仅显式提供 enabled 才变更启用态；缺省更新已有插件时保持原值（新建默认 true），
-	// 否则更新一个已禁用插件会被静默重新启用。读失败按 fail-closed 拒绝，不回落 true。
-	enabled := true
-	if body.Enabled != nil {
-		enabled = *body.Enabled
-	} else {
-		all, err := pg.ListMCPPlugins()
-		if err != nil {
-			log.Printf("[mcp-center] 后端读操作失败: %v", err)
-			writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
-			return
-		}
-		for _, p := range all {
-			if p.Name == name {
-				enabled = p.Enabled
-				break
-			}
-		}
-	}
-	id, err := pg.SaveMCPPlugin(&db.MCPPlugin{
-		Name: name, Version: strings.TrimSpace(body.Version),
-		ServerID: body.ServerID, FrontendEntry: strings.TrimSpace(body.FrontendEntry), Enabled: enabled,
-	})
+	// 仅显式提供 enabled 才变更启用态；缺省保持现态（新建默认 true）下推到单条 SQL
+	// ON CONFLICT ... enabled=COALESCE($6, mcp_plugins.enabled)，消除读后写 TOCTOU。
+	id, enabled, err := s.saveMCPPluginPreserveEnabled(name, strings.TrimSpace(body.Version),
+		strings.TrimSpace(body.FrontendEntry), body.ServerID, body.Enabled)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -242,6 +250,47 @@ func (s *Server) mcpPluginSaveHandler(w http.ResponseWriter, r *http.Request) {
 	agent.InvalidateAssembly()
 	s.auditMCP("mcp_plugin_saved", map[string]any{"id": id, "name": body.Name, "entry": body.FrontendEntry, "enabled": enabled})
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
+}
+
+// saveMCPPluginPreserveEnabled 以单条 SQL upsert 保存插件，保持与 db.SaveMCPPlugin
+// 相同的入口硬校验（schema / 前端同源相对路径 / server_id 外键），并把「缺省保持
+// 现态」原子下推到 COALESCE：新建缺省 true，已存在行忽略 NULL 不覆盖禁用态。
+// 任何读/校验失败都不回落 true（fail-closed）。
+func (s *Server) saveMCPPluginPreserveEnabled(name, version, entry string, serverID int64, enabled *bool) (int64, bool, error) {
+	pg := s.m.pg
+	if err := pg.EnsureMCPPluginsSchema(); err != nil {
+		return 0, false, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, false, errors.New("插件名不能为空")
+	}
+	if err := db.ValidatePluginFrontendEntry(entry); err != nil {
+		return 0, false, err
+	}
+	entry = strings.TrimSpace(entry)
+	var sid any // 0=无宿主（纯后端插件）→ 存 NULL 才不违反外键
+	if serverID > 0 {
+		var one int
+		if err := pg.QueryRow(`SELECT 1 FROM mcp_servers WHERE id=$1`, serverID).Scan(&one); err != nil {
+			return 0, false, errors.New("归属 MCP 服务器不存在")
+		}
+		sid = serverID
+	}
+	insertEnabled := true
+	var updateEnabled *bool
+	if enabled != nil {
+		insertEnabled = *enabled
+		updateEnabled = enabled
+	}
+	var id int64
+	var finalEnabled bool
+	err := pg.QueryRow(`INSERT INTO mcp_plugins(name, version, server_id, frontend_entry, enabled)
+VALUES ($1,$2,$3,$4,$5)
+ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, server_id=EXCLUDED.server_id,
+    frontend_entry=EXCLUDED.frontend_entry, enabled=COALESCE($6, mcp_plugins.enabled)
+RETURNING id, enabled`, name, version, sid, entry, insertEnabled, updateEnabled).Scan(&id, &finalEnabled)
+	return id, finalEnabled, err
 }
 
 // mcpPluginDeleteHandler 处理 DELETE /api/mcp/plugins/{id}。

@@ -64,6 +64,39 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	}
 }
 
+// createGoalsWithErrorFn 是目标落库的调用入口；生产恒为默认实现，
+// 单测可注入失败/零目标驱动启动阻断分支。在 init 中赋值以避开包级初始化环。
+var createGoalsWithErrorFn func(*Server, context.Context, *Task, func(db.Activity)) ([]goalSpec, error)
+
+func init() {
+	createGoalsWithErrorFn = defaultCreateGoalsWithError
+}
+
+func defaultCreateGoalsWithError(s *Server, ctx context.Context, t *Task, emit func(db.Activity)) ([]goalSpec, error) {
+	return s.createGoalsWithError(ctx, t, emit)
+}
+
+// failBootstrapGoalWrite 把「目标落库失败/零目标」的启动期任务落 failed，
+// 清 settling 与并发槽并留痕；只用于尚未启动 runtime 的 bootstrap 分支。
+func (s *Server) failBootstrapGoalWrite(t *Task, reason string) {
+	s.engine.settling.Delete(t.ID)
+	if s.engine.IsDeleting(t.ID) {
+		return
+	}
+	if !s.engine.beginTaskOperation(t.ID) {
+		return
+	}
+	defer s.engine.decInflight(t.ID)
+	won, err := s.m.SetTaskStatusGuarded(t.ID, "failed")
+	switch {
+	case err != nil:
+		log.Printf("[goals] task %s 阻断启动后落 failed 失败: %v", t.ID, err)
+	case won:
+		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+			Summary: reason + "，任务终态记 failed，已释放并发槽"})
+	}
+}
+
 func (s *Server) startTaskEngine(t *Task) {
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
@@ -71,15 +104,24 @@ func (s *Server) startTaskEngine(t *Task) {
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "第 0 轮目标拆解"})
-	goals, err := s.createGoalsWithError(ctx, t, func(r db.Activity) {
+	goals, err := createGoalsWithErrorFn(s, ctx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
 	})
 	if err != nil {
 		// 目标写入失败 → 零目标却可完成（manager.go:1690 口径：零目标不拦 done），
-		// 必须阻断引擎启动并留明确错误，不能继续 Run 出一个假完成任务。
+		// 必须阻断引擎启动、落 failed 释放并发槽并留明确错误，不能继续 Run 出假完成任务。
 		log.Printf("[goals] task %s 目标写入失败，阻断启动: %v", t.ID, err)
 		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", IsError: true,
 			Summary: "目标落库失败，任务启动已阻断：" + err.Error()})
+		s.failBootstrapGoalWrite(t, "目标落库失败，任务启动已阻断")
+		return
+	}
+	if len(goals) == 0 {
+		// 零目标同样不得继续 Run（manager.go:1690：零目标不拦 done ⇒ 假完成）。
+		log.Printf("[goals] task %s 零目标，阻断启动", t.ID)
+		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", IsError: true,
+			Summary: "目标拆解无产出（零目标），任务启动已阻断"})
+		s.failBootstrapGoalWrite(t, "零目标，任务启动已阻断")
 		return
 	}
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {

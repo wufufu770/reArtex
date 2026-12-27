@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -22,34 +23,108 @@ import (
 
 const settingIntelSources = "sod.intel_sources"
 
-// mergedGateMode 读三态开关（默认 off——部署后由操作者显式推进）。
+// mergedGateReadState 缓存每个 Server 最后一次成功读到的有效模式/白名单，
+// 并提供「状态未知」标记（设置读取失败即置位）。不新增 Server 字段，
+// 避免触碰 server.go 的装配结构。
+type mergedGateReadState struct {
+	mu         sync.Mutex
+	mode       string
+	modeKnown  bool
+	intel      []string
+	intelKnown bool
+	unknown    bool
+}
+
+var mergedGateReadStates sync.Map // *Server -> *mergedGateReadState
+
+func mergedGateStateOf(s *Server) *mergedGateReadState {
+	v, _ := mergedGateReadStates.LoadOrStore(s, &mergedGateReadState{})
+	return v.(*mergedGateReadState)
+}
+
+// mergedGateReadUnknown 报告最近一次设置读取是否失败（状态未知标记）。
+func (s *Server) mergedGateReadUnknown() bool {
+	st := mergedGateStateOf(s)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.unknown
+}
+
+// mergedGateMode 读三态开关（设置缺失默认 off——部署后由操作者显式推进；
+// 读取失败绝不解释为 off：保持最后已知有效模式，否则 fail-closed enforce）。
 func (s *Server) mergedGateMode() string {
-	v, _, _ := s.m.pg.GetSetting(sodpolicy.SettingMergedGate)
+	st := mergedGateStateOf(s)
+	v, ok, err := s.m.pg.GetSetting(sodpolicy.SettingMergedGate)
+	if err != nil {
+		st.mu.Lock()
+		st.unknown = true
+		mode := st.mode
+		if !st.modeKnown {
+			mode = sodpolicy.MergedGateEnforce // 状态未知 ⇒ 不放宽到旧链/off
+		}
+		st.mu.Unlock()
+		log.Printf("[merged-gate] 状态未知：读取 %s 失败（沿用最后已知模式 %s）：%v",
+			sodpolicy.SettingMergedGate, mode, err)
+		return mode
+	}
+	mode := sodpolicy.MergedGateOff
 	switch strings.TrimSpace(v) {
 	case sodpolicy.MergedGateShadow:
-		return sodpolicy.MergedGateShadow
+		mode = sodpolicy.MergedGateShadow
 	case sodpolicy.MergedGateEnforce:
-		return sodpolicy.MergedGateEnforce
-	default:
-		return sodpolicy.MergedGateOff
+		mode = sodpolicy.MergedGateEnforce
 	}
+	st.mu.Lock()
+	st.unknown = false
+	if ok && (mode == sodpolicy.MergedGateShadow || mode == sodpolicy.MergedGateEnforce || mode == sodpolicy.MergedGateOff) {
+		st.mode = mode
+		st.modeKnown = true
+	}
+	st.mu.Unlock()
+	return mode
 }
 
 // intelSourceList 读情报源白名单（settings JSON 数组；未配置回落默认 17 源），
 // 10s 缓存（双消费之一；另一处在 traffic/egress.go）。
+// 读取失败绝不放宽成默认 17 源：保持最后已知有效白名单，否则空情报源 fail-closed，
+// 且不写 10s 缓存以便数据源恢复后立即生效。
 func (s *Server) intelSourceList() []string {
 	s.intelMu.Lock()
 	defer s.intelMu.Unlock()
 	if s.intelCache != nil && time.Since(s.intelAt) < 10*time.Second {
 		return s.intelCache
 	}
+	st := mergedGateStateOf(s)
+	raw, ok, err := s.m.pg.GetSetting(settingIntelSources)
+	if err != nil {
+		st.mu.Lock()
+		st.unknown = true
+		known := st.intelKnown
+		list := []string{} // fail-closed：空情报源，绝不落到 DefaultIntelSources
+		if known {
+			list = append([]string(nil), st.intel...)
+		}
+		st.mu.Unlock()
+		log.Printf("[intel-sources] 状态未知：读取 %s 失败（沿用最后已知白名单=%v）：%v", settingIntelSources, known, err)
+		return list
+	}
 	list := []string(sodpolicy.DefaultIntelSources)
-	if raw, ok, _ := s.m.pg.GetSetting(settingIntelSources); ok && strings.TrimSpace(raw) != "" {
+	if ok && strings.TrimSpace(raw) != "" {
 		var parsed []string
-		if err := json.Unmarshal([]byte(raw), &parsed); err == nil && len(parsed) > 0 {
+		if perr := json.Unmarshal([]byte(raw), &parsed); perr == nil && len(parsed) > 0 {
 			list = parsed
 		}
 	}
+	st.mu.Lock()
+	st.unknown = false
+	if ok && strings.TrimSpace(raw) != "" {
+		var parsed []string
+		if perr := json.Unmarshal([]byte(raw), &parsed); perr == nil && len(parsed) > 0 {
+			st.intel = append([]string(nil), parsed...)
+			st.intelKnown = true
+		}
+	}
+	st.mu.Unlock()
 	s.intelCache = list
 	s.intelAt = time.Now()
 	return list

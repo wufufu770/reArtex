@@ -127,7 +127,7 @@ func buildEndpointProviders(urls []string, buildOne func(baseURL string) (llm.Pr
 	for _, u := range urls {
 		prov, err := buildOne(u)
 		if err != nil {
-			log.Printf("[llm-failover] 候选 %s 构建失败（跳过）: %v", u, err)
+			log.Printf("[llm-failover] 候选 %s 构建失败（跳过）: %s", redactExternalURL(u), redactFailoverCause(err.Error()))
 			provs = append(provs, nil)
 			continue
 		}
@@ -154,7 +154,8 @@ func newEndpointFailover(profileID int64, profileName string, urls []string, pro
 		lastUsed: time.Now(), stopProbing: make(chan struct{}),
 	}
 	f.onSwitch = func(from, to, cause string) {
-		log.Printf("[llm-failover] profile %d（%s）端点切换：%s → %s（%s）", profileID, profileName, from, to, cause)
+		log.Printf("[llm-failover] profile %d（%s）端点切换：%s → %s（%s）",
+			profileID, profileName, redactExternalURL(from), redactExternalURL(to), redactFailoverCause(cause))
 		if onSwitch != nil {
 			onSwitch(from, to, cause)
 		}
@@ -164,6 +165,13 @@ func newEndpointFailover(profileID int64, profileName string, urls []string, pro
 
 func trimEndpoint(u string) string {
 	return strings.TrimRight(strings.TrimSpace(u), "/")
+}
+
+// redactFailoverCause 脱敏切换原因里的完整 URL 与查询凭据（错误原文常由
+// net/http 的 *url.Error 带出 base_url?key=...），同时保留中文分类前缀供排障。
+// 纯脱敏，不参与任何重派/限次判定。
+func redactFailoverCause(s string) string {
+	return llmRedact(redactExternalURLsInText(s), "")
 }
 
 // current 返回当前生效候选（跳过构建失败的 nil 槽位）。
@@ -188,14 +196,18 @@ func (f *endpointFailover) switchTo(idx int, cause string) {
 	if idx < 0 || idx >= len(f.endpoints) || idx == f.cur || f.provs[idx] == nil {
 		return
 	}
-	from := f.endpoints[f.cur]
+	// 切换历史与健康卡、日志、llm_records 同源脱敏：绝不回显 base_url 原文或
+	// 查询串凭据；切换下标与限次判定不受影响。
+	from := redactExternalURL(f.endpoints[f.cur])
+	to := redactExternalURL(f.endpoints[idx])
+	safeCause := clipEndpoint(redactFailoverCause(cause), 200)
 	f.cur = idx
-	f.switches = append(f.switches, endpointSwitch{At: time.Now(), From: from, To: f.endpoints[idx], Cause: clipEndpoint(cause, 200)})
+	f.switches = append(f.switches, endpointSwitch{At: time.Now(), From: from, To: to, Cause: safeCause})
 	if len(f.switches) > 50 {
 		f.switches = f.switches[len(f.switches)-50:]
 	}
 	if f.onSwitch != nil {
-		f.onSwitch(from, f.endpoints[idx], cause)
+		f.onSwitch(from, to, safeCause)
 	}
 }
 
@@ -294,10 +306,10 @@ func streamWithFailover[T any](f *endpointFailover, attempt func(prov llm.Provid
 		if started || !f.redeployAllowed(err) {
 			return zero, err
 		}
-		cause := "连接失败：" + err.Error()
+		cause := "连接失败：" + redactFailoverCause(err.Error())
 		if _, ok := classifyLaneFailure(err); ok {
 			f.noteRedeploy(err)
-			cause = "额度/认证失败：" + err.Error()
+			cause = "额度/认证失败：" + redactFailoverCause(err.Error())
 		}
 		if !f.redeploy(cause) {
 			return zero, err
@@ -322,9 +334,9 @@ func (f *endpointFailover) streamOnce(prov llm.Provider, ctx context.Context, re
 		if !delivered && f.redeployAllowed(err) {
 			if _, laneClass := classifyLaneFailure(err); laneClass {
 				f.noteRedeploy(err)
-				return "额度/认证失败：" + err.Error(), true
+				return "额度/认证失败：" + redactFailoverCause(err.Error()), true
 			}
-			return "连接失败：" + err.Error(), true
+			return "连接失败：" + redactFailoverCause(err.Error()), true
 		}
 		yield(llm.StreamEvent{}, err)
 		return "", false
@@ -461,7 +473,7 @@ func (s *Server) recordEndpointSwitch(profileID int64, name, from, to, cause str
 		return
 	}
 	body := fmt.Sprintf(`{"event":"endpoint_switch","profile":%d,"profile_name":%q,"from":%q,"to":%q,"cause":%q}`,
-		profileID, name, from, to, cause)
+		profileID, name, redactExternalURL(from), redactExternalURL(to), redactFailoverCause(cause))
 	if err := s.m.pg.InsertLLMRecord(&db.LLMRecord{
 		Worker: "llm-failover", Model: name, Status: "ok",
 		RawResponse: body,
@@ -497,7 +509,7 @@ func (s *Server) endpointFailoverFor(id int64, p *db.LLMProfile, prov llm.Provid
 	provs, _ := buildEndpointProviders(urls, func(baseURL string) (llm.Provider, error) {
 		cand, _, ok := s.providerForProfileBareURL(id, baseURL)
 		if !ok {
-			return nil, fmt.Errorf("候选 %s 构建失败", baseURL)
+			return nil, fmt.Errorf("候选 %s 构建失败", redactExternalURL(baseURL))
 		}
 		return cand, nil
 	})
@@ -533,14 +545,14 @@ func (f *endpointFailover) status() endpointStatus {
 	eps := append([]string{}, f.endpoints...)
 	n := len(f.provs)
 	f.mu.Unlock()
-	st := endpointStatus{ProfileID: f.profileID, Name: f.profileName, Main: eps[0], Candidates: make([]map[string]any, 0, len(eps))}
+	st := endpointStatus{ProfileID: f.profileID, Name: f.profileName, Main: redactExternalURL(eps[0]), Candidates: make([]map[string]any, 0, len(eps))}
 	if cur < len(eps) {
-		st.Current = eps[cur]
+		st.Current = redactExternalURL(eps[cur])
 	}
 	for i, u := range eps {
 		alive := i < n && probeEndpointTCP(u, 1200*time.Millisecond)
 		st.Candidates = append(st.Candidates, map[string]any{
-			"url": u, "alive": alive, "current": i == cur,
+			"url": redactExternalURL(u), "alive": alive, "current": i == cur,
 		})
 	}
 	f.mu.Lock()

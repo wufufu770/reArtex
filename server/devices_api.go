@@ -259,13 +259,30 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "capture_stop":
-		var p string
-		p, callErr = bridge.StopCapture(ctx, id, strings.TrimSpace(req.Command))
-		if callErr == nil {
-			if err := pg.FinishDeviceCapture(strings.TrimSpace(req.Command), "stopped", p); err != nil {
-				callErr = err
-			} else {
-				result = map[string]any{"pcap_path": p}
+		captureID := strings.TrimSpace(req.Command)
+		if captureID == "" {
+			callErr = errors.New("capture_id 不能为空")
+			break
+		}
+		// 归属闸在桥接之前：抓包会话必须属于路径设备 {id}，杜绝跨设备 stop
+		// 他人抓包或误改别的设备的 pcap 元数据。
+		owner, ownerErr := pg.DeviceCaptureOwner(captureID)
+		switch {
+		case errors.Is(ownerErr, db.ErrDeviceCaptureNotFound):
+			callErr = db.ErrDeviceCaptureNotFound
+		case ownerErr != nil:
+			callErr = ownerErr
+		case owner != id:
+			callErr = device.ErrDeviceOutOfScope
+		default:
+			var p string
+			p, callErr = bridge.StopCapture(ctx, id, captureID)
+			if callErr == nil {
+				if err := pg.FinishDeviceCapture(captureID, "stopped", p); err != nil {
+					callErr = err
+				} else {
+					result = map[string]any{"pcap_path": p}
+				}
 			}
 		}
 	case "app_info":
@@ -291,6 +308,9 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(callErr, device.ErrDeviceOutOfScope):
 			action = "device.call.rejected"
 			status = 403
+		case errors.Is(callErr, db.ErrDeviceCaptureNotFound):
+			action = "device.call.rejected"
+			status = 404
 		case errors.Is(callErr, device.ErrToolMissing):
 			status = 503
 		}

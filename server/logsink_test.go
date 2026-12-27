@@ -11,6 +11,8 @@ package server
 // logSink 是纯内存组件（不接数据库），本文件的用例不依赖 DB。
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -100,6 +102,88 @@ func TestLogSinkConcurrentSubscribeUnsubscribe(t *testing.T) {
 
 	if n := panics.Load(); n != 0 {
 		t.Fatalf("并发订阅/退订/写日志触发 %d 次 panic", n)
+	}
+}
+
+// F2A-9：历史恢复不得重编号/低号覆盖既有启动期实时行。
+// 历史占 s.seq+1..s.seq+M，旧 live 行按原序延续其后；全量严格单调递增，
+// s.seq 只增不减，recent().cursor 保持"返回最新 seq"语义。
+func TestLogSinkRestoreSeqMonotonicNoRegression(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	pg := m.pg
+
+	sink := newTestLogSink()
+	const liveBefore = 3
+	for i := 0; i < liveBefore; i++ {
+		sink.add(LogLine{Level: "info", Tag: "boot", Text: fmt.Sprintf("live-%d", i)})
+	}
+	base := sink.seq
+	if base != liveBefore {
+		t.Fatalf("启动期序号不符: base=%d", base)
+	}
+
+	for i := 0; i < 4; i++ {
+		if _, err := pg.InsertLog("info", "hist", fmt.Sprintf("history-%d", i)); err != nil {
+			t.Fatalf("写历史日志: %v", err)
+		}
+	}
+	hist, err := pg.RecentLogs(100)
+	if err != nil || len(hist) < 4 {
+		t.Fatalf("查历史日志: %v n=%d", err, len(hist))
+	}
+	histCount := len(hist)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink.SetDB(ctx, pg)
+
+	if len(sink.ring) != histCount+liveBefore {
+		t.Fatalf("恢复后 ring 行数 = %d, want %d", len(sink.ring), histCount+liveBefore)
+	}
+	for i, h := range hist {
+		got := sink.ring[i]
+		if got.Seq != base+int64(i)+1 || got.DBID != h.ID || got.Text != h.Text {
+			t.Fatalf("历史行 %d 序号/内容不符: %+v (want seq=%d dbid=%d text=%q)",
+				i, got, base+int64(i)+1, h.ID, h.Text)
+		}
+	}
+	for i := 0; i < liveBefore; i++ {
+		got := sink.ring[histCount+i]
+		if got.Seq != base+int64(histCount)+int64(i)+1 || got.Text != fmt.Sprintf("live-%d", i) {
+			t.Fatalf("启动期实时行 %d 序号/内容不符: %+v", i, got)
+		}
+	}
+	wantSeq := base + int64(histCount+liveBefore)
+	if sink.seq != wantSeq {
+		t.Fatalf("恢复后 s.seq = %d, want %d（不得回退/跳号）", sink.seq, wantSeq)
+	}
+	// 全量严格单调递增。
+	for i := 1; i < len(sink.ring); i++ {
+		if sink.ring[i].Seq <= sink.ring[i-1].Seq {
+			t.Fatalf("ring 序号非严格递增: [%d]=%d [%d]=%d",
+				i-1, sink.ring[i-1].Seq, i, sink.ring[i].Seq)
+		}
+	}
+	// 后续实时行延续其后。
+	sink.add(LogLine{Level: "info", Tag: "after", Text: "after-restore"})
+	lines, cursor := sink.recent(wantSeq, 100)
+	if cursor != wantSeq+1 || len(lines) != 1 || lines[0].Seq != wantSeq+1 || lines[0].Text != "after-restore" {
+		t.Fatalf("恢复后新行未延续序号: lines=%+v cursor=%d", lines, cursor)
+	}
+	// cursor 语义：取最新 cursor 不再重放历史/旧实时行。
+	if lines, cur := sink.recent(cursor, 100); len(lines) != 0 || cur != cursor {
+		t.Fatalf("以最新 cursor 拉取不应重放: lines=%+v cur=%d", lines, cur)
+	}
+	// 以历史末号为 cursor 只应收到旧实时行与更新行，不再收到历史。
+	lines, _ = sink.recent(base+int64(histCount), 100)
+	for _, l := range lines {
+		if l.DBID != 0 || l.Tag == "hist" {
+			t.Fatalf("历史行被重放: %+v", l)
+		}
 	}
 }
 

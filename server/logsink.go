@@ -170,15 +170,16 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		s.mu.Lock()
 		// Restore last 100 rows from DB → prepend to ring as history context.
 		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
-			// 历史占最小号段，已存在的启动期实时行按原时间序整体后移重排：
-			// ring 的 Seq 单调递增且历史 < 实时，s.seq 只增不减（不回退
-			// recent().cursor），持旧 seq 的 SSE 客户端不会再把历史当新行重放、
-			// 也不会因 cursor 过滤掉启动期实时行。
+			// 历史行分配 s.seq+1..s.seq+M（绝不复用启动期实时行已占用的 1..s.seq），
+			// 已有 live 行按原时间序延续其后；全量 Seq 严格单调递增且 s.seq 只增不减，
+			// 不会把旧行重编号成更小值触发既有 SSE cursor 重放，recent().cursor
+			// 仍返回 ring 内最新序号。
+			base := s.seq
 			live := s.ring
 			restored := make([]LogLine, 0, len(logs)+len(live))
 			for i, l := range logs {
 				restored = append(restored, LogLine{
-					Seq:   int64(i + 1),
+					Seq:   base + int64(i) + 1,
 					DBID:  l.ID,
 					TS:    l.CreatedAt.Format(time.RFC3339),
 					Level: l.Level,
@@ -187,14 +188,14 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 				})
 			}
 			for i, l := range live {
-				l.Seq = int64(len(logs) + i + 1)
+				l.Seq = base + int64(len(logs)) + int64(i) + 1
 				restored = append(restored, l)
 			}
 			s.ring = restored
 			if len(s.ring) > s.cap {
 				s.ring = s.ring[len(s.ring)-s.cap:]
 			}
-			s.seq += int64(len(logs))
+			s.seq = base + int64(len(logs)+len(live))
 		}
 		s.dbCh = ch
 		s.mu.Unlock()

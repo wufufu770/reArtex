@@ -116,7 +116,8 @@ var bundleGateHitRes = []*regexp.Regexp{
 	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
 }
 
-// bundleGateHit 报告载荷是否命中凭据形态网（返回首个命中片段，最长 80 rune）。
+// bundleGateHit 报告载荷是否命中凭据形态网（返回首个命中片段仅供内部判定，最长 80 rune；
+// 命中片段绝不拼进对外错误或 HTTP 响应）。
 func bundleGateHit(payload []byte) string {
 	if len(payload) == 0 {
 		return ""
@@ -133,20 +134,21 @@ func bundleGateHit(payload []byte) string {
 	return ""
 }
 
+// errBundleRescanBlocked 是二次扫描门的固定对外文案：命中细节（凭据片段、
+// 敏感路径）本身就是敏感特征，绝不能回显进 HTTP 500 响应体（F2A-5）。
+var errBundleRescanBlocked = fmt.Errorf("诊断包二次扫描命中敏感面，整包作废")
+
 // scanBundleParts 二次扫描门：所有成员在脱敏后再过一次敏感面（两套规则合用：
 // 宿主敏感路径 sodpolicy.SensitiveHit（脱敏同源）+ 凭据形态网 bundleGateHit
 // （server 本地，见上）），残留即整包作废（卡面验收：故意在脱敏规则外留测试
-// 密钥 → 不返回半包）。
+// 密钥 → 不返回半包）。命中片段只用于内部判定，不进错误/响应。
 func scanBundleParts(parts []diagPart) error {
 	for _, p := range parts {
 		if len(p.content) == 0 {
 			continue
 		}
-		if hit := sodpolicy.SensitiveHit(p.content); hit != "" {
-			return fmt.Errorf("诊断包二次扫描命中敏感面（%s），整包作废", hit)
-		}
-		if hit := bundleGateHit(p.content); hit != "" {
-			return fmt.Errorf("诊断包二次扫描命中凭据形态（%s），整包作废", hit)
+		if sodpolicy.SensitiveHit(p.content) != "" || bundleGateHit(p.content) != "" {
+			return errBundleRescanBlocked
 		}
 	}
 	return nil

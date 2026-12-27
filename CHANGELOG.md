@@ -1,3 +1,13 @@
+## 0.18.478 — fix(server/a-m)：S3 回归与凭据面 9 项收口（S3-F2，A-16）
+
+**现状（Step3 server A–M 只读审计）**：`settleTask` 额度拦 `done` 时泄漏 `e.settling` 致补额度后永久卡收尾；0.18.464 `goals` 落库失败留 `running` 占并发槽；MCP 中心手动发现 / 多候选端点切换 / 诊断包二次扫描回显凭据；SoD 合并闸与情报源白名单读设置失败静默 fail-open；MCP `enabled` 缺省读后写 TOCTOU；`capture_stop` 不绑设备归属；0.18.471 `logsink` 历史重编号使旧 SSE cursor 重放。
+
+**落地**：`settleTask` 统一 `defer e.settling.Delete`；`failBootstrapGoalWrite` 落失败态并释放槽；统一 `redactExternalTransportError`/`redactExternalURL`/固定文案；合并闸读错保持最后已知有效值或 fail-closed 并标记状态未知（A-16）；MCP `enabled` 单 SQL `COALESCE`；`DeviceCaptureOwner` 前置归属校验；`logsink` 历史占 `s.seq+1..` 保证单调不回退。逐项补钉回归测试，fail-closed 零放宽。
+
+**验证**：`gofmt`/`go build ./server ./db`、`ARTEX_TEST_PG_DB=artex_s3_f2a scripts/test-isolated.sh ./server` 与 `./db` 定向全绿（46.4s）。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.477 — fix(guard/credentials)：闭合 printf 转义绕过与录制/审计 URL 脱敏（S3-F1b，A-16）
 
 **现状（Step3 Tier-0 凭据与录制面只读审计）**：`cat $(printf '/app/jwt\x2ekey')` 等 `printf` 格式串转义现形绕过 `pathguard.CheckInputPaths` 与 `guard` 短路表 Tier-0 凭据硬拒（先钉 7 形态断言：pathguard 7/7 放行、guard 6/7 放行）；`llmrec` 2MiB 按字节截断劈碎中文 UTF-8 致录库失败；`mcphttp` 出网拒绝审计写明文凭据 URL；norma `webfetch` 代理/目标 URL 原样回显。

@@ -5,15 +5,18 @@ package server
 // 插件名/服务器名带唯一后缀并在结束时清行——同库残留纪律。
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -661,5 +664,126 @@ func TestMCPStdioRegisterDiscoverDisable(t *testing.T) {
 	}
 	if enabled, _, _ = mcpCenterRow(t, h, tok, serverID); enabled {
 		t.Fatal("中心读面应同步显示停用")
+	}
+}
+
+// F2A-3：手动发现失败时 env_file 路径与完整 URL（?key=）不得进日志/502 响应。
+func TestMCPCenterDiscoverErrorRedactsCredentials(t *testing.T) {
+	s, pg := taskHallTestServer(t)
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	secretPath := "/var/lib/artex/secrets/mcp_cred_TOKENSECRET123.env"
+	secretKey := "KEYSECRETPARAM987"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"upstream down"}`))
+	}))
+	defer upstream.Close()
+
+	cases := []struct {
+		name    string
+		envFile string
+		url     string
+	}{
+		{"env_file", secretPath, upstream.URL + "/mcp"},
+		{"url_key", "", upstream.URL + "/mcp?key=" + secretKey},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "f2a_disc_" + rngSuffix()
+			var id int64
+			if err := pg.QueryRow(`INSERT INTO mcp_servers(name, transport, url, env_file, enabled)
+				VALUES ($1, 'http', $2, $3, true) RETURNING id`, name, tc.url, tc.envFile).Scan(&id); err != nil {
+				t.Fatalf("造 MCP 行: %v", err)
+			}
+			t.Cleanup(func() { _ = pg.DeleteMCP(id) })
+
+			logBuf.Reset()
+			code, resp := mcpCenterDo(t, s, "POST", "/api/mcp/servers/"+itoaForTest(id)+"/discover", "")
+			if code != http.StatusBadGateway {
+				t.Fatalf("发现失败应 502: %d %v", code, resp)
+			}
+			body := fmt.Sprint(resp)
+			logs := logBuf.String()
+			for _, secret := range []string{secretPath, "mcp_cred_TOKENSECRET123", secretKey, "?key="} {
+				if strings.Contains(body, secret) {
+					t.Fatalf("502 响应回显凭据 %q: %s", secret, body)
+				}
+				if strings.Contains(logs, secret) {
+					t.Fatalf("日志回显凭据 %q: %s", secret, logs)
+				}
+			}
+			if !strings.Contains(body, "工具发现失败") {
+				t.Fatalf("应保留发现失败语义: %v", resp)
+			}
+		})
+	}
+}
+
+// F2A-7：缺省 enabled 的更新必须单条 SQL 原子保持现态，消除「读后写」TOCTOU
+// （并发显式禁用不得被一次缺省更新静默重新启用）。
+func TestMCPPluginSaveOmittedEnabledAtomic(t *testing.T) {
+	s, pg := taskHallTestServer(t)
+	name := "f2a_plugin_" + rngSuffix()
+	t.Cleanup(func() { cleanupMCPPluginByName(t, pg, name) })
+
+	// 新建缺省 enabled=true。
+	code, resp := mcpCenterDo(t, s, "POST", "/api/mcp/plugins",
+		`{"name":"`+name+`","version":"0.1.0","frontend_entry":"/plugins/hello/index.html"}`)
+	if code != http.StatusOK {
+		t.Fatalf("新建缺省应 200: %d %v", code, resp)
+	}
+	id := int64(resp["id"].(float64))
+	enabled, err := pg.MCPPluginEnabled(id)
+	if err != nil || !enabled {
+		t.Fatalf("新建缺省应启用: enabled=%v err=%v", enabled, err)
+	}
+
+	// 显式禁用 → 缺省更新必须保持 disabled。
+	code, resp = mcpCenterDo(t, s, "POST", "/api/mcp/plugins",
+		`{"name":"`+name+`","version":"0.1.1","frontend_entry":"/plugins/hello/index.html","enabled":false}`)
+	if code != http.StatusOK {
+		t.Fatalf("显式禁用应 200: %d %v", code, resp)
+	}
+	code, resp = mcpCenterDo(t, s, "POST", "/api/mcp/plugins",
+		`{"name":"`+name+`","version":"0.1.2","frontend_entry":"/plugins/hello/index.html"}`)
+	if code != http.StatusOK {
+		t.Fatalf("缺省更新应 200: %d %v", code, resp)
+	}
+	if enabled, err := pg.MCPPluginEnabled(id); err != nil || enabled {
+		t.Fatalf("缺省更新不得重新启用已禁用插件: enabled=%v err=%v", enabled, err)
+	}
+
+	// 并发 TOCTOU 压测：缺省更新流与一次显式禁用交错，最终必须保持禁用。
+	code, _ = mcpCenterDo(t, s, "POST", "/api/mcp/plugins",
+		`{"name":"`+name+`","version":"0.2.0","frontend_entry":"/plugins/hello/index.html","enabled":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("重新启用应 200: %d", code)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(2 * time.Millisecond)
+		code, resp := mcpCenterDo(t, s, "POST", "/api/mcp/plugins",
+			`{"name":"`+name+`","version":"0.3.0","frontend_entry":"/plugins/hello/index.html","enabled":false}`)
+		if code != http.StatusOK {
+			t.Errorf("并发显式禁用应 200: %d %v", code, resp)
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		code, resp := mcpCenterDo(t, s, "POST", "/api/mcp/plugins",
+			`{"name":"`+name+`","version":"0.3.1","frontend_entry":"/plugins/hello/index.html"}`)
+		if code != http.StatusOK {
+			t.Fatalf("并发缺省更新应 200: %d %v", code, resp)
+		}
+	}
+	wg.Wait()
+	if enabled, err := pg.MCPPluginEnabled(id); err != nil || enabled {
+		t.Fatalf("并发显式禁用后不得被缺省更新静默重新启用: enabled=%v err=%v", enabled, err)
 	}
 }

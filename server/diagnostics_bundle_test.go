@@ -137,6 +137,31 @@ func TestDiagnosticsBundleRescanGate(t *testing.T) {
 	}
 }
 
+// F2A-5：二次扫描门命中细节（凭据片段）绝不能进 HTTP 500 响应体；
+// 整包作废、限流语义不变。
+func TestDiagnosticsBundleRescanDoesNotEchoCredential(t *testing.T) {
+	secret := "AKIAIOSFODNN7EXAMPLE"
+	parts := []diagPart{
+		{name: "manifest.json", content: []byte(`{"version":"test"}`)},
+		{name: "logs-redacted.txt", content: []byte("残留 " + secret + "\n")},
+	}
+	err := scanBundleParts(parts)
+	if err == nil || !strings.Contains(err.Error(), "整包作废") {
+		t.Fatalf("残留凭据应整包作废: %v", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("二次扫描错误不得回显命中凭据片段: %v", err)
+	}
+
+	// 另一套规则（sodpolicy 敏感面）同样不得回显命中细节。
+	sensitive := []diagPart{{name: "a.txt", content: []byte("cat ~/.ssh/id_rsa 私钥")}}
+	if err := scanBundleParts(sensitive); err == nil || !strings.Contains(err.Error(), "整包作废") {
+		t.Fatalf("敏感面残留应整包作废: %v", err)
+	} else if strings.Contains(err.Error(), "id_rsa") {
+		t.Fatalf("敏感面扫描错误不得回显命中片段: %v", err)
+	}
+}
+
 func TestDiagnosticsBundleRateLimited(t *testing.T) {
 	s, _ := taskHallTestServer(t)
 	mux := http.NewServeMux()

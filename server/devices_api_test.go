@@ -141,6 +141,45 @@ func TestDevicesAPIViewAndGates(t *testing.T) {
 	}
 }
 
+// F2A-8：capture_stop 必须校验 captureID 归属路径设备，阻止跨设备停止抓包。
+func TestDevicesCaptureStopOwnershipBound(t *testing.T) {
+	s, do := devicesServer(t)
+	for _, id := range []string{"F2A-CAP-A", "F2A-CAP-B"} {
+		if w := do("POST", "/api/devices",
+			`{"id":"`+id+`","platform":"android","rooted":true,"scope":"/data/data/com.a","os_version":"14"}`); w.Code != 200 {
+			t.Fatalf("登记 %s 应 200: %d %s", id, w.Code, w.Body.String())
+		}
+	}
+	const captureID = "f2a-cap-owner-1"
+	if err := s.m.pg.StartDeviceCapture(captureID, "F2A-CAP-A", nil); err != nil {
+		t.Fatalf("造抓包会话: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DELETE FROM device_captures WHERE id=$1`, captureID)
+		_, _ = s.m.pg.Exec(`DELETE FROM devices WHERE id IN ('F2A-CAP-A','F2A-CAP-B')`)
+	})
+
+	// 路径设备 B 停止设备 A 的抓包 → 403 拒绝，且必须在触碰桥接之前（无 adb 也不得 503）。
+	w := do("POST", "/api/devices/F2A-CAP-B/call",
+		`{"capability":"capture_stop","command":"`+captureID+`"}`)
+	if w.Code != 403 {
+		t.Fatalf("跨设备 capture_stop 应 403, got %d: %s", w.Code, w.Body.String())
+	}
+	if n := devicesAuditCount(t, s, "device.call.rejected", "F2A-CAP-B"); n < 1 {
+		t.Fatalf("跨设备拒绝必须记审计, got %d", n)
+	}
+	caps, err := s.m.pg.ListDeviceCaptures("F2A-CAP-A")
+	if err != nil || len(caps) != 1 || caps[0].Status != "running" {
+		t.Fatalf("被拒绝后抓包会话不得变更: %v %+v", err, caps)
+	}
+
+	// 不存在的抓包会话 → 404，仍不得触碰桥接。
+	w = do("POST", "/api/devices/F2A-CAP-A/call", `{"capability":"capture_stop","command":"f2a-cap-missing"}`)
+	if w.Code != 404 {
+		t.Fatalf("不存在抓包会话应 404, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
 // 无 token 面：设备端点全部在 requireAuth 之内。
 func TestDevicesEndpointsRequireAuth(t *testing.T) {
 	s, _ := devicesServer(t)
