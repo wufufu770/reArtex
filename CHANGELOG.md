@@ -1,3 +1,13 @@
+## 0.18.481 — test(server)：统一套件内审计链 HMAC 密钥口径消除顺序污染（full_serial_480）
+
+**现状（`full_serial_480` 暴露）**：`server` 套件中个别用例通过 `t.Setenv("ARTEX_MASTER_KEY_FILE", ...)` 写下 HMAC 审计行，而后续 4 个 `VerifyAuditChain` 用例无审计密钥，撞「seq=233 为 HMAC 行但本实例未配置审计密钥」，属套件内 HMAC/无密钥口径不一致导致的顺序污染（单独跑 4 用例全绿，非代码回归）。
+
+**落地**：`server/testmain_test.go` `TestMain` 在环境未显式指定 `ARTEX_MASTER_KEY_FILE` 时给整个 server 套件注入一把临时测试主密钥；显式测「无主密钥」边界的用例继续用 `t.Setenv("", ...)` 局部覆盖，HMAC 口径在套件内一致。
+
+**验证**：`gofmt`/`go build ./server` 与 `ARTEX_TEST_PG_DB=artex_s3_verify scripts/test-isolated.sh ./server -count=1 -run '<4 失败用例 + TestRecon + TestDeleteApproval>'`（54.9s）全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.480 — fix(notify/retest)：投递租约代次 CAS 生产接线与 baseline 审计脱敏（S3 收尾）
 
 **现状（S3-F1a/F1b 残留接线）**：`db/notification_delivery.go` 已提供可选 `DeliveryClaim` 租约代次 CAS，但 `server/notifier.go` 尚未把领取返回的 `(attempts, next_attempt_at)` 传入 5 个状态回调，生产路径仍仅按 `state='sending'` 判定，超租约重领后旧 dispatcher 可覆盖新认领；`server/finding_retests.go:423` 的 `auditNetguardDenial` 与错误返回仍带 `req.URL.String()` 原文凭据。

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -37,6 +38,19 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	_ = os.Setenv("ARTEX_PG_DSN", dsn)
+	// 审计链 HMAC/无密钥口径必须在整个 server 套件内一致：个别用例用
+	// t.Setenv("ARTEX_MASTER_KEY_FILE", ...) 写下的 HMAC 行若留在派生库里，
+	// 后续无密钥用例的 VerifyAuditChain 会撞「HMAC 行但本实例未配置审计密钥」。
+	// 这里在未显式指定时给套件配一把测试主密钥；显式测「无主密钥」的用例
+	// 会自行 t.Setenv("", ...) 覆盖。
+	if strings.TrimSpace(os.Getenv("ARTEX_MASTER_KEY_FILE")) == "" {
+		if dir, err := os.MkdirTemp("", "artex-server-test-master-"); err == nil {
+			p := filepath.Join(dir, "master.key")
+			if err := os.WriteFile(p, []byte("0123456789abcdef0123456789abcdef"), 0o600); err == nil {
+				_ = os.Setenv("ARTEX_MASTER_KEY_FILE", p)
+			}
+		}
+	}
 
 	code := runSuite(m, dsn)
 	release()
