@@ -14,6 +14,7 @@ package sodpolicy
 import (
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/internal/shellcmd"
@@ -52,11 +53,40 @@ const (
 
 // ---------- 锁定基线：删除/破坏特征 ----------
 
-// destructiveHTTPMethodPattern 识别 curl 的删除/写方法形态：-X 空格值或贴值、
-// --request[=\s]+ 及其 getopt 缩写 --req= 等，并允许方法值前后带引号
-// （A15-P1-2 / A16-P1-1，与 internal/sod/fastpath.go fastPathMethod 承认的
-// 形态及分类器 httpNotGetRe 对齐；不把 curl -f/--fail 等只读短旗误判）。
-const destructiveHTTPMethodPattern = `(?i)(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)['"]?(?:DELETE|PUT)\b`
+// curlMethodGlue 是方法词前后/字母之间允许出现的引号、反斜杠与 ANSI-C 引用
+// 前缀（$'...'、"DE"LETE、D\ELETE 等）的保守粘合字符。正则只作非 shell /
+// 解析失败时的兜底；shellcmd.Parse 成功的载荷由 CurlArgvWriteSurface 从解码
+// 后的 argv 精确还原（含 $'\x44ELETE' 之类 ANSI-C 转义）。
+const curlMethodGlue = `['"\\$]*`
+
+// curlConcatWord 把方法词展开为允许相邻引号片段/转义 glue 的正则片段。
+func curlConcatWord(word string) string {
+	var b strings.Builder
+	for i := 0; i < len(word); i++ {
+		b.WriteString(curlMethodGlue)
+		b.WriteByte(word[i])
+	}
+	return b.String()
+}
+
+// curlMethodOpt 覆盖 -X 贴值/空格值、--request[=\s]+ 及其 getopt 缩写 --req=。
+const curlMethodOpt = `(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)`
+
+// destructiveHTTPMethodPattern 识别 curl 的删除/写方法形态（DELETE/PUT）：
+// A17-P1-1 补齐 $'DELETE'、"DE"LETE、D\ELETE 等引号/转义/拼接还原的保守
+// 兜底匹配；(?i:) 只作用于方法分支，不污染大小写敏感的写面旗分支。
+var destructiveHTTPMethodPattern = `(?i:` + curlMethodOpt +
+	`(?:` + curlConcatWord("DELETE") + `|` + curlConcatWord("PUT") + `)\b)`
+
+// CurlWriteMethodPattern 是分类器非 GET 方法分支的单一来源（含 POST/PATCH）。
+var CurlWriteMethodPattern = `(?i:` + curlMethodOpt +
+	`(?:` + curlConcatWord("POST") + `|` + curlConcatWord("PUT") + `|` +
+	curlConcatWord("DELETE") + `|` + curlConcatWord("PATCH") + `)\b)`
+
+// CurlWriteFlagPattern 识别 curl 带 body/上传的写面旗：短旗允许任意非空白
+// 紧贴值（-dfoo / -Ffile=@/etc/passwd / -Tlocalfile），长旗按全名与 =/空白/
+// 结尾收口；大小写敏感，不把 curl -f / --fail 误判为 -F / --form。
+const CurlWriteFlagPattern = `(?:^|\s)-[dFT]\S*|(?:^|\s)--(?:data(?:-raw|-binary|-ascii|-urlencode)?|form(?:-string)?|upload-file)(?:[=\s]|$)`
 
 // baselineDestructiveRes 是删除/破坏类特征。**只对命令执行面匹配**（Bash/shell
 // 家族的 command 字段、HTTP 方法规）——Write 的 content 里提到 rm -rf 是写
@@ -194,6 +224,12 @@ func BaselineHitDetail(tool string, payload []byte) BaselineVerdict {
 			return v
 		}
 	}
+	// A17-P1-1：解析成功的 shell 载荷先从解码后的 argv 识别 curl 写方法，
+	// 原始串正则仍在下方兜底（解析失败 / 非命令面工具）。
+	if d, _, h := CurlArgvWriteSurface(cmd); d {
+		v.Reason, v.Hit = ReasonDestructiveAction, clip(h, 80)
+		return v
+	}
 	for _, re := range baselineDestructiveRes {
 		if m := re.FindString(cmd); m != "" {
 			v.Reason, v.Hit = ReasonDestructiveAction, clip(m, 80)
@@ -201,6 +237,246 @@ func BaselineHitDetail(tool string, payload []byte) BaselineVerdict {
 		}
 	}
 	return v
+}
+
+// CurlArgvWriteSurface 在 shellcmd.Parse 成功时，从解码后的 argv 识别 curl
+// 的破坏方法（DELETE/PUT）与写面（写方法或带 body/上传旗），返回
+// (destructive, write, hit)。Parse 失败返回 (false, false, "")，交由调用方的
+// 原始串正则兜底。拆成独立导出函数供 internal/sod.Classify 共用同一口径。
+func CurlArgvWriteSurface(cmd string) (destructive, write bool, hit string) {
+	p := shellcmd.Parse(cmd)
+	if !p.OK {
+		return false, false, ""
+	}
+	for _, seg := range p.Segments {
+		argv := curlSegmentArgv(seg.Argv)
+		if len(argv) == 0 || !curlHead(argv[0]) {
+			continue
+		}
+		d, w, h := curlArgvWriteFlags(argv)
+		destructive = destructive || d
+		write = write || w
+		if hit == "" {
+			hit = h
+		}
+	}
+	return destructive, write, hit
+}
+
+// curlSegmentArgv 剥掉前置 env 赋值与包装器，返回真正执行的 argv。
+func curlSegmentArgv(argv []string) []string {
+	for len(argv) > 0 {
+		if isEnvAssignment(argv[0]) {
+			argv = argv[1:]
+			continue
+		}
+		switch argv[0] {
+		case "sudo", "env", "command", "nohup", "time", "nice":
+			argv = argv[1:]
+			continue
+		case "timeout":
+			argv = argv[1:]
+			if len(argv) > 0 && isDurationToken(argv[0]) {
+				argv = argv[1:]
+			}
+			continue
+		}
+		break
+	}
+	return argv
+}
+
+// curlHead 报告执行头是否是 curl（允许绝对路径与残留引号/转义）。
+func curlHead(head string) bool {
+	head = strings.Map(func(r rune) rune {
+		switch r {
+		case '\'', '"', '\\':
+			return -1
+		}
+		return r
+	}, head)
+	if i := strings.LastIndexByte(head, '/'); i >= 0 {
+		head = head[i+1:]
+	}
+	return head == "curl"
+}
+
+var (
+	methodDestructive = map[string]bool{"DELETE": true, "PUT": true}
+	methodWrite       = map[string]bool{"POST": true, "PUT": true, "DELETE": true, "PATCH": true}
+)
+
+// curlArgvWriteFlags 扫描一段 curl argv：-X/--request/--req 还原方法值，
+// -d/--data*/-F/--form*/-T/--upload-file 识别写面旗（含贴值形态）。
+func curlArgvWriteFlags(argv []string) (destructive, write bool, hit string) {
+	for i := 1; i < len(argv); i++ {
+		tok := argv[i]
+		if tok == "--" {
+			break // 选项结束，后续均为 URL/操作数
+		}
+		if strings.HasPrefix(tok, "--") {
+			name, val, hasEq := strings.Cut(tok[2:], "=")
+			if curlRequestOption(name) {
+				if !hasEq {
+					if i+1 >= len(argv) {
+						continue
+					}
+					i++
+					val = argv[i]
+				}
+				m := curlMethodWord(val)
+				switch {
+				case methodDestructive[m]:
+					destructive, write = true, true
+					if hit == "" {
+						hit = m
+					}
+				case methodWrite[m]:
+					write = true
+					if hit == "" {
+						hit = m
+					}
+				}
+				continue
+			}
+			if curlBodyOption(name) {
+				write = true
+				if hit == "" {
+					hit = clip(tok, 80)
+				}
+			}
+			continue
+		}
+		if len(tok) > 1 && tok[0] == '-' {
+			// 短旗 bundle：逐字符扫描，-f（--fail）等只读旗跳过；
+			// -X 的方法值可跟在 bundle 余部或下一 argv，-d/-F/-T 余部即贴值。
+			rest := tok[1:]
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'X':
+					var val string
+					if j+1 < len(rest) {
+						val = rest[j+1:]
+					} else if i+1 < len(argv) {
+						i++
+						val = argv[i]
+					}
+					m := curlMethodWord(val)
+					switch {
+					case methodDestructive[m]:
+						destructive, write = true, true
+						if hit == "" {
+							hit = m
+						}
+					case methodWrite[m]:
+						write = true
+						if hit == "" {
+							hit = m
+						}
+					}
+					j = len(rest)
+				case 'd', 'F', 'T':
+					write = true
+					if hit == "" {
+						hit = clip(tok, 80)
+					}
+					j = len(rest)
+				}
+			}
+		}
+	}
+	return destructive, write, hit
+}
+
+// curlRequestOption 报告长旗名是否是 --request 或其 getopt 唯一缩写（--req..）。
+func curlRequestOption(name string) bool {
+	return len(name) >= 3 && len(name) <= len("request") && strings.HasPrefix("request", name)
+}
+
+// curlBodyOption 报告长旗名是否是 curl 带 body/上传的选项（大小写敏感）。
+func curlBodyOption(name string) bool {
+	switch name {
+	case "data", "data-raw", "data-binary", "data-ascii", "data-urlencode",
+		"form", "form-string", "upload-file":
+		return true
+	}
+	return false
+}
+
+// curlMethodWord 把 argv 里的 -X/--request 值做引号/转义/拼接还原并归一为
+// 大写字母方法词；形态不明返回 ""。
+func curlMethodWord(s string) string {
+	s = strings.ToUpper(curlDecodeValue(s))
+	if s == "" {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return ""
+		}
+	}
+	return s
+}
+
+// curlDecodeValue 还原 shellcmd.Parse 之后 argv 里残留的 ANSI-C 引用与引号
+// 拼接片段。Parse 已剥掉成对引号与引号外反斜杠，但 $'...' 只留下前缀 '$'，
+// 其内部的 \xHH / \uHHHH / \UHHHHHHHH / \OOO / \c 仍是字面。
+func curlDecodeValue(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "$") {
+		s = s[1:]
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c != '\\' || i+1 >= len(s) {
+				if c != '\'' && c != '"' {
+					b.WriteByte(c)
+				}
+				continue
+			}
+			i++
+			switch s[i] {
+			case 'x', 'u', 'U':
+				n := 2
+				if s[i] == 'u' {
+					n = 4
+				} else if s[i] == 'U' {
+					n = 8
+				}
+				if i+n < len(s) {
+					if v, err := strconv.ParseUint(s[i+1:i+1+n], 16, 32); err == nil && v <= 0x7f {
+						b.WriteByte(byte(v))
+						i += n
+						continue
+					}
+				}
+				b.WriteByte(s[i])
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				j := i
+				for j < len(s) && j < i+3 && s[j] >= '0' && s[j] <= '7' {
+					j++
+				}
+				if v, err := strconv.ParseUint(s[i:j], 8, 8); err == nil && v <= 0x7f {
+					b.WriteByte(byte(v))
+					i = j - 1
+					continue
+				}
+				i--
+				b.WriteByte(s[i])
+			default:
+				// \D => D（引号随后统一剥离）。
+				b.WriteByte(s[i])
+			}
+		}
+		s = b.String()
+	}
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\'', '"', '\\', '$':
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // SensitiveHit 报告载荷是否触碰宿主敏感面（种类 sensitive_read 的匹配依据）。

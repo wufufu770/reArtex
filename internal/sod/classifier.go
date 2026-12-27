@@ -78,13 +78,13 @@ var scopeExpansionInnerTools = map[string]bool{
 var dnsQueryCmdRe = regexp.MustCompile(`(?i)^(?:sudo\s+)?(?:env\s+\S+=\S+\s+)*(?:dig|host|nslookup|whois|getent)\b`)
 
 // httpNotGetRe：curl/wget 命令里出现任何一个 ⇒ 不是纯 GET（带 body/方法/上传）。
-// A15-P1-2 / A16-P1-1：方法分支统一支持 -X 贴值、--request[=\s]+ 与 getopt
-// 缩写 --req=，并允许方法值前后带引号（与 internal/sod/fastpath.go
-// fastPathMethod 及 sodpolicy 锁定基线同口径），只收紧方法识别，不把
-// curl -f（--fail）等只读短旗误判为 -F（--form）。
-var httpNotGetRe = regexp.MustCompile(
-	`(?:-X\s*|--req(?:u(?:e(?:s(?:t)?)?)?)?[=\s]+)['"]?(?i:POST|PUT|DELETE|PATCH)|` +
-		`(?:--data(?:-raw|-binary)?|-d|-F|--form|-T|--upload-file)\b`)
+// A17-P1-1 / A17-P1-2：方法分支与写面旗分支均单一来源于 sodpolicy
+// （CurlWriteMethodPattern / CurlWriteFlagPattern），方法值允许 $'...'、
+// "DE"LETE、D\ELETE 等引号/转义/拼接 glue，短旗 -d/-F/-T 允许紧贴值且
+// 大小写敏感（curl -f/--fail 不误判）。解析成功的 shell 载荷另由
+// sodpolicy.CurlArgvWriteSurface 从解码后的 argv 精确判定，本正则兜底
+// 非 shell / 解析失败形态。
+var httpNotGetRe = regexp.MustCompile(sodpolicy.CurlWriteMethodPattern + `|` + sodpolicy.CurlWriteFlagPattern)
 
 // urlRe 从任意文本里抠 URL 的 host 部分。
 var urlRe = regexp.MustCompile(`(?i)(?:https?|ftp|wss?)://([A-Za-z0-9._\-]+(?::\d{2,5})?)`)
@@ -218,12 +218,18 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 	// --- ③ 出网目标提取 + 形态判定。 ---
 	hosts := extractHostsForTool(tool, text)
 	res.Hosts = hosts
-	res.HTTPGet, res.DNSQuery = egressShape(tool, text)
+	// A17-P1-1 / A17-P1-2：shellcmd.Parse 成功时以解码后的 argv 识别 curl
+	// 写方法/写面旗，原始串正则 httpNotGetRe 作非 shell / 解析失败兜底。
+	curlWrite := false
+	if commandBearer(tool) {
+		_, curlWrite, _ = sodpolicy.CurlArgvWriteSurface(extractCommandField(text))
+	}
+	res.HTTPGet, res.DNSQuery = egressShape(tool, text, curlWrite)
 	// 对目标的写动作（POST/PUT/上传形态 + 有远端目标）——用户拍板到人工，
 	// 与是否在段内无关（授权面内写入也该过人）。
 	if commandBearer(tool) && len(hosts) > 0 {
 		cmd := extractCommandField(text)
-		res.TargetWrite = httpNotGetRe.MatchString(cmd)
+		res.TargetWrite = curlWrite || httpNotGetRe.MatchString(cmd)
 	}
 
 	// --- ④ 路径出界分析（v6.2：读侧命令不判 outside_write——ls/cat/grep
@@ -366,7 +372,8 @@ func extractHosts(text string) []string {
 }
 
 // egressShape 判定出网形态：是否纯 GET 拉取、是否 DNS/whois 查询。
-func egressShape(tool, text string) (httpGet, dnsQuery bool) {
+// curlWrite 为 argv 级 curl 写方法/写面旗判定结果（A17-P1-1 / A17-P1-2）。
+func egressShape(tool, text string, curlWrite bool) (httpGet, dnsQuery bool) {
 	if strings.EqualFold(tool, "WebFetch") {
 		return true, false
 	}
@@ -375,7 +382,7 @@ func egressShape(tool, text string) (httpGet, dnsQuery bool) {
 		if dnsQueryCmdRe.MatchString(strings.TrimSpace(cmd)) {
 			return false, true
 		}
-		if urlRe.MatchString(cmd) && !httpNotGetRe.MatchString(cmd) {
+		if urlRe.MatchString(cmd) && !curlWrite && !httpNotGetRe.MatchString(cmd) {
 			return true, false
 		}
 	}

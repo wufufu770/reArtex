@@ -1,3 +1,13 @@
+## 0.18.436 — fix(sodpolicy/sod)：curl argv级写方法与贴值写面识别（STEP3-17 AS1，A-16）
+
+**现状**：`$'DELETE'`/`"DE"LETE`/`D\ELETE` 与 `-dfoo`/`-Ffile=@/etc/passwd`/`-Tlocalfile` 穿透原始串正则，`httpNotGetRe` 判 HTTPGet=true 致情报源白名单 priority=80 pass 自动放行写请求。
+
+**落地**：`shellcmd.Parse` 成功时从解码 argv 识别 curl 写方法与 `-d`/`-F`/`-T` 贴值写面（`CurlArgvWriteSurface` 供 `sod.Classify` 单一来源复用），并入 `TargetWrite`/`HTTPGet` 与 `BaselineHitDetail`；原始串正则补保守兜底；新增 `internal/shellcmd/step3_17_regression_test.go` 跨三层断言（A-16 留痕）。
+
+**验证**：`go test ./internal/shellcmd ./internal/sod ./internal/sodpolicy` 全绿；`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.435 — fix(governance/CI)：README当前能力说明版本纳入版本链门禁（STEP3-17 D-P2）
 
 **现状**：`README.md:66`「和 `vX.Y.Z` 发布说明」属 README 三处定点之一，但 `verify-readme-version.sh` 未校验该处，换版漏改会出现同页版本自相矛盾而门禁仍绿。
