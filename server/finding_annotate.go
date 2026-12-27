@@ -221,6 +221,10 @@ func (s *Server) annotateFinding(w http.ResponseWriter, r *http.Request) {
 		annotateMessage(*snap, sideStr, raw), anns,
 		summary, body.SnapshotID)
 	if err != nil {
+		if errors.Is(err, renderpipeline.ErrRendererBusy) {
+			writeErr(w, http.StatusServiceUnavailable, "渲染并发已满，请稍后重试")
+			return
+		}
 		if errors.Is(err, renderpipeline.ErrRendererUnavailable) {
 			writeErr(w, http.StatusServiceUnavailable, err.Error())
 			return

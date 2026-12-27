@@ -21,6 +21,7 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -41,6 +42,66 @@ var ErrConverterUnavailable = errors.New("转换器后端不可用")
 
 // ErrImageTooLarge 图片解码/出图超过资源上限（解码炸弹或超大 PDF 防护）。
 var ErrImageTooLarge = errors.New("图片像素或体积超限")
+
+// ErrConverterBusy 进程级上传转换并发闸饱和（暂时不可用，上传端点按 503 拒绝）。
+var ErrConverterBusy = errors.New("附件转换并发已满，请稍后重试")
+
+// 进程级转换并发闸（W4b / §3.1 发现 3b）：跨请求新建的 Pipeline 共用，
+// 防止异步 go ConvertAttachment 无限并发 fork pdftoppm/soffice 并同时持有页图。
+const maxConcurrentConversions = 4
+
+var convertSlots = make(chan struct{}, maxConcurrentConversions)
+
+// AcquireConvertSlot 非阻塞申请一个转换名额，返回幂等释放函数。
+// 满则返回 ErrConverterBusy；调用方在转换 goroutine 内 defer release() 归还。
+func AcquireConvertSlot() (func(), error) {
+	select {
+	case convertSlots <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-convertSlots }) }, nil
+	default:
+		return nil, ErrConverterBusy
+	}
+}
+
+// readPNGCapped 先 Stat 拒绝超限文件，再以 LimitReader 读 limit+1 字节兜住
+// Stat 与 Read 之间文件变大；绝不无界 os.ReadFile 一整份页图。
+func readPNGCapped(path string, limit int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%w：文件 %d 字节超过上限 %d", ErrImageTooLarge, info.Size(), limit)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%w：文件超过上限 %d 字节", ErrImageTooLarge, limit)
+	}
+	return b, nil
+}
+
+// readPNGHeader 只读 PNG 头部 24 字节解析 IHDR 尺寸，整份页图不必入内存。
+func readPNGHeader(path string) (int, int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	var head [24]byte
+	if _, err := io.ReadFull(io.LimitReader(f, 24), head[:]); err != nil {
+		return 0, 0, err
+	}
+	return renderstore.PNGDimensions(head[:])
+}
 
 // ConvertTimeoutDefault 单附件转换超时（卡面默认 120 秒；超时记失败不阻塞
 // 上传——异步化由调用方负责）。
@@ -251,13 +312,9 @@ func (c pdftoppmConverter) Convert(ctx context.Context, src, outDir string) ([]s
 			pages[j], pages[j-1] = pages[j-1], pages[j]
 		}
 	}
-	// 逐页按 IHDR 校验单页像素上限（超大页面在读入内存前拦下）。
+	// 逐页按 IHDR 头校验单页像素上限（超大页面在读入内存前拦下）。
 	for _, pf := range pages {
-		png, err := os.ReadFile(pf.path)
-		if err != nil {
-			return nil, err
-		}
-		w, h, err := renderstore.PNGDimensions(png)
+		w, h, err := readPNGHeader(pf.path)
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 页产物不是合法 PNG: %w", pf.page, err)
 		}
@@ -321,7 +378,7 @@ type imageConverter struct{}
 func (c imageConverter) Kind() string { return "image" }
 
 func (c imageConverter) Convert(ctx context.Context, src, outDir string) ([]string, error) {
-	raw, err := os.ReadFile(src)
+	raw, err := readPNGCapped(src, maxPageBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -482,33 +539,39 @@ func (p *Pipeline) convert(ctx context.Context, att *db.FindingAttachment) ([]Co
 	// 所有页先完成尺寸/体积校验，再落盘与写库——任一步失败保留既有页图行
 	// （fail-visible），不留半套新行。
 	type readyPage struct {
-		png  []byte
 		w, h int
+		size int64
 		hash string
 	}
 	ready := make([]readyPage, 0, len(pagePaths))
 	var totalBytes int64
 	for i, pp := range pagePaths {
-		png, err := os.ReadFile(pp)
+		info, err := os.Stat(pp)
 		if err != nil {
 			return nil, err
 		}
-		w, h, err := renderstore.PNGDimensions(png)
+		w, h, err := readPNGHeader(pp)
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 页产物不是合法 PNG: %w", i+1, err)
 		}
-		if err := checkImageLimits(w, h, int64(len(png))); err != nil {
+		if err := checkImageLimits(w, h, info.Size()); err != nil {
 			return nil, fmt.Errorf("第 %d 页: %w", i+1, err)
 		}
-		totalBytes += int64(len(png))
+		totalBytes += info.Size()
 		if totalBytes > maxTotalOutputBytes {
 			return nil, fmt.Errorf("%w：单次转换输出总量超限 %d 字节", ErrImageTooLarge, totalBytes)
 		}
+		// 单页逐张有界读入→存图→释放，不把整次转换的页图常驻内存。
+		png, err := readPNGCapped(pp, maxPageBytes)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 页: %w", i+1, err)
+		}
 		hash, err := p.Images.Save(png)
+		png = nil
 		if err != nil {
 			return nil, err
 		}
-		ready = append(ready, readyPage{png: png, w: w, h: h, hash: hash})
+		ready = append(ready, readyPage{w: w, h: h, size: info.Size(), hash: hash})
 	}
 	// 重复转换幂等：按 (finding_id, source_name, kind) 清理旧页图索引行后，
 	// 在同一事务内插入新页序，绝不重复追加行；旧行仅在本次转换成功后才移除。
@@ -530,7 +593,7 @@ func (p *Pipeline) convert(ctx context.Context, att *db.FindingAttachment) ([]Co
 			VALUES ($1,$2,'','',$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
 			att.FindingID, db.RenderImageAttachmentPage,
 			fmt.Sprintf("附件 %s 第 %d 页", att.Name, i+1),
-			pg.hash, pg.w, pg.h, int64(len(pg.png)), i+1, att.Name).Scan(&id)
+			pg.hash, pg.w, pg.h, pg.size, i+1, att.Name).Scan(&id)
 		if err != nil {
 			return nil, fmt.Errorf("登记渲染图失败: %w", err)
 		}

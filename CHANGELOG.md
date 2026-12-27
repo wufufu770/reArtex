@@ -1,3 +1,13 @@
+## 0.18.497 — perf(resources)：渲染/附件转换并发闸与 PNG 有界读（W4b）
+
+**现状（替换后审查报告 §3.1 发现 3a/3b）**：`renderpipeline/render.go` 每次请求新建 renderer 无并发闸、`os.ReadFile(shot)` 无字节上限、超时只杀直接子进程；`server/finding_attachments.go:104-109` `go ConvertAttachment` 无并发上限，`attachment/convert.go` 页图整份常驻内存。先钉断言实测第 4 个渲染请求放行、17MiB 截图全量读入、4 槽满第 5 个转换仍放行。
+
+**落地**：`renderpipeline/render.go` 进程级 `renderSlots=3` 有界闸（`ErrRendererBusy` 包装 `ErrRendererUnavailable` 保持 503 分型）+ PNG `16MiB` 有界读 + `Setpgid`/`-pid` 杀整进程组，`server/finding_annotate.go` 显式 503 文案；`attachment/convert.go` `convertSlots=4` 与 `AcquireConvertSlot`、`readPNGCapped` + 逐页读/存/释放，`server/finding_attachments.go` 上传前抢占名额（饱和 503 不落半截附件），保留单页 32MiB/总 128MiB/120s 上限。
+
+**验证**：先红后绿，`./renderpipeline` 整包 16.6s、`./attachment` 与 `./server` `TestW4b*` 全绿；`GOOS=windows go build ./renderpipeline ./attachment`、`go build ./...`/`go vet`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.496 — fix(utf8/sod)：验证错误与出网审计 rune 截断及建议采纳 42P18（W3b）
 
 **现状（S3-22A 发现 1/2 + W1c 范围外发现）**：`db/recon_sources.go:188` `verify_error[:500]` 与 `server/egress_audit.go:51` `reason[:300]` 按字节截断劈碎中文 UTF-8 → PG 22021 分别导致测绘源验证门 fail-open（失效源仍可用）与 append-only 安全 deny 审计丢失；`db/sod_categories.go:322` SQL 占位符 `$3` 跳号缺 `$2` → 42P18 使 `sodSuggestionDecide` adopted 分支恒 500。

@@ -69,14 +69,23 @@ func (s *Server) uploadFindingAttachment(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "multipart 解析失败（或超 50MB）: "+err.Error())
 		return
 	}
+	// W4b / §3.1 发现 3b：先占进程级转换名额（有界缓冲 4），饱和即 503
+	// 明确拒绝，不落库半截附件；名额在异步转换 goroutine 结束后归还。
+	releaseConvert, err := attachment.AcquireConvertSlot()
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, attachment.ErrConverterBusy.Error())
+		return
+	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
+		releaseConvert()
 		writeErr(w, 400, "缺少 file 字段")
 		return
 	}
 	defer file.Close()
 	att, err := s.attachmentStore().Save(r.Context(), id, header.Filename, file)
 	if err != nil {
+		releaseConvert()
 		switch {
 		case errors.Is(err, attachment.ErrTypeNotAllowed):
 			writeErr(w, http.StatusUnsupportedMediaType, err.Error())
@@ -104,6 +113,7 @@ func (s *Server) uploadFindingAttachment(w http.ResponseWriter, r *http.Request)
 	s.attWG.Add(1)
 	go func() {
 		defer s.attWG.Done()
+		defer releaseConvert()
 		pages, _ := s.convertPipeline().ConvertAttachment(context.Background(), att)
 		s.applyAttachmentCaption(att, pages, caption, stepIndex)
 	}()

@@ -11,10 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/annotate"
@@ -23,10 +26,76 @@ import (
 // ErrRendererUnavailable 渲染器本体不可用（npx/playwright 未安装）；
 // ErrRenderFailed 渲染执行失败（浏览器起不来/页面崩溃/超时）。两者分开：
 // 不可用是环境事实（可引导安装），失败是执行事故（可重试/查日志）。
+// ErrRendererBusy 是进程级并发闸饱和（暂时不可用）：包住 ErrRendererUnavailable，
+// 让未逐项识别的调用方（WebFuzz capture 等）仍落在既有 503 分型，不破坏旧语义。
 var (
 	ErrRendererUnavailable = errors.New("playwright 渲染器不可用")
 	ErrRenderFailed        = errors.New("playwright 渲染失败")
+	ErrRendererBusy        = fmt.Errorf("%w: 渲染并发已满", ErrRendererUnavailable)
 )
+
+// 进程级渲染资源护栏（W4b / §3.1 3a）：renderSlots 是有界并发闸，跨请求
+// 新建的 PlaywrightRenderer 实例共用同一把闸；maxRenderPNGBytes 限制单张
+// 截图字节，避免 PNG 全量无界驻留内存。
+const (
+	maxConcurrentRenders = 3
+	maxRenderPNGBytes    = 16 << 20
+)
+
+var renderSlots = make(chan struct{}, maxConcurrentRenders)
+
+// setRenderProcessGroup 将子进程放入独立进程组（Unix Setpgid；用反射设置以兼容
+// Windows 上字段名不同的 SysProcAttr，不引入 build tag 文件）。超时按 -pid 杀
+// 整组，避免 npx 的子进程 chromium 成为孤儿常驻。
+func setRenderProcessGroup(cmd *exec.Cmd) {
+	attr := &syscall.SysProcAttr{}
+	if f := reflect.ValueOf(attr).Elem().FieldByName("Setpgid"); f.IsValid() && f.Kind() == reflect.Bool {
+		f.SetBool(true)
+	}
+	cmd.SysProcAttr = attr
+}
+
+// killRenderProcessGroup 杀整个进程组；失败退回单进程（Windows 上负 pid 无效）。
+func killRenderProcessGroup(p *os.Process) error {
+	if p == nil {
+		return nil
+	}
+	if g, err := os.FindProcess(-p.Pid); err == nil && g.Kill() == nil {
+		return nil
+	}
+	return p.Kill()
+}
+
+// useRenderProcessGroup 配置进程组与超时整组回收；与 exec.CommandContext 同用。
+func useRenderProcessGroup(cmd *exec.Cmd) {
+	setRenderProcessGroup(cmd)
+	cmd.Cancel = func() error { return killRenderProcessGroup(cmd.Process) }
+}
+
+// readPNGCapped 先 Stat 拒绝超限文件，再以 LimitReader 读 limit+1 字节兜住
+// Stat 与 Read 之间文件变大；绝不无界 os.ReadFile 一张 PNG。
+func readPNGCapped(path string, limit int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("截图文件 %d 字节超过上限 %d 字节", info.Size(), limit)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("截图文件超过上限 %d 字节", limit)
+	}
+	return b, nil
+}
 
 // Input 是一次出图请求：单面报文原文 + 已解析的红框区间。
 type Input struct {
@@ -65,6 +134,14 @@ func (p *PlaywrightRenderer) Render(ctx context.Context, in Input) ([]byte, erro
 // 与 Render 共同一条 playwright 截图路径；调用方自己拼页（全量转义由拼页方
 // 负责——证据原文绝不能当标记渲染）。同一探测与超时口径。
 func (p *PlaywrightRenderer) RenderHTML(ctx context.Context, page []byte) ([]byte, error) {
+	// 进程级有界并发闸：非阻塞超限即拒（ErrRendererBusy），不无限 fork
+	// npx/chromium；annotate（Pipeline）与 WebFuzz capture 共用一把闸。
+	select {
+	case renderSlots <- struct{}{}:
+		defer func() { <-renderSlots }()
+	default:
+		return nil, fmt.Errorf("%w（上限 %d，请稍后重试）", ErrRendererBusy, maxConcurrentRenders)
+	}
 	if err := p.probe(ctx); err != nil {
 		return nil, err
 	}
@@ -91,6 +168,7 @@ func (p *PlaywrightRenderer) RenderHTML(ctx context.Context, page []byte) ([]byt
 	cmd := exec.CommandContext(cctx, npx, "playwright", "screenshot",
 		"--viewport-size", fmt.Sprintf("%d,400", viewportWidth),
 		"--full-page", "file://"+pagePath, shot)
+	useRenderProcessGroup(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if cctx.Err() == context.DeadlineExceeded {
@@ -98,9 +176,9 @@ func (p *PlaywrightRenderer) RenderHTML(ctx context.Context, page []byte) ([]byt
 		}
 		return nil, fmt.Errorf("%w: %v: %s", ErrRenderFailed, err, clip(out))
 	}
-	png, err := os.ReadFile(shot)
+	png, err := readPNGCapped(shot, maxRenderPNGBytes)
 	if err != nil {
-		return nil, fmt.Errorf("%w: 截图文件缺失: %v", ErrRenderFailed, err)
+		return nil, fmt.Errorf("%w: 截图读取失败: %v", ErrRenderFailed, err)
 	}
 	return png, nil
 }
@@ -117,7 +195,9 @@ func (p *PlaywrightRenderer) probe(ctx context.Context) error {
 	}
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(pctx, npx, "playwright", "--version").CombinedOutput()
+	vcmd := exec.CommandContext(pctx, npx, "playwright", "--version")
+	useRenderProcessGroup(vcmd)
+	out, err := vcmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %v: %s（需要 node + playwright + chromium，见 Dockerfile）",
 			ErrRendererUnavailable, err, clip(out))
@@ -136,6 +216,7 @@ func (p *PlaywrightRenderer) probe(ctx context.Context) error {
 	defer scancel()
 	cmd := exec.CommandContext(sctx, npx, "playwright", "screenshot",
 		"--viewport-size", "320,80", "file://"+pagePath, shot)
+	useRenderProcessGroup(cmd)
 	if sout, serr := cmd.CombinedOutput(); serr != nil {
 		return fmt.Errorf("%w: playwright CLI 在但浏览器不可用（需 npx playwright install chromium）: %v: %s",
 			ErrRendererUnavailable, serr, clip(sout))
