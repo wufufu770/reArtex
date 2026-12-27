@@ -35,6 +35,7 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import type { DeleteApproval } from "@/lib/delete-approvals";
 import { describeDenialFeedback, expiryLabel, hasWildcardTarget, summarizeTargets } from "@/lib/delete-approvals";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 const POLL_INTERVAL_MS = 5000;
 
@@ -222,8 +223,8 @@ export function DeleteApprovalPanel() {
 
   React.useEffect(() => {
     void refresh();
-    const timer = setInterval(() => void refresh(), POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
+    const timer = visibleSetInterval(() => void refresh(), POLL_INTERVAL_MS);
+    return () => timer();
   }, [refresh]);
 
   // 按 decisionId 逐单加锁：单条裁决失败/完成只解除该单，不影响其它在途裁决。

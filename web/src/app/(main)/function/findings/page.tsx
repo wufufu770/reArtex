@@ -44,6 +44,7 @@ import type {
   Severity,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
 import { FindingStatsCards } from "./_components/finding-stats";
@@ -629,8 +630,8 @@ export default function FindingsPage() {
     };
     refresh();
     if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
+    const timer = visibleSetInterval(refresh, 5000);
+    return () => timer();
   }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
 
   React.useEffect(() => {
@@ -665,8 +666,8 @@ export default function FindingsPage() {
 
   React.useEffect(() => {
     void loadStats();
-    const t = setInterval(() => void loadStats(), 5000);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => void loadStats(), 5000);
+    return () => t();
   }, [loadStats]);
 
   // 错误横幅的「重试」：重拉所有曾失败的读面（含不轮询的资产树与已折叠分组）及当前视图/统计。

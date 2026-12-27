@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import type { EdgeMethodology, EdgeTaskOverview } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 type MethRow = EdgeMethodology;
 
@@ -191,8 +192,8 @@ export default function PianfengPage() {
   const hasOpen = tasks.some((t) => t.open_run);
   React.useEffect(() => {
     if (!hasOpen) return;
-    const h = setInterval(() => void load(), 5000);
-    return () => clearInterval(h);
+    const h = visibleSetInterval(() => void load(), 5000);
+    return () => h();
   }, [hasOpen, load]);
 
   const selectedM = meths.find((m) => m.id === meth && m.enabled);

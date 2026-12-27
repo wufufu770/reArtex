@@ -38,6 +38,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { Strategy, StrategyState } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { fmtDateTime, fmtScore, STRATEGY_STATES } from "./_components/strategy-format";
 import { StrategyNav } from "./_components/strategy-nav";
@@ -282,8 +283,8 @@ export default function StrategiesPage() {
     setLoaded(false);
     lastRef.current = "";
     void load();
-    const t = setInterval(() => void load(), POLL_MS);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => void load(), POLL_MS);
+    return () => t();
   }, [load]);
 
   // 刷新的是 utility 的**权威物化视图**；列表里的 utility 列是缓存值，由 curator 维护。

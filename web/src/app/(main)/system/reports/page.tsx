@@ -46,6 +46,7 @@ import type {
   ReportTemplate,
   Task,
 } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 // fmtBytes 报告体积的人话（列表列）。
 function fmtBytes(n: number): string {
@@ -124,7 +125,7 @@ export default function ReportsPage() {
   const [generating, setGenerating] = React.useState(false);
   const [genStatus, setGenStatus] = React.useState("");
   const [genResult, setGenResult] = React.useState<ReportFull | null>(null);
-  const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollRef = React.useRef<(() => void) | null>(null);
   // 生成/轮询令牌：超时或关弹窗后使在途请求失效，不再回写状态。
   const generationTokenRef = React.useRef(0);
   // 列表加载序号：丢弃迟到的旧响应，避免覆盖最新筛选结果。
@@ -167,7 +168,7 @@ export default function ReportsPage() {
 
   const clearPollTimer = React.useCallback(() => {
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      pollRef.current();
       pollRef.current = null;
     }
   }, []);
@@ -258,7 +259,7 @@ export default function ReportsPage() {
     clearPollTimer();
     let n = 0;
     setGenStatus("生成中：等待报告落库…");
-    pollRef.current = setInterval(() => {
+    pollRef.current = visibleSetInterval(() => {
       if (generationTokenRef.current !== token) {
         stopPoll();
         return;

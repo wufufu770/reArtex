@@ -28,6 +28,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { ApiError, api, sseUrl } from "@/lib/api";
 import type { MitmFlow, MitmStatus } from "@/lib/types";
 import { copyText } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { TrafficNav } from "../function/traffic/_components/traffic-nav";
 
@@ -159,10 +160,10 @@ export default function MitmPage() {
     // 不在 onerror 里 close()：保留 EventSource 自带退避重连，另有 10s 轮询兜底。
     es.onerror = () => undefined;
     loadFlows(projectID, appliedHost);
-    const timer = window.setInterval(() => loadFlows(projectID, appliedHost), 10_000);
+    const timer = visibleSetInterval(() => loadFlows(projectID, appliedHost), 10_000);
     return () => {
       es.close();
-      window.clearInterval(timer);
+      timer();
     };
   }, [projectID, running, appliedHost, loadFlows]);
 

@@ -40,6 +40,7 @@ import type {
   UsageStats,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 // ── chart constants ───────────────────────────────────────────────────────────
 
@@ -219,10 +220,10 @@ export default function DashboardPage() {
       }
     };
     void load();
-    const t = setInterval(load, 5000);
+    const t = visibleSetInterval(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      t();
     };
   }, [read, reloadTick]);
 
@@ -282,10 +283,10 @@ export default function DashboardPage() {
       }
     };
     void load();
-    const timer = setInterval(load, 5000);
+    const timer = visibleSetInterval(load, 5000);
     return () => {
       alive = false;
-      clearInterval(timer);
+      timer();
     };
   }, [read, reloadTick]);
 
@@ -335,10 +336,10 @@ export default function DashboardPage() {
       }
     };
     void load();
-    const t = setInterval(load, 15000);
+    const t = visibleSetInterval(load, 15000);
     return () => {
       alive = false;
-      clearInterval(t);
+      t();
     };
   }, [read, reloadTick]);
 
@@ -356,10 +357,10 @@ export default function DashboardPage() {
       setLLMProfiles(profileList);
     };
     void load();
-    const t = setInterval(load, 30000);
+    const t = visibleSetInterval(load, 30000);
     return () => {
       alive = false;
-      clearInterval(t);
+      t();
     };
   }, [read, reloadTick]);
 

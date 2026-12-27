@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dialog";
 import { api, sseUrl } from "@/lib/api";
 import type { ControlCenterDAGNode, ControlCenterExceptionItem, ControlCenterSummary, Task } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { BudgetCard } from "./_components/budget-card";
 import { ExceptionList } from "./_components/exception-list";
@@ -181,7 +182,7 @@ export default function ControlCenterPage() {
   // 同时防止 SSE 高频事件把异常接口打爆。
   React.useEffect(() => {
     if (!taskId) return;
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let pollTimer: (() => void) | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let es: EventSource | null = null;
     // 进入任务时刚由 taskId effect 全量拉过一次异常，避免建连瞬间重复拉。
@@ -196,7 +197,7 @@ export default function ControlCenterPage() {
     const startPolling = () => {
       setSyncMode("poll");
       if (pollTimer) return;
-      pollTimer = setInterval(() => {
+      pollTimer = visibleSetInterval(() => {
         void refreshSummary(taskId);
         maybeRefreshExceptions();
       }, POLL_INTERVAL_MS);
@@ -208,7 +209,7 @@ export default function ControlCenterPage() {
         es.onopen = () => {
           setSyncMode("sse");
           if (pollTimer) {
-            clearInterval(pollTimer);
+            pollTimer();
             pollTimer = null;
           }
         };
@@ -232,7 +233,7 @@ export default function ControlCenterPage() {
 
     return () => {
       if (es) es.close();
-      if (pollTimer) clearInterval(pollTimer);
+      if (pollTimer) pollTimer();
       if (debounceTimer) clearTimeout(debounceTimer);
     };
   }, [taskId, refreshSummary, refreshExceptions]);

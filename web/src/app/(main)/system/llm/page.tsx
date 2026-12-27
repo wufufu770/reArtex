@@ -46,6 +46,7 @@ import type {
   ThinkingCapability,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 
@@ -235,8 +236,8 @@ function PoolSheet({
   // 冷却倒计时是后端算出的剩余秒数——抽屉开着且有配置不正常时才定时拉，让它走起来。
   React.useEffect(() => {
     if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
-    const t = setInterval(() => void onReload(), 10_000);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => void onReload(), 10_000);
+    return () => t();
   }, [open, pool, onReload]);
 
   async function toggle(patch: { llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean }) {

@@ -29,6 +29,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { api } from "@/lib/api";
 import { sodDecisionSourceOf } from "@/lib/status";
 import type { SodDecision, SodDecisionLedger, SodManualOverrideRow, Task } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { ChainStatusCard } from "./_components/chain-status-card";
 import { fmtDateTime, fmtDigest, fmtLatency, SOD_LIMIT_OPTIONS, sodScopeLabel } from "./_components/sod-format";
@@ -397,8 +398,8 @@ export default function SodLedgerPage() {
   React.useEffect(() => {
     const isAlive = () => aliveRef.current;
     void load(isAlive);
-    const t = setInterval(() => void load(isAlive), POLL_MS);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => void load(isAlive), POLL_MS);
+    return () => t();
   }, [load]);
 
   // 任务下拉的候选：只取活着的任务（跑完的任务账本不会再来新行）。
@@ -727,10 +728,10 @@ function RecentOverridesCard({ taskId }: { taskId?: number }) {
     let alive = true;
     const isAlive = () => alive;
     void loadOnce(isAlive);
-    const t = setInterval(() => void loadOnce(isAlive), POLL_MS);
+    const t = visibleSetInterval(() => void loadOnce(isAlive), POLL_MS);
     return () => {
       alive = false;
-      clearInterval(t);
+      t();
     };
   }, [loadOnce]);
 

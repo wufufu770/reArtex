@@ -49,6 +49,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ApiError, api } from "@/lib/api";
 import type { InterceptApprovalRow, LLMProfile, Task } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BizTab } from "./_tabs/biz-tab";
@@ -321,10 +322,10 @@ function TaskDetailInner() {
           setInterceptState({ id, rows: [], error: msg });
         });
     void load();
-    const t = setInterval(load, 5000);
+    const t = visibleSetInterval(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      t();
     };
   }, [id, interceptTick]);
 
@@ -382,8 +383,8 @@ function TaskDetailInner() {
   }, [id]);
   React.useEffect(() => {
     load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
+    const timer = visibleSetInterval(load, 5000);
+    return () => timer();
   }, [load]);
 
   async function togglePause() {

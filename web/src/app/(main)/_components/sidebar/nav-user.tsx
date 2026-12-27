@@ -33,8 +33,8 @@ export function NavUser({
 
   function handleLogout() {
     auth.clearToken();
-    // 硬跳转：让浏览器用已清除的 cookie 发起全新请求，
-    // middleware 才能正确读到空 token 并放行 /login
+    // 硬跳转：让浏览器以已清除的 cookie 重新发起请求（同源 SSE 不再携带旧 token）；
+    // 静态导出无 Next.js middleware，跳转与鉴权分别由前端与后端 requireAuth 负责。
     window.location.href = "/login";
   }
 

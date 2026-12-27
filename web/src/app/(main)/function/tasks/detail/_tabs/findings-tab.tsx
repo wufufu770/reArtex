@@ -18,6 +18,7 @@ import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 type FindingSortField = "time";
 
@@ -175,10 +176,10 @@ export function FindingsTab({ taskId }: { taskId: string }) {
         });
     };
     load();
-    const t = setInterval(load, 3000);
+    const t = visibleSetInterval(load, 3000);
     return () => {
       active = false;
-      clearInterval(t);
+      t();
     };
   }, [taskId, retryTick]);
 

@@ -139,6 +139,7 @@ import type {
   TaskStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 // fmtBytes renders a human file size for the upload manifest.
 function fmtBytes(n: number): string {
@@ -636,9 +637,9 @@ export default function TasksPage() {
   React.useEffect(() => {
     load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
+    const i = visibleSetInterval(load, POLL_MS);
     return () => {
-      clearInterval(i);
+      i();
       listFetchSeqRef.current++;
       categoriesFetchSeqRef.current++;
     };
@@ -678,8 +679,8 @@ export default function TasksPage() {
   React.useEffect(() => {
     if (!hasRunning) return;
     setNowSec(Math.floor(Date.now() / 1000));
-    const i = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(i);
+    const i = visibleSetInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => i();
   }, [hasRunning]);
 
   const deleteTask = React.useCallback(
@@ -2085,8 +2086,8 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   React.useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 2_000);
-    return () => clearInterval(timer);
+    const timer = visibleSetInterval(() => void load(), 2_000);
+    return () => timer();
   }, [load]);
 
   const selectable = React.useMemo(

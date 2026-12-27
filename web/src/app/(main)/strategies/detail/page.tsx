@@ -14,6 +14,7 @@ import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { StrategyDetail } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { fmtScore } from "../_components/strategy-format";
 import { BodyTab } from "./_tabs/body-tab";
@@ -79,8 +80,8 @@ function StrategyDetailInner() {
       setError(null);
     }
     void load();
-    const t = setInterval(() => void load(), POLL_MS);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => void load(), POLL_MS);
+    return () => t();
   }, [id, load]);
 
   if (!Number.isFinite(id) || id <= 0) {

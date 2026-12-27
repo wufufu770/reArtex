@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import type { SodCircuit } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { fmtDateTime } from "../_components/sod-format";
 import { SodNav } from "../_components/sod-nav";
@@ -137,8 +138,8 @@ export default function SodCircuitPage() {
 
   React.useEffect(() => {
     void load();
-    const t = setInterval(() => void load(), 15_000);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => void load(), 15_000);
+    return () => t();
   }, [load]);
 
   async function probeTool() {

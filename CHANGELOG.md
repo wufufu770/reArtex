@@ -1,3 +1,13 @@
+## 0.18.470 — perf(web/polling)：全站轮询可见性暂停与误导注释校准（CB3）
+
+**现状（独立审计 P2 前端剩余 2 项）**：全仓 41 处真实 `setInterval`（27 个文件）中仅 `sod/screen` 用 `visibilitychange` 暂停，后台标签页仍全量轮询（仪表盘每 5s 打 6 个接口，多标签页读放大）；`web/src/lib/auth.ts` 仍注释「供 Next.js middleware 读取」，但 `next.config.mjs` 为 `output: "export"` 且 `proxy.disabled.ts` 不加载。
+
+**落地**：新增 `web/src/lib/visible-interval.ts` 导出 `visibleSetInterval`（隐藏暂停、可见立即补跑并恢复、SSR 与监听解绑、返回清理函数），迁移全部 41 处调用与对应清理点，原有 `loading` 重入守卫原样保留；`sod/screen` 去重原双重暂停；修正 `auth.ts`/`proxy.disabled.ts`/`nav-user.tsx` 误导注释，明确鉴权边界在 Go `requireAuth`。
+
+**验证**：`npx tsc --noEmit` 0 error；biome 对改动文件 0 新增 error（`nav-main.tsx` 3 项为 HEAD 基线既有）；假 timer/document 运行时验证隐藏 0 回调、可见补跑 1 次、清理后无回调。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.469 — fix(db/tx)：扩权预算/事件认领租约/拦截完成与范围标记闭合（CB1）
 
 **现状（独立审计 P2 事务与状态机剩余 3 项 + P3-23）**：`AddAgentScope`/`AddAutoScope` 预算 COUNT 与 INSERT 分离无锁；`ClaimDueEvents` 提交后不推进状态与租约、多实例可重复派发；`CompleteIntercept` 忽略 `RowsAffected()` 使 0 行静默成功；`AddTaskScopeAsset` 在事务外吞掉 `scope_configured` 标记错误。

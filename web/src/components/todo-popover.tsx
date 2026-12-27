@@ -6,6 +6,7 @@ import { ListTodo } from "lucide-react";
 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 // TodoPopover shows the latest TodoWrite state of a session (chat conversation or
 // task worker/planner replay). The full todo list isn't in the activity list
@@ -86,8 +87,8 @@ export function TodoPopover({
   React.useEffect(() => {
     if (!open) return;
     void load();
-    const t = setInterval(() => void load(), TODO_REFRESH_MS);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => void load(), TODO_REFRESH_MS);
+    return () => t();
   }, [open, load]);
 
   const done = (todos ?? []).filter((t) => t.status === "completed").length;

@@ -48,6 +48,7 @@ import { ApiError, api, http } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { Task, TrafficDetail, TrafficExchange, TrafficHost, TrafficResp, TrafficStorageStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 import { TrafficNav } from "./_components/traffic-nav";
 
@@ -309,13 +310,13 @@ export default function TrafficPage() {
         });
     };
     load();
-    const t = setInterval(() => {
+    const t = visibleSetInterval(() => {
       if (page !== 0) return; // only auto-refresh the newest page
       load();
     }, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      t();
     };
   }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, taskFilter, reloadTick]);
 

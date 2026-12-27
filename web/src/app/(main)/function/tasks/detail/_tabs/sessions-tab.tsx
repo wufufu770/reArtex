@@ -70,6 +70,7 @@ import type {
   TokenTotal,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 // resolutionLabel names the LLM a session runs on. The badge shows this alone and
 // keeps the model id in its tooltip. Env-backed configs can arrive without a name,
@@ -805,10 +806,10 @@ export function SessionsTab({
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
-    const t = setInterval(load, 5000);
+    const t = visibleSetInterval(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      t();
     };
   }, [taskId]);
 
@@ -828,10 +829,10 @@ export function SessionsTab({
         });
     };
     void load();
-    const timer = setInterval(load, 2000);
+    const timer = visibleSetInterval(load, 2000);
     return () => {
       alive = false;
-      clearInterval(timer);
+      timer();
     };
   }, [taskId]);
 
@@ -847,18 +848,18 @@ export function SessionsTab({
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
-    const timer = setInterval(load, 10_000);
+    const timer = visibleSetInterval(load, 10_000);
     return () => {
       alive = false;
-      clearInterval(timer);
+      timer();
     };
   }, [taskId]);
 
   // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
   const [, setTick] = React.useState(0);
   React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
-    return () => clearInterval(id);
+    const id = visibleSetInterval(() => setTick((t) => t + 1), 1500);
+    return () => id();
   }, []);
 
   // ── first load + single task SSE ────────────────────────────────────────────────
@@ -1054,10 +1055,10 @@ export function SessionsTab({
           // The next poll retries; Worker controls and transcripts remain available.
         });
     void load();
-    const timer = setInterval(load, 5000);
+    const timer = visibleSetInterval(load, 5000);
     return () => {
       active = false;
-      clearInterval(timer);
+      timer();
     };
   }, [taskId]);
 
@@ -1094,10 +1095,10 @@ export function SessionsTab({
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
-    const t = setInterval(load, 5000);
+    const t = visibleSetInterval(load, 5000);
     return () => {
       active = false;
-      clearInterval(t);
+      t();
     };
   }, [taskId]);
 

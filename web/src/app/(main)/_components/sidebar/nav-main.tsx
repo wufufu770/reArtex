@@ -53,6 +53,7 @@ import {
   type SidebarOrderMap,
 } from "@/lib/sidebar-order";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 import type {
   NavBadge,
   NavGroup,
@@ -305,10 +306,10 @@ function InterceptPendingBadge() {
       }
     }
     void poll();
-    const t = setInterval(poll, 5000);
+    const t = visibleSetInterval(poll, 5000);
     return () => {
       live = false;
-      clearInterval(t);
+      t();
     };
   }, []);
   if (count === 0) return null;

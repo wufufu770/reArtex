@@ -36,6 +36,7 @@ import type {
   InterceptReviewInput,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 function fmtTime(value?: string) {
   if (!value) return "—";
@@ -793,10 +794,10 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
 
   React.useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 5000);
+    const timer = visibleSetInterval(() => void load(), 5000);
     return () => {
       request.current++;
-      clearInterval(timer);
+      timer();
     };
   }, [load]);
 

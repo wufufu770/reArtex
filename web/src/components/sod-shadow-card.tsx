@@ -16,6 +16,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import type { ShadowDiff, SodMergedGateMode } from "@/lib/types";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 // MODE_META 是合并闸三态的徽标文案与配色。
 const MODE_META: Record<SodMergedGateMode, { label: string; variant: "default" | "secondary" | "outline" }> = {
@@ -92,8 +93,8 @@ export function SodShadowCard() {
   // 只有 shadow 模式会有新对照落表，其它模式静置即可。
   React.useEffect(() => {
     if (mode !== "shadow") return;
-    const t = setInterval(() => void load(), 30_000);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => void load(), 30_000);
+    return () => t();
   }, [mode, load]);
 
   return (

@@ -35,6 +35,7 @@ import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
 import type { Edge, ExploreKind, FindingAsset, NewAssetType, TaskNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 const PAGE_SIZES = [20, 50, 100];
 const POLL_MS = 8000;
@@ -480,8 +481,8 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(t);
+    const t = visibleSetInterval(() => setNow(Date.now()), 30000);
+    return () => t();
   }, []);
 
   // 输入防抖:打字停 300ms 才真正查询,并回到第一页。
@@ -544,10 +545,10 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         alive = false;
       };
     }
-    const timer = setInterval(load, POLL_MS);
+    const timer = visibleSetInterval(load, POLL_MS);
     return () => {
       alive = false;
-      clearInterval(timer);
+      timer();
     };
   }, [taskId, page, size, kinds, query, order, live, atLive, reloadTick]);
 

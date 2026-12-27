@@ -58,6 +58,7 @@ import type {
   TaskScopeRow,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 function formatApiError(e: unknown): string {
   return e instanceof ApiError ? `HTTP ${e.status}：${e.message}` : (e as Error)?.message || String(e);
@@ -793,7 +794,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     void loadGoals();
     void loadConstraints();
     // 测试范围不纳入 3s 轮询（避免持续失败放大）；失败由错误态显式「重试」触发。
-    const timer = setInterval(() => {
+    const timer = visibleSetInterval(() => {
       void load();
       void loadTokens();
       void loadGoals();
@@ -801,7 +802,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }, 3000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      timer();
     };
   }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints, reloadTick]);
 

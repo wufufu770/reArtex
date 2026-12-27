@@ -19,10 +19,11 @@ export const auth = {
 
   setToken(token: string): void {
     localStorage.setItem(TOKEN_KEY, token);
-    // 同步写 cookie，供 Next.js middleware 与同源 SSE（EventSource 自动携带）读取。
+    // 同步写 cookie 仅供同源 SSE（EventSource 自动携带）；静态导出（next.config.mjs: output: "export"）
+    // 无 Next.js 服务端 middleware，真正鉴权边界在 Go 后端 requireAuth（server/auth.go）。
     // https 环境加 Secure；http 本地部署保持可用（Secure cookie 在 http 下不会写入）。
     const secure = typeof window !== "undefined" && window.location.protocol === "https:" ? "; Secure" : "";
-    // biome-ignore lint/suspicious/noDocumentCookie: 同源 SSE / middleware 读取 artex_token
+    // biome-ignore lint/suspicious/noDocumentCookie: 仅供同源 SSE 携带 artex_token，非服务端鉴权来源
     document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax${secure}`;
   },
 

@@ -32,6 +32,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { api } from "@/lib/api";
 import type { SodFeed, SodFeedPending, SodFeedRow, SodFeedStats, SodMergedGateMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleSetInterval } from "@/lib/visible-interval";
 
 // 账本在任务跑动时持续增长，2s 一轮对账足够实时；页面不可见时暂停（visibilitychange）。
 const POLL_MS = 2_000;
@@ -443,19 +444,14 @@ export default function SodScreenPage() {
 
   React.useEffect(() => {
     void load();
-    const t = setInterval(() => {
-      // 页面不可见（切走/最小化/挂墙休眠）时暂停轮询，切回时立即补一次对账。
-      if (document.visibilityState !== "visible") return;
-      void load();
-    }, POLL_MS);
+    // visibleSetInterval 在页面不可见时停表，切回可见立即补跑一次。
+    const t = visibleSetInterval(() => void load(), POLL_MS);
     const onVisibility = () => {
-      const nowVisible = document.visibilityState === "visible";
-      setVisible(nowVisible);
-      if (nowVisible) void load();
+      setVisible(document.visibilityState === "visible");
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      clearInterval(t);
+      t();
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [load]);
