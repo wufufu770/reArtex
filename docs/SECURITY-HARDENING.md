@@ -337,10 +337,10 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-14 | 0.18.41（A59-3，本地提交未推送） | agent/toolpolicy.go | AUTO-59 A59-3：agent/toolpolicy.go 把 pc.WorkingDir 交给 checkActionGateWithWorkDir（AUTO-59 运行面身份第三面；Tier-0 一行，唯一放行开关，失败方向仍是删不了） | 用户已显式授权全部 Tier-0 改动；本轮指示「认账，SD-7 后连续实施 A59-1..A59-5」 |
 | 2026-12-18 | 0.18.67（本地提交未推送） | internal/sod/chain.go（taskInternalWriteTools 新增 list_task_worker_traces / search_task_worker_traces 两行只读条目及安全前提注释，含相邻两行 gofmt 空白对齐）、internal/sod/task_internal_host_tools_test.go（新增；internal/sod/ 是整目录 Tier-0，测试文件不豁免）及本登记行 | A-16 Tier-0 例外（0.18.67）：reporter 已绑定且其种子提示词第 3 步要求调用的两个跨任务只读 host 工具 list_task_worker_traces / search_task_worker_traces 未登记在 internal/sod/chain.go 的 taskInternalWriteTools，落到意图规整后按「无可判定目标」fail-closed 误拒；本卡仅向该任务内表加两行只读条目（跳过 LLM 规整、scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑，不改 sodpolicy.NotGatedTools、不改任何既有测试文件 | 用户 2026-12-18 明确授权本 Tier-0 卡按 A-16 流程修改（卡面「已获用户 A-16 授权」）；影响面：仅跳过 LLM 意图规整（scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑；工具仍进 SoD 链（GatedTool=true）且不在 sodpolicy.NotGatedTools；未改任何既有测试文件；回滚 = 单提交 revert |
 
-**0.18.68–0.18.373 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
-0.18.366 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.373 追加登记
-（append-only）」表中（含 0.18.68、0.18.69、0.18.71…0.18.334、0.18.340、
-0.18.343–0.18.346 与两条历史校正行、0.18.350、0.18.354–0.18.357、0.18.365–0.18.367；当前 0.18.373 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
+**0.18.68–0.18.375 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
+0.18.375 的逐条 Tier-0 例外登记按时间顺序追加在本文末「追加登记
+（append-only，含格式补记行与错误校正行）」表中（含 0.18.68、0.18.69、0.18.71…0.18.334、0.18.340、
+0.18.343–0.18.346 与两条历史校正行、0.18.350、0.18.354–0.18.357、0.18.365–0.18.367、0.18.375 校正行）。上表为 append-only：新增登记只追加
 行，不删除、不改写任何历史行。
 
 以后新增例外按上表格式追加。清单一经登记不得删除——撤销某次例外等于要求把文件改回去，
@@ -348,7 +348,7 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 
 注：锁死生效提交（0.15.92）所在的那次推送，其 CI 区间会包含上表两行的触碰 ⇒
 `rsi-guard` 首跑会红。处置：人工复核后以 `--allow-tier0` 放行一次。**理由必须是原样出现在
-区间提交信息里的字符串**（留痕校验按子串匹配 `git log base..HEAD` 原文）——上表「理由」列
+区间提交信息里的字符串**（留痕校验按逐条「Tier-0 例外理由：」行与登记理由精确匹配，详见 scripts/rsi_guard.py）——上表「理由」列
 是给人读的摘要，不是匹配串；首跑放行用「A-16 Tier-0 不可变安全边界锁死」（锁死提交信息
 首行原样含此串）。此后的常规推送区间不含 Tier-0 触碰，门自动回绿。
 
@@ -410,7 +410,7 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 **未推送：** 本卡只留本地提交，未推送、未触碰任何远端。
 
 
-### 0.18.50–0.18.340 追加登记（append-only，含格式补记行与错误校正行）
+### 追加登记（append-only，含格式补记行与错误校正行）
 
 > 以下逐行沿用主表五列格式；原 0.18.50 行曾以 `- ` 列表前缀破坏表格格式，此处仅补 `| ` 归位，行内容不改（另有独立格式补记行）。
 
@@ -488,3 +488,4 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-27 | 0.18.357（ab8d89f，理由列尾缀重复校正，STEP3-5 D-P3，append-only） | 沿用原登记行文件清单，本行仅追加逐字理由校正，不删历史行 | STEP3 四轮 C-P1-1/3/4/5（Tier-0 server/sod_categories_api.go，需 A-16）：统一 SoD 范围 URL 先截 /?# 再取 @ 归一化顺序；SaveProfile 两条 UPDATE 补写 base_urls 并删死代码；委派状态机与建议采纳改事务行锁/pending CAS 消除并发绕过、孤儿种类与假成功；仅收紧一致性与并发语义，不削弱安全闸门命中——此串原样出现在该提交信息「Tier-0 例外理由：」行——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 校正（D-P3）：原登记行理由列重复拼接尾缀两遍，与提交理由行不逐字相等；本行以单次尾缀的精确串独立追加校正，历史行未删改；用户 2026-12-23 全量授权 |
 | 2026-12-27 | 0.18.366（本地提交未推送） | scripts/rsi_guard.py、scripts/rsi_guard_bypass_test.py、.github/workflows/ci.yml | STEP3 五轮治理 D-P2/P3（Tier-0 scripts/rsi_guard.py，需 A-16）：registered_tier0_reasons 改为解析 A-16 表格第 4 列剥离惯例尾缀后的精确理由集合，消除全文子串匹配让已登记理由前缀放行的弱化；CI biome 同步 precommit 删文件过滤与数组传参；补前缀拒绝回归单测，不放宽任何 Tier-0 硬锁——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只收紧理由逐字匹配与 CI 前端 lint 口径，回滚 = 单提交 revert |
 | 2026-12-27 | 0.18.367（本地提交未推送） | pathguard/pathguard.go、pathguard/tokens.go、guard/shortcircuit.go、internal/sod/chain.go、internal/shellcmd/readonly.go、intercept/intercept.go | STEP3-G1-A-PATHGUARD-P0P1P2-1：Step3 五轮 A 分片 P0/P1/P2 安全门修复（分片 M1，Tier-0，含新增 A-P1-3 与 resolveExistingPrefix 回归修复，需 A-16）：三入口统一按 EqualFold 折叠归一 JSON 顶层键并 fail-closed 拒重复/转义等价键，闭合 Grep/Glob 双参数绕过；补 /proc/<pid>/{task,fd} 祖先与 "/proc/" 边界判定；FileToolLocalWrite 词法前缀后再按最长存在前缀 EvalSymlinks 现形并改段级 .. 判定同时修 resolveExistingPrefix 在 "/" 根的前缀拼接回归；shell_send 移出只读豁免面并守门实际执行字段，阻断伪装 command 跳过内置破坏性规则；补 sort --o/--out 缩写带 =value 写语义、解释器名单与内联重定向/管道写面；收窄宽根一刀切拒并让短路表 BraceVariants 溢出走保守 globCouldMatch，恢复普通 *.go 宽根检索而不放松 P0-3 双参数组合；零新增放行、零逃生开关改动——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只收紧折叠键/软链/只读豁免与修复 "/" 根前缀拼接回归，回滚 = 单提交 revert |
+| 2026-12-27 | 0.18.367（30930dc，理由列尾缀校正，STEP3-6 D-P1，append-only） | 沿用 :490 历史登记文件清单，本行仅追加逐字理由校正，不删历史行 | STEP3-G1-A-PATHGUARD-P0P1P2-1：Step3 五轮 A 分片 P0/P1/P2 安全门修复（分片 M1，Tier-0，含新增 A-P1-3 与 resolveExistingPrefix 回归修复，需 A-16）：三入口统一按 EqualFold 折叠归一 JSON 顶层键并 fail-closed 拒重复/转义等价键，闭合 Grep/Glob 双参数绕过；补 /proc/<pid>/{task,fd} 祖先与 "/proc/" 边界判定；FileToolLocalWrite 词法前缀后再按最长存在前缀 EvalSymlinks 现形并改段级 .. 判定同时修 resolveExistingPrefix 在 "/" 根的前缀拼接回归；shell_send 移出只读豁免面并守门实际执行字段，阻断伪装 command 跳过内置破坏性规则；补 sort --o/--out 缩写带 =value 写语义、解释器名单与内联重定向/管道写面；收窄宽根一刀切拒并让短路表 BraceVariants 溢出走保守 globCouldMatch，恢复普通 *.go 宽根检索而不放松 P0-3 双参数组合；零新增放行、零逃生开关改动——此串原样出现在该提交信息「Tier-0 例外理由：」行——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 校正（D-P1）：:490 理由列尾缀仅一次，而 30930dc 提交理由行含尾缀一次，逐条精确理由集合校验剥去登记列尾缀后失配，致 --base CI 例外通道死锁；本行按既有校正口径追加尾缀两遍的独立行（剥最后一处后与提交行逐字相等），历史行未删改；用户 2026-12-23 全量授权 |

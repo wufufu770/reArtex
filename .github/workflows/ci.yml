@@ -131,6 +131,12 @@ jobs:
             echo "没有可比较的基线 ref（首推或历史缺失），跳过 lint 门"
             exit 0
           fi
+          # 与 rsi-guard 同口径：基线 ref 不可解析必须红，不允许 diff 128 被
+          # 吞成「无前端改动」而静默假通过。
+          if ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1; then
+            echo "前端 lint 基线 $BASE 无法解析为 commit —— 拒绝静默跳过" >&2
+            exit 1
+          fi
           # 自己算出改动的文件，而不是交给 biome --changed --since：
           # 那个用法在"没有可查文件"时退出码是 1（"The list is empty"），
           # 于是**只改文档的提交会被判成 lint 失败**。空集就明确跳过。

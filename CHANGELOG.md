@@ -1,3 +1,13 @@
+## 0.18.375 — fix(governance/CI)：A-16 理由尾缀校正与前端 lint 基线 fail-closed（STEP3-6 D-P1/P2/P3）
+
+**现状**：0.18.367 登记理由尾缀一次而提交理由行含尾缀一次，`rsi_guard` 逐条精确集合剥离登记尾缀后失配，致 `--base` CI 例外通道死锁；CI `frontend` lint 在 BASE 不可解析时把 git diff 128 吞成「无前端改动」静默假通过；A-16 指针正文与追加表标题版本号漂移、留痕说明仍写「子串匹配」。
+
+**落地**：按 append-only 纪律追加 0.18.367 尾缀校正行（剥最后一处后与提交理由行逐字相等）；CI `frontend` lint 先 `git rev-parse --verify "${BASE}^{commit}"` 失败即红；统一指针与追加表标题为稳定标题并更新留痕口径说明。
+
+**验证**：`rsi_guard --base dd07664`/`--base origin/main` 带 0.18.367 理由均 exit 0（12/82 条例外逐条精确匹配）；`verify-readme-version.sh` 通过；`bash -n` CI 片段语法无误。
+
+**对齐检查**：版本链四件套一致；Tier-2（仅 docs/CI，无 Tier-0 改动）；未 `git push`。
+
 ## 0.18.374 — test(agent)：对抗自检夹具对齐非反射 RCE 语义并补纯反射拒绝回归（STEP3-5）
 
 **现状**：`agent/adversarial_test.go` 旧夹具把任意 `q` 原样回显当作 RCE 通过条件，与 0.18.368 新增的「纯 token 对照不回显」防假通过口径冲突，致 3 个对抗用例失败。
