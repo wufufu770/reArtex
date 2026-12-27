@@ -661,13 +661,28 @@ export default function SkillsPage() {
 
   async function toggleVisibility(skillName: string, agentId: string, agentName: string) {
     const on = (visibility[skillName] ?? []).includes(agentId);
+    const nextOn = !on;
     try {
-      await api.toggleSkillVisibility(agentId, skillName, !on);
+      await api.toggleSkillVisibility(agentId, skillName, nextOn);
       toast.success(`${on ? "取消" : "授予"}「${agentName}」可见`);
+      // 写成功立即乐观更新，后续回读抖动不影响已保存的可见性。
+      setVisibility((v) => {
+        const ids = v[skillName] ?? [];
+        return {
+          ...v,
+          [skillName]: nextOn ? [...new Set([...ids, agentId])] : ids.filter((id) => id !== agentId),
+        };
+      });
+    } catch (e) {
+      toast.error("操作失败：" + errText(e));
+      return;
+    }
+    // 回读权威值单独处理：失败只提示刷新失败，不清掉乐观结果。
+    try {
       const ids = await api.skillVisibility(skillName);
       setVisibility((v) => ({ ...v, [skillName]: ids }));
     } catch (e) {
-      toast.error("操作失败：" + (e as Error).message);
+      toast.error(`可见性已保存，但刷新失败：${errText(e)}`);
     }
   }
 

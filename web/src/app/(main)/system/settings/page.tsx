@@ -59,6 +59,16 @@ export default function SystemSettingsPage() {
   // 卸载/请求序号守卫：迟到的旧失败不覆盖新成功态，卸载不 setState。
   const aliveRef = React.useRef(true);
   const loadSeqRef = React.useRef(0);
+  const toggleSeqRef = React.useRef<Record<string, number>>({});
+  // 草稿判脏：同页其它卡片未提交的输入不得被开关保存或补偿回读抹掉。
+  const dirtyRef = React.useRef({
+    braveKeyInput: false,
+    tavilyKeyInput: false,
+    proxyInput: false,
+    globalProxyInput: false,
+    pyInterp: false,
+    workers: false,
+  });
   React.useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -73,10 +83,10 @@ export default function SystemSettingsPage() {
     setBackend(s.web_search_backend || "ddgs");
     setBraveKeySet(!!s.brave_key_set);
     setTavilyKeySet(!!s.tavily_key_set);
-    setProxyInput(s.web_search_proxy ?? "");
-    setGlobalProxyInput(s.global_proxy ?? "");
-    setPyInterp(s.python_interpreter ?? "");
-    setWorkers(String(s.workers ?? 3));
+    if (!dirtyRef.current.proxyInput) setProxyInput(s.web_search_proxy ?? "");
+    if (!dirtyRef.current.globalProxyInput) setGlobalProxyInput(s.global_proxy ?? "");
+    if (!dirtyRef.current.pyInterp) setPyInterp(s.python_interpreter ?? "");
+    if (!dirtyRef.current.workers) setWorkers(String(s.workers ?? 3));
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
@@ -92,6 +102,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ workers: n })
       .then((s) => {
+        dirtyRef.current.workers = false;
         apply(s);
         toast.success("已保存并发工作 agent 数（对之后启动的任务生效）");
       })
@@ -104,6 +115,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ python_interpreter: pyInterp.trim() })
       .then((s) => {
+        dirtyRef.current.pyInterp = false;
         apply(s);
         toast.success("已保存 Python 解释器配置");
       })
@@ -114,7 +126,10 @@ export default function SystemSettingsPage() {
     setSaving(true);
     api
       .detectPython()
-      .then((r) => setPyInterp(r.python_interpreter))
+      .then((r) => {
+        dirtyRef.current.pyInterp = true;
+        setPyInterp(r.python_interpreter);
+      })
       .catch(() => undefined)
       .finally(() => setSaving(false));
   };
@@ -141,6 +156,29 @@ export default function SystemSettingsPage() {
       });
   }, [apply]);
 
+  // 写失败后补偿回读权威值：与 loadSettings/saveWebSearch 共用序号守卫，保护未保存草稿。
+  const readbackAfterFailure = React.useCallback(
+    (saveMsg: string) => {
+      const seq = ++loadSeqRef.current;
+      const fresh = () => aliveRef.current && seq === loadSeqRef.current;
+      api
+        .settings()
+        .then((s) => {
+          if (!fresh()) return;
+          apply(s);
+          setLoadError(null);
+          setLoaded(true);
+        })
+        .catch((e) => {
+          if (!fresh()) return;
+          const msg = (e as Error).message || "未知错误";
+          setLoaded(false);
+          setLoadError(`保存失败：${saveMsg}；回读系统配置失败：${msg}`);
+        });
+    },
+    [apply],
+  );
+
   React.useEffect(() => {
     void loadSettings();
     // 加密主密钥状态（0.13.2 告知面）：llm_profiles 与小程序 token 池的加密
@@ -155,60 +193,82 @@ export default function SystemSettingsPage() {
       });
   }, [loadSettings]);
 
-  const toggleTraffic = (v: boolean) => {
-    setTrafficCapture(v); // optimistic
+  // 单个开关的保存：只回填对应字段（不全量 apply 抹掉同页草稿），按字段序号丢弃过期响应；
+  // 失败 toast 报错并回读权威值，绝不拿 !v 盲回滚覆盖更新的状态。
+  const saveToggle = (
+    key: string,
+    patch: Partial<Settings>,
+    readField: (s: Settings) => boolean,
+    setField: (v: boolean) => void,
+    successMsg?: string,
+  ) => {
+    const seq = (toggleSeqRef.current[key] ?? 0) + 1;
+    toggleSeqRef.current[key] = seq;
+    const fresh = () => aliveRef.current && seq === toggleSeqRef.current[key];
     setSaving(true);
     api
-      .setSettings({ traffic_capture: v })
-      .then(apply)
-      .catch(() => setTrafficCapture(!v)) // revert on failure
-      .finally(() => setSaving(false));
+      .setSettings(patch)
+      .then((s) => {
+        if (!fresh()) return;
+        setField(readField(s));
+        if (successMsg) toast.success(successMsg);
+      })
+      .catch((e) => {
+        if (!fresh()) return;
+        const saveMsg = (e as Error).message || "未知错误";
+        toast.error("保存失败：" + saveMsg);
+        readbackAfterFailure(saveMsg);
+      })
+      .finally(() => {
+        if (fresh()) setSaving(false);
+      });
+  };
+
+  const toggleTraffic = (v: boolean) => {
+    setTrafficCapture(v); // optimistic
+    saveToggle("traffic_capture", { traffic_capture: v }, (s) => !!s.traffic_capture, setTrafficCapture);
   };
 
   const toggleInjectPlanner = (v: boolean) => {
     setInjectPlanner(v); // optimistic
-    api
-      .setSettings({ constraints_inject_planner: v })
-      .then(apply)
-      .catch(() => setInjectPlanner(!v)); // revert on failure
+    saveToggle(
+      "constraints_inject_planner",
+      { constraints_inject_planner: v },
+      (s) => s.constraints_inject_planner !== false,
+      setInjectPlanner,
+    );
   };
 
   const toggleAgentTrafficBinding = (v: boolean) => {
     setAgentTrafficBinding(v);
-    setSaving(true);
-    api
-      .setSettings({ agent_traffic_binding: v })
-      .then((s) => {
-        apply(s);
-        toast.success(v ? "已开启 Agent 自动绑定流量" : "已关闭 Agent 自动绑定流量");
-      })
-      .catch((e) => {
-        setAgentTrafficBinding(!v);
-        toast.error(`保存失败：${(e as Error).message}`);
-      })
-      .finally(() => setSaving(false));
+    saveToggle(
+      "agent_traffic_binding",
+      { agent_traffic_binding: v },
+      (s) => !!s.agent_traffic_binding,
+      setAgentTrafficBinding,
+      v ? "已开启 Agent 自动绑定流量" : "已关闭 Agent 自动绑定流量",
+    );
   };
 
   const toggleInjectWorker = (v: boolean) => {
     setInjectWorker(v); // optimistic
-    api
-      .setSettings({ constraints_inject_worker: v })
-      .then(apply)
-      .catch(() => setInjectWorker(!v)); // revert on failure
+    saveToggle(
+      "constraints_inject_worker",
+      { constraints_inject_worker: v },
+      (s) => s.constraints_inject_worker !== false,
+      setInjectWorker,
+    );
   };
 
   const toggleNoaCompaction = (v: boolean) => {
     setNoaCompaction(v); // optimistic
-    api
-      .setSettings({ noa_compaction: v })
-      .then((s) => {
-        apply(s);
-        toast.success(v ? "已开启 noa 上下文压缩（对之后启动的运行生效）" : "已关闭 noa 上下文压缩（恢复内置压缩）");
-      })
-      .catch((e) => {
-        setNoaCompaction(!v); // revert on failure
-        toast.error(`保存失败：${(e as Error).message}`);
-      });
+    saveToggle(
+      "noa_compaction",
+      { noa_compaction: v },
+      (s) => !!s.noa_compaction,
+      setNoaCompaction,
+      v ? "已开启 noa 上下文压缩（对之后启动的运行生效）" : "已关闭 noa 上下文压缩（恢复内置压缩）",
+    );
   };
 
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
@@ -226,22 +286,7 @@ export default function SystemSettingsPage() {
         toast.error("保存失败：" + saveMsg);
         setLoadError("保存失败：" + saveMsg);
         // 补偿回读与 loadSettings 共用序号守卫：初始加载的迟到失败不得打回已成功页面。
-        const seq = ++loadSeqRef.current;
-        const fresh = () => aliveRef.current && seq === loadSeqRef.current;
-        api
-          .settings()
-          .then((s) => {
-            if (!fresh()) return;
-            apply(s);
-            setLoadError(null);
-            setLoaded(true);
-          })
-          .catch((e) => {
-            if (!fresh()) return;
-            const msg = (e as Error).message || "未知错误";
-            setLoaded(false);
-            setLoadError(`保存失败：${saveMsg}；回读系统配置失败：${msg}`);
-          });
+        readbackAfterFailure(saveMsg);
       })
       .finally(() => setSaving(false));
   };
@@ -251,6 +296,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ brave_search_api_key: braveKeyInput })
       .then((s) => {
+        dirtyRef.current.braveKeyInput = false;
         apply(s);
         setBraveKeyInput("");
         toast.success("已保存 Brave API Key");
@@ -264,6 +310,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ tavily_search_api_key: tavilyKeyInput })
       .then((s) => {
+        dirtyRef.current.tavilyKeyInput = false;
         apply(s);
         setTavilyKeyInput("");
         toast.success("已保存 Tavily API Key");
@@ -277,6 +324,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ web_search_proxy: proxyInput.trim() })
       .then((s) => {
+        dirtyRef.current.proxyInput = false;
         apply(s);
         toast.success(proxyInput.trim() ? "已保存出口代理" : "已清除出口代理（改为直连）");
       })
@@ -289,6 +337,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ global_proxy: globalProxyInput.trim() })
       .then((s) => {
+        dirtyRef.current.globalProxyInput = false;
         apply(s);
         toast.success(globalProxyInput.trim() ? "已保存全局代理" : "已清除全局代理（改为直连）");
       })
@@ -387,7 +436,11 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
-              {loaded ? (trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理") : unknownStatus}
+              {loaded
+                ? trafficCapture
+                  ? "已开启 · 正在记录流量并注入代理"
+                  : "已关闭 · 不记录、不注入代理"
+                : unknownStatus}
             </Label>
             <Switch
               id="traffic-capture"
@@ -414,7 +467,11 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="agent-traffic-binding" className="text-sm font-normal text-muted-foreground">
-              {loaded ? (agentTrafficBinding ? "已开启 · 会增加 Token 消耗" : "已关闭 · 可继续人工绑定") : unknownStatus}
+              {loaded
+                ? agentTrafficBinding
+                  ? "已开启 · 会增加 Token 消耗"
+                  : "已关闭 · 可继续人工绑定"
+                : unknownStatus}
             </Label>
             <Switch
               id="agent-traffic-binding"
@@ -455,7 +512,10 @@ export default function SystemSettingsPage() {
                 placeholder="socks5://user:pass@host:1080 或 http://host:port（留空=直连）"
                 value={globalProxyInput}
                 disabled={!loaded || savingGlobalProxy}
-                onChange={(e) => setGlobalProxyInput(e.target.value)}
+                onChange={(e) => {
+                  dirtyRef.current.globalProxyInput = true;
+                  setGlobalProxyInput(e.target.value);
+                }}
               />
               <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
                 保存
@@ -493,7 +553,7 @@ export default function SystemSettingsPage() {
               <Switch
                 id="inject-planner"
                 checked={injectPlanner}
-                disabled={!loaded}
+                disabled={!loaded || saving}
                 onCheckedChange={toggleInjectPlanner}
               />
             </div>
@@ -504,7 +564,7 @@ export default function SystemSettingsPage() {
               <Switch
                 id="inject-worker"
                 checked={injectWorker}
-                disabled={!loaded}
+                disabled={!loaded || saving}
                 onCheckedChange={toggleInjectWorker}
               />
             </div>
@@ -533,7 +593,7 @@ export default function SystemSettingsPage() {
             <Switch
               id="noa-compaction"
               checked={noaCompaction}
-              disabled={!loaded}
+              disabled={!loaded || saving}
               onCheckedChange={toggleNoaCompaction}
             />
           </CardContent>
@@ -632,7 +692,10 @@ export default function SystemSettingsPage() {
                     placeholder={braveKeySet ? "已配置（留空则不变）" : "输入 Brave API Key"}
                     value={braveKeyInput}
                     disabled={!loaded || savingKey}
-                    onChange={(e) => setBraveKeyInput(e.target.value)}
+                    onChange={(e) => {
+                      dirtyRef.current.braveKeyInput = true;
+                      setBraveKeyInput(e.target.value);
+                    }}
                   />
                   <Button
                     type="button"
@@ -667,7 +730,10 @@ export default function SystemSettingsPage() {
                     placeholder={tavilyKeySet ? "已配置（留空则不变）" : "输入 Tavily API Key（tvly-…）"}
                     value={tavilyKeyInput}
                     disabled={!loaded || savingTavilyKey}
-                    onChange={(e) => setTavilyKeyInput(e.target.value)}
+                    onChange={(e) => {
+                      dirtyRef.current.tavilyKeyInput = true;
+                      setTavilyKeyInput(e.target.value);
+                    }}
                   />
                   <Button
                     type="button"
@@ -698,7 +764,10 @@ export default function SystemSettingsPage() {
                     placeholder="http://host:port 或 socks5://host:port（留空=直连）"
                     value={proxyInput}
                     disabled={!loaded || savingProxy}
-                    onChange={(e) => setProxyInput(e.target.value)}
+                    onChange={(e) => {
+                      dirtyRef.current.proxyInput = true;
+                      setProxyInput(e.target.value);
+                    }}
                   />
                   <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
                     保存
@@ -747,7 +816,10 @@ export default function SystemSettingsPage() {
                 placeholder="/usr/bin/python3（留空=自动检测）"
                 value={pyInterp}
                 disabled={!loaded || saving}
-                onChange={(e) => setPyInterp(e.target.value)}
+                onChange={(e) => {
+                  dirtyRef.current.pyInterp = true;
+                  setPyInterp(e.target.value);
+                }}
               />
               <Button variant="outline" onClick={detectPython} disabled={!loaded || saving}>
                 重新检测
@@ -779,7 +851,10 @@ export default function SystemSettingsPage() {
                 placeholder="3"
                 value={workers}
                 disabled={!loaded || savingWorkers}
-                onChange={(e) => setWorkers(e.target.value)}
+                onChange={(e) => {
+                  dirtyRef.current.workers = true;
+                  setWorkers(e.target.value);
+                }}
               />
               <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
                 保存

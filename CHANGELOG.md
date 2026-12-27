@@ -1,3 +1,13 @@
+## 0.18.352 — fix(web/settings/sod-shadow/skills/devices)：草稿保护/首屏错误态/乐观可见性/在途锁（STEP3-4 F2）
+
+**现状**：设置页开关切换回填全量字段抹掉其它卡片未保存草稿且失败静默盲回滚；`sod-shadow-card` 轮询重复 toast 且首屏失败永久「加载中…」；技能可见性回读抖动误报「操作失败」；设备能力调用/撤销无在途保护可重复下发。
+
+**落地**：设置页 `toggleSeqRef`+`dirtyRef` 与失败补偿回读、逐字段回填；影子卡显式错误态+首错一次 toast+失败置 loaded；技能可见性写成功即乐观更新、回读失败单独提示；设备 call/unregister 在途 ref+state 与按钮禁用。
+
+**验证**：`npx tsc --noEmit` 无错误；`biome check --diagnostic-level=error` 全绿（含既有格式行对齐）；`git diff --check` 通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.351 — fix(web/reports/assets/approval/role-policy)：回读误报/轮询toast/抢单/坏JSON覆盖（STEP3-4 F1）
 
 **现状**：报告创建/导入成功后回读失败被误报失败；`assets-tab` 每 10s 重复错误 toast；删除审批 5s 轮询抢单且单一 `busyId` 并发串位；`role-policy-card` 坏 JSON 静默显示空策略并可保存 `{}` 覆盖原配置。

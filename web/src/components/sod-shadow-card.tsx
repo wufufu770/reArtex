@@ -45,17 +45,41 @@ export function SodShadowCard() {
   const [mode, setMode] = React.useState<SodMergedGateMode>("off");
   const [diffs, setDiffs] = React.useState<ShadowDiff[]>([]);
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  // 自动轮询失败不重复 toast；手动刷新时重置，允许用户看到新的失败提示。
+  const firstErrorShownRef = React.useRef(false);
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
     try {
       const r = await api.sodShadowDiffs(100);
+      if (!aliveRef.current) return;
       setDiffs(r.diffs);
       setMode(r.mode);
+      setError(null);
       setLoaded(true);
     } catch (e) {
-      toast.error(`读取影子对照失败：${(e as Error).message}`);
+      if (!aliveRef.current) return;
+      const msg = (e as Error).message || "未知错误";
+      setError(msg);
+      setLoaded(true); // 失败也算加载结束，避免首屏失败永久「加载中…」
+      if (!firstErrorShownRef.current) {
+        firstErrorShownRef.current = true;
+        toast.error(`读取影子对照失败：${msg}`);
+      }
     }
   }, []);
+
+  const refresh = React.useCallback(() => {
+    firstErrorShownRef.current = false;
+    void load();
+  }, [load]);
 
   React.useEffect(() => {
     void load();
@@ -81,12 +105,23 @@ export function SodShadowCard() {
       </CardHeader>
       <CardContent className="grid gap-2">
         <div className="flex items-center justify-end">
-          <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => void load()}>
+          <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={refresh}>
             <RefreshCwIcon /> 刷新
           </Button>
         </div>
         {!loaded && <p className="py-4 text-center text-muted-foreground text-sm">加载中…</p>}
-        {loaded && diffs.length === 0 && (
+        {loaded && error && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          >
+            <span>读取影子对照失败：{error}</span>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={refresh}>
+              刷新
+            </Button>
+          </div>
+        )}
+        {loaded && !error && diffs.length === 0 && (
           <p className="py-4 text-center text-muted-foreground text-xs">
             影子模式开启后，新旧链的裁决差异会出现在这里。
           </p>

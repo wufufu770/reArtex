@@ -68,6 +68,12 @@ export default function DevicesPage() {
   const [captures, setCaptures] = React.useState<DeviceCapture[]>([]);
   const [capturesFor, setCapturesFor] = React.useState<string>("");
 
+  // 在途保护：能力调用与撤销登记不可并发重复提交，避免结果互相覆盖。
+  const [calling, setCalling] = React.useState(false);
+  const callingRef = React.useRef(false);
+  const [deletingIds, setDeletingIds] = React.useState<string[]>([]);
+  const deletingRef = React.useRef<Set<string>>(new Set());
+
   const load = React.useCallback(async () => {
     try {
       const rows = await api.devices();
@@ -111,12 +117,21 @@ export default function DevicesPage() {
   };
 
   const unregister = async (dev: DeviceRow) => {
+    if (deletingRef.current.has(dev.id)) {
+      toast.warning(`设备 ${dev.id} 正在撤销登记，请稍候`);
+      return;
+    }
+    deletingRef.current.add(dev.id);
+    setDeletingIds([...deletingRef.current]);
     try {
       await api.deleteDevice(dev.id);
       toast.success(`设备 ${dev.id} 已撤销登记`);
       await load();
     } catch (e) {
       toast.error(`撤销失败: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      deletingRef.current.delete(dev.id);
+      setDeletingIds([...deletingRef.current]);
     }
   };
 
@@ -129,13 +144,20 @@ export default function DevicesPage() {
     try {
       setCapturesFor(dev.id);
       setCaptures(await api.deviceCaptures(dev.id));
-    } catch {
+    } catch (e) {
       setCaptures([]);
+      toast.error(`读取抓包会话失败: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
   const call = async () => {
     if (!callDevice) return;
+    if (callingRef.current) {
+      toast.warning("调用执行中，请稍候");
+      return;
+    }
+    callingRef.current = true;
+    setCalling(true);
     const taskID = Number(callTaskID) || 0;
     const body: Record<string, unknown> = { capability: callCap, task_id: taskID };
     if (callCap === "shell" || callCap === "capture_stop") body.command = callTarget;
@@ -150,6 +172,9 @@ export default function DevicesPage() {
       const msg = e instanceof Error ? e.message : String(e);
       setCallResult(`调用被拒绝/失败: ${msg}`);
       toast.error(`调用未执行: ${msg}`);
+    } finally {
+      callingRef.current = false;
+      setCalling(false);
     }
   };
 
@@ -228,7 +253,8 @@ export default function DevicesPage() {
                       size="sm"
                       variant="ghost"
                       className="ml-1 text-destructive"
-                      title="撤销登记（抓包会话一并清理）"
+                      disabled={deletingIds.includes(dev.id)}
+                      title={deletingIds.includes(dev.id) ? "正在撤销登记，请稍候" : "撤销登记（抓包会话一并清理）"}
                       onClick={() => void unregister(dev)}
                     >
                       <Trash2Icon className="size-4" />
@@ -331,7 +357,8 @@ export default function DevicesPage() {
               onChange={(e) => setCallTaskID(e.target.value)}
               data-testid="device-call-task"
             />
-            <Button onClick={() => void call()} data-testid="device-call-run">
+            <Button onClick={() => void call()} disabled={calling} data-testid="device-call-run">
+              {calling && <Loader2Icon className="mr-1 size-4 animate-spin" />}
               执行
             </Button>
           </div>
