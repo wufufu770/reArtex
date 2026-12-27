@@ -68,6 +68,8 @@ export default function DevicesPage() {
   // 抓包会话查看（最近一次查看的设备）。
   const [captures, setCaptures] = React.useState<DeviceCapture[]>([]);
   const [capturesFor, setCapturesFor] = React.useState<string>("");
+  const [capturesErr, setCapturesErr] = React.useState("");
+  const capturesSeqRef = React.useRef(0);
 
   // 在途保护：能力调用与撤销登记不可并发重复提交，避免结果互相覆盖。
   const [calling, setCalling] = React.useState(false);
@@ -75,12 +77,17 @@ export default function DevicesPage() {
   const [deletingIds, setDeletingIds] = React.useState<string[]>([]);
   const deletingRef = React.useRef<Set<string>>(new Set());
 
+  // 请求序号：登记/撤销后触发的刷新若先返回，初始慢响应不得覆盖它。
+  const devicesSeqRef = React.useRef(0);
   const load = React.useCallback(async () => {
+    const seq = ++devicesSeqRef.current;
     try {
       const rows = await api.devices();
+      if (seq !== devicesSeqRef.current) return;
       setDevices(rows);
       setDevicesErr("");
     } catch (e) {
+      if (seq !== devicesSeqRef.current) return;
       const msg = e instanceof Error ? e.message : String(e);
       toast.error(`设备列表加载失败: ${msg}`);
       // 读取失败保留上次成功快照，不伪装成「暂无已登记设备」
@@ -90,6 +97,10 @@ export default function DevicesPage() {
 
   React.useEffect(() => {
     void load();
+    return () => {
+      devicesSeqRef.current += 1;
+      capturesSeqRef.current += 1;
+    };
   }, [load]);
 
   const register = async () => {
@@ -139,19 +150,36 @@ export default function DevicesPage() {
     }
   };
 
+  const loadCaptures = React.useCallback(async (devId: string) => {
+    const seq = ++capturesSeqRef.current;
+    setCapturesFor(devId);
+    try {
+      const rows = await api.deviceCaptures(devId);
+      if (seq !== capturesSeqRef.current) return;
+      setCaptures(rows);
+      setCapturesErr("");
+    } catch (e) {
+      if (seq !== capturesSeqRef.current) return;
+      // 读失败保留上次成功快照并显式留错，不伪装成「没有抓包会话」。
+      setCapturesErr(e instanceof Error ? e.message : String(e));
+      toast.error(`读取抓包会话失败: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, []);
+
+  const retryCaptures = React.useCallback(() => {
+    const id = callDevice?.id ?? capturesFor;
+    if (id) void loadCaptures(id);
+  }, [callDevice, capturesFor, loadCaptures]);
+
   const openCall = async (dev: DeviceRow) => {
     setCallDevice(dev);
     setCallCap("file_list");
     setCallTarget("");
     setCallTaskID("");
     setCallResult("");
-    try {
-      setCapturesFor(dev.id);
-      setCaptures(await api.deviceCaptures(dev.id));
-    } catch (e) {
-      setCaptures([]);
-      toast.error(`读取抓包会话失败: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    setCaptures([]);
+    setCapturesErr("");
+    await loadCaptures(dev.id);
   };
 
   const call = async () => {
@@ -380,7 +408,15 @@ export default function DevicesPage() {
               {callResult}
             </pre>
           )}
-          {capturesFor === callDevice?.id && captures.length > 0 && (
+          {capturesFor === callDevice?.id && capturesErr && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-destructive text-xs">
+              <span>抓包会话读取失败：{capturesErr}（保留上次结果）</span>
+              <Button size="sm" variant="outline" onClick={retryCaptures}>
+                重试
+              </Button>
+            </div>
+          )}
+          {capturesFor === callDevice?.id && !capturesErr && captures.length > 0 && (
             <div className="mt-2 text-muted-foreground text-xs">
               抓包会话：
               {captures.map((c) => (

@@ -358,6 +358,9 @@ export default function TasksPage() {
     }
   }, []);
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  // 任务列表读失败保留上次成功快照并显式留错，不把旧筛选结果伪装成当前筛选结果。
+  const [tasksErr, setTasksErr] = React.useState("");
+  const [tasksSnapshotKey, setTasksSnapshotKey] = React.useState("");
   // 交接载荷消费后把参数从地址栏摘掉——刷新不再重复预填。
   React.useEffect(() => {
     if (handoff) window.history.replaceState(null, "", "/function/tasks");
@@ -445,6 +448,13 @@ export default function TasksPage() {
         String(t.category_id) !== categoryFilter
       )
         return false;
+      // 后端筛选失败时旧快照可能不匹配当前难度/评级，客户端再兜一层，绝不把旧列表当成新筛选结果。
+      if (difficultyFilter !== "all" && t.task_difficulty !== difficultyFilter) return false;
+      if (gradeFilter !== "all") {
+        if (gradeFilter === "ungraded") {
+          if (t.grade) return false;
+        } else if (t.grade !== gradeFilter) return false;
+      }
       if (!q) return true;
       return (
         (t.name ?? "").toLowerCase().includes(q) ||
@@ -454,7 +464,7 @@ export default function TasksPage() {
         t.id.toLowerCase().includes(q)
       );
     });
-  }, [tasks, query, statusFilter, categoryFilter]);
+  }, [tasks, query, statusFilter, categoryFilter, difficultyFilter, gradeFilter]);
 
   const sortNowSec = sortField === "duration" ? nowSec : 0;
   const ordered = React.useMemo(() => {
@@ -552,15 +562,18 @@ export default function TasksPage() {
       .tasks({ difficulty: expected.difficulty, grade: expected.grade })
       .then((r) => {
         if (!owned()) return;
+        setTasksErr("");
+        setTasksSnapshotKey(`${expected.difficulty}|${expected.grade}`);
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
         lastRef.current = sig;
         setTasks(next);
       })
-      .catch(() => {
+      .catch((e) => {
         if (!owned()) return;
-        // Polling is best-effort; the next interval retries automatically.
+        // 筛选读失败留持久错误态与重试入口；保留上次快照但不伪装成新筛选结果。
+        setTasksErr((e as Error).message || "读取任务列表失败");
       });
     // 升级提议（0.15.44 #12）：pending 列表随轮询刷新——agent 提议后人工在
     // 这里批准/驳回（批准 = 后端确定性建任务）。
@@ -901,6 +914,8 @@ export default function TasksPage() {
     [movingCategory, refreshCategoriesAndTasks, selectedIds],
   );
 
+  const tasksStale = tasksSnapshotKey !== `${difficultyFilter}|${gradeFilter}`;
+
   return (
     /* 视口绑定（0.17.88）：页面不再被长列表拉长，表区内滚、分页钉底（同 assets 模式）。 */
     <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
@@ -1150,14 +1165,31 @@ export default function TasksPage() {
                   </Button>
                 </div>
               )}
+              {tasksErr && (
+                <div className="mx-4 flex items-center justify-between gap-3 rounded-md border px-3 py-2 lg:mx-6">
+                  <p className="text-destructive text-xs">
+                    当前筛选读取失败：{tasksErr}
+                    {tasksStale ? "；难度/评级筛选未生效，已隐藏旧筛选结果" : "；以下为上次成功结果"}
+                  </p>
+                  <Button size="sm" variant="outline" onClick={load}>
+                    重试
+                  </Button>
+                </div>
+              )}
 
               {/* 表区视口内滚动（0.17.88），分页留在下方不动 */}
               <div className="min-h-0 flex-1 overflow-auto">
-                {tasks.length === 0 ? (
+                {tasksErr && tasksStale ? (
                   <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
-                    {difficultyFilter !== "all" || gradeFilter !== "all"
-                      ? "没有匹配的任务。"
-                      : "暂无任务，点击右上角「新建任务」开始。"}
+                    当前筛选读取失败，已隐藏旧筛选结果；请点击上方「重试」重新加载。
+                  </div>
+                ) : tasks.length === 0 ? (
+                  <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
+                    {tasksErr
+                      ? "任务列表读取失败，请点击上方「重试」。"
+                      : difficultyFilter !== "all" || gradeFilter !== "all"
+                        ? "没有匹配的任务。"
+                        : "暂无任务，点击右上角「新建任务」开始。"}
                   </div>
                 ) : filtered.length === 0 ? (
                   <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">

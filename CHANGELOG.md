@@ -1,3 +1,13 @@
+## 0.18.403 — fix(web/reads)：任务/Skill/渠道/设备/档位读失败显式错误态（STEP3-11 AA1）
+
+**现状**：任务列表筛选读失败静默沿用旧筛选数据；Skill 调用明细失败谎报「还没有调用记录」；通知渠道、设备抓包、执行/运行档位读失败伪装空态或整卡隐去；设备 `load()` 无请求序号。
+
+**落地**：5 处改持久错误态 + 显式错误横幅/重试，不把旧结果或空结果冒充当前视图；设备加载与抓包加请求序号；任务筛选客户端补齐 difficulty/grade 过滤并在失败时隐藏旧筛选结果。
+
+**验证**：`npx tsc --noEmit` 与 5 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.402 — fix(channels/events)：审批预览JSON安全/桥接重定向闸/事件认领rows.Err（STEP3-11 AB2）
 
 **现状**：`external_channels.go` 按字节截断入参塞进 `json.RawMessage` 致长中文审批广播静默丢失；`postExternal` 无重定向闸致 `X-Bridge-Secret` 随跨主机/降级重定向外泄；`ClaimDueEvents` 漏 `rows.Err()` 即 `Commit` 吞迭代错误。

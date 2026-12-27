@@ -361,7 +361,10 @@ export default function SkillsPage() {
   // 最近调用明细。missing = 被点名但不存在的 skill（想用但没有）。
   const [usageCalls, setUsageCalls] = React.useState<SkillCall[]>([]);
   const [usageLoading, setUsageLoading] = React.useState(false);
+  const [usageErr, setUsageErr] = React.useState("");
+  const [usageRetryTick, setUsageRetryTick] = React.useState(0);
   const usageReadSeq = React.useRef(0);
+  const usageOwnerRef = React.useRef<string | null>(null);
   const selectedRef = React.useRef<Selected | null>(null);
   const [missing, setMissing] = React.useState<MissingSkill[]>([]);
 
@@ -466,14 +469,22 @@ export default function SkillsPage() {
 
   // Recent calls for the selected skill (detail panel only).
   // 用请求序号 + selected 名称归属守卫，防止 A 的迟到响应串进 B 详情或清掉 B 的 loading。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: usageRetryTick 是显式重试触发器
   React.useEffect(() => {
     const seq = ++usageReadSeq.current;
     if (!selected || selected.path !== null) {
+      usageOwnerRef.current = null;
       setUsageCalls([]);
+      setUsageErr("");
       setUsageLoading(false);
       return;
     }
     const name = selected.skill;
+    if (usageOwnerRef.current !== name) {
+      usageOwnerRef.current = name;
+      setUsageCalls([]);
+      setUsageErr("");
+    }
     const owned = () => {
       const cur = selectedRef.current;
       return seq === usageReadSeq.current && cur?.skill === name && cur.path === null;
@@ -484,10 +495,12 @@ export default function SkillsPage() {
       .then((calls) => {
         if (!owned()) return;
         setUsageCalls(calls);
+        setUsageErr("");
       })
       .catch((e) => {
         if (!owned()) return;
-        setUsageCalls([]);
+        // 读失败保留上次成功快照并留持久错误态，不把 500 伪装成「还没有调用记录」。
+        setUsageErr(errText(e));
         toast.error(`读取调用记录失败：${errText(e)}`);
       })
       .finally(() => {
@@ -497,7 +510,7 @@ export default function SkillsPage() {
       // 选中项变化或卸载时作废旧请求
       usageReadSeq.current++;
     };
-  }, [selected]);
+  }, [selected, usageRetryTick]);
 
   const loadFile = React.useCallback(async (skill: string, path: string) => {
     const seq = ++fileReadSeq.current;
@@ -1261,6 +1274,13 @@ export default function SkillsPage() {
                   )}
                   {usageLoading ? (
                     <p className="text-xs text-muted-foreground">加载调用明细…</p>
+                  ) : usageErr ? (
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-destructive text-xs">
+                      <span>调用明细读取失败：{usageErr}（保留上次结果）</span>
+                      <Button size="sm" variant="outline" onClick={() => setUsageRetryTick((n) => n + 1)}>
+                        重试
+                      </Button>
+                    </div>
                   ) : usageCalls.length > 0 ? (
                     <div className="rounded-md border">
                       <div className="border-b px-2 py-1 text-xs text-muted-foreground">

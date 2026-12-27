@@ -52,6 +52,7 @@ function digestBadge(ch: NotificationChannel): string {
 export default function NotifyPage() {
   const [meta, setMeta] = React.useState<NotificationMeta | null>(null);
   const [channels, setChannels] = React.useState<NotificationChannel[]>([]);
+  const [channelsErr, setChannelsErr] = React.useState("");
   const [tab, setTab] = React.useState<"channels" | "teams" | "deliveries">("channels");
 
   const [open, setOpen] = React.useState(false);
@@ -179,21 +180,31 @@ export default function NotifyPage() {
       });
   }, []);
 
-  const load = React.useCallback(() => {
+  // 独立入口便于渠道错误态「重试」；与 load() 共用序号，读失败保留上次快照。
+  const loadChannels = React.useCallback(() => {
     const seq = ++notifySeqRef.current;
     // 渠道列表加载失败要报出来：静默失败会显示成「一个渠道都没有」，
     // 用户会以为配置丢了，比直接报错更让人慌。
     api
       .notifyChannels()
       .then((cs) => {
-        if (seq === notifySeqRef.current) setChannels(cs);
+        if (seq !== notifySeqRef.current) return;
+        setChannels(cs);
+        setChannelsErr("");
       })
       .catch((e) => {
-        if (seq === notifySeqRef.current) toast.error("读取渠道列表失败：" + (e as Error).message);
+        if (seq !== notifySeqRef.current) return;
+        const msg = (e as Error).message || "未知错误";
+        setChannelsErr(msg);
+        toast.error("读取渠道列表失败：" + msg);
       });
+  }, []);
+
+  const load = React.useCallback(() => {
+    loadChannels();
     loadMeta();
     loadSettings();
-  }, [loadMeta, loadSettings]);
+  }, [loadChannels, loadMeta, loadSettings]);
   React.useEffect(() => {
     load();
     return () => {
@@ -489,6 +500,18 @@ export default function NotifyPage() {
           </div>
         )}
       </div>
+
+      {channelsErr && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-sm"
+        >
+          <span>读取渠道列表失败：{channelsErr}；渠道网格可能与统计面的真实渠道数不一致</span>
+          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={loadChannels}>
+            重试
+          </Button>
+        </div>
+      )}
 
       {metaError && (
         <div

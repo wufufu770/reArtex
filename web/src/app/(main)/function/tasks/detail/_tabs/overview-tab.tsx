@@ -1452,9 +1452,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </div>
           ) : scopeLoadErr ? (
             <div className="flex flex-wrap items-center gap-2">
-              <p className="text-destructive text-xs">
-                测试范围加载失败：{scopeLoadErr}（不是「暂无范围」，点击重试）
-              </p>
+              <p className="text-destructive text-xs">测试范围加载失败：{scopeLoadErr}（不是「暂无范围」，点击重试）</p>
               <Button size="sm" variant="outline" onClick={() => void loadScope()}>
                 重试
               </Button>
@@ -1972,6 +1970,7 @@ function ExecutionProfileCard({ taskId }: { taskId: string }) {
   const [autoScaling, setAutoScaling] = React.useState(false);
   const [engagement, setEngagement] = React.useState("authorized_active");
   const [loaded, setLoaded] = React.useState(false);
+  const [err, setErr] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
   const load = React.useCallback(() => {
@@ -1981,8 +1980,12 @@ function ExecutionProfileCard({ taskId }: { taskId: string }) {
         setProfile(r.profile);
         setAutoScaling(r.auto_scaling);
         setEngagement(r.engagement_profile ?? "authorized_active");
+        setErr("");
       })
-      .catch(() => setLoaded(true))
+      .catch((e) => {
+        // 读失败保留上次成功快照并显式留错，不把授权面收紧入口静默隐去。
+        setErr((e as Error).message || "读取执行档位失败");
+      })
       .finally(() => setLoaded(true));
   }, [taskId]);
 
@@ -2023,7 +2026,7 @@ function ExecutionProfileCard({ taskId }: { taskId: string }) {
   };
   const engageOptions = ["authorized_active", "passive_recon", "strict_manual"] as const;
 
-  if (loaded && !profile) return null; // 端点不可用（旧后端）时整卡隐去
+  if (loaded && !profile && !err) return null; // 端点不可用（旧后端）时整卡隐去
 
   return (
     <Card>
@@ -2037,37 +2040,52 @@ function ExecutionProfileCard({ taskId }: { taskId: string }) {
         </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-wrap items-center gap-2">
-        <span className="text-muted-foreground text-xs">难度</span>
-        <span className="rounded-md border px-2 py-0.5 text-xs">
-          {DIFF_LABEL[profile?.difficulty ?? "medium"] ?? profile?.difficulty}
-        </span>
-        {profile?.context_window_cap_k ? (
-          <Badge variant="outline" className="text-[10px]">
-            窗口帽 {profile.context_window_cap_k}K
-          </Badge>
-        ) : null}
-        {profile?.hard_token_budget ? (
-          <Badge variant="outline" className="text-[10px]">
-            熔断预算 {(profile.hard_token_budget / 1000).toFixed(0)}K tokens
-          </Badge>
-        ) : null}
-        <span className="ml-2 text-muted-foreground text-xs">模式</span>
-        {modeOptions.map((m) => (
-          <button
-            key={m}
-            type="button"
-            disabled={saving || !profile}
-            onClick={() => switchTo({ mode: m })}
-            className={cn(
-              "rounded-full border px-2.5 py-0.5 text-xs transition-colors disabled:opacity-50",
-              profile?.mode === m
-                ? "border-primary bg-primary/10 text-primary"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {MODE_LABEL[m] ?? m}
-          </button>
-        ))}
+        {err && (
+          <div className="flex w-full items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1 text-destructive text-xs">
+            <span>
+              执行档位读取失败：{err}
+              {profile ? "（以下为上次结果）" : "；授权面收紧仍可操作"}
+            </span>
+            <Button size="sm" variant="outline" onClick={load}>
+              重试
+            </Button>
+          </div>
+        )}
+        {profile && (
+          <>
+            <span className="text-muted-foreground text-xs">难度</span>
+            <span className="rounded-md border px-2 py-0.5 text-xs">
+              {DIFF_LABEL[profile?.difficulty ?? "medium"] ?? profile?.difficulty}
+            </span>
+            {profile.context_window_cap_k ? (
+              <Badge variant="outline" className="text-[10px]">
+                窗口帽 {profile.context_window_cap_k}K
+              </Badge>
+            ) : null}
+            {profile.hard_token_budget ? (
+              <Badge variant="outline" className="text-[10px]">
+                熔断预算 {(profile.hard_token_budget / 1000).toFixed(0)}K tokens
+              </Badge>
+            ) : null}
+            <span className="ml-2 text-muted-foreground text-xs">模式</span>
+            {modeOptions.map((m) => (
+              <button
+                key={m}
+                type="button"
+                disabled={saving}
+                onClick={() => switchTo({ mode: m })}
+                className={cn(
+                  "rounded-full border px-2.5 py-0.5 text-xs transition-colors disabled:opacity-50",
+                  profile.mode === m
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {MODE_LABEL[m] ?? m}
+              </button>
+            ))}
+          </>
+        )}
         {saving && <Spinner className="size-3.5" />}
         {/* 任务授权面（0.15.26）：授权收紧独立于算力档 */}
         <span className="ml-2 text-muted-foreground text-xs">授权面</span>
@@ -2114,13 +2132,20 @@ function RunProfileCard({ taskId }: { taskId: string }) {
     updated_by: string;
   } | null>(null);
   const [loaded, setLoaded] = React.useState(false);
+  const [err, setErr] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
   const load = React.useCallback(() => {
     api
       .runProfile(taskId)
-      .then(setProf)
-      .catch(() => setLoaded(true))
+      .then((r) => {
+        setProf(r);
+        setErr("");
+      })
+      .catch((e) => {
+        // 读失败保留上次成功快照并显式留错，不让运行档位与授权收紧入口静默消失。
+        setErr((e as Error).message || "读取运行档位失败");
+      })
       .finally(() => setLoaded(true));
   }, [taskId]);
 
@@ -2152,7 +2177,24 @@ function RunProfileCard({ taskId }: { taskId: string }) {
   };
   const levelOptions = ["L1", "L2", "L3"] as const;
 
-  if (loaded && !prof) return null; // 端点不可用（旧后端）时整卡隐去
+  if (loaded && !prof) {
+    if (!err) return null; // 端点不可用（旧后端）时整卡隐去
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldCheckIcon className="size-4 text-primary" /> 运行档位
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-destructive text-xs">运行档位读取失败：{err}</p>
+          <Button size="sm" variant="outline" onClick={load}>
+            重试
+          </Button>
+        </CardContent>
+      </Card>
+    );
+  }
 
   return (
     <Card>
@@ -2168,6 +2210,14 @@ function RunProfileCard({ taskId }: { taskId: string }) {
         </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
+        {err && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1 text-destructive text-xs">
+            <span>运行档位读取失败：{err}（以下为上次结果）</span>
+            <Button size="sm" variant="outline" onClick={load}>
+              重试
+            </Button>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           {levelOptions.map((lv) => (
             <Tooltip key={lv}>
