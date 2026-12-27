@@ -79,3 +79,15 @@ func TestStep3_13TarExternalProgramFlagsNotReadOnly(t *testing.T) {
 		}
 	}
 }
+
+// A14-P0：未闭合引号/命令替换导致空 argv 段时，ReadOnly 仍须 fail-closed。
+func TestStep3_14EmptyArgvSubstitutionNotReadOnly(t *testing.T) {
+	for _, cmd := range []string{
+		`$(rm -rf /tmp/pwn $'a\'b')`,
+		"<<EOF\nrm -rf /tmp/pwn\nEOF",
+	} {
+		if ok, _ := ReadOnly(cmd); ok {
+			t.Errorf("含替换/heredoc 的空 argv 段不得判只读: %q", cmd)
+		}
+	}
+}

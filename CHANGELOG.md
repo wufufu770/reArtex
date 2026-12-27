@@ -1,3 +1,13 @@
+## 0.18.415 — fix(shellcmd)：空argv段补替换/heredoc硬前提（STEP3-14 A-P0，A-16）
+
+**现状**：0.18.414 恢复「未闭合引号返回 nil argv」后，`ReadOnly` 空 argv 分支仅查 `redirsHarmless`，漏 `HasSubst`/`HasHeredoc`（`NoWriteSurface` 已有），使 `$(rm -rf /tmp/pwn $'a\'b')` 得 `OK=true`/`Argv=nil`/`HasSubst=true` 被判严格只读，绕过锁定基线、内置规则、SoD 出界写与 pathguard。
+
+**落地**：`ReadOnly` 空 argv 分支于 `redirsHarmless` 前补 `HasSubst || HasHeredoc` 硬拒，与 `NoWriteSurface` 同口径；新增 `TestStep3_14EmptyArgvSubstitutionNotReadOnly` 断言（A-16 留痕）。
+
+**验证**：`go test ./internal/shellcmd` 全绿（含既有黄金与 A13/A14 断言）；`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.414 — fix(shellcmd)：紧贴重定向解析器三处回归修复（STEP3-13，A-16）
 
 **现状**：0.18.409 `splitSegmentTokens` 在重定向操作符后遇空白先 `flush()` 出空目标致 `cat x > out 2>&1` 的 `out` 落入 argv；引号字符未剥离（与 `TokenizeArgvLegacy` 不一致）致 `sed -n '1,20p'`、`awk '{print $1}'` 误判；`2>&1` 的 fd `2` 未剥离致 `>/dev/null` 等黄金用例失败。

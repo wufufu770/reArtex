@@ -96,6 +96,11 @@ func ReadOnly(cmd string) (bool, string) {
 	for _, seg := range p.Segments {
 		argv := stripWrappers(seg.Argv)
 		if len(argv) == 0 {
+			// A14-P0：空 argv 段（未闭合引号/命令替换/heredoc）同样须过替换与
+			// heredoc 硬前提，与 NoWriteSurface :309-311 同口径，避免假只读。
+			if seg.HasSubst || seg.HasHeredoc {
+				return false, "command_substitution"
+			}
 			if len(seg.Redirs) > 0 {
 				if ok, why := redirsHarmless(seg.Redirs); !ok {
 					return false, why
