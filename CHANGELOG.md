@@ -1,3 +1,13 @@
+## 0.18.383 — fix(actionpolicy)：textField 折叠键与执行侧同口径（STEP3-7 S2，A-16）
+
+**现状**：`textField` 精确键取 `"command"`，执行侧 `bash.go` 结构体 `json.Unmarshal` 大小写折叠且后值覆盖；`{"command":"echo ok","COMMAND":"git reset --hard"}` 通过 schema 与执行，却让 `ClassifyAction` 判 `ActionExec` 不建删除审批单。
+
+**落地**：`textField` 改按 `json.Decoder.Token()` 解码 `\uXXXX` 等价键并以 `strings.EqualFold` 折叠统计，重复折叠键 fail-closed 返回原文+全部解码值复合串交严格识别，单键（含仅大写/转义键）取解码值与执行侧一致（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.382 — fix(pathguard/sodpolicy/shellcmd)：重定向目标与根过滤分支（STEP3-7 S1，A-16）
 
 **现状**：`parseSegment` 将重定向目标从 `Argv` 剥离进 `Redirs`，`roleFilteredTokens`/`fileConsumingArgs` 从不检查 `Redirs`，`cat </opt/artex/master.key`、`echo x >/opt/artex/master.key` 绕过动态登记秘密判定；根 `"/"` 无条件拒令第六轮过滤位分支成死代码并误拒 `*.go` 根搜索。

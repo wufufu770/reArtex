@@ -1,6 +1,7 @@
 package actionpolicy
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,7 +43,7 @@ func ClassifyAction(meta ToolMeta, input json.RawMessage) (ActionClass, []string
 	class := effectToClass(meta.Effect)
 	var targets []string
 
-	if text, ok := textField(fields, shellTextKeys); ok {
+	if text, ok := textField(input, shellTextKeys); ok {
 		// Shell 形态覆盖判定：能解析按完整操作识别，不能解析按 execute。
 		cls, ts := classifyShell(text)
 		if cls != "" {
@@ -51,7 +52,7 @@ func ClassifyAction(meta ToolMeta, input json.RawMessage) (ActionClass, []string
 		}
 		return finalize(class, targets)
 	}
-	if text, ok := textField(fields, sqlTextKeys); ok {
+	if text, ok := textField(input, sqlTextKeys); ok {
 		if ts, hit := classifySQL(text); hit {
 			return finalize(ActionDelete, ts)
 		}
@@ -160,19 +161,76 @@ func targetFields(fields map[string]json.RawMessage) ([]string, bool) {
 	return out, true
 }
 
-// textField 取第一个非空文本字段（按 keys 优先序）。
-func textField(fields map[string]json.RawMessage, keys []string) (string, bool) {
-	for _, key := range keys {
-		raw, ok := fields[key]
-		if !ok {
-			continue
+// textField 从输入 JSON 顶层取命令/查询文本字段，与执行侧
+// third_party/norma/tool/bash.go 的 json.Unmarshal 到结构体口径对齐
+// （结构体字段匹配 strings.EqualFold 大小写折叠、后值覆盖）。
+// 与 internal/sodpolicy/baseline.go:381-436 commandField 同口径：用
+// Token 流逐键解码（含 \uXXXX 转义等价键），按 strings.EqualFold 折叠
+// 统计所有匹配 keys 的顶层键；重复折叠键（≥2）fail-closed 返回「原文 +
+// 全部折叠键解码值」复合串交 classifyShell/classifySQL 严格识别，绝不
+// 按执行侧规则挑后值或按精确小写键漏掉仅大写/转义形态的字段。
+// 非 JSON / 无匹配键 / 单键非字符串或空白时返回 "", false（回落元数据）。
+func textField(raw json.RawMessage, keys []string) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return "", false
+	}
+	var values []string // 每个折叠键的解码字符串值（非字符串记空串，保留计数）
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return "", false
 		}
-		var s string
-		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
-			return s, true
+		key, ok := kt.(string)
+		if !ok {
+			return "", false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return "", false
+		}
+		for _, want := range keys {
+			if !strings.EqualFold(key, want) {
+				continue
+			}
+			var s string
+			if json.Unmarshal(val, &s) != nil {
+				s = ""
+			}
+			values = append(values, s)
+			break
 		}
 	}
-	return "", false
+	if _, err := dec.Token(); err != nil { // 消费闭合 '}'
+		return "", false
+	}
+	if len(values) == 0 {
+		return "", false
+	}
+	if len(values) > 1 {
+		// fail-closed：原文 + 每个大小写折叠键的解码值，保证所有命令段都进
+		// 破坏扫描（覆盖键与值同时转义的情形）。
+		var b strings.Builder
+		b.Write(raw)
+		for _, s := range values {
+			if strings.TrimSpace(s) != "" {
+				b.WriteByte('\n')
+				b.WriteString(s)
+			}
+		}
+		return b.String(), true
+	}
+	if strings.TrimSpace(values[0]) == "" {
+		return "", false
+	}
+	return values[0], true
 }
 
 // shellTextKeys 是 shell 执行形态的输入字段（norma Bash 工具用 command）。
