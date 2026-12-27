@@ -10,7 +10,6 @@ import { toast } from "sonner";
 import { SodShadowCard } from "@/components/sod-shadow-card";
 import { SodSuggestionCard } from "@/components/sod-suggestion-card";
 import { StatusBadge } from "@/components/status-badge";
-import { sodDecisionSourceOf } from "@/lib/status";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -28,6 +27,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { sodDecisionSourceOf } from "@/lib/status";
 import type { SodDecision, SodDecisionLedger, SodManualOverrideRow, Task } from "@/lib/types";
 
 import { ChainStatusCard } from "./_components/chain-status-card";
@@ -321,6 +321,7 @@ export default function SodLedgerPage() {
   const [taskID, setTaskID] = React.useState<string>(ALL_TASKS);
   const [limit, setLimit] = React.useState<string>(String(SOD_LIMIT_OPTIONS[1]));
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [tasksError, setTasksError] = React.useState<string | null>(null);
   const [ledger, setLedger] = React.useState<SodDecisionLedger | null>(null);
   // loaded 与 ledgerError 互斥：成功才 loaded=true，失败则 loaded=false + ledgerError 非空。
   const [loaded, setLoaded] = React.useState(false);
@@ -347,6 +348,7 @@ export default function SodLedgerPage() {
   // 卸载/请求序号守卫：丢弃在途旧响应，避免旧失败或旧轮询覆盖新的成功态。
   const aliveRef = React.useRef(true);
   const loadSeqRef = React.useRef(0);
+  const tasksSeqRef = React.useRef(0);
   React.useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -400,23 +402,31 @@ export default function SodLedgerPage() {
   }, [load]);
 
   // 任务下拉的候选：只取活着的任务（跑完的任务账本不会再来新行）。
-  React.useEffect(() => {
-    api
-      .tasks()
-      .then((r) => {
-        if (aliveRef.current) setTasks(r.tasks);
-      })
-      .catch(() => {
-        if (aliveRef.current) setTasks([]);
-      });
+  const loadTasks = React.useCallback(async () => {
+    const seq = ++tasksSeqRef.current;
+    try {
+      const r = await api.tasks();
+      if (seq !== tasksSeqRef.current || !aliveRef.current) return;
+      setTasks(r.tasks);
+      setTasksError(null);
+    } catch (e) {
+      if (seq !== tasksSeqRef.current || !aliveRef.current) return;
+      // 读取失败保留上次成功快照，不把错误伪装成只有「全部任务」
+      setTasksError((e as Error).message || "未知错误");
+    }
   }, []);
+  React.useEffect(() => {
+    void loadTasks();
+  }, [loadTasks]);
 
   const rows = ledger?.decisions ?? [];
   // A-03B：决策来源筛选（读时推导，客户端过滤——账本行不需要回填任何字段）。
   // "all" = 不过滤；计数卡与表格都基于过滤后集合，卡片描述里保留全量条数。
   const [sourceFilter, setSourceFilter] = React.useState<string>("all");
   const filteredRows =
-    sourceFilter === "all" ? rows : rows.filter((r) => sodDecisionSourceOf(r.reason_code, r.overridden) === sourceFilter);
+    sourceFilter === "all"
+      ? rows
+      : rows.filter((r) => sodDecisionSourceOf(r.reason_code, r.overridden) === sourceFilter);
   const approveCount = filteredRows.filter((r) => r.verdict === "approve").length;
   const denyCount = filteredRows.filter((r) => r.verdict === "deny").length;
   const reviewCount = filteredRows.filter((r) => r.verdict === "needs_review").length;
@@ -488,6 +498,14 @@ export default function SodLedgerPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
+          {tasksError && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+              <span>任务列表读取失败：{tasksError}（任务筛选候选不可用，保留上次结果）</span>
+              <Button size="sm" variant="outline" onClick={() => void loadTasks()}>
+                重试
+              </Button>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <Select
               value={taskID}
@@ -503,7 +521,7 @@ export default function SodLedgerPage() {
                 <SelectValue placeholder="任务" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ALL_TASKS}>全部任务</SelectItem>
+                <SelectItem value={ALL_TASKS}>{tasksError ? "全部任务（任务列表读取失败）" : "全部任务"}</SelectItem>
                 {tasks.map((t) => (
                   <SelectItem key={t.id} value={t.id}>
                     {t.name || t.description || `任务 ${t.id}`}
@@ -755,7 +773,10 @@ function RecentOverridesCard({ taskId }: { taskId?: number }) {
         ) : (
           <div className="flex flex-col gap-1.5">
             {rows.map((o) => (
-              <div key={o.id} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md border px-2.5 py-1.5 text-sm">
+              <div
+                key={o.id}
+                className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md border px-2.5 py-1.5 text-sm"
+              >
                 <Badge
                   variant="outline"
                   className={

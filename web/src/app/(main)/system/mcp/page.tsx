@@ -62,6 +62,7 @@ export default function MCPPage() {
   const [form, setForm] = React.useState<FormState>(emptyForm);
   const [saving, setSaving] = React.useState(false);
   const [tools, setTools] = React.useState<MCPTool[]>([]);
+  const [toolsErr, setToolsErr] = React.useState("");
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   // 工具清单请求代次 + 当前编辑服务器归属：切换/关闭时作废旧响应，防止串清单。
@@ -138,6 +139,7 @@ export default function MCPPage() {
       toolsReqRef.current += 1;
       editingIdRef.current = null;
       setTools([]);
+      setToolsErr("");
       setToolsLoading(false);
       setRefreshing(false);
     }
@@ -150,6 +152,7 @@ export default function MCPPage() {
     setEditing(null);
     setForm(emptyForm);
     setTools([]);
+    setToolsErr("");
     setToolsLoading(false);
     setRefreshing(false);
     setTab("config");
@@ -171,6 +174,7 @@ export default function MCPPage() {
       insecure: s.insecure ?? false,
     });
     setTools([]);
+    setToolsErr("");
     setToolsLoading(false);
     setRefreshing(false);
     setTab("config");
@@ -180,15 +184,16 @@ export default function MCPPage() {
 
   async function loadTools(id: number) {
     const seq = ++toolsReqRef.current;
-    setTools([]);
     setToolsLoading(true);
     try {
       const t = await api.mcpTools(id);
       if (seq !== toolsReqRef.current || editingIdRef.current !== id) return;
       setTools(t);
-    } catch {
+      setToolsErr("");
+    } catch (e) {
       if (seq !== toolsReqRef.current || editingIdRef.current !== id) return;
-      setTools([]);
+      // 读取失败保留上次成功快照，不把错误伪装成「尚未发现工具」
+      setToolsErr(errText(e));
     } finally {
       if (seq === toolsReqRef.current && editingIdRef.current === id) setToolsLoading(false);
     }
@@ -254,10 +259,12 @@ export default function MCPPage() {
       const t = await api.refreshMcpServer(id);
       if (seq !== toolsReqRef.current || editingIdRef.current !== id) return;
       setTools(t);
+      setToolsErr("");
       toast.success(`发现 ${t.length} 个工具`);
       load();
     } catch (e) {
       if (seq !== toolsReqRef.current || editingIdRef.current !== id) return;
+      setToolsErr(errText(e));
       toast.error("刷新失败：" + (e as Error).message);
     } finally {
       if (seq === toolsReqRef.current && editingIdRef.current === id) setRefreshing(false);
@@ -417,14 +424,29 @@ export default function MCPPage() {
     return (
       <div className="flex flex-col gap-3 py-4">
         <div className="flex items-center justify-between">
-          <span className="text-muted-foreground text-sm">{tools.length} 个工具</span>
+          <span className="text-muted-foreground text-sm">
+            {toolsErr ? "工具清单不可用" : `${tools.length} 个工具`}
+          </span>
           <Button size="sm" variant="outline" disabled={refreshing} onClick={refreshTools}>
             <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> 刷新
           </Button>
         </div>
+        {toolsErr && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+            <span>工具清单读取失败：{toolsErr}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={toolsLoading || refreshing}
+              onClick={() => editing && void loadTools(editing.id)}
+            >
+              重试
+            </Button>
+          </div>
+        )}
         {toolsLoading ? (
           <p className="text-muted-foreground text-sm">加载中…</p>
-        ) : tools.length === 0 ? (
+        ) : toolsErr ? null : tools.length === 0 ? (
           <p className="text-muted-foreground text-sm">尚未发现工具，点击刷新重新获取。</p>
         ) : (
           <div className="flex flex-col divide-y">

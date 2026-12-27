@@ -154,6 +154,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
   // agentKey 切换：递增可见性代次并清空旧队列/在途标记，旧 Agent 的 PUT 与
   // 成功/失败回写一律失效，不与新 Agent 共享 visRef。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: agentKey 变化必须作废旧可见性队列
   React.useEffect(() => {
     visGenRef.current += 1;
     visSeqRef.current = 0;
@@ -167,7 +168,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const reload = React.useCallback(async () => {
     // 先等可见性队列排空，避免 GET 与在途 PUT 竞态把 UI 写回旧快照；
     // agentKey 切换时上方 effect 已把队列重置为已决，不会阻塞。
-    await visQueueRef.current.catch(() => {});
+    await visQueueRef.current.catch(() => undefined);
     const gen = visGenRef.current;
     const key = agentKey;
     if (gen !== visGenRef.current || key !== visAgentRef.current) return;
@@ -181,7 +182,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         // 再按代次/序号判新，避免 GET 晚于 PUT 返回时把已保存结果写回旧快照。
         for (let i = 0; i < 8; i++) {
           const seqBefore = visSeqRef.current;
-          await visQueueRef.current.catch(() => {});
+          await visQueueRef.current.catch(() => undefined);
           if (seqBefore === visSeqRef.current) break;
         }
         if (gen !== visGenRef.current || key !== visAgentRef.current) return;
@@ -264,7 +265,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     try {
       const r = await api.saveAgentPrompt(agentKey, prompt);
       toast.success(`已保存为版本 v${r.version}`);
-      reload();
+      void reload();
       onSaved?.();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
@@ -274,7 +275,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     try {
       const r = await api.resetAgentPrompt(agentKey);
       toast.success(`已恢复为内置默认（v${r.version}）`);
-      reload();
+      void reload();
     } catch (e) {
       toast.error("恢复失败：" + (e as Error).message);
     }
@@ -284,7 +285,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       const turns = Math.max(0, Math.floor(Number(wrapupTurns) || 0));
       await api.saveAgentWrapup(agentKey, wrapup, turns);
       toast.success(wrapup.trim() || turns > 0 ? "收尾配置已保存（下次运行生效）" : "已清空，将使用内置默认");
-      reload();
+      void reload();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
     }
@@ -293,7 +294,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     try {
       await api.resetAgentWrapup(agentKey);
       toast.success("已恢复为内置默认");
-      reload();
+      void reload();
     } catch (e) {
       toast.error("恢复失败：" + (e as Error).message);
     }
@@ -303,7 +304,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       const turns = Math.max(0, Math.floor(Number(ttTurns) || 0));
       await api.saveAgentTaskTimeoutWrapup(agentKey, ttWrapup, turns);
       toast.success("任务超时收尾配置已保存（下次运行生效）");
-      reload();
+      void reload();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
     }
@@ -312,7 +313,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     try {
       await api.resetAgentTaskTimeoutWrapup(agentKey);
       toast.success("已恢复为内置默认");
-      reload();
+      void reload();
     } catch (e) {
       toast.error("恢复失败：" + (e as Error).message);
     }
@@ -332,7 +333,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       if (showInteractiveShell) patch.interactive_shell = interactiveShell;
       await api.saveAgentConfig(agentKey, patch);
       toast.success("已保存运行配置（立即生效）");
-      reload();
+      void reload();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
     }
@@ -414,7 +415,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       onSaved?.(); // refresh the list so the card's 工具 count stays in sync
     } catch (e) {
       toast.error("保存工具绑定失败：" + (e as Error).message);
-      reload();
+      void reload();
       api
         .tools()
         .then(setTools)
@@ -1086,6 +1087,7 @@ function DiffView({ oldText, newText }: { oldText: string; newText: string }) {
 function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent }) {
   const [triggers, setTriggers] = React.useState<AgentTrigger[]>([]);
   const [tools, setTools] = React.useState<Tool[]>([]);
+  const [toolsError, setToolsError] = React.useState("");
   // 触发后处理策略(每 agent);初值来自 agent detail,改动即保存。
   const [runMode, setRunMode] = React.useState<"serial" | "parallel">(agent?.trigger_run_mode ?? "serial");
   const [mergeMode, setMergeMode] = React.useState<"by_task" | "all" | "none">(agent?.trigger_merge_mode ?? "all");
@@ -1128,6 +1130,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
   // 读取归属序号 + 卸载标记：切 Agent/重挂载后旧读取结果一律丢弃，不覆盖新列表。
   const loadSeqRef = React.useRef(0);
   const aliveRef = React.useRef(true);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: agentKey 变化必须作废旧触发器读取
   React.useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -1154,12 +1157,21 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
   React.useEffect(() => {
     reload();
   }, [reload]);
-  React.useEffect(() => {
+  const reloadTools = React.useCallback(() => {
     api
       .tools()
-      .then(setTools)
-      .catch(() => setTools([]));
+      .then((xs) => {
+        setTools(xs);
+        setToolsError("");
+      })
+      .catch((e) => {
+        // 读取失败保留上次成功快照，不静默显示空清单
+        setToolsError(e instanceof Error ? e.message : String(e));
+      });
   }, []);
+  React.useEffect(() => {
+    reloadTools();
+  }, [reloadTools]);
 
   function toggleTool(key: string) {
     setToolNames((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
@@ -1240,7 +1252,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
         toast.success("已添加触发器");
       }
       resetForm();
-      reload();
+      void reload();
     } catch (e) {
       toast.error((editingId != null ? "保存失败：" : "添加失败：") + (e as Error).message);
     } finally {
@@ -1265,7 +1277,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
         task_create_message: t.task_create_message,
         tool_names: t.tool_names,
       });
-      reload();
+      void reload();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
     }
@@ -1274,7 +1286,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
     try {
       await api.deleteTrigger(id);
       if (editingId === id) resetForm();
-      reload();
+      void reload();
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
     }
@@ -1476,7 +1488,17 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                 个。
               </div>
               <div className="max-h-40 overflow-y-auto rounded-md border p-2">
-                {tools.length === 0 && <span className="text-muted-foreground text-xs">（工具列表为空）</span>}
+                {toolsError && (
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+                    <span>工具列表读取失败：{toolsError}（保留上次结果）</span>
+                    <Button size="sm" variant="outline" onClick={reloadTools}>
+                      重试
+                    </Button>
+                  </div>
+                )}
+                {tools.length === 0 && !toolsError && (
+                  <span className="text-muted-foreground text-xs">（工具列表为空）</span>
+                )}
                 <div className="grid gap-1">
                   {tools.map((tool) => (
                     <span key={tool.key} className="flex items-start gap-2 text-xs">

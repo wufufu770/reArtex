@@ -49,6 +49,7 @@ function fmtTime(ts: string) {
 
 export default function DevicesPage() {
   const [devices, setDevices] = React.useState<DeviceRow[] | null>(null);
+  const [devicesErr, setDevicesErr] = React.useState("");
   const [regOpen, setRegOpen] = React.useState(false);
   const [regID, setRegID] = React.useState("");
   const [regPlatform, setRegPlatform] = React.useState("android");
@@ -78,9 +79,12 @@ export default function DevicesPage() {
     try {
       const rows = await api.devices();
       setDevices(rows);
+      setDevicesErr("");
     } catch (e) {
-      toast.error(`设备列表加载失败: ${e instanceof Error ? e.message : String(e)}`);
-      setDevices([]);
+      const msg = e instanceof Error ? e.message : String(e);
+      toast.error(`设备列表加载失败: ${msg}`);
+      // 读取失败保留上次成功快照，不伪装成「暂无已登记设备」
+      setDevicesErr(msg);
     }
   }, []);
 
@@ -192,6 +196,15 @@ export default function DevicesPage() {
         </Button>
       </div>
 
+      {devicesErr && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <span>设备列表读取失败：{devicesErr}（保留上次结果）</span>
+          <Button size="sm" variant="outline" onClick={() => void load()}>
+            重试
+          </Button>
+        </div>
+      )}
+
       <Card className="p-0">
         <Table>
           <TableHeader>
@@ -263,7 +276,7 @@ export default function DevicesPage() {
                 </TableRow>
               );
             })}
-            {devices !== null && devices.length === 0 && (
+            {devices !== null && devices.length === 0 && !devicesErr && (
               <TableRow>
                 <TableCell colSpan={8} className="py-8 text-center text-muted-foreground text-sm">
                   暂无已登记设备。登记由 operator 完成（设备 id、平台、root/越狱状态、授权 scope）。

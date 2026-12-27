@@ -1,3 +1,13 @@
+## 0.18.398 — fix(web/aux-reads)：工具/设备/任务/角色绑定读面fail-open与序号（STEP3-10 Y2）
+
+**现状**：系统 MCP 工具清单、设备列表、SoD 任务下拉、触发器工具下拉读失败伪装空数据；角色绑定 `roleModels()` 无序号可被首屏迟到 GET 覆盖；`sod/page.tsx`/`agent-editor.tsx` 含既有 biome error 诊断会使本地/CI lint 门失败。
+
+**落地**：4 处辅助读面改保留上次快照+显式错误态+重试；角色绑定加请求序号且写后作废旧 GET；清理 `sod/page.tsx` 与 `agent-editor.tsx` 既有 biome 诊断（安全 void/fixable 与带理由 ignore），不改业务语义。
+
+**验证**：`npx tsc --noEmit` 与 8 个改动 web 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.397 — fix(web/skills/tasks/notify)：调用明细归属/轮询筛选守卫/投递错误态（STEP3-10 Y1）
 
 **现状**：Skill 调用明细 `skillUsage` 无序号/选中项守卫；任务列表 10s 轮询无序号致已删任务复活与筛选串数据、分类读失败伪装「还没有任何分类」；通知投递记录筛选/翻页无代次守卫。

@@ -40,12 +40,21 @@ function callPointBadge(cp: string) {
 
 export function RoleModelsCard({ profiles, onChanged }: { profiles: LLMProfile[]; onChanged: () => void }) {
   const [roles, setRoles] = React.useState<RoleModelView[]>([]);
+  // 请求序号守卫：写后递增作废旧 GET，避免首屏迟到的读取覆盖最新绑定。
+  const reqSeqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
+    const seq = ++reqSeqRef.current;
     api
       .roleModels()
-      .then((r) => setRoles(r.roles ?? []))
-      .catch((e) => toast.error(`读取角色分配失败：${(e as Error).message}`));
+      .then((r) => {
+        if (seq !== reqSeqRef.current) return;
+        setRoles(r.roles ?? []);
+      })
+      .catch((e) => {
+        if (seq !== reqSeqRef.current) return;
+        toast.error(`读取角色分配失败：${(e as Error).message}`);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -58,6 +67,7 @@ export function RoleModelsCard({ profiles, onChanged }: { profiles: LLMProfile[]
       toast.success(
         `已绑定：${ROLE_LABELS[role] ?? role} → ${r.profile_name}${r.call_point === "wired" ? "（下一次调用即生效）" : ""}`,
       );
+      reqSeqRef.current += 1;
       load();
       onChanged();
     } catch (e) {
@@ -69,6 +79,7 @@ export function RoleModelsCard({ profiles, onChanged }: { profiles: LLMProfile[]
     try {
       await api.deleteRoleModel(role);
       toast.success(`已解绑：${ROLE_LABELS[role] ?? role}（回退默认主模型）`);
+      reqSeqRef.current += 1;
       load();
       onChanged();
     } catch (e) {
