@@ -19,7 +19,8 @@ import (
 // 密文格式：base64(nonce ‖ ciphertext ‖ tag)，nonce 每次随机。
 // AAD 绑定行标识（profile 名）：防止有库写权限的人把 A 行的密文挪到 B 行，
 // 再配上自己可控的 base_url，把 key 送到别处去 —— 那等于把钥匙送出墙。
-// 代价：行改名后 AAD 变了，密文解不开，故改名必须重加密（见 reencryptProfileKey）。
+// 代价：行改名后 AAD 变了，密文解不开，故改名必须走 renameProfilePreservingKeyTx
+// 在同一事务内按旧名解密、再按新名重加密，保证行名与 AAD 不脱钩。
 
 // encryptSecret 用 AES-256-GCM 加密，返回 base64 密文。
 func encryptSecret(plaintext string, key []byte, aad string) (string, error) {

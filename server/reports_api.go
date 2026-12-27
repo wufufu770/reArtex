@@ -2,9 +2,11 @@ package server
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"os"
@@ -140,6 +142,28 @@ type reportsUpdateReq struct {
 	Tags    *string `json:"tags"` // 0.15.43 #8：nil=不改；系统标签 forward-only 由 db 层强制保留
 }
 
+// normalizeReportUpdateTags 与 db.normalizeReportTags 同口径（折叠空白+去重），
+// 并保留系统标签 forward-only（见 db/reports.go UpdateReport）。
+func normalizeReportUpdateTags(tags, oldTags string) string {
+	parts := strings.Split(tags, ",")
+	seen := map[string]bool{}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	merged := strings.Join(out, ",")
+	if strings.Contains(","+oldTags+",", ","+db.ReportSystemTag+",") &&
+		!strings.Contains(","+merged+",", ","+db.ReportSystemTag+",") {
+		merged = merged + "," + db.ReportSystemTag
+	}
+	return merged
+}
+
 // reportsUpdate PUT /api/reports/{id} —— 保存编辑（实时编辑的落库点）。
 func (s *Server) reportsUpdate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -156,29 +180,93 @@ func (s *Server) reportsUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// 产物可能来自生成时的 docx/md 旧版本；编辑正文后必须令旧产物失效，
-	// 否则下载仍读旧 artifact_path 且 SHA 校验通过，用户编辑凭空丢失。
-	var oldArtifact string
-	if req.Content != nil {
-		_ = pg.QueryRow(`SELECT COALESCE(artifact_path,'') FROM reports WHERE id=$1`, id).Scan(&oldArtifact)
+	// 与 db.UpdateReport 同口径先校验，避免摘除旧产物后才因非法标题失败。
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if title == "" {
+			writeErr(w, 400, "报告标题不能为空")
+			return
+		}
+		req.Title = &title
 	}
-	if _, err := pg.UpdateReport(id, req.Title, req.Content, req.Tags); err != nil {
-		if errors.Is(err, db.ErrReportNotFound) {
+	tx, err := pg.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, 500, "开启报告更新事务失败: "+err.Error())
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var oldArtifact, oldTags string
+	if err := tx.QueryRow(`SELECT COALESCE(artifact_path,''), COALESCE(tags,'') FROM reports WHERE id=$1 FOR UPDATE`, id).
+		Scan(&oldArtifact, &oldTags); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, 404, "报告不存在")
 			return
 		}
-		writeErr(w, 400, err.Error())
+		writeErr(w, 500, "读取报告失败: "+err.Error())
 		return
 	}
-	if req.Content != nil {
-		if _, err := pg.Exec(`UPDATE reports SET artifact_path='', artifact_size=0, artifact_sha256='', format='md', locale='zh-CN' WHERE id=$1`, id); err != nil {
-			writeErr(w, 500, "失效旧报告产物失败: "+err.Error())
+	// 产物可能来自生成时的 docx/md 旧版本；编辑正文后必须令旧产物失效，
+	// 否则下载仍读旧 artifact_path 且 SHA 校验通过，用户编辑凭空丢失。
+	// 两步编辑原子化：先用同目录 rename 摘除旧产物（可回滚），再在同一事务
+	// 更新正文与产物元数据；任一步失败都还原旧产物并返回明确错误，不留孤儿路径。
+	var abs, quarantine string
+	if req.Content != nil && oldArtifact != "" {
+		if a, _, ok := s.resolveReportControlledPath(oldArtifact, reportArtifactDirRel); ok {
+			abs = a
+			quarantine = abs + ".report-edit-quarantine-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+			if err := os.Rename(abs, quarantine); err != nil {
+				if !os.IsNotExist(err) {
+					writeErr(w, 500, "摘除旧报告产物失败: "+err.Error())
+					return
+				}
+				abs, quarantine = "", ""
+			}
+		}
+	}
+	restore := func() {
+		if quarantine == "" {
 			return
 		}
-		if oldArtifact != "" {
-			if abs, _, ok := s.resolveReportControlledPath(oldArtifact, reportArtifactDirRel); ok {
-				_ = os.Remove(abs)
-			}
+		if err := os.Rename(quarantine, abs); err != nil {
+			log.Printf("[reports] 旧产物回滚失败 id=%d: %v", id, err)
+		}
+	}
+	var title string
+	if req.Title != nil {
+		title = *req.Title
+	}
+	var tags *string
+	if req.Tags != nil {
+		merged := normalizeReportUpdateTags(*req.Tags, oldTags)
+		tags = &merged
+	}
+	invalidate := req.Content != nil
+	if _, err := tx.Exec(`
+UPDATE reports SET
+  title = COALESCE(NULLIF($2,''), title),
+  content = COALESCE($3, content),
+  tags = COALESCE($4, tags),
+  artifact_path  = CASE WHEN $5::bool THEN '' ELSE artifact_path END,
+  artifact_size  = CASE WHEN $5::bool THEN 0 ELSE artifact_size END,
+  artifact_sha256 = CASE WHEN $5::bool THEN '' ELSE artifact_sha256 END,
+  format = CASE WHEN $5::bool THEN 'md' ELSE format END,
+  locale = CASE WHEN $5::bool THEN 'zh-CN' ELSE locale END,
+  updated_at = now()
+WHERE id=$1`, id, title, req.Content, tags, invalidate); err != nil {
+		restore()
+		writeErr(w, 500, "更新报告失败: "+err.Error())
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		restore()
+		writeErr(w, 500, "提交报告更新失败: "+err.Error())
+		return
+	}
+	if quarantine != "" {
+		if err := os.Remove(quarantine); err != nil {
+			log.Printf("[reports] 旧产物隔离副本清理失败 id=%d: %v", id, err)
+			writeErr(w, 500, "清理旧报告产物失败: "+err.Error())
+			return
 		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

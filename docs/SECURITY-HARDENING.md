@@ -337,10 +337,10 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-14 | 0.18.41（A59-3，本地提交未推送） | agent/toolpolicy.go | AUTO-59 A59-3：agent/toolpolicy.go 把 pc.WorkingDir 交给 checkActionGateWithWorkDir（AUTO-59 运行面身份第三面；Tier-0 一行，唯一放行开关，失败方向仍是删不了） | 用户已显式授权全部 Tier-0 改动；本轮指示「认账，SD-7 后连续实施 A59-1..A59-5」 |
 | 2026-12-18 | 0.18.67（本地提交未推送） | internal/sod/chain.go（taskInternalWriteTools 新增 list_task_worker_traces / search_task_worker_traces 两行只读条目及安全前提注释，含相邻两行 gofmt 空白对齐）、internal/sod/task_internal_host_tools_test.go（新增；internal/sod/ 是整目录 Tier-0，测试文件不豁免）及本登记行 | A-16 Tier-0 例外（0.18.67）：reporter 已绑定且其种子提示词第 3 步要求调用的两个跨任务只读 host 工具 list_task_worker_traces / search_task_worker_traces 未登记在 internal/sod/chain.go 的 taskInternalWriteTools，落到意图规整后按「无可判定目标」fail-closed 误拒；本卡仅向该任务内表加两行只读条目（跳过 LLM 规整、scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑，不改 sodpolicy.NotGatedTools、不改任何既有测试文件 | 用户 2026-12-18 明确授权本 Tier-0 卡按 A-16 流程修改（卡面「已获用户 A-16 授权」）；影响面：仅跳过 LLM 意图规整（scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑；工具仍进 SoD 链（GatedTool=true）且不在 sodpolicy.NotGatedTools；未改任何既有测试文件；回滚 = 单提交 revert |
 
-**0.18.68–0.18.361 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
-0.18.350 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.361 追加登记
+**0.18.68–0.18.365 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
+0.18.350 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.365 追加登记
 （append-only）」表中（含 0.18.68、0.18.69、0.18.71…0.18.334、0.18.340、
-0.18.343–0.18.346 与两条历史校正行、0.18.350、0.18.354–0.18.357；当前 0.18.361 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
+0.18.343–0.18.346 与两条历史校正行、0.18.350、0.18.354–0.18.357、0.18.365；当前 0.18.365 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
 行，不删除、不改写任何历史行。
 
 以后新增例外按上表格式追加。清单一经登记不得删除——撤销某次例外等于要求把文件改回去，
@@ -481,3 +481,4 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-27 | 0.18.355（本地提交未推送） | pathguard/pathguard.go、pathguard/tokens.go、guard/shortcircuit.go | STEP3-G2-PATHGUARD-P0P1-1：Step3 四轮安全门 P0/P1 修复（分片 G2，Tier-0）：只收紧 pathguard/pathguard.go、pathguard/tokens.go、guard/shortcircuit.go 的拒绝面，闭合 Grep/Glob 双参数组合、Bash 非整数花括号范围、glob 后回溯与 file:// URI 四类越权，并补 grep -f 文件操作数、/proc/PID/task/TID/entry 与 SetSecretConfigPath 软链别名三项 P2；零新增放行、零逃生开关改动——此串原样出现在该提交信息「Tier-0 例外理由：」行——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只收紧秘密路径与花括号/glob 拒绝面，回滚 = 单提交 revert |
 | 2026-12-27 | 0.18.356（本地提交未推送） | netguard/netguard.go、traffic/egress.go、traffic/traffic.go、mcphttp/client.go | STEP3 四轮安全门 G3 A-P1-5/A-P1-6/A-P2-3（Tier-0 netguard，需 A-16）：闭合拨号守卫未承接域名解析环回禁令、外部上游代理热切换绕过 ForbiddenIP 恒拒黑面、CheckRedirect 未比 scheme 致 https→http 同源降级外带 Authorization；拨号前统一解析+黑面+环回判据、外部代理路径对真实目标与代理地址 fail-closed 校验、重定向拒绝协议降级并剥离非 https 凭据头，不放宽任何既有 allow/deny 与逃生口语义——此串原样出现在该提交信息「Tier-0 例外理由：」行——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只收紧拨号与重定向守卫，本机靶场字面量与既有 allow 语义不变，回滚 = 单提交 revert |
 | 2026-12-27 | 0.18.357（本地提交未推送） | server/sod_categories_api.go、db/scope.go、db/config.go、db/schema_personal.sql、db/sod_categories.go、server/personal_delegation.go | STEP3 四轮 C-P1-1/3/4/5（Tier-0 server/sod_categories_api.go，需 A-16）：统一 SoD 范围 URL 先截 /?# 再取 @ 归一化顺序；SaveProfile 两条 UPDATE 补写 base_urls 并删死代码；委派状态机与建议采纳改事务行锁/pending CAS 消除并发绕过、孤儿种类与假成功；仅收紧一致性与并发语义，不削弱安全闸门命中——此串原样出现在该提交信息「Tier-0 例外理由：」行——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只统一归一化/事务 CAS/列写入，回滚 = 单提交 revert |
+| 2026-12-27 | 0.18.365（本地提交未推送） | db/crypto.go | STEP3 四轮 C-P2-18（Tier-0 db/crypto.go，需 A-16）：仅把注释中对已删除死函数 reencryptProfileKey 的引用更新为现行 renameProfilePreservingKeyTx 同事务按旧名解密/新名重加密口径，不改任何加解密逻辑、密钥派生或 AAD 语义，不放宽任何门——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：注释-only，回滚 = 单提交 revert |

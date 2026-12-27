@@ -58,7 +58,8 @@ type LeaseExpiry struct {
 }
 
 // ExpiredLeases 列出租约已过期的 running 意图（最旧优先）。无租约（NULL）的
-// 行不参与——旧行不受回收影响。
+// 行不参与——旧行不受回收影响；终态任务（done/failed/timeout）也不参与，
+// 否则收尾时残留的 running 意图会被 CAS 回 open，令已结束的任务复活。
 func (d *DB) ExpiredLeases(limit int) ([]LeaseExpiry, error) {
 	if limit <= 0 {
 		limit = 100
@@ -68,6 +69,7 @@ FROM exploration_nodes n
 JOIN tasks t ON t.exploration_id = n.exploration_id
 WHERE n.kind='intent' AND n.state='running'
   AND n.lease_expires_at IS NOT NULL AND n.lease_expires_at < now()
+  AND t.status IN ('created','running','paused')
 ORDER BY n.lease_expires_at LIMIT $1`, limit)
 	if err != nil {
 		return nil, err

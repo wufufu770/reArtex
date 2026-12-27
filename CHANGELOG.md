@@ -1,3 +1,23 @@
+## 0.18.365 — fix(reports/evidence/lease/findings)：报告原子编辑/先投递后认领/终态意图保护（STEP3-4 J3，A-16）
+
+**现状**：报告编辑两步且吞旧路径错；提醒/巡检先认领后投递致通知失败永久丢任务；evidence advisory lock 内遍历与拷贝大文件；`ExpiredLeases` 可把终态任务残留 `running` 意图重开 `open`；文件名按字节截断切坏 UTF-8 并丢 `_#<id>`；`db/crypto.go` 注释仍引用已删除的 `reencryptProfileKey`。
+
+**落地**：事务 `FOR UPDATE` + 旧产物隔离 `Rename` + 单条 UPDATE 与失败还原；先投递再认领且失败回滚；锁内仅串行元数据、IO 移出；`ExpiredLeases` 限活跃状态；文件名按 rune 边界截断保留后缀；更新死引用注释（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
+## 0.18.365 — fix(reports/evidence/lease/findings)：报告原子编辑/先投递后认领/终态意图保护（STEP3-4 J3）
+
+**现状**：报告编辑两步且吞旧路径错；提醒/巡检先认领后投递致通知失败永久丢任务；evidence advisory lock 内遍历与拷贝大文件；`ExpiredLeases` 可把终态任务残留 `running` 意图重开 `open`；文件名按字节截断切坏 UTF-8 并丢 `_#<id>`。
+
+**落地**：事务 `FOR UPDATE` + 旧产物隔离 `Rename` + 单条 UPDATE 与失败还原；先投递再认领且失败回滚；锁内仅串行元数据、IO 移出；`ExpiredLeases` 限活跃状态；文件名按 rune 边界截断保留后缀；更新 `db/crypto.go` 死引用注释。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.364 — fix(cmd/cve-mcp/renderstore/llmrec/notify)：优雅关闭/Scheduler竞态/真实哈希与截断（STEP3-4 J2）
 
 **现状**：`cmd/artex` 忽略 Shutdown 超时与残留连接；evidence-rebuild `-timeout` 只约束 Ping；cve-mcp Scheduler 解锁后 `wg.Add(1)` 与 Stop `wg.Wait()` 竞态；`SyncStatus` 吞错、版本化粗筛为生产死代码；renderstore 只验 size 无 fsync；llmrec 提前终止记 ok 与 nil pg panic；飞书卡片无体积/标题上限。

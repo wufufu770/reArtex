@@ -119,8 +119,10 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 
 // StageFindingsExport freezes bindings/report versions and makes private body
 // copies before the HTTP response is started. The caller owns and removes dest.
+// 锁内只做必须串行的元数据快照，O(body size) 的正文拷贝移到锁外（理由见 CopySnapshots）。
 func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFinding, dest string, copyBodies bool) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+	var snapshots []db.TrafficEvidenceSnapshot
+	if err := s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		// CARD-04：全局咨询锁内 3N 条 SQL 收敛为 3 条（版本+绑定批查 + 正文批查），
 		// 字段与顺序与逐条 FindingTrafficTx 完全等价。
 		ids := make([]int64, 0, len(findings))
@@ -131,7 +133,6 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 		if err != nil {
 			return err
 		}
-		var snapshots []db.TrafficEvidenceSnapshot
 		for _, f := range findings {
 			list := traffic[f.ID]
 			f.TrafficBindings = list.Bindings
@@ -172,11 +173,14 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 				f.Report = reports[f.ID]
 			}
 		}
-		if copyBodies {
-			return s.copySnapshots(snapshots, dest)
-		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if copyBodies {
+		return s.copySnapshots(snapshots, dest)
+	}
+	return nil
 }
 
 func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.PreparedTrafficEvidence, error) {
@@ -336,8 +340,11 @@ func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.
 
 // CopySnapshots is used by both report downloads and portable task archives.
 // The destination owns real copies, never links into either disposable store.
-func (s *Store) CopySnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, dest string) error {
-	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error { return s.copySnapshots(snapshots, dest) })
+// 正文拷贝是 O(body size) 的重 IO，刻意不占全局 advisory lock：blob 内容寻址、
+// 逐份 verifyFile 校验，GC 只在 24h 宽限期后回收未引用文件，已打开的 fd 也不受
+// unlink 影响；锁内仅保留必须串行的元数据/索引操作（写入、批查、回收标记）。
+func (s *Store) CopySnapshots(_ context.Context, snapshots []db.TrafficEvidenceSnapshot, dest string) error {
+	return s.copySnapshots(snapshots, dest)
 }
 
 func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest string) error {
@@ -416,8 +423,12 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 	})
 }
 
+// Collect 在全局 advisory lock 内仅做必须串行的 SQL 元数据/引用索引操作，
+// 目录遍历与文件删除移出锁外：24h 宽限期内未修改的文件才回收，而 writeBody
+// 在锁内写入并刷新既有 blob 的 mtime，因此锁外清扫不会误删并发入库/恢复的正文。
 func (s *Store) Collect(ctx context.Context, now time.Time) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+	var refs map[string]bool
+	if err := s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=$1
 WHERE unreferenced_at IS NULL AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now); err != nil {
 			return err
@@ -430,7 +441,7 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 		if err != nil {
 			return err
 		}
-		refs := map[string]bool{}
+		refs = map[string]bool{}
 		for rows.Next() {
 			var hash string
 			if err := rows.Scan(&hash); err != nil {
@@ -441,38 +452,38 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 		}
 		err = rows.Err()
 		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, root := range []string{filepath.Join(s.Dir, "blobs"), filepath.Join(s.Dir, ".staging")} {
-			err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-				if os.IsNotExist(err) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if entry.IsDir() {
-					return nil
-				}
-				if refs[strings.TrimSuffix(entry.Name(), ".bin")] {
-					return nil
-				}
-				info, err := entry.Info()
-				if err != nil {
-					return err
-				}
-				if now.Sub(info.ModTime()) < 24*time.Hour {
-					return nil
-				}
-				return os.Remove(path)
-			})
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, root := range []string{filepath.Join(s.Dir, "blobs"), filepath.Join(s.Dir, ".staging")} {
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
+			if entry.IsDir() {
+				return nil
+			}
+			if refs[strings.TrimSuffix(entry.Name(), ".bin")] {
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if now.Sub(info.ModTime()) < 24*time.Hour {
+				return nil
+			}
+			return os.Remove(path)
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (s *Store) RunGC(ctx context.Context) {

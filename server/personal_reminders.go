@@ -269,12 +269,9 @@ func (sc *Scheduler) emitReminder(eventType string, projectID, taskID *int64, ti
 			log.Printf("[personal] 提醒脱敏审计落链失败 type=%s: %v", eventType, err)
 		}
 	}
-	if _, err := sc.pg.RecordPersonalEvent(eventType, projectID, taskID, mustJSONValue(map[string]any{
-		"title": title, "body": body,
-	})); err != nil {
-		log.Printf("[personal] 提醒事件落库失败 type=%s: %v", eventType, err)
-		return
-	}
+	// 先投递再认领：notification_events 是既有分派管线的源，只有它落库成功才写
+	// 未处理 events 行（reminderRecent 的去重凭据）。若反过来先写 events，通知写
+	// 失败会让该键在 24h 内且 NOT handled 期间永久被去重挡住、提醒丢失。
 	// 快照复用 notify.Snapshot 通用字段：渠道渲染/过滤/重试管线全按既有语义走。
 	snap := notify.Snapshot{
 		Kind:      eventType,
@@ -284,8 +281,18 @@ func (sc *Scheduler) emitReminder(eventType string, projectID, taskID *int64, ti
 		Severity:  "info",
 		Summary:   body,
 	}
-	if _, err := sc.pg.AddNotificationEvent(context.Background(), eventType, 0, snap); err != nil {
+	notifID, err := sc.pg.AddNotificationEvent(context.Background(), eventType, 0, snap)
+	if err != nil {
 		log.Printf("[personal] 通知事件落库失败 type=%s: %v", eventType, err)
+		return
+	}
+	if _, err := sc.pg.RecordPersonalEvent(eventType, projectID, taskID, mustJSONValue(map[string]any{
+		"title": title, "body": body,
+	})); err != nil {
+		log.Printf("[personal] 提醒事件落库失败 type=%s（回滚通知事件 #%d）: %v", eventType, notifID, err)
+		if _, rbErr := sc.pg.Exec(`DELETE FROM notification_events WHERE id=$1`, notifID); rbErr != nil {
+			log.Printf("[personal] 通知事件回滚失败 id=%d type=%s: %v", notifID, eventType, rbErr)
+		}
 	}
 }
 

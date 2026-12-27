@@ -214,18 +214,27 @@ func (sc *Scheduler) dispatchPersonalRoutines() {
 			continue
 		}
 		draft := BuildPersonalRoutineDraft(ro.ID, ro.Action, window, facts)
-		claimed, err := sc.pg.ClaimPersonalRoutineRun(ro.ID, window, ro.Action, draft)
+		// 先投递再认领：events 行是待审草稿的送达凭据，只有落库成功才占
+		// (routine, window) 幂等台账；认领失败/被并发抢占则回滚刚落的事件，
+		// 避免认领行永久挡住该窗口、通知失败后草稿再也不会重发。
+		eventID, err := sc.pg.RecordPersonalEvent(routineEventType, nil, nil, mustJSONValue(draft))
 		if err != nil {
-			log.Printf("[personal] 巡检 %d 窗口 %s 认领失败: %v", ro.ID, window, err)
+			log.Printf("[personal] 巡检 %d 事件落库失败: %v", ro.ID, err)
 			continue
 		}
-		if !claimed {
-			continue // 同 (routine, window) 已落过，或认领瞬间已暂停/删除
+		claimed, err := sc.pg.ClaimPersonalRoutineRun(ro.ID, window, ro.Action, draft)
+		if err != nil || !claimed {
+			if err != nil {
+				log.Printf("[personal] 巡检 %d 窗口 %s 认领失败（回滚事件 #%d）: %v", ro.ID, window, eventID, err)
+			} else {
+				log.Printf("[personal] 巡检 %d 窗口 %s 已被认领/暂停（回滚事件 #%d）", ro.ID, window, eventID)
+			}
+			if _, rbErr := sc.pg.Exec(`DELETE FROM events WHERE id=$1`, eventID); rbErr != nil {
+				log.Printf("[personal] 巡检 %d 事件回滚失败 id=%d: %v", ro.ID, eventID, rbErr)
+			}
+			continue
 		}
 		// 只落 events 行 + 审计链：绝不创建/启动任务，绝不写任务/委派状态。
-		if _, err := sc.pg.RecordPersonalEvent(routineEventType, nil, nil, mustJSONValue(draft)); err != nil {
-			log.Printf("[personal] 巡检 %d 事件落库失败: %v", ro.ID, err)
-		}
 		if _, err := sc.pg.AppendAuditEvent(db.AuditEvent{
 			Actor:    "owner",
 			ToolName: "personal_routine",
