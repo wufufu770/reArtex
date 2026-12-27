@@ -24,7 +24,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/attachment"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/miniprogram"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -85,6 +87,52 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 // 的 body 就能让 JSON 解码把整块读进内存。8 MiB 远高于任何 JSON 接口的真实载荷
 // （现有显式上限最大 1 MiB；上传走各自独立的 20/128/512 MiB 通道，不经 decode）。
 const maxDecodeBodyBytes = 8 << 20
+
+// MaxDecodeBodyBytes 是 /api/ 入口默认请求体上限（与 decode 同口径 8 MiB）。
+//
+// P2：约 50 处 handler 直接 json.NewDecoder(r.Body) 绕过 decodeMax，只能在
+// cmd/artex/main.go 的入口中间件按这个口径统一兜底；白名单上传端点见
+// RequestBodyLimit。
+const MaxDecodeBodyBytes = maxDecodeBodyBytes
+
+// 大体积上传白名单端点各自的入口上限，口径与各 handler 自身的 MaxBytesReader /
+// ParseMultipartForm / LimitReader 保持一致（不重复造数，避免两处漂移）。
+const (
+	maxFindingAttachmentBodyBytes = attachment.MaxFileSizeDefault + 1<<20 // 50 MiB + 1 MiB multipart 开销
+	maxMiniprogramUnpackBodyBytes = miniprogram.MaxInputBytes + 1         // 256 MiB + 1，交 handler 自身判 >256MB→400
+)
+
+// RequestBodyLimit 返回 /api/ 请求的入口 body 上限：默认 MaxDecodeBodyBytes
+// （8 MiB），仅对确需更大请求体的上传白名单放宽到其 handler 自身上限。
+//
+// 路由口径与 server.go 及各 register*Routes 一致；其余备份/导入/恢复端点
+// （/api/reports/import、/api/assets/import-file、/api/task-archives/*/restore、
+// /api/edge/methodologies/import 等）请求体都是小 JSON，仍走 8 MiB。
+func RequestBodyLimit(r *http.Request) int64 {
+	if r == nil || r.Method != http.MethodPost {
+		return MaxDecodeBodyBytes
+	}
+	switch r.URL.Path {
+	case "/api/chat/upload":
+		return maxChatUpload
+	case "/api/workspace/upload":
+		return maxWorkspaceUpload
+	case "/api/skills/upload":
+		return maxSkillZipBytes
+	case "/api/report-settings/logo":
+		return reportLogoMaxBytes + 64<<10
+	case "/api/miniprogram/unpack":
+		return maxMiniprogramUnpackBodyBytes
+	}
+	// POST /api/exploration/findings/{id}/attachments
+	const prefix = "/api/exploration/findings/"
+	if rest, ok := strings.CutPrefix(r.URL.Path, prefix); ok {
+		if id, tail, ok := strings.Cut(rest, "/"); ok && id != "" && tail == "attachments" {
+			return maxFindingAttachmentBodyBytes
+		}
+	}
+	return MaxDecodeBodyBytes
+}
 
 // maxAuthBodyBytes 是未认证 auth 端点的请求体上限（口令就几个字节）。
 const maxAuthBodyBytes = 4 << 10

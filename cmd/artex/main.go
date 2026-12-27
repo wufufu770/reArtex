@@ -4,11 +4,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -201,7 +204,7 @@ func run() int {
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir)
 	httpSrv := &http.Server{
 		Addr:              *addr,
-		Handler:           srv.Handler(),
+		Handler:           requestBodyLimit(srv.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 		// 0.18.7（A12）：此前只有 ReadHeaderTimeout —— 头读完之后的 body 可以无限慢地
 		// 滴（慢速 body 占连接），未认证端点还能拿大 body 打内存。ReadTimeout 覆盖
@@ -262,4 +265,107 @@ func shutdownContext(signalCtx context.Context) (context.Context, context.Cancel
 		}
 	}()
 	return ctx, shutdown
+}
+
+// requestBodyLimit 给 /api/ 入口加默认 8 MiB（server.MaxDecodeBodyBytes，与
+// decode/decodeMax 同口径）请求体上限：约 50 处 handler 直接
+// json.NewDecoder(r.Body) 绕过 decodeMax，ReadTimeout 只限时长不限分配量，
+// 必须由入口统一兜底。大体积上传白名单由 server.RequestBodyLimit 决定，
+// 各自仍受 handler 自身的 MaxBytesReader / LimitReader 约束。
+//
+// 只拦有请求体的写方法：GET/HEAD/OPTIONS（含 5 处 SSE 长连接与流式下载）
+// 原样透传，不碰 ResponseWriter；也不提前读 body，不破坏鉴权顺序。
+func requestBodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") || r.Body == nil ||
+			r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+			next.ServeHTTP(w, r)
+			return
+		}
+		over := false
+		// 用原始 w 构造 MaxBytesReader：保留 net/http 的 requestTooLarger 语义，
+		// 使 handler 内层 MaxBytesReader 的既有 413 行为不变。
+		limited := &bodyLimitReader{
+			ReadCloser: http.MaxBytesReader(w, r.Body, server.RequestBodyLimit(r)),
+			overLimit:  &over,
+		}
+		limitW := &bodyLimitResponseWriter{ResponseWriter: w, overLimit: &over}
+		r.Body = limited
+		next.ServeHTTP(limitW, r)
+		if over && !limitW.wrote {
+			writeBodyTooLarge(limitW.ResponseWriter)
+		}
+	})
+}
+
+// bodyLimitReader 只标记「入口上限」触发的 *http.MaxBytesError，不把内层
+// MaxBytesReader 的更小上限误判成入口超限（保持既有 400/413 分支原样）。
+type bodyLimitReader struct {
+	io.ReadCloser
+	overLimit *bool
+}
+
+func (b *bodyLimitReader) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		*b.overLimit = true
+	}
+	return n, err
+}
+
+// bodyLimitResponseWriter 在入口超限发生时把 handler 原本的 400/200 响应
+// 替换成固定 413 文案（不回显原始错误）；未超限时完全透明，并转发 Flush/
+// Hijack/Unwrap，不影响流式响应。
+type bodyLimitResponseWriter struct {
+	http.ResponseWriter
+	overLimit  *bool
+	wrote      bool
+	overridden bool
+}
+
+func (w *bodyLimitResponseWriter) WriteHeader(code int) {
+	if !w.wrote && *w.overLimit {
+		w.wrote = true
+		w.overridden = true
+		writeBodyTooLarge(w.ResponseWriter)
+		return
+	}
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *bodyLimitResponseWriter) Write(b []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.overridden {
+		return len(b), nil
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *bodyLimitResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *bodyLimitResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (w *bodyLimitResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func writeBodyTooLarge(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Del("Content-Length")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusRequestEntityTooLarge)
+	_, _ = w.Write([]byte(`{"error":"请求正文过大"}` + "\n"))
 }

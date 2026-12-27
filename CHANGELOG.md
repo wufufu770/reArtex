@@ -1,3 +1,13 @@
+## 0.18.460 — fix(server/body)：/api入口全局请求体上限中间件（P2系统性约50处）
+
+**现状（独立审计 P2 系统性项 ⚠️ 已钉）**：约 50 处 handler 裸 `json.NewDecoder(r.Body)` 绕过 8MiB `decodeMax`，`ReadTimeout` 只限时长不限分配量。
+
+**落地**：在 `cmd/artex/main.go` 为 `/api/` 入口包一层默认上限中间件，超限触发 `*http.MaxBytesError` → 413 固定文案；保留 multipart 等大体白名单与内层既有上限、SSE Flush 透传。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.459 — fix(norma/responses)：P1-14 TOOL-SLOT-1 槽键统一与孤儿delta兜底（A-16）
 
 **现状（独立审计 P1-14 ⚠️ 已钉）**：Responses 流 start 用 `item.call_id`、delta 用 `item_id`/`output_index`，两套键永不相等致 delta 丢失、工具以 `{}` 派发而转录有参数。
