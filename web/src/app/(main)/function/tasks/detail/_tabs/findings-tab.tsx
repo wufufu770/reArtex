@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import { FindingLevelBadges } from "@/components/finding-level-badge";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { api } from "@/lib/api";
@@ -141,6 +142,8 @@ function Row({
 
 export function FindingsTab({ taskId }: { taskId: string }) {
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [loadError, setLoadError] = React.useState("");
+  const [retryTick, setRetryTick] = React.useState(0);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
     FINDING_SORT_FIELDS,
@@ -150,14 +153,20 @@ export function FindingsTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     let active = true;
+    void retryTick; // 显式重试触发器
+    setFindings([]);
+    setLoadError("");
     const load = () => {
       api
         .findings(taskId)
         .then((fs) => {
-          if (active) setFindings(fs);
+          if (!active) return;
+          setFindings(fs);
+          setLoadError("");
         })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
+        .catch((e) => {
+          // 持久错误态：读取失败不得降级成「暂无确认发现」。
+          if (active) setLoadError((e as Error)?.message || "读取失败");
         });
     };
     load();
@@ -166,7 +175,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
       active = false;
       clearInterval(t);
     };
-  }, [taskId]);
+  }, [taskId, retryTick]);
 
   const onStatus = React.useCallback(async (f: Finding, next: FindingStatus) => {
     if (f.inherited || !f.finding_id || next === f.status) return;
@@ -215,11 +224,24 @@ export function FindingsTab({ taskId }: { taskId: string }) {
         </div>
         {/* 行内列表限高滚动：页面不被拉长（0.17.88） */}
         <div className="max-h-[36rem] overflow-y-auto pr-1">
-          {items.map((f) => (
-            <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
-          ))}
-          {items.length === 0 && (
-            <p className="px-4 py-8 text-center text-sm text-muted-foreground">本任务及直接关联任务暂无确认发现。</p>
+          {loadError ? (
+            <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-sm text-destructive">
+              <span>读取失败，状态未知（不是「暂无确认发现」）：{loadError}</span>
+              <Button size="sm" variant="outline" onClick={() => setRetryTick((n) => n + 1)}>
+                重试
+              </Button>
+            </div>
+          ) : (
+            <>
+              {items.map((f) => (
+                <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
+              ))}
+              {items.length === 0 && (
+                <p className="px-4 py-8 text-center text-sm text-muted-foreground">
+                  本任务及直接关联任务暂无确认发现。
+                </p>
+              )}
+            </>
           )}
         </div>
       </CardContent>

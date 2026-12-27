@@ -360,11 +360,23 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const reportedRef = React.useRef(false);
   const dslMode = query.trim() !== "";
 
+  // 切换任务时全量清空旧任务快照/错误态/弹窗，避免用新 taskId detach 旧资产。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: taskId changes intentionally reset all task-local state.
   React.useEffect(() => {
+    assetsRequestRef.current += 1;
+    reportedRef.current = false;
     setPage(0);
     setRows([]);
+    setTotal(0);
+    setCounts({});
     setLoaded(false);
-  }, []);
+    setQuery("");
+    setDslError("");
+    setLoadError("");
+    setAddOpen(false);
+    setRemoveTarget(null);
+    setRemoving(false);
+  }, [taskId]);
 
   // Switching type tabs resets the search (DSL fields differ per type; matches
   // the global asset view).

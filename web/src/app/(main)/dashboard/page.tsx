@@ -176,14 +176,15 @@ export default function DashboardPage() {
   }, []);
 
   // 逐项隔离错误:任一读面失败只标记该面,其它面板照常展示;返回 null 让调用方保留上次成功快照。
+  // isAlive 约束慢响应写回:重试后旧 effect 的迟到 500 不得重新写回假错误态。
   const read = React.useCallback(
-    async <T,>(key: string, fn: () => Promise<T>): Promise<T | null> => {
+    async <T,>(key: string, fn: () => Promise<T>, isAlive: () => boolean = () => true): Promise<T | null> => {
       try {
         const value = await fn();
-        markRead(key);
+        if (isAlive()) markRead(key);
         return value;
       } catch (e) {
-        markRead(key, e);
+        if (isAlive()) markRead(key, e);
         return null;
       }
     },
@@ -202,7 +203,11 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const tr = await read("tasks", () => api.tasks());
+        const tr = await read(
+          "tasks",
+          () => api.tasks(),
+          () => alive,
+        );
         if (!alive || !tr) return;
         const nextSignature = JSON.stringify(tr.tasks);
         if (nextSignature !== signature) {
@@ -234,12 +239,36 @@ export default function DashboardPage() {
       try {
         const [findingsResult, statsResult, settingsResult, pendingResult, activityResult, conversationTokensResult] =
           await Promise.all([
-            read("findings", () => api.findings()),
-            read("stats", () => api.stats()),
-            read("settings", () => api.settings()),
-            read("interceptPending", () => api.interceptPending()),
-            read("activity", () => api.activity(undefined, { limit: 30 })),
-            read("conversationTokens", () => api.conversationTokens()),
+            read(
+              "findings",
+              () => api.findings(),
+              () => alive,
+            ),
+            read(
+              "stats",
+              () => api.stats(),
+              () => alive,
+            ),
+            read(
+              "settings",
+              () => api.settings(),
+              () => alive,
+            ),
+            read(
+              "interceptPending",
+              () => api.interceptPending(),
+              () => alive,
+            ),
+            read(
+              "activity",
+              () => api.activity(undefined, { limit: 30 }),
+              () => alive,
+            ),
+            read(
+              "conversationTokens",
+              () => api.conversationTokens(),
+              () => alive,
+            ),
           ]);
         if (!alive) return;
         if (findingsResult) setFindings(findingsResult);
@@ -269,10 +298,26 @@ export default function DashboardPage() {
     let alive = true;
     const load = async () => {
       const [traf, counts, usage, loopMetrics] = await Promise.all([
-        read("traffic", () => api.traffic(0, 50)),
-        read("assetCounts", () => api.assetCounts()),
-        read("usageStats", () => api.usageStats(365)),
-        read("loopMetrics", () => api.loopMetrics()),
+        read(
+          "traffic",
+          () => api.traffic(0, 50),
+          () => alive,
+        ),
+        read(
+          "assetCounts",
+          () => api.assetCounts(),
+          () => alive,
+        ),
+        read(
+          "usageStats",
+          () => api.usageStats(365),
+          () => alive,
+        ),
+        read(
+          "loopMetrics",
+          () => api.loopMetrics(),
+          () => alive,
+        ),
       ]);
       if (!alive) return;
       if (traf) setTraffic(traf.exchanges ?? []);
@@ -293,7 +338,11 @@ export default function DashboardPage() {
     void reloadTick; // 显式重试触发器
     let alive = true;
     const load = async () => {
-      const profileList = await read("llmProfiles", () => api.llmProfiles());
+      const profileList = await read(
+        "llmProfiles",
+        () => api.llmProfiles(),
+        () => alive,
+      );
       if (!alive || !profileList) return;
       setLLMProfiles(profileList);
     };
@@ -451,6 +500,12 @@ export default function DashboardPage() {
   }, [usageStats, profileIdByName, defaultProfileId]);
 
   const tokenByProfile = tokenVersion === "new" ? tokenByProfileNew : tokenByProfileOld;
+
+  // Token 派生统计由对应读面汇总而来；任一源失败即为状态未知，不得显示确定性 0。
+  const tokenSourcesFailed =
+    tokenVersion === "new"
+      ? readFailed("usageStats") || readFailed("llmProfiles")
+      : readFailed("tasks") || readFailed("conversationTokens") || readFailed("llmProfiles");
 
   const displayedTokens = React.useMemo(() => {
     if (tokenTab === "all") {
@@ -637,7 +692,9 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <NetworkIcon className="size-3" /> 资产节点
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{totalAssets}</div>
+            <div className="text-2xl font-semibold tabular-nums">
+              {readFailed("assetCounts") ? "状态未知" : totalAssets}
+            </div>
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">跨任务共享</CardContent>
         </Card>
@@ -648,10 +705,14 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <ActivityIcon className="size-3" /> 流量交互
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{traffic.length}</div>
+            <div className="text-2xl font-semibold tabular-nums">
+              {readFailed("traffic") ? "状态未知" : traffic.length}
+            </div>
           </CardHeader>
           <CardContent className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-            {settings?.traffic_capture ? (
+            {readFailed("settings") ? (
+              <span className="text-destructive">状态未知（不是未开启）</span>
+            ) : settings?.traffic_capture ? (
               <>
                 <LiveDot />
                 <span>录制中</span>
@@ -669,12 +730,18 @@ export default function DashboardPage() {
               <ZapIcon className="size-3" /> Token 用量
             </div>
             <div className="text-2xl font-semibold tabular-nums">
-              {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+              {tokenSourcesFailed ? "状态未知" : fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
             </div>
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">
-            入 {fmtTokens(displayedTokens.input)}（含缓存 {fmtTokens(displayedTokens.cacheRead)}）· 出{" "}
-            {fmtTokens(displayedTokens.output)}
+            {tokenSourcesFailed ? (
+              <span className="text-destructive">状态未知（不是 0）</span>
+            ) : (
+              <>
+                入 {fmtTokens(displayedTokens.input)}（含缓存 {fmtTokens(displayedTokens.cacheRead)}）· 出{" "}
+                {fmtTokens(displayedTokens.output)}
+              </>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -719,53 +786,57 @@ export default function DashboardPage() {
             </span>
           </div>
           {/* Profile tabs */}
-          <div className="flex flex-wrap items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setTokenTab("all")}
-              className={cn(
-                "rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
-                tokenTab === "all"
-                  ? "bg-foreground text-background"
-                  : "bg-muted/30 text-muted-foreground hover:text-foreground",
-              )}
-            >
-              全部
-            </button>
-            {llmProfiles.map((p) => {
-              const key = Number(p.id);
-              const hasData = tokenByProfile.has(key) || (p.is_default && tokenByProfile.has(defaultProfileId));
-              const resolvedKey = tokenByProfile.has(key) ? key : p.is_default ? defaultProfileId : key;
-              return (
-                <button
-                  type="button"
-                  key={p.id}
-                  onClick={() => setTokenTab(resolvedKey)}
-                  className={cn(
-                    "flex items-center gap-1 rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
-                    tokenTab === resolvedKey
-                      ? "bg-foreground text-background"
-                      : "bg-muted/30 text-muted-foreground hover:text-foreground",
-                    !hasData && "opacity-40",
-                  )}
-                >
-                  {p.name}
-                  {p.is_default && (
-                    <span
-                      className={cn(
-                        "rounded px-1 py-0 text-[8px]",
-                        tokenTab === resolvedKey
-                          ? "bg-background/20 text-background"
-                          : "bg-emerald-500/20 text-emerald-400",
-                      )}
-                    >
-                      默认
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+          {readFailed("llmProfiles") ? (
+            <span className="text-[10px] text-destructive">LLM 配置状态未知</span>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setTokenTab("all")}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
+                  tokenTab === "all"
+                    ? "bg-foreground text-background"
+                    : "bg-muted/30 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                全部
+              </button>
+              {llmProfiles.map((p) => {
+                const key = Number(p.id);
+                const hasData = tokenByProfile.has(key) || (p.is_default && tokenByProfile.has(defaultProfileId));
+                const resolvedKey = tokenByProfile.has(key) ? key : p.is_default ? defaultProfileId : key;
+                return (
+                  <button
+                    type="button"
+                    key={p.id}
+                    onClick={() => setTokenTab(resolvedKey)}
+                    className={cn(
+                      "flex items-center gap-1 rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
+                      tokenTab === resolvedKey
+                        ? "bg-foreground text-background"
+                        : "bg-muted/30 text-muted-foreground hover:text-foreground",
+                      !hasData && "opacity-40",
+                    )}
+                  >
+                    {p.name}
+                    {p.is_default && (
+                      <span
+                        className={cn(
+                          "rounded px-1 py-0 text-[8px]",
+                          tokenTab === resolvedKey
+                            ? "bg-background/20 text-background"
+                            : "bg-emerald-500/20 text-emerald-400",
+                        )}
+                      >
+                        默认
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Body: metrics left + bar chart right */}
@@ -776,14 +847,22 @@ export default function DashboardPage() {
             <div>
               <div className="text-[10px] text-muted-foreground">合计 (输入+输出)</div>
               <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">
-                {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+                {tokenSourcesFailed ? "状态未知" : fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
               </div>
-              <div className="mt-0.5 text-[10px] text-muted-foreground">{displayedTokens.taskCount} 个任务</div>
+              <div className="mt-0.5 text-[10px] text-muted-foreground">
+                {tokenSourcesFailed ? "状态未知" : `${displayedTokens.taskCount} 个任务`}
+              </div>
             </div>
 
             {/* Per-type bars */}
+            {tokenSourcesFailed && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-[10px] text-destructive">
+                状态未知（不是 0）
+              </div>
+            )}
             <div className="space-y-3">
               {(() => {
+                if (tokenSourcesFailed) return null;
                 // input 已含缓存；拆成不重叠三段：未命中输入 + 缓存命中 + 输出 = 总量。
                 const total = displayedTokens.input + displayedTokens.output;
                 return [
@@ -827,6 +906,7 @@ export default function DashboardPage() {
 
             {/* Cache hit rate */}
             {(() => {
+              if (tokenSourcesFailed) return null;
               // input 已含缓存 → 命中率 = 缓存命中 / 总输入。
               const denominator = displayedTokens.input;
               const hitPct = denominator > 0 ? Math.round((displayedTokens.cacheRead / denominator) * 100) : 0;
@@ -884,12 +964,17 @@ export default function DashboardPage() {
               </div>
             </div>
 
-            {dailyTokenData.length === 0 ? (
+            {tokenSourcesFailed || dailyTokenData.length === 0 ? (
               <div
-                className="flex flex-1 items-center justify-center rounded-lg border bg-muted/10 text-xs text-muted-foreground"
+                className={cn(
+                  "flex flex-1 items-center justify-center rounded-lg border text-xs",
+                  tokenSourcesFailed
+                    ? "border-destructive/40 bg-destructive/10 text-destructive"
+                    : "bg-muted/10 text-muted-foreground",
+                )}
                 style={{ minHeight: 180 }}
               >
-                暂无数据
+                {tokenSourcesFailed ? "读取失败，状态未知（不是「暂无数据」）" : "暂无数据"}
               </div>
             ) : (
               <ChartContainer config={dailyTrendConfig} className="h-[200px] w-full">
@@ -947,8 +1032,10 @@ export default function DashboardPage() {
               活动流
             </div>
             <div className="flex items-center gap-2">
-              <span className="text-[10px] text-muted-foreground">
-                {activity.filter((a) => a.kind !== "usage").length} 条事件
+              <span
+                className={cn("text-[10px]", readFailed("activity") ? "text-destructive" : "text-muted-foreground")}
+              >
+                {readFailed("activity") ? "状态未知" : `${activity.filter((a) => a.kind !== "usage").length} 条事件`}
               </span>
               <Link
                 href="/function/tasks"
@@ -960,15 +1047,19 @@ export default function DashboardPage() {
           </div>
 
           <div className="mb-2.5 flex flex-wrap gap-1.5">
-            {(["tool_use", "tool_result", "text", "thinking", "result"] as const).map((kind) => {
-              const count = activity.filter((a) => a.kind === kind).length;
-              if (count === 0) return null;
-              return (
-                <span key={kind} className="rounded border bg-muted/20 px-1.5 py-0.5 text-[9px] text-muted-foreground">
-                  {kind} <strong className="text-foreground/70">{count}</strong>
-                </span>
-              );
-            })}
+            {!readFailed("activity") &&
+              (["tool_use", "tool_result", "text", "thinking", "result"] as const).map((kind) => {
+                const count = activity.filter((a) => a.kind === kind).length;
+                if (count === 0) return null;
+                return (
+                  <span
+                    key={kind}
+                    className="rounded border bg-muted/20 px-1.5 py-0.5 text-[9px] text-muted-foreground"
+                  >
+                    {kind} <strong className="text-foreground/70">{count}</strong>
+                  </span>
+                );
+              })}
           </div>
 
           <div className="max-h-[36rem] divide-y overflow-y-auto pr-1">
@@ -1090,15 +1181,21 @@ export default function DashboardPage() {
             <ClockIcon className="size-3.5 text-muted-foreground" />
             任务
           </div>
-          {loop && (
-            <div className="text-[10px] text-muted-foreground">
-              意图 done {loop.intent_done} / blocked {loop.intent_blocked} / exhausted {loop.intent_exhausted} · 空转率{" "}
-              {(loop.wasted_loop_rate * 100).toFixed(1)}%
-              {loop.pending_items.length > 0 && ` · 待落地：${loop.pending_items.join("、")}`}
-            </div>
+          {readFailed("loopMetrics") ? (
+            <span className="text-[10px] text-destructive">调度指标读取失败，状态未知</span>
+          ) : (
+            loop && (
+              <div className="text-[10px] text-muted-foreground">
+                意图 done {loop.intent_done} / blocked {loop.intent_blocked} / exhausted {loop.intent_exhausted} ·
+                空转率 {(loop.wasted_loop_rate * 100).toFixed(1)}%
+                {loop.pending_items.length > 0 && ` · 待落地：${loop.pending_items.join("、")}`}
+              </div>
+            )
           )}
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground">{tasks.length} 个任务</span>
+            <span className={cn("text-[10px]", readFailed("tasks") ? "text-destructive" : "text-muted-foreground")}>
+              {readFailed("tasks") ? "任务状态未知" : `${tasks.length} 个任务`}
+            </span>
             <Link
               href="/function/tasks"
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
@@ -1222,12 +1319,19 @@ export default function DashboardPage() {
             </div>
           )}
 
-          <div className="mt-3 border-t pt-3 text-[10px] text-muted-foreground">共 {totalAssets} 节点</div>
+          <div
+            className={cn(
+              "mt-3 border-t pt-3 text-[10px]",
+              readFailed("assetCounts") ? "text-destructive" : "text-muted-foreground",
+            )}
+          >
+            {readFailed("assetCounts") ? "状态未知（不是 0 节点）" : `共 ${totalAssets} 节点`}
+          </div>
         </Card>
 
         {/* 流量状态码 */}
         <Card className="p-4">
-          <SectionTitle icon={ActivityIcon} sub={`${traffic.length} 次请求`}>
+          <SectionTitle icon={ActivityIcon} sub={readFailed("traffic") ? "状态未知" : `${traffic.length} 次请求`}>
             流量状态码
           </SectionTitle>
 
@@ -1323,7 +1427,7 @@ export default function DashboardPage() {
               </Badge>
             </div>
 
-            {activeProfile && (
+            {!readFailed("llmProfiles") && activeProfile && (
               <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
                 <div className="text-[10px] text-muted-foreground">激活模型</div>
                 <span className="font-mono text-[10px]">{activeProfile.model}</span>

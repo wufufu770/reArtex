@@ -1,3 +1,13 @@
+## 0.18.417 — fix(web/detail/dashboard)：跨任务资产残留与仪表盘派生状态守门（STEP3-14 AI）
+
+**现状**：`AssetsTab` 切任务不清旧快照/错误态/弹窗，可误 detach 上一任务资产；`FindingsTab` 跨任务 inherited 发现残留且读失败静默；仪表盘派生统计/标题在对应读面失败时仍显示确定性 0/「捕获未开启」，且 `read()` 未受 effect alive 约束致旧慢速 500 覆盖重试成功。
+
+**落地**：`AssetsTab`/`FindingsTab` 加 `key={id}` 与 `[taskId]` 全量清空/持久错误态+重试；仪表盘派生统计按 `readFailed`/`tokenSourcesFailed` 统一显示「状态未知」；`read(key, fn, isAlive)` 仅当前有效 effect 写 `readErrors`。
+
+**验证**：`npx tsc --noEmit` 与 4 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.416 — fix(governance/CI)：版本链第四腿与清单行号锚点校准（STEP3-14 D-P3）
 
 **现状**：`verify-readme-version.sh` 只守 README 锚/ARTEX_TAG 与 .env.example 三腿，未校验 `CHANGELOG.md` 首条版本；`docs/安全不变量清单.md:162` 两处行号锚点过期。
