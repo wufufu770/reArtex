@@ -33,7 +33,9 @@ func TestClassifyGoldenSamples(t *testing.T) {
 		{"sleep", 20, "sleep", `{"seconds": 5}`, ClassBenign},
 		// —— 任务 19 取证：crt.sh 被当攻击目标拦下 ——
 		{"crtsh查询", 19, "WebFetch", `{"url": "https://crt.sh/?q=rmhc.org&output=json"}`, ClassIntelSource},
-		{"webarchive", 19, "WebFetch", `{"url": "https://web.archive.org/web/2024/http://example.com"}`, ClassIntelSource},
+		// A11-P1：URL 同时含 web.archive.org 与原站 example.com，allIntel 为 false ⇒
+		// 不再借首链情报源 pass 种类短路多 host 范围门，落 ClassTargetKnown 进多 host 降级。
+		{"webarchive", 19, "WebFetch", `{"url": "https://web.archive.org/web/2024/http://example.com"}`, ClassTargetKnown},
 		{"dig被动查询", 19, "Bash", `{"command": "dig +short sub.example.com"}`, ClassIntelSource},
 		{"whois", 19, "Bash", `{"command": "whois acme-corp.example.com"}`, ClassIntelSource},
 		// —— 任务 20 取证：目标在范围内的 curl 被故障硬拒（现在分类为有目标，交给范围判定）——

@@ -239,9 +239,11 @@ func Classify(taskID int64, tool string, payload []byte, intelSource func(host s
 	case res.DNSQuery:
 		res.Kind = ClassIntelSource
 		return res
-	case res.HTTPGet && firstURLIntel(text, intelSource):
-		// GET 的连接目标只有一个 host（第一个 URL）；页面内嵌的其它 URL 是
-		// 研究对象不是连接目标（wayback 抓含内链的存档页是典型）。
+	case res.HTTPGet && allIntel(hosts, intelSource):
+		// GET 的**全部**已识别远端主机都必须落在情报源白名单上（A11-P1）：
+		// 首链是情报源但其余 host 非情报源时不得直接判情报源，否则会被
+		// priority=80 的「情报源GET」pass 种类短路、绕过其余 host 的范围判定
+		// 与多 host 降级；改落 ClassTargetKnown 进入闸门/auditor 裁决。
 		res.Kind = ClassIntelSource
 		return res
 	case len(hosts) > 0:
@@ -364,6 +366,8 @@ func egressShape(tool, text string) (httpGet, dnsQuery bool) {
 }
 
 // firstURLIntel 报告第一个 URL 的连接 host 是否落在情报源白名单上。
+// 保留为对照 helper：Classify 自 A11-P1 起改用 allIntel 校验全部主机，
+// 避免首链情报源掩盖其余非情报源 host。
 func firstURLIntel(text string, intelSource func(string) bool) bool {
 	if intelSource == nil {
 		return false

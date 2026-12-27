@@ -1,3 +1,13 @@
+## 0.18.400 — fix(sod)：情报源allIntel多host收口与全量host审计标记（STEP3-11 AB3，A-16）
+
+**现状**：`Classify` 用 `firstURLIntel` 仅看首 URL 即判 `ClassIntelSource`，默认 priority=80「情报源GET」pass 短路多 host 范围门；默认生产种类表下多 host 被「出网新主机」提前接走，`multi_host_target` 全量 host 标记不可达且 `review` 出口不合并事后追加标记。
+
+**落地**：分类器改 `allIntel(hosts, intelSource)`（启用既有死代码），首链情报源+其余非情报源落 `ClassTargetKnown`；合并闸 pass/auditor/hard_deny/ask 各出口统一 `withMultiHost` 贴全量 host 标记并降级 auditor，`enforceGate case "review"` 先合并 `d.markers` 再 `c.record`；黄金样本 `webarchive` 断言同步为 `ClassTargetKnown`（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；定向黄金样本待全量回归窗口外补跑。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.399 — docs(security)：A-16 指针枚举校准（STEP3-11 D-P3）
 
 **现状**：`docs/SECURITY-HARDENING.md` 指针枚举列 `0.18.340`（无 Tier-0 触碰、无登记行），却漏 `0.18.335` 两条错误校正行；门禁精确理由集合不受影响。

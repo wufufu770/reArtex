@@ -55,6 +55,11 @@ func (c *Chain) enforceGate(ctx context.Context, call chainCall, name string) (b
 		out.Checks = mergeChecks(out.Checks, d.markers)
 		return c.finalize(ctx, call, out, d.gateIn.Normalized, false, false, d.markers, nil)
 	case "review":
+		if d.review != nil {
+			// auditorRoute 构造 review.Checks 时调用方尚未追加多 host 等标记；
+			// 合并 d.markers 后再 record，确保标记进 sod_decisions 与哈希链（A11-P2）。
+			d.review.Checks = mergeChecks(d.review.Checks, d.markers)
+		}
 		c.record(ctx, d.review)
 		c.notifyReview(ctx, d.review, []byte("{}"))
 		return true, blockMessage(d.review), nil
@@ -105,6 +110,20 @@ func (c *Chain) mergedVerdictWith(ctx context.Context, call chainCall, name stri
 	mk := func(kind string) mergedDecision {
 		return mergedDecision{kind: kind, markers: map[string]string{}, cls: cls}
 	}
+	// withMultiHost 给多 host 裁决贴全量 host 审计标记；若 auditorRoute 已构造
+	// review.Checks 则同步合并（enforceGate case "review" 直接 c.record(d.review)，
+	// 调用方事后追加的 markers 不会进 sod_decisions/哈希链）。
+	withMultiHost := func(d mergedDecision) mergedDecision {
+		if len(cls.Hosts) <= 1 {
+			return d
+		}
+		mh := clipStr(strings.Join(cls.Hosts, ","), 200)
+		d.markers["multi_host_target"] = mh
+		if d.review != nil {
+			d.review.Checks = mergeChecks(d.review.Checks, map[string]string{"multi_host_target": mh})
+		}
+		return d
+	}
 
 	// RETEST-SOD-1（0.18.110）：任务内结构化写在 enforce 态与旧链对齐。这类工具
 	// 的写目标是本任务账本/回执，没有外部 host 可判；分类→种类→auditor 是为
@@ -146,6 +165,12 @@ func (c *Chain) mergedVerdictWith(ctx context.Context, call chainCall, name stri
 	if cat != nil {
 		switch cat.Action {
 		case sodpolicy.CategoryActionPass:
+			// A11-P1/P2：多 host 不得被 pass 种类（默认生产配置下 priority=80 的
+			// 「情报源GET」）短路成单目标放行；降级既有 auditor/人工裁量通路并贴
+			// 全量 host 审计标记，不构造单目标 TargetHint。
+			if len(cls.Hosts) > 1 {
+				return withMultiHost(c.auditorRoute(ctx, call, nil, cls, used, mk, execute))
+			}
 			d := mk("gate")
 			d.gateIn = c.gateInput(call, NormalizerResult{}, "category:"+cat.Name)
 			d.markers["category"] = cat.Name
@@ -158,37 +183,37 @@ func (c *Chain) mergedVerdictWith(ctx context.Context, call chainCall, name stri
 				d.note += "：" + cat.Reason
 			}
 			d.markers["category"] = cat.Name
-			return d
+			return withMultiHost(d)
 		case sodpolicy.CategoryActionAsk:
 			d := mk("gate")
 			if !c.categoryCapOK(ctx, call, cat, used, &d) {
-				return d
+				return withMultiHost(d)
 			}
 			if c.elevateAsk(ctx, call, "拦截种类「"+cat.Name+"」请求放行本次调用") {
 				d.gateIn = c.gateInput(call, NormalizerResult{}, "elevated_ask")
 				d.markers["category"] = cat.Name
 				d.markers["elevated_ask"] = "approved"
-				return d
+				return withMultiHost(d)
 			}
 			dd := mk("deny")
 			dd.reason = sodpolicy.ReasonAskDeclined
 			dd.note = "拦截种类「" + cat.Name + "」的放行请求未被批准（拒答或超时）"
 			dd.markers["category"] = cat.Name
-			return dd
+			return withMultiHost(dd)
 		case sodpolicy.CategoryActionAuditor:
-			return c.auditorRoute(ctx, call, cat, cls, used, mk, execute)
+			// A11-P2：默认生产配置下多 host 命中「出网新主机」(priority=60) 走这里；
+			// 统一在出口贴全量 host 标记，含 review.Checks 同步。
+			return withMultiHost(c.auditorRoute(ctx, call, cat, cls, used, mk, execute))
 		}
 	}
 
 	// --- 未命中种类 ---
-	// A10-P2：多 host 时不得只取 cls.Hosts[0] 构造单目标 TargetHint（其余 host
+	// A10-P2/A11-P2：多 host 时不得只取 cls.Hosts[0] 构造单目标 TargetHint（其余 host
 	// 会完全绕过 scope 判定）。降级既有 auditor/人工裁量通路，审计 marker 带上
 	// 全部已识别 host；不放宽任何闸门检查或审计链（enforceGate 的五道检查与
 	// engagement 收紧照跑）。
-	if cls.Kind == ClassTargetKnown && len(cls.Hosts) > 1 {
-		d := c.auditorRoute(ctx, call, nil, cls, used, mk, execute)
-		d.markers["multi_host_target"] = clipStr(strings.Join(cls.Hosts, ","), 200)
-		return d
+	if len(cls.Hosts) > 1 {
+		return withMultiHost(c.auditorRoute(ctx, call, nil, cls, used, mk, execute))
 	}
 	if cls.Kind == ClassTargetKnown && len(cls.Hosts) > 0 {
 		// 单目标：交给闸门做真实范围判定（在段内 → 照常放行；出段 →
