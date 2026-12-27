@@ -120,7 +120,12 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			// A-02：agent 身份写入，tier 落库必为 untrusted（create_skill 的显式
 			// allow 与信任机制的组合收口：新建不覆盖既有文件，但内容不因「新建」
 			// 而可信；首次注入带降权前缀，见 skill_demote.go）。
-			recordSkillTrust(s.db(), s.skillDir, a.Name, skillTierUntrusted, skillTrustWriterAgent)
+			// 写库失败必须回滚刚落盘的目录：无信任记录的 agent 自撰 skill 在下次
+			// 启动 reconcile 时会被当成「随镜像分发」补钉成 trusted（C-P1-1）。
+			if err := recordSkillTrust(s.db(), s.skillDir, a.Name, skillTierUntrusted, skillTrustWriterAgent); err != nil {
+				_ = os.RemoveAll(path)
+				return actool.Errorf("写入 skill 信任记录失败（已回滚新建目录）: " + err.Error()), nil
+			}
 			// A-02：批量创建速率告警（阈值 settings 热改，默认 10 次/小时）。
 			recordSkillCreateAndAlert(s.db(), a.Name)
 			return actool.Text("skill created: " + a.Name), nil
@@ -154,6 +159,13 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 				return actool.Errorf("非法路径: " + msg), nil
 			}
 			full := filepath.Join(skillPath, clean)
+			// 先留存原内容：信任记录写失败时回滚本次写入，保证磁盘文件树与
+			// 信任记录一致，避免留下未登记的 agent 内容。
+			prev, err := os.ReadFile(full)
+			existed := err == nil
+			if err != nil && !os.IsNotExist(err) {
+				return actool.Errorf(err.Error()), nil
+			}
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -163,7 +175,14 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			// A-02：agent 写任何文件（不只 SKILL.md）都刷新信任记录——树哈希把
 			// scripts/*.py 等引用文件也算进摘要，写完不重钉的话，下次判定会因
 			// 失配走降级+审计路径。agent 身份写入，tier 落库必为 untrusted。
-			recordSkillTrust(s.db(), s.skillDir, a.Name, skillTierUntrusted, skillTrustWriterAgent)
+			if err := recordSkillTrust(s.db(), s.skillDir, a.Name, skillTierUntrusted, skillTrustWriterAgent); err != nil {
+				if existed {
+					_ = os.WriteFile(full, prev, 0o644)
+				} else {
+					_ = os.Remove(full)
+				}
+				return actool.Errorf("写入 skill 信任记录失败（已回滚文件写入）: " + err.Error()), nil
+			}
 			return actool.Text("skill file written: " + a.Name + "/" + clean), nil
 		})
 }

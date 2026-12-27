@@ -6,9 +6,10 @@ package server
 //     （树哈希失配降级后，agent 没有任何路径能自己恢复；operator 复核内容后在此授信，
 //     操作进审计链）。
 //  2. reconcileSkillTrust —— 启动期信任记录对账：存量单文件哈希记录静默迁移为
-//     树哈希（档位原样保留，列表页展示前后一致、无静默翻转）；无记录的 skill 补
-//     标记 trusted（升级前「无记录 = 随镜像分发 = operator 布置」按 trusted 展示；
-//     补钉之后任何记录之外的改动都会失配降级——迁移同时把树钉住，是加固不是放水）。
+//     树哈希（档位原样保留，列表页展示前后一致、无静默翻转）；无记录的 skill 仅
+//     对明确来自镜像/预置目录者补钉 trusted，其余来源不明者补钉 untrusted
+//     （fail-closed，C-P1-1：agent 自撰/用户上传写库失败留下的无记录目录不得在
+//     重启后被提权）。
 //  3. create_skill 批量创建的速率告警：滑动 1 小时窗口计数，超阈值（settings 可配，
 //     默认 10 次/小时）记审计事件 + 日志——批量自撰 skill 是 prompt-injection 面
 //     的量变信号，值得一条显式留痕。
@@ -19,6 +20,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,12 +88,59 @@ func (s *Server) fsSkillTrust(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "skill": name, "tier": body.Tier})
 }
 
+// imagePresetSkills 是 Dockerfile 交付验收白名单（/app/skills/ 随镜像分发的
+// skill，见 Dockerfile:85-90）。运行镜像里没有 .git，只能凭这份与 Dockerfile
+// 同步的清单认定「来自镜像」。
+var imagePresetSkills = map[string]bool{
+	"api-recon":      true,
+	"playwright-cli": true,
+	"scopesentry":    true,
+}
+
+// skillFromImageOrPreset 判断一个无信任记录的 skill 是否明确来自镜像/预置目录。
+// 两类可核验来源（按部署形态取其一，源码树证据优先）：
+//  1. 源码树 / compose 挂载的预置目录：SKILL.md 必须被 git 索引跟踪——agent
+//     自撰与用户上传目录都是未跟踪文件，即便名字撞上镜像白名单也不提权；
+//  2. 运行镜像（无 .git）：仅认 Dockerfile 白名单里的随镜像 skill。
+//
+// 其余一律返回 false，由对账补钉 untrusted（fail-closed）。
+func skillFromImageOrPreset(skillDir, name string) bool {
+	if root := skillGitRoot(skillDir); root != "" {
+		rel, err := filepath.Rel(root, filepath.Join(skillDir, name, "SKILL.md"))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false
+		}
+		cmd := exec.Command("git", "-C", root, "ls-files", "--error-unmatch", "--", filepath.ToSlash(rel))
+		return cmd.Run() == nil
+	}
+	return imagePresetSkills[name]
+}
+
+// skillGitRoot 沿 skillDir 向上找最近的 .git（仓库根或 worktree），找不到返回空。
+func skillGitRoot(skillDir string) string {
+	dir, err := filepath.Abs(skillDir)
+	if err != nil {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
 // reconcileSkillTrust 是升级/启动期的一次性信任记录对账（A-02 存量迁移）。
 //
 // 三种情况：
-//   - 无记录 ⇒ 补 treeHash|trusted：升级前「无记录 = 随镜像分发 = operator 布置」
-//     按 trusted 展示，补钉保持展示一致（无静默翻转）；树同时被钉住，此后的
-//     记录之外改动照常失配降级；
+//   - 无记录 ⇒ 按来源补钉：仅明确来自镜像/预置目录（skillFromImageOrPreset）
+//     补 treeHash|trusted；agent 自撰/用户上传等来源不明者补 treeHash|untrusted
+//     （fail-closed，杜绝写库失败遗留的无记录目录在重启后被提权，C-P1-1），
+//     operator 仍可通过授信端点显式升回 trusted；
 //   - 存量单文件哈希记录（值恰好等于 sha256(SKILL.md)）⇒ 换算成树哈希，档位
 //     原样保留——格式迁移，不是重新裁决；
 //   - 其它（已是树哈希记录 / 未知格式）⇒ 不动：失配交给判定路径降级 + 审计，
@@ -105,7 +155,7 @@ func reconcileSkillTrust(pg *db.DB, skillDir string) {
 	if err != nil {
 		return
 	}
-	migrated, pinned := 0, 0
+	migrated, pinned, pinnedUntrusted := 0, 0, 0
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -124,11 +174,19 @@ func reconcileSkillTrust(pg *db.DB, skillDir string) {
 			if err != nil {
 				continue // 空目录/读不了：留给判定路径 fail-closed
 			}
-			if err := pg.SetSetting(skillTrustKeyPrefix+name, tree+"|"+skillTierTrusted); err != nil {
+			tier := skillTierUntrusted
+			if skillFromImageOrPreset(skillDir, name) {
+				tier = skillTierTrusted
+			}
+			if err := recordSkillTrustWithHash(pg, name, tree, tier, skillTrustWriterOperator); err != nil {
 				log.Printf("[skills] 信任对账补钉 %s 失败: %v", name, err)
 				continue
 			}
-			pinned++
+			if tier == skillTierTrusted {
+				pinned++
+			} else {
+				pinnedUntrusted++
+			}
 			continue
 		}
 		sum, tier, found := strings.Cut(rec, "|")
@@ -149,8 +207,8 @@ func reconcileSkillTrust(pg *db.DB, skillDir string) {
 		}
 		migrated++
 	}
-	if pinned > 0 || migrated > 0 {
-		log.Printf("[skills] A-02 信任记录对账完成：单文件哈希记录迁移 %d 条，无记录 skill 补钉 %d 个", migrated, pinned)
+	if pinned > 0 || pinnedUntrusted > 0 || migrated > 0 {
+		log.Printf("[skills] A-02 信任记录对账完成：单文件哈希记录迁移 %d 条，镜像/预置补钉 trusted %d 个，来源不明补钉 untrusted %d 个", migrated, pinned, pinnedUntrusted)
 	}
 }
 

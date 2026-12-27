@@ -1383,7 +1383,11 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	// G1（方案 v10 §15）：SKILL.md 前言变更（mcps/description 等）→ 装配缓存翻代。
 	agent.InvalidateAssembly()
-	recordSkillTrust(s.db(), s.skillDir, name, skillTierTrusted, skillTrustWriterOperator)
+	if err := recordSkillTrust(s.db(), s.skillDir, name, skillTierTrusted, skillTrustWriterOperator); err != nil {
+		_ = os.WriteFile(skillMD, raw, 0o644) // 回滚前言改动，避免文件树与信任记录脱节
+		writeErr(w, 500, "写入信任记录失败: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1649,7 +1653,13 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "安装失败："+err.Error())
 		return
 	}
-	recordSkillTrust(s.db(), s.skillDir, name, skillTierTrusted, skillTrustWriterOperator)
+	if err := recordSkillTrust(s.db(), s.skillDir, name, skillTierTrusted, skillTrustWriterOperator); err != nil {
+		// 回滚安装目录：无信任记录的上传 skill 在重启 reconcile 时不得被误补钉为
+		// trusted（C-P1-1），也不得在失败响应后继续生效。
+		_ = os.RemoveAll(skillPath)
+		writeErr(w, 500, "写入信任记录失败: "+err.Error())
+		return
+	}
 	// G1（方案 v10 §15）：skill 安装/覆盖 → 装配缓存翻代（同 fsCreateSkill）。
 	agent.InvalidateAssembly()
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
@@ -1686,7 +1696,10 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	// G1（方案 v10 §15）：skill 删除 → 装配缓存翻代（同 fsCreateSkill）。
 	agent.InvalidateAssembly()
-	clearSkillTrust(s.db(), name)
+	if err := clearSkillTrust(s.db(), name); err != nil {
+		writeErr(w, 500, "清理信任记录失败: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
 
@@ -1855,6 +1868,12 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	prev, err := os.ReadFile(fullPath)
+	existed := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	if err := os.WriteFile(fullPath, []byte(body.Content), 0o644); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1863,7 +1882,15 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	// 把整个目录算进摘要，operator 写 scripts/ 后不重钉的话，下次判定会因失配
 	// 走降级+审计路径，等于平台自己的写路径把 skill 打成不可信。operator 显式
 	// 动作 = 复核过的新基线，落 trusted。
-	recordSkillTrust(s.db(), s.skillDir, name, skillTierTrusted, skillTrustWriterOperator)
+	if err := recordSkillTrust(s.db(), s.skillDir, name, skillTierTrusted, skillTrustWriterOperator); err != nil {
+		if existed {
+			_ = os.WriteFile(fullPath, prev, 0o644)
+		} else {
+			_ = os.Remove(fullPath)
+		}
+		writeErr(w, 500, "写入信任记录失败: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

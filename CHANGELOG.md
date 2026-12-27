@@ -1,3 +1,13 @@
+## 0.18.369 — fix(server/skill-trust)：6 处调用点处理写错与重启来源限定（STEP3-5 C-P1-1）
+
+**现状**：`recordSkillTrust`/`clearSkillTrust` 已返回 error 但 6 处生产调用丢弃返回值；agent `create_skill` 写库失败留下无信任记录文件，重启 `reconcileSkillTrust` 补钉 `trusted` 可把 agent 自撰内容提权。
+
+**落地**：6 处调用全部检查 error 并回滚落盘或返回 500；`reconcileSkillTrust` 无记录仅对 git 跟踪/镜像白名单预置 skill 补钉 `trusted`，其余 fail-closed 为 `untrusted`。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.368 — fix(traffic/agent)：外部代理 DNS 钉 IP 与 XSS/RCE oracle 假通过闭合（STEP3-5）
 
 **现状**：外部上游代理回调校验后原样返回 URL，go-mitmproxy 二次解析仍有 DNS 重绑定；XSS oracle 漏 `default-src` CSP meta、`<script type="application/json">` 与 nonce/hash CSP；RCE 回显断言无纯 token 基线对照，原样回显 `q` 即误判 pass。
