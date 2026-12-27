@@ -331,10 +331,25 @@ func previewJSON(v any, limit int) any {
 		return v
 	}
 	s := string(b)
-	if len(s) > limit*200 {
-		s = s[:limit*200] + " …（已截断）"
+	maxRunes := limit * 200
+	if maxRunes < 0 {
+		maxRunes = 0
 	}
-	return json.RawMessage(s)
+	if len(s) <= maxRunes {
+		return json.RawMessage(s)
+	}
+	// 字节截断不仅会劈开 UTF-8 rune，拼上「…（已截断）」后还必然是非法 JSON；
+	// json.RawMessage 被外层 map 再组包时会令整个 read_design_artifacts 报错。
+	// 按 rune 边界截断后重新序列化成合法 JSON 字符串（未截断路径形态不变）。
+	r := []rune(s)
+	if maxRunes < len(r) {
+		r = r[:maxRunes]
+	}
+	truncated := string(r) + " …（已截断）"
+	if tb, err := json.Marshal(truncated); err == nil {
+		return json.RawMessage(tb)
+	}
+	return truncated
 }
 
 // toolUpsertBizNode 写业务节点（强制锚点+范围判定在 db 层）。

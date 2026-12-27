@@ -1,3 +1,13 @@
+## 0.18.406 — fix(biz_tools/notification)：预览JSON安全与fan-out同事务快照（STEP3-12 AE2）
+
+**现状**：`previewJSON` 按字节截断塞进 `json.RawMessage` 致 `read_design_artifacts` 组包失败；`notification.go` fan-out 在事务内锁行却从连接池另读团队/路由，配置并发改动可致混合快照分派，且含重复判错死代码。
+
+**落地**：超长预览按 UTF-8 rune 边界截断后 `json.Marshal` 为合法 JSON 字符串；补 `ListNotifyTeamRoutesAllTx`/`HasNotifyTeamsTx` 在同一 `tx` 内读团队与路由并删重复判错。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.405 — fix(scripts)：审计锚点合法0/ POSIX换行口令/seq_gt精度（STEP3-12 AE1）
 
 **现状**：`audit-anchor.sh` 把 `COUNT(*)=0` 判非法致 `INSERT INTO audit_anchors` 死代码、第二介质与库内锚点永久分叉；`agent-readonly-role.sh` 在 `/bin/sh` 下 `$'

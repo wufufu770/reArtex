@@ -365,16 +365,13 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 
 	// 团队路由门（L-03）：存在群组时按启用路由分发。路由表整轮读一次——
 	// 事件批量里同 kind 复用同一份渠道集合，不逐事件打库。
-	teamsExist, err := d.HasNotifyTeams(ctx)
-	if err != nil {
-		return 0, 0, err
-	}
+	teamsExist, err := d.HasNotifyTeamsTx(ctx, tx)
 	if err != nil {
 		return 0, 0, err
 	}
 	routedByKind := map[string]map[int64]struct{}{}
 	if teamsExist {
-		routes, err := d.ListNotifyTeamRoutesAll(ctx)
+		routes, err := d.ListNotifyTeamRoutesAllTx(ctx, tx)
 		if err != nil {
 			return 0, 0, err
 		}

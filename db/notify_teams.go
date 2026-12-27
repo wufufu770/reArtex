@@ -143,11 +143,17 @@ func (d *DB) SetNotifyTeamRoutes(ctx context.Context, teamID int64, routes []Not
 	return tx.Commit()
 }
 
-// ListNotifyTeamRoutesAll 返回全部群组的全部路由——FanOutPendingEvents 每 tick
-// 装载一次的形态（渠道量与群组量都是「人手配的几条」，全量读比逐 kind 打库便宜，
-// 也避免一个 tick 里 N 个事件类型打 N 次库）。
-func (d *DB) ListNotifyTeamRoutesAll(ctx context.Context) ([]*NotifyTeamRoute, error) {
-	rows, err := d.QueryContext(ctx,
+// notifyTeamsQueryer 兼容 *DB（连接池）与 *sql.Tx（同一事务快照），
+// 让分派事务内的配置读取沿同一条连接完成，避免渠道与路由读到混合快照。
+type notifyTeamsQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// listNotifyTeamRoutesAll 是 ListNotifyTeamRoutesAll 与 ListNotifyTeamRoutesAllTx
+// 共有的查询与脱敏口径（只返回路由配置列，不带任何凭据）。
+func listNotifyTeamRoutesAll(ctx context.Context, q notifyTeamsQueryer) ([]*NotifyTeamRoute, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT id, team_id, event_kind, channel_id, enabled FROM notify_team_routes ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -162,6 +168,19 @@ func (d *DB) ListNotifyTeamRoutesAll(ctx context.Context) ([]*NotifyTeamRoute, e
 		out = append(out, &rt)
 	}
 	return out, rows.Err()
+}
+
+// ListNotifyTeamRoutesAll 返回全部群组的全部路由——FanOutPendingEvents 每 tick
+// 装载一次的形态（渠道量与群组量都是「人手配的几条」，全量读比逐 kind 打库便宜，
+// 也避免一个 tick 里 N 个事件类型打 N 次库）。
+func (d *DB) ListNotifyTeamRoutesAll(ctx context.Context) ([]*NotifyTeamRoute, error) {
+	return listNotifyTeamRoutesAll(ctx, d)
+}
+
+// ListNotifyTeamRoutesAllTx 是 ListNotifyTeamRoutesAll 的事务内版本，
+// 供 FanOutPendingEvents 与渠道列表/shared 锁行共享同一个事务快照。
+func (d *DB) ListNotifyTeamRoutesAllTx(ctx context.Context, tx *sql.Tx) ([]*NotifyTeamRoute, error) {
+	return listNotifyTeamRoutesAll(ctx, tx)
 }
 
 // ResolveNotifyChannelIDs 返回某事件类型当前启用的路由指向的全部渠道 id
@@ -185,10 +204,20 @@ func (d *DB) ResolveNotifyChannelIDs(ctx context.Context, eventKind string) ([]i
 	return out, rows.Err()
 }
 
+// hasNotifyTeams 是 HasNotifyTeams 与 HasNotifyTeamsTx 共有的查询实现。
+func hasNotifyTeams(ctx context.Context, q notifyTeamsQueryer) (bool, error) {
+	var exists bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_teams)`).Scan(&exists)
+	return exists, err
+}
+
 // HasNotifyTeams 报告是否已建任一群组。FanOutPendingEvents 用它区分
 // 「未采用团队路由」与「已采用」两种分发口径（兼容闸，见其函数注释）。
 func (d *DB) HasNotifyTeams(ctx context.Context) (bool, error) {
-	var exists bool
-	err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notify_teams)`).Scan(&exists)
-	return exists, err
+	return hasNotifyTeams(ctx, d)
+}
+
+// HasNotifyTeamsTx 是 HasNotifyTeams 的事务内版本（与锁行/渠道读取同快照）。
+func (d *DB) HasNotifyTeamsTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	return hasNotifyTeams(ctx, tx)
 }
