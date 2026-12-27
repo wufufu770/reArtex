@@ -60,19 +60,28 @@ func (s *Server) fsSkillTrust(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, `tier 必须是 "trusted" 或 "untrusted"`)
 		return
 	}
-	if _, err := skillTreeHash(s.skillDir, name); err != nil {
+	// 一次复核只算一次树哈希：把这份哈希透传到落库，消除「先校验哈希、
+	// 落库时再算一次」之间文件被改动的 TOCTOU 窗口。
+	sum, err := skillTreeHash(s.skillDir, name)
+	if err != nil {
 		writeErr(w, 404, "skill 不存在或目录为空："+err.Error())
 		return
 	}
-	recordSkillTrust(pg, s.skillDir, name, body.Tier, skillTrustWriterOperator)
-	_, _ = pg.AppendAuditEvent(db.AuditEvent{
+	if err := recordSkillTrustWithHash(pg, name, sum, body.Tier, skillTrustWriterOperator); err != nil {
+		writeErr(w, 500, "写入信任记录失败: "+err.Error())
+		return
+	}
+	if _, err := pg.AppendAuditEvent(db.AuditEvent{
 		Actor:    "operator",
 		ToolName: "skills",
 		Action:   "skill.trust",
 		Source:   "operator",
 		Reason:   fmt.Sprintf("skill %s 由 operator 显式标记为 %s（A-02 授信端点）", name, body.Tier),
 		Payload:  []byte(fmt.Sprintf(`{"skill":%q,"tier":%q,"reason":%q}`, name, body.Tier, body.Reason)),
-	})
+	}); err != nil {
+		writeErr(w, 500, "写入信任审计失败: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "skill": name, "tier": body.Tier})
 }
 
@@ -115,7 +124,10 @@ func reconcileSkillTrust(pg *db.DB, skillDir string) {
 			if err != nil {
 				continue // 空目录/读不了：留给判定路径 fail-closed
 			}
-			_ = pg.SetSetting(skillTrustKeyPrefix+name, tree+"|"+skillTierTrusted)
+			if err := pg.SetSetting(skillTrustKeyPrefix+name, tree+"|"+skillTierTrusted); err != nil {
+				log.Printf("[skills] 信任对账补钉 %s 失败: %v", name, err)
+				continue
+			}
 			pinned++
 			continue
 		}
@@ -131,7 +143,10 @@ func reconcileSkillTrust(pg *db.DB, skillDir string) {
 		if err != nil {
 			continue
 		}
-		_ = pg.SetSetting(skillTrustKeyPrefix+name, tree+"|"+tier)
+		if err := pg.SetSetting(skillTrustKeyPrefix+name, tree+"|"+tier); err != nil {
+			log.Printf("[skills] 信任对账迁移 %s 失败: %v", name, err)
+			continue
+		}
 		migrated++
 	}
 	if pinned > 0 || migrated > 0 {

@@ -169,11 +169,13 @@ func collectPersonalRoutineFacts(pg *db.DB, action string) (PersonalRoutineFacts
 			return facts, err
 		}
 		for _, b := range budgets {
-			u, err := pg.EvaluateTokenBudgetRow(b)
+			// 全局行 TaskID="" 按具体活跃任务归因评估（与 EvaluateTokenBudget
+			// 同口径），否则恒为 0 用量/ok，巡检永不触发。
+			u, err := evaluatePersonalBudgetRow(pg, b)
 			if err != nil {
 				return facts, err
 			}
-			if u != nil && (u.Level == db.BudgetLevelCritical || u.TokenRatio >= 1 || u.CostRatio >= 1) {
+			if budgetUsageCritical(u) {
 				facts.CriticalBudgetCount++
 			}
 		}

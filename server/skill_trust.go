@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,7 +106,7 @@ func skillTreeHash(skillDir, name string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// recordSkillTrust 在平台自己的写入路径上落一条信任记录。
+// recordSkillTrust 在平台自己的写入路径上落一条信任记录，并返回落库错误。
 //
 // writer 标明写入方身份：
 //   - operator（管理接口 / 信任端点 / 启动 reconcile）：按传入 tier 落记录，
@@ -115,26 +116,43 @@ func skillTreeHash(skillDir, name string) (string, error) {
 //
 // 记录绑当前树哈希：写入即重算重钉，此后任何记录之外的改动（agent 直改文件、
 // 宿主机编辑、git pull）都会失配而降级，等 operator 复核。
-func recordSkillTrust(pg *db.DB, skillDir, skillName, tier, writer string) {
+// 哈希计算或写库失败一律上抛，调用方不得当成功处理。
+func recordSkillTrust(pg *db.DB, skillDir, skillName, tier, writer string) error {
 	if pg == nil || skillName == "" {
-		return
+		return fmt.Errorf("写入 skill 信任记录失败：数据库未就绪或 skill 名为空")
+	}
+	sum, err := skillTreeHash(skillDir, skillName)
+	if err != nil {
+		return fmt.Errorf("计算 skill %s 树哈希失败: %w", skillName, err)
+	}
+	return recordSkillTrustWithHash(pg, skillName, sum, tier, writer)
+}
+
+// recordSkillTrustWithHash 用调用方已经算好的树哈希落信任记录：一次 operator
+// 复核只算一次 skillTreeHash 并透传到落库，消除「先算哈希校验、写入时再算一次」
+// 造成的 TOCTOU（两次哈希之间文件被改动，钉住的就不是复核过的那份内容）。
+func recordSkillTrustWithHash(pg *db.DB, skillName, sum, tier, writer string) error {
+	if pg == nil || skillName == "" {
+		return fmt.Errorf("写入 skill 信任记录失败：数据库未就绪或 skill 名为空")
+	}
+	if sum == "" {
+		return fmt.Errorf("写入 skill %s 信任记录失败：树哈希为空", skillName)
 	}
 	if writer == skillTrustWriterAgent {
 		tier = skillTierUntrusted
 	}
-	sum, err := skillTreeHash(skillDir, skillName)
-	if err != nil {
-		return
+	if err := pg.SetSetting(skillTrustKeyPrefix+skillName, sum+"|"+tier); err != nil {
+		return fmt.Errorf("写入 skill %s 信任记录失败: %w", skillName, err)
 	}
-	_ = pg.SetSetting(skillTrustKeyPrefix+skillName, sum+"|"+tier)
+	return nil
 }
 
-// clearSkillTrust 在 skill 被删除时清掉记录。
-func clearSkillTrust(pg *db.DB, skillName string) {
+// clearSkillTrust 在 skill 被删除时清掉记录；失败上抛，不静默吞掉 DB 错误。
+func clearSkillTrust(pg *db.DB, skillName string) error {
 	if pg == nil || skillName == "" {
-		return
+		return fmt.Errorf("清理 skill 信任记录失败：数据库未就绪或 skill 名为空")
 	}
-	_ = pg.SetSetting(skillTrustKeyPrefix+skillName, "")
+	return pg.SetSetting(skillTrustKeyPrefix+skillName, "")
 }
 
 // skillTrustTier 判定某个 skill 当前应按哪一档注入。
@@ -168,15 +186,21 @@ func skillTrustTier(pg *db.DB, skillDir string, sk skill.Skill) string {
 		//
 		// 把失配状态重钉成 cur|untrusted：同一次改动的后续注入走「记录档位
 		// = untrusted」的稳定路径，审计链只在内容真变时多一条，不按注入次数刷屏。
-		_ = pg.SetSetting(skillTrustKeyPrefix+name, cur+"|"+skillTierUntrusted)
-		_, _ = pg.AppendAuditEvent(db.AuditEvent{
+		// 降级本身是内存结论（返回 untrusted，fail-closed）；但重钉与审计写失败
+		// 必须留痕，不能静默吞掉——否则下一次注入仍要走失配分支重复裁决。
+		if err := pg.SetSetting(skillTrustKeyPrefix+name, cur+"|"+skillTierUntrusted); err != nil {
+			log.Printf("[skills] 降级重钉 %s 失败: %v", name, err)
+		}
+		if _, err := pg.AppendAuditEvent(db.AuditEvent{
 			Actor:    "platform",
 			ToolName: "skill_trust",
 			Action:   "skill.demoted",
 			Source:   "platform",
 			Reason:   "skill " + name + " 的目录树在信任记录之外被改动，降级为 untrusted（A-02）",
 			Payload:  []byte(`{"skill":"` + name + `"}`),
-		})
+		}); err != nil {
+			log.Printf("[skills] 降级审计 %s 失败: %v", name, err)
+		}
 		return skillTierUntrusted
 	}
 	if tier == skillTierTrusted {

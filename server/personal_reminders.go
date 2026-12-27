@@ -95,20 +95,94 @@ func settingCheckinHoursOr(pg *db.DB) (int64, error) {
 	return n, nil
 }
 
+// budgetEvalTaskIDs 返回有实际 llm_usage 用量、且没有同周期任务级预算行的具体
+// taskID：全局预算是这类任务的兜底档（与 scheduler.sweepTokenBudgets 的全局兜底
+// 口径一致）。全局行的 TaskID 固定为 ""，绝不能作为归因键喂给 attributionRows。
+func budgetEvalTaskIDs(pg *db.DB, period string) ([]string, error) {
+	if err := pg.EnsureTokenBudgetSchema(); err != nil {
+		return nil, err
+	}
+	if err := pg.EnsureMetricsSchema(); err != nil {
+		return nil, err
+	}
+	rows, err := pg.Query(`
+SELECT DISTINCT u.task_id FROM llm_usage u
+WHERE COALESCE(u.task_id,'') <> ''
+  AND NOT EXISTS (
+    SELECT 1 FROM token_budgets b
+    WHERE b.scope='task' AND b.period=$1 AND b.task_id=u.task_id
+  )
+ORDER BY u.task_id DESC LIMIT 200`, period)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// evaluatePersonalBudgetRow 按具体 taskID 归因评估一条预算行，与
+// db.EvaluateTokenBudget(taskID) 的「任务级优先、全局兜底」同口径：
+//   - 任务行按其自身非空 TaskID 评估；
+//   - 全局行（TaskID=""）遍历有用量且无同周期任务级预算的任务，取使用率最高者
+//     反映该全局行真实告警水位；无任何任务用量时显式返回零用量快照。
+func evaluatePersonalBudgetRow(pg *db.DB, b db.TokenBudget) (*db.TokenBudgetUsage, error) {
+	if b.Scope != db.BudgetScopeGlobal || strings.TrimSpace(b.TaskID) != "" {
+		return pg.EvaluateTokenBudgetRow(b)
+	}
+	taskIDs, err := budgetEvalTaskIDs(pg, b.Period)
+	if err != nil {
+		return nil, err
+	}
+	var worst *db.TokenBudgetUsage
+	for _, taskID := range taskIDs {
+		eval := b
+		eval.TaskID = taskID
+		u, err := pg.EvaluateTokenBudgetRow(eval)
+		if err != nil {
+			return nil, err
+		}
+		if worst == nil || (u.TokenRatio+u.CostRatio) > (worst.TokenRatio+worst.CostRatio) {
+			worst = u
+		}
+	}
+	if worst == nil {
+		return &db.TokenBudgetUsage{
+			Scope: b.Scope, TaskID: b.TaskID, Period: b.Period,
+			TokenLimit: b.TokenLimit, CostLimit: b.CostLimitCNY, WarnRatio: b.WarnRatio,
+			Level: db.BudgetLevelOK,
+		}, nil
+	}
+	worst.TaskID = b.TaskID // 展示行仍归属全局预算
+	return worst, nil
+}
+
+// budgetUsageCritical 报告一条预算评估是否达到 critical（level>=100% / 任一维使用率 >=1）。
+func budgetUsageCritical(u *db.TokenBudgetUsage) bool {
+	return u != nil && (u.Level == db.BudgetLevelCritical || u.TokenRatio >= 1 || u.CostRatio >= 1)
+}
+
 // personalBudgetPaused 报告是否存在预算行达到 critical（level>=100% / 任一维
-// 使用率 >=1）。复用 db.EvaluateTokenBudgetRow，与 G-06 度量层同口径；不改
-// quota_gate.go 的任务停止语义（预算超线只暂停主动晨报/check-in，不停止任务）。
+// 使用率 >=1）。复用 db 度量层的归因评估（全局行按具体任务归因），与 G-06 同口径；
+// 不改 quota_gate.go 的任务停止语义（预算超线只暂停主动晨报/check-in，不停止任务）。
 func personalBudgetPaused(pg *db.DB) (bool, error) {
 	budgets, err := pg.TokenBudgets()
 	if err != nil {
 		return false, err
 	}
 	for _, b := range budgets {
-		u, err := pg.EvaluateTokenBudgetRow(b)
+		u, err := evaluatePersonalBudgetRow(pg, b)
 		if err != nil {
 			return false, err
 		}
-		if u != nil && (u.Level == db.BudgetLevelCritical || u.TokenRatio >= 1 || u.CostRatio >= 1) {
+		if budgetUsageCritical(u) {
 			return true, nil
 		}
 	}

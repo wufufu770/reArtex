@@ -1678,9 +1678,11 @@ func (s *Server) personalTokenDaily(w http.ResponseWriter, r *http.Request) {
 }
 
 // personalTokenBudget 处理 GET /api/personal/token/budget：G-06 预算面直读——
-// 各预算行（task/global × per_task/daily）配 EvaluateTokenBudgetRow 的用量与
-// 占比（TokenRatio/CostRatio），页面按占比上色（≥80% 黄、≥100% 红，只提示不
-// 停任务——停任务是 H-05 的职责）。预算未配行返回空表（不是错误）。
+// 各预算行（task/global × per_task/daily）按具体 taskID 归因评估用量与占比
+// （TokenRatio/CostRatio，与 db.EvaluateTokenBudget 同口径），页面按占比上色
+// （≥80% 黄、≥100% 红，只提示不停任务——停任务是 H-05 的职责）。全局行不把
+// TaskID="" 喂给归因层，而是按实际有用量的具体任务取最紧水位。预算未配行返回
+// 空表（不是错误）。
 func (s *Server) personalTokenBudget(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1707,7 +1709,9 @@ func (s *Server) personalTokenBudget(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := []budgetRow{}
 	for _, b := range budgets {
-		u, err := pg.EvaluateTokenBudgetRow(b)
+		// 任务行按自身 TaskID 归因；全局行（TaskID=""）按有实际用量的具体任务
+		// 归因取最紧水位，不得把 "" 喂给 attributionRows（恒 0 用量/ok）。
+		u, err := evaluatePersonalBudgetRow(pg, b)
 		if err != nil {
 			continue // 单行评估失败不拖垮整个预算面（缺行=页面少一条，不是错数）
 		}

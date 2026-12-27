@@ -109,28 +109,15 @@ FROM plan_nodes WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=
 // taskBudgetUsage 是 G-06 口径的预算用量：任务级 per_task 预算优先，缺配置回落
 // 全局档；都缺则报裸用量（Limit=0、百分比 0——没有配额就没有「用了百分之几」）。
 func taskBudgetUsage(pg *db.DB, taskID string) taskSummaryBudget {
-	budgets, err := pg.TokenBudgets()
-	if err != nil {
-		log.Printf("[summary] task %s 预算配置读取失败: %v", taskID, err)
-		return taskSummaryBudget{Used: bareTokenUsage(pg, taskID)}
-	}
-	var chosen *db.TokenBudget
-	for i := range budgets {
-		b := budgets[i]
-		if b.Scope == db.BudgetScopeTask && b.TaskID == taskID {
-			chosen = &budgets[i]
-			break
-		}
-		if b.Scope == db.BudgetScopeGlobal {
-			chosen = &budgets[i] // 全局档兜底，任务级优先（继续找）
-		}
-	}
-	if chosen == nil {
-		return taskSummaryBudget{Used: bareTokenUsage(pg, taskID)}
-	}
-	u, err := pg.EvaluateTokenBudgetRow(*chosen)
+	// 与 db.EvaluateTokenBudget(taskID) 同口径：任务级 per_task 预算优先、全局
+	// 行兜底，归因一律按入参 taskID；绝不把全局行的 TaskID="" 喂给归因层
+	// （那会恒为 0 用量/ok，让全局预算在任务摘要里静默失效）。
+	u, err := pg.EvaluateTokenBudget(taskID)
 	if err != nil {
 		log.Printf("[summary] task %s 预算评估失败: %v", taskID, err)
+		return taskSummaryBudget{Used: bareTokenUsage(pg, taskID)}
+	}
+	if u == nil {
 		return taskSummaryBudget{Used: bareTokenUsage(pg, taskID)}
 	}
 	out := taskSummaryBudget{Used: u.TokensUsed}

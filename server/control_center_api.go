@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -945,6 +946,15 @@ func (s *Server) abortTaskForControlCenter(t *Task) error {
 	if pt == nil || isTerminalStatus(pt.Status) {
 		return fmt.Errorf("任务已是终态，无法中止")
 	}
+	// 与 pause/delete 同口径：concMu 下检查删除屏障并原子登记在途操作。
+	// StopTask 会无条件清 deleting 屏障，删除进行中的 abort 必须先拒绝，
+	// 否则会抹掉删除屏障让清理期里的任务操作逃逸。
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	if s.engine.IsDeleting(t.ID) || !s.engine.beginTaskOperation(t.ID) {
+		return fmt.Errorf("任务正在删除，无法中止")
+	}
+	defer s.engine.decInflight(t.ID)
 	// SetTaskStatusGuarded 是终态唯一 CAS 通道：won=false 表示其他路径先落终态。
 	won, err := s.m.SetTaskStatusGuarded(t.ID, "failed")
 	if err != nil {
@@ -953,6 +963,9 @@ func (s *Server) abortTaskForControlCenter(t *Task) error {
 	if !won {
 		return fmt.Errorf("任务已被其他路径落定终态")
 	}
+	// 终态落定后同步取消该任务的在途 main-agent chat turn（与 pause/delete 同口径）：
+	// StopTask 只停引擎侧 planner/worker，不碰 chatCancel，漏这一步对话会继续跑。
+	s.cancelTaskChat(t.ID, agent.AbortChatStoppedByUser)
 	// 停掉 planner/worker/deadline 常驻 goroutine，清进程内状态，避免重启/重放复活。
 	s.engine.StopTask(t.ID)
 	s.engine.settleIntentsOnConclude(t, "控制中心人工中止：残留非终态意图统一 stopped")

@@ -333,11 +333,20 @@ func (s *Server) aggregateValidation(ctx context.Context, pg *db.DB, it *db.Queu
 		// E-07 对抗性自检阶段：oracle 适用类别在升 confirmed 前先过变体矩阵
 		//（换身份/换参数序/换客户端），任一变体失败不升级、失败变体落台账供人工。
 		// fixed 是降级路径，无需对抗确认。
-		if verdict == "reproduced" && s.adversarialGateBlocked(pg, f) {
-			// 自检未过是确定性结论（done，重试无意义）：finding 保持 pending，
-			// 失败变体在 finding_adversarial_checks 台账+日志供人工裁决。
-			_ = pg.FinishValidationWithCode(ctx, it.ID, true, "done_adversarial_blocked", "")
-			return
+		if verdict == "reproduced" {
+			blocked, err := s.adversarialGateBlocked(pg, f)
+			if err != nil {
+				// 台账读错是基础设施失败，不是「自检未过」：退避重试，绝不落
+				// done_adversarial_blocked 把可恢复失败误判成确定性阻断。
+				s.validationFailure(ctx, pg, it, "oracle_ledger_read_failed", "对抗自检读 oracle 台账失败: "+err.Error())
+				return
+			}
+			if blocked {
+				// 自检未过是确定性结论（done，重试无意义）：finding 保持 pending，
+				// 失败变体在 finding_adversarial_checks 台账+日志供人工裁决。
+				_ = pg.FinishValidationWithCode(ctx, it.ID, true, "done_adversarial_blocked", "")
+				return
+			}
 		}
 		var nodeID int64
 		if f.NodeID != nil {
@@ -376,16 +385,19 @@ func (s *Server) aggregateValidation(ctx context.Context, pg *db.DB, it *db.Queu
 
 // adversarialGateBlocked E-07 升级门：oracle 适用类别（有 pass 台账 run）才跑
 // 变体矩阵（非三类无机械探针可变异——不做对抗自检，维持 E-05 口径，绝不虚判）。
-// 任一变体失败（重跑定论后）返回 true。台账每变体一行，全量落库。
-func (s *Server) adversarialGateBlocked(pg *db.DB, f *db.DBFinding) bool {
+// 返回 (是否自检未过, 读台账错误)：只有明确的自检未过才返回 (true, nil)；
+// 台账读错一律返回 (false, err)，由调用方走 oracle_ledger_read_failed 退避重试，
+// 不得误落 done_adversarial_blocked 当成确定性阻断。台账每变体一行，全量落库。
+func (s *Server) adversarialGateBlocked(pg *db.DB, f *db.DBFinding) (bool, error) {
 	runs, err := pg.ListFindingOracleRuns(s.ctx, f.ID, 1)
 	if err != nil {
-		// 台账读失败不得当成「无 pass run」放行升 confirmed（fail-closed）。
+		// 台账读失败不得当成「无 pass run」放行升 confirmed，也不得当成
+		// 「自检未过」终结队列项——上抛让调用方退避重试（fail-closed）。
 		log.Printf("[validation-queue] 对抗自检读 oracle 台账失败（finding=%d）: %v", f.ID, err)
-		return true
+		return false, fmt.Errorf("读 oracle 台账失败: %w", err)
 	}
 	if len(runs) == 0 || runs[0].Verdict != string(agent.OraclePass) {
-		return false // 无 pass run：无可变异的机械基线，不做对抗自检
+		return false, nil // 无 pass run：无可变异的机械基线，不做对抗自检
 	}
 	target := evidence.FirstEvidenceURL(f.Evidence)
 	base := agent.OracleProbe{
@@ -398,12 +410,12 @@ func (s *Server) adversarialGateBlocked(pg *db.DB, f *db.DBFinding) bool {
 		Timeout:   30 * time.Second,
 	}
 	if base.TargetURL == "" || base.Param == "" || base.Client == nil {
-		return false // 无可注入面/守卫客户端不可用：跳过自检（不虚判，也不误伤升级）
+		return false, nil // 无可注入面/守卫客户端不可用：跳过自检（不虚判，也不误伤升级）
 	}
 	res, err := agent.RunAdversarialSelfCheck(s.ctx, base, agent.VariantsForSeverity(f.Severity))
 	if err != nil {
 		log.Printf("[validation-queue] 对抗自检执行失败（finding=%d）: %v", f.ID, err)
-		return false // 执行失败不是「假漏洞证据」——不挡升级，oracle/retester 已过
+		return false, nil // 执行失败不是「假漏洞证据」——不挡升级，oracle/retester 已过
 	}
 	rows := make([]db.AdversarialCheckRow, 0, len(res.Variants))
 	for _, v := range res.Variants {
@@ -413,7 +425,7 @@ func (s *Server) adversarialGateBlocked(pg *db.DB, f *db.DBFinding) bool {
 		log.Printf("[validation-queue] 自检台账落库失败（finding=%d）: %v", f.ID, err)
 	}
 	if res.Passed {
-		return false
+		return false, nil
 	}
 	var failed []string
 	for _, v := range res.Variants {
@@ -422,7 +434,7 @@ func (s *Server) adversarialGateBlocked(pg *db.DB, f *db.DBFinding) bool {
 		}
 	}
 	log.Printf("[validation-queue] finding=%d 对抗自检未过（%s）——不升 confirmed，转人工", f.ID, strings.Join(failed, ","))
-	return true
+	return true, nil
 }
 
 // ptrTaskID 解引用任务 id（nil → 0）。

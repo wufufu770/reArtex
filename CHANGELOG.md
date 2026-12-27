@@ -1,3 +1,13 @@
+## 0.18.358 — fix(server/trust/validation/budget)：授信fail-open/oracle退避/abort屏障/全局预算（STEP3-4 H2）
+
+**现状**：Skill 授信/降级吞 DB 错误返 200 且双哈希 TOCTOU；`adversarialGateBlocked` 台账读错被当自检未过永久跳过验证；控制中心 abort 未取消 chat turn、未守删除屏障；4 处 `EvaluateTokenBudgetRow("")` 使全局预算恒 0。
+
+**落地**：信任写/审计错误上抛并单次算哈希；台账读错改 `(bool,error)` 退避重试；abort 检查 `IsDeleting`、取消 chat turn 后收敛并发槽；全局预算按具体任务归因评估。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.357 — fix(db/delegation/categories)：范围顺序/网关列/状态机 CAS（STEP3-4 H1，A-16）
 
 **现状**：`normalizeScopeHost` 先取 `@` 再截 `/?#` 与 `fastpath.go`/SQL 资产腿分裂；`SaveProfile` 两条 UPDATE 漏写 `base_urls`；委派迁移无 CAS 可并发绕过 `verified` 证据门；建议采纳先插种类再改状态可产孤儿与假成功。
