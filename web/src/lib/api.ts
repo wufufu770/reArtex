@@ -212,8 +212,9 @@ export async function httpRequest(path: string, init?: RequestInit): Promise<Res
     const onLogin = typeof window !== "undefined" && window.location.pathname === "/login";
     if (typeof window !== "undefined" && !onLogin) {
       localStorage.removeItem("artex_token");
+      const secure = typeof window !== "undefined" && window.location.protocol === "https:" ? "; Secure" : "";
       // biome-ignore lint/suspicious/noDocumentCookie: 登出时清理 artex_token cookie
-      document.cookie = "artex_token=; path=/; max-age=0";
+      document.cookie = `artex_token=; path=/; max-age=0; SameSite=Lax${secure}`;
       window.location.href = "/login";
     }
     // 登录页的 401 表示用户名/密码错误；必须用 ApiError 让调用方按状态码分流，
@@ -292,7 +293,11 @@ async function fetchBlob(path: string, hash: string): Promise<Blob> {
 // to the Go backend on :8787, whose CORS is open.
 //
 // Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
-// Token is appended as ?token= because SSE can't carry cookies cross-origin.
+// 凭据绝不进 ?token= query（会落访问日志、Referer 与浏览器历史）：同源生产由
+// EventSource 自动携带 lib/auth.ts 写入的 artex_token cookie，后端 extractToken
+// 已支持该 cookie。保留跨源 NEXT_PUBLIC_SSE_BASE / dev :8787 仅作兼容路径，
+// 风险：EventSource 不能自定义头，跨源不发 cookie（后端 CORS 为 * 且无
+// Allow-Credentials），因此该路径会 401；请通过同源反向代理接入，勿用 query token 绕过。
 // mockReport returns a canned Markdown report for the demo.
 function mockReport(_task?: string): string {
   return `# ARTEX 渗透测试报告 — Acme Corp
@@ -322,9 +327,7 @@ export function sseUrl(path: string): string {
     (process.env.NODE_ENV !== "production" && typeof window !== "undefined"
       ? `${window.location.protocol}//${window.location.hostname}:8787`
       : "");
-  const token = getToken();
-  const sep = path.includes("?") ? "&" : "?";
-  return token ? `${base}${path}${sep}token=${encodeURIComponent(token)}` : `${base}${path}`;
+  return `${base}${path}`;
 }
 
 const get = <T>(p: string) => http<T>(p);

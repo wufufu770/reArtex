@@ -52,12 +52,14 @@ func (s *Server) mcpCenterHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	servers, err := pg.ListMCP()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mcp-center] 后端读操作失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
 		return
 	}
 	counts, err := pg.MCPToolCounts()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mcp-center] 后端读操作失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
 		return
 	}
 	type centerServer struct {
@@ -70,7 +72,8 @@ func (s *Server) mcpCenterHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	plugins, err := pg.ListMCPPlugins()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mcp-center] 后端读操作失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": rows, "plugins": plugins})
@@ -84,7 +87,8 @@ func (s *Server) mcpServersCenterHandler(w http.ResponseWriter, r *http.Request)
 	}
 	servers, err := pg.ListMCP()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mcp-center] 后端读操作失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
 		return
 	}
 	pub := make([]db.MCPServer, 0, len(servers))
@@ -94,13 +98,37 @@ func (s *Server) mcpServersCenterHandler(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"servers": pub})
 }
 
-// mcpPublicRow 是中心读面回给前端的行：**不回显 env**。mcp_servers.env 存的是
-// 明文 JSON（BASE 既有行为，常放 API token——与卡面「环境变量不得含凭据明文」
-// 的纪律相悖，已登记为遗留）；中心页用不到它，新读面不把凭据面再广播一遍。
+// mcpRedactCenterURL 返回可安全落日志/回给前端的 URL 形态：剥掉 userinfo 与 query
+// （常含 Basic 口令、api_key/token）以及 fragment，仅保留 scheme/host/path 供排障。
+// 名字刻意与 server/external_channels.go 的 redactExternalURL 区分：后者连 path
+// 一并砍掉，中心页需要保留 path 供排障，两者不可互相覆盖。
+func mcpRedactCenterURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "(URL 解析失败，已省略)"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// mcpPublicRow 是中心读面回给前端的行：**不回显 env、URL 凭据与 env_file 路径**。
+// mcp_servers.env 存的是明文 JSON（BASE 既有行为，常放 API token——与卡面「环境
+// 变量不得含凭据明文」的纪律相悖，已登记为遗留）；url 可能内嵌 user:pass@ 或
+// ?token= 查询凭据；env_file 是凭据文件路径。中心页均用不到，统一脱敏后再广播。
 // 需要编辑 env 的编辑面仍是既有 GET/POST /api/mcp（本函数不动它）。
 func mcpPublicRow(m *db.MCPServer) db.MCPServer {
 	row := *m
 	row.Env = json.RawMessage(`{}`)
+	row.URL = mcpRedactCenterURL(m.URL)
+	row.EnvFile = ""
 	return row
 }
 
@@ -118,7 +146,8 @@ func (s *Server) mcpDiscoverCenterHandler(w http.ResponseWriter, r *http.Request
 	}
 	all, err := pg.ListMCP()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mcp-center] 后端读操作失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
 		return
 	}
 	var target *db.MCPServer
@@ -136,7 +165,8 @@ func (s *Server) mcpDiscoverCenterHandler(w http.ResponseWriter, r *http.Request
 	// 连接失败冷却，否则发现成功后 agent 装配仍会把它跳过到冷却窗自然到期。
 	mcpFailUntil.Delete(target.Name)
 	if err := s.discoverAndCacheMCP(r.Context(), target); err != nil {
-		writeErr(w, http.StatusBadGateway, "工具发现失败："+err.Error())
+		log.Printf("[mcp-center] 工具发现失败（%s）: %v", redactExternalURL(target.URL), err)
+		writeErr(w, http.StatusBadGateway, "工具发现失败："+llmRedact(err.Error(), ""))
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
@@ -152,7 +182,8 @@ func (s *Server) mcpPluginsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	plugins, err := pg.ListMCPPlugins()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mcp-center] 后端读操作失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"plugins": plugins})
@@ -209,7 +240,8 @@ func (s *Server) mcpPluginDeleteHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := pg.DeleteMCPPlugin(id); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mcp-center] 后端读操作失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
 		return
 	}
 	s.auditMCP("mcp_plugin_deleted", map[string]any{"id": id})
@@ -236,7 +268,8 @@ func (s *Server) mcpPluginFrontendHandler(w http.ResponseWriter, r *http.Request
 	}
 	plugins, err := pg.ListMCPPlugins()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mcp-center] 后端读操作失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "服务暂时不可用")
 		return
 	}
 	var entry string

@@ -12,13 +12,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/netguard"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -137,6 +141,8 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 	if source != "" {
 		fetched, err := fetchForIngest(source)
 		if err != nil {
+			log.Printf("[strategy-ingest] 抓取 %q 失败: %v", redactExternalURL(source), err)
+			// err 已是脱敏后的固定文案；绝不把远端响应/底层拨号错误原样回给前端。
 			writeErr(w, 400, "抓取失败: "+err.Error())
 			return
 		}
@@ -172,7 +178,7 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 	acc := llm.NewAccumulator()
 	for ev, err := range prov.Stream(ctx, reqMsg) {
 		if err != nil {
-			writeErr(w, 502, "学习 LLM 调用失败: "+err.Error())
+			writeErr(w, 502, "学习 LLM 调用失败: "+llmRedact(err.Error(), ""))
 			return
 		}
 		acc.Add(ev)
@@ -221,26 +227,58 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 		}),
 	})
 	if firstErr != nil {
-		writeErr(w, 500, fmt.Sprintf("策略摄入写入部分失败（成功 %d / 失败 %d）：%v", len(created), failed, firstErr))
+		writeErr(w, 500, fmt.Sprintf("策略摄入写入部分失败（成功 %d / 失败 %d）：%v", len(created), failed, llmRedact(firstErr.Error(), "")))
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "proposals": len(created), "ids": created})
 }
 
-// fetchForIngest 平台侧抓取（30s 超时 + 2MB 截断；不冒充任务出网，审计在调用方留痕）。
+// ingestEgressPolicy 是平台侧策略摄入抓取的出网口径：不冒充任务出网，默认只放行
+// 公网 http(s)——私网/环回按开关取舍，ForbiddenIP 恒拒黑面（云元数据等）任何开关
+// 都不放开。拨号期 ResolveOnce + Control 复核最终建连 IP，挡 DNS 重绑定。
+var ingestEgressPolicy = netguard.Policy{
+	Name:              "策略摄入抓取",
+	AllowPrivate:      false,
+	EscapeEnv:         "ARTEX_STRATEGY_INGEST_ALLOW_LOCAL",
+	LoopbackEscapeEnv: "ARTEX_STRATEGY_INGEST_ALLOW_LOOPBACK",
+}
+
+// fetchForIngest 平台侧抓取（30s 超时 + 2MB 上界；不冒充任务出网，审计在调用方留痕）。
+// 走 netguard 逐跳守卫：请求前目的地判定 + 拨号期 ResolveOnce/ForbiddenIP +
+// CheckRedirect 拒跨主机跳转与 https→明文降级；错误只返回固定文案，细节进服务端日志。
 func fetchForIngest(rawURL string) (string, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(rawURL)
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", errors.New("只支持 http(s) 地址")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := ingestEgressPolicy.CheckHost(ctx, u.Hostname()); err != nil {
+		log.Printf("[strategy-ingest] 出网守卫拒绝 %q: %v", redactExternalURL(rawURL), err)
+		return "", errors.New("目标地址被出网策略拒绝")
+	}
+	client := &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     ingestEgressPolicy.Transport(nil),
+		CheckRedirect: ingestEgressPolicy.CheckRedirect,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return "", err
+		return "", errors.New("请求构造失败")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("[strategy-ingest] 抓取 %q 失败: %v", redactExternalURL(rawURL), redactExternalTransportError(err))
+		return "", errors.New("抓取目标不可达或被出网策略拒绝")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("远端返回 HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2_000_000))
 	if err != nil {
-		return "", err
+		log.Printf("[strategy-ingest] 读取 %q 响应体失败: %v", redactExternalURL(rawURL), err)
+		return "", errors.New("读取远端响应失败")
 	}
 	return string(body), nil
 }

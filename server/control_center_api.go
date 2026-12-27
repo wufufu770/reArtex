@@ -996,19 +996,23 @@ func (s *Server) controlCenterTaskAction(w http.ResponseWriter, r *http.Request,
 	case "abort":
 		auditAction = "control_center.task_aborted"
 		if err := s.abortTaskForControlCenter(t); err != nil {
-			writeErr(w, http.StatusConflict, err.Error())
+			// 底层错误可能含表名/约束/连接信息：只落日志，固定文案回 409。
+			log.Printf("[control-center] 中止失败（task=%s）: %v", t.ID, err)
+			writeErr(w, http.StatusConflict, "任务中止未生效（状态已变或落库失败）")
 			return
 		}
 	case "pause":
 		auditAction = "control_center.task_paused"
 		if _, err := s.applyTaskControl(t, "pause"); err != nil {
-			writeErr(w, http.StatusConflict, err.Error())
+			log.Printf("[control-center] 暂停失败（task=%s）: %v", t.ID, err)
+			writeErr(w, http.StatusConflict, "任务暂停未生效（状态已变或落库失败）")
 			return
 		}
 	case "resume":
 		auditAction = "control_center.task_resumed"
 		if _, err := s.applyTaskControl(t, "resume"); err != nil {
-			writeErr(w, http.StatusConflict, err.Error())
+			log.Printf("[control-center] 恢复失败（task=%s）: %v", t.ID, err)
+			writeErr(w, http.StatusConflict, "任务恢复未生效（状态已变或落库失败）")
 			return
 		}
 	default:
@@ -1028,9 +1032,11 @@ func (s *Server) controlCenterTaskAction(w http.ResponseWriter, r *http.Request,
 		Source:  "control_center",
 		Payload: payload,
 	})
+	// 动作已生效 ⇒ 审计失败是增值层故障：记日志 + 200 + audit_recorded=false，
+	// 绝不能回 500 诱导前端重试（重试会撞 409，且动作本身只生效一次）。
+	auditRecorded := err == nil
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("审计写入失败: %v", err))
-		return
+		log.Printf("[control-center] 审计写入失败（不回滚已生效动作，task=%s action=%s）: %v", t.ID, action, err)
 	}
 	writeJSON(w, http.StatusOK, ccActionReceipt{
 		OK:            true,
@@ -1038,6 +1044,6 @@ func (s *Server) controlCenterTaskAction(w http.ResponseWriter, r *http.Request,
 		Action:        action,
 		Actor:         actor,
 		AuditID:       auditID,
-		AuditRecorded: true,
+		AuditRecorded: auditRecorded,
 	})
 }

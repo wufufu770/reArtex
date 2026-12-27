@@ -58,7 +58,8 @@ func (s *Server) deleteApprovalsListHandler(w http.ResponseWriter, r *http.Reque
 	}
 	rows, err := pg.ListDeleteApprovals(r.Context(), status)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("[delete-approval] 台账读取失败: %v", err)
+		writeErr(w, 500, "读取审批台账失败")
 		return
 	}
 	if rows == nil {
@@ -174,7 +175,9 @@ func (s *Server) deleteApprovalDenyHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := pg.DenyDelete(r.Context(), id, "operator", strings.TrimSpace(req.Reason)); err != nil {
-		writeErr(w, deleteApprovalErrStatus(err), err.Error())
+		status, msg := deleteApprovalErrReply(err)
+		log.Printf("[delete-approval] 驳回失败（#%s，status=%d）: %v", id, status, err)
+		writeErr(w, status, msg)
 		return
 	}
 	b, _ := json.Marshal(map[string]any{"approval_id": id, "status": "denied", "reason": req.Reason})
@@ -275,10 +278,12 @@ func (s *Server) notifyDeleteExpired(row *db.DeleteApproval) {
 		Summary: fmt.Sprintf("DELETE_EXPIRED：删除审批 #%s（%s → %s）已过期作废（无人裁决，不是被拒绝）。删除未执行；请继续其他非删除工作，并在报告中标注该删除未执行。如仍需删除请重新申请（一次一议，新单重新进入审批）。", row.ID, row.ToolName, deleteApprovalTargets(row))})
 }
 
-// deleteApprovalErrStatus 业务失败（凭证无效/不在待审态）→ 409；其余 → 500。
-func deleteApprovalErrStatus(err error) int {
-	if err != nil && strings.Contains(err.Error(), "凭证无效") {
-		return 409
+// deleteApprovalErrReply 按 sentinel/typed error 分流业务失败与基础设施失败，并返回
+// 固定文案（绝不回显底层错误，避免泄表名/约束/连接信息）。
+// db.ErrDeleteApprovalInvalid：不存在/状态已变/不在待审态 ⇒ 409；其余 ⇒ 500。
+func deleteApprovalErrReply(err error) (int, string) {
+	if errors.Is(err, db.ErrDeleteApprovalInvalid) {
+		return http.StatusConflict, "审批不可驳回（不存在或状态已变）"
 	}
-	return 500
+	return http.StatusInternalServerError, "驳回失败"
 }

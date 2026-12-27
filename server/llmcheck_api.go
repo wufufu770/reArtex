@@ -167,16 +167,23 @@ func (s *Server) llmCheckHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "未提供 API Key：/check 只用本次请求带来的 key，不回落到已存配置的 key")
 		return
 	}
-	cfg := agent.ConfigFrom(target.format, target.model, target.baseURL, apiKey, strings.TrimSpace(req.Proxy))
+	proxy := strings.TrimSpace(req.Proxy)
+	cfg := agent.ConfigFrom(target.format, target.model, target.baseURL, apiKey, proxy)
 	cfg.Retry.ConnectAttempts = -1 // 单次尝试（负 = 关闭）：分诊看第一次失败的原始形态
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)
 	res := llmCheckResult{LatencyMs: int(lat.Milliseconds())}
 	meta := llmModelMeta(target.vendor, target.model)
 	res.ModelMeta = &meta
 	if err != nil {
-		res.Status, res.Detail = llmTriageError(err, apiKey)
+		// base_url / proxy 可能带 user:pass@ 或 ?api_key=，先脱敏再分诊；
+		// 保留 cause 让 errors.As 仍能识别 DNSError 等分类。
+		safeErr := llmSanitizedError{
+			msg:   llmRedactConfig(err.Error(), apiKey, target.baseURL, proxy),
+			cause: err,
+		}
+		res.Status, res.Detail = llmTriageError(safeErr, apiKey)
 	} else {
-		res.Status, res.Detail = llmCheckOK, "模型回复："+llmRedact(truncateReply(reply), apiKey)
+		res.Status, res.Detail = llmCheckOK, "模型回复："+llmRedactConfig(truncateReply(reply), apiKey, target.baseURL, proxy)
 	}
 	s.auditLLMCheck(target, res)
 	writeJSON(w, http.StatusOK, res)
@@ -201,17 +208,47 @@ var llmModelRe = regexp.MustCompile(`(?i)(?:unknown[_\s-]*model|invalid[_\s-]*mo
 // llmUserInfoRe 匹配 URL 里的 userinfo（代理地址带 user:pass@ 时错误串会带出来）。
 var llmUserInfoRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 
-// llmRedact 把错误文本里的凭据打码：key 本体、URL 里的 userinfo；并截断到 600 字。
+// llmCredQueryRe 匹配 URL 查询串里常见的凭据参数（base_url/proxy 回显时）。
+var llmCredQueryRe = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|access[_-]?token|token|secret|password|passwd|pwd|auth|sig|signature)=)[^&\s"'<>]+`)
+
+// llmRedact 把错误文本里的凭据打码：key 本体、URL 里的 userinfo、凭据查询参数；
+// 并截断到 600 字。
 func llmRedact(s, apiKey string) string {
 	if k := strings.TrimSpace(apiKey); len(k) >= 4 {
 		s = strings.ReplaceAll(s, k, "***")
 	}
 	s = llmUserInfoRe.ReplaceAllString(s, "$1***@")
+	s = llmCredQueryRe.ReplaceAllString(s, "$1***")
 	if r := []rune(s); len(r) > 600 {
 		s = string(r[:600]) + "…"
 	}
 	return s
 }
+
+// llmRedactConfig 在 llmRedact 之上额外抹掉本次配置的 base_url/proxy 原文，
+// 防止 provider/net/http 把带凭据的地址回显到前端 detail。
+func llmRedactConfig(s, apiKey, baseURL, proxy string) string {
+	s = llmRedact(s, apiKey)
+	for _, raw := range []string{baseURL, proxy} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if clean := redactExternalURL(raw); clean != raw {
+			s = strings.ReplaceAll(s, raw, clean)
+		}
+	}
+	return llmRedact(s, apiKey)
+}
+
+// llmSanitizedError 保留原错误链（errors.As 分类不丢），但对外只暴露脱敏文案。
+type llmSanitizedError struct {
+	msg   string
+	cause error
+}
+
+func (e llmSanitizedError) Error() string { return e.msg }
+func (e llmSanitizedError) Unwrap() error { return e.cause }
 
 // llmTriageError 把一次探测失败归到五类。顺序：dns → auth（401；403 除非上游说的
 // 是模型问题）→ model → auth 文案 → quota → error。分类不出的归 error，不谎报 ok。
@@ -268,9 +305,9 @@ func (s *Server) auditLLMCheck(t llmCheckTarget, res llmCheckResult) {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
-	host := t.baseURL
+	host := redactExternalURL(t.baseURL)
 	if u, err := url.Parse(t.baseURL); err == nil && u.Host != "" {
-		host = u.Host // 只留主机：完整路径可能带租户标识
+		host = u.Host // 只留主机：userinfo/查询串/完整路径可能带凭据或租户标识
 	}
 	if _, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
 		Actor: "operator", ToolName: "llm-check", Action: "check_" + res.Status,

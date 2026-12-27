@@ -1,3 +1,13 @@
+## 0.18.463 — fix(egress/credentials)：P2 SSRF与凭据泄露批量收口（独立审计 CA1，A-16）
+
+**现状（独立审计 P2）**：`fetchForIngest`/`enrich` 裸 http.Client 无 netguard/范围校验；SSE 把 JWT 拼入 `?token=` 且 cookie 无 Secure；认证/审批错误回显原始 DB 错误；MCP 中心广播含凭据 URL 与 env_file；代理 URL/BaseURL 进错误/日志/前端；control_center 审计失败返 500 诱导重试。
+
+**落地**：接入 netguard 拨号守卫/CheckRedirect/2MiB 上界；SSE 改同源 cookie、https 加 Secure；固定文案 + 脱敏 `redactProxyURL`/`mcpRedactCenterURL`；审计失败记日志 + 200 + `audit_recorded=false`（A-16 留痕）。
+
+**验证**：`gofmt`/`go build ./...`/`go vet ./...`、前端 `tsc`/biome 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.462 — ci(governance)：nightly go test -race 竞态门
 
 **现状（独立审计 P3 工程治理 ✅）**：CI 与 precommit 完全没有 `-race`，对调度/租约/池类重并发代码缺少竞态覆盖。

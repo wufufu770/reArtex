@@ -244,6 +244,21 @@ func NewProvider(cfg Config) (Provider, error) {
 // an empty proxy falls back to the standard *_PROXY environment variables
 // (net/http's ProxyFromEnvironment). The transport is cloned from
 // http.DefaultTransport so it keeps the standard timeouts and connection pool.
+// redactProxyURL 剥掉代理 URL 的 userinfo 与 query/fragment，供错误消息使用：
+// 代理常以 http://user:pass@host 形式携带凭据，绝不原样回显。
+func redactProxyURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "(URL 解析失败，已省略)"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
 func defaultHTTPClient(proxy string) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if proxy == "" {
@@ -252,12 +267,13 @@ func defaultHTTPClient(proxy string) (*http.Client, error) {
 	}
 	u, err := url.Parse(proxy)
 	if err != nil {
-		return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+		// url.Parse 的错误串带原文，不包 %w，避免代理 user:pass@ 外泄。
+		return nil, fmt.Errorf("llm: invalid proxy %q: parse failed", redactProxyURL(proxy))
 	}
 	switch u.Scheme {
 	case "http", "https", "socks5": // supported by net/http's Transport.Proxy
 	case "":
-		return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+		return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", redactProxyURL(proxy))
 	default:
 		return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", u.Scheme)
 	}

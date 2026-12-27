@@ -676,6 +676,10 @@ func IsQuotaExhaustedMessage(message string) bool {
 // retry loop treats every 429 as transient; normalizing only that response to
 // 402 lets a task router fail over immediately while retaining the original
 // response body for provider-specific classification and audit logs.
+// maxQuotaErrorBodyBytes 是 429 分支读取响应体的上界：配额判定只需错误文本，
+// 不让异常大的网关响应体无限占用内存。
+const maxQuotaErrorBodyBytes = 64 << 10
+
 type quotaAwareTransport struct {
 	base http.RoundTripper
 	// sessionHeaderKey, when non-empty, is the HTTP header name each request
@@ -718,7 +722,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
 	}
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxQuotaErrorBodyBytes))
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
@@ -751,6 +755,44 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+// redactExternalURL 剥掉 URL 的 userinfo 与 query/fragment，供错误与日志使用：
+// 代理 URL 常带 user:pass@，BaseURL 常带 ?api_key=...，两者都不得进日志/前端。
+func redactExternalURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "(URL 解析失败，已省略)"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// llmURLUserInfoRe 匹配 scheme://user:pass@host 形态的 userinfo（网关错误正文里
+// 也可能回显代理/端点凭据）。
+var llmURLUserInfoRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+
+// redactWireLog 抹掉响应正文中的代理/BaseURL 原文与 URL userinfo，避免网关回显
+// 被 logTestConnection 落到服务端日志。
+func redactWireLog(s string, rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if clean := redactExternalURL(raw); clean != raw {
+			s = strings.ReplaceAll(s, raw, clean)
+		}
+	}
+	return llmURLUserInfoRe.ReplaceAllString(s, "$1***@")
+}
+
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
@@ -759,12 +801,13 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 	} else {
 		proxyURL, err := url.Parse(proxy)
 		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+			// url.Parse 的错误串带原文，只回脱敏形态，不包 %w（避免代理凭据外泄）。
+			return nil, fmt.Errorf("llm: invalid proxy %q: parse failed", redactExternalURL(proxy))
 		}
 		switch proxyURL.Scheme {
 		case "http", "https", "socks5":
 		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", redactExternalURL(proxy))
 		default:
 			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
 		}
@@ -776,18 +819,20 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 // logTestConnection prints the raw HTTP status code(s) and response body of a
 // connection test to the server log, so "点击测试" leaves a diagnosable trail of
 // exactly what the gateway returned — 401 bodies, quota text, empty frames — not
-// just the collapsed ok/err the UI shows. Bodies are clipped to keep a chatty
-// SSE stream from flooding the log.
+// just the collapsed ok/err the UI shows. Bodies are clipped and URL credentials
+// are redacted before logging.
 func logTestConnection(c Config, capt *llmrec.Capture) {
+	base := redactExternalURL(c.BaseURL)
 	attempts := capt.Attempts()
 	if len(attempts) == 0 {
 		log.Printf("[llm-test] %s / %s @ %s — 未发出任何 HTTP 请求(配置解析或建连即失败)",
-			c.Provider(), c.Model, c.BaseURL)
+			c.Provider(), c.Model, base)
 		return
 	}
 	for i, a := range attempts {
 		log.Printf("[llm-test] %s / %s @ %s — 尝试 %d/%d HTTP %d\n响应体: %s",
-			c.Provider(), c.Model, c.BaseURL, i+1, len(attempts), a.Status, clipBody(a.Body))
+			c.Provider(), c.Model, base, i+1, len(attempts), a.Status,
+			clipBody(redactWireLog(a.Body, c.Proxy, c.BaseURL)))
 	}
 }
 

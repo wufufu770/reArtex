@@ -7,6 +7,7 @@
 package enrich
 
 import (
+	"context"
 	"crypto/tls"
 	"html"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/netguard"
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
@@ -40,13 +42,14 @@ type job struct {
 	arg  string // host (DNS) or url (HTTP)
 }
 
-// engineCore owns the resolver, the proxy-routed HTTP client, and the worker pool.
+// engineCore owns the resolver, the proxy selector, and the worker pool.
 // Worker goroutines hold only this core — never the *Engine handle — so a dropped
 // Engine can be finalized and its workers shut down instead of leaking forever.
 type engineCore struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
-	client *http.Client
+	proxy  func() string
+	sem    chan struct{} // 出网探测并发上限（独立于 worker 数）
 
 	jobs        chan job
 	coolMu      sync.Mutex
@@ -65,10 +68,25 @@ const (
 	cooldown    = 5 * time.Minute
 	httpTimeout = 12 * time.Second
 	queueSize   = 1024
+	// 单探测递增超时（4s → 8s → 12s）与有界重试：慢目标不留长连接占满 worker。
+	maxProbeAttempts    = 3
+	probeRetryBackoff   = 250 * time.Millisecond
+	maxProbeConcurrency = 8
+	maxProbeBody        = 1 << 20 // 1 MiB 响应体上界
 	// coolMaxEntries bounds the cooldown map in long-running processes: assets
 	// come and go, but expired entries were never deleted before.
 	coolMaxEntries = 4096
 )
+
+// enrichEgress 是引擎侧资产探测的出网口径。资产库中的渗透目标常为 RFC1918
+// 私网，故 AllowPrivate=true；但环回与 ForbiddenIP 恒拒黑面（169.254.169.254
+// 等云元数据端点）默认拒绝，任何开关都不放开黑面。
+var enrichEgress = netguard.Policy{
+	Name:              "enrich 资产探测",
+	AllowPrivate:      true,
+	EscapeEnv:         "ARTEX_ENRICH_EGRESS_ALLOW_LOCAL",
+	LoopbackEscapeEnv: "ARTEX_ENRICH_EGRESS_ALLOW_LOOPBACK",
+}
 
 // New builds the engine. proxy() returns the recording-proxy address to route HTTP
 // probes through (so they land in the traffic store), evaluated per request so the
@@ -79,6 +97,9 @@ const (
 func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	if workers <= 0 {
 		workers = 4
+	}
+	if workers > maxProbeConcurrency {
+		workers = maxProbeConcurrency
 	}
 	resolv, err := dnsx.New(dnsx.Options{
 		BaseResolvers: dnsx.DefaultResolvers,
@@ -93,7 +114,8 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	c := &engineCore{
 		as:     as,
 		resolv: resolv,
-		client: buildClient(proxy),
+		proxy:  proxy,
+		sem:    make(chan struct{}, maxProbeConcurrency),
 		jobs:   make(chan job, queueSize),
 		cool:   map[string]time.Time{},
 		closed: make(chan struct{}),
@@ -108,31 +130,49 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	return e
 }
 
-// buildClient returns an HTTP client that dials via the recording proxy (resolved
-// per-request via proxy(), so the traffic-capture toggle applies live) and skips
-// TLS verification (the proxy re-signs with its MITM CA; targets are often
-// self-signed — this is a pentest probe).
-func buildClient(proxy func() string) *http.Client {
-	tr := &http.Transport{
+// buildClient returns a single-attempt HTTP client for an asset probe.
+//
+// Direct mode wraps netguard's ResolveOnceDialContext + dial Control (ForbiddenIP
+// 恒拒黑面、环回取舍、DNS 重绑定防护). Proxy mode preserves the recording/global
+// proxy semantics; the dial guard only sees the proxy address there, so doHTTP
+// performs CheckDestination + CheckURLHost on the real target before dialing.
+// TLS verification stays off (MITM proxy re-signs; pentest targets are often
+// self-signed) and redirects are never followed, keeping probes within one hop.
+func buildClient(proxyAddr string, timeout time.Duration) *http.Client {
+	base := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 		DisableKeepAlives:   true,
-		TLSHandshakeTimeout: httpTimeout,
+		TLSHandshakeTimeout: 8 * time.Second,
 	}
-	if proxy != nil {
-		tr.Proxy = func(*http.Request) (*url.URL, error) {
-			p := proxy()
-			if p == "" {
-				return nil, nil // direct
-			}
-			return url.Parse(p)
+	var tr *http.Transport
+	if strings.TrimSpace(proxyAddr) == "" {
+		tr = enrichEgress.Transport(base)
+	} else {
+		pu, err := url.Parse(strings.TrimSpace(proxyAddr))
+		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https" && pu.Scheme != "socks5") {
+			return nil // 代理配置非法 → fail-closed，不回退直连
 		}
+		tr = base
+		tr.Proxy = http.ProxyURL(pu)
 	}
 	return &http.Client{
 		Transport: tr,
-		Timeout:   httpTimeout,
-		// cap redirects; keep them within scope by re-checking at probe time
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
+}
+
+// probeTimeout 按重试次数递增单次请求超时（上限 httpTimeout）。
+func probeTimeout(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 4 * time.Second
+	}
+	if d := time.Duration(attempt+1) * 4 * time.Second; d < httpTimeout {
+		return d
+	}
+	return httpTimeout
 }
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
@@ -289,21 +329,63 @@ func (c *engineCore) doDNS(id int64, host string) {
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 func (c *engineCore) doHTTP(id int64, rawURL string) {
-	host := hostOf(rawURL)
-	if host == "" {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return // 拒绝非 http(s)/缺主机/内嵌凭据的资产 URL
+	}
+	host := u.Hostname()
+	proxyAddr := ""
+	if c.proxy != nil {
+		proxyAddr = strings.TrimSpace(c.proxy())
+	}
+	ctx := context.Background()
+	// 前置目的地守卫：解析结果不得命中 ForbiddenIP 恒拒黑面（含云元数据），
+	// 字面环回/localhost 亦拒绝；走代理时这是权威判据（拨号守卫只能看到代理）。
+	if err := enrichEgress.CheckDestination(ctx, host); err != nil {
 		return
 	}
-	req, err := http.NewRequest("GET", rawURL, nil)
-	if err != nil {
+	if err := enrichEgress.CheckURLHost(u.String()); err != nil {
 		return
 	}
-	req.Header.Set("User-Agent", "artex-enrich/1.0")
-	resp, err := c.client.Do(req)
-	if err != nil {
+
+	// 并发上限 + 递增超时有界重试，避免慢目标打满出网。
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+	case <-c.closed:
+		return
+	}
+	var resp *http.Response
+	for attempt := 0; attempt < maxProbeAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-c.closed:
+				return
+			case <-time.After(time.Duration(attempt) * probeRetryBackoff):
+			}
+		}
+		client := buildClient(proxyAddr, probeTimeout(attempt))
+		if client == nil {
+			return
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if rerr != nil {
+			return
+		}
+		req.Header.Set("User-Agent", "artex-enrich/1.0")
+		r, derr := client.Do(req)
+		if derr != nil {
+			client.CloseIdleConnections()
+			continue
+		}
+		resp = r
+		break
+	}
+	if resp == nil {
 		return
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // cap 1 MiB
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody)) // cap 1 MiB
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)
@@ -321,14 +403,6 @@ func extractTitle(body []byte) string {
 		return ""
 	}
 	return strings.TrimSpace(html.UnescapeString(string(m[1])))
-}
-
-func hostOf(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return u.Hostname()
 }
 
 func uniq(in []string) []string {
