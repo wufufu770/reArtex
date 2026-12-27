@@ -1,3 +1,13 @@
+## 0.18.444 — docs(security)：A-16指针正文范围同步至0.18.436（STEP3-18 D-P3）
+
+**现状**：`docs/SECURITY-HARDENING.md` 指针标题/枚举已至 0.18.436，正文「0.18.68 起至 0.18.414」范围上界漏改。
+
+**落地**：正文范围同步为 0.18.436，与该句枚举、标题及追加表末行一致；无门禁逻辑改动。
+
+**验证**：`verify-readme-version.sh`、12/12 绕过单测与 `--base origin/main` 88 条例外全绿。
+
+**对齐检查**：版本链五处定点一致；Tier-2；未 `git push`。
+
 ## 0.18.443 — fix(db/rowsaffected-misc)：13处报告/范围/资产RowsAffected显式上抛（STEP3-17 AR3b）
 
 **现状**：9 个 db 文件共 13 处 `RowsAffected()` 吞错/先判 n 后判 err 致误拒。
