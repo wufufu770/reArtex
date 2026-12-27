@@ -7,7 +7,8 @@
 #   - pg_dump 用容器内客户端（宿主机不要求装 psql）；
 #   - 工作目录打包排除 logs（可再生产物不进备份）；
 #   - 审计链头（最大 seq + 其 digest）单独落文件——跨介质校验用（哈希链的
-#     防篡改闭环：链头在外部介质上，库内全量重写可被发现）；
+#     防篡改闭环：链头在外部介质上，库内全量重写可被发现；链头直接从 db.sql.gz
+#     的 COPY 数据解析，与 dump 快照同源）；
 #   - 非破坏性：只读操作，不锁业务表（pg_dump 一致性快照）。
 #
 # 容器探测（通用口径）：
@@ -130,27 +131,119 @@ if [ "${#tar_members[@]}" -gt 0 ]; then
   tar -czf "$OUT/data.tar.gz" --exclude='*/logs' "${tar_members[@]}"
 fi
 
-echo "── [3/4] 审计链头 → $OUT/audit-head.txt"
-# 区分「链为空/表未建」与「导出真失败」：前者是正常状态、记一行即可；后者
-# 不再被 2>/dev/null 吞掉（吞掉会让备份看起来完整、实际丢了防篡改锚点）。
+echo "── [3/4] 审计链头（取自 $OUT/db.sql.gz 的 dump 内容）→ $OUT/audit-head.txt"
+# C-P1：旧版在 pg_dump 结束后另开 psql 查链尾，dump 期间任意审计追加都会让
+# audit-head.txt 比 db.sql.gz 更新，restore.sh 的逐字核对门反而把好备份判红。
+# 现在从 dump 文本自身的 COPY public.audit_events (...) 数据块中解析出最大
+# seq 的「seq digest」：与 db.sql.gz 严格同源、同快照，全程只读、零停写。
+# 格式依据：pg_dump 文本格式按 COPY 头列出的列序输出，字段以字面 \t 分隔，
+# 数据内的制表/换行/反斜杠转义为 \t/\n/\\，故逐行按 \t 切分无歧义；列序从
+# COPY 头动态定位 seq/digest，不依赖 db/schema.sql 的物理列顺序。
+# fail-closed：列清单缺 seq/digest、行列数不符、seq/digest 非法、COPY 块未闭合
+# 或未见 dump 结束标记，一律报错退出，绝不写空链头冒充「空链」。
+parse_dump_audit_head() {
+  awk '
+  function seq_gt(a, b) { # a/b 均为纯数字串，按位数+字典序做精确整数比较，不丢 BIGINT 精度
+    if (length(a) != length(b)) return (length(a) > length(b))
+    return (a > b)
+  }
+  /^-- PostgreSQL database dump complete[[:space:]]*$/ { trailer = 1 }
+  /^COPY[[:space:]]+(["]?[A-Za-z_][A-Za-z0-9_]*["]?\.)?["]?audit_events["]?[[:space:]]*\(/ {
+    line = $0
+    sub(/^COPY[[:space:]]+/, "", line)
+    lp = index(line, "(")
+    rp = index(line, ")")
+    if (lp == 0 || rp <= lp) {
+      print "COPY audit_events 头缺少列清单" > "/dev/stderr"
+      err = 1
+      next
+    }
+    ncols = split(substr(line, lp + 1, rp - lp - 1), cols, ",")
+    seq_col = 0
+    digest_col = 0
+    for (i = 1; i <= ncols; i++) {
+      c = cols[i]
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", c)
+      gsub(/^"|"$/, "", c)
+      if (c == "seq") seq_col = i
+      if (c == "digest") digest_col = i
+    }
+    saw_copy = 1
+    in_audit = 1
+    if (seq_col == 0 || digest_col == 0) {
+      print "COPY audit_events 列清单缺少 seq 或 digest 列" > "/dev/stderr"
+      err = 1
+      next
+    }
+    next
+  }
+  in_audit {
+    if ($0 == "\\.") { in_audit = 0; next }
+    nf = split($0, fields, "\t")
+    if (nf != ncols) {
+      print "COPY audit_events 数据行列数与列清单不符（期望 " ncols "，实际 " nf "）" > "/dev/stderr"
+      err = 1
+      next
+    }
+    s = fields[seq_col]
+    d = fields[digest_col]
+    if (s !~ /^[0-9]+$/) {
+      print "COPY audit_events 数据行 seq 非法：" s > "/dev/stderr"
+      err = 1
+      next
+    }
+    if (d == "" || d == "\\N" || d ~ /[[:space:]]/ || d ~ /\\/) {
+      print "COPY audit_events 数据行 digest 非法（空/NULL/含空白或转义）" > "/dev/stderr"
+      err = 1
+      next
+    }
+    if (best_seq == "" || seq_gt(s, best_seq)) { best_seq = s; best_digest = d }
+    next
+  }
+  END {
+    if (in_audit) {
+      print "COPY audit_events 数据块未以 \\. 正常闭合（dump 可能被截断）" > "/dev/stderr"
+      err = 1
+    }
+    if (err) exit 1
+    if (!trailer) {
+      print "未见 pg_dump 结束标记（dump 可能被截断）" > "/dev/stderr"
+      exit 1
+    }
+    if (!saw_copy) print "EMPTY_TABLE"
+    else if (best_seq == "") print "EMPTY"
+    else print best_seq " " best_digest
+  }
+  '
+}
+
+head_tmp="$(mktemp "$OUT/.audit-head.XXXXXX")" || exit 1
 err_file="$OUT/.audit-err"
-if head_line="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc \
-    "SELECT seq || ' ' || digest FROM audit_events ORDER BY seq DESC LIMIT 1" 2>"$err_file")"; then
-  if [ -z "$(printf '%s' "$head_line" | tr -d '[:space:]')" ]; then
-    echo "（审计链为空）" > "$OUT/audit-head.txt"
-  else
-    printf '%s\n' "$head_line" > "$OUT/audit-head.txt"
-  fi
-  rm -f "$err_file"
-elif grep -q 'does not exist' "$err_file" 2>/dev/null; then
-  echo "（审计链为空：audit_events 表不存在）" > "$OUT/audit-head.txt"
-  rm -f "$err_file"
-else
-  echo "审计链头导出失败（不是「链为空」），备份不可信：" >&2
+if ! { gzip -dc "$OUT/db.sql.gz" | parse_dump_audit_head; } 2>"$err_file" > "$head_tmp"; then
+  rm -f "$head_tmp"
+  echo "审计链头从 db.sql.gz 解析失败（与 dump 快照不同源，备份不可信）：" >&2
   cat "$err_file" >&2
   rm -f "$err_file"
   exit 1
 fi
+rm -f "$err_file"
+case "$(cat "$head_tmp")" in
+  "EMPTY")
+    echo "（审计链为空）" > "$head_tmp"
+    ;;
+  "EMPTY_TABLE")
+    echo "（审计链为空：audit_events 表不存在）" > "$head_tmp"
+    ;;
+  *)
+    # 双重确认解析出的链头确为「seq digest」单行，异常输出绝不当链头落位
+    if [ "$(wc -l < "$head_tmp" | tr -d '[:space:]')" != "1" ] || ! grep -Eq '^[0-9]+ [^[:space:]]+$' "$head_tmp"; then
+      rm -f "$head_tmp"
+      echo "审计链头解析结果非法（非「seq digest」单行），备份不可信。" >&2
+      exit 1
+    fi
+    ;;
+esac
+mv "$head_tmp" "$OUT/audit-head.txt"
 
 echo "── [4/4] 平台主密钥（与库内密文成对）→ $OUT/master_key"
 # 主密钥与库内密文是**成对**的：只恢复库不恢复密钥，密文列（LLM API Key、recon

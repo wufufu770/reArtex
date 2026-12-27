@@ -1,3 +1,13 @@
+## 0.18.401 — fix(backup)：审计链头从dump快照解析与恢复门同源（STEP3-11 AB1）
+
+**现状**：`backup.sh` 在 `pg_dump` 结束后另发 `SELECT ... audit_events` 写 `audit-head.txt`，dump 期间任意审计追加即令 `restore.sh` 链尾逐字比对自判红、DR 流程卡死。
+
+**落地**：新增 `parse_dump_audit_head()` 直接解析 `db.sql.gz` 的 `COPY audit_events` 数据：动态定位 `seq`/`digest` 列、按字面 `	` 切分、校验 seq 数字与 digest 形态及 COPY/END 闭合，取最大 seq 行写链头；解析失败 fail-closed 不写链头；`restore.sh` 逐字比对强度不变，仅同步注释与文案。
+
+**验证**：`bash -n` 两脚本与 `git diff --check` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.400 — fix(sod)：情报源allIntel多host收口与全量host审计标记（STEP3-11 AB3，A-16）
 
 **现状**：`Classify` 用 `firstURLIntel` 仅看首 URL 即判 `ClassIntelSource`，默认 priority=80「情报源GET」pass 短路多 host 范围门；默认生产种类表下多 host 被「出网新主机」提前接走，`multi_host_target` 全量 host 标记不可达且 `review` 出口不合并事后追加标记。

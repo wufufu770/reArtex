@@ -7,13 +7,15 @@
 #   [1/4] 预检：备份三件齐不齐（db.sql.gz 必须；data.tar.gz / audit-head.txt
 #         缺失要显式确认——校验没做成不算恢复成功）；
 #   [2/4] 审计链头预读：备份时刻的链尾 seq+digest 先取出来（这一步**只读备份**，
-#         放在一切破坏性动作之前）；
+#         放在一切破坏性动作之前；audit-head.txt 由 backup.sh 直接从 db.sql.gz
+#         的 COPY public.audit_events 数据块解析，与 dump 快照同源）；
 #   [3/4] 整库替换：DROP/CREATE 目标库 + 导入 db.sql.gz + 解包工作目录
 #         （破坏性动作，必须显式确认——交互输入库名，或非交互走 RESTORE_CONFIRM）；
 #   [4/4] 审计链头核对：恢复后库内链尾必须与备份的 audit-head.txt **逐字一致**
-#         ——备份是这个状态做的快照，恢复出来却对不上 = 数据没还原全，告警停下，
-#         不进入冒烟。注意这只是「跨介质文本核对」（免密钥）；逐行 HMAC 验链要
-#         密钥（主密钥派生，DeriveAuditKey），恢复起服务后走 GET /api/audit/chain。
+#         ——链头取自 dump 内容本身，恢复出来却对不上 = 数据没还原全或备份被
+#         篡改，告警停下，不进入冒烟。注意这只是「跨介质文本核对」（免密钥）；
+#         逐行 HMAC 验链要密钥（主密钥派生，DeriveAuditKey），恢复起服务后走
+#         GET /api/audit/chain。
 #
 # 连接方式与 backup.sh 同构：PG 实例身份取备份 manifest.txt 的 pg_container
 #（或显式 PG_CONTAINER），容器必须运行中，绝不静默回落本机 psql（防 DROP 错库）；
@@ -87,7 +89,7 @@ psql_in() {
   fi
 }
 
-db_tail_query() { # 库内链尾 "seq digest"（空链/表未建输出空串），与 backup.sh 同一条查询
+db_tail_query() { # 库内链尾 "seq digest"（空链/表未建输出空串），与 dump 内最大 seq 行口径一致
   # stderr 落临时文件而不是 2>/dev/null || true：真实 psql 错误绝不能归一为空串
   # （否则链头核对把「查询失败」当成「空链」而放行）；仅 audit_events 表不存在
   # 与 backup.sh 的「（审计链为空：audit_events 表不存在）」等价，按空链处理。
@@ -118,10 +120,11 @@ else
 fi
 [ -r "$HEAD_TXT" ] || { echo "✗ 缺 $HEAD_TXT——审计链头没备份过，跨介质校验做不成，停止（校验没做成≠恢复成功）"; exit 2; }
 
-echo "── [2/4] 审计链头预读（破坏性动作之前，只读备份）"
-# 归一化（stdin → stdout）：backup.sh 对空链写「（审计链为空）」、对 audit_events
-# 表不存在写「（审计链为空：audit_events 表不存在）」，两者与空串等价（空链），
-# 否则 restore 会把这三个等价表示比成「不一致」而误判恢复失败。
+echo "── [2/4] 审计链头预读（破坏性动作之前，只读备份；链头源自 db.sql.gz 快照）"
+# 归一化（stdin → stdout）：backup.sh 从 db.sql.gz 的 COPY 数据解析链头，对空链
+# 写「（审计链为空）」、对 audit_events 表不存在写「（审计链为空：audit_events 表
+# 不存在）」，两者与空串等价（空链），否则 restore 会把这三个等价表示比成
+# 「不一致」而误判恢复失败。
 # 非空链头仍折叠空白为单个空格（不删除——seq 与 digest 之间的分隔空格若删掉，
 # 「7 abc」和「79 bc」会比较相等，链头核对就被打穿了）。
 norm_head_text() {
@@ -189,15 +192,15 @@ else
   echo "   （备份集里没有 master_key：若当前启用着主密钥且库内有密文列，恢复后解不开——确认是否配套）"
 fi
 
-echo "── [4/4] 审计链头核对"
+echo "── [4/4] 审计链头核对（链头取自 db.sql.gz 的 COPY 数据，逐字比对不降级）"
 AUDIT_ERR_FILE="$(mktemp)"
 trap 'rm -f "$AUDIT_ERR_FILE"' EXIT
 ACTUAL_HEAD="$(db_tail_query "$AUDIT_ERR_FILE" | norm_head_text)"
 if [ "$EXPECT_HEAD" != "$ACTUAL_HEAD" ]; then
-  echo "⛔ 审计链头不一致——数据没有还原到备份时刻的状态，停止："
-  echo "   备份：${EXPECT_HEAD:-（空）}"
+  echo "⛔ 审计链头不一致——库内链尾与 db.sql.gz 快照内的链头对不上（数据没有还原到备份时刻的状态或备份被篡改），停止："
+  echo "   备份（源自 db.sql.gz）：${EXPECT_HEAD:-（空）}"
   echo "   库内：${ACTUAL_HEAD:-（空）}"
-  echo "   处置：别删这份恢复产物，保留现场排查（导入报错？备份不完整？库不对？）；"
+  echo "   处置：别删这份恢复产物，保留现场排查（导入报错？备份不完整？库不对？链头被动过？）；"
   echo "   排查结论与处置记进 docs/OPS-RUNBOOK.md「演练记录」或事件记录。"
   exit 1
 fi
