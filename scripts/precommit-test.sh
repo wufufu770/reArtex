@@ -16,8 +16,8 @@
 # A-16（0.15.92）：本地也过 Tier-0 硬锁（与 CI 的 rsi-guard job 同款，先本地拦、
 # 再 CI 拦）。确需修改 Tier-0 文件时用例外通道：
 #   RSI_ALLOW_TIER0="改动理由" ./scripts/precommit-test.sh
-# 理由必须原样写进本次提交的 message，并登记 docs/SECURITY-HARDENING.md
-# 「Tier-0 例外登记」；CI 侧会校验理由确实出现在提交信息里。
+# 理由必须写进本次提交的「Tier-0 例外理由：」行并逐字登记 docs/SECURITY-HARDENING.md
+# 「Tier-0 例外登记」；CI 侧会逐条校验区间理由行与登记集合精确匹配。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,7 +33,7 @@ if [ -n "${RSI_ALLOW_TIER0:-}" ]; then
   echo "   （Tier-0 例外通道已启用：${RSI_ALLOW_TIER0}）"
 fi
 python3 scripts/rsi_guard.py "${GUARD_ARGS[@]}"
-# 与 CI 的 rsi-guard job 同款：Tier-0 硬锁 D/R/C 绕过单测（8 条，纯 Python 不碰真实 git 历史）。
+# 与 CI 的 rsi-guard job 同款：Tier-0 硬锁 D/R/C 绕过单测（11 条，纯 Python 不碰真实 git 历史）。
 python3 -B scripts/rsi_guard_bypass_test.py
 
 echo "── [2/6] go build ./..."

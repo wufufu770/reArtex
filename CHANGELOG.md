@@ -1,3 +1,13 @@
+## 0.18.380 — docs(governance/CI)：对齐A-16理由口径/绕过单测数/指针正文（STEP3-7 D-P3）
+
+**现状**：A-16 指针正文仍写「至 0.18.375」与标题 0.18.377 矛盾；CI/precommit/标准文档写「8 条绕过单测」而实际 11 条；多处仍表述为「理由出现在提交信息」而非现行「Tier-0 例外理由：行逐字登记」；`--base` 区间逐提交归属缺口未明示取舍。
+
+**落地**：统一指针正文与校正行归属说明；更新绕过单测数为 11；同步 A-16 流程与 fail-closed 精确留痕口径；登记区间归属设计取舍（历史 15 个早于理由行约定的触碰由版本/哈希登记覆盖，新增触碰须本提交理由行留痕）。
+
+**验证**：11/11 绕过回归单测、`verify-readme-version.sh`、`rsi_guard --base origin/main` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.379 — fix(server)：调度水位/镜像满队互斥/上传备份回滚/预算读面/隔离GC（STEP3-6 O1/O2）
 
 **现状**：`sweepKnowledgeCache`/`sweepStaleReviews` 仍先写水位后读；`llmHealthMirror.enqueue` 满队列 drain+回填无互斥可丢最新代际；`fsUploadSkill` overwrite 写库失败过度删除且吞还原错误；`personalTokenBudget` 吞单行评估错误；报告隔离副本无后续清扫。

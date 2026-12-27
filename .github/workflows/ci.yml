@@ -237,9 +237,9 @@ jobs:
         with:
           # diff 基线要取到 event.before，浅克隆取不到。
           fetch-depth: 0
-      # 0.18.244：Tier-0 硬锁本体（D/R/C 与 -z 非 ASCII 路径）的 8 条绕过回归单测，
+      # 0.18.244：Tier-0 硬锁本体（D/R/C 与 -z 非 ASCII 路径）的 11 条绕过回归单测，
       # 无条件执行——不因区间基线不可解析而跳过，确保门禁自身语义始终有测试钉住。
-      - name: rsi-guard 绕过回归单测（8 条）
+      - name: rsi-guard 绕过回归单测（11 条）
         run: python3 -B scripts/rsi_guard_bypass_test.py
       - name: Tier-0 硬锁（强制）
         env:
