@@ -122,6 +122,13 @@ func TestKBTokenFaceAndDraftApproval(t *testing.T) {
 	if err != nil || st == nil || st.State != db.StrategyQuarantined {
 		t.Fatalf("审批通过应 quarantined 入库: %+v (%v)", st, err)
 	}
+	var reviewedBy string
+	if err := pg.QueryRow(`SELECT reviewed_by FROM kb_drafts WHERE id=$1`, draftID).Scan(&reviewedBy); err != nil {
+		t.Fatal(err)
+	}
+	if reviewedBy != "ARTEX" {
+		t.Fatalf("审批 reviewed_by = %q，期望 JWT 派生值 ARTEX（不采信自报 actor=alice）", reviewedBy)
+	}
 	// ⑦ 已审结草稿不可重复审批。
 	code, _ = kbReq("POST", "/api/kb/drafts/"+strconv.FormatInt(draftID, 10)+"/approve",
 		map[string]any{"actor": "alice"}, false, true)
@@ -138,6 +145,12 @@ func TestKBTokenFaceAndDraftApproval(t *testing.T) {
 	}
 	if dr, _ := pg.GetKBDraft(rejID); dr == nil || dr.State != db.KBDraftRejected {
 		t.Fatalf("驳回后应为 rejected: %+v", dr)
+	}
+	if err := pg.QueryRow(`SELECT reviewed_by FROM kb_drafts WHERE id=$1`, rejID).Scan(&reviewedBy); err != nil {
+		t.Fatal(err)
+	}
+	if reviewedBy != "ARTEX" {
+		t.Fatalf("驳回 reviewed_by = %q，期望 JWT 派生值 ARTEX（不采信自报 actor=alice）", reviewedBy)
 	}
 	// ⑨ 查重检索：服务令牌可用，能命中刚入库的 quarantined 策略。
 	code, outS := kbReq("GET", "/api/kb/search?q=kb-approval-test", nil, true, false)

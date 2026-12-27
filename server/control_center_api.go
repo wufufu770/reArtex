@@ -830,7 +830,7 @@ func (s *Server) controlCenterResolveException(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	actor := "operator"
+	actor := runProfileOperator(r, s.jwtKey)
 	resolution := fmt.Sprintf("manual:%s", req.Action)
 	if req.Note != "" {
 		resolution = fmt.Sprintf("manual:%s (%s)", req.Action, req.Note)
@@ -1020,7 +1020,7 @@ func (s *Server) controlCenterTaskAction(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	actor := "operator"
+	actor := runProfileOperator(r, s.jwtKey)
 	payload, _ := json.Marshal(map[string]any{
 		"task_id": t.ID,
 		"exp_id":  t.ExpID,

@@ -90,10 +90,13 @@ func (s *Server) trustRuleCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "tool 必填")
 		return
 	}
+	// 兼容既有请求契约仍要求 operator 字段，但规则备注 by <operator> 的权威
+	// 归因由已验签 JWT 派生（不采信客户端自报）。
 	if strings.TrimSpace(req.Operator) == "" {
 		writeErr(w, 400, "必须留操作者身份（operator）")
 		return
 	}
+	operator := runProfileOperator(r, s.jwtKey)
 	// 闸 1：锚定强制。
 	pattern := strings.TrimSpace(req.Pattern)
 	if !strings.HasPrefix(pattern, "^") || !strings.HasSuffix(pattern, "$") {
@@ -147,7 +150,7 @@ func (s *Server) trustRuleCreate(w http.ResponseWriter, r *http.Request) {
 	// 组装：具名 allow 规则（默认停用，仅全局）。
 	name := fmt.Sprintf("%s %s %s", trustRulePrefix, req.Tool, pattern)
 	rule, err := pg.CreateInterceptRule(name, "tool_input", "regex", pattern, "allow",
-		fmt.Sprintf("信任规则：%s（by %s，%s）", req.Tool, req.Operator, strings.TrimSpace(req.Reason)),
+		fmt.Sprintf("信任规则：%s（by %s，%s）", req.Tool, operator, strings.TrimSpace(req.Reason)),
 		40, req.Confirm, false, 0, "", nil)
 	if err != nil {
 		writeErr(w, 500, err.Error())

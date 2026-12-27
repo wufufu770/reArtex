@@ -174,11 +174,12 @@ func (s *Server) legacyDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "id 不合法")
 		return
 	}
-	operator := strings.TrimSpace(r.URL.Query().Get("operator"))
-	if operator == "" {
+	// 兼容既有请求契约仍要求 ?operator=，但权威归因由已验签 JWT 派生（不采信自报）。
+	if strings.TrimSpace(r.URL.Query().Get("operator")) == "" {
 		writeErr(w, 400, "删除必须留操作者身份（?operator=）")
 		return
 	}
+	operator := runProfileOperator(r, s.jwtKey)
 	if err := pg.DeleteLegacyNode(id, operator); err != nil {
 		if errors.Is(err, db.ErrLegacyAcceptedPin) {
 			writeErr(w, 409, err.Error())

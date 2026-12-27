@@ -195,8 +195,8 @@ func TestStrategyProposalDecideRecordsAudit(t *testing.T) {
 	if status != db.StrategyProposalApproved {
 		t.Fatalf("提议状态 = %q，期望 %q", status, db.StrategyProposalApproved)
 	}
-	if strings.TrimSpace(decidedBy) == "" {
-		t.Fatalf("提议没有记下裁决人")
+	if decidedBy != "ARTEX" {
+		t.Fatalf("提议裁决人 = %q，期望 JWT 派生值 ARTEX（不采信自报 actor）", decidedBy)
 	}
 	if strings.TrimSpace(decidedReason) == "" {
 		t.Fatalf("提议没有记下裁决理由")
@@ -210,8 +210,8 @@ func TestStrategyProposalDecideRecordsAudit(t *testing.T) {
 		Scan(&actor, &reason, &action); err != nil {
 		t.Fatalf("审计链上没有这次裁决的记录: %v", err)
 	}
-	if actor != "sir" {
-		t.Fatalf("审计事件缺操作人：%q", actor)
+	if actor != "ARTEX" {
+		t.Fatalf("审计事件权威 Actor = %q，期望 JWT 派生值 ARTEX（不采信自报 actor）", actor)
 	}
 	if reason != "证据链完整，同意入库" {
 		t.Fatalf("审计事件缺理由：%q", reason)
@@ -265,8 +265,8 @@ func TestStrategyManualUnpinRequiresReasonAndActor(t *testing.T) {
 		Scan(&actor, &reason, &action); err != nil {
 		t.Fatalf("审计链上没有人工解除的记录: %v", err)
 	}
-	if actor != "sir" {
-		t.Fatalf("审计事件缺操作人：%q", actor)
+	if actor != "ARTEX" {
+		t.Fatalf("审计事件权威 Actor = %q，期望 JWT 派生值 ARTEX（不采信自报 actor）", actor)
 	}
 	if reason != "已确认存在替代路径" {
 		t.Fatalf("审计事件缺理由：%q", reason)

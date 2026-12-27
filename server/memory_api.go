@@ -77,7 +77,10 @@ type memoryCurationRequest struct {
 	Reason string `json:"reason"`
 }
 
-// decodeMemoryCuration 解析治理请求体并校验操作者身份（治理必须留人）。
+// decodeMemoryCuration 解析治理请求体并校验操作者字段（兼容既有请求契约）。
+//
+// 权威归因不采信 req.Actor（客户端可任意伪造）：它只作为自报备注落
+// payload.reported_actor；真实操作者由 runProfileOperator 从 JWT 派生。
 func decodeMemoryCuration(w http.ResponseWriter, r *http.Request) (memoryCurationRequest, bool) {
 	var req memoryCurationRequest
 	if err := decode(r, &req); err != nil {
@@ -93,11 +96,18 @@ func decodeMemoryCuration(w http.ResponseWriter, r *http.Request) (memoryCuratio
 
 // appendMemoryCurationAudit 把治理动作写进 audit_events 哈希链
 // （X12 三要素：actor/时间/来源；来源 = memory-curation）。
-func appendMemoryCurationAudit(pg *db.DB, actor, action, reason string, entryID int64, detail map[string]any) {
+// actor 是 JWT 派生的权威归因；reportedActor 只落 payload.reported_actor。
+func appendMemoryCurationAudit(pg *db.DB, actor, reportedActor, action, reason string, entryID int64, detail map[string]any) {
 	if detail == nil {
 		detail = map[string]any{}
 	}
 	detail["entry_id"] = entryID
+	if note := strings.TrimSpace(reportedActor); note != "" {
+		if runes := []rune(note); len(runes) > 128 {
+			note = string(runes[:128])
+		}
+		detail["reported_actor"] = note
+	}
 	payload, err := json.Marshal(detail)
 	if err != nil {
 		payload = []byte(`{}`)
@@ -142,7 +152,8 @@ func (s *Server) memoryEntryPromote(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	entry, err := pg.PromoteMemoryEntry(id, req.Actor)
+	actor := runProfileOperator(r, s.jwtKey)
+	entry, err := pg.PromoteMemoryEntry(id, actor)
 	if err != nil {
 		if errors.Is(err, db.ErrMemoryEntryNotFound) {
 			writeErr(w, 404, err.Error())
@@ -151,7 +162,7 @@ func (s *Server) memoryEntryPromote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	appendMemoryCurationAudit(pg, req.Actor, "memory_entry_promoted", strings.TrimSpace(req.Reason), id, map[string]any{
+	appendMemoryCurationAudit(pg, actor, req.Actor, "memory_entry_promoted", strings.TrimSpace(req.Reason), id, map[string]any{
 		"topic_key": entry.TopicKey,
 		"version":   entry.Version,
 		"to_state":  entry.State,
@@ -186,7 +197,8 @@ func (s *Server) memoryEntryRetire(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "人工退役必须写明理由（reason）")
 		return
 	}
-	if err := pg.RetireMemoryEntryHost(id, req.Actor); err != nil {
+	actor := runProfileOperator(r, s.jwtKey)
+	if err := pg.RetireMemoryEntryHost(id, actor); err != nil {
 		if errors.Is(err, db.ErrMemoryEntryNotFound) {
 			writeErr(w, 404, err.Error())
 			return
@@ -194,6 +206,6 @@ func (s *Server) memoryEntryRetire(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	appendMemoryCurationAudit(pg, req.Actor, "memory_entry_retired", strings.TrimSpace(req.Reason), id, nil)
+	appendMemoryCurationAudit(pg, actor, req.Actor, "memory_entry_retired", strings.TrimSpace(req.Reason), id, nil)
 	writeJSON(w, 200, map[string]any{"ok": true, "entry_id": id, "state": "retired"})
 }

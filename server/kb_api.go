@@ -225,11 +225,13 @@ func (s *Server) kbDraftDecide(w http.ResponseWriter, r *http.Request, state str
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	actor := strings.TrimSpace(req.Actor)
-	if actor == "" {
+	// 兼容既有请求契约仍要求 actor 字段，但绝不采信为权威归因（客户端可任意伪造）：
+	// reviewed_by 一律取已验签 JWT 的 sub。
+	if strings.TrimSpace(req.Actor) == "" {
 		writeErr(w, 400, "审批必须写明操作人（actor）")
 		return
 	}
+	actor := runProfileOperator(r, s.jwtKey)
 	draft, err := pg.GetKBDraft(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())

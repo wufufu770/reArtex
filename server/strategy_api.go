@@ -213,10 +213,12 @@ func (s *Server) strategyProposalDecide(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, "裁决必须写明理由")
 		return
 	}
+	// 兼容既有请求契约仍要求 actor 字段，但权威归因由已验签 JWT 派生（不采信自报）。
 	if strings.TrimSpace(req.Actor) == "" {
 		writeErr(w, 400, "裁决必须写明操作人")
 		return
 	}
+	actor := runProfileOperator(r, s.jwtKey)
 	// 预检：把「不存在」(404) 与「已裁决」(409) 分开。
 	//
 	// 为什么要在裁决前查一次：db.DecideStrategyProposal 对这两种情况给的是同一句
@@ -238,7 +240,7 @@ func (s *Server) strategyProposalDecide(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := pg.DecideStrategyProposal(pid, req.Status,
-		strings.TrimSpace(req.Actor), strings.TrimSpace(req.Reason)); err != nil {
+		actor, strings.TrimSpace(req.Reason)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -290,6 +292,7 @@ func (s *Server) strategyPinSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "人工置位 / 解除 pin 必须写明理由")
 		return
 	}
+	// 兼容既有请求契约仍要求 actor 字段，但权威归因由已验签 JWT 派生（不采信自报）。
 	if strings.TrimSpace(req.Actor) == "" {
 		writeErr(w, 400, "人工置位 / 解除 pin 必须写明操作人")
 		return
@@ -303,7 +306,7 @@ func (s *Server) strategyPinSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "策略不存在")
 		return
 	}
-	actor := strings.TrimSpace(req.Actor)
+	actor := runProfileOperator(r, s.jwtKey)
 	reason := strings.TrimSpace(req.Reason)
 	if *req.Pinned {
 		// 置位：operator 的人工通道（带操作人与理由、进审计链）。
@@ -359,6 +362,7 @@ func (s *Server) strategyRetire(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "人工退役必须写明理由")
 		return
 	}
+	// 兼容既有请求契约仍要求 actor 字段，但权威归因由已验签 JWT 派生（不采信自报）。
 	if strings.TrimSpace(req.Actor) == "" {
 		writeErr(w, 400, "人工退役必须写明操作人")
 		return
@@ -378,7 +382,7 @@ func (s *Server) strategyRetire(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, fmt.Sprintf("策略当前状态是 %s，不可退役", current.State))
 		return
 	}
-	if err := pg.RetireStrategy(id, strings.TrimSpace(req.Actor), strings.TrimSpace(req.Reason)); err != nil {
+	if err := pg.RetireStrategy(id, runProfileOperator(r, s.jwtKey), strings.TrimSpace(req.Reason)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -408,11 +412,12 @@ func (s *Server) strategyRevive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
+	// 兼容既有请求契约仍要求 actor 字段，但权威归因由已验签 JWT 派生（不采信自报）。
 	if strings.TrimSpace(req.Actor) == "" {
 		writeErr(w, 400, "人工复活必须写明操作人（actor）")
 		return
 	}
-	if err := pg.ReviveKBStrategy(id, strings.TrimSpace(req.Actor)); err != nil {
+	if err := pg.ReviveKBStrategy(id, runProfileOperator(r, s.jwtKey)); err != nil {
 		writeErr(w, 409, err.Error())
 		return
 	}

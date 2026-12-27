@@ -575,6 +575,7 @@ func (s *Server) sodDecisionReview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "scope 只能是 once|task")
 		return
 	}
+	// 兼容既有请求契约仍要求 operator 字段，但权威归因由已验签 JWT 派生（不采信自报）。
 	if strings.TrimSpace(req.Operator) == "" {
 		writeErr(w, 400, "复核必须留操作者身份（operator）")
 		return
@@ -612,7 +613,7 @@ func (s *Server) sodDecisionReview(w http.ResponseWriter, r *http.Request) {
 		AgentKey:      dec.SourceAgent,
 		Scope:         req.Scope,
 		Reason:        strings.TrimSpace(req.Reason),
-		CreatedBy:     strings.TrimSpace(req.Operator),
+		CreatedBy:     runProfileOperator(r, s.jwtKey),
 	}
 	oid, err := pg.CreateSodManualOverride(ovr)
 	if err != nil {

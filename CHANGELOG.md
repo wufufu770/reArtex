@@ -1,3 +1,13 @@
+## 0.18.486 — fix(audit/actor)：治理面权威归因统一 JWT 派生（W1c，A-16）
+
+**现状（替换后审查报告 §2 P1-2）**：权威 JWT 派生 `runProfileOperator` 仅用于 `intercept.go:447` 与 `run_profile_api.go:171`；治理面 `memory_api.go`、`kb_api.go`、`strategy_api.go`、`sod_api.go`、`sod_categories_api.go`、`trust_rules.go`、`legacy_api.go` 仍采信客户端自报 actor/operator 落 `audit_events.Actor`、`reviewed_by`、`decided_by`、`created_by`、`WrittenBy` 与规则备注，`control_center_api.go:833,1023` 用硬编码 `"operator"`。
+
+**落地**：上述权威归因统一改 `runProfileOperator(r, s.jwtKey)`（9 个 handler 文件），客户端自报仅按 128 rune 截断落 `payload.reported_actor` 或保留原 400 校验而不进权威字段（A-16）；`control_center_api.go:902` 为出参结构未改，`AuditEvent` 结构与审批链哈希零放宽。
+
+**验证**：先钉伪造 `forged:root-admin` 的红断言，改后 `server/actor_attribution_p1_2_test.go` 9 用例（含另签 `sub=p12-signed-user` 证明随验签 sub 变化）与既有策略/KB/控制中心/拦截审计套件全绿（58.4s + 87.6s）；`gofmt`/`go build ./...`/`go vet ./server` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.485 — fix(credentials)：mp-runtime 与 LLM/WebSearch 测试端点凭据外带闭合（W1a）
 
 **现状（替换后审查报告 §2 P1-1、P1-7、V1 新登记 P1-EXTRA）**：`/mp-runtime/` 公共反代不剥 `Cookie`/`Authorization`/`X-KB-Token`/`?token=`；`/api/llm/test` 无条件回落 profile 与全局已存 API Key 并发往请求方任意 base_url/proxy、错误原文回显；`/api/settings/web-search/test` 空 key 无条件回落已存 Brave/Tavily/DeepSeek key 并采信任意代理。

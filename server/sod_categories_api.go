@@ -73,6 +73,7 @@ func (s *Server) sodCategoryCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "kind 只能是 custom|builtin")
 		return
 	}
+	// 兼容既有请求契约仍要求 created_by 字段，但权威归因由已验签 JWT 派生（不采信自报）。
 	if strings.TrimSpace(req.CreatedBy) == "" {
 		writeErr(w, 400, "必须留操作者身份（created_by）")
 		return
@@ -108,7 +109,7 @@ func (s *Server) sodCategoryCreate(w http.ResponseWriter, r *http.Request) {
 		Name: req.Name, Kind: req.Kind, Pattern: req.Pattern, Action: req.Action,
 		CapPerTask: req.CapPerTask, Fallback: req.Fallback, Locked: false,
 		Enabled: true, Priority: req.Priority, Reason: strings.TrimSpace(req.Reason),
-		CreatedBy: strings.TrimSpace(req.CreatedBy),
+		CreatedBy: runProfileOperator(r, s.jwtKey),
 	}
 	row, err := pg.CreateSodCategory(cat)
 	if err != nil {
@@ -223,10 +224,12 @@ func (s *Server) sodSuggestionDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "参数解析失败")
 		return
 	}
+	// 兼容既有请求契约仍要求 operator 字段，但权威归因由已验签 JWT 派生（不采信自报）。
 	if strings.TrimSpace(req.Operator) == "" {
 		writeErr(w, 400, "必须留操作者身份（operator）")
 		return
 	}
+	operator := runProfileOperator(r, s.jwtKey)
 	sugs, err := pg.ListSodCategorySuggestions("", 200)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -278,8 +281,8 @@ func (s *Server) sodSuggestionDecide(w http.ResponseWriter, r *http.Request) {
 			Name: target.Name, Kind: target.Kind, Pattern: pat,
 			Action: target.Action, Fallback: sodpolicy.CategoryFallbackAsk,
 			Enabled: true, Priority: 40, Reason: "auditor 建议采纳：" + target.Reason,
-			CreatedBy: strings.TrimSpace(req.Operator), SuggestionID: target.ID,
-		}, strings.TrimSpace(req.Operator))
+			CreatedBy: operator, SuggestionID: target.ID,
+		}, operator)
 		if err != nil {
 			if errors.Is(err, db.ErrSodSuggestionNotPending) {
 				writeErr(w, 409, err.Error())
@@ -291,7 +294,7 @@ func (s *Server) sodSuggestionDecide(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "adopted": true, "category": row})
 		return
 	}
-	if err := pg.DecideSodCategorySuggestion(id, req.Decision, strings.TrimSpace(req.Operator)); err != nil {
+	if err := pg.DecideSodCategorySuggestion(id, req.Decision, operator); err != nil {
 		if errors.Is(err, db.ErrSodSuggestionNotPending) {
 			writeErr(w, 409, err.Error())
 			return
