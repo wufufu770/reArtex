@@ -10,6 +10,7 @@ package pathguard
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -308,49 +309,146 @@ func procSecretMatch(real string) bool {
 	return false
 }
 
-// resolveReal 返回 p 的真实路径（A-11，0.15.80）。语义：
-//   - 相对路径按 workingDir 拼全（为空回落进程 CWD）；~ 先展开；
-//   - 路径存在 → EvalSymlinks 直解（整条链接链都算进去）；
-//   - 路径不存在（写新文件的常态）→ 沿父目录向上找已存在的锚点，把剩余段拼回；
-//   - 悬空符号链接（Lstat 能看到链接本身、跟随目标不存在/成环）→ 直接报错拒绝，
-//     不尝试跟随：读它必然失败，写它会在链接目标处落盘，绕开工作目录判定。
-//
-// 全包的路径解析统一走这里（Check 与 tokens.go 的真实路径层共用），不再各写各的。
-func resolveReal(p, workingDir string) (string, error) {
+// maxSymlinkFollows 限制单次路径解析中跟随的符号链接个数，防畸形输入耗费资源。
+const maxSymlinkFollows = 40
+
+// rawAbs 把 p 拼成绝对路径，但【刻意不做 filepath.Clean / filepath.Join 的词法消解】：
+// `..` 必须留到 resolveLeftToRight 里逐段处理，否则 `s/../jwt.key`（s 是指向
+// /app/data 的软链）会先被消成 `<work>/jwt.key`，与内核从左到右的解析相反。
+func rawAbs(p, workingDir string) string {
+	if strings.HasPrefix(p, "~") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = strings.TrimSuffix(home, string(filepath.Separator)) + "/" +
+				strings.TrimPrefix(strings.TrimPrefix(p, "~"), "/")
+		}
+	}
+	if !filepath.IsAbs(p) {
+		base := workingDir
+		if base == "" {
+			if cwd, err := os.Getwd(); err == nil {
+				base = cwd
+			} else {
+				base = string(filepath.Separator)
+			}
+		}
+		p = strings.TrimSuffix(base, string(filepath.Separator)) + "/" + p
+	}
+	if p == "" {
+		return string(filepath.Separator)
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p
+}
+
+// lexicalAbs 保留历史词法归一行为，仅供 shellBases 在符号链接解析失败时的兜底
+// （真正打开文件时仍由 resolveReal 逐段解析并 fail-closed）。
+func lexicalAbs(p, base string) string {
 	if strings.HasPrefix(p, "~") {
 		if home, err := os.UserHomeDir(); err == nil {
 			p = filepath.Join(home, strings.TrimPrefix(p, "~"))
 		}
 	}
-	if !filepath.IsAbs(p) && workingDir != "" {
-		p = filepath.Join(workingDir, p)
+	if !filepath.IsAbs(p) && base != "" {
+		p = filepath.Join(base, p)
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		return real, nil
-	}
-	// 路径不存在或链接链断掉：自 abs 起逐层向上，Lstat 抓悬空符号链接，
-	// EvalSymlinks 找已存在的锚点。每一层都被 Lstat 查过，锚点以下的剩余段
-	// 不含未决符号链接，拼回即得真实落点。
-	cur := abs
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("无法解析真实路径 %q（已走到根）", abs)
+	return filepath.Clean(p)
+}
+
+func splitRawSegments(p string) []string {
+	var out []string
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." {
+			continue
 		}
-		if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("悬空符号链接 %q（跟随目标不存在或成环）——按拒绝处理", cur)
+		out = append(out, seg)
+	}
+	return out
+}
+
+func joinLiteral(base string, segs ...string) string {
+	out := strings.TrimSuffix(base, string(filepath.Separator))
+	for _, s := range segs {
+		if s != "" {
+			out += string(filepath.Separator) + s
 		}
-		if real, err := filepath.EvalSymlinks(parent); err == nil {
-			rel, err := filepath.Rel(parent, abs)
-			if err != nil {
-				rel = strings.TrimPrefix(abs, parent+"/")
+	}
+	if out == "" {
+		return string(filepath.Separator)
+	}
+	return out
+}
+
+// resolveLeftToRight 按内核语义从左到右解析绝对路径（P0-2，Tier-0 A-16）：
+//   - `..` 弹出【已现形前缀】的最后一段，而不是对原始串做词法消解；
+//   - 遇符号链接，先对「已现形前缀 + 链接目标」做 EvalSymlinks 现形（含整条链接链），
+//     再继续处理后续段（含 `..`）：W 下 `ln -s /app/data s` 时 `s/../jwt.key`
+//     现形为 `/app/jwt.key`，而不再被词法 Clean 误判为 `<W>/jwt.key`；
+//   - 悬空/成环/非 ENOENT 错误（ENOTDIR、EACCES 等）一律报错 fail-closed；
+//   - 首个不存在的段即停并把剩余字面段拼回（写新文件的常态），但若不存在段后
+//     仍有 `..` 则内核必然失败，同样 fail-closed；
+//   - stopAtGlob=true 时遇到首个含 glob 元字符的段即停，把该段及后续按字面拼回，
+//     供 glob 模式层与展开层复用（prefix 中的软链已按内核口径现形）。
+func resolveLeftToRight(abs string, stopAtGlob bool) (string, error) {
+	queue := splitRawSegments(abs)
+	cur := string(filepath.Separator)
+	follows := 0
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := joinLiteral(cur, seg)
+		if stopAtGlob && HasGlobMeta(seg) {
+			return joinLiteral(next, queue...), nil
+		}
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("无法解析真实路径 %q（%s: %w）", abs, next, err)
 			}
-			return filepath.Join(real, rel), nil
+			for _, rest := range queue {
+				if rest == ".." {
+					return "", fmt.Errorf("路径 %q 在不存在段后仍有回溯——按拒绝处理", abs)
+				}
+			}
+			return joinLiteral(next, queue...), nil
 		}
-		cur = parent
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		follows++
+		if follows > maxSymlinkFollows {
+			return "", fmt.Errorf("符号链接链过长或成环 %q——按拒绝处理", abs)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", fmt.Errorf("无法读取符号链接 %q: %w", next, err)
+		}
+		targetPath := target
+		if !filepath.IsAbs(target) {
+			targetPath = joinLiteral(cur, target)
+		}
+		real, err := filepath.EvalSymlinks(targetPath)
+		if err != nil {
+			return "", fmt.Errorf("悬空符号链接 %q（跟随目标 %q 不存在或成环）——按拒绝处理", next, target)
+		}
+		cur = real
 	}
+	return cur, nil
+}
+
+// resolveReal 返回 p 的真实路径（A-11，0.15.80；P0-2 改为逐段解析）。
+//   - 相对路径按 workingDir 拼全（为空回落进程 CWD）；~ 先展开；
+//   - 每一段按内核顺序现形：软链先 EvalSymlinks，再处理后续 `..`；
+//   - 路径尚不存在（写新文件的常态）→ 返回已现形前缀 + 剩余字面段；
+//   - 悬空/成环符号链接及其余解析失败 → 直接报错，由调用方 fail-closed 拒绝。
+//
+// 全包的路径解析统一走这里（Check 与 tokens.go 的真实路径层共用）。
+func resolveReal(p, workingDir string) (string, error) {
+	return resolveLeftToRight(rawAbs(p, workingDir), false)
 }

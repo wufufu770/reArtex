@@ -3,7 +3,6 @@ package pathguard
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -84,20 +83,24 @@ func stringValues(v any, out *[]string) {
 	}
 }
 
-// joinWithBase 把候选路径按工作目录展开成可判定的绝对/相对路径。
+// joinWithBaseChecked 把候选路径按工作目录展开成可判定的绝对路径（P0-2）。
 //
 // 相对路径必须相对工具的工作目录解释：入参里的 `../../../jwt.key` 里的 .. 层数
 // 就是按工作目录算的（工作目录 = <data>/sessions/<key>，三层 .. 才回到 /app）。
+// 与旧版不同，不再先 filepath.Join/Clean 词法消解 .. 再 EvalSymlinks，而是逐段
+// 从左到右现形（遇软链先 EvalSymlinks 已解析前缀，再处理后续 ..）；解析失败报错
+// 由调用方 fail-closed。stopAtGlob 让 glob 元字符段及其后续保持字面形态。
+func joinWithBaseChecked(p, base string) (string, error) {
+	return resolveLeftToRight(rawAbs(p, base), true)
+}
+
+// joinWithBase 保留既有签名（供 shellBases 等复用）：成功时与 joinWithBaseChecked
+// 同口径逐段解析；失败退回词法归一，真正打开文件时仍由 resolveReal fail-closed。
 func joinWithBase(p, base string) string {
-	if strings.HasPrefix(p, "~") {
-		if home, err := os.UserHomeDir(); err == nil {
-			p = filepath.Join(home, strings.TrimPrefix(p, "~"))
-		}
+	if out, err := joinWithBaseChecked(p, base); err == nil {
+		return out
 	}
-	if !filepath.IsAbs(p) && base != "" {
-		p = filepath.Join(base, p)
-	}
-	return filepath.Clean(p)
+	return lexicalAbs(p, base)
 }
 
 // CheckInputPaths 判定工具入参里是否携带指向平台秘密的路径。
@@ -156,7 +159,13 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 					continue
 				}
 				for _, variant := range BraceVariants(chunk) {
-					for _, cand := range pathCandidates(variant) {
+					cands := pathCandidates(variant)
+					// P0-2：pathCandidates 会从首个路径起点切后缀，丢掉 `s/../jwt.ke?`
+					// 的前导 `s`（软链）；整段相对路径也必须是候选，才能逐段现形。
+					if strings.ContainsRune(variant, '/') && !pathStart(variant, 0) {
+						cands = append(cands, variant)
+					}
+					for _, cand := range cands {
 						for _, base := range bases {
 							if err := judgeGlobCandidate(cand, base); err != nil {
 								return err
@@ -248,7 +257,11 @@ func skipRoleArgs(argv []string, skip []bool) {
 // 模式层按 base 拼接后只做 globCouldMatch（不展开目录），既覆盖 cd 后的裸名
 // 通配符（jwt.ke?），也不把 SQL count(*) 等非路径片段误当 glob。
 func judgeGlobCandidate(cand, base string) error {
-	if err := denyGlobPattern(joinWithBase(cand, base)); err != nil {
+	joined, err := joinWithBaseChecked(cand, base)
+	if err != nil {
+		return err
+	}
+	if err := denyGlobPattern(joined); err != nil {
 		return err
 	}
 	if looksLikePathWithGlob(cand) {
@@ -264,7 +277,10 @@ func checkCandidate(toolName, cand, base string) error {
 		}
 		return nil
 	}
-	cleaned := joinWithBase(cand, base)
+	cleaned, err := joinWithBaseChecked(cand, base)
+	if err != nil {
+		return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
+	}
 	if err := denyReason(cleaned); err != nil {
 		return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
 	}
@@ -347,15 +363,28 @@ const (
 	maxBraceVariants = 32
 )
 
-// BraceVariants 对 {a,b} / {1..3} 做有界展开；无花括号或超限（含畸形）时原样返回。
+// BraceVariants 对 {a,b} / {1..3} 做有界展开（保持导出签名供 guard 预筛复用）。
+// 超过 maxBraceVariants 时不再静默截断前 32 项：overflow 时返回「原模式」与
+// 「把各花括号组压成 * 的保守模式」，令调用方走 globCouldMatch 保守拒绝（P1-2）。
 func BraceVariants(s string) []string {
+	out, _ := BraceVariantsBounded(s)
+	return out
+}
+
+// BraceVariantsBounded 返回有界展开结果及是否超限/超深度。
+// overflow=true 时 out 只含保守模式形态（原串 + 花括号压成 *），
+// 调用方必须 fail-closed 或走保守 globCouldMatch，不得按 32 项子集放行。
+func BraceVariantsBounded(s string) ([]string, bool) {
 	var out []string
+	overflow := false
 	var expand func(string, int)
 	expand = func(cur string, depth int) {
-		if depth > 4 || len(out) >= maxBraceVariants {
-			if len(out) < maxBraceVariants {
-				out = append(out, cur)
-			}
+		if overflow || len(out) >= maxBraceVariants {
+			overflow = true
+			return
+		}
+		if depth > 4 {
+			overflow = true
 			return
 		}
 		start := strings.IndexByte(cur, '{')
@@ -363,22 +392,7 @@ func BraceVariants(s string) []string {
 			out = append(out, cur)
 			return
 		}
-		end := -1
-		level := 0
-		for i := start; i < len(cur); i++ {
-			switch cur[i] {
-			case '{':
-				level++
-			case '}':
-				level--
-				if level == 0 {
-					end = i
-				}
-			}
-			if end >= 0 {
-				break
-			}
-		}
+		end := matchingBraceEnd(cur, start)
 		if end < 0 {
 			out = append(out, cur)
 			return
@@ -390,16 +404,58 @@ func BraceVariants(s string) []string {
 		}
 		for _, alt := range alts {
 			expand(cur[:start]+alt+cur[end+1:], depth+1)
-			if len(out) >= maxBraceVariants {
+			if overflow {
 				return
 			}
 		}
 	}
 	expand(s, 0)
-	if len(out) == 0 {
-		return []string{s}
+	if overflow {
+		return []string{s, braceCollapse(s)}, true
 	}
-	return out
+	if len(out) == 0 {
+		return []string{s}, false
+	}
+	return out, false
+}
+
+// matchingBraceEnd 找与 start 处 { 配对的 } 下标，找不到返回 -1。
+func matchingBraceEnd(s string, start int) int {
+	end, level := -1, 0
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			level++
+		case '}':
+			level--
+			if level == 0 {
+				end = i
+			}
+		}
+		if end >= 0 {
+			break
+		}
+	}
+	return end
+}
+
+// braceCollapse 把每个平衡花括号组压成 *（不跨 /），供 globCouldMatch 做
+// 保守模式命中判定：`/app/{a1..a8,j}{wt,b1..b3}.key` → `/app/**.key`，
+// 可命中 `/app/jwt.key`。
+func braceCollapse(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '{' {
+			if end := matchingBraceEnd(s, i); end >= 0 {
+				b.WriteByte('*')
+				i = end + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }
 
 func braceAlts(inner string) []string {
@@ -493,7 +549,13 @@ func GlobHitsPlatformSecret(pattern string) bool {
 
 func denyGlobPattern(pattern string) error {
 	entries := secretEntries()
-	for _, variant := range BraceVariants(pattern) {
+	variants, overflow := BraceVariantsBounded(pattern)
+	// P1-2：超限不得静默按前 maxBraceVariants 项放行；路径形态直接 fail-closed，
+	// 非路径形态（SQL count(*) 等）继续只走保守模式匹配，不扩大误伤面。
+	if overflow && looksLikePathWithGlob(pattern) {
+		return fmt.Errorf("花括号路径模式 %q 展开超过 %d 项——按拒绝处理", pattern, maxBraceVariants)
+	}
+	for _, variant := range variants {
 		p := filepath.Clean(variant)
 		for _, e := range entries {
 			if globCouldMatch(p, e) {
@@ -509,8 +571,15 @@ func denyGlobPattern(pattern string) error {
 
 // checkGlobPath 是含 glob 元字符候选的统一判定入口（Check 与 tokens 层共用）。
 func checkGlobPath(cand, base string) error {
-	for _, variant := range BraceVariants(cand) {
-		joined := joinWithBase(variant, base)
+	variants, overflow := BraceVariantsBounded(cand)
+	if overflow && looksLikePathWithGlob(cand) {
+		return fmt.Errorf("花括号路径模式 %q 展开超过 %d 项——按拒绝处理", cand, maxBraceVariants)
+	}
+	for _, variant := range variants {
+		joined, err := joinWithBaseChecked(variant, base)
+		if err != nil {
+			return err
+		}
 		if err := denyGlobPattern(joined); err != nil {
 			return err
 		}
