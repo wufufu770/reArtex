@@ -65,7 +65,11 @@ WHERE id=$3 AND exploration_id=$4`, kind, text, id, s.expID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取约束 %d 更新行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("约束不存在")
 	}
 	return nil
@@ -78,7 +82,11 @@ func (s *ExplorationStore) DeleteConstraint(id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取约束 %d 删除行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("约束不存在")
 	}
 	return nil

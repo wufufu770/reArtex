@@ -279,7 +279,11 @@ WHERE consumer_session_id=$1 AND source_session_id=$2 AND status='active'`, cons
 	if err != nil {
 		return fmt.Errorf("撤销共享上下文授予失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取共享上下文授予 %d→%d 撤销行数失败: %w", consumerID, sourceID, err)
+	}
+	if n == 0 {
 		return ErrSessionShareNotFound
 	}
 	g, err := d.SessionContextGrant(consumerID, sourceID)

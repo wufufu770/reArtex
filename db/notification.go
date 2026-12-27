@@ -182,7 +182,11 @@ WHERE id=$1`,
 	if err != nil {
 		return 0, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取渠道 %d 更新行数失败: %w", c.ID, err)
+	}
+	if n == 0 {
 		return 0, ErrNotificationChannelNotFound
 	}
 	return c.ID, nil
@@ -198,7 +202,11 @@ func (d *DB) SetNotificationChannelEnabled(ctx context.Context, id int64, enable
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("读取渠道 %d 启停更新行数失败: %w", id, err)
+		}
+		if n == 0 {
 			return ErrNotificationChannelNotFound
 		}
 		if !enabled {
@@ -219,7 +227,11 @@ func (d *DB) DeleteNotificationChannel(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取渠道 %d 删除行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return ErrNotificationChannelNotFound
 	}
 	return nil

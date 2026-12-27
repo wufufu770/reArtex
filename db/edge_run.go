@@ -287,7 +287,10 @@ func (d *DB) SettleEdgeCellByIntent(s EdgeCellSettlement) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("settle edge cell: %w", err)
 		}
-		n, _ := res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, fmt.Errorf("settle edge cell: 读取更新行数失败: %w", err)
+		}
 		return n > 0, nil
 	}
 	res, err := d.Exec("UPDATE edge_cells "+
@@ -310,7 +313,10 @@ func (d *DB) SettleEdgeCellByIntent(s EdgeCellSettlement) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("settle edge cell: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("settle edge cell: 读取更新行数失败: %w", err)
+	}
 	return n > 0, nil
 }
 
@@ -411,7 +417,10 @@ WHERE ec.task_id=$1 AND ec.cell_id=$2 AND ec.state=$4
 	if err != nil {
 		return false, fmt.Errorf("reopen stale edge cell: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("reopen stale edge cell: 读取更新行数失败: %w", err)
+	}
 	return n > 0, nil
 }
 

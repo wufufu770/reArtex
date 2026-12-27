@@ -291,7 +291,11 @@ func (d *DB) SetPoolMembers(ids []int64) error {
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("llm_profiles: 读取配置 #%d 更新行数失败: %w", id, err)
+		}
+		if n != 1 {
 			return fmt.Errorf("llm_profiles: 配置 #%d 不存在（轮询名单含未知 id）", id)
 		}
 	}
@@ -657,7 +661,11 @@ func (d *DB) SetActiveProfile(id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取激活配置 %d 更新行数失败: %w", id, err)
+	}
+	if n != 1 {
 		return ErrLLMProfileNotFound
 	}
 	return tx.Commit()

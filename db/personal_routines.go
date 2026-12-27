@@ -137,7 +137,11 @@ func (d *DB) SetPersonalRoutineConfig(id int64, name, action string, intervalHou
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取例行巡检 %d 配置更新行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("例行巡检不存在")
 	}
 	return nil
@@ -152,7 +156,11 @@ func (d *DB) SetPersonalRoutineEnabled(id int64, enabled bool) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取例行巡检 %d 启停更新行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("例行巡检不存在")
 	}
 	return nil
@@ -167,7 +175,11 @@ func (d *DB) DeletePersonalRoutine(id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取例行巡检 %d 删除行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("例行巡检不存在")
 	}
 	return nil
@@ -191,6 +203,9 @@ func (d *DB) ClaimPersonalRoutineRun(routineID int64, windowKey, action string, 
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取例行巡检 %d 认领插入行数失败: %w", routineID, err)
+	}
 	return n > 0, nil
 }

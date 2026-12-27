@@ -77,7 +77,11 @@ func (d *DB) DeleteEdgeMethodology(id string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("删除自定义方法论 %q 读取影响行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("自定义方法论 %q 不存在（内置覆盖行请用恢复默认）", id)
 	}
 	return nil
@@ -93,7 +97,11 @@ func (d *DB) DeleteEdgeMethodologyBuiltinOverride(id string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("删除内置方法论 %q 覆盖行读取影响行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("内置方法论 %q 无覆盖行（已是默认值）", id)
 	}
 	return nil

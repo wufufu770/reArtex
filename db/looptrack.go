@@ -173,7 +173,10 @@ VALUES($1,$2,$3,$4) ON CONFLICT (intent_id) DO NOTHING`,
 	if err != nil {
 		return false, fmt.Errorf("落意图预测失败: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取意图预测插入行数失败: %w", err)
+	}
 	return n == 1, nil
 }
 
@@ -241,7 +244,11 @@ UPDATE contradictions SET resolved=true, resolution=$2 WHERE id=$1 AND resolved=
 	if err != nil {
 		return fmt.Errorf("消解矛盾失败: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取矛盾 %d 消解更新行数失败: %w", id, err)
+	}
+	if n == 0 {
 		return fmt.Errorf("矛盾 %d 不存在或已消解", id)
 	}
 	return nil
@@ -405,7 +412,10 @@ WHERE id=(SELECT id FROM gaps WHERE task_id=$1 AND kind=$2 AND status='open'
 	if err != nil {
 		return false, fmt.Errorf("闭合空缺失败: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取空缺闭合更新行数失败: %w", err)
+	}
 	return n == 1, nil
 }
 

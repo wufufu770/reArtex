@@ -1,3 +1,13 @@
+## 0.18.442 — fix(db/rowsaffected-config)：20处配置/通知/边缘RowsAffected显式上抛（STEP3-17 AR3a）
+
+**现状**：8 个 db 文件共 20 处吞 `RowsAffected()` 错误致误拒/错账。
+
+**落地**：统一 `n, err := res.RowsAffected()` + `%w` 上抛，仅 `err==nil` 时按 n 判业务哨兵；既有显式处理与最佳 effort 投递计数回退保持不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.441 — fix(db/rowsaffected-critical)：26处高影响RowsAffected显式上抛（STEP3-17 AR2）
 
 **现状**：`intent_conflicts`/`exploration`/`task_archives_restore`/`tasks`/`escalation` 共 26 处吞 `RowsAffected()` 错误，驱动读数失败误报 404/冲突/计数归零/错绑候选。
