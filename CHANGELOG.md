@@ -1,3 +1,13 @@
+## 0.18.421 — fix(logs/gap/restore)：3处rows.Err与恢复主密钥原子先置（STEP3-14 AJ3b）
+
+**现状**：`db/logs.go`（2 处）、`db/gap.go`、`db/edge_methodology.go` 漏检 `rows.Err()` 致分页/列表静默截断；`scripts/restore.sh` 在 `DROP DATABASE`/导入后才落位 `master_key`，密钥目标不可写时库已回滚而密文与审计链 HMAC 全失效。
+
+**落地**：4 处补 `rows.Err()` 上抛；恢复脚本在确认门通过后、`DROP DATABASE` 之前以同目录临时文件 + `chmod 600` + `cmp` + 原子 `mv` 先置主密钥，失败零破坏退出，链头预读/manifest 权威/逐字核对强度不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`bash -n scripts/restore.sh` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.420 — fix(legacy/triggers/playbook)：5处行迭代吞错收口（STEP3-14 AJ3a）
 
 **现状**：`db/legacy.go` 忽略 `usageRows` 查询错并继续 DELETE、`trigger_park.go`/`session_task_mirror.go`/`playbook.go` 吞 `Scan` 与漏 `rows.Err()`、`strategy_read_api.go` 200 返回部分统计。

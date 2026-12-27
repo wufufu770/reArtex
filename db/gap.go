@@ -146,5 +146,8 @@ FROM coverage_gaps WHERE task_id=$1`
 		}
 		out = append(out, g)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }

@@ -152,6 +152,35 @@ if [ "$answer" != "$RESTORE_DB" ]; then
   exit 1
 fi
 
+# 主密钥必须与库成对恢复（见 backup.sh 的 [4/4]）：库将回滚到备份时刻，密钥也
+# 必须是那一刻的那把，否则密文列解不开、审计链 HMAC（DeriveAuditKey）全部失效。
+# C-P2-2：落位必须**先于任何破坏性动作**——若目标不可写就零破坏退出，绝不出现
+# 「库已 DROP/导入而密钥没同步」。同目录临时文件 + chmod 600 + 原子 mv；
+# 备份集里没有 master_key 时不覆盖现有密钥，只提示——存量备份（早于本步）没有这一项。
+if [ -f "$BACKUP_DIR/master_key" ]; then
+  MASTER_KEY_DST="${ARTEX_MASTER_KEY_FILE:-./secrets/master_key}"
+  if [ -f "$MASTER_KEY_DST" ] && ! cmp -s "$BACKUP_DIR/master_key" "$MASTER_KEY_DST"; then
+    echo "⚠ 现有主密钥 $MASTER_KEY_DST 与备份里的不同：库将回滚到备份时刻，必须换成备份这把，否则密文列解不开。"
+  fi
+  MASTER_KEY_DIR="$(dirname "$MASTER_KEY_DST")"
+  MASTER_KEY_TMP=""
+  cleanup_master_key_tmp() { [ -z "$MASTER_KEY_TMP" ] || rm -f "$MASTER_KEY_TMP"; }
+  trap cleanup_master_key_tmp EXIT
+  mkdir -p "$MASTER_KEY_DIR" || { echo "✗ 无法创建主密钥目录 $MASTER_KEY_DIR——未做任何改动" >&2; exit 1; }
+  MASTER_KEY_TMP="$(mktemp "$MASTER_KEY_DIR/.master_key.XXXXXX")" || {
+    echo "✗ 无法在 $MASTER_KEY_DIR 创建主密钥临时文件（目标不可写？）——未做任何改动" >&2
+    exit 1
+  }
+  cp "$BACKUP_DIR/master_key" "$MASTER_KEY_TMP" || { echo "✗ 写入主密钥临时文件失败——未做任何改动" >&2; exit 1; }
+  chmod 600 "$MASTER_KEY_TMP" || { echo "✗ 设置主密钥临时文件权限 0600 失败——未做任何改动" >&2; exit 1; }
+  cmp -s "$BACKUP_DIR/master_key" "$MASTER_KEY_TMP" || { echo "✗ 主密钥临时文件与备份逐字节不一致——未做任何改动" >&2; exit 1; }
+  mv -f "$MASTER_KEY_TMP" "$MASTER_KEY_DST" || { echo "✗ 原子替换主密钥 $MASTER_KEY_DST 失败——未做任何改动" >&2; exit 1; }
+  MASTER_KEY_TMP=""
+  echo "   主密钥已按备份恢复 → $MASTER_KEY_DST"
+else
+  echo "   （备份集里没有 master_key：若当前启用着主密钥且库内有密文列，恢复后解不开——确认是否配套）"
+fi
+
 psql_in postgres <<SQL
 DROP DATABASE IF EXISTS "$RESTORE_DB" WITH (FORCE);
 CREATE DATABASE "$RESTORE_DB";
@@ -174,22 +203,6 @@ if [ "$HAVE_DATA" = "1" ]; then
     echo "✗ 解包后未找到目标工作目录 $DATA_DIR（归档成员与 DATA_DIR 不一致）" >&2
     exit 1
   }
-fi
-
-# 主密钥必须与库成对恢复（见 backup.sh 的 [4/4]）：库已回滚到备份时刻，密钥也
-# 必须是那一刻的那把，否则密文列解不开。备份集里没有 master_key 时不覆盖现有密钥，
-# 只提示——存量备份（早于本步）没有这一项。
-if [ -f "$BACKUP_DIR/master_key" ]; then
-  MASTER_KEY_DST="${ARTEX_MASTER_KEY_FILE:-./secrets/master_key}"
-  if [ -f "$MASTER_KEY_DST" ] && ! cmp -s "$BACKUP_DIR/master_key" "$MASTER_KEY_DST"; then
-    echo "⚠ 现有主密钥 $MASTER_KEY_DST 与备份里的不同：库已回滚到备份时刻，必须换成备份这把，否则密文列解不开。"
-  fi
-  mkdir -p "$(dirname "$MASTER_KEY_DST")"
-  cp "$BACKUP_DIR/master_key" "$MASTER_KEY_DST"
-  chmod 600 "$MASTER_KEY_DST"
-  echo "   主密钥已按备份恢复 → $MASTER_KEY_DST"
-else
-  echo "   （备份集里没有 master_key：若当前启用着主密钥且库内有密文列，恢复后解不开——确认是否配套）"
 fi
 
 echo "── [4/4] 审计链头核对（链头取自 db.sql.gz 的 COPY 数据，逐字比对不降级）"
