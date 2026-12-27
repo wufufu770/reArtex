@@ -15,6 +15,7 @@ import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
@@ -74,26 +75,59 @@ export default function StrategyAssembledPage() {
     note: string;
   } | null>(null);
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const [tasksError, setTasksError] = React.useState("");
+  const taskSeqRef = React.useRef(0);
+  const assembledSeqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      taskSeqRef.current += 1;
+      assembledSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadTasks = React.useCallback(async () => {
+    const seq = ++taskSeqRef.current;
+    setTasksError("");
+    try {
+      const r = await api.tasks();
+      if (!aliveRef.current || seq !== taskSeqRef.current) return;
+      setTasks(r.tasks);
+    } catch (e) {
+      if (!aliveRef.current || seq !== taskSeqRef.current) return;
+      const msg = `读取任务列表失败：${(e as Error).message}`;
+      setTasksError(msg);
+      toast.error(msg);
+    }
+  }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++assembledSeqRef.current;
+    setError("");
     try {
       const numeric = taskId === "__all__" ? undefined : Number(taskId);
       const goal = taskId === "__all__" ? undefined : tasks.find((t) => t.id === taskId)?.goal;
       const r = await api.strategyAssembled({ taskId: numeric, goal });
+      if (!aliveRef.current || seq !== assembledSeqRef.current) return;
       setData(r);
-    } catch (e) {
-      toast.error(`读取注入拼装失败：${(e as Error).message}`);
-    } finally {
       setLoaded(true);
+    } catch (e) {
+      if (!aliveRef.current || seq !== assembledSeqRef.current) return;
+      const msg = `读取注入拼装失败：${(e as Error).message}`;
+      setError(msg);
+      setData(null);
+      setLoaded(false);
+      toast.error(msg);
     }
   }, [taskId, tasks]);
 
   React.useEffect(() => {
-    api
-      .tasks()
-      .then((r) => setTasks(r.tasks))
-      .catch(() => setTasks([]));
-  }, []);
+    void loadTasks();
+  }, [loadTasks]);
 
   React.useEffect(() => {
     setLoaded(false);
@@ -130,6 +164,27 @@ export default function StrategyAssembledPage() {
       </div>
 
       <StrategyNav current="assembled" />
+
+      {(tasksError || error) && (
+        <Card className="border-destructive/40">
+          <CardContent className="flex flex-col items-start gap-2 py-4 text-sm text-destructive">
+            {tasksError && <p>{tasksError}</p>}
+            {error && <p>{error}</p>}
+            <div className="flex gap-2">
+              {tasksError && (
+                <Button size="sm" variant="outline" onClick={() => void loadTasks()}>
+                  重试任务列表
+                </Button>
+              )}
+              {error && (
+                <Button size="sm" variant="outline" onClick={() => void load()}>
+                  重试拼装
+                </Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {data && (
         <p className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">

@@ -53,6 +53,9 @@ export default function MitmPage() {
   const [status, setStatus] = React.useState<MitmStatus | null>(null);
   const [flows, setFlows] = React.useState<MitmFlow[]>([]);
   const [hostFilter, setHostFilter] = React.useState("");
+  // 输入框值（每键更新）与已应用的 host 过滤（点「应用」或回车才更新）分离，
+  // 避免打字触发 SSE 重连。
+  const [appliedHost, setAppliedHost] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [copiedTaskID, setCopiedTaskID] = React.useState<number | null>(null);
   const [detail, setDetail] = React.useState<{ flow: MitmFlow; req: string; resp: string } | null>(null);
@@ -60,13 +63,10 @@ export default function MitmPage() {
   const flowsSeqRef = React.useRef(0);
   const detailSeqRef = React.useRef(0);
   const projectIDRef = React.useRef(projectID);
-  const hostFilterRef = React.useRef(hostFilter);
+  const appliedHostRef = React.useRef("");
   React.useEffect(() => {
     projectIDRef.current = projectID;
   }, [projectID]);
-  React.useEffect(() => {
-    hostFilterRef.current = hostFilter;
-  }, [hostFilter]);
 
   const loadProjects = React.useCallback(() => {
     api
@@ -108,7 +108,7 @@ export default function MitmPage() {
           if (seq !== statusSeqRef.current || pid !== projectIDRef.current) return;
           setStatus(s);
           // 只有代理在跑才读 /flows；未运行时维持空态，不触发 404 toast。
-          if (s.running) loadFlows(pid, hostFilterRef.current);
+          if (s.running) loadFlows(pid, appliedHostRef.current);
           else setFlows([]);
         })
         .catch((e) => {
@@ -133,12 +133,14 @@ export default function MitmPage() {
     setDetail(null);
     setCopiedTaskID(null);
     setHostFilter("");
-    hostFilterRef.current = "";
+    setAppliedHost("");
+    appliedHostRef.current = "";
     if (!projectID) return;
     loadStatus(projectID);
   }, [projectID, loadStatus]);
 
   // 代理运行中：SSE 实时追加新流量 + 10s 兜底轮询（SSE 断链也不丢列表）。
+  // 只依赖 appliedHost：输入框逐键变化不会重连 SSE。
   const running = !!status?.running;
   React.useEffect(() => {
     if (!projectID || !running) return;
@@ -147,7 +149,7 @@ export default function MitmPage() {
       try {
         const m = JSON.parse(ev.data) as MitmFlow;
         // 与后端 /flows?host= 的精确匹配口径一致：过滤后不追加其它 host 的实时流量。
-        const host = hostFilter.trim();
+        const host = appliedHost.trim();
         if (host && m.host !== host) return;
         setFlows((rows) => (rows.some((r) => r.id === m.id) ? rows : [m, ...rows].slice(0, MITM_FLOW_LIMIT)));
       } catch {
@@ -156,13 +158,21 @@ export default function MitmPage() {
     };
     // 不在 onerror 里 close()：保留 EventSource 自带退避重连，另有 10s 轮询兜底。
     es.onerror = () => undefined;
-    loadFlows(projectID, hostFilter);
-    const timer = window.setInterval(() => loadFlows(projectID, hostFilter), 10_000);
+    loadFlows(projectID, appliedHost);
+    const timer = window.setInterval(() => loadFlows(projectID, appliedHost), 10_000);
     return () => {
       es.close();
       window.clearInterval(timer);
     };
-  }, [projectID, running, hostFilter, loadFlows]);
+  }, [projectID, running, appliedHost, loadFlows]);
+
+  const applyHostFilter = () => {
+    const host = hostFilter.trim();
+    setHostFilter(host);
+    setAppliedHost(host);
+    appliedHostRef.current = host;
+    if (projectID) loadFlows(projectID, host);
+  };
 
   async function copyTaskToken(taskID: number, token: string) {
     if (!(await copyText(token))) {
@@ -248,7 +258,7 @@ export default function MitmPage() {
               loadProjects();
               if (projectID) {
                 loadStatus(projectID);
-                if (running) loadFlows(projectID, hostFilter);
+                if (running) loadFlows(projectID, appliedHostRef.current);
               }
             }}
           >
@@ -336,16 +346,36 @@ export default function MitmPage() {
             ) : (
               <Badge variant="outline">{projectID > 0 && status ? "代理未运行" : "未选择项目"}</Badge>
             )}
-            <Input
-              aria-label="按 host 过滤"
-              placeholder="按 host 过滤（回车应用）"
-              className="h-8 w-56"
-              value={hostFilter}
-              onChange={(e) => setHostFilter(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && projectID) loadFlows(projectID, hostFilter);
-              }}
-            />
+            <div className="flex items-center gap-1.5">
+              <Input
+                aria-label="按 host 过滤"
+                placeholder="按 host 过滤（回车或点应用）"
+                className="h-8 w-56"
+                value={hostFilter}
+                onChange={(e) => setHostFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") applyHostFilter();
+                }}
+              />
+              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={applyHostFilter}>
+                应用
+              </Button>
+              {appliedHost && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-8 text-xs"
+                  onClick={() => {
+                    setHostFilter("");
+                    setAppliedHost("");
+                    appliedHostRef.current = "";
+                    if (projectID) loadFlows(projectID, "");
+                  }}
+                >
+                  清除
+                </Button>
+              )}
+            </div>
           </CardTitle>
         </CardHeader>
         <CardContent>

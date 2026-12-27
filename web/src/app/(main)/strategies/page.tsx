@@ -151,14 +151,28 @@ function StrategyRow({
 function StrategyTable({
   rows,
   loaded,
+  error,
+  onRetry,
   onEdit,
   onRevive,
 }: {
   rows: Strategy[];
   loaded: boolean;
+  error: string;
+  onRetry: () => void;
   onEdit: (strategy: Strategy) => void;
   onRevive: (strategy: Strategy) => void;
 }) {
+  if (error) {
+    return (
+      <div className="flex flex-col items-center gap-2 py-8 text-center text-destructive text-sm">
+        <p>{error}</p>
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          重试
+        </Button>
+      </div>
+    );
+  }
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -203,6 +217,7 @@ export default function StrategiesPage() {
   const [query, setQuery] = React.useState("");
   const [rows, setRows] = React.useState<Strategy[]>([]);
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState("");
   const [refreshing, setRefreshing] = React.useState(false);
 
   // 摄入学习弹窗：url 与粘贴文本二选一（后端优先抓 url）。
@@ -226,26 +241,46 @@ export default function StrategiesPage() {
   const lastRef = React.useRef<string>("");
   // 首屏失败要报一次，之后的轮询失败静默（下一轮自动重试）。
   const reportedRef = React.useRef(false);
+  // 状态筛选切换 / 组件卸载后，旧响应的序号作废，不覆盖新视图。
+  const seqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      seqRef.current += 1;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++seqRef.current;
+    setError("");
     try {
       const list = await api.strategies(state === ALL_STATES ? undefined : (state as StrategyState));
+      if (!aliveRef.current || seq !== seqRef.current) return;
       const sig = JSON.stringify(list);
-      if (sig === lastRef.current) return;
-      lastRef.current = sig;
-      setRows(list);
+      if (sig !== lastRef.current) {
+        lastRef.current = sig;
+        setRows(list);
+      }
+      setLoaded(true);
       reportedRef.current = false;
     } catch (e) {
+      if (!aliveRef.current || seq !== seqRef.current) return;
+      const msg = `读取策略库失败：${(e as Error).message}`;
+      setError(msg);
+      setLoaded(false);
       if (!reportedRef.current) {
         reportedRef.current = true;
-        toast.error(`读取策略库失败：${(e as Error).message}`);
+        toast.error(msg);
       }
-    } finally {
-      setLoaded(true);
     }
   }, [state]);
 
   React.useEffect(() => {
+    setLoaded(false);
+    lastRef.current = "";
     void load();
     const t = setInterval(() => void load(), POLL_MS);
     return () => clearInterval(t);
@@ -449,6 +484,8 @@ export default function StrategiesPage() {
             <StrategyTable
               rows={visible}
               loaded={loaded}
+              error={error}
+              onRetry={() => void load()}
               onEdit={openEdit}
               onRevive={(s) => {
                 setReviveTarget(s);

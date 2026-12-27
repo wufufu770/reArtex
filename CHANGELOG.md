@@ -1,3 +1,13 @@
+## 0.18.325 — fix(web)：策略/工作空间/偏锋/MITM/拦截资产 P2 修复（STEP3 C-P2-16/18/19）
+
+**现状**：策略四页读失败伪装空态且筛选无序号守卫；工作空间/目标追踪切目录/项目旧响应覆盖新视图；偏锋伪装空数据、MITM `hostFilter` 每敲一键重连 SSE、拦截资产规则失败伪装「暂无」。
+
+**落地**：策略四页显式错误态+重试+序号守卫；workspace/objectives 序号守卫且 mutation 使用当前有效 path/project；pianfeng `allSettled` 分项错误；mitm 拆 `appliedHost` 仅应用/回车重连；拦截资产错误态+重试。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.324 — fix(web)：记录/小程序/LLM 向导/Nuclei 交互修复（STEP3 C-P2-7/9/13/14）
 
 **现状**：删除 LLM 记录后统计与任务下拉不刷新；小程序历史切 AppID 串数据；LLM 新建向导改连接参数后保留过期「连通」结果可保存失效配置；Nuclei 每敲一键三路无守卫请求且详情加载中不可关闭。

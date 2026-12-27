@@ -20,8 +20,28 @@ import type { Strategy, StrategyPinQueue } from "@/lib/types";
 import { fmtDateTime, fmtScore } from "../_components/strategy-format";
 import { StrategyNav } from "../_components/strategy-nav";
 
-// PinQueueList 是复审清单的渲染：加载中 / 空态 / 表格三种。
-function PinQueueList({ queue, loaded }: { queue: Strategy[]; loaded: boolean }) {
+// PinQueueList 是复审清单的渲染：加载中 / 错误 / 空态 / 表格四种。
+function PinQueueList({
+  queue,
+  loaded,
+  error,
+  onRetry,
+}: {
+  queue: Strategy[];
+  loaded: boolean;
+  error: string;
+  onRetry: () => void;
+}) {
+  if (error) {
+    return (
+      <div className="flex flex-col items-center gap-2 py-8 text-center text-destructive text-sm">
+        <p>{error}</p>
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          重试
+        </Button>
+      </div>
+    );
+  }
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -98,25 +118,45 @@ function PinQueueList({ queue, loaded }: { queue: Strategy[]; loaded: boolean })
 export default function StrategyPinQueuePage() {
   const [data, setData] = React.useState<StrategyPinQueue | null>(null);
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState("");
 
   const lastRef = React.useRef<string>("");
   const reportedRef = React.useRef(false);
+  // 卸载后旧响应不再落地。
+  const seqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      seqRef.current += 1;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++seqRef.current;
+    setError("");
     try {
       const q = await api.strategyPinQueue();
+      if (!aliveRef.current || seq !== seqRef.current) return;
       const sig = JSON.stringify(q);
-      if (sig === lastRef.current) return;
-      lastRef.current = sig;
-      setData(q);
+      if (sig !== lastRef.current) {
+        lastRef.current = sig;
+        setData(q);
+      }
+      setLoaded(true);
       reportedRef.current = false;
     } catch (e) {
+      if (!aliveRef.current || seq !== seqRef.current) return;
+      const msg = `读取 pin 复审队列失败：${(e as Error).message}`;
+      setError(msg);
+      setLoaded(false);
+      setData(null);
       if (!reportedRef.current) {
         reportedRef.current = true;
-        toast.error(`读取 pin 复审队列失败：${(e as Error).message}`);
+        toast.error(msg);
       }
-    } finally {
-      setLoaded(true);
     }
   }, []);
 
@@ -171,10 +211,12 @@ export default function StrategyPinQueuePage() {
       <Card>
         <CardHeader>
           <CardTitle>复审清单</CardTitle>
-          <CardDescription>共 {queue.length} 条 · 堆积过线只表示「该让人看一眼了」，不代表任何自动动作</CardDescription>
+          <CardDescription>
+            {error ? "读取失败" : `共 ${queue.length} 条 · 堆积过线只表示「该让人看一眼了」，不代表任何自动动作`}
+          </CardDescription>
         </CardHeader>
         <CardContent>
-          <PinQueueList queue={queue} loaded={loaded} />
+          <PinQueueList queue={queue} loaded={loaded} error={error} onRetry={() => void load()} />
         </CardContent>
       </Card>
     </div>

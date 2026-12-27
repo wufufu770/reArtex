@@ -93,7 +93,25 @@ export default function ObjectivesPage() {
   const [newCriterion, setNewCriterion] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
 
+  // 项目切换与卸载后作废旧请求，避免旧项目响应覆盖新视图与 mutations 用错 project_id。
+  const projectIDRef = React.useRef(0);
+  const projectSeqRef = React.useRef(0);
+  const projectsSeqRef = React.useRef(0);
+  const initSeqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      projectSeqRef.current += 1;
+      projectsSeqRef.current += 1;
+      initSeqRef.current += 1;
+    };
+  }, []);
+
   const loadProjects = React.useCallback(async () => {
+    const seq = ++projectsSeqRef.current;
     const r = await http<{ projects: unknown[] }>("/personal/projects");
     const briefs = r.projects
       .map((raw) => {
@@ -106,11 +124,13 @@ export default function ObjectivesPage() {
         } satisfies PersonalProjectBrief;
       })
       .filter((p): p is PersonalProjectBrief => p !== null);
+    if (!aliveRef.current || seq !== projectsSeqRef.current) return briefs;
     setProjects(briefs);
     return briefs;
   }, []);
 
   const loadProject = React.useCallback(async (pid: number) => {
+    const seq = ++projectSeqRef.current;
     setLoading(true);
     setError("");
     try {
@@ -121,39 +141,47 @@ export default function ObjectivesPage() {
       const r = await http<{ objectives: unknown[] }>(
         `/personal/objectives?project_id=${encodeURIComponent(String(pid))}`,
       );
+      if (!aliveRef.current || seq !== projectSeqRef.current || pid !== projectIDRef.current) return;
       setObjectives(r.objectives.map(normalizeObjective).filter((o): o is PersonalObjectiveRow => o !== null));
     } catch (e) {
+      if (!aliveRef.current || seq !== projectSeqRef.current || pid !== projectIDRef.current) return;
       const msg =
         e instanceof ApiError ? `加载失败（HTTP ${e.status}）：${e.message}` : `加载失败：${(e as Error).message}`;
       setError(msg);
     } finally {
-      setLoading(false);
+      if (aliveRef.current && seq === projectSeqRef.current) setLoading(false);
     }
   }, []);
 
   React.useEffect(() => {
+    const seq = ++initSeqRef.current;
     void (async () => {
-      setLoading(true);
       try {
         const briefs = await loadProjects();
+        if (!aliveRef.current || seq !== initSeqRef.current) return;
         if (briefs.length > 0) {
+          projectIDRef.current = briefs[0].id;
           setProjectID(briefs[0].id);
           await loadProject(briefs[0].id);
         } else {
           setObjectives([]);
+          setLoading(false);
         }
       } catch (e) {
+        if (!aliveRef.current || seq !== initSeqRef.current) return;
         const msg =
           e instanceof ApiError ? `加载失败（HTTP ${e.status}）：${e.message}` : `加载失败：${(e as Error).message}`;
         setError(msg);
-      } finally {
         setLoading(false);
       }
     })();
   }, [loadProjects, loadProject]);
 
   const switchProject = async (pid: number) => {
+    initSeqRef.current += 1;
+    projectIDRef.current = pid;
     setProjectID(pid);
+    setObjectives([]);
     await loadProject(pid);
   };
 
@@ -170,7 +198,7 @@ export default function ObjectivesPage() {
       }
       await http(`/personal/objectives/${o.id}`, { method: "PATCH", body: JSON.stringify({ status }) });
       toast.success(status === "met" ? "目标已达成（判定通过）" : "状态已更新");
-      await loadProject(projectID);
+      await loadProject(projectIDRef.current);
     } catch (e) {
       const msg =
         e instanceof ApiError ? `流转失败（HTTP ${e.status}）：${e.message}` : `流转失败：${(e as Error).message}`;
@@ -181,7 +209,8 @@ export default function ObjectivesPage() {
   };
 
   const createObjective = async () => {
-    if (!projectID) {
+    const pid = projectIDRef.current;
+    if (!pid) {
       toast.error("先选择一个渗透测试项目");
       return;
     }
@@ -197,13 +226,13 @@ export default function ObjectivesPage() {
     try {
       await http("/personal/objectives", {
         method: "POST",
-        body: JSON.stringify({ project_id: projectID, title: newTitle.trim(), criterion: newCriterion.trim() }),
+        body: JSON.stringify({ project_id: pid, title: newTitle.trim(), criterion: newCriterion.trim() }),
       });
       toast.success("目标已创建");
       setCreateOpen(false);
       setNewTitle("");
       setNewCriterion("");
-      await loadProject(projectID);
+      await loadProject(projectIDRef.current);
     } catch (e) {
       const msg =
         e instanceof ApiError ? `创建失败（HTTP ${e.status}）：${e.message}` : `创建失败：${(e as Error).message}`;
@@ -236,7 +265,7 @@ export default function ObjectivesPage() {
           <Button
             size="sm"
             variant="outline"
-            onClick={() => void loadProject(projectID)}
+            onClick={() => void loadProject(projectIDRef.current)}
             disabled={loading || !projectID}
           >
             {loading ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}

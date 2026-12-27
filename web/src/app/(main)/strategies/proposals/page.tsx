@@ -20,16 +20,30 @@ import { DecisionDialog } from "../_components/decision-dialog";
 import { fmtDateTime, fmtJSON, PROPOSAL_STATUSES } from "../_components/strategy-format";
 import { StrategyNav } from "../_components/strategy-nav";
 
-// ProposalList 是提议清单的渲染：加载中 / 空态 / 表格三种。
+// ProposalList 是提议清单的渲染：加载中 / 错误 / 空态 / 表格四种。
 function ProposalList({
   rows,
   loaded,
+  error,
+  onRetry,
   onDecide,
 }: {
   rows: StrategyProposal[];
   loaded: boolean;
+  error: string;
+  onRetry: () => void;
   onDecide: (id: number, status: "approved" | "rejected") => void;
 }) {
+  if (error) {
+    return (
+      <div className="flex flex-col items-center gap-2 py-8 text-center text-destructive text-sm">
+        <p>{error}</p>
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          重试
+        </Button>
+      </div>
+    );
+  }
   if (!loaded) {
     return <p className="py-6 text-center text-muted-foreground text-sm">加载中…</p>;
   }
@@ -124,6 +138,7 @@ export default function StrategyProposalsPage() {
   const [status, setStatus] = React.useState<string>("pending");
   const [rows, setRows] = React.useState<StrategyProposal[]>([]);
   const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState("");
   // 待裁决的那一条：决定弹窗当前是在批还是在驳。
   const [decision, setDecision] = React.useState<{
     id: number;
@@ -132,26 +147,46 @@ export default function StrategyProposalsPage() {
 
   const lastRef = React.useRef<string>("");
   const reportedRef = React.useRef(false);
+  // 状态筛选切换 / 卸载后，旧请求序号作废，避免旧筛选结果覆盖新视图。
+  const seqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      seqRef.current += 1;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++seqRef.current;
+    setError("");
     try {
       const list = await api.strategyProposals(status);
+      if (!aliveRef.current || seq !== seqRef.current) return;
       const sig = JSON.stringify(list);
-      if (sig === lastRef.current) return;
-      lastRef.current = sig;
-      setRows(list);
+      if (sig !== lastRef.current) {
+        lastRef.current = sig;
+        setRows(list);
+      }
+      setLoaded(true);
       reportedRef.current = false;
     } catch (e) {
+      if (!aliveRef.current || seq !== seqRef.current) return;
+      const msg = `读取策略提议失败：${(e as Error).message}`;
+      setError(msg);
+      setLoaded(false);
       if (!reportedRef.current) {
         reportedRef.current = true;
-        toast.error(`读取策略提议失败：${(e as Error).message}`);
+        toast.error(msg);
       }
-    } finally {
-      setLoaded(true);
     }
   }, [status]);
 
   React.useEffect(() => {
+    setLoaded(false);
+    lastRef.current = "";
     void load();
   }, [load]);
 
@@ -203,7 +238,13 @@ export default function StrategyProposalsPage() {
               </SelectContent>
             </Select>
           </div>
-          <ProposalList rows={rows} loaded={loaded} onDecide={(id, st) => setDecision({ id, status: st })} />
+          <ProposalList
+            rows={rows}
+            loaded={loaded}
+            error={error}
+            onRetry={() => void load()}
+            onDecide={(id, st) => setDecision({ id, status: st })}
+          />
         </CardContent>
       </Card>
 

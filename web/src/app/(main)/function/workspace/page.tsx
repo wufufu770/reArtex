@@ -53,21 +53,46 @@ export default function WorkspacePage() {
   const [path, setPath] = React.useState("");
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState("");
   const [edit, setEdit] = React.useState<EditState | null>(null);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [mkdirName, setMkdirName] = React.useState("");
   const uploadRef = React.useRef<HTMLInputElement>(null);
+  // 服务端确认过的当前有效路径；mutation 用 ref 而非渲染闭包里的旧 path。
+  const pathRef = React.useRef("");
+  const seqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      seqRef.current += 1;
+    };
+  }, []);
 
   const load = React.useCallback((p: string) => {
+    const seq = ++seqRef.current;
     setLoading(true);
+    setError("");
     api
       .workspaceList(p)
       .then((r) => {
+        if (!aliveRef.current || seq !== seqRef.current) return;
         setEntries(r.entries);
         setPath(r.path);
+        pathRef.current = r.path;
       })
-      .catch((e) => toast.error(`读取目录失败：${(e as Error).message}`))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (!aliveRef.current || seq !== seqRef.current) return;
+        const msg = `读取目录失败：${(e as Error).message}`;
+        setError(msg);
+        setEntries([]);
+        toast.error(msg);
+      })
+      .finally(() => {
+        if (aliveRef.current && seq === seqRef.current) setLoading(false);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -100,7 +125,7 @@ export default function WorkspacePage() {
       .then(() => {
         toast.success("已保存");
         setEdit((cur) => (cur ? { ...cur, dirty: false, saving: false } : cur));
-        load(path);
+        load(pathRef.current);
       })
       .catch((err) => {
         toast.error(`保存失败：${(err as Error).message}`);
@@ -115,18 +140,19 @@ export default function WorkspacePage() {
       .workspaceDelete(e.path)
       .then(() => {
         toast.success("已删除");
-        load(path);
+        load(pathRef.current);
       })
       .catch((err) => toast.error(`删除失败：${(err as Error).message}`));
   };
 
   const doUpload = (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    const dir = pathRef.current;
     api
-      .workspaceUpload(path, Array.from(files))
+      .workspaceUpload(dir, Array.from(files))
       .then((r) => {
         toast.success(`已上传 ${r.uploaded} 个文件`);
-        load(path);
+        load(pathRef.current);
       })
       .catch((err) => toast.error(`上传失败：${(err as Error).message}`))
       .finally(() => {
@@ -137,14 +163,15 @@ export default function WorkspacePage() {
   const doMkdir = () => {
     const name = mkdirName.trim();
     if (!name) return;
-    const target = path ? `${path}/${name}` : name;
+    const dir = pathRef.current;
+    const target = dir ? `${dir}/${name}` : name;
     api
       .workspaceMkdir(target)
       .then(() => {
         toast.success("已创建目录");
         setMkdirOpen(false);
         setMkdirName("");
-        load(path);
+        load(pathRef.current);
       })
       .catch((err) => toast.error(`创建失败：${(err as Error).message}`));
   };
@@ -179,7 +206,7 @@ export default function WorkspacePage() {
           <Button variant="outline" size="sm" onClick={() => uploadRef.current?.click()}>
             <UploadIcon /> 上传
           </Button>
-          <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path)} title="刷新">
+          <Button variant="ghost" size="icon" className="size-8" onClick={() => load(pathRef.current)} title="刷新">
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
           <input ref={uploadRef} type="file" multiple className="hidden" onChange={(e) => doUpload(e.target.files)} />
@@ -198,7 +225,19 @@ export default function WorkspacePage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {entries.length === 0 && (
+              {error && (
+                <TableRow>
+                  <TableCell colSpan={4} className="py-10 text-center text-sm text-destructive">
+                    <div className="flex flex-col items-center gap-2">
+                      <span>{error}</span>
+                      <Button size="sm" variant="outline" onClick={() => load(pathRef.current)}>
+                        重试
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              )}
+              {!error && entries.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={4} className="text-muted-foreground py-10 text-center text-sm">
                     {loading ? "加载中…" : "空目录"}

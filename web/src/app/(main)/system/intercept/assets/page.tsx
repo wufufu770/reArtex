@@ -94,18 +94,40 @@ function frontValidate(form: RuleForm): string | null {
 export default function AssetInterceptPage() {
   const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [loaded, setLoaded] = React.useState(false);
+  const [error, setError] = React.useState("");
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<AssetInterceptRule | null>(null);
   const [form, setForm] = React.useState<RuleForm>(defaultForm());
   const [saving, setSaving] = React.useState(false);
+  const seqRef = React.useRef(0);
+  const aliveRef = React.useRef(true);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      seqRef.current += 1;
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++seqRef.current;
+    setError("");
     try {
-      setRules(await api.assetInterceptRules());
-    } catch {
-      toast.error("加载资产拦截规则失败");
+      const r = await api.assetInterceptRules();
+      if (!aliveRef.current || seq !== seqRef.current) return;
+      setRules(r);
+      setLoaded(true);
+    } catch (e) {
+      if (!aliveRef.current || seq !== seqRef.current) return;
+      const msg = `加载资产拦截规则失败：${(e as Error).message}`;
+      setError(msg);
+      setRules([]);
+      setLoaded(false);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (aliveRef.current && seq === seqRef.current) setLoading(false);
     }
   }, []);
 
@@ -206,18 +228,27 @@ export default function AssetInterceptPage() {
 
       <Card>
         <CardContent className="p-0">
-          {loading ? (
-            <p className="p-6 text-sm text-muted-foreground">加载中…</p>
-          ) : rules.length === 0 ? (
+          {error && (
+            <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
+              <BanIcon className="h-8 w-8 text-destructive/50" />
+              <p className="text-destructive text-sm">{error}</p>
+              <Button size="sm" variant="outline" onClick={() => void load()}>
+                重试
+              </Button>
+            </div>
+          )}
+          {!error && (loading || !loaded) && <p className="p-6 text-muted-foreground text-sm">加载中…</p>}
+          {!error && !loading && loaded && rules.length === 0 && (
             <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
               <BanIcon className="h-8 w-8 text-muted-foreground/40" />
-              <p className="text-sm text-muted-foreground">暂无资产拦截规则</p>
+              <p className="text-muted-foreground text-sm">暂无资产拦截规则</p>
               <Button size="sm" variant="outline" onClick={openNew}>
                 <PlusIcon className="h-4 w-4" />
                 新建第一条规则
               </Button>
             </div>
-          ) : (
+          )}
+          {!error && !loading && loaded && rules.length > 0 && (
             <Table>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
