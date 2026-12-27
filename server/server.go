@@ -3368,10 +3368,15 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
+	export, err := s.m.pg.ListFindingsForExportResult(filter, ids)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	fs := export.Findings
+	if export.Truncated {
+		// 显式暴露上限截断，不再静默丢行（DB 层 LIMIT +1 判定）。
+		w.Header().Set("X-Export-Truncated", "true")
 	}
 
 	stage, err := os.MkdirTemp("", "artex-finding-export-")

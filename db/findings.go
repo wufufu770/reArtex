@@ -529,10 +529,11 @@ type FindingFilter struct {
 	// 选中一个节点等于选中它的整棵子树。空 = 不按资产筛选。
 	AssetScope string
 
-	// 下面三个由 applyAssetScope 从 AssetScope 解析而来,调用方不用设置。
-	assetIDs  []int64 // 子树里所有资产 id
-	assetNone bool    // 只要「未关联资产」的发现
-	assetMiss bool    // 选中的节点在当前筛选下不存在 → 结果恒空
+	// 下面四个由 applyAssetScope 从 AssetScope 解析而来,调用方不用设置。
+	assetIDs       []int64 // 子树里所有资产 id
+	assetNone      bool    // 只要「未关联资产」的发现
+	assetMiss      bool    // 选中的节点在当前筛选下不存在 → 结果恒空
+	assetTruncated bool    // 子树资产 id 超过 findingAssetMaxRows 被裁掉
 }
 
 // FindingUnassignedTask is the task filter sentinel for findings whose task is
@@ -877,20 +878,29 @@ const (
 	findingPageMaxSize   = 200
 )
 
-// ListFindingsForExport returns findings for the 发现 page 导出功能，携带完整
-// report 字段、有界导出（findingExportMaxRows / findingExportMaxIDs）。
+// FindingExportResult 是一次发现导出的结果及显式截断标志。
+// Truncated=true 表示命中超过 findingExportMaxRows（或资产范围 id 被 20k 上限
+// 裁掉），HTTP 导出面必须把该标志透出，不得静默少导。
+type FindingExportResult struct {
+	Findings  []*DBFinding
+	Truncated bool
+}
+
+// ListFindingsForExportResult returns findings for the 发现 page 导出功能，携带
+// 完整 report 字段、有界导出（findingExportMaxRows / findingExportMaxIDs）与
+// 显式 Truncated 标志。多取一行即可判定是否截断，不再静默丢行。
 // ids 非空时按这批 finding id 精确导出(勾选导出),忽略 filter;ids 为空时按 filter
 // 导出(导出当前筛选/全部)。结果按严重等级降序、再按时间倒序,与「导出汇总报告」
 // 的分组顺序一致。
-func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, error) {
+func (d *DB) ListFindingsForExportResult(f FindingFilter, ids []int64) (FindingExportResult, error) {
 	if err := d.EnsureFindingLevelsSchema(); err != nil {
-		return nil, err
+		return FindingExportResult{}, err
 	}
 	if err := d.EnsureFindingReproductionSchema(); err != nil {
-		return nil, err
+		return FindingExportResult{}, err
 	}
 	if len(ids) > findingExportMaxIDs {
-		return nil, fmt.Errorf("一次最多导出 %d 条指定 finding（收到 %d 条），请分批导出", findingExportMaxIDs, len(ids))
+		return FindingExportResult{}, fmt.Errorf("一次最多导出 %d 条指定 finding（收到 %d 条），请分批导出", findingExportMaxIDs, len(ids))
 	}
 	// 同事务批量写入的 created_at 可能完全相同，末尾以 f.id DESC 兜底保证行序确定。
 	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 WHEN 'info' THEN 0 ELSE 0 END DESC, f.created_at DESC, f.id DESC`
@@ -910,36 +920,52 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 			WHERE f.id IN (` + strings.Join(ph, ",") + `)
 			` + order + `
 			LIMIT $` + strconv.Itoa(len(ids)+1)
-		args = append(args, findingExportMaxRows)
+		args = append(args, findingExportMaxRows+1)
 	} else {
 		scoped, err := d.applyAssetScope(f)
 		if err != nil {
-			return nil, err
+			return FindingExportResult{}, err
 		}
+		f = scoped
 		where, wargs := scoped.where()
 		q = `SELECT ` + cols + `
 			FROM findings f
 			` + findingSelectJoin + where + `
 			` + order + `
 			LIMIT $` + strconv.Itoa(len(wargs)+1)
-		args = append(wargs, findingExportMaxRows)
+		args = append(wargs, findingExportMaxRows+1)
 	}
 
 	rows, err := d.Query(q, args...)
 	if err != nil {
-		return nil, err
+		return FindingExportResult{}, err
 	}
 	defer rows.Close()
 
 	var out []*DBFinding
 	for rows.Next() {
-		f, err := scanFindingRow(rows, true, true)
+		item, err := scanFindingRow(rows, true, true)
 		if err != nil {
-			return nil, err
+			return FindingExportResult{}, err
 		}
-		out = append(out, f)
+		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return FindingExportResult{}, err
+	}
+	truncated := f.assetTruncated || len(out) > findingExportMaxRows
+	if len(out) > findingExportMaxRows {
+		out = out[:findingExportMaxRows]
+	}
+	return FindingExportResult{Findings: out, Truncated: truncated}, nil
+}
+
+// ListFindingsForExport returns findings for the 发现 page 导出功能，携带完整
+// report 字段、有界导出（findingExportMaxRows / findingExportMaxIDs）。
+// 兼容旧签名；需要显式截断标志的调用方请用 ListFindingsForExportResult。
+func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, error) {
+	res, err := d.ListFindingsForExportResult(f, ids)
+	return res.Findings, err
 }
 
 // FindingStats is the whole-table aggregate powering the 发现 page's stat cards

@@ -258,12 +258,46 @@ type Traffic struct {
 	platformChannels atomic.Pointer[platformChannelSet]
 }
 
+// hardenBlobTree 对历史 0755/0644 的 _blobs 树做最小 chmod 兼容迁移：
+// 只收紧目录到 0700、常规文件到 0600，不跟随符号链接，与 evidence/store.go
+// 的留证目录权限口径一致。
+func hardenBlobTree(root string) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		switch {
+		case d.IsDir():
+			if info.Mode().Perm() != 0o700 {
+				return os.Chmod(path, 0o700)
+			}
+		case d.Type().IsRegular():
+			if info.Mode().Perm() != 0o600 {
+				return os.Chmod(path, 0o600)
+			}
+		}
+		return nil
+	})
+}
+
 // Open initializes the traffic tree, blob store and SQLite index under dir.
 func Open(dir, addr string) (*Traffic, error) {
-	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+	blobs := filepath.Join(dir, "_blobs")
+	for _, d := range []string{dir, filepath.Join(dir, "_index"), blobs, filepath.Join(dir, "_ca")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
+		// t.TempDir / 已有目录不受 MkdirAll 的 perm 参数影响，显式收紧。
+		if err := os.Chmod(d, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	if err := hardenBlobTree(blobs); err != nil {
+		return nil, fmt.Errorf("收紧 _blobs 权限: %w", err)
 	}
 	// busy_timeout is a per-connection setting, so it belongs in the DSN rather
 	// than in a one-off Exec: the pool opens connections on demand, and an Exec
@@ -906,9 +940,11 @@ func (t *Traffic) recordExchange(f *mproxy.Flow, meta exchangeMeta) {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
+	// 全量单调序号（不取模）：同秒超过 10000 条时 %04d+n%10000 会回绕并重名，
+	// 配合显式 INSERT 会丢取证正文；保留「时间戳-序号」形态但序号不封顶。
 	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := fmt.Sprintf("%d-%d", now.Unix(), n)
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -928,7 +964,8 @@ func (t *Traffic) recordExchange(f *mproxy.Flow, meta exchangeMeta) {
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,egress_task_id,egress_decision)
+	// 显式 INSERT：id 冲突必须报错放弃，绝不 REPLACE 覆盖既有取证记录。
+	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,egress_task_id,egress_decision)
 VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
 		len(f.Request.Body), len(f.Response.Body), meta.TaskID, meta.Decision)
@@ -942,7 +979,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
 		return
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+	if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
@@ -1016,15 +1053,26 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	// One bucket level (256 buckets) is enough to keep any single directory small;
 	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
-	if err := os.MkdirAll(blobDir, 0o755); err != nil {
+	if err := os.MkdirAll(blobDir, 0o700); err != nil {
 		log.Printf("[traffic] 创建 blob 目录失败：%v", err)
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
+	if err := os.Chmod(blobDir, 0o700); err != nil {
+		log.Printf("[traffic] 收紧 blob 目录权限失败：%v", err)
+		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+	}
 	blobPath := filepath.Join(blobDir, h+".bin")
-	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
+	if info, err := os.Stat(blobPath); os.IsNotExist(err) {
+		if err := os.WriteFile(blobPath, body, 0o600); err != nil {
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+		}
+	} else if err == nil && !info.Mode().IsDir() {
+		// 归档恢复等旁路可能写入宽松权限；顺手收紧，不改写正文。
+		if info.Mode().Perm() != 0o600 {
+			if err := os.Chmod(blobPath, 0o600); err != nil {
+				log.Printf("[traffic] 收紧 blob %s 权限失败：%v", h, err)
+			}
 		}
 	}
 	sb := storedBody{hash: h, index: indexText()}
@@ -1778,12 +1826,14 @@ func (t *Traffic) Count() (int, error) {
 // blobs are shared across hosts and so are garbage-collected afterwards rather
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
-	like := "%" + host + "%"
+	// instr(host, ?) > 0 是字面子串匹配：host 形如 "%" 或 "_" 时不会被当成
+	// LIKE 通配符删光全库，与 UI 的包含筛选语义一致。
+	const match = `instr(host, ?) > 0`
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	// Resolved before the rows go away: with a substring match, the index is the
 	// only record of which host directories the filter actually hit.
-	legacy, err := t.hostTrees(`host LIKE ?`, like)
+	legacy, err := t.hostTrees(match, host)
 	if err != nil {
 		return 0, err
 	}
@@ -1792,7 +1842,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	n, err := t.deleteWhere(tx, `host LIKE ?`, like)
+	n, err := t.deleteWhere(tx, match, host)
 	if err != nil {
 		return 0, err
 	}

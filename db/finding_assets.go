@@ -177,17 +177,23 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where+
 
 	tree := &FindingAssetTree{Nodes: []FindingAssetNode{}, FindingTotal: len(hits)}
 	if len(hits) >= findingAssetMaxHits {
-		tree.Truncated = true
-		tree.DroppedKinds = append(tree.DroppedKinds, "overflow")
+		markFindingAssetTruncated(tree, "overflow")
 	}
-	byID, err := d.loadFindingAssetRows(assetIDs)
+	byID, rowsTruncated, err := d.loadFindingAssetRows(assetIDs)
 	if err != nil {
 		return nil, err
 	}
+	if rowsTruncated {
+		markFindingAssetTruncated(tree, "overflow")
+	}
 
 	nodes, parentOf := d.assembleFindingAssetNodes(byID)
-	if err := d.attachCompanyNodes(nodes, parentOf); err != nil {
+	companyTruncated, err := d.attachCompanyNodes(nodes, parentOf)
+	if err != nil {
 		return nil, err
+	}
+	if companyTruncated {
+		markFindingAssetTruncated(tree, "overflow")
 	}
 
 	// 计数:一条发现沿它每个资产的祖先链向上,收集去重后的 key 集合再逐个 +1,
@@ -233,6 +239,17 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where+
 	return tree, nil
 }
 
+// markFindingAssetTruncated 统一在树上标记截断及被裁掉的层级，去重 DroppedKinds。
+func markFindingAssetTruncated(tree *FindingAssetTree, kind string) {
+	tree.Truncated = true
+	for _, k := range tree.DroppedKinds {
+		if k == kind {
+			return
+		}
+	}
+	tree.DroppedKinds = append(tree.DroppedKinds, kind)
+}
+
 // countFinding 把一条发现累加到节点上(总数 / 严重度分桶 / 最近发现时间)。
 func countFinding(n *FindingAssetNode, h findingAssetHit) {
 	if n == nil {
@@ -256,25 +273,27 @@ func countFinding(n *FindingAssetNode, h findingAssetHit) {
 
 // loadFindingAssetRows 读取命中的资产行,并逐轮补齐祖先(service 的宿主域名/IP、
 // 子域名的根域名)。祖先自身可能没有任何发现,但树需要它们才能成形。
-func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, error) {
+// 第二个返回值显式上抛因 findingAssetMaxRows 上限造成的截断。
+func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, bool, error) {
 	byID := map[int64]*assetRow{}
 	if len(ids) == 0 {
-		return byID, nil
+		return byID, false, nil
 	}
 	idList := make([]int64, 0, len(ids))
 	for id := range ids {
 		idList = append(idList, id)
 	}
-	if len(idList) > findingAssetMaxRows {
+	truncated := len(idList) > findingAssetMaxRows
+	if truncated {
 		idList = idList[:findingAssetMaxRows]
 	}
 	rows, err := d.Query(`SELECT `+findingAssetSelectCols+` FROM assets a WHERE a.id = ANY($1::bigint[])`, idList)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	found, err := scanAssetRows(rows)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, a := range found {
 		byID[a.id] = a
@@ -287,15 +306,16 @@ func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, erro
 		if want.empty() {
 			break
 		}
-		added, err := d.loadAssetsByHost(want, byID)
+		added, childTruncated, err := d.loadAssetsByHost(want, byID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		truncated = truncated || childTruncated
 		if added == 0 {
 			break
 		}
 	}
-	return byID, nil
+	return byID, truncated, nil
 }
 
 // missingHosts 是一轮补齐里要去库里找的宿主标识,按目标资产类型分开。
@@ -398,15 +418,22 @@ func isIPLiteral(host string) bool {
 	return strings.Count(host, ".") == 3
 }
 
-// loadAssetsByHost 按宿主标识批量补齐资产行,返回本轮新增的行数。
-func (d *DB) loadAssetsByHost(want missingHosts, byID map[int64]*assetRow) (int, error) {
+// loadAssetsByHost 按宿主标识批量补齐资产行,返回本轮新增的行数及是否因
+// findingAssetMaxRows 上限丢弃了宿主或资产行。
+func (d *DB) loadAssetsByHost(want missingHosts, byID map[int64]*assetRow) (int, bool, error) {
 	added := 0
+	truncated := false
 	load := func(q string, arg []string) error {
-		if len(arg) == 0 || len(byID) >= findingAssetMaxRows {
+		if len(arg) == 0 {
+			return nil
+		}
+		if len(byID) >= findingAssetMaxRows {
+			truncated = true
 			return nil
 		}
 		if len(arg) > findingAssetMaxRows {
 			arg = arg[:findingAssetMaxRows]
+			truncated = true
 		}
 		rows, err := d.Query(q, arg)
 		if err != nil {
@@ -418,6 +445,7 @@ func (d *DB) loadAssetsByHost(want missingHosts, byID map[int64]*assetRow) (int,
 		}
 		for _, a := range found {
 			if len(byID) >= findingAssetMaxRows {
+				truncated = true
 				break
 			}
 			if _, ok := byID[a.id]; ok {
@@ -430,21 +458,21 @@ func (d *DB) loadAssetsByHost(want missingHosts, byID map[int64]*assetRow) (int,
 	}
 	if err := load(`SELECT `+findingAssetSelectCols+` FROM assets a
 WHERE a.type='service' AND (a.domain = ANY($1::text[]) OR a.ip = ANY($1::text[]))`, want.services); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if err := load(`SELECT `+findingAssetSelectCols+` FROM assets a
 WHERE a.type='subdomain' AND a.domain = ANY($1::text[])`, want.domains); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if err := load(`SELECT `+findingAssetSelectCols+` FROM assets a
 WHERE a.type='ip' AND a.ip = ANY($1::text[])`, want.ips); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if err := load(`SELECT `+findingAssetSelectCols+` FROM assets a
 WHERE a.type='root_domain' AND a.domain = ANY($1::text[])`, want.roots); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return added, nil
+	return added, truncated, nil
 }
 
 // assembleFindingAssetNodes 把资产行变成节点并连上父子关系。父节点缺位时(库里
@@ -534,7 +562,8 @@ func (d *DB) assembleFindingAssetNodes(byID map[int64]*assetRow) (map[string]*Fi
 
 // attachCompanyNodes 给顶层资产(根域名 / IP / 应用)补企业父节点——只有资产确实
 // 归属了企业才会出现企业层,没归属的资产仍然自己就是顶层。
-func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map[string]string) error {
+// 返回值显式上抛企业 id 超过 findingAssetMaxRows 的截断。
+func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map[string]string) (bool, error) {
 	want := map[int64]bool{}
 	for _, n := range nodes {
 		if n.Parent != "" || n.CompanyID <= 0 {
@@ -546,18 +575,19 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 		}
 	}
 	if len(want) == 0 {
-		return nil
+		return false, nil
 	}
 	ids := make([]int64, 0, len(want))
 	for id := range want {
 		ids = append(ids, id)
 	}
-	if len(ids) > findingAssetMaxRows {
+	truncated := len(ids) > findingAssetMaxRows
+	if truncated {
 		ids = ids[:findingAssetMaxRows]
 	}
 	rows, err := d.Query(`SELECT id, COALESCE(name,'') FROM companies WHERE id = ANY($1::bigint[])`, ids)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer rows.Close()
 	names := map[int64]string{}
@@ -565,12 +595,12 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 		var id int64
 		var name string
 		if err := rows.Scan(&id, &name); err != nil {
-			return err
+			return false, err
 		}
 		names[id] = name
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return false, err
 	}
 	for id, name := range names {
 		key := companyKey(id)
@@ -596,7 +626,7 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 			parentOf[n.Key] = key
 		}
 	}
-	return nil
+	return truncated, nil
 }
 
 // sortFindingAssetNodes 排序:发现多的在前,同数按标签;「未关联资产」恒在最后。
@@ -629,8 +659,7 @@ func truncateFindingAssetTree(tree *FindingAssetTree, maxNodes int) {
 			kept = append(kept, n)
 		}
 		tree.Nodes = kept
-		tree.Truncated = true
-		tree.DroppedKinds = append(tree.DroppedKinds, kind)
+		markFindingAssetTruncated(tree, kind)
 		if len(tree.Nodes) <= maxNodes {
 			return
 		}
@@ -638,8 +667,16 @@ func truncateFindingAssetTree(tree *FindingAssetTree, maxNodes int) {
 	// 最终硬帽：整层丢弃后仍超限（例如海量子域名/根域名）时按排序截断，
 	// 保证导出体积严格受 maxNodes 约束。
 	tree.Nodes = tree.Nodes[:maxNodes]
-	tree.Truncated = true
-	tree.DroppedKinds = append(tree.DroppedKinds, "overflow")
+	markFindingAssetTruncated(tree, "overflow")
+}
+
+// capScopeAssetIDs 对范围解析出的资产 id 集合做 20k 限幅，并显式置位截断标记。
+func capScopeAssetIDs(f FindingFilter) FindingFilter {
+	if len(f.assetIDs) > findingAssetMaxRows {
+		f.assetIDs = f.assetIDs[:findingAssetMaxRows]
+		f.assetTruncated = true
+	}
+	return f
 }
 
 // applyAssetScope 把 AssetScope(节点 key)解析成可用于 SQL 的资产 id 集合。选中
@@ -689,10 +726,7 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 	if len(f.assetIDs) == 0 {
 		f.assetMiss = true
 	}
-	if len(f.assetIDs) > findingAssetMaxRows {
-		f.assetIDs = f.assetIDs[:findingAssetMaxRows]
-	}
-	return f, nil
+	return capScopeAssetIDs(f), nil
 }
 
 // assetIDContainments 把资产 id 变成 jsonb 包含判断的右操作数集合,配合

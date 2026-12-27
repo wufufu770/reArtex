@@ -48,6 +48,8 @@ func TestOtherUpstreamPlainHTTPHostChange(t *testing.T) {
 }
 
 func TestPlainHTTPKeepAliveDoesNotCrossHosts(t *testing.T) {
+	// 本用例用环回 httptest 双端点验证 keep-alive 不跨主机，需显式放开环回出网守卫。
+	t.Setenv("ARTEX_TRAFFIC_EGRESS_ALLOW_LOOPBACK", "1")
 	type seen struct{ path, cookie, auth string }
 	var mu sync.Mutex
 	got := map[string][]seen{}

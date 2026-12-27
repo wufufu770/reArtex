@@ -787,6 +787,16 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 // 标识符名保留（既有测试引用它），只改值。
 const browserMCPName = "playwright-cli"
 
+// mcpLogRedactRaw 用统一的 MCP 脱敏器把可能含凭据的路径/地址打码后再记日志。
+// target 的 EnvFile 路径会被整段抹掉；URL 形态走 redactExternalTransportError
+// 剥 userinfo/query/fragment，裸路径则借 target.EnvFile 精确替换兜底。
+func mcpLogRedactRaw(raw string, target *pgdb.MCPServer) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	return mcpRedactDiscoverError(errors.New(raw), target)
+}
+
 // syncBrowserMCPProxy reconciles the seeded browser MCP's proxy args + CA env with
 // the current traffic-capture state: capture on → route Playwright through the
 // recording proxy (--proxy-server) and trust its MITM CA (NODE_EXTRA_CA_CERTS);
@@ -795,7 +805,7 @@ const browserMCPName = "playwright-cli"
 func (m *Manager) syncBrowserMCPProxy() {
 	servers, err := m.pg.ListMCP()
 	if err != nil {
-		log.Printf("[mcp] browser 代理同步: 读取 MCP 列表失败: %v", err)
+		log.Printf("[mcp] browser 代理同步: 读取 MCP 列表失败: %s", mcpRedactDiscoverError(err, nil))
 		return
 	}
 	var srv *pgdb.MCPServer
@@ -823,7 +833,9 @@ func (m *Manager) syncBrowserMCPProxy() {
 	// 把 NODE_EXTRA_CA_CERTS 并入 env_file（fail-visible，不伪装成同步成功）。
 	if srv.EnvFile != "" {
 		if cert != "" {
-			log.Printf("[mcp] browser MCP 的 env 走 env_file(%s)：捕获代理 CA 无法写 env 列——请把 NODE_EXTRA_CA_CERTS 指向 %s 并入该文件，否则浏览器不信任捕获代理证书", srv.EnvFile, cert)
+			log.Printf("[mcp] browser MCP 的 env 走 %s：捕获代理 CA 无法写 env 列——请把 NODE_EXTRA_CA_CERTS 指向 %s 并入该文件，否则浏览器不信任捕获代理证书",
+				mcpLogRedactRaw(srv.EnvFile, srv),
+				mcpLogRedactRaw(cert, &pgdb.MCPServer{EnvFile: cert}))
 		}
 	} else {
 		env := decodeStrMap(srv.Env)
@@ -834,11 +846,12 @@ func (m *Manager) syncBrowserMCPProxy() {
 		srv.Env = encodeJSON(env)
 	}
 	if _, err := m.pg.SaveMCP(srv); err != nil {
-		log.Printf("[mcp] browser 代理同步失败: %v", err)
+		log.Printf("[mcp] browser 代理同步失败: %s", mcpRedactDiscoverError(err, srv))
 		return
 	}
 	if proxy != "" {
-		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s)", proxy, cert)
+		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s)",
+			mcpLogRedactRaw(proxy, srv), mcpLogRedactRaw(cert, &pgdb.MCPServer{EnvFile: cert}))
 	} else {
 		log.Printf("[mcp] browser MCP 已移除捕获代理配置")
 	}

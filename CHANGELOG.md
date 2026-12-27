@@ -1,3 +1,13 @@
+## 0.18.494 — fix(traffic/export)：blob 权限/ID 回绕/LIKE/审计脱敏与导出截断显式化（W3e）
+
+**现状（替换后审查报告 §3.1 发现 4/5/6、§3.3 D3/D4、S3-22D F5）**：traffic blob 落盘 0755/0644 与 evidence 0700/0600 不一致；`recordExchange` `%d-%04d` 同秒 >10000 回绕 `INSERT OR REPLACE` 覆盖取证；`DeleteHost` LIKE 未转义 `%`/`_`；出网拒绝审计写明文 URL；未归属分支字面 IP 不查受限段；`[mcp]` 部分日志裸打 EnvFile/err；发现导出 2000 与资产树 20k 静默截断。
+
+**落地**：blob 目录/文件收紧 `0o700`/`0o600` + `hardenBlobTree` 既有树最小 chmod 迁移；exchange id 改单调全量序号 + 显式 `INSERT`；DeleteHost 改 `instr(host, ?) > 0`；`auditPayload` 对 URL/Reason 脱敏且未归属分支用 `CheckHost(AllowHostFunc=nil)`；`server/manager.go` `[mcp]` 日志脱敏；`FindingExportResult`/`ListFindingsForExportResult` `LIMIT +1` 显式 `Truncated`，资产树 20k 截断合并进 `tree.Truncated`/`assetTruncated`，`server/server.go` 导出响应加 `X-Export-Truncated: true`。
+
+**验证**：先红后绿，`./traffic` 整包 22.8s、`./db` 定向 49.7s、`TestSyncBrowserMCPProxyLogsRedactCredentials` 全绿；`go build ./...`/`go vet ./...` 干净；`traffic/separate_client_test.go` 环回用例显式开 `ARTEX_TRAFFIC_EGRESS_ALLOW_LOOPBACK=1`。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.493 — fix(validation)：租约归属 CAS/预算原子轮转/worker 恢复/UTF-8 截断（W3a）
 
 **现状（替换后审查报告 §3.3 D1/D2、§3.4 P2-3、S3-22A 发现 3）**：`SetValidationRetest` 只判 `status='leased'` 漏 `lease_owner`，旧 worker 可覆写新租约；`LeaseDueValidations` 三步非同事务且缺 `attempts < max_attempts`；自动验证 worker 无 recover；三处 `last_error` 2000B 字节截断劈碎 UTF-8 致 22021、状态滞留 `leased`。

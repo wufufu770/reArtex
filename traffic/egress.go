@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,17 +108,57 @@ func (g DBEgressScope) RecordEgressDecision(ctx context.Context, d EgressDecisio
 	return err
 }
 
+var (
+	// auditURLRe 抓 reason 文本里可能夹带的 http(s) 地址。
+	auditURLRe = regexp.MustCompile(`(?i)https?://[^\s"'<>（）「」『』，,;；。]+`)
+	// auditCredQueryRe 兜底抹掉凭据查询参数（防御纵深，覆盖未带 scheme 的串）。
+	auditCredQueryRe = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|access[_-]?token|token|secret|password|passwd|pwd|auth|sig|signature)=)[^&\s"'<>]+`)
+)
+
+// auditSafeURL 剥掉 URL 的 userinfo / query / fragment，只留 scheme + host + path；
+// 不可解析时 fail-closed 返回 [REDACTED]。只用于审计链，不改流量取证录制正文。
+func auditSafeURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "[REDACTED]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// auditRedactURL 对空 URL 保持空串，其余走 auditSafeURL。
+func auditRedactURL(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	return auditSafeURL(raw)
+}
+
+// auditRedactReason 在保留「[agent 出网] …」等前缀语义与人类说明的前提下，
+// 脱敏 reason 中夹带的 URL（含 userinfo/query/fragment）与凭据查询参数。
+func auditRedactReason(reason string) string {
+	clean := auditURLRe.ReplaceAllStringFunc(reason, func(raw string) string {
+		trimmed := strings.TrimRight(raw, ".,;:!?)】）」』")
+		return auditSafeURL(trimmed) + raw[len(trimmed):]
+	})
+	return auditCredQueryRe.ReplaceAllString(clean, "${1}***")
+}
+
 // auditPayload 是判定进审计链的 JSON 形态：reason_code 与 reason 并存，
-// 前者供机器聚合、后者给人读。
+// 前者供机器聚合、后者给人读；url 与 reason 均经脱敏，凭据不落审计链。
 func (d EgressDecision) auditPayload() []byte {
 	payload, err := json.Marshal(map[string]any{
 		"task_id":     d.TaskID,
 		"attributed":  d.Attributed,
 		"host":        d.Host,
-		"url":         d.URL,
+		"url":         auditRedactURL(d.URL),
 		"method":      d.Method,
 		"allowed":     d.Allowed,
-		"reason":      d.Reason,
+		"reason":      auditRedactReason(d.Reason),
 		"reason_code": d.ReasonCode,
 	})
 	if err != nil {
@@ -498,6 +539,17 @@ func (t *Traffic) egressDecide(ctx context.Context, req *http.Request, taskID in
 		return d
 	}
 	if !attributed {
+		// 未归属分支用 AllowHostFunc=nil 的 CheckHost（而非 CheckDestination）：
+		// 后者对字面 IP 提前返回，跳过 checkHostLiteral 的受限段判定，使通道白名单
+		// /项目 scope 里写的 127.0.0.1 等字面受限 IP 绕开段规则；不改 Tier-0
+		// netguard/netguard.go。归属分支仍走下方带任务身份的 CheckHost。
+		guard := t.egressPolicy()
+		guard.AllowHostFunc = nil
+		if err := guard.CheckHost(ctx, d.Host); err != nil {
+			d.Reason = err.Error()
+			d.ReasonCode = egressDenyReasonCode(d.Host, err)
+			return d
+		}
 		// 平台通道例外单独判定（白名单），不在这里开后门。
 		if ch, ok := t.platformChannelAllowed(req); ok {
 			d.Allowed = true
