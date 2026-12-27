@@ -337,10 +337,10 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-14 | 0.18.41（A59-3，本地提交未推送） | agent/toolpolicy.go | AUTO-59 A59-3：agent/toolpolicy.go 把 pc.WorkingDir 交给 checkActionGateWithWorkDir（AUTO-59 运行面身份第三面；Tier-0 一行，唯一放行开关，失败方向仍是删不了） | 用户已显式授权全部 Tier-0 改动；本轮指示「认账，SD-7 后连续实施 A59-1..A59-5」 |
 | 2026-12-18 | 0.18.67（本地提交未推送） | internal/sod/chain.go（taskInternalWriteTools 新增 list_task_worker_traces / search_task_worker_traces 两行只读条目及安全前提注释，含相邻两行 gofmt 空白对齐）、internal/sod/task_internal_host_tools_test.go（新增；internal/sod/ 是整目录 Tier-0，测试文件不豁免）及本登记行 | A-16 Tier-0 例外（0.18.67）：reporter 已绑定且其种子提示词第 3 步要求调用的两个跨任务只读 host 工具 list_task_worker_traces / search_task_worker_traces 未登记在 internal/sod/chain.go 的 taskInternalWriteTools，落到意图规整后按「无可判定目标」fail-closed 误拒；本卡仅向该任务内表加两行只读条目（跳过 LLM 规整、scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑，不改 sodpolicy.NotGatedTools、不改任何既有测试文件 | 用户 2026-12-18 明确授权本 Tier-0 卡按 A-16 流程修改（卡面「已获用户 A-16 授权」）；影响面：仅跳过 LLM 意图规整（scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑；工具仍进 SoD 链（GatedTool=true）且不在 sodpolicy.NotGatedTools；未改任何既有测试文件；回滚 = 单提交 revert |
 
-**0.18.68–0.18.340 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
-0.18.340 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.340 追加登记
-（append-only）」表中（含 0.18.68、0.18.69、0.18.71…0.18.334、0.18.340；当前
-0.18.340 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
+**0.18.68–0.18.350 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
+0.18.350 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.350 追加登记
+（append-only）」表中（含 0.18.68、0.18.69、0.18.71…0.18.334、0.18.340、
+0.18.343–0.18.346 与两条历史校正行、0.18.350；当前 0.18.350 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
 行，不删除、不改写任何历史行。
 
 以后新增例外按上表格式追加。清单一经登记不得删除——撤销某次例外等于要求把文件改回去，
@@ -476,3 +476,4 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-27 | 0.18.344（本地提交未推送） | pathguard/pathguard.go、pathguard/tokens.go | STEP3 三轮安全门 P0-2/P1-2（Tier-0，需 A-16）：修复 pathguard 先词法 Clean 再 EvalSymlinks 导致的软链+.. 绕过与 BraceVariants 32 项静默截断绕过；改为内核一致从左到右逐段现形、BraceVariants 超限 fail-closed 保守拒绝，不扩大根目录收敛、不误伤 SQL count(*)，既有拒绝零放宽——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只收紧路径现形与花括号截断防线，回滚 = 单提交 revert |
 | 2026-12-27 | 0.18.345（本地提交未推送） | traffic/egress.go、traffic/traffic.go、agent/tools_insert.go、intercept/intercept.go | STEP3 三轮安全门 P1-3/P1-7/P1-8/P1-9（Tier-0 intercept，需 A-16）：录制代理上游拨号一次解析并在 Control 强制 ForbiddenIP 恒拒黑面消除 DNS 重绑定窗口；资产闸门读错与文件导入统一 fail-closed；judgeConfig 读错上抛并走 deny 阻断。仅收紧判定与拨号守卫，既有 allow/审批/SoD 语义零放宽——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：出网恒拒黑面在拨号时刻生效、资产与判官读错 fail-closed，回滚 = 单提交 revert |
 | 2026-12-27 | 0.18.346（本地提交未推送） | internal/actionpolicy/classify.go、internal/ingestsanitize/ingestsanitize.go | STEP3 三轮安全门 P1-4/P1-5（Tier-0 internal/actionpolicy，需 A-16）：补复合 shell（-lc/env -S/命令替换/eval）与多语句 SQL（WITH...DELETE、分号后 DROP/ALTER）删除识别、外部数据消毒前置再做注入扫描；仅收紧 ActionDelete 判定与消毒顺序，不新增放行路径，既有只读语义零改动——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：只增删除识别与消毒前置，回滚 = 单提交 revert |
+| 2026-12-27 | 0.18.350（本地提交未推送） | scripts/rsi_guard.py、scripts/rsi_guard_bypass_test.py | STEP3 四轮治理 D-P2：rsi_guard.py --base 例外留痕由单次全区间子串匹配改为逐条校验「Tier-0 例外理由：」行必须逐字登记在 docs/SECURITY-HARDENING.md 且 --allow-tier0 必须是区间理由行之一，闭合一个理由串放行全部 Tier-0 触碰的假通过门禁；补 3 条回归单测（共 10 条），不放宽任何 Tier-0 硬锁，历史 A-16 前的版本/哈希登记行零倒查误伤——此串原样出现在该提交信息「Tier-0 例外理由：」行 | 用户 2026-12-23 全量授权；影响面：仅收紧 --base 例外留痕校验，历史早于 A-16 理由行约定的版本/哈希登记行不倒查；回滚 = 单提交 revert |

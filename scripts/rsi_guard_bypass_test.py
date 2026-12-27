@@ -106,9 +106,14 @@ class TestRsiGuardBypass(unittest.TestCase):
         self.assertIn("internal/shellcmd/新 名.go", out)
 
     def test_base_separator_and_exception_audit_trail(self):
-        reason = "P0-5 删除与重命名绕过修复：A-16 Tier-0 例外"
+        # 取一条真实登记的理由，保证 docs/SECURITY-HARDENING.md 逐字留痕校验成立。
+        registry = rsi_guard.registered_tier0_reasons()
+        self.assertTrue(registry, "例外登记文档必须可读")
+        reason = "STEP3 三轮安全门 P0-1/P1-1/P1-6（Tier-0，需 A-16）：闭合 JSON \\uXXXX 转义/重复键绕过锁定基线、jq -f/外部程序旗标绕过只读判定、BashLocalTaskDir 原始字节绕过范围检查；执行面与基线/范围门统一按 JSON 解码后的 command 判定，重复键/转义等价键/.. 归一越界一律 fail-closed，五道检查、锁定基线与裁决零放宽，仅减少误放行"
+        self.assertIn(reason, registry)
         argv = ["--base", "HEAD~1", "--enforce", "--tier", "2", "--allow-tier0", reason]
-        code, out, calls = run_guard("D\tguard/guard.go\n", argv, log_output="feat: " + reason + "\n")
+        log = "feat: 安全修复\n\nTier-0 例外理由：" + reason + "\n"
+        code, out, calls = run_guard("D\tguard/guard.go\n", argv, log_output=log)
         self.assertEqual(code, 0, out)
         self.assertIn("[Tier-0 例外]", out)
         diff_calls = [c for c in calls if "diff" in c]
@@ -119,6 +124,23 @@ class TestRsiGuardBypass(unittest.TestCase):
         code, out, _ = run_guard("D\tguard/guard.go\n", argv, log_output="feat: unrelated\n")
         self.assertEqual(code, 1, out)
         self.assertIn("[Tier-0 例外留痕缺失]", out)
+
+    def test_base_rejects_unrelated_generic_reason_string(self):
+        # 通用行出现在提交信息中，但不是「Tier-0 例外理由：」行：不得放行。
+        reason = "登记：docs/SECURITY-HARDENING.md"
+        argv = ["--base", "HEAD~1", "--enforce", "--tier", "2", "--allow-tier0", reason]
+        code, out, _ = run_guard("D\tguard/guard.go\n", argv, log_output="feat: x\n" + reason + "\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("[Tier-0 例外留痕缺失]", out)
+
+    def test_base_rejects_unregistered_reason_line(self):
+        # 理由行存在于提交信息，但未逐字登记在 A-16 例外文档：不得放行。
+        reason = "P0-5 删除与重命名绕过修复：A-16 Tier-0 例外（未登记）"
+        argv = ["--base", "HEAD~1", "--enforce", "--tier", "2", "--allow-tier0", reason]
+        log = "feat: x\n\nTier-0 例外理由：" + reason + "\n"
+        code, out, _ = run_guard("D\tguard/guard.go\n", argv, log_output=log)
+        self.assertEqual(code, 1, out)
+        self.assertIn("[Tier-0 例外登记缺失]", out)
 
 
 if __name__ == "__main__":

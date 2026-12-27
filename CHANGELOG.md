@@ -1,3 +1,13 @@
+## 0.18.350 — fix(governance)：rsi_guard --base 逐条留痕校验闭合假通过门禁（STEP3-4 D-P2）
+
+**现状**：`rsi_guard.py --base` 的例外留痕仅做一次全区间子串匹配，一个 `--allow-tier0` 理由串即可放行 `base..HEAD` 全部 Tier-0 改动；`docs/SECURITY-HARDENING.md` 登记指针滞后于 0.18.340。
+
+**落地**：逐条校验区间内每个「Tier-0 例外理由：」行必须逐字登记在 `docs/SECURITY-HARDENING.md`，且 `--allow-tier0` 必须是区间理由行之一；`rsi_guard_bypass_test.py` 补 3 条回归单测（10/10 通过）；同步登记指针至 `0.18.350`（A-16 留痕）。
+
+**验证**：`python3 -B scripts/rsi_guard_bypass_test.py` 10/10；`rsi_guard --staged --enforce --tier 2 --allow-tier0` 通过；合法与通用串/未登记串变异探针分别红绿正确。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.349 — fix(db)：全局预算归因/改名重加密事务/URL host 精确匹配（STEP3-3 C-P1-9/10/P2-27）
 
 **现状**：全局预算行 `TaskID=""` 致 `EvaluateTokenBudget` 归因 `WHERE task_id=''` 恒匹配 NULL 落库用量、告警失效；`SaveProfile` 先独立提交重加密再改名，改名失败使行名与 AAD 永久脱钩；`assetIDsForHost` 用 `strpos(url, host)` 把 path/query 外部域名误判范围内。

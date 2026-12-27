@@ -284,6 +284,32 @@ def commit_messages_in_range(base: str | None) -> str:
         return run_git(["log", "-1", "--pretty=%B"])
 
 
+def tier0_reason_lines_in_range(base: str | None) -> list[str]:
+    """抽取区间每个提交里的「Tier-0 例外理由：」行全文（A-16 留痕逐条校验用）。
+
+    --base 取 base..HEAD；区间不可得时退回最新一条（与 commit_messages_in_range 同口径，
+    从宽但绝不静默跳过）。--staged 没有提交信息，返回空列表。
+    """
+    if not base:
+        return []
+    marker = "Tier-0 例外理由："
+    try:
+        raw = run_git(["log", "--pretty=%B", f"{base}..HEAD"])
+    except Exception:
+        raw = run_git(["log", "-1", "--pretty=%B"])
+    return [line.strip()[len(marker):].strip() for line in raw.splitlines()
+            if line.strip().startswith(marker)]
+
+
+def registered_tier0_reasons() -> str:
+    """A-16 append-only 例外登记全文；缺失/不可读时返回空串（fail-closed）。"""
+    try:
+        with open("docs/SECURITY-HARDENING.md", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="reArtex RSI 修改标准门禁（观察模式默认）。")
     mode = parser.add_mutually_exclusive_group()
@@ -372,15 +398,31 @@ def main() -> int:
                         )
             violations.extend(check_sanitization(check_path, lines))
 
-    # Tier-0 例外留痕校验（--base 即 CI/push 场景）：理由必须出现在区间提交信息里，
-    # 「跑的时候带了个理由」不算留痕——留痕在提交信息里，任何人 git log 可查。
+    # Tier-0 例外留痕校验（--base 即 CI/push 场景）：单次全区间子串匹配曾让一个理由串
+    # 放行 base..HEAD 全部 Tier-0 触碰（假通过）。现逐条校验区间内每一条
+    #「Tier-0 例外理由：」行：必须逐字登记在 docs/SECURITY-HARDENING.md，且
+    # --allow-tier0 必须是这些理由之一（不能是提交信息里无关的通用行）。
+    # 历史早于 A-16 理由行约定的触碰由对应版本/哈希登记行覆盖，不做倒查误伤。
     if tier0_exceptions and args.base:
         messages = commit_messages_in_range(args.base)
+        reason_lines = tier0_reason_lines_in_range(args.base)
+        registry = registered_tier0_reasons()
         if args.allow_tier0.strip() not in messages:
             violations.append(
                 "[Tier-0 例外留痕缺失] --allow-tier0 的理由未出现在区间提交信息中——"
                 "把同一段理由写进本次提交的 message（git commit -m）后再推。"
             )
+        elif args.allow_tier0.strip() not in reason_lines:
+            violations.append(
+                "[Tier-0 例外留痕缺失] --allow-tier0 的理由不是区间任何提交的"
+                "「Tier-0 例外理由：」行——禁止用无关通用串充当例外理由。"
+            )
+        for reason in reason_lines:
+            if reason not in registry:
+                violations.append(
+                    f"[Tier-0 例外登记缺失] 区间提交的理由未逐字登记在 "
+                    f"docs/SECURITY-HARDENING.md：{reason[:160]}"
+                )
 
     if args.require_evo_id:
         commit_msg = run_git(["log", "-1", "--pretty=%B"])
