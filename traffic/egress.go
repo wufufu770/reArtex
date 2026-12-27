@@ -776,11 +776,12 @@ func egressResolveDialTarget(ctx context.Context, host string) ([]net.IP, error)
 	return ips, nil
 }
 
-// egressCheckUpstreamProxyHost 校验外部上游代理自身的地址：恒拒黑面与解析失败
-// 一律 fail-closed；本机代理（127.0.0.1/localhost）维持允许，不依赖环回逃生开关。
-func egressCheckUpstreamProxyHost(ctx context.Context, host string) error {
+// egressCheckUpstreamProxyHost 校验外部上游代理自身的地址并返回钉住的 IP：
+// 恒拒黑面与解析失败一律 fail-closed；本机代理（127.0.0.1/localhost）维持允许，
+// 不依赖环回逃生开关。返回选中 IP 供上游回调改写 URL host，消除 DNS 重绑定窗口。
+func egressCheckUpstreamProxyHost(ctx context.Context, host string) (net.IP, error) {
 	if host == "" {
-		return errors.New("外部上游代理缺少主机地址")
+		return nil, errors.New("外部上游代理缺少主机地址")
 	}
 	var ips []net.IP
 	if ip := net.ParseIP(host); ip != nil {
@@ -788,21 +789,21 @@ func egressCheckUpstreamProxyHost(ctx context.Context, host string) error {
 	} else {
 		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
-			return fmt.Errorf("解析外部上游代理 %q 失败: %w", host, err)
+			return nil, fmt.Errorf("解析外部上游代理 %q 失败: %w", host, err)
 		}
 		for _, r := range resolved {
 			ips = append(ips, r.IP)
 		}
 		if len(ips) == 0 {
-			return fmt.Errorf("解析外部上游代理 %q 无 IP", host)
+			return nil, fmt.Errorf("解析外部上游代理 %q 无 IP", host)
 		}
 	}
 	for _, ip := range ips {
 		if _, forbidden := netguard.ForbiddenIP(ip); forbidden {
-			return fmt.Errorf("外部上游代理命中恒拒黑面 %s", ip)
+			return nil, fmt.Errorf("外部上游代理命中恒拒黑面 %s", ip)
 		}
 	}
-	return nil
+	return ips[0], nil
 }
 
 // egressDialOnce 一次解析目标并钉住选中 IP 拨号，拨号时刻在 Control 中再次强制

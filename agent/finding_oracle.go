@@ -221,20 +221,32 @@ func encodeQueryDesc(q url.Values) string {
 func probeRCE(ctx context.Context, p OracleProbe) (OracleResult, error) {
 	marker := OracleEvidenceMarker(p.Token)
 	// baseline：连通性 + 计时基准。
-	_, baseElapsed, _, err := probeGet(ctx, p, "")
+	baseBody, baseElapsed, _, err := probeGet(ctx, p, "")
 	if err != nil {
 		return OracleResult{}, fmt.Errorf("baseline 探测失败（fail-closed）: %w", err)
 	}
-	// 断言 1：回显。
-	echoPayload := "; echo " + p.Token + " ;"
-	body, _, _, err := probeGet(ctx, p, echoPayload)
-	if err != nil {
-		return OracleResult{}, fmt.Errorf("回显探针失败: %w", err)
+	// 断言 1：回显（必须有纯 token 对照，避免把原样回显 q 的调试/报错页误判成 RCE）。
+	// 纯 token 已被回显 ⇒ 响应包含任意输入，回显断言不可判，fail-closed 转计时断言。
+	reflected := false
+	if strings.Contains(baseBody, p.Token) {
+		reflected = true
+	} else {
+		controlBody, _, _, cerr := probeGet(ctx, p, p.Token)
+		if cerr == nil && strings.Contains(controlBody, p.Token) {
+			reflected = true
+		}
 	}
-	if strings.Contains(body, p.Token) {
-		return OracleResult{Verdict: OraclePass, Assertion: "rce_echo_token",
-			Detail: "命令回显断言命中：响应体包含本次唯一 token", EvidenceMarker: marker,
-			ElapsedMs: baseElapsed.Milliseconds()}, nil
+	if !reflected {
+		echoPayload := "; echo " + p.Token + " ;"
+		body, _, _, err := probeGet(ctx, p, echoPayload)
+		if err != nil {
+			return OracleResult{}, fmt.Errorf("回显探针失败: %w", err)
+		}
+		if strings.Contains(body, p.Token) {
+			return OracleResult{Verdict: OraclePass, Assertion: "rce_echo_token",
+				Detail:         "命令回显断言命中：响应体包含本次唯一 token（纯 token 对照未回显）",
+				EvidenceMarker: marker, ElapsedMs: baseElapsed.Milliseconds()}, nil
+		}
 	}
 	// 断言 2：计时（baseline 远小于 N 才可判——baseline 本身慢则不可判，记 pre-existed 形态的观测）。
 	n := time.Duration(p.SleepSeconds) * time.Second
@@ -341,10 +353,25 @@ func htmlScriptContextContains(body, token string) bool {
 			return
 		}
 		if n.Type == htmlparse.ElementNode && strings.EqualFold(n.Data, "script") {
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				if c.Type == htmlparse.TextNode && strings.Contains(c.Data, token) {
-					found = true
-					return
+			// 只认可执行脚本类型；application/json、text/plain 等非执行块不得判 XSS。
+			executable := true
+			for _, a := range n.Attr {
+				if strings.EqualFold(a.Key, "type") {
+					t := strings.ToLower(strings.TrimSpace(a.Val))
+					switch t {
+					case "", "text/javascript", "application/javascript", "application/ecmascript",
+						"text/ecmascript", "module", "text/jscript", "text/livescript":
+					default:
+						executable = false
+					}
+				}
+			}
+			if executable {
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					if c.Type == htmlparse.TextNode && strings.Contains(c.Data, token) {
+						found = true
+						return
+					}
 				}
 			}
 		}
@@ -373,7 +400,16 @@ func cspBlocksInlineScript(policy string) bool {
 	if !ok {
 		src = directives["default-src"]
 	}
-	if src == "" || strings.Contains(src, "'unsafe-inline'") {
+	if src == "" {
+		return false
+	}
+	// 现代 CSP 中 nonce/hash 会使 'unsafe-inline' 失效；本次注入无 nonce/hash，
+	// 因此带 nonce/hash 的策略同样拦截内联脚本。
+	if strings.Contains(src, "'nonce-") || strings.Contains(src, "'sha256-") ||
+		strings.Contains(src, "'sha384-") || strings.Contains(src, "'sha512-") {
+		return true
+	}
+	if strings.Contains(src, "'unsafe-inline'") {
 		return false
 	}
 	return true
@@ -394,13 +430,39 @@ func hasBlockingCSPHeader(h http.Header) bool {
 	return false
 }
 
-// hasBlockingCSPMeta 兜底检查正文里的 CSP meta 标签。
+// hasBlockingCSPMeta 兜底检查正文里的 CSP meta 标签（按 HTML 解析 content 后走
+// 与响应头同一套 cspBlocksInlineScript，default-src 回退/大小写/引号形态均覆盖）。
 func hasBlockingCSPMeta(body string) bool {
-	lower := strings.ToLower(body)
-	if !strings.Contains(lower, "http-equiv=\"content-security-policy\"") && !strings.Contains(lower, "http-equiv='content-security-policy'") {
+	doc, err := htmlparse.Parse(strings.NewReader(body))
+	if err != nil {
 		return false
 	}
-	return strings.Contains(lower, "script-src") && !strings.Contains(lower, "'unsafe-inline'")
+	blocked := false
+	var walk func(*htmlparse.Node)
+	walk = func(n *htmlparse.Node) {
+		if blocked || n == nil {
+			return
+		}
+		if n.Type == htmlparse.ElementNode && strings.EqualFold(n.Data, "meta") {
+			var httpEquiv, content string
+			for _, a := range n.Attr {
+				if strings.EqualFold(a.Key, "http-equiv") {
+					httpEquiv = strings.ToLower(strings.TrimSpace(a.Val))
+				} else if strings.EqualFold(a.Key, "content") {
+					content = a.Val
+				}
+			}
+			if httpEquiv == "content-security-policy" && cspBlocksInlineScript(content) {
+				blocked = true
+				return
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return blocked
 }
 
 // probeSSRF：内容特征断言（本仓无 OOB 接收端时的裁决形态）。

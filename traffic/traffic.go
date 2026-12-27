@@ -326,8 +326,21 @@ func Open(dir, addr string) (*Traffic, error) {
 		if _, err := egressResolveDialTarget(req.Context(), target); err != nil {
 			return nil, err
 		}
-		if err := egressCheckUpstreamProxyHost(req.Context(), u.Hostname()); err != nil {
+		proxyIP, err := egressCheckUpstreamProxyHost(req.Context(), u.Hostname())
+		if err != nil {
 			return nil, err
+		}
+		if proxyIP != nil && net.ParseIP(u.Hostname()) == nil {
+			// go-mitmproxy 的 helper.GetProxyConn 会再次解析 proxyUrl.Host；
+			// 把校验通过的 IP 钉回 host，消除代理自身的 DNS 重绑定窗口。
+			pinned := *u
+			_, port, splitErr := net.SplitHostPort(u.Host)
+			if splitErr == nil {
+				pinned.Host = net.JoinHostPort(proxyIP.String(), port)
+			} else {
+				pinned.Host = proxyIP.String()
+			}
+			return &pinned, nil
 		}
 		return u, nil
 	})

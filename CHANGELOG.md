@@ -1,3 +1,13 @@
+## 0.18.368 — fix(traffic/agent)：外部代理 DNS 钉 IP 与 XSS/RCE oracle 假通过闭合（STEP3-5）
+
+**现状**：外部上游代理回调校验后原样返回 URL，go-mitmproxy 二次解析仍有 DNS 重绑定；XSS oracle 漏 `default-src` CSP meta、`<script type="application/json">` 与 nonce/hash CSP；RCE 回显断言无纯 token 基线对照，原样回显 `q` 即误判 pass。
+
+**落地**：`egressCheckUpstreamProxyHost` 返回选中 IP 并钉回上游 URL host；XSS 改 HTML 解析 CSP meta、按 `cspBlocksInlineScript` 统一判定、仅可执行 `<script type>`，并认 nonce/hash 禁用 `'unsafe-inline'`；RCE 增加纯 token 反射对照（反射则 fail-closed 转计时断言）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.367 — fix(pathguard/sod/intercept)：折叠键/软链/shell_send 豁免闭合绕过（STEP3-5 M1，A-16）
 
 **现状**：Grep/Glob 双参数修复被 `PATH` 大小写折叠键绕过；`/proc/<pid>/{task,fd}` 递归根漏判；`FileToolLocalWrite` 漏软链现形；`shell_send` 伪装 `command` 跳过破坏性命令规则；G1 的 `resolveExistingPrefix` 在 `/` 根误拒全部本地任务目录命令；`sort --o=`、解释器名单与宽根一刀切拒。
