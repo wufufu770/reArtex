@@ -1,3 +1,13 @@
+## 0.18.333 — fix(shellcmd)：jq 危险程序体 fail-closed 非只读（STEP3-2 A-P1-3，A-16）
+
+**现状**：`jq` 在 `pureReadOnly` 无条件放行，`jq -n 'system("iptables -F")'` 使 `BaselineHitDetail` 与内置拦截正则整条跳过。
+
+**落地**：`internal/shellcmd/readonly.go` 保留 `jq .` 只读形态（golden 不回归），新增 `jqProgramDangerous` 扫描程序体中的 `system`/`input`/`@uri`/`env`/`$ENV`/`load`/`source`/`halt` 等内建，命中即判非只读交上层完整扫描（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `./internal/shellcmd ./guard ./internal/sodpolicy` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.332 — fix(sodpolicy)：重复 command 键 fail-closed 回退全文扫描（STEP3-2 A-P1-2，A-16）
 
 **现状**：`commandField` 正则取首个 `"command"`，执行侧 `json.Unmarshal` 取末值；`{"command":"echo ok","command":"shutdown -h now"}` 被判只读并绕过 `baselineDestructiveRes`。

@@ -130,6 +130,31 @@ func knownCommand(head string) bool {
 	return false
 }
 
+// jqProgramDangerous 对 jq 程序体做 fail-closed 扫描：system/input/@uri/env/
+// $ENV/load/source 等内建可执行命令、读文件或外联，故含这些词的 jq 不判严格只读，
+// 交上层锁定基线与拦截规则完整扫描（闭合 jq -n 'system("iptables -F")' 绕过）。
+func jqProgramDangerous(argv []string) bool {
+	danger := []string{
+		"system", "input", "@uri", "@base64d", "env", "$ENV", "builtins",
+		"load", "source", "debug", "stderr", "halt", "halt_error", "error",
+		"getpath", "paths", "input_line_number", "input_filename",
+	}
+	for i, arg := range argv[1:] {
+		// 跳过纯选项名与文件名参数，只扫 jq 程序/参数文本。
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		low := strings.ToLower(arg)
+		for _, word := range danger {
+			if strings.Contains(low, word) {
+				return true
+			}
+		}
+		_ = i
+	}
+	return false
+}
+
 // NoWriteSurface 报告命令是否没有写面：已知只读头一律放行，已知命令但当前
 // 参数不满足只读条件一律拒绝，未知头回退写指示符扫描。
 func NoWriteSurface(cmd string) (bool, string) {
@@ -183,6 +208,9 @@ func redirsHarmless(redirs []Redir) (bool, string) {
 // readonlyArgv 判定单个 argv（已剥包装器）。
 func readonlyArgv(argv []string) (bool, string) {
 	head := argv[0]
+	if head == "jq" && jqProgramDangerous(argv) {
+		return false, "jq_exec"
+	}
 	if pureReadOnly[head] {
 		return true, ""
 	}
