@@ -48,6 +48,8 @@ function errMsg(e: unknown): string {
 export default function ReconSourcesPage() {
   const [sources, setSources] = React.useState<ReconSource[]>([]);
   const [loading, setLoading] = React.useState(true);
+  // 读失败保留上次快照，不把「未读到」伪装成空列表；持久错误横幅提供重试入口。
+  const [loadError, setLoadError] = React.useState<string | null>(null);
   const [creds, setCreds] = React.useState<Record<string, string>>({});
   const [verifying, setVerifying] = React.useState("");
   const [saving, setSaving] = React.useState("");
@@ -57,7 +59,9 @@ export default function ReconSourcesPage() {
     try {
       const r = await http<{ sources: ReconSource[] }>("/recon/sources");
       setSources(Array.isArray(r.sources) ? r.sources : []);
+      setLoadError(null);
     } catch (e) {
+      setLoadError(errMsg(e));
       toast.error(`加载失败：${errMsg(e)}`);
     } finally {
       setLoading(false);
@@ -132,6 +136,20 @@ export default function ReconSourcesPage() {
         </p>
       </header>
 
+      {loadError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+        >
+          <span>
+            读取失败，状态未知：{loadError}
+            {sources.length > 0 ? "；当前展示上次成功读取的快照，请重试确认" : ""}
+          </span>
+          <Button type="button" size="sm" variant="outline" onClick={() => void load()}>
+            重试
+          </Button>
+        </div>
+      )}
       {loading && (
         <div className="flex items-center gap-2 py-6 text-muted-foreground text-sm">
           <Loader2Icon className="size-4 animate-spin" /> 加载中…
@@ -139,7 +157,10 @@ export default function ReconSourcesPage() {
       )}
       {/* 源卡列表视口内滚动（0.17.88） */}
       <div className="min-h-0 flex-1 space-y-6 overflow-y-auto pr-1">
-        {!loading &&
+        {!loading && loadError && sources.length === 0 ? (
+          <p className="py-6 text-center text-muted-foreground text-sm">读取失败，状态未知，请点击上方「重试」</p>
+        ) : (
+          !loading &&
           sources.map((s) => {
             const meta = SOURCE_META[s.name] ?? { label: s.name, credHint: "", queryHint: "" };
             const verified = s.verified_at != null && s.verified_at !== "";
@@ -211,7 +232,8 @@ export default function ReconSourcesPage() {
                 </CardContent>
               </Card>
             );
-          })}
+          })
+        )}
       </div>
     </div>
   );

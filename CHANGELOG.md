@@ -1,3 +1,13 @@
+## 0.18.452 — fix(web/recon/tools)：读失败未知态与agentsUnknown（STEP3-18 AU3）
+
+**现状**：`system/recon` 读失败列表全空白无提示；`system/tools` `api.agents()` 失败输出确定性「（无 Agent）」。
+
+**落地**：recon 保留上次快照并加持久错误横幅/重试；tools 引入 `agentsUnknown`，读失败不输出「（无 Agent）」且不误禁绑定/保存。
+
+**验证**：`npx tsc --noEmit` 与 2 文件 `biome check --diagnostic-level=error` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.451 — fix(web/overview/legacy/memory/nuclei)：写失败提示与读失败未知态（STEP3-18 AU2）
 
 **现状**：总览重跑失败静默吞错；legacy/memory/nuclei 多处读失败伪装「还没有…」/0 条；memory 切筛选无序号守卫。

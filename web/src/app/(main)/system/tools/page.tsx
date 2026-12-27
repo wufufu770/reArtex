@@ -129,6 +129,7 @@ function applyRows(schema: Record<string, any>, rows: ParamRow[]): Record<string
 function ToolEditor({
   tool,
   agents,
+  agentsUnknown,
   captureOn,
   settingsUnknown,
   onSaved,
@@ -136,6 +137,7 @@ function ToolEditor({
 }: {
   tool: Tool;
   agents: Agent[];
+  agentsUnknown: boolean;
   captureOn: boolean;
   settingsUnknown: boolean;
   onSaved: () => void;
@@ -220,7 +222,10 @@ function ToolEditor({
                   <span className="text-muted-foreground font-mono text-xs">{ag.key}</span>
                 </span>
               ))}
-              {agents.length === 0 && <span className="text-muted-foreground text-xs">（无 Agent）</span>}
+              {agentsUnknown && <span className="text-muted-foreground text-xs">Agent 列表读取失败，状态未知</span>}
+              {!agentsUnknown && agents.length === 0 && (
+                <span className="text-muted-foreground text-xs">（无 Agent）</span>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -360,6 +365,7 @@ export default function ToolsPage() {
   const [captureOn, setCaptureOn] = React.useState(false);
   // 读面未知态：失败时不把未知当成「未开启」或「共 0 个」，避免禁用态死锁与确定性空态结论。
   const [toolsUnknown, setToolsUnknown] = React.useState(false);
+  const [agentsUnknown, setAgentsUnknown] = React.useState(false);
   const [settingsUnknown, setSettingsUnknown] = React.useState(false);
   const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
   const [customEdit, setCustomEdit] = React.useState<Tool | "new" | null>(null);
@@ -378,8 +384,13 @@ export default function ToolsPage() {
       setToolsUnknown(true);
       errs.push(`工具列表加载失败：${(toolsRes.reason as Error)?.message || "请重试"}`);
     }
-    if (agentsRes.status === "fulfilled") setAgents(agentsRes.value);
-    else errs.push(`Agent 列表加载失败：${(agentsRes.reason as Error)?.message || "请重试"}`);
+    if (agentsRes.status === "fulfilled") {
+      setAgents(agentsRes.value);
+      setAgentsUnknown(false);
+    } else {
+      setAgentsUnknown(true);
+      errs.push(`Agent 列表读取失败，状态未知：${(agentsRes.reason as Error)?.message || "请重试"}`);
+    }
     if (settingsRes.status === "fulfilled") {
       setCaptureOn(!!settingsRes.value.traffic_capture);
       setSettingsUnknown(false);
@@ -530,6 +541,7 @@ export default function ToolsPage() {
                 key={selected.key}
                 tool={selected}
                 agents={agents}
+                agentsUnknown={agentsUnknown}
                 captureOn={captureOn}
                 settingsUnknown={settingsUnknown}
                 onSaved={reload}
