@@ -98,6 +98,8 @@ func settingCheckinHoursOr(pg *db.DB) (int64, error) {
 // budgetEvalTaskIDs 返回有实际 llm_usage 用量、且没有同周期任务级预算行的具体
 // taskID：全局预算是这类任务的兜底档（与 scheduler.sweepTokenBudgets 的全局兜底
 // 口径一致）。全局行的 TaskID 固定为 ""，绝不能作为归因键喂给 attributionRows。
+// C-P2-2：不设 LIMIT，覆盖全部候选任务——>200 任务时截断会漏掉真正的峰值任务
+// （进而漏报 critical）；按用量降序排在前也有助尽早命中高水位候选。
 func budgetEvalTaskIDs(pg *db.DB, period string) ([]string, error) {
 	if err := pg.EnsureTokenBudgetSchema(); err != nil {
 		return nil, err
@@ -106,13 +108,14 @@ func budgetEvalTaskIDs(pg *db.DB, period string) ([]string, error) {
 		return nil, err
 	}
 	rows, err := pg.Query(`
-SELECT DISTINCT u.task_id FROM llm_usage u
+SELECT u.task_id FROM llm_usage u
 WHERE COALESCE(u.task_id,'') <> ''
   AND NOT EXISTS (
     SELECT 1 FROM token_budgets b
     WHERE b.scope='task' AND b.period=$1 AND b.task_id=u.task_id
   )
-ORDER BY u.task_id DESC LIMIT 200`, period)
+GROUP BY u.task_id
+ORDER BY SUM(u.input_tokens + u.output_tokens) DESC, u.task_id DESC`, period)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +145,7 @@ func evaluatePersonalBudgetRow(pg *db.DB, b db.TokenBudget) (*db.TokenBudgetUsag
 		return nil, err
 	}
 	var worst *db.TokenBudgetUsage
+	worstRatio := -1.0
 	for _, taskID := range taskIDs {
 		eval := b
 		eval.TaskID = taskID
@@ -149,8 +153,15 @@ func evaluatePersonalBudgetRow(pg *db.DB, b db.TokenBudget) (*db.TokenBudgetUsag
 		if err != nil {
 			return nil, err
 		}
-		if worst == nil || (u.TokenRatio+u.CostRatio) > (worst.TokenRatio+worst.CostRatio) {
+		// C-P2-2：与 db.budgetLevel / budgetUsageCritical 同口径，按
+		// max(TokenRatio, CostRatio) 选「最紧水位」，避免求和口径漏报单维 critical。
+		ratio := u.TokenRatio
+		if u.CostRatio > ratio {
+			ratio = u.CostRatio
+		}
+		if ratio > worstRatio {
 			worst = u
+			worstRatio = ratio
 		}
 	}
 	if worst == nil {

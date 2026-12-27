@@ -263,10 +263,10 @@ WHERE id=$1`, id, title, req.Content, tags, invalidate); err != nil {
 		return
 	}
 	if quarantine != "" {
+		// C-P2-3：事务已提交、DB 已更新，隔离副本清理失败仅记日志（留待下次清理），
+		// 不再返回 500 误导调用方重试并造成「已成功却报失败」的不一致。
 		if err := os.Remove(quarantine); err != nil {
-			log.Printf("[reports] 旧产物隔离副本清理失败 id=%d: %v", id, err)
-			writeErr(w, 500, "清理旧报告产物失败: "+err.Error())
-			return
+			log.Printf("[reports] 旧产物隔离副本清理失败 id=%d（已提交，留待下次清理）: %v", id, err)
 		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

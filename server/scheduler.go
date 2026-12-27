@@ -282,12 +282,14 @@ func (sc *Scheduler) sweepExpiredLeases() {
 	if now-last < int64(leaseSweepInterval/time.Second) {
 		return
 	}
-	_ = sc.pg.SetSchedState(schedKeyLeaseSweep, strconv.FormatInt(now, 10))
+	// C-P2-4：先读后写水位（同 sweepTokenBudgets）——读失败不推进游标，
+	// 下轮仍能重试，不会静默漏掉一整轮过期租约回收。
 	expired, err := sc.pg.ExpiredLeases(100)
 	if err != nil {
-		log.Printf("[lease] 过期租约扫描失败: %v", err)
+		log.Printf("[lease] 过期租约扫描失败（水位不推进，下轮重试）: %v", err)
 		return
 	}
+	_ = sc.pg.SetSchedState(schedKeyLeaseSweep, strconv.FormatInt(now, 10))
 	for _, lx := range expired {
 		store := sc.pg.Exploration(lx.ExplorationID)
 		if err := transitionIntentState(store, lx.IntentID, "running", "open"); err != nil {

@@ -1,3 +1,13 @@
+## 0.18.370 — fix(cve/reminders/reports/scheduler)：error透传/预算max口径/清理假500/先读后写（STEP3-5 K2）
+
+**现状**：`syncStatusContract` 丢 `SyncStatus` 的 error 字段；全局预算 worst 用两维使用率和排序可漏报 critical 且 `LIMIT 200` 漏峰值；报告事务提交后清理隔离副本失败返 500；`sweepExpiredLeases` 先写水位后读。
+
+**落地**：脱敏透传 `error`；预算 worst 改 `max(TokenRatio,CostRatio)` 并去掉 200 上限按用量降序；隔离副本清理失败仅记日志返 200；租约清扫水位移到读成功之后。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.369 — fix(server/skill-trust)：6 处调用点处理写错与重启来源限定（STEP3-5 C-P1-1）
 
 **现状**：`recordSkillTrust`/`clearSkillTrust` 已返回 error 但 6 处生产调用丢弃返回值；agent `create_skill` 写库失败留下无信任记录文件，重启 `reconcileSkillTrust` 补钉 `trusted` 可把 agent 自撰内容提权。
