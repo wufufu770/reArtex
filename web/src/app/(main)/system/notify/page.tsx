@@ -79,48 +79,103 @@ export default function NotifyPage() {
   const [amberURL, setAmberURL] = React.useState("");
   const [amberSaving, setAmberSaving] = React.useState(false);
 
+  // 序号守卫 + 服务端基线：并发请求只认最后一次；后台刷新保留其它卡片未提交的草稿（P2-8）。
+  const notifySeqRef = React.useRef(0);
+  const settingsSeqRef = React.useRef(0);
+  const metaSnapshotRef = React.useRef<NotificationMeta | null>(null);
+  const settingsSnapshotRef = React.useRef<Settings | null>(null);
+  const globalDraftRef = React.useRef({ baseURL, digestMin });
+  const extDraftRef = React.useRef({ bridgeURL, bridgeSecret, wecomHook });
+  const amberDraftRef = React.useRef({ amberEnabled, amberURL });
+  React.useEffect(() => {
+    globalDraftRef.current = { baseURL, digestMin };
+  }, [baseURL, digestMin]);
+  React.useEffect(() => {
+    extDraftRef.current = { bridgeURL, bridgeSecret, wecomHook };
+  }, [bridgeURL, bridgeSecret, wecomHook]);
+  React.useEffect(() => {
+    amberDraftRef.current = { amberEnabled, amberURL };
+  }, [amberEnabled, amberURL]);
+
   // 独立入口便于错误态「重试」；与 load() 共用，保存成功后也走这里刷新。
   const loadSettings = React.useCallback(() => {
+    const seq = ++settingsSeqRef.current;
     setSettingsLoading(true);
     api
       .settings()
       .then((s) => {
+        if (seq !== settingsSeqRef.current) return;
+        const prev = settingsSnapshotRef.current;
+        settingsSnapshotRef.current = s;
         setSettings(s);
         setSettingsError("");
-        setBridgeURL(s.feishu_bridge_url ?? "");
-        setBridgeSecret("");
-        setWecomHook("");
-        setAmberEnabled(s.amber_enabled ?? false);
-        setAmberURL(s.amber_base_url ?? "");
+        // 首次/失败重试用服务端值重建表单；后台刷新只覆盖与上次服务端值一致的字段。
+        const first = prev === null;
+        const ext = extDraftRef.current;
+        const amber = amberDraftRef.current;
+        if (first || ext.bridgeURL === (prev?.feishu_bridge_url ?? "")) {
+          setBridgeURL(s.feishu_bridge_url ?? "");
+        }
+        if (first) {
+          // 掩码输入只写不读，仅首载/重试时清空；其它卡片的保存不得抹掉用户输入。
+          setBridgeSecret("");
+          setWecomHook("");
+        }
+        if (first || amber.amberEnabled === Boolean(prev?.amber_enabled)) {
+          setAmberEnabled(s.amber_enabled ?? false);
+        }
+        if (first || amber.amberURL === (prev?.amber_base_url ?? "")) {
+          setAmberURL(s.amber_base_url ?? "");
+        }
       })
       .catch((e) => {
+        if (seq !== settingsSeqRef.current) return;
         const msg = (e as Error).message || "未知错误";
         setSettings(null);
+        settingsSnapshotRef.current = null;
         setSettingsError(msg);
         toast.error("读取系统设置失败：" + msg);
       })
-      .finally(() => setSettingsLoading(false));
+      .finally(() => {
+        if (seq === settingsSeqRef.current) setSettingsLoading(false);
+      });
   }, []);
 
   const load = React.useCallback(() => {
+    const seq = ++notifySeqRef.current;
     api
       .notifyMeta()
       .then((m) => {
+        if (seq !== notifySeqRef.current) return;
+        const prev = metaSnapshotRef.current;
+        metaSnapshotRef.current = m;
         setMeta(m);
-        setBaseURL(m.public_base_url);
-        setDigestMin(m.digest_interval_min);
+        const first = prev === null;
+        const d = globalDraftRef.current;
+        if (first || d.baseURL === prev.public_base_url) setBaseURL(m.public_base_url);
+        if (first || d.digestMin === prev.digest_interval_min) setDigestMin(m.digest_interval_min);
       })
-      .catch((e) => toast.error("读取推送配置失败：" + (e as Error).message));
+      .catch((e) => {
+        if (seq === notifySeqRef.current) toast.error("读取推送配置失败：" + (e as Error).message);
+      });
     // 渠道列表加载失败要报出来：静默失败会显示成「一个渠道都没有」，
     // 用户会以为配置丢了，比直接报错更让人慌。
     api
       .notifyChannels()
-      .then(setChannels)
-      .catch((e) => toast.error("读取渠道列表失败：" + (e as Error).message));
+      .then((cs) => {
+        if (seq === notifySeqRef.current) setChannels(cs);
+      })
+      .catch((e) => {
+        if (seq === notifySeqRef.current) toast.error("读取渠道列表失败：" + (e as Error).message);
+      });
     loadSettings();
   }, [loadSettings]);
   React.useEffect(() => {
     load();
+    return () => {
+      notifySeqRef.current += 1;
+      settingsSeqRef.current += 1;
+    };
   }, [load]);
 
   // 外部通道保存：secret/webhook 掩码语义——输入留空=保持原值，填了=更新；
@@ -137,7 +192,9 @@ export default function NotifyPage() {
       if (wecomHook.trim()) patch.wecom_webhook_url = wecomHook.trim();
       await api.setSettings(patch);
       toast.success("外部通道配置已保存（每条广播现取，即时生效）");
-      load();
+      setBridgeSecret("");
+      setWecomHook("");
+      loadSettings();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
     } finally {
@@ -158,7 +215,7 @@ export default function NotifyPage() {
         amber_base_url: amberURL.trim(),
       });
       toast.success("记忆库配置已保存（终态写入/curator 现取，即时生效）");
-      load();
+      loadSettings();
     } catch (e) {
       toast.error("保存失败：" + (e as Error).message);
     } finally {
@@ -494,6 +551,7 @@ export default function NotifyPage() {
               id="n-feishu-url"
               placeholder="http://127.0.0.1:8791/internal/approval"
               value={bridgeURL}
+              disabled={extSaving}
               onChange={(e) => setBridgeURL(e.target.value)}
             />
             <Input
@@ -505,6 +563,7 @@ export default function NotifyPage() {
                   : "共享口令（与桥侧 BRIDGE_SHARED_SECRET 同值）"
               }
               value={bridgeSecret}
+              disabled={extSaving}
               onChange={(e) => setBridgeSecret(e.target.value)}
             />
             <p className="text-muted-foreground text-xs">
@@ -522,6 +581,7 @@ export default function NotifyPage() {
                   : "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"
               }
               value={wecomHook}
+              disabled={extSaving}
               onChange={(e) => setWecomHook(e.target.value)}
             />
             <p className="text-muted-foreground text-xs">
@@ -556,7 +616,12 @@ export default function NotifyPage() {
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
           <div className="flex items-center gap-3">
-            <Switch id="n-amber-enabled" checked={amberEnabled} onCheckedChange={(v) => setAmberEnabled(v)} />
+            <Switch
+              id="n-amber-enabled"
+              checked={amberEnabled}
+              disabled={amberSaving}
+              onCheckedChange={(v) => setAmberEnabled(v)}
+            />
             <Label htmlFor="n-amber-enabled" className="text-sm">
               启用（服务须已在 {settings?.amber_base_url || "127.0.0.1:8002"} 部署）
             </Label>
@@ -567,6 +632,7 @@ export default function NotifyPage() {
               id="n-amber-url"
               placeholder="http://127.0.0.1:8002"
               value={amberURL}
+              disabled={amberSaving}
               onChange={(e) => setAmberURL(e.target.value)}
             />
             <p className="text-muted-foreground text-xs">

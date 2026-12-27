@@ -67,6 +67,8 @@ export function SessionComposer({
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sendMode = useChatSendMode();
   const atts = attachments ?? [];
+  // 运行态 / 提交中一律禁发：否则 Enter 或连点会往一个回合里重复塞消息（P2-10）。
+  const blocked = Boolean(disabled) || Boolean(running) || sending;
 
   const extraItems = React.useMemo<ChatMention[]>(() => {
     const seated = new Set(members.map((member) => member.agent_key));
@@ -97,7 +99,7 @@ export function SessionComposer({
 
   async function send() {
     const body = value.trim();
-    if ((!body && atts.length === 0) || sending || disabled) return;
+    if ((!body && atts.length === 0) || blocked) return;
     setSending(true);
     try {
       await onSend(body, resolveTarget(body, members, agentByKey));
@@ -157,8 +159,7 @@ export function SessionComposer({
               size="icon"
               variant="ghost"
               onClick={() => fileInputRef.current?.click()}
-              // biome-ignore lint/nursery/useNullishCoalescing: disabled 与 uploading 都是布尔量，|| 才是「任一为真即置灰」；改成 ?? 会让上传中不置灰。
-              disabled={disabled || uploading}
+              disabled={blocked || uploading}
               title="上传文件"
               aria-label="上传文件"
             >
@@ -170,15 +171,16 @@ export function SessionComposer({
           className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
           rows={1}
           value={value}
-          disabled={disabled}
+          disabled={blocked}
           onValueChange={setValue}
           onKeyDown={onKeyDown}
           trigger="/"
           extraItems={extraItems}
-          placeholder="输入消息，/ 选择成员或引用记录，Enter 发送"
+          placeholder={running ? "会话运行中，暂不可发送" : "输入消息，/ 选择成员或引用记录，Enter 发送"}
           aria-label="会话消息"
         />
-        {running ? (
+        {/* 后端没有会话 stop 端点：只有传入真实 onStop 时才画停止按钮，否则运行态只禁发。 */}
+        {running && onStop ? (
           <Button size="icon" variant="destructive" onClick={onStop} title="停止" aria-label="停止">
             <Square className="size-3.5 fill-current" />
           </Button>
@@ -186,9 +188,8 @@ export function SessionComposer({
           <Button
             size="icon"
             onClick={() => void send()}
-            // biome-ignore lint/nursery/useNullishCoalescing: 同上 —— 全是布尔量，|| 表达「任一为真即置灰」。
-            disabled={disabled || sending || (!value.trim() && atts.length === 0)}
-            title="发送消息"
+            disabled={blocked || (!value.trim() && atts.length === 0)}
+            title={running ? "会话运行中，暂不可发送" : "发送消息"}
             aria-label="发送消息"
           >
             <ArrowUpIcon />

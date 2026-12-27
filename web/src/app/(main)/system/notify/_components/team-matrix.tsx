@@ -41,25 +41,52 @@ export function TeamMatrix() {
   // 状态源；保存成功后用服务端回包重建。停用的已存路由在草稿里就是没勾——
   // 整组替换语义下 UI 状态即真相，不需要「配了但关着」的第三态。
   const [draft, setDraft] = React.useState<Record<string, boolean>>({});
+  // savedDraftRef 是上次成功读取/保存时的服务端快照：刷新时只用它和当前 draft
+  // 比对，保住用户改过的格子，不能整页重建抹掉其它群组未提交的勾选（P2-8）。
+  const savedDraftRef = React.useRef<Record<string, boolean>>({});
+  const draftRef = React.useRef(draft);
+  const seqRef = React.useRef(0);
+  React.useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
   const [saving, setSaving] = React.useState<number | null>(null);
   const [addOpen, setAddOpen] = React.useState(false);
   const [name, setName] = React.useState("");
   const [note, setNote] = React.useState("");
 
   const load = React.useCallback(() => {
+    const seq = ++seqRef.current;
     setLoadError("");
     api
       .notifyTeams()
       .then((ov) => {
-        setData(ov);
-        const d: Record<string, boolean> = {};
+        if (seq !== seqRef.current) return;
+        const prevSaved = savedDraftRef.current;
+        const current = draftRef.current;
+        const server: Record<string, boolean> = {};
+        const next: Record<string, boolean> = {};
         for (const t of ov.teams) {
-          for (const r of t.routes) d[cellKey(t.id, r.event_kind, r.channel_id)] = r.enabled;
+          for (const r of t.routes) {
+            const key = cellKey(t.id, r.event_kind, r.channel_id);
+            server[key] = r.enabled;
+            const prev = prevSaved[key];
+            const cur = current[key];
+            next[key] = prev !== undefined && cur !== undefined && cur !== prev ? cur : r.enabled;
+          }
         }
-        setDraft(d);
+        // 新增勾选（服务端还没有路由行）同样保留，只要所属群组仍存在。
+        const teamIds = new Set(ov.teams.map((t) => t.id));
+        for (const [key, v] of Object.entries(current)) {
+          if (key in next || !v) continue;
+          if (teamIds.has(Number(key.split("|")[0])) && prevSaved[key] === undefined) next[key] = v;
+        }
+        savedDraftRef.current = server;
+        setData(ov);
+        setDraft(next);
         setLoadError("");
       })
       .catch((e) => {
+        if (seq !== seqRef.current) return;
         const msg = (e as Error).message || "未知错误";
         setLoadError(msg);
         toast.error(`读取团队路由失败：${msg}`);
@@ -68,6 +95,9 @@ export function TeamMatrix() {
 
   React.useEffect(() => {
     load();
+    return () => {
+      seqRef.current += 1;
+    };
   }, [load]);
 
   const errorBanner = loadError ? (
@@ -117,9 +147,20 @@ export function TeamMatrix() {
     }
     setSaving(t.id);
     try {
-      await api.notifyPutTeamRoutes(t.id, routes);
+      const r = await api.notifyPutTeamRoutes(t.id, routes);
+      // 只刷新当前群组的已存路由，不整页 load 重建其它群组的草稿（P2-8）。
+      setData((prev) =>
+        prev
+          ? { ...prev, teams: prev.teams.map((item) => (item.id === t.id ? { ...item, routes: r.routes } : item)) }
+          : prev,
+      );
+      const saved = { ...savedDraftRef.current };
+      for (const k of data.kinds) {
+        for (const c of data.channels) delete saved[cellKey(t.id, k.value, c.id)];
+      }
+      for (const route of r.routes) saved[cellKey(t.id, route.event_kind, route.channel_id)] = route.enabled;
+      savedDraftRef.current = saved;
       toast.success("路由已保存");
-      load();
     } catch (e) {
       toast.error(`保存路由失败：${(e as Error).message}`);
     } finally {

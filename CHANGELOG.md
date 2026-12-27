@@ -1,3 +1,13 @@
+## 0.18.323 — fix(web)：会话/聊天/通知交互与草稿保护（STEP3 C-P2-6/8/10/12）
+
+**现状**：会话输入死「停止」按钮且运行态 Enter 可重复发送；已绑定会话「换绑任务」必然 409；切换 Agent/Profile 仍发进旧会话；通知页后台刷新抹掉其它卡片未保存草稿。
+
+**落地**：`session-composer` 仅存在真实 `onStop` 时才渲染停止按钮、运行/发送态禁输入；`session-header` 已绑定会话改为先解绑；`chat/page.tsx` 切 Agent/Profile 清空 `createdConv` 并加序号守卫；`notify/page.tsx`/`team-matrix.tsx` 加序号守卫与按服务端快照判脏保护草稿。
+
+**验证**：`npx tsc --noEmit`、`npm run test:guards`、`npm run build:static` 全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.322 — fix(web)：控制中心与任务详情子页错误态及跨任务守卫（STEP3 C-P2-1..4/17）
 
 **现状**：控制中心加载更多在 refreshDAG 重试后永久禁用、异常清单 stale、改档弹窗跨任务串用乐观锁版本、任务列表失败成死页；任务详情多子 tab 吞错假空态与跨任务串数据。

@@ -71,6 +71,7 @@ export function SessionView({
   const [attachments, setAttachments] = React.useState(session.attachments ?? []);
   // （0.17.85）任务大厅前端面已删：大厅额度（taskHallQuota）随大厅语义移除。
   const [running, setRunning] = React.useState(false);
+  const [sending, setSending] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [panelOpen, setPanelOpen] = React.useState(false);
   // 页签始终默认「会话流」（群聊/总控的主界面）；「旧对话记录」只是迁移期的查阅
@@ -101,6 +102,7 @@ export function SessionView({
     setPendingAttachments([]);
     setTab("stream");
     setRunning(false);
+    setSending(false);
     setMessagesError("");
   }, [session.id]);
 
@@ -292,39 +294,45 @@ export function SessionView({
   }
 
   async function send(body: string, toAgent: string) {
-    const seated = members.some((member) => member.agent_key === toAgent);
-    if (toAgent && !seated) {
-      // @ 到不在席的 agent ⇒ 先热加入再定向（§4.3 的加入方式②）。
+    if (sending || running) return;
+    setSending(true);
+    try {
+      const seated = members.some((member) => member.agent_key === toAgent);
+      if (toAgent && !seated) {
+        // @ 到不在席的 agent ⇒ 先热加入再定向（§4.3 的加入方式②）。
+        try {
+          await api.addSessionMember(session.id, toAgent);
+        } catch (error) {
+          toast.error(`加入会话失败：${(error as Error).message}`);
+          // 向上抛让 SessionComposer 保留草稿与待发附件，不出现文案/附件撕裂（C-P2-11）。
+          throw error;
+        }
+      }
+      const atts = pendingAttachments;
       try {
-        await api.addSessionMember(session.id, toAgent);
+        const result = (await api.postSessionMessage(session.id, {
+          body,
+          to_agent: toAgent,
+          kind: "note",
+          attachments: atts.length ? atts.map(({ name, path, size }) => ({ name, path, size })) : undefined,
+        })) as { status?: string; message?: { body?: string } };
+        // 失败关闭校验：带附件时确认服务端确实把清单写进了落库正文；没写进去就当发送失败，
+        // 保留附件与草稿，绝不出现「上传成功 → chip 消失 → agent 拿不到文件」。
+        if (atts.length && typeof result?.message?.body === "string") {
+          const missing = atts.find((att) => !result.message?.body?.includes(att.path));
+          if (missing) throw new Error(`附件 ${missing.name} 未写入会话消息，已保留草稿与附件`);
+        }
+        setPendingAttachments((prev) => prev.filter((item) => !atts.some((sent) => sent.path === item.path)));
+        setRunning(true);
+        setTab("stream");
+        setSentSeq((seq) => seq + 1);
       } catch (error) {
-        toast.error(`加入会话失败：${(error as Error).message}`);
-        // 向上抛让 SessionComposer 保留草稿与待发附件，不出现文案/附件撕裂（C-P2-11）。
+        toast.error(`发送失败：${(error as Error).message}`);
+        // 发送失败时不清 pendingAttachments，并向上抛让 SessionComposer 不清输入文本。
         throw error;
       }
-    }
-    const atts = pendingAttachments;
-    try {
-      const result = (await api.postSessionMessage(session.id, {
-        body,
-        to_agent: toAgent,
-        kind: "note",
-        attachments: atts.length ? atts.map(({ name, path, size }) => ({ name, path, size })) : undefined,
-      })) as { status?: string; message?: { body?: string } };
-      // 失败关闭校验：带附件时确认服务端确实把清单写进了落库正文；没写进去就当发送失败，
-      // 保留附件与草稿，绝不出现「上传成功 → chip 消失 → agent 拿不到文件」。
-      if (atts.length && typeof result?.message?.body === "string") {
-        const missing = atts.find((att) => !result.message?.body?.includes(att.path));
-        if (missing) throw new Error(`附件 ${missing.name} 未写入会话消息，已保留草稿与附件`);
-      }
-      setPendingAttachments((prev) => prev.filter((item) => !atts.some((sent) => sent.path === item.path)));
-      setRunning(true);
-      setTab("stream");
-      setSentSeq((seq) => seq + 1);
-    } catch (error) {
-      toast.error(`发送失败：${(error as Error).message}`);
-      // 发送失败时不清 pendingAttachments，并向上抛让 SessionComposer 不清输入文本。
-      throw error;
+    } finally {
+      setSending(false);
     }
   }
 
@@ -474,6 +482,7 @@ export function SessionView({
             onRemoveAttachment={(path) => setPendingAttachments((prev) => prev.filter((item) => item.path !== path))}
             uploading={uploading}
             running={running}
+            disabled={running || sending}
           />
         </>
       )}

@@ -192,15 +192,23 @@ export function SessionHeader({
                   {pinned ? <PinOffIcon /> : <PinIcon />}
                   {pinned ? "取消置顶" : "置顶"}
                 </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setPickOpen(true)}>
-                  <TargetIcon />
-                  {session.task_id != null ? "换绑任务…" : "绑定任务…"}
-                </DropdownMenuItem>
-                {session.task_id != null && (
-                  <DropdownMenuItem onSelect={onUnbindTask}>
-                    <UnlinkIcon />
-                    解除绑定（任务 #{session.task_id}）
+                {session.task_id == null ? (
+                  <DropdownMenuItem onSelect={() => setPickOpen(true)}>
+                    <TargetIcon />
+                    绑定任务…
                   </DropdownMenuItem>
+                ) : (
+                  <>
+                    {/* 后端首个为准：已绑定时直接 bind_task 必然 409，先解绑再绑定。 */}
+                    <DropdownMenuItem disabled>
+                      <TargetIcon />
+                      换绑需先解除当前绑定
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={onUnbindTask}>
+                      <UnlinkIcon />
+                      解除绑定（任务 #{session.task_id}）
+                    </DropdownMenuItem>
+                  </>
                 )}
               </DropdownMenuGroup>
               <DropdownMenuSeparator />
@@ -302,13 +310,14 @@ export function SessionHeader({
         )}
       </div>
 
-      {/* 绑定任务的选择弹层（菜单外独立一层，避免 Popover 嵌 DropdownMenu 焦点打架）。 */}
-      <Dialog open={pickOpen} onOpenChange={setPickOpen}>
+      {/* 绑定任务的选择弹层（菜单外独立一层，避免 Popover 嵌 DropdownMenu 焦点打架）。
+          仅在未绑定时可打开，避免对已绑定会话发 bind_task 触发 409。 */}
+      <Dialog open={pickOpen && session.task_id == null} onOpenChange={setPickOpen}>
         <DialogContent className="max-w-sm">
           <DialogHeader>
-            <DialogTitle>{session.task_id != null ? "换绑任务" : "绑定任务"}</DialogTitle>
+            <DialogTitle>绑定任务</DialogTitle>
             <DialogDescription>
-              选一个已有任务绑定到本会话：agent 处理时自动带上该任务上下文（工具/漏洞/联网按任务身份放行）。
+              选一个已有任务绑定到本会话，agent 处理时自动带上任务上下文；已绑定会话需先解绑再换绑。
             </DialogDescription>
           </DialogHeader>
           <div className="grid max-h-72 gap-1 overflow-y-auto">
@@ -317,7 +326,7 @@ export function SessionHeader({
               <button
                 key={t.id}
                 type="button"
-                disabled={busy || Number(t.id) === session.task_id}
+                disabled={busy}
                 onClick={() => {
                   setPickOpen(false);
                   onBindTask(Number(t.id));
@@ -328,9 +337,6 @@ export function SessionHeader({
                 <span className="min-w-0 flex-1 truncate">
                   #{t.id} {(t.name || t.description || `任务 ${t.id}`).slice(0, 60)}
                 </span>
-                {Number(t.id) === session.task_id && (
-                  <span className="shrink-0 text-[11px] text-muted-foreground">当前</span>
-                )}
               </button>
             ))}
           </div>

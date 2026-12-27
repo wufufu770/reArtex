@@ -430,6 +430,9 @@ function DraftChat({
   // 继续发送，不再静默留下空会话、也不再每次重试都新建一个（P2-11）。
   const [createdConv, setCreatedConv] = React.useState<Conversation | null>(null);
   const [draftError, setDraftError] = React.useState("");
+  // P2-6：已创建的草稿会话绑定了当时的 agent/profile；改选后必须丢弃它，
+  // 否则首条消息会发进旧 agent 的会话。序号用于作废在途的创建回包。
+  const selectionSeqRef = React.useRef(0);
 
   // default the agent to Auto once agents load; the create-dialog preset wins.
   React.useEffect(() => {
@@ -440,11 +443,20 @@ function DraftChat({
     if (!agentKey && agents.some((a) => a.key === "auto")) setAgentKey("auto");
   }, [agentKey, agents, presetAgentKey]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 仅用于感知 agent/profile 变化并丢弃旧草稿会话。
+  React.useEffect(() => {
+    selectionSeqRef.current += 1;
+    setCreatedConv(null);
+    setDraftError("");
+  }, [agentKey, llmProfileId]);
+
   const agent = agents.find((a) => a.key === agentKey);
+  const agentLabel = agent?.name ?? agentKey ?? "未选择 Agent";
 
   async function send() {
     const msg = input.trim();
     if (!msg || !agentKey || sending) return;
+    const seq = selectionSeqRef.current;
     setSending(true);
     setDraftError("");
     try {
@@ -453,21 +465,27 @@ function DraftChat({
         try {
           c = await api.createConversation(agentKey, "", llmProfileId);
         } catch (e) {
+          if (seq !== selectionSeqRef.current) return;
           const detail = (e as Error).message || "未知错误";
-          setDraftError(`创建会话失败：${detail}`);
-          toast.error(`创建会话失败：${detail}`);
+          setDraftError(`创建会话失败（${agentLabel}）：${detail}`);
+          toast.error(`创建会话失败（${agentLabel}）：${detail}`);
           return;
         }
+        if (seq !== selectionSeqRef.current) return;
         setCreatedConv(c);
       }
       try {
         await api.sendConversationMessage(c.id, msg);
       } catch (e) {
+        if (seq !== selectionSeqRef.current) return;
         const detail = (e as Error).message || "未知错误";
-        setDraftError(`首条消息发送失败（会话 #${c.id} · ${c.agent_key} 已创建）：${detail}`);
+        setDraftError(
+          `首条消息发送失败（当前 Agent：${agentLabel} · 会话 #${c.id} · ${c.agent_key} 已创建）：${detail}`,
+        );
         toast.error(`发送失败：${detail}`);
         return;
       }
+      if (seq !== selectionSeqRef.current) return;
       onStarted(c);
     } finally {
       setSending(false);
@@ -481,29 +499,35 @@ function DraftChat({
   // the ChatGPT-style lazy-create flow.
   async function pickFiles(files: File[]) {
     if (files.length === 0 || !agentKey || uploading || sending) return;
+    const seq = selectionSeqRef.current;
     setUploading(true);
     setDraftError("");
     try {
       let c = createdConv;
       if (!c) {
         c = await api.createConversation(agentKey, "", llmProfileId);
+        if (seq !== selectionSeqRef.current) return;
         setCreatedConv(c);
       }
       const r = await api.chatUpload("session", `conv-${c.id}`, files);
+      if (seq !== selectionSeqRef.current) return;
       onStarted(c, { input, attachments: r.attachments });
     } catch (e) {
+      if (seq !== selectionSeqRef.current) return;
       const detail = (e as Error).message || "未知错误";
       setDraftError(
-        createdConv ? `上传失败（复用已创建会话 #${createdConv.id}）：${detail}` : `创建会话或上传失败：${detail}`,
+        createdConv
+          ? `上传失败（当前 Agent：${agentLabel} · 复用已创建会话 #${createdConv.id}）：${detail}`
+          : `创建会话或上传失败（${agentLabel}）：${detail}`,
       );
-      toast.error(`上传失败：${detail}`);
+      toast.error(`上传失败（${agentLabel}）：${detail}`);
     } finally {
       setUploading(false);
     }
   }
 
   const agentPicker = (
-    <Select value={agentKey} onValueChange={setAgentKey}>
+    <Select value={agentKey} onValueChange={setAgentKey} disabled={sending || uploading}>
       <SelectTrigger className="w-full sm:w-40">
         <SelectValue placeholder="选择 Agent…" />
       </SelectTrigger>
@@ -541,7 +565,7 @@ function DraftChat({
             role="alert"
             className="mt-2 flex max-w-lg flex-wrap items-center justify-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"
           >
-            <span>{draftError}；重试不会重复创建新会话</span>
+            <span>{draftError}；重试不会重复创建新会话（切换 Agent 或模型配置会丢弃该草稿会话）</span>
             {createdConv && (
               <Button
                 variant="outline"
@@ -549,7 +573,7 @@ function DraftChat({
                 className="h-6 px-2 text-xs"
                 onClick={() => onStarted(createdConv, { input })}
               >
-                进入该会话重试
+                进入会话 #{createdConv.id}（{createdConv.agent_key}）重试
               </Button>
             )}
           </div>
