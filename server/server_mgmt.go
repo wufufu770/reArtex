@@ -601,20 +601,44 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cur, _ := pg.CurrentPrompt(a.ID)
-	vars, _ := pg.PromptVars(a.ID)
+	cur, err := pg.CurrentPrompt(a.ID)
+	if err != nil {
+		writeErr(w, 500, "读取当前提示词失败: "+err.Error())
+		return
+	}
+	vars, err := pg.PromptVars(a.ID)
+	if err != nil {
+		writeErr(w, 500, "读取提示词变量失败: "+err.Error())
+		return
+	}
 	vars = withGlobalVars(vars)
-	vers, _ := pg.ListPromptVersions(a.ID)
+	vers, err := pg.ListPromptVersions(a.ID)
+	if err != nil {
+		writeErr(w, 500, "读取提示词版本失败: "+err.Error())
+		return
+	}
 	if vers == nil {
 		vers = []db.PromptVersion{}
 	}
-	mcp, _ := pg.AgentVisible(a.ID, "mcp")
-	sk, _ := pg.AgentSkillNames(a.ID)
+	mcp, err := pg.AgentVisible(a.ID, "mcp")
+	if err != nil {
+		writeErr(w, 500, "读取 MCP 可见性失败: "+err.Error())
+		return
+	}
+	sk, err := pg.AgentSkillNames(a.ID)
+	if err != nil {
+		writeErr(w, 500, "读取技能可见性失败: "+err.Error())
+		return
+	}
 	if sk == nil {
 		sk = []string{}
 	}
 	// 可选 LLM 配置列表(id/name/model/是否默认),供前端渲染 "默认模型" 下拉;当前绑定见 agent.llm_profile_id。
-	profs, _ := pg.ListProfiles()
+	profs, err := pg.ListProfiles()
+	if err != nil {
+		writeErr(w, 500, "读取 LLM 配置列表失败: "+err.Error())
+		return
+	}
 	llmProfiles := make([]map[string]any, 0, len(profs))
 	for _, p := range profs {
 		llmProfiles = append(llmProfiles, map[string]any{
@@ -818,10 +842,21 @@ func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 		Template string            `json:"template"`
 		Sample   map[string]string `json:"sample"`
 	}
-	_ = decode(r, &body)
-	vars, _ := pg.PromptVars(a.ID)
+	if err := decode(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	vars, err := pg.PromptVars(a.ID)
+	if err != nil {
+		writeErr(w, 500, "读取提示词变量失败: "+err.Error())
+		return
+	}
 	if body.Template == "" {
-		body.Template, _ = pg.CurrentPrompt(a.ID)
+		body.Template, err = pg.CurrentPrompt(a.ID)
+		if err != nil {
+			writeErr(w, 500, "读取当前提示词失败: "+err.Error())
+			return
+		}
 	}
 	rendered, err := renderPrompt(body.Template, withGlobalVars(vars), body.Sample)
 	if err != nil {
@@ -836,8 +871,16 @@ func (s *Server) pgGetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	mcp, _ := pg.AgentVisible(a.ID, "mcp")
-	sk, _ := pg.AgentSkillNames(a.ID)
+	mcp, err := pg.AgentVisible(a.ID, "mcp")
+	if err != nil {
+		writeErr(w, 500, "读取 MCP 可见性失败: "+err.Error())
+		return
+	}
+	sk, err := pg.AgentSkillNames(a.ID)
+	if err != nil {
+		writeErr(w, 500, "读取技能可见性失败: "+err.Error())
+		return
+	}
 	if sk == nil {
 		sk = []string{}
 	}

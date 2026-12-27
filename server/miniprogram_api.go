@@ -10,6 +10,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -108,14 +109,29 @@ func (s *Server) mpTokenDeleteHandler(w http.ResponseWriter, r *http.Request) {
 // mpArtifactsHandler 处理 GET /api/miniprogram/artifacts：列解包产物目录
 // （data_dir/artifacts/miniprogram/<appid>/），每目录给产物文件名清单。
 func (s *Server) mpArtifactsHandler(w http.ResponseWriter, r *http.Request) {
-	base, ok := s.wsResolve("artifacts/miniprogram")
+	base, ok := s.wsResolve(mpArtifactRootRel)
 	if !ok {
+		// wsResolve 只回 bool，须区分「产物目录尚未创建（合法空态）」与真实
+		// I/O 故障或符号链接越界：按词法路径探针还原底层 os 错误。
+		probe := filepath.Join(filepath.Clean(s.m.dir), mpArtifactRootRel)
+		if _, err := os.Lstat(probe); err == nil {
+			writeErr(w, 500, "产物目录校验失败：符号链接越界或工作目录不可用")
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			writeErr(w, 500, "产物目录校验失败: "+err.Error())
+			return
+		}
 		writeJSON(w, 200, map[string]any{"apps": []any{}})
 		return
 	}
 	entries, err := os.ReadDir(base)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"apps": []any{}})
+		// 仅目录不存在算未配置空态；EACCES/EIO/ENOTDIR 等须如实暴露。
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSON(w, 200, map[string]any{"apps": []any{}})
+			return
+		}
+		writeErr(w, 500, "读取产物目录失败: "+err.Error())
 		return
 	}
 	type appArtifacts struct {
@@ -130,6 +146,10 @@ func (s *Server) mpArtifactsHandler(w http.ResponseWriter, r *http.Request) {
 		app := appArtifacts{AppID: e.Name(), Files: []string{}}
 		files, err := os.ReadDir(filepath.Join(base, e.Name()))
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				writeErr(w, 500, "读取产物子目录失败: "+err.Error())
+				return
+			}
 			continue
 		}
 		for _, f := range files {

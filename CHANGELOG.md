@@ -1,3 +1,13 @@
+## 0.18.326 — fix(server)：小程序产物与 Agent/可见性读失败 fail-closed（STEP3 A-P2-2/3）
+
+**现状**：`mpArtifactsHandler` 对 `os.ReadDir`/`wsResolve` 所有错误一律 200 空列表；`pgGetAgent`/`pgGetAgentVisibility`/`pgPreviewPrompt` 吞掉局部读错误返回 200 空 prompt/visibility，整集覆盖写可清掉其余可见性配置。
+
+**落地**：仅 `os.ErrNotExist` 视作正常空态，其余读错误 500 带原因；Agent/可见性/预览的局部查询全部检查错误并 500，非法请求体 400；不伪装空态。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；19 包定向隔离回归全绿。
+
+**对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
+
 ## 0.18.325 — fix(web)：策略/工作空间/偏锋/MITM/拦截资产 P2 修复（STEP3 C-P2-16/18/19）
 
 **现状**：策略四页读失败伪装空态且筛选无序号守卫；工作空间/目标追踪切目录/项目旧响应覆盖新视图；偏锋伪装空数据、MITM `hostFilter` 每敲一键重连 SSE、拦截资产规则失败伪装「暂无」。
