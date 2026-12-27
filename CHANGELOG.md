@@ -1,3 +1,13 @@
+## 0.18.488 — fix(compact)：scratchpad 写入 O_NOFOLLOW 与终态归属复核（W2c）
+
+**现状（替换后审查报告 §2 P1-6）**：`agent/compact.go:753` `os.WriteFile(tmp, ..., 0o644)` 落在已 `ChownToAgent(65534)` 的 `scope.RunDir`，agent 可预置 `context-scratchpad.md.tmp` 软链指向任意 root 可写文件；`:758` 还会误删预置 `.tmp`。红测试实测敏感目标被覆写、预置 `.tmp` 被删、终态软链被 rename 替换。
+
+**落地**：`agent/compact.go` 改用 `os.OpenFile(tmp, O_WRONLY|O_CREATE|O_EXCL|syscall.O_NOFOLLOW, 0o600)` + fd `Stat` 校验普通文件/root 属主 + `Sync`/`Close`，rename 前 `os.Lstat(path)` 复核拒绝非普通文件/非 root 属主目标；不再 `_ = os.Remove(tmp)`；保留 `contextKnobsEnabled` 默认 off 与原子替换语义（选 rename 前 Lstat 而非改目录所有权，维持既有落点与观测一致）。
+
+**验证**：先红后绿，5 例 `TestW2CScratchpad*` 全 PASS，既有 `compact_test.go`、knob/cache_prefix 相关套件全绿；`go vet`/`GOOS=darwin go build ./agent` 通过。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.487 — fix(tier0/sod)：分类器 JSON 解码与重复键 fail-closed（W2b，A-16）
 
 **现状（替换后审查报告 §2 P1-5）**：`internal/sod/classifier.go:231-236` 直扫原始 JSON，路径正则/host 提取/敏感面均未解码 `\uXXXX`；`sod.merged_gate=enforce` 时 `\u002f` 等转义使越界路径/主机识别失明，落 `benign`/`local_safe`。先钉红断言实测 `\u002fvar\u002fwww\u002fhtml\u002fx`→`local_safe`、`\u0068ttps://evil.example`→`benign`、折叠重复键后值覆盖。

@@ -37,6 +37,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -750,14 +751,62 @@ func writeContextScratchpad(scope contextKnobScope, counts contextLayerCounts) {
 	}
 	path := filepath.Join(scope.RunDir, contextScratchpadFile)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(body), 0o644); err != nil {
-		log.Printf("[context-knobs] scratchpad 写入失败（best-effort）: %v", err)
+	// P1-6：RunDir 由 agentcred.ChownToAgent 交给 UID 65534，agent 可预置
+	// context-scratchpad.md.tmp 软链指向任意 root 可写文件。O_EXCL|O_NOFOLLOW
+	// 在 fd 级拒绝已存在文件与软链；写失败一律保留现场，不再 os.Remove(tmp)。
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		log.Printf("[context-knobs] scratchpad 临时文件安全打开失败（best-effort）: %v", err)
+		return
+	}
+	fi, err := f.Stat()
+	if err != nil || !contextScratchpadOwnerOK(fi) {
+		_ = f.Close()
+		log.Printf("[context-knobs] scratchpad 临时文件校验失败（best-effort）: fi=%v err=%v", fi, err)
+		return
+	}
+	if n, err := f.Write([]byte(body)); err != nil || n != len(body) {
+		_ = f.Close()
+		log.Printf("[context-knobs] scratchpad 写入失败（best-effort）: n=%d err=%v", n, err)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		log.Printf("[context-knobs] scratchpad 落盘同步失败（best-effort）: %v", err)
+		return
+	}
+	if err := f.Close(); err != nil {
+		log.Printf("[context-knobs] scratchpad 关闭失败（best-effort）: %v", err)
+		return
+	}
+	// rename 前复核终态路径：拒绝 agent 预置的软链/目录/非 root 属主文件。
+	// 选 Lstat 复核而非 root 专属 0700 子目录：保持 scratchpad 落点与既有
+	// 观测/测试一致；且 rename 本身不跟随软链，复核后的残余竞态只替换目录项。
+	if fi, err := os.Lstat(path); err == nil {
+		if !contextScratchpadOwnerOK(fi) {
+			log.Printf("[context-knobs] scratchpad 终态路径校验失败，拒绝 rename（best-effort）: mode=%v", fi.Mode())
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("[context-knobs] scratchpad 终态路径 Lstat 失败，拒绝 rename（best-effort）: %v", err)
 		return
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		log.Printf("[context-knobs] scratchpad 原子替换失败（best-effort）: %v", err)
 	}
+}
+
+// contextScratchpadOwnerOK 校验 fd/Lstat 指向的是普通文件，且 root 运行时属主为 root。
+// 非 root 部署下无法以 root 身份写他人文件，跳过属主检查以免误拒自身创建的文件。
+func contextScratchpadOwnerOK(fi os.FileInfo) bool {
+	if fi == nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	if os.Geteuid() != 0 {
+		return true
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == 0
 }
 
 // contextLayerCompactor 包裹任意 norma/harness Compactor，仅从前后消息数组
