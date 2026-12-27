@@ -1,3 +1,23 @@
+## 0.18.459 — fix(norma/responses)：P1-14 TOOL-SLOT-1 槽键统一与孤儿delta兜底（A-16）
+
+**现状（独立审计 P1-14 ⚠️ 已钉）**：Responses 流 start 用 `item.call_id`、delta 用 `item_id`/`output_index`，两套键永不相等致 delta 丢失、工具以 `{}` 派发而转录有参数。
+
+**落地**：`responsesToolSlot` 统一 start/delta 槽键（`item.id` 优先、缺失一致回退 `output_index`），`ToolID` 仍用 `call_id`；`harness/query.go` 缓冲未匹配槽 delta 并告警，绝不误绑；新增 4 个 Responses 槽测试与 Chat 对拍（A-16 留痕）。
+
+**验证**：`third_party/norma` 定向 `go test ./llm ./harness` 与 `go build`/`go vet` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
+## 0.18.459 — fix(norma/responses)：P1-14 TOOL-SLOT-1 槽键统一与孤儿delta兜底
+
+**现状（独立审计 P1-14 ⚠️ 已钉）**：Responses 流 start 用 `item.call_id`、delta 用 `item_id`/`output_index`，两套键永不相等致 delta 丢失、工具以 `{}` 派发而转录有参数。
+
+**落地**：`responsesToolSlot` 统一 start/delta 槽键（`item.id` 优先、缺失一致回退 `output_index`），`ToolID` 仍用 `call_id`；`harness/query.go` 缓冲未匹配槽 delta 并告警，绝不误绑；新增 4 个 Responses 槽测试与 Chat 对拍。
+
+**验证**：`third_party/norma` 定向 `go test ./llm ./harness` 与 `go build`/`go vet` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.458 — fix(convert/nuclei/sod)：P1-9/10/11 解码炸弹/模板详情/once原子占用（A-16）
 
 **现状（独立审计 P1-10/11 ✅、P1-9 ⚠️ 已钉）**：JPEG/PDF 转换无像素页数输出上限且重复追加 render_images；`SearchNucleiTemplates(limit<=0)` 回退 50 致详情/工具仅前 50 可查；SoD once 人工改判先 SELECT 后 DELETE 非原子、调用处吞错且 use_count 从不更新。

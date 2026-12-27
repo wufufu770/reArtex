@@ -180,6 +180,18 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 	}
 }
 
+// responsesToolSlot derives the neutral ToolSlot from the Responses item id,
+// preferring item.id on output_item.added and item_id on
+// function_call_arguments.delta so start and delta use one key. When the item
+// id is absent both sides fall back consistently to output_index.
+// ToolID remains call_id (f.Item.CallID) so tool_result pairing is unchanged.
+func responsesToolSlot(itemID string, outputIndex int) string {
+	if itemID != "" {
+		return itemID
+	}
+	return strconv.Itoa(outputIndex)
+}
+
 // parseResponsesFrame maps one named Responses SSE event to a neutral
 // StreamEvent. Unrecognized events (response.created, *.in_progress, item.done,
 // content_part.*, etc.) return ok=false and are skipped.
@@ -188,8 +200,9 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	// and put the discriminator only in the JSON `type` field, so fall back to it.
 	var f struct {
 		Type string `json:"type"`
-		// output_item.added: item carries the function_call id/name.
+		// output_item.added: item carries the function_call item id/name.
 		Item struct {
+			ID        string `json:"id"`
 			Type      string `json:"type"`
 			CallID    string `json:"call_id"`
 			Name      string `json:"name"`
@@ -219,7 +232,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	switch kind {
 	case "response.output_item.added":
 		if f.Item.Type == "function_call" {
-			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name, ToolSlot: f.Item.CallID}, true, nil
+			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name, ToolSlot: responsesToolSlot(f.Item.ID, f.OutputIndex)}, true, nil
 		}
 	case "response.output_text.delta":
 		if f.Delta != "" {
@@ -231,11 +244,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		}
 	case "response.function_call_arguments.delta":
 		if f.Delta != "" {
-			slot := f.ItemID
-			if slot == "" {
-				slot = strconv.Itoa(f.OutputIndex)
-			}
-			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta, ToolSlot: slot}, true, nil
+			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta, ToolSlot: responsesToolSlot(f.ItemID, f.OutputIndex)}, true, nil
 		}
 	case "response.completed", "response.incomplete":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: "end_turn"}

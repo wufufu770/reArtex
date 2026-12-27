@@ -81,6 +81,11 @@ type QueryInput struct {
 
 	// Hooks is optional lifecycle instrumentation. Nil disables it.
 	Hooks HookRunner
+	// OnWarn, when set, receives non-fatal stream warnings raised while
+	// assembling tool calls (e.g. an argument delta naming an unmatched
+	// ToolSlot). When nil, warnings are surfaced as KindProgress events.
+	// The SDK writes nothing to stdout/stderr on its own.
+	OnWarn func(string)
 	// Compactor is optional context-window management. Nil disables it.
 	Compactor Compactor
 	// Recorder, when non-nil, is notified as the conversation grows so a host can
@@ -274,6 +279,15 @@ const (
 )
 
 func (l *loop) emit(ev Event) bool { return l.yield(ev, nil) }
+
+// warn surfaces a non-fatal streaming diagnostic without writing to stdio.
+func (l *loop) warn(msg string) {
+	if l.in.OnWarn != nil {
+		l.in.OnWarn(msg)
+		return
+	}
+	_ = l.emit(Event{Kind: KindProgress, Text: "warning: " + msg})
+}
 
 // record forwards a newly appended message to the transcript Recorder, if any.
 func (l *loop) record(m llm.Message, u llm.Usage) {
@@ -816,6 +830,14 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		input    strings.Builder
 	}
 	builders := map[string]*pendingTool{}
+	// 非空但未匹配到 SEToolUseStart 的槽先按槽缓存：既不静默丢 delta，
+	// 也不误绑到 activeSlot。同名槽随后 start 时前置到其构造器；
+	// 若始终无匹配，则在流末告警，绝不派发到别的槽。
+	orphans := map[string]*strings.Builder{}
+	orphanOrder := []string{}
+	warnSlot := func(slot, reason string) {
+		l.warn(fmt.Sprintf("tool slot %q: %s", slot, reason))
+	}
 	order := []string{}
 	activeSlot := ""
 	finalizeSlot := func(slot string) bool { // false = consumer stopped
@@ -862,8 +884,19 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			if slot == "" {
 				slot = activeSlot
 			}
-			if b := builders[slot]; b != nil && ev.Type == llm.SEToolInputJSON {
-				b.input.WriteString(ev.Text)
+			if ev.Type == llm.SEToolInputJSON && ev.Text != "" {
+				if b := builders[slot]; b != nil {
+					b.input.WriteString(ev.Text)
+				} else if ev.ToolSlot != "" {
+					if ob := orphans[ev.ToolSlot]; ob != nil {
+						ob.WriteString(ev.Text)
+					} else {
+						ob := &strings.Builder{}
+						ob.WriteString(ev.Text)
+						orphans[ev.ToolSlot] = ob
+						orphanOrder = append(orphanOrder, ev.ToolSlot)
+					}
+				}
 			}
 			acc.Add(ev)
 			continue
@@ -892,9 +925,21 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			if _, exists := builders[activeSlot]; !exists {
 				order = append(order, activeSlot)
 			}
-			builders[activeSlot] = &pendingTool{id: ev.ToolID, name: ev.ToolName}
+			b := &pendingTool{id: ev.ToolID, name: ev.ToolName}
+			if ob := orphans[activeSlot]; ob != nil {
+				b.input.WriteString(ob.String())
+				delete(orphans, activeSlot)
+				warnSlot(activeSlot, "argument delta arrived before tool_use_start; buffered into matching slot")
+			}
+			builders[activeSlot] = b
 		}
 		acc.Add(ev)
+	}
+	for _, slot := range orphanOrder {
+		if orphans[slot] != nil {
+			warnSlot(slot, "unmatched argument delta dropped (no tool_use_start for this slot)")
+			delete(orphans, slot)
+		}
 	}
 	if !finalizeAll() {
 		return asst, exec, "", nil, true, false
