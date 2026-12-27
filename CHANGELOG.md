@@ -1,3 +1,13 @@
+## 0.18.361 — fix(agent/config)：目标缓存失效/可靠性/XSS上下文/CSP与错误上抛（STEP3-4 G4）
+
+**现状**：`prove_goal`/`set_goals` 后 `list_goals` 15 分钟旧缓存；bg_task 完成提醒先于 CAS 关账；http_probe 无总上限；XSS 机械断言可假通过；`batch_tools` 绕过角色闸与 panic 兜底；文件导入缺 `AddAutoScope`/`InvalidateEgressHosts`；config 包 `Getwd`/`Unmarshal`/`MkdirAll` 吞错与 panic。
+
+**落地**：写后按任务失效缓存；CAS 成功后才播报；probe 200 目标/60s 有界；XSS 需 HTML/SVG + DOM `<script>` 正文 + CSP 不拦；batch_tools 过角色闸与装饰链；导入补自动 scope；config 新增 `*Err` 变体并上抛至启动路径（保持既有导出签名兼容）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.360 — fix(scripts)：扫描口令脱敏/compose权威锚点/precommit删文件/备份清单（STEP3-4 H4）
 
 **现状**：`scan-sensitive.sh` 把明文混合口令 DSN 原样打印到 CI 日志；`audit-anchor.sh` 硬编码 `artex-pg` 可锚定游离容器；precommit 把已删 web 文件传给 biome；`restore.sh` pipefail SIGPIPE 误判；`backup.sh` manifest 自哈希写空文件并吞错；e2e trap 缺 INT/TERM、bootstrap 兜底路径不一致。

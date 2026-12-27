@@ -12,6 +12,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/agentcred"
 	"github.com/Autumn-27/artex/internal/edge"
+	"github.com/Autumn-27/artex/internal/sod"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
@@ -340,7 +341,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		CanUseTool:     opts.CanUseTool,
 		MaxOutputChars: opts.MaxToolOutputChars,
 	}
-	opts.Tools = append(opts.Tools, NewBatchToolsTool(batchEnv))
+	// A-P2-9：batch_tools 在 AugmentTools 之后追加，必须补过同一道角色闸与
+	// 装饰链（enforceToolPolicy → resultCacheWrap → guardPanic → SoD executor），
+	// 与 assembly.go 的 AugmentTools 逐工具包装口径一致，避免绕过角色白名单与
+	// panic 兜底。角色闸不放行则不追加。
+	if kept, _ := filterToolsForRole(agentKey, []actool.CoreTool{NewBatchToolsTool(batchEnv)}, def); len(kept) > 0 {
+		t := kept[0]
+		opts.Tools = append(opts.Tools, enforceToolPolicy(resultCacheWrap(guardPanic(sod.WrapExecutor(t, nil, sod.GatedTool(t.Name()))))))
+	}
 	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
 		opts.Transcript = c.tx
 		opts.SessionID = sessionID

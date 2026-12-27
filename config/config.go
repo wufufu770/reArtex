@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -41,13 +42,28 @@ type Config struct {
 // BaseDir()/data（默认：可执行文件同级的 data/）。给 main 的 -data flag 默认值
 // 用——flag 显式传参仍然最高（哨兵空串语义见 main.go）。
 func DataDir() string {
-	if v := strings.TrimSpace(os.Getenv("ARTEX_DATA_DIR")); v != "" {
-		return v
-	}
-	if v := strings.TrimSpace(Load().DataDir); v != "" {
-		return v
+	if dir, err := DataDirErr(); err != nil {
+		log.Printf("[config] 读取 data_dir 失败（回落默认目录）: %v", err)
+		return filepath.Join(BaseDir(), "data")
+	} else if dir != "" {
+		return dir
 	}
 	return filepath.Join(BaseDir(), "data")
+}
+
+// DataDirErr 是 DataDir 的显式错误版（env > config > 默认）。
+func DataDirErr() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_DATA_DIR")); v != "" {
+		return v, nil
+	}
+	c, err := LoadErr()
+	if err != nil {
+		return "", err
+	}
+	if v := strings.TrimSpace(c.DataDir); v != "" {
+		return v, nil
+	}
+	return filepath.Join(BaseDir(), "data"), nil
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -99,33 +115,71 @@ func isGoRunDir(dir string) bool {
 //
 // The first existing file wins. If none exist, the CWD path is returned so the
 // "not found" message points at the project dir the user most likely expected.
+// os.Getwd 失败时不再 return candidates[0]（空切片 panic）：退到可执行文件同级
+// 路径供报错展示，需区分这一失败的调用方请用 PathErr。
 func Path() string {
+	p, err := PathErr()
+	if err != nil {
+		return filepath.Join(BaseDir(), "config.json")
+	}
+	return p
+}
+
+// PathErr 是 Path 的显式错误版：os.Getwd 失败且可执行文件同级也没有配置文件时
+// 明确返回错误（不再切片越界 panic）；ARTEX_CONFIG 显式覆盖时不依赖 Getwd。
+func PathErr() (string, error) {
 	if v := strings.TrimSpace(os.Getenv("ARTEX_CONFIG")); v != "" {
-		return v
+		return v, nil
 	}
-	var candidates []string
-	if cwd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, filepath.Join(cwd, "config.json"))
+	cwd, cwdErr := os.Getwd()
+	exeCandidate := filepath.Join(BaseDir(), "config.json")
+	if cwdErr != nil {
+		if _, err := os.Stat(exeCandidate); err == nil {
+			return exeCandidate, nil
+		}
+		return "", fmt.Errorf("获取工作目录失败，无法确定配置文件路径: %w", cwdErr)
 	}
-	candidates = append(candidates, filepath.Join(BaseDir(), "config.json"))
-	for _, c := range candidates {
+	cwdCandidate := filepath.Join(cwd, "config.json")
+	for _, c := range []string{cwdCandidate, exeCandidate} {
 		if _, err := os.Stat(c); err == nil {
-			return c
+			return c, nil
 		}
 	}
-	return candidates[0]
+	return cwdCandidate, nil
 }
 
 // Load reads and parses the config file. A missing/unreadable file yields a zero
 // Config (so callers fall back to defaults) rather than an error.
+// 保留既有签名供外部调用方使用；解析/读取错误的明确上抛入口见 LoadErr。
 func Load() Config {
-	var c Config
-	b, err := os.ReadFile(Path())
+	c, err := LoadErr()
 	if err != nil {
-		return c
+		log.Printf("[config] 配置加载失败（回落零值）: %v", err)
+		return Config{}
 	}
-	_ = json.Unmarshal(b, &c)
 	return c
+}
+
+// LoadErr 是 Load 的显式错误版：配置文件损坏（json.Unmarshal 失败）或不可读
+// （除文件不存在外的 ReadFile 失败）一律上抛，绝不静默吞错；文件不存在仍返回
+// 零 Config，保持环境变量/默认值回落语义。
+func LoadErr() (Config, error) {
+	var c Config
+	p, err := PathErr()
+	if err != nil {
+		return Config{}, err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return c, nil
+		}
+		return Config{}, fmt.Errorf("读取配置文件 %s 失败: %w", p, err)
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return Config{}, fmt.Errorf("解析配置文件 %s 失败: %w", p, err)
+	}
+	return c, nil
 }
 
 // SkillDir returns the skill root directory with precedence:
@@ -133,17 +187,35 @@ func Load() Config {
 //	env ARTEX_SKILL_DIR  >  config file (skill_dir)  >  BaseDir()/skills
 //
 // The directory is created if it does not exist.
+// 保留既有签名供外部调用方使用；MkdirAll / 配置读取错误的上抛入口见 SkillDirErr。
 func SkillDir() string {
+	d, err := SkillDirErr()
+	if err != nil {
+		log.Printf("[config] 技能目录不可用: %v", err)
+	}
+	return d
+}
+
+// SkillDirErr 是 SkillDir 的显式错误版：配置读取与 os.MkdirAll 失败一律上抛。
+func SkillDirErr() (string, error) {
 	var d string
 	if v := strings.TrimSpace(os.Getenv("ARTEX_SKILL_DIR")); v != "" {
 		d = v
-	} else if v := strings.TrimSpace(Load().SkillDir); v != "" {
-		d = v
 	} else {
-		d = filepath.Join(BaseDir(), "skills")
+		c, err := LoadErr()
+		if err != nil {
+			return "", err
+		}
+		if v := strings.TrimSpace(c.SkillDir); v != "" {
+			d = v
+		} else {
+			d = filepath.Join(BaseDir(), "skills")
+		}
 	}
-	_ = os.MkdirAll(d, 0o755)
-	return d
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		return "", fmt.Errorf("创建技能目录 %s 失败: %w", d, err)
+	}
+	return d, nil
 }
 
 // PostgresDSN resolves the connection string with precedence:
@@ -165,14 +237,22 @@ func PostgresDSN() (dsn, source string, err error) {
 		}
 		return d, "文件 " + p + " (读入后已删除)", nil
 	}
-	db := Load().Database
+	c, err := LoadErr()
+	if err != nil {
+		return "", "", err
+	}
+	p, err := PathErr()
+	if err != nil {
+		return "", "", err
+	}
+	db := c.Database
 	if d := strings.TrimSpace(db.DSN); d != "" {
-		return d, "配置文件 " + Path() + " (database.dsn)", nil
+		return d, "配置文件 " + p + " (database.dsn)", nil
 	}
 	if db.Host != "" || db.DBName != "" || db.User != "" {
-		return db.buildDSN(), "配置文件 " + Path() + " (database 字段)", nil
+		return db.buildDSN(), "配置文件 " + p + " (database 字段)", nil
 	}
-	return "", "", fmt.Errorf("未找到数据库配置：环境变量 ARTEX_PG_DSN 未设置，且配置文件 %s 未提供 database（dsn 或 host/user/dbname）。请创建该配置文件或设置环境变量后重试", Path())
+	return "", "", fmt.Errorf("未找到数据库配置：环境变量 ARTEX_PG_DSN 未设置，且配置文件 %s 未提供 database（dsn 或 host/user/dbname）。请创建该配置文件或设置环境变量后重试", p)
 }
 
 // readOnlySecretDir 是只读 secret 的目录前缀。docker secret 以只读方式挂到

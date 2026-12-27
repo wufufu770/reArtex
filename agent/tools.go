@@ -2100,6 +2100,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err := t.ts.MarkGoalMet(goal, ev, a.Reason); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			// 写后失效：list_goals 有 15 分钟结果缓存且键不含 content_version，
+			// 不淘汰同任务的全部角色条目，planner 同参重读会拿到旧 open 状态。
+			invalidateResultCache("list_goals", t.scopeTaskID())
 			// 每标记一个目标 met，就检查是否已经没有未了结目标（met 与 abandoned 都算了结）。
 			// 还有 open 目标时不置 GoalMet。abandoned 不再挡住自动收官。
 			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
@@ -2654,6 +2657,9 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 				addedTexts = append(addedTexts, strings.TrimSpace(it.Text))
 			}
 			if len(addedTexts) > 0 {
+				// 写后失效：与 prove_goal / mark_goal_unreachable 同口径，淘汰
+				// 本任务 list_goals 的结果缓存，避免 15 分钟内读回新增目标前的旧列表。
+				invalidateResultCache("list_goals", t.scopeTaskID())
 				// 唤醒 planner(整批一次)。优先 notifyGoal:一次 set_goals 记一条「人新增了
 				// N 个目标:…」触发,不逐条刷屏;拆解器/worker 无此回调 → 退回纯 notify(拆解器
 				// round-0 连 notify 也没接,即无操作,因为此时 planner 尚未启动)。

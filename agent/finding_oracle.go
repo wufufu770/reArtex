@@ -6,11 +6,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
 	"time"
+
+	htmlparse "golang.org/x/net/html"
 )
 
 // E-02（0.15.171）程序化验证 oracle：对 RCE / XSS / SSRF 三类提供不依赖 LLM
@@ -137,12 +140,27 @@ func RunFindingOracle(ctx context.Context, p OracleProbe) (OracleResult, error) 
 	return res, err
 }
 
+// probeHTTPResponse 是单次探针的原始响应（含响应头：XSS 必须校验 CSP 与内容类型）。
+type probeHTTPResponse struct {
+	Body    string
+	Headers http.Header
+	Elapsed time.Duration
+	Status  int
+}
+
 // probeGet 以 query 参数注入 payload 打一次目标（受守卫客户端 + 超时全由 Probe 承载）。
 // 返回响应体全文与耗时。
 func probeGet(ctx context.Context, p OracleProbe, payload string) (string, time.Duration, int, error) {
+	resp, err := probeGetWithHeaders(ctx, p, payload)
+	return resp.Body, resp.Elapsed, resp.Status, err
+}
+
+// probeGetWithHeaders 是 probeGet 的响应头透出版：RCE/SSRF 断言只看正文，
+// XSS 需要响应头里的 CSP 与 Content-Type 才能做机械判定。
+func probeGetWithHeaders(ctx context.Context, p OracleProbe, payload string) (probeHTTPResponse, error) {
 	u, err := url.Parse(p.TargetURL)
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("TargetURL 不可解析: %w", err)
+		return probeHTTPResponse{}, fmt.Errorf("TargetURL 不可解析: %w", err)
 	}
 	q := u.Query()
 	if payload == "" {
@@ -157,7 +175,7 @@ func probeGet(ctx context.Context, p OracleProbe, payload string) (string, time.
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return "", 0, 0, err
+		return probeHTTPResponse{}, err
 	}
 	for k, v := range p.Headers {
 		if v != "" {
@@ -167,12 +185,16 @@ func probeGet(ctx context.Context, p OracleProbe, payload string) (string, time.
 	start := time.Now()
 	resp, err := p.Client.Do(req)
 	if err != nil {
-		return "", time.Since(start), 0, err
+		return probeHTTPResponse{Elapsed: time.Since(start)}, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1MB 帽子：断言只看正文特征
-	elapsed := time.Since(start)
-	return string(body), elapsed, resp.StatusCode, err
+	return probeHTTPResponse{
+		Body:    string(body),
+		Headers: resp.Header.Clone(),
+		Elapsed: time.Since(start),
+		Status:  resp.StatusCode,
+	}, err
 }
 
 // encodeQueryDesc 查询串按参数名降序重建（url.Values.Encode 恒升序——参数序
@@ -239,21 +261,24 @@ func probeRCE(ctx context.Context, p OracleProbe) (OracleResult, error) {
 	return res, nil
 }
 
-// probeXSS：三条机械断言须同时成立。
+// probeXSS：四条机械断言须同时成立（只收紧不新增放行形态）。
 //  1. 唯一标记反射：响应体含 token；
-//  2. 上下文断言：token 出现在可执行上下文（原始 <script> 包装未被转义——纯文本转义区不算）；
-//  3. CSP 检查：响应无会拦截该反射的 script-src CSP（有强 CSP 记 fail 并注明，不算 pass）。
+//  2. HTML 上下文：响应允许 HTML 脚本执行，且 DOM 解析后 token 真实落在
+//     <script> 元素正文内（HTML 注释/textarea/属性/JSON 字符串里的字面量不算）；
+//  3. 响应头 CSP：无会拦截内联脚本的 Content-Security-Policy；
+//  4. 正文 CSP meta：无拦截内联脚本的 CSP meta 标签。
 func probeXSS(ctx context.Context, p OracleProbe) (OracleResult, error) {
 	marker := OracleEvidenceMarker(p.Token)
 	payload := `"><script>` + p.Token + `;</script>`
-	body, _, status, err := probeGet(ctx, p, payload)
+	resp, err := probeGetWithHeaders(ctx, p, payload)
 	if err != nil {
 		return OracleResult{}, fmt.Errorf("XSS 探针失败: %w", err)
 	}
-	res := OracleResult{Assertion: "xss_reflect_context", ElapsedMs: 0}
-	if status >= 400 {
+	body := resp.Body
+	res := OracleResult{Assertion: "xss_reflect_context", ElapsedMs: resp.Elapsed.Milliseconds()}
+	if resp.Status >= 400 {
 		res.Verdict = OracleFail
-		res.Detail = fmt.Sprintf("探针请求被目标拒绝（HTTP %d）", status)
+		res.Detail = fmt.Sprintf("探针请求被目标拒绝（HTTP %d）", resp.Status)
 		return res, nil
 	}
 	if !strings.Contains(body, p.Token) {
@@ -261,29 +286,115 @@ func probeXSS(ctx context.Context, p OracleProbe) (OracleResult, error) {
 		res.Detail = "唯一标记未反射（token 未出现在响应体）"
 		return res, nil
 	}
-	execCtx := `<script>` + p.Token
-	if !strings.Contains(body, execCtx) {
+	if !htmlContentTypeAllowsScript(resp.Headers) {
 		res.Verdict = OracleFail
-		res.Detail = "token 有反射但不在可执行上下文（<script> 包装被转义/剥离——纯文本转义区不构成 XSS）"
+		res.Detail = "响应 Content-Type 非 HTML/SVG 可执行上下文（如 JSON/纯文本），不判 pass"
 		return res, nil
 	}
-	// CSP 检查：本次探针响应头没有带（client 层未透出 header）→ 依据正文断言。
-	// 机械化的 CSP 结论在 harness 层做（RespHead 里有 CSP 时由调用方追加判定），
-	// oracle 侧只对「正文含 CSP meta 标签拦截脚本」做兜底断言。
-	if hasBlockingCSPMeta(body) {
+	if !htmlScriptContextContains(body, p.Token) {
+		res.Verdict = OracleFail
+		res.Detail = "token 有反射但不在可执行 HTML 上下文（未落入真实 <script> 元素正文：可能被转义、落在注释/属性/文本节点内）"
+		return res, nil
+	}
+	if hasBlockingCSPHeader(resp.Headers) || hasBlockingCSPMeta(body) {
 		res.Verdict = OracleFail
 		res.Assertion = "csp_blocks"
-		res.Detail = "反射在可执行上下文，但响应带拦截内联脚本的 CSP（meta http-refresh/script-src）——不判 pass"
+		res.Detail = "反射在可执行上下文，但响应带拦截内联脚本的 CSP（响应头或 meta script-src）——不判 pass"
 		return res, nil
 	}
 	res.Verdict = OraclePass
-	res.Detail = "三断言同时成立：唯一标记反射 + 可执行上下文 + 无拦截 CSP"
+	res.Detail = "四断言同时成立：唯一标记反射 + HTML <script> 可执行上下文 + 响应头与 meta 均无拦截 CSP"
 	res.EvidenceMarker = marker
 	return res, nil
 }
 
-// hasBlockingCSPMeta 兜底检查正文里的 CSP meta 标签（响应头 CSP 由调用方依据
-// RespHead 判定——见 probeXSS 注释）。
+// htmlContentTypeAllowsScript 判定响应 Content-Type 是否允许浏览器按 HTML/SVG 解析。
+// 未显式声明时交由 DOM 上下文断言裁决（net/http 默认会嗅探填充）。
+func htmlContentTypeAllowsScript(h http.Header) bool {
+	ct := strings.TrimSpace(h.Get("Content-Type"))
+	if ct == "" {
+		return true
+	}
+	media, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(media) {
+	case "text/html", "application/xhtml+xml", "image/svg+xml":
+		return true
+	default:
+		return false
+	}
+}
+
+// htmlScriptContextContains 用真实 HTML 解析器确认 token 落在 <script> 元素正文内，
+// 而非注释、属性值、textarea/title 等 RCDATA 文本或 JSON 字符串中的字面量。
+func htmlScriptContextContains(body, token string) bool {
+	doc, err := htmlparse.Parse(strings.NewReader(body))
+	if err != nil {
+		return false
+	}
+	found := false
+	var walk func(*htmlparse.Node)
+	walk = func(n *htmlparse.Node) {
+		if found || n == nil {
+			return
+		}
+		if n.Type == htmlparse.ElementNode && strings.EqualFold(n.Data, "script") {
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				if c.Type == htmlparse.TextNode && strings.Contains(c.Data, token) {
+					found = true
+					return
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return found
+}
+
+// cspBlocksInlineScript 判断一条 CSP 策略的 script-src-elem / script-src
+// （缺省回退 default-src）是否拦截本次注入的无 nonce/hash 内联脚本。
+func cspBlocksInlineScript(policy string) bool {
+	directives := map[string]string{}
+	for _, part := range strings.Split(strings.ToLower(policy), ";") {
+		fields := strings.Fields(part)
+		if len(fields) > 0 {
+			directives[fields[0]] = strings.Join(fields[1:], " ")
+		}
+	}
+	src, ok := directives["script-src-elem"]
+	if !ok {
+		src, ok = directives["script-src"]
+	}
+	if !ok {
+		src = directives["default-src"]
+	}
+	if src == "" || strings.Contains(src, "'unsafe-inline'") {
+		return false
+	}
+	return true
+}
+
+// hasBlockingCSPHeader 检查响应头 CSP（不含 Report-Only：报告模式不拦截执行）。
+func hasBlockingCSPHeader(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	for _, name := range []string{"Content-Security-Policy", "X-Content-Security-Policy"} {
+		for _, v := range h.Values(name) {
+			if cspBlocksInlineScript(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasBlockingCSPMeta 兜底检查正文里的 CSP meta 标签。
 func hasBlockingCSPMeta(body string) bool {
 	lower := strings.ToLower(body)
 	if !strings.Contains(lower, "http-equiv=\"content-security-policy\"") && !strings.Contains(lower, "http-equiv='content-security-policy'") {

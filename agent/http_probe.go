@@ -14,7 +14,8 @@ package agent
 //      与 server/customtool.go 直连模式同一套接线；
 //   ④ 每目标 5s 超时 + 批内有界并发（8）——50 目标最坏 5s 级完成，不会把一次
 //      工具调用拖成分钟级；
-//   ⑤ 批量上限 50/次，超出在同一调用内自动分批循环（仍一次返回全量结果）。
+//   ⑤ 批量上限 50/批，超出在同一调用内自动分批循环（仍一次返回全量结果）；
+//      单次调用另有总目标数 ≤200 与总时长 ≤60s 的硬顶，超限即终止并明确报错。
 //
 // 结果不进 G-05 确定性缓存：存活是实时状态，不是确定性结果——本工具不在
 // G-05 白名单里，天然不进缓存，无需额外开关。
@@ -37,6 +38,14 @@ import (
 
 // probeBatchLimit 是单次批量上限（卡面：默认 50 个目标/次，超限分批）。
 const probeBatchLimit = 50
+
+// probeMaxTargets 是单次工具调用的总目标数上限：超限自动分批若无上限，
+// 一次调用可无限循环耗尽出网配额与工具预算，故硬性终止并返回明确错误。
+const probeMaxTargets = 200
+
+// probeMaxTotalDuration 是单次工具调用的总时长上限（含分批累计）：
+// 单目标 5s 超时只约束每一项，这里约束整次调用的墙钟上限。
+const probeMaxTotalDuration = 60 * time.Second
 
 // probeTargetTimeout 是单目标探测超时（与整批并发解耦：慢目标只拖自己那项）。
 const probeTargetTimeout = 5 * time.Second
@@ -116,7 +125,7 @@ func (t *ToolSet) httpProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"targets": map[string]any{
 			"type":        "array",
-			"description": "目标列表，每项 {url, asset_id?}；一次最多 50 个，超出自动分批（同一调用内完成，仍一次返回全量结果）",
+			"description": "目标列表，每项 {url, asset_id?}；每批 50 个，自动分批；单次调用总目标 ≤200 且总时长 ≤60s，超限直接报错终止",
 			"items": obj(map[string]any{
 				"url":      str("完整 URL（含 scheme，如 https://api.example.com/v1/health）"),
 				"asset_id": idp("可选：对应资产 id，结果逐项带回便于对账"),
@@ -124,7 +133,7 @@ func (t *ToolSet) httpProbeTool() actool.CoreTool {
 		},
 	}, "targets")
 	return t.writeExpTool("http_probe",
-		"(批量存活检测)一次调用探测多个 URL 是否存活：逐项返回 alive/status/latency_ms/error；单项目标失败（超时/拒绝/不在任务范围内）只记进该项，不影响其余项。每次最多 50 个目标，更多自动分批。目标主机必须在当前任务范围内，未带任务身份直接拒绝。",
+		"(批量存活检测)一次调用探测多个 URL 是否存活：逐项返回 alive/status/latency_ms/error；单项目标失败（超时/拒绝/不在任务范围内）只记进该项，不影响其余项。每批 50 个自动分批；单次调用总目标不超过 200 个、总时长不超过 60 秒，超限即终止并报错。目标主机必须在当前任务范围内，未带任务身份直接拒绝。",
 		schema, t.runHTTPProbe)
 }
 
@@ -155,11 +164,20 @@ func (t *ToolSet) runHTTPProbe(ctx context.Context, in json.RawMessage) (actool.
 	if len(body.Targets) == 0 {
 		return actool.Errorf("targets 为空：至少给一个目标"), nil
 	}
+	if len(body.Targets) > probeMaxTargets {
+		return actool.Errorf(fmt.Sprintf("http_probe 目标总数 %d 超过单次上限 %d：请分批调用", len(body.Targets), probeMaxTargets)), nil
+	}
+	// 总时长硬顶：覆盖全部分批的墙钟耗时，超时即终止，不返回半截结果。
+	runCtx, cancel := context.WithTimeout(ctx, probeMaxTotalDuration)
+	defer cancel()
 	client := newProbeClient(hosts, probeTargetTimeout)
 	results := make([]probeResult, len(body.Targets))
 	// ④ 超限自动分批：同一调用内按 50/批循环——一次工具调用、一次结构化返回。
 	batches := 0
 	for start := 0; start < len(body.Targets); start += probeBatchLimit {
+		if err := runCtx.Err(); err != nil {
+			return actool.Errorf(fmt.Sprintf("http_probe 超过单次总时长上限 %s，已终止（共 %d 个目标，未完成全部）: %v", probeMaxTotalDuration, len(body.Targets), err)), nil
+		}
 		end := start + probeBatchLimit
 		if end > len(body.Targets) {
 			end = len(body.Targets)
@@ -173,12 +191,15 @@ func (t *ToolSet) runHTTPProbe(ctx context.Context, in json.RawMessage) (actool.
 			sem <- struct{}{}
 			go func(idx int, target probeTarget) {
 				defer func() { <-sem; done <- struct{}{} }()
-				results[start+idx] = probeOne(ctx, client, hosts, target)
+				results[start+idx] = probeOne(runCtx, client, hosts, target)
 			}(i, tg)
 		}
 		for range batch {
 			<-done
 		}
+	}
+	if err := runCtx.Err(); err != nil {
+		return actool.Errorf(fmt.Sprintf("http_probe 超过单次总时长上限 %s，已终止（共 %d 个目标，未完成全部）: %v", probeMaxTotalDuration, len(body.Targets), err)), nil
 	}
 	out, _ := json.Marshal(map[string]any{
 		"total":   len(results),

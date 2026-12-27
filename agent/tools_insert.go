@@ -544,6 +544,12 @@ func (t *ToolSet) importAssetsFromFile() actool.CoreTool {
 		sample := []string{}
 		skippedNotes := []string{}
 		for _, h := range hits {
+			// 与 insert_assets 同口径：资产入库成功后按类型补保守自动范围，
+			// 并立即清出网允许集缓存（不等 10s TTL），否则紧接着访问新资产会被假 scope_deny。
+			scopeType, scopeIP, scopeDomain := "subdomain", "", h.Host
+			if h.Kind == "ip" {
+				scopeType, scopeIP, scopeDomain = "ip", h.Host, ""
+			}
 			switch h.Kind {
 			case "ip":
 				if _, err := t.as.UpsertIP(db.UpsertIPReq{IP: h.Host, TaskID: t.taskID}); err != nil {
@@ -561,6 +567,9 @@ func (t *ToolSet) importAssetsFromFile() actool.CoreTool {
 					}
 					continue
 				}
+			}
+			if err := t.as.AddAutoScope(t.taskID, scopeType, scopeDomain, h.Raw, scopeIP); err == nil {
+				traffic.InvalidateEgressHosts(t.taskID)
 			}
 			imported++
 			if len(sample) < 10 {
