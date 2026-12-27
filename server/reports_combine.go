@@ -16,6 +16,7 @@ package server
 
 import (
 	"archive/zip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -60,20 +61,73 @@ type reportsCombineReq struct {
 	IncludeDiagnostic bool    `json:"include_diagnostic"` // zip 模式附加脱敏诊断包
 }
 
-// combineBudgetWriter 限制流式写出的总字节数；触顶后返回 errCombineTooLarge。
+// combineBudgetWriter 限制流式写出的总字节数；触顶后经 onExceed 记审计/日志，
+// 返回 errCombineTooLarge 并要求调用方立即中止输出（不得再写中央目录吐坏归档）。
 type combineBudgetWriter struct {
-	w    io.Writer
-	left int64
+	w        io.Writer
+	left     int64
+	onExceed func(want int64)
+	tripped  bool
 }
 
 func (bw *combineBudgetWriter) Write(p []byte) (int, error) {
+	if bw.tripped {
+		return 0, errCombineTooLarge
+	}
 	if int64(len(p)) > bw.left {
+		bw.tripped = true
 		bw.left = 0
+		if bw.onExceed != nil {
+			bw.onExceed(int64(len(p)))
+		}
 		return 0, errCombineTooLarge
 	}
 	n, err := bw.w.Write(p)
 	bw.left -= int64(n)
 	return n, err
+}
+
+// auditCombineBudgetExceed 记录流式 ZIP 触顶：日志必留痕，DB 可用时补审计链
+// （best-effort，审计失败不改变中止输出的判定）。
+func (s *Server) auditCombineBudgetExceed(want, budget int64, members int) {
+	log.Printf("[reports-combine] 流式 ZIP 预算触顶（预算 %d，请求写出 %d，成员 %d），记审计并中止输出",
+		budget, want, members)
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	payload, merr := json.Marshal(map[string]any{
+		"budget": budget, "want": want, "members": members,
+	})
+	if merr != nil {
+		payload = []byte(`{}`)
+	}
+	if _, aerr := s.m.pg.AppendAuditEvent(db.AuditEvent{
+		Actor:    "operator",
+		ToolName: "reports_combine",
+		Action:   "deny",
+		Reason:   "流式 ZIP 字节预算触顶，中止输出",
+		Payload:  payload,
+	}); aerr != nil {
+		log.Printf("[reports-combine] 预算触顶审计写入失败: %v", aerr)
+	}
+}
+
+// combineZipMember 是发头前已备齐并经精确预算核算的 ZIP 成员。
+type combineZipMember struct {
+	name      string
+	data      []byte
+	format    string
+	sourceIDs []int64
+}
+
+// combineZipExactSize 精确计算 Store + CreateHeader(Modified) 归档大小（每成员
+// 帧头/data descriptor/中央目录项 + EOCD），用于发头前预算复核。
+func combineZipExactSize(members []combineZipMember) int64 {
+	total := int64(zipEndRecordOverhead)
+	for _, m := range members {
+		total += int64(len(m.data)) + int64(zipMemberFrameOverhead+2*len(m.name))
+	}
+	return total
 }
 
 // checkCombineContentBudget 在响应头写出前检查所有来源报告的正文预算。
@@ -350,15 +404,9 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 			return
 		}
 	}
-	// 先按「成员数据 + 确定帧头/manifest 开销」备齐成员，再用 zip.NewWriter(w) 流式写出：
+	// 先按「成员数据 + 确定帧头/manifest 开销」备齐成员，再流式写出：
 	// 任何超预算（含帧头/manifest）都在写响应头之前返回 413，绝不先发 200 再吐半截归档。
-	type zipMember struct {
-		name      string
-		data      []byte
-		format    string
-		sourceIDs []int64
-	}
-	members := make([]zipMember, 0, len(rps)*2+2)
+	members := make([]combineZipMember, 0, len(rps)*2+2)
 	entries := make([]exportManifestEntry, 0, len(rps)*2+2)
 	budget := int64(maxCombineBytes) - zipEndRecordOverhead
 	add := func(name string, data []byte, format string, sourceIDs []int64) error {
@@ -370,7 +418,7 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 		if sourceIDs == nil {
 			sourceIDs = []int64{}
 		}
-		members = append(members, zipMember{name: name, data: data, format: format, sourceIDs: sourceIDs})
+		members = append(members, combineZipMember{name: name, data: data, format: format, sourceIDs: sourceIDs})
 		entries = append(entries, exportManifestEntry{
 			Name: name, SHA256: sha256Hex(data), Size: int64(len(data)),
 			Format: format, SourceReportIDs: sourceIDs,
@@ -417,24 +465,41 @@ func (s *Server) reportsCombineZip(w http.ResponseWriter, r *http.Request, rps [
 		fail(err)
 		return
 	}
+	// 发头前精确复核：所有成员数据 + 逐成员帧头/data descriptor/中央目录项 + EOCD
+	// 均须落在 maxCombineBytes 内（含诊断包与 manifest），任何超预算一律 413。
+	if total := combineZipExactSize(members); total > maxCombineBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, errCombineTooLarge.Error())
+		return
+	}
+	s.writeCombineZipStream(w, members, maxCombineBytes, now)
+}
 
+// writeCombineZipStream 流式写出已备齐的 ZIP 成员；combineBudgetWriter 触顶即
+// 记审计/日志并中止输出，绝不继续调用 zw.Close() 追加中央目录吐坏归档。
+func (s *Server) writeCombineZipStream(w http.ResponseWriter, members []combineZipMember, budget int64, now time.Time) {
 	setStreamDownloadHeaders(w, "application/zip", "reports-combine-"+reportsCombineStamp(now)+".zip")
-	bw := &combineBudgetWriter{w: w, left: maxCombineBytes}
+	bw := &combineBudgetWriter{
+		w:    w,
+		left: budget,
+		onExceed: func(want int64) {
+			s.auditCombineBudgetExceed(want, budget, len(members))
+		},
+	}
 	zw := zip.NewWriter(bw)
 	for _, m := range members {
 		// 固定合法 DOS 时间戳：逐字节确定且可被 Python zipfile 解析。
 		fw, err := zw.CreateHeader(&zip.FileHeader{Name: m.name, Modified: exportZipModified})
 		if err != nil {
-			log.Printf("[reports-combine] 流式 ZIP 写头失败: %v", err)
+			log.Printf("[reports-combine] 流式 ZIP 写头失败（中止输出）: %v", err)
 			return
 		}
 		if _, err := fw.Write(m.data); err != nil {
-			log.Printf("[reports-combine] 流式 ZIP 写成员失败: %v", err)
+			log.Printf("[reports-combine] 流式 ZIP 写成员失败（中止输出）: %v", err)
 			return
 		}
 	}
 	if err := zw.Close(); err != nil {
-		log.Printf("[reports-combine] 流式 ZIP 收尾失败（中央目录/manifest 写入）: %v", err)
+		log.Printf("[reports-combine] 流式 ZIP 收尾失败（中央目录/manifest 写入，中止输出）: %v", err)
 	}
 }
 

@@ -385,21 +385,23 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
+	client := &http.Client{
+		Timeout:       timeoutOr(spec.TimeoutMs, 30000),
+		CheckRedirect: netguard.AgentEgress.CheckRedirect,
+	}
 	tr := s.httpProxyTransport(spec)
 	if tr == nil {
 		// 无代理：目标由本进程直连，拨号期守卫是权威判据，能挡住 DNS 重绑定与重定向。
 		client.Transport = netguard.AgentEgress.Transport(nil)
-		client.CheckRedirect = netguard.AgentEgress.CheckRedirect
 	} else {
 		// 走代理时目标由代理端解析，拨号守卫只能看见代理地址——录制代理本身就在
-		// 127.0.0.1:8788，套上守卫会把功能整个拦死。故此处只做 URL 主机的字面预检：
-		// 挡得住明写的 169.254.169.254 / 环回，挡不住 DNS 重绑定与跨主机重定向。
-		// 这是已知残留，不是等价防护。
+		// 127.0.0.1:8788，套上守卫会把功能整个拦死。故在发请求前对原始目标做
+		// CheckURLHost 字面预检，并由 proxyURLGuardTransport 逐请求复核（含跳转），
+		// CheckRedirect 再挡跨主机与 https→明文降级。
 		if err := netguard.AgentEgress.CheckURLHost(rawURL); err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		client.Transport = tr
+		client.Transport = proxyURLGuardTransport{base: tr}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -414,6 +416,21 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
+// proxyURLGuardTransport 在走代理的分支逐请求对真实目标做 CheckURLHost 字面
+// 预检（受限段/恒拒黑面/环回逃生口同口径）。拨号守卫在该分支只能看见代理主机，
+// 因此这层预检是代理路径的目标主机判据；直连路径仍以 netguard 拨号守卫为准，
+// 不因本类型而放宽。
+type proxyURLGuardTransport struct {
+	base http.RoundTripper
+}
+
+func (t proxyURLGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := netguard.AgentEgress.CheckURLHost(req.URL.String()); err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
+}
+
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
 func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
@@ -421,7 +438,12 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	var caFile string
 	if spec.UseRecordingProxy {
 		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
+			// Manager.ProxyAddr 已带 http:// 方案；裸 host:port 才补方案，
+			// 否则会拼成 http://http://… 导致录制代理路径整体不可用。
+			proxyStr = addr
+			if !strings.Contains(proxyStr, "://") {
+				proxyStr = "http://" + proxyStr
+			}
 			caFile = s.m.ProxyCACert()
 		}
 	}

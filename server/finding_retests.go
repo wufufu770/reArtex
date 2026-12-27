@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -488,22 +490,43 @@ func baselineAuthHeaders(reqHead string) map[string]string {
 }
 
 // retestBaselineClient 造 baseline 探测的 HTTP 客户端：优先带任务身份走录制
-// 代理（范围判定生效；与 enrich.buildClient 同一取舍——MITM 代理重签证书、
-// 靶标常是自签 ⇒ 跳过 TLS 校验，这是渗透探测不是保密信道）；代理不可用时
-// 直连 + netguard 守卫。不跟随重定向（第一跳响应就够判定；跟随会把探测面
-// 扩大到目标之外）。
+// 代理（范围判定生效）；代理不可用时直连 + netguard 守卫。代理路径逐请求对
+// 真实目标做 CheckURLHost 字面预检（拨号守卫在那条路径只能看见代理地址），
+// 不跟随重定向（第一跳响应就够判定；跟随会把探测面扩大到目标之外）。
+// TLS 约束：InsecureSkipVerify 只在明确加载录制代理 CA（捕获开启的 MITM
+// 重签证书、靶标常自签，渗透探测非保密信道）时保留；全局代理/直连路径一律
+// 默认 TLS 校验，绝不因为「配了代理」就放宽证书验证。
 func (s *Server) retestBaselineClient(taskID int64) *http.Client {
 	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: 8 * time.Second,
 	}
-	if proxyAddr := s.m.ProxyAddr(); proxyAddr != "" {
+	proxyAddr, caFile := "", ""
+	if s.m != nil {
+		proxyAddr = strings.TrimSpace(s.m.ProxyAddr())
+		if proxyAddr != "" && s.m.TrafficEnabled() {
+			caFile = s.m.ProxyCACert()
+		}
+	}
+	if caFile != "" {
+		if pemBytes, rerr := os.ReadFile(caFile); rerr == nil {
+			pool := x509.NewCertPool()
+			if pool.AppendCertsFromPEM(pemBytes) {
+				// 约束：仅此处（录制代理 CA 明确存在且可解析）跳过证书校验。
+				tr.TLSClientConfig = &tls.Config{RootCAs: pool, InsecureSkipVerify: true} // #nosec G402
+			}
+		}
+	}
+	var rt http.RoundTripper = tr
+	if proxyAddr != "" {
 		if taskID > 0 {
 			proxyAddr = withEgressTaskUserinfo(proxyAddr, taskID)
 		}
 		if pu, perr := url.Parse(proxyAddr); perr == nil && (pu.Scheme == "http" || pu.Scheme == "https") {
 			tr.Proxy = http.ProxyURL(pu)
+			// 代理端解析目标，拨号守卫只看见代理地址；逐请求 CheckURLHost
+			// 预检真实目标（受限段/恒拒黑面），不放宽直连路径的拨号守卫。
+			rt = proxyURLGuardTransport{base: tr}
 		}
 	} else {
 		// 无代理（捕获关 + 无全局代理）：直连仍过 netguard 段守卫（守卫在
@@ -513,7 +536,7 @@ func (s *Server) retestBaselineClient(taskID int64) *http.Client {
 	}
 	return &http.Client{
 		Timeout:   retestBaselineTimeout,
-		Transport: tr,
+		Transport: rt,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

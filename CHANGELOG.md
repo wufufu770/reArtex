@@ -1,3 +1,13 @@
+## 0.18.500 — fix(egress/combine)：代理分支逐请求守卫与 ZIP 精确预算（W4e）
+
+**现状（替换后审查报告 §3.4 P2-4/P2-8）**：`customtool`/`recon_intel`/`finding_retests` 代理分支无 `CheckRedirect`/逐请求目标主机守卫、baseline 无条件 `InsecureSkipVerify: true`，且 `customtool.go:423` 录制代理双 scheme 拼接导致 `http://http://…`；`reports_combine` 流式兜底触顶仅记日志，可能先发 200 再吐半截 ZIP。
+
+**落地**：统一 `proxyURLGuardTransport` 逐请求 `CheckURLHost` + `CheckRedirect: netguard.AgentEgress.CheckRedirect`；修正录制代理 scheme 拼接；`InsecureSkipVerify` 仅在录制代理 CA 存在且可解析 PEM 时保留；`combineBudgetWriter` 增 `onExceed`/`tripped` 与 `reports_combine/deny` 审计，发头前 `combineZipExactSize` 精确预算复核，超限 413 且不续写中央目录。出网与 fail-closed 零放宽。
+
+**验证**：先红后绿 `TestW4E*` 5/5 与既有 HTTP/测绘/ZIP 回归批全绿（24.4s + 58.6s）；`go build ./...`/`go vet ./server`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.499 — fix(api/scheduler)：底层错误固定文案/日志恢复留痕/审批孤儿补偿（W4a）
 
 **现状（替换后审查报告 §3.4 P2-9/P2-10/P2-11/P2-12）**：`gap_api`/`escalation_api`/`memory_api`/`asset_import`/`kb_api` 底层 DB 错误原文回显客户端；`logsink` 历史读库失败静默；升级/KB 审批 CAS 认领后进程崩溃留下 `approved` 孤儿无补偿。

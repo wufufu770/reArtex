@@ -54,12 +54,24 @@ const reconHTTPTimeout = 30 * time.Second
 
 // reconHTTPClient 受控出口客户端：代理路径 fail-closed，无代理走段守卫直连。
 func (s *Server) reconHTTPClient() *http.Client {
+	if s.m == nil {
+		return &http.Client{
+			Timeout:       reconHTTPTimeout,
+			Transport:     netguard.AgentEgress.Transport(nil),
+			CheckRedirect: netguard.AgentEgress.CheckRedirect,
+		}
+	}
 	if addr := strings.TrimSpace(s.m.ProxyAddr()); addr != "" {
-		// 走代理：代理端解析目标，拨号守卫看不见目的主机——与 customtool 同一
-		// 残留认知（字面预检挡环回/链路本地，挡不住 DNS 重绑定）。代理挂=失败，
-		// 不回退直连（卡面 fail-closed 验收）。
+		// 走代理：代理端解析目标，拨号守卫看不见目的主机——逐请求经
+		// proxyURLGuardTransport 做 CheckURLHost 字面预检（受限段/恒拒黑面），
+		// CheckRedirect 再挡跨主机与 https→明文降级。代理挂=失败，
+		// 不回退直连（卡面 fail-closed 验收）；凭据脱敏在 reconDo 统一处理。
 		if pu, err := url.Parse(addr); err == nil && (pu.Scheme == "http" || pu.Scheme == "https") {
-			return &http.Client{Timeout: reconHTTPTimeout, Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+			return &http.Client{
+				Timeout:       reconHTTPTimeout,
+				Transport:     proxyURLGuardTransport{base: &http.Transport{Proxy: http.ProxyURL(pu)}},
+				CheckRedirect: netguard.AgentEgress.CheckRedirect,
+			}
 		}
 	}
 	// 无代理：直连但拨号过段守卫（netguard 权威判据，挡私网/环回/重绑定）。
