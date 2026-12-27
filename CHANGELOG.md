@@ -1,3 +1,13 @@
+## 0.18.482 — fix(tier0/printf)：闭合 printf 残余绕过与二次方扫描 DoS（W1e，A-16）
+
+**现状（Step3 第 22 轮 S3-22D）**：0.18.477 的 `PrintfFormatSources` 仍有 9 类 P1 残余绕过（带引号 `%b`、多参数重复格式、`printf -v VAR`、嵌套 `$()`、`%b` `\0NNN` 八进制、`\u`/`\U` 位数口径漂移），改实现前 `CheckInputPaths` 9/9 放行、`guard` 9/9 放行；100KB 未闭合 `$(` 触发逐 `$(` 回扫，`pathguard` 3.346s / `guard` 13.074s 的二次方 CPU DoS。
+
+**落地**：`pathguard/tokens.go` 以 Bash printf 真实格式化语义模拟重写（剥词引号、`-v`、`--`、格式逐参数重复、`%b` 专用 `\0NNN`/`\c`、`\u` 1–4/`\U` 1–8 位 UTF-8、嵌套替换迭代到不动点及超深度全量解码兜底），并以单次 O(n) `$()`/反引号配对表替代逐 `$(` 回扫；`guard/shortcircuit.go` 复用该扫描源并同步注释（A-16）。秘密清单/glob/SoD/ActionGate 与良性 `printf` 放行面零放宽。
+
+**验证**：先钉 9 形态失败断言，改正后 `./pathguard` 整包 0.727s、`./guard` 整包 21.019s 全绿，DoS 断言 0.30s/0.69s < 1s；`go vet` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.481 — test(server)：统一套件内审计链 HMAC 密钥口径消除顺序污染（full_serial_480）
 
 **现状（`full_serial_480` 暴露）**：`server` 套件中个别用例通过 `t.Setenv("ARTEX_MASTER_KEY_FILE", ...)` 写下 HMAC 审计行，而后续 4 个 `VerifyAuditChain` 用例无审计密钥，撞「seq=233 为 HMAC 行但本实例未配置审计密钥」，属套件内 HMAC/无密钥口径不一致导致的顺序污染（单独跑 4 用例全绿，非代码回归）。

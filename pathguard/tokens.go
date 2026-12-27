@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/internal/shellcmd"
 )
@@ -255,170 +256,590 @@ func isHexDigit(c byte) bool {
 }
 
 // ============================================================================
-// Tier-0（A-16，Step3 P1）：printf 格式串转义解码扫描源
+// Tier-0（A-16，Step3 P1 / S3-22D）：Bash printf 真实格式化语义解码扫描源
 //
 // Bash 的 `cat $(printf '/app/jwt\x2ekey')`、`cat /app/jwt$(printf '\x2e')key`、
 // `cat $(printf %b '/app/jwt\x2ekey')` 在原始字节与 G-03 归一化文本里都不含
-// `/app/jwt.key`：printf 在执行期才把 \xHH / \uHHHH / \OOO 还原成字面字符。
+// `/app/jwt.key`：printf 在执行期才把 \xHH / \u / \U / \OOO 还原成字面字符。
 // AnsiCQuoteSources 只识别 `$'...'` / `$"..."`，覆盖不到命令替换里的 printf。
 //
-// 与 AnsiCQuoteSources 同口径【就地】替换：把每个 `$(printf ...)` / `` `printf ...` ``
-// 换成其解码输出，其余字符（含相邻的 `/app/jwt` 与 `key`）原样保留，并入既有
-// token 切分与秘密判定链；无 printf 命令替换时返回 nil，零额外扫描源。
+// S3-22D 补齐 1/2/3 闭合后的 P1 残余绕过：带引号 `%b`、格式逐参数重复、
+// `-v VAR` 赋值、嵌套 `$(...)`、`%b` 专用 `\0NNN` 八进制、printf 专用
+// `\u`(1~4 位) / `\U`(1~8 位) 转 UTF-8（与 decodeAnsiCBody 的严格 ANSI-C 口径
+// 不同）。同时在单次 O(n) 内预计算 $() / 反引号配对表，消除大量未闭合 `$(`
+// 触发的二次方回扫 CPU DoS。
+//
+// 与 AnsiCQuoteSources 同口径【就地】替换：把每个 printf 命令替换换成其格式化
+// 输出，其余字符（含相邻的 `/app/jwt` 与 `key`）原样保留，`-v` 赋值现形值作为
+// 额外扫描源，并入既有 token 切分与秘密判定链；无 printf 时返回 nil，零额外源。
 // ============================================================================
 
-// PrintfFormatSources 返回 s 中所有 printf 命令替换就地解码后的扫描源。
+const maxPrintfSubstDepth = 24
+
+// substSpan 是一次闭合的 $(...) / `...` 跨度；start 为起始 '$' 或 '`' 下标，
+// body 为替换体起始下标，end 为闭合字符下标。
+type substSpan struct {
+	start, body, end int
+}
+
+// commandSubstSpans 单次 O(n) 预计算所有闭合的 $()/反引号跨度（含双引号内嵌套
+// 的 $()——Bash 在双引号内仍展开命令替换）。每个字节最多进出栈一次，不再对每个
+// `$(` 回扫到串尾，消除 S3-22D P2 的 O(n²) CPU DoS。
+// 按闭合顺序返回；调用方用 start 建索引即可 O(1) 查询。
+func commandSubstSpans(s string) []substSpan {
+	type frame struct {
+		kind  byte
+		start int
+		body  int
+	}
+	var stack []frame
+	var spans []substSpan
+	for i := 0; i < len(s); i++ {
+		var ctx byte
+		if len(stack) > 0 {
+			ctx = stack[len(stack)-1].kind
+		}
+		switch ctx {
+		case '\'':
+			if s[i] == '\'' {
+				stack = stack[:len(stack)-1]
+			}
+		case '"':
+			switch s[i] {
+			case '\\':
+				if i+1 < len(s) {
+					i++
+				}
+			case '"':
+				stack = stack[:len(stack)-1]
+			case '$':
+				if i+1 < len(s) && s[i+1] == '(' {
+					stack = append(stack, frame{kind: '(', start: i, body: i + 2})
+					i++
+				}
+			case '`':
+				stack = append(stack, frame{kind: '`', start: i, body: i + 1})
+			}
+		case '`':
+			if s[i] == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if s[i] == '`' {
+				f := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				spans = append(spans, substSpan{start: f.start, body: f.body, end: i})
+			}
+		case '(':
+			switch s[i] {
+			case '\'':
+				stack = append(stack, frame{kind: '\''})
+			case '"':
+				stack = append(stack, frame{kind: '"'})
+			case '`':
+				stack = append(stack, frame{kind: '`', start: i, body: i + 1})
+			case '\\':
+				if i+1 < len(s) {
+					i++
+				}
+			case '$':
+				if i+1 < len(s) && s[i+1] == '(' {
+					stack = append(stack, frame{kind: '(', start: i, body: i + 2})
+					i++
+				}
+			case ')':
+				f := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				spans = append(spans, substSpan{start: f.start, body: f.body, end: i})
+			}
+		default:
+			switch s[i] {
+			case '\'':
+				stack = append(stack, frame{kind: '\''})
+			case '"':
+				stack = append(stack, frame{kind: '"'})
+			case '`':
+				stack = append(stack, frame{kind: '`', start: i, body: i + 1})
+			case '\\':
+				if i+1 < len(s) {
+					i++
+				}
+			case '$':
+				if i+1 < len(s) && s[i+1] == '(' {
+					stack = append(stack, frame{kind: '(', start: i, body: i + 2})
+					i++
+				}
+			}
+		}
+	}
+	return spans
+}
+
+// PrintfFormatSources 返回 s 中 printf 命令替换按 Bash 格式化语义就地解码后的
+// 扫描源，并附带 printf -v 的赋值现形值；无 printf 或无可现形内容时返回 nil。
 func PrintfFormatSources(s string) []string {
 	if !strings.Contains(s, "printf") {
 		return nil
 	}
+	expanded, extras := printfExpandText(s, 0)
+	// 顶层 printf -v VAR（不在命令替换内）的赋值值同样要现形。
+	withVars, assigned := printfVarAssigns(expanded)
+	extras = append(extras, assigned...)
+	if withVars == s && len(extras) == 0 {
+		return nil
+	}
+	out := make([]string, 0, 1+len(extras))
+	out = append(out, withVars)
+	out = append(out, extras...)
+	return out
+}
+
+// printfExpandText 就地展开 s 内闭合的 printf 命令替换，并递归展开替换体内嵌套的
+// $(...) / 反引号直到不动点（深度受 maxPrintfSubstDepth 约束，超限时全量解码残余
+// 体并入扫描源，宁多判）；非 printf 替换保留原字节继续线性前扫，不漏内部嵌套。
+func printfExpandText(s string, depth int) (string, []string) {
+	if !strings.Contains(s, "printf") {
+		return s, nil
+	}
+	spans := commandSubstSpans(s)
+	spanAt := make(map[int]substSpan, len(spans))
+	for _, sp := range spans {
+		spanAt[sp.start] = sp
+	}
 	var out strings.Builder
-	changed := false
+	var extras []string
 	for i := 0; i < len(s); {
-		var open, end int
-		switch {
-		case s[i] == '$' && i+1 < len(s) && s[i+1] == '(':
-			close := matchingCommandSubstEnd(s, i+2)
-			if close < 0 {
-				out.WriteByte(s[i])
-				i++
+		if sp, ok := spanAt[i]; ok {
+			body := s[sp.body:sp.end]
+			if depth < maxPrintfSubstDepth {
+				var inner []string
+				body, inner = printfExpandText(body, depth+1)
+				extras = append(extras, inner...)
+			} else {
+				// 深度超限时全量解码残余体（宁多判），不再递归。
+				decoded, _ := printfDecodeEscapes(body, true)
+				extras = append(extras, decoded)
+			}
+			if decoded, assigned, ok := printfSubstitutionOutput(body); ok {
+				out.WriteString(decoded)
+				extras = append(extras, assigned...)
+				i = sp.end + 1
 				continue
 			}
-			open, end = i+2, close
-		case s[i] == '`':
-			close := matchingBacktickEnd(s, i+1)
-			if close < 0 {
-				out.WriteByte(s[i])
-				i++
-				continue
+			// 兜底：含 printf 与反斜杠转义但首词不能静态识别的命令替换体，
+			// 全量 printf/ANSI-C 解码并入扫描源（宁多判）。
+			if strings.Contains(body, "printf") && strings.Contains(body, `\`) {
+				decoded, _ := printfDecodeEscapes(body, true)
+				extras = append(extras, decoded)
 			}
-			open, end = i+1, close
-		default:
-			out.WriteByte(s[i])
-			i++
-			continue
 		}
-		if decoded, ok := printfSubstitutionOutput(s[open:end]); ok {
-			out.WriteString(decoded)
-			i = end + 1
-			changed = true
-			continue
-		}
-		// 非 printf 命令替换：原样保留首字节并继续扫描，不漏掉嵌套的 printf。
 		out.WriteByte(s[i])
 		i++
 	}
-	if !changed {
-		return nil
-	}
-	return []string{out.String()}
+	return out.String(), extras
 }
 
-// matchingCommandSubstEnd 找与 start 处 `$(` 配对的 ')' 下标（跳过引号与嵌套替换）。
-func matchingCommandSubstEnd(s string, start int) int {
-	depth := 1
-	for i := start; i < len(s); i++ {
-		switch s[i] {
-		case '\'':
-			for i++; i < len(s) && s[i] != '\''; i++ {
+// printfInvocation 是一条 printf 调用的解析结果。
+type printfInvocation struct {
+	varName string
+	format  string
+	args    []string
+}
+
+// isPrintfCommand 认首词 basename 为 printf（允许 /usr/bin/printf 等路径前缀）。
+func isPrintfCommand(word string) bool {
+	if i := strings.LastIndexByte(word, '/'); i >= 0 {
+		word = word[i+1:]
+	}
+	return word == "printf"
+}
+
+// parsePrintfInvocation 解析 printf 选项（-v VAR、-- 及其它选项），
+// 返回格式串与其余参数；非 printf 调用或无格式串时返回 ok=false。
+func parsePrintfInvocation(args []string) (printfInvocation, bool) {
+	if len(args) == 0 || !isPrintfCommand(args[0]) {
+		return printfInvocation{}, false
+	}
+	var inv printfInvocation
+	i := 1
+	for ; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if a == "-v" && i+1 < len(args) {
+			inv.varName = printfUnquote(args[i+1])
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-v") && len(a) > 2 {
+			inv.varName = printfUnquote(a[2:])
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			continue
+		}
+		break
+	}
+	if i >= len(args) {
+		return inv, false
+	}
+	inv.format = printfUnquote(args[i])
+	for _, a := range args[i+1:] {
+		inv.args = append(inv.args, printfUnquote(a))
+	}
+	return inv, true
+}
+
+// printfSubstitutionOutput 顺序求值命令替换体里的各条 printf（含 -v 赋值与
+// 变量引用），返回 stdout 输出、所有 -v 赋值现形值及是否确实识别到 printf。
+func printfSubstitutionOutput(body string) (string, []string, bool) {
+	expanded, assigned := printfVarAssigns(body)
+	var stdout strings.Builder
+	found := false
+	for _, seg := range splitPrintfCommands(expanded) {
+		inv, ok := parsePrintfInvocation(printfShellWords(seg))
+		if !ok {
+			continue
+		}
+		found = true
+		if inv.varName != "" {
+			continue // -v 写变量，不写 stdout；赋值值已由 printfVarAssigns 收集
+		}
+		stdout.WriteString(printfFormat(inv.format, inv.args))
+	}
+	return stdout.String(), assigned, found || len(assigned) > 0
+}
+
+// printfVarAssigns 求值命令串里的 `printf -v VAR ...`：把赋值值并入扫描源，
+// 并把后续 $VAR / ${VAR} 引用就地替换为现形值（覆盖 printf -v p ...; cat "$p"）。
+func printfVarAssigns(s string) (string, []string) {
+	if !strings.Contains(s, "printf") || !strings.Contains(s, "-v") {
+		return s, nil
+	}
+	vars := make(map[string]string)
+	var assigned []string
+	for _, seg := range splitPrintfCommands(s) {
+		inv, ok := parsePrintfInvocation(printfShellWords(expandPrintfVars(seg, vars)))
+		if !ok || inv.varName == "" {
+			continue
+		}
+		val := printfFormat(inv.format, inv.args)
+		vars[inv.varName] = val
+		assigned = append(assigned, val)
+	}
+	if len(vars) == 0 {
+		return s, nil
+	}
+	return expandPrintfVars(s, vars), assigned
+}
+
+// splitPrintfCommands 按未加引号的命令分隔符（; | & 换行）切分命令串，
+// 保留引号内部原文。
+func splitPrintfCommands(s string) []string {
+	var out []string
+	start := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if (quote == '"' || quote == '`') && c == '\\' && i+1 < len(s) {
+				i++
+				continue
 			}
-			if i >= len(s) {
-				return -1
+			if c == quote {
+				quote = 0
 			}
-		case '"', '`':
-			q := s[i]
-			for i++; i < len(s); i++ {
-				if s[i] == '\\' && i+1 < len(s) {
-					i++
-					continue
-				}
-				if s[i] == q {
-					break
-				}
-			}
-			if i >= len(s) {
-				return -1
-			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
 		case '\\':
 			if i+1 < len(s) {
 				i++
 			}
-		case '$':
-			if i+1 < len(s) && s[i+1] == '(' {
-				depth++
-				i++
+		case ';', '\n', '|', '&':
+			if seg := strings.TrimSpace(s[start:i]); seg != "" {
+				out = append(out, seg)
 			}
-		case ')':
-			depth--
-			if depth == 0 {
-				return i
-			}
+			start = i + 1
 		}
 	}
-	return -1
+	if seg := strings.TrimSpace(s[start:]); seg != "" {
+		out = append(out, seg)
+	}
+	return out
 }
 
-// matchingBacktickEnd 找与 start 处反引号配对的闭合反引号下标。
-func matchingBacktickEnd(s string, start int) int {
-	for i := start; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
+// expandPrintfVars 把 $VAR / ${VAR} 按本地 printf -v 赋值表就地展开；
+// 单引号内部不展开（与 Bash 一致）。
+func expandPrintfVars(s string, vars map[string]string) string {
+	if len(vars) == 0 || !strings.ContainsRune(s, '$') {
+		return s
+	}
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\'':
+			j := i + 1
+			for j < len(s) && s[j] != '\'' {
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			out.WriteString(s[i:j])
+			i = j
+		case '$':
+			if i+1 < len(s) && s[i+1] == '{' {
+				if end := strings.IndexByte(s[i+2:], '}'); end >= 0 {
+					if val, ok := vars[s[i+2:i+2+end]]; ok {
+						out.WriteString(val)
+						i += end + 3
+						continue
+					}
+				}
+			} else if i+1 < len(s) && isPrintfVarStart(s[i+1]) {
+				j := i + 1
+				for j < len(s) && isPrintfVarCont(s[j]) {
+					j++
+				}
+				if val, ok := vars[s[i+1:j]]; ok {
+					out.WriteString(val)
+					i = j
+					continue
+				}
+			}
+			out.WriteByte(s[i])
+			i++
+		default:
+			out.WriteByte(s[i])
+			i++
+		}
+	}
+	return out.String()
+}
+
+func isPrintfVarStart(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+}
+
+func isPrintfVarCont(c byte) bool {
+	return isPrintfVarStart(c) || c >= '0' && c <= '9'
+}
+
+// printfFormat 按 Bash printf 语义格式化：格式串转义先解码，每条 % 指令逐参数
+// 重复消费（参数不足即结束），%b 走专用反斜杠解码器（含 \0NNN / \c），
+// 其余 % 指令输出对应参数；\u(1~4 位) / \U(1~8 位) 转 UTF-8。
+func printfFormat(format string, args []string) string {
+	var out strings.Builder
+	ai := 0
+	stopped := false
+	formatHasArg := printfFormatConsumesArg(format)
+	for !stopped && (ai == 0 || formatHasArg) {
+		progress := false
+		for i := 0; i < len(format); i++ {
+			c := format[i]
+			if c == '\\' && i+1 < len(format) {
+				dec, next, stop := printfDecodeEscapeAt(format, i+1, false)
+				out.WriteString(dec)
+				i = next
+				if stop {
+					stopped = true
+					break
+				}
+				continue
+			}
+			if c != '%' {
+				out.WriteByte(c)
+				continue
+			}
+			spec, last, consumes := printfParseDirective(format, i+1)
+			if spec == '%' {
+				out.WriteByte('%')
+				i = last
+				continue
+			}
+			if ai >= len(args) {
+				stopped = true // 参数不足，结束输出
+				break
+			}
+			arg := args[ai]
+			ai++
+			progress = true
+			if consumes {
+				if spec == 'b' {
+					dec, stop := printfDecodeBackslash(arg)
+					out.WriteString(dec)
+					if stop {
+						stopped = true
+						break
+					}
+				} else {
+					out.WriteString(arg)
+				}
+			}
+			i = last
+		}
+		if ai >= len(args) || !progress {
+			break
+		}
+	}
+	return out.String()
+}
+
+// printfFormatConsumesArg 判断格式串是否含消费参数的 % 指令（用于重复格式防死循环）。
+func printfFormatConsumesArg(format string) bool {
+	for i := 0; i < len(format); i++ {
+		if format[i] == '\\' && i+1 < len(format) {
 			i++
 			continue
 		}
-		if s[i] == '`' {
-			return i
+		if format[i] == '%' {
+			spec, last, consumes := printfParseDirective(format, i+1)
+			if consumes && spec != '%' {
+				return true
+			}
+			i = last
 		}
 	}
-	return -1
+	return false
 }
 
-// printfSubstitutionOutput 计算单个 `$(printf ...)` / “ `printf ...` “ 的解码输出。
-// 仅认首词为 printf（允许 /usr/bin/printf 等路径前缀）；%b 格式取其后的参数，
-// 其余取格式参数；转义解码与 decodeAnsiCBody 同口径，并按 printf 语义处理 \c 截断。
-func printfSubstitutionOutput(inner string) (string, bool) {
-	args := printfShellWords(inner)
-	if len(args) == 0 {
-		return "", false
+// printfParseDirective 解析 format[pos:] 起的一条 printf 格式指令，
+// 返回转换字符、指令末字符下标及是否消费一个参数。
+func printfParseDirective(format string, pos int) (byte, int, bool) {
+	i := pos
+	for i < len(format) {
+		c := format[i]
+		if c == '%' {
+			return '%', i, false
+		}
+		if c == '*' {
+			return 0, i, true // 动态宽度/精度保守消费一个参数
+		}
+		if (c >= '0' && c <= '9') || c == '\'' || strings.ContainsRune("-+ #.lhjztL", rune(c)) {
+			i++
+			continue
+		}
+		break
 	}
-	cmd := args[0]
-	if i := strings.LastIndexByte(cmd, '/'); i >= 0 {
-		cmd = cmd[i+1:]
+	if i >= len(format) {
+		return 0, len(format) - 1, false
 	}
-	if cmd != "printf" {
-		return "", false
+	spec := format[i]
+	if strings.IndexByte("bscdiuoxXfFeEgGaAq", spec) >= 0 {
+		return spec, i, true
 	}
-	rest := args[1:]
-	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") && rest[0] != "--" {
-		rest = rest[1:]
-	}
-	if len(rest) == 0 {
-		return "", false
-	}
-	body := rest[0]
-	if body == "%b" && len(rest) > 1 {
-		body = rest[1]
-	}
-	if idx := printfStopIndex(body); idx >= 0 {
-		body = body[:idx]
-	}
-	return decodeAnsiCBody(printfUnquote(body)), true
+	return spec, i, false
 }
 
-// printfStopIndex 找未转义 \c（Bash printf 的输出终止转义）的位置。
-func printfStopIndex(body string) int {
-	for i := 0; i+1 < len(body); i++ {
-		if body[i] != '\\' {
+// printfDecodeBackslash 对 %b 参数做专用反斜杠解码，返回 (解码文本, 是否遇 \c 截断)。
+func printfDecodeBackslash(s string) (string, bool) {
+	return printfDecodeEscapes(s, true)
+}
+
+// printfDecodeEscapes 解码 printf 格式串或 %b 参数里的反斜杠转义（argMode=true
+// 用于 %b 的 \0NNN 口径），返回 (解码文本, 是否遇 \c 截断)。
+// 与 decodeAnsiCBody 的差异：\u 1~4 位、\U 1~8 位十六进制且转 UTF-8。
+func printfDecodeEscapes(s string, argMode bool) (string, bool) {
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			dec, next, stop := printfDecodeEscapeAt(s, i+1, argMode)
+			out.WriteString(dec)
+			i = next
+			if stop {
+				return out.String(), true
+			}
 			continue
 		}
-		if body[i+1] == '\\' {
-			i++ // \\ 是字面反斜杠，不是 \c
-			continue
-		}
-		if body[i+1] == 'c' {
-			return i
-		}
+		out.WriteByte(s[i])
 	}
-	return -1
+	return out.String(), false
+}
+
+// printfDecodeEscapeAt 解码 s[pos] 起的一条 printf 转义（pos 为 '\\' 后一字节），
+// 返回 (解码文本, 该转义末字符下标, 是否 \c 终止)。
+func printfDecodeEscapeAt(s string, pos int, argMode bool) (string, int, bool) {
+	if pos >= len(s) {
+		return `\`, pos - 1, false
+	}
+	c := s[pos]
+	switch c {
+	case 'x':
+		j := pos + 1
+		end := j + 2
+		if end > len(s) {
+			end = len(s)
+		}
+		k := j
+		for k < end && isHexDigit(s[k]) {
+			k++
+		}
+		if k > j {
+			v, _ := strconv.ParseUint(s[j:k], 16, 8)
+			return string([]byte{byte(v)}), k - 1, false
+		}
+	case 'u', 'U':
+		n := 4
+		if c == 'U' {
+			n = 8
+		}
+		j := pos + 1
+		end := j + n
+		if end > len(s) {
+			end = len(s)
+		}
+		k := j
+		for k < end && isHexDigit(s[k]) {
+			k++
+		}
+		if k > j {
+			if v, err := strconv.ParseUint(s[j:k], 16, 32); err == nil &&
+				v <= 0x10ffff && !(v >= 0xd800 && v <= 0xdfff) {
+				return string(utf8.AppendRune(nil, rune(v))), k - 1, false
+			}
+		}
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		maxDigits := 3
+		if argMode && c == '0' && pos+1 < len(s) && s[pos+1] >= '0' && s[pos+1] <= '7' {
+			maxDigits = 4 // %b 的 \0NNN：0 后最多 3 位八进制
+		}
+		j := pos
+		end := pos + maxDigits
+		if end > len(s) {
+			end = len(s)
+		}
+		for j < end && s[j] >= '0' && s[j] <= '7' {
+			j++
+		}
+		v, _ := strconv.ParseUint(s[pos:j], 8, 16)
+		return string([]byte{byte(v)}), j - 1, false
+	case 'c':
+		return "", pos, true
+	case 'n':
+		return "\n", pos, false
+	case 't':
+		return "\t", pos, false
+	case 'r':
+		return "\r", pos, false
+	case 'a':
+		return "\a", pos, false
+	case 'b':
+		return "\b", pos, false
+	case 'f':
+		return "\f", pos, false
+	case 'v':
+		return "\v", pos, false
+	case 'e', 'E':
+		return "\x1b", pos, false
+	default:
+		return string(c), pos, false
+	}
+	return string(c), pos, false // 畸形转义保留字面，绝不吞路径段
 }
 
 // printfShellWords 按 shell 引号规则切词，保留原始引号与反斜杠供后续解码处理。

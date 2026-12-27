@@ -170,6 +170,10 @@ var platformCredentialLooseRe = regexp.MustCompile(
 // ansiCScanTexts 按 pathguard.AnsiCQuoteSources / PrintfFormatSources 的同一
 // 就地解码口径，为原文与 G-03 归一化文本追加 `$'...'` / `$"..."` 及
 // `$(printf ...)` / “ `printf ...` “ 解码后的扫描文本。
+// S3-22D：PrintfFormatSources 已按 Bash printf 真实格式化语义覆盖带引号 `%b`、
+// 逐参数重复格式、`-v VAR`、嵌套 `$()`、`%b` 的 `\0NNN` 与 printf 的
+// `\u`(1~4)/`\U`(1~8) UTF-8 转义，并以单次 O(n) 配对表消除未闭合 `$(` 的
+// 二次方扫描 DoS；本函数直接复用其全部扫描源，不放宽任何凭据/通配判定。
 // 无此类转义引用时不增加额外扫描源，普通 `$` 文本零误伤。
 func ansiCScanTexts(texts ...string) []string {
 	out := make([]string, 0, len(texts)*2)
@@ -383,10 +387,11 @@ func shortCircuit(toolName string, input []byte) *intercept.Decision {
 	// raw 匹配就漏——NormalizeToolInput 的递归解码把传输层转义解开后再匹配。
 	// 归一化失败（非 JSON）返回空串，保持纯 raw 匹配（零行为差异）。
 	normalized := intercept.NormalizeToolInput(input)
-	// Tier-0（A-16，Step3 P1）：原始字节与 G-03 归一化文本之外，再按 pathguard
-	// 同一口径就地解码 `$'...'` / `$"..."` 与 `$(printf ...)` / `` `printf ...` ``
-	// 里的 \xHH / \uHHHH / \OOO 等转义，覆盖 `cat $'/app/jwt\x2ekey'` 与
-	// `cat $(printf '/app/jwt\x2ekey')` 这类执行期才现形的形态。
+	// Tier-0（A-16，Step3 P1 / S3-22D）：原始字节与 G-03 归一化文本之外，再按
+	// pathguard 同一口径就地解码 `$'...'` / `$"..."` 与 `$(printf ...)` /
+	// `` `printf ...` `` 里的 \xHH / \u / \U / \OOO 等转义，覆盖
+	// `cat $'/app/jwt\x2ekey'`、`cat $(printf '%b' '/app/jwt\0056key')`、
+	// `printf -v p '/app/jwt\x2ekey'; cat "$p"` 等执行期才现形的形态。
 	hit := platformCredentialRe.Match(input) || platformCredentialLooseRe.Match(input)
 	for _, s := range ansiCScanTexts(string(input), normalized) {
 		if platformCredentialRe.MatchString(s) || platformCredentialLooseRe.MatchString(s) {

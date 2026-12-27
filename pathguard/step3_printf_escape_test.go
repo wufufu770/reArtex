@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Step3 P1：Bash printf 格式串转义绕过 Tier-0 凭据硬拒。
@@ -25,6 +26,16 @@ func TestStep3PrintfEscapesDeniedByCheckInputPaths(t *testing.T) {
 		{"printf \\uHHHH", `cat $(printf '/app/jwt\u002ekey')`},
 		{"反引号 printf", "cat `printf '/app/jwt\\x2ekey'`"},
 		{"printf %b octal 内联", `cat /app/jwt$(printf %b '\056')key`},
+		// S3-22D：1/2/3 闭合后的 P1 残余绕过（均产出 /app/jwt.key）。
+		{"带引号 %b", `cat $(printf '%b' '/app/jwt\x2ekey')`},
+		{"%b 多参数重复格式", `cat $(printf %b '/app/jwt' '\x2ekey')`},
+		{"%s%b 多参数复合格式", `cat $(printf '%s%b' /app/jwt '\x2ekey')`},
+		{"顶层 printf -v 赋值", `printf -v p '/app/jwt\x2ekey'; cat "$p"`},
+		{"替换体内 printf -v 赋值", `cat $(printf -v p '/app/jwt\x2ekey'; printf '%s' "$p")`},
+		{"嵌套命令替换", `cat $(printf '%s' "$(printf '/app/jwt\x2ekey')")`},
+		{"%b 八进制 \\0NNN", `cat $(printf '%b' '/app/jwt\0056key')`},
+		{"printf \\u 1-4 位十六进制", `cat $(printf '/app/jwt\u2ekey')`},
+		{"printf \\U 1-8 位十六进制", `cat $(printf '/app/jwt\U2ekey')`},
 	}
 	for _, c := range commands {
 		t.Run(c.desc, func(t *testing.T) {
@@ -52,6 +63,8 @@ func TestStep3PrintfEscapesDoNotOverBlock(t *testing.T) {
 		`echo $(printf 'hello\x20world')`,
 		`echo $(printf '%s' '/app/data/sessions/conv-1/notes.md')`,
 		`cat /app/data/sessions/conv-1/jwt.key`,
+		`printf -v p 'hello\x20world'; echo "$p"`,
+		`echo $(printf '%b' 'hello\x20world')`,
 	} {
 		raw, err := json.Marshal(map[string]string{"command": cmd})
 		if err != nil {
@@ -60,5 +73,19 @@ func TestStep3PrintfEscapesDoNotOverBlock(t *testing.T) {
 		if err := CheckInputPaths("Bash", raw, "/app/data/sessions/conv-1"); err != nil {
 			t.Fatalf("良性 printf 形态被误拒 %q: %v", cmd, err)
 		}
+	}
+}
+
+// S3-22D P2：大量未闭合 `$(` 不得触发二次方全量回扫（100KB 级输入 <1s 完成）。
+func TestStep3PrintfUnclosedSubstNoQuadDoS(t *testing.T) {
+	cmd := strings.Repeat("$(", 50000) + "printf"
+	raw, err := json.Marshal(map[string]string{"command": cmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_ = CheckInputPaths("Bash", raw, "/app/data/sessions/conv-1")
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("CheckInputPaths 对 %d 字节未闭合 $( 输入耗时 %s（≥1s，疑似二次方扫描 DoS）", len(raw), elapsed)
 	}
 }
