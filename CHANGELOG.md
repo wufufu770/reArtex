@@ -1,3 +1,13 @@
+## 0.18.443 — fix(db/rowsaffected-misc)：13处报告/范围/资产RowsAffected显式上抛（STEP3-17 AR3b）
+
+**现状**：9 个 db 文件共 13 处 `RowsAffected()` 吞错/先判 n 后判 err 致误拒。
+
+**落地**：全部先显式判错再按 n 判业务语义，`%w` 包装上抛；成功路径与哨兵不变。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.442 — fix(db/rowsaffected-config)：20处配置/通知/边缘RowsAffected显式上抛（STEP3-17 AR3a）
 
 **现状**：8 个 db 文件共 20 处吞 `RowsAffected()` 错误致误拒/错账。

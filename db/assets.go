@@ -1264,7 +1264,10 @@ func (s *AssetStore) DeleteByTaskID(taskID int64) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	deleted, _ := res.RowsAffected()
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取任务资产删除结果失败: %w", err)
+	}
 	if _, err := s.db.Exec(`UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE $1 = ANY(task_ids)`, taskID); err != nil {
 		return deleted, err
 	}

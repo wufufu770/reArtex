@@ -551,7 +551,10 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取意图重开结果失败: %w", err)
+	}
 	return n, nil
 }
 

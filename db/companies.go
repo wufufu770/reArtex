@@ -475,7 +475,10 @@ ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取公司范围规则新增结果失败: %w", err)
+	}
 	return n > 0, nil
 }
 

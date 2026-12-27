@@ -185,7 +185,10 @@ func (d *DB) ArchiveReport(id int64, archived bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n, _ := tag.RowsAffected()
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取报告归档结果失败: %w", err)
+	}
 	return n > 0, nil
 }
 
@@ -261,7 +264,10 @@ func (d *DB) DeleteReport(id int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n, _ := tag.RowsAffected()
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取报告删除结果失败: %w", err)
+	}
 	return n > 0, nil
 }
 

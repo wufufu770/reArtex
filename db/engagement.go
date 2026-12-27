@@ -2,6 +2,7 @@ package db
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -81,7 +82,11 @@ func (d *DB) SetTaskEngagementProfile(taskID int64, profile string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := ct.RowsAffected(); n == 0 {
+	n, err := ct.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取任务授权面更新结果失败: %w", err)
+	}
+	if n == 0 {
 		return errors.New("任务不存在")
 	}
 	return nil

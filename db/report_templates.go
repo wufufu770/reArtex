@@ -94,7 +94,10 @@ WHERE id=$1`, id, derefOrEmpty(name), description, body)
 	if err != nil {
 		return false, err
 	}
-	n, _ := tag.RowsAffected()
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取报告模板更新结果失败: %w", err)
+	}
 	return n > 0, nil
 }
 
@@ -107,7 +110,10 @@ func (d *DB) DeleteReportTemplate(id int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n, _ := tag.RowsAffected()
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取报告模板删除结果失败: %w", err)
+	}
 	return n > 0, nil
 }
 

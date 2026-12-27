@@ -89,7 +89,10 @@ func (d *DB) MarkRSIMergeMerged(evoID, sha, mergedBy string, gateSummary json.Ra
 	if err != nil {
 		return false, fmt.Errorf("登记 RSI 合并失败: %w", err)
 	}
-	n, _ := tag.RowsAffected()
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取 RSI 合并结果失败: %w", err)
+	}
 	return n > 0, nil
 }
 
@@ -106,6 +109,9 @@ func (d *DB) MarkRSIMergeRolledBack(evoID, reason string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("登记 RSI 回滚失败: %w", err)
 	}
-	n, _ := tag.RowsAffected()
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取 RSI 回滚结果失败: %w", err)
+	}
 	return n > 0, nil
 }

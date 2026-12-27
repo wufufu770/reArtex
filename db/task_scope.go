@@ -100,10 +100,13 @@ ON CONFLICT DO NOTHING`
 		return false, err
 	}
 	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取任务范围新增结果失败: %w", err)
+	}
 	if rows > 0 {
 		s.markScopeConfigured(ts.TaskID) // seed 失败置 false 的横幅在人/系统补配 scope 后自动消除（H1）
 	}
-	return rows > 0, err
+	return rows > 0, nil
 }
 
 // markScopeConfigured 把 scope_configured 翻回 true，与主写在同一连接/事务上
@@ -391,7 +394,10 @@ func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取任务范围删除结果失败: %w", err)
+	}
 	return n > 0, nil
 }
 
