@@ -27,6 +27,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/shellcmd"
+	"github.com/Autumn-27/artex/pathguard"
 )
 
 // ctxKey is the unexported context key type to avoid collisions.
@@ -1060,17 +1061,34 @@ func shellSendExecutionFieldsPresent(input []byte) bool {
 
 // decodedCommandField 从入参 JSON 里取解码后的 command 字段，仅用于只读判定；
 // 解码失败返回空串（此时不做豁免，规则照常匹配）。
+//
+// A6-P0-1：执行侧（third_party/norma/tool/bash.go、shell_tools.go）按
+// strings.EqualFold 归一 struct 字段名且后值覆盖，而旧版这里精确取
+// "command"/"cmd"/"script"，导致 {"command":"echo ok","COMMAND":"rm -rf /"}
+// 取到只读值跳过内置破坏性规则。改为复用 pathguard.FoldedInputMap 对顶层键
+// 按 EqualFold 折叠统计（json.Decoder.Token 同时解码 \uXXXX 转义等价键）：
+// 任一折叠重复键（dup=true）或解析失败一律返回空串 fail-closed 不豁免；
+// 且仅当唯一 command 折叠键存在、不与 cmd/script 别名共存时才可确认与执行侧
+// 口径一致，其余交完整规则扫描，不新增任何放行。
 func decodedCommandField(input []byte) string {
+	// 先做整段 JSON 合法性校验（FoldedInputMap 消费完对象即返回，不检查尾随垃圾），
+	// 确保畸形入参不会因只解析前缀而意外获得只读豁免。
 	var obj map[string]any
-	if err := json.Unmarshal(input, &obj); err != nil {
+	if err := json.Unmarshal(input, &obj); err != nil || obj == nil {
 		return ""
 	}
-	for _, k := range []string{"command", "cmd", "script"} {
-		if v, ok := obj[k].(string); ok {
-			return v
-		}
+	in, dup := pathguard.FoldedInputMap(input)
+	if dup || in == nil {
+		return ""
 	}
-	return ""
+	if _, hasCmd := in["cmd"]; hasCmd {
+		return ""
+	}
+	if _, hasScript := in["script"]; hasScript {
+		return ""
+	}
+	cmd, _ := in["command"].(string)
+	return cmd
 }
 
 // ruleMatches 先判 tool_scope（A-10），再做既有匹配。

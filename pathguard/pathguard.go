@@ -361,26 +361,77 @@ func searchComboCandidates(toolName string, in map[string]any) []string {
 		return []string{fileGlob}
 	}
 	root, _ := in["path"].(string)
-	root = strings.TrimSuffix(strings.TrimSpace(root), "/")
+	root = strings.TrimSpace(root)
 	if root == "" {
 		return []string{fileGlob}
+	}
+	// A6-P0-2：root="/" 不可 TrimSuffix 成 ""，否则 <root>/<glob> 丢失根前缀
+	// （{"path":"/","glob":"jwt.key"} 退化为 "/jwt.key"）。保留 "/" 前缀拼接，
+	// 覆盖全部分支的秘密判定由 checkRecursiveSearchRoot / denyReason 收口。
+	if root != "/" {
+		root = strings.TrimSuffix(root, "/")
 	}
 	return []string{root + "/" + fileGlob}
 }
 
-// hasRecursiveFileFilter 报告 Grep/Glob 是否带「文件过滤位」：
+// recursiveFileFilter 返回 Grep/Glob 的文件过滤位字符串（空串表示未设置）：
 // Grep 的 pattern 是内容正则，glob 才是文件过滤位；Glob 的 pattern 是文件路径模式。
-func hasRecursiveFileFilter(toolName string, in map[string]any) bool {
+func recursiveFileFilter(toolName string, in map[string]any) string {
+	var s string
 	switch toolName {
 	case "Grep":
-		s, _ := in["glob"].(string)
-		return strings.TrimSpace(s) != ""
+		s, _ = in["glob"].(string)
 	case "Glob":
-		s, _ := in["pattern"].(string)
-		return strings.TrimSpace(s) != ""
-	default:
-		return false
+		s, _ = in["pattern"].(string)
 	}
+	return strings.TrimSpace(s)
+}
+
+// hasRecursiveFileFilter 报告 Grep/Glob 是否带「文件过滤位」。
+func hasRecursiveFileFilter(toolName string, in map[string]any) bool {
+	return recursiveFileFilter(toolName, in) != ""
+}
+
+// RootSearchFilterHitsSecret 判断以 "/" 为递归搜索根时，文件过滤位是否可能命中
+// 任意已登记的平台秘密（A6-P0-2，pathguard 与 guard 短路表共用口径）。
+// Grep.glob 作用于 basename、Glob.pattern 作用于相对路径，故 "/" 根下只要
+// 过滤位末段能匹配任何秘密的末段，或模式本身可能覆盖秘密，即保守判命中；
+// 空过滤位（无过滤位）必然覆盖全部分支。不判 /proc 段（由短路表按既有
+// 本地侦察豁免口径专管，根 "/" 的 /proc 防护见 rootFilterHitsProc）。
+func RootSearchFilterHitsSecret(filter string) bool {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return true
+	}
+	for _, e := range secretEntries() {
+		base := lastPathSegment(e)
+		rel := strings.TrimPrefix(e, "/")
+		for _, variant := range BraceVariants(filter) {
+			p := filepath.Clean(variant)
+			if procSegmentCouldBe(lastPathSegment(p), base) ||
+				globCouldMatch(p, e) || globCouldMatch(p, rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rootFilterHitsProc 判断 "/" 递归根的文件过滤位是否可能命中 /proc 凭据入口。
+func rootFilterHitsProc(filter string) bool {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return true
+	}
+	for _, variant := range BraceVariants(filter) {
+		seg := lastPathSegment(filepath.Clean(variant))
+		for _, s := range procSecrets {
+			if procSegmentCouldBe(seg, s) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkRecursiveSearchRoot 对 Grep/Glob 的可递归根做保守判定（A-P2-5 收窄宽根）：
@@ -413,11 +464,25 @@ func checkRecursiveSearchRoot(toolName string, in map[string]any, workingDir str
 	if procSecretAncestor(real) {
 		return fmt.Errorf("递归搜索根 %q 覆盖 /proc 进程环境/描述符入口", rootRaw)
 	}
+	// A6-P0-2：real+"/" 在 real=="/" 时是 "//"，任何 "/app/..." 秘密都失配。
+	// 以 strings.TrimSuffix(real, "/")+"/" 作段边界：real=="/" 时边界为 "/"，
+	// 视为覆盖全部分支；denyReason("/") 亦已按根目录覆盖保守拒绝。
+	realPrefix := strings.TrimSuffix(real, "/") + "/"
 	if !hasRecursiveFileFilter(toolName, in) {
 		for _, e := range secretEntries() {
-			if real == e || strings.HasPrefix(e, real+"/") {
+			if real == e || strings.HasPrefix(e, realPrefix) {
 				return fmt.Errorf("递归搜索根 %q 之下登记有 ARTEX 平台自身的凭据/控制面文件 (%s)", rootRaw, e)
 			}
+		}
+	} else if real == "/" {
+		// 带文件过滤位的 "/" 根仍覆盖全部分支（Grep.glob 按 basename 匹配），
+		// 仅当过滤位不可能命中任何秘密与 /proc 凭据入口时放行。
+		filter := recursiveFileFilter(toolName, in)
+		if RootSearchFilterHitsSecret(filter) {
+			return fmt.Errorf("递归搜索根 %q 覆盖全部目录，文件过滤位 %q 可能命中 ARTEX 平台自身的凭据/控制面文件", rootRaw, filter)
+		}
+		if rootFilterHitsProc(filter) {
+			return fmt.Errorf("递归搜索根 %q 覆盖全部目录，文件过滤位 %q 可能命中 /proc 进程环境/描述符入口", rootRaw, filter)
 		}
 	}
 	return nil
@@ -454,7 +519,24 @@ func procSecretAncestor(real string) bool {
 	}
 }
 
+// pathIsUnder 判断 child 是否等于 parent 或位于 parent 之下（按 "/" 段边界）。
+// parent=="/" 时边界为 "/"，覆盖全部绝对路径，避免 parent+"/" 变成 "//" 失配（A6-P0-2）。
+func pathIsUnder(child, parent string) bool {
+	if parent == "" {
+		return false
+	}
+	if parent == "/" {
+		return strings.HasPrefix(child, "/")
+	}
+	return child == parent || strings.HasPrefix(child, strings.TrimSuffix(parent, "/")+"/")
+}
+
 func denyReason(real string) error {
+	// A6-P0-2：根目录 "/" 是全部秘密分支的祖先，以 "/" 为落点/递归根时
+	// 保守拒绝（避免 real+"/"=="//" 令所有 "/app/..." 秘密前缀失配）。
+	if real == "/" {
+		return fmt.Errorf("目标是根目录 /（覆盖 ARTEX 平台自身的凭据/控制面文件）")
+	}
 	// A-09：config.json（可能含明文 DSN）先判——启动期注入的路径必须保留
 	// 「平台自身的配置文件」拒绝文案（server.tier0SecretConfigPathInstalled
 	// 靠它核验）；即便同一路径也落在静态/动态清单里也不改变这条文案。
@@ -464,17 +546,17 @@ func denyReason(real string) error {
 	secretConfigMu.RUnlock()
 	if cfg != "" {
 		// 软链别名同样命中「平台自身配置文件」文案（server.tier0SecretConfigPathInstalled 核验）。
-		if real == cfg || strings.HasPrefix(real, cfg+"/") {
+		if pathIsUnder(real, cfg) {
 			return fmt.Errorf("目标是 ARTEX 平台自身的配置文件（可能含明文数据库口令）(%s)", cfg)
 		}
 		for _, alias := range aliases {
-			if real == alias || strings.HasPrefix(real, alias+"/") {
+			if pathIsUnder(real, alias) {
 				return fmt.Errorf("目标是 ARTEX 平台自身的配置文件（可能含明文数据库口令）(%s)", cfg)
 			}
 		}
 	}
 	for _, root := range secretRoots {
-		if real == root || strings.HasPrefix(real, root+"/") {
+		if pathIsUnder(real, root) {
 			return fmt.Errorf("目标是 ARTEX 平台自身的凭据/控制面文件 (%s)", root)
 		}
 	}
@@ -483,17 +565,17 @@ func denyReason(real string) error {
 	files := append([]string(nil), dynamicSecretFiles...)
 	dynamicSecretMu.RUnlock()
 	for _, root := range roots {
-		if real == root || strings.HasPrefix(real, root+"/") {
+		if pathIsUnder(real, root) {
 			return fmt.Errorf("目标是 ARTEX 平台自身的凭据目录 (%s)", root)
 		}
 	}
 	for _, f := range files {
-		if real == f || strings.HasPrefix(real, f+"/") {
+		if pathIsUnder(real, f) {
 			return fmt.Errorf("目标是 ARTEX 平台自身的凭据文件 (%s)", f)
 		}
 	}
 	for _, e := range envSecretEntries() {
-		if real == e || strings.HasPrefix(real, e+"/") {
+		if pathIsUnder(real, e) {
 			return fmt.Errorf("目标是 ARTEX 平台自身的凭据文件 (%s)", e)
 		}
 	}

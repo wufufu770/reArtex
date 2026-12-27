@@ -242,6 +242,19 @@ var scriptRuntimes = map[string]bool{
 	"lua": true, "luajit": true, "tclsh": true, "rscript": true, "pwsh": true, "powershell": true,
 }
 
+// versionedScriptRuntimeRe 覆盖固定名单之外的版本化解释器（python3.14、
+// ruby3.3、perl5.38、php8.4、node22、lua5.4、rscript4.4 等）：名单式枚举
+// 无法穷尽补丁/未来版本，凡命中一律进入内联代码写面保守扫描（A-P2-3）。
+// 纯读形态（python3.14 -c "print(1)"）仍按既有 scriptWriteRe 口径判无写面，
+// 仅收紧不新增放行。
+var versionedScriptRuntimeRe = regexp.MustCompile(
+	`^(?:python|pypy|ruby|perl|php|node|nodejs|deno|bun|lua|luajit|tclsh|rscript|pwsh|powershell|sh|bash|dash|zsh|ksh|csh|tcsh|fish)[0-9.]*$`)
+
+func isScriptRuntime(head string) bool {
+	head = strings.ToLower(path.Base(head))
+	return scriptRuntimes[head] || versionedScriptRuntimeRe.MatchString(head)
+}
+
 // scriptWriteRe 是解释器内联代码（-c/-e/-r）的写/执行面保守扫描：
 // open(..., "w") / .write( / 文件删除改名 / 子进程与动态执行 API 命中即
 // 判存在写面（fail-closed，不放宽任何既有只读放行）。
@@ -257,7 +270,7 @@ var scriptCodeRedirectRe = regexp.MustCompile(`(?i)(?:>{1,2}|\btee\b|\|)`)
 
 // scriptWriteSurface 报告解释器内联代码（含 -c/-e/-r 紧贴形态）是否含写/执行面。
 func scriptWriteSurface(argv []string) bool {
-	if len(argv) == 0 || !scriptRuntimes[strings.ToLower(path.Base(argv[0]))] {
+	if len(argv) == 0 || !isScriptRuntime(argv[0]) {
 		return false
 	}
 	for i := 1; i < len(argv); i++ {

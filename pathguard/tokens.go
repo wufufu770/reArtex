@@ -619,6 +619,14 @@ func globCouldMatch(pattern, literal string) bool {
 	if prefix == "" || prefix == "/" {
 		return false
 	}
+	// A-P2-1：模式字面前缀切入秘密项自身的路径段（如 /run/sec* 对 /run/secrets、
+	// /app/data/traffic/_* 对 /app/data/traffic/_ca）时，无论末段新文件名是什么
+	// 都保守判命中，与旧版 HasPrefix(literal, prefix) 拒绝面对齐，闭合「秘密目录
+	// 前段通配 + 新文件名」写面。要求 prefix 不以 "/" 结尾，避免把 /app/**/*.go
+	// 这类仅共享祖先目录的宽根源码检索误拒（不回退 A-P2-5 的收窄）。
+	if strings.HasPrefix(literal+"/", prefix) && !strings.HasSuffix(prefix, "/") {
+		return true
+	}
 	if !strings.HasPrefix(literal, prefix) && !strings.HasPrefix(prefix, literal+"/") {
 		return false
 	}

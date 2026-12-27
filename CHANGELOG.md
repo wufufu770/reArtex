@@ -1,3 +1,13 @@
+## 0.18.377 — fix(intercept/pathguard/shellcmd)：折叠键豁免/根边界/解释器写面闭合（STEP3-6 P1，A-16）
+
+**现状**：`intercept.decodedCommandField` 精确键取值被 `COMMAND` 折叠重复键欺骗跳过内置破坏规则；递归搜索根 `"/"` 因 `"//"` 前缀失配与组合候选丢根可读取 `/app/jwt.key`；`globCouldMatch` 收窄漏秘密目录前段通配写面；解释器名单漏版本化解释器。
+
+**落地**：`decodedCommandField` 用 `pathguard.FoldedInputMap` 折叠计数并 fail-closed 不豁免；根 `"/"` 覆盖全部分支且按文件过滤位保守判定，`denyReason`/短路表统一 `"/"` 边界；`globCouldMatch` 前缀切入秘密目录段即拒；`isScriptRuntime` 用版本化正则覆盖解释器内联写面（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记（单次尾缀）；未 `git push`。
+
 ## 0.18.376 — fix(web)：Self-Evolve 首屏门禁/IDScan 归属/AgentEditor 队列代次（STEP3-6 N1）
 
 **现状**：Self-Evolve 首屏 GET 返回前可空值保存抹掉 Amber 配置；IDScan 复核旧闭包可覆写 `candidateOwnerRef` 劫持筛选归属；AgentEditor 可见性队列与 `reload()`/`agentKey` 切换无互斥，可 UI/后端不一致与跨 Agent 覆盖。
