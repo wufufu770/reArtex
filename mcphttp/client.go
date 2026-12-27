@@ -86,10 +86,32 @@ func newHTTPClient(timeout time.Duration, insecure bool) *http.Client {
 	hc := &http.Client{
 		Timeout:   timeout,
 		Transport: egressPolicy.Transport(base),
-		// 跨主机重定向会把 Authorization / X-API-Key 交给重定向目标，一律拒绝。
-		CheckRedirect: egressPolicy.CheckRedirect,
+		// 跨主机重定向与 https→明文降级一律拒绝；非 https 的同源跳转由
+		// mcpCheckRedirect 再剥一次本客户端注入的凭据头。
+		CheckRedirect: mcpCheckRedirect,
 	}
 	return hc
+}
+
+// mcpCheckRedirect 在 netguard 的出网重定向守卫之上再剥一次凭据头：
+// roundTrip 把 c.headers（含 Authorization / X-API-Key 或自定义鉴权头）Set 进
+// 请求，http.Client 会把它们复制到同源重定向请求；非 https 目标不得外带。
+func mcpCheckRedirect(req *http.Request, via []*http.Request) error {
+	if err := egressPolicy.CheckRedirect(req, via); err != nil {
+		return err
+	}
+	if len(via) == 0 || req.URL == nil || req.Header == nil ||
+		strings.EqualFold(req.URL.Scheme, "https") {
+		return nil
+	}
+	for k := range req.Header {
+		lk := strings.ToLower(k)
+		if strings.Contains(lk, "auth") || strings.Contains(lk, "token") ||
+			strings.Contains(lk, "api-key") || strings.Contains(lk, "secret") || lk == "cookie" {
+			req.Header.Del(k)
+		}
+	}
+	return nil
 }
 
 // doRequest 发起一次受治理的请求：先做字面主机预检，再交给受拨号守卫保护的客户端。

@@ -304,18 +304,32 @@ func Open(dir, addr string) (*Traffic, error) {
 		return nil, err
 	}
 	// Upstream selection. By default (no global egress proxy set) targets are
-	// dialed through the in-process guarded dialer: this overrides go-mitmproxy's
-	// default http.ProxyFromEnvironment (an HTTP_PROXY/HTTPS_PROXY in the environment
-	// would otherwise make the dial guard see only the proxy address) and gives
-	// ResolveOnceDialContext/dialControl control over every upstream dial.
+	// dialed through the in-process guarded dialer (egressDialOnce): this overrides
+	// go-mitmproxy's default http.ProxyFromEnvironment (an HTTP_PROXY/HTTPS_PROXY in
+	// the environment would otherwise make the dial guard see only the proxy address)
+	// and gives egressResolveDialTarget/dialControl control over every upstream dial.
 	// When a global egress proxy IS configured (SetUpstreamProxy), every captured
 	// request — intercepted AND transparently tunneled — is forwarded through it
-	// instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) {
-		if u := t.upstream.Load(); u != nil {
-			return u, nil
+	// instead, so no host leaks the real source IP. go-mitmproxy's helper.GetProxyConn
+	// dials the external proxy itself (no egressDialOnce on that path), so the
+	// callback re-checks both the real target and the proxy's own address with the
+	// same resolve-once + ForbiddenIP guard and fails closed on rejection.
+	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		u := t.upstream.Load()
+		if u == nil {
+			return gd.URL(), nil
 		}
-		return gd.URL(), nil
+		target := egressDestinationHost(req)
+		if target == "" {
+			return nil, errors.New("出网上游拨号判不出真实目标主机")
+		}
+		if _, err := egressResolveDialTarget(req.Context(), target); err != nil {
+			return nil, err
+		}
+		if err := egressCheckUpstreamProxyHost(req.Context(), u.Hostname()); err != nil {
+			return nil, err
+		}
+		return u, nil
 	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
@@ -456,7 +470,9 @@ func (t *Traffic) ProxyAddr() string {
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next
 // connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
+// itself, so socks5 works uniformly here regardless of the target tool; the
+// upstream-selection callback enforces the resolve-once + ForbiddenIP guard on
+// both the real target and the proxy address before handing off the connection.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		t.upstream.Store(nil)

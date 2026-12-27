@@ -415,13 +415,26 @@ func (p Policy) CheckHost(ctx context.Context, host string) error {
 	return p.checkHostLiteral(host)
 }
 
-// CheckRedirect 拒绝跨主机跳转：跨主机意味着凭据会被交给重定向目标。
+// CheckRedirect 拒绝跨主机跳转与 https→明文降级，并在非 https 目标上剥离凭据头：
+// 跨主机或协议降级都意味着 Authorization / X-API-Key 会被交给保护更弱的重定向目标。
+// 既有跨主机/次数拦截语义只收紧不放宽。
 func (p Policy) CheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
 		return errors.New("重定向次数过多")
 	}
-	if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-		return fmt.Errorf("[%s] 拒绝跨主机重定向（%s → %s）", p.Name, via[0].URL.Host, req.URL.Host)
+	if len(via) > 0 {
+		first := via[0].URL
+		if req.URL.Host != first.Host {
+			return fmt.Errorf("[%s] 拒绝跨主机重定向（%s → %s）", p.Name, first.Host, req.URL.Host)
+		}
+		if strings.EqualFold(first.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("[%s] 拒绝协议降级重定向（%s → %s，凭据不得降级到明文）", p.Name, first.Scheme, req.URL.Scheme)
+		}
+		if !strings.EqualFold(req.URL.Scheme, "https") && req.Header != nil {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("X-API-Key")
+		}
 	}
 	return nil
 }

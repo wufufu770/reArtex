@@ -1,3 +1,13 @@
+## 0.18.356 — fix(netguard/traffic/mcphttp)：环回重绑定/外部代理/重定向降级闭合（STEP3-4 G3，A-16）
+
+**现状**：`egressDialOnce` 只守 `ForbiddenIP`、未承接环回禁令；外部上游代理热切换直接由 `helper.GetProxyConn` 拨号绕过守卫；`CheckRedirect` 未比 scheme 致 `https→http` 同源降级仍复制 `Authorization`。
+
+**落地**：`egressResolveDialTarget` 统一一次解析+恒拒黑面+非字面量域名环回拒绝；外部代理路径回调对真实目标与代理地址执行同等 fail-closed 校验并修正注释；`CheckRedirect` 拒绝协议降级并剥离非 https 凭据头（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.355 — fix(pathguard/guard)：双参数检索/花括号范围/file:// 绕过闭合（STEP3-4 G2，A-16）
 
 **现状**：`Grep/Glob` 的 `path` + `glob`/`pattern` 从不拼接致递归秘密目录绕过；`braceAlts` 仅认整数范围，`{a..z}` 静默忽略；glob 段在 `..` 前经 `filepath.Clean` 词法消解丢软链语义；`urlLikeRe` 剥离 `file://` 绕过动态登记秘密；另漏 `grep -f`、`/proc/PID/task/TID/entry` 与软链配置别名。

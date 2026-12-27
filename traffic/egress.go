@@ -720,25 +720,34 @@ func stripEgressIdentityHeader(h http.Header) {
 // 解析返回公网 IP 过闸、第二次解析返回 169.254.169.254 直连云元数据。
 //
 // 解法：以进程内、仅环回、带随机口令的守卫代理作为 go-mitmproxy 的上游拨号器。
-// 所有上游目标连接（CONNECT 隧道与明文 HTTP 转发）都由本守卫用
-// netguard.Policy.ResolveOnceDialContext 发起：解析一次、全量查 ForbiddenIP，
-// 建连时再由 dialControl（net.Dialer.Control）复核最终地址。ForbiddenIP 恒拒黑面
-// 因此在拨号时刻同样生效，且不再存在二次解析窗口。
+// 未配置外部上游代理时，所有上游目标连接（CONNECT 隧道与明文 HTTP 转发）都由本
+// 守卫经 egressDialOnce 发起：解析一次、全量查 ForbiddenIP（并守域名解析出的
+// 环回地址），建连时再由 dialControl（net.Dialer.Control）复核最终地址。
+// 配置外部上游代理时，go-mitmproxy 不再走本守卫拨号，故在 SetUpstreamProxy
+// 回调中对真实目标与外部代理地址复用同一套解析+恒拒黑面校验，失败即拒绝。
+// ForbiddenIP 恒拒黑面因此在拨号时刻同样生效，且不再存在二次解析窗口。
 const egressDialProxyUser = "artex"
 
-// egressDialOnce 一次解析目标并钉住选中 IP 拨号，拨号时刻在 Control 中再次强制
-// netguard.ForbiddenIP 恒拒黑面（链路本地/元数据），消除 CheckDestination 与
-// go-mitmproxy 上游二次解析之间的 DNS 重绑定窗口。
-// 与 EgressPolicy 的私网/环回取舍保持一致：录制代理允许访问本机靶场，但
-// ForbiddenIP 黑面任何开关都不放开。
-func egressDialOnce(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || host == "" || port == "" {
-		return nil, fmt.Errorf("出网拨号地址不合法 %q: %w", addr, err)
-	}
+// egressLoopbackEscaped 与 EgressPolicy.LoopbackEscapeEnv 同口径读取环回逃生口：
+// 只放开环回，绝不放开 ForbiddenIP 恒拒黑面。
+func egressLoopbackEscaped() bool {
+	v := strings.TrimSpace(os.Getenv(EgressPolicy.LoopbackEscapeEnv))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// egressResolveDialTarget 一次解析拨号目标并施加与守卫一致的黑面/环回判据：
+//   - 解析失败 fail-closed；任一解析结果命中 netguard.ForbiddenIP（链路本地/
+//     云元数据等）整次拒绝，任何开关都不放开；
+//   - 环回 IP 字面量与 localhost/*.localhost 属于本机靶场，维持录制代理原有
+//     允许环回的口径（仍强制黑面）；
+//   - 其他域名解析结果含环回 IP 时，在 ARTEX_TRAFFIC_EGRESS_ALLOW_LOOPBACK
+//     未开启的情况下整次拒绝——闭合 scope 内域名二次解析到 127.0.0.1 的
+//     DNS 重绑定（A-P1-6）。
+func egressResolveDialTarget(ctx context.Context, host string) ([]net.IP, error) {
+	literal := net.ParseIP(host)
 	var ips []net.IP
-	if ip := net.ParseIP(host); ip != nil {
-		ips = []net.IP{ip}
+	if literal != nil {
+		ips = []net.IP{literal}
 	} else {
 		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -755,6 +764,61 @@ func egressDialOnce(ctx context.Context, network, addr string) (net.Conn, error)
 		if _, forbidden := netguard.ForbiddenIP(ip); forbidden {
 			return nil, fmt.Errorf("出网拨号被恒拒黑面拦截 %s", ip)
 		}
+	}
+	if literal == nil && !netguard.IsLoopbackHost(host) && !egressLoopbackEscaped() {
+		for _, ip := range ips {
+			if netguard.NormalizeIP(ip).IsLoopback() {
+				return nil, fmt.Errorf("出网域名 %q 解析到环回地址 %s（如确需访问本机服务，设置 %s=1）",
+					host, ip, EgressPolicy.LoopbackEscapeEnv)
+			}
+		}
+	}
+	return ips, nil
+}
+
+// egressCheckUpstreamProxyHost 校验外部上游代理自身的地址：恒拒黑面与解析失败
+// 一律 fail-closed；本机代理（127.0.0.1/localhost）维持允许，不依赖环回逃生开关。
+func egressCheckUpstreamProxyHost(ctx context.Context, host string) error {
+	if host == "" {
+		return errors.New("外部上游代理缺少主机地址")
+	}
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return fmt.Errorf("解析外部上游代理 %q 失败: %w", host, err)
+		}
+		for _, r := range resolved {
+			ips = append(ips, r.IP)
+		}
+		if len(ips) == 0 {
+			return fmt.Errorf("解析外部上游代理 %q 无 IP", host)
+		}
+	}
+	for _, ip := range ips {
+		if _, forbidden := netguard.ForbiddenIP(ip); forbidden {
+			return fmt.Errorf("外部上游代理命中恒拒黑面 %s", ip)
+		}
+	}
+	return nil
+}
+
+// egressDialOnce 一次解析目标并钉住选中 IP 拨号，拨号时刻在 Control 中再次强制
+// netguard.ForbiddenIP 恒拒黑面（链路本地/元数据），消除 CheckDestination 与
+// go-mitmproxy 上游二次解析之间的 DNS 重绑定窗口；域名解析出环回地址时再按
+// ARTEX_TRAFFIC_EGRESS_ALLOW_LOOPBACK 决定是否拒绝整次拨号。
+// 与 EgressPolicy 的私网/环回取舍保持一致：录制代理允许访问本机靶场，但
+// ForbiddenIP 黑面任何开关都不放开。
+func egressDialOnce(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || port == "" {
+		return nil, fmt.Errorf("出网拨号地址不合法 %q: %w", addr, err)
+	}
+	ips, err := egressResolveDialTarget(ctx, host)
+	if err != nil {
+		return nil, err
 	}
 	d := &net.Dialer{Control: func(network, address string, _ syscall.RawConn) error {
 		h, _, err := net.SplitHostPort(address)
