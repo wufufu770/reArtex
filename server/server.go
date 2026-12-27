@@ -401,8 +401,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// J-05（0.15.223）：终态总结一句话生成器——激活 profile 的一次性 Complete。
 	// profile/provider 缺位时生成器自己返回错误（模板兜底），这里只装配不预检。
 	s.m.TaskHeadlineGen = s.taskHeadlineFromLLM
-	s.loadTaskSessionBindings()
-	log.Printf("[boot] loadTaskSessionBindings ok")
+	if err := s.loadTaskSessionBindings(); err != nil {
+		log.Printf("[boot] loadTaskSessionBindings 失败: %v", err)
+	} else {
+		log.Printf("[boot] loadTaskSessionBindings ok")
+	}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。

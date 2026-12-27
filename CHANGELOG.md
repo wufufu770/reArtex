@@ -1,3 +1,13 @@
+## 0.18.426 — fix(session-mirror/logsink/boot)：合并键含taskID/Seq单调/启动日志（STEP3-15 AM1）
+
+**现状**：会话镜像合并键不含 taskID 致跨任务播报错投；`loadTaskSessionBindings` 返回 error 后启动仍无条件打印 ok；`logSink.SetDB` 恢复历史 Seq 反超并发实时行致 SSE 丢行。
+
+**落地**：合并/节流键加 `<taskID>:` 前缀；启动日志按 error 分支输出；`SetDB` 在 `s.mu` 临界区内完成历史恢复、Seq 对齐与 ring 前插后才开放 `s.dbCh`，保证 Seq 单调。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.425 — fix(web/assets/tasks)：资产页fail-open与pendingIntercepts/loading守卫（STEP3-15 AL）
 
 **现状**：全局资产页读失败伪装「共 0 项资产/暂无数据」且错误完全不可见；任务详情 `pendingIntercepts` 跨任务残留并静默吞错；`FindingsTab` 重试期间闪现「暂无确认发现」。

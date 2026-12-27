@@ -59,8 +59,8 @@ type mirrorPending struct {
 type taskSessionMirror struct {
 	mu       sync.Mutex
 	bindings map[int64]int64           // task id -> session id
-	lastSay  map[string]time.Time      // 节流键 "task:worker:kind" -> 上次播报时刻
-	pending  map[string]*mirrorPending // 合并窗口内的条目（A6）
+	lastSay  map[string]time.Time      // 节流键 "<taskID>:<kind>:<worker>" -> 上次播报时刻
+	pending  map[string]*mirrorPending // 合并窗口内的条目（A6），键同 lastSay
 }
 
 // newTaskSessionMirror 建空缓存；绑定从库里加载（loadTaskSessionBindings）。
@@ -73,8 +73,8 @@ func newTaskSessionMirror() *taskSessionMirror {
 }
 
 // setLastSayLocked 写入节流时间戳，并顺带按 TTL 清扫过期键（调用方须持 mu）。
-// lastSay 的键是 "kind:worker"（不含 taskID），任务/会话被删除后不会再来播报，
-// 因此必须靠 TTL 淘汰，否则随 worker/凭据组合无界增长。
+// lastSay 的键含 taskID（"<taskID>:<kind>:<worker>"），任务/会话被删除后不会
+// 再来播报，因此仍必须靠 TTL 淘汰，否则随任务/worker 组合无界增长。
 func (m *taskSessionMirror) setLastSayLocked(key string, now time.Time) {
 	ttl := 2 * mirrorThrottleWindow
 	for k, ts := range m.lastSay {
@@ -238,10 +238,15 @@ func (s *Server) onEngineTaskActivity(taskIDStr string, r db.Activity) {
 	if !ok {
 		return
 	}
-	body, key, ok := mirrorDecision(r)
+	body, baseKey, ok := mirrorDecision(r)
 	if !ok {
 		return
 	}
+	// 合并/节流键必须含 taskID：mirrorDecision 只给 "kind:worker"，若直接用它
+	// 作 pending/lastSay 的键，不同任务的同 worker 同 kind 会共享同一个 entry，
+	// 首次触发任务的 sessID/taskID 被定时器闭包捕获 ⇒ 任务 B 的正文发到任务 A
+	// 的会话、B 会话丢播报。加 taskID 前缀后窗口只合并同一 (task, worker, kind)。
+	key := fmt.Sprintf("%d:%s", taskID, baseKey)
 	// A6 合并：窗口内同键正文累计，窗口结束一次冲刷成一条（去重、正文封顶）。
 	// 节流（mirrorThrottleWindow）照旧管「上一条刚说过就别立刻再说」的高频类。
 	now := time.Now()
@@ -348,7 +353,8 @@ func (s *Server) say(sessionID, taskID int64, worker, from, body string) {
 }
 
 // mirrorDecision 是镜像的确定性规则：给定一条引擎活动，判定要不要播报与正文。
-// 返回 (正文, 节流键, 是否播报)。高信号白名单：
+// 返回 (正文, 节流键后缀 "kind:worker", 是否播报)；调用方附加 taskID 前缀后
+// 才作为 lastSay/pending 的合并键。高信号白名单：
 //   - kind='result'（worker/planner 的轮次结论 —— capture.go 的收尾行）
 //   - kind='tool_result' 且 tool='report_finding'（漏洞登记确认）
 //   - kind='text' 且 worker='system' 且前缀【治理收尾】（任务终局判定播报，

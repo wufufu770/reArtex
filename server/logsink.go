@@ -161,13 +161,15 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		// 启动期幂等补建 created_at 索引，供保留清扫与按时间查询使用。
 		ensureLogRetentionIndex(ctx, pg)
 		ch := make(chan dbWriteReq, 2000)
-		s.mu.Lock()
-		s.dbCh = ch
-		s.mu.Unlock()
 
+		// 先完成历史恢复与 seq 对齐，再开放 s.dbCh：在 s.mu 下串行完成 DB 读、
+		// seq 分配与 ring 前插，杜绝期间 add() 分配到更小 Seq 造成 ring 非单调、
+		// recent().cursor 过滤掉启动期实时行。pg.RecentLogs 仅做数据库查询，
+		// 不回调 logSink，且此刻 s.dbCh 仍未开放、异步写 goroutine 未启动，
+		// 持锁不会与 add() 形成死锁。
+		s.mu.Lock()
 		// Restore last 100 rows from DB → prepend to ring as history context.
 		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
-			s.mu.Lock()
 			restored := make([]LogLine, 0, len(logs))
 			for _, l := range logs {
 				s.seq++
@@ -185,8 +187,9 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 			if len(s.ring) > s.cap {
 				s.ring = s.ring[len(s.ring)-s.cap:]
 			}
-			s.mu.Unlock()
 		}
+		s.dbCh = ch
+		s.mu.Unlock()
 
 		// Async writer: picks from channel and inserts into server_logs.
 		// Uses os.Stderr directly to report errors and avoids recursive log calls.
