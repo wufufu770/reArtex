@@ -255,6 +255,7 @@ cat <<EOF
 完成。
   受限运行角色 : $ROLE（NOSUPERUSER / NOCREATEDB / NOCREATEROLE / NOINHERIT / NOBYPASSRLS）
   权限         : CONNECT + USAGE(public) + 业务表 SELECT/INSERT/UPDATE/DELETE + 序列 USAGE
+                 审计两表(audit_events / audit_anchors)仅 SELECT/INSERT，无 UPDATE/DELETE
                  无 CREATE、无业务表所有权 ⇒ 直连也建不了表、删不了表
   运行期 DSN   : $SECRET_FILE（0600，口令不在此显示）
   轮换         : 重跑本脚本即可，新口令当场生效，旧口令立刻失效

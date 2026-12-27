@@ -103,8 +103,10 @@ func verifyJWT(tokenStr string, key []byte) bool {
 	return err == nil && t.Valid
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
+// extractToken reads the JWT from Authorization: Bearer header or artex_token
+// cookie (SSE 同源 EventSource 自动携带该 cookie，web/src/lib/auth.ts 写入)。
+// P2-14：移除 ?token= 查询参数载体——query 里的 JWT 会落访问日志、Referer 与
+// 浏览器历史；/api/kb/* 的 X-KB-Token 服务令牌面由 requireAuth 单独处理。
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
@@ -112,7 +114,7 @@ func extractToken(r *http.Request) string {
 	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
 		return c.Value
 	}
-	return r.URL.Query().Get("token")
+	return ""
 }
 
 // requireAuth wraps h with JWT validation.

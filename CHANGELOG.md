@@ -1,3 +1,13 @@
+## 0.18.483 — fix(audit/auth)：审计两表 append-only 授权收口与凭据面闭合（W1d，A-16）
+
+**现状（替换后审查报告 §2 P1-3、§3.4 P2-1/P2-14）**：`db/role_grants.sql` 给运行期角色授全表 UPDATE/DELETE 且无审计两表 REVOKE；`kb_token`（0600）未登记 `pathguard` 秘密清单，可被 agent 文件工具读取后持 `X-KB-Token` 访问 `/api/kb/*`；`server/auth.go` `extractToken` 接受 `?token=` 查询参数使 JWT 进访问日志。
+
+**落地**：`role_grants.sql` 对 `audit_events`/`audit_anchors` 显式 `REVOKE UPDATE, DELETE` 并将 `ALTER DEFAULT PRIVILEGES` 收窄为 `SELECT, INSERT`（admin/迁移角色保留维护与篡改检测能力，A-16）；`cmd/artex/main.go` 登记 `<dataAbs>/kb_token` 为秘密文件；`server/auth.go` 移除 query token 分支（仅 Bearer/cookie，e2e 与前端已无依赖）；同步校正 `docs/OPS-RUNBOOK.md` 与 `scripts/db-role-bootstrap.sh` 口径。
+
+**验证**：先钉红断言（审计两表 UPDATE/DELETE=true）后改绿：`TestW1DRuntimeRoleAuditTablesAppendOnly`（20.4s）验证受限角色两表仅 SELECT/INSERT、业务表 DML 全通、默认 ACL 为 `INSERT,SELECT`，`TestAuditChainDetectsTampering`/`TestAuditChainHMACMixedVerify` 绿；`TestW1DQueryTokenNotAccepted`、`TestW1DKBTokenPathguardDenied` 绿；`go build ./...`/`go vet` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.482 — fix(tier0/printf)：闭合 printf 残余绕过与二次方扫描 DoS（W1e，A-16）
 
 **现状（Step3 第 22 轮 S3-22D）**：0.18.477 的 `PrintfFormatSources` 仍有 9 类 P1 残余绕过（带引号 `%b`、多参数重复格式、`printf -v VAR`、嵌套 `$()`、`%b` `\0NNN` 八进制、`\u`/`\U` 位数口径漂移），改实现前 `CheckInputPaths` 9/9 放行、`guard` 9/9 放行；100KB 未闭合 `$(` 触发逐 `$(` 回扫，`pathguard` 3.346s / `guard` 13.074s 的二次方 CPU DoS。

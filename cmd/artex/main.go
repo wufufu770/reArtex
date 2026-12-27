@@ -187,6 +187,7 @@ func run() int {
 	// 清单里——裸机/自定义目录下 agent 文件工具可直接读到。这里按真实落点登记：
 	//   - jwt.key 精确文件 + 显式 ARTEX_KEY_DIR 的目录级拒绝；
 	//   - BaseDir()/jwt.key 与 <dataDir>/jwt.key（旧密钥/迁移窗口残留）；
+	//   - <dataDir>/kb_token（KB 服务令牌，P2-1）；
 	//   - ARTEX_MASTER_KEY_FILE 所指主密钥文件（专属父目录自动升级为拒绝根）。
 	pathguard.RegisterSecretFile(filepath.Join(keyDir, "jwt.key"))
 	if base, err := filepath.Abs(config.BaseDir()); err == nil {
@@ -194,6 +195,10 @@ func run() int {
 	}
 	if dataAbs, err := filepath.Abs(*dataDir); err == nil {
 		pathguard.RegisterSecretFile(filepath.Join(dataAbs, "jwt.key"))
+		// P2-1（替换后审查报告 §3.4）：KB 服务令牌（server/kb_api.go:49-77，0600）
+		// 落在 dataDir 根且由 loadKBToken 懒生成；与 jwt.key 同口径按绝对路径登记，
+		// 这样 agent 文件工具连首次启动前的创建窗口也读不到 / 覆盖不了它。
+		pathguard.RegisterSecretFile(filepath.Join(dataAbs, "kb_token"))
 	}
 	if configuredKeyDir != "" {
 		pathguard.RegisterSecretDir(keyDir)

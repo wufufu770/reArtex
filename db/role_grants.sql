@@ -15,11 +15,14 @@
 --   CONNECT ON DATABASE                      —— 连上库
 --   USAGE ON SCHEMA public                   —— 看得见 public 里的对象
 --   SELECT/INSERT/UPDATE/DELETE ON ALL TABLES IN SCHEMA public —— 业务表读写
+--   audit_events / audit_anchors 仅 SELECT/INSERT（append-only，P1-3）
 --   USAGE ON ALL SEQUENCES IN SCHEMA public  —— nextval（serial / bigserial 主键）
 --
 -- 不授什么（刻意，才是这一层存在的意义）：
 --   CREATE ON SCHEMA public                  —— 直连也不能建表 / 建索引
 --   任何业务表的所有权                         —— 直连也不能 DROP / ALTER 业务表
+--   审计两表的 UPDATE / DELETE（运行期受限角色）—— 防篡改审计哈希链与外部锚点；
+--     admin/迁移角色保留维护与篡改检测能力（见 3b 注释）
 --   SUPERUSER / CREATEDB / CREATEROLE / BYPASSRLS —— 角色本体属性（见 bootstrap 脚本）
 --   别的 schema 的任何权限                      —— 直连也读不到 public 之外的东西
 --
@@ -55,13 +58,33 @@ BEGIN
     -- 3) 业务表：读写（不含 TRUNCATE / REFERENCES / TRIGGER —— 那些是 DDL 侧的能力）
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', v_role);
 
+    -- 3b) P1-3：审计链两表 append-only（db/partition_report.go:10,42 严禁
+    --     DELETE / TRUNCATE / 重建）。对运行期受限角色显式 REVOKE UPDATE, DELETE，
+    --     仅保留 SELECT/INSERT；to_regclass 判空保证在审计表尚未创建的库上
+    --     也能幂等执行（兼容 bootstrap / 启动期授权顺序）。
+    --     刻意不加「对所有角色生效」的 BEFORE UPDATE/DELETE 触发器：
+    --     运行期受限角色无 UPDATE/DELETE，admin/迁移角色保留维护与篡改检测能力
+    --     （db/audit_chain_test.go / db/audit_hmac_test.go 以 admin 身份直接
+    --     UPDATE/DELETE 审计两表验证哈希链断裂检测）。
+    IF to_regclass('public.audit_events') IS NOT NULL THEN
+        EXECUTE format('REVOKE UPDATE, DELETE ON public.audit_events FROM %I', v_role);
+    END IF;
+    IF to_regclass('public.audit_anchors') IS NOT NULL THEN
+        EXECUTE format('REVOKE UPDATE, DELETE ON public.audit_anchors FROM %I', v_role);
+    END IF;
+
     -- 4) 序列：nextval（serial 主键回填）
     EXECUTE format('GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO %I', v_role);
 
     -- 5) 以后新建的表 / 序列自动带同样的权限（schema 演进不用重跑 bootstrap）。
     --    ALTER DEFAULT PRIVILEGES 只对「执行它的那个角色」 future 创建的对象生效 ⇒
     --    必须由建表的那个角色（admin 连接）来执行。
-    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', v_role);
+    --    P1-3：默认表权限收窄为 SELECT, INSERT —— 新表不再自动获得 UPDATE/DELETE；
+    --    先 REVOKE 老库可能残留的 UPDATE/DELETE 默认权限条目，再授予收窄后的集合。
+    --    现有业务表的 UPDATE/DELETE 由第 3 步 ON ALL TABLES 显式授予，
+    --    审计两表再由第 3b 步单独收口。
+    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE UPDATE, DELETE ON TABLES FROM %I', v_role);
+    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT ON TABLES TO %I', v_role);
     EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON SEQUENCES TO %I', v_role);
 
     -- 6) 成员关系清零：受限角色不得是任何别的角色的成员。
@@ -79,6 +102,6 @@ BEGIN
         RAISE NOTICE '已撤销受限角色 % 的成员身份：%', v_role, member_role;
     END LOOP;
 
-    RAISE NOTICE '已把 % 收敛到最小权限（CONNECT + USAGE + DML + 序列 USAGE，无 CREATE、无所有权、无成员关系）', v_role;
+    RAISE NOTICE '已把 % 收敛到最小权限（CONNECT + USAGE + 业务 DML + 序列 USAGE，审计两表 append-only 无 UPDATE/DELETE，无 CREATE、无所有权、无成员关系）', v_role;
 END
 $grant$;

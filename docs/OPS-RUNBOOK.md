@@ -17,7 +17,7 @@
 
 ### 信号 2：`GET /api/metrics` —— 调度面与熔断面指标（Prometheus 文本格式）
 
-鉴权：JWT（`Authorization: Bearer` / `?token=` / `artex_token` cookie，任一）。
+鉴权：JWT（`Authorization: Bearer` / `artex_token` cookie，任一；`?token=` 查询参数已移除以免令牌进访问日志）。
 **token 是 7 天有效期**（登录签发），抓取侧要定期换——见文末抓取配置。
 
 | 指标 | 含义 | 告警口径 | 处置 |
