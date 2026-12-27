@@ -7,6 +7,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,6 +43,12 @@ type Scheduler struct {
 	// cveMatchRunning 保证同一时刻只有一轮 CVE 反向匹配批次在跑（B-04G；
 	// curatorRunning 同款互斥语义）。
 	cveMatchRunning atomic.Bool
+
+	// seeded 记录 5 个事件水位键的播种结果（C10-P1-1）：init() 启动时只标记
+	// 成功写下水位的键；失败键由 step() 前置门按 tick 重试，成功前绝不进入
+	// 对应 fire*（避免把未播种的空水位当 0/{} 回放全史）。
+	seedMu sync.Mutex
+	seeded map[string]bool
 }
 
 const (
@@ -96,93 +103,151 @@ func (sc *Scheduler) ctxOrBackground() context.Context {
 	return context.Background()
 }
 
+// schedSeedKeys 是 5 个事件触发器的播种水位键（C10-P1-1）。
+var schedSeedKeys = []string{
+	schedKeyLastFinding,
+	schedKeyFiredGoals,
+	schedKeyLastTimeout,
+	schedKeyLastToolCall,
+	schedKeyLastTaskCreate,
+}
+
 // init seeds the watermarks on first run so pre-existing findings/goals don't all
 // fire at once — only events created AFTER the scheduler first starts count.
-// C9-P1：水位读取（非 sql.ErrNoRows 的真实 DB 错误）或历史事件查询失败时跳过
-// 该键播种，绝不把水位种成 0 / {} 导致首个 tick 回放全部历史事件（触发风暴）。
+// C9-P1/C10-P1-1：水位读取（非 sql.ErrNoRows 的真实 DB 错误）、历史事件查询或
+// 水位写入失败时跳过该键并【不标记已播种】，由 step() 前置门按 tick 重试；
+// 播种未成功的键绝不进入对应 fire*，绝不把空水位当 0 / {} 回放全史。
 func (sc *Scheduler) init() {
-	if raw, err := sc.readState(schedKeyLastFinding); err != nil {
-		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyLastFinding, err)
-	} else if raw == "" {
-		evs, err := sc.pg.NewFindingsSince(0)
-		if err != nil {
-			log.Printf("[scheduler] 播种查询 finding 失败（不写水位）: %v", err)
-		} else {
-			var maxID int64
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-			_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
+	for _, key := range schedSeedKeys {
+		if err := sc.seedKey(key); err != nil {
+			log.Printf("[scheduler] 播种 %s 失败（step 内下轮重试，不写水位）: %v", key, err)
+			continue
 		}
-	}
-	if raw, err := sc.readState(schedKeyFiredGoals); err != nil {
-		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyFiredGoals, err)
-	} else if raw == "" {
-		evs, err := sc.pg.MetGoals()
-		if err != nil {
-			log.Printf("[scheduler] 播种查询 met goals 失败（不写水位）: %v", err)
-		} else {
-			set := map[int64]bool{}
-			for _, e := range evs {
-				set[e.NodeID] = true
-			}
-			sc.saveFiredGoalSet(set)
-		}
-	}
-	if raw, err := sc.readState(schedKeyLastTimeout); err != nil {
-		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyLastTimeout, err)
-	} else if raw == "" {
-		evs, err := sc.pg.TimedOutTasksSince(0)
-		if err != nil {
-			log.Printf("[scheduler] 播种查询超时任务失败（不写水位）: %v", err)
-		} else {
-			var maxID int64
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-			_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
-		}
-	}
-	if raw, err := sc.readState(schedKeyLastToolCall); err != nil {
-		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyLastToolCall, err)
-	} else if raw == "" {
-		evs, err := sc.pg.NewToolCallsSince(0)
-		if err != nil {
-			log.Printf("[scheduler] 播种查询工具调用失败（不写水位）: %v", err)
-		} else {
-			var maxID int64
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-			_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
-		}
-	}
-	if raw, err := sc.readState(schedKeyLastTaskCreate); err != nil {
-		log.Printf("[scheduler] 播种读取 %s 失败（跳过，不写水位）: %v", schedKeyLastTaskCreate, err)
-	} else if raw == "" {
-		evs, err := sc.pg.NewTasksSince(0)
-		if err != nil {
-			log.Printf("[scheduler] 播种查询任务创建失败（不写水位）: %v", err)
-		} else {
-			var maxID int64
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-			_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
-		}
+		sc.markSeeded(key)
 	}
 	// B-09F：Monitor poller 节流水位无条件随每次调度器启动重种——首轮 poll
 	// 固定落在启动后 15 分钟（生产：避开启动风暴；测试：Server 生命周期远短
 	// 于该间隔，结构性保证测试零真实出网。如实申报：重启会重置首轮延迟）。
 	_ = sc.pg.SetSchedState(schedKeyMonitorSweep, strconv.FormatInt(sc.now().Unix(), 10))
+}
+
+// seedKey 对单个事件水位键做幂等播种：readState 显式判错；已有水位直接成功；
+// 空水位则查历史最大 id / 已达标集合并写入水位，读错、查错、写错一律上抛，
+// 由调用方决定是否标记已播种。
+func (sc *Scheduler) seedKey(key string) error {
+	raw, err := sc.readState(key)
+	if err != nil {
+		return fmt.Errorf("读取 %s: %w", key, err)
+	}
+	if raw != "" {
+		return nil
+	}
+	switch key {
+	case schedKeyLastFinding:
+		evs, err := sc.pg.NewFindingsSince(0)
+		if err != nil {
+			return fmt.Errorf("查询 finding 历史: %w", err)
+		}
+		var maxID int64
+		for _, e := range evs {
+			if e.NodeID > maxID {
+				maxID = e.NodeID
+			}
+		}
+		if err := sc.pg.SetSchedState(key, strconv.FormatInt(maxID, 10)); err != nil {
+			return fmt.Errorf("写入 %s: %w", key, err)
+		}
+	case schedKeyFiredGoals:
+		evs, err := sc.pg.MetGoals()
+		if err != nil {
+			return fmt.Errorf("查询 met goals 历史: %w", err)
+		}
+		set := map[int64]bool{}
+		for _, e := range evs {
+			set[e.NodeID] = true
+		}
+		if err := sc.saveFiredGoalSetErr(set); err != nil {
+			return fmt.Errorf("写入 %s: %w", key, err)
+		}
+	case schedKeyLastTimeout:
+		evs, err := sc.pg.TimedOutTasksSince(0)
+		if err != nil {
+			return fmt.Errorf("查询超时任务历史: %w", err)
+		}
+		var maxID int64
+		for _, e := range evs {
+			if e.NodeID > maxID {
+				maxID = e.NodeID
+			}
+		}
+		if err := sc.pg.SetSchedState(key, strconv.FormatInt(maxID, 10)); err != nil {
+			return fmt.Errorf("写入 %s: %w", key, err)
+		}
+	case schedKeyLastToolCall:
+		evs, err := sc.pg.NewToolCallsSince(0)
+		if err != nil {
+			return fmt.Errorf("查询工具调用历史: %w", err)
+		}
+		var maxID int64
+		for _, e := range evs {
+			if e.NodeID > maxID {
+				maxID = e.NodeID
+			}
+		}
+		if err := sc.pg.SetSchedState(key, strconv.FormatInt(maxID, 10)); err != nil {
+			return fmt.Errorf("写入 %s: %w", key, err)
+		}
+	case schedKeyLastTaskCreate:
+		evs, err := sc.pg.NewTasksSince(0)
+		if err != nil {
+			return fmt.Errorf("查询任务创建历史: %w", err)
+		}
+		var maxID int64
+		for _, e := range evs {
+			if e.NodeID > maxID {
+				maxID = e.NodeID
+			}
+		}
+		if err := sc.pg.SetSchedState(key, strconv.FormatInt(maxID, 10)); err != nil {
+			return fmt.Errorf("写入 %s: %w", key, err)
+		}
+	default:
+		return fmt.Errorf("未知播种键 %s", key)
+	}
+	return nil
+}
+
+func (sc *Scheduler) isSeeded(key string) bool {
+	sc.seedMu.Lock()
+	defer sc.seedMu.Unlock()
+	return sc.seeded[key]
+}
+
+func (sc *Scheduler) markSeeded(key string) {
+	sc.seedMu.Lock()
+	defer sc.seedMu.Unlock()
+	if sc.seeded == nil {
+		sc.seeded = map[string]bool{}
+	}
+	sc.seeded[key] = true
+}
+
+// ensureSeeded 是 step() 的播种前置门：仅对尚未播种的键重试 seedKey，成功后
+// 标记已播种并在本轮放行；读错/查错/写错均不标记，返回的 map 中该键为 false，
+// 调用方必须跳过对应 fire*（不推进水位、不回放历史事件）。
+func (sc *Scheduler) ensureSeeded() map[string]bool {
+	status := make(map[string]bool, len(schedSeedKeys))
+	for _, key := range schedSeedKeys {
+		if !sc.isSeeded(key) {
+			if err := sc.seedKey(key); err != nil {
+				log.Printf("[scheduler] 播种 %s 失败（跳过对应 fire*，下轮重试）: %v", key, err)
+			} else {
+				sc.markSeeded(key)
+			}
+		}
+		status[key] = sc.isSeeded(key)
+	}
+	return status
 }
 
 func (sc *Scheduler) step() {
@@ -236,12 +301,25 @@ func (sc *Scheduler) step() {
 	if len(triggers) == 0 {
 		return
 	}
+	// C10-P1-1：播种前置门——仅对 init() 未成功的键按 tick 重试；只有播种
+	// 成功的键才放行对应 fire*，未播种键绝不按空水位 0/{} 回放全史。
+	seeded := sc.ensureSeeded()
 	sc.fireIntervals(triggers)
-	sc.fireFindings(triggers)
-	sc.fireGoals(triggers)
-	sc.fireTaskTimeouts(triggers)
-	sc.fireToolCalls(triggers)
-	sc.fireTaskCreates(triggers)
+	if seeded[schedKeyLastFinding] {
+		sc.fireFindings(triggers)
+	}
+	if seeded[schedKeyFiredGoals] {
+		sc.fireGoals(triggers)
+	}
+	if seeded[schedKeyLastTimeout] {
+		sc.fireTaskTimeouts(triggers)
+	}
+	if seeded[schedKeyLastToolCall] {
+		sc.fireToolCalls(triggers)
+	}
+	if seeded[schedKeyLastTaskCreate] {
+		sc.fireTaskCreates(triggers)
+	}
 }
 
 // amberCuratorDue 前置水位判断（与 AmberCuratorObserve 内的水位同键同间隔）。
@@ -1026,13 +1104,19 @@ func (sc *Scheduler) firedGoalSet() map[int64]bool {
 	return out
 }
 
-func (sc *Scheduler) saveFiredGoalSet(set map[int64]bool) {
+// saveFiredGoalSetErr 写 fired_goals 集合并上抛写错，供 seedKey 判成败（
+// 写失败不得标记已播种，否则下轮 fireGoals 会以空集合回放全史）。
+func (sc *Scheduler) saveFiredGoalSetErr(set map[int64]bool) error {
 	ids := make([]int64, 0, len(set))
 	for id := range set {
 		ids = append(ids, id)
 	}
 	b, _ := json.Marshal(ids)
-	if err := sc.pg.SetSchedState(schedKeyFiredGoals, string(b)); err != nil {
+	return sc.pg.SetSchedState(schedKeyFiredGoals, string(b))
+}
+
+func (sc *Scheduler) saveFiredGoalSet(set map[int64]bool) {
+	if err := sc.saveFiredGoalSetErr(set); err != nil {
 		log.Printf("[scheduler] save fired goals failed: %v", err)
 	}
 }

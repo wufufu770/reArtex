@@ -1,3 +1,13 @@
+## 0.18.395 — fix(scheduler)：事件水位播种前置门与节流读错跳过（STEP3-10 X1）
+
+**现状**：`init()` 只在启动时播种一次 5 个事件水位，DB 抖动跳过播种后首个健康 tick 以 `last=0`/`fired={}` 回放全史；3 处节流闸门仍用 `mustState` 吞水位读错。
+
+**落地**：`seedMu`/`seeded` 逐键记录播种成败，`seedKey` 幂等单键播种，`step()` 前置 `ensureSeeded()` 对未播种键重试且未成功不放行对应 fire*；`sweepTokenAdvisor`/`maybeMonitorPoll`/`runHealthProbes` 改 `readState` 读错跳过本轮不推进水位。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.394 — fix(sod/shellcmd)：快路径折叠键/替换硬前提/多host降级（STEP3-10 Z1，A-16）
 
 **现状**：`fastpath.jsonStringField` 精确键取值被 `COMMAND`/`URL` 折叠重复键欺骗命中确定性快路径并污染 `TargetHint` 与模式池；`NoWriteSurface` 的 `readonlyArgv` 快路径漏判 `HasSubst/HasHeredoc`；合并闸 enforce 态仅取 `cls.Hosts[0]` 判范围。

@@ -47,7 +47,13 @@ func (sc *Scheduler) runHealthProbes() {
 	if sc.pg == nil || sc.s == nil || sc.s.m == nil {
 		return
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyHealthProbe), 10, 64)
+	// C10-P2-3：显式错误通道——水位读错时跳过本轮、不推进 60s 水位。
+	lastRaw, err := sc.readState(schedKeyHealthProbe)
+	if err != nil {
+		log.Printf("[health] 节流水位读取失败（跳过本轮，水位不推进）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	now := sc.now().Unix()
 	if now-last < int64(healthProbeInterval/time.Second) {
 		return

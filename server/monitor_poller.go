@@ -144,7 +144,13 @@ func (sc *Scheduler) maybeMonitorPoll() {
 	if sc == nil || sc.pg == nil || sc.s == nil {
 		return
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyMonitorSweep), 10, 64)
+	// C10-P2-3：显式错误通道——水位读错时跳过本轮、不推进 15 分钟水位。
+	lastRaw, err := sc.readState(schedKeyMonitorSweep)
+	if err != nil {
+		log.Printf("[monitor-poll] 节流水位读取失败（跳过本轮，水位不推进）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
 	now := sc.now().Unix()
 	if now-last < int64(monitorPollSweepInterval/time.Second) {
 		return
