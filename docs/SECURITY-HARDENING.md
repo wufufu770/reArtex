@@ -337,10 +337,10 @@ CI 的 guard 会校验 `--allow-tier0` 的理由确实出现在区间提交信�
 | 2026-12-14 | 0.18.41（A59-3，本地提交未推送） | agent/toolpolicy.go | AUTO-59 A59-3：agent/toolpolicy.go 把 pc.WorkingDir 交给 checkActionGateWithWorkDir（AUTO-59 运行面身份第三面；Tier-0 一行，唯一放行开关，失败方向仍是删不了） | 用户已显式授权全部 Tier-0 改动；本轮指示「认账，SD-7 后连续实施 A59-1..A59-5」 |
 | 2026-12-18 | 0.18.67（本地提交未推送） | internal/sod/chain.go（taskInternalWriteTools 新增 list_task_worker_traces / search_task_worker_traces 两行只读条目及安全前提注释，含相邻两行 gofmt 空白对齐）、internal/sod/task_internal_host_tools_test.go（新增；internal/sod/ 是整目录 Tier-0，测试文件不豁免）及本登记行 | A-16 Tier-0 例外（0.18.67）：reporter 已绑定且其种子提示词第 3 步要求调用的两个跨任务只读 host 工具 list_task_worker_traces / search_task_worker_traces 未登记在 internal/sod/chain.go 的 taskInternalWriteTools，落到意图规整后按「无可判定目标」fail-closed 误拒；本卡仅向该任务内表加两行只读条目（跳过 LLM 规整、scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑，不改 sodpolicy.NotGatedTools、不改任何既有测试文件 | 用户 2026-12-18 明确授权本 Tier-0 卡按 A-16 流程修改（卡面「已获用户 A-16 授权」）；影响面：仅跳过 LLM 意图规整（scope 按构造通过），BaselineHit 先于一切豁免、熔断/额度/tier2 照跑；工具仍进 SoD 链（GatedTool=true）且不在 sodpolicy.NotGatedTools；未改任何既有测试文件；回滚 = 单提交 revert |
 
-**0.18.68–0.18.366 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
-0.18.366 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.366 追加登记
+**0.18.68–0.18.373 登记指针（append-only，不改写上表历史行）：** 0.18.68 起至
+0.18.366 的逐条 Tier-0 例外登记按时间顺序追加在本文末「0.18.50–0.18.373 追加登记
 （append-only）」表中（含 0.18.68、0.18.69、0.18.71…0.18.334、0.18.340、
-0.18.343–0.18.346 与两条历史校正行、0.18.350、0.18.354–0.18.357、0.18.365–0.18.366；当前 0.18.366 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
+0.18.343–0.18.346 与两条历史校正行、0.18.350、0.18.354–0.18.357、0.18.365–0.18.367；当前 0.18.373 批次的登记由父会话按 A-16 流程追加）。上表为 append-only：新增登记只追加
 行，不删除、不改写任何历史行。
 
 以后新增例外按上表格式追加。清单一经登记不得删除——撤销某次例外等于要求把文件改回去，
