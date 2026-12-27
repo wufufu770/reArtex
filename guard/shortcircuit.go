@@ -229,8 +229,9 @@ func appRelativeSuffix(s string) (string, bool) {
 // A-P0-1：入参 map 统一按 strings.EqualFold 折叠归一；≥2 折叠键（含 \uXXXX
 // 转义等价）时 dup=true，调用方必须 fail-closed 拒绝，绝不按执行侧
 // json.Unmarshal 结构体的「大小写折叠 + 后值覆盖」挑后值。
-// A6-P0-2：递归根为 "/" 时保留根前缀拼接（"//"+fileGlob），同时返回
-// rootAllFilter 交由 pathguard.RootSearchFilterHitsSecret 判定覆盖全部分支。
+// A6-P0-2 / A7-P2-1：递归根为 "/" 时保留根前缀拼接（"//"+fileGlob），同时返回
+// rootAllFilter 交由 pathguard.RootSearchFilterHitsSecret / RootFilterHitsProc
+// 判定覆盖全部分支的秘密与 /proc 凭据入口。
 func searchPathGlobs(toolName string, input []byte) (combos []string, dup bool, rootAllFilter string, rootAll bool) {
 	in, dup := pathguard.FoldedInputMap(input)
 	if dup {
@@ -271,13 +272,15 @@ func searchPathGlobs(toolName string, input []byte) (combos []string, dup bool, 
 
 // searchCredentialHit 保证短路表也能抓住仅凭双参数拼接才现形的秘密路径
 // （如 Grep {"path":"/app","glob":"jwt.key","pattern":"."}）、root="/" 覆盖
-// 全部分支的递归搜索（A6-P0-2），并对大小写折叠/转义等价重复键 fail-closed 拒绝。
+// 全部分支的递归搜索（A6-P0-2 / A7-P2-1，含 /proc 过滤位口径对齐），并对
+// 大小写折叠/转义等价重复键 fail-closed 拒绝。
 func searchCredentialHit(toolName string, input []byte) bool {
 	combos, dup, rootAllFilter, rootAll := searchPathGlobs(toolName, input)
 	if dup {
 		return true
 	}
-	if rootAll && pathguard.RootSearchFilterHitsSecret(rootAllFilter) {
+	if rootAll && (pathguard.RootSearchFilterHitsSecret(rootAllFilter) ||
+		pathguard.RootFilterHitsProc(rootAllFilter)) {
 		return true
 	}
 	for _, combo := range combos {

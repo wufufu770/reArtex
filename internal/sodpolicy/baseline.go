@@ -226,7 +226,7 @@ func SensitiveHitArgs(tool string, payload []byte) string {
 		return SensitiveHit(payload)
 	}
 	for _, seg := range p.Segments {
-		for _, arg := range fileConsumingArgs(seg.Argv) {
+		for _, arg := range fileConsumingArgs(seg) {
 			for _, re := range sensitivePathRes {
 				if m := re.FindString(arg); m != "" {
 					return clip(m, 80)
@@ -237,9 +237,13 @@ func SensitiveHitArgs(tool string, payload []byte) string {
 	return ""
 }
 
-// fileConsumingArgs 返回一段 argv 中会被当作文件路径消费的参数。
-// 已知命令按参数角色剔除模式/脚本/程序位；未知命令保守全收（非旗标参数）。
-func fileConsumingArgs(argv []string) []string {
+// fileConsumingArgs 返回一段命令中会被当作文件路径消费的参数，含重定向目标
+// （A7-P0-1）：parseSegment 把重定向目标从 Argv 剥离进 Redirs，而输入/输出
+// 重定向都是真实文件访问（`cat < /etc/shadow`），与 pathguard.roleFilteredTokens
+// 同源补收非无害设备目标。已知命令按参数角色剔除模式/脚本/程序位；未知命令
+// 保守全收（非旗标参数）。
+func fileConsumingArgs(seg shellcmd.Segment) []string {
+	argv := seg.Argv
 	for len(argv) > 0 {
 		if isEnvAssignment(argv[0]) {
 			argv = argv[1:]
@@ -258,38 +262,43 @@ func fileConsumingArgs(argv []string) []string {
 		}
 		break
 	}
-	if len(argv) == 0 {
-		return nil
-	}
 	var out []string
-	if argv[0] == "find" {
-		for i := 1; i < len(argv); i++ {
-			switch argv[i] {
-			case "-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-lname", "-ilname", "-wholename":
-				i++ // 跳过模式值
-				continue
+	if len(argv) > 0 {
+		if argv[0] == "find" {
+			for i := 1; i < len(argv); i++ {
+				switch argv[i] {
+				case "-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-lname", "-ilname", "-wholename":
+					i++ // 跳过模式值
+					continue
+				}
+				if strings.HasPrefix(argv[i], "-") {
+					continue
+				}
+				out = append(out, argv[i])
 			}
-			if strings.HasPrefix(argv[i], "-") {
-				continue
+		} else {
+			skipFirstOperand := false
+			switch argv[0] {
+			case "grep", "egrep", "fgrep", "rg", "sed", "awk":
+				skipFirstOperand = true // 第一个非旗标是 pattern/脚本/程序
 			}
-			out = append(out, argv[i])
+			for _, a := range argv[1:] {
+				if strings.HasPrefix(a, "-") {
+					continue
+				}
+				if skipFirstOperand {
+					skipFirstOperand = false
+					continue
+				}
+				out = append(out, a)
+			}
 		}
-		return out
 	}
-	skipFirstOperand := false
-	switch argv[0] {
-	case "grep", "egrep", "fgrep", "rg", "sed", "awk":
-		skipFirstOperand = true // 第一个非旗标是 pattern/脚本/程序
-	}
-	for _, a := range argv[1:] {
-		if strings.HasPrefix(a, "-") {
+	for _, rd := range seg.Redirs {
+		if shellcmd.IsHarmlessRedirTarget(rd.Op, rd.Target) {
 			continue
 		}
-		if skipFirstOperand {
-			skipFirstOperand = false
-			continue
-		}
-		out = append(out, a)
+		out = append(out, rd.Target)
 	}
 	return out
 }

@@ -223,3 +223,38 @@ func parseSegment(raw string, heredoc bool) Segment {
 	}
 	return seg
 }
+
+// IsHarmlessRedirTarget 报告该重定向是否不构成真实文件访问（A7-P0-1）。
+// pathguard 与 sodpolicy 共用此口径收口 parseSegment 剥离出的 Target：
+//   - `<<` heredoc 定界符、`<<<` here-string 正文；
+//   - `>&<fd>` / `>&-` 文件描述符复制或关闭（`>&file` 仍是真实写文件，不豁免）；
+//   - 标准设备/丢弃口 /dev/null、/dev/stdin、/dev/stdout、/dev/stderr。
+//
+// 其余目标（`<`、`>`、`>>`、`&>`、`>&file` 的文件操作数）一律交由调用方按路径判定。
+func IsHarmlessRedirTarget(op, target string) bool {
+	t := strings.TrimSpace(strings.Trim(target, `"'`))
+	switch op {
+	case "<<", "<<<":
+		return true
+	case ">&":
+		return isFdToken(t)
+	}
+	switch t {
+	case "/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr":
+		return true
+	}
+	return false
+}
+
+// isFdToken 判断目标是否为纯数字文件描述符或 `-`（关闭描述符）。
+func isFdToken(s string) bool {
+	if s == "" || s == "-" {
+		return true
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}

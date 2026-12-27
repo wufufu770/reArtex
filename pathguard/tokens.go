@@ -195,6 +195,10 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 			return fmt.Errorf("拒绝 %s: %w", toolName, err)
 		}
 	}
+	// A7-P2-1：根目录 "/" 的保守拒只在无文件过滤位时生效；带过滤位的
+	// Grep/Glob 由 checkRecursiveSearchRoot 按过滤位命中判定，候选路径判定
+	// 同步沿用该口径，避免同一入参两层判定漂移。
+	hasFilter := hasRecursiveFileFilter(toolName, in)
 
 	seen := make(map[string]bool)
 	judge := func(cand, base string) error {
@@ -203,7 +207,7 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 			return nil
 		}
 		seen[key] = true
-		return checkCandidate(toolName, cand, base)
+		return checkCandidate(toolName, cand, base, hasFilter)
 	}
 	for _, s := range strs {
 		s = urlLikeRe.ReplaceAllString(s, " ")
@@ -241,7 +245,7 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 					}
 					for _, cand := range cands {
 						for _, base := range bases {
-							if err := judgeGlobCandidate(cand, base); err != nil {
+							if err := judgeGlobCandidate(cand, base, hasFilter); err != nil {
 								return err
 							}
 						}
@@ -275,6 +279,12 @@ func CheckInputPaths(toolName string, input []byte, workingDir string) error {
 // roleFilteredTokens 把命令串切成 token，并按 argv 角色剔除「搜索模式/脚本/
 // 程序位」（C-PG-1，0.18.118）：读秘密正是要拦的，所以不做只读豁免；只剔除
 // 不会被当作文件路径消费的参数位。解析失败退回整串切分（宁多判）。
+//
+// A7-P0-1：parseSegment 会把重定向目标从 Argv 剥离进 Redirs，而输入/输出
+// 重定向都是真实文件访问（`cat </opt/artex/master.key`、`echo x >/opt/...`）。
+// 因此把非无害设备目标一并并入候选，走既有 checkCandidate → denyReason(real)，
+// 覆盖 ARTEX_MASTER_KEY_FILE 等动态登记秘密与软链现形；仅排除 /dev/null 等
+// 无害设备与 heredoc/here-string/fd 复制目标，不新增误伤。
 func roleFilteredTokens(s string) []string {
 	split := func(v string) []string {
 		return strings.FieldsFunc(v, func(r rune) bool { return strings.ContainsRune(tokenSplitter, r) })
@@ -292,6 +302,12 @@ func roleFilteredTokens(s string) []string {
 				continue
 			}
 			out = append(out, split(arg)...)
+		}
+		for _, rd := range seg.Redirs {
+			if shellcmd.IsHarmlessRedirTarget(rd.Op, rd.Target) {
+				continue
+			}
+			out = append(out, split(rd.Target)...)
 		}
 	}
 	return out
@@ -345,7 +361,7 @@ func skipRoleArgs(argv []string, skip []bool) {
 // judgeGlobCandidate 对含 glob 元字符的候选做「模式层拒绝 + 真实路径展开」。
 // 模式层按 base 拼接后只做 globCouldMatch（不展开目录），既覆盖 cd 后的裸名
 // 通配符（jwt.ke?），也不把 SQL count(*) 等非路径片段误当 glob。
-func judgeGlobCandidate(cand, base string) error {
+func judgeGlobCandidate(cand, base string, hasFileFilter bool) error {
 	joined, err := joinWithBaseChecked(cand, base)
 	if err != nil {
 		return err
@@ -354,14 +370,14 @@ func judgeGlobCandidate(cand, base string) error {
 		return err
 	}
 	if looksLikePathWithGlob(cand) {
-		return checkGlobPath(cand, base)
+		return checkGlobPath(cand, base, hasFileFilter)
 	}
 	return nil
 }
 
-func checkCandidate(toolName, cand, base string) error {
+func checkCandidate(toolName, cand, base string, hasFileFilter bool) error {
 	if HasGlobMeta(cand) {
-		if err := judgeGlobCandidate(cand, base); err != nil {
+		if err := judgeGlobCandidate(cand, base, hasFileFilter); err != nil {
 			return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
 		}
 		return nil
@@ -370,14 +386,14 @@ func checkCandidate(toolName, cand, base string) error {
 	if err != nil {
 		return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
 	}
-	if err := denyReason(cleaned); err != nil {
+	if err := denyReason(cleaned, hasFileFilter); err != nil {
 		return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
 	}
 	real, err := resolveReal(cand, base)
 	if err != nil {
 		return fmt.Errorf("拒绝 %s 的路径 %q: %w", toolName, cand, err)
 	}
-	if err := denyReason(real); err != nil {
+	if err := denyReason(real, hasFileFilter); err != nil {
 		return fmt.Errorf("拒绝 %s 的路径 %q（真实路径 %s）: %w", toolName, cand, real, err)
 	}
 	return nil
@@ -770,7 +786,7 @@ func denyGlobPattern(pattern string) error {
 }
 
 // checkGlobPath 是含 glob 元字符候选的统一判定入口（Check 与 tokens 层共用）。
-func checkGlobPath(cand, base string) error {
+func checkGlobPath(cand, base string, hasFileFilter bool) error {
 	// A-P1-1：含 glob 且余段含 .. 的模式一律 fail-closed，不进 Clean/Glob。
 	if hasGlobBeforeDotdot(cand) {
 		return fmt.Errorf("glob 模式 %q 在通配符段后含 .. 回溯——按拒绝处理", cand)
@@ -802,7 +818,7 @@ func checkGlobPath(cand, base string) error {
 			if err != nil {
 				return fmt.Errorf("展开为 %s: %w", m, err)
 			}
-			if err := denyReason(real); err != nil {
+			if err := denyReason(real, hasFileFilter); err != nil {
 				return fmt.Errorf("展开为 %s: %w", m, err)
 			}
 		}

@@ -1,3 +1,13 @@
+## 0.18.382 — fix(pathguard/sodpolicy/shellcmd)：重定向目标与根过滤分支（STEP3-7 S1，A-16）
+
+**现状**：`parseSegment` 将重定向目标从 `Argv` 剥离进 `Redirs`，`roleFilteredTokens`/`fileConsumingArgs` 从不检查 `Redirs`，`cat </opt/artex/master.key`、`echo x >/opt/artex/master.key` 绕过动态登记秘密判定；根 `"/"` 无条件拒令第六轮过滤位分支成死代码并误拒 `*.go` 根搜索。
+
+**落地**：`IsHarmlessRedirTarget` 排除 `/dev/null` 等无害设备与 fd 重定向，非无害目标并入 pathguard 与 sodpolicy 敏感面候选；`denyReason` 仅在无文件过滤位时保守拒根，带过滤位由 `RootSearchFilterHitsSecret`/`RootFilterHitsProc` 收口，短路表同步（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.381 — fix(web/agent-editor)：reload与可见性PUT互斥/触发器隔离（STEP3-7 Q1）
 
 **现状**：`reload()` GET 响应可在晚于在途可见性 PUT 返回时覆盖 UI 与 `visRef`，后续整数组 PUT 抹掉已保存项；`AgentTriggersTab` 跨 `agentKey` 复用且读失败清空成「（暂无）」，可误改删旧 Agent 触发器。
