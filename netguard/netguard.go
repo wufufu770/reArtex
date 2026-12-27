@@ -290,6 +290,9 @@ func (p Policy) Transport(base *http.Transport) *http.Transport {
 		base = http.DefaultTransport.(*http.Transport)
 	}
 	clone := base.Clone()
+	// 禁止继承 ProxyFromEnvironment：环境代理会让 DialContext.Control 只看到
+	// 代理地址而非真实目标，ForbiddenIP/受限段拨号守卫被绕过（同 agent/provider.go）。
+	clone.Proxy = nil
 	clone.DialContext = p.ResolveOnceDialContext
 	return clone
 }

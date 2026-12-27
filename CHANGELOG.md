@@ -1,3 +1,13 @@
+## 0.18.334 — fix(netguard)：Policy.Transport 禁用环境代理防绕拨号守卫（STEP3-2 A-P1-4，A-16）
+
+**现状**：`netguard.Policy.Transport` 的 `base.Clone()` 保留 `ProxyFromEnvironment`，`server/recon_intel.go`/`customtool.go` 等经它建客户端后，拨号守卫只校验代理 IP，ForbiddenIP 与受限段被绕过。
+
+**落地**：`Policy.Transport` 显式 `clone.Proxy = nil`（同 `agent/provider.go:758`），让 `ResolveOnceDialContext`/`dialControl` 始终校验真实目标（A-16 留痕）。
+
+**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `./netguard ./guard ./agent` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.333 — fix(shellcmd)：jq 危险程序体 fail-closed 非只读（STEP3-2 A-P1-3，A-16）
 
 **现状**：`jq` 在 `pureReadOnly` 无条件放行，`jq -n 'system("iptables -F")'` 使 `BaselineHitDetail` 与内置拦截正则整条跳过。
