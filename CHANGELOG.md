@@ -1,3 +1,13 @@
+## 0.18.506 — fix(scope/proxy)：逐条范围闸门与代理空闲连接释放（R23d，A-16）
+
+**现状（Step3 第 23 轮 S3-23B 发现 1/3）**：`proxyURLGuardTransport` 未转发 `CloseIdleConnections()` 且代理 Transport `IdleConnTimeout=0`，customtool/recon 路径的 `client.CloseIdleConnections()` 空操作致空闲连接/协程泄漏；范围闸第 1 层把整批 `inputs` 合并后只调一次 `db.EvaluateAssetGate`，命中 allow 的候选可夹带同批越权候选（红测返回 200 且落库 2 行）。
+
+**落地**：`proxyURLGuardTransport` 补 `CloseIdleConnections()` 转发，两处代理 Transport 设 `IdleConnTimeout=90s`；`guardTaskScopeInputs` 第 1 层改为按每条 `guardScopePlan` 单独调用 `EvaluateAssetGate`，任一条未过即整批拒绝、零落库（A-16）。拒绝理由文案顺序、第 2/3 层与 fail-closed 语义不变。
+
+**验证**：5 条新用例（含真实 TCP 连接计数证明空闲连接确被关闭、allow 夹带正反顺序整批 400 零落库）+ 既有范围闸 18 条与传输套件全绿（24.3s）；`go build ./...`/`go vet ./server`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.505 — fix(traffic/enrich)：归档 blob 权限与出网拒绝 HMAC 证明（R23c）
 
 **现状（Step3 第 23 轮 S3-23D）**：`traffic/archive.go:165-172` 归档恢复 blob 仍写 `0755/0644` 并跟随软链，绕过 0.18.494 的 `0700/0600` 加固；`traffic/traffic.go:1065` spill 亦 `os.Stat` 跟随软链；`enrich/enrich.go:422-427` 仅凭 `403 + X-Artex-Egress-Decision: deny` 跳过资产回写，目标站可直接伪造该头（直连模式尤甚）。

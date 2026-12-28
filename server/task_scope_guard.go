@@ -213,7 +213,8 @@ type guardScopePlan struct {
 // 三层判定，任一层不通过即整批拒绝（判定在 AddManualScope / RegisterTaskAssetScopes
 // 写库之前，因此被拒批次零落库）：
 //
-//  1. 声明串候选过工具面同一道 EvaluateAssetGate（拒绝理由逐字一致）；
+//  1. 每条声明串候选各自过工具面同一道 EvaluateAssetGate（拒绝理由逐字一致，
+//     不允许同批 allow 候选夹带未命中 allow 的候选）；
 //  2. 范围展开关系检查：启用中的 exact_domain/fuzzy_domain block 规则与拟声明
 //     根域的关系、cidr block 规则与拟声明网段的重叠（即使相关资产尚未落库，
 //     也不能先圈下一块必然拉入被拦目标的范围）；
@@ -242,18 +243,19 @@ func (s *Server) guardTaskScopeInputs(as *db.AssetStore, taskID int64, inputs []
 	}
 
 	plans := make([]guardScopePlan, 0, len(inputs))
-	var domains, ips []string
 	for i, input := range inputs {
 		p, perr := guardScopeFromInput(as, input)
 		if perr != nil {
 			return fmt.Errorf("%w：第 %d 条范围无效: %v", errTaskAssetGateDenied, i+1, perr)
 		}
 		plans = append(plans, p)
-		domains = append(domains, p.domains...)
-		ips = append(ips, p.ips...)
-	}
-	if decision := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, nil); !decision.Allowed {
-		return fmt.Errorf("%w：%s，已拒绝登记范围", errTaskAssetGateDenied, decision.Reason)
+		// 第 1 层必须逐条判定：把整批候选拼成一份再调 EvaluateAssetGate，
+		// 会让命中 allow 的候选把同批未命中 allow 的候选一起夹带放行（整批放行）。
+		// 逐条按 p.domains,p.ips 判定并保留原有理由文案顺序（先 block 后 allow），
+		// 任一条未过即整批拒绝（写库尚未发生 ⇒ 零落库）。
+		if decision := db.EvaluateAssetGate(blockRules, allowRules, p.domains, p.ips, nil); !decision.Allowed {
+			return fmt.Errorf("%w：%s，已拒绝登记范围", errTaskAssetGateDenied, decision.Reason)
+		}
 	}
 	for _, p := range plans {
 		for _, r := range blockRules {

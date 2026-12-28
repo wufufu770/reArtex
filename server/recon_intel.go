@@ -68,8 +68,11 @@ func (s *Server) reconHTTPClient() *http.Client {
 		// 不回退直连（卡面 fail-closed 验收）；凭据脱敏在 reconDo 统一处理。
 		if pu, err := url.Parse(addr); err == nil && (pu.Scheme == "http" || pu.Scheme == "https") {
 			return &http.Client{
-				Timeout:       reconHTTPTimeout,
-				Transport:     proxyURLGuardTransport{base: &http.Transport{Proxy: http.ProxyURL(pu)}},
+				Timeout: reconHTTPTimeout,
+				Transport: proxyURLGuardTransport{base: &http.Transport{
+					Proxy:           http.ProxyURL(pu),
+					IdleConnTimeout: 90 * time.Second,
+				}},
 				CheckRedirect: netguard.AgentEgress.CheckRedirect,
 			}
 		}

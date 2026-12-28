@@ -431,6 +431,15 @@ func (t proxyURLGuardTransport) RoundTrip(req *http.Request) (*http.Response, er
 	return t.base.RoundTrip(req)
 }
 
+// CloseIdleConnections 必须转发到 base：http.Client.CloseIdleConnections 只认
+// 实现了该方法的 Transport，包装器若漏实现，客户端上的释放调用会静默空操作，
+// 使代理路径的空闲连接与读循环协程一直泄漏。
+func (t proxyURLGuardTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
 func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
@@ -454,7 +463,12 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	if err != nil {
 		return nil
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	// IdleConnTimeout 兜底：即便某条路径漏调 CloseIdleConnections，空闲连接与
+	// 协程也会在超时后自动回收，不永久悬挂（显式释放仍由 CloseIdleConnections 负责）。
+	tr := &http.Transport{
+		Proxy:           http.ProxyURL(pu),
+		IdleConnTimeout: 90 * time.Second,
+	}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
