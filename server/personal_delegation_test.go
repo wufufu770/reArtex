@@ -221,10 +221,25 @@ func TestPersonalDelegationScopeGate(t *testing.T) {
 func TestPersonalProfilePrefsEventsSummaries(t *testing.T) {
 	s, pg := taskHallTestServer(t)
 	// ① profile：凭据形状值拒绝 + 审计；正常值往返。
+	// audit_events 为 append-only HMAC 哈希链（禁止 DELETE 清理），共享测试库中
+	// personal_api_paduet_test.go 已先写入同类行；按本次动作前后新增计数差断言。
+	var auditBefore int
+	if err := pg.QueryRow(`SELECT count(*) FROM audit_events WHERE tool_name='personal_profile'
+		AND action='credential_rejected'`).Scan(&auditBefore); err != nil {
+		t.Fatal(err)
+	}
 	code, _ := personalDo(t, s, http.MethodPut, "/api/personal/profile",
 		map[string]any{"display_name": "x", "notes": "token=ghp_" + "0123456789abcdefghij"})
 	if code != http.StatusBadRequest {
 		t.Fatalf("profile 凭据值应 400，实际 %d", code)
+	}
+	var auditAfter int
+	if err := pg.QueryRow(`SELECT count(*) FROM audit_events WHERE tool_name='personal_profile'
+		AND action='credential_rejected'`).Scan(&auditAfter); err != nil {
+		t.Fatal(err)
+	}
+	if auditAfter-auditBefore != 1 {
+		t.Fatalf("profile 凭据拒绝应新增审计恰 1 行，实际新增 %d", auditAfter-auditBefore)
 	}
 	code, _ = personalDo(t, s, http.MethodPut, "/api/personal/profile",
 		map[string]any{"display_name": "Sentinel", "notes": "只做授权内渗透"})
@@ -234,11 +249,6 @@ func TestPersonalProfilePrefsEventsSummaries(t *testing.T) {
 	code, body := personalDo(t, s, http.MethodGet, "/api/personal/profile", nil)
 	if code != http.StatusOK || body["initialized"] != true || body["display_name"] != "Sentinel" {
 		t.Fatalf("profile 往返失败: %d %v", code, body)
-	}
-	var hits int
-	if err := pg.QueryRow(`SELECT count(*) FROM audit_events WHERE tool_name='personal_profile'
-		AND action='credential_rejected'`).Scan(&hits); err != nil || hits != 1 {
-		t.Fatalf("profile 凭据拒绝应落审计恰 1 行: %d %v", hits, err)
 	}
 	t.Cleanup(func() {
 		_, _ = pg.Exec(`DELETE FROM settings WHERE key='personal_profile'`)

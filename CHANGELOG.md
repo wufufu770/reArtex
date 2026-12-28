@@ -1,3 +1,11 @@
+## 0.18.550 — fix(test)：append-only 审计链下 2 个全表 count 断言改用前后增量
+
+**根因**：`6de17190`（0.18.536）移除 `audit_events` 测试清理的 `DELETE`（append-only HMAC 链不可删中间行）后，未同步改 2 处全表 `count(*)=1` 断言；`server` 包共享测试库中 `personal_api_paduet_test.go` 先写入同类 `credential_rejected` 行，导致后续用例计数为 2 而确定性失败。
+
+**落地**：`server/personal_delegation_test.go` 与 `server/personal_memory_test.go` 改为按本用例动作前后同条件审计行**增量恰 1** 断言（沿用 `personal_api_paduet_test.go:135-158` 正例），不删审计链、不放宽断言强度。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.549 — fix(p1-17)：任务预算预扣稳定 request_id 与幂等判重
 
 **现状（上线前问题清单 P1-17）**：`db/task_budget.go:169 ReserveTaskBudget` 每次随机生成 request_id，`ErrTaskBudgetDuplicateRequest` 幂等分支永不触发；上层重试未 settle 会多次占额。

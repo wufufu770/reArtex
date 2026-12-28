@@ -25,13 +25,23 @@ func TestPersonalPreferenceGates(t *testing.T) {
 		t.Fatalf("被拒键不得落库: %+v %v", prefs, err)
 	}
 	// ② 凭据类值拒绝并落审计链（键在白名单内、值像凭据）。
+	// audit_events 为 append-only HMAC 哈希链（禁止 DELETE 清理），共享测试库中
+	// personal_api_paduet_test.go 已先写入同类行；按本次动作前后新增计数差断言。
+	var auditBefore int
+	if err := pg.QueryRow(`SELECT count(*) FROM audit_events WHERE tool_name='personal_pref'
+		AND action='credential_rejected' AND source='personal'`).Scan(&auditBefore); err != nil {
+		t.Fatal(err)
+	}
 	if err := mem.SetPreference(ScopeOwner, 0, "notify_channel", "token=ghp_"+"0123456789abcdefghij"); err == nil {
 		t.Fatal("凭据类值应被拒绝")
 	}
-	var hits int
+	var auditAfter int
 	if err := pg.QueryRow(`SELECT count(*) FROM audit_events WHERE tool_name='personal_pref'
-		AND action='credential_rejected' AND source='personal'`).Scan(&hits); err != nil || hits != 1 {
-		t.Fatalf("凭据拒绝应落一条审计行: %d %v", hits, err)
+		AND action='credential_rejected' AND source='personal'`).Scan(&auditAfter); err != nil {
+		t.Fatal(err)
+	}
+	if auditAfter-auditBefore != 1 {
+		t.Fatalf("凭据拒绝应新增一条审计行，实际新增 %d", auditAfter-auditBefore)
 	}
 	// ③ 白名单内正常值落库；project/chat 级必须带非零 ref。
 	if err := mem.SetPreference(ScopeOwner, 0, "report_language", "zh"); err != nil {
