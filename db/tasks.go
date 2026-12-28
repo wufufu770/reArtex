@@ -602,7 +602,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, difficulty, difficultyReason, executionMode, difficultyMode, executionDepth, depthMode, t.ExecutionTopology, t.ResolvedTopology).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
-	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
+	if err := insertTaskRelations(d, tx, t.ID, opts.SourceTaskIDs); err != nil {
 		return nil, err
 	}
 	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs); err != nil {
@@ -612,6 +612,23 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 		return nil, err
 	}
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
+		return nil, err
+	}
+	// 建任务事件与 tasks 写入同事务：event_id 用新任务 id 确定性唯一；消毒门
+	// 由 EnqueueEventTx 单点强制，绝不写 audit_events。
+	createdPayload, err := json.Marshal(map[string]any{
+		"task_id": t.ID, "exploration_id": expID, "name": opts.Name,
+		"source_task_ids": opts.SourceTaskIDs, "company_ids": opts.CompanyIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := d.EnqueueEventTx(tx, &DomainEventRecord{
+		EventID: fmt.Sprintf("task:created:%d", t.ID),
+		Type:    EventTaskCreated,
+		TaskID:  t.ID,
+		Payload: createdPayload,
+	}); err != nil {
 		return nil, err
 	}
 	if len(opts.LLMProfileIDs) == 0 {
@@ -680,7 +697,7 @@ SET source=EXCLUDED.source,
 	return nil
 }
 
-func insertTaskRelations(tx *sql.Tx, taskID int64, sourceIDs []int64) error {
+func insertTaskRelations(d *DB, tx *sql.Tx, taskID int64, sourceIDs []int64) error {
 	seen := map[int64]bool{}
 	for _, sourceID := range sourceIDs {
 		if sourceID <= 0 || sourceID == taskID || seen[sourceID] {
@@ -698,6 +715,22 @@ SELECT $1, id FROM tasks WHERE id=$2 AND deleted_at IS NULL`, taskID, sourceID)
 		}
 		if n != 1 {
 			return fmt.Errorf("source task %d not found", sourceID)
+		}
+		// 任务继承事件与关系写入同事务：event_id 含 (task_id, source_task_id)
+		// 确定性唯一，重试幂等；供 email-intake/外部通道的继承广播消费。
+		payload, err := json.Marshal(map[string]any{
+			"task_id": taskID, "source_task_id": sourceID,
+		})
+		if err != nil {
+			return err
+		}
+		if _, _, err := d.EnqueueEventTx(tx, &DomainEventRecord{
+			EventID: fmt.Sprintf("task:inheritance:%d:%d", taskID, sourceID),
+			Type:    EventTaskInheritanceLinked,
+			TaskID:  taskID,
+			Payload: payload,
+		}); err != nil {
+			return err
 		}
 	}
 	return nil

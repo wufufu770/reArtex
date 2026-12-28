@@ -1092,17 +1092,9 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, termin
 // CompareAndSetIntentState transitions one local intent only when its current
 // state still matches expected. It is the state boundary used by pause/resume and
 // worker settlement, so a stale API read cannot overwrite a concurrent finish.
+// 状态跃迁与 EventIntentStateChanged 入队在同事务完成（事件落库 = 状态已提交）。
 func (s *ExplorationStore) CompareAndSetIntentState(id int64, expected, state string) (bool, error) {
-	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END,
-    outcomes = CASE WHEN $5 THEN COALESCE(outcomes,'[]'::jsonb) || jsonb_build_array($1::text) ELSE outcomes END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	return s.compareAndSetIntentState(id, expected, state, "", false)
 }
 
 // IntentContentVersion 返回意图行的 content_version（每次 CAS 状态迁移严格 +1）。
@@ -1131,17 +1123,62 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, nodeID, s.expID).Scan(&v)
 // 已知残留：同一 worker 名字在回收后重新认领同一条意图时 claimed_by 不变，旧
 // goroutine 的结算仍会命中——本卡只闭合「换了主人」这一面（见 CHANGELOG 差异登记）。
 func (s *ExplorationStore) CompareAndSetIntentStateOwned(id int64, expected, state, owner string) (bool, error) {
+	return s.compareAndSetIntentState(id, expected, state, owner, true)
+}
+
+// compareAndSetIntentState 是两条 CAS 入口的共同实现：UPDATE + 同事务
+// EnqueueEventTx 原子提交。event_id 由 (node_id, 新 content_version) 确定性
+// 构成——同一跃迁重试幂等，而重开后再次发生相同 from→to 也不会撞去重键。
+// 事件经 EnqueueEventTx 强制走 SanitizeEventPayload / CleanJSONB，绝不写
+// audit_events（后者是独立的安全判定哈希链）。
+func (s *ExplorationStore) compareAndSetIntentState(id int64, expected, state, owner string, checkOwner bool) (bool, error) {
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END,
-    outcomes = CASE WHEN $5 THEN COALESCE(outcomes,'[]'::jsonb) || jsonb_build_array($1::text) ELSE outcomes END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4 AND claimed_by IS NOT DISTINCT FROM NULLIF($6, '')`,
-		state, id, s.expID, expected, terminal, owner)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	defer tx.Rollback() //nolint:errcheck
+
+	where := `WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`
+	args := []any{state, id, s.expID, expected, terminal}
+	if checkOwner {
+		where += ` AND claimed_by IS NOT DISTINCT FROM NULLIF($6, '')`
+		args = append(args, owner)
+	}
+	var newVersion int64
+	err = tx.QueryRow(`UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END,
+    outcomes = CASE WHEN $5 THEN COALESCE(outcomes,'[]'::jsonb) || jsonb_build_array($1::text) ELSE outcomes END
+`+where+`
+RETURNING content_version`, args...).Scan(&newVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	var taskID int64
+	if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 ORDER BY id LIMIT 1`, s.expID).
+		Scan(&taskID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	payload, err := json.Marshal(map[string]any{
+		"node_id": id, "exploration_id": s.expID, "task_id": taskID,
+		"from": expected, "to": state, "content_version": newVersion, "owner": owner,
+	})
+	if err != nil {
+		return false, err
+	}
+	if _, _, err := s.db.EnqueueEventTx(tx, &DomainEventRecord{
+		EventID: fmt.Sprintf("intent:state:%d:v%d", id, newVersion),
+		Type:    EventIntentStateChanged,
+		TaskID:  taskID,
+		Payload: payload,
+	}); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // IntentClaimedAt 读意图当前租约的起算点（H-05 意图预算窗口的起点，0.15.201）。

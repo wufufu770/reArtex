@@ -348,7 +348,44 @@ ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
     extra      = assets.extra || EXCLUDED.extra,
     last_seen  = now()
 RETURNING id`, domain, icpVal, companyID, taskIDs).Scan(&id)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	if err := s.emitAssetDiscoveredTx("root_domain", domain, id, req.TaskID, companyID); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// emitAssetDiscoveredTx 在资产去重写入的同一事务里入队 asset.discovered 事件：
+// event_id 由 (资产类型, 业务键) 确定性构成，重复 Upsert 幂等；消毒与 jsonb
+// 清洗由 EnqueueEventTx 单点强制，绝不写 audit_events。失败即让资产写入回滚，
+// 保证「事件落库 = 状态已提交」。
+func (s *AssetStore) emitAssetDiscoveredTx(assetType, key string, assetID, taskID int64, companyID *int64) error {
+	if s.tx == nil {
+		return nil
+	}
+	var cid int64
+	if companyID != nil {
+		cid = *companyID
+	}
+	payload, err := json.Marshal(map[string]any{
+		"asset_id": assetID, "type": assetType, "key": key,
+		"task_id": taskID, "company_id": cid,
+	})
+	if err != nil {
+		return err
+	}
+	// task_id/company_id 业务入参未必对应已存在的 tasks/companies 行（资产表本身
+	// 不强制外键），放进 payload 可观测；列只写确已存在的 company_id，避免触发
+	// domain_events 外键导致资产写入失败。
+	_, _, err = s.db.EnqueueEventTx(s.tx, &DomainEventRecord{
+		EventID:   fmt.Sprintf("asset:discovered:%s:%s", assetType, key),
+		Type:      EventAssetDiscovered,
+		CompanyID: cid,
+		Payload:   payload,
+	})
+	return err
 }
 
 // ErrAssetIPInvalid marks a non-address value in an asset's ip field. Both

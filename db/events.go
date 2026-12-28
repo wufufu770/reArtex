@@ -5,8 +5,9 @@ package db
 // 分工与纪律：
 //   - DDL 在 db/schema_task_intelligence.sql（domain_events /
 //     domain_event_consumers 两表），随 EnsureTaskIntelligenceSchema 启动期应用；
-//   - 本层只做存储：入队（event_id 唯一 = 生产端幂等）、认领（FOR UPDATE SKIP
-//     LOCKED，多实例安全）、状态迁移、消费幂等台账。重试/退避/dead 判定等
+//   - 本层只做存储：入队（event_id 唯一 = 生产端幂等；EnqueueEventTx 供生产方
+//     与状态写入同事务）、认领（FOR UPDATE SKIP LOCKED，多实例安全；同事务 60s
+//     租约与 attempts 记账）、状态迁移、消费幂等台账。重试/退避/dead 判定等
 //     **策略在 events.Dispatcher**，不在这里；
 //   - 派发语义 at-least-once：崩溃在任意两步之间会重投，幂等靠消费台账 +
 //     handler 自身幂等（events 包文档有完整口径）。
@@ -21,6 +22,18 @@ import (
 	"time"
 )
 
+// 生产方事件类型常量：db 不能反向 import events（events 依赖 db），故在此定义
+// 字面值，events 包常量从此处别名，保持事件类型单一真相源。
+const (
+	EventIntentStateChanged    = "intent.state.changed"
+	EventAssetDiscovered       = "asset.discovered"
+	EventQuotaReserved         = "quota.reserved"
+	EventTaskCreated           = "task.created"
+	EventTaskInheritanceLinked = "task.inheritance.linked"
+	EventApprovalAskBroadcast  = "approval.ask.broadcast"
+	EventExternalChannelWakeup = "external.channel.wakeup"
+)
+
 // DomainEventRecord 是 domain_events 表的一行（存储投影；§0.6 envelope 与本
 // 结构的互转在 events 包：ToRecord / envelope）。
 type DomainEventRecord struct {
@@ -29,7 +42,7 @@ type DomainEventRecord struct {
 	Type          string          `json:"type"`
 	SchemaVersion int             `json:"schema_version"`
 	TaskID        int64           `json:"task_id"`
-	CompanyID     int64           `json:"company_id"` // envelope.TenantID 投影（0=无企业维度）
+	CompanyID     int64           `json:"company_id"` // envelope.CompanyID 投影（0=无企业维度）
 	ExecutionID   string          `json:"execution_id"`
 	CorrelationID string          `json:"correlation_id"`
 	CausationID   string          `json:"causation_id"`
@@ -55,11 +68,12 @@ func idStringToInt(s string) int64 {
 	return v
 }
 
-// EnqueueEvent 把一条事件写入 outbox（status=pending）。event_id 唯一索引兜底：
-// 同一事件重复入队是 no-op，返回 deduped=true 与既有行 id——生产端重试安全。
-func (d *DB) EnqueueEvent(ev *DomainEventRecord) (id int64, deduped bool, err error) {
-	if err := d.ensureTaskIntelligenceSchema(); err != nil {
-		return 0, false, err
+// enqueueEventTx 在给定事务里写一条事件（status=pending）。所有校验、§0.12
+// 消毒、CleanJSONB、event_id 唯一幂等逻辑集中在此，EnqueueEvent 与
+// EnqueueEventTx 共用同一份实现，生产方无法绕过消毒门。
+func enqueueEventTx(tx *sql.Tx, ev *DomainEventRecord) (id int64, deduped bool, err error) {
+	if ev == nil {
+		return 0, false, fmt.Errorf("事件记录为空")
 	}
 	if ev.EventID == "" || ev.Type == "" {
 		return 0, false, fmt.Errorf("事件缺 event_id/type")
@@ -87,7 +101,7 @@ func (d *DB) EnqueueEvent(ev *DomainEventRecord) (id int64, deduped bool, err er
 	if ev.OccurredAt.IsZero() {
 		ev.OccurredAt = time.Now()
 	}
-	row := d.QueryRow(`
+	row := tx.QueryRow(`
 INSERT INTO domain_events(event_id, type, schema_version, task_id, company_id,
                           execution_id, correlation_id, causation_id, scope_version,
                           payload, occurred_at)
@@ -103,11 +117,43 @@ RETURNING id`,
 		return 0, false, fmt.Errorf("enqueue event: %w", err)
 	}
 	// ON CONFLICT 命中：取既有行（幂等重投面）。
-	err = d.QueryRow(`SELECT id FROM domain_events WHERE event_id=$1`, ev.EventID).Scan(&id)
+	err = tx.QueryRow(`SELECT id FROM domain_events WHERE event_id=$1`, ev.EventID).Scan(&id)
 	if err != nil {
 		return 0, false, err
 	}
 	return id, true, nil
+}
+
+// EnqueueEventTx 在调用方事务内写入 outbox：状态写入与事件入队同事务提交/回滚，
+// 保证「事件落库 = 状态已提交」。event_id 唯一索引兜底同一事件重复入队 no-op。
+func (d *DB) EnqueueEventTx(tx *sql.Tx, ev *DomainEventRecord) (int64, bool, error) {
+	if tx == nil {
+		return 0, false, fmt.Errorf("同事务入队需要非空事务")
+	}
+	if err := d.ensureTaskIntelligenceSchema(); err != nil {
+		return 0, false, err
+	}
+	return enqueueEventTx(tx, ev)
+}
+
+// EnqueueEvent 把一条事件写入 outbox（status=pending），单事务包装 enqueueEventTx。
+func (d *DB) EnqueueEvent(ev *DomainEventRecord) (id int64, deduped bool, err error) {
+	if err := d.ensureTaskIntelligenceSchema(); err != nil {
+		return 0, false, err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	id, deduped, err = enqueueEventTx(tx, ev)
+	if err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return id, deduped, nil
 }
 
 // eventClaimLeaseSeconds 是认领租约长度（秒）：复用 next_attempt_at 作租约，
@@ -219,12 +265,14 @@ func (d *DB) MarkEventFailed(eventID, lastErr string, nextAttemptAt time.Time, d
 	if err := d.ensureTaskIntelligenceSchema(); err != nil {
 		return err
 	}
+	// attempts 已在 ClaimDueEvents 认领时同事务记过一次，这里只改状态/退避/
+	// last_error，不再累加（否则一次投递双计）。
 	if dead {
-		_, err := d.Exec(`UPDATE domain_events SET status='dead', attempts=attempts+1, last_error=$2 WHERE event_id=$1`,
+		_, err := d.Exec(`UPDATE domain_events SET status='dead', last_error=$2 WHERE event_id=$1`,
 			eventID, lastErr)
 		return err
 	}
-	_, err := d.Exec(`UPDATE domain_events SET status='failed', attempts=attempts+1, last_error=$2, next_attempt_at=$3 WHERE event_id=$1`,
+	_, err := d.Exec(`UPDATE domain_events SET status='failed', last_error=$2, next_attempt_at=$3 WHERE event_id=$1`,
 		eventID, lastErr, nextAttemptAt)
 	return err
 }

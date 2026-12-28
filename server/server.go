@@ -26,6 +26,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/events"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/credbreaker"
 	"github.com/Autumn-27/artex/internal/sod"
@@ -69,6 +70,10 @@ type Server struct {
 	concMu sync.Mutex
 
 	diagLimit diagRateLimit // 诊断包端点限流（F-06，1 分钟窗口）
+
+	// eventDispatcher 是 TI-06 outbox 派发器：装配外部通道消费者，随 s.ctx 取消
+	// 退出；关闭期调用 Stop 等待轮询结束。
+	eventDispatcher *events.Dispatcher
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -593,7 +598,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
-	s.wireExternalChannels()  // 0.15.19/20 外部通道:ask pending 落库后扇出（飞书桥/企微群）
+	s.wireExternalChannels()  // 0.15.19/20 外部通道 + TI-06 事件消费装配（飞书桥/企微群）
+	if s.eventDispatcher != nil && !testing.Testing() {
+		go s.eventDispatcher.Start(s.ctx) // go test 下不启动后台轮询（与既有 sweeper 同口径）
+	}
 	// D 组 2B：Tier-0 全局钩子冻结自检（fail-closed，与 installSoDChain 同款口径）。
 	// 链/读法/包装器/删除闸/秘密路径任一缺失即停服，绝不产生「无链运行」的假安全感。
 	installTier0SecretConfigPath()

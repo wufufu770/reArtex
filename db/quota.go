@@ -39,6 +39,7 @@ package db
 import (
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -463,6 +464,24 @@ RETURNING id`,
 			return 0, ErrQuotaDuplicateRequest
 		}
 		return 0, fmt.Errorf("写预扣记录失败: %w", err)
+	}
+	// 预扣事件与额度扣减同事务：event_id 含 (group_id, request_id) 确定性唯一，
+	// 重复请求幂等；消毒与 jsonb 清洗由 EnqueueEventTx 单点强制，不写 audit_events。
+	payload, err := json.Marshal(map[string]any{
+		"reservation_id": resID, "group_id": groupID, "request_id": requestID,
+		"tokens": req.Tokens, "task_id": req.TaskID, "period_key": periodKey,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("组装预扣事件失败: %w", err)
+	}
+	// req.TaskID 是业务字符串，未必对应 tasks 表已有行；原值留在 payload，
+	// 列不写未校验 id，避免触发 domain_events.task_id 外键使预扣失败。
+	if _, _, err := d.EnqueueEventTx(tx, &DomainEventRecord{
+		EventID: fmt.Sprintf("quota:reserve:%d:%s", groupID, requestID),
+		Type:    EventQuotaReserved,
+		Payload: payload,
+	}); err != nil {
+		return 0, fmt.Errorf("写预扣事件失败: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("提交预扣事务失败: %w", err)

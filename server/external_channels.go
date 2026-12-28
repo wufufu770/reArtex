@@ -29,10 +29,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/events"
 )
 
 const (
@@ -40,6 +42,10 @@ const (
 	settingFeishuBridgeSecret = "feishu_bridge_secret"
 	settingWeComWebhookURL    = "wecom_webhook_url"
 	channelBroadcastTimeout   = 5 * time.Second
+	// TI-06 外部通道消费者名（domain_event_consumers 幂等台账键，全局唯一）。
+	consumerApprovalBroadcast = "external_channels.approval_broadcast"
+	consumerTaskInheritance   = "external_channels.task_inheritance"
+	consumerExternalWakeup    = "external_channels.wakeup"
 	// weComMarkdownLimit：企微群机器人 markdown content 硬上限 4096 字节
 	// （超长整条被拒——与 notify/wecom.go 同一口径），广播卡按 3600 收紧留余量。
 	weComCardLimit = 3600
@@ -59,8 +65,9 @@ type askBroadcast struct {
 	Input     json.RawMessage `json:"input"`
 }
 
-// externalChannelListener 是 SetAskListener 的实现：组装要素后扇出到所有已配置
-// 目标。广播是增值面——任何失败只记日志，不影响审批主链。
+// externalChannelListener 是 SetAskListener 的实现：组装要素后交给 TI-06 事件流
+// 异步扇出到所有已配置目标。广播是增值面——任何失败只记日志，不影响审批主链。
+// 测试环境（Dispatcher 不后台轮询）保留直接扇出，保证既有同步语义不变。
 func (s *Server) externalChannelListener(pendingID int64, convID int64, taskID, agentName, toolName string, input []byte, reason string) {
 	if s.m == nil || s.m.pg == nil {
 		return
@@ -69,6 +76,37 @@ func (s *Server) externalChannelListener(pendingID int64, convID int64, taskID, 
 		PendingID: pendingID, ConvID: convID, TaskID: taskID,
 		Agent: agentName, Tool: toolName, Reason: reason, Input: safeInputPreview(input),
 	}
+	if s.eventDispatcher != nil && !testing.Testing() {
+		if err := s.emitApprovalBroadcastEvent(b); err != nil {
+			// outbox 写入失败只记日志并退回直接广播，绝不阻塞审批主链。
+			log.Printf("[channels] 审批广播事件入队失败（退回直接广播）pending=%d: %v", pendingID, err)
+			s.broadcastApproval(b)
+		}
+		return
+	}
+	s.broadcastApproval(b)
+}
+
+// emitApprovalBroadcastEvent 把审批广播要素以确定性 event_id 落入 outbox，由
+// consumerApprovalBroadcast 经 Dispatcher 消费（EnqueueEvent 同走 enqueueEventTx
+// 消毒门，生产方无法绕过）。
+func (s *Server) emitApprovalBroadcastEvent(b askBroadcast) error {
+	payload, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	_, _, err = s.m.pg.EnqueueEvent(&db.DomainEventRecord{
+		EventID: fmt.Sprintf("approval:ask:%d", b.PendingID),
+		Type:    events.EventApprovalAskBroadcast,
+		Payload: payload,
+	})
+	return err
+}
+
+// broadcastApproval 扇出审批要素到所有已配置目标（设置读失败 fail-closed、
+// 重定向闸与凭据脱敏沿用 settingValue/postExternal 既有实现）。
+func (s *Server) broadcastApproval(b askBroadcast) {
+	pendingID := b.PendingID
 	// ① 飞书桥（JSON 要素；空 URL=关闭）。
 	if u := strings.TrimSpace(s.settingValue(settingFeishuBridgeURL)); u != "" {
 		secret := s.settingValue(settingFeishuBridgeSecret)
@@ -304,11 +342,111 @@ func putExternalChannelURL(pg *db.DB, key, raw string) error {
 	return pg.SetSetting(key, u)
 }
 
-// wireExternalChannels 装配广播钩子（server 启动时调用一次）。task_id 只作展示
-// 要素透传；pending 行本体仍以 pending_id 为唯一句柄（裁决回调解码用它）。
+// consumeApprovalBroadcast 消费审批广播事件：仅做外部通道增值扇出，任何失败
+// best-effort 只记日志，不触及裁决面（SoD 权限面零新增）。
+func (s *Server) consumeApprovalBroadcast(_ context.Context, ev events.DomainEvent) error {
+	var b askBroadcast
+	if err := json.Unmarshal(ev.Payload, &b); err != nil {
+		log.Printf("[events] 审批广播事件 %s 载荷非法（best-effort 跳过）: %v", ev.EventID, err)
+		return nil
+	}
+	s.broadcastApproval(b)
+	return nil
+}
+
+// consumeTaskInheritance 消费任务继承事件（email-intake/外部通道的继承广播）。
+func (s *Server) consumeTaskInheritance(_ context.Context, ev events.DomainEvent) error {
+	var p struct {
+		TaskID       int64 `json:"task_id"`
+		SourceTaskID int64 `json:"source_task_id"`
+	}
+	if err := json.Unmarshal(ev.Payload, &p); err != nil {
+		log.Printf("[events] 任务继承事件 %s 载荷非法（best-effort 跳过）: %v", ev.EventID, err)
+		return nil
+	}
+	s.broadcastChannelNote("任务继承",
+		"任务 #"+itoa64c(p.TaskID)+" 继承源任务 #"+itoa64c(p.SourceTaskID))
+	return nil
+}
+
+// consumeExternalWakeup 消费意图跃迁/建任务/外部通道唤醒事件，做最佳努力播报。
+func (s *Server) consumeExternalWakeup(_ context.Context, ev events.DomainEvent) error {
+	var p map[string]any
+	if err := json.Unmarshal(ev.Payload, &p); err != nil {
+		log.Printf("[events] 外部通道唤醒事件 %s 载荷非法（best-effort 跳过）: %v", ev.EventID, err)
+		return nil
+	}
+	detail := "事件 " + ev.Type + " / " + ev.EventID
+	if v, ok := p["task_id"]; ok {
+		detail += " / task=" + fmt.Sprint(v)
+	}
+	if from, ok := p["from"]; ok {
+		detail += " / " + fmt.Sprint(from) + "→" + fmt.Sprint(p["to"])
+	}
+	s.broadcastChannelNote("外部通道唤醒", detail)
+	return nil
+}
+
+// broadcastChannelNote 向已配置外部通道发一条轻量通知。设置读失败按未配置
+// 处理（fail-closed），URL scheme / 重定向闸 / 错误文本脱敏全部复用 postExternal。
+func (s *Server) broadcastChannelNote(title, detail string) {
+	if u := strings.TrimSpace(s.settingValue(settingFeishuBridgeURL)); u != "" {
+		secret := s.settingValue(settingFeishuBridgeSecret)
+		body, err := json.Marshal(map[string]any{
+			"type": "note", "title": title, "detail": detail,
+		})
+		if err == nil {
+			s.postExternal(u, secret, body, "feishu-note", 0)
+		} else {
+			log.Printf("[channels] 飞书通知组包失败: %v", err)
+		}
+	}
+	if hook := strings.TrimSpace(s.settingValue(settingWeComWebhookURL)); hook != "" {
+		content := "**[" + title + "]**\n> " + detail
+		if len(content) > weComCardLimit {
+			content = truncateUTF8Bytes(content, weComCardLimit)
+		}
+		body, err := json.Marshal(map[string]any{
+			"msgtype":  "markdown",
+			"markdown": map[string]any{"content": content},
+		})
+		if err == nil {
+			s.postExternal(hook, "", body, "wecom-note", 0)
+		} else {
+			log.Printf("[channels] 企微通知组包失败: %v", err)
+		}
+	}
+}
+
+// wireExternalChannels 装配广播钩子与 TI-06 事件消费者（server 启动时调用一次）。
+// task_id 只作展示要素透传；pending 行本体仍以 pending_id 为唯一句柄（裁决回调
+// 解码用它）。审批裁决面零新增权限面，消费者失败 best-effort 不阻塞主链。
 func (s *Server) wireExternalChannels() {
 	if s.m == nil || s.m.interceptor == nil {
 		return
 	}
 	s.m.interceptor.SetAskListener(s.externalChannelListener)
+	if s.m.pg == nil {
+		return
+	}
+	d := events.NewDispatcher(s.m.pg, events.DispatcherOptions{})
+	register := func(name string, types []string, fn events.EventHandler) {
+		if err := d.RegisterConsumer(name, types, fn); err != nil {
+			log.Printf("[events] 注册消费者 %s 失败: %v", name, err)
+		}
+	}
+	register(consumerApprovalBroadcast, []string{events.EventApprovalAskBroadcast}, s.consumeApprovalBroadcast)
+	register(consumerTaskInheritance, []string{events.EventTaskInheritanceLinked}, s.consumeTaskInheritance)
+	register(consumerExternalWakeup, []string{
+		events.EventIntentStateChanged, events.EventTaskCreated, events.EventExternalChannelWakeup,
+	}, s.consumeExternalWakeup)
+	s.eventDispatcher = d
+}
+
+// Stop 停止 TI-06 事件派发器并等待其轮询退出（server 关闭期 best-effort）。
+func (s *Server) Stop() {
+	if s == nil || s.eventDispatcher == nil {
+		return
+	}
+	s.eventDispatcher.Stop()
 }

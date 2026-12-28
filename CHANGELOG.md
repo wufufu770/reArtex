@@ -1,3 +1,18 @@
+## 0.18.514 — feat(arch/1.3)：TI-06 事件流重建与同事务入队（生产/消费/Dispatcher）
+
+**现状（架构任务 1.3 / TI-06 事件流重建，审查报告 §1/§4）**：`db/events.go` 只有存储层，`events/` 包已删，零生产/消费方，无同事务入队；`ClaimDueEvents` 已有 60s 租约但 `MarkEventFailed` 与认领重复累加 `attempts`（红测 attempts=2）。
+
+**落地（每任务一提交）**：
+- 先钉红断言：`TestEnqueueEventTxRollbackWithState`（桩绕过 tx 时回滚后事件残留）、`TestMarkEventFailedAttemptsAccounting`（红 attempts=2），更正过时注释。
+- `db/events.go` 抽 `enqueueEventTx` 复用校验/`SanitizeEventPayload`/`CleanJSONB`/幂等，新增 `EnqueueEventTx(tx, ev)` 与 `EnqueueEvent` 包装；`MarkEventFailed` 不再重复 +1 `attempts`。
+- 新建 `events/` 包（非 Tier-0）：11+6 类事件常量、`DomainEvent` envelope、`Dispatcher`（消费注册、周期轮询、指数退避、死信上限 5、双幂等台账、panic recover）与 fake store 单测。
+- 同事务生产接入 4 条：意图状态 CAS（`intent:state:<node>:v<version>`）、资产发现、群组配额预扣、建任务/继承，确定性 `event_id` + 消毒门，不写 `audit_events`。
+- 消费接入 `server/external_channels.go`（审批广播/任务继承/外部通道唤醒，失败 best-effort，不改 Tier-0 `intercept/`）与 `server/server.go` 启动装配/Stop。
+
+**验证**：`./db` 事件/消毒/四条生产接入、`./events`、`./server` 外部通道与生命周期定向全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2（未触 Tier-0）；未 `git push`。
+
 ## 0.18.513 — fix(agent/assetfile)：import_assets_from_file 受控 fd 与 ctx 下传（TODO-A）
 
 **现状（替换后审查报告 §3.2 `import_assets_from_file` 缺口）**：`agent/assetfile.go:47-58,110-124,137-142` 仅 `os.Stat` 判大小不查常规文件，裸 `os.Open`/`csv.Reader.ReadAll()`/`zip.OpenReader` 无 `O_NOFOLLOW`/`O_NONBLOCK`/ctx；`agent/tools_insert.go:507` 未传 ctx。先钉断言实测 FIFO 挂死 >3s、工作区外软链成功读取。
