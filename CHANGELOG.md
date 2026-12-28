@@ -1,3 +1,10 @@
+## 0.18.552 — fix(test)：B-1 上下文夹具与策略快照收据隔离
+
+**B-4 收尾**：`full_serial_551` 仅剩 2 例 server 测试失败，均为测试侧夹具与共享库顺序污染：
+`scope_all_entries_test.go` 直接调 `spawnTaskCore` 未带调用方 `RunInfo`（B-1 后按设计 fail-closed），改为带源任务 `RunInfo`；`strategy_wiring_test.go` 清理本任务的策略快照收据，避免前序用例泄漏的后台监督环抢占空快照。未改任何生产 fail-closed 判定。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.551 — fix(B-1/B-2/B-3)：模型 scope 提升、预算终身判重与 edge_activate 门槛绕过
 
 **B-1（P1，0.18.548 引入回归）**：`spawn_task` / `edge_run` 模型 schema 移除 `company_ids`，显式拒绝模型自报 `company_ids` 与 `confirm_company_scope`；`spawnTaskCore` 仅从服务端 `RunInfo`/会话绑定推导调用方任务 scope，校验 `source_task_ids`/`parent_ref` 的企业 scope 为其子集；`list_companies` 只枚举当前任务已授权企业；`insertTaskCompanies` 按 `TaskCreateOptions.CompanyScopeSource` 落 `agent`/`operator` 来源与理由前缀；升级提议 payload 固化服务端 `scope_source_task_ids`，人工批准路径据此补出 scope（同步消除 P1-14 功能死路）。

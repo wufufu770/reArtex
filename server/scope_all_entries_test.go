@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -315,9 +316,11 @@ func TestScopeAllEntriesLegitimateInheritanceAndSnapshot(t *testing.T) {
 		t.Fatalf("兜底任务应继承唯一企业 scope: got=%d", got)
 	}
 
-	// 4) spawn_task：按 source_task_ids 继承企业 scope。
+	// 4) spawn_task：带调用方任务上下文时按 source_task_ids 继承企业 scope
+	//    （B-1：无调用方 scope 的 agent 路径一律 fail-closed）。
 	spawnDesc := "scope-p1-7-spawn-ok-" + itoa(time.Now().UnixNano())
-	spawned, err := s.spawnTaskCore(context.Background(), spawnArgs{
+	spawnCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: sourceID})
+	spawned, err := s.spawnTaskCore(spawnCtx, spawnArgs{
 		Description: spawnDesc, Goal: "继承来源范围", SourceTaskIDs: []string{source.ID},
 	})
 	if err != nil {
