@@ -35,10 +35,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/blobstore"
 	"github.com/Autumn-27/artex/db"
@@ -73,6 +75,10 @@ const (
 	compactBlobRefMinBytes      = 8192
 	compactBlobRefMinLines      = 200
 	compactFallbackPreviewRunes = 400
+	// tool_use.Input 结构化裁剪上限：保证回放时的 input 始终是合法 JSON 对象与有效 UTF-8。
+	compactToolUseValueRunes    = 120
+	compactToolUseMaxDepth      = 8
+	compactToolUseMaxArrayItems = 16
 	compactFidelityMaxEntries   = 512
 )
 
@@ -572,7 +578,7 @@ func compactDeterministicFallback(ctx context.Context, msgs []llm.Message, befor
 		}
 		blocks := make([]llm.ContentBlock, 0, len(m.Content))
 		for _, b := range m.Content {
-			blocks = append(blocks, compactTrimBlock(taskID, b))
+			blocks = append(blocks, compactTrimBlocks(taskID, b)...)
 		}
 		if len(blocks) > 0 {
 			earlier = append(earlier, llm.Message{Role: m.Role, Content: blocks})
@@ -599,6 +605,22 @@ func compactRecentTurnsStart(msgs []llm.Message, keepTurns int) int {
 	return 0
 }
 
+// compactTrimBlocks 对单个块做确定性裁剪。P1-11：过大的 tool_use.Input 不得按字节
+// 硬截断（会产出非法 JSON 并切碎 UTF-8，破坏 Anthropic/OpenAI 序列化）；除返回合法
+// JSON 的 tool_use 块外，还追加一条带 blob_ref 指针的可读摘要文本块。
+func compactTrimBlocks(taskID int64, b llm.ContentBlock) []llm.ContentBlock {
+	if b.Type != llm.BlockToolUse || len(b.Input) <= compactFallbackPreviewRunes {
+		return []llm.ContentBlock{compactTrimBlock(taskID, b)}
+	}
+	trimmed, note := compactTrimToolUseInput(taskID, b)
+	b.Input = trimmed
+	out := []llm.ContentBlock{b}
+	if note != "" {
+		out = append(out, llm.TextBlock(note))
+	}
+	return out
+}
+
 func compactTrimBlock(taskID int64, b llm.ContentBlock) llm.ContentBlock {
 	switch b.Type {
 	case llm.BlockToolResult:
@@ -611,10 +633,114 @@ func compactTrimBlock(taskID int64, b llm.ContentBlock) llm.ContentBlock {
 		b.Text = compactSpillText(taskID, b.Text)
 	case llm.BlockToolUse:
 		if len(b.Input) > compactFallbackPreviewRunes {
-			b.Input = json.RawMessage(string(b.Input[:compactFallbackPreviewRunes]) + "…[确定性裁剪]")
+			b.Input, _ = compactTrimToolUseInput(taskID, b)
 		}
 	}
 	return b
+}
+
+// compactTrimToolUseInput 先 json.Unmarshal 再按结构裁剪，最后 json.Marshal，
+// 保证 tool_use.Input 是合法 JSON 对象且 UTF-8 有效；原始大输入整体经 1.1/1.2
+// blobRefForLargeOutput 落统一 BlobStore，摘要指针由 compactTrimBlocks 写入文本块。
+func compactTrimToolUseInput(taskID int64, b llm.ContentBlock) (json.RawMessage, string) {
+	raw := b.Input
+	ref := blobRefForLargeOutput(taskID, string(raw))
+	var v any
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return json.RawMessage("{}"), fmt.Sprintf("[tool_use %s/%s 原始输入非合法 JSON，%d 字节；已置 {} 保合法结构；%s]",
+			b.Name, b.ID, len(raw), ref)
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return json.RawMessage("{}"), fmt.Sprintf("[tool_use %s/%s 原始输入非 JSON 对象，%d 字节；已置 {} 保合法结构；%s]",
+			b.Name, b.ID, len(raw), ref)
+	}
+	keys := compactSortedKeys(m)
+	out := make(map[string]any, len(keys))
+	truncated := false
+	for _, k := range keys {
+		cv := compactTrimToolInputValue(taskID, m[k], 0)
+		trial := make(map[string]any, len(out)+1)
+		for tk, tv := range out {
+			trial[tk] = tv
+		}
+		trial[k] = cv
+		enc, err := json.Marshal(trial)
+		if err != nil || len(enc) > compactFallbackPreviewRunes {
+			truncated = true
+			break
+		}
+		out[k] = cv
+	}
+	if truncated {
+		out["_compact_truncated"] = true
+	}
+	enc, err := json.Marshal(out)
+	if err != nil || !json.Valid(enc) || !utf8.Valid(enc) {
+		return json.RawMessage("{}"), fmt.Sprintf("[tool_use %s/%s 输入裁剪失败，%d 字节；已置 {} 保合法结构；%s]",
+			b.Name, b.ID, len(raw), ref)
+	}
+	return json.RawMessage(enc), fmt.Sprintf("[tool_use %s/%s 输入确定性裁剪：%d→%d 字节；%s]",
+		b.Name, b.ID, len(raw), len(enc), ref)
+}
+
+func compactTrimToolInputValue(taskID int64, v any, depth int) any {
+	switch x := v.(type) {
+	case nil, bool, json.Number:
+		return x
+	case string:
+		lines := strings.Count(x, "\n") + 1
+		if len(x) >= compactBlobRefMinBytes || lines > compactBlobRefMinLines {
+			return blobRefForLargeOutput(taskID, x)
+		}
+		if len([]rune(x)) > compactToolUseValueRunes {
+			return clipRunes(x, compactToolUseValueRunes) + "…[确定性裁剪]"
+		}
+		return x
+	case map[string]any:
+		if depth >= compactToolUseMaxDepth {
+			return "[…[确定性裁剪：嵌套过深]]"
+		}
+		if enc, err := json.Marshal(x); err == nil &&
+			(len(enc) >= compactBlobRefMinBytes || strings.Count(string(enc), "\n")+1 > compactBlobRefMinLines) {
+			return blobRefForLargeOutput(taskID, string(enc))
+		}
+		out := make(map[string]any, len(x))
+		for _, k := range compactSortedKeys(x) {
+			out[k] = compactTrimToolInputValue(taskID, x[k], depth+1)
+		}
+		return out
+	case []any:
+		if depth >= compactToolUseMaxDepth {
+			return "[…[确定性裁剪：嵌套过深]]"
+		}
+		if enc, err := json.Marshal(x); err == nil &&
+			(len(enc) >= compactBlobRefMinBytes || strings.Count(string(enc), "\n")+1 > compactBlobRefMinLines) {
+			return blobRefForLargeOutput(taskID, string(enc))
+		}
+		out := make([]any, 0, len(x))
+		for i, item := range x {
+			if i >= compactToolUseMaxArrayItems {
+				out = append(out, "[…[确定性裁剪]]")
+				break
+			}
+			out = append(out, compactTrimToolInputValue(taskID, item, depth+1))
+		}
+		return out
+	default:
+		return "[…[确定性裁剪]]"
+	}
+}
+
+func compactSortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func compactSpillText(taskID int64, text string) string {

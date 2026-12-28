@@ -1,3 +1,13 @@
+## 0.18.542 — fix(p1-11)：压缩回退 tool_use.Input 结构化裁剪保合法 JSON
+
+**现状（上线前问题清单 P1-11）**：`agent/compact.go:613-615` 对 `llm.BlockToolUse.Input` 原始 JSON 按 400 字节硬截断并拼接中文后缀，产生非法 JSON 与破碎 UTF-8，破坏下游序列化与工具调用配对。先钉红断言实证 `json.Marshal` 失败。
+
+**落地**：移除字节硬截断，新增 `compactTrimToolUseInput`（`json.Unmarshal(UseNumber)` + 顶层键有序有界裁剪 + `json.Marshal` + `json.Valid`/`utf8.Valid` 校验；非法或非对象退化为 `{}`），原始大输入经 `blobRefForLargeOutput` 转 `blob_ref` 并追加可读摘要文本块；1.5 净释放门槛、最近 K 轮与确定性回退语义不变。
+
+**验证**：`TestCompactP1_11*` 全 PASS（含长中文嵌套/超大/非法 JSON/非对象 5 类边界），`TestCompactReleaseGate*`/`TestCompactFidelityWarnOnlyNeverBlocks` 与 `go test ./agent -count=1`（401.6s）全绿；`go build ./...`/`go vet ./agent`/gofmt 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.541 — fix(p1-18)：BlobStore Put 失败不再跨进程删物理文件
 
 **现状（上线前问题清单 P1-18）**：`blobstore.Store.Put` 事务失败后按进程内视图 `SELECT count(*) FROM blobstore_refs` 为 0 即 `os.Remove` 物理文件，可误删另一进程刚提交引用的同 hash 正文。
