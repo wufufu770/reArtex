@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -49,6 +50,36 @@ func installQuotaGate(prov llm.Provider, gate *llmrec.QuotaGate) llm.Provider {
 	// 任务 1.6：任务级 reserve_budget 装在最外层（先于群组预扣），收尾用途
 	// 由 ctx 标记 ⇒ 主池耗尽时动用独立 10% 缓冲池完成终态总结。
 	return llmrec.NewQuotaProvider(llmrec.NewTaskBudgetProvider(prov, gate.PG()), gate)
+}
+
+// trafficBlobProtected 是 blobstore.Store.Protected 的生产回调（P0-2）：
+// GC 的 live 集合只覆盖 PG 的 blobstore_refs 与 traffic_evidence_snapshots，
+// 看不到 traffic 自己的 SQLite blob_refs；这里从 s.m.traffic 读取与
+// <dataDir>/traffic/_blobs 共目录的同一个 SQLite 句柄，按 hash 只读判定是否
+// 仍被抓包引用。句柄缺失或查询失败一律 fail-closed 返回 protected=true + 日志，
+// 绝不让 TTL 回收删除仍被引用的抓包正文，也不重写任何抓包正文。
+func (s *Server) trafficBlobProtected(hash string) (bool, error) {
+	var sqlite *sql.DB
+	if s != nil && s.m != nil && s.m.traffic != nil {
+		sqlite = s.m.traffic.DB()
+	}
+	return trafficBlobRefsProtected(sqlite, hash)
+}
+
+// trafficBlobRefsProtected 供 s.m.traffic / run.tr 等 traffic SQLite 句柄复用的
+// 纯保护判定：只做 SELECT EXISTS，不写库、不动物理文件；读错返回 (true, nil)
+// 让 GC 跳过该 hash 而不是把它当孤儿回收。
+func trafficBlobRefsProtected(sqlite *sql.DB, hash string) (bool, error) {
+	if sqlite == nil {
+		log.Printf("[blobstore] traffic SQLite 句柄不可用，hash=%s 按受保护处理（fail-closed）", hash)
+		return true, nil
+	}
+	var exists bool
+	if err := sqlite.QueryRow(`SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash=?)`, hash).Scan(&exists); err != nil {
+		log.Printf("[blobstore] 读取 traffic SQLite blob_refs 失败，hash=%s 按受保护处理（fail-closed）: %v", hash, err)
+		return true, nil
+	}
+	return exists, nil
 }
 
 // wireToolDenialRecorder 把工具层的拒绝接进审计链。

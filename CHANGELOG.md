@@ -1,3 +1,13 @@
+## 0.18.537 — fix(p0-2)：BlobStore GC 周期接线与 traffic SQLite 引用保护
+
+**现状（上线前问题清单 P0-2）**：`blobstore.Store.GC` 有完整实现但生产零调用；`Protected` 无赋值，且与 traffic 共用 `<dataDir>/traffic/_blobs` 物理树，GC live 集合看不到 SQLite `blob_refs` 引用——当前临时大输出只增不减，一旦接线会误删 traffic 引用的抓包正文。
+
+**落地**：`server/server.go:528-531` 显式构造 `blobStore` 并注入 `blobStore.Protected = s.trafficBlobProtected`（`server/assembly.go:55-82` 只读同一 SQLite 句柄的 `blob_refs`，句柄不可用/查询失败 fail-closed 保护全部 hash）；`server/scheduler.go` 增 `sweepBlobStoreGC`（1h 水位、互斥位、2min 有界超时、失败不推进水位）接入 `step()`。
+
+**验证**：红断言实证无保护 GC 误删 traffic 引用的物理 blob；恢复 `Protected` 后 `TestW1GC*` 4 用例与 `sc.step()`/节流/fail-closed 全绿（30.2s）；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.536 — fix(release/audit)：发布说明第五腿校验与测试审计链 DELETE 清理（P1-1+531回归）
 
 **现状（上线前问题清单 P1-1 + `full_serial_531` 2 FAIL）**：① `RELEASE_NOTES.md` 停在 0.18.247 且 `verify-readme-version.sh` 不覆盖它；② `server` 套件 10 处测试清理直接 `DELETE FROM audit_events`（违反 append-only HMAC 哈希链），在全量串行中打断 seq=256 链，致 `TestTodoP22AuditFailGovernanceAndActor` 与 `TestToolLayerSecretPathDeniedAndAudited` 失败（单独跑全绿）。

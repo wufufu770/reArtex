@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"runtime/debug"
@@ -71,6 +72,9 @@ type Scheduler struct {
 	// orphanSweepRunning 保证同一时刻只有一轮 approved 孤儿补偿在跑（P2-12）。
 	orphanSweepRunning atomic.Bool
 
+	// blobStoreRunning 保证同一时刻只有一轮 BlobStore TTL 物理回收在跑（P0-2）。
+	blobStoreRunning atomic.Bool
+
 	// seeded 记录 5 个事件水位键的播种结果（C10-P1-1）：init() 启动时只标记
 	// 成功写下水位的键；失败键由 step() 前置门按 tick 重试，成功前绝不进入
 	// 对应 fire*（避免把未播种的空水位当 0/{} 回放全史）。
@@ -98,6 +102,11 @@ const (
 	approvedOrphanSweepInterval = time.Minute                  // 周期上限
 	approvedOrphanGraceWindow   = 10 * time.Minute             // 认领后宽限窗口
 	approvedOrphanSweepBatch    = 50                           // 单轮每类扫描上限
+
+	// P0-2：统一 BlobStore TTL 回收的节流水位与周期（与 evidenceStore().RunGC 同频 1h）。
+	schedKeyBlobStoreGC = "last_blobstore_gc" // unix sec：上次尝试清扫时间
+	blobStoreGCInterval = time.Hour
+	blobStoreGCTimeout  = 2 * time.Minute // 单轮有界，超时即放弃、下轮重试
 )
 
 // cveMatchSweepInterval 批次节流间隔（15 分钟一轮；steady state 下新 CVE/轮
@@ -293,6 +302,7 @@ func (sc *Scheduler) step() {
 	sc.sweepApprovedOrphans() // P2-12：认领后崩溃窗口孤儿补偿（1min 节流，10min 宽限）
 	sc.sweepStaleReviews()
 	sc.sweepExpiredLeases()                                    // D-05（0.15.128）：过期租约回收（30s 节流，见函数内水位）
+	sc.sweepBlobStoreGC()                                      // P0-2：BlobStore TTL 物理回收（1h 节流，Protected 保护 traffic 抓包 blob）
 	sc.sweepKnowledgeCache()                                   // G-04（0.15.189）：知识缓存过期行清理（30min 节流，复用本调度器）
 	sc.sweepTokenBudgets()                                     // G-06（0.15.191）：token 预算超线告警（1h 节流，度量层只告警不拦截）
 	sc.sweepTokenAdvisor()                                     // G-08（0.15.193）：优化顾问每周评估（7d 水位，确定性规则零 LLM）
@@ -717,6 +727,39 @@ func (sc *Scheduler) sweepExpiredLeases() {
 		}
 		log.Printf("[lease] task %d 意图 #%d 租约过期，已回 open 可再认领", lx.TaskID, lx.IntentID)
 	}
+}
+
+// sweepBlobStoreGC 把统一 BlobStore 的 TTL 回收接到调度器周期清扫（P0-2）：
+// 与 evidenceStore().RunGC 同频（1h 水位节流），有界（互斥位 + 2min 超时），
+// 失败只记日志、不推进水位、不影响主链；Store.Protected 已在启动装配处注入
+// traffic SQLite blob_refs 保护回调，回收绝不触碰被抓包引用的物理 blob。
+func (sc *Scheduler) sweepBlobStoreGC() {
+	if sc == nil || sc.pg == nil || sc.s == nil || sc.s.blobStore == nil {
+		return
+	}
+	if !sc.blobStoreRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer sc.blobStoreRunning.Store(false)
+	lastRaw, err := sc.readState(schedKeyBlobStoreGC)
+	if err != nil {
+		log.Printf("[blobstore] GC 水位读取失败（水位不推进，下轮重试）: %v", err)
+		return
+	}
+	last, _ := strconv.ParseInt(lastRaw, 10, 64)
+	now := sc.now().Unix()
+	if now-last < int64(blobStoreGCInterval/time.Second) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(sc.ctxOrBackground(), blobStoreGCTimeout)
+	defer cancel()
+	if err := sc.s.blobStore.GC(ctx); err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("[blobstore] TTL GC 失败（水位不推进，下轮重试）: %v", err)
+		}
+		return
+	}
+	_ = sc.pg.SetSchedState(schedKeyBlobStoreGC, strconv.FormatInt(now, 10))
 }
 
 // sweepKnowledgeCache 每 30 分钟跑一次（G-04）：删 knowledge_cache 里已过期

@@ -59,6 +59,10 @@ type Server struct {
 	dataDir  string // runtime data root (veto export dir etc.)
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 
+	// blobStore 是 arch/1.1 统一大输出存储（与 traffic 共用 <dataDir>/traffic/_blobs）。
+	// 启动期注入 traffic SQLite blob_refs 保护回调后交给 agent SpillHook 与 GC 调度器共用。
+	blobStore *blobstore.Store
+
 	// kbToken 是 KB 最小服务令牌面（I-03，0.15.213）：存数据目录文件
 	// dataDir/kb_token（0600），**不进进程环境变量**（XIB 票据 #41 教训：env 注入
 	// 链与 record 端点已删）。懒加载一次；文件不存在则生成随机 token 落盘。
@@ -518,7 +522,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		keepLegacyWiring(func() { agent.SetThinkingOverride(thinkingOverride) })
 		// 任务 1.2：统一 BlobStore 物理布局只读复用 <dataDir>/traffic/_blobs，
 		// 启动期把 Store.Put 注册为 norma SpillHook；每次装配显式重注册。
-		agent.InstallBlobSpillStore(blobstore.New(filepath.Join(dataDir, "traffic"), m.pg))
+		// P0-2：GC 的 live 集合只看 PG 的 blobstore_refs / traffic_evidence_snapshots，
+		// 看不到 traffic 自身的 SQLite blob_refs；接线 GC 前必须先注入只读保护回调，
+		// 读错 fail-closed 返回 protected=true，绝不误删抓包正文。
+		blobStore := blobstore.New(filepath.Join(dataDir, "traffic"), m.pg)
+		blobStore.Protected = s.trafficBlobProtected
+		s.blobStore = blobStore
+		agent.InstallBlobSpillStore(blobStore)
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
