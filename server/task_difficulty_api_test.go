@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -26,8 +28,17 @@ func TestTaskDifficultyAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// ARCH-3.3：createTask 强制 scope；本用例测档位/评级契约，补显式企业范围。
+	scopeCID := arch33HTTPScopeCompany(t, m.pg)
+	injectScope := func(method, path, body string) string {
+		if method != http.MethodPost || path != "/api/tasks" || body == "" || strings.Contains(body, "company_ids") {
+			return body
+		}
+		return strings.TrimSuffix(body, "}") + fmt.Sprintf(`,"company_ids":[%d]}`, scopeCID)
+	}
 	do := func(method, path, body string) (int, map[string]any) {
 		t.Helper()
+		body = injectScope(method, path, body)
 		var r *http.Request
 		if body != "" {
 			r = httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))

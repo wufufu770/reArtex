@@ -6,6 +6,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -17,6 +18,7 @@ func TestUserJourneyE2ESmoke(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
+	scopeCID := arch33HTTPScopeCompany(t, m.pg)
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 	h := s.Handler()
@@ -57,7 +59,7 @@ func TestUserJourneyE2ESmoke(t *testing.T) {
 	}
 
 	// 3. 创建任务
-	code, created, raw := req(http.MethodPost, "/api/tasks", `{"description":"e2e-user-journey","goal":"完成一次用户旅程验证"}`)
+	code, created, raw := req(http.MethodPost, "/api/tasks", fmt.Sprintf(`{"description":"e2e-user-journey","goal":"完成一次用户旅程验证","company_ids":[%d]}`, scopeCID))
 	ok("create task", code, 201, created, raw)
 	taskID, _ := created["id"].(string)
 	if taskID == "" {

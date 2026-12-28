@@ -19,6 +19,7 @@ func TestConcurrentUserHTTPStress(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
+	scopeCID := arch33HTTPScopeCompany(t, m.pg)
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 	h := s.Handler()
@@ -45,7 +46,7 @@ func TestConcurrentUserHTTPStress(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < rounds; i++ {
 				// 每个 worker 建一个自己的任务，读自己的详情，再删掉（不共享写目标）。
-				code, raw := do(http.MethodPost, "/api/tasks", fmt.Sprintf(`{"description":"stress-%d-%d","goal":"并发压力"}`, w, i))
+				code, raw := do(http.MethodPost, "/api/tasks", fmt.Sprintf(`{"description":"stress-%d-%d","goal":"并发压力","company_ids":[%d]}`, w, i, scopeCID))
 				if code != 201 {
 					errs <- fmt.Sprintf("create %d/%d: %d %s", w, i, code, raw)
 					continue

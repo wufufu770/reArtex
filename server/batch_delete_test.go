@@ -18,6 +18,7 @@ func TestBatchDeleteTasksPartialSuccess(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
+	scopeCID := arch33HTTPScopeCompany(t, m.pg)
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 	h := s.Handler()
@@ -36,7 +37,7 @@ func TestBatchDeleteTasksPartialSuccess(t *testing.T) {
 	}
 	create := func(name string) string {
 		t.Helper()
-		code, raw := do(http.MethodPost, "/api/tasks", `{"description":"`+name+`","goal":"批量删除测试"}`)
+		code, raw := do(http.MethodPost, "/api/tasks", `{"description":"`+name+`","goal":"批量删除测试","company_ids":[`+itoa(scopeCID)+`]}`)
 		if code != 201 {
 			t.Fatalf("create %s: %d %s", name, code, raw)
 		}

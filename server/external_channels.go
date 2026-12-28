@@ -52,7 +52,113 @@ const (
 	// inputPreviewLimit 是广播载荷里工具入参的截断点（审批卡要看得见上下文，
 	// 但不整段灌给外部通道）。
 	inputPreviewLimit = 1024
+	// 外部通道目标白名单（ARCH-3.3）：订阅表按目标通道逐项校验，
+	// 新增通道必须显式登记，绝不凭载荷字段动态放大扇出面。
+	channelFeishu = "feishu"
+	channelWeCom  = "wecom"
 )
+
+// externalChannelSubscription 是一条已登记的事件订阅（consumer, event type, channel）。
+// 审批裁决面零新增权限面：这里只约束广播/通知出向，绝不触达裁决入口
+// POST /api/intercept/pending/{id}/decide。
+type externalChannelSubscription struct {
+	consumer  string
+	eventType string
+	channel   string
+}
+
+// externalChannelSubscriptions 是外部通道事件订阅的单一真相源：
+// 消费者名 + 事件类型 + 目标通道三元组必须在此登记，重复/未知一律拒绝。
+var externalChannelSubscriptions = []externalChannelSubscription{
+	{consumerApprovalBroadcast, events.EventApprovalAskBroadcast, channelFeishu},
+	{consumerApprovalBroadcast, events.EventApprovalAskBroadcast, channelWeCom},
+	{consumerTaskInheritance, events.EventTaskInheritanceLinked, channelFeishu},
+	{consumerTaskInheritance, events.EventTaskInheritanceLinked, channelWeCom},
+	{consumerExternalWakeup, events.EventIntentStateChanged, channelFeishu},
+	{consumerExternalWakeup, events.EventIntentStateChanged, channelWeCom},
+	{consumerExternalWakeup, events.EventTaskCreated, channelFeishu},
+	{consumerExternalWakeup, events.EventTaskCreated, channelWeCom},
+	{consumerExternalWakeup, events.EventExternalChannelWakeup, channelFeishu},
+	{consumerExternalWakeup, events.EventExternalChannelWakeup, channelWeCom},
+}
+
+// validateExternalChannelRegistry 校验订阅表自身（启动期一次性）：
+// 空值、非法目标通道、重复三元组一律拒绝，避免把重复消费者或错配通道接进派发器。
+func validateExternalChannelRegistry() error {
+	seen := make(map[externalChannelSubscription]bool, len(externalChannelSubscriptions))
+	for _, sub := range externalChannelSubscriptions {
+		if sub.consumer == "" || sub.eventType == "" {
+			return fmt.Errorf("外部通道订阅缺 consumer 或 event_type: %+v", sub)
+		}
+		if sub.channel != channelFeishu && sub.channel != channelWeCom {
+			return fmt.Errorf("外部通道订阅含未授权目标通道 %q", sub.channel)
+		}
+		if seen[sub] {
+			return fmt.Errorf("外部通道重复订阅 %s|%s|%s", sub.consumer, sub.eventType, sub.channel)
+		}
+		seen[sub] = true
+	}
+	return nil
+}
+
+// isRegisteredExternalSubscription 报告 (consumer, eventType, channel) 是否已登记。
+func isRegisteredExternalSubscription(consumer, eventType, channel string) bool {
+	for _, sub := range externalChannelSubscriptions {
+		if sub.consumer == consumer && sub.eventType == eventType && sub.channel == channel {
+			return true
+		}
+	}
+	return false
+}
+
+// validateExternalEventDelivery 在派发给外部通道前校验事件订阅合法性：
+//   - 事件 envelope（EventID/Type/SchemaVersion v1/payload）必须合法；
+//   - (consumer, event_type) 必须在已登记订阅表内且至少有一个授权通道；
+//   - 载荷携带的 channel/targets 只能落在授权通道内（未授权通道拒绝）；
+//   - 载荷夹带 decision（审批裁决字段）一律拒绝——裁决面零新增权限面。
+func validateExternalEventDelivery(consumer string, ev events.DomainEvent) (bool, string) {
+	if err := events.ValidateEvent(ev); err != nil {
+		return false, "事件契约非法：" + err.Error()
+	}
+	var allowed []string
+	for _, ch := range []string{channelFeishu, channelWeCom} {
+		if isRegisteredExternalSubscription(consumer, ev.Type, ch) {
+			allowed = append(allowed, ch)
+		}
+	}
+	if len(allowed) == 0 {
+		return false, fmt.Sprintf("未登记的事件订阅 %s|%s", consumer, ev.Type)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+		return false, "载荷非 JSON 对象"
+	}
+	if _, hasDecision := payload["decision"]; hasDecision {
+		return false, "载荷含审批裁决字段 decision（裁决必须走单一入口）"
+	}
+	permitted := map[string]bool{}
+	for _, ch := range allowed {
+		permitted[ch] = true
+	}
+	checkTarget := func(v any) bool {
+		s, ok := v.(string)
+		return ok && permitted[strings.TrimSpace(s)]
+	}
+	if raw, ok := payload["channel"]; ok && !checkTarget(raw) {
+		return false, fmt.Sprintf("未授权的目标通道 %v", raw)
+	}
+	if raw, ok := payload["target"]; ok && !checkTarget(raw) {
+		return false, fmt.Sprintf("未授权的目标通道 %v", raw)
+	}
+	if raw, ok := payload["channels"].([]any); ok {
+		for _, v := range raw {
+			if !checkTarget(v) {
+				return false, fmt.Sprintf("未授权的目标通道 %v", v)
+			}
+		}
+	}
+	return true, ""
+}
 
 // askBroadcast 是一次审批广播的要素（多目标共享同一份）。
 type askBroadcast struct {
@@ -345,6 +451,10 @@ func putExternalChannelURL(pg *db.DB, key, raw string) error {
 // consumeApprovalBroadcast 消费审批广播事件：仅做外部通道增值扇出，任何失败
 // best-effort 只记日志，不触及裁决面（SoD 权限面零新增）。
 func (s *Server) consumeApprovalBroadcast(_ context.Context, ev events.DomainEvent) error {
+	if ok, reason := validateExternalEventDelivery(consumerApprovalBroadcast, ev); !ok {
+		log.Printf("[channels] 拒绝非法事件订阅 %s: %s", ev.EventID, reason)
+		return nil
+	}
 	var b askBroadcast
 	if err := json.Unmarshal(ev.Payload, &b); err != nil {
 		log.Printf("[events] 审批广播事件 %s 载荷非法（best-effort 跳过）: %v", ev.EventID, err)
@@ -356,6 +466,10 @@ func (s *Server) consumeApprovalBroadcast(_ context.Context, ev events.DomainEve
 
 // consumeTaskInheritance 消费任务继承事件（email-intake/外部通道的继承广播）。
 func (s *Server) consumeTaskInheritance(_ context.Context, ev events.DomainEvent) error {
+	if ok, reason := validateExternalEventDelivery(consumerTaskInheritance, ev); !ok {
+		log.Printf("[channels] 拒绝非法事件订阅 %s: %s", ev.EventID, reason)
+		return nil
+	}
 	var p struct {
 		TaskID       int64 `json:"task_id"`
 		SourceTaskID int64 `json:"source_task_id"`
@@ -371,6 +485,10 @@ func (s *Server) consumeTaskInheritance(_ context.Context, ev events.DomainEvent
 
 // consumeExternalWakeup 消费意图跃迁/建任务/外部通道唤醒事件，做最佳努力播报。
 func (s *Server) consumeExternalWakeup(_ context.Context, ev events.DomainEvent) error {
+	if ok, reason := validateExternalEventDelivery(consumerExternalWakeup, ev); !ok {
+		log.Printf("[channels] 拒绝非法事件订阅 %s: %s", ev.EventID, reason)
+		return nil
+	}
 	var p map[string]any
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
 		log.Printf("[events] 外部通道唤醒事件 %s 载荷非法（best-effort 跳过）: %v", ev.EventID, err)
@@ -421,26 +539,44 @@ func (s *Server) broadcastChannelNote(title, detail string) {
 // wireExternalChannels 装配广播钩子与 TI-06 事件消费者（server 启动时调用一次）。
 // task_id 只作展示要素透传；pending 行本体仍以 pending_id 为唯一句柄（裁决回调
 // 解码用它）。审批裁决面零新增权限面，消费者失败 best-effort 不阻塞主链。
+// ARCH-3.3：订阅表先自检（重复/非法通道拒绝装配），sync.Once 防重复装配。
 func (s *Server) wireExternalChannels() {
-	if s.m == nil || s.m.interceptor == nil {
-		return
-	}
-	s.m.interceptor.SetAskListener(s.externalChannelListener)
-	if s.m.pg == nil {
-		return
-	}
-	d := events.NewDispatcher(s.m.pg, events.DispatcherOptions{})
-	register := func(name string, types []string, fn events.EventHandler) {
-		if err := d.RegisterConsumer(name, types, fn); err != nil {
-			log.Printf("[events] 注册消费者 %s 失败: %v", name, err)
+	s.channelsWireOnce.Do(func() {
+		if s.m == nil || s.m.interceptor == nil {
+			return
 		}
-	}
-	register(consumerApprovalBroadcast, []string{events.EventApprovalAskBroadcast}, s.consumeApprovalBroadcast)
-	register(consumerTaskInheritance, []string{events.EventTaskInheritanceLinked}, s.consumeTaskInheritance)
-	register(consumerExternalWakeup, []string{
-		events.EventIntentStateChanged, events.EventTaskCreated, events.EventExternalChannelWakeup,
-	}, s.consumeExternalWakeup)
-	s.eventDispatcher = d
+		s.m.interceptor.SetAskListener(s.externalChannelListener)
+		if s.m.pg == nil {
+			return
+		}
+		if err := validateExternalChannelRegistry(); err != nil {
+			log.Printf("[channels] 外部通道订阅表校验失败，拒绝装配: %v", err)
+			return
+		}
+		d := events.NewDispatcher(s.m.pg, events.DispatcherOptions{})
+		register := func(name string, types []string, fn events.EventHandler) {
+			// 只允许注册订阅表内已登记的事件类型，禁止通配（空 types = 全类型）。
+			if len(types) == 0 {
+				log.Printf("[channels] 拒绝通配订阅 %s（必须逐项登记事件类型）", name)
+				return
+			}
+			for _, t := range types {
+				if !isRegisteredExternalSubscription(name, t, channelFeishu) {
+					log.Printf("[channels] 拒绝未登记的消费者订阅 %s|%s", name, t)
+					return
+				}
+			}
+			if err := d.RegisterConsumer(name, types, fn); err != nil {
+				log.Printf("[events] 注册消费者 %s 失败: %v", name, err)
+			}
+		}
+		register(consumerApprovalBroadcast, []string{events.EventApprovalAskBroadcast}, s.consumeApprovalBroadcast)
+		register(consumerTaskInheritance, []string{events.EventTaskInheritanceLinked}, s.consumeTaskInheritance)
+		register(consumerExternalWakeup, []string{
+			events.EventIntentStateChanged, events.EventTaskCreated, events.EventExternalChannelWakeup,
+		}, s.consumeExternalWakeup)
+		s.eventDispatcher = d
+	})
 }
 
 // Stop 停止 TI-06 事件派发器并等待其轮询退出（server 关闭期 best-effort）。

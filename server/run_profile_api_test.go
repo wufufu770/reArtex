@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -34,6 +35,7 @@ func newRunProfileAPITest(t *testing.T) (*Server, *Manager, string, func(method,
 	if err := m.pg.EnsureRunProfileSchema(); err != nil {
 		t.Fatalf("run profile schema: %v", err)
 	}
+	scopeCID := arch33HTTPScopeCompany(t, m.pg)
 	h := s.Handler()
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
@@ -41,6 +43,10 @@ func newRunProfileAPITest(t *testing.T) (*Server, *Manager, string, func(method,
 	}
 	do := func(method, path, body string, withAuth bool) (int, map[string]any) {
 		t.Helper()
+		// ARCH-3.3：createTask 强制 scope；本用例测运行档位契约，补显式企业范围。
+		if method == http.MethodPost && path == "/api/tasks" && body != "" && !strings.Contains(body, "company_ids") {
+			body = strings.TrimSuffix(body, "}") + fmt.Sprintf(`,"company_ids":[%d]}`, scopeCID)
+		}
 		var r *http.Request
 		if body != "" {
 			r = httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))

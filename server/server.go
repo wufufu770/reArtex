@@ -75,6 +75,9 @@ type Server struct {
 	// eventDispatcher 是 TI-06 outbox 派发器：装配外部通道消费者，随 s.ctx 取消
 	// 退出；关闭期调用 Stop 等待轮询结束。
 	eventDispatcher *events.Dispatcher
+	// channelsWireOnce 保证外部通道订阅只装配一次（ARCH-3.3：重复装配不得
+	// 叠加消费者造成重复投递）。
+	channelsWireOnce sync.Once
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -2485,6 +2488,10 @@ type createTaskReq struct {
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	// ConfirmCompanyScope 是「唯一企业快照」的显式确认位；未提供 company_ids
+	// 且未给来源任务时，仅当企业表恰好一条记录且本位为 true 才自动归属，
+	// 否则 400（与 TaskIntake 的 ErrScopeRequired fail-closed 口径对齐）。
+	ConfirmCompanyScope bool `json:"confirm_company_scope,omitempty"`
 	// 执行档位（0.15.17）：auto(默认,文本启发式判定)/simple/medium/hard ×
 	// auto(默认)/fast/balanced/super_heavy。省略 = 默认档（medium/balanced）。
 	// 这个字段不是任务难度。任务难度走 TaskLevel / difficulty_reason（C-01B）。
@@ -2552,8 +2559,40 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		seenSources[id] = true
 		sourceIDs = append(sourceIDs, id)
 	}
+	// ARCH-3.3 createTask 强制 scope：空输入不再静默放行，按「来源任务 0 Token
+	// 继承 → 唯一企业快照 + 显式确认 → 400」确定性收敛；与 TaskIntake
+	// ErrScopeRequired 同口径，绝不猜目标范围，也不调用模型。
 	companyIDs, err := db.NormalizeTaskCompanyIDs(req.CompanyIDs)
-	if err != nil {
+	if errors.Is(err, db.ErrTaskCompanyIDsEmpty) {
+		if len(sourceIDs) > 0 {
+			inherited, ierr := s.m.pg.InheritTaskCompanyIDs(sourceIDs)
+			if ierr != nil {
+				writeErr(w, 400, "继承关联企业失败："+ierr.Error())
+				return
+			}
+			if len(inherited) > 0 {
+				companyIDs = inherited
+				log.Printf("[task] 新建任务按关联任务继承企业 scope: %v", companyIDs)
+			}
+		}
+		if len(companyIDs) == 0 && req.ConfirmCompanyScope {
+			cid, ok, serr := s.m.pg.SingleCompanySnapshot()
+			if serr != nil {
+				writeErr(w, 500, "读取企业快照失败")
+				return
+			}
+			if !ok {
+				writeErr(w, 400, "企业快照不唯一或不存在，请显式指定 company_ids")
+				return
+			}
+			companyIDs = []int64{cid}
+			log.Printf("[task] 新建任务按显式确认的唯一企业快照归属: company=%d", cid)
+		}
+		if len(companyIDs) == 0 {
+			writeErr(w, 400, ErrScopeRequired.Error())
+			return
+		}
+	} else if err != nil {
 		writeErr(w, 400, fmt.Sprintf("关联企业无效：最多选择 %d 个有效企业", db.MaxTaskCompanyCount))
 		return
 	}

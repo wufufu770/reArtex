@@ -1,3 +1,17 @@
+## 0.18.529 — feat(arch/3.3)：终态渲染闭环/createTask 强制 scope/外部通道订阅校验
+
+**现状（架构任务 3.3）**：`emitTaskTokenTotal` 仅做 token/activity/Veto/amber/knowledge，无报告/证据包/渲染闭环；`db/tasks.go:356-359 NormalizeTaskCompanyIDs` 空输入静默 `return nil,nil`；外部通道事件订阅缺登记校验。
+
+**落地（每任务一提交）**：
+- 先钉红断言 `TestArch33*` 与 12 个 HTTP 创建面显式 `company_ids` 校准。
+- 终态渲染闭环：`server/task_finalization_export.go` 0 Token 确定性报告（`FindingsMarkdown/HTML/Doc/PrintHTML/CSV/TXT/SARIF` + docx + 有 CRC/SHA-256 重读校验的证据 zip）+ `evidencebundle.Create/Verify`（`config.MasterKey()` 域分离子密钥）+ 有界 PNG 渲染（`renderSlots=3`/16MiB/20s），受 1.6 `finalization` 缓冲约束，失败记 `SkipReason` 与活动播报、`finalization.json` 原子落盘；`server/engine.go` `finalizationExports` 按任务去重、`emitTaskTokenTotal:1903` 接入，四终态+超时全覆盖；Veto/amber/knowledge 行为未改。
+- `createTask` 强制 scope：`db/tasks.go ErrTaskCompanyIDsEmpty`（空输入不再 return nil,nil），`server/server.go` 空 scope → 来源任务继承 → 唯一企业快照 + `confirm_company_scope:true` 显式确认 → 否则 400 `ErrScopeRequired`；`insertTaskCompanies`/`task_asset_links` 0 Token 快照语义保留。
+- 外部通道事件订阅校验：`server/external_channels.go` 订阅表单一真相源 + 事件契约 v1/白名单/拒绝裁决夹带校验，`wireExternalChannels` `sync.Once` 防重复装配；审批裁决面零新增权限面。
+
+**验证**：`./db`、`./server`（含 `TestUserJourneyE2ESmoke` 等）、`./evidencebundle`、`./renderpipeline` 定向全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿，未触 Tier-0。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.528 — feat(arch/3.1)：CVE 与 peaksearch 跨任务共享缓存及单任务上限
 
 **现状（架构任务 3.1）**：`cve_hints` 仍 per-task `UNIQUE(task_id, asset_id, cve_id)`，`cveintel/client.go` 仅进程内 5min/512 缓存；peaksearch 无缓存/无单任务次数上限、提议队列在内存，但保留 `X-Peak-Search-UI: 1` 人工专属门槛。

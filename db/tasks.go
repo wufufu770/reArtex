@@ -145,7 +145,12 @@ const taskCompanyAssetSource = "company"
 
 var (
 	ErrTaskCompanyIDsInvalid = errors.New("invalid task company ids")
-	ErrTaskCompanyNotFound   = errors.New("task company not found")
+	// ErrTaskCompanyIDsEmpty 是「未传企业 scope」的专用判定（ARCH-3.3）：
+	// 空输入不再由 NormalizeTaskCompanyIDs 静默 return nil,nil 放行；
+	// 归属 ErrTaskCompanyIDsInvalid 家族以兼容既有 400 映射，同时让
+	// createTask 面能显式区分「空 scope」与「非法 company id」。
+	ErrTaskCompanyIDsEmpty = fmt.Errorf("%w: task company scope required", ErrTaskCompanyIDsInvalid)
+	ErrTaskCompanyNotFound = errors.New("task company not found")
 	// ErrTaskDifficultyInvalid 表示难度不在四值白名单。非法值拒绝写入，
 	// 不静默回落 medium。HTTP 400 映射留给 C-01B。
 	ErrTaskDifficultyInvalid = errors.New("task difficulty must be easy, medium, hard, or expert")
@@ -352,10 +357,12 @@ func normalizeTaskExecutionMode(raw string) (string, error) {
 }
 
 // NormalizeTaskCompanyIDs validates IDs and removes duplicates while retaining
-// the user's first-seen order.
+// the user's first-seen order. ARCH-3.3：空输入 = 缺企业 scope，返回
+// ErrTaskCompanyIDsEmpty（不再 return nil,nil 静默通过）；createTask 面据此
+// 走「关联任务继承 / 企业快照显式确认 / 400」三条确定性分支。
 func NormalizeTaskCompanyIDs(ids []int64) ([]int64, error) {
 	if len(ids) == 0 {
-		return nil, nil
+		return nil, ErrTaskCompanyIDsEmpty
 	}
 	seen := make(map[int64]struct{}, min(len(ids), MaxTaskCompanyCount))
 	normalized := make([]int64, 0, min(len(ids), MaxTaskCompanyCount))
@@ -373,6 +380,76 @@ func NormalizeTaskCompanyIDs(ids []int64) ([]int64, error) {
 		}
 	}
 	return normalized, nil
+}
+
+// NormalizeOptionalTaskCompanyIDs 供内部/历史创建面（非 HTTP createTask）显式
+// 声明「本路径允许无企业集合」；非空输入一律走 NormalizeTaskCompanyIDs 严格校验，
+// 不放松任何 ID 合法性或数量上限。HTTP createTask 不调用本函数，强制 scope
+// 在 server.createTask 单点执行（与 TaskIntake fail-closed 对齐）。
+func NormalizeOptionalTaskCompanyIDs(ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return NormalizeTaskCompanyIDs(ids)
+}
+
+// InheritTaskCompanyIDs 0 Token 按已有来源任务的 task_scope 继承企业范围：
+// 去重、按 company_id 升序（确定性）、有界（MaxTaskCompanyCount+1 越界即拒）。
+// 无来源或无企业行返回 nil,nil，交由调用方 fail-closed（400）。
+func (d *DB) InheritTaskCompanyIDs(sourceTaskIDs []int64) ([]int64, error) {
+	if len(sourceTaskIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := d.Query(`
+SELECT DISTINCT company_id
+FROM task_scope
+WHERE task_id=ANY($1::bigint[]) AND kind='company' AND company_id IS NOT NULL
+ORDER BY company_id
+LIMIT $2`, sourceTaskIDs, MaxTaskCompanyCount+1)
+	if err != nil {
+		return nil, fmt.Errorf("继承来源任务企业 scope 失败: %w", err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) > MaxTaskCompanyCount {
+		return nil, fmt.Errorf("%w: inherited more than %d unique companies", ErrTaskCompanyIDsInvalid, MaxTaskCompanyCount)
+	}
+	return out, nil
+}
+
+// SingleCompanySnapshot 0 Token 读取「唯一企业快照」：仅当企业表恰好一条记录
+// 时才可作为显式确认后的自动归属来源；多企业 / 零企业一律不猜（fail-closed）。
+func (d *DB) SingleCompanySnapshot() (int64, bool, error) {
+	rows, err := d.Query(`SELECT id FROM companies ORDER BY id LIMIT 2`)
+	if err != nil {
+		return 0, false, fmt.Errorf("读取企业快照失败: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, false, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, err
+	}
+	if len(ids) != 1 {
+		return 0, false, nil
+	}
+	return ids[0], true, nil
 }
 
 func normalizeHeartbeat(sec int) int {
@@ -467,7 +544,10 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	if len(opts.SourceTaskIDs) > MaxTaskSourceCount {
 		return nil, fmt.Errorf("too many source tasks: got %d, maximum is %d", len(opts.SourceTaskIDs), MaxTaskSourceCount)
 	}
-	companyIDs, err := NormalizeTaskCompanyIDs(opts.CompanyIDs)
+	// HTTP createTask 在调用本函数前已通过 NormalizeTaskCompanyIDs + 继承/确认
+	// 强制 scope；内部/历史创建面显式走 NormalizeOptionalTaskCompanyIDs，
+	// 不再借 NormalizeTaskCompanyIDs 的空输入静默放行语义。
+	companyIDs, err := NormalizeOptionalTaskCompanyIDs(opts.CompanyIDs)
 	if err != nil {
 		return nil, err
 	}

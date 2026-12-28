@@ -232,6 +232,7 @@ func TestS3NZManualScopeAddAppliesAssetGate(t *testing.T) {
 func TestS3NZCreateTaskInvalidEngagementProfileHasNoOrphan(t *testing.T) {
 	s, pg := taskHallTestServer(t)
 	tag := fmt.Sprint(time.Now().UnixNano())
+	scopeCID := arch33HTTPScopeCompany(t, pg)
 	const descPrefix = "s3nz-orphan-check-"
 	var before int
 	if err := pg.QueryRow(`SELECT count(*) FROM tasks WHERE description LIKE $1`, descPrefix+"%").Scan(&before); err != nil {
@@ -242,6 +243,7 @@ func TestS3NZCreateTaskInvalidEngagementProfileHasNoOrphan(t *testing.T) {
 		"description":        descPrefix + tag,
 		"goal":               "验证非法授权面零副作用",
 		"engagement_profile": "yolo_mode",
+		"company_ids":        []int64{scopeCID},
 	})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/tasks", bytes.NewReader(body))
@@ -262,6 +264,7 @@ func TestS3NZCreateTaskInvalidEngagementProfileHasNoOrphan(t *testing.T) {
 		"description":        descPrefix + "ok-" + tag,
 		"goal":               "验证合法授权面",
 		"engagement_profile": "passive_recon",
+		"company_ids":        []int64{scopeCID},
 	})
 	recOK := httptest.NewRecorder()
 	s.createTask(recOK, httptest.NewRequest(http.MethodPost, "/api/tasks", bytes.NewReader(bodyOK)))

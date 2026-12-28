@@ -412,4 +412,7 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// 任务 1.1 统一 BlobStore 逻辑归属与单任务配额（db/blobstore_schema.go）：
 	// 启动期已由迁移连接建表，运行期懒执行变空操作。
 	blobstoreSchemaReady.Store(pool, struct{}{}) // db/blobstore_schema.go
+	// 任务 3.1：peaksearch 跨任务共享缓存 + 单任务配额（db/peak_search_cache.go）：
+	// 启动期已由迁移连接建表，运行期懒执行变空操作（受限角色免 DDL）。
+	peakCacheSchemaReady.Store(pool, struct{}{}) // db/peak_search_cache.go
 }

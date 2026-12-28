@@ -203,6 +203,12 @@ type Engine struct {
 	// 产出《本任务操作审计摘要》播报到绑定会话 + 落审计页。nil = 不产出。
 	AuditSummary func(t *Task)
 
+	// ARCH-3.3 终态渲染闭环：按任务号原子去重（value = 首次终态原因），
+	// 同一任务只生成一次报告/证据包/无头渲染；finalizationRenderFn 仅在测试中
+	// 注入确定性渲染器，生产恒 nil（走 renderpipeline.PlaywrightRenderer.RenderHTML）。
+	finalizationExports  sync.Map // taskID -> terminal reason
+	finalizationRenderFn func(ctx context.Context, page []byte) ([]byte, error)
+
 	// C4 停滞闸：per-task 的零产出意图计数与收尾评估状态（进程内；重启即清，
 	// 计数从新任务的实际行为重新累积）。
 	// D2 三门收敛：任务级「最近结论物入账」时刻 + 意图延期计数（软着陆）。
@@ -1891,6 +1897,10 @@ func (e *Engine) emitTaskTokenTotal(t *Task) {
 	// I-01（0.15.211）Knowledge Engine：任务终态提取候选经验（quarantined 态
 	// 入库，晋级走既有 Curator）。best-effort：失败只记日志，不影响终态。
 	e.knowledgeExtractBestEffort(t)
+	// ARCH-3.3 终态渲染闭环：0 Token 确定性报告 + 证据包 + 有界无头 PNG；
+	// 挂在同一汇合点 = 四个终态落点 + 超时全覆盖且只跑一次，失败 best-effort
+	// 降级留痕，不改上面 veto/amber/knowledge 既有行为。
+	e.emitFinalizationExport(t)
 }
 
 // knowledgeExtractBestEffort 在任务终态跑一次候选经验提取（I-01 学习闭环上游）。

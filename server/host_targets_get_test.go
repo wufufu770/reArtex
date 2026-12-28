@@ -5,6 +5,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -16,6 +17,7 @@ func TestTaskHostTargetsGetRoundTrip(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
+	scopeCID := arch33HTTPScopeCompany(t, m.pg)
 	td := t.TempDir()
 	s := New(testServerCtx(t), m, td, td, td)
 	tok, err := signJWT(s.jwtKey)
@@ -30,7 +32,7 @@ func TestTaskHostTargetsGetRoundTrip(t *testing.T) {
 		s.Handler().ServeHTTP(rec, r)
 		return rec.Code, rec.Body.Bytes()
 	}
-	code, raw := do(http.MethodPost, "/api/tasks", `{"description":"host-targets-get","goal":"回显授权集合"}`)
+	code, raw := do(http.MethodPost, "/api/tasks", fmt.Sprintf(`{"description":"host-targets-get","goal":"回显授权集合","company_ids":[%d]}`, scopeCID))
 	if code != 201 {
 		t.Fatalf("create: %d %s", code, raw)
 	}
