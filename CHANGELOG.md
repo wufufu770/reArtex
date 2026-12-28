@@ -1,3 +1,13 @@
+## 0.18.539 — fix(p1-6)：WebFuzz 证据同任务/意图归属校验
+
+**现状（上线前问题清单 P1-6）**：`server/webfuzz_gate.go:142-178` 的 exchange SQL 无 `task_id`/`intent_id` 谓词，`findingHint` 仅 `EXISTS(findings.id)` 不校验 `findings.task_id`，兜底取「该任务最新 finding」→ 同项目多任务并发可跨任务错挂证据。
+
+**落地**：`webfuzz_api.go` 按 2.2 `ActiveIntentForTasks` 解析唯一活动意图并签发 `SignEgressToken(chosenTask,intentID)`（归属不匹配则 intent=0），下传 `bindWebfuzzEvidence`；`webfuzz_gate.go` exchange 查询加 `egress_task_id=?` 与 `intent_id=?`，`findingHint` 必须同任务且与 host/URL 相关，无 hint 只选同任务 host/URL 相关 finding（快照 URL 匹配优先），无匹配仅落 anomaly 不挂证。2.3 高价值门槛、≤20 次原子配额、范围预检与全量转义不变；同步校准 `TestArch23WebfuzzAnomalyBindsEvidence` 播种同任务相关 finding。
+
+**验证**：红断言实证跨任务 findingHint/异意图诱饵被错挂；修复后 `TestP16WebfuzzEvidenceCrossTaskIsolation` 与 2.3 WebFuzz 7 例定向全绿；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.538 — fix(p1-4/p1-19)：peaksearch 双分支出网守卫与四条件操作者门槛
 
 **现状（上线前问题清单 P1-4 / P1-19）**：`server/peaksearch_api.go:347-366` 无条件 `InsecureSkipVerify: true`，netguard 拨号守卫只挂无代理 `else` 分支，代理分支无 `CheckURLHost`；`requirePeakUI` 只比对固定头 `X-Peak-Search-UI: 1`，3.1 声明的四条件无实现。

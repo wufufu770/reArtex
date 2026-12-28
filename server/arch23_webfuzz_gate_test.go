@@ -128,6 +128,14 @@ func TestArch23WebfuzzAnomalyBindsEvidence(t *testing.T) {
 	t.Cleanup(errTarget.Close)
 	hostPort := strings.TrimPrefix(errTarget.URL, "http://")
 
+	// P1-6：异常证据只能绑到本任务且与本次 host/URL 相关的 finding；先播种相关 finding。
+	var relatedFinding int64
+	if err := f.s.m.pg.QueryRow(`INSERT INTO findings(task_id,name) VALUES($1,$2) RETURNING id`,
+		f.taskID, "webfuzz anomaly host "+hostPort).Scan(&relatedFinding); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = f.s.m.pg.Exec(`DELETE FROM findings WHERE id=$1`, relatedFinding) })
+
 	// 人工勾选触发异常响应重放。
 	raw := "POST /api/pay HTTP/1.1\r\nHost: " + hostPort + "\r\nContent-Type: application/json\r\n\r\n{\"amount\":1}"
 	rec := f.request(http.MethodPost, "/api/webfuzz/replay",

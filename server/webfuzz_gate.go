@@ -108,28 +108,42 @@ func webfuzzAnomalyStatus(status int) bool {
 	return status <= 0 || status >= 400
 }
 
+// webfuzzExchange 是本次重放在同一 MITM 索引里定位到的、带任务/意图归属的交换。
+type webfuzzExchange struct {
+	ID   string
+	URL  string
+	Host string
+}
+
 // bindWebfuzzEvidence 为异常响应在 evidence/ 落一条可查证据绑定。
-// 返回 finding_traffic_bindings.id（>0 表示绑定成功）；失败只记录日志，
-// 不回滚已经真实发生的重放事实。
-func (s *Server) bindWebfuzzEvidence(ctx context.Context, run *mitmRun, taskID, findingHint int64,
+// 返回 finding_traffic_bindings.id（>0 表示绑定成功）；无同任务/同 host 关联
+// finding 时只落 anomaly 不挂证（返回 0），失败只记录日志，不回滚已发生的重放事实。
+func (s *Server) bindWebfuzzEvidence(ctx context.Context, run *mitmRun, taskID, intentID, findingHint int64,
 	host, method string, status int, startTS int64, tags []string, trigger string) int64 {
 	if run == nil || taskID <= 0 {
 		return 0
 	}
-	exchangeID, err := webfuzzRecordedExchangeID(ctx, run, host, method, status, startTS)
-	if err != nil || exchangeID == "" {
-		log.Printf("[webfuzz] 异常响应未能在同一 MITM 索引定位 exchange（task=%d status=%d）: %v", taskID, status, err)
+	host = strings.ToLower(strings.TrimSpace(host))
+	ex, err := webfuzzRecordedExchangeID(ctx, run, taskID, intentID, host, method, status, startTS)
+	if err != nil || ex.ID == "" {
+		log.Printf("[webfuzz] 异常响应未能在同一 MITM 索引定位本任务 exchange（task=%d intent=%d status=%d）: %v",
+			taskID, intentID, status, err)
 		return 0
 	}
 	store := evidence.New(s.m.pg, run.tr, filepath.Join(s.m.dir, "evidence"))
-	findingID, err := s.webfuzzEvidenceFinding(ctx, store, taskID, findingHint, exchangeID, status, strings.Join(tags, ","), trigger)
-	if err != nil || findingID <= 0 {
+	findingID, bind, err := s.webfuzzEvidenceFinding(ctx, store, taskID, findingHint, ex, status, strings.Join(tags, ","), trigger)
+	if err != nil {
 		log.Printf("[webfuzz] 异常响应证据 finding 准备失败（task=%d status=%d）: %v", taskID, status, err)
 		return 0
 	}
+	if !bind || findingID <= 0 {
+		log.Printf("[webfuzz] 无同任务同 host 关联 finding，只落 anomaly 不挂证（task=%d status=%d hint=%d）",
+			taskID, status, findingHint)
+		return 0
+	}
 	note := fmt.Sprintf("WebFuzz 异常响应 status=%d trigger=%s tags=%s exchange=%s",
-		status, trigger, strings.Join(tags, ","), exchangeID)
-	list, err := store.Bind(ctx, findingID, []db.TrafficRef{{TrafficID: exchangeID, Role: "proof", Note: note}})
+		status, trigger, strings.Join(tags, ","), ex.ID)
+	list, err := store.Bind(ctx, findingID, []db.TrafficRef{{TrafficID: ex.ID, Role: "proof", Note: note}})
 	if err != nil || list == nil || len(list.Bindings) == 0 {
 		log.Printf("[webfuzz] evidence.Store.Bind 失败（task=%d finding=%d）: %v", taskID, findingID, err)
 		return 0
@@ -138,52 +152,102 @@ func (s *Server) bindWebfuzzEvidence(ctx context.Context, run *mitmRun, taskID, 
 }
 
 // webfuzzRecordedExchangeID 录制是异步落库：短暂轮询同一项目 MITM 索引，
-// 找到本次重放对应的 exchange id（有 task 归属）。
-func webfuzzRecordedExchangeID(ctx context.Context, run *mitmRun, host, method string, status int, startTS int64) (string, error) {
+// 找到本次重放对应的 exchange id。P1-6：必须带 egress_task_id 谓词（不跨任务
+// 借 exchange），且本次重放带活动意图时同时校验 intent_id，与 2.2 归属链路一致。
+func webfuzzRecordedExchangeID(ctx context.Context, run *mitmRun, taskID, intentID int64,
+	host, method string, status int, startTS int64) (webfuzzExchange, error) {
+	query := `SELECT id, COALESCE(url,'') FROM exchanges
+		WHERE egress_task_id=? AND host=? AND method=? AND status=? AND ts>=?`
+	args := []any{taskID, host, method, status, startTS - 1}
+	if intentID > 0 {
+		query += ` AND intent_id=?`
+		args = append(args, intentID)
+	}
+	query += ` ORDER BY ts DESC, rowid DESC LIMIT 1`
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		var id string
-		err := run.tr.DB().QueryRow(`SELECT id FROM exchanges
-			WHERE host=? AND method=? AND status=? AND ts>=?
-			ORDER BY ts DESC, rowid DESC LIMIT 1`, host, method, status, startTS-1).Scan(&id)
-		if err == nil && id != "" {
-			return id, nil
+		var ex webfuzzExchange
+		err := run.tr.DB().QueryRowContext(ctx, query, args...).Scan(&ex.ID, &ex.URL)
+		ex.Host = host
+		if err == nil && ex.ID != "" {
+			return ex, nil
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", err
+			return webfuzzExchange{}, err
 		}
 		if time.Now().After(deadline) {
-			return "", sql.ErrNoRows
+			return webfuzzExchange{}, sql.ErrNoRows
 		}
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return webfuzzExchange{}, ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }
 
+// webfuzzFindingHostMatch 判断 finding 是否与本次 host/URL 相关：
+// 文本（name/summary/evidence/report）出现 host，或其同任务证据快照的 URL
+// 命中 host / 本次 exchange URL。全部值经占位符绑定，不做 SQL 拼接。
+// $1=taskID，$2=host，$3=exchange URL。
+const webfuzzFindingHostMatch = `(
+	strpos(lower(f.name || ' ' || f.summary || ' ' || f.evidence || ' ' || f.report), lower($2)) > 0
+	OR EXISTS (
+		SELECT 1 FROM finding_traffic_bindings b
+		JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
+		WHERE b.finding_id=f.id AND (s.task_id=$1 OR s.task_id IS NULL)
+		  AND (strpos(lower(s.url), lower($2)) > 0 OR strpos(lower(s.url), lower($3)) > 0)
+	)
+)`
+
+// webfuzzEvidenceFinding 解析可挂证的 finding。返回 (findingID, bind, err)：
+//   - findingHint>0：必须属于 chosenTask 且与本次 host/URL 相关，否则拒绝（bind=false，
+//     不落新 finding、不挂证）；
+//   - findingHint<=0：优先取同任务中与本次 host/URL 相关的 finding（快照 URL 匹配优先）；
+//     无任何匹配则只建一条待复核的 WEBFUZZ_ANOMALY anomaly finding（不传 refs、
+//     不生成 finding_traffic_bindings），bind=false，绝不盲绑「该任务最新 finding」。
 func (s *Server) webfuzzEvidenceFinding(ctx context.Context, store *evidence.Store,
-	taskID, findingHint int64, exchangeID string, status int, tags, trigger string) (int64, error) {
+	taskID, findingHint int64, ex webfuzzExchange, status int, tags, trigger string) (int64, bool, error) {
+	if ex.Host == "" {
+		return 0, false, nil
+	}
 	if findingHint > 0 {
 		var ok bool
-		if err := s.m.pg.QueryRow(`SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1)`, findingHint).Scan(&ok); err == nil && ok {
-			return findingHint, nil
+		err := s.m.pg.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM findings f
+			WHERE f.id=$4 AND f.task_id=$1 AND `+webfuzzFindingHostMatch+`
+		)`, taskID, ex.Host, ex.URL, findingHint).Scan(&ok)
+		if err != nil {
+			return 0, false, err
 		}
+		if !ok {
+			log.Printf("[webfuzz] findingHint=%d 不属于任务 %d 或与本次 host/URL 无关，拒绝挂证", findingHint, taskID)
+			return 0, false, nil
+		}
+		return findingHint, true, nil
 	}
 	var findingID int64
-	err := s.m.pg.QueryRow(`SELECT id FROM findings WHERE task_id=$1 ORDER BY id DESC LIMIT 1`, taskID).Scan(&findingID)
+	err := s.m.pg.QueryRowContext(ctx, `
+		SELECT f.id FROM findings f
+		WHERE f.task_id=$1 AND `+webfuzzFindingHostMatch+`
+		ORDER BY EXISTS (
+			SELECT 1 FROM finding_traffic_bindings b
+			JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
+			WHERE b.finding_id=f.id AND (s.task_id=$1 OR s.task_id IS NULL)
+			  AND strpos(lower(s.url), lower($2)) > 0
+		) DESC, f.id DESC
+		LIMIT 1`, taskID, ex.Host, ex.URL).Scan(&findingID)
 	if err == nil && findingID > 0 {
-		return findingID, nil
+		return findingID, true, nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
+		return 0, false, err
 	}
-	// 任务尚无 finding：为异常响应建一条待复核 finding 作为证据挂点（pending 态，
-	// 不冒充已确认漏洞），再走 evidence.Store.Bind 绑定同一 exchange。
+	// 同任务无本次 host/URL 相关 finding：只落待复核 anomaly finding（pending 态，
+	// 不冒充已确认漏洞），不挂 traffic 证据、不写 finding_traffic_bindings。
 	var expID int64
-	if err := s.m.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil {
-		return 0, err
+	if err := s.m.pg.QueryRowContext(ctx, `SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil {
+		return 0, false, err
 	}
 	rec, err := store.Record(ctx, db.RecordFindingInput{
 		TaskID:        taskID,
@@ -191,12 +255,12 @@ func (s *Server) webfuzzEvidenceFinding(ctx context.Context, store *evidence.Sto
 		VulnClass:     "WEBFUZZ_ANOMALY",
 		Name:          "WebFuzz 异常响应证据",
 		Severity:      db.SeverityInfo,
-		Summary: fmt.Sprintf("WebFuzz 异常响应（status=%d，trigger=%s，tags=%s，exchange=%s），待人工复核",
-			status, trigger, tags, exchangeID),
+		Summary: fmt.Sprintf("WebFuzz 异常响应（status=%d，trigger=%s，tags=%s，host=%s，url=%s，exchange=%s），待人工复核",
+			status, trigger, tags, ex.Host, ex.URL, ex.ID),
 		Worker: "webfuzz",
 	}, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return rec.FindingID, nil
+	return rec.FindingID, false, nil
 }

@@ -186,7 +186,14 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 	// 普通 HTTP 请求与 HTTPS CONNECT 隧道都生成 Proxy-Authorization: Basic base64("令牌:")，
 	// 与 traffic/egress.go 的 parseProxyAuthTask 口径一致。不写内层请求头，避免
 	// CONNECT 隧道把能力凭据透传给目标站。
-	token := traffic.SignEgressTaskToken(chosenTask)
+	// P1-6：与 2.2 的活动轨迹回填同口径解析 chosenTask 的唯一 running intent，
+	// 签进令牌，使录制的 exchanges 带 (egress_task_id, intent_id) 归属；
+	// 无活动意图、多意图歧义或意图属于他任务时一律 0，不跨任务借用。
+	intentTask, intentID := s.m.pg.ActiveIntentForTasks(r.Context(), []int64{chosenTask})
+	if intentTask != chosenTask {
+		intentID = 0
+	}
+	token := traffic.SignEgressToken(chosenTask, intentID)
 	// 出网身份唯一来自 proxyURL.User（与 egressGate CONNECT 口径一致），
 	// 同时剥离内层 Proxy-Authorization、X-Artex-Task-Token 与 X-Artex-Intent-ID，
 	// 防止重放原文携带任意有效身份令牌绕过 chosenTask 的项目范围预检或伪造流量归属。
@@ -246,7 +253,7 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 	tagText := strings.Join(tags, ",")
 	var bindingID int64
 	if webfuzzAnomalyStatus(resp.StatusCode) {
-		bindingID = s.bindWebfuzzEvidence(r.Context(), run, chosenTask, req.FindingID,
+		bindingID = s.bindWebfuzzEvidence(r.Context(), run, chosenTask, intentID, req.FindingID,
 			target, httpReq.Method, resp.StatusCode, startTS, tags, trigger)
 	}
 	// 凭据剥离：请求原文与响应头作为证据落库前统一脱敏（范围预检/全量转义不变）。
