@@ -1,3 +1,16 @@
+## 0.18.527 — feat(arch/2.3)：设备流量并入 MITM 与 WebFuzz 高价值门槛/证据挂载
+
+**现状（架构任务 2.3）**：Android 走设备端 `tcpdump` pcap 旁路（绕过出网闸与范围判定，无下游消费者），iOS fail-closed；WebFuzz `exchanges`/`replay_flows` 无高价值标签与单任务次数上限，异常响应不挂证据。
+
+**落地（每任务一提交）**：
+- 先钉红断言 3 包编译红→实现绿。
+- 设备并入同一 MITM：`device/droid.go` `AttachHTTPProxy`/`DetachHTTPProxy`（`adb reverse` + `settings put global http_proxy`，非法端口先拒、失败回滚；tcpdump 降级诊断旁路）；`device/sentinel.go` iOS fail-closed；新增 `server/device_mitm.go` 本地受控转发端剥离设备自带身份头后仅拨同一项目 MITM 代理并注入 `SignEgressTaskToken(taskID)`，HTTP/CONNECT 全经出网闸与范围门；`db/schema_devices.sql`/`devices.go`/`server/devices_api.go` 增 `mitm_attach`/`mitm_detach` 归属桥，pcap 需显式 `diagnostic_bypass=true` 并告警审计。不新建 pcap→exchanges 解析器。
+- WebFuzz 门槛：`server/webfuzz_gate.go` 六类高价值标签 + 单任务上限 20 + 异常响应经 `evidence.Store.Bind` 挂证据；`db/schema_replay_flows.sql`/`replay_flows.go` 单语句原子 `ReserveWebfuzzQuota` 防并发超额；范围预检、身份头剥离、全量转义与凭据剥离保留。
+
+**验证**：`./device`、`./evidence`、`./db`、`./server` 相关定向全绿（70.7s，含设备经下发代理进入同一 MITM 索引与伪造令牌/范围外 403、非高价值 403 零落行/上限 429/异常响应 evidence 可查）；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿，未触 Tier-0。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.526 — feat(arch/2.2)：intent_id 归属与纯 Go 0 Token 静态过滤入图
 
 **现状（架构任务 2.2）**：`exchanges` 无 `intent_id`，`traffic_blob` 仅 host 范围门；`recordExchange` 无条件记录且不提取接口/参数，静态资源与动态接口同等待遇，无 0 Token 入图管线。

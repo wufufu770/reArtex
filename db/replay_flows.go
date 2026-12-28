@@ -1,17 +1,21 @@
 package db
 
 // L-04（0.15.242）WebFuzz 发包工作台：replay_flows 重放历史的存取层。
-// 职责边界：本层是纯存取（建表幂等 + 写入 + 按项目列历史）；范围预检（目标
-// host 必须在项目 scope 内，否则 403 且不落行）、受控出口发包、PNG 出图都在
-// server/webfuzz_api.go（业务规则不进存储层）。
+// 职责边界：本层是纯存取（建表幂等 + 写入 + 按项目列历史 + 单任务次数原子预留）；
+// 范围预检（目标 host 必须在项目 scope 内，否则 403 且不落行）、高价值门槛、
+// 受控出口发包、PNG 出图都在 server/webfuzz_api.go（业务规则不进存储层）。
 
 import (
-	_ "embed" // go:embed 的载体包
 	"database/sql"
+	_ "embed" // go:embed 的载体包
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 )
+
+// ErrWebfuzzQuotaExceeded 是单任务 WebFuzz 次数上限已达的闸门错误。
+var ErrWebfuzzQuotaExceeded = errors.New("webfuzz: 单任务重放次数上限已达")
 
 // replayFlowsSchemaSQL 是 replay_flows 的 DDL（db/schema_replay_flows.sql，幂等）。
 //
@@ -46,14 +50,21 @@ type ReplayFlow struct {
 	RespLen      int       `json:"resp_len"`
 	CapturePNG   string    `json:"capture_png"`
 	CreatedAt    time.Time `json:"created_at"`
+	// ARCH-2.3：归属任务、高价值标签、触发来源、异常响应证据绑定。
+	TaskID            int64  `json:"task_id"`
+	HighValueTags     string `json:"high_value_tags"`
+	Trigger           string `json:"trigger"`
+	EvidenceBindingID int64  `json:"evidence_binding_id"`
 }
 
-const replayFlowCols = `id, project_id, flow_id, request, status_code, response_head, resp_len, capture_png, created_at`
+const replayFlowCols = `id, project_id, flow_id, request, status_code, response_head, resp_len, capture_png, created_at,
+	task_id, high_value_tags, trigger, evidence_binding_id`
 
 func scanReplayFlow(row rowScanner) (*ReplayFlow, error) {
 	var f ReplayFlow
 	if err := row.Scan(&f.ID, &f.ProjectID, &f.FlowID, &f.Request, &f.StatusCode,
-		&f.ResponseHead, &f.RespLen, &f.CapturePNG, &f.CreatedAt); err != nil {
+		&f.ResponseHead, &f.RespLen, &f.CapturePNG, &f.CreatedAt,
+		&f.TaskID, &f.HighValueTags, &f.Trigger, &f.EvidenceBindingID); err != nil {
 		return nil, err
 	}
 	return &f, nil
@@ -62,6 +73,13 @@ func scanReplayFlow(row rowScanner) (*ReplayFlow, error) {
 // SaveReplayFlow 落一条重放记录，返回新行 id。request 必填（发包的原文就是
 // 证据本身）；其余字段允许零值（连接失败等场景下也要留痕尝试过什么）。
 func (d *DB) SaveReplayFlow(projectID int64, flowID, request string, statusCode int, responseHead string, respLen int) (int64, error) {
+	return d.SaveReplayFlowWithMeta(projectID, 0, flowID, request, statusCode, responseHead, respLen, "", "", 0)
+}
+
+// SaveReplayFlowWithMeta 落一条带任务归属/高价值标签/触发来源/证据绑定的重放记录。
+func (d *DB) SaveReplayFlowWithMeta(projectID, taskID int64, flowID, request string,
+	statusCode int, responseHead string, respLen int,
+	highValueTags, trigger string, evidenceBindingID int64) (int64, error) {
 	if err := d.ensureReplayFlowsSchema(); err != nil {
 		return 0, err
 	}
@@ -70,12 +88,48 @@ func (d *DB) SaveReplayFlow(projectID int64, flowID, request string, statusCode 
 	}
 	var id int64
 	if err := d.QueryRow(`INSERT INTO replay_flows
-		(project_id, flow_id, request, status_code, response_head, resp_len)
-		VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-		projectID, flowID, request, statusCode, responseHead, respLen).Scan(&id); err != nil {
+		(project_id, task_id, flow_id, request, status_code, response_head, resp_len,
+		 high_value_tags, trigger, evidence_binding_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+		projectID, taskID, flowID, request, statusCode, responseHead, respLen,
+		highValueTags, trigger, evidenceBindingID).Scan(&id); err != nil {
 		return 0, fmt.Errorf("重放记录落库失败: %w", err)
 	}
 	return id, nil
+}
+
+// ReserveWebfuzzQuota 在发包前为 taskID 原子预留一次重放配额。
+// 单个事务语句完成 INSERT/UPDATE + 上限判定，返回已用次数；达上限返回
+// ErrWebfuzzQuotaExceeded（不发包、不落 replay_flows 行）。
+func (d *DB) ReserveWebfuzzQuota(taskID int64, limit int) (int, error) {
+	if err := d.ensureReplayFlowsSchema(); err != nil {
+		return 0, err
+	}
+	if taskID <= 0 || limit <= 0 {
+		return 0, fmt.Errorf("webfuzz: 非法任务或次数上限")
+	}
+	var used int
+	err := d.QueryRow(`INSERT INTO webfuzz_task_budget(task_id, used) VALUES ($1, 1)
+		ON CONFLICT (task_id) DO UPDATE SET used = webfuzz_task_budget.used + 1, updated_at = now()
+		WHERE webfuzz_task_budget.used < $2
+		RETURNING used`, taskID, limit).Scan(&used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return limit, ErrWebfuzzQuotaExceeded
+	}
+	return used, err
+}
+
+// CountWebfuzzTaskReplays 查单任务已预留的重放次数（观测面）。
+func (d *DB) CountWebfuzzTaskReplays(taskID int64) (int, error) {
+	if err := d.ensureReplayFlowsSchema(); err != nil {
+		return 0, err
+	}
+	var used int
+	err := d.QueryRow(`SELECT used FROM webfuzz_task_budget WHERE task_id=$1`, taskID).Scan(&used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return used, err
 }
 
 // GetReplayFlow 按 id 取重放记录（不存在返回 nil, nil）。
@@ -98,6 +152,15 @@ func (d *DB) SetReplayFlowCapture(id int64, path string) error {
 		return err
 	}
 	_, err := d.Exec(`UPDATE replay_flows SET capture_png=$2 WHERE id=$1`, id, path)
+	return err
+}
+
+// SetReplayFlowEvidence 回写异常响应绑定的 evidence 证据 id。
+func (d *DB) SetReplayFlowEvidence(id, bindingID int64) error {
+	if err := d.ensureReplayFlowsSchema(); err != nil {
+		return err
+	}
+	_, err := d.Exec(`UPDATE replay_flows SET evidence_binding_id=$2 WHERE id=$1`, id, bindingID)
 	return err
 }
 

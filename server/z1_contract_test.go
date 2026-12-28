@@ -233,7 +233,7 @@ func TestZ1FixWebFuzzHTTPSFlowTokenAndCA(t *testing.T) {
 	flowID := "z1-https-flow"
 	z1SeedFlowScheme(t, run, flowID, "https")
 	rawReq := fmt.Sprintf("GET /z1 HTTP/1.1\r\nHost: %s\r\nUser-Agent: z1-webfuzz\r\n\r\n", proxyAddr)
-	body := fmt.Sprintf(`{"project_id":%d,"flow_id":%q,"request":%q}`, f.projectID, flowID, rawReq)
+	body := fmt.Sprintf(`{"project_id":%d,"flow_id":%q,"manual":true,"request":%q}`, f.projectID, flowID, rawReq)
 	w := f.request(http.MethodPost, "/api/webfuzz/replay", body)
 	if w.Code != 200 {
 		t.Fatalf("HTTPS 来源流量重放应 200: %d %s", w.Code, w.Body.String())

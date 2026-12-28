@@ -12,5 +12,24 @@ CREATE TABLE IF NOT EXISTS replay_flows (
     id BIGSERIAL PRIMARY KEY, project_id BIGINT NOT NULL, flow_id TEXT NOT NULL DEFAULT '',
     request TEXT NOT NULL, status_code INT NOT NULL DEFAULT 0, response_head TEXT NOT NULL DEFAULT '',
     resp_len INT NOT NULL DEFAULT 0, capture_png TEXT NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- ARCH-2.3：高价值门槛与单任务次数上限、异常响应证据绑定。
+    task_id BIGINT NOT NULL DEFAULT 0,
+    high_value_tags TEXT NOT NULL DEFAULT '',
+    trigger TEXT NOT NULL DEFAULT '',
+    evidence_binding_id BIGINT NOT NULL DEFAULT 0);
+-- 老库幂等补列（CREATE TABLE IF NOT EXISTS 不改既有表结构）。
+ALTER TABLE replay_flows ADD COLUMN IF NOT EXISTS task_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE replay_flows ADD COLUMN IF NOT EXISTS high_value_tags TEXT NOT NULL DEFAULT '';
+ALTER TABLE replay_flows ADD COLUMN IF NOT EXISTS trigger TEXT NOT NULL DEFAULT '';
+ALTER TABLE replay_flows ADD COLUMN IF NOT EXISTS evidence_binding_id BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_replay_flows_project ON replay_flows(project_id);
+CREATE INDEX IF NOT EXISTS idx_replay_flows_task ON replay_flows(task_id);
+
+-- ARCH-2.3：单任务 WebFuzz 次数账本。每次通过门槛的重放在发包前原子
+-- 预留一格（ON CONFLICT ... WHERE used < limit RETURNING used），并发下
+-- 不会出现「同时读到旧计数 → 双双放行」的超额。
+CREATE TABLE IF NOT EXISTS webfuzz_task_budget (
+    task_id BIGINT PRIMARY KEY,
+    used INT NOT NULL DEFAULT 0 CHECK (used >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now());

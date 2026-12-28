@@ -323,7 +323,7 @@ func TestWebfuzzReplayScopedEgressHTTP(t *testing.T) {
 	// 范围内重放：真实打到回环目标，状态码/响应长度如实落 replay_flows。
 	hostPort := strings.TrimPrefix(f.target.URL, "http://")
 	reqText := "GET / HTTP/1.1\r\nHost: " + hostPort + "\r\nUser-Agent: webfuzz-test\r\n\r\n"
-	body = fmt.Sprintf(`{"project_id":%d,"flow_id":"","request":%s}`, f.projectID, mitmJSONString(reqText))
+	body = fmt.Sprintf(`{"project_id":%d,"flow_id":"","manual":true,"request":%s}`, f.projectID, mitmJSONString(reqText))
 	rec := f.request(http.MethodPost, "/api/webfuzz/replay", body)
 	if rec.Code != 200 {
 		t.Fatalf("范围内 replay 失败 %d: %s", rec.Code, rec.Body)
@@ -379,7 +379,10 @@ func TestWebfuzzReplayScopedEgressHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = f.s.m.pg.Exec(`DELETE FROM replay_flows WHERE project_id=$1`, p3); _, _ = f.s.m.pg.Exec(`DELETE FROM personal_projects WHERE id=$1`, p3) })
+	t.Cleanup(func() {
+		_, _ = f.s.m.pg.Exec(`DELETE FROM replay_flows WHERE project_id=$1`, p3)
+		_, _ = f.s.m.pg.Exec(`DELETE FROM personal_projects WHERE id=$1`, p3)
+	})
 	if rec := f.request(http.MethodPost, fmt.Sprintf("/api/mitm/projects/%d/start", p3), ""); rec.Code != 200 {
 		t.Fatalf("空范围项目 start 失败 %d: %s", rec.Code, rec.Body)
 	}
@@ -412,7 +415,7 @@ func TestWebfuzzCapturePNG(t *testing.T) {
 	_, _ = f.startProxy(t)
 
 	hostPort := strings.TrimPrefix(f.target.URL, "http://")
-	body := fmt.Sprintf(`{"project_id":%d,"request":"GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: webfuzz-cap\r\n\r\n"}`,
+	body := fmt.Sprintf(`{"project_id":%d,"manual":true,"request":"GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: webfuzz-cap\r\n\r\n"}`,
 		f.projectID, hostPort)
 	rec := f.request(http.MethodPost, "/api/webfuzz/replay", body)
 	if rec.Code != 200 {

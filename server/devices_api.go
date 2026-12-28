@@ -34,6 +34,11 @@ import (
 	"github.com/Autumn-27/artex/device"
 )
 
+// arch23PcapWarning 是设备端 tcpdump 诊断旁路的显式告警（绕过出网闸/范围门）。
+const arch23PcapWarning = "pcap 诊断旁路绕过平台 MITM 出网闸与范围判定、不入 traffic 索引，不得作为设备流量入口"
+
+var errDeviceDiagnosticBypassRequired = errors.New("pcap 诊断旁路绕过平台出网闸与范围判定，须显式 diagnostic_bypass=true 确认")
+
 // isDeviceNotRegistered 仅判定「设备确实未登记」这一确定语义。
 // GetDevice 的其他错误（DB 连接断开、查询失败等）绝不能当成未登记，
 // 否则会返回 404 并写入虚假的「未登记拒绝调用」审计，污染审计链。
@@ -43,17 +48,20 @@ func isDeviceNotRegistered(err error) bool {
 
 // deviceCallReq 是能力调用请求体。
 type deviceCallReq struct {
-	TaskID     int64  `json:"task_id"`    // 0=无关联任务（审计里如实记 0）
-	Capability string `json:"capability"` // shell|file_list|capture_start|capture_stop|app_info|debug
-	Command    string `json:"command"`    // shell 用
-	Path       string `json:"path"`       // file_list 用
-	Bundle     string `json:"bundle"`     // app_info/debug 用
+	TaskID           int64  `json:"task_id"`           // 0=无关联任务（审计里如实记 0）
+	ProjectID        int64  `json:"project_id"`        // mitm_attach 用：项目 MITM 代理归属
+	DiagnosticBypass bool   `json:"diagnostic_bypass"` // capture_start 用：显式确认 pcap 绕过出网闸
+	Capability       string `json:"capability"`        // shell|file_list|capture_start|capture_stop|app_info|debug|mitm_attach|mitm_detach
+	Command          string `json:"command"`           // shell 用
+	Path             string `json:"path"`              // file_list 用
+	Bundle           string `json:"bundle"`            // app_info/debug 用
 }
 
 // deviceCapabilityOK 判能力词表。
 func deviceCapabilityOK(c string) bool {
 	switch c {
-	case "shell", "file_list", "capture_start", "capture_stop", "app_info", "debug":
+	case "shell", "file_list", "capture_start", "capture_stop", "app_info", "debug",
+		"mitm_attach", "mitm_detach":
 		return true
 	}
 	return false
@@ -183,7 +191,7 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !deviceCapabilityOK(req.Capability) {
-		writeErr(w, 400, "capability 只允许 shell|file_list|capture_start|capture_stop|app_info|debug")
+		writeErr(w, 400, "capability 只允许 shell|file_list|capture_start|capture_stop|app_info|debug|mitm_attach|mitm_detach")
 		return
 	}
 	id := r.PathValue("id")
@@ -244,6 +252,12 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 			result = files
 		}
 	case "capture_start":
+		// ARCH-2.3：设备端 tcpdump pcap 是诊断/取证旁路，绕过出网闸与范围判定，
+		// 默认 fail-closed；只有 operator 显式确认诊断旁路才允许启动并留告警审计。
+		if !req.DiagnosticBypass {
+			callErr = errDeviceDiagnosticBypassRequired
+			break
+		}
 		var cid string
 		cid, callErr = bridge.StartCapture(ctx, id)
 		if callErr == nil {
@@ -252,10 +266,13 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 				t := req.TaskID
 				taskID = &t
 			}
-			if err := pg.StartDeviceCapture(cid, id, taskID); err != nil {
+			if err := pg.StartDeviceCaptureWithWarning(cid, id, taskID, arch23PcapWarning); err != nil {
 				callErr = err
 			} else {
-				result = map[string]any{"capture_id": cid}
+				s.auditDeviceEvent("device.capture.diagnostic_bypass", arch23PcapWarning, tool, map[string]any{
+					"device_id": id, "platform": row.Platform, "capture_id": cid, "task_id": req.TaskID,
+				})
+				result = map[string]any{"capture_id": cid, "diagnostic_warning": arch23PcapWarning}
 			}
 		}
 	case "capture_stop":
@@ -275,6 +292,15 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 		case owner != id:
 			callErr = device.ErrDeviceOutOfScope
 		default:
+			mode, modeErr := pg.DeviceCaptureMode(captureID)
+			if modeErr != nil {
+				callErr = modeErr
+				break
+			}
+			if mode == "mitm_proxy" {
+				callErr = errors.New("MITM 归属会话须用 mitm_detach 收尾，不能用 capture_stop")
+				break
+			}
 			var p string
 			p, callErr = bridge.StopCapture(ctx, id, captureID)
 			if callErr == nil {
@@ -284,9 +310,14 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 					// 只回 capture_id 与文件名：宿主机 pcap 落盘目录属内部部署细节，
 					// 不随能力调用回显；DB 内仍保存宿主机路径供运维取证。
 					result = captureStopResult(captureID, p)
+					result.(map[string]any)["diagnostic_warning"] = arch23PcapWarning
 				}
 			}
 		}
+	case "mitm_attach":
+		result, callErr = s.deviceMitmAttach(ctx, row, req)
+	case "mitm_detach":
+		result, callErr = s.deviceMitmDetach(ctx, row)
 	case "app_info":
 		if req.Bundle != "" && !device.BundleInScope(row.Scope, req.Bundle) {
 			callErr = device.ErrDeviceOutOfScope
@@ -307,12 +338,20 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 		reason := callErr.Error()
 		status := 502
 		switch {
-		case errors.Is(callErr, device.ErrDeviceOutOfScope):
+		case errors.Is(callErr, device.ErrDeviceOutOfScope),
+			errors.Is(callErr, errDeviceDiagnosticBypassRequired),
+			errors.Is(callErr, errDeviceMitmScope):
 			action = "device.call.rejected"
 			status = 403
 		case errors.Is(callErr, db.ErrDeviceCaptureNotFound):
 			action = "device.call.rejected"
 			status = 404
+		case errors.Is(callErr, errDeviceMitmNotRunning), errors.Is(callErr, errDeviceMitmNotBound):
+			action = "device.call.rejected"
+			status = 409
+		case errors.Is(callErr, errDeviceMitmBadRequest):
+			action = "device.call.rejected"
+			status = 400
 		case errors.Is(callErr, device.ErrToolMissing):
 			status = 503
 		}

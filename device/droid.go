@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -175,10 +176,79 @@ func (b *DroidBridge) ListFiles(ctx context.Context, deviceID, path string) ([]s
 	return files, nil
 }
 
+// validProxyPort 只接受 1..65535 的规范十进制端口（无前导零/空白/元字符）。
+// 端口会进 adb reverse 与 adb shell settings 的 argv，绝不允许设备端 shell
+// 解释的元字符；非法端口在触碰 adb 之前拒绝（fail-closed）。
+func validProxyPort(port string) (string, bool) {
+	if len(port) == 0 || len(port) > 5 || port[0] == '0' {
+		return "", false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", false
+	}
+	return strconv.Itoa(n), true
+}
+
+// AttachHTTPProxy 把设备 HTTP(S) 流量指向平台受控的本地代理入口：
+// adb reverse tcp:<port> tcp:<port> + settings put global http_proxy 127.0.0.1:<port>。
+// 宿主机侧只监听 127.0.0.1 且唯一出口是同一项目 MITM 代理（带任务令牌），
+// 设备侧不安装常驻服务、不写持久化脚本——「无持久化」边界不变。
+func (b *DroidBridge) AttachHTTPProxy(ctx context.Context, deviceID, port string) error {
+	p, ok := validProxyPort(port)
+	if !ok {
+		return fmt.Errorf("代理端口非法（应为 1..65535 十进制端口）：%q", port)
+	}
+	if strings.TrimSpace(deviceID) == "" {
+		return fmt.Errorf("设备 id 为空")
+	}
+	if _, err := b.adb(ctx, "-s", deviceID, "reverse", "tcp:"+p, "tcp:"+p); err != nil {
+		return fmt.Errorf("adb reverse 设备代理端口 %s 失败: %w", p, err)
+	}
+	// settings put global http_proxy 只接受 host:port（不含 userinfo）；
+	// 任务身份由宿主机转发端在出网前注入 Proxy-Authorization，与 MITM egress 闸同口径。
+	if _, err := b.adb(ctx, "-s", deviceID, "shell", "settings", "put", "global",
+		"http_proxy", "127.0.0.1:"+p); err != nil {
+		_, _ = b.adb(ctx, "-s", deviceID, "reverse", "--remove", "tcp:"+p)
+		return fmt.Errorf("下发设备端全局代理失败: %w", err)
+	}
+	return nil
+}
+
+// DetachHTTPProxy 撤销设备端全局代理与 adb reverse 端口映射。
+func (b *DroidBridge) DetachHTTPProxy(ctx context.Context, deviceID, port string) error {
+	p, ok := validProxyPort(port)
+	if !ok {
+		return fmt.Errorf("代理端口非法（应为 1..65535 十进制端口）：%q", port)
+	}
+	if strings.TrimSpace(deviceID) == "" {
+		return fmt.Errorf("设备 id 为空")
+	}
+	_, proxyErr := b.adb(ctx, "-s", deviceID, "shell", "settings", "delete", "global", "http_proxy")
+	_, revErr := b.adb(ctx, "-s", deviceID, "reverse", "--remove", "tcp:"+p)
+	if proxyErr != nil {
+		return fmt.Errorf("清理设备端全局代理失败: %w", proxyErr)
+	}
+	if revErr != nil {
+		return fmt.Errorf("清理 adb reverse 端口 %s 失败: %w", p, revErr)
+	}
+	return nil
+}
+
 // StartCapture 用设备端 tcpdump 起 pcap 抓包（root 前置），captureID 由
 // 本层生成并返回，设备端文件名由它派生；StopCapture 终止并 pull 回本地
 // 由服务层落盘。设备端后台进程只写 /sdcard 下自己的 capture 文件，
 // 无任何回连/常驻服务安装——「无持久化」边界。
+//
+// ARCH-2.3：pcap 是**诊断/取证旁路**，不是设备流量入口——它绕过平台 MITM
+// 出网闸与范围判定、不入 traffic 索引；服务层必须默认拒绝，并在 operator
+// 显式确认诊断旁路后才允许启动，同时留告警与审计。设备流量统一走
+// AttachHTTPProxy → 项目 MITM 代理。
 func (b *DroidBridge) StartCapture(ctx context.Context, deviceID string) (string, error) {
 	captureID, err := newCaptureID()
 	if err != nil {

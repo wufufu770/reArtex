@@ -64,6 +64,15 @@ func (b *SentinelBridge) StopCapture(ctx context.Context, deviceID, captureID st
 	return "", fmt.Errorf("%w: iOS 抓包需要越狱设备端工具链（rvictl/pcapd），未标定（fail-closed）", ErrToolMissing)
 }
 
+// AttachHTTPProxy / DetachHTTPProxy：iOS 设备侧代理配置需 aesxp/配置描述文件或
+// 越狱工具链，Linux 桥未标定——显式拒绝，不降级到 pcap 旁路（fail-closed）。
+func (b *SentinelBridge) AttachHTTPProxy(ctx context.Context, deviceID, port string) error {
+	return fmt.Errorf("%w: iOS 代理配置下发未标定（fail-closed，不降级到 pcap 旁路）", ErrToolMissing)
+}
+func (b *SentinelBridge) DetachHTTPProxy(ctx context.Context, deviceID, port string) error {
+	return fmt.Errorf("%w: iOS 代理配置清理未标定（fail-closed）", ErrToolMissing)
+}
+
 // DebugApp 需要 frida 工具链；缺失显式拒绝。
 func (b *SentinelBridge) DebugApp(ctx context.Context, deviceID, bundleID string) error {
 	if _, err := lookTool("frida"); err != nil {

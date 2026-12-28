@@ -56,18 +56,24 @@ const (
 )
 
 type webfuzzReplayRequest struct {
-	ProjectID int64  `json:"project_id"`
-	FlowID    string `json:"flow_id"` // 来源流量 exchanges.id，可空（纯手写包）
-	Request   string `json:"request"` // 改包后的请求原文（方法 + URL + 头 + 体）
+	ProjectID     int64    `json:"project_id"`
+	FlowID        string   `json:"flow_id"`         // 来源流量 exchanges.id，可空（纯手写包）
+	Request       string   `json:"request"`         // 改包后的请求原文（方法 + URL + 头 + 体）
+	Manual        bool     `json:"manual"`          // 人工勾选：显式允许非高价值接口重放
+	HighValueTags []string `json:"high_value_tags"` // 人工勾选的高价值标签（非空即人工触发）
+	FindingID     int64    `json:"finding_id"`      // 可选：异常响应证据绑定到指定 finding
 }
 
 type webfuzzReplay struct {
-	ID         int64  `json:"id"`
-	FlowID     string `json:"flow_id,omitempty"`
-	StatusCode int    `json:"status_code"`
-	RespLen    int    `json:"resp_len"`
-	CapturePNG string `json:"capture_png,omitempty"` // replay_capture 产物哈希
-	Error      string `json:"error,omitempty"`       // 发包失败（连接层）时的说明
+	ID                int64    `json:"id"`
+	FlowID            string   `json:"flow_id,omitempty"`
+	StatusCode        int      `json:"status_code"`
+	RespLen           int      `json:"resp_len"`
+	CapturePNG        string   `json:"capture_png,omitempty"`         // replay_capture 产物哈希
+	Error             string   `json:"error,omitempty"`               // 发包失败（连接层）时的说明
+	HighValueTags     []string `json:"high_value_tags,omitempty"`     // ARCH-2.3 命中的高价值标签
+	Trigger           string   `json:"trigger,omitempty"`             // high_value | manual
+	EvidenceBindingID int64    `json:"evidence_binding_id,omitempty"` // 异常响应挂 evidence 的绑定 id
 }
 
 // webfuzzReplayHandler 是工作台的主入口。全部校验在任何出网字节之前完成。
@@ -101,11 +107,15 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 	// 协议来源：来源流量（有 FlowID 时，含 HTTPS）> 改包原文的绝对形态 > 默认 http。
 	// 不能再无条件覆盖成 http，否则 HTTPS 来源流量会走明文/错误的 CONNECT 路径。
 	scheme := strings.ToLower(httpReq.URL.Scheme)
+	flowURL := ""
 	if strings.TrimSpace(req.FlowID) != "" {
-		if srcScheme, err := webfuzzFlowScheme(r.Context(), run, req.FlowID); err != nil {
+		srcScheme, srcURL, err := webfuzzFlowMeta(r.Context(), run, req.FlowID)
+		if err != nil {
 			writeErr(w, 404, "来源流量不存在: "+req.FlowID)
 			return
-		} else if srcScheme = strings.ToLower(strings.TrimSpace(srcScheme)); srcScheme != "" {
+		}
+		flowURL = srcURL
+		if srcScheme = strings.ToLower(strings.TrimSpace(srcScheme)); srcScheme != "" {
 			scheme = srcScheme
 		}
 	}
@@ -154,6 +164,24 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// ARCH-2.3 高价值门槛：仅对登录/鉴权/上传/支付/参数敏感/状态变更标签
+	// 或人工勾选（manual / high_value_tags 非空）触发；禁止全量 fuzz。
+	var tags []string
+	trigger := ""
+	manualTags := normalizeWebfuzzTags(req.HighValueTags)
+	switch {
+	case req.Manual, len(manualTags) > 0:
+		trigger = "manual"
+		tags = manualTags
+	default:
+		tags = webfuzzHighValueTags(httpReq.Method, req.Request, flowURL)
+		if len(tags) == 0 {
+			writeErr(w, 403, "非高价值接口且未人工勾选：WebFuzz 禁止全量 fuzz")
+			return
+		}
+		trigger = "high_value"
+	}
+
 	// 出包：任务令牌放在 proxyURL.User（userinfo 的用户位、空口令），Go 会为
 	// 普通 HTTP 请求与 HTTPS CONNECT 隧道都生成 Proxy-Authorization: Basic base64("令牌:")，
 	// 与 traffic/egress.go 的 parseProxyAuthTask 口径一致。不写内层请求头，避免
@@ -184,30 +212,55 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 	// WEBFUZZ-CONN-1：每次重放新建 Transport，不关空闲连接会为每个经本地代理的
 	// 请求留下一个 keep-alive 连接到进程退出（长时间压测会耗尽 fd）。
 	defer client.CloseIdleConnections()
+	// ARCH-2.3 单任务次数上限：所有预检（范围/高价值/CA）通过后才原子预留一格，
+	// 超额 429 且不发包、不落 replay_flows。
+	if _, err := s.m.pg.ReserveWebfuzzQuota(chosenTask, webfuzzMaxPerTask); err != nil {
+		if errors.Is(err, db.ErrWebfuzzQuotaExceeded) {
+			writeErr(w, 429, err.Error())
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	startTS := time.Now().Unix()
 	resp, err := client.Do(httpReq.WithContext(r.Context()))
 	if err != nil {
 		// 连接层失败也是一次真实尝试：照实落行（status 0 + 错误说明），历史里
 		// 看得见试过什么。这不是范围拒绝——范围拒绝在上一段就已返回。
 		msg := clipString("REPLAY_ERROR: "+err.Error(), 500)
-		id, saveErr := s.m.pg.SaveReplayFlow(req.ProjectID, req.FlowID, req.Request, 0, msg, 0)
+		safeReq, _ := credentialRedact(req.Request)
+		id, saveErr := s.m.pg.SaveReplayFlowWithMeta(req.ProjectID, chosenTask, req.FlowID,
+			safeReq, 0, msg, 0, strings.Join(tags, ","), trigger, 0)
 		if saveErr != nil {
 			writeErr(w, 500, saveErr.Error())
 			return
 		}
-		writeJSON(w, 200, webfuzzReplay{ID: id, FlowID: req.FlowID, Error: err.Error()})
+		writeJSON(w, 200, webfuzzReplay{ID: id, FlowID: req.FlowID, Error: err.Error(),
+			HighValueTags: tags, Trigger: trigger})
 		return
 	}
 	defer resp.Body.Close()
 	body, truncated := readCapped(resp.Body, webfuzzRespCap)
 	respLen := len(body)
 	head := webfuzzResponseHead(resp, respLen, truncated)
-	id, err := s.m.pg.SaveReplayFlow(req.ProjectID, req.FlowID, req.Request, resp.StatusCode, head, respLen)
+	tagText := strings.Join(tags, ",")
+	var bindingID int64
+	if webfuzzAnomalyStatus(resp.StatusCode) {
+		bindingID = s.bindWebfuzzEvidence(r.Context(), run, chosenTask, req.FindingID,
+			target, httpReq.Method, resp.StatusCode, startTS, tags, trigger)
+	}
+	// 凭据剥离：请求原文与响应头作为证据落库前统一脱敏（范围预检/全量转义不变）。
+	safeReq, _ := credentialRedact(req.Request)
+	safeHead, _ := credentialRedact(head)
+	id, err := s.m.pg.SaveReplayFlowWithMeta(req.ProjectID, chosenTask, req.FlowID,
+		safeReq, resp.StatusCode, safeHead, respLen, tagText, trigger, bindingID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, webfuzzReplay{ID: id, FlowID: req.FlowID,
-		StatusCode: resp.StatusCode, RespLen: respLen})
+		StatusCode: resp.StatusCode, RespLen: respLen,
+		HighValueTags: tags, Trigger: trigger, EvidenceBindingID: bindingID})
 }
 
 // hostInList 与 traffic.hostAllowed 同语义的范围匹配（trim + EqualFold 精确比较）。
@@ -245,17 +298,18 @@ func webfuzzMITMCAPool(s *Server, projectID int64, run *mitmRun) (*x509.CertPool
 	return pool, nil
 }
 
-// webfuzzFlowScheme 取来源流量的 scheme（https 与否决定重放走不走 CONNECT）。
-// 复用 ReadEvidence 只为读 URL——正文读进来即刻丢弃，不复制不持有。
-func webfuzzFlowScheme(ctx context.Context, run *mitmRun, flowID string) (string, error) {
-	scheme := ""
+// webfuzzFlowMeta 取来源流量的 scheme 与 URL（scheme 决定是否走 CONNECT，
+// URL 参与高价值标签判定）。复用 ReadEvidence 只为读元数据，不持有正文。
+func webfuzzFlowMeta(ctx context.Context, run *mitmRun, flowID string) (string, string, error) {
+	scheme, flowURL := "", ""
 	err := run.tr.ReadEvidence(ctx, []string{flowID}, func(e traffic.EvidenceExchange) error {
+		flowURL = e.URL
 		if u, err := url.Parse(e.URL); err == nil && u.Scheme != "" {
 			scheme = u.Scheme
 		}
 		return nil
 	})
-	return scheme, err
+	return scheme, flowURL, err
 }
 
 func readCapped(r io.Reader, cap int) ([]byte, bool) {

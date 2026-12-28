@@ -39,6 +39,11 @@ type Bridge interface {
 	DebugApp(ctx context.Context, deviceID, bundleID string) error
 	// AppInfo 查询授权 bundle 的应用信息。
 	AppInfo(ctx context.Context, deviceID, bundleID string) (map[string]any, error)
+	// AttachHTTPProxy 下发设备侧 HTTP(S) 代理配置：port 是平台受控转发端的
+	// 十进制端口（1..65535），Android 走 adb reverse + 全局代理；iOS fail-closed。
+	AttachHTTPProxy(ctx context.Context, deviceID, port string) error
+	// DetachHTTPProxy 撤销设备侧代理配置与端口映射。
+	DetachHTTPProxy(ctx context.Context, deviceID, port string) error
 }
 
 // BridgeFor 按 platform 返回驱动（任务卡骨架）。android→DroidBridge，
