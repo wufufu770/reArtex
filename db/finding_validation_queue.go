@@ -428,13 +428,14 @@ func (d *DB) execValidationCAS(ctx context.Context, id int64, owner, setClause s
 	return nil
 }
 
-// truncateValidationError 先把非法 UTF-8 归一为 U+FFFD，再按 UTF-8 字符边界把
-// 失败原因截到 limit 字节以内。直接按字节切片会在多字节汉字中间劈碎码点，PG
-// （UTF8 编码）报 22021 invalid byte sequence，导致状态迁移失败、行滞留在 leased
-// （S3-22A P2-3）；上游错误文本自身含非法 UTF-8 时即便未触发截断同样会 22021
-// （S3-23A 发现 3），故入口必须先 strings.ToValidUTF8。
+// truncateValidationError 复用同包 utf8Clean 去掉 NUL 并把非法 UTF-8 归一为
+// U+FFFD，再按 UTF-8 字符边界把失败原因截到 limit 字节以内。直接按字节切片会在
+// 多字节汉字中间劈碎码点，PG（UTF8 编码）报 22021 invalid byte sequence，导致状态
+// 迁移失败、行滞留在 leased（S3-22A P2-3）；上游错误文本自身含非法 UTF-8 即便未
+// 触发截断同样会 22021（S3-23A 发现 3），NUL 虽是合法 UTF-8 却被 PG text 拒绝
+// （S3-24B 发现 1/2），故入口必须先 utf8Clean。
 func truncateValidationError(s string, limit int) string {
-	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = utf8Clean(s)
 	if limit <= 0 || len(s) <= limit {
 		return s
 	}
@@ -457,6 +458,7 @@ func (d *DB) FinishValidation(ctx context.Context, id int64, ok bool, errMsg str
 // 带 status='leased' AND lease_owner=$owner 归属 CAS（C-P2-1/C-P2-7）：租约过期
 // 重租给别的 worker 后，旧 worker 的迟到收尾不再覆盖新租约的结果。
 func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, code, errMsg string, owner ...string) error {
+	code = utf8Clean(code)
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
@@ -485,6 +487,7 @@ func (d *DB) FinishValidationWithCode(ctx context.Context, id int64, ok bool, co
 // 确定性失败（RETEST-TASKLESS-1：finding 无任务身份时永远拿不到 SoD 任务
 // 上下文）。attempts 不变，status='dead'，等待人工处理；同样受归属 CAS 约束。
 func (d *DB) AbandonValidation(ctx context.Context, id int64, code, errMsg string, owner ...string) error {
+	code = utf8Clean(code)
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}
@@ -516,6 +519,7 @@ func (d *DB) SetValidationRetest(ctx context.Context, id, retestID int64, owner 
 func (d *DB) FailValidationConflictWithCode(ctx context.Context, id int64, code, reason string, owner ...string) error {
 	// 不经 execValidationCAS，故在此单独清场（含错误路径）。
 	defer clearValidationLeaseOwner(d, ctx)
+	code = utf8Clean(code)
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}

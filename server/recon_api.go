@@ -217,7 +217,8 @@ func (s *Server) reconToolFor(source string) actool.CoreTool {
 			// 运行期双闸：装配后验证态可能被清（改凭据/停用）——再次核对可用名单。
 			usable, uerr := s.m.PG().ListUsableReconSources()
 			if uerr != nil {
-				return actool.Errorf("可用源读取失败: " + uerr.Error()), nil
+				log.Printf("[recon] 工具 %s 可用源读取失败（不回显 agent）: %v", source, uerr)
+				return actool.Errorf(reconVerifyFailureReason), nil
 			}
 			ok := false
 			for _, u := range usable {
@@ -249,20 +250,24 @@ func (s *Server) reconToolFor(source string) actool.CoreTool {
 			}
 			client, cerr := s.buildReconClient(source, "", "")
 			if cerr != nil {
-				return actool.Errorf("客户端构造失败（凭据不可用?）: " + cerr.Error()), nil
+				log.Printf("[recon] 工具 %s 客户端构造失败（不回显 agent）: %v", source, cerr)
+				return actool.Errorf(reconVerifyFailureReason), nil
 			}
 			hits, serr := client.Search(ctx, a.Query, size)
 			if serr != nil {
-				// 受控出口失败（代理挂/超时/平台错）如实上抛——fail-closed，
-				// 绝不回退直连，也绝不伪装成「没有结果」。
-				return actool.Errorf("查询失败: " + serr.Error()), nil
+				// 受控出口失败（代理挂/超时/平台错）fail-closed，绝不回退直连，
+				// 也绝不伪装成「没有结果」；底层错误只记服务端日志，工具面只回固定文案，
+				// 避免表名/SQLSTATE/密钥路径随 tool_result 进入 LLM 转录。
+				log.Printf("[recon] 工具 %s 查询失败（不回显 agent）: %v", source, serr)
+				return actool.Errorf(reconVerifyFailureReason), nil
 			}
 			if len(hits) == 0 {
 				return actool.Text("没有命中的资产——换个查询语句。"), nil
 			}
 			upserted, dropped, ierr := s.ingestReconHits(source, hits)
 			if ierr != nil {
-				return actool.Errorf("入库失败: " + ierr.Error()), nil
+				log.Printf("[recon] 工具 %s 入库失败（不回显 agent）: %v", source, ierr)
+				return actool.Errorf(reconVerifyFailureReason), nil
 			}
 			msg := strconv.Itoa(len(hits)) + " 条命中，已消毒入库 " + strconv.Itoa(upserted) + " 条。"
 			if dropped > 0 {

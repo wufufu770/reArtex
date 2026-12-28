@@ -213,6 +213,10 @@ func (s *Server) openWorkspaceControlled(abs string, flags int) (*os.File, error
 }
 
 // openWorkspaceDirControlled 受控打开工作区目录句柄并做 fd 实路径复核。
+// 与 openWorkspaceControlled 同口径：非 Windows 用 O_NONBLOCK 打开，避免 agent
+// 预置的 FIFO 在打开阶段永久阻塞（S3-24A 发现 1/2，wsList/wsUpload 也会被挂死）；
+// Windows 无 O_NONBLOCK 语义，先 Lstat 拒非目录。checkWorkspaceFD 通过后清掉
+// O_NONBLOCK 恢复常规 I/O 语义。
 func (s *Server) openWorkspaceDirControlled(abs string) (*os.File, error) {
 	root, err := os.OpenRoot(filepath.Clean(s.m.dir))
 	if err != nil {
@@ -223,13 +227,25 @@ func (s *Server) openWorkspaceDirControlled(abs string) (*os.File, error) {
 	if rel == "" {
 		rel = "."
 	}
-	f, err := root.Open(rel)
+	openFlags := os.O_RDONLY
+	if runtime.GOOS != "windows" {
+		openFlags |= syscall.O_NONBLOCK
+	} else if st, err := root.Lstat(rel); err == nil && !st.Mode().IsDir() {
+		return nil, errors.New("工作区目标不是目录")
+	}
+	f, err := root.OpenFile(rel, openFlags, 0)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.checkWorkspaceFD(f, true); err != nil {
 		_ = f.Close()
 		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := clearWorkspaceNonBlock(f); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	return f, nil
 }

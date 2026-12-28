@@ -1,3 +1,13 @@
+## 0.18.511 — fix(workspace/queue/nuclei/recon)：目录 FIFO/NUL 清理/读面脱敏/工具错误固定文案（R24b）
+
+**现状（Step3 第 24 轮 S3-24A 发现 1/2 + S3-24B 发现 1/2）**：`openWorkspaceDirControlled` 用 `root.Open` 未带 `O_NONBLOCK`，以 FIFO 作目录参数仍挂死请求；`truncateValidationError` 只归一非法 UTF-8 未清 NUL 且 `reason_code` 未归一，仍可触发 PG 22021 滞留 `leased`；Nuclei GET 列表回显历史凭据 URL 且 PATCH 不复核 URL；`recon_api.go` agent 工具面拼底层错误原文进 `actool.Errorf`。
+
+**落地**：`openWorkspaceDirControlled` 改非 Windows `O_NONBLOCK` + 校验后 `clearWorkspaceNonBlock`（Windows 先 Lstat 拒非目录）；`truncateValidationError`/`code` 统一复用 `db.exploration.utf8Clean`（去 `\x00` + `ToValidUTF8`）保留 2000B/rune 上界；Nuclei `sourceRow` 显式 `redactExternalURL` 遮蔽嵌入字段且 PATCH 前置 `validateNucleiSourceURL`；recon 工具面四处改固定 `reconVerifyFailureReason` + 服务端日志。fail-closed 与鉴权零放宽。
+
+**验证**：先红后绿，`TestR24B*` 在 `./server` 与 `./db` 全 PASS，关联 workspace/队列/recon/Nuclei 回归全绿；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.510 — fix(egress/blobs)：HMAC host 归一/去裸 deny/根软链防护（R24c）
 
 **现状（Step3 第 24 轮 S3-24C 发现 2/3/4）**：出网拒绝 HMAC 签侧 host 小写、验侧保留大写致合法拒绝被误剥；`enrich.isPlatformEgressDenial` 对空证明头直接放行，目标可伪造裸 `X-Artex-Egress-Decision: deny` 屏蔽资产状态；`checkNoSymlinkPath` 未检 `_blobs` 根、`blobPath`/`Blob` 读侧跟随软链、`Open` 对软链根 chmod。

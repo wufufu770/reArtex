@@ -128,12 +128,15 @@ func (s *Server) nucleiListSourcesHandler(w http.ResponseWriter, r *http.Request
 	}
 	type sourceRow struct {
 		db.NucleiSubscription
+		// URL 显式遮蔽嵌入式同名字段：历史订阅可能存着带 userinfo/query 的
+		// 明文 URL，列表面统一只回传 scheme://host/…（S3-24B 发现 3）。
+		URL       string            `json:"url"`
 		Templates int64             `json:"templates"`
 		LastRun   *db.NucleiSyncRun `json:"last_run,omitempty"`
 	}
 	rows := []sourceRow{}
 	for _, sub := range subs {
-		row := sourceRow{NucleiSubscription: sub}
+		row := sourceRow{NucleiSubscription: sub, URL: redactExternalURL(sub.URL)}
 		n, err := pg.CountNucleiTemplates(sub.ID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "统计订阅模板数失败: "+err.Error())
@@ -231,6 +234,12 @@ func (s *Server) nucleiPatchSourceHandler(w http.ResponseWriter, r *http.Request
 	}
 	if body.Schedule != "" {
 		sub.Schedule = strings.TrimSpace(body.Schedule)
+	}
+	// 保存前复核已存 URL：历史脏订阅（含 userinfo/query/fragment）不得借
+	// PATCH 启停/cron 继续存活或回写，与 POST 同口径 fail-closed 400。
+	if _, verr := validateNucleiSourceURL(sub.URL); verr != nil {
+		writeErr(w, http.StatusBadRequest, verr.Error())
+		return
 	}
 	if _, err := pg.SaveNucleiSubscription(sub); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
