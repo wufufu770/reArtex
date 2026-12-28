@@ -1337,6 +1337,17 @@ type TaskGradeFacts struct {
 	Findings                        []TaskGradeFinding
 }
 
+// ExplorationIDForTask 返回任务绑定的探索图 id（arch/1.5 PinnedConstraints 的确定性
+// 数据源入口）。任务不存在或已删除时返回 sql.ErrNoRows。
+func (d *DB) ExplorationIDForTask(taskID int64) (int64, error) {
+	if d == nil || taskID <= 0 {
+		return 0, fmt.Errorf("db 或 taskID 为空")
+	}
+	var expID int64
+	err := d.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&expID)
+	return expID, err
+}
+
 // LoadTaskGradeFacts 为单任务读取评级输入。任务不存在时返回 sql.ErrNoRows。
 // 不调用 GoalCountsAll：那是全表汇总，这里用同一谓词只查这一个探索。
 func (d *DB) LoadTaskGradeFacts(taskID int64) (TaskGradeFacts, error) {

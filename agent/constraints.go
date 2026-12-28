@@ -16,7 +16,14 @@ func constraintBlock(ts *db.ExplorationStore) string {
 		return ""
 	}
 	rows, err := ts.ListConstraints()
-	if err != nil || len(rows) == 0 {
+	if err != nil {
+		// arch/1.5（A-16 Tier-0 例外）：读失败不得静默返回空串——那等于在钉死约束
+		// 重建时静默丢约束。显式 fail-closed 标记，且保持最高优先级文案。
+		return "\n\n【约束不可用（fail-closed）】读取任务操作约束失败：" +
+			strings.TrimSpace(err.Error()) +
+			"；在约束恢复可读前不得派生新意图或执行动作，不得把探索启发式当作授权。"
+	}
+	if len(rows) == 0 {
 		return ""
 	}
 	var allow, deny []string

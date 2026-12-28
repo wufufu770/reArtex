@@ -2,12 +2,14 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -240,6 +242,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// 平台属主父目录只阻止在父目录增删目录项。跨会话写由 SoD 分类器与 pathguard
 	// 判定，而非文件系统权限。
 	taskID := egressTaskID(ctx, 0)
+	// arch/1.5：钉死约束的确定性数据源挂 ctx（经 DynamicTailEnrich 进动态尾块，
+	// 经 compactReleaseGuard 参与压缩后净释放统一口径计算）。
+	ctx = WithPinnedConstraintsSource(ctx, c.memoryDB, taskID, RunInfoFrom(ctx).ExplorationID)
 	sessionSeg := chatSID
 	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionSeg)
 	if taskID > 0 {
@@ -434,16 +439,35 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// snapshotCompactor 返回原 msgs 拒绝本轮压缩（「无快照不压缩」，卡面验收 1）；
 	// db 未接（memoryDB nil）时不挂回调，压缩语义与既有一致。
 	var preCompactSave func([]llm.Message) error
+	var preCompactLoad func() (*db.ContextSnapshot, error)
 	if c.memoryDB != nil && chatSID != "" {
 		unlockNames := def.Unlock.List()
+		var snapMu sync.Mutex
+		var lastSnapID int64
 		preCompactSave = func(msgs []llm.Message) error {
-			_, err := SaveMessagesSnapshot(c.memoryDB, chatSID,
+			id, err := SaveMessagesSnapshot(c.memoryDB, chatSID,
 				"pre-compact-"+time.Now().UTC().Format("20060102-150405"),
 				"pre_compact", "system", msgs, unlockNames)
+			if err == nil {
+				snapMu.Lock()
+				lastSnapID = id
+				snapMu.Unlock()
+			}
 			return err
 		}
+		// arch/1.5：保真锚点只能取 pre_compact 快照，绝不从已压缩文本取。
+		preCompactLoad = func() (*db.ContextSnapshot, error) {
+			snapMu.Lock()
+			id := lastSnapID
+			snapMu.Unlock()
+			if id <= 0 {
+				return nil, fmt.Errorf("尚无 pre_compact 快照")
+			}
+			return c.memoryDB.RestoreContextSnapshot(id)
+		}
+		ctx = WithPreCompactSnapshotLoader(ctx, preCompactLoad)
 	}
-	enableParallelCompactSnap(&opts, c.prov, nil, preCompactSave)
+	enablePinnedCompactSnap(&opts, c.prov, nil, preCompactSave, preCompactLoad)
 	// 1B/1C：只读观测挂 ctx + 三层事件记账包裹，不改请求字节与压缩策略。
 	sessionKey := prefixSessionKey(ctx)
 	obs := prefixObservationFor(ctx, "chat", prefixRep, &opts, "")

@@ -795,6 +795,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 稳定段（workerSystem + constraintBlock + categoryDiscipline）留在断点之内；
 	// 逐意图内容与动态时间行都落在断点之外（PREFIX-1 + G-02）。
 	// 1B：只读诊断标注每段稳定/动态并算段级 hash，不改任何字节与边界。
+	// arch/1.5：钉死约束/剩余预算的确定性数据源挂 ctx（DynamicTailEnrich + 净释放校验共用）。
+	ctx = WithPinnedConstraintsSource(ctx, knobPG, taskID, explorationID(ts))
 	// arch/1.4：动态尾块（skills/kb Top-3 命中正文 + 1.5 槽位）仅落在断点之后。
 	dynamicTail := newDynamicTailFor(ctx, "worker", renderIntentTask(intent))
 	system, boundary, prefixRep := workerSystemSegmentsWithTail(sysBody, runDir, renderIntentTask(intent), assetLine, def, dynamicTail, sysDynamic)

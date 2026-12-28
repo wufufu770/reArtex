@@ -1,3 +1,17 @@
+## 0.18.520 — feat(arch/1.5)：PinnedConstraints 与压缩净释放门槛校验（A-16）
+
+**现状（架构任务 1.5）**：`agent/compact.go:285` before `EstimateTokens*4/3`、`:295` after `len(merged)/4` 口径不一致高估净释放，`:296-301` 只 meter+日志不拦截；`agent/constraints.go:18-21` 读失败静默空串；无 PinnedConstraints 结构体。
+
+**落地（每任务一提交）**：
+- 先钉红断言 `agent/pinned_test.go`、`agent/compact_release_test.go`（含真实 PG `pinnedDBReader` 与断库 fail-closed），再改实现转绿。
+- 新建 `agent/pinned.go`：`PinnedConstraints` 由 Go 从 DB 确定性重建（不经 LLM），硬上限 `PinnedMaxTokens=2000`、软目标 1500，必留 Allowlist/out_of_scope/审批策略/剩余硬预算，活跃目标与未关闭假设只钉 Top-5（其余数量+图查询指针）；关键读失败 `Unavailable=true` 显式「约束不可用」fail-closed；`init()` 挂 `DynamicTailEnrich` 写入 1.4 动态尾块槽位，速查表仍在稳定段（决策③）。
+- `agent/constraints.go:18-21` 读失败改显式「约束不可用」fail-closed（Tier-0，A-16，不动判定与审批语义）。
+- `agent/compact.go` 统一 `compactEstimateTokens` 计算 before（含重钉约束）/after；仅 `netSaved>0 && (ratio>=0.25 || netSaved>=2000)` 才替换，否则拒绝替换 + 标无效 + 确定性回退（保留最近 2 轮 + 更早大输出经 `blobSpillStore.Put` 转 `blob_ref`）；保真只 WARN + 有界记录误报不拦截（决策②）；`db/tasks.go` 增只读 `ExplorationIDForTask`。
+
+**验证**：`./agent`、`./third_party/norma/compaction`、`./llmrec`、`./db` 相关定向全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2 --allow-tier0` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.519 — feat(arch/1.4)：三段式上下文固化与含 schema 的 prefixHash 漂移告警（A-16）
 
 **现状（架构任务 1.4）**：`agent/chat.go promoteEdgeTools` 按消息重排工具数组；`agent/provider.go prefixSignature` 只哈希工具名不含 schema，漂移只告警无阈值；OpenAI 通道 `joinSystem` 无 `DynamicBoundary`；skills/kb Top-3 命中正文未分层。`server/` 无 prefix_usage 查询 API。

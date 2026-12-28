@@ -833,13 +833,15 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 在 deferredSystem 返回 boundary 0 时提升为 len(system)）；G-02 的动态时间行
 	// 仍放在断点之外——planner 是最高频唤醒面，缓存前缀里一次时间戳就意味着每轮全价重读系统段。
 	// 1B：只读段级稳定/动态标注与 hash，system/boundary 与基线逐字节一致。
-	// arch/1.4：动态尾块（skills/kb Top-3 + 1.5 槽位）落在断点之后。
-	dynamicTail := newDynamicTailFor(ctx, "planner", goal)
-	system, boundary, prefixRep := systemWithCachePrefixTail(sysBody, def, dynamicTail, sysDynamic)
 	var knobPG *db.DB
 	if ts != nil {
 		knobPG = ts.DB()
 	}
+	// arch/1.5：钉死约束/剩余预算的确定性数据源挂 ctx（DynamicTailEnrich + 净释放校验共用）。
+	ctx = WithPinnedConstraintsSource(ctx, knobPG, taskID, explorationID(ts))
+	// arch/1.4：动态尾块（skills/kb Top-3 + 1.5 槽位）落在断点之后。
+	dynamicTail := newDynamicTailFor(ctx, "planner", goal)
+	system, boundary, prefixRep := systemWithCachePrefixTail(sysBody, def, dynamicTail, sysDynamic)
 	knobScope := contextKnobScope{Lane: "planner", PG: knobPG, RunDir: taskDir}
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。

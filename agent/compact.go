@@ -28,6 +28,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -40,6 +41,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Autumn-27/artex/blobstore"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
@@ -62,16 +64,71 @@ const (
 	// compactFailedDigestCap 失败块原文摘要的截断上限（兜底不丢关键信息的
 	// 折中：整块原文塞回摘要等于没压缩）。
 	compactFailedDigestCap = 2000
+
+	// arch/1.5 净释放门槛：必须 netSaved>0 且（释放比例 ≥25% 或净省 ≥2,000 tokens）
+	// 才允许替换上下文；否则拒绝替换 + 标记本轮压缩无效 + 确定性裁剪回退。
+	compactMinReleaseRatio  = 0.25
+	compactMinReleaseTokens = 2000
+	// 确定性回退：保留最近 K 轮原文，更早大输出全部转 blob_ref（复用 1.1/1.2）。
+	compactFallbackKeepTurns    = 2
+	compactBlobRefMinBytes      = 8192
+	compactBlobRefMinLines      = 200
+	compactFallbackPreviewRunes = 400
+	compactFidelityMaxEntries   = 512
 )
 
-// CompactReport 是一次压缩事件的度量（压缩前后 token、保留条目数、块统计）
-// ——经 meter 回调外泄（chat 侧记 log；卡面「供 G-08 消费」的观测点）。
+// CompactReport 是一次压缩事件的度量（压缩前后 token、保留条目数、块统计、
+// 净释放门槛判定与保真误报告警）——经 meter 回调外泄（G-08 消费）。
 type CompactReport struct {
-	BeforeTokens int
-	AfterTokens  int
-	KeptItems    int // verbatim 保留条目数（约束+发现+摘要）
-	Blocks       int
-	FailedBlocks int
+	BeforeTokens     int      `json:"before_tokens"`
+	AfterTokens      int      `json:"after_tokens"`
+	NetSaved         int      `json:"net_saved"`
+	ReleaseRatio     float64  `json:"release_ratio"`
+	PinnedTokens     int      `json:"pinned_tokens"`
+	KeptItems        int      `json:"kept_items"` // verbatim 保留条目数（约束+发现+摘要）
+	Blocks           int      `json:"blocks"`
+	FailedBlocks     int      `json:"failed_blocks"`
+	Rejected         bool     `json:"rejected"` // 净释放门槛未达标 ⇒ 拒绝替换
+	Invalid          bool     `json:"invalid"`  // 标记「本轮压缩无效」
+	InvalidReason    string   `json:"invalid_reason,omitempty"`
+	Fallback         string   `json:"fallback,omitempty"` // deterministic_trim
+	FidelityWarnings []string `json:"fidelity_warnings,omitempty"`
+}
+
+// compactEstimateTokens 是压缩前后【唯一】的 token 估算函数
+// （统一口径：norma compaction.EstimateTokens 的 chars/4 × 4/3，与 norma count 同形）。
+func compactEstimateTokens(msgs []llm.Message) int {
+	return compaction.EstimateTokens(msgs) * 4 / 3
+}
+
+// compactFidelityTracker 有界记录保真告警/误报（仅观测，不参与任何拦截）。
+var compactFidelityTracker struct {
+	mu       sync.Mutex
+	warnings int
+	samples  []string
+}
+
+func recordCompactFidelityWarnings(ws []string) {
+	if len(ws) == 0 {
+		return
+	}
+	compactFidelityTracker.mu.Lock()
+	defer compactFidelityTracker.mu.Unlock()
+	compactFidelityTracker.warnings += len(ws)
+	for _, w := range ws {
+		if len(compactFidelityTracker.samples) >= compactFidelityMaxEntries {
+			break
+		}
+		compactFidelityTracker.samples = append(compactFidelityTracker.samples, w)
+	}
+}
+
+// CompactFidelityObservations 返回保真告警累计数与有界样本（仅告警+记录误报）。
+func CompactFidelityObservations() (int, []string) {
+	compactFidelityTracker.mu.Lock()
+	defer compactFidelityTracker.mu.Unlock()
+	out := append([]string(nil), compactFidelityTracker.samples...)
+	return compactFidelityTracker.warnings, out
 }
 
 // compactSummary 是单块的压缩产物：三样 verbatim 保留，其余改写（卡面骨架）。
@@ -274,6 +331,8 @@ func MergeSummary(summaries []compactSummary) string {
 
 // ParallelSummarizer 产出 norma compaction.Summarizer：块切分 → 并行块摘要 →
 // 确定性合并；meter 回调报压缩事件（nil 安全）。
+// arch/1.5：before/after 改用同一个 compactEstimateTokens，并计入重钉的 PinnedConstraints；
+// 摘要字面量保真仅告警+记录误报，不参与拦截（决策②）。
 func ParallelSummarizer(prov llm.Provider, meter func(CompactReport)) compaction.Summarizer {
 	return func(ctx context.Context, msgs []llm.Message) (string, error) {
 		if prov == nil {
@@ -283,7 +342,9 @@ func ParallelSummarizer(prov llm.Provider, meter func(CompactReport)) compaction
 		if len(blocks) == 0 {
 			return "", fmt.Errorf("compact: 空历史无可压缩")
 		}
-		before := compaction.EstimateTokens(msgs) * 4 / 3
+		pinMsg := llm.UserText(pinnedConstraintsForContext(ctx).Render())
+		beforeMsgs := append([]llm.Message{pinMsg}, msgs...)
+		before := compactEstimateTokens(beforeMsgs)
 		summaries := summarizeBlocksParallel(ctx, prov, blocks, compactBlockTimeout)
 		merged := MergeSummary(summaries)
 		failed, kept := 0, 0
@@ -293,13 +354,24 @@ func ParallelSummarizer(prov llm.Provider, meter func(CompactReport)) compaction
 			}
 			kept += len(cs.UserConstraints) + len(cs.ActiveFindings) + len(cs.ToolDigests)
 		}
-		after := len(merged) / 4 // 合并文本的粗略 token 口径（~4 chars/token）
-		if meter != nil {
-			meter(CompactReport{BeforeTokens: before, AfterTokens: after,
-				KeptItems: kept, Blocks: len(blocks), FailedBlocks: failed})
+		after := compactEstimateTokens([]llm.Message{pinMsg, llm.UserText(merged)})
+		netSaved := before - after
+		ratio := 0.0
+		if before > 0 {
+			ratio = float64(netSaved) / float64(before)
 		}
-		log.Printf("[compact] 并行压缩完成：块=%d 失败=%d verbatim保留=%d 估算 %d→%d tokens",
-			len(blocks), failed, kept, before, after)
+		warnings := compactFidelityWarnings(ctx, merged)
+		report := CompactReport{
+			BeforeTokens: before, AfterTokens: after, NetSaved: netSaved, ReleaseRatio: ratio,
+			PinnedTokens: compactEstimateTokens([]llm.Message{pinMsg}),
+			KeptItems:    kept, Blocks: len(blocks), FailedBlocks: failed,
+			FidelityWarnings: warnings,
+		}
+		if meter != nil {
+			meter(report)
+		}
+		log.Printf("[compact] 并行压缩完成：块=%d 失败=%d verbatim保留=%d 统一估算 %d→%d tokens（净省 %d，%.1f%%，钉死 %d）",
+			len(blocks), failed, kept, before, after, netSaved, ratio*100, report.PinnedTokens)
 		return merged, nil
 	}
 }
@@ -316,17 +388,257 @@ func enableParallelCompact(opts *agentcore.Options, prov llm.Provider, meter fun
 // 条数少）时先把压缩前原始 msgs 存 pre_compact 快照；**存失败即拒绝本轮压缩**
 // （返回原 msgs / 不压缩——「无快照不压缩」强制语义，卡面验收 1）。
 func enableParallelCompactSnap(opts *agentcore.Options, prov llm.Provider, meter func(CompactReport), savePreCompact func([]llm.Message) error) {
+	enablePinnedCompactSnap(opts, prov, meter, savePreCompact, nil)
+}
+
+// enablePinnedCompactSnap 是 arch/1.5 的压缩净释放校验接线：
+// ParallelSummarizer → snapshotCompactor（无快照不压缩）→ compactReleaseGuard
+// （before/after 统一口径 + 净释放门槛 + 未达标拒绝替换并确定性裁剪回退）。
+// loadSnapshot 非 nil 时保真锚点从 pre_compact 快照取（仅告警，不拦截）。
+func enablePinnedCompactSnap(opts *agentcore.Options, prov llm.Provider, meter func(CompactReport),
+	savePreCompact func([]llm.Message) error, loadSnapshot func() (*db.ContextSnapshot, error)) {
 	if opts == nil || opts.Compaction == nil || prov == nil || opts.Compactor != nil {
 		return
 	}
 	cfg := *opts.Compaction
 	inner := compaction.New(cfg, ParallelSummarizer(prov, meter))
 	opts.Compaction = nil
-	if savePreCompact == nil {
-		opts.Compactor = inner
-		return
+	var comp harness.Compactor = inner
+	if savePreCompact != nil {
+		comp = &snapshotCompactor{inner: comp, save: savePreCompact}
 	}
-	opts.Compactor = &snapshotCompactor{inner: inner, save: savePreCompact}
+	opts.Compactor = &compactReleaseGuard{inner: comp, meter: meter, loadSnapshot: loadSnapshot}
+}
+
+// compactReleaseGuard 在 norma Compactor 外层做净释放门槛校验（不改 Tier-0 策略源码）。
+// before（含重钉的 PinnedConstraints）与 after 用同一个 compactEstimateTokens 口径；
+// 保真校验仅告警+记录误报，不参与拦截（决策②）。
+type compactReleaseGuard struct {
+	inner        harness.Compactor
+	meter        func(CompactReport)
+	loadSnapshot func() (*db.ContextSnapshot, error)
+}
+
+func (g *compactReleaseGuard) IsOverflow(err error) bool {
+	if g == nil || g.inner == nil {
+		return false
+	}
+	return g.inner.IsOverflow(err)
+}
+
+func compactOccurred(before, after []llm.Message) bool {
+	return len(after) != len(before) || llm.LastBoundaryIndex(after) > llm.LastBoundaryIndex(before)
+}
+
+func compactFidelityWarnings(ctx context.Context, summary string) []string {
+	var snap *db.ContextSnapshot
+	if g, ok := ctx.Value(pinnedLoadSnapshotKey{}).(func() (*db.ContextSnapshot, error)); ok && g != nil {
+		if s, err := g(); err == nil {
+			snap = s
+		}
+	}
+	if snap == nil {
+		return nil
+	}
+	return CheckCompactFidelity(ExtractPreCompactAnchors(snap), summary)
+}
+
+type pinnedLoadSnapshotKey struct{}
+
+// WithPreCompactSnapshotLoader 把 pre_compact 快照读取器挂到 ctx（供保真告警取锚点）。
+func WithPreCompactSnapshotLoader(ctx context.Context, load func() (*db.ContextSnapshot, error)) context.Context {
+	return context.WithValue(ctx, pinnedLoadSnapshotKey{}, load)
+}
+
+func (g *compactReleaseGuard) evaluate(ctx context.Context, beforeMsgs, candidate []llm.Message) (CompactReport, bool) {
+	pin := pinnedConstraintsForContext(ctx)
+	pinMsg := llm.UserText(pin.Render())
+	beforeAPI := llm.MessagesForAPI(beforeMsgs)
+	afterAPI := llm.MessagesForAPI(candidate)
+	if strings.TrimSpace(messageText(pinMsg)) != "" {
+		beforeAPI = append([]llm.Message{pinMsg}, beforeAPI...)
+		afterAPI = append([]llm.Message{pinMsg}, afterAPI...)
+	}
+	before := compactEstimateTokens(beforeAPI)
+	after := compactEstimateTokens(afterAPI)
+	netSaved := before - after
+	ratio := 0.0
+	if before > 0 {
+		ratio = float64(netSaved) / float64(before)
+	}
+	summary := ""
+	for _, m := range candidate {
+		summary += messageText(m) + "\n"
+	}
+	warnings := compactFidelityWarnings(ctx, summary)
+	if g.loadSnapshot != nil {
+		if snap, err := g.loadSnapshot(); err == nil {
+			warnings = CheckCompactFidelity(ExtractPreCompactAnchors(snap), summary)
+		}
+	}
+	if len(warnings) > 0 {
+		recordCompactFidelityWarnings(warnings)
+		log.Printf("[compact] WARN 保真告警（仅告警+记录误报，不拦截）: %s", strings.Join(warnings, "；"))
+	}
+	accepted := netSaved > 0 && (ratio >= compactMinReleaseRatio || netSaved >= compactMinReleaseTokens)
+	return CompactReport{
+		BeforeTokens: before, AfterTokens: after, NetSaved: netSaved, ReleaseRatio: ratio,
+		PinnedTokens:     compactEstimateTokens([]llm.Message{pinMsg}),
+		FidelityWarnings: warnings,
+	}, accepted
+}
+
+func (g *compactReleaseGuard) rejectReport(r CompactReport, reason string, fallback string) CompactReport {
+	r.Rejected, r.Invalid, r.InvalidReason, r.Fallback = true, true, reason, fallback
+	log.Printf("[compact] 本轮压缩无效（净释放门槛未达标）：%s；估算 %d→%d（净省 %d，%.1f%%），回退=%s",
+		reason, r.BeforeTokens, r.AfterTokens, r.NetSaved, r.ReleaseRatio*100, fallback)
+	return r
+}
+
+func (g *compactReleaseGuard) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens int) []llm.Message {
+	if g == nil || g.inner == nil {
+		return msgs
+	}
+	out := g.inner.Pre(ctx, msgs, lastInputTokens)
+	if !compactOccurred(msgs, out) {
+		return out
+	}
+	report, accepted := g.evaluate(ctx, msgs, out)
+	if accepted {
+		if g.meter != nil {
+			g.meter(report)
+		}
+		return out
+	}
+	reason := fmt.Sprintf("netSaved=%d, ratio=%.1f%%（门槛：netSaved>0 且 ratio≥%.0f%% 或 netSaved≥%d）",
+		report.NetSaved, report.ReleaseRatio*100, compactMinReleaseRatio*100, compactMinReleaseTokens)
+	fallback := compactDeterministicFallback(ctx, msgs, report.BeforeTokens, reason)
+	fb := "none"
+	if compactOccurred(msgs, fallback) {
+		fb = "deterministic_trim"
+	}
+	if g.meter != nil {
+		g.meter(g.rejectReport(report, reason, fb))
+	}
+	return fallback
+}
+
+func (g *compactReleaseGuard) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Message, bool) {
+	if g == nil || g.inner == nil {
+		return msgs, false
+	}
+	out, ok := g.inner.Reactive(ctx, msgs)
+	if !ok || !compactOccurred(msgs, out) {
+		return msgs, false
+	}
+	report, accepted := g.evaluate(ctx, msgs, out)
+	if accepted {
+		if g.meter != nil {
+			g.meter(report)
+		}
+		return out, true
+	}
+	reason := fmt.Sprintf("reactive netSaved=%d, ratio=%.1f%%", report.NetSaved, report.ReleaseRatio*100)
+	fallback := compactDeterministicFallback(ctx, msgs, report.BeforeTokens, reason)
+	if !compactOccurred(msgs, fallback) {
+		if g.meter != nil {
+			g.meter(g.rejectReport(report, reason, "none"))
+		}
+		return msgs, false
+	}
+	if g.meter != nil {
+		g.meter(g.rejectReport(report, reason, "deterministic_trim"))
+	}
+	return fallback, true
+}
+
+// compactDeterministicFallback 是净释放未达标时的确定性裁剪回退：
+// 保留最近 K 轮原文；更早消息中的大输出（>8KB 或 >200 行）全部转 blob_ref
+// （统一 BlobStore 可用时 Put 落盘并给 read_artifact_slice 指针），其余早文本有界截断。
+// 插入 compact_boundary 后，API 视图只保留回退说明 + 最近 K 轮，保证确定性净释放。
+func compactDeterministicFallback(ctx context.Context, msgs []llm.Message, beforeTok int, reason string) []llm.Message {
+	keepFrom := compactRecentTurnsStart(msgs, compactFallbackKeepTurns)
+	if keepFrom <= 0 || keepFrom >= len(msgs) {
+		return msgs
+	}
+	taskID := RunInfoFrom(ctx).TaskID
+	if r, ok := pinnedReaderFromContext(ctx).(*pinnedDBReader); ok && r != nil && r.taskID > 0 {
+		taskID = r.taskID
+	}
+	earlier := make([]llm.Message, 0, keepFrom+3)
+	for _, m := range msgs[:keepFrom] {
+		if llm.IsBoundaryMarker(m) {
+			earlier = append(earlier, m)
+			continue
+		}
+		blocks := make([]llm.ContentBlock, 0, len(m.Content))
+		for _, b := range m.Content {
+			blocks = append(blocks, compactTrimBlock(taskID, b))
+		}
+		if len(blocks) > 0 {
+			earlier = append(earlier, llm.Message{Role: m.Role, Content: blocks})
+		}
+	}
+	earlier = append(earlier,
+		llm.BoundaryMessage(llm.BoundaryMeta{Trigger: "rejected_fallback", PreTokens: beforeTok, MessagesSummarized: keepFrom}),
+		llm.UserText(fmt.Sprintf("【本轮压缩无效】%s。已回退确定性裁剪：保留最近 %d 轮原文，更早大输出全部转 blob_ref；"+
+			"PinnedConstraints 与剩余预算由系统动态尾块确定性重建。", reason, compactFallbackKeepTurns)),
+	)
+	return append(earlier, msgs[keepFrom:]...)
+}
+
+func compactRecentTurnsStart(msgs []llm.Message, keepTurns int) int {
+	turns := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == llm.RoleUser {
+			turns++
+			if turns >= keepTurns {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
+func compactTrimBlock(taskID int64, b llm.ContentBlock) llm.ContentBlock {
+	switch b.Type {
+	case llm.BlockToolResult:
+		text := ""
+		for _, cb := range b.Content {
+			text += cb.Text + "\n"
+		}
+		b.Content = []llm.ContentBlock{llm.TextBlock(compactSpillText(taskID, text))}
+	case llm.BlockText, llm.BlockThinking:
+		b.Text = compactSpillText(taskID, b.Text)
+	case llm.BlockToolUse:
+		if len(b.Input) > compactFallbackPreviewRunes {
+			b.Input = json.RawMessage(string(b.Input[:compactFallbackPreviewRunes]) + "…[确定性裁剪]")
+		}
+	}
+	return b
+}
+
+func compactSpillText(taskID int64, text string) string {
+	lines := strings.Count(text, "\n") + 1
+	if len(text) >= compactBlobRefMinBytes || lines > compactBlobRefMinLines {
+		return blobRefForLargeOutput(taskID, text)
+	}
+	if len([]rune(text)) > compactFallbackPreviewRunes {
+		return clipRunes(text, compactFallbackPreviewRunes) + "…[确定性裁剪]"
+	}
+	return text
+}
+
+func blobRefForLargeOutput(taskID int64, text string) string {
+	sum := sha256.Sum256([]byte(text))
+	if blobSpillStore != nil && taskID > 0 {
+		if ref, err := blobSpillStore.Put(taskID, []byte(text)); err == nil {
+			return fmt.Sprintf("[blob_ref %s，%d 字节；原文已卸载，按 read_artifact_slice 回读]",
+				blobstore.FormatRef(ref), len(text))
+		}
+	}
+	return fmt.Sprintf("[blob_ref sha256:%x，%d 字节；统一 BlobStore 不可用，仅留哈希与 80 字预览：%s]",
+		sum, len(text), clipRunes(text, 80))
 }
 
 // snapshotCompactor 包装 norma Compactor：压缩实际发生时先存压缩前原始历史。
@@ -882,6 +1194,13 @@ func attachContextLayerCompactor(opts *agentcore.Options, sessionKey string) {
 	// 与归档压缩被静默禁用。此处保持原 compactor 不变（NOA 自带记账）。
 	if _, ok := inner.(harness.ContextView); ok {
 		return
+	}
+	// arch/1.5：planner/worker/mainagent 的 norma 内置 Compactor 同样必须过
+	// 净释放门槛与确定性裁剪回退；chat lane 已由 enablePinnedCompactSnap 挂过 guard。
+	if _, already := inner.(*compactReleaseGuard); !already {
+		if _, isNorma := inner.(*compaction.Compactor); isNorma {
+			inner = &compactReleaseGuard{inner: inner}
+		}
 	}
 	opts.Compactor = &contextLayerCompactor{inner: inner, sessionKey: strings.TrimSpace(sessionKey)}
 }
