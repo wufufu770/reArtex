@@ -36,6 +36,11 @@ func TestStep3PrintfEscapesDeniedByCheckInputPaths(t *testing.T) {
 		{"%b 八进制 \\0NNN", `cat $(printf '%b' '/app/jwt\0056key')`},
 		{"printf \\u 1-4 位十六进制", `cat $(printf '/app/jwt\u2ekey')`},
 		{"printf \\U 1-8 位十六进制", `cat $(printf '/app/jwt\U2ekey')`},
+		// S3-23C：1/2/3 修复 0.18.482 后的 Tier-0 printf 模拟残余。
+		{"$'...\\'' 失配致后续 printf 解码失明", `cat $(printf '%s' $'a\'b') $(printf '/app/jwt\x2ekey')`},
+		{"动态宽度 %*b", `cat $(printf '%*b' 1 '/app/jwt\x2ekey')`},
+		{"动态精度 %.*b", `cat $(printf '%.*b' 12 '/app/jwt\x2ekey')`},
+		{"动态宽+精度 %*.*b", `cat $(printf '%*.*b' 1 12 '/app/jwt\x2ekey')`},
 	}
 	for _, c := range commands {
 		t.Run(c.desc, func(t *testing.T) {
@@ -87,5 +92,21 @@ func TestStep3PrintfUnclosedSubstNoQuadDoS(t *testing.T) {
 	_ = CheckInputPaths("Bash", raw, "/app/data/sessions/conv-1")
 	if elapsed := time.Since(start); elapsed >= time.Second {
 		t.Fatalf("CheckInputPaths 对 %d 字节未闭合 $( 输入耗时 %s（≥1s，疑似二次方扫描 DoS）", len(raw), elapsed)
+	}
+}
+
+// S3-23C P2：长格式串 + 多参数循环重扫不得触发 O(|format|×|args|) CPU DoS
+// （80KB 级输入 <1s 完成）。
+func TestStep3PrintfRepeatedFormatNoCPUDoS(t *testing.T) {
+	const n = 4000
+	cmd := `cat $(printf '` + strings.Repeat("a", n) + `%s'` + strings.Repeat(" x", n) + `) #` + strings.Repeat(" pad", 17000)
+	raw, err := json.Marshal(map[string]string{"command": cmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_ = CheckInputPaths("Bash", raw, "/app/data/sessions/conv-1")
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("CheckInputPaths 对 %d 字节长格式多参数 printf 输入耗时 %s（≥1s，疑似 O(|format|×|args|) DoS）", len(raw), elapsed)
 	}
 }

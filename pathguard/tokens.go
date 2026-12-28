@@ -286,21 +286,31 @@ type substSpan struct {
 // 的 $()——Bash 在双引号内仍展开命令替换）。每个字节最多进出栈一次，不再对每个
 // `$(` 回扫到串尾，消除 S3-22D P2 的 O(n²) CPU DoS。
 // 按闭合顺序返回；调用方用 start 建索引即可 O(1) 查询。
-func commandSubstSpans(s string) []substSpan {
+// S3-23C：$'...' 帧按 AnsiCQuoteSources 同口径把 \' 视作转义而非闭合引号；
+// 扫描结束栈非空（存在未配对引号/替换）时返回 unbalanced=true，由调用方
+// fail-closed 将全串交 printfDecodeEscapes 作为额外扫描源。
+func commandSubstSpans(s string) ([]substSpan, bool) {
 	type frame struct {
 		kind  byte
 		start int
 		body  int
+		ansi  bool // $'...' 帧：\' 不闭合引号
 	}
 	var stack []frame
 	var spans []substSpan
 	for i := 0; i < len(s); i++ {
 		var ctx byte
+		var ansi bool
 		if len(stack) > 0 {
 			ctx = stack[len(stack)-1].kind
+			ansi = stack[len(stack)-1].ansi
 		}
 		switch ctx {
 		case '\'':
+			if ansi && s[i] == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
 			if s[i] == '\'' {
 				stack = stack[:len(stack)-1]
 			}
@@ -346,6 +356,9 @@ func commandSubstSpans(s string) []substSpan {
 				if i+1 < len(s) && s[i+1] == '(' {
 					stack = append(stack, frame{kind: '(', start: i, body: i + 2})
 					i++
+				} else if i+1 < len(s) && s[i+1] == '\'' {
+					stack = append(stack, frame{kind: '\'', ansi: true})
+					i++
 				}
 			case ')':
 				f := stack[len(stack)-1]
@@ -368,11 +381,14 @@ func commandSubstSpans(s string) []substSpan {
 				if i+1 < len(s) && s[i+1] == '(' {
 					stack = append(stack, frame{kind: '(', start: i, body: i + 2})
 					i++
+				} else if i+1 < len(s) && s[i+1] == '\'' {
+					stack = append(stack, frame{kind: '\'', ansi: true})
+					i++
 				}
 			}
 		}
 	}
-	return spans
+	return spans, len(stack) > 0
 }
 
 // PrintfFormatSources 返回 s 中 printf 命令替换按 Bash 格式化语义就地解码后的
@@ -401,13 +417,20 @@ func printfExpandText(s string, depth int) (string, []string) {
 	if !strings.Contains(s, "printf") {
 		return s, nil
 	}
-	spans := commandSubstSpans(s)
+	spans, unbalanced := commandSubstSpans(s)
+	var out strings.Builder
+	var extras []string
+	if unbalanced && strings.Contains(s, `\`) {
+		// fail-closed（宁多判）：存在未配对引号/替换时无法保证跨度配对正确，
+		// 将含反斜杠的整串按 printf 转义口径解码后并入额外扫描源，避免后续
+		// printf 失明；无反斜杠时解码等于原串，不重复增加扫描源。
+		decoded, _ := printfDecodeEscapes(s, true)
+		extras = append(extras, decoded)
+	}
 	spanAt := make(map[int]substSpan, len(spans))
 	for _, sp := range spans {
 		spanAt[sp.start] = sp
 	}
-	var out strings.Builder
-	var extras []string
 	for i := 0; i < len(s); {
 		if sp, ok := spanAt[i]; ok {
 			body := s[sp.body:sp.end]
@@ -630,95 +653,166 @@ func isPrintfVarCont(c byte) bool {
 	return isPrintfVarStart(c) || c >= '0' && c <= '9'
 }
 
-// printfFormat 按 Bash printf 语义格式化：格式串转义先解码，每条 % 指令逐参数
-// 重复消费（参数不足即结束），%b 走专用反斜杠解码器（含 \0NNN / \c），
-// 其余 % 指令输出对应参数；\u(1~4 位) / \U(1~8 位) 转 UTF-8。
+// printfFormat/printfFormatConsumesArg 的预算上限（1MiB）：超过即放弃精确格式化，
+// 转为对原始格式串与参数做保守转义解码，防止长格式串 × 多参数的 O(n²) CPU DoS。
+const maxPrintfFormatBytes = 1 << 20
+
+// printfSeg 是预编译后的一段格式：「字面段（已解码转义）」或「一条 % 指令」。
+type printfSeg struct {
+	lit      string // spec == 0 时有效
+	spec     byte   // 转换字符；0 表示字面段
+	argCount int    // 消费的参数个数（含 * 动态宽/精度）
+	stop     bool   // 字面段中的 \c 终止输出
+}
+
+// printfFormat 按 Bash printf 语义格式化：先单次 O(|format|) 预编译格式为
+// 字面段+指令片段（消除重复格式循环对 format 的反复重扫），每条 % 指令逐组参数
+// 重复消费（参数不足即结束）；* 动态宽/精度先消费对应参数并继续解析 %b 等
+// 转换字符，%b 走专用反斜杠解码器（含 \0NNN / \c）；\u(1~4 位) / \U(1~8 位)
+// 转 UTF-8。输出/格式超预算时 fail-closed 保守解码所有原始参数（宁多判）。
 func printfFormat(format string, args []string) string {
+	segs, hasArg, ok := compilePrintfFormat(format)
+	if !ok {
+		return printfConservativeArgs(format, args)
+	}
 	var out strings.Builder
 	ai := 0
-	stopped := false
-	formatHasArg := printfFormatConsumesArg(format)
-	for !stopped && (ai == 0 || formatHasArg) {
+	for {
+		if out.Len() > maxPrintfFormatBytes {
+			return printfConservativeArgs(format, args)
+		}
 		progress := false
-		for i := 0; i < len(format); i++ {
-			c := format[i]
-			if c == '\\' && i+1 < len(format) {
-				dec, next, stop := printfDecodeEscapeAt(format, i+1, false)
-				out.WriteString(dec)
-				i = next
-				if stop {
-					stopped = true
-					break
+		exhausted := false
+		for _, seg := range segs {
+			if seg.stop {
+				return out.String()
+			}
+			if seg.spec == 0 {
+				out.WriteString(seg.lit)
+				if out.Len() > maxPrintfFormatBytes {
+					return printfConservativeArgs(format, args)
 				}
 				continue
 			}
-			if c != '%' {
-				out.WriteByte(c)
-				continue
-			}
-			spec, last, consumes := printfParseDirective(format, i+1)
-			if spec == '%' {
-				out.WriteByte('%')
-				i = last
-				continue
-			}
-			if ai >= len(args) {
-				stopped = true // 参数不足，结束输出
+			if ai+seg.argCount > len(args) {
+				exhausted = true // 参数不足，结束输出
 				break
 			}
-			arg := args[ai]
-			ai++
-			progress = true
-			if consumes {
-				if spec == 'b' {
-					dec, stop := printfDecodeBackslash(arg)
-					out.WriteString(dec)
-					if stop {
-						stopped = true
-						break
-					}
-				} else {
-					out.WriteString(arg)
-				}
+			// 动态宽/精度参数自身也按 printf 转义口径保守解码并入输出（宁多判）。
+			for k := 0; k < seg.argCount-1; k++ {
+				dec, _ := printfDecodeEscapes(args[ai+k], true)
+				out.WriteString(dec)
 			}
-			i = last
+			arg := args[ai+seg.argCount-1]
+			ai += seg.argCount
+			progress = true
+			if seg.spec == 'b' {
+				dec, stop := printfDecodeBackslash(arg)
+				out.WriteString(dec)
+				if stop {
+					return out.String()
+				}
+			} else {
+				out.WriteString(arg)
+			}
+			if out.Len() > maxPrintfFormatBytes {
+				return printfConservativeArgs(format, args)
+			}
 		}
-		if ai >= len(args) || !progress {
+		if exhausted || !progress || !hasArg {
 			break
 		}
 	}
 	return out.String()
 }
 
-// printfFormatConsumesArg 判断格式串是否含消费参数的 % 指令（用于重复格式防死循环）。
-func printfFormatConsumesArg(format string) bool {
-	for i := 0; i < len(format); i++ {
-		if format[i] == '\\' && i+1 < len(format) {
-			i++
-			continue
-		}
-		if format[i] == '%' {
-			spec, last, consumes := printfParseDirective(format, i+1)
-			if consumes && spec != '%' {
-				return true
+// compilePrintfFormat 单次线性扫描把 format 编成字面段+指令片段；
+// 同时返回是否存在消费参数的指令；字面总量超预算时返回 ok=false。
+func compilePrintfFormat(format string) ([]printfSeg, bool, bool) {
+	var segs []printfSeg
+	var lit strings.Builder
+	litBytes := 0
+	hasArg := false
+	flush := func() bool {
+		if lit.Len() > 0 {
+			litBytes += lit.Len()
+			if litBytes > maxPrintfFormatBytes {
+				return false
 			}
-			i = last
+			segs = append(segs, printfSeg{lit: lit.String()})
+			lit.Reset()
+		}
+		return true
+	}
+	for i := 0; i < len(format); i++ {
+		c := format[i]
+		if c == '\\' && i+1 < len(format) {
+			dec, next, stop := printfDecodeEscapeAt(format, i+1, false)
+			lit.WriteString(dec)
+			i = next
+			if stop {
+				if !flush() {
+					return nil, false, false
+				}
+				segs = append(segs, printfSeg{stop: true})
+				return segs, hasArg, true
+			}
+		} else if c != '%' {
+			lit.WriteByte(c)
+		} else {
+			spec, last, argCount := printfParseDirective(format, i+1)
+			if spec == '%' {
+				lit.WriteByte('%')
+				i = last
+			} else {
+				if !flush() {
+					return nil, false, false
+				}
+				segs = append(segs, printfSeg{spec: spec, argCount: argCount})
+				if argCount > 0 {
+					hasArg = true
+				}
+				i = last
+			}
+		}
+		if lit.Len() > maxPrintfFormatBytes {
+			return nil, false, false
 		}
 	}
-	return false
+	if !flush() {
+		return nil, false, false
+	}
+	return segs, hasArg, true
+}
+
+// printfConservativeArgs 预算超限时的 fail-closed 兜底：按 printf 转义口径
+// 全量解码格式串与所有原始参数（宁多判），总开销 O(|format|+|args|)。
+func printfConservativeArgs(format string, args []string) string {
+	var out strings.Builder
+	dec, _ := printfDecodeEscapes(format, true)
+	out.WriteString(dec)
+	for _, arg := range args {
+		out.WriteByte(' ')
+		d, _ := printfDecodeEscapes(arg, true)
+		out.WriteString(d)
+	}
+	return out.String()
 }
 
 // printfParseDirective 解析 format[pos:] 起的一条 printf 格式指令，
-// 返回转换字符、指令末字符下标及是否消费一个参数。
-func printfParseDirective(format string, pos int) (byte, int, bool) {
+// 返回转换字符、指令末字符下标及消费的参数个数（* 动态宽/精度各消费 1 个）。
+func printfParseDirective(format string, pos int) (byte, int, int) {
 	i := pos
+	stars := 0
 	for i < len(format) {
 		c := format[i]
 		if c == '%' {
-			return '%', i, false
+			return '%', i, 0
 		}
 		if c == '*' {
-			return 0, i, true // 动态宽度/精度保守消费一个参数
+			stars++
+			i++
+			continue // 动态宽/精度：先消费对应参数，继续解析转换字符与 %b
 		}
 		if (c >= '0' && c <= '9') || c == '\'' || strings.ContainsRune("-+ #.lhjztL", rune(c)) {
 			i++
@@ -727,13 +821,13 @@ func printfParseDirective(format string, pos int) (byte, int, bool) {
 		break
 	}
 	if i >= len(format) {
-		return 0, len(format) - 1, false
+		return 0, len(format) - 1, stars
 	}
 	spec := format[i]
 	if strings.IndexByte("bscdiuoxXfFeEgGaAq", spec) >= 0 {
-		return spec, i, true
+		return spec, i, stars + 1
 	}
-	return spec, i, false
+	return spec, i, stars
 }
 
 // printfDecodeBackslash 对 %b 参数做专用反斜杠解码，返回 (解码文本, 是否遇 \c 截断)。

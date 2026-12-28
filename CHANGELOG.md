@@ -1,3 +1,13 @@
+## 0.18.504 — fix(tier0/printf)：闭合 $...转义失配、动态宽精度与格式预编译（R23a，A-16）
+
+**现状（Step3 第 23 轮 S3-23C）**：0.18.482 的 printf 格式化模拟仍有 2 项 P1 误放行与 1 项 P2 CPU DoS——`commandSubstSpans` 把 `$'...\''` 的 `\'` 当闭合引号致栈失配、后续 `$(printf ...)` 全体解码失明（红测 `cat $(printf '%s' $'a\'b') $(printf '/app/jwt\x2ekey')` 放行）；`printfParseDirective` 见 `*` 提前返回吞掉 `%*b`/`%.*b`/`%*.*b` 参数；`printfFormat` 每轮重扫 format 致 80KB 输入 8–11s。
+
+**落地**：`$'` 帧按 `AnsiCQuoteSources` 同口径处理 `\'` 转义，栈失配且含反斜杠时 fail-closed 全串解码入扫描源；`*` 累加动态宽/精度并继续解析转换字符与 `%b`；`compilePrintfFormat` 单次预编译字面段+指令片段并加 1MiB 预算，超限保守解码原始参数（A-16）。良性 `printf` 与既有多形态断言零回归。
+
+**验证**：先红后绿，`./pathguard ./guard` 整包全绿，19 条 P1 正例×2 包、良性负向与 DoS 断言（80KB 0.59s/0.79s）全过；`go vet`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.503 — test(server)：统一套件内审计 HMAC 主密钥消除混合密钥断链（full_serial_502）
 
 **现状（`full_serial_502` 暴露）**：`server` 套件内 3 个用例辅助函数（`mk1MasterKey`、`execMasterKey`、`reconTestMasterKey`）各写随机主密钥，与 `TestMain` 注入的稳定主密钥不同，在同一派生库审计链上写出不同密钥的 HMAC 行，导致后续 4 个 `VerifyAuditChain` 用例在 seq=242 断裂。
