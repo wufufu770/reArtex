@@ -15,9 +15,12 @@ package peaksearch
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -41,21 +44,77 @@ type Retriever interface {
 	Fetch(ctx context.Context, query string) ([]SourceDocument, error)
 }
 
+// 跨任务共享缓存常量（任务 3.1；沿用 knowledge_cache 30 分钟 TTL 口径）。
+const (
+	CacheTTLDefault      = 30 * time.Minute
+	maxCachePayloadBytes = 1 << 20 // 单条结果 JSON 上限 1MiB，超限不缓存
+)
+
+// ChainCache 是检索结果的跨任务共享缓存持久面（由 db.DB 实现）。
+// 缓存是纯优化层：读失败降级 miss、写失败忽略；失败检索绝不写缓存。
+type ChainCache interface {
+	PeakCacheGet(key string) (json.RawMessage, bool, error)
+	PeakCachePut(key, scope, pathway string, result json.RawMessage, ttl time.Duration) error
+}
+
+// ChainCacheKey 生成确定性缓存键：SHA-256(scope + 归一化 query)。
+// scope 由调用方注入（授权 host 集合/检索链指纹），范围变更即自然失效；
+// 归一化只影响键，不影响传给检索路径的原文。
+func ChainCacheKey(scope, query string) string {
+	norm := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(query))), " ")
+	sum := sha256.Sum256([]byte(scope + "\n" + norm))
+	return hex.EncodeToString(sum[:])
+}
+
+type cachedChainResult struct {
+	Docs    []SourceDocument `json:"docs"`
+	Pathway string           `json:"pathway"`
+}
+
 // Chain 是按优先级故障切换的检索链。
 type Chain struct {
 	mu         sync.Mutex
 	retrievers []Retriever
 	cooldown   map[string]time.Time // 提供者熔断窗
 	fails      map[string]int       // 连续失败计数
+	cache      ChainCache           // 可选跨任务共享缓存（nil = 关闭）
+	cacheScope string
+	cacheTTL   time.Duration
 }
 
 // NewChain 组装（顺序即优先级）。
 func NewChain(retrievers ...Retriever) *Chain {
-	return &Chain{retrievers: retrievers, cooldown: map[string]time.Time{}, fails: map[string]int{}}
+	return &Chain{retrievers: retrievers, cooldown: map[string]time.Time{}, fails: map[string]int{}, cacheTTL: CacheTTLDefault}
+}
+
+// SetCache 挂接跨任务共享缓存；scope 必须非空（隔离授权范围/检索链指纹），
+// cache=nil 显式禁用。人工离线粘贴路径（ManualRetriever）不得挂接缓存。
+func (c *Chain) SetCache(scope string, ttl time.Duration, cache ChainCache) {
+	c.cache, c.cacheScope, c.cacheTTL = cache, scope, ttl
+	if c.cacheTTL <= 0 {
+		c.cacheTTL = CacheTTLDefault
+	}
 }
 
 // Fetch 按优先级试路径；失败/空结果自动下探；熔断中的提供者跳过。
 func (c *Chain) Fetch(ctx context.Context, query string) ([]SourceDocument, string, error) {
+	docs, pathway, _, err := c.FetchWithCacheStatus(ctx, query)
+	return docs, pathway, err
+}
+
+// FetchWithCacheStatus 在 Fetch 基础上返回是否命中跨任务共享缓存（观测口径）。
+func (c *Chain) FetchWithCacheStatus(ctx context.Context, query string) ([]SourceDocument, string, bool, error) {
+	if c.cache != nil && c.cacheScope != "" {
+		key := ChainCacheKey(c.cacheScope, query)
+		if raw, ok, err := c.cache.PeakCacheGet(key); err == nil && ok {
+			var hit cachedChainResult
+			if jerr := json.Unmarshal(raw, &hit); jerr == nil && len(hit.Docs) > 0 && hit.Pathway != "" {
+				return hit.Docs, hit.Pathway, true, nil
+			}
+		} else if err != nil {
+			log.Printf("[peaksearch] 共享缓存读失败（降级 miss）: %v", err)
+		}
+	}
 	var lastErr error
 	for _, r := range c.retrievers {
 		cooling := false
@@ -77,12 +136,19 @@ func (c *Chain) Fetch(ctx context.Context, query string) ([]SourceDocument, stri
 			lastErr = fmt.Errorf("路径 %s 空结果", r.Name())
 			continue
 		}
-		return docs, r.Name(), nil
+		if c.cache != nil && c.cacheScope != "" {
+			if payload, err := json.Marshal(cachedChainResult{Docs: docs, Pathway: r.Name()}); err == nil && len(payload) <= maxCachePayloadBytes {
+				if err := c.cache.PeakCachePut(ChainCacheKey(c.cacheScope, query), c.cacheScope, r.Name(), payload, c.cacheTTL); err != nil {
+					log.Printf("[peaksearch] 共享缓存写失败（忽略）: %v", err)
+				}
+			}
+		}
+		return docs, r.Name(), false, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("全部路径不可用")
 	}
-	return nil, "", lastErr
+	return nil, "", false, lastErr
 }
 
 // recordFailure 记失败：连续 3 次开 5 分钟熔断窗。

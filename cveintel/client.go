@@ -27,10 +27,13 @@ package cveintel
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -55,7 +58,23 @@ const (
 	cacheTTL = 5 * time.Minute
 	// cacheMaxEntries 是结果缓存的条目上限（超限时先清过期、再按插入序号驱逐）。
 	cacheMaxEntries = 512
+	// SharedCacheTTL 是按「组件名 + 精确版本」跨任务共享缓存的存活时间
+	// （沿用 db/knowledge_cache.go 的 30 分钟口径；由持久层清扫过期行）。
+	SharedCacheTTL = 30 * time.Minute
+	// 共享缓存 scope：不同语义的判定绝不共用同一键空间。
+	CacheScopeMatchComponent = "match_component" // MatchComponent（组件×精确版本×情报库）
+	CacheScopeEvaluateRanges = "evaluate_ranges" // EvaluateRanges（组件×精确版本×区间纯求值）
 )
+
+// ComponentCacheStore 是跨任务共享缓存的持久面（由 db.DB 实现）。本包不 import
+// db（db 已 import 本包，避免循环依赖），由 server 构造客户端时挂接。
+// 缓存是纯优化层：Get/Put 错误一律降级为 miss/跳过，绝不影响上游判定与
+// fail-closed 语义；上游不可达时调用方绝不走到 Put。
+type ComponentCacheStore interface {
+	CVEComponentCacheGet(key string) (json.RawMessage, bool, error)
+	CVEComponentCachePut(key, scope, component, exactVersion, cveID, verdict, source string, result json.RawMessage, ttl time.Duration) error
+	CVEComponentCacheInvalidateComponent(component, exactVersion string) error
+}
 
 // 有类型错误（调用方按 errors.Is 分派降级语义）。
 var (
@@ -69,11 +88,19 @@ var (
 // cache 为指针字段：WithTimeout 会值拷贝 Client，带 mutex 的缓存必须共享指针
 // 才不触发 copylocks，且超时副本复用同一份缓存。
 type Client struct {
-	base  string
-	hc    *http.Client
-	max   int64
-	cache *resultCache
-	now   func() time.Time // 未导出时钟（测试可替换；New 置 time.Now）
+	base   string
+	hc     *http.Client
+	max    int64
+	cache  *resultCache
+	shared *sharedCacheRef
+	now    func() time.Time // 未导出时钟（测试可替换；New 置 time.Now）
+}
+
+// sharedCacheRef 是指针字段：WithTimeout 会值拷贝 Client，带锁的共享缓存句柄
+// 必须共享指针（同 resultCache，避免 copylocks 且超时副本复用同一共享层）。
+type sharedCacheRef struct {
+	mu    sync.RWMutex
+	store ComponentCacheStore
 }
 
 // resultCache 是 per-Client 的进程内结果缓存：键为工具名 + 入参规范化 JSON，
@@ -115,11 +142,85 @@ func New(baseURL string) (*Client, error) {
 		base: strings.TrimRight(raw, "/"),
 		// 不自动跟随重定向（拒绝跨主机与协议降级）；请求本身零凭据头，
 		// 因而不会因重定向泄漏任何认证信息。
-		hc:    &http.Client{Timeout: DefaultTimeout, CheckRedirect: netguard.AgentEgress.CheckRedirect},
-		max:   MaxResponseBytes,
-		cache: &resultCache{entries: make(map[string]cacheEntry)},
-		now:   time.Now,
+		hc:     &http.Client{Timeout: DefaultTimeout, CheckRedirect: netguard.AgentEgress.CheckRedirect},
+		max:    MaxResponseBytes,
+		cache:  &resultCache{entries: make(map[string]cacheEntry)},
+		shared: &sharedCacheRef{},
+		now:    time.Now,
 	}, nil
+}
+
+// SetSharedCache 挂接跨任务共享缓存（幂等；nil 表示仅用进程内缓存）。
+func (c *Client) SetSharedCache(store ComponentCacheStore) {
+	if c.shared == nil {
+		c.shared = &sharedCacheRef{}
+	}
+	c.shared.mu.Lock()
+	c.shared.store = store
+	c.shared.mu.Unlock()
+}
+
+// SharedCacheEnabled 报告当前客户端是否已挂接跨任务共享缓存。
+func (c *Client) SharedCacheEnabled() bool {
+	if c.shared == nil {
+		return false
+	}
+	c.shared.mu.RLock()
+	defer c.shared.mu.RUnlock()
+	return c.shared.store != nil
+}
+
+// normalizeCacheTerm 归一化生态/组件名（小写 + 空白折叠）：大小写与空白抖动
+// 必须命中同一条共享缓存；精确版本只去首尾空白、保留大小写与点分形态。
+func normalizeCacheTerm(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
+}
+
+// ComponentCacheKey 生成按「组件名 + 精确版本」的确定性 SHA-256 共享缓存键。
+// scope 区分 match_component / evaluate_ranges；extra 为求值区间的规范化 JSON
+// （区间不同 ⇒ 判定不同，必须入键，绝不跨 CVE 区间串缓存）。
+func ComponentCacheKey(scope, ecosystem, component, exactVersion, extra string) string {
+	parts := []string{scope, normalizeCacheTerm(ecosystem), normalizeCacheTerm(component),
+		strings.TrimSpace(exactVersion), extra}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *Client) sharedGet(key string) (string, bool) {
+	if c.shared == nil || key == "" {
+		return "", false
+	}
+	c.shared.mu.RLock()
+	store := c.shared.store
+	c.shared.mu.RUnlock()
+	if store == nil {
+		return "", false
+	}
+	raw, ok, err := store.CVEComponentCacheGet(key)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[cveintel] 共享缓存读失败（降级为 miss）: %v\n", err)
+		return "", false
+	}
+	if !ok {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func (c *Client) sharedPut(key, scope, component, exactVersion, verdict, source, text string) {
+	if c.shared == nil || key == "" {
+		return
+	}
+	c.shared.mu.RLock()
+	store := c.shared.store
+	c.shared.mu.RUnlock()
+	if store == nil {
+		return
+	}
+	if err := store.CVEComponentCachePut(key, scope, component, exactVersion, "", verdict, source,
+		json.RawMessage(text), SharedCacheTTL); err != nil {
+		log.Printf("[cveintel] 共享缓存写失败（忽略）: %v", err)
+	}
 }
 
 // URLFromEnv 读 CVE_MCP_URL（运维配置的唯一入口；空 = 未配置——调用方据此
@@ -400,16 +501,30 @@ type MatchItem struct {
 // 三态白名单（B-05 纪律：判定只允许这三值；未知值=协议错误不静默放过）。
 var verdictSet = map[string]bool{"affected": true, "not_affected": true, "maybe": true}
 
-func (c *Client) matchCall(ctx context.Context, args map[string]any) ([]MatchItem, error) {
-	key, cacheable := cacheKey("cve_match_component", args)
-	text, cached := c.cacheGet(key)
-	if !cached {
-		var err error
-		text, err = c.call(ctx, "cve_match_component", args)
+// matchCacheSpec 从 match_component 入参推导共享缓存键与元数据。
+func matchCacheSpec(args map[string]any) (scope, component, exactVersion, extra, key, source string, ok bool) {
+	eco, _ := args["ecosystem"].(string)
+	ver, _ := args["version"].(string)
+	if _, hasRanges := args["ranges"]; hasRanges {
+		canonical, err := json.Marshal(args["ranges"])
 		if err != nil {
-			return nil, err
+			return "", "", "", "", "", "", false
 		}
+		extra = string(canonical)
+		scope, source = CacheScopeEvaluateRanges, "version_range_eval"
+	} else {
+		pkg, _ := args["package_or_cpe"].(string)
+		if strings.TrimSpace(pkg) == "" {
+			return "", "", "", "", "", "", false
+		}
+		component = pkg
+		scope, source = CacheScopeMatchComponent, "reartex-cve-mcp"
 	}
+	return scope, component, ver, extra, ComponentCacheKey(scope, eco, component, ver, extra), source, true
+}
+
+// decodeMatchItems 是共享缓存命中与上游响应的同一校验入口（绝不缓存未校验内容）。
+func decodeMatchItems(text string) ([]MatchItem, error) {
 	var items []MatchItem
 	if err := json.Unmarshal([]byte(text), &items); err != nil {
 		return nil, fmt.Errorf("%w: match 输出非法: %v", ErrProtocol, err)
@@ -419,8 +534,72 @@ func (c *Client) matchCall(ctx context.Context, args map[string]any) ([]MatchIte
 			return nil, fmt.Errorf("%w: match[%d] 非法三态 %q", ErrProtocol, i, it.Verdict)
 		}
 	}
-	if cacheable && !cached {
+	return items, nil
+}
+
+// matchItemsVerdict 聚合三态供共享缓存 verdict 列观测使用（绝不产生第四态）。
+func matchItemsVerdict(items []MatchItem) string {
+	if len(items) == 0 {
+		return "unverified"
+	}
+	affected, maybe, notAffected := false, false, false
+	for _, it := range items {
+		switch it.Verdict {
+		case "affected":
+			affected = true
+		case "maybe":
+			maybe = true
+		case "not_affected":
+			notAffected = true
+		}
+	}
+	switch {
+	case affected:
+		return "affected"
+	case maybe:
+		return "maybe"
+	case notAffected:
+		return "not_affected"
+	default:
+		return "unverified"
+	}
+}
+
+func (c *Client) matchCall(ctx context.Context, args map[string]any) ([]MatchItem, error) {
+	key, cacheable := cacheKey("cve_match_component", args)
+	sharedKey, sharedScope, sharedComp, sharedVer, sharedSource, shareable := "", "", "", "", "", false
+	sharedScope, sharedComp, sharedVer, _, sharedKey, sharedSource, shareable = matchCacheSpec(args)
+	// 挂接共享缓存后，DB 层是 match/ranges 的单一缓存权威（TTL 与写失效即时生效，
+	// 不被同进程 5min 进程内缓存掩盖）；未挂接时沿用原进程内缓存。
+	sharedActive := shareable && c.SharedCacheEnabled()
+	text, cached := "", false
+	if sharedActive {
+		if sharedText, hit := c.sharedGet(sharedKey); hit {
+			items, err := decodeMatchItems(sharedText)
+			if err == nil {
+				return items, nil
+			}
+			// 缓存内容损坏：不 fatal，回落上游。
+		}
+	} else {
+		text, cached = c.cacheGet(key)
+	}
+	if !cached {
+		var err error
+		text, err = c.call(ctx, "cve_match_component", args)
+		if err != nil {
+			return nil, err // 上游不可达/协议错误绝不缓存
+		}
+	}
+	items, err := decodeMatchItems(text)
+	if err != nil {
+		return nil, err
+	}
+	if cacheable && !cached && !sharedActive {
 		c.cachePut(key, text)
+	}
+	if sharedActive {
+		c.sharedPut(sharedKey, sharedScope, sharedComp, sharedVer, matchItemsVerdict(items), sharedSource, text)
 	}
 	return items, nil
 }

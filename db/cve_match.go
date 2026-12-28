@@ -39,6 +39,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -473,15 +474,36 @@ func (d *DB) MatchCVEToAssets(ctx context.Context, eval VersionRangeEvaluator, i
 		} else if len(in.Ranges) == 0 {
 			reason = "CVE 情报无影响区间，判 maybe"
 		} else {
-			v, r, err := eval.EvaluateRanges(ctx, in.Ecosystem, tt.Version, in.Ranges)
-			if err != nil {
-				return nil, fmt.Errorf("cve_match: CVE %s 精判资产 #%d（%s 版本 %s）失败: %w", in.CVEID, a.ID, tt.Product, tt.Version, err)
+			// 任务 3.1：真实版本求值器（挂接跨任务共享缓存）按「组件名 + 精确版本
+			// + 区间」先查共享缓存；命中即零上游调用，miss 后仅在合法三态下回填。
+			// fake/测试求值器不触发本层，保持既有精判链纯粹。
+			var cacheKey string
+			sharedEnabled, cacheHit := false, false
+			if sc, ok := eval.(interface{ SharedCacheEnabled() bool }); ok {
+				sharedEnabled = sc.SharedCacheEnabled()
+				if sharedEnabled {
+					cacheKey, _ = cveEvalCacheKey(in.Ecosystem, tt.Product, tt.Version, in.Ranges)
+					if cachedVerdict, cachedReason, hit := d.cveEvalCacheRead(cacheKey); hit {
+						verdict, reason, cacheHit = cachedVerdict, cachedReason, true
+					}
+				}
 			}
-			switch RangeVerdict(v) {
-			case VerdictAffected, VerdictNotAffected, VerdictMaybe:
-				verdict, reason = RangeVerdict(v), r
-			default:
-				return nil, fmt.Errorf("cve_match: 精判返回非法三态 %q（B-05 契约破坏）", v)
+			if !cacheHit {
+				v, r, err := eval.EvaluateRanges(ctx, in.Ecosystem, tt.Version, in.Ranges)
+				if err != nil {
+					return nil, fmt.Errorf("cve_match: CVE %s 精判资产 #%d（%s 版本 %s）失败: %w", in.CVEID, a.ID, tt.Product, tt.Version, err)
+				}
+				switch RangeVerdict(v) {
+				case VerdictAffected, VerdictNotAffected, VerdictMaybe:
+					verdict, reason = RangeVerdict(v), r
+				default:
+					return nil, fmt.Errorf("cve_match: 精判返回非法三态 %q（B-05 契约破坏）", v)
+				}
+				if sharedEnabled && cacheKey != "" {
+					payload, _ := json.Marshal(CVEComponentCachedVerdict{Verdict: v, Reason: r})
+					logCVEComponentCacheErr("回填", d.CVEComponentCachePut(cacheKey, cveintel.CacheScopeEvaluateRanges,
+						tt.Product, tt.Version, in.CVEID, v, "version_range_eval", payload, cveintel.SharedCacheTTL))
+				}
 			}
 		}
 		if verdict == VerdictNotAffected {

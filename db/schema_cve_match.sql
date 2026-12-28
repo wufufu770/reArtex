@@ -25,3 +25,28 @@ CREATE TABLE IF NOT EXISTS cve_hints (
     CONSTRAINT ck_cve_hints_verdict CHECK (verdict IN ('affected', 'maybe'))
 );
 CREATE INDEX IF NOT EXISTS idx_cve_hints_task ON cve_hints(task_id);
+
+-- 任务 3.1：按「组件名 + 精确版本」的跨任务共享缓存（与 cve_hints per-task 台账
+-- 物理隔离——绝不改 uq_cve_hints_triple 唯一约束与既有 hint 点查）。
+--   - cache_key = SHA-256(scope + ecosystem + component + exact_version + extra)，
+--     extra 为区间求值的规范化 JSON（不同 CVE 区间不串缓存）；
+--   - verdict CHECK 只收 B-05 三态与 unverified——绝不把未验证结果写成确定结论；
+--   - 30 分钟 TTL（沿用 knowledge_cache 口径）+ 容量封顶 + 显式写失效 +
+--     调度器周期清扫；上游不可达时调用方不写缓存。
+CREATE TABLE IF NOT EXISTS cve_component_cache (
+    cache_key     TEXT PRIMARY KEY,
+    scope         TEXT NOT NULL,
+    component     TEXT NOT NULL DEFAULT '',
+    exact_version TEXT NOT NULL DEFAULT '',
+    cve_id        TEXT NOT NULL DEFAULT '',
+    verdict       TEXT NOT NULL DEFAULT 'unverified',
+    source        TEXT NOT NULL DEFAULT '',
+    result        JSONB NOT NULL,
+    hit_count     INTEGER NOT NULL DEFAULT 0,
+    fetched_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at    TIMESTAMPTZ NOT NULL,
+    last_hit_at   TIMESTAMPTZ,
+    CONSTRAINT ck_cve_component_cache_verdict CHECK (verdict IN ('affected','not_affected','maybe','unverified'))
+);
+CREATE INDEX IF NOT EXISTS idx_cve_component_cache_comp ON cve_component_cache(component, exact_version, expires_at);
+CREATE INDEX IF NOT EXISTS idx_cve_component_cache_exp ON cve_component_cache(expires_at);

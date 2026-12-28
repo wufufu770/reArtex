@@ -8,8 +8,16 @@ package server
 //   - 本面不注册任何 agent 工具定义（agent 零暴露面）。
 //   - 写面硬绑 strategies/legacy 双库（批准才原子写；未批准提议不落库）。
 //
-// 流程：检索（peaksearch.Chain 4 路径）→ 蒸馏（LLM 草稿）→ 提议入队（内存，
-// 单机 UI 面）→ 人工批准 → 原子写 knowledge 文件库 + PG 索引表。
+// 流程：检索（peaksearch.Chain 4 路径，三路网络检索跨任务共享缓存）→ 蒸馏
+// （LLM 草稿）→ 提议入队（内存有界：64 条 / 24h TTL）→ 人工批准 → 原子写
+// knowledge 文件库 + PG 索引表。
+//
+// 任务 3.1 增量（人工专属纪律零放宽）：
+//   - 三路网络检索结果按确定性键（归一化 query + 授权范围/链指纹）跨任务共享缓存，
+//     30min TTL / 128 条上限 / 批准写后失效；人工离线粘贴路径绝不缓存；
+//   - 请求可携带 task_id（或 ?task_id=），单任务提议/检索次数上限 ≤3 且落库持久
+//     （peak_task_usage）；无 task_id 的人工即席调用不向任何任务计费；
+//   - UI 头缺失仍即 403、不注册任何 agent 工具、批准才原子写 strategies/legacy。
 
 import (
 	"crypto/sha256"
@@ -17,6 +25,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -119,9 +128,10 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
 	var req struct {
-		Query string `json:"query"`
-		Text  string `json:"text,omitempty"` // 手动摄入路径的正文
-		Repo  string `json:"repo,omitempty"` // 目标库（strategy/legacy）
+		Query  string `json:"query"`
+		Text   string `json:"text,omitempty"`    // 手动摄入路径的正文
+		Repo   string `json:"repo,omitempty"`    // 目标库（strategy/legacy）
+		TaskID int64  `json:"task_id,omitempty"` // 任务 3.1：单任务配额键（>0 才计费）
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -136,9 +146,42 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 		repo = "strategy"
 	}
 
-	// ① 检索：手动导入（text 非空）= 只走路径 4（离线兜底，优先且不落网络）；
-	// 其余按 1→2（可选）→3 故障链（0.15.214 修正：此前 manual 排链首会以查询词
-	// 短路任何网络路径——URL 检索永远到不了 WebFetch，登记为接线修复）。
+	// 单任务提议/检索次数上限 ≤3（落库跨重启持久；在检索前原子预留，失败亦计费）。
+	taskID := req.TaskID
+	if taskID == 0 {
+		if raw := strings.TrimSpace(r.URL.Query().Get("task_id")); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n <= 0 {
+				writeErr(w, 400, "task_id 非法（必须正整数）")
+				return
+			}
+			taskID = n
+		}
+	}
+	if taskID > 0 {
+		if s.m == nil || s.m.pg == nil {
+			writeErr(w, 500, "尖峰探索存储不可用")
+			return
+		}
+		t, err := s.m.pg.GetTask(taskID)
+		if err != nil || t == nil {
+			writeErr(w, 400, "task_id 不存在或已删除")
+			return
+		}
+		_, allowed, err := s.m.pg.PeakTaskQuotaReserve(taskID, db.PeakTaskQuotaMax)
+		if err != nil {
+			writeErr(w, 500, "任务配额预扣失败: "+err.Error())
+			return
+		}
+		if !allowed {
+			writeErr(w, 429, fmt.Sprintf("单任务尖峰探索上限 %d 次（含缓存命中与失败尝试）", db.PeakTaskQuotaMax))
+			return
+		}
+	}
+
+	// ① 检索：手动导入（text 非空）= 只走路径 4（离线兜底，优先且不落网络、
+	// 绝不跨任务缓存人工粘贴正文）；其余按 1→2（可选）→3 故障链
+	// （0.15.214 修正：此前 manual 排链首会以查询词短路任何网络路径）。
 	q := req.Query
 	var chain *peaksearch.Chain
 	if strings.TrimSpace(req.Text) != "" {
@@ -151,8 +194,11 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		chain = peaksearch.NewChain(retrievers...)
+		if s.m != nil && s.m.pg != nil {
+			chain.SetCache(s.peakCacheScope(retrievers), db.PeakCacheTTLDefault, s.m.pg)
+		}
 	}
-	docs, pathway, err := chain.Fetch(r.Context(), q)
+	docs, pathway, cacheHit, err := chain.FetchWithCacheStatus(r.Context(), q)
 	if err != nil {
 		// 全路失败如实报错，不返回「空结果当作无结论」（卡面纪律）。
 		writeErr(w, 502, "检索失败: "+err.Error())
@@ -190,7 +236,21 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 		"query": req.Query, "repo": repo, "pathway": pathway,
 		"sources": peakSourceURLs(docs), "overlaps": len(overlaps),
 	})
-	writeJSON(w, 200, map[string]any{"ok": true, "proposal": p})
+	writeJSON(w, 200, map[string]any{"ok": true, "proposal": p, "cache_hit": cacheHit})
+}
+
+// peakCacheScope 把检索链提供者名与当前授权 host 集合压成确定性 scope 指纹：
+// 授权范围或链结构变化即自然隔离缓存，避免旧范围文档被新范围复用。
+func (s *Server) peakCacheScope(retrievers []peaksearch.Retriever) string {
+	hosts, _ := s.peakScopeHosts()
+	terms := make([]string, 0, len(retrievers)+len(hosts))
+	for _, r := range retrievers {
+		terms = append(terms, r.Name())
+	}
+	terms = append(terms, hosts...)
+	sort.Strings(terms)
+	sum := sha256.Sum256([]byte("network:" + strings.Join(terms, "\n")))
+	return "network:" + hex.EncodeToString(sum[:12])
 }
 
 // peakNetworkRetrievers 组装网络检索链（顺序=优先级，卡面 1→2→3；路径 4 手动
@@ -640,6 +700,12 @@ func (s *Server) writeKnowledgeEntry(repo, title, body, query, pathway string) e
 		_, err = s.m.pg.Exec(`INSERT INTO knowledge_entries(slug,repo,title) VALUES($1,$2,$3)
 ON CONFLICT(slug) DO UPDATE SET title=excluded.title, updated_at=now()`, slug, repo, title)
 	}
+	if err == nil && s.m != nil && s.m.pg != nil {
+		// 写失效：批准后失效检索共享缓存，避免下次重叠检测复用陈旧快照。
+		if ierr := s.m.pg.PeakCacheInvalidate(); ierr != nil {
+			log.Printf("[peak-search] 批准写后缓存失效失败（忽略）: %v", ierr)
+		}
+	}
 	return err
 }
 
@@ -674,6 +740,10 @@ func (s *Server) mergeKnowledgeEntry(repo, slug, title, body string) error {
 	// 索引刷新（best-effort：主本是文件，索引行缺表/缺行都不回滚文件追加）。
 	_, _ = s.m.pg.Exec(`UPDATE knowledge_entries SET updated_at=now() WHERE slug=$1`,
 		strings.TrimSuffix(clean, ".md"))
+	// 写失效：合并批准后同样失效检索共享缓存。
+	if ierr := s.m.pg.PeakCacheInvalidate(); ierr != nil {
+		log.Printf("[peak-search] 合并写后缓存失效失败（忽略）: %v", ierr)
+	}
 	return nil
 }
 

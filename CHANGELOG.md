@@ -1,3 +1,16 @@
+## 0.18.528 — feat(arch/3.1)：CVE 与 peaksearch 跨任务共享缓存及单任务上限
+
+**现状（架构任务 3.1）**：`cve_hints` 仍 per-task `UNIQUE(task_id, asset_id, cve_id)`，`cveintel/client.go` 仅进程内 5min/512 缓存；peaksearch 无缓存/无单任务次数上限、提议队列在内存，但保留 `X-Peak-Search-UI: 1` 人工专属门槛。
+
+**落地（每任务一提交）**：
+- 先钉 12 条红断言（4 包编译红）→ 实现转绿。
+- CVE 共享缓存：`db/schema_cve_match.sql` 新增 `cve_component_cache`（组件名 + 精确版本确定性 SHA-256 键、三态+`unverified` CHECK、30min TTL、512 上限、写失效与周期清扫）；`cveintel/client.go` `ComponentCacheStore`/`SetSharedCache`、`server/cve_tools.go` 挂接 `db.DB`、`db/cve_match.go` 按组件+精确版本查询/回填，`server/scheduler.go` 复用清扫；`cve_feed.go` 未改，`{unavailable:true}` fail-closed 保留。
+- peaksearch 共享缓存 + 配额：`peaksearch/retriever.go` `ChainCache`/`FetchWithCacheStatus`，`db/schema_peak_cache.sql` `peak_search_cache` + `peak_task_usage`，`server/peaksearch_api.go` 仅三路网络路径跨任务缓存（人工粘贴不缓存）、单任务 ≤3 次原子预扣落库、批准写后失效；UI 头 403、agent 零暴露、批准才写 strategies/legacy 零放宽。
+
+**验证**：`./cveintel`、`./peaksearch`、`./db`、`./server` 相关定向全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿，未触 Tier-0。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.527 — feat(arch/2.3)：设备流量并入 MITM 与 WebFuzz 高价值门槛/证据挂载
 
 **现状（架构任务 2.3）**：Android 走设备端 `tcpdump` pcap 旁路（绕过出网闸与范围判定，无下游消费者），iOS fail-closed；WebFuzz `exchanges`/`replay_flows` 无高价值标签与单任务次数上限，异常响应不挂证据。

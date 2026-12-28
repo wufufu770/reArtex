@@ -73,11 +73,18 @@ func (s *Server) cveIntelClient() (*cveintel.Client, error) {
 	cveIntelClientSlot.mu.Lock()
 	defer cveIntelClientSlot.mu.Unlock()
 	if cveIntelClientSlot.cl != nil && cveIntelClientSlot.srv == s && cveIntelClientSlot.base == base {
+		// 任务 3.1：幂等挂接跨任务共享缓存（进程内缓存之上叠加 DB 层）。
+		if s.m != nil && s.m.pg != nil {
+			cveIntelClientSlot.cl.SetSharedCache(s.m.pg)
+		}
 		return cveIntelClientSlot.cl, nil
 	}
 	cl, err := newCveIntelClient(base)
 	if err != nil {
 		return nil, fmt.Errorf("CVE 客户端构造失败: %w", err)
+	}
+	if s.m != nil && s.m.pg != nil {
+		cl.SetSharedCache(s.m.pg)
 	}
 	cveIntelClientSlot.srv, cveIntelClientSlot.base, cveIntelClientSlot.cl = s, base, cl
 	return cl, nil

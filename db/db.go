@@ -934,6 +934,11 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureCVEMatchSchema(); err != nil {
 			return fmt.Errorf("apply cve-match schema: %w", err)
 		}
+		// 任务 3.1：peaksearch 跨任务共享缓存 + 单任务配额（与 knowledge_cache
+		// 同款启动期应用，避免受限运行角色懒执行时 42501/42P01）。
+		if err := schemaDB.EnsurePeakSearchCacheSchema(); err != nil {
+			return fmt.Errorf("apply peak-search-cache schema: %w", err)
+		}
 		if err := schemaDB.EnsureMonitorSchema(); err != nil {
 			return fmt.Errorf("apply monitor schema: %w", err)
 		}

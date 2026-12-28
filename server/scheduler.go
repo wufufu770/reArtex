@@ -743,6 +743,18 @@ func (sc *Scheduler) sweepKnowledgeCache() {
 		log.Printf("[knowledge-cache] 过期行清理失败（水位不推进，下轮重试）: %v", err)
 		return
 	}
+	// 任务 3.1：同水位复用清扫 CVE 组件共享缓存与 peaksearch 检索缓存
+	// （两种缓存表均为惰性/启动期 DDL，空表或无表时静默成功）。
+	if cn, cerr := sc.pg.PurgeExpiredCVEComponentCache(); cerr != nil {
+		log.Printf("[knowledge-cache] CVE 组件缓存清理失败（下轮重试）: %v", cerr)
+	} else if cn > 0 {
+		log.Printf("[knowledge-cache] 清理过期 CVE 组件缓存行 %d 条", cn)
+	}
+	if pn, perr := sc.pg.PurgeExpiredPeakCache(); perr != nil {
+		log.Printf("[knowledge-cache] peaksearch 缓存清理失败（下轮重试）: %v", perr)
+	} else if pn > 0 {
+		log.Printf("[knowledge-cache] 清理过期 peaksearch 缓存行 %d 条", pn)
+	}
 	_ = sc.pg.SetSchedState(schedKeyKnowledgeCacheSweep, strconv.FormatInt(now, 10))
 	if n > 0 {
 		log.Printf("[knowledge-cache] 清理过期缓存行 %d 条", n)
