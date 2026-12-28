@@ -246,6 +246,33 @@ func flattenText(blocks []ContentBlock) string {
 	return s.String()
 }
 
+// openAISystemMessages 按 DynamicBoundary 拆分 system 段，与 Anthropic 的
+// buildAnthropicSystem 同口径（arch/1.4 三段式上下文固化）：
+//   - boundary <= 0 或 >= len(System)：整段静态，仍作为首条 system 消息发出
+//     （与既有 joinSystem 行为逐字节一致）；
+//   - 0 < boundary < len(System)：稳态段合并为首条 system 消息进入缓存前缀，
+//     动态段作为紧随其后的独立 system 消息落在尾部，逐轮变化不改前缀消息字节。
+//
+// 只用 OpenAI Chat Completions 标准的 system role 消息，不注入厂商私有的
+// cache_control 字段；messages/tools 配对与工具调用语义完全不变。
+func openAISystemMessages(req CompletionRequest) []oaMessage {
+	if len(req.System) == 0 {
+		return nil
+	}
+	b := req.DynamicBoundary
+	if b <= 0 || b >= len(req.System) {
+		return []oaMessage{{Role: "system", Content: joinSystem(req.System)}}
+	}
+	out := make([]oaMessage, 0, 2)
+	if s := joinSystem(req.System[:b]); s != "" {
+		out = append(out, oaMessage{Role: "system", Content: s})
+	}
+	if s := joinSystem(req.System[b:]); s != "" {
+		out = append(out, oaMessage{Role: "system", Content: s})
+	}
+	return out
+}
+
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
 	// A non-empty per-request override (req.Thinking) wins over Config.ThinkingType.
 	thinkingType := p.cfg.ThinkingType
@@ -263,7 +290,7 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	// same providers that then demand reasoning_content be echoed back.
 	thinking := thinkingType != "" || effort != ""
 
-	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
+	msgs := append(openAISystemMessages(req), toOpenAIMessages("", req.Messages)...)
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
 
 	body := oaReq{

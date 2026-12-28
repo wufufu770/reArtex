@@ -1,3 +1,17 @@
+## 0.18.519 — feat(arch/1.4)：三段式上下文固化与含 schema 的 prefixHash 漂移告警（A-16）
+
+**现状（架构任务 1.4）**：`agent/chat.go promoteEdgeTools` 按消息重排工具数组；`agent/provider.go prefixSignature` 只哈希工具名不含 schema，漂移只告警无阈值；OpenAI 通道 `joinSystem` 无 `DynamicBoundary`；skills/kb Top-3 命中正文未分层。`server/` 无 prefix_usage 查询 API。
+
+**落地（每任务一提交）**：
+- 先钉红断言：`TestOpenAIBuildBodyDynamicBoundary`（红 messages=2 want 3）、`TestArch14*` 5 例；既有 `TestPrefixObservationContextPropagationAndAttribution` 更新为含 schema 断言后转绿。
+- `agent/prefixhash.go`：`canonicalCoreTools` 字典序 + `canonicalCoreToolsSchema` 复用 `SchemaFingerprint` 把 schema 并入 `prefixHash = sha256(稳定 system + canonical_core_tools_schema)`（序列化失败 fail-closed 错误摘要），同会话漂移 WARN 阈值 1 + 有界计数 + `llm_prefix_usage` 归因；`agent/provider.go hashToolSet` 同步含 schema。
+- `agent/dynamic_tail.go`：`SelectSkillTopHits`/`BuildSkillTopHits` 阈值 `StrategyMinRelevance` Top-3 正文 + 1.5 槽位（PinnedConstraints/剩余预算/search_tools 临时 Schema）只进动态尾块，速查表与 deferred 名单块仍在稳定段（决策③）；槽位块头登记 `prefixVolatileMarkers` 探针。
+- `agent/edge_gate.go`、`chat.go`、`worker.go`、`planner.go`、`mainagent.go` 核心工具字典序固化与动态尾块接线；`third_party/norma/llm/openai.go` 实现 `DynamicBoundary` 稳态首条 system + 动态尾独立 system（与 Anthropic 同口径，A-16）。
+
+**验证**：`./agent` 全包 320.9s、`./third_party/norma/llm` 2.8s、`./llmrec` 37.4s、`./db` 前缀账本/知识缓存定向 28.7s 全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2 --allow-tier0` 全绿。（`./db` 全包 814 例因 `EnsureChatGroupSchema` 顺序 `conversations` 42P01 超时，与 1.4 无关，已记入最终全量回归排查。）
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.518 — feat(arch/1.2)：全工具大输出卸载与 deferred 回读工具（A-16）
 
 **现状（架构任务 1.2）**：`third_party/norma/tool/helpers.go:13` `defaultMaxOutput=30000` 仅按字节，`spillOutput` 写 `output-<unix>-<seq>.txt` 0644 绝对路径，无任务归属/引用表；`harness/tools.go capOutput` 无 taskID 透传，无通用行切片/检索回读工具。

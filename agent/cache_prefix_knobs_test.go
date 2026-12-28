@@ -207,8 +207,11 @@ func TestPrefixObservationContextPropagationAndAttribution(t *testing.T) {
 	rep := cachePrefixStability([]string{"稳定段"}, nil)
 	opts := &agentcore.Options{Thinking: "enabled", ReasoningEffort: "high"}
 	derived := prefixObservationFor(ctx, "worker", rep, opts, "")
-	if derived.BreakpointHash != rep.LayoutHash || derived.PrefixFingerprint != rep.PrefixHash {
-		t.Fatalf("观测 hash 与诊断报告不一致: %+v", derived)
+	// arch/1.4：观测的 PrefixFingerprint = sha256(稳定 system + canonical 核心工具 schema)，
+	// 必须含 schema（不再等于纯 system 的 rep.PrefixHash）；BreakpointHash 仍是布局 hash。
+	wantFP := prefixHashWithSchema([]string{"稳定段"}, opts.Tools, opts.DeferredTools)
+	if derived.BreakpointHash != rep.LayoutHash || derived.PrefixFingerprint != wantFP || derived.PrefixFingerprint == rep.PrefixHash {
+		t.Fatalf("观测 hash 与含 schema 的 prefixHash 不一致: %+v wantFP=%s rep.PrefixHash=%s", derived, wantFP, rep.PrefixHash)
 	}
 }
 

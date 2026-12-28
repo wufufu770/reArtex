@@ -15,24 +15,12 @@ import (
 	"github.com/Autumn-27/artex/internal/edge"
 )
 
-// promoteEdgeTools 把 edge_* 工具移动到工具集头部（硬命中时调用——模型先看见
-// 先想起）。稳定排序：其余工具相对顺序不变，不影响既有提示缓存语义（工具清单
-// 本就是每 run 重建的）。
+// promoteEdgeTools 按 arch/1.4 三段式上下文固化纪律，把核心工具集按名称字典序
+// 稳定序列化（不再按本轮消息把 edge_* 前置重排）。edge_* 工具仍在集合内，只是
+// 与其它核心工具同受字典序约束——工具数组顺序固定，OpenAI tools 块前缀缓存不被
+// 逐轮消息打掉；deferred 名单块进缓存前缀的既有 cache 友好点不动。
 func promoteEdgeTools(tools []actool.CoreTool) []actool.CoreTool {
-	edgeFirst := make([]actool.CoreTool, 0, 4)
-	rest := make([]actool.CoreTool, 0, len(tools))
-	for _, t := range tools {
-		if t == nil {
-			continue
-		}
-		name := t.Name()
-		if len(name) > 5 && name[:5] == "edge_" {
-			edgeFirst = append(edgeFirst, t)
-		} else {
-			rest = append(rest, t)
-		}
-	}
-	return append(edgeFirst, rest...)
+	return canonicalCoreTools(tools)
 }
 
 // auditTriggerGate 把闸门命中落审计链（四要素：词/级/agent/时间——随后调了

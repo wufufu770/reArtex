@@ -424,6 +424,10 @@ var prefixVolatileMarkers = []string{
 	"开始执行上面这条意图",
 	"本意图 asset_ids 对应的目标资产",
 	"【群聊消息】",
+	skillTopHitsMarker,      // arch/1.4：skills/kb Top-3 命中正文只允许出现在动态尾块
+	pinnedConstraintsMarker, // arch/1.4：1.5 PinnedConstraints 槽位只允许出现在动态尾块
+	remainingBudgetMarker,   // arch/1.4：1.5 剩余预算槽位只允许出现在动态尾块
+	searchToolsSchemaMarker, // arch/1.4：1.5 search_tools 临时 Schema 槽位只允许出现在动态尾块
 }
 
 var prefixVolatileTimestamp = regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`)
@@ -439,12 +443,13 @@ type prefixSegmentInfo struct {
 // cachePrefixReport 是一次断点的只读诊断结果。
 type cachePrefixReport struct {
 	Boundary      int                 `json:"boundary"`
-	PrefixHash    string              `json:"prefix_hash"` // 稳定段整体指纹
+	PrefixHash    string              `json:"prefix_hash"` // 稳定段整体指纹（system-only；含 schema 的 prefixHash 见 prefixObservationFor）
 	LayoutHash    string              `json:"layout_hash"` // 断点内稳定段布局指纹（段数 + 段级 hash，与动态段无关）
 	Segments      []prefixSegmentInfo `json:"segments"`
 	Leaks         []string            `json:"leaks"`
 	Stable        bool                `json:"stable"`
 	DynamicHashes []string            `json:"dynamic_hashes"`
+	stableText    string              // 稳定段原文（不序列化），供含 schema 的 prefixHash 计算
 }
 
 // cachePrefixStability 是纯函数（零 IO、零时间、零随机）：给定断点前后的段，
@@ -484,6 +489,7 @@ func cachePrefixStability(static, dynamic []string) cachePrefixReport {
 	}
 	rep.PrefixHash = hashSegments(static)
 	rep.LayoutHash = sha256Hex(strings.Join(layout, "\n"))
+	rep.stableText = strings.Join(static, "\n\n")
 	rep.Stable = len(rep.Leaks) == 0
 	return rep
 }
@@ -498,6 +504,18 @@ func systemWithCachePrefixDiagnosed(stable string, def DeferredInfo, tail ...str
 		log.Printf("[prefix-stability] 断点前缀含逐请求易变内容（只告警不改请求）：%s", strings.Join(rep.Leaks, "; "))
 	}
 	return system, boundary, rep
+}
+
+// systemWithCachePrefixTail 在 systemWithCachePrefixDiagnosed 基础上把
+// DynamicTail 的所有槽位段追加到缓存断点之后——稳态段（含速查表与 deferred
+// 名单块）逐字节不变，动态尾块绝不进入缓存前缀。
+func systemWithCachePrefixTail(stable string, def DeferredInfo, tail *DynamicTail, extra ...string) ([]string, int, cachePrefixReport) {
+	parts := make([]string, 0, len(extra)+4)
+	if tail != nil {
+		parts = append(parts, tail.Segments()...)
+	}
+	parts = append(parts, extra...)
+	return systemWithCachePrefixDiagnosed(stable, def, parts...)
 }
 
 // workerSystemSegments is the pure assembly point for a worker's system prompt
@@ -515,16 +533,22 @@ func workerSystemSegments(stable, runDir, intentTask, assetLine string, def Defe
 	)
 }
 
-// workerSystemSegmentsDiagnosed 是 workerSystemSegments 的只读诊断包装
-// （1B）：system 与 boundary 完全一致，仅额外给出段级稳定/动态分类与 hash。
-func workerSystemSegmentsDiagnosed(stable, runDir, intentTask, assetLine string, def DeferredInfo, dynamic string) ([]string, int, cachePrefixReport) {
-	return systemWithCachePrefixDiagnosed(stable, def,
+// workerSystemSegmentsWithTail 在 workerSystemSegments 的既有动态段之后追加
+// DynamicTail（1.4 动态尾块槽位；tail=nil 时与 workerSystemSegments 逐字节一致）。
+func workerSystemSegmentsWithTail(stable, runDir, intentTask, assetLine string, def DeferredInfo, tail *DynamicTail, dynamic string) ([]string, int, cachePrefixReport) {
+	return systemWithCachePrefixTail(stable, def, tail,
 		workerRunDirNote(runDir),
 		intentTask,
 		assetLine,
 		"\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。",
 		dynamic,
 	)
+}
+
+// workerSystemSegmentsDiagnosed 是 workerSystemSegments 的只读诊断包装
+// （1B）：system 与 boundary 完全一致，仅额外给出段级稳定/动态分类与 hash。
+func workerSystemSegmentsDiagnosed(stable, runDir, intentTask, assetLine string, def DeferredInfo, dynamic string) ([]string, int, cachePrefixReport) {
+	return workerSystemSegmentsWithTail(stable, runDir, intentTask, assetLine, def, nil, dynamic)
 }
 
 // ensureRunDir builds and creates an agent's working directory under base:
@@ -680,6 +704,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = WithAgentKey(WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID}), "worker")
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
+	// arch/1.4：核心工具按字典序固化，同任务内 tools 数组顺序不随轮次漂移。
+	tools = canonicalCoreTools(tools)
 
 	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
 	// 原始数据一起放进 system prompt：system 每次 run 都重新拼一遍、绝不会被 compaction 压掉，
@@ -769,7 +795,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 稳定段（workerSystem + constraintBlock + categoryDiscipline）留在断点之内；
 	// 逐意图内容与动态时间行都落在断点之外（PREFIX-1 + G-02）。
 	// 1B：只读诊断标注每段稳定/动态并算段级 hash，不改任何字节与边界。
-	system, boundary, prefixRep := workerSystemSegmentsDiagnosed(sysBody, runDir, renderIntentTask(intent), assetLine, def, sysDynamic)
+	// arch/1.4：动态尾块（skills/kb Top-3 命中正文 + 1.5 槽位）仅落在断点之后。
+	dynamicTail := newDynamicTailFor(ctx, "worker", renderIntentTask(intent))
+	system, boundary, prefixRep := workerSystemSegmentsWithTail(sysBody, runDir, renderIntentTask(intent), assetLine, def, dynamicTail, sysDynamic)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)

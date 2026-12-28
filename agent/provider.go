@@ -19,7 +19,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -208,21 +207,11 @@ func hashSegments(segs []string) string {
 	return sha256Hex(strings.Join(segs, "\n\n"))
 }
 
-// hashToolSet 对工具名 + 全局延迟工具名排序后求 hash，工具集顺序变化不算失效。
+// hashToolSet 对 canonical 核心工具 schema（工具名 + 描述 + 规范化参数 JSON
+// Schema）+ 排序后的全局 deferred 名单求 hash；工具集输入顺序变化不算失效，
+// 但仅改 schema（工具名集合不变）必然改变 hash，不得只按工具名哈希。
 func hashToolSet(tools []actool.CoreTool, deferred []string) string {
-	names := make([]string, 0, len(tools)+len(deferred))
-	for _, t := range tools {
-		if t != nil && t.Name() != "" {
-			names = append(names, t.Name())
-		}
-	}
-	for _, n := range deferred {
-		if n != "" {
-			names = append(names, "deferred:"+n)
-		}
-	}
-	sort.Strings(names)
-	return sha256Hex(strings.Join(names, "\n"))
+	return canonicalSchemaOrSentinel(tools, deferred)
 }
 
 // prefixSignature 是一次 run 里造成缓存前缀/首轮输入失效的确定性信号集合。
@@ -330,32 +319,10 @@ func prefixSessionKey(ctx context.Context) string {
 
 // prefixObservationFor 汇总稳定段 hash、失效原因码与三层事件计数，
 // 生成挂到 ctx 的只读观测；告警与记账并行，绝不改请求字节。
+// arch/1.4：prefixHash = sha256(system_prompt(稳定段) + canonical_core_tools_schema)，
+// 同任务内漂移达阈值即 WARN + 有界计数，原因码经 llmrec 旁写 llm_prefix_usage。
 func prefixObservationFor(ctx context.Context, lane string, rep cachePrefixReport, opts *agentcore.Options, extraReason string) llmrec.PrefixObservation {
-	obs := llmrec.PrefixObservation{
-		BreakpointHash:     rep.LayoutHash,
-		PrefixFingerprint:  rep.PrefixHash,
-		InvalidationReason: db.PrefixInvalidationUnobserved,
-	}
-	sig := prefixSignature{PrefixHash: rep.PrefixHash, LayoutHash: rep.LayoutHash}
-	if opts != nil {
-		sig.Thinking = opts.Thinking
-		sig.Effort = opts.ReasoningEffort
-		sig.ToolsHash = hashToolSet(opts.Tools, opts.DeferredTools)
-	}
-	if extraReason == llmrec.PrefixInvalidationContextSlim {
-		sig.ContextSlim = true
-	}
-	key := prefixSessionKey(ctx)
-	obs.InvalidationReason = observePrefixSignature(key, sig, extraReason)
-	counts := contextLayerCountsOf(key)
-	obs.MicroClear, obs.Compaction, obs.Handoff = counts.MicroClear, counts.Compaction, counts.Handoff
-	if !rep.Stable {
-		log.Printf("[prefix-stability] lane=%s 断点前缀含逐请求易变内容（只告警不改请求）：%s", lane, strings.Join(rep.Leaks, "; "))
-	}
-	if obs.InvalidationReason != db.PrefixInvalidationUnobserved {
-		log.Printf("[prefix-stability] lane=%s 前缀失效归因=%s（只记账不改请求）", lane, obs.InvalidationReason)
-	}
-	return obs
+	return prefixObservationWithTools(ctx, lane, rep, opts, extraReason)
 }
 
 // FromEnv resolves the LLM provider config:

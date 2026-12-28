@@ -261,6 +261,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	ctx = WithAgentKey(WithRunInfoMerged(ctx, RunInfo{SessionID: chatSID}), agentKey)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
+	// arch/1.4：常驻核心工具按名称字典序稳定序列化（含 deferred 名单块进缓存前缀的既有口径）。
+	tools = canonicalCoreTools(tools)
 
 	// 群聊消息：每轮开始时收取本成员的未读群消息并注入提示（协商上下文，不授权）。
 	groupDigest := c.collectGroupMailbox(ctx, agentKey)
@@ -275,13 +277,17 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// 与跨会话共享 shared 挪到缓存断点之后的独立段（相对顺序不变），动态时间行
 	// 仍在断点之外。无全局 MCP 工具时也设断点。
 	// 1B：只读段级稳定/动态标注与 hash，system/boundary 与基线逐字节一致。
-	system, boundary, prefixRep := systemWithCachePrefixDiagnosed(chatStable+def.SkillCheatSheet, def, groupDigest, shared, chatDynamic)
+	// arch/1.4：速查表（def.SkillCheatSheet）仍留稳定段；skills/kb Top-3 命中正文
+	// 与 1.5 槽位（PinnedConstraints/剩余预算/search_tools 临时 Schema）只进动态尾块，
+	// 绝不打掉稳定前缀缓存。
+	dynamicTail := newDynamicTailFor(ctx, agentKey, message)
+	system, boundary, prefixRep := systemWithCachePrefixTail(chatStable+def.SkillCheatSheet, def, dynamicTail, groupDigest, shared, chatDynamic)
 	knobScope := contextKnobScope{Lane: "chat", PG: c.memoryDB, RunDir: sessionWorkDir}
 	// 触发词闸门（EDGE E6，合并施工）：确定性检测「用户明确提出偏锋探索」。
 	// 注入走【本轮】（拼进传给 runner 的消息），不拼死进 system——chat 是常驻
 	// 会话（transcript 跨轮复用），system 前缀直接关系 KV 缓存（W3 记忆块为
-	// 此改走本轮通道，同一纪律）。硬命中额外把 edge 工具前置到工具
-	// 集头部（模型先看见先想起）；软命中只注入建议，不前置（宁漏勿误）。
+	// 此改走本轮通道，同一纪律）。硬命中保留 edge 触发文案，工具集仍按字典序
+	// 固化（arch/1.4：不再按本轮消息把 edge_* 前置重排）；软命中只注入建议。
 	if hit := edge.Scan(message); hit != nil {
 		if hit.Hard {
 			message += edge.HardGatePrompt(hit)
@@ -413,6 +419,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	if kept, _ := filterToolsForRole(agentKey, []actool.CoreTool{NewBatchToolsTool(batchEnv)}, def); len(kept) > 0 {
 		t := kept[0]
 		opts.Tools = append(opts.Tools, enforceToolPolicy(resultCacheWrap(guardPanic(sod.WrapExecutor(t, nil, sod.GatedTool(t.Name()))))))
+		opts.Tools = canonicalCoreTools(opts.Tools)
 	}
 	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
 		opts.Transcript = c.tx

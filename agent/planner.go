@@ -770,6 +770,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = WithAgentKey(WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)}), "planner")
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
+	// arch/1.4：核心工具按字典序固化，同任务内 tools 数组顺序不随轮次漂移。
+	tools = canonicalCoreTools(tools)
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
@@ -831,7 +833,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 在 deferredSystem 返回 boundary 0 时提升为 len(system)）；G-02 的动态时间行
 	// 仍放在断点之外——planner 是最高频唤醒面，缓存前缀里一次时间戳就意味着每轮全价重读系统段。
 	// 1B：只读段级稳定/动态标注与 hash，system/boundary 与基线逐字节一致。
-	system, boundary, prefixRep := systemWithCachePrefixDiagnosed(sysBody, def, sysDynamic)
+	// arch/1.4：动态尾块（skills/kb Top-3 + 1.5 槽位）落在断点之后。
+	dynamicTail := newDynamicTailFor(ctx, "planner", goal)
+	system, boundary, prefixRep := systemWithCachePrefixTail(sysBody, def, dynamicTail, sysDynamic)
 	var knobPG *db.DB
 	if ts != nil {
 		knobPG = ts.DB()
