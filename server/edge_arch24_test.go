@@ -9,12 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
 )
 
 // arch/2.4 红断言：自动切入 pianfeng 的强门槛（常规高优意图清空 + 连续多次
-// 无进展 + 可用预算充足）与单任务 ≤1 次。手动路径不受限。
+// 无进展 + 可用预算充足）与单任务 ≤1 次。纯 agent 工具面一律过自动门槛（B-3）。
 func TestEdgeAutoEntryRequiresThreeConditionsAndSingleUse(t *testing.T) {
 	s, pg := taskHallTestServer(t)
 	// arch/3.2 默认 strict_manual（仅人工）；本用例钉 2.4 的三条件自动门，需显式提到 guarded_auto。
@@ -54,22 +55,32 @@ func TestEdgeAutoEntryRequiresThreeConditionsAndSingleUse(t *testing.T) {
 		seedIntent(fmt.Sprintf("无进展意图 %d", i), "blocked", 6, 2, `["blocked"]`)
 	}
 
-	activate := func(auto bool) (string, bool) {
+	anchorCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskIDNum(t, tid)})
+	activate := func(extra map[string]any) (string, bool) {
 		t.Helper()
 		in := map[string]any{"task_id": taskIDNum(t, tid)}
-		if auto {
-			in["auto"] = true
+		for k, v := range extra {
+			in[k] = v
 		}
 		b, _ := json.Marshal(in)
-		r, err := s.toolEdgeActivate().Call(context.Background(), b, nil)
+		r, err := s.toolEdgeActivate().Call(anchorCtx, b, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return r.Flatten(), !r.IsError
 	}
+	// B-3：模型自报 auto=false/true 一律拒绝；无 RunInfo 上下文也 fail-closed。
+	for _, autoVal := range []bool{false, true} {
+		if out, ok := activate(map[string]any{"auto": autoVal}); ok {
+			t.Fatalf("edge_activate 不得接受模型自报 auto=%v: %s", autoVal, out)
+		}
+	}
+	if r, err := s.toolEdgeActivate().Call(context.Background(), []byte(`{"task_id":`+strconv.FormatInt(taskIDNum(t, tid), 10)+`}`), nil); err != nil || !r.IsError {
+		t.Fatalf("缺少运行上下文的 edge_activate 必须 fail-closed: err=%v result=%v", err, r)
+	}
 	// 条件①不满足：仍有常规高优意图在途 ⇒ 自动切入必须被拒。
 	seedIntent("常规高优在途", "open", 9, 0, `[]`)
-	if out, ok := activate(true); ok {
+	if out, ok := activate(nil); ok {
 		t.Fatalf("常规高优意图未清空时自动切入必须被拒，实际放行: %s", out)
 	}
 	if _, err := pg.Exec(`DELETE FROM exploration_nodes WHERE exploration_id=$1 AND payload->>'summary'='常规高优在途'`, expID); err != nil {
@@ -77,16 +88,12 @@ func TestEdgeAutoEntryRequiresThreeConditionsAndSingleUse(t *testing.T) {
 	}
 
 	// 三条件满足 ⇒ 自动切入恰允许 1 次。
-	out, ok := activate(true)
+	out, ok := activate(nil)
 	if !ok {
 		t.Fatalf("三条件满足时自动切入应放行: %s", out)
 	}
-	if out2, ok2 := activate(true); ok2 {
+	if out2, ok2 := activate(nil); ok2 {
 		t.Fatalf("单任务自动切入必须 ≤1 次，实际重复放行: %s", out2)
-	}
-	// 手动不受自动额度限制。
-	if out3, ok3 := activate(false); !ok3 {
-		t.Fatalf("手动切入不受自动次数限制: %s", out3)
 	}
 }
 

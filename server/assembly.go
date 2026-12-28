@@ -53,9 +53,9 @@ func installQuotaGate(prov llm.Provider, gate *llmrec.QuotaGate) llm.Provider {
 		return prov
 	}
 	// 任务 1.6：任务级 reserve_budget 装在最外层（先于群组预扣），收尾用途
-	// 由 ctx 标记 ⇒ 主池耗尽时动用独立 10% 缓冲池完成终态总结。
-	// 显式旧语义开关下该 provider 只告警不拦截（见 db/budget_legacy_gate.go）。
-	return llmrec.NewQuotaProvider(llmrec.NewTaskBudgetProvider(prov, gate.PG()), gate)
+	// 由 ctx 标记 ⇒ 主池耗尽时动用独立 10% 缓冲池完成终态总结；任务级判重/
+	// 拒绝时不会先占群组额度（B-2）。显式旧语义开关下该 provider 只告警不拦截。
+	return llmrec.NewTaskBudgetProvider(llmrec.NewQuotaProvider(prov, gate), gate.PG())
 }
 
 // trafficBlobProtected 是 blobstore.Store.Protected 的生产回调（P0-2）：

@@ -272,12 +272,26 @@ type spawnArgs struct {
 	Category             string          `json:"category"`
 	ParentRef            string          `json:"parent_ref"`
 	SourceTaskIDs        []string        `json:"source_task_ids"`
-	CompanyIDs           []int64         `json:"company_ids"`
-	ConfirmCompanyScope  bool            `json:"confirm_company_scope"`
+	// 以下两字段仅由带 operator 身份的确定性代码路径设置，绝不从模型 JSON 解码
+	// （B-1：agent 路径禁止模型自选企业 scope / 自确认唯一企业快照）。
+	OperatorConfirm      bool            `json:"-"`
 	LLMProfileID         json.RawMessage `json:"llm_profile_id"`
 	TimeoutSeconds       int             `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
 	SeedFirstIntent      bool            `json:"seed_first_intent"`
+}
+
+// taskCompanyScopeOf 读取指定任务的企业 scope 集合（0 Token 查库，失败上抛）。
+func (s *Server) taskCompanyScopeOf(taskID int64) (map[int64]bool, error) {
+	ids, err := s.m.pg.InheritTaskCompanyIDs([]int64{taskID})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out, nil
 }
 
 // spawnTaskCore 是建任务的确定性核心（spawn_task 工具与升级提议批准共用——
@@ -348,28 +362,68 @@ func (s *Server) spawnTaskCore(ctx context.Context, a spawnArgs) (*Task, error) 
 		}
 	}
 	ri := agent.RunInfoFrom(ctx)
-	if ri.TaskID > 0 {
-		scopeSources = append(scopeSources, ri.TaskID)
-	} else if strings.HasPrefix(ri.SessionID, "conv-") {
+	callerTaskID := ri.TaskID
+	if callerTaskID <= 0 && strings.HasPrefix(ri.SessionID, "conv-") {
 		if convID, cerr := strconv.ParseInt(strings.TrimPrefix(ri.SessionID, "conv-"), 10, 64); cerr == nil && convID > 0 {
 			if sess, serr := s.m.pg.SessionByConversation(convID); serr == nil && sess != nil {
 				if taskID, bound, berr := s.m.pg.SessionTaskID(sess.ID); berr == nil && bound && taskID > 0 {
-					scopeSources = append(scopeSources, taskID)
+					callerTaskID = taskID
 				}
 			}
 		}
 	}
-	companyIDs, scopeErr := s.resolveTaskCompanyScope(a.CompanyIDs, scopeSources, a.ConfirmCompanyScope)
+	if callerTaskID > 0 {
+		scopeSources = append(scopeSources, callerTaskID)
+	}
+	// B-1：agent 路径的企业 scope 只能来自调用方任务和其授权的来源任务；
+	// 模型不得自选 company_ids、自确认唯一企业快照，也不得借他人任务继承 scope。
+	scopeSource := "agent"
+	scopeReason := "agent 派生任务按调用方任务 scope 继承"
+	var companyIDs []int64
+	var scopeErr error
+	if a.OperatorConfirm {
+		scopeSource = "operator"
+		scopeReason = "人工批准升级提议按来源任务/唯一企业快照归属"
+		companyIDs, scopeErr = s.resolveTaskCompanyScope(nil, scopeSources, true)
+	} else {
+		if callerTaskID <= 0 {
+			return nil, fmt.Errorf("%w：agent 派生任务缺少调用方任务 scope", ErrScopeRequired)
+		}
+		callerScope, serr := s.taskCompanyScopeOf(callerTaskID)
+		if serr != nil {
+			return nil, fmt.Errorf("读取调用方任务企业 scope 失败: %w", serr)
+		}
+		if len(callerScope) == 0 {
+			return nil, fmt.Errorf("%w：调用方任务无企业 scope", ErrScopeRequired)
+		}
+		for _, src := range scopeSources {
+			if src == callerTaskID {
+				continue
+			}
+			srcScope, rerr := s.taskCompanyScopeOf(src)
+			if rerr != nil {
+				return nil, fmt.Errorf("读取关联任务 #%d 企业 scope 失败: %w", src, rerr)
+			}
+			for cid := range srcScope {
+				if !callerScope[cid] {
+					return nil, fmt.Errorf("关联任务 #%d 的企业 scope 超出调用方授权范围", src)
+				}
+			}
+		}
+		companyIDs, scopeErr = s.resolveTaskCompanyScope(nil, scopeSources, false)
+	}
 	if scopeErr != nil {
 		return nil, scopeErr
 	}
 	t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
-		CategoryID:           categoryID,
-		CompanyIDs:           companyIDs,
-		SourceTaskIDs:        sourceIDs,
-		LLMProfileIDs:        llmIDs,
-		TimeoutSeconds:       a.TimeoutSeconds,
+		CategoryID:         categoryID,
+		CompanyIDs:         companyIDs,
+		SourceTaskIDs:      sourceIDs,
+		LLMProfileIDs:      llmIDs,
+		TimeoutSeconds:     a.TimeoutSeconds,
 		PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
+		CompanyScopeSource: scopeSource,
+		CompanyScopeReason: scopeReason,
 	})
 	if err != nil {
 		return nil, err
@@ -404,14 +458,23 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"goal":                   strParam("任务目标(要达成什么)"),
 			"category":               strParam("可选：任务类别名(如「资产收集」)。按名字解析(空白折叠、不分大小写)；不存在则整个 spawn 失败"),
 			"parent_ref":             strParam("可选：父任务 id(做父子关联)"),
-			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("可选：只读继承的来源任务 id 列表(最多 %d 个)。子任务可只读引用这些任务已探明的资产/结论作为起点，并继承其企业 scope；与 parent_ref 的纯父子指针不同，这是内容继承。", db.MaxTaskSourceCount)},
-			"company_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：子任务的企业授权范围；留空时按来源任务/父任务继承，无授权范围则拒绝建任务"},
+			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("可选：只读继承的来源任务 id 列表(最多 %d 个)。子任务可只读引用这些任务已探明的资产/结论作为起点，并继承其企业 scope；与 parent_ref 的纯父子指针不同，这是内容继承。仅限调用方已授权的任务。", db.MaxTaskSourceCount)},
 			"llm_profile_id":         map[string]any{"type": "integer", "description": "可选：指定本子任务 planner/worker 用的 LLM 配置 id(见 list_llm_profiles)；留空则继承父任务、再回退全局激活配置"},
 			"timeout_seconds":        map[string]any{"type": "integer", "description": "可选：任务级超时(秒)。到点后触发优雅收尾并进入 timeout 终态；留空或 0 = 不限时"},
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "可选：planner 心跳触发间隔(秒)。距上轮规划结束/任务开始满该值且期间无触发 → 触发一轮规划(兜底死锁 + 唤醒去监督飞行中的 worker)。留空或 0 = 默认 600(10min)；"},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": "可选：对于简单任务可开启，创建时直接下发一条种子意图(内容=描述+目标)让 worker 免等首轮 planner 直接开跑测试；默认 false(走标准先规划再执行)。"},
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			// B-1：norma 的 schema 校验容忍未知字段，这里显式拒绝模型自报的
+			// 企业 scope / 人工确认位，不给「schema 未声明但结构体仍解码」留口子。
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(in, &raw); err == nil {
+				for _, forbidden := range []string{"company_ids", "confirm_company_scope"} {
+					if _, present := raw[forbidden]; present {
+						return actool.Errorf("spawn_task 不接受模型自报 " + forbidden + "：企业 scope 仅由服务端任务上下文推导"), nil
+					}
+				}
+			}
 			var a spawnArgs
 			_ = json.Unmarshal(in, &a)
 			t, err := s.spawnTaskCore(ctx, a)
@@ -482,12 +545,32 @@ func (s *Server) toolProposeTaskEscalation() actool.CoreTool {
 			spawn, gate, reason := agent.ShouldSpawn(signals)
 			verdict := agent.VerdictSummary(spawn, gate, reason, signals)
 			// payload 存原始 spawn 参数（批准时确定性重放同一套 spawnTaskCore）。
+			// scope_source_task_ids 由服务端从 RunInfo/会话绑定推导，模型不可伪造；
+			// 批准路径据此补出企业 scope，避免 P1-7 后提议永久无法批准。
+			ri := agent.RunInfoFrom(ctx)
+			ak := agent.AgentKeyFrom(ctx)
+			scopeSources := []int64{}
+			if ri.TaskID > 0 {
+				scopeSources = append(scopeSources, ri.TaskID)
+			}
+			convID, _ := strconv.ParseInt(strings.TrimPrefix(ri.SessionID, "conv-"), 10, 64)
+			if convID > 0 {
+				if sess, serr := s.m.pg.SessionByConversation(convID); serr == nil && sess != nil {
+					if taskID, bound, berr := s.m.pg.SessionTaskID(sess.ID); berr == nil && bound && taskID > 0 {
+						scopeSources = append(scopeSources, taskID)
+					}
+				}
+			}
+			if refID, rerr := strconv.ParseInt(strings.TrimSpace(a.TaskRef), 10, 64); rerr == nil && refID > 0 {
+				scopeSources = append(scopeSources, refID)
+			}
 			payload, _ := json.Marshal(map[string]any{
 				"description":            a.Description,
 				"goal":                   a.Goal,
 				"category":               a.Category,
 				"parent_ref":             a.ParentRef,
 				"source_task_ids":        a.SourceTaskIDs,
+				"scope_source_task_ids":  scopeSources,
 				"needs_isolated_verify":  a.NeedsIsolatedVerify,
 				"llm_profile_id":         a.LLMProfileID,
 				"timeout_seconds":        a.TimeoutSeconds,
@@ -496,9 +579,6 @@ func (s *Server) toolProposeTaskEscalation() actool.CoreTool {
 				"spawn_gate":             string(gate),
 				"spawn_gate_verdict":     verdict,
 			})
-			ri := agent.RunInfoFrom(ctx)
-			ak := agent.AgentKeyFrom(ctx)
-			convID, _ := strconv.ParseInt(strings.TrimPrefix(ri.SessionID, "conv-"), 10, 64)
 			id, err := s.m.pg.CreateTaskEscalationProposal(
 				convID, ak, strings.TrimSpace(a.TaskRef),
 				a.Description, a.Goal, a.Rationale, ak, payload)

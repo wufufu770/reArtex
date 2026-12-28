@@ -129,8 +129,9 @@ func TestEdgeRunAnchorFromContextAndQuotaRefund(t *testing.T) {
 	before := edgeP0TaskIDs(t, pg)
 	t.Cleanup(func() { edgeP0CleanupCreated(t, s, pg, before) })
 
-	caller := drainTestTask(t, s, "P0-4 上下文锚点")
-	other := drainTestTask(t, s, "P0-4 不借用的他人任务")
+	cid := testCompanyScope(t, pg)
+	caller := drainTestTaskWithScope(t, s, "P0-4 上下文锚点", cid)
+	other := drainTestTaskWithScope(t, s, "P0-4 不借用的他人任务", cid)
 	callerID := taskIDNum(t, caller.ID)
 	otherID := taskIDNum(t, other.ID)
 	edgeP0SeedNoProgress(t, pg, caller)
@@ -190,8 +191,9 @@ func TestEdgeRunAnchorFailClosedAndIntentIDResolution(t *testing.T) {
 	before := edgeP0TaskIDs(t, pg)
 	t.Cleanup(func() { edgeP0CleanupCreated(t, s, pg, before) })
 
-	caller := drainTestTask(t, s, "P0-4 意图反查锚点")
-	other := drainTestTask(t, s, "P0-4 意图反查不借用")
+	cid := testCompanyScope(t, pg)
+	caller := drainTestTaskWithScope(t, s, "P0-4 意图反查锚点", cid)
+	other := drainTestTaskWithScope(t, s, "P0-4 意图反查不借用", cid)
 	callerID := taskIDNum(t, caller.ID)
 	otherID := taskIDNum(t, other.ID)
 	edgeP0SeedNoProgress(t, pg, caller)

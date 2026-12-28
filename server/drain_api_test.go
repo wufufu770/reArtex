@@ -42,6 +42,20 @@ func drainTestTask(t *testing.T, s *Server, desc string) *Task {
 	return task
 }
 
+// drainTestTaskWithScope 与 drainTestTask 同，但显式授予企业 scope
+// （P1-7 fail-closed 后 scope 继承/派生的夹具必须带授权范围）。
+func drainTestTaskWithScope(t *testing.T, s *Server, desc string, companyID int64) *Task {
+	t.Helper()
+	task, err := s.m.CreateTaskWithOptions(desc, "goal", db.TaskCreateOptions{
+		CompanyIDs: []int64{companyID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = s.m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	return task
+}
+
 func TestTaskDrainEndpoint(t *testing.T) {
 	s, _ := taskHallTestServer(t)
 	task := drainTestTask(t, s, "drain 面回归")

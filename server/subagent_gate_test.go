@@ -42,6 +42,7 @@ func escalationIDBaseline(t *testing.T, pg *db.DB) int64 {
 // 在「门成立」的提议上照常建任务（不受门约束）。
 func TestEscalationSpawnGateAdvisory(t *testing.T) {
 	s, pg := taskHallTestServer(t)
+	_ = testCompanyScope(t, pg) // 人工批准按唯一企业快照归属（P1-7 fail-closed）
 	tool := s.toolProposeTaskEscalation()
 	baseline := escalationIDBaseline(t, pg) // H-3 修正：全量回归里其它测试会留 pending 残留，只认 id>baseline 的新提议
 

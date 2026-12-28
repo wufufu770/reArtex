@@ -145,6 +145,7 @@ func TestSingleLoopStripsSpawnTask(t *testing.T) {
 
 func TestTaskEscalationApproveReject(t *testing.T) {
 	s, pg := taskHallTestServer(t)
+	_ = testCompanyScope(t, pg) // 人工批准按唯一企业快照归属（P1-7 fail-closed）
 
 	tool := s.toolProposeTaskEscalation()
 	res, err := tool.Call(context.Background(), json.RawMessage(`{

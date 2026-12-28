@@ -14,6 +14,7 @@ package server
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -563,6 +564,17 @@ func TestDeliverAgentReplyInlinesQuotedMessage(t *testing.T) {
 // 不存在的 key 不入席、不产生唤醒线程。
 func TestDeliverAgentReplyFallbackTaskForMissingKey(t *testing.T) {
 	s, pg, sid := newWakeTestSession(t)
+	// P1-7：兜底任务按会话绑定任务继承企业 scope；显式建立带 scope 的绑定任务。
+	cid := testCompanyScope(t, pg)
+	anchor, err := s.m.CreateTaskWithOptions("兜底承接锚点", "goal", db.TaskCreateOptions{CompanyIDs: []int64{cid}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = s.m.DeleteTask(anchor.ID, DeleteTaskOptions{}) })
+	anchorID, _ := strconv.ParseInt(anchor.ID, 10, 64)
+	if ok, berr := pg.BindSessionTask(sid, anchorID); berr != nil || !ok {
+		t.Fatalf("绑定会话任务失败: ok=%v err=%v", ok, berr)
+	}
 	before := len(s.m.List())
 	s.deliverAgentReplyToSession(sid, "auto", "@ghost 请对 192.168.1.1 做端口扫描", 0, "")
 	deadline := time.Now().Add(15 * time.Second)

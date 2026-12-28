@@ -93,6 +93,12 @@ func TestTaskBudgetProviderP1SameRequestUnsettledRetryDeduplicates(t *testing.T)
 	if snap.ConsumedTokens != 15 || snap.ReservedTokens != 0 {
 		t.Fatalf("结算应按真实用量结清: %+v", snap)
 	}
+	// B-2：结算后同一逻辑请求可重新发起（复用预留行），不再终身判重。
+	if id3, est3, err := p.reserve(ctx, req); err != nil || id3 <= 0 {
+		t.Fatalf("结算后同请求重提应可用: id=%d err=%v", id3, err)
+	} else if est3.TotalTokens != est1.TotalTokens {
+		t.Fatalf("重提估算应一致: %+v != %+v", est3, est1)
+	}
 }
 
 func TestTaskBudgetProviderP1DifferentRequestsIndependent(t *testing.T) {
@@ -166,18 +172,19 @@ func TestTaskBudgetProviderP1CompleteRetryNeverDoubleCharges(t *testing.T) {
 	if _, _, _, err := p.Complete(ctx, req); err != nil {
 		t.Fatalf("首次调用: %v", err)
 	}
-	if _, _, _, err := p.Complete(ctx, req); !errors.Is(err, db.ErrQuotaDuplicateRequest) || !IsGroupQuotaMessage(err.Error()) {
-		t.Fatalf("同一调用重试应被判重且带 GroupQuotaMarker: %v", err)
+	// B-2：首次已结算，重试不再被终身判重误杀；按独立预扣正常重放并按真实用量计费。
+	if _, _, _, err := p.Complete(ctx, req); err != nil {
+		t.Fatalf("结算后同一调用重试应放行: %v", err)
 	}
-	if inner.calls != 1 {
-		t.Fatalf("重复请求不得触达底层模型: calls=%d", inner.calls)
+	if inner.calls != 2 {
+		t.Fatalf("结算后重试应触达底层模型一次: calls=%d", inner.calls)
 	}
 	snap, err := d.TaskBudgetSnapshot(taskID)
 	if err != nil {
 		t.Fatalf("读快照: %v", err)
 	}
-	if snap.ConsumedTokens != 15 || snap.ReservedTokens != 0 {
-		t.Fatalf("重复调用不得双计费: %+v", snap)
+	if snap.ConsumedTokens != 30 || snap.ReservedTokens != 0 {
+		t.Fatalf("两次真实调用应按各自用量计费: %+v", snap)
 	}
 }
 
@@ -193,16 +200,13 @@ func TestTaskBudgetProviderP1StreamRetryNeverDoubleCharges(t *testing.T) {
 			t.Fatalf("首次流式调用: %v", err)
 		}
 	}
-	var gotErr error
+	// B-2：结算后同请求流式重放不再终身判重。
 	for _, err := range p.Stream(ctx, req) {
 		if err != nil {
-			gotErr = err
+			t.Fatalf("结算后流式同请求重试应放行: %v", err)
 		}
 	}
-	if !errors.Is(gotErr, db.ErrQuotaDuplicateRequest) || !IsGroupQuotaMessage(gotErr.Error()) {
-		t.Fatalf("流式同请求重试应被判重: %v", gotErr)
-	}
-	if inner.calls != 1 {
-		t.Fatalf("重复流式请求不得触达底层模型: calls=%d", inner.calls)
+	if inner.calls != 2 {
+		t.Fatalf("结算后重试应触达底层模型一次: calls=%d", inner.calls)
 	}
 }

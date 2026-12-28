@@ -2,12 +2,26 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
+
+// testCompanyScope 在共享测试库里建一家带清理的企业（P1-7 fail-closed 后，
+// 需要 scope 的夹具必须显式声明企业授权范围，绝不放宽 resolveTaskCompanyScope）。
+func testCompanyScope(t *testing.T, pg *db.DB) int64 {
+	t.Helper()
+	cid, _, err := pg.Companies().UpsertCompany("test-scope-"+fmt.Sprintf("%d", time.Now().UnixNano()), "")
+	if err != nil {
+		t.Fatalf("建立测试企业范围失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM companies WHERE id=$1`, cid) })
+	return cid
+}
 
 // taskHallTestServer 起一个带群聊路由的服务（只挂群聊那几条路由：注册表在
 // server/server.go 里，属别的单元的文件域）。

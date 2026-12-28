@@ -499,7 +499,12 @@ type TaskCreateOptions struct {
 	AllowEmptyScope      bool
 	EmptyScopeActor      string
 	EmptyScopeReason     string
-	LLMProfileIDs        []int64
+	// CompanyScopeSource / CompanyScopeReason 记录本任务企业 scope 的权威来源与理由，
+	// 写入 task_scope(source, reason)，使模型继承与人工授权在审计面可区分。
+	// 空值沿用历史默认 'manual'（向后兼容），非法来源 fail-closed 拒绝。
+	CompanyScopeSource string
+	CompanyScopeReason string
+	LLMProfileIDs      []int64
 	TimeoutSeconds       int
 	PlanHeartbeatSeconds int
 	// CoverageEnabled 是「资产覆盖度功能」开关;nil=默认开(true)，让不关心该开关的创建
@@ -732,7 +737,8 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	if err := insertTaskRelations(d, tx, t.ID, opts.SourceTaskIDs); err != nil {
 		return nil, err
 	}
-	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs); err != nil {
+	scopeSource, scopeReason := normalizeCompanyScopeProvenance(opts.CompanyScopeSource, opts.CompanyScopeReason)
+	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs, scopeSource, scopeReason); err != nil {
 		return nil, err
 	}
 	if err := insertTaskLLMProfiles(tx, t.ID, opts.LLMProfileIDs); err != nil {
@@ -746,6 +752,7 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	createdPayloadMap := map[string]any{
 		"task_id": t.ID, "exploration_id": expID, "name": opts.Name,
 		"source_task_ids": opts.SourceTaskIDs, "company_ids": opts.CompanyIDs,
+		"company_scope_source": scopeSource, "company_scope_reason": scopeReason,
 	}
 	if emptyScopeActor != "" {
 		createdPayloadMap["empty_scope_actor"] = emptyScopeActor
@@ -773,7 +780,33 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	return t, tx.Commit()
 }
 
-func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64) error {
+// normalizeCompanyScopeProvenance 规范化企业 scope 来源/理由（白名单 + 有界长度）。
+// task_scope.source 的 CHECK 仅允许 auto/agent/manual；operator 走 manual +
+// "[operator]" 理由前缀，与 agent 派生的 "[agent]" 在审计面可区分。
+// 默认空值保持既有 manual 兼容，不给模型伪造授权来源的空间。
+func normalizeCompanyScopeProvenance(source, reason string) (string, string) {
+	source = strings.ToLower(strings.TrimSpace(source))
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "任务创建时关联企业"
+	}
+	switch source {
+	case "operator":
+		source, reason = "manual", "[operator] "+reason
+	case "agent":
+		source, reason = "agent", "[agent] "+reason
+	case "internal":
+		source, reason = "auto", "[internal] "+reason
+	default:
+		source = "manual"
+	}
+	if r := []rune(reason); len(r) > 256 {
+		reason = string(r[:256])
+	}
+	return source, reason
+}
+
+func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64, scopeSource, scopeReason string) error {
 	if len(companyIDs) == 0 {
 		return nil
 	}
@@ -789,13 +822,13 @@ WITH requested(company_id, position) AS (
     FROM unnest($2::bigint[]) WITH ORDINALITY AS requested(company_id, position)
 ), inserted AS (
     INSERT INTO task_scope(task_id, kind, company_id, source, reason)
-    SELECT $1, 'company', companies.id, 'manual', '任务创建时关联企业'
+    SELECT $1, 'company', companies.id, $3, $4
     FROM requested
     JOIN companies ON companies.id=requested.company_id
     ORDER BY requested.position
     RETURNING company_id
 )
-SELECT count(*) FROM inserted`, taskID, companyIDs).Scan(&inserted)
+SELECT count(*) FROM inserted`, taskID, companyIDs, scopeSource, scopeReason).Scan(&inserted)
 	if err != nil {
 		return err
 	}

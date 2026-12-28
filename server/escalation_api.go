@@ -19,6 +19,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/artex/agent"
 )
@@ -103,6 +104,25 @@ func (s *Server) taskEscalationDecide(w http.ResponseWriter, r *http.Request) {
 		}
 		if a.Goal == "" {
 			a.Goal = p.Goal
+		}
+		// B-1 / P1-14：人工批准是确定性 operator 路径，允许唯一企业快照确认；
+		// 但 company_ids 仍不从提议载荷解码（模型不可指定企业范围），来源任务
+		// 只取服务端固化在 payload 的 scope_source_task_ids 与提议挂靠任务。
+		a.OperatorConfirm = true
+		if len(p.Payload) > 0 {
+			var scopePayload struct {
+				ScopeSourceTaskIDs []int64 `json:"scope_source_task_ids"`
+			}
+			if jerr := json.Unmarshal(p.Payload, &scopePayload); jerr == nil {
+				for _, sid := range scopePayload.ScopeSourceTaskIDs {
+					if sid > 0 {
+						a.SourceTaskIDs = append(a.SourceTaskIDs, strconv.FormatInt(sid, 10))
+					}
+				}
+			}
+		}
+		if refID, rerr := strconv.ParseInt(strings.TrimSpace(p.TaskRef), 10, 64); rerr == nil && refID > 0 {
+			a.SourceTaskIDs = append(a.SourceTaskIDs, strconv.FormatInt(refID, 10))
 		}
 		// P1-2：先原子 CAS 抢占审批权，再执行快照与 spawnTaskCore 副作用。
 		// schema_selfloop.sql 的 status CHECK 仅允许

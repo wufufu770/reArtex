@@ -223,8 +223,8 @@ func (s *Server) edgeEvidenceStopDetail(taskID int64, base map[string]any) map[s
 
 // checkEdgeAutoEntry 在自动切入路径上前置三条件强门槛 + 单任务 ≤1 次持久化额度。
 // 任何读库错误 fail-closed 拒绝；taskID 必须由服务端从运行上下文推导，不得采信工具入参。
-// 手动路径仅限带 operator 身份的 HTTP 面（POST /api/edge/run）；纯 agent 工具面一律
-// 经本函数判定（P0-4）。
+// 手动路径仅限带 operator 身份的 HTTP 面（POST /api/edge/run）；纯 agent 工具面
+// （edge_run / edge_activate）一律经本函数判定，工具入参里的 auto 不再被接受（B-3）。
 func (s *Server) checkEdgeAutoEntry(taskID int64) (db.EdgeAutoGateConditions, error) {
 	cond := db.EdgeAutoGateConditions{}
 	if taskID <= 0 {
@@ -497,9 +497,10 @@ func (s *Server) StartEdgeExploration(goal, description, methodologyID string, c
 		return 0, 0, scopeErr
 	}
 	t, err := s.m.CreateTaskWithOptions(description, goal, db.TaskCreateOptions{
-		CategoryID:    &category.ID,
-		CompanyIDs:    companyIDs,
-		SourceTaskIDs: sourceTaskIDs,
+		CategoryID:         &category.ID,
+		CompanyIDs:         companyIDs,
+		SourceTaskIDs:      sourceTaskIDs,
+		CompanyScopeSource: "agent", CompanyScopeReason: "偏锋探索按服务端门槛锚点继承 scope",
 		// timeout 0 = 不限时（无预算上限：任务层不设墙钟；终止靠判据+熔断+人设兜底）。
 		TimeoutSeconds: 0,
 	})
@@ -548,15 +549,19 @@ func (s *Server) toolEdgeRun() actool.CoreTool {
 			"goal":            strParam("任务目标一句话（必填，如「对 example.com 的登录与权限面做偏锋探索」）"),
 			"description":     strParam("任务描述/范围说明（必填）"),
 			"methodology_id":  strParam("方法论 id（可选；不传用轮换表首位）"),
-			"company_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "公司范围 id（可选，绑定资产范围）"},
 			"source_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "只读继承的来源任务 id（可选；仅用于只读资产范围继承，绝不作为门槛/额度锚点）"},
 		}, "goal", "description"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(in, &raw); err == nil {
+				if _, present := raw["company_ids"]; present {
+					return actool.Errorf("edge_run 不接受模型自报 company_ids：企业 scope 仅由服务端门槛锚点任务继承"), nil
+				}
+			}
 			var a struct {
 				Goal          string  `json:"goal"`
 				Description   string  `json:"description"`
 				MethodologyID string  `json:"methodology_id"`
-				CompanyIDs    []int64 `json:"company_ids"`
 				SourceTaskIDs []int64 `json:"source_task_ids"`
 			}
 			_ = json.Unmarshal(in, &a)
@@ -572,9 +577,15 @@ func (s *Server) toolEdgeRun() actool.CoreTool {
 			s.appendEdgeAudit("edge-run", "edge_auto_run",
 				fmt.Sprintf("parent=%d streak=%d remaining=%d", parentID, cond.NoProgressStreak, cond.RemainingMainTokens),
 				map[string]any{"parent_task_id": parentID, "auto": true, "anchor_source": "run_context", "conditions": cond})
-			// 门槛锚点任务同时是 scope 继承来源（0 Token，绝不猜测目标范围）。
+			// 门槛锚点任务同时是 scope 继承来源（0 Token，绝不猜测目标范围；
+			// B-1：不从模型入参读取 company_ids）。
 			sources := append(append([]int64(nil), a.SourceTaskIDs...), parentID)
-			taskID, runID, err := s.StartEdgeExploration(a.Goal, a.Description, a.MethodologyID, a.CompanyIDs, sources)
+			companyIDs, serr := s.m.pg.InheritTaskCompanyIDs([]int64{parentID})
+			if serr != nil {
+				s.refundEdgeAutoEntry(parentID)
+				return actool.Errorf("读取门槛锚点任务企业 scope 失败: " + serr.Error()), nil
+			}
+			taskID, runID, err := s.StartEdgeExploration(a.Goal, a.Description, a.MethodologyID, companyIDs, sources)
 			if err != nil {
 				s.refundEdgeAutoEntry(parentID)
 				return actool.Errorf(err.Error()), nil
@@ -584,46 +595,63 @@ func (s *Server) toolEdgeRun() actool.CoreTool {
 }
 
 // toolEdgeActivate 任务内热切偏锋模式（mainagent 的路径）。
+// B-3：纯 agent 通道无 operator 身份，一律按自动切入强门槛判定；不接受模型自报
+// 的 auto 入参，任务锚点只从服务端 RunInfo 推导，失败返还单任务 ≤1 次额度。
 func (s *Server) toolEdgeActivate() actool.CoreTool {
 	return wrTool("edge_activate",
-		"把当前任务切到偏锋模式：任务类别热改为「偏锋探索」（worker 下一条意图即带偏锋纪律段，无需重建 agent bundle），并可选指定方法论与建立格点。已有的预算、格点、在飞意图都还在——偏锋只是给 planner 换一套选格点策略与判据。",
+		"把当前运行上下文所属任务切到偏锋模式：须满足自动切入强门槛（三条件 + 三档门槛 + 单任务 ≤1 次额度），任务类别热改为「偏锋探索」（worker 下一条意图即带偏锋纪律段，无需重建 agent bundle），并可选指定方法论与建立格点。已有的预算、格点、在飞意图都还在——偏锋只是给 planner 换一套选格点策略与判据。人工免门槛热切请走 operator 面。",
 		objSchema(map[string]any{
-			"task_id":        map[string]any{"type": "integer", "description": "任务 id（必填；须是运行中或待运行的任务）"},
+			"task_id":        map[string]any{"type": "integer", "description": "任务 id（须与当前运行上下文所属任务一致，用于防错配）"},
 			"methodology_id": strParam("方法论 id（可选；不传保持/用轮换表首位）"),
 			"cells": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 				"description": "要初始化的格点 id 清单（可选，如 [\"auth:uca-1\",\"auth:uca-2\"]；不传则只切模式不建格）"},
-			"auto": map[string]any{"type": "boolean", "description": "自动切入标记（默认 false=手动，不受自动额度限制；true 时须满足三条件且单任务 ≤1 次）"},
 		}, "task_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(in, &raw); err == nil {
+				if _, present := raw["auto"]; present {
+					return actool.Errorf("edge_activate 不接受模型自报 auto：纯 agent 工具面一律经自动切入强门槛判定"), nil
+				}
+			}
 			var a struct {
 				TaskID        int64    `json:"task_id"`
 				MethodologyID string   `json:"methodology_id"`
 				Cells         []string `json:"cells"`
-				Auto          bool     `json:"auto"`
 			}
 			_ = json.Unmarshal(in, &a)
-			t, ok := s.m.Task(strconv.FormatInt(a.TaskID, 10))
+			anchor, err := s.edgeRunAnchorFromContext(ctx)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if anchor <= 0 {
+				return actool.Errorf("无法从运行上下文推导偏锋热切归属任务（fail-closed）"), nil
+			}
+			if a.TaskID > 0 && a.TaskID != anchor {
+				return actool.Errorf(fmt.Sprintf("task_id=%d 与运行上下文归属任务 #%d 不一致，拒绝跨任务热切", a.TaskID, anchor)), nil
+			}
+			taskID := anchor
+			t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
 			if !ok {
-				return actool.Errorf("task 不存在: " + strconv.FormatInt(a.TaskID, 10)), nil
+				return actool.Errorf("task 不存在: " + strconv.FormatInt(taskID, 10)), nil
 			}
-			if a.Auto {
-				cond, err := s.checkEdgeAutoEntry(a.TaskID)
-				if err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-				s.appendEdgeAudit("edge-run", "edge_auto_activate",
-					fmt.Sprintf("task=%d streak=%d remaining=%d", a.TaskID, cond.NoProgressStreak, cond.RemainingMainTokens),
-					map[string]any{"task_id": a.TaskID, "auto": true, "conditions": cond})
+			cond, err := s.checkEdgeAutoEntry(taskID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
 			}
+			s.appendEdgeAudit("edge-run", "edge_auto_activate",
+				fmt.Sprintf("task=%d streak=%d remaining=%d", taskID, cond.NoProgressStreak, cond.RemainingMainTokens),
+				map[string]any{"task_id": taskID, "auto": true, "anchor_source": "run_context", "conditions": cond})
+			refund := func() { s.refundEdgeAutoEntry(taskID) }
 			// 方法论解析：显式 > 任务存量 > 轮换表首位。
 			methID := a.MethodologyID
 			if methID == "" {
-				if _, cur, ok := s.m.pg.TaskEdgeFields(a.TaskID); ok && cur != "" {
+				if _, cur, ok := s.m.pg.TaskEdgeFields(taskID); ok && cur != "" {
 					methID = cur
 				}
 			}
 			if methID != "" {
 				if m, ok := edge.Get(methID); !ok || !m.Enabled {
+					refund()
 					return actool.Errorf(fmt.Sprintf("方法论 %q 未注册或未启用", methID)), nil
 				}
 			} else if enabled := edge.ListEnabled(); len(enabled) > 0 {
@@ -632,31 +660,33 @@ func (s *Server) toolEdgeActivate() actool.CoreTool {
 			// ① 热改类别（SetTaskCategory 持 taskStateMu 刷内存态，下一轮即生效）。
 			category, err := s.m.pg.TaskCategoryByName(db.TaskCategoryEdgeExploration)
 			if err != nil || category == nil {
+				refund()
 				return actool.Errorf("「偏锋探索」任务类别不存在"), nil
 			}
 			cid := category.ID
-			if _, err := s.m.SetTaskCategory(strconv.FormatInt(a.TaskID, 10), &cid); err != nil {
+			if _, err := s.m.SetTaskCategory(strconv.FormatInt(taskID, 10), &cid); err != nil {
+				refund()
 				return actool.Errorf(err.Error()), nil
 			}
 			// ② 写 edge 字段（与类别互为兜底：单列损坏另一列仍表达模式）。
-			if err := s.m.pg.SetTaskEdgeMode(a.TaskID, true, methID); err != nil {
-				log.Printf("[edge] task %d 写 edge_mode 失败: %v", a.TaskID, err)
+			if err := s.m.pg.SetTaskEdgeMode(taskID, true, methID); err != nil {
+				log.Printf("[edge] task %d 写 edge_mode 失败: %v", taskID, err)
 			}
 			// ③ 初始化格点（幂等）+ 开运行行（任务内模式也记判据轨迹）。
 			for _, c := range a.Cells {
-				_ = s.m.pg.UpsertEdgeCell(a.TaskID, c, methID, map[string]any{})
+				_ = s.m.pg.UpsertEdgeCell(taskID, c, methID, map[string]any{})
 			}
-			if run, _ := s.m.pg.OpenEdgeRun(a.TaskID); run == nil {
-				s.clearEdgeLoopGuardHalt(a.TaskID)
-				if _, err := s.m.pg.StartEdgeRun(a.TaskID, methID); err != nil {
-					log.Printf("[edge] task %d 开运行失败: %v", a.TaskID, err)
+			if run, _ := s.m.pg.OpenEdgeRun(taskID); run == nil {
+				s.clearEdgeLoopGuardHalt(taskID)
+				if _, err := s.m.pg.StartEdgeRun(taskID, methID); err != nil {
+					log.Printf("[edge] task %d 开运行失败: %v", taskID, err)
 				}
 			}
 			s.appendEdgeAudit("edge-run", "edge_activate",
-				fmt.Sprintf("task=%d methodology=%s cells=%d", a.TaskID, methID, len(a.Cells)),
-				map[string]any{"task_id": a.TaskID, "methodology_id": methID, "cells": a.Cells})
+				fmt.Sprintf("task=%d methodology=%s cells=%d", taskID, methID, len(a.Cells)),
+				map[string]any{"task_id": taskID, "methodology_id": methID, "cells": a.Cells})
 			_ = t
-			return actool.Text(fmt.Sprintf("任务 #%d 已切偏锋模式（类别=偏锋探索，方法论=%s，格点 %d 个）。worker 下一条意图即带偏锋纪律段。", a.TaskID, methID, len(a.Cells))), nil
+			return actool.Text(fmt.Sprintf("任务 #%d 已切偏锋模式（类别=偏锋探索，方法论=%s，格点 %d 个）。worker 下一条意图即带偏锋纪律段。", taskID, methID, len(a.Cells))), nil
 		})
 }
 

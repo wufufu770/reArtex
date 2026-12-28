@@ -174,6 +174,14 @@ func TestArch32EvaluateExpansionGateProgression(t *testing.T) {
 func TestArch32GuardedAutoDBSignalsLinkageGates(t *testing.T) {
 	arch32ClearTierEnv(t)
 	d := openTestDB(t)
+	// 共享派生测试库中前序用例的 task_budget_periods 会累计进全局预算快照；
+	// 本用例需要确定的 1000 初始全局预算，先清空预算账本（仅测试库）。
+	if _, err := d.Exec(`DELETE FROM task_budget_reservations`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM task_budget_periods`); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1.6 全局冻结联动：预算耗尽后 BudgetSufficient=false。
 	budget := int64(1000)

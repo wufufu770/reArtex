@@ -163,7 +163,8 @@ func (s *Server) PublishTask(req PublishTaskRequest) (taskID int64, groupID int6
 		// s.m.Task 查不到（实测：db 层创建的任务在 admitTaskWhen 被静默拒准入）。
 		mt, merr := s.m.CreateTaskWithOptions(taskHallDescription(req), taskHallGoal(req),
 			db.TaskCreateOptions{Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
-				CompanyIDs: companyIDs, TimeoutSeconds: taskHallTimeout})
+				CompanyIDs: companyIDs, TimeoutSeconds: taskHallTimeout,
+				CompanyScopeSource: "operator", CompanyScopeReason: "operator 任务大厅发布授权范围"})
 		if merr != nil {
 			return 0, 0, fmt.Errorf("建任务失败: %w", merr)
 		}

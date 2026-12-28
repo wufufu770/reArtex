@@ -250,11 +250,12 @@ func (d *DB) ReserveTaskBudget(taskID string, estimatedMax int64, purpose string
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// 去重优先于额度守卫：即使前一次预扣已用满主池，重复请求也必须判为
-	// ErrTaskBudgetDuplicateRequest，而不是被 ErrTaskBudgetExceeded 掩盖。
+	// B-2：判重只针对在途 held 预扣（防止并发/重叠同一逻辑请求双扣）；
+	// 已结算 settled 或 TTL 清扫释放 released 的行不再终身判重，后续重试/恢复/
+	// 重跑可复用同一 request_id 行（唯一约束不因状态变化而永久锁死任务）。
 	// 并发同 request_id 由下方 INSERT 的唯一约束兜住。
 	var existingID int64
-	err = tx.QueryRow(`SELECT id FROM task_budget_reservations WHERE request_id=$1`, reqID).Scan(&existingID)
+	err = tx.QueryRow(`SELECT id FROM task_budget_reservations WHERE request_id=$1 AND status='held'`, reqID).Scan(&existingID)
 	if err == nil {
 		return 0, ErrTaskBudgetDuplicateRequest
 	}
@@ -295,6 +296,12 @@ UPDATE task_budget_periods p
 		return 0, ErrTaskBudgetExceeded
 	}
 
+	// SAVEPOINT：唯一约束冲突会把 PG 事务置为 aborted，必须回滚到插入前才能
+	// 在同一事务里回收已结算/已释放的预留行（不重跑前面的额度守卫 UPDATE）。
+	const sp = "sp_task_budget_reservation_insert"
+	if _, err := tx.Exec(`SAVEPOINT ` + sp); err != nil {
+		return 0, fmt.Errorf("建立任务预扣保存点失败: %w", err)
+	}
 	var resID int64
 	err = tx.QueryRow(`
 INSERT INTO task_budget_reservations(task_id, period_key, request_id, reserved_tokens, purpose, expires_at)
@@ -302,9 +309,28 @@ VALUES ($1,$2,$3,$4,$5, now() + $6::interval)
 RETURNING id`, taskID, periodKey, reqID, estimatedMax, purpose, QuotaReservationTTL).Scan(&resID)
 	if err != nil {
 		if quotaUniqueViolation(err) {
-			return 0, ErrTaskBudgetDuplicateRequest
+			// request_id 唯一约束命中：回滚到保存点后，仅当该行已非 held
+			//（settled/released）时回收复用；并发两个 held 请求仍判重（0 行命中）。
+			if _, serr := tx.Exec(`ROLLBACK TO SAVEPOINT ` + sp); serr != nil {
+				return 0, fmt.Errorf("回滚任务预扣保存点失败: %w", serr)
+			}
+			var recycledID int64
+			rerr := tx.QueryRow(`
+UPDATE task_budget_reservations
+   SET status='held', period_key=$2, reserved_tokens=$3, purpose=$4,
+       expires_at=now()+$5::interval, dispatched=false, settled_tokens=0
+ WHERE request_id=$1 AND status IN ('settled','released')
+ RETURNING id`, reqID, periodKey, estimatedMax, purpose, QuotaReservationTTL).Scan(&recycledID)
+			if rerr == nil {
+				resID = recycledID
+			} else if errors.Is(rerr, sql.ErrNoRows) {
+				return 0, ErrTaskBudgetDuplicateRequest
+			} else {
+				return 0, fmt.Errorf("复用已结算任务预扣记录失败: %w", rerr)
+			}
+		} else {
+			return 0, fmt.Errorf("写任务预扣记录失败: %w", err)
 		}
-		return 0, fmt.Errorf("写任务预扣记录失败: %w", err)
 	}
 	// 与群组预扣同走 TI-06 同事务事件入口（不写 audit_events）。
 	payload, err := json.Marshal(map[string]any{

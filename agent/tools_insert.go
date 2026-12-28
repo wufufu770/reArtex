@@ -806,7 +806,7 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 		obj(map[string]any{
 			"search": str("按公司名模糊过滤(可选，不区分大小写)；留空返回全部"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.cs == nil {
 				return actool.Errorf("list_companies 未启用: CompanyStore 未初始化"), nil
 			}
@@ -818,6 +818,22 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("查询公司失败: " + err.Error()), nil
 			}
+			// B-1：只枚举当前任务已授权的企业；无任务身份时 fail-closed 返回空清单，
+			// 不让模型枚举全库 company_id 去构造跨企业 scope。
+			taskID := t.taskID
+			if taskID <= 0 {
+				taskID = RunInfoFrom(ctx).TaskID
+			}
+			allowed := map[int64]bool{}
+			if taskID > 0 && t.memoryDB != nil {
+				ids, serr := t.memoryDB.TaskCompanyIDs(taskID)
+				if serr != nil {
+					return actool.Errorf("读取任务企业授权范围失败: " + serr.Error()), nil
+				}
+				for _, id := range ids {
+					allowed[id] = true
+				}
+			}
 			q := strings.ToLower(strings.TrimSpace(a.Search))
 			type companyOut struct {
 				ID         int64    `json:"id"`
@@ -827,6 +843,9 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 			}
 			out := make([]companyOut, 0, len(cos))
 			for _, c := range cos {
+				if !allowed[c.ID] {
+					continue
+				}
 				if q != "" && !strings.Contains(strings.ToLower(c.Name), q) {
 					continue
 				}

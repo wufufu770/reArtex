@@ -86,6 +86,7 @@ func TestContextSnapshotAPIManualListRestore(t *testing.T) {
 // pre_promote：批准升级提议前先拍快照；批准成功后 pre_promote 行存在。
 func TestEscalationApproveTakesPrePromoteSnapshot(t *testing.T) {
 	s, pg := taskHallTestServer(t)
+	_ = testCompanyScope(t, pg) // 人工批准按唯一企业快照归属（P1-7 fail-closed）
 	tool := s.toolProposeTaskEscalation()
 	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{SessionID: "conv-456"})
 	res, err := tool.Call(ctx, json.RawMessage(`{

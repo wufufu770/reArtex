@@ -26,7 +26,8 @@ func TestPublishTaskHallRollsBackConversations(t *testing.T) {
 	})
 	_, groupID, err := s.PublishTask(PublishTaskRequest{
 		Name: "hall-rollback-test", Goal: "测试发布回滚",
-		AssetIDs: []int64{assetID}, Members: []string{"planner"}, BudgetTokens: taskHallBudget(),
+		AssetIDs: []int64{assetID}, CompanyIDs: []int64{testCompanyScope(t, pg)},
+		Members: []string{"planner"}, BudgetTokens: taskHallBudget(),
 	})
 	if err == nil {
 		t.Fatal("额度表缺失应让发布在额度步骤失败")

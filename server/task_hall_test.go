@@ -58,6 +58,7 @@ func TestPublishTaskDeclaresAssetScopeAndCreatesGroup(t *testing.T) {
 		Description:      "在勾选的资产上开工",
 		Goal:             "拿下资产",
 		AssetIDs:         []int64{assetID},
+		CompanyIDs:       []int64{testCompanyScope(t, pg)},
 		Members:          []string{"pentest", "worker"},
 		ConcurrencyLimit: 2,
 		BudgetTokens:     taskHallBudget(),
@@ -124,6 +125,7 @@ func TestPublishTaskEmptyMembersStillCreatesGroup(t *testing.T) {
 		Description:  "交给 auto",
 		Goal:         "拿下资产",
 		AssetIDs:     []int64{assetID},
+		CompanyIDs:   []int64{testCompanyScope(t, pg)},
 		BudgetTokens: taskHallBudget(),
 	})
 	if err != nil {

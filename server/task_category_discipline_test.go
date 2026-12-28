@@ -71,6 +71,7 @@ func TestPublishTaskAppliesCategory(t *testing.T) {
 	taskID, groupID, err := s.PublishTask(PublishTaskRequest{
 		Goal:         "对目标做资产收集",
 		AssetIDs:     []int64{assetID},
+		CompanyIDs:   []int64{testCompanyScope(t, pg)},
 		CategoryID:   &category.ID,
 		BudgetTokens: taskHallBudget(),
 	})

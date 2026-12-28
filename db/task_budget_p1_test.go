@@ -45,19 +45,21 @@ func TestReserveTaskBudgetP1DuplicateRequestIsIdempotent(t *testing.T) {
 	if rows != 1 {
 		t.Fatalf("重复 request_id 应只落一条预扣记录，got=%d", rows)
 	}
-	// 结算后再次以同一 request_id 重试仍是重复请求（整段生命周期幂等）。
+	// B-2：结算后在途判重解除，同一 request_id 可复用预留行重新发起，
+	// 不再终身锁死任务（如失败重跑/恢复/同内容重放）。
 	if err := d.SettleTaskBudget(id1, 250); err != nil {
 		t.Fatalf("结算: %v", err)
 	}
-	if _, err := d.ReserveTaskBudget(taskID, 300, QuotaPurposeExecution, reqID); !errors.Is(err, ErrTaskBudgetDuplicateRequest) {
-		t.Fatalf("已结算请求的重复重试仍应返回 ErrTaskBudgetDuplicateRequest，got=%v", err)
+	id2, err := d.ReserveTaskBudget(taskID, 300, QuotaPurposeExecution, reqID)
+	if err != nil || id2 <= 0 {
+		t.Fatalf("已结算请求应允许复用预留行重提: id=%d err=%v", id2, err)
 	}
 	snap, err = d.TaskBudgetSnapshot(taskID)
 	if err != nil {
 		t.Fatalf("读快照: %v", err)
 	}
-	if snap.ConsumedTokens != 250 || snap.ReservedTokens != 0 {
-		t.Fatalf("结算后重复重试不得再占额: %+v", snap)
+	if snap.ConsumedTokens != 250 || snap.ReservedTokens != 300 {
+		t.Fatalf("结算后重提应保留已消耗并重新占额: %+v", snap)
 	}
 }
 
@@ -223,9 +225,16 @@ func TestReserveTaskBudgetP1ExpiredSweepFreesSingleReservation(t *testing.T) {
 	if snap.ReservedTokens != 0 || snap.ConsumedTokens != 0 {
 		t.Fatalf("清扫后应释放额度: %+v", snap)
 	}
-	// 清扫释放后同 request_id 仍不可重复占额（唯一约束不因状态变化失效）。
-	if _, err := d.ReserveTaskBudget(taskID, 120, QuotaPurposeExecution, reqID); !errors.Is(err, ErrTaskBudgetDuplicateRequest) {
-		t.Fatalf("清扫后的重复请求仍应判重: %v", err)
+	// B-2：TTL 清扫释放后同 request_id 可复用预留行重新发起，不再终身判重。
+	if _, err := d.ReserveTaskBudget(taskID, 120, QuotaPurposeExecution, reqID); err != nil {
+		t.Fatalf("清扫后的新请求应允许复用预留行: %v", err)
+	}
+	snap, err = d.TaskBudgetSnapshot(taskID)
+	if err != nil {
+		t.Fatalf("读快照: %v", err)
+	}
+	if snap.ReservedTokens != 120 || snap.ConsumedTokens != 0 {
+		t.Fatalf("清扫后重提应按新预扣占额: %+v", snap)
 	}
 }
 

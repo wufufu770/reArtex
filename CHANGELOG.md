@@ -1,3 +1,15 @@
+## 0.18.551 — fix(B-1/B-2/B-3)：模型 scope 提升、预算终身判重与 edge_activate 门槛绕过
+
+**B-1（P1，0.18.548 引入回归）**：`spawn_task` / `edge_run` 模型 schema 移除 `company_ids`，显式拒绝模型自报 `company_ids` 与 `confirm_company_scope`；`spawnTaskCore` 仅从服务端 `RunInfo`/会话绑定推导调用方任务 scope，校验 `source_task_ids`/`parent_ref` 的企业 scope 为其子集；`list_companies` 只枚举当前任务已授权企业；`insertTaskCompanies` 按 `TaskCreateOptions.CompanyScopeSource` 落 `agent`/`operator` 来源与理由前缀；升级提议 payload 固化服务端 `scope_source_task_ids`，人工批准路径据此补出 scope（同步消除 P1-14 功能死路）。
+
+**B-2（P0 功能回归）**：`db.ReserveTaskBudget` 判重仅对 `status='held'` 生效，`settled`/`released` 预扣行经 SAVEPOINT 回收复用，解除终身/跨 TTL/跨重启误杀；`installQuotaGate` 链顺序纠正为任务级在外、群组在内，避免任务级拒绝先占群组预算；同步更新 10 处存量测试断言为「在途判重、结算/清扫后可重试」。
+
+**B-3（P1）**：`edge_activate` 删除模型 `auto` 入参、拒绝自报 `auto`、强制 `edgeRunAnchorFromContext` 锚点归属与 `checkEdgeAutoEntry` 强门槛、失败返还额度并修正失实注释。
+
+**B-4（全量串行暴露的存量回归）**：共享测试库 P1-7 scope fail-closed 下 11 例缺企业 scope 的夹具改为显式声明 scope，db 全局预算夹具清空前序账本，不放宽任何生产 fail-closed 判定。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.550 — fix(test)：append-only 审计链下 2 个全表 count 断言改用前后增量
 
 **根因**：`6de17190`（0.18.536）移除 `audit_events` 测试清理的 `DELETE`（append-only HMAC 链不可删中间行）后，未同步改 2 处全表 `count(*)=1` 断言；`server` 包共享测试库中 `personal_api_paduet_test.go` 先写入同类 `credential_rejected` 行，导致后续用例计数为 2 而确定性失败。

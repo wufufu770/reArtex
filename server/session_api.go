@@ -376,8 +376,9 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	}()
 	if kind == db.SessionKindMaster && goal != "" {
 		t, err := s.m.CreateTaskWithOptions("总控会话目标："+firstLine(goal, 40), goal, db.TaskCreateOptions{
-			Name:       strings.TrimSpace(req.Name),
-			CompanyIDs: masterCompanyIDs,
+			Name:               strings.TrimSpace(req.Name),
+			CompanyIDs:         masterCompanyIDs,
+			CompanyScopeSource: "operator", CompanyScopeReason: "operator 总控会话目标授权范围",
 		})
 		if err != nil {
 			writeErr(w, 500, "创建总控任务失败: "+err.Error())
