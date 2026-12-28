@@ -15,12 +15,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/annotate"
+	"github.com/Autumn-27/artex/playwrightguard"
 )
 
 // ErrRendererUnavailable 渲染器本体不可用（npx/playwright 未安装）；
@@ -44,32 +43,18 @@ const (
 
 var renderSlots = make(chan struct{}, maxConcurrentRenders)
 
-// setRenderProcessGroup 将子进程放入独立进程组（Unix Setpgid；用反射设置以兼容
-// Windows 上字段名不同的 SysProcAttr，不引入 build tag 文件）。超时按 -pid 杀
-// 整组，避免 npx 的子进程 chromium 成为孤儿常驻。
+// 进程组与 -pid 整组回收原语统一收敛到 playwrightguard（架构交付 2.1），
+// 本包保留薄封装以维持既有调用点与测试语义不变。
 func setRenderProcessGroup(cmd *exec.Cmd) {
-	attr := &syscall.SysProcAttr{}
-	if f := reflect.ValueOf(attr).Elem().FieldByName("Setpgid"); f.IsValid() && f.Kind() == reflect.Bool {
-		f.SetBool(true)
-	}
-	cmd.SysProcAttr = attr
+	playwrightguard.SetProcessGroup(cmd)
 }
 
-// killRenderProcessGroup 杀整个进程组；失败退回单进程（Windows 上负 pid 无效）。
 func killRenderProcessGroup(p *os.Process) error {
-	if p == nil {
-		return nil
-	}
-	if g, err := os.FindProcess(-p.Pid); err == nil && g.Kill() == nil {
-		return nil
-	}
-	return p.Kill()
+	return playwrightguard.KillProcessGroup(p)
 }
 
-// useRenderProcessGroup 配置进程组与超时整组回收；与 exec.CommandContext 同用。
 func useRenderProcessGroup(cmd *exec.Cmd) {
-	setRenderProcessGroup(cmd)
-	cmd.Cancel = func() error { return killRenderProcessGroup(cmd.Process) }
+	playwrightguard.ConfigureCommand(cmd)
 }
 
 // readPNGCapped 先 Stat 拒绝超限文件，再以 LimitReader 读 limit+1 字节兜住
@@ -118,8 +103,9 @@ func PlaywrightAvailable(ctx context.Context) error {
 // PlaywrightRenderer 用 npx playwright screenshot 无头出图。零新依赖：repo
 // 已有 node + playwright（Dockerfile 预装），本包只是调用它。
 type PlaywrightRenderer struct {
-	Npx     string        // npx 可执行名（默认 npx；测试可注入绝对路径）
-	Timeout time.Duration // 单次渲染超时（默认 30s）
+	Npx     string                    // npx 可执行名（默认 npx；测试可注入绝对路径）
+	Timeout time.Duration             // 单次渲染超时（默认 30s；不因自愈重建而放宽）
+	Guard   *playwrightguard.Watchdog // 可选 /dev/shm + 进程树内存监控器（nil = 默认 ≥1GB 告警）
 }
 
 // viewport 宽度：报文行较长，固定 960px 出图，高度按内容走 --full-page。
@@ -159,22 +145,36 @@ func (p *PlaywrightRenderer) RenderHTML(ctx context.Context, page []byte) ([]byt
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	npx := p.Npx
 	if npx == "" {
 		npx = "npx"
 	}
-	cmd := exec.CommandContext(cctx, npx, "playwright", "screenshot",
-		"--viewport-size", fmt.Sprintf("%d,400", viewportWidth),
-		"--full-page", "file://"+pagePath, shot)
-	useRenderProcessGroup(cmd)
-	out, err := cmd.CombinedOutput()
+	// 架构交付 2.1：有界超时 + /dev/shm ≥1GB 告警 + 进程树内存超限强杀整组；
+	// 卡死时强杀后重建 1 次（MaxRestarts=1），不再让 npx/chromium 孤儿常驻。
+	// 单次尝试仍用原 timeout（30s），并发闸也仍是 renderSlots=3，零放宽。
+	var out bytes.Buffer
+	spec := playwrightguard.Spec{
+		Name:        "playwright-screenshot",
+		Timeout:     timeout,
+		MaxRestarts: 1,
+		Watchdog:    p.Guard,
+		Stdout:      &out,
+		Stderr:      &out,
+		Build: func(int) (*exec.Cmd, error) {
+			return exec.Command(npx, "playwright", "screenshot",
+				"--viewport-size", fmt.Sprintf("%d,400", viewportWidth),
+				"--full-page", "file://"+pagePath, shot), nil
+		},
+	}
+	_, err = spec.Run(ctx)
 	if err != nil {
-		if cctx.Err() == context.DeadlineExceeded {
+		if errors.Is(err, playwrightguard.ErrSupervisorTimeout) {
 			return nil, fmt.Errorf("%w: 超时（%s）", ErrRenderFailed, timeout)
 		}
-		return nil, fmt.Errorf("%w: %v: %s", ErrRenderFailed, err, clip(out))
+		if errors.Is(err, playwrightguard.ErrSupervisorResource) {
+			return nil, fmt.Errorf("%w: 进程树内存超限已强杀整进程组: %s", ErrRenderFailed, clip(out.Bytes()))
+		}
+		return nil, fmt.Errorf("%w: %v: %s", ErrRenderFailed, err, clip(out.Bytes()))
 	}
 	png, err := readPNGCapped(shot, maxRenderPNGBytes)
 	if err != nil {

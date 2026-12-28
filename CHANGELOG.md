@@ -1,3 +1,16 @@
+## 0.18.524 — feat(arch/2.1)：Playwright 每任务隔离与 shm/僵死自愈（A-16）
+
+**现状（架构任务 2.1）**：全仓零 `BrowserContext`/`--isolated`，MCP 浏览器跨 run 复用 profile/连接，无 `/dev/shm` 内存监控与卡死强杀重建；`renderpipeline/render.go` 超时只杀直接子进程。
+
+**落地（每任务一提交）**：
+- 先钉红断言 `TestArch21RenderTimeoutKillsAndRebuilds`（红：超时仅杀直接子进程无重建）、`playwrightguard` 7 例与 `TestArch21SyncBrowserMCPProxyIsolation`/`TestArch21PerTaskBrowserMCPIsolation`/`TestArch21RenderShmLowWarning`。
+- 新建 `playwrightguard/`：`EnsureMCPIsolation`（补 `--isolated`、剔 `--user-data-dir`、按任务注入 `--storage-state`）+ `Watchdog`/`Spec.Run`（≥1GB `/dev/shm` 告警、进程树 RSS 1.5GiB 强杀整组、超时强杀与有界重建、`Setpgid`/`-pid` 原语）。
+- `server/manager.go` 钉住 `--isolated`；`server/mcpdiscover.go` 按 `agent.RunInfoFrom(ctx)` 注入 storage-state 并挂 watchdog；`server/assembly.go` 浏览器 MCP 不进 G1 跨 run 复用，每 run 现起并 cleanup；`renderpipeline/render.go` 接入 `playwrightguard.Spec`（保留 `renderSlots=3`/30s 超时/ErrRendererBusy/ErrRenderFailed）；`third_party/norma/mcp/stdio.go` 仅增 `OnStart`/`OnClose` 与 `-pid` 整组回收（A-16）。CLI 选项表无 `--disable-dev-shm-usage`，以 Go watchdog ≥1GB 告警覆盖，不虚报。
+
+**验证**：`./playwrightguard`、`./renderpipeline`、`./server`、`./agent`、`third_party/norma ./mcp` 定向全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2 --allow-tier0` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.523 — feat(arch/2.5)：skills/kb 匹配分注入与租户缓存/连败退役清理
 
 **现状（架构任务 2.5）**：`agent/knowledge.go:3-5` 缓存层不做排序/打分、kb/legacy 无检索实现；`knowledge_cache` 仅确定性键无租户隔离；连败退役判定与缓存失效未完全联动。

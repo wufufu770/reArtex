@@ -21,6 +21,7 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/mcp"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -135,11 +136,13 @@ type agentAssembly struct {
 	skills     []skill.Skill     // 该 agent 可见的 skills（按目录名过滤后的解析产物）；空 = 无 Skill 工具
 	cheatSheet string            // H-09：Skill 速查表（装配产物，技能增删才刷新）
 	mcpTools   []actool.CoreTool // 活连接上的 MCP 工具（服务端遍历序，与全量装配一致）
+	browserMCP *db.MCPServer     // 浏览器 MCP 行快照：每 run 现起独立隔离进程，绝不跨 run 共享 profile
 	// server 名 → 工具名；unlockSkill / OnInvoke 按它解锁与揭示
 	serverTools map[string][]string
-	allNames    []string        // deferred 名单的 MCP 部分（host 部分每 run 追加）
-	globalNames []string        // 全局块名单的 MCP 部分（host 部分每 run 追加）
-	globalSet   map[string]bool // globalNames 的集合形态（OnInvoke 的 reveal 判定用）
+	toolServer  map[string]string // 完整工具名 → server 名（rebuild 与全量装配同序用）
+	allNames    []string          // deferred 名单的 MCP 部分（host 部分每 run 追加）
+	globalNames []string          // 全局块名单的 MCP 部分（host 部分每 run 追加）
+	globalSet   map[string]bool   // globalNames 的集合形态（OnInvoke 的 reveal 判定用）
 
 	// --- 装配输入快照：fresh() 探针比对这些，任一变化 ⇒ 产物过期 ---
 	skillNames []string       // AgentSkillNames（该查询带 ORDER BY，直接 DeepEqual）
@@ -333,6 +336,24 @@ func buildAgentAssembly(pg *db.DB, skillDir, agentKey string, ctx context.Contex
 			if mcpDown(m.Name) {
 				continue
 			}
+			// 架构交付 2.1：浏览器 MCP 不进 G1 跨 run 连接复用——每 run 现起
+			// 带 --isolated 的独立进程（内存 profile，不共享 cookie/localStorage），
+			// 由 rebuild 装配并在本 run cleanup 关闭。此处只记行快照与缓存工具名
+			// 供 deferred/unlock 名单与确定性工具序使用。
+			if isBrowserMCP(m) && (directVisible || skillGated) {
+				art.browserMCP = m
+				for _, cached := range m.Tools {
+					full := mcp.ToolName(m.Name, cached)
+					serverTools[m.Name] = append(serverTools[m.Name], full)
+					toolServer[full] = m.Name
+					allNames = append(allNames, full)
+					if directVisible && !skillGated {
+						globalNames = append(globalNames, full)
+						globalSet[full] = true
+					}
+				}
+				continue
+			}
 			cl, err := connectMCP(ctx, m)
 			if err != nil {
 				log.Printf("[mcp] %s 连接失败，进入 %s 冷却（期间该 server 工具不可用，到期自动重试）: %s",
@@ -372,6 +393,7 @@ func buildAgentAssembly(pg *db.DB, skillDir, agentKey string, ctx context.Contex
 			toolServer[art.mcpTools[j].Name()]+"/"+art.mcpTools[j].Name()
 	})
 	art.serverTools = serverTools
+	art.toolServer = toolServer
 	art.allNames = allNames
 	art.globalNames = globalNames
 	art.globalSet = globalSet
@@ -383,9 +405,56 @@ func buildAgentAssembly(pg *db.DB, skillDir, agentKey string, ctx context.Contex
 // [mcp 工具..., Skill 元工具, host 工具...]。
 // cleanup：缓存命中的 run 是 no-op（连接跨 run 复用）；降级产物（不可缓存的 build）
 // 的 release 会关掉本 run 新建的连接 —— 与缓存前的 cleanup 语义一致。
+func (asm *agentAssembly) toolOrder(fullName string) string {
+	return asm.toolServer[fullName] + "/" + fullName
+}
+
 func (asm *agentAssembly) rebuild(ctx context.Context, pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), cleanup func()) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 	var extra []actool.CoreTool
 	extra = append(extra, asm.mcpTools...)
+	// 2.1：浏览器 MCP 按 run 现起独立隔离进程（--isolated + 按任务 storage-state），
+	// 不与缓存产物共享浏览器 profile/cookie/localStorage；cleanup 关掉本 run 连接。
+	// 失败/冷却沿用 mcpFailTTL 与 mcpDown 既有语义，不放宽 fail-closed。
+	if asm.browserMCP != nil {
+		m := asm.browserMCP
+		var tools []actool.CoreTool
+		var closer io.Closer
+		if mcpDown(m.Name) {
+			log.Printf("[mcp] %s 处于 %s 冷却期，本 run 跳过浏览器 MCP", m.Name, mcpFailTTL)
+		} else {
+			cl, err := connectMCP(ctx, m)
+			if err != nil {
+				log.Printf("[mcp] %s 连接失败，进入 %s 冷却（期间该 server 工具不可用，到期自动重试）: %s",
+					m.Name, mcpFailTTL, mcpRedactDiscoverError(err, m))
+				mcpMarkFailed(m.Name)
+			} else {
+				mcpMarkHealthy(m.Name)
+				ts, terr := cl.Tools(ctx)
+				if terr != nil {
+					log.Printf("[mcp] %s tools/list 失败，进入 %s 冷却: %s", m.Name, mcpFailTTL, mcpRedactDiscoverError(terr, m))
+					mcpMarkFailed(m.Name)
+					_ = cl.Close()
+				} else {
+					tools, closer = ts, cl
+				}
+			}
+		}
+		if closer != nil {
+			prev := cleanup
+			cleanup = func() {
+				_ = closer.Close()
+				if prev != nil {
+					prev()
+				}
+			}
+		}
+		if len(tools) > 0 {
+			extra = append(extra, tools...)
+			sort.SliceStable(extra, func(i, j int) bool {
+				return asm.toolOrder(extra[i].Name()) < asm.toolOrder(extra[j].Name())
+			})
+		}
+	}
 	// 名单/集合按 run 拷贝：host deferred 工具会往里追加，缓存产物本体保持只读。
 	allNames := append([]string(nil), asm.allNames...)
 	globalNames := append([]string(nil), asm.globalNames...)

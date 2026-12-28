@@ -21,6 +21,7 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/playwrightguard"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -822,7 +823,13 @@ func (m *Manager) syncBrowserMCPProxy() {
 	proxy := m.ProxyAddr()  // "" when capture off
 	cert := m.ProxyCACert() // "" when capture off
 
-	args := stripProxyArgs(decodeStrSlice(srv.Args))
+	// 架构交付 2.1：浏览器 MCP 会话隔离参数必须在启动命令装配处钉住
+	// （--isolated；剔除与它互斥的 --user-data-dir），与 --headless/代理/CA 兼容。
+	origArgs := stripProxyArgs(decodeStrSlice(srv.Args))
+	args := playwrightguard.EnsureMCPIsolation(origArgs, "")
+	if len(args) < len(origArgs) {
+		log.Printf("[mcp] %s 已剔除持久化 --user-data-dir 并强制 --isolated（每会话独立内存 profile，cookie/localStorage 不跨任务共享）", srv.Name)
+	}
 	if proxy != "" {
 		args = append(args, "--proxy-server", proxy)
 	}

@@ -13,8 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/Autumn-27/artex/playwrightguard"
 	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -245,6 +247,29 @@ func resolveMCPEnv(m *db.MCPServer) (map[string]string, error) {
 	return fileEnv, nil
 }
 
+// isBrowserMCP 判定是否为 Playwright 浏览器驱动（种子名或可执行文件路径特征）。
+// 只对浏览器类 stdio MCP 注入 --isolated；其他 MCP 的参数保持原样，零副作用。
+func isBrowserMCP(m *db.MCPServer) bool {
+	if m == nil {
+		return false
+	}
+	return m.Name == browserMCPName || strings.Contains(m.Command, "playwright-mcp")
+}
+
+// browserMCPArgs 装配浏览器 MCP 的会话隔离参数：
+//   - --isolated（每会话全新内存 profile，不落盘 cookie/localStorage）
+//   - 按任务/会话派生且**已存在**的 --storage-state（官方要求文件存在；否则纯 --isolated）
+//   - 剔除与 --isolated 互斥的 --user-data-dir；兼容 --headless/--proxy-server/CA env
+func browserMCPArgs(ctx context.Context, m *db.MCPServer) []string {
+	args := jsonStrSlice(m.Args)
+	if !isBrowserMCP(m) {
+		return args
+	}
+	ri := agent.RunInfoFrom(ctx)
+	state := playwrightguard.StorageStateForRun(playwrightguard.DefaultStorageStateDir(), ri.TaskID, ri.SessionID)
+	return playwrightguard.EnsureMCPIsolation(args, state)
+}
+
 // connectMCP dials one MCP server per its transport. Callers must Close the client.
 func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	env, err := resolveMCPEnv(m)
@@ -257,7 +282,30 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if err != nil {
 			return nil, err
 		}
-		return mcp.NewStdioClient(ctx, m.Name, resolved, env, jsonStrSlice(m.Args)...)
+		// 架构交付 2.1：stdio MCP 进程进独立进程组，挂 Go 侧 /dev/shm ≥1GB
+		// 告警 + 进程树内存超限强杀整组；强杀后按既有 mcpFailTTL 冷却，
+		// TTL 到期重建（超时/冷却语义零放宽）。
+		wd := playwrightguard.NewWatchdog()
+		wd.OnWarn = func(st playwrightguard.Stats, reason string) {
+			log.Printf("[playwrightguard] %s %s（%s）", m.Name, playwrightguard.DescribeShm(st.Shm), reason)
+		}
+		wd.OnKill = func(st playwrightguard.Stats, reason string) {
+			mcpMarkFailed(m.Name)
+			log.Printf("[playwrightguard] %s 触发 %s，已强杀整进程组并进入 %s 冷却（到期重建）", m.Name, reason, mcpFailTTL)
+		}
+		wctx, wcancel := context.WithCancel(context.Background())
+		opts := mcp.Options{
+			OnStart: func(p *os.Process) {
+				go wd.Watch(wctx, p.Pid)
+			},
+			OnClose: wcancel,
+		}
+		cl, err := mcp.NewStdioClientWithOptions(ctx, m.Name, resolved, env, opts, browserMCPArgs(ctx, m)...)
+		if err != nil {
+			wcancel()
+			return nil, err
+		}
+		return cl, nil
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
