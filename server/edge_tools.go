@@ -236,6 +236,24 @@ func (s *Server) checkEdgeAutoEntry(taskID int64) (db.EdgeAutoGateConditions, er
 		return cond, fmt.Errorf("自动切入强门槛未满足（常规高优意图清空=%v、连续无进展=%d/%d、可用预算充足=%v）",
 			cond.RegularHighPriorityCleared, cond.NoProgressStreak, db.EdgeAutoNoProgressRounds, cond.BudgetSufficient)
 	}
+	// ARCH-3.2：三档门槛叠在 2.4 自动切入强门槛之上（默认 strict_manual 仅允许人工切入）；
+	// 读全局冻结失败一律 fail-closed，且放行前不领取单任务 ≤1 次额度。
+	frozen, err := s.m.pg.GlobalExpansionFrozen()
+	if err != nil {
+		return cond, fmt.Errorf("读全局二级扩展冻结失败: %w", err)
+	}
+	tier := db.CachedExpansionTier()
+	allowed, reason := db.EvaluateExpansionGate(db.ExpansionGateInput{
+		Tier:              tier,
+		GlobalFrozen:      frozen,
+		BudgetSufficient:  cond.BudgetSufficient && !frozen,
+		NoProgressReached: cond.NoProgressStreak >= db.EdgeAutoNoProgressRounds,
+		SharedCacheMiss:   true, // 偏锋自动切入不消费 CVE/peak 共享缓存
+		HighValue:         true, // 2.4 三条件（高优清空 + 连续无进展 + 预算充足）已构成自动切入高价值门槛
+	})
+	if !allowed {
+		return cond, fmt.Errorf("三档门槛 %s 拒绝偏锋自动切入（%s）；手动切入不受本闸门限制", tier, reason)
+	}
 	used, err := s.m.pg.EdgeAutoEntryUsed(taskID)
 	if err != nil {
 		return cond, fmt.Errorf("读自动切入额度失败: %w", err)

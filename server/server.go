@@ -224,6 +224,20 @@ type triggeredRun struct {
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+	// ARCH-3.2：三档门槛与验证队列开关的启动期快照（settings/env 单一真相源）；
+	// 非法档位 fail-closed 到 strict_manual，验证队列开关缺省/无效一律 true 常开。
+	if m != nil {
+		if tier, ceiling, err := db.InitExpansionTier(m.pg); err != nil {
+			log.Printf("[boot] InitExpansionTier 失败（fail-closed %s）: %v", tier, err)
+		} else {
+			log.Printf("[boot] arch/3.2 三档门槛快照 tier=%s ceiling=%s", tier, ceiling)
+		}
+		if db.InitValidationWorkerSwitch(m.pg) {
+			log.Printf("[boot] arch/3.2 自动验证队列 worker 常开")
+		} else {
+			log.Printf("[boot] arch/3.2 自动验证队列 worker 显式关闭，存量 queued/leased 转人工接管")
+		}
+	}
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
@@ -416,7 +430,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 轮询/开会话（测试库里 retester 种子是启用态），与测试断言互相踩。执行器逻辑
 	// 的可测面在 db 层（队列机制）与纯函数（共识矩阵），不经 goroutine。
 	if !testing.Testing() {
-		go s.runValidationWorker()
+		if db.CachedValidationWorkerEnabled() {
+			go s.runValidationWorker()
+		} else {
+			// 仅显式 false 才停 worker；同步拉起 drain/人工接管循环，
+			// 把存量 queued/leased（及关闭期间新入队项）收口为 manual_takeover，
+			// 不留永不收敛的 pending 队列项，也不改 ApplyRetestVerdict 默认路径。
+			go s.drainDisabledValidationQueueLoop(s.ctx)
+		}
 	}
 	s.engine.AuditSummary = s.emitAuditSummary
 	// J-05（0.15.223）：终态总结一句话生成器——激活 profile 的一次性 Complete。
@@ -1457,6 +1478,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/exploration/findings/{id}/merge", s.mergeFinding)
 	// E-05：自动验证队列读面（发现列表列属 F 面，先给独立读端点）。
 	mux.HandleFunc("GET /api/exploration/findings/validation-queue", s.validationQueueList)
+	s.registerArch32Routes(mux) // ARCH-3.2：三档门槛热更新/快照 + 显式关闭 worker 后的 drain/人工接管
 	mux.HandleFunc("GET /api/exploration/findings/{id}/report.docx", s.findingReportDocx)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)

@@ -3008,6 +3008,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	budgetRunner := agent.NewBudgetRunner(nil, e.m.pg,
 		agent.LoadIntentBudgetWithFallback(e.m.pg, wTaskID, runBudgetProfileHardLimit(e, wTaskID)), db.ParseExpID(t.ID), claimSince)
+	// ARCH-3.2：把 per-run LoopGuard 的连续无进展门槛喂给三档门槛闸（guarded_auto 用）。
+	budgetRunner.NoProgress = lg.NoProgressReached
 	hooks := steerHooks{
 		// H-04（0.15.200）+ H-05（0.15.201）：链序 budget → loopguard → idlestop →
 		// guard（卡面顺序「先算 budget，100% 即冻结，后续 loopguard/idle 不重复

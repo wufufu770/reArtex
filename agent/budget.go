@@ -165,6 +165,12 @@ var secondaryExpansionTools = map[string]bool{
 	"edge_dispatch":            true,
 	"propose_strategy":         true,
 	"propose_scenario_feature": true,
+	// ARCH-3.2：高成本外部联动（CVE 情报检索、WebFuzz 主动发包）同样纳入二级扩展门槛，
+	// 默认 strict_manual 下只允许人工显式触发。
+	"cve_lookup":          true,
+	"cve_search":          true,
+	"cve_match_component": true,
+	"webfuzz_replay":      true,
 }
 
 // BudgetRunner 把 IntentBudget 包成 harness.HookRunner（worker 意图链的最外层：
@@ -181,6 +187,10 @@ type BudgetRunner struct {
 
 	globalFreezeCheck time.Time
 	globalFrozen      bool
+
+	// NoProgress 可选：由宿主注入 per-run LoopGuard.NoProgressReached，作为
+	// ARCH-3.2 guarded_auto 档的「连续无进展门槛」信号；nil 视为未达门槛。
+	NoProgress func() bool
 }
 
 // NewBudgetRunner 组装。budget 为 nil（无预算）或 pg 为 nil ⇒ 全透传（零开销）。
@@ -222,13 +232,17 @@ func (r *BudgetRunner) maybeRefreshGlobalFreeze() {
 }
 
 // PreToolUse：冻结 ⇒ 全拒；80% 提示待交付 ⇒ block 一次注入；全局可用池不足 ⇒
-// 冻结二级扩展；其余透传内层。
+// 冻结二级扩展；ARCH-3.2 三档门槛逐级放宽自动二级扩展；其余透传内层。
 func (r *BudgetRunner) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
 	if r.pg != nil && secondaryExpansionTools[name] {
 		r.maybeRefreshGlobalFreeze()
 		if r.globalFrozen {
 			return true, "[budget] 全局可用池（已预留 10% 收尾缓冲）剩余低于 25%——二级扩展已冻结。" +
 				"不再派生新意图/子任务/联动；请综合已有发现收尾，终态总结与证据整理仍由收尾缓冲保障。", nil
+		}
+		if ok, reason := r.expansionGateAllowed(name, input); !ok {
+			return true, "[arch32] 三档门槛（" + db.CachedExpansionTier() + "）拒绝自动二级扩展/高成本联动 " + name +
+				"：" + reason + "；如需执行请人工显式触发或由管理员调整门槛档位。", nil
 		}
 	}
 	if r.B != nil {
@@ -256,6 +270,40 @@ func (r *BudgetRunner) PreToolUse(ctx context.Context, name string, input []byte
 		return r.Inner.PreToolUse(ctx, name, input)
 	}
 	return false, "", nil
+}
+
+// expansionGateAllowed 按 ARCH-3.2 启动快照/热更新档位判定自动二级扩展：
+// strict_manual 默认全拒；guarded_auto 需四项条件同时满足；full_auto 仍受上游
+// 1.6 冻结与既有硬上限约束。读库失败一律拒绝（fail-closed）。
+func (r *BudgetRunner) expansionGateAllowed(name string, input []byte) (bool, string) {
+	tier := db.CachedExpansionTier()
+	if tier == db.ExpansionTierStrictManual {
+		return db.EvaluateExpansionGate(db.ExpansionGateInput{Tier: tier})
+	}
+	if tier == db.ExpansionTierFullAuto {
+		return db.EvaluateExpansionGate(db.ExpansionGateInput{Tier: tier, GlobalFrozen: r.globalFrozen})
+	}
+	// guarded_auto：预算充足 + 无进展门槛 + 共享缓存未命中 + 高价值门，缺一不可。
+	taskID := ""
+	if r.B != nil {
+		taskID = r.B.TaskID
+	}
+	budgetOK, err := r.pg.ExpansionBudgetSufficient(taskID)
+	if err != nil {
+		return false, "budget_read_failed"
+	}
+	cacheMiss, err := r.pg.ExpansionSharedCacheMiss(name, input)
+	if err != nil {
+		return false, "shared_cache_read_failed"
+	}
+	return db.EvaluateExpansionGate(db.ExpansionGateInput{
+		Tier:              tier,
+		GlobalFrozen:      r.globalFrozen,
+		BudgetSufficient:  budgetOK,
+		NoProgressReached: r.NoProgress != nil && r.NoProgress(),
+		SharedCacheMiss:   cacheMiss,
+		HighValue:         db.ExpansionHighValue(name, input),
+	})
 }
 
 // PostToolUse 透传内层（预算无后置逻辑）。

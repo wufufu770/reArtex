@@ -207,6 +207,18 @@ func (g *LoopGuard) ResetOnProgress(key string) bool {
 	return true
 }
 
+// NoProgressReached 报告本次 run 是否已达连续无进展门槛（同签名/同目标硬拦
+// LoopGuardBlockThreshold 次且未被新去重事实/资产节点 ResetOnProgress 清零）。
+// 供 ARCH-3.2 guarded_auto 档的「无进展门槛」复用，不放宽 1.6 既有阈值。
+func (g *LoopGuard) NoProgressReached() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.blocked >= LoopGuardBlockThreshold
+}
+
 // ShouldSwitchIntent 报告是否已达「挂起/终止当前意图并切换方向」阈值：
 // 归一目标层连续第 3 次命中（3–4 次）即挂起当前意图，累加硬拦满 4 次同样 halt。
 func (g *LoopGuard) ShouldSwitchIntent() bool {

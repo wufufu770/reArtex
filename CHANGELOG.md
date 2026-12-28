@@ -1,3 +1,17 @@
+## 0.18.530 — feat(arch/3.2)：严格三档门槛开关与验证队列默认常开补偿
+
+**现状（架构任务 3.2）**：自动验证队列常驻无开关（`server/server.go:408-410`），二级扩展/高成本联动缺统一三档门槛。
+
+**落地（每任务一提交，严守停上报条件）**：
+- 先钉红断言 `TestArch32*` 3 包编译红→实现绿。
+- 三档门槛单一真相源 `db/expansion_gate.go`：`strict_manual`（默认手动）/ `guarded_auto` / `full_auto`，生效值 `min(settings, env 封顶)`，非法值 fail-closed 到 `strict_manual`；启动快照 `db.InitExpansionTier` + 热更新 `SetExpansionTier`/`PUT /api/expansion-tier`/refresh；`EvaluateExpansionGate` 对全档位（含人工）先施硬上限与 1.6 `GlobalFrozen`，`guarded_auto` 须预算充足+无进展+共享缓存未命中+高价值门四条件，`full_auto` 仍受硬上限。接线 `agent/budget.go`、`server/edge_tools.go`、`server/engine.go`。
+- 验证 worker 开关：`ARTEX_VALIDATION_WORKER_ENABLED` 与 settings 缺省/无效一律 `true`（保持当前自动启用，`ApplyRetestVerdict` 默认路径零改动、存量 pending 继续收敛）；显式 `false` 时启动 `drainDisabledValidationQueueLoop` 收口 `queued`/`leased` 为 `done/manual_takeover`、在途会话 `stopped`，finding 保持 pending 转人工复测面并提供手动 drain 端点与 `worker_enabled` 读面。
+- `agent_triggers` 六条件默认 false、`peaksearch` UI 头 403/零工具暴露、WebFuzz 高价值门与外部通道人工纪律零放宽。
+
+**验证**：`./db`、`./agent`、`./server` 相关定向全绿（含 `TestArch32ManualDisciplineNotRelaxed`/`TestPeakSearchRequiresUIHeader`/`TestPeakSearchZeroToolExposure`）；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿，未触 Tier-0。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.529 — feat(arch/3.3)：终态渲染闭环/createTask 强制 scope/外部通道订阅校验
 
 **现状（架构任务 3.3）**：`emitTaskTokenTotal` 仅做 token/activity/Veto/amber/knowledge，无报告/证据包/渲染闭环；`db/tasks.go:356-359 NormalizeTaskCompanyIDs` 空输入静默 `return nil,nil`；外部通道事件订阅缺登记校验。

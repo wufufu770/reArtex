@@ -465,6 +465,7 @@ func ptrTaskID(p *int64) int64 {
 
 // validationQueueList 是 GET /api/exploration/findings/validation-queue：队列读面
 // （卡面「队列状态可见」；发现列表列属 F 面，先给独立读端点不挤列表契约）。
+// ARCH-3.2 附加 worker_enabled / manual_takeover_code 供人工接管读面使用（items 契约不变）。
 func (s *Server) validationQueueList(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -478,7 +479,81 @@ func (s *Server) validationQueueList(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []*db.QueuedValidation{}
 	}
-	writeJSON(w, 200, map[string]any{"items": items})
+	writeJSON(w, 200, map[string]any{
+		"items":                items,
+		"worker_enabled":       db.CachedValidationWorkerEnabled(),
+		"manual_takeover_code": db.ValidationManualTakeoverCode,
+	})
+}
+
+// drainDisabledValidationQueue 是自动验证队列显式关闭时的存量补偿：
+//   - 把 queued/leased 活跃行一次性收口为 done/manual_takeover（清租约），
+//     使队列活跃行归零，不留悬挂 pending 队列项；
+//   - 对 leased 行挂着的在途 retester 会话置 stopped（不调度新会话、不调用
+//     ApplyRetestVerdict），避免遗留 running 会话占住 finding 在途复测幂等位；
+//   - finding 保持 pending 由人工裁决；人工接管面为
+//     POST /api/exploration/findings/{id}/retests 与 GET validation-queue 读面。
+func (s *Server) drainDisabledValidationQueue() (int, error) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return 0, nil
+	}
+	pg := s.m.pg
+	drained, err := pg.DrainActiveValidationQueueForManualTakeover(s.ctx, 200)
+	if err != nil {
+		return 0, err
+	}
+	for _, it := range drained {
+		if it == nil || it.RetestID <= 0 {
+			continue
+		}
+		rets, err := pg.ListFindingRetests(it.FindingID)
+		if err != nil {
+			log.Printf("[validation-queue] drain 读复测记录失败（finding=%d）: %v", it.FindingID, err)
+			continue
+		}
+		for _, ret := range rets {
+			if ret.ID != it.RetestID || (ret.Status != "pending" && ret.Status != "running") {
+				continue
+			}
+			if err := pg.FinishFindingRetest(ret.ID, "stopped",
+				"自动验证队列已显式关闭，转人工复测接管"); err != nil {
+				log.Printf("[validation-queue] drain 收口在途复测会话失败（retest=%d）: %v", ret.ID, err)
+			}
+		}
+	}
+	return len(drained), nil
+}
+
+// drainDisabledValidationQueueLoop 仅当 ARTEX_VALIDATION_WORKER_ENABLED=false（或
+// settings 显式 false）时拉起：启动即 drain 一次，并按轮询周期兜住关闭期间新入队的
+// queued/leased 行，直到 ctx 取消。绝不调用 ApplyRetestVerdict、绝不自动派复测。
+func (s *Server) drainDisabledValidationQueueLoop(ctx context.Context) {
+	runGuardedGoroutine("validation-queue-drain", nil, func() {
+		log.Printf("[validation-queue] 自动执行器已关闭，存量 queued/leased 转人工接管（%s）",
+			db.ValidationManualTakeoverCode)
+		tick := func() {
+			defer recoverBackgroundPanic("validation-queue-drain")
+			n, err := s.drainDisabledValidationQueue()
+			if err != nil {
+				log.Printf("[validation-queue] drain 失败，下轮重试: %v", err)
+				return
+			}
+			if n > 0 {
+				log.Printf("[validation-queue] drain 转人工接管 %d 条（finding 保持 pending，走人工复测面）", n)
+			}
+		}
+		tick()
+		ticker := time.NewTicker(validationPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			tick()
+		}
+	})
 }
 
 // firstQueryParamName 取 URL 第一个 query 参数名（oracle 探针的注入位）；无参数返回空。
