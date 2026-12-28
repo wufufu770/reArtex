@@ -504,8 +504,10 @@ func (t *ToolSet) importAssetsFromFile() actool.CoreTool {
 		if t.as == nil {
 			return actool.Errorf("资产存储不可用"), nil
 		}
-		hits, err := ParseTabularHosts(strings.TrimSpace(a.Path))
+		path := strings.TrimSpace(a.Path)
+		hits, err := ParseTabularHostsCtx(ctx, path)
 		if err != nil {
+			log.Printf("[agent] import_assets_from_file 解析失败 path=%s: %v", path, err)
 			return actool.Errorf("解析失败: " + err.Error()), nil
 		}
 		// P1-8：与 insert_assets 同一套资产拦截闸门；读错或任一命中拦截即整批

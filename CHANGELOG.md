@@ -1,3 +1,13 @@
+## 0.18.513 — fix(agent/assetfile)：import_assets_from_file 受控 fd 与 ctx 下传（TODO-A）
+
+**现状（替换后审查报告 §3.2 `import_assets_from_file` 缺口）**：`agent/assetfile.go:47-58,110-124,137-142` 仅 `os.Stat` 判大小不查常规文件，裸 `os.Open`/`csv.Reader.ReadAll()`/`zip.OpenReader` 无 `O_NOFOLLOW`/`O_NONBLOCK`/ctx；`agent/tools_insert.go:507` 未传 ctx。先钉断言实测 FIFO 挂死 >3s、工作区外软链成功读取。
+
+**落地**：新增 `ParseTabularHostsCtx(ctx, path)`（保留旧签名兼容 `server/asset_import.go`）；`openTabularControlled` 通过 `os.OpenRoot` + `O_RDONLY|O_NONBLOCK`（O_NOFOLLOW）打开后 fd `Stat` 判常规文件与 10MiB 上界，Linux `/proc/self/fd` 实路径复核消除 TOCTOU，校验通过清 `O_NONBLOCK`；CSV 逐行 `Read()` 检查 ctx 与 400000 行上限；`zip.NewReader(f,size)` 复用受控 fd，zip bomb 上界与 entry 名校验逐字未动；`tools_insert.go` 下传 ctx 并记录解析错误日志。资产闸门零放宽。
+
+**验证**：5 组 `TestTodoAssetFile*` 红→绿全 PASS（FIFO/设备节点快速拒绝、外链与目录拒绝、正常 CSV/XLSX、ctx 取消、行数上限，2.2s）；`go build ./agent ./server`、`go vet ./agent` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.512 — fix(nuclei/blobs)：历史错误信息读面脱敏与中间桶软链读侧防护（S3-25）
 
 **现状（Step3 第 25 轮残余 2 项 P2）**：`nucleiListSourcesHandler`/`nucleiRunsHandler` 直接回显历史 `nuclei_sync_runs.error` 中的明文凭据 URL；`traffic/traffic.go` `blobPath` 仅 `Lstat` 叶节点、未逐段校验中间桶软链，`hardenBlobTree` 不拒树内目录软链，`ExportHosts` 用 `os.ReadFile(blobPath)` 存在 TOCTOU。

@@ -8,6 +8,7 @@ package agent
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/xml"
 	"fmt"
@@ -15,8 +16,13 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 )
 
 // xlsx 解压/提取上界：zip 压缩比可极高（zip bomb），必须按解压后的字节数封顶。
@@ -26,6 +32,8 @@ const (
 	maxXLSXSharedStrings     = 50000    // sharedStrings 条目上限
 	maxXLSXSheetCells        = 100000   // 提取单元格上限
 	maxXLSXCellTextBytes     = 4096     // 单个单元格/共享字符串文本上限
+	maxTabularFileBytes      = 10 << 20 // 输入文件大小上限 10 MiB
+	maxCSVRecords            = 400000   // CSV 行数上限（防止逐行解析无界耗时）
 )
 
 // hostHit 是从表格里提取出的一个候选资产。
@@ -43,21 +51,115 @@ var (
 	fileishRe = regexp.MustCompile(`(?i)\.(xlsx?|docx?|pptx?|pdf|zip|rar|7z|t?gz|csv|json|xml|ya?ml|txt|md|log|sql|exe|dll|bin|iso|img|apk)([?#].*)?$`)
 )
 
-// ParseTabularHosts 解析 xlsx/csv 文件，提取去重后的候选资产（≤500 条）。
+// ParseTabularHosts 保留原签名（server/asset_import.go 的私有临时文件调用）。
 func ParseTabularHosts(path string) ([]HostHit, error) {
-	fi, err := os.Stat(path)
+	return ParseTabularHostsCtx(context.Background(), path)
+}
+
+// openTabularControlled 以受控 fd 打开待解析的常规文件：
+//   - os.Root.OpenFile 在 Unix 逐段 O_NOFOLLOW|O_DIRECTORY、叶节点 O_NOFOLLOW，
+//     O_NONBLOCK 避免 FIFO 在打开阶段永久挂死；
+//   - 在已打开的 fd 上 Stat 校验 Mode().IsRegular() 与 10MB 上限，
+//     不再按路径 os.Stat + os.Open（消除 TOCTOU 换链与设备节点读）；
+//   - Linux 经 /proc/self/fd 复核内核解析出的真实路径仍是「父目录实路径 + 文件基名」，
+//     通过后清掉 O_NONBLOCK 恢复常规 I/O 语义。
+func openTabularControlled(path string) (*os.File, int64, error) {
+	if path == "" {
+		return nil, 0, fmt.Errorf("文件路径为空")
+	}
+	clean := filepath.Clean(path)
+	parent, base := filepath.Dir(clean), filepath.Base(clean)
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer root.Close()
+	flags := os.O_RDONLY
+	if runtime.GOOS != "windows" {
+		flags |= syscall.O_NONBLOCK
+	}
+	f, err := root.OpenFile(base, flags, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("不是常规文件（拒绝 FIFO/软链/设备节点）")
+	}
+	if fi.Size() > maxTabularFileBytes {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("文件超过 10MB 上限")
+	}
+	if runtime.GOOS == "linux" {
+		realParent, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			_ = f.Close()
+			return nil, 0, fmt.Errorf("文件父目录实路径校验失败: %w", err)
+		}
+		fdReal, err := filepath.EvalSymlinks("/proc/self/fd/" + strconv.Itoa(int(f.Fd())))
+		if err != nil {
+			_ = f.Close()
+			return nil, 0, fmt.Errorf("文件 fd 实路径校验失败: %w", err)
+		}
+		if fdReal != filepath.Join(realParent, base) {
+			_ = f.Close()
+			return nil, 0, fmt.Errorf("文件 fd 实路径与预期不一致，拒绝读取")
+		}
+	}
+	if err := clearTabularNonBlock(f); err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	return f, fi.Size(), nil
+}
+
+// clearTabularNonBlock 在常规文件校验通过后清 O_NONBLOCK；用反射适配
+// syscall.SetNonblock 在 Unix(int) 与 Windows(syscall.Handle) 的 fd 类型差异。
+func clearTabularNonBlock(f *os.File) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	fn := reflect.ValueOf(syscall.SetNonblock)
+	var setErr error
+	if err := raw.Control(func(fd uintptr) {
+		arg := reflect.ValueOf(fd).Convert(fn.Type().In(0))
+		out := fn.Call([]reflect.Value{arg, reflect.ValueOf(false)})
+		if !out[0].IsNil() {
+			setErr = out[0].Interface().(error)
+		}
+	}); err != nil {
+		return err
+	}
+	return setErr
+}
+
+// ParseTabularHostsCtx 解析 xlsx/csv 文件，提取去重后的候选资产（≤500 条）；
+// 全程响应 ctx 取消，FIFO/软链/设备节点一律快速拒绝。
+func ParseTabularHostsCtx(ctx context.Context, path string) ([]HostHit, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path = strings.TrimSpace(path)
+	f, size, err := openTabularControlled(path)
 	if err != nil {
 		return nil, err
 	}
-	if fi.Size() > 10<<20 {
-		return nil, fmt.Errorf("文件超过 10MB 上限")
-	}
+	defer f.Close()
+
 	var cells []string
-	switch {
-	case strings.HasSuffix(strings.ToLower(path), ".csv"):
-		cells, err = readCSVCells(path)
-	default:
-		cells, err = readXLSXCells(path)
+	if strings.HasSuffix(strings.ToLower(path), ".csv") {
+		cells, err = readCSVCells(ctx, f)
+	} else {
+		cells, err = readXLSXCells(ctx, f, size)
 	}
 	if err != nil {
 		return nil, err
@@ -80,6 +182,9 @@ func ParseTabularHosts(path string) ([]HostHit, error) {
 		}
 	}
 	for _, c := range cells {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if c == "" {
 			continue
 		}
@@ -106,20 +211,25 @@ func ParseTabularHosts(path string) ([]HostHit, error) {
 	return out, nil
 }
 
-// readCSVCells 读全部单元格文本。
-func readCSVCells(path string) ([]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	rows, err := csv.NewReader(f).ReadAll()
-	if err != nil {
-		return nil, err
-	}
+// readCSVCells 从已受控打开的 fd 逐行读取单元格文本，逐行检查 ctx 与行数上限。
+func readCSVCells(ctx context.Context, f *os.File) ([]string, error) {
+	r := csv.NewReader(f)
 	out := []string{}
-	for _, r := range rows {
-		out = append(out, r...)
+	for rows := 0; ; rows++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if rows >= maxCSVRecords {
+			return nil, fmt.Errorf("CSV 行数超过 %d 上限", maxCSVRecords)
+		}
+		rec, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec...)
 	}
 	return out, nil
 }
@@ -133,42 +243,51 @@ func safeXLSXEntryName(name string) bool {
 	return true
 }
 
-// readXLSXCells 直读 xlsx（zip）：sharedStrings + 第一个 worksheet 的全部单元格。
-func readXLSXCells(path string) ([]string, error) {
-	zr, err := zip.OpenReader(path)
+// readXLSXCells 从已受控打开的 fd 直读 xlsx（zip.NewReader，不再按路径重开）：
+// sharedStrings + 第一个 worksheet 的全部单元格，解压上界保持不变。
+func readXLSXCells(ctx context.Context, f *os.File, size int64) ([]string, error) {
+	zr, err := zip.NewReader(f, size)
 	if err != nil {
 		return nil, fmt.Errorf("不是有效的 xlsx（zip）文件: %w", err)
 	}
-	defer zr.Close()
 	var shared []string
 	var sheetData []byte
 	totalUncompressed := 0
-	for _, f := range zr.File {
-		if !safeXLSXEntryName(f.Name) {
-			return nil, fmt.Errorf("xlsx zip entry 路径非法: %q", f.Name)
+	for _, zf := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		switch f.Name {
+		if !safeXLSXEntryName(zf.Name) {
+			return nil, fmt.Errorf("xlsx zip entry 路径非法: %q", zf.Name)
+		}
+		switch zf.Name {
 		case "xl/sharedStrings.xml":
-			if f.FileInfo().IsDir() {
+			if zf.FileInfo().IsDir() {
 				continue
 			}
-			rc, e := f.Open()
+			rc, e := zf.Open()
 			if e != nil {
 				continue
 			}
 			// LimitReader 封顶单 entry 的解压字节数；多读 1 字节用于判定超限。
 			limited := &io.LimitedReader{R: rc, N: maxXLSXUncompressedEntry + 1}
-			shared = parseSharedStrings(limited)
+			shared = parseSharedStrings(ctx, limited)
 			rc.Close()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			totalUncompressed += maxXLSXUncompressedEntry + 1 - int(limited.N)
 			if totalUncompressed > maxXLSXTotalUncompressed {
 				return nil, fmt.Errorf("xlsx 解压内容超过 %d 字节上限", maxXLSXTotalUncompressed)
 			}
 		case "xl/worksheets/sheet1.xml", "xl/worksheets/sheet.xml":
-			if f.FileInfo().IsDir() {
+			if zf.FileInfo().IsDir() {
 				continue
 			}
-			rc, e := f.Open()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rc, e := zf.Open()
 			if e != nil {
 				continue
 			}
@@ -190,11 +309,15 @@ func readXLSXCells(path string) ([]string, error) {
 	if sheetData == nil {
 		return nil, fmt.Errorf("xlsx 里没有找到 sheet1.xml")
 	}
-	return parseSheetCells(sheetData, shared), nil
+	cells := parseSheetCells(ctx, sheetData, shared)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return cells, nil
 }
 
 // parseSharedStrings 抽 <si><t>…</t></si> 文本（输入与条目数均有上界）。
-func parseSharedStrings(r io.Reader) []string {
+func parseSharedStrings(ctx context.Context, r io.Reader) []string {
 	out := []string{}
 	dec := xml.NewDecoder(io.LimitReader(r, maxXLSXUncompressedEntry))
 	inSI := false
@@ -203,6 +326,9 @@ func parseSharedStrings(r io.Reader) []string {
 	for {
 		if len(out) >= maxXLSXSharedStrings {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil
 		}
 		tok, err := dec.Token()
 		if err != nil {
@@ -242,7 +368,7 @@ func parseSharedStrings(r io.Reader) []string {
 }
 
 // parseSheetCells 抽每个 <c> 的文本（t="s" 走 sharedStrings，其余取 <v>）。
-func parseSheetCells(data []byte, shared []string) []string {
+func parseSheetCells(ctx context.Context, data []byte, shared []string) []string {
 	out := []string{}
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	inC, inV := false, false
@@ -267,6 +393,9 @@ func parseSheetCells(data []byte, shared []string) []string {
 		val = strings.Builder{}
 	}
 	for len(out) < maxXLSXSheetCells {
+		if ctx.Err() != nil {
+			return nil
+		}
 		tok, err := dec.Token()
 		if err != nil {
 			break
