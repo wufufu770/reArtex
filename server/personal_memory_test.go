@@ -45,7 +45,7 @@ func TestPersonalPreferenceGates(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_, _ = pg.Exec(`DELETE FROM preferences WHERE pref_key IN ('report_language','retest_first_severity','notify_channel')`)
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE tool_name='personal_pref'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 	})
 }
 

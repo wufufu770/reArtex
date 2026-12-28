@@ -119,7 +119,7 @@ func TestTaskResultFinalizeAndRejection(t *testing.T) {
 	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
 	t.Cleanup(func() {
 		_, _ = pg.Exec(`DELETE FROM task_summaries WHERE task_id=$1`, task.ID)
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE tool_name='task_summary'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 	})
 
 	// 结果事实：1/2 目标 + 1 条 confirmed 发现 + 1 条 reproduced 复测。
@@ -271,7 +271,7 @@ func TestTaskSummaryHTTPGetPatch(t *testing.T) {
 	task := personalFixtureTask(t, pg, "J-05 HTTP 任务")
 	t.Cleanup(func() {
 		_, _ = pg.Exec(`DELETE FROM task_summaries WHERE task_id=$1`, task.ID)
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE tool_name='task_summary'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 		_ = pg.DeleteTask(task.ID)
 	})
 

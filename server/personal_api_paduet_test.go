@@ -74,7 +74,7 @@ func TestPersonalPaduetOwnerSettingsAPI(t *testing.T) {
 		_, _ = pg.Exec(`DELETE FROM events WHERE project_id IN (SELECT id FROM personal_projects WHERE name='PA-DUET-1 隔离项目')`)
 		_, _ = pg.Exec(`DELETE FROM delegations WHERE project_id IN (SELECT id FROM personal_projects WHERE name='PA-DUET-1 隔离项目')`)
 		_, _ = pg.Exec(`DELETE FROM personal_projects WHERE name='PA-DUET-1 隔离项目'`)
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE tool_name IN ('personal_pref','personal_profile') AND action='credential_rejected'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 	})
 
 	// ① GET profile / preferences 均带只读元数据。

@@ -1,3 +1,13 @@
+## 0.18.536 — fix(release/audit)：发布说明第五腿校验与测试审计链 DELETE 清理（P1-1+531回归）
+
+**现状（上线前问题清单 P1-1 + `full_serial_531` 2 FAIL）**：① `RELEASE_NOTES.md` 停在 0.18.247 且 `verify-readme-version.sh` 不覆盖它；② `server` 套件 10 处测试清理直接 `DELETE FROM audit_events`（违反 append-only HMAC 哈希链），在全量串行中打断 seq=256 链，致 `TestTodoP22AuditFailGovernanceAndActor` 与 `TestToolLayerSecretPathDeniedAndAudited` 失败（单独跑全绿）。
+
+**落地**：`RELEASE_NOTES.md` 已更新至当前版本并追加 0.18.248–0.18.531 安全收敛与架构落地正文；`scripts/verify-readme-version.sh` 增第五腿定点校验「0.15.96 → X.Y.Z」累积跨度锚（负向探针实测 exit 1）；7 个 `server/*_test.go` 移除 10 处 `DELETE FROM audit_events`，改为按本用例最新 seq/唯一标记定位断言，不破坏审计链。
+
+**验证**：版本链五处定点正/负向探针全绿；`gofmt` 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.535 — fix(p0-4)：edge_run 自动门槛服务端推导与额度返还
 
 **现状（上线前问题清单 P0-4）**：`server/edge_tools.go:484-530` `auto` 与门槛锚点 `parentID = source_task_ids[0]` 来自模型入参；`auto=false` 完全跳过 `checkEdgeAutoEntry`，可无门槛发起偏锋并借用他人任务自动额度。

@@ -120,7 +120,7 @@ func TestPersonalObjectivesAPIMetGate(t *testing.T) {
 		_, _ = pg.Exec(`DELETE FROM events WHERE project_id=$1`, projID)
 		_, _ = pg.Exec(`DELETE FROM delegations WHERE project_id=$1`, projID)
 		_, _ = pg.Exec(`DELETE FROM objectives WHERE project_id=$1`, projID)
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE tool_name='personal_objective'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 		_, _ = pg.Exec(`DELETE FROM personal_projects WHERE id=$1`, projID)
 	})
 	// ① criterion 为空建目标 → 400（验收口径）。

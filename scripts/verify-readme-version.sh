@@ -118,6 +118,20 @@ if [ "$#" -eq 0 ]; then
 		echo "CHANGELOG.md 首条版本 $changelog_head 与 VERSION=$want 不一致——请同步更新 CHANGELOG 首条" >&2
 		exit 1
 	fi
+	# 第五腿：RELEASE_NOTES.md 累积跨度锚（release.yml 以它作 Release 正文）。
+	if [ ! -r "RELEASE_NOTES.md" ]; then
+		echo "读不到 RELEASE_NOTES.md：版本链第五腿无法校验" >&2
+		exit 2
+	fi
+	notes_head="$(grep -m1 -oE '0\.15\.96 → [0-9]+\.[0-9]+\.[0-9]+' RELEASE_NOTES.md | head -1 | sed 's/^0\.15\.96 → //' || true)"
+	if [ -z "$notes_head" ]; then
+		echo "RELEASE_NOTES.md 找不到「0.15.96 → X.Y.Z」累积跨度锚——文档结构漂移，人工核对" >&2
+		exit 1
+	fi
+	if [ "$notes_head" != "$want" ]; then
+		echo "RELEASE_NOTES.md 累积跨度 $notes_head 与 VERSION=$want 不一致——请同步更新发版正文" >&2
+		exit 1
+	fi
 fi
 
 exit 0

@@ -186,7 +186,7 @@ func personalBriefSaveState(t *testing.T, pg *db.DB) {
 		_, _ = pg.Exec(`DELETE FROM events WHERE event_type=$1`, briefEventType)
 		_, _ = pg.Exec(`DELETE FROM token_budgets WHERE created_by='pa_duet_test'`)
 		_, _ = pg.Exec(`DELETE FROM llm_usage WHERE worker='pa_duet_budget_test'`)
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE tool_name='personal_controls'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 	})
 }
 

@@ -169,7 +169,7 @@ func TestPersonalDelegationScopeGate(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = pg.Exec(`DELETE FROM delegations WHERE project_id=$1 OR task_id=$2`, projID, task.ID)
 		_, _ = pg.Exec(`DELETE FROM events WHERE project_id=$1 OR task_id=$2`, projID, task.ID)
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE action='delegation_scope_approved' AND source='personal'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 		_, _ = pg.Exec(`DELETE FROM personal_projects WHERE id=$1`, projID)
 		_ = pg.DeleteTask(task.ID) // task_scope 级联
 		_, _ = pg.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, aID, bID)
@@ -242,7 +242,7 @@ func TestPersonalProfilePrefsEventsSummaries(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_, _ = pg.Exec(`DELETE FROM settings WHERE key='personal_profile'`)
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE tool_name='personal_profile'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 	})
 	// ② preferences：白名单外 400；白名单内写入并可全量读。
 	code, _ = personalDo(t, s, http.MethodPut, "/api/personal/preferences",
@@ -368,7 +368,7 @@ func personalCleanupDelegation(t *testing.T, pg *db.DB, projID, taskID, delegID 
 	t.Helper()
 	_, _ = pg.Exec(`DELETE FROM events WHERE project_id=$1 OR task_id=$2`, projID, taskID)
 	_, _ = pg.Exec(`DELETE FROM delegations WHERE id=$1`, delegID)
-	_, _ = pg.Exec(`DELETE FROM audit_events WHERE tool_name='personal_delegation'`)
+	// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 	_, _ = pg.Exec(`DELETE FROM personal_projects WHERE id=$1`, projID)
 	_ = pg.DeleteTask(taskID)
 }

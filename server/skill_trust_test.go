@@ -33,7 +33,7 @@ func trustTestDBScoped(t *testing.T, names ...string) *db.DB {
 		for _, n := range names {
 			_ = pg.SetSetting(skillTrustKeyPrefix+n, "")
 		}
-		_, _ = pg.Exec(`DELETE FROM audit_events WHERE actor='platform' AND tool_name='skill_trust' AND reason LIKE '%trust-case-%'`)
+		// audit_events 为 append-only HMAC 哈希链，测试清理禁止 DELETE（会打断全链校验）；断言按本用例最新 seq/唯一标记定位。
 	})
 	return pg
 }
