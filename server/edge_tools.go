@@ -222,7 +222,9 @@ func (s *Server) edgeEvidenceStopDetail(taskID int64, base map[string]any) map[s
 }
 
 // checkEdgeAutoEntry 在自动切入路径上前置三条件强门槛 + 单任务 ≤1 次持久化额度。
-// 手动路径不调本函数（不受限）；任何读库错误 fail-closed 拒绝。
+// 任何读库错误 fail-closed 拒绝；taskID 必须由服务端从运行上下文推导，不得采信工具入参。
+// 手动路径仅限带 operator 身份的 HTTP 面（POST /api/edge/run）；纯 agent 工具面一律
+// 经本函数判定（P0-4）。
 func (s *Server) checkEdgeAutoEntry(taskID int64) (db.EdgeAutoGateConditions, error) {
 	cond := db.EdgeAutoGateConditions{}
 	if taskID <= 0 {
@@ -269,6 +271,51 @@ func (s *Server) checkEdgeAutoEntry(taskID int64) (db.EdgeAutoGateConditions, er
 		return cond, fmt.Errorf("任务 #%d 已用过 1 次自动切入额度；再次切入请手动触发", taskID)
 	}
 	return cond, nil
+}
+
+// edgeRunAnchorFromContext 从服务端工具调用上下文推导门槛/额度归属任务，
+// 绝不使用工具入参里的 auto / source_task_ids / parentID（P0-4）：
+//   - RunInfo.TaskID > 0：取本次运行所属任务；
+//   - 否则 RunInfo.IntentID > 0：按 exploration_nodes JOIN tasks 反查意图归属任务；
+//   - 其余（空 ctx / 纯会话 / 无任务身份）返回 0 ⇒ checkEdgeAutoEntry fail-closed 拒绝。
+//
+// RunInfo 由宿主在各 run 入口挂上 ctx，模型输入碰不到（见 server/actiongate_taskof.go）。
+func (s *Server) edgeRunAnchorFromContext(ctx context.Context) (int64, error) {
+	if ctx == nil || s.m == nil || s.m.pg == nil {
+		return 0, fmt.Errorf("无法从运行上下文推导自动切入门槛归属任务")
+	}
+	ri := agent.RunInfoFrom(ctx)
+	if ri.TaskID > 0 {
+		return ri.TaskID, nil
+	}
+	if ri.IntentID > 0 {
+		var taskID int64
+		if err := s.m.pg.QueryRow(`SELECT t.id
+			FROM exploration_nodes n
+			JOIN tasks t ON t.exploration_id = n.exploration_id
+			WHERE n.id = $1 AND n.kind = 'intent' AND t.deleted_at IS NULL`,
+			ri.IntentID).Scan(&taskID); err != nil {
+			return 0, fmt.Errorf("按意图 #%d 反查自动切入归属任务失败: %w", ri.IntentID, err)
+		}
+		if taskID <= 0 {
+			return 0, fmt.Errorf("按意图 #%d 未找到归属任务", ri.IntentID)
+		}
+		return taskID, nil
+	}
+	return 0, nil
+}
+
+// refundEdgeAutoEntry 在领取单任务 ≤1 次额度后建任务失败时返还额度（P2-55 最小收口）。
+// 仅在本次调用刚领到额度（ClaimEdgeAutoEntry 返回 true）且随后 StartEdgeExploration
+// 返回错误时调用，不会误删他人已领的额度。
+func (s *Server) refundEdgeAutoEntry(taskID int64) {
+	if taskID <= 0 || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if _, err := s.m.pg.Exec(`DELETE FROM scheduler_state WHERE key=$1 AND value='1'`,
+		"edge_auto_entry:"+strconv.FormatInt(taskID, 10)); err != nil {
+		log.Printf("[edge] task %d 返还自动切入额度失败: %v", taskID, err)
+	}
 }
 
 // ---------- 工具全集与种子 ----------
@@ -482,42 +529,45 @@ func (s *Server) StartEdgeExploration(goal, description, methodologyID string, c
 }
 
 // toolEdgeRun 发起一次完整偏锋任务（auto/edge 的路径）。
+//
+// P0-4：本工具是纯 agent 通道，没有 operator 身份，因此**一律按自动切入强门槛判定**，
+// 不接受模型自报的 auto=false「手动」豁免，也不把 source_task_ids[0] 当门槛/额度锚点。
+// 门槛归属任务从服务端运行上下文（RunInfo.TaskID / IntentID 反查）推导；无法推导即
+// fail-closed 拒绝。人工手动发起只走带 operator 身份的 HTTP POST /api/edge/run。
 func (s *Server) toolEdgeRun() actool.CoreTool {
 	return wrTool("edge_run",
-		"发起一次完整偏锋探索：建独立任务（类别=偏锋探索、不限时）并启动「偏锋探索·执行」做总控——它查判据进度、下发偏锋假设、判完成。无上限模式取消的是探索量上限；scope 边界、职责分离、审批、流量录制、审计链一条都不动。methodology_id 从 edge_methodologies 里选（不传用优先级最高的启用条目）。",
+		"发起一次完整偏锋探索：建独立任务（类别=偏锋探索、不限时）并启动「偏锋探索·执行」做总控——它查判据进度、下发偏锋假设、判完成。无上限模式取消的是探索量上限；scope 边界、职责分离、审批、流量录制、审计链一条都不动。methodology_id 从 edge_methodologies 里选（不传用优先级最高的启用条目）。本工具调用一律须满足自动切入强门槛（归属当前运行上下文所属任务，单任务 ≤1 次）；人工手动发起请走 operator 面。",
 		objSchema(map[string]any{
 			"goal":            strParam("任务目标一句话（必填，如「对 example.com 的登录与权限面做偏锋探索」）"),
 			"description":     strParam("任务描述/范围说明（必填）"),
 			"methodology_id":  strParam("方法论 id（可选；不传用轮换表首位）"),
 			"company_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "公司范围 id（可选，绑定资产范围）"},
-			"source_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "只读继承的来源任务 id（可选；自动切入时用作门槛锚点）"},
-			"auto":            map[string]any{"type": "boolean", "description": "自动切入标记（默认 false=手动，不受自动额度限制；true 时须满足三条件且单任务 ≤1 次）"},
+			"source_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "只读继承的来源任务 id（可选；仅用于只读资产范围继承，绝不作为门槛/额度锚点）"},
 		}, "goal", "description"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Goal          string  `json:"goal"`
 				Description   string  `json:"description"`
 				MethodologyID string  `json:"methodology_id"`
 				CompanyIDs    []int64 `json:"company_ids"`
 				SourceTaskIDs []int64 `json:"source_task_ids"`
-				Auto          bool    `json:"auto"`
 			}
 			_ = json.Unmarshal(in, &a)
-			if a.Auto {
-				parentID := int64(0)
-				if len(a.SourceTaskIDs) > 0 {
-					parentID = a.SourceTaskIDs[0]
-				}
-				cond, err := s.checkEdgeAutoEntry(parentID)
-				if err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-				s.appendEdgeAudit("edge-run", "edge_auto_run",
-					fmt.Sprintf("parent=%d streak=%d remaining=%d", parentID, cond.NoProgressStreak, cond.RemainingMainTokens),
-					map[string]any{"parent_task_id": parentID, "auto": true, "conditions": cond})
+			parentID, err := s.edgeRunAnchorFromContext(ctx)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
 			}
+			// 不读 auto 入参：纯 agent 工具面一律过自动门槛，门槛锚点只来自服务端上下文。
+			cond, err := s.checkEdgeAutoEntry(parentID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			s.appendEdgeAudit("edge-run", "edge_auto_run",
+				fmt.Sprintf("parent=%d streak=%d remaining=%d", parentID, cond.NoProgressStreak, cond.RemainingMainTokens),
+				map[string]any{"parent_task_id": parentID, "auto": true, "anchor_source": "run_context", "conditions": cond})
 			taskID, runID, err := s.StartEdgeExploration(a.Goal, a.Description, a.MethodologyID, a.CompanyIDs, a.SourceTaskIDs)
 			if err != nil {
+				s.refundEdgeAutoEntry(parentID)
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text(fmt.Sprintf("偏锋任务 #%d 已创建（方法论=%s，运行 #%d），执行体已排队。", taskID, a.MethodologyID, runID)), nil

@@ -1,3 +1,13 @@
+## 0.18.535 — fix(p0-4)：edge_run 自动门槛服务端推导与额度返还
+
+**现状（上线前问题清单 P0-4）**：`server/edge_tools.go:484-530` `auto` 与门槛锚点 `parentID = source_task_ids[0]` 来自模型入参；`auto=false` 完全跳过 `checkEdgeAutoEntry`，可无门槛发起偏锋并借用他人任务自动额度。
+
+**落地**：`edgeRunAnchorFromContext`（`:276-305`）只从 `agent.RunInfoFrom(ctx).TaskID` 或 `IntentID` 反查归属任务，空上下文 fail-closed；`toolEdgeRun`（`:531-575`）移除 `auto` 入参，纯 agent 工具面无条件调用 `checkEdgeAutoEntry(parentID)`，`source_task_ids` 不再参与门槛/额度归属；`refundEdgeAutoEntry`（`:308-319`）在 `StartEdgeExploration` 失败时返还本次自动额度（P2-55 最小收口）；带 operator 身份的 HTTP `POST /api/edge/run` 保留手动通道。2.4 三条件/≤1 次额度与 `agent_triggers` 六条件默认 false 零放宽。
+
+**验证**：红断言实证 `auto=false` 绕过与借用他人额度；修复后 `TestEdgeAutoEntryRequiresThreeConditionsAndSingleUse`、`TestEdgeRunCannotBypassGateViaModelAutoOrSourceTaskIDs`、`TestEdgeRunAnchorFromContextAndQuotaRefund`、`TestEdgeRunAnchorFailClosedAndIntentIDResolution` 全绿（34.6s）；`gofmt`/`go build`/`go vet` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.534 — fix(p0-1/p1-5)：Windows 平台 shim 与 CI 交叉编译防线（发版阻塞）
 
 **现状（上线前问题清单 P0-1 / P1-5）**：`agent/compact.go`、`blobstore/blobstore.go`、`traffic/archive.go`、`traffic/traffic.go` 共 7 处字面 `syscall.O_NOFOLLOW` 与 1 处 `*syscall.Stat_t` 断言无 build tag；Windows `syscall` 无这些符号，`release.yml:51` 的 windows/amd64 矩阵必然编译失败，而 `ci.yml` 不构建 Windows 致 CI 不可见。改前 `GOOS=windows GOARCH=amd64 go build ./...` 报 6 处错误。
