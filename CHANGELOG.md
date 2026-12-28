@@ -1,3 +1,12 @@
+## 0.18.553 — fix(N-1/N-2/N-3/N-4)：溢出目录 chmod 竞态、尖峰审计 fail-open、GC 空转与可信代理
+
+**N-1**：`third_party/norma/tool/helpers.go` `ensureSpillDir` 改用 `O_NOFOLLOW` 打开目录 fd 后 `f.Chmod`，消除 `Lstat→os.Chmod` 跟随软链 TOCTOU。
+**N-2**：`server/peaksearch_api.go` `peakAuditGate` 返回错误，前置闸 4 处调用点审计失败一律 503 fail-closed，杜绝无审计越闸放行。
+**N-3**：`server/assembly.go` `trafficBlobRefsProtected` 在 traffic 未装配时返回 false（启动期仅告警一次），消除 GC 逐 hash 全保护空转；句柄存在但查询失败仍 fail-closed。
+**N-4**：`server/auth.go` `ARTEX_TRUSTED_PROXY` 严格布尔解析（非法拼写关闭并告警），新增 `ARTEX_TRUSTED_PROXY_CIDR` 白名单，仅可信对端才采信 XFF。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.552 — fix(test)：B-1 上下文夹具与策略快照收据隔离
 
 **B-4 收尾**：`full_serial_551` 仅剩 2 例 server 测试失败，均为测试侧夹具与共享库顺序污染：

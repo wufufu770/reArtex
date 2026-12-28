@@ -259,18 +259,32 @@ func ensureSpillDir(abs string) error {
 		return err
 	}
 	if !spillDirPermOK(fi) {
-		if err := os.Chmod(abs, spillDirPerm); err != nil {
-			return err
-		}
-		fi, err = os.Lstat(abs)
+		// N-1：os.Chmod(abs) 在 Unix 上跟随末段软链，Lstat→Chmod 有 TOCTOU；
+		// 改用 O_NOFOLLOW 打开目录 fd 后 fchmod，权限变更只作用于已校验的 fd。
+		f, err := os.OpenFile(abs, os.O_RDONLY|openNoFollow, 0)
 		if err != nil {
 			return err
 		}
-		if err := checkSpillDir(fi); err != nil {
+		defer f.Close()
+		dfi, err := f.Stat()
+		if err != nil {
 			return err
 		}
-		if !spillDirPermOK(fi) {
-			return fmt.Errorf("spill 目录权限收紧失败: mode=%v", fi.Mode())
+		if err := checkSpillDir(dfi); err != nil {
+			return err
+		}
+		if err := f.Chmod(spillDirPerm); err != nil {
+			return err
+		}
+		dfi, err = f.Stat()
+		if err != nil {
+			return err
+		}
+		if err := checkSpillDir(dfi); err != nil {
+			return err
+		}
+		if !spillDirPermOK(dfi) {
+			return fmt.Errorf("spill 目录权限收紧失败: mode=%v", dfi.Mode())
 		}
 	}
 	return nil

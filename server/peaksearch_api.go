@@ -35,6 +35,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -278,25 +279,31 @@ func requirePeakUI(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // peakAuditGate 为前置闸门写审计（放行与拒绝均记录操作者、一次性 nonce 摘要和
-// 四条件判定；审计失败仅落日志，不阻塞主流程）。
-func (s *Server) peakAuditGate(action, subject string, conds peakFourConditions, nonce string) {
+// 四条件判定）。N-2：审计写入失败一律上抛，由闸门 fail-closed 拒绝，
+// 不允许出现「无审计痕迹的越闸放行」。
+func (s *Server) peakAuditGate(action, subject string, conds peakFourConditions, nonce string) error {
 	if s.m == nil || s.m.pg == nil {
-		return
+		return errors.New("审计链未连接")
 	}
 	actor := subject
 	if actor == "" {
 		actor = "peak-search:gate"
 	}
-	payload, _ := json.Marshal(map[string]any{
+	payload, err := json.Marshal(map[string]any{
 		"four_conditions": conds,
 		"ui_nonce_sha256": peakNonceAuditHash(nonce),
 		"gate_action":     action,
 	})
+	if err != nil {
+		return err
+	}
 	if _, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
 		Actor: actor, ToolName: "peak_search", Action: action, Payload: payload, Source: "peaksearch",
 	}); err != nil {
 		log.Printf("[peak-search] 前置闸审计写入失败: %v", err)
+		return err
 	}
+	return nil
 }
 
 // peakEgressAllowed 判定「允许出网」条件：目标先过 netguard 恒拒/受限段守卫，
@@ -420,19 +427,30 @@ FROM findings f WHERE f.id=$1`, anchor).Scan(&highOrCritical, &noReadyValidation
 // UI 头 → 操作者会话/角色 → 一次性 nonce → 外网检索四条件 → 注入 ctx。
 func (s *Server) peakOperatorGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		audit := func(action, subject string, conds peakFourConditions, nonce string) bool {
+			if err := s.peakAuditGate(action, subject, conds, nonce); err != nil {
+				writeErr(w, 503, "尖峰探索审计链不可用（fail-closed）")
+				return false
+			}
+			return true
+		}
 		if r.Header.Get(peakSearchUIHeader) != "1" {
 			writeErr(w, 403, "尖峰探索仅限人工界面（缺少 UI 标识头）")
 			return
 		}
 		sess, denyReason := s.peakOperatorSession(r)
 		if sess.Subject == "" {
-			s.peakAuditGate("gate_denied", "", peakFourConditions{DenyReason: denyReason}, "")
+			if !audit("gate_denied", "", peakFourConditions{DenyReason: denyReason}, "") {
+				return
+			}
 			writeErr(w, 403, denyReason)
 			return
 		}
 		sess.Nonce = peakIssueNonce(sess.Subject)
 		if sess.Nonce == "" {
-			s.peakAuditGate("gate_denied", sess.Subject, peakFourConditions{DenyReason: "一次性 UI 凭证签发失败"}, "")
+			if !audit("gate_denied", sess.Subject, peakFourConditions{DenyReason: "一次性 UI 凭证签发失败"}, "") {
+				return
+			}
 			writeErr(w, 403, "尖峰探索 UI 凭证不可用（fail-closed）")
 			return
 		}
@@ -458,13 +476,19 @@ func (s *Server) peakOperatorGate(next http.Handler) http.Handler {
 			}
 			conds = s.peakEvaluateFourConditions(r.Context(), probe.FindingID, probe.TaskID, probe.Query, probe.Text)
 			if conds.DenyReason != "" {
-				s.peakAuditGate("gate_denied", sess.Subject, conds, sess.Nonce)
+				if !audit("gate_denied", sess.Subject, conds, sess.Nonce) {
+					peakConsumeNonce(sess.Nonce, sess.Subject)
+					return
+				}
 				peakConsumeNonce(sess.Nonce, sess.Subject)
 				writeErr(w, 403, "尖峰探索前置条件不满足: "+conds.DenyReason)
 				return
 			}
 		}
-		s.peakAuditGate("gate_allowed", sess.Subject, conds, sess.Nonce)
+		if !audit("gate_allowed", sess.Subject, conds, sess.Nonce) {
+			peakConsumeNonce(sess.Nonce, sess.Subject)
+			return
+		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), peakGateContextKey{}, peakGateInfo{
 			Session: sess, Conditions: conds,
 		})))

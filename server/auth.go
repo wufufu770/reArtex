@@ -81,19 +81,76 @@ func loginHostFromAddr(remoteAddr string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 }
 
-// trustedProxyEnabled 仅在运维显式设置 ARTEX_TRUSTED_PROXY 为真值时才采信
-// X-Forwarded-For；默认关闭（fail-closed），伪造 XFF 无法影响归桶。
+// trustedProxyEnabled 仅在运维显式设置 ARTEX_TRUSTED_PROXY 为严格真值时才采信
+// X-Forwarded-For；默认关闭（fail-closed），非法拼写（如 flase）同样关闭并告警，
+// 伪造 XFF 无法影响归桶。
 func trustedProxyEnabled() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_TRUSTED_PROXY")))
-	if v == "" {
+	switch v {
+	case "", "0", "false", "no", "off", "disabled":
+		return false
+	case "1", "true", "yes", "on", "enabled":
+		return true
+	default:
+		log.Printf("[auth] ARTEX_TRUSTED_PROXY=%q 不是合法布尔值，按关闭处理（fail-closed）", v)
 		return false
 	}
-	switch v {
-	case "0", "false", "no", "off", "disabled":
+}
+
+// trustedProxyCIDRs 解析可选的可信反代 CIDR 白名单（ARTEX_TRUSTED_PROXY_CIDR，
+// 逗号分隔）。解析失败一律返回错误并按关闭处理，不允许伪造 XFF 绕过源限流。
+func trustedProxyCIDRs() ([]*net.IPNet, error) {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_TRUSTED_PROXY_CIDR"))
+	if raw == "" {
+		return nil, nil
+	}
+	var out []*net.IPNet
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if !strings.Contains(p, "/") {
+			ip := net.ParseIP(p)
+			if ip == nil {
+				return nil, fmt.Errorf("非法可信代理地址 %q", p)
+			}
+			if ip.To4() != nil {
+				p += "/32"
+			} else {
+				p += "/128"
+			}
+		}
+		_, cidr, err := net.ParseCIDR(p)
+		if err != nil {
+			return nil, fmt.Errorf("非法可信代理 CIDR %q: %w", p, err)
+		}
+		out = append(out, cidr)
+	}
+	return out, nil
+}
+
+// remoteAddrTrustedProxy 判断内核给出的对端 IP 是否属于可信反代集合；
+// 未配置 CIDR 白名单时保持旧行为（由部署网络层保证直连不可达）。
+func remoteAddrTrustedProxy(remoteAddr string) bool {
+	cidrs, err := trustedProxyCIDRs()
+	if err != nil {
+		log.Printf("[auth] 可信代理 CIDR 配置无效: %v（按不采信 XFF 处理）", err)
 		return false
-	default:
+	}
+	if len(cidrs) == 0 {
 		return true
 	}
+	ip := net.ParseIP(loginHostFromAddr(remoteAddr))
+	if ip == nil {
+		return false
+	}
+	for _, cidr := range cidrs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // loginXFFHost 取 X-Forwarded-For 最右一跳（可信反代追加的真实对端 IP；
@@ -136,7 +193,7 @@ func loginRateKey(remoteAddr, username string) string {
 // 时才采信 XFF 最右一跳，否则只用内核给出的 RemoteAddr 主机部分。
 func loginRateKeyFromRequest(r *http.Request, username string) string {
 	host := loginHostFromAddr(r.RemoteAddr)
-	if trustedProxyEnabled() {
+	if trustedProxyEnabled() && remoteAddrTrustedProxy(r.RemoteAddr) {
 		if xffHost := loginXFFHost(r); xffHost != "" {
 			host = xffHost
 		}
