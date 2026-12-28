@@ -397,7 +397,7 @@ func (s *Server) postExternal(target, secret string, body []byte, label string, 
 func (s *Server) postExternalErr(target, secret string, body []byte, label string, pendingID int64) error {
 	target = strings.TrimSpace(target)
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-		return fmt.Errorf("[channels] %s 目标 URL 非法（必须是 http/https，当前 %s），跳过", label, redactExternalURL(target))
+		return fmt.Errorf("[channels] %s 目标 URL 非法（必须是 http/https，当前 %s）", label, redactExternalURL(target))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), channelBroadcastTimeout)
 	defer cancel()

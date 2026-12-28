@@ -17,6 +17,21 @@ func p16Unique(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }
 
+// event_id 策略纯单测：带 task_id 区分跨任务，同任务确定性幂等，无 task_id 兼容历史形态。
+func TestP16AssetDiscoveredEventIDPolicy(t *testing.T) {
+	gotA := assetDiscoveredEventID("ip", "203.0.113.7", 11)
+	gotB := assetDiscoveredEventID("ip", "203.0.113.7", 22)
+	if gotA == gotB || gotA != "asset:discovered:ip:11:203.0.113.7" || gotB != "asset:discovered:ip:22:203.0.113.7" {
+		t.Fatalf("跨任务 event_id 必须区分: A=%s B=%s", gotA, gotB)
+	}
+	if again := assetDiscoveredEventID("ip", "203.0.113.7", 11); again != gotA {
+		t.Fatalf("同任务 event_id 必须幂等: %s vs %s", again, gotA)
+	}
+	if legacy := assetDiscoveredEventID("root_domain", "example.com", 0); legacy != "asset:discovered:root_domain:example.com" {
+		t.Fatalf("无 task_id 应兼容历史格式: %s", legacy)
+	}
+}
+
 // p16AssetEvents 按 event_id 前缀取回本轮测试产生的 asset.discovered 事件。
 func p16AssetEvents(t *testing.T, d *DB, prefix string) []DomainEventRecord {
 	t.Helper()

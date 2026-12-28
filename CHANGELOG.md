@@ -1,3 +1,13 @@
+## 0.18.545 — fix(p1-15/p1-16)：事件消费错误语义与资产事件覆盖断言校准
+
+**现状（上线前问题清单 P1-15 / P1-16 收口）**：外部通道消费者坏载荷 `return nil` 被 `MarkConsumerProcessed` 记已处理、广播失败无退避；`asset.discovered` 仅覆盖 root_domain 且全局 event_id 去重压掉跨任务事件。主体已在 0.18.543 落地，本卡补齐剩余 2 处微调与旧断言校准。
+
+**落地**：`server/external_channels.go`/`db/assets.go`/`db/events.go` 区分 `errExternalChannelSkipped`（不可重试跳过、不标台账、落失败观测）与 `errExternalChannelRetryable`（广播失败触发退避），`broadcastApprovalErr`/`postExternalErr` 脱敏凭据；`assetDiscoveredEventID` 纳入 `task_id`，7 类资产 Upsert 同事务 emit；`server/external_channels_events_test.go:153` 旧 best-effort `dispatched` 断言同步为 `failed`。
+
+**验证**：`TestP15*`/`TestP16*` 各 4 例与 `./events`、`./db`、`./server` 外部通道定向全绿；`go build ./...`/`go vet ./db ./server`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.544 — fix(p1-3)：/api/llm/models 与 testLLM 同源归一化端点判据
 
 **现状（上线前问题清单 P1-3 / 4.1-#4）**：`server/server_mgmt.go:2485-2515 pgListModels` 用逐字 `baseURL != ""` 比对，profile `base_url` 留空（厂商默认端点）时不复用已存 key，与 `server/server.go:2450-2454 testLLM` 经 `agent.ConfigFrom` 归一化的口径不一致，导致「获取模型列表」失败而「测试连接」可用。

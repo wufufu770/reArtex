@@ -149,7 +149,9 @@ func TestExternalChannelsBadPayloadBestEffort(t *testing.T) {
 	if err := pg.QueryRow(`SELECT status FROM domain_events WHERE event_id=$1`, badID).Scan(&status); err != nil {
 		t.Fatal(err)
 	}
-	if status != "dispatched" {
-		t.Fatalf("坏载荷应 best-effort 收尾 dispatched, got %s", status)
+	// P1-15：坏载荷不可重试跳过，不标已处理落 failed + last_error 观测；
+	// 可重试广播失败才由 Dispatcher 退避重试。
+	if status != "failed" {
+		t.Fatalf("坏载荷应标记 failed（不记消费台账），got %s", status)
 	}
 }
