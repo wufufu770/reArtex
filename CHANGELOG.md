@@ -1,3 +1,17 @@
+## 0.18.523 — feat(arch/2.5)：skills/kb 匹配分注入与租户缓存/连败退役清理
+
+**现状（架构任务 2.5）**：`agent/knowledge.go:3-5` 缓存层不做排序/打分、kb/legacy 无检索实现；`knowledge_cache` 仅确定性键无租户隔离；连败退役判定与缓存失效未完全联动。
+
+**落地（每任务一提交，决策③速查表仍在稳定段）**：
+- 先钉红断言 3 包编译红→实现绿。
+- 匹配分阈值注入：`agent/knowledge.go` 新增 `SkillCorpusDocument`/`SkillKnowledgeRetriever`/`SkillMatchScore`（字符 bigram Jaccard）+ `LoadVisibleSkillCorpus`，`TopHits` 走 `cachedKnowledgeRetrieveTTL` 并复用 1.4 `SelectSkillTopHits` 阈值 `db.StrategyMinRelevance=0.20` Top-3，租户解析/语料读失败 fail-closed；`agent/assembly.go:118` 装配 provider，`:272` 装配重建按 `KnowledgeCacheInvalidateScope(KnowledgeScopeKB)` 失效。
+- `db/knowledge_cache.go` 启用 `KnowledgeScopeKB` 与 `KnowledgeTenantCacheKey`（company 集合排序去重 + task + agent + scope 并入 SHA-256 键，不可被 filters 伪造），晋级/退役/墓碑/新建/复活处同步失效 `strategy`+`kb` 双 scope。
+- 连败退役清理：`server/strategy_curator.go:146-211 EvaluateRetirement`（-0.3、`usage_count`）→ `AutoRetireStrategy`，调度 `:658` 接线；退役≠删除、墓园复活与 `retrieval_count` 不放宽。
+
+**验证**：`./agent`（36.1s）、`./db`（16.6s）、`./server`（85.7s）、`./llmrec`（23.0s）定向全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿（未触 Tier-0）。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.522 — feat(arch/1.6)：两层熔断/进展清零/步数上限/任务级预扣与 10% 缓冲
 
 **现状（架构任务 1.6）**：`agent/loopguard.go` 单层精确签名、per-run 内存、软警告只 `log.Printf` 不进模型上下文，无 `ResetOnProgress`；`agent/mainagent.go:199` `MaxTurns=0` 不限；仅群组维度有原子预扣、无任务级预扣与 10% 收尾缓冲。

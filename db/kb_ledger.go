@@ -350,9 +350,7 @@ UPDATE strategies
 	}); err != nil {
 		return fmt.Errorf("写复活审计链失败: %w", err)
 	}
-	// G-04：策略重回激活面 → 按 scope 失效知识缓存（与 AutoRetireStrategy 对称）。
-	if ierr := d.KnowledgeCacheInvalidateScope(KnowledgeScopeStrategy); ierr != nil {
-		_ = ierr // 缓存失效失败不阻塞复活（TTL 兜底）
-	}
+	// G-04：策略重回激活面 → 失效 strategy/kb 两个 scope 的知识缓存（与 AutoRetireStrategy 对称）。
+	d.KnowledgeInvalidateStrategyScopes()
 	return nil
 }

@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,11 +34,12 @@ import (
 // KnowledgeCacheTTLDefault 是知识缓存条目的默认存活期（卡面口径 30 分钟）。
 const KnowledgeCacheTTLDefault = 30 * time.Minute
 
-// 知识缓存 scope 常量。'kb'/'legacy' 卡面预留（仓库当前无对应检索实现）。
+// 知识缓存 scope 常量。'legacy' 仍为卡面预留；'kb' 在 arch/2.5 启用为
+// skills/kb 命中正文检索面（可见 skills + active 策略摘要）。
 const (
 	KnowledgeScopeStrategy = "strategy" // 策略库检索（SearchActiveStrategies 面）
 	KnowledgeScopeMemory   = "memory"   // 平台记忆混合检索（卡面 amber 记忆——H-02 外部 Amber 工具接入时另起 scope）
-	KnowledgeScopeKB       = "kb"       // 预留
+	KnowledgeScopeKB       = "kb"       // skills/kb 命中正文（arch/2.5）
 	KnowledgeScopeLegacy   = "legacy"   // 预留
 )
 
@@ -114,6 +116,58 @@ func KnowledgeCacheKey(scope, query string, topK int, filters map[string]string)
 	return hex.EncodeToString(h[:])
 }
 
+// KnowledgeTenant 是知识缓存条目的租户/范围身份。
+//
+// arch/2.5：原 knowledge_cache 键无 task/company 维度（跨租户共享，隔离只依赖
+// agent 侧敏感复核单点防线）。把企业上下文带进缓存前，检索调用方必须用
+// KnowledgeTenantCacheKey / KnowledgeTenantFilters 把租户身份并进键。
+type KnowledgeTenant struct {
+	CompanyIDs []int64 // 任务归属企业集合（排序去重后入键）
+	TaskID     int64   // 0 = 无任务上下文（纯对话）
+	AgentKey   string  // agent 身份（可见 skills 随 agent 变化）
+	ScopeKey   string  // 可选二级隔离（例如可见技能集合指纹）
+}
+
+// knowledgeTenantFilterKeys 是租户保留的过滤字段名；调用方 filters 不允许覆盖。
+var knowledgeTenantFilterKeys = map[string]bool{
+	"tenant_companies": true,
+	"tenant_task":      true,
+	"tenant_agent":     true,
+	"tenant_scope":     true,
+}
+
+// KnowledgeTenantFilters 把租户身份确定性合并进 filters，复用 KnowledgeCacheKey
+// 的归一化与排序逻辑；租户保留键以 tenant 为准（防调用方伪造）。
+func KnowledgeTenantFilters(tenant KnowledgeTenant, filters map[string]string) map[string]string {
+	out := make(map[string]string, len(filters)+len(knowledgeTenantFilterKeys))
+	for k, v := range filters {
+		if !knowledgeTenantFilterKeys[k] {
+			out[k] = v
+		}
+	}
+	companies := append([]int64(nil), tenant.CompanyIDs...)
+	sort.Slice(companies, func(i, j int) bool { return companies[i] < companies[j] })
+	parts := make([]string, 0, len(companies))
+	var prev int64
+	for i, c := range companies {
+		if i > 0 && c == prev {
+			continue
+		}
+		prev = c
+		parts = append(parts, strconv.FormatInt(c, 10))
+	}
+	out["tenant_companies"] = strings.Join(parts, ",")
+	out["tenant_task"] = strconv.FormatInt(tenant.TaskID, 10)
+	out["tenant_agent"] = strings.TrimSpace(tenant.AgentKey)
+	out["tenant_scope"] = strings.TrimSpace(tenant.ScopeKey)
+	return out
+}
+
+// KnowledgeTenantCacheKey 算带租户维度的确定性缓存键。
+func KnowledgeTenantCacheKey(scope, query string, topK int, tenant KnowledgeTenant, filters map[string]string) string {
+	return KnowledgeCacheKey(scope, query, topK, KnowledgeTenantFilters(tenant, filters))
+}
+
 // KnowledgeCacheEntry 是一次缓存命中（已过滤过期行）。
 type KnowledgeCacheEntry struct {
 	CacheKey string          `json:"cache_key"`
@@ -172,6 +226,19 @@ func (d *DB) KnowledgeCacheInvalidateScope(scope string) error {
 		return nil
 	}
 	return err
+}
+
+// KnowledgeInvalidateStrategyScopes 失效策略激活面涉及的两个 scope。
+// skills/kb 命中正文（KnowledgeScopeKB）来自可见 skills + active 策略摘要 ⇒
+// 策略新建/晋级/退役/墓碑/复活的写路径必须同时失效 strategy 与 kb，
+// 否则缓存会在最长 30 分钟 TTL 内继续吐旧快照。复用既有
+// KnowledgeCacheInvalidateScope，缓存失效失败一律忽略（纯优化层，不打断写路径）。
+func (d *DB) KnowledgeInvalidateStrategyScopes() {
+	for _, scope := range []string{KnowledgeScopeStrategy, KnowledgeScopeKB} {
+		if err := d.KnowledgeCacheInvalidateScope(scope); err != nil {
+			log.Printf("[knowledge-cache] %s scope 失效失败（忽略）: %v", scope, err)
+		}
+	}
 }
 
 // PurgeExpiredKnowledgeCache 删除已过期行，返回删除数。由调度器既有周期

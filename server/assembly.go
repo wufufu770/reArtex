@@ -114,6 +114,10 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		}
 		return value.(*agentAssembly).rebuild(ctx, pg, skillDir, hostTools, release)
 	}
+	// arch/2.5：把 skills/kb Top-3 命中正文的动态尾块 provider 接到真实确定性
+	// 检索/打分（速查表仍留稳定段——决策③）。缓存键带租户/任务/agent 维度，
+	// 失效走既有 KnowledgeCacheInvalidateScope（策略写入与装配重建处调用）。
+	agent.SkillTopHitsProvider = agent.NewSkillKnowledgeRetriever(pg, agent.LoadVisibleSkillCorpus(pg, skillDir)).TopHits
 }
 
 // agentAssembly 是一个 agent 的【可缓存装配产物】：连接与解析产物（skill 文档、活的
@@ -261,6 +265,12 @@ func buildAgentAssembly(pg *db.DB, skillDir, agentKey string, ctx context.Contex
 		} else {
 			log.Printf("[assembly] %s skill 速查表生成失败（跳过，不阻断）: %v", agentKey, err)
 		}
+	}
+	// arch/2.5：装配重建意味着可见 skills/MCP 集合可能已变化 ⇒ 按既有 scope
+	// 失效 kb 命中缓存，避免 30 分钟 TTL 内继续吐旧可见性快照。缓存是纯优化层：
+	// 表未建或失效失败一律忽略，绝不打断装配。
+	if err := pg.KnowledgeCacheInvalidateScope(db.KnowledgeScopeKB); err != nil {
+		log.Printf("[knowledge-cache] kb scope 失效失败（忽略）: %v", err)
 	}
 	// A server named by any visible skill's `mcps:` is skill-gated: its tools
 	// are deferred + locked (not in the global block) until that skill loads.

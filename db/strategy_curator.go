@@ -18,7 +18,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 )
 
@@ -320,10 +319,8 @@ func (d *DB) PromoteStrategyToActive(strategyID int64) (bool, error) {
 		return false, err
 	}
 	if changed {
-		// G-04：知识晋级（激活面变化）→ 按 scope 失效知识缓存。
-		if ierr := d.KnowledgeCacheInvalidateScope(KnowledgeScopeStrategy); ierr != nil {
-			log.Printf("[knowledge-cache] strategy scope 失效失败（忽略）: %v", ierr)
-		}
+		// G-04：知识晋级（激活面变化）→ 失效 strategy/kb 两个 scope 的知识缓存。
+		d.KnowledgeInvalidateStrategyScopes()
 	}
 	return changed, nil
 }
@@ -352,10 +349,8 @@ UPDATE strategies
 		return false, err
 	}
 	if changed {
-		// G-04：淘汰出激活面 → 按 scope 失效知识缓存。
-		if ierr := d.KnowledgeCacheInvalidateScope(KnowledgeScopeStrategy); ierr != nil {
-			log.Printf("[knowledge-cache] strategy scope 失效失败（忽略）: %v", ierr)
-		}
+		// G-04：淘汰出激活面 → 失效 strategy/kb 两个 scope 的知识缓存。
+		d.KnowledgeInvalidateStrategyScopes()
 	}
 	return changed, nil
 }
@@ -378,10 +373,8 @@ func (d *DB) TombstoneStrategyByTTL(strategyID int64) (bool, error) {
 		return false, err
 	}
 	if changed {
-		// G-04：TTL 墓碑（激活面变化）→ 按 scope 失效知识缓存。
-		if ierr := d.KnowledgeCacheInvalidateScope(KnowledgeScopeStrategy); ierr != nil {
-			log.Printf("[knowledge-cache] strategy scope 失效失败（忽略）: %v", ierr)
-		}
+		// G-04：TTL 墓碑（激活面变化）→ 失效 strategy/kb 两个 scope 的知识缓存。
+		d.KnowledgeInvalidateStrategyScopes()
 	}
 	return changed, nil
 }
