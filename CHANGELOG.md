@@ -1,3 +1,15 @@
+## 0.18.532 — fix(p1-9/p1-10)：spillOutput 安全落盘与设备 pcap 私有权限（A-16）
+
+**现状（上线前问题清单 P1-9 / P1-10）**：`third_party/norma/tool/helpers.go:201-224 spillOutput` 可预测文件名 + `os.WriteFile 0644` 跟随软链、目录 0755（agent 可写 cmd-output），可越权覆写同 UID 文件；`device/droid.go:280-297` pcap 落 0755 目录且无 chmod，同机 65534 可读明文设备流量。
+
+**落地**：
+- `spillOutput` 重写：`crypto/rand` 128bit 不可预测名、`O_WRONLY|O_CREATE|O_EXCL|openNoFollow, 0600` + fd 复核、`ensureSpillDir`（Lstat 排软链/属主校验/0700）、溢出文件数 64/总字节 32MiB 上限；norma 独立模块加 `nofollow_unix.go`/`nofollow_windows.go` 双平台 shim（A-16）。`<persisted-output>` 与 `CaptureOnce` 幂等不变。
+- `device/droid.go`：目录 `0700`（存量 0755 自动收紧）、Lstat 排软链、`O_EXCL` 预建 0600、pull 后 `Chmod 0600`、失败不留 0644 残留。
+
+**验证**：红断言实证旧实现跟随软链覆盖 victim/世界可读；修复后 norma `./tool`、`./device`、`go build ./...`、`go vet ./...`、`GOOS=windows go build ./device` 与 norma `./tool` 全部绿；`rsi_guard --staged --enforce --tier 2 --allow-tier0` 通过。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.531 — fix(regression)：策略装饰层序/三档用例口径/测试审计密钥统一（full_serial_530）
 
 **现状（`full_serial_530` 暴露 10 个回归/契约失配）**：① 1.6 `loopguardResultWrap` 置于 `enforceToolPolicy` 外层致 6 个 `IsPolicyWrapped`/工具策略装饰断言失败；② 3.2 默认 `strict_manual` 使 2.4 自动切入三条件用例失败（生产默认手动口径正确，需用例显式提到 `guarded_auto`）；③ 部分用例局部 `t.Setenv("ARTEX_MASTER_KEY_FILE","")` 后 `db.Open` 测试期无密钥写无密钥审计行，污染共享派生库 HMAC 链（seq=253 断裂）。

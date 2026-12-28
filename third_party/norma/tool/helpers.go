@@ -1,13 +1,12 @@
 package tool
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
 	"unicode/utf8"
 )
 
@@ -23,6 +22,11 @@ const (
 	// previewCap bounds preview bytes when maxOut is the 8KB default, so the
 	// structured summary plus previews never approach the original output size.
 	previewCap = 4 << 10
+	// maxSpillFiles / maxSpillBytes bound the local fallback spill directory so
+	// long-running or compromised callers cannot fill the disk with root-owned
+	// 0600 files. Exceeding either bound falls back to bounded truncation.
+	maxSpillFiles = 64
+	maxSpillBytes = 32 << 20
 )
 
 // SpillHook persists oversized tool output in the host and returns an opaque
@@ -33,9 +37,9 @@ const (
 type SpillHook func(taskID int64, data []byte) (ref string, err error)
 
 var (
-	spillHookMu sync.RWMutex
-	spillHook   SpillHook
-	spillSeq    atomic.Int64
+	spillHookMu  sync.RWMutex
+	spillHook    SpillHook
+	spillLimitMu sync.Mutex
 )
 
 // SetSpillHook installs (or clears with nil) the host's output persistence hook.
@@ -198,6 +202,19 @@ func CaptureOnce(tc *ToolContext, s string) string {
 	return Capture(tc, s)
 }
 
+// spillOutput 是本地溢出兜底（无 SpillHook / 无 TaskID 时）。
+//
+// P1-9：OutputDir（如 agent 的 cmd-output）归降权 UID 65534，agent 可在其中
+// 预置软链与可预测文件名。这里不再用可预测名 + os.WriteFile(0644)，而是：
+//   - 目录 Lstat 排除软链/非常规目录，校验属主仅为本进程或平台 agent UID，
+//     权限收紧到 0700；
+//   - 文件名取 crypto/rand 128bit，不再含时间戳/自增序号；
+//   - O_WRONLY|O_CREATE|O_EXCL|openNoFollow + 0600，fd 上复核类型/权限/属主；
+//   - 溢出文件数与总字节有界，超限回落有界截断。
+//
+// 残余风险（已收敛）：若降权调用方在 Lstat 与 OpenFile 之间将目录整体换为
+// 软链，仍可能在别处创建一个不可预测名、root 属主 0600 的空/溢出文件；
+// 既不跟随写既有文件，也不可被 agent 读取或覆盖。
 func spillOutput(dir, s string) (string, error) {
 	// Resolve the directory first: the returned pointer is what the model will
 	// read, so it must not depend on anyone's current working directory.
@@ -212,12 +229,112 @@ func spillOutput(dir, s string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	if err := ensureSpillDir(abs); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("output-%d-%d.txt", time.Now().Unix(), spillSeq.Add(1))
+	spillLimitMu.Lock()
+	defer spillLimitMu.Unlock()
+	if err := checkSpillBudget(abs, len(s)); err != nil {
+		return "", err
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	return writeSpillFile(abs, fmt.Sprintf("output-%x.txt", nonce), s)
+}
+
+func ensureSpillDir(abs string) error {
+	fi, err := os.Lstat(abs)
+	if os.IsNotExist(err) {
+		if err := os.MkdirAll(abs, spillDirPerm); err != nil {
+			return err
+		}
+		fi, err = os.Lstat(abs)
+	}
+	if err != nil {
+		return err
+	}
+	if err := checkSpillDir(fi); err != nil {
+		return err
+	}
+	if !spillDirPermOK(fi) {
+		if err := os.Chmod(abs, spillDirPerm); err != nil {
+			return err
+		}
+		fi, err = os.Lstat(abs)
+		if err != nil {
+			return err
+		}
+		if err := checkSpillDir(fi); err != nil {
+			return err
+		}
+		if !spillDirPermOK(fi) {
+			return fmt.Errorf("spill 目录权限收紧失败: mode=%v", fi.Mode())
+		}
+	}
+	return nil
+}
+
+func checkSpillBudget(abs string, incoming int) error {
+	if incoming > maxSpillBytes {
+		return fmt.Errorf("spill 输出超过单文件字节上限 %d", maxSpillBytes)
+	}
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		return err
+	}
+	count := 0
+	var total int64
+	for _, e := range entries {
+		fi, err := e.Info() // DirEntry.Info 走 lstat，不跟随软链
+		if err != nil {
+			return err
+		}
+		if fi.Mode().IsRegular() {
+			count++
+			total += fi.Size()
+		}
+	}
+	if count >= maxSpillFiles {
+		return fmt.Errorf("spill 文件数已达上限 %d", maxSpillFiles)
+	}
+	if total+int64(incoming) > maxSpillBytes {
+		return fmt.Errorf("spill 总字节已达上限 %d", maxSpillBytes)
+	}
+	return nil
+}
+
+// writeSpillFile 以不可预测名在受控目录内独占建文件；O_EXCL|openNoFollow
+// 在 fd 级拒绝已存在文件与软链，绝不跟随预置链接改写它处文件。
+func writeSpillFile(abs, name, s string) (string, error) {
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name ||
+		strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("非法 spill 文件名: %q", name)
+	}
 	path := filepath.Join(abs, name)
-	if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openNoFollow, 0o600)
+	if err != nil {
+		return "", err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := checkSpillFile(fi); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if _, err := f.WriteString(s); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
 		return "", err
 	}
 	return path, nil

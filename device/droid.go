@@ -277,15 +277,39 @@ func (b *DroidBridge) StopCapture(ctx context.Context, deviceID, captureID strin
 	}
 	// pcap 落到本地数据目录（或注入的 CaptureDir），绝不写进程 CWD；
 	// captureID 已过 32 位小写 hex 闸，拼出的文件名无穿越风险。
+	// P1-10：pcap 含明文设备流量，目录 0700 + 文件 0600，阻断同机 UID 65534
+	// 遍历与读取（adb 以 root 落盘通常得 0644）。
 	dir := b.captureLocalDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("创建本地抓包目录 %s: %w", dir, err)
 	}
+	// 存量部署可能遗留 0755 目录，MkdirAll 对已存在目录不改权限；
+	// 拒绝软链目录并把权限收紧到 0700（不跟随软链 chmod）。
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return "", fmt.Errorf("检查本地抓包目录 %s: %w", dir, err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return "", fmt.Errorf("本地抓包目录 %s 不是普通目录", dir)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return "", fmt.Errorf("收紧本地抓包目录权限 %s: %w", dir, err)
+		}
+	}
 	localPath := filepath.Join(dir, captureID+".pcap")
+	// 预建 0600 收窄 pull 期间的暴露窗口；O_EXCL 避免跟随已有软链或改写既有文件。
+	if f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		_ = f.Close()
+	}
 	// pull 允许短暂重试（设备端落盘需要一点时间）；总上限 5s，避免挂死。
 	var lastErr error
 	for i := 0; i < 5; i++ {
 		if _, err := b.adb(ctx, "-s", deviceID, "pull", remote, localPath); err == nil {
+			// pull 可能重建文件或使用宽松 umask，成功后强制收紧到 0600。
+			if err := os.Chmod(localPath, 0o600); err != nil {
+				return "", fmt.Errorf("收紧抓包文件权限 %s: %w", localPath, err)
+			}
 			return localPath, nil
 		} else {
 			lastErr = err
@@ -295,6 +319,10 @@ func (b *DroidBridge) StopCapture(ctx context.Context, deviceID, captureID strin
 			return "", ctx.Err()
 		case <-time.After(time.Second):
 		}
+	}
+	// 失败也不留 0644 半截 pcap。
+	if _, err := os.Lstat(localPath); err == nil {
+		_ = os.Chmod(localPath, 0o600)
 	}
 	return "", fmt.Errorf("pull %s: %v", remote, lastErr)
 }
