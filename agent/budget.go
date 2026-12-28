@@ -153,6 +153,20 @@ func (b *IntentBudget) SettleState(state string) string {
 	return state
 }
 
+// secondaryExpansionTools 是「派生新意图/子任务/联动」的二级扩展工具集合。
+// 全局可用池扣 10% 收尾缓冲后剩余 <25% 时冻结（任务 1.6），终态总结/证据整理
+// 等收尾路径不在集合内，仍由独立缓冲池保障。
+var secondaryExpansionTools = map[string]bool{
+	"add_intent":               true,
+	"propose_intent":           true,
+	"propose_task_escalation":  true,
+	"spawn_task":               true,
+	"edge_run":                 true,
+	"edge_dispatch":            true,
+	"propose_strategy":         true,
+	"propose_scenario_feature": true,
+}
+
 // BudgetRunner 把 IntentBudget 包成 harness.HookRunner（worker 意图链的最外层：
 // budget → loopguard → idlestop → guard——卡面顺序「先算 budget」）。
 type BudgetRunner struct {
@@ -164,6 +178,9 @@ type BudgetRunner struct {
 	since time.Time // 意图窗口起点（claimed_at）
 
 	lastCheck time.Time
+
+	globalFreezeCheck time.Time
+	globalFrozen      bool
 }
 
 // NewBudgetRunner 组装。budget 为 nil（无预算）或 pg 为 nil ⇒ 全透传（零开销）。
@@ -190,8 +207,30 @@ func (r *BudgetRunner) maybeRefresh() {
 	}
 }
 
-// PreToolUse：冻结 ⇒ 全拒；80% 提示待交付 ⇒ block 一次注入；其余透传内层。
+// maybeRefreshGlobalFreeze 节流回查全局二级扩展冻结闸（与预算用量同一 30s 节流）。
+func (r *BudgetRunner) maybeRefreshGlobalFreeze() {
+	if r.pg == nil || time.Since(r.globalFreezeCheck) < budgetCheckInterval {
+		return
+	}
+	r.globalFreezeCheck = time.Now()
+	frozen, err := r.pg.GlobalExpansionFrozen()
+	if err != nil {
+		log.Printf("[budget] 全局扩展冻结回查失败（沿用上次读数 %v）: %v", r.globalFrozen, err)
+		return
+	}
+	r.globalFrozen = frozen
+}
+
+// PreToolUse：冻结 ⇒ 全拒；80% 提示待交付 ⇒ block 一次注入；全局可用池不足 ⇒
+// 冻结二级扩展；其余透传内层。
 func (r *BudgetRunner) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	if r.pg != nil && secondaryExpansionTools[name] {
+		r.maybeRefreshGlobalFreeze()
+		if r.globalFrozen {
+			return true, "[budget] 全局可用池（已预留 10% 收尾缓冲）剩余低于 25%——二级扩展已冻结。" +
+				"不再派生新意图/子任务/联动；请综合已有发现收尾，终态总结与证据整理仍由收尾缓冲保障。", nil
+		}
+	}
 	if r.B != nil {
 		r.maybeRefresh()
 		r.B.mu.Lock()

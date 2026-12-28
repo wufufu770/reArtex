@@ -680,17 +680,17 @@ func (s *Server) restoreTaskRuntimes() {
 	}
 }
 
-// agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
-// also the fallback when no DB or no row).
+// agentMaxTurns returns the hard-bounded max_turns for an agent key (task 1.6:
+// 0 = 缺省 10，>12 夹到 12；无 DB 或无行同样落缺省硬上限，不再不限)。
 func (s *Server) agentMaxTurns(key string) int {
 	if s.m.pg == nil {
-		return 0
+		return agent.IntentMaxTurnsDefault
 	}
 	a, err := s.m.pg.GetAgentByKey(key)
 	if err != nil || a == nil {
-		return 0
+		return agent.IntentMaxTurnsDefault
 	}
-	return a.MaxTurns
+	return agent.BoundIntentMaxTurns(a.MaxTurns)
 }
 
 // agentRunSeconds returns the configured wall-clock run budget (seconds) for an

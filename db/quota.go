@@ -159,6 +159,9 @@ type QuotaReservation struct {
 	ConversationID int64
 	// TTL 覆盖默认的 QuotaReservationTTL。
 	TTL time.Duration
+	// Purpose 是额度池用途（execution 主池 90% / finalization 收尾缓冲 10%）。
+	// 空值按 execution 处理，保持既有调用方语义不变。
+	Purpose string
 }
 
 // QuotaUsage 是一次调用的真实用量，口径与 db/llm_usage.go 一致：
@@ -407,6 +410,7 @@ func (d *DB) ReserveGroupQuota(groupID int64, req QuotaReservation) (int64, erro
 		ttl = QuotaReservationTTL
 	}
 	periodKey := QuotaPeriodKey(time.Now())
+	purpose := normalizeQuotaPurpose(req.Purpose)
 
 	tx, err := d.Begin()
 	if err != nil {
@@ -430,14 +434,24 @@ ON CONFLICT (group_id, period_key) DO NOTHING`, groupID, periodKey); err != nil 
 		return 0, fmt.Errorf("建立额度周期行失败: %w", err)
 	}
 
-	res, err := tx.Exec(`
+	// 任务 1.6：常规执行只用扣掉 10% 收尾缓冲后的主池；收尾用途
+	//（终态总结/证据整理/报告导出）可动用独立缓冲池，且 draining 收尾态允许放行
+	//（parked 仍拒绝）。守卫仍是单条带条件 UPDATE，并发原子性不变。
+	// ceil(budget*10%) = (budget + 9) / 10（整数运算，与 Go 侧 FinalizationBuffer 同口径）。
+	stateGuard := "q.state = 'active'"
+	limitExpr := "q.budget_tokens - ((q.budget_tokens + 9) / 10)"
+	if purpose == QuotaPurposeFinalization {
+		stateGuard = "q.state IN ('active','draining')"
+		limitExpr = "q.budget_tokens"
+	}
+	guardSQL := `
 UPDATE group_quota_periods p
    SET reserved_tokens = p.reserved_tokens + $3, updated_at = now()
   FROM group_quotas q
  WHERE p.group_id = $1 AND p.period_key = $2 AND q.group_id = p.group_id
-   AND q.state = 'active'
-   AND p.consumed_tokens + p.reserved_tokens + $3 <= q.budget_tokens`,
-		groupID, periodKey, req.Tokens)
+   AND ` + stateGuard + `
+   AND p.consumed_tokens + p.reserved_tokens + $3 <= ` + limitExpr
+	res, err := tx.Exec(guardSQL, groupID, periodKey, req.Tokens)
 	if err != nil {
 		return 0, fmt.Errorf("预扣预算失败: %w", err)
 	}
@@ -454,11 +468,11 @@ UPDATE group_quota_periods p
 	err = tx.QueryRow(`
 INSERT INTO group_quota_reservations(
   group_id, period_key, request_id, reserved_tokens,
-  reserved_input_tokens, reserved_output_tokens, task_id, conversation_id, expires_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8, now() + $9::interval)
+  reserved_input_tokens, reserved_output_tokens, task_id, conversation_id, purpose, expires_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, now() + $10::interval)
 RETURNING id`,
 		groupID, periodKey, requestID, req.Tokens,
-		req.InputTokens, req.OutputTokens, req.TaskID, nullInt64(req.ConversationID), ttl).Scan(&resID)
+		req.InputTokens, req.OutputTokens, req.TaskID, nullInt64(req.ConversationID), purpose, ttl).Scan(&resID)
 	if err != nil {
 		if quotaUniqueViolation(err) {
 			return 0, ErrQuotaDuplicateRequest
@@ -469,7 +483,7 @@ RETURNING id`,
 	// 重复请求幂等；消毒与 jsonb 清洗由 EnqueueEventTx 单点强制，不写 audit_events。
 	payload, err := json.Marshal(map[string]any{
 		"reservation_id": resID, "group_id": groupID, "request_id": requestID,
-		"tokens": req.Tokens, "task_id": req.TaskID, "period_key": periodKey,
+		"tokens": req.Tokens, "task_id": req.TaskID, "period_key": periodKey, "purpose": purpose,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("组装预扣事件失败: %w", err)

@@ -45,7 +45,9 @@ func installQuotaGate(prov llm.Provider, gate *llmrec.QuotaGate) llm.Provider {
 	if prov == nil || gate == nil {
 		return prov
 	}
-	return llmrec.NewQuotaProvider(prov, gate)
+	// 任务 1.6：任务级 reserve_budget 装在最外层（先于群组预扣），收尾用途
+	// 由 ctx 标记 ⇒ 主池耗尽时动用独立 10% 缓冲池完成终态总结。
+	return llmrec.NewQuotaProvider(llmrec.NewTaskBudgetProvider(prov, gate.PG()), gate)
 }
 
 // wireToolDenialRecorder 把工具层的拒绝接进审计链。

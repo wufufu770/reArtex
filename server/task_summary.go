@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -315,6 +316,12 @@ func (m *Manager) noteTaskSummary(taskID int64, status string) {
 	finalizeTaskSummary(m.pg, taskID, m.TaskHeadlineGen)
 }
 
+// finalizationHeadlineContext 给终态总结（J-05）挂上任务归属与收尾缓冲用途：
+// 主预算耗尽时 provider 链仍可动用独立 10% 缓冲池，不降级为模板兜底。
+func (s *Server) finalizationHeadlineContext(ctx context.Context, taskID int64) context.Context {
+	return llmrec.WithFinalizationPurpose(llmrec.WithTaskID(ctx, strconv.FormatInt(taskID, 10)))
+}
+
 // taskHeadlineFromLLM 是 headline 生成器的生产实现：激活 profile 的一次性
 // Complete（无工具调用，同 legacy 蒸馏形态）。profile/provider 任一缺位返回
 // 错误——调用方模板兜底，不硬造模型依赖。数字由 validateHeadline 把关，
@@ -323,6 +330,7 @@ func (s *Server) taskHeadlineFromLLM(ctx context.Context, res TaskResult, lang s
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return "", errors.New("数据库未装配")
 	}
+	ctx = s.finalizationHeadlineContext(ctx, res.TaskID)
 	prof, err := s.m.pg.ActiveProfile()
 	if err != nil {
 		return "", err

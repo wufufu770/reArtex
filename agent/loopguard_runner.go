@@ -23,6 +23,27 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
+type loopGuardContextKey struct{}
+
+// WithLoopGuard 把本次 run 的 LoopGuard 挂到执行上下文，供工具装饰器
+// loopguardResultWrap 在工具结果尾部注入软警告与调用 ResetOnProgress。
+// per-run 生命周期：调用方每次意图/chat 新建一枚并随 run 丢弃，不跨 run 持久化。
+func WithLoopGuard(ctx context.Context, g *LoopGuard) context.Context {
+	if ctx == nil || g == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, loopGuardContextKey{}, g)
+}
+
+// LoopGuardFromContext 取本次 run 的守卫（未挂时为 nil）。
+func LoopGuardFromContext(ctx context.Context) *LoopGuard {
+	if ctx == nil {
+		return nil
+	}
+	g, _ := ctx.Value(loopGuardContextKey{}).(*LoopGuard)
+	return g
+}
+
 // LoopGuardRunner 是 loopguard 的 HookRunner 包装。
 type LoopGuardRunner struct {
 	Inner harness.HookRunner
@@ -59,11 +80,12 @@ func (r *LoopGuardRunner) PostToolUse(ctx context.Context, name string, input, r
 	}
 }
 
-// Stop：拦满上限 ⇒ 优雅 halt（卡面 H-03「每轮 livelock 上限」的落地通道——
-// norma 的 Stop prevent=true 会以 ReasonStopHookPrevented 收场，返回的 message
-// 即 run 的结构化收场摘要）。未达阈值透传内层。
+// Stop：拦满上限或归一目标层连续命中 ⇒ 优雅 halt / 挂起当前意图并切换方向
+// （卡面 H-03「每轮 livelock 上限」的落地通道——norma 的 Stop prevent=true
+// 会以 ReasonStopHookPrevented 收场，返回的 message 即 run 的结构化收场摘要）。
+// 未达阈值透传内层。
 func (r *LoopGuardRunner) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
-	if r.Guard != nil && r.Guard.BlockedCount() >= LoopGuardEscalateAfter {
+	if r.Guard != nil && r.Guard.ShouldSwitchIntent() {
 		return true, nil, r.Guard.HaltSummary()
 	}
 	if r.Inner != nil {

@@ -82,7 +82,15 @@ func (s *Server) onQuotaThreshold(info db.QuotaSettleInfo, level string) {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
-	body := fmt.Sprintf("【预算预警】群组额度已消耗约 %s%%，剩余不足以支撑长时间任务，请关注或上调预算。", level)
+	var body string
+	switch level {
+	case "freeze":
+		body = "【预算冻结】可用池（已扣 10% 收尾缓冲）剩余不足 25%，已冻结二级扩展；终态总结仍由收尾缓冲保障。"
+	case "50", "80":
+		body = fmt.Sprintf("【预算预警】可用池（已扣 10%% 收尾缓冲）已消耗约 %s%%，剩余不足以支撑长时间任务，请关注或上调预算。", level)
+	default:
+		body = "【预算预警】可用池已跨过阈值，请关注或上调预算。"
+	}
 	kind := "task_budget_threshold"
 	if info.TaskID != "" {
 		s.notifyTaskScoped(info.TaskID, kind, "medium", false, body)

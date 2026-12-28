@@ -116,3 +116,45 @@ CREATE TABLE IF NOT EXISTS group_quota_refusals (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_gqr_refusal_group ON group_quota_refusals(group_id, created_at DESC);
+
+-- ---------- 任务 1.6：10% 收尾缓冲 + 任务级 reserve_budget ----------
+-- 既有部署的预扣表补用途列（execution = 主池 90%；finalization = 独立 10% 缓冲池）。
+ALTER TABLE group_quota_reservations ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'execution';
+
+-- 任务级预算周期账本：与 token_budgets 同源（任务级优先、全局兜底）。
+-- 主池 = budget - ceil(budget*10%)，缓冲池 = ceil(budget*10%) 独立计数。
+-- 终态总结 / 证据整理 / 报告导出用 purpose='finalization' 动用缓冲池；
+-- 全局可用池（扣缓冲后）剩余 <25% ⇒ 冻结二级扩展。
+CREATE TABLE IF NOT EXISTS task_budget_periods (
+    task_id                TEXT NOT NULL,
+    period_key             TEXT NOT NULL,
+    budget_tokens          BIGINT NOT NULL CHECK (budget_tokens >= 0),
+    consumed_tokens        BIGINT NOT NULL DEFAULT 0 CHECK (consumed_tokens >= 0),
+    reserved_tokens        BIGINT NOT NULL DEFAULT 0 CHECK (reserved_tokens >= 0),
+    buffer_tokens          BIGINT NOT NULL DEFAULT 0 CHECK (buffer_tokens >= 0),
+    buffer_consumed_tokens BIGINT NOT NULL DEFAULT 0 CHECK (buffer_consumed_tokens >= 0),
+    buffer_reserved_tokens BIGINT NOT NULL DEFAULT 0 CHECK (buffer_reserved_tokens >= 0),
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, period_key)
+);
+
+-- 任务级预扣三段式（reserve → settle / release → sweep）明细。
+CREATE TABLE IF NOT EXISTS task_budget_reservations (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         TEXT NOT NULL,
+    period_key      TEXT NOT NULL,
+    request_id      TEXT NOT NULL UNIQUE,
+    reserved_tokens BIGINT NOT NULL CHECK (reserved_tokens > 0),
+    purpose         TEXT NOT NULL DEFAULT 'execution'
+                    CHECK (purpose IN ('execution','finalization')),
+    status          TEXT NOT NULL DEFAULT 'held'
+                    CHECK (status IN ('held','settled','released')),
+    dispatched      BOOLEAN NOT NULL DEFAULT false,
+    expires_at      TIMESTAMPTZ NOT NULL,
+    settled_tokens  BIGINT NOT NULL DEFAULT 0 CHECK (settled_tokens >= 0),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tbr_held ON task_budget_reservations(expires_at)
+    WHERE status = 'held';
+CREATE INDEX IF NOT EXISTS idx_tbr_task ON task_budget_reservations(task_id, created_at DESC);

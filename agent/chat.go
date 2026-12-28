@@ -214,7 +214,7 @@ func sessionDirSegment(sessionID string) string {
 
 // Chat runs ONE turn of a conversation with the agent identified by agentKey,
 // resuming prior history keyed by sessionID. maxTurns is the per-turn agent step
-// budget (0 = unlimited). maxDuration is the wall-clock run budget per turn
+// budget (0 ⇒ 硬缺省 10，>12 夹到 12). maxDuration is the wall-clock run budget per turn
 // (0 = unlimited); the timer resets each time Chat is called, so a new user
 // message always starts a fresh countdown. webSearch gates network search for
 // THIS agent (the global backend/key still come from the chat agent's config,
@@ -340,7 +340,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		// 会话绑定任务，而不是伪装成有任务范围。
 		BashEnv:     proxyEnv(c.proxyAddr, c.proxyCACert, taskID), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:  sessionWorkDir,
-		MaxTurns:    maxTurns,
+		MaxTurns:    BoundIntentMaxTurns(maxTurns), // 0/超限 ⇒ 硬上限 8–12（任务 1.6）
 		MaxDuration: maxDuration,
 		Compaction:  compactionConfigFor(c.window, knobScope),
 		Todos:       actool.NewTodoStore(),
@@ -378,6 +378,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		sessionMode = SessionModeSingleLoop
 		opts.DisallowedTools = append(opts.DisallowedTools, SingleLoopForbiddenToolNames()...)
 	}
+	var singleLoopGuard *LoopGuard
 	var batchHooks harness.HookRunner
 	if c.guard != nil {
 		// SEC-01（A-03 第一批，0.15.95）：宿主注入了链包装器则先包一层——顺序
@@ -392,7 +393,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 			// 不回退 worker 侧既有覆盖（0.15.34 起 worker 一直挂着——不删现有能力）。
 			// H-04（0.15.200）：loopguard 之内再挂空转停止（链序与 worker 一致：
 			// loopguard → idlestop → guard）。
-			h = NewLoopGuardRunner(NewIdleStopRunner(h, NewIdleStop()), NewLoopGuard())
+			singleLoopGuard = NewLoopGuard()
+			h = NewLoopGuardRunner(NewIdleStopRunner(h, NewIdleStop()), singleLoopGuard)
 		}
 		if c.hookWrapper != nil {
 			h = c.hookWrapper(h)
@@ -475,6 +477,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	ctx = llmrec.WithPrefixObservation(ctx, obs)
 	attachContextLayerCompactor(&opts, sessionKey)
 	ctx = attachSideCapture(ctx, &opts)
+	if singleLoopGuard != nil {
+		ctx = WithLoopGuard(ctx, singleLoopGuard)
+	}
 	s := agentcore.NewSession(opts)
 	defer s.Close()
 	// reload prior conversation so the agent has context across turns (each Chat is

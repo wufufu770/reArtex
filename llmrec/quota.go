@@ -82,6 +82,14 @@ type QuotaGate struct {
 // QuotaBudgetNotifier 是预算阈值预警回调。level ∈ {"50","80"}（已消耗百分比档）。
 type QuotaBudgetNotifier func(info db.QuotaSettleInfo, level string)
 
+// PG 返回闸门持有的数据库句柄（供同链的任务级预算闸门共用）。
+func (g *QuotaGate) PG() *db.DB {
+	if g == nil {
+		return nil
+	}
+	return g.pg
+}
+
 // SetBudgetNotifier 注册预警回调（server 装配时注入，把预警转成任务播报/通知
 // 事件）。nil = 不预警。必须在第一次 Reserve 之前注册才有完整效果（实际只在
 // 装配点调用一次）。
@@ -94,8 +102,9 @@ func (g *QuotaGate) SetBudgetNotifier(fn QuotaBudgetNotifier) {
 	g.notif = fn
 }
 
-// noteThreshold 在一次结算后检查剩余额度：剩余 ≤20% 预算 = 80% 档预警，
-// ≤50% = 50% 档。每 (群组, 周期, 档) 至多发一次——跨线只报进入时刻，不逐调用刷屏。
+// noteThreshold 在一次结算后检查剩余额度：50%/80% 预警与 25% 二级扩展冻结线
+// 统一按「扣 10% 收尾缓冲后的可用池」计算（db.BudgetThresholdLevels）。
+// 每 (群组, 周期, 档) 至多发一次——跨线只报进入时刻，不逐调用刷屏。
 func (g *QuotaGate) noteThreshold(info db.QuotaSettleInfo) {
 	if g == nil || info.Budget <= 0 || info.GroupID == 0 {
 		return
@@ -109,16 +118,10 @@ func (g *QuotaGate) noteThreshold(info db.QuotaSettleInfo) {
 	if remaining < 0 {
 		remaining = 0
 	}
-	// 一次结算可能跨越多档（例如从 >50% 直接跌到 ≤20%）：按跨越的档位逐档
-	// 补齐通知，不能互斥 switch 只报最高档而系统性漏报「50」档。
-	pct := float64(remaining) / float64(info.Budget)
-	levels := make([]string, 0, 2)
-	if pct <= 0.5 {
-		levels = append(levels, "50")
-	}
-	if pct <= 0.2 {
-		levels = append(levels, "80")
-	}
+	// 与 server/quota_gate.go、db/task_budget.go 统一口径：50%/80% 预警与
+	// 25% 二级扩展冻结线全部基于「扣 10% 收尾缓冲后的可用池」。
+	// 一次结算可能跨越多档，按跨越的档位逐档补齐通知，不漏报「50」档。
+	levels := db.BudgetThresholdLevels(info.Budget, remaining)
 	if g.warned == nil {
 		g.warned = map[string]struct{}{}
 	}
@@ -201,6 +204,7 @@ func (g *QuotaGate) Reserve(ctx context.Context, taskID string, est QuotaEstimat
 		InputTokens:  est.InputTokens,
 		OutputTokens: est.OutputTokens,
 		TaskID:       taskID,
+		Purpose:      QuotaPurposeFromContext(ctx),
 	})
 	if err != nil {
 		g.pg.RecordQuotaRefusal(groupID, requestID, quotaRefusalReason(err), taskID)

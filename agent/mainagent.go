@@ -27,7 +27,7 @@ type MainAgent struct {
 	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
 	window            int                                    // context window in tokens (for compaction)
 	windowFn          func() int                             // optional dynamic task-chain minimum
-	maxTurns          int                                    // max agent turns per run (0 = unlimited)
+	maxTurns          int                                    // max agent turns per run (0 ⇒ 硬缺省 10，>12 夹到 12)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
@@ -199,7 +199,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		WorkingDir:    mainDir,                                                         // 本任务工作目录 <workDir>/tasks/<taskID>
 		TaskID:        egressTaskID(ctx, taskID),
 		ToolOutputDir: cmdOutDir(mainDir),
-		MaxTurns:      m.maxTurns,                                           // 0 = unlimited (configurable in agent management)
+		MaxTurns:      BoundIntentMaxTurns(m.maxTurns),                      // 0/超限 ⇒ 硬上限 8–12（任务 1.6）
 		Compaction:    compactionConfigFor(m.compactionWindow(), knobScope), // 1C 按 lane 旋钮；默认与基线一致
 		Todos:         actool.NewTodoStore(),                                // 会话级临时待办（TodoWrite），纯规划用，退出即丢
 		// 命中预算(步数)→ SDK 跑收尾:向用户输出一句进展总结。Prompt 与收尾轮数可后台编辑(默认 10 轮)。

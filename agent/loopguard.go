@@ -16,10 +16,14 @@ package agent
 // 相同（同签名），是纯空转不是探测节奏。H-03 按卡补振荡计数（卡面骨架算法：
 // 检出周期 2 交替时给环内另一签名 +1，第 3 次环内调用被拦）。
 //
+// 任务 1.6 增量：① 第二层归一目标签名 sha256(tool_name + method +
+// normalized_host_path)，挡住「微调无关参数/顺序/高基数路径 id」绕过；② 第 2 次
+// 软警告经 loopguardResultWrap 追加到工具返回值尾部（真正进入模型上下文，不再
+// 只是 log.Printf 的人可见降级）；③ ResetOnProgress 仅在写入新去重事实/资产节点
+// 或实质状态变更时清零（严格 per-run 内存，不新建跨 run 持久化）。
+//
 // H-03 的「第 2 次软警告」有一处如实差异：norma 分发器在放行分支忽略 PreToolUse
-// 的 message 参数（Tier-0 不可改），软警告文本进不了模型上下文——降级为
-// LoopVerdict.Warn（runner 落日志，人可见），硬拦语义不变（模型在硬拦时仍收到
-// 确定性拒绝文本）。
+// 的 message 参数（Tier-0 不可改），软警告文本须经工具结果尾部注入模型上下文。
 
 import (
 	"bytes"
@@ -28,6 +32,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -37,6 +42,9 @@ const (
 	// LoopGuardEscalateAfter 是累计硬拦达到该数后，拒绝消息升级为收尾指引，
 	// 且 Stop 边界优雅 halt（runner 消费——本轮不再调模型，返回结构化摘要）。
 	LoopGuardEscalateAfter = 4
+	// LoopGuardTargetSwitchAfter 是归一目标层连续命中后的「挂起/终止当前意图并
+	// 切换方向」阈值（3–4 次：3 次即挂起并指示换方向，4 次连同累计硬拦升级 halt）。
+	LoopGuardTargetSwitchAfter = 3
 	// loopguardRecentCap 是振荡检测的记忆长度（周期 2 只需最近 3 条，上限给
 	// 余量；签名串不进模型上下文，纯内存）。
 	loopguardRecentCap = 64
@@ -44,29 +52,44 @@ const (
 
 // LoopVerdict 是守卫的判定。
 type LoopVerdict struct {
-	Block   bool
-	Message string
-	Warn    bool // 软警告（第 2 次）：放行但已记警告（人可见；模型可见性差异见文件头）
+	Block        bool
+	Message      string
+	Warn         bool // 软警告（第 2 次）：放行且提醒追加到工具返回值尾部进入模型上下文
+	Layer        int  // 1 = 精确签名层；2 = 归一目标层
+	SwitchIntent bool // 归一目标层连续命中 ⇒ 挂起/终止当前意图并切换方向
 }
 
 // LoopGuard 是一次 run 的重复调用守卫（per-run 状态；内部锁防御性——hooks
 // 链是串行调用）。轮次隔离：engine 每次意图执行新建一枚，run 结束丢弃
 // （LoopGuardRunner.ResetTurn 同义——本仓 run≈卡面的「轮」）。
 type LoopGuard struct {
-	mu      sync.Mutex
-	sigs    map[string]int
-	recent  []string // 最近调用签名序列（振荡检测）
-	blocked int
+	mu            sync.Mutex
+	sigs          map[string]int
+	recent        []string // 最近调用签名序列（振荡检测）
+	blocked       int
+	targets       map[string]int    // 第二层：归一目标签名计数
+	targetBlocked int               // 第二层连续硬拦计数
+	pending       map[string]string // 软警告待交付（工具结果尾部注入，按精确签名认领）
+	progress      map[string]bool   // 已产生的新去重事实/资产节点键（per-run 去重）
 }
 
 // NewLoopGuard 建空守卫。
-func NewLoopGuard() *LoopGuard { return &LoopGuard{sigs: map[string]int{}} }
+func NewLoopGuard() *LoopGuard {
+	return &LoopGuard{
+		sigs:     map[string]int{},
+		targets:  map[string]int{},
+		pending:  map[string]string{},
+		progress: map[string]bool{},
+	}
+}
 
-// Observe 记一次工具调用并判定。签名 = 工具名 + 规范化参数的 SHA-256（键排序
-// + 剥离 volatile 字段——H-03：timestamp/request_id 等易变字段整键剔除，参数
-// 只差时间戳也算同一签名；渗透工具的重复调用参数通常逐字节相同，签名稳定）。
+// Observe 记一次工具调用并判定。第一层签名 = 工具名 + 规范化参数的 SHA-256
+// （键排序 + 剥离 volatile 字段）；第一层未硬拦时再看第二层归一目标签名 =
+// sha256(工具名 + method + normalized_host_path)（复用 db.TemplatePath 折叠
+// 高基数路径段，忽略 query/fragment/userinfo/无关参数与键序）。
 func (g *LoopGuard) Observe(tool string, input []byte) LoopVerdict {
 	sig := loopSignature(tool, input)
+	target := loopTargetSignature(tool, input)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.sigs[sig]++
@@ -81,24 +104,118 @@ func (g *LoopGuard) Observe(tool string, input []byte) LoopVerdict {
 		g.sigs[g.recent[l-2]]++
 	}
 	n := g.sigs[sig]
-	switch {
-	case n < 2:
+	if n >= LoopGuardBlockThreshold {
+		g.blocked++
+		if g.blocked >= LoopGuardEscalateAfter {
+			gateCounters.loopEscalate.Add(1)
+			return LoopVerdict{Block: true, Layer: 1, Message: fmt.Sprintf(
+				"[loopguard] 该调用已第 %d 次重复执行且已被拦 %d 次——本轮策略整体失效，请停止重试，直接输出已取得的结论收尾。", n, g.blocked)}
+		}
+		gateCounters.loopBlock.Add(1)
+		return LoopVerdict{Block: true, Layer: 1, Message: fmt.Sprintf(
+			"[loopguard] 相同调用已重复 %d 次（第 %d 次被拦）：换方法、换参数、换路径，或确认该方向已探尽后转下一方向。不要原样重试。", n, g.blocked)}
+	}
+	// 第一层未硬拦时才检查归一目标层（同一次调用只计一次 blocked，不双扣）。
+	if v := g.observeTargetLocked(tool, target, sig); v.Block || v.Warn {
+		return v
+	}
+	if n < 2 {
 		gateCounters.loopAllow.Add(1)
 		return LoopVerdict{Block: false}
-	case n < LoopGuardBlockThreshold:
+	}
+	gateCounters.loopWarn.Add(1)
+	msg := fmt.Sprintf(
+		"[loopguard] 该调用已重复第 %d 次（参数相同或振荡）。请换策略，不要重复同一调用。", n)
+	g.pending[sig] = msg
+	return LoopVerdict{Block: false, Warn: true, Layer: 1, Message: msg}
+}
+
+// observeTarget 在第一层放行分支调用（子调用在主锁内执行，不重复加锁）。
+func (g *LoopGuard) observeTargetLocked(tool, target, exactSig string) LoopVerdict {
+	if target == "" {
+		return LoopVerdict{}
+	}
+	g.targets[target]++
+	tn := g.targets[target]
+	switch {
+	case tn < 2:
+		return LoopVerdict{}
+	case tn < LoopGuardBlockThreshold:
+		msg := fmt.Sprintf("[loopguard] 归一目标层第 %d 次命中同一目标（方法+主机+路径归一后相同）。仅微调参数/键序不构成新方向，请换策略，不要重复同一调用。", tn)
+		g.pending[exactSig] = msg
 		gateCounters.loopWarn.Add(1)
-		return LoopVerdict{Block: false, Warn: true, Message: fmt.Sprintf(
-			"[loopguard] 该调用已重复第 %d 次（参数相同或振荡）。请换策略，不要重复同一调用。", n)}
+		return LoopVerdict{Block: false, Warn: true, Layer: 2, Message: msg}
 	}
+	g.targetBlocked++
 	g.blocked++
-	if g.blocked >= LoopGuardEscalateAfter {
-		gateCounters.loopEscalate.Add(1)
-		return LoopVerdict{Block: true, Message: fmt.Sprintf(
-			"[loopguard] 该调用已第 %d 次重复执行且已被拦 %d 次——本轮策略整体失效，请停止重试，直接输出已取得的结论收尾。", n, g.blocked)}
-	}
 	gateCounters.loopBlock.Add(1)
-	return LoopVerdict{Block: true, Message: fmt.Sprintf(
-		"[loopguard] 相同调用已重复 %d 次（第 %d 次被拦）：换方法、换参数、换路径，或确认该方向已探尽后转下一方向。不要原样重试。", n, g.blocked)}
+	action := "挂起当前意图并切换方向/转下一意图，不要原样重试"
+	if g.blocked >= LoopGuardEscalateAfter || g.targetBlocked >= LoopGuardTargetSwitchAfter-1 {
+		gateCounters.loopEscalate.Add(1)
+		action = "终止当前意图，切换方向并转下一意图，直接输出已取得的结论收尾"
+	}
+	msg := fmt.Sprintf("[loopguard] 归一目标层连续第 %d 次命中同一目标（仅微调无关参数/顺序不构成换方向）——%s。", tn, action)
+	return LoopVerdict{Block: true, Layer: 2, SwitchIntent: true, Message: msg}
+}
+
+// TakePendingWarning 领取本次工具调用待交付的软警告（由 loopguardResultWrap
+// 追加到工具结果尾部 ⇒ 进入模型上下文）。按精确签名认领，避免并发错配。
+func (g *LoopGuard) TakePendingWarning(tool string, input []byte) string {
+	if g == nil {
+		return ""
+	}
+	exact := loopSignature(tool, input)
+	target := loopTargetSignature(tool, input)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if msg := g.pending[exact]; msg != "" {
+		delete(g.pending, exact)
+		return msg
+	}
+	if target != "" {
+		key := "target:" + target
+		if msg := g.pending[key]; msg != "" {
+			delete(g.pending, key)
+			return msg
+		}
+	}
+	return ""
+}
+
+// ResetOnProgress 仅在写入新的去重事实/资产节点或实质状态变更时由宿主调用
+// （per-run 内存；无跨 run 持久化）。key 是新节点的去重身份；重复 key 不清零，
+// 纯备注（record_progress）等路径不调用本钩子 ⇒ 不清零。返回是否真正清零。
+func (g *LoopGuard) ResetOnProgress(key string) bool {
+	if g == nil || strings.TrimSpace(key) == "" {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.progress == nil {
+		g.progress = map[string]bool{}
+	}
+	if g.progress[key] {
+		return false
+	}
+	g.progress[key] = true
+	g.sigs = map[string]int{}
+	g.targets = map[string]int{}
+	g.recent = nil
+	g.pending = map[string]string{}
+	g.blocked = 0
+	g.targetBlocked = 0
+	return true
+}
+
+// ShouldSwitchIntent 报告是否已达「挂起/终止当前意图并切换方向」阈值：
+// 归一目标层连续第 3 次命中（3–4 次）即挂起当前意图，累加硬拦满 4 次同样 halt。
+func (g *LoopGuard) ShouldSwitchIntent() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.targetBlocked > 0 || g.blocked >= LoopGuardEscalateAfter
 }
 
 // BlockedCount 返回本 run 已硬拦次数（runner 的 Stop 边界 halt 判定用）。
@@ -113,6 +230,9 @@ func (g *LoopGuard) BlockedCount() int {
 func (g *LoopGuard) HaltSummary() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.targetBlocked > 0 {
+		return fmt.Sprintf("[loopguard] 归一目标层连续命中（被拦 %d 次、累计硬拦 %d 次）——挂起/终止当前意图，切换方向并转下一意图：以上方已取得的工具结果为准给出结论，不再发起新调用。", g.targetBlocked, g.blocked)
+	}
 	return fmt.Sprintf("[loopguard] 本轮重复调用已硬拦 %d 次——策略整体失效，优雅收尾：以上方已取得的工具结果为准给出结论，不再发起新调用。", g.blocked)
 }
 

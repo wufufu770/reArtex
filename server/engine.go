@@ -2978,6 +2978,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// 第 4 参是 SoD 口径键（E1-5）：审批 pending 行与「同类放行」凭据按它落库，
 	// 与执行器查表端（agent.SodContextReader）逐字节同源；label 仍只管展示。
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, agent.SodScopeAgentKey(iid), taskEmit)
+	// 任务 1.6：per-run LoopGuard 经 ctx 下传工具装饰器，使第 2 次提醒进入工具
+	// 返回值尾部（模型上下文），且仅新去重事实/资产节点写入才 ResetOnProgress。
+	lg := agent.NewLoopGuard()
+	workCtx = agent.WithLoopGuard(workCtx, lg)
 	// nudges 有意建在 model_error 重跑循环之外:空转续跑的上限是「这条意图」的总量，
 	// 重跑一轮不该把额度清零重来。
 	// D-03-W2（0.15.143）：动作闸的档位快照——每次意图执行现读一次（无跨批缓存；
@@ -3003,7 +3007,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		inner: WrapHookRunner(agent.NewBudgetRunner(
 			agent.NewLoopGuardRunner(
 				agent.NewIdleStopRunner(t.Guard.Hooks(), agent.NewIdleStop()),
-				agent.NewLoopGuard()),
+				lg),
 			e.m.pg, budgetRunner.B, db.ParseExpID(t.ID), claimSince)),
 		gateTool: func(toolKey string, input []byte) (bool, string) {
 			// D-11-W2（0.15.148）：三级守卫分流闸——flag（tier_guard_enabled）关

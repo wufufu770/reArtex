@@ -177,6 +177,12 @@ func (s *Server) RunSupervisionLoop(ctx context.Context) {
 			} else if n > 0 {
 				log.Printf("[quota] 过期预扣清扫回收 %d 条", n)
 			}
+			// 任务 1.6：任务级 reserve_budget 同频清扫过期孤儿预扣。
+			if n, err := s.m.pg.SweepExpiredTaskBudgetReservations(time.Now(), 100); err != nil {
+				log.Printf("[taskbudget] 过期预扣清扫失败: %v", err)
+			} else if n > 0 {
+				log.Printf("[taskbudget] 过期预扣清扫回收 %d 条", n)
+			}
 		}
 		s.supervisionPass()
 	}

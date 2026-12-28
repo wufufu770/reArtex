@@ -292,8 +292,8 @@ func (s *AutoScaler) EvaluateTurn(current TaskExecutionProfile, sig TurnSignals)
 // ModeSuperHeavy 这三个字符串，但不共用解析函数，也不写 profileRegistry。
 //
 // 本批只提供纯函数。tasks.execution_mode 列、PATCH、planner/worker/复测接线都还没做：
-// 现有轮次与 token 没有可对齐的绝对常量（见各字段注释），硬接到派发上会改掉
-// 「maxTurns=0 不限」的现行行为。
+// 现有轮次与 token 没有可对齐的绝对常量（见各字段注释）；任务 1.6 已把
+// maxTurns=0 收进 [8,12] 硬上限（见 max_turns.go），画像缩放复用同一夹逼。
 
 // 复测范围。oracle 未落地（E-02）时 RequireOracle 只是标注，不代替复测。
 // AUTO-10 增补两值：deep→important_and_chain、comprehensive→all_applicable
@@ -364,7 +364,7 @@ func ResolveProfile(difficulty, executionMode string) ExecutionProfile {
 // resourceProfileFor 是映射表本身。改数只改这里，解析顺序在 ResolveProfile。
 //
 // TokenBudget 1/2/3、PlannerRounds 3/6/10 是相对档位，不是绝对 token / 轮次：
-// planner 的 MaxTurns 来自 agent 管理配置（0 = 不限，planner.go），没有 3/6/10 这组常量；
+// planner 的 MaxTurns 来自 agent 管理配置（任务 1.6 已夹进 8–12 硬上限，planner.go），没有 3/6/10 这组常量；
 // 唯一的 token 常量 SuperHeavyHardTokenBudget（800_000）是 0.15.17 AutoScaler 的降档信号，
 // 不是按难度分的每轮预算。绝对数留给 G-06 / H-05，决策 #7 之前不在这里换算。
 func resourceProfileFor(mode ExecutionMode) ExecutionProfile {

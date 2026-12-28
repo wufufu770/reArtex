@@ -32,7 +32,7 @@ type Planner struct {
 	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
 	window            int                                    // context window in tokens (for compaction)
 	windowFn          func() int                             // optional dynamic task-chain minimum
-	maxTurns          int                                    // max agent turns per run (0 = unlimited)
+	maxTurns          int                                    // max agent turns per run (0 ⇒ 硬缺省 10，>12 夹到 12)
 	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
@@ -89,21 +89,22 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
 
-// scaledMaxTurns 在每次规划前现读任务难度和 execution_mode。
-// 配置为 0 时保持不限。读不到任务行时保持配置值，不把规划收成 1。
-// 不改 worker 的 maxTurns：画像里的轮次只约束 planner。
+// scaledMaxTurns 在每次规划前现读任务难度和 execution_mode，并按画像缩放。
+// 任务 1.6：0/超限配置不再不限，统一夹进 [8,12] 的硬上限；读不到任务行时
+// 退回有界配置值，不把规划收成 1。不改 worker 的 maxTurns：画像轮次只约束 planner。
 func (p *Planner) scaledMaxTurns(ts *db.ExplorationStore) int {
-	if p == nil || p.maxTurns <= 0 || ts == nil {
-		if p == nil {
-			return 0
-		}
-		return p.maxTurns
+	if p == nil {
+		return IntentMaxTurnsDefault
+	}
+	configured := BoundIntentMaxTurns(p.maxTurns)
+	if ts == nil {
+		return configured
 	}
 	difficulty, mode, err := ts.TaskResourceFields()
 	if err != nil {
-		return p.maxTurns
+		return configured
 	}
-	return ScaledPlannerTurns(p.maxTurns, ResolveProfile(difficulty, mode).PlannerRounds)
+	return ScaledIntentMaxTurns(configured, ResolveProfile(difficulty, mode).PlannerRounds)
 }
 
 // SetGuardProvider 注入「按任务号取 guard hook」回调（0.15.13：基线预检/短路表/
@@ -882,7 +883,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		WorkingDir:    taskDir,                                                         // 本任务工作目录 <workDir>/tasks/<taskID>
 		TaskID:        egressTaskID(ctx, taskID),
 		ToolOutputDir: cmdOutDir(taskDir),
-		MaxTurns:      p.scaledMaxTurns(ts), // 0 = 不限；正数按本轮现读的资源画像缩放
+		MaxTurns:      p.scaledMaxTurns(ts), // 硬上限 8–12，按画像缩放（任务 1.6）
 		MaxDuration:   maxDur,               // 0=不限;有 deadline 时=距 deadline 剩余
 		Compaction:    compactionConfigFor(p.compactionWindow(), knobScope),
 		// 跨唤醒共享的规划待办：让串行链在多轮之间保留（session 是新的，store 不是）。

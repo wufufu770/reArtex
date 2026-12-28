@@ -1,3 +1,17 @@
+## 0.18.522 — feat(arch/1.6)：两层熔断/进展清零/步数上限/任务级预扣与 10% 缓冲
+
+**现状（架构任务 1.6）**：`agent/loopguard.go` 单层精确签名、per-run 内存、软警告只 `log.Printf` 不进模型上下文，无 `ResetOnProgress`；`agent/mainagent.go:199` `MaxTurns=0` 不限；仅群组维度有原子预扣、无任务级预扣与 10% 收尾缓冲。
+
+**落地（每任务一提交，决策④ per-run 内清零、无跨 run 持久化）**：
+- 先钉红断言 4 包编译红→实现绿。
+- 两层熔断：`agent/loopguard.go` + `loopguard_target.go`（复用 `db.TemplatePath` 归一 URL/路径，忽略 userinfo/query/参数序）加第二层 `sha256(tool + method + normalized_host_path)` 拦微调绕过；第 2 次提醒经 `agent/loopguard_tool_wrap.go` 追加到工具返回值尾部进入模型上下文，3–4 次挂起/切意图；`ResetOnProgress` 仅 `record_fact`/`insert_assets`/`report_finding`/意图与范围写入等新去重节点调用，纯备注不清零。
+- 步数上限：`agent/max_turns.go` 默认 10、硬帽 12，按画像缩放且不为 0/不限，超限走既有 `ReasonMaxTurns → exhausted`。
+- 预算与缓冲：`db/task_budget.go` + `schema_quota.sql` + `quota.go` 复用三段式新增 `ReserveTaskBudget`/`SettleTaskBudget`/过期清扫（并发原子不超支、退多补少）；独立 10% `finalization` 缓冲池保障 J-05 终态总结，扣缓冲后 <25% 冻结二级扩展；`llmrec/task_budget_gate.go`、`agent/budget.go`、`server/task_summary.go`、`quota_gate.go` 接线，50%/80%/freeze 口径统一。未配置 `token_budgets` 时不拦截以兼容无预算部署，配置后 fail-closed。
+
+**验证**：`./agent`、`./db`、`./llmrec`、`./server` 相关定向全绿（含并发预扣、缓冲终态、冻结扩展、警告入上下文、进展清零）；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.521 — fix(db/open)：schemaApplied memo 按库 oid 失效修复派生库重建 42P01
 
 **现状**：`db.Open` 的 `schemaApplied` memo 仅按 DSN 字符串做键；测试派生库同名 DROP/CREATE 重建后 oid 变化但 memo 仍命中，跳过 `schema.sql` 应用，导致 `EnsureChatGroupSchema` 报 `relation "conversations" does not exist (SQLSTATE 42P01)`，大量 `./db` 用例误 Skip 并拖慢全包。
