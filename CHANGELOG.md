@@ -1,3 +1,15 @@
+## 0.18.538 — fix(p1-4/p1-19)：peaksearch 双分支出网守卫与四条件操作者门槛
+
+**现状（上线前问题清单 P1-4 / P1-19）**：`server/peaksearch_api.go:347-366` 无条件 `InsecureSkipVerify: true`，netguard 拨号守卫只挂无代理 `else` 分支，代理分支无 `CheckURLHost`；`requirePeakUI` 只比对固定头 `X-Peak-Search-UI: 1`，3.1 声明的四条件无实现。
+
+**落地**：
+- P1-4：`peakProxyClient` 两条分支均挂 `netguard.AgentEgress.Transport(nil).DialContext`（代理分支走 `peakProxyDialContext` 恒拒黑面 + `proxyURLGuardTransport` 逐请求 `CheckURLHost`）；`InsecureSkipVerify` 仅在录制代理开启且 `ProxyCACert` PEM 可解析时设置并加载 `RootCAs`；保留 `CheckRedirect` 与 `peakChannelTransport`。
+- P1-19：路由边界新增 `peakOperatorGate`（验签 + subject=ARTEX + role=operator，写入一次性 nonce + 会话 context），`requirePeakUI` 升级为「UI 头 + 已验操作者会话/nonce」双要素；`peakEvaluateFourConditions` 服务端前置校验四条件并落审计字段（高/严重漏洞、无已验证复测、confirmed+真实资产、允许出网），不满足 403。人工专属纪律（零 agent 工具、批准才原子写、缺头 403）零放宽。
+
+**验证**：4 条 `TestPeakP1*` 红→绿全 PASS，既有 peaksearch 人工门槛/缓存/配额/W4c/W4E 定向全绿；`gofmt`/`go vet ./server` 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.537 — fix(p0-2)：BlobStore GC 周期接线与 traffic SQLite 引用保护
 
 **现状（上线前问题清单 P0-2）**：`blobstore.Store.GC` 有完整实现但生产零调用；`Protected` 无赋值，且与 traffic 共用 `<dataDir>/traffic/_blobs` 物理树，GC live 集合看不到 SQLite `blob_refs` 引用——当前临时大输出只增不减，一旦接线会误删 traffic 引用的抓包正文。

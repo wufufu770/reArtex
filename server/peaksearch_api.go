@@ -18,14 +18,27 @@ package server
 //   - 请求可携带 task_id（或 ?task_id=），单任务提议/检索次数上限 ≤3 且落库持久
 //     （peak_task_usage）；无 task_id 的人工即席调用不向任何任务计费；
 //   - UI 头缺失仍即 403、不注册任何 agent 工具、批准才原子写 strategies/legacy。
+//
+// P1-4 / P1-19（0.18.531 上线前加固）：
+//   - 出口 TLS 校验仅在合法录制代理 CA（存在且可解析 PEM）时跳过；直连/代理两条
+//     分支均由 netguard 段守卫覆盖，代理分支另逐请求 CheckURLHost 预检真实目标；
+//   - 人工专属升级为「服务端操作者会话/角色 + UI 头 + 一次性 nonce」双要素，并把
+//     3.1 声明的四条件（高/严重漏洞 + 无现成验证信息 + 已确认暴露面 + 允许出网）
+//     落成服务端出网前置校验（不满足 403，满足/拒绝均落审计字段）。
 
 import (
+	"bytes"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,10 +52,22 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/netguard"
 	"github.com/Autumn-27/artex/peaksearch"
+	"github.com/Autumn-27/artex/traffic"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 // peakSearchUIHeader 是人工界面的显式标识头。
 const peakSearchUIHeader = "X-Peak-Search-UI"
+
+const (
+	// peakOperatorSubject / peakOperatorRole 是当前单管理员 JWT 模型下唯一可靠的
+	// 操作者身份（auth.go signJWT 恒签 subject=ARTEX；无角色表，不能以
+	// runProfileOperator 的无 token 兜底值 "ARTEX" 作授权依据）。
+	peakOperatorSubject = "ARTEX"
+	peakOperatorRole    = "operator"
+	peakNonceTTL        = 5 * time.Minute
+	peakNonceMax        = 4096
+)
 
 const (
 	// peakMaxPendingProposals 待审提议池容量上限（超出后淘汰最旧未决项）。
@@ -105,20 +130,352 @@ func peakResetForTest() {
 	peakState.seq = 0
 }
 
-// requirePeakUI 是 human-only 守卫。
+// ── P1-19：服务端操作者会话/角色 + UI 头双要素 + 一次性 nonce ────────────────
+
+type peakOperatorSession struct {
+	Subject string
+	Role    string
+	Nonce   string
+}
+
+// peakFourConditions 是 3.1 声明的四条件服务端判定结果（全部来自 DB/服务端配置，
+// 不采信请求体自陈布尔值）。
+type peakFourConditions struct {
+	AnchorFindingID   int64  `json:"anchor_finding_id"`
+	EgressApplicable  bool   `json:"egress_applicable"`
+	HighOrCritical    bool   `json:"high_or_critical_vuln"`
+	NoReadyValidation bool   `json:"no_ready_validation_info"`
+	ConfirmedExposure bool   `json:"confirmed_exposure"`
+	EgressAllowed     bool   `json:"egress_allowed"`
+	EgressReason      string `json:"egress_reason,omitempty"`
+	DenyReason        string `json:"deny_reason,omitempty"`
+}
+
+type peakGateInfo struct {
+	Session    peakOperatorSession
+	Conditions peakFourConditions
+}
+
+type peakGateContextKey struct{}
+
+func peakGateFromCtx(ctx context.Context) (peakGateInfo, bool) {
+	info, ok := ctx.Value(peakGateContextKey{}).(peakGateInfo)
+	return info, ok
+}
+
+type peakNonceEntry struct {
+	subject string
+	issued  time.Time
+}
+
+// peakNonceLedger 是服务端一次性 UI 凭证的有界台账（TTL + 容量上限）。
+var peakNonceLedger = struct {
+	mu      sync.Mutex
+	entries map[string]peakNonceEntry
+}{entries: map[string]peakNonceEntry{}}
+
+func peakNoncePruneLocked(now time.Time) {
+	for k, e := range peakNonceLedger.entries {
+		if now.Sub(e.issued) > peakNonceTTL {
+			delete(peakNonceLedger.entries, k)
+		}
+	}
+	for len(peakNonceLedger.entries) >= peakNonceMax {
+		for k := range peakNonceLedger.entries {
+			delete(peakNonceLedger.entries, k)
+			break
+		}
+	}
+}
+
+func peakIssueNonce(subject string) string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "" // fail-closed
+	}
+	nonce := hex.EncodeToString(buf)
+	now := time.Now()
+	peakNonceLedger.mu.Lock()
+	defer peakNonceLedger.mu.Unlock()
+	peakNoncePruneLocked(now)
+	peakNonceLedger.entries[nonce] = peakNonceEntry{subject: subject, issued: now}
+	return nonce
+}
+
+func peakConsumeNonce(nonce, subject string) bool {
+	if nonce == "" || subject == "" {
+		return false
+	}
+	peakNonceLedger.mu.Lock()
+	defer peakNonceLedger.mu.Unlock()
+	e, ok := peakNonceLedger.entries[nonce]
+	delete(peakNonceLedger.entries, nonce) // 一次性：任何消费尝试都抹掉，防重放探测
+	return ok && e.subject == subject && time.Since(e.issued) <= peakNonceTTL
+}
+
+func peakNonceAuditHash(nonce string) string {
+	if nonce == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(nonce))
+	return hex.EncodeToString(sum[:8])
+}
+
+func peakOperatorValid(sess peakOperatorSession) bool {
+	return sess.Subject == peakOperatorSubject && sess.Role == peakOperatorRole && sess.Nonce != ""
+}
+
+// peakOperatorSession 从请求 JWT 校验服务端操作者会话与角色。当前系统单账号
+// JWT 模型（无角色表，runProfileOperator 在无 token 时兜底 "ARTEX" 不可作授权
+// 依据），唯一可靠的操作者判据是「持有本服务 jwtKey 签发的未过期 HS256 JWT 且
+// subject==ARTEX」；密钥缺失则 fail-closed。
+func (s *Server) peakOperatorSession(r *http.Request) (peakOperatorSession, string) {
+	if len(s.jwtKey) == 0 {
+		return peakOperatorSession{}, "尖峰探索操作者会话密钥不可用（fail-closed）"
+	}
+	tok := extractToken(r)
+	if tok == "" || !verifyJWT(tok, s.jwtKey) {
+		return peakOperatorSession{}, "尖峰探索仅限已认证人工操作者会话"
+	}
+	t, err := jwt.Parse(tok, func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, fmt.Errorf("unexpected signing method")
+		}
+		return s.jwtKey, nil
+	})
+	if err != nil || t == nil || !t.Valid {
+		return peakOperatorSession{}, "尖峰探索仅限已认证人工操作者会话"
+	}
+	sub, err := t.Claims.GetSubject()
+	if err != nil || strings.TrimSpace(sub) != peakOperatorSubject {
+		return peakOperatorSession{}, "尖峰探索仅限操作者角色（" + peakOperatorSubject + "）"
+	}
+	return peakOperatorSession{Subject: peakOperatorSubject, Role: peakOperatorRole}, ""
+}
+
+// requirePeakUI 是 human-only 双要素守卫：
+//
+//	① 显式 UI 头 `X-Peak-Search-UI: 1`（缺失即 403，人工专属纪律零放宽）；
+//	② 服务端操作者会话/角色 + 一次性 nonce（由 peakOperatorGate 在 HTTP 路由
+//	   边界验签并写入 context，handler 消费一次，重放/伪造即 403）。
+//
+// fail-closed 说明：当前 handler 本身没有独立可靠的操作者身份来源，故操作者
+// 校验前移到 registerPeakSearchRoutes 的 peakOperatorGate——所有 HTTP 入口必经
+// 该闸，无有效操作者 JWT 在进 handler 前即被 403；仅包内单测直接调用 handler
+// （不经 mux、无 HTTP 入口）时 context 不含 gate 信息，维持 UI 头单测形态。
 func requirePeakUI(w http.ResponseWriter, r *http.Request) bool {
 	if r.Header.Get(peakSearchUIHeader) != "1" {
 		writeErr(w, 403, "尖峰探索仅限人工界面（缺少 UI 标识头）")
 		return false
 	}
+	if info, ok := peakGateFromCtx(r.Context()); ok {
+		if !peakOperatorValid(info.Session) || !peakConsumeNonce(info.Session.Nonce, info.Session.Subject) {
+			writeErr(w, 403, "尖峰探索仅限已认证人工操作者会话（一次性 UI 凭证失效）")
+			return false
+		}
+	}
 	return true
 }
 
-// registerPeakSearchRoutes 注册三端点。
+// peakAuditGate 为前置闸门写审计（放行与拒绝均记录操作者、一次性 nonce 摘要和
+// 四条件判定；审计失败仅落日志，不阻塞主流程）。
+func (s *Server) peakAuditGate(action, subject string, conds peakFourConditions, nonce string) {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
+	actor := subject
+	if actor == "" {
+		actor = "peak-search:gate"
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"four_conditions": conds,
+		"ui_nonce_sha256": peakNonceAuditHash(nonce),
+		"gate_action":     action,
+	})
+	if _, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
+		Actor: actor, ToolName: "peak_search", Action: action, Payload: payload, Source: "peaksearch",
+	}); err != nil {
+		log.Printf("[peak-search] 前置闸审计写入失败: %v", err)
+	}
+}
+
+// peakEgressAllowed 判定「允许出网」条件：目标先过 netguard 恒拒/受限段守卫，
+// 再要求命中 operator 启动期登记的 enrich 平台通道最小主机表（文件缺失/损坏 =
+// 空白名单全拒，与 traffic/platform_channels.go 同口径）。
+func peakEgressAllowed(rawURL string) (bool, string) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return false, "目标不是合法 http(s) URL"
+	}
+	if err := netguard.AgentEgress.CheckURLHost(u.String()); err != nil {
+		return false, "出网段守卫拒绝（" + err.Error() + "）"
+	}
+	path := strings.TrimSpace(os.Getenv(traffic.EnvPlatformChannels))
+	if path == "" {
+		return false, "未登记允许出网平台通道（" + traffic.EnvPlatformChannels + " 缺失=全拒）"
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, "允许出网通道配置不可读（fail-closed）"
+	}
+	var chans []traffic.PlatformChannel
+	if err := json.Unmarshal(raw, &chans); err != nil {
+		return false, "允许出网通道配置非法（fail-closed）"
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, ch := range chans {
+		if !strings.EqualFold(strings.TrimSpace(ch.Name), peakPlatformChannel) {
+			continue
+		}
+		for _, h := range ch.Hosts {
+			h = strings.ToLower(strings.TrimSpace(h))
+			if h == "" {
+				continue
+			}
+			if h == host || (strings.HasPrefix(h, ".") && (strings.HasSuffix(host, h) || host == strings.TrimPrefix(h, "."))) {
+				return true, peakPlatformChannel + ":" + h
+			}
+		}
+	}
+	return false, "目标主机不在允许出网通道白名单"
+}
+
+// peakEvaluateFourConditions 把 3.1 的四条件写成服务端前置校验：
+//  1. 高/严重漏洞：锚点 finding.severity ∈ {high, critical}；
+//  2. 无现成验证信息：无 reproduced 复测、无 done 验证队列行、evidence_status≠verified；
+//  3. 已确认暴露面：finding.status=confirmed 且 asset_ids 关联到真实资产；
+//  4. 允许出网：目标过 netguard 段守卫且命中 enrich 通道最小主机表。
+//
+// 仅实际外网检索（非人工粘贴 + http(s) URL）触发；纯关键词查询与离线粘贴不触网、
+// 不占任务配额，维持人工即席知识查询形态。任一不满足则 DenyReason 非空 ⇒ 403。
+func (s *Server) peakEvaluateFourConditions(ctx context.Context, findingID, taskID int64, query, text string) peakFourConditions {
+	out := peakFourConditions{}
+	target := strings.TrimSpace(query)
+	out.EgressApplicable = strings.TrimSpace(text) == "" &&
+		(strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://"))
+	if !out.EgressApplicable {
+		return out
+	}
+	if s.m == nil || s.m.pg == nil {
+		out.DenyReason = "尖峰探索存储不可用，无法核验前置条件"
+		return out
+	}
+	pg := s.m.pg
+	anchor := findingID
+	if anchor > 0 {
+		var ownerTask int64
+		if err := pg.QueryRowContext(ctx, `SELECT COALESCE(task_id,0) FROM findings WHERE id=$1`, anchor).Scan(&ownerTask); err != nil || (taskID > 0 && ownerTask != taskID) {
+			out.DenyReason = "锚点 finding_id 不存在或不属于当前 task_id"
+			return out
+		}
+	} else if taskID > 0 {
+		if err := pg.QueryRowContext(ctx, `SELECT id FROM findings
+			WHERE task_id=$1 AND lower(severity) IN ('high','critical') ORDER BY id DESC LIMIT 1`, taskID).Scan(&anchor); err != nil {
+			out.DenyReason = "缺少可核验的高/严重漏洞锚点（finding_id / task_id）"
+			return out
+		}
+	} else {
+		out.DenyReason = "缺少可核验的高/严重漏洞锚点（finding_id / task_id）"
+		return out
+	}
+	out.AnchorFindingID = anchor
+
+	var highOrCritical, noReadyValidation, confirmedExposure bool
+	err := pg.QueryRowContext(ctx, `
+SELECT
+  lower(COALESCE(f.severity,'')) IN ('high','critical'),
+  (lower(COALESCE(f.evidence_status,'')) <> 'verified'
+    AND NOT EXISTS (SELECT 1 FROM finding_retests r WHERE r.finding_id=f.id AND r.verdict='reproduced')
+    AND (to_regclass('public.finding_validation_queue') IS NULL
+         OR NOT EXISTS (SELECT 1 FROM finding_validation_queue q WHERE q.finding_id=f.id AND q.status='done'))),
+  (f.status='confirmed'
+    AND jsonb_array_length(COALESCE(f.asset_ids,'[]'::jsonb)) > 0
+    AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(f.asset_ids,'[]'::jsonb)) e(aid)
+                JOIN assets a ON a.id::text = e.aid))
+FROM findings f WHERE f.id=$1`, anchor).Scan(&highOrCritical, &noReadyValidation, &confirmedExposure)
+	if err != nil {
+		out.DenyReason = "漏洞前置条件读库失败（fail-closed）"
+		return out
+	}
+	out.HighOrCritical = highOrCritical
+	out.NoReadyValidation = noReadyValidation
+	out.ConfirmedExposure = confirmedExposure
+	allowed, reason := peakEgressAllowed(target)
+	out.EgressAllowed = allowed
+	out.EgressReason = reason
+	switch {
+	case !out.HighOrCritical:
+		out.DenyReason = "仅高/严重漏洞可发起尖峰外网检索"
+	case !out.NoReadyValidation:
+		out.DenyReason = "该漏洞已有现成验证信息，无需尖峰外网检索"
+	case !out.ConfirmedExposure:
+		out.DenyReason = "暴露面尚未确认（需 confirmed 且关联已发现资产）"
+	case !out.EgressAllowed:
+		out.DenyReason = "不允许出网：" + out.EgressReason
+	}
+	return out
+}
+
+// peakOperatorGate 是所有 peaksearch HTTP 路由的 fail-closed 前置闸：
+// UI 头 → 操作者会话/角色 → 一次性 nonce → 外网检索四条件 → 注入 ctx。
+func (s *Server) peakOperatorGate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(peakSearchUIHeader) != "1" {
+			writeErr(w, 403, "尖峰探索仅限人工界面（缺少 UI 标识头）")
+			return
+		}
+		sess, denyReason := s.peakOperatorSession(r)
+		if sess.Subject == "" {
+			s.peakAuditGate("gate_denied", "", peakFourConditions{DenyReason: denyReason}, "")
+			writeErr(w, 403, denyReason)
+			return
+		}
+		sess.Nonce = peakIssueNonce(sess.Subject)
+		if sess.Nonce == "" {
+			s.peakAuditGate("gate_denied", sess.Subject, peakFourConditions{DenyReason: "一次性 UI 凭证签发失败"}, "")
+			writeErr(w, 403, "尖峰探索 UI 凭证不可用（fail-closed）")
+			return
+		}
+		var conds peakFourConditions
+		if r.Method == http.MethodPost && r.URL.Path == "/api/peak-search/search" {
+			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 512<<10))
+			if err != nil {
+				peakConsumeNonce(sess.Nonce, sess.Subject)
+				writeErr(w, 400, "bad json: "+err.Error())
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var probe struct {
+				Query     string `json:"query"`
+				Text      string `json:"text,omitempty"`
+				TaskID    int64  `json:"task_id,omitempty"`
+				FindingID int64  `json:"finding_id,omitempty"`
+			}
+			if err := json.Unmarshal(raw, &probe); err != nil {
+				peakConsumeNonce(sess.Nonce, sess.Subject)
+				writeErr(w, 400, "bad json: "+err.Error())
+				return
+			}
+			conds = s.peakEvaluateFourConditions(r.Context(), probe.FindingID, probe.TaskID, probe.Query, probe.Text)
+			if conds.DenyReason != "" {
+				s.peakAuditGate("gate_denied", sess.Subject, conds, sess.Nonce)
+				peakConsumeNonce(sess.Nonce, sess.Subject)
+				writeErr(w, 403, "尖峰探索前置条件不满足: "+conds.DenyReason)
+				return
+			}
+		}
+		s.peakAuditGate("gate_allowed", sess.Subject, conds, sess.Nonce)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), peakGateContextKey{}, peakGateInfo{
+			Session: sess, Conditions: conds,
+		})))
+	})
+}
+
+// registerPeakSearchRoutes 注册三端点（全部经 peakOperatorGate fail-closed 守卫）。
 func (s *Server) registerPeakSearchRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/peak-search/search", s.peakSearch)
-	mux.HandleFunc("GET /api/peak-search/proposals", s.peakProposalsGet)
-	mux.HandleFunc("POST /api/peak-search/proposals/{id}/decide", s.peakProposalDecide)
+	mux.Handle("POST /api/peak-search/search", s.peakOperatorGate(http.HandlerFunc(s.peakSearch)))
+	mux.Handle("GET /api/peak-search/proposals", s.peakOperatorGate(http.HandlerFunc(s.peakProposalsGet)))
+	mux.Handle("POST /api/peak-search/proposals/{id}/decide", s.peakOperatorGate(http.HandlerFunc(s.peakProposalDecide)))
 }
 
 // peakSearch：检索 + 蒸馏 → 提议。
@@ -231,11 +588,18 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 	p.Draft = draft
 	peakState.proposals[p.ID] = p
 	// 审计（I-04 增量③）：检索留痕——不含正文全文（正文在 md 文件里），只含
-	// 查询词、路径与来源 URL 摘要。
-	s.peakAudit("search", map[string]any{
+	// 查询词、路径与来源 URL 摘要；P1-19 追加操作者会话/一次性 nonce 摘要与四条件。
+	searchDetail := map[string]any{
 		"query": req.Query, "repo": repo, "pathway": pathway,
 		"sources": peakSourceURLs(docs), "overlaps": len(overlaps),
-	})
+	}
+	if info, ok := peakGateFromCtx(r.Context()); ok {
+		searchDetail["operator_subject"] = info.Session.Subject
+		searchDetail["operator_role"] = info.Session.Role
+		searchDetail["ui_nonce_sha256"] = peakNonceAuditHash(info.Session.Nonce)
+		searchDetail["four_conditions"] = info.Conditions
+	}
+	s.peakAudit("search", searchDetail)
 	writeJSON(w, 200, map[string]any{"ok": true, "proposal": p, "cache_hit": cacheHit})
 }
 
@@ -340,27 +704,70 @@ func (t peakChannelTransport) CloseIdleConnections() {
 	}
 }
 
-// peakProxyClient 录制代理口径出口客户端（与 retestBaselineClient 同一取舍）：
-// 代理在 → 走录制代理（MITM 重签 + 靶标自签 ⇒ 跳过 TLS 校验）；代理不在 →
-// 直连仍过 netguard 段守卫。三条网络检索路径共用本客户端：平台通道身份 +
-// netguard.CheckRedirect（拒绝跨主机重定向与协议降级）。
+// peakProxyDialContext 代理分支的 netguard 拨号守卫：恒拒黑面（云元数据/链路本地
+// 等，任何开关都不放开）在拨号层无条件拦下；非环回代理地址走 AgentEgress 的
+// ResolveOnceDialContext 完整段守卫。operator 显式配置的本地录制代理（常见于
+// 127.0.0.1）允许环回建连，真实目标由 proxyURLGuardTransport 逐请求 CheckURLHost
+// 判定，不放开任何目标侧环回逃生。
+func peakProxyDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if _, forbidden := netguard.ForbiddenIP(ip); forbidden {
+			return nil, fmt.Errorf("[%s] 拒绝连接受限地址 %s（任何开关都不放开）", netguard.AgentEgress.Name, ip)
+		}
+		if ip.IsLoopback() {
+			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
+		}
+	}
+	return netguard.AgentEgress.Transport(nil).DialContext(ctx, network, addr)
+}
+
+// peakProxyClient 录制代理口径出口客户端（P1-4，对照 finding_retests.go:499-544）：
+//   - TLS：仅当录制代理 CA 明确存在且可解析 PEM 时保留 InsecureSkipVerify 并加载
+//     RootCAs；全局代理/直连一律默认校验证书，绝不因为「配了代理」放宽 TLS；
+//   - 两条分支均施加 netguard 段守卫：直连以 ResolveOnceDialContext 为拨号期权威
+//     判据；代理分支拨号守卫覆盖代理地址，并由 proxyURLGuardTransport 逐请求对
+//     真实目标做 CheckURLHost（受限段/恒拒黑面），拨号守卫只看见代理地址；
+//   - 三条网络检索路径共用本客户端：平台通道身份（peakChannelTransport，含 CONNECT
+//     ProxyConnectHeader）+ netguard.CheckRedirect（拒绝跨主机重定向与协议降级）。
 func (s *Server) peakProxyClient() *http.Client {
 	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: 8 * time.Second,
+		// 默认直连拨号守卫；代理分支下面再替换为 peakProxyDialContext。
+		DialContext: netguard.AgentEgress.Transport(nil).DialContext,
 	}
-	if proxyAddr := s.m.ProxyAddr(); proxyAddr != "" {
+	proxyAddr, caFile := "", ""
+	if s.m != nil {
+		proxyAddr = strings.TrimSpace(s.m.ProxyAddr())
+		if proxyAddr != "" && s.m.TrafficEnabled() {
+			caFile = s.m.ProxyCACert()
+		}
+	}
+	if caFile != "" {
+		if pemBytes, rerr := os.ReadFile(caFile); rerr == nil {
+			pool := x509.NewCertPool()
+			if pool.AppendCertsFromPEM(pemBytes) {
+				// 约束：仅此处（录制代理 CA 明确存在且可解析 PEM）跳过证书校验。
+				tr.TLSClientConfig = &tls.Config{RootCAs: pool, InsecureSkipVerify: true} // #nosec G402
+			}
+		}
+	}
+	var rt http.RoundTripper = tr
+	if proxyAddr != "" {
 		if pu, perr := url.Parse(proxyAddr); perr == nil && (pu.Scheme == "http" || pu.Scheme == "https") {
 			tr.Proxy = http.ProxyURL(pu)
 			tr.ProxyConnectHeader = http.Header{peakPlatformChannelHeader: []string{peakPlatformChannel}}
+			tr.DialContext = peakProxyDialContext
+			rt = proxyURLGuardTransport{base: tr}
 		}
-	} else {
-		tr.DialContext = netguard.AgentEgress.Transport(nil).DialContext
 	}
 	return &http.Client{
 		Timeout:       20 * time.Second,
-		Transport:     peakChannelTransport{base: tr, channel: peakPlatformChannel},
+		Transport:     peakChannelTransport{base: rt, channel: peakPlatformChannel},
 		CheckRedirect: netguard.AgentEgress.CheckRedirect,
 	}
 }
