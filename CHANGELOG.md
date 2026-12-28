@@ -1,3 +1,13 @@
+## 0.18.531 — fix(regression)：策略装饰层序/三档用例口径/测试审计密钥统一（full_serial_530）
+
+**现状（`full_serial_530` 暴露 10 个回归/契约失配）**：① 1.6 `loopguardResultWrap` 置于 `enforceToolPolicy` 外层致 6 个 `IsPolicyWrapped`/工具策略装饰断言失败；② 3.2 默认 `strict_manual` 使 2.4 自动切入三条件用例失败（生产默认手动口径正确，需用例显式提到 `guarded_auto`）；③ 部分用例局部 `t.Setenv("ARTEX_MASTER_KEY_FILE","")` 后 `db.Open` 测试期无密钥写无密钥审计行，污染共享派生库 HMAC 链（seq=253 断裂）。
+
+**落地**：`agent/assembly.go` 把 `loopguardResultWrap` 移到 `enforceToolPolicy` 内层（策略装饰器重回最外层，警告仍追加到工具返回值尾部）；`server/edge_arch24_test.go` 在断言 2.4 三条件自动门时显式 `SetExpansionTier("guarded_auto")` 并在 cleanup 恢复；`db/db.go` 测试期优先使用 `ARTEX_TEST_MASTER_KEY_FILE` 统一派生审计 HMAC 密钥，不受局部清空影响，生产语义不变。
+
+**验证**：10 个失败用例分组定向全绿（`./agent` 1.1s + `./server` 41.1s）；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.530 — feat(arch/3.2)：严格三档门槛开关与验证队列默认常开补偿
 
 **现状（架构任务 3.2）**：自动验证队列常驻无开关（`server/server.go:408-410`），二级扩展/高成本联动缺统一三档门槛。

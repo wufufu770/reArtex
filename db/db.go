@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -134,6 +136,39 @@ func databaseIdentity(dsn string) string {
 		return dsn
 	}
 	return u.Host + u.Path
+}
+
+// testingAuditMasterKey 返回测试套件统一的 32 字节主密钥。
+// 优先读 TestMain 登记的 ARTEX_TEST_MASTER_KEY_FILE（不受用例局部 t.Setenv 清空
+// ARTEX_MASTER_KEY_FILE 的影响），否则回落 config.MasterKey()。
+const testingMasterKeyLen = 32
+
+func testingAuditMasterKey() []byte {
+	p := strings.TrimSpace(os.Getenv("ARTEX_TEST_MASTER_KEY_FILE"))
+	if p == "" || p == config.MasterKeyPath() {
+		master, err := config.MasterKey()
+		if err == nil {
+			return master
+		}
+		if p == "" {
+			return nil
+		}
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	raw := strings.TrimSpace(string(b))
+	if len(raw) == testingMasterKeyLen*2 {
+		if key, err := hex.DecodeString(raw); err == nil && len(key) == testingMasterKeyLen {
+			return key
+		}
+		return nil
+	}
+	if key, err := base64.StdEncoding.DecodeString(raw); err == nil && len(key) == testingMasterKeyLen {
+		return key
+	}
+	return nil
 }
 
 // databaseEpochKey 在 DSN 身份后附加目标库的 pg_database.oid。
@@ -422,11 +457,13 @@ func Open(dsn string) (*DB, error) {
 	// 注意：这里【不】先 ping 运行期池——全新库上运行角色还不存在，得等下面
 	// 的迁移闭包自举（v9 批次1④）之后再验连通性，否则冷启动被误杀。
 	d := &DB{DB: sqlDB}
-	// 测试期：不少用例直接 db.Open(dsn) 而不经 NewManager；若套件注入了主密钥，
-	// 这里同步派生审计链 HMAC 密钥，避免同派生库内 HMAC 行在「无密钥句柄」下
-	// VerifyAuditChain 误报断裂。生产路径 testing.Testing() 为假，语义逐字不变。
+	// 测试期：不少用例直接 db.Open(dsn) 而不经 NewManager；套件统一 HMAC 密钥由
+	// TestMain 登记在 ARTEX_TEST_MASTER_KEY_FILE。即使个别用例局部 t.Setenv 清空
+	// ARTEX_MASTER_KEY_FILE 来测「无主密钥」边界，审计链句柄仍须用统一密钥，
+	// 否则会往共享派生库写入无密钥行导致后续 VerifyAuditChain 误报断裂。
+	// 生产路径 testing.Testing() 为假，语义逐字不变。
 	if testing.Testing() {
-		if master, err := config.MasterKey(); err == nil && len(master) > 0 {
+		if master := testingAuditMasterKey(); len(master) > 0 {
 			d.auditKey = DeriveAuditKey(master)
 		}
 	}

@@ -17,6 +17,15 @@ import (
 // 无进展 + 可用预算充足）与单任务 ≤1 次。手动路径不受限。
 func TestEdgeAutoEntryRequiresThreeConditionsAndSingleUse(t *testing.T) {
 	s, pg := taskHallTestServer(t)
+	// arch/3.2 默认 strict_manual（仅人工）；本用例钉 2.4 的三条件自动门，需显式提到 guarded_auto。
+	prevTier, _, err := db.EffectiveExpansionTier(pg)
+	if err != nil {
+		t.Fatalf("读三档门槛: %v", err)
+	}
+	if _, err := db.SetExpansionTier(pg, "guarded_auto"); err != nil {
+		t.Fatalf("设置 guarded_auto: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.SetExpansionTier(pg, prevTier) })
 	task := drainTestTask(t, s, "arch24 自动切入强门槛")
 	tid := task.ID
 	tidStr := strconv.FormatInt(taskIDNum(t, tid), 10)
