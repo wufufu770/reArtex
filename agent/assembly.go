@@ -11,6 +11,8 @@ import (
 
 	"github.com/Autumn-27/artex/blobstore"
 	"github.com/Autumn-27/artex/internal/sod"
+	"github.com/Autumn-27/artex/playwrightguard"
+	acperm "github.com/Autumn-27/norma/permission"
 )
 
 // DeferredInfo carries the deferred-tools wiring an agent needs to build its
@@ -111,6 +113,17 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// 覆盖，幂等）。
 	bindActionMetas(out)
 	for i, t := range out {
+		// P1-8（2.1 Playwright 隔离）：Bash 是唯一能经 shell 直起 playwright-cli /
+		// npx playwright / playwright 的工具，绕开 MCP 侧的 --isolated + watchdog +
+		// RSS 1.5GiB 整组强杀 + /dev/shm ≥1GB 告警。宿主侧的隔离闸套在
+		// enforceToolPolicy 内侧、缓存与 SoD 执行器外侧：
+		//   - Stage-1 CheckPermissions 硬 Deny（ModeBypass 也绕不过），与 Call 双重
+		//     fail-closed，拒绝时消费不到 SoD 凭证、也不触碰 Bash 执行链；
+		//   - 不改写输入字节 ⇒ 既有 Bash 超时 / Setpgid / 输出卸载 / CanonicalDigest
+		//     与 ActionGate 判定零变化；普通 npm/npx 命令透传。
+		//
+		// 不进 Tier-0 agent/toolpolicy.go：装配链是全部 agent 的唯一收口，策略层
+		// 的绝对拒绝权照旧留在最外层。
 		// ⚠️ 凭证表传 nil：执行器因此在【调用时】现读进程级单例，而不是在装配时
 		// 把它快照下来。
 		//
@@ -122,7 +135,11 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		// 现读单例把「装配顺序」这个变量彻底去掉：执行器与链永远读同一张表。
 		// enforceToolPolicy 必须留在最外层（Stage-1 绝对拒绝权与 IsPolicyWrapped 契约）；
 		// 1.6 的 loopguard 结果尾部提醒/进展清零在策略内层追加，不削弱任何策略判定。
-		out[i] = enforceToolPolicy(loopguardResultWrap(resultCacheWrap(guardPanic(sod.WrapExecutor(t, nil, sod.GatedTool(t.Name()))))))
+		chain := actool.CoreTool(loopguardResultWrap(resultCacheWrap(guardPanic(sod.WrapExecutor(t, nil, sod.GatedTool(t.Name()))))))
+		if t.Name() == "Bash" {
+			chain = wrapCLIIsolation(chain)
+		}
+		out[i] = enforceToolPolicy(chain)
 	}
 	// G-03：装饰器只透传不改变 Name/Description/InputSchema ⇒ 对最终列表算
 	// schema 指纹如实反映模型可见的工具面（含 deferred 解锁边界，见
@@ -193,4 +210,47 @@ func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.T
 		}
 	}()
 	return g.CoreTool.Call(ctx, in, tc)
+}
+
+// wrapCLIIsolation 给 Bash 装配 Playwright CLI 隔离闸（P1-8）。
+// 只透传不改 Name/Description/InputSchema/入参字节。
+func wrapCLIIsolation(t actool.CoreTool) actool.CoreTool { return &cliIsolationTool{CoreTool: t} }
+
+type cliIsolationTool struct{ actool.CoreTool }
+
+// CheckPermissions 在 Stage-1 硬拒持久化/无隔离的 Playwright CLI 调用：
+// norma 的 Evaluate 在 Stage 2 对 ModeBypass 直接放行，只有工具级 Deny
+// 在任何权限模式下都有效；拒绝同时进审计链。
+func (c *cliIsolationTool) CheckPermissions(ctx context.Context, in json.RawMessage, pc acperm.Context) acperm.Decision {
+	if reason := cliIsolationDenial(c.Name(), in); reason != "" {
+		recordToolDenial(ctx, c.Name(), reason, in)
+		return acperm.Denied(reason)
+	}
+	return c.CoreTool.CheckPermissions(ctx, in, pc)
+}
+
+// Call 是纵深防御：即便上层短路了 CheckPermissions（如直接 Call / 转发器），
+// 也不能让 Bash 真把持久化浏览器拉起来；拒绝发生在缓存与 SoD 执行器之前。
+func (c *cliIsolationTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	if reason := cliIsolationDenial(c.Name(), in); reason != "" {
+		recordToolDenial(ctx, c.Name(), reason, in)
+		return actool.Errorf(reason), nil
+	}
+	return c.CoreTool.Call(ctx, in, tc)
+}
+
+func cliIsolationDenial(toolName string, in json.RawMessage) string {
+	if toolName != "Bash" {
+		return ""
+	}
+	var args struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(in, &args); err != nil {
+		return "" // 入参形状由 schema 校验负责，不在此重复裁决
+	}
+	if err := playwrightguard.CheckCLIIsolation(args.Command); err != nil {
+		return "拒绝执行：Bash 直起 Playwright CLI 绕开会话隔离与资源护栏 —— " + err.Error()
+	}
+	return ""
 }

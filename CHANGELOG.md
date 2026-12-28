@@ -1,3 +1,13 @@
+## 0.18.546 — fix(p1-8)：Bash Playwright CLI 持久化与无隔离调用 fail-closed 收口
+
+**现状（上线前问题清单 P1-8）**：2.1 Playwright 隔离仅覆盖 MCP，`skills/playwright-cli/SKILL.md` 教模型用 Bash 跑 `playwright-cli --persistent/--profile=`，Bash 路径完整绕开 `--isolated`、watchdog、RSS/shm 护栏。
+
+**落地**：选择宿主侧 fail-closed 拒绝而非改写 Bash 入参（不破坏 SoD CanonicalDigest 与执行链路）：`playwrightguard/cli_isolation.go` 命令位置识别覆盖 `playwright-cli`/`npx playwright`/`playwright`/`npm exec`/`node <script>` 及 `env`/`timeout`/`bash -c` 包装与 shell 分段，拒持久化标志与缺 `--isolated`；`agent/assembly.go:138-142,215-256` 仅在 `Bash` 上套 `wrapCLIIsolation`（Stage-1 Deny + 调用前纵深拒绝，ModeBypass 不可绕）；`skills/playwright-cli/SKILL.md` 收敛为 MCP 通道 + `--isolated` 说明，删 `--persistent`/`--profile=` 段落。普通 `npm install`/`npx prettier` 不误伤，未触 Tier-0。
+
+**验证**：13 条红断言实证旧实现 `ask` 放行、真实命令可执行；修复后全 Deny + 留痕 + marker 不执行，`explicit-isolated` 与普通 Bash 放行；`./agent` 全包 365.1s、`./playwrightguard` 8/8、`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.545 — fix(p1-15/p1-16)：事件消费错误语义与资产事件覆盖断言校准
 
 **现状（上线前问题清单 P1-15 / P1-16 收口）**：外部通道消费者坏载荷 `return nil` 被 `MarkConsumerProcessed` 记已处理、广播失败无退避；`asset.discovered` 仅覆盖 root_domain 且全局 event_id 去重压掉跨任务事件。主体已在 0.18.543 落地，本卡补齐剩余 2 处微调与旧断言校准。
