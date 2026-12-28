@@ -43,7 +43,7 @@ var (
 	loginBucketCapacity = 5
 	loginRefillEvery    = 20 * time.Second
 	loginBackoffBase    = 1 * time.Second
-	loginBackoffMax     = 5 * time.Minute
+	loginBackoffMax     = 30 * time.Second // P1-2：退避封顶 ≤30s，避免误锁唯一管理员过久
 	loginLimiterTTL     = 15 * time.Minute
 )
 
@@ -61,25 +61,87 @@ type loginRateEntry struct {
 	lastSeen     time.Time
 }
 
-// loginLimiter 是进程内按 host 分桶的登录限流账本（有界 map + TTL 清扫 +
-// 每次访问无条件 maxKeys 裁剪）。不信任 X-Forwarded-For（可伪造），只按内核给出的
-// RemoteAddr 主机部分归桶；用户名不参与键构造，避免随机用户名打爆内存并驱逐
-// 合法 ARTEX 退避桶（S3-23A 发现 1）。
+// loginLimiter 是进程内按 (host, username) 双桶的登录限流账本（有界 map +
+// TTL 清扫 + 每次访问无条件 maxKeys 裁剪）。P1-2：同 host 不同用户名互不锁死，
+// 同 host 同用户名换源端口仍共享预算；4096 键硬上界与退避桶保护仍在。
+// 默认不信任 X-Forwarded-For（可伪造），仅显式 ARTEX_TRUSTED_PROXY 时采信
+// 最右一跳，fail-closed。
 var loginLimiter = struct {
 	mu        sync.Mutex
 	entries   map[string]*loginRateEntry
 	lastSweep time.Time
 }{entries: make(map[string]*loginRateEntry)}
 
-// loginRateKey 去掉端口，只用 host 归桶：同一 IP 换源端口或随机用户名都不能绕过
-// 限流预算。username 参数保留以兼容调用方，不参与键构造。
-func loginRateKey(remoteAddr, username string) string {
-	_ = username
+// loginHostFromAddr 去掉端口与 IPv6 方括号，只保留主机部分。
+func loginHostFromAddr(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
 	}
-	return host
+	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+}
+
+// trustedProxyEnabled 仅在运维显式设置 ARTEX_TRUSTED_PROXY 为真值时才采信
+// X-Forwarded-For；默认关闭（fail-closed），伪造 XFF 无法影响归桶。
+func trustedProxyEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_TRUSTED_PROXY")))
+	if v == "" {
+		return false
+	}
+	switch v {
+	case "0", "false", "no", "off", "disabled":
+		return false
+	default:
+		return true
+	}
+}
+
+// loginXFFHost 取 X-Forwarded-For 最右一跳（可信反代追加的真实对端 IP；
+// 最左跳客户端可任意伪造）。值必须是合法 IP，否则返回 "" 由调用方回落到
+// RemoteAddr，保持 fail-closed。
+func loginXFFHost(r *http.Request) string {
+	vals := r.Header.Values("X-Forwarded-For")
+	if len(vals) == 0 {
+		return ""
+	}
+	parts := strings.Split(strings.Join(vals, ","), ",")
+	last := strings.TrimSpace(parts[len(parts)-1])
+	if host, _, err := net.SplitHostPort(last); err == nil {
+		last = host
+	}
+	last = strings.TrimSuffix(strings.TrimPrefix(last, "["), "]")
+	if net.ParseIP(last) == nil {
+		return ""
+	}
+	return last
+}
+
+// loginKeyUsername 截断键中的用户名，防 4KiB 请求体构造超长键打爆有界 map。
+// 截断标记避免与恰好同样长度的未截断用户名碰撞；ARTEX 仅 5 字节，永不被截断。
+func loginKeyUsername(username string) string {
+	const maxKeyUsernameBytes = 128
+	if len(username) > maxKeyUsernameBytes {
+		return username[:maxKeyUsernameBytes] + "\x01"
+	}
+	return username
+}
+
+// loginRateKey 按 (host, username) 双桶归桶：同 host 不同用户名互不锁死；
+// 同 host 同用户名换源端口仍共享预算。host 不含 NUL，NUL 分隔保证键唯一。
+func loginRateKey(remoteAddr, username string) string {
+	return loginHostFromAddr(remoteAddr) + "\x00" + loginKeyUsername(username)
+}
+
+// loginRateKeyFromRequest 核定请求的实际限流键。只有显式 ARTEX_TRUSTED_PROXY
+// 时才采信 XFF 最右一跳，否则只用内核给出的 RemoteAddr 主机部分。
+func loginRateKeyFromRequest(r *http.Request, username string) string {
+	host := loginHostFromAddr(r.RemoteAddr)
+	if trustedProxyEnabled() {
+		if xffHost := loginXFFHost(r); xffHost != "" {
+			host = xffHost
+		}
+	}
+	return host + "\x00" + loginKeyUsername(username)
 }
 
 // loginLimiterSweepLocked 按 2min 周期清扫过期桶（到期且已不在退避窗口）。
@@ -459,17 +521,17 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	// P2-6 / S3-23A：未认证登录每次一次 bcrypt，先按 host（与用户名无关）做令牌桶/
-	// 失败退避，超限直接 429，不再进入 bcrypt；有界 map + TTL 清扫 + 无条件 maxKeys
-	// 裁剪防内存泄漏与退避桶驱逐；放行后再判用户名。
-	key := loginRateKey(r.RemoteAddr, req.Username)
+	// P2-6 / S3-23A / P1-2：未认证登录每次一次 bcrypt，先按 (host, username) 双桶
+	// 做令牌桶/失败退避（封顶 ≤30s），超限直接 429，不再进入 bcrypt；有界 map +
+	// TTL 清扫 + 无条件 maxKeys 裁剪防内存泄漏与退避桶驱逐；放行后再判用户名。
+	key := loginRateKeyFromRequest(r, req.Username)
 	if allowed, wait := allowLogin(key, time.Now()); !allowed {
 		secs := int(math.Ceil(wait.Seconds()))
 		if secs < 1 {
 			secs = 1
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		log.Printf("[auth][audit] 登录被限流（host 令牌桶/失败指数退避）remote=%q user=%q retry_after=%ds",
+		log.Printf("[auth][audit] 登录被限流（(host,username) 令牌桶/失败指数退避）remote=%q user=%q retry_after=%ds",
 			r.RemoteAddr, req.Username, secs)
 		writeErr(w, 429, "登录尝试过于频繁，请稍后重试")
 		return

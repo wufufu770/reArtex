@@ -358,9 +358,9 @@ RETURNING id`, domain, icpVal, companyID, taskIDs).Scan(&id)
 }
 
 // emitAssetDiscoveredTx 在资产去重写入的同一事务里入队 asset.discovered 事件：
-// event_id 由 (资产类型, 业务键) 确定性构成，重复 Upsert 幂等；消毒与 jsonb
-// 清洗由 EnqueueEventTx 单点强制，绝不写 audit_events。失败即让资产写入回滚，
-// 保证「事件落库 = 状态已提交」。
+// event_id 由 (资产类型, task_id, 业务键) 确定性构成（P1-16），同任务重复 Upsert
+// 幂等，跨任务发现同一资产各产一条事件；消毒与 jsonb 清洗由 EnqueueEventTx 单点
+// 强制，绝不写 audit_events。失败即让资产写入回滚，保证「事件落库 = 状态已提交」。
 func (s *AssetStore) emitAssetDiscoveredTx(assetType, key string, assetID, taskID int64, companyID *int64) error {
 	if s.tx == nil {
 		return nil
@@ -380,7 +380,7 @@ func (s *AssetStore) emitAssetDiscoveredTx(assetType, key string, assetID, taskI
 	// 不强制外键），放进 payload 可观测；列只写确已存在的 company_id，避免触发
 	// domain_events 外键导致资产写入失败。
 	_, _, err = s.db.EnqueueEventTx(s.tx, &DomainEventRecord{
-		EventID:   fmt.Sprintf("asset:discovered:%s:%s", assetType, key),
+		EventID:   assetDiscoveredEventID(assetType, key, taskID),
 		Type:      EventAssetDiscovered,
 		CompanyID: cid,
 		Payload:   payload,
@@ -485,7 +485,13 @@ ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen  = now()
 RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs).Scan(&id)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	if err := s.emitAssetDiscoveredTx("ip", req.IP, id, req.TaskID, companyID); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // AppendIPPort appends a {port, service} entry to an existing IP asset's open_ports.
@@ -630,7 +636,13 @@ ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDAT
     extra        = assets.extra || EXCLUDED.extra,
     last_seen    = now()
 RETURNING id`, domain, rootDomain, recordType, recordValueArr, ipVal, csegVal, icpVal, companyID, taskIDs).Scan(&id)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	if err := s.emitAssetDiscoveredTx("subdomain", domain+":"+recordType, id, req.TaskID, companyID); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // =====================================================================
@@ -667,6 +679,7 @@ func (s *AssetStore) UpsertApp(req UpsertAppReq) (int64, error) {
 	}
 
 	var bundleVal, catVal, descVal, icpVal, companyIDVal any
+	var companyID *int64
 	companySource := "scope"
 	if req.BundleID != "" {
 		bundleVal = req.BundleID
@@ -682,14 +695,16 @@ func (s *AssetStore) UpsertApp(req UpsertAppReq) (int64, error) {
 	}
 	if req.CompanyID != nil {
 		companyIDVal = *req.CompanyID
+		companyID = req.CompanyID
 		companySource = "explicit"
 	} else {
-		companyID, err := s.resolveCompanyWithICP("", "", req.ICP)
+		resolved, err := s.resolveCompanyWithICP("", "", req.ICP)
 		if err != nil {
 			return 0, err
 		}
-		if companyID != nil {
-			companyIDVal = *companyID
+		if resolved != nil {
+			companyIDVal = *resolved
+			companyID = resolved
 		}
 	}
 
@@ -742,7 +757,17 @@ ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
     last_seen       = now()
 RETURNING id`, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
 	}
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	appKey := req.Name
+	if req.BundleID != "" {
+		appKey = req.BundleID
+	}
+	if err := s.emitAssetDiscoveredTx("app", appKey, id, req.TaskID, companyID); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // =====================================================================
@@ -862,6 +887,9 @@ RETURNING id`,
 		authJSON, companyID, taskIDs,
 	).Scan(&id)
 	if err != nil {
+		return 0, err
+	}
+	if err := s.emitAssetDiscoveredTx("http_service", normURL, id, req.TaskID, companyID); err != nil {
 		return 0, err
 	}
 
@@ -999,6 +1027,10 @@ RETURNING id`,
 	if err != nil {
 		return 0, err
 	}
+	otherKey := fmt.Sprintf("%s|%s|%d|%s", domain, req.IP, req.Port, serviceName)
+	if err := s.emitAssetDiscoveredTx("other_service", otherKey, id, req.TaskID, companyID); err != nil {
+		return 0, err
+	}
 
 	// side effects
 	if req.IP != "" && req.Port > 0 {
@@ -1132,6 +1164,9 @@ RETURNING id`,
 		paramsJSON, companyID, taskIDs, csegVal,
 	).Scan(&id)
 	if err != nil {
+		return 0, err
+	}
+	if err := s.emitAssetDiscoveredTx("endpoint", normURL+"|"+method, id, req.TaskID, companyID); err != nil {
 		return 0, err
 	}
 	// side effects: endpoint previously registered none — register its host as

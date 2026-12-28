@@ -58,6 +58,23 @@ const (
 	channelWeCom  = "wecom"
 )
 
+// P1-15 消费者错误分类：events.Dispatcher 对非 nil 返回不记消费台账并退避，
+// 故「非法/不可重试」与「可重试失败」必须明确区分，绝不再 best-effort 返回 nil。
+var (
+	// errExternalChannelSkipped 标记非法事件订阅/载荷（不可重试）：单独记日志，
+	// 不标已处理并落失败观测（Dispatcher 暂无 skip 区分）。
+	errExternalChannelSkipped = errors.New("外部通道事件跳过（不可重试）")
+	// errExternalChannelRetryable 标记可重试失败：设置读失败、组包失败、目标
+	// 不可达或非 2xx，向上返回触发 Dispatcher 退避重投。
+	errExternalChannelRetryable = errors.New("外部通道广播失败（可重试）")
+)
+
+// externalChannelSettingReader 是 settings 读取单点；测试可注入读失败以钉死
+// fail-closed 与可重试错误语义，生产默认直读 settings KV。
+var externalChannelSettingReader = func(pg *db.DB, key string) (string, bool, error) {
+	return pg.GetSetting(key)
+}
+
 // externalChannelSubscription 是一条已登记的事件订阅（consumer, event type, channel）。
 // 审批裁决面零新增权限面：这里只约束广播/通知出向，绝不触达裁决入口
 // POST /api/intercept/pending/{id}/decide。
@@ -172,7 +189,8 @@ type askBroadcast struct {
 }
 
 // externalChannelListener 是 SetAskListener 的实现：组装要素后交给 TI-06 事件流
-// 异步扇出到所有已配置目标。广播是增值面——任何失败只记日志，不影响审批主链。
+// 异步扇出到所有已配置目标。广播是增值面——直接通道失败只记日志（事件消费者则
+// 向上返回错误由 Dispatcher 退避重投，P1-15），不影响审批主链。
 // 测试环境（Dispatcher 不后台轮询）保留直接扇出，保证既有同步语义不变。
 func (s *Server) externalChannelListener(pendingID int64, convID int64, taskID, agentName, toolName string, input []byte, reason string) {
 	if s.m == nil || s.m.pg == nil {
@@ -209,32 +227,52 @@ func (s *Server) emitApprovalBroadcastEvent(b askBroadcast) error {
 	return err
 }
 
-// broadcastApproval 扇出审批要素到所有已配置目标（设置读失败 fail-closed、
-// 重定向闸与凭据脱敏沿用 settingValue/postExternal 既有实现）。
+// broadcastApproval 是审批主链旁的同步直接广播：失败只记日志，绝不阻塞审批主链。
 func (s *Server) broadcastApproval(b askBroadcast) {
+	if err := s.broadcastApprovalErr(b); err != nil {
+		log.Printf("[channels] 审批广播失败（直接通道 best-effort）pending=%d: %v", b.PendingID, err)
+	}
+}
+
+// broadcastApprovalErr 扇出审批要素到所有已配置目标，任一目标失败都向上返回
+// error 供事件消费者触发退避；设置读失败仍 fail-closed（按未配置跳过该目标），
+// 重定向闸与凭据脱敏沿用 postExternalErr 既有实现。
+func (s *Server) broadcastApprovalErr(b askBroadcast) error {
 	pendingID := b.PendingID
+	var errs []error
 	// ① 飞书桥（JSON 要素；空 URL=关闭）。
-	if u := strings.TrimSpace(s.settingValue(settingFeishuBridgeURL)); u != "" {
-		secret := s.settingValue(settingFeishuBridgeSecret)
-		body, err := json.Marshal(b)
-		if err == nil {
-			s.postExternal(u, secret, body, "feishu", pendingID)
+	u, err := s.settingValueError(settingFeishuBridgeURL)
+	if err != nil {
+		errs = append(errs, err)
+	} else if u = strings.TrimSpace(u); u != "" {
+		secret, err := s.settingValueError(settingFeishuBridgeSecret)
+		if err != nil {
+			errs = append(errs, err)
 		} else {
-			log.Printf("[channels] 飞书广播组包失败 pending=%d: %v", pendingID, err)
+			body, err := json.Marshal(b)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("飞书广播组包失败 pending=%d: %v", pendingID, err))
+			} else if err := s.postExternalErr(u, secret, body, "feishu", pendingID); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	// ② 企微群机器人（markdown 卡；空 URL=关闭）。
-	if hook := strings.TrimSpace(s.settingValue(settingWeComWebhookURL)); hook != "" {
+	hook, err := s.settingValueError(settingWeComWebhookURL)
+	if err != nil {
+		errs = append(errs, err)
+	} else if hook = strings.TrimSpace(hook); hook != "" {
 		body, err := json.Marshal(map[string]any{
 			"msgtype":  "markdown",
 			"markdown": map[string]any{"content": weComApprovalCard(b)},
 		})
-		if err == nil {
-			s.postExternal(hook, "", body, "wecom", pendingID)
-		} else {
-			log.Printf("[channels] 企微广播组包失败 pending=%d: %v", pendingID, err)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("企微广播组包失败 pending=%d: %v", pendingID, err))
+		} else if err := s.postExternalErr(hook, "", body, "wecom", pendingID); err != nil {
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // safeInputPreview 把工具入参转成永远合法的 json.RawMessage。
@@ -290,19 +328,28 @@ func itoa64c(n int64) string {
 	return strconv.FormatInt(n, 10)
 }
 
-// settingValue 现取 settings（每条广播各取一次：键值少、热改即刻生效）。
-func (s *Server) settingValue(key string) string {
+// settingValueError 现取 settings（每条广播各取一次：键值少、热改即刻生效）。
+// 读失败原样返回 error：调用方 fail-closed 不广播，事件消费者向上返回触发退避。
+func (s *Server) settingValueError(key string) (string, error) {
 	if s.m == nil || s.m.pg == nil {
-		return ""
+		return "", nil
 	}
-	v, ok, err := s.m.pg.GetSetting(key)
+	v, ok, err := externalChannelSettingReader(s.m.pg, key)
 	if err != nil {
-		// fail-closed：读失败按「未配置」处理，不向可能错配的目标广播，
-		// 不破坏审批主链，但错误必须可观测。
-		log.Printf("[channels] 读取设置 %s 失败（按未配置处理，跳过该目标广播）: %v", key, err)
-		return ""
+		return "", fmt.Errorf("读取设置 %s 失败: %s", key, redactExternalURLsInText(err.Error()))
 	}
 	if !ok {
+		return "", nil
+	}
+	return v, nil
+}
+
+// settingValue 保留直接广播路径的 fail-closed 口径：读失败按「未配置」处理，
+// 不向可能错配的目标广播，不破坏审批主链，但错误必须可观测。
+func (s *Server) settingValue(key string) string {
+	v, err := s.settingValueError(key)
+	if err != nil {
+		log.Printf("[channels] 读取设置 %s 失败（按未配置处理，跳过该目标广播）: %v", key, err)
 		return ""
 	}
 	return v
@@ -337,21 +384,27 @@ var externalChannelClient = &http.Client{
 	},
 }
 
-// postExternal 统一出向：http(s) scheme 强制（防误配成非 http 面）、共享口令可选、
-// 有界超时、失败只记日志（增值面不为外部通道买单）。
+// postExternal 直接通道出向：失败只记日志（增值面不为外部通道买单）。
 func (s *Server) postExternal(target, secret string, body []byte, label string, pendingID int64) {
+	if err := s.postExternalErr(target, secret, body, label, pendingID); err != nil {
+		log.Printf("[channels] %v", err)
+	}
+}
+
+// postExternalErr 统一出向：http(s) scheme 强制（防误配成非 http 面）、共享口令
+// 可选、重定向闸、有界超时、凭据脱敏；失败向上返回供事件消费者触发退避。
+// 所有错误文本在返回前脱敏，绝不把企微 ?key= 或飞书桥凭据写进 last_error。
+func (s *Server) postExternalErr(target, secret string, body []byte, label string, pendingID int64) error {
 	target = strings.TrimSpace(target)
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-		log.Printf("[channels] %s 目标 URL 非法（必须是 http/https，当前 %s），跳过", label, redactExternalURL(target))
-		return
+		return fmt.Errorf("[channels] %s 目标 URL 非法（必须是 http/https，当前 %s），跳过", label, redactExternalURL(target))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), channelBroadcastTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		// url.Parse 错误文本会回显完整地址（含企微 ?key= 等凭据），必须脱敏。
-		log.Printf("[channels] %s 广播请求构造失败 pending=%d: %s", label, pendingID, redactExternalTransportError(err))
-		return
+		return fmt.Errorf("[channels] %s 广播请求构造失败 pending=%d: %s", label, pendingID, redactExternalTransportError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if secret != "" {
@@ -360,14 +413,14 @@ func (s *Server) postExternal(target, secret string, body []byte, label string, 
 	resp, err := externalChannelClient.Do(req)
 	if err != nil {
 		// 不吞掉错误本身，但绝不把 *url.Error 里的完整 URL（企微 key、飞书桥
-		// URL 凭据）落进日志；与 notify/http.go 的 redactTransportError 同口径。
-		log.Printf("[channels] %s 广播失败 pending=%d（侧车未启动/网络不可达，不影响审批主链）: %s", label, pendingID, redactExternalTransportError(err))
-		return
+		// URL 凭据）落进日志或 last_error；与 notify/http.go 同口径。
+		return fmt.Errorf("[channels] %s 广播失败 pending=%d（侧车未启动/网络不可达）: %s", label, pendingID, redactExternalTransportError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		log.Printf("[channels] %s 广播被拒 pending=%d: http %d", label, pendingID, resp.StatusCode)
+		return fmt.Errorf("[channels] %s 广播被拒 pending=%d: http %d", label, pendingID, resp.StatusCode)
 	}
+	return nil
 }
 
 // redactExternalURL 把外部通道地址压成「scheme://host/…」，只保留 scheme 与 host。
@@ -448,19 +501,21 @@ func putExternalChannelURL(pg *db.DB, key, raw string) error {
 	return pg.SetSetting(key, u)
 }
 
-// consumeApprovalBroadcast 消费审批广播事件：仅做外部通道增值扇出，任何失败
-// best-effort 只记日志，不触及裁决面（SoD 权限面零新增）。
+// consumeApprovalBroadcast 消费审批广播事件：仅做外部通道增值扇出，不触及裁决面
+// （SoD 权限面零新增）。非法载荷返回跳过标记，广播失败返回可重试错误，绝不吞错。
 func (s *Server) consumeApprovalBroadcast(_ context.Context, ev events.DomainEvent) error {
 	if ok, reason := validateExternalEventDelivery(consumerApprovalBroadcast, ev); !ok {
 		log.Printf("[channels] 拒绝非法事件订阅 %s: %s", ev.EventID, reason)
-		return nil
+		return fmt.Errorf("%w: %s", errExternalChannelSkipped, reason)
 	}
 	var b askBroadcast
 	if err := json.Unmarshal(ev.Payload, &b); err != nil {
-		log.Printf("[events] 审批广播事件 %s 载荷非法（best-effort 跳过）: %v", ev.EventID, err)
-		return nil
+		log.Printf("[events] 审批广播事件 %s 载荷非法（跳过，不记消费台账）: %v", ev.EventID, err)
+		return fmt.Errorf("%w: 审批广播事件 %s 载荷非法: %v", errExternalChannelSkipped, ev.EventID, err)
 	}
-	s.broadcastApproval(b)
+	if err := s.broadcastApprovalErr(b); err != nil {
+		return fmt.Errorf("%w: %w", errExternalChannelRetryable, err)
+	}
 	return nil
 }
 
@@ -468,31 +523,33 @@ func (s *Server) consumeApprovalBroadcast(_ context.Context, ev events.DomainEve
 func (s *Server) consumeTaskInheritance(_ context.Context, ev events.DomainEvent) error {
 	if ok, reason := validateExternalEventDelivery(consumerTaskInheritance, ev); !ok {
 		log.Printf("[channels] 拒绝非法事件订阅 %s: %s", ev.EventID, reason)
-		return nil
+		return fmt.Errorf("%w: %s", errExternalChannelSkipped, reason)
 	}
 	var p struct {
 		TaskID       int64 `json:"task_id"`
 		SourceTaskID int64 `json:"source_task_id"`
 	}
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
-		log.Printf("[events] 任务继承事件 %s 载荷非法（best-effort 跳过）: %v", ev.EventID, err)
-		return nil
+		log.Printf("[events] 任务继承事件 %s 载荷非法（跳过，不记消费台账）: %v", ev.EventID, err)
+		return fmt.Errorf("%w: 任务继承事件 %s 载荷非法: %v", errExternalChannelSkipped, ev.EventID, err)
 	}
-	s.broadcastChannelNote("任务继承",
-		"任务 #"+itoa64c(p.TaskID)+" 继承源任务 #"+itoa64c(p.SourceTaskID))
+	if err := s.broadcastChannelNoteErr("任务继承",
+		"任务 #"+itoa64c(p.TaskID)+" 继承源任务 #"+itoa64c(p.SourceTaskID)); err != nil {
+		return fmt.Errorf("%w: %w", errExternalChannelRetryable, err)
+	}
 	return nil
 }
 
-// consumeExternalWakeup 消费意图跃迁/建任务/外部通道唤醒事件，做最佳努力播报。
+// consumeExternalWakeup 消费意图跃迁/建任务/外部通道唤醒事件，向外通道播报。
 func (s *Server) consumeExternalWakeup(_ context.Context, ev events.DomainEvent) error {
 	if ok, reason := validateExternalEventDelivery(consumerExternalWakeup, ev); !ok {
 		log.Printf("[channels] 拒绝非法事件订阅 %s: %s", ev.EventID, reason)
-		return nil
+		return fmt.Errorf("%w: %s", errExternalChannelSkipped, reason)
 	}
 	var p map[string]any
 	if err := json.Unmarshal(ev.Payload, &p); err != nil {
-		log.Printf("[events] 外部通道唤醒事件 %s 载荷非法（best-effort 跳过）: %v", ev.EventID, err)
-		return nil
+		log.Printf("[events] 外部通道唤醒事件 %s 载荷非法（跳过，不记消费台账）: %v", ev.EventID, err)
+		return fmt.Errorf("%w: 外部通道唤醒事件 %s 载荷非法: %v", errExternalChannelSkipped, ev.EventID, err)
 	}
 	detail := "事件 " + ev.Type + " / " + ev.EventID
 	if v, ok := p["task_id"]; ok {
@@ -501,25 +558,44 @@ func (s *Server) consumeExternalWakeup(_ context.Context, ev events.DomainEvent)
 	if from, ok := p["from"]; ok {
 		detail += " / " + fmt.Sprint(from) + "→" + fmt.Sprint(p["to"])
 	}
-	s.broadcastChannelNote("外部通道唤醒", detail)
+	if err := s.broadcastChannelNoteErr("外部通道唤醒", detail); err != nil {
+		return fmt.Errorf("%w: %w", errExternalChannelRetryable, err)
+	}
 	return nil
 }
 
-// broadcastChannelNote 向已配置外部通道发一条轻量通知。设置读失败按未配置
-// 处理（fail-closed），URL scheme / 重定向闸 / 错误文本脱敏全部复用 postExternal。
+// broadcastChannelNote 直接通道的轻量通知：失败只记日志。
 func (s *Server) broadcastChannelNote(title, detail string) {
-	if u := strings.TrimSpace(s.settingValue(settingFeishuBridgeURL)); u != "" {
-		secret := s.settingValue(settingFeishuBridgeSecret)
-		body, err := json.Marshal(map[string]any{
-			"type": "note", "title": title, "detail": detail,
-		})
-		if err == nil {
-			s.postExternal(u, secret, body, "feishu-note", 0)
+	if err := s.broadcastChannelNoteErr(title, detail); err != nil {
+		log.Printf("[channels] 外部通道通知失败（直接通道 best-effort）: %v", err)
+	}
+}
+
+// broadcastChannelNoteErr 向已配置外部通道发一条轻量通知，任一目标失败向上返回
+// 供事件消费者触发退避。设置读失败按未配置处理（fail-closed），URL scheme /
+// 重定向闸 / 错误文本脱敏全部复用 postExternalErr。
+func (s *Server) broadcastChannelNoteErr(title, detail string) error {
+	var errs []error
+	if u, err := s.settingValueError(settingFeishuBridgeURL); err != nil {
+		errs = append(errs, err)
+	} else if u = strings.TrimSpace(u); u != "" {
+		secret, err := s.settingValueError(settingFeishuBridgeSecret)
+		if err != nil {
+			errs = append(errs, err)
 		} else {
-			log.Printf("[channels] 飞书通知组包失败: %v", err)
+			body, err := json.Marshal(map[string]any{
+				"type": "note", "title": title, "detail": detail,
+			})
+			if err != nil {
+				errs = append(errs, fmt.Errorf("飞书通知组包失败: %v", err))
+			} else if err := s.postExternalErr(u, secret, body, "feishu-note", 0); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
-	if hook := strings.TrimSpace(s.settingValue(settingWeComWebhookURL)); hook != "" {
+	if hook, err := s.settingValueError(settingWeComWebhookURL); err != nil {
+		errs = append(errs, err)
+	} else if hook = strings.TrimSpace(hook); hook != "" {
 		content := "**[" + title + "]**\n> " + detail
 		if len(content) > weComCardLimit {
 			content = truncateUTF8Bytes(content, weComCardLimit)
@@ -528,18 +604,20 @@ func (s *Server) broadcastChannelNote(title, detail string) {
 			"msgtype":  "markdown",
 			"markdown": map[string]any{"content": content},
 		})
-		if err == nil {
-			s.postExternal(hook, "", body, "wecom-note", 0)
-		} else {
-			log.Printf("[channels] 企微通知组包失败: %v", err)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("企微通知组包失败: %v", err))
+		} else if err := s.postExternalErr(hook, "", body, "wecom-note", 0); err != nil {
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // wireExternalChannels 装配广播钩子与 TI-06 事件消费者（server 启动时调用一次）。
 // task_id 只作展示要素透传；pending 行本体仍以 pending_id 为唯一句柄（裁决回调
-// 解码用它）。审批裁决面零新增权限面，消费者失败 best-effort 不阻塞主链。
-// ARCH-3.3：订阅表先自检（重复/非法通道拒绝装配），sync.Once 防重复装配。
+// 解码用它）。审批裁决面零新增权限面；消费者失败返回 Dispatcher 触发退避（P1-15），
+// 不阻塞审批主链。ARCH-3.3：订阅表先自检（重复/非法通道拒绝装配），
+// sync.Once 防重复装配。
 func (s *Server) wireExternalChannels() {
 	s.channelsWireOnce.Do(func() {
 		if s.m == nil || s.m.interceptor == nil {

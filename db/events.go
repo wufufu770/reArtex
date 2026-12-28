@@ -34,6 +34,18 @@ const (
 	EventExternalChannelWakeup = "external.channel.wakeup"
 )
 
+// assetDiscoveredEventID 构成 asset.discovered 的生产端幂等键（P1-16）：
+//   - 有 task_id 时按 (类型, 任务, 业务键) 去重：同任务重复 Upsert 幂等，
+//     第二个任务发现同一资产则产出带新 task_id 的新事件，不再被 ON CONFLICT
+//     DO NOTHING 压掉；
+//   - 无 task_id 沿用历史形态，兼容既有 event_id 契约与无归属 Upsert 去重。
+func assetDiscoveredEventID(assetType, key string, taskID int64) string {
+	if taskID > 0 {
+		return fmt.Sprintf("asset:discovered:%s:%d:%s", assetType, taskID, key)
+	}
+	return fmt.Sprintf("asset:discovered:%s:%s", assetType, key)
+}
+
 // DomainEventRecord 是 domain_events 表的一行（存储投影；§0.6 envelope 与本
 // 结构的互转在 events 包：ToRecord / envelope）。
 type DomainEventRecord struct {

@@ -1,8 +1,8 @@
 package server
 
-// S3-23A 发现 1：登录限流内存无界与随机用户名驱逐 ARTEX 退避桶。
-// 先钉断言再改实现：键只与 host 有关，每次 allowLogin 无条件裁剪有界 map，
-// 且随机用户名不得驱逐已处于退避窗口的 ARTEX 桶。
+// S3-23A 发现 1 / P1-2：登录限流内存无界与随机用户名驱逐 ARTEX 退避桶。
+// 先钉断言再改实现：键为 (host, username) 双桶，每次 allowLogin 无条件裁剪
+// 有界 map，且随机用户名不得驱逐已处于退避窗口的 ARTEX 桶。
 
 import (
 	"fmt"
@@ -98,7 +98,7 @@ func TestR23BRandomUsernamesBoundedAndDoNotEvictBackoff(t *testing.T) {
 		loginBackoffBase, loginBackoffMax, loginLimiterTTL = origBase, origMax, origTTL
 	})
 	loginBucketCapacity, loginRefillEvery = 4, time.Hour
-	loginBackoffBase, loginBackoffMax, loginLimiterTTL = 4*time.Second, time.Minute, 15*time.Minute
+	loginBackoffBase, loginBackoffMax, loginLimiterTTL = 4*time.Second, 30*time.Second, 15*time.Minute
 	r23bResetLoginLimiter(t)
 
 	const artexRemote = "203.0.113.77:5555"
@@ -144,20 +144,28 @@ func TestR23BRandomUsernamesBoundedAndDoNotEvictBackoff(t *testing.T) {
 		t.Fatalf("随机用户名驱逐了 ARTEX 退避桶：实得 %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 限流键只与 host 有关：换用户名 / 换源端口 / 伪造 XFF 都不能绕过同一 host 的预算。
+	// P1-2：限流键为 (host, username) 双桶。同 host 换用户名互不锁死；
+	// 同 host 同用户名换源端口 / 伪造 XFF（未显式信任代理）仍共享预算。
 	const sharedHost = "192.0.2.99"
-	for i := 0; i < 10; i++ {
+	for i := 0; i < loginBucketCapacity+2; i++ {
 		rec := doLogin(fmt.Sprintf("%s:%d", sharedHost, 4000+i), "1.2.3.4", fmt.Sprintf("random-%d", i), "bad")
-		if i < loginBucketCapacity && rec.Code != 401 {
-			t.Fatalf("同 host 随机用户名第 %d 次（预算内）期望 401，实得 %d", i, rec.Code)
-		}
-		if i >= loginBucketCapacity && rec.Code != 429 {
-			t.Fatalf("同 host 随机用户名第 %d 次（预算耗尽）期望 429，实得 %d", i, rec.Code)
+		if rec.Code != 401 {
+			t.Fatalf("同 host 不同用户名第 %d 次应独立预算返回 401，实得 %d", i, rec.Code)
 		}
 	}
+	for i := 0; i < loginBucketCapacity; i++ {
+		rec := doLogin(fmt.Sprintf("%s:%d", sharedHost, 5000+i), "1.2.3.4", "shared-user", "bad")
+		if rec.Code != 401 {
+			t.Fatalf("同 host 同用户名第 %d 次（预算内）期望 401，实得 %d", i, rec.Code)
+		}
+	}
+	shared := doLogin(sharedHost+":5555", "203.0.113.1, 198.51.100.2", "shared-user", "bad")
+	if shared.Code != 429 || shared.Header().Get("Retry-After") == "" {
+		t.Fatalf("同 host 同用户名换端口/伪造 XFF 仍应 429+Retry-After，实得 %d %s", shared.Code, shared.Body.String())
+	}
 	spoofed := doLogin(sharedHost+":5555", "203.0.113.1, 198.51.100.2", "ARTEX", goodPassword)
-	if spoofed.Code != 429 || spoofed.Header().Get("Retry-After") == "" {
-		t.Fatalf("同 host 换用户名/端口/伪造 XFF 仍应 429+Retry-After，实得 %d %s", spoofed.Code, spoofed.Body.String())
+	if spoofed.Code != 200 || !strings.Contains(spoofed.Body.String(), `"token"`) {
+		t.Fatalf("同 host 未被限流的 ARTEX 桶应正常签发 JWT（伪造 XFF 不影响默认键），实得 %d %s", spoofed.Code, spoofed.Body.String())
 	}
 
 	// 合法登录在全新 host 上仍正常签发 JWT。

@@ -1,3 +1,13 @@
+## 0.18.543 — fix(p1-2)：登录 (host,username) 双桶限流与 30s 退避封顶
+
+**现状（上线前问题清单 P1-2）**：登录限流仅按 `RemoteAddr` host 归桶且退避封顶 5min，反代/同 NAT 下 7 次错密码可锁死唯一管理员；随机 username 可驱逐退避桶。
+
+**落地**：`server/auth.go` 限流键改 `(host, username)` 双桶（用户名截断 128B，保留 4096 键硬上界、每次访问无条件 prune 与在途退避桶保护）；`loginBackoffMax` 由 5min 降至 30s；`X-Forwarded-For` 仅在显式 `ARTEX_TRUSTED_PROXY` 时采信最右合法跳，默认 fail-closed 只信内核 `RemoteAddr`。bcrypt 前限流、429+`Retry-After`、审计日志与既有 400/401/403/503 语义不变。
+
+**验证**：红断言实证 5m0s 封顶、同 host 连坐与随机 username 驱逐；修复后 `TestP12*` 4 例、`TestR23B*`/`TestW3DLoginRateLimitAndBackoff`/认证套件全绿；`gofmt` 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.542 — fix(p1-11)：压缩回退 tool_use.Input 结构化裁剪保合法 JSON
 
 **现状（上线前问题清单 P1-11）**：`agent/compact.go:613-615` 对 `llm.BlockToolUse.Input` 原始 JSON 按 400 字节硬截断并拼接中文后缀，产生非法 JSON 与破碎 UTF-8，破坏下游序列化与工具调用配对。先钉红断言实证 `json.Marshal` 失败。
