@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -820,7 +821,20 @@ func (s *sink) reapStaleFlows(maxAge time.Duration) {
 // Responseheaders 兜底释放不会触发 Response 的 CONNECT 隧道 flow：
 // 此时归属已由 Requestheaders 转存进按连接索引的 tunnels/channelsTunnels，
 // 按 flow 的 key（含原始请求头/凭据）必须在此释放。
+// 同时是转发上游响应前的最后一道头过滤：剥除目标伪造的 X-Artex-Egress-*，
+// 确保只有平台出网闸签发的拒绝标记能到达客户端。
 func (s *sink) Responseheaders(f *mproxy.Flow) {
+	if f != nil && f.Response != nil {
+		method, rawURL, host := "", "", ""
+		if f.Request != nil {
+			method = f.Request.Method
+			if f.Request.URL != nil {
+				rawURL = f.Request.URL.String()
+				host = f.Request.URL.Hostname()
+			}
+		}
+		stripForgedEgressHeaders(f.Response.Header, method, rawURL, host)
+	}
 	if f != nil && f.Request != nil && f.Request.Method == http.MethodConnect {
 		s.dropFlow(f)
 	}
@@ -1053,6 +1067,10 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	// One bucket level (256 buckets) is enough to keep any single directory small;
 	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
+	if err := checkNoSymlinkPath(filepath.Join(t.dir, "_blobs"), blobDir); err != nil {
+		log.Printf("[traffic] blob 目录拒绝符号链接：%v", err)
+		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+	}
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
 		log.Printf("[traffic] 创建 blob 目录失败：%v", err)
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
@@ -1062,13 +1080,21 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
-	if info, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o600); err != nil {
+	if info, err := os.Lstat(blobPath); os.IsNotExist(err) {
+		f, err := os.OpenFile(blobPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+		if err != nil {
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 		}
-	} else if err == nil && !info.Mode().IsDir() {
+		_, werr := f.Write(body)
+		cerr := f.Close()
+		if werr != nil || cerr != nil {
+			log.Printf("[traffic] 写 blob %s 失败：%v / %v", h, werr, cerr)
+			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+		}
+	} else if err == nil && info.Mode().IsRegular() {
 		// 归档恢复等旁路可能写入宽松权限；顺手收紧，不改写正文。
+		// Lstat 排除符号链接：绝不跟随软链 chmod 到外部目标。
 		if info.Mode().Perm() != 0o600 {
 			if err := os.Chmod(blobPath, 0o600); err != nil {
 				log.Printf("[traffic] 收紧 blob %s 权限失败：%v", h, err)

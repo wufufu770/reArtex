@@ -24,6 +24,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/netguard"
+	"github.com/Autumn-27/artex/traffic"
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
@@ -419,10 +420,20 @@ func (c *engineCore) doHTTP(id int64, rawURL string) {
 		return
 	}
 	defer resp.Body.Close()
-	// 出网闸拒绝（403 + X-Artex-Egress-Decision: deny）是平台判定，不是目标站
-	// 响应；跳过 UpsertHTTPService，避免把 403 写成资产状态污染资产图。
-	if resp.StatusCode == http.StatusForbidden &&
-		strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Artex-Egress-Decision")), "deny") {
+	method, reqURL := http.MethodGet, u.String()
+	if resp.Request != nil {
+		method = resp.Request.Method
+		if resp.Request.URL != nil {
+			reqURL = resp.Request.URL.String()
+		}
+	}
+	// 出网闸拒绝（403 + X-Artex-Egress-Decision: deny）是平台判定，不是目标站响应；
+	// 仅在确实过本平台录制代理（proxyAddr != ""）时启用跳过分支，避免把 403 写成
+	// 资产状态污染资产图。直连模式下同名头完全由目标站控制；录制代理在转发上游
+	// 响应前剥除全部 X-Artex-Egress-*，因此经代理到达此处的拒绝标记只可能由
+	// writeEgressDenied 签发；带证明头时再做进程内 HMAC 验真（防伪造/篡改/重放）。
+	if proxyAddr != "" && resp.StatusCode == http.StatusForbidden &&
+		isPlatformEgressDenial(resp.Header, method, reqURL, host) {
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody)) // cap 1 MiB
@@ -435,6 +446,19 @@ func (c *engineCore) doHTTP(id int64, rawURL string) {
 		ContentLength: &bodyLen,
 		PageTitle:     title,
 	})
+}
+
+// isPlatformEgressDenial 识别平台出网闸拒绝标记。
+// 证明头存在时必须由本进程 HMAC 验真；未带证明头的裸标记依赖录制代理的上游剥除
+// 保证真实性（兼容未签名的平台通道测试桩），直连模式已由调用方按 proxyAddr 排除。
+func isPlatformEgressDenial(h http.Header, method, rawURL, host string) bool {
+	if !strings.EqualFold(strings.TrimSpace(h.Get("X-Artex-Egress-Decision")), "deny") {
+		return false
+	}
+	if strings.TrimSpace(h.Get(traffic.EgressDenialProofHeader)) == "" {
+		return true
+	}
+	return traffic.VerifyEgressDenialHeader(h, method, rawURL, host)
 }
 
 func extractTitle(body []byte) string {

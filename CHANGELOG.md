@@ -1,3 +1,13 @@
+## 0.18.505 — fix(traffic/enrich)：归档 blob 权限与出网拒绝 HMAC 证明（R23c）
+
+**现状（Step3 第 23 轮 S3-23D）**：`traffic/archive.go:165-172` 归档恢复 blob 仍写 `0755/0644` 并跟随软链，绕过 0.18.494 的 `0700/0600` 加固；`traffic/traffic.go:1065` spill 亦 `os.Stat` 跟随软链；`enrich/enrich.go:422-427` 仅凭 `403 + X-Artex-Egress-Decision: deny` 跳过资产回写，目标站可直接伪造该头（直连模式尤甚）。
+
+**落地**：`ImportArchive`/`spill` 改逐段 `Lstat` 拒软链 + `MkdirAll(0700)` + `O_CREATE|O_EXCL|O_WRONLY|O_NOFOLLOW, 0600` + `hardenBlobTree` 收紧既有桶；录制代理 `sink.Responseheaders` 剥除上游伪造 `X-Artex-Egress-*`，出网拒绝改签发绑定 method/URL/host/reasonCode/task 的进程内 HMAC 证明头 `X-Artex-Egress-Proof`，`enrich` 仅在经平台代理且验真时跳过资产回写。出网闸、证据录制与资产写入语义零放宽。
+
+**验证**：先红后绿，6 项 traffic 与伪造 deny/enrich 断言转绿；`./traffic`（29.6s）/`./enrich` 整包含 `TestW4c*`/`TestW3E*`/归档回归全绿；`go build ./...`/`go vet`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.504 — fix(tier0/printf)：闭合 $...转义失配、动态宽精度与格式预编译（R23a，A-16）
 
 **现状（Step3 第 23 轮 S3-23C）**：0.18.482 的 printf 格式化模拟仍有 2 项 P1 误放行与 1 项 P2 CPU DoS——`commandSubstSpans` 把 `$'...\''` 的 `\'` 当闭合引号致栈失配、后续 `$(printf ...)` 全体解码失明（红测 `cat $(printf '%s' $'a\'b') $(printf '/app/jwt\x2ekey')` 放行）；`printfParseDirective` 见 `*` 提前返回吞掉 `%*b`/`%.*b`/`%*.*b` 参数；`printfFormat` 每轮重扫 format 致 80KB 输入 8–11s。

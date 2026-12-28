@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // ArchiveSnapshot is the portable traffic subset embedded in one task archive.
@@ -162,14 +163,36 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
 		}
 		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+		if err := checkNoSymlinkPath(filepath.Join(t.dir, "_blobs"), destination); err != nil {
+			return 0, err
+		}
+		if info, err := os.Lstat(destination); err == nil {
+			if !info.Mode().IsRegular() {
+				return 0, fmt.Errorf("归档恢复拒绝非常规 blob %s", destination)
+			}
+		} else if !os.IsNotExist(err) {
+			return 0, err
+		} else {
+			if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
 				return 0, err
 			}
-			if err := os.WriteFile(destination, data, 0o644); err != nil {
+			// O_EXCL|O_NOFOLLOW：绝不覆盖或跟随预置软链；0600 与 Open/hardenBlobTree 口径一致。
+			f, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+			if err != nil {
 				return 0, err
+			}
+			_, werr := f.Write(data)
+			cerr := f.Close()
+			if werr != nil {
+				return 0, werr
+			}
+			if cerr != nil {
+				return 0, cerr
 			}
 		}
+	}
+	if err := hardenBlobTree(filepath.Join(t.dir, "_blobs")); err != nil {
+		return 0, fmt.Errorf("收紧归档恢复 blob 权限: %w", err)
 	}
 	tx, err := t.db.Begin()
 	if err != nil {
@@ -216,6 +239,30 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 		return imported, err
 	}
 	return imported, nil
+}
+
+// checkNoSymlinkPath 逐段 Lstat root→target，拒绝任何预置符号链接（含中间桶目录）：
+// MkdirAll 会跟随中间软链，单靠叶节点 O_NOFOLLOW 拦不住路径穿越。
+func checkNoSymlinkPath(root, target string) error {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("非法 blob 路径 %q", target)
+	}
+	cur := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		st, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("归档恢复拒绝 blob 符号链接 %s", cur)
+		}
+	}
+	return nil
 }
 
 func uniqueArchiveHosts(hosts []string) []string {

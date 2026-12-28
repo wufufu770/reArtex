@@ -652,7 +652,7 @@ func (t *Traffic) egressGate(res http.ResponseWriter, req *http.Request) (bool, 
 					log.Printf("[traffic] CONNECT 端口拒绝入审计链失败: %v", err)
 				}
 			}
-			writeEgressDenied(res, d)
+			writeEgressDenied(res, req, d)
 			return false, errors.New(d.Reason)
 		}
 	}
@@ -667,7 +667,7 @@ func (t *Traffic) egressGate(res http.ResponseWriter, req *http.Request) (bool, 
 			log.Printf("[traffic] 出网判定入审计链失败: %v", err)
 		}
 	}
-	writeEgressDenied(res, d)
+	writeEgressDenied(res, req, d)
 	return false, errors.New(d.Reason)
 }
 
@@ -694,6 +694,114 @@ func (t *Traffic) recordEgressDenial(req *http.Request, d EgressDecision) {
 	t.recordExchange(f, exchangeMeta{TaskID: d.TaskID, Decision: egressDecisionDeny})
 }
 
+// EgressDenialProofHeader 是平台出网闸拒绝响应的进程内 HMAC 证明头。
+// 目标站可以回同名 X-Artex-Egress-Decision 头，但签不出本进程密钥的证明。
+const EgressDenialProofHeader = "X-Artex-Egress-Proof"
+
+const (
+	egressDecisionHeader = "X-Artex-Egress-Decision"
+	egressReasonHeader   = "X-Artex-Egress-Reason"
+	egressTaskOutHeader  = "X-Artex-Egress-Task"
+	egressHeaderPrefix   = "x-artex-egress-"
+)
+
+var canonicalEgressHeaders = map[string]bool{
+	strings.ToLower(egressDecisionHeader):    true,
+	strings.ToLower(egressReasonHeader):      true,
+	strings.ToLower(egressTaskOutHeader):     true,
+	strings.ToLower(EgressDenialProofHeader): true,
+}
+
+// egressDenialProof 用进程内 egressSecret 绑定具体请求与判定：
+// 拒绝标记不可伪造、不可篡改、不可跨请求重放。
+func egressDenialProof(method, rawURL string, d EgressDecision) string {
+	msg := strings.Join([]string{
+		"artex-egress-deny-v1", method, rawURL, d.Host, d.ReasonCode, egressTaskHeader(d.TaskID),
+	}, "\n")
+	mac := hmac.New(sha256.New, egressSecret)
+	mac.Write([]byte(msg))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func egressHeaderValue(h http.Header, name string) string {
+	if h == nil {
+		return ""
+	}
+	if v := h.Get(name); v != "" {
+		return v
+	}
+	for k, vals := range h {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+// VerifyEgressDenialHeader 校验 403 拒绝标记是否由本进程出网闸签发。
+func VerifyEgressDenialHeader(h http.Header, method, rawURL, host string) bool {
+	if h == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(egressHeaderValue(h, egressDecisionHeader)), "deny") {
+		return false
+	}
+	taskID, err := strconv.ParseInt(strings.TrimSpace(egressHeaderValue(h, egressTaskOutHeader)), 10, 64)
+	if err != nil {
+		taskID = 0
+	}
+	d := EgressDecision{
+		Host:       host,
+		ReasonCode: egressHeaderValue(h, egressReasonHeader),
+		TaskID:     taskID,
+	}
+	want := egressDenialProof(method, rawURL, d)
+	return hmac.Equal([]byte(strings.TrimSpace(egressHeaderValue(h, EgressDenialProofHeader))), []byte(want))
+}
+
+// stripForgedEgressHeaders 剥除上游响应中全部 X-Artex-Egress-* 头；
+// 仅当证明对本请求验真时放行平台拨号守卫签发的固定四头（防目标站伪造/重放）。
+func stripForgedEgressHeaders(h http.Header, method, rawURL, host string) {
+	if h == nil {
+		return
+	}
+	authentic := VerifyEgressDenialHeader(h, method, rawURL, host)
+	for k := range h {
+		lk := strings.ToLower(k)
+		if !strings.HasPrefix(lk, egressHeaderPrefix) {
+			continue
+		}
+		if !authentic || !canonicalEgressHeaders[lk] {
+			delete(h, k) // 非规范大小写键 Del 会先规范化，必须按原键删
+		}
+	}
+}
+
+func setEgressDenialHeaders(h http.Header, req *http.Request, d EgressDecision) {
+	method, rawURL := "", ""
+	if req != nil {
+		method = req.Method
+		if req.URL != nil {
+			rawURL = req.URL.String()
+		}
+	}
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	// 机器可读的判定头：客户端（WebFetch 等）据此把拒绝归类，而不是把 403
+	// 当目标站响应。头值只用 ASCII（reason 的完整中文文案在正文里）。
+	h.Set(egressDecisionHeader, "deny")
+	if d.ReasonCode != "" {
+		h.Set(egressReasonHeader, d.ReasonCode)
+	}
+	h.Set(egressTaskOutHeader, egressTaskHeader(d.TaskID))
+	h.Set(EgressDenialProofHeader, egressDenialProof(method, rawURL, d))
+}
+
+// WriteEgressDenial 供同进程代理验证/测试桩复现平台拒绝响应；
+// 生产路径由 egressGate 调用 writeEgressDenied。
+func WriteEgressDenial(res http.ResponseWriter, req *http.Request, d EgressDecision) {
+	writeEgressDenied(res, req, d)
+}
+
 // writeEgressDenied 回一条明确的拒绝响应。
 //
 // 为什么自己写而不是让代理回 407：407 的语义是「代理要认证」，agent 收到会
@@ -702,15 +810,8 @@ func (t *Traffic) recordEgressDenial(req *http.Request, d EgressDecision) {
 //
 // 副作用：go-mitmproxy 在我们拒绝之后还会再写一次 407 兜底，Go 会打一行
 // "superfluous response.WriteHeader" 日志 —— 那是它自己的兜底，不影响我们回的 403。
-func writeEgressDenied(res http.ResponseWriter, d EgressDecision) {
-	res.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	// 机器可读的判定头：客户端（WebFetch 等）据此把拒绝归类，而不是把 403
-	// 当目标站响应。头值只用 ASCII（reason 的完整中文文案在正文里）。
-	res.Header().Set("X-Artex-Egress-Decision", "deny")
-	if d.ReasonCode != "" {
-		res.Header().Set("X-Artex-Egress-Reason", d.ReasonCode)
-	}
-	res.Header().Set("X-Artex-Egress-Task", egressTaskHeader(d.TaskID))
+func writeEgressDenied(res http.ResponseWriter, req *http.Request, d EgressDecision) {
+	setEgressDenialHeaders(res.Header(), req, d)
 	res.WriteHeader(http.StatusForbidden)
 	fmt.Fprintf(res, "出网被任务范围拦截：%s\n目标：%s\n任务：%s\n修复：%s\n",
 		d.Reason, d.Host, egressTaskLabel(d.TaskID), egressRepairHint(d))
@@ -983,7 +1084,7 @@ func (g *egressDialProxy) handleConnect(w http.ResponseWriter, req *http.Request
 	conn, err := egressDialOnce(req.Context(), "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		log.Printf("[traffic] 上游拨号被出网守卫拒绝 %s:%s: %v", host, port, err)
-		w.Header().Set("X-Artex-Egress-Decision", "deny")
+		setEgressDenialHeaders(w.Header(), req, EgressDecision{Host: host, ReasonCode: "blocked_address"})
 		http.Error(w, "出网被拨号守卫拦截（受限地址或解析失败）", http.StatusForbidden)
 		return
 	}
@@ -1023,7 +1124,7 @@ func (g *egressDialProxy) handlePlainHTTP(w http.ResponseWriter, req *http.Reque
 	}
 	if err := EgressPolicy.CheckDestination(req.Context(), host); err != nil {
 		log.Printf("[traffic] 明文上游拨号被出网守卫拒绝 %s: %v", host, err)
-		w.Header().Set("X-Artex-Egress-Decision", "deny")
+		setEgressDenialHeaders(w.Header(), req, EgressDecision{Host: host, ReasonCode: "blocked_address"})
 		http.Error(w, "出网被拨号守卫拦截（受限地址或解析失败）", http.StatusForbidden)
 		return
 	}
