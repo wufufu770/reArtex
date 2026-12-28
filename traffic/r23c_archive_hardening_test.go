@@ -197,8 +197,12 @@ func TestR23CSpillNoFollowSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	sb := tr.spill(body, "application/octet-stream")
-	if sb.hash != hash {
-		t.Fatalf("spill hash=%q，期望 %q", sb.hash, hash)
+	// 叶软链不得跟随，也不得声称已落盘该 hash（读取侧 Lstat 排除软链）。
+	if sb.hash != "" {
+		t.Fatalf("spill 对预置叶软链声称了 hash=%q，期望回退内联（hash 空）", sb.hash)
+	}
+	if len(sb.inline) == 0 {
+		t.Fatal("spill 回退内联后正文为空")
 	}
 	st, err := os.Lstat(outside)
 	if err != nil {

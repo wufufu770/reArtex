@@ -292,6 +292,12 @@ func Open(dir, addr string) (*Traffic, error) {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
+		// Chmod/hardenBlobTree 之前先排除预置软链：Chmod 会跟随软链改动外部目录权限。
+		if st, err := os.Lstat(d); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("拒绝符号链接目录 %s", d)
+		} else if err != nil {
+			return nil, err
+		}
 		// t.TempDir / 已有目录不受 MkdirAll 的 perm 参数影响，显式收紧。
 		if err := os.Chmod(d, 0o700); err != nil {
 			return nil, err
@@ -1100,6 +1106,11 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 				log.Printf("[traffic] 收紧 blob %s 权限失败：%v", h, err)
 			}
 		}
+	} else {
+		// 预置叶软链/非常规文件：不跟随、不覆盖，也不得声称已落盘该 hash
+		// （读取侧 Lstat 排除软链，落一个读不出的 blob 引用会破坏证据完整性）。
+		log.Printf("[traffic] blob %s 预置非常规文件，拒绝跟随：%v", h, err)
+		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
 	sb := storedBody{hash: h, index: indexText()}
 	if text {
@@ -1242,7 +1253,8 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin"),
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash[2:4], hash+".bin"),
 	} {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		// Lstat 排除符号链接（os.Stat 会跟随预置叶软链读到外部文件）。
+		if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() {
 			return p, nil
 		}
 	}
@@ -1257,14 +1269,18 @@ func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	f, err := os.Open(p)
+	// O_NOFOLLOW 兜住 Lstat 与 Open 之间的叶软链替换窗口。
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, 0, err
 	}
 	st, err := f.Stat()
-	if err != nil {
+	if err != nil || !st.Mode().IsRegular() {
 		f.Close()
-		return nil, 0, err
+		if err != nil {
+			return nil, 0, err
+		}
+		return nil, 0, fmt.Errorf("blob %s 非常规文件", hash)
 	}
 	return f, st.Size(), nil
 }

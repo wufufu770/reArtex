@@ -1,3 +1,13 @@
+## 0.18.510 — fix(egress/blobs)：HMAC host 归一/去裸 deny/根软链防护（R24c）
+
+**现状（Step3 第 24 轮 S3-24C 发现 2/3/4）**：出网拒绝 HMAC 签侧 host 小写、验侧保留大写致合法拒绝被误剥；`enrich.isPlatformEgressDenial` 对空证明头直接放行，目标可伪造裸 `X-Artex-Egress-Decision: deny` 屏蔽资产状态；`checkNoSymlinkPath` 未检 `_blobs` 根、`blobPath`/`Blob` 读侧跟随软链、`Open` 对软链根 chmod。
+
+**落地**：签验两端统一 `strings.ToLower(strings.TrimSpace(host))`；`enrich` 删除裸标记放行分支，统一要求 `traffic.VerifyEgressDenialHeader` 验真（测试桩补签）；`checkNoSymlinkPath`/`Open` 起始 `Lstat` 拒根软链，`blobPath`/`Blob` 改 `Lstat` + `O_NOFOLLOW` 常规文件校验，`spill` 遇预置叶软链回退内联。出网闸与证据完整性零放宽。
+
+**验证**：先红后绿，10 条 `TestR24C*` 与 `TestR23C*`/`TestW4c*` 全 PASS；`./traffic`（30.1s）/`./enrich` 定向全包全绿；`go build ./...`/`go vet`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.509 — fix(tier0/printf)：非法转换指令 args[-1] 越界 panic 修复（R24a，A-16）
 
 **现状（Step3 第 24 轮 S3-24C 发现 1，P1）**：0.18.504 的 `printfParseDirective` 对非法转换字符（`%p`/`%m`）返回 `argCount=0`，`compilePrintfFormat` 仍生成消费参数的 `printfSeg`，`printfFormat` 取 `args[ai+0-1]` → `args[-1]` 越界 panic（Stage-1 `CheckInputPaths` 与 `guard.ShortCircuit` 双入口可达且无 recover；先钉断言实测复现 panic）。

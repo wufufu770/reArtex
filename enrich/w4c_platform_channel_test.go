@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/traffic"
 )
 
 func TestW4cEnrichPlatformChannelHeader(t *testing.T) {
@@ -53,9 +55,13 @@ func TestW4cEnrichSkipsEgressDeny403(t *testing.T) {
 	var seenChannel string
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenChannel = r.Header.Get("X-Artex-Channel")
-		w.Header().Set("X-Artex-Egress-Decision", "deny")
-		w.Header().Set("X-Artex-Egress-Reason", "unattributed")
-		w.WriteHeader(http.StatusForbidden)
+		// 平台出网闸真拒绝：按导出接口补签 HMAC 证明头（裸 deny 头一律不认）。
+		traffic.WriteEgressDenial(w, r, traffic.EgressDecision{
+			Host:       "10.99.0.7",
+			Allowed:    false,
+			Reason:     "未携带任务身份，拒绝出网",
+			ReasonCode: "unattributed",
+		})
 	}))
 	defer proxy.Close()
 

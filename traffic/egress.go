@@ -714,9 +714,13 @@ var canonicalEgressHeaders = map[string]bool{
 
 // egressDenialProof 用进程内 egressSecret 绑定具体请求与判定：
 // 拒绝标记不可伪造、不可篡改、不可跨请求重放。
+//
+// host 统一按 egressDestinationHost 口径小写去空白：签侧走判定结果（小写），
+// 验侧可能拿到 URL.Hostname()/资产原始 URL 保留大小写，不归一化会让大写主机
+// 的合法拒绝证明验真失败。
 func egressDenialProof(method, rawURL string, d EgressDecision) string {
 	msg := strings.Join([]string{
-		"artex-egress-deny-v1", method, rawURL, d.Host, d.ReasonCode, egressTaskHeader(d.TaskID),
+		"artex-egress-deny-v1", method, rawURL, strings.ToLower(strings.TrimSpace(d.Host)), d.ReasonCode, egressTaskHeader(d.TaskID),
 	}, "\n")
 	mac := hmac.New(sha256.New, egressSecret)
 	mac.Write([]byte(msg))
@@ -751,7 +755,7 @@ func VerifyEgressDenialHeader(h http.Header, method, rawURL, host string) bool {
 		taskID = 0
 	}
 	d := EgressDecision{
-		Host:       host,
+		Host:       strings.ToLower(strings.TrimSpace(host)), // 与 egressDestinationHost / egressDenialProof 同口径
 		ReasonCode: egressHeaderValue(h, egressReasonHeader),
 		TaskID:     taskID,
 	}

@@ -241,9 +241,17 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 	return imported, nil
 }
 
-// checkNoSymlinkPath 逐段 Lstat root→target，拒绝任何预置符号链接（含中间桶目录）：
+// checkNoSymlinkPath 先校验 root 自身，再逐段 Lstat root→target，
+// 拒绝任何预置符号链接（含 root 自身与中间桶目录）：
 // MkdirAll 会跟随中间软链，单靠叶节点 O_NOFOLLOW 拦不住路径穿越。
 func checkNoSymlinkPath(root, target string) error {
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		return fmt.Errorf("归档路径根不可用 %s: %w", root, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return fmt.Errorf("归档路径根拒绝符号链接或非目录 %s", root)
+	}
 	rel, err := filepath.Rel(root, target)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("非法 blob 路径 %q", target)

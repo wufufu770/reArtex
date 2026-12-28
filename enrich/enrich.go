@@ -429,11 +429,11 @@ func (c *engineCore) doHTTP(id int64, rawURL string) {
 	}
 	// 出网闸拒绝（403 + X-Artex-Egress-Decision: deny）是平台判定，不是目标站响应；
 	// 仅在确实过本平台录制代理（proxyAddr != ""）时启用跳过分支，避免把 403 写成
-	// 资产状态污染资产图。直连模式下同名头完全由目标站控制；录制代理在转发上游
-	// 响应前剥除全部 X-Artex-Egress-*，因此经代理到达此处的拒绝标记只可能由
-	// writeEgressDenied 签发；带证明头时再做进程内 HMAC 验真（防伪造/篡改/重放）。
+	// 资产状态污染资产图。直连模式下同名头完全由目标站控制；经代理的裸 deny 头
+	// 也可能是漏剥或伪造，必须带本进程 HMAC 证明头并验真通过才认平台判定
+	// （防伪造/篡改/重放；VerifyEgressDenialHeader 内部归一化 host 大小写）。
 	if proxyAddr != "" && resp.StatusCode == http.StatusForbidden &&
-		isPlatformEgressDenial(resp.Header, method, reqURL, host) {
+		traffic.VerifyEgressDenialHeader(resp.Header, method, reqURL, host) {
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody)) // cap 1 MiB
@@ -446,19 +446,6 @@ func (c *engineCore) doHTTP(id int64, rawURL string) {
 		ContentLength: &bodyLen,
 		PageTitle:     title,
 	})
-}
-
-// isPlatformEgressDenial 识别平台出网闸拒绝标记。
-// 证明头存在时必须由本进程 HMAC 验真；未带证明头的裸标记依赖录制代理的上游剥除
-// 保证真实性（兼容未签名的平台通道测试桩），直连模式已由调用方按 proxyAddr 排除。
-func isPlatformEgressDenial(h http.Header, method, rawURL, host string) bool {
-	if !strings.EqualFold(strings.TrimSpace(h.Get("X-Artex-Egress-Decision")), "deny") {
-		return false
-	}
-	if strings.TrimSpace(h.Get(traffic.EgressDenialProofHeader)) == "" {
-		return true
-	}
-	return traffic.VerifyEgressDenialHeader(h, method, rawURL, host)
 }
 
 func extractTitle(body []byte) string {
