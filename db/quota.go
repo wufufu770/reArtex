@@ -159,7 +159,8 @@ type QuotaReservation struct {
 	ConversationID int64
 	// TTL 覆盖默认的 QuotaReservationTTL。
 	TTL time.Duration
-	// Purpose 是额度池用途（execution 主池 90% / finalization 收尾缓冲 10%）。
+	// Purpose 是额度池用途（execution 主池 90% / finalization 收尾缓冲 10%；
+	// 显式旧语义开关下两者均走 100% 全量池、draining 不再放行终态）。
 	// 空值按 execution 处理，保持既有调用方语义不变。
 	Purpose string
 }
@@ -438,11 +439,16 @@ ON CONFLICT (group_id, period_key) DO NOTHING`, groupID, periodKey); err != nil 
 	//（终态总结/证据整理/报告导出）可动用独立缓冲池，且 draining 收尾态允许放行
 	//（parked 仍拒绝）。守卫仍是单条带条件 UPDATE，并发原子性不变。
 	// ceil(budget*10%) = (budget + 9) / 10（整数运算，与 Go 侧 FinalizationBuffer 同口径）。
+	// 显式旧语义开关下恢复 0.18.522 之前口径：执行池 100%、终态不另留缓冲、
+	// draining 与 parked 一样拒绝全部新调用。
 	stateGuard := "q.state = 'active'"
-	limitExpr := "q.budget_tokens - ((q.budget_tokens + 9) / 10)"
-	if purpose == QuotaPurposeFinalization {
-		stateGuard = "q.state IN ('active','draining')"
-		limitExpr = "q.budget_tokens"
+	limitExpr := "q.budget_tokens"
+	if !d.LegacyBudgetWarnOnly() {
+		limitExpr = "q.budget_tokens - ((q.budget_tokens + 9) / 10)"
+		if purpose == QuotaPurposeFinalization {
+			stateGuard = "q.state IN ('active','draining')"
+			limitExpr = "q.budget_tokens"
+		}
 	}
 	guardSQL := `
 UPDATE group_quota_periods p

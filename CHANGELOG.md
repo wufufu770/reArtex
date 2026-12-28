@@ -1,3 +1,13 @@
+## 0.18.547 — feat(p1-12/p1-13)：预算旧语义兼容开关（默认保持架构1.6硬拦截）
+
+**现状（上线前问题清单 P1-12 / P1-13，用户拍板「增加旧语义开关」）**：架构 1.6 使 `token_budgets` 从「只告警」变为 provider 层硬拦截，群组执行池收紧至 90% 留 10% 终态缓冲，属明确语义变更。
+
+**落地**：新增 `db/budget_legacy_gate.go`（`ARTEX_LEGACY_BUDGET_WARN_ONLY` / settings `legacy_budget_warn_only` 严格 bool 解析 + DB 现读与装配快照，非法/缺省/空一律 fail-closed 到架构 1.6 新语义）；显式开启旧语义时 `ReserveTaskBudget` 只记预警放行、群组执行池回 100%、无 `freeze` 且预警文案回旧口径；默认完全保留 1.6 硬拦截/90%+10% 缓冲/冻结逻辑。`.env.example` 附迁移说明。
+
+**验证**：红断言实证旧语义 7 项失败；修复后 `./db`（62.9s）、`./llmrec`（29.6s）、`./server`（29.4s）、`./agent`（17.9s）新旧语义定向全绿；`go build ./...`/`go vet`/gofmt 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.546 — fix(p1-8)：Bash Playwright CLI 持久化与无隔离调用 fail-closed 收口
 
 **现状（上线前问题清单 P1-8）**：2.1 Playwright 隔离仅覆盖 MCP，`skills/playwright-cli/SKILL.md` 教模型用 Bash 跑 `playwright-cli --persistent/--profile=`，Bash 路径完整绕开 `--isolated`、watchdog、RSS/shm 护栏。

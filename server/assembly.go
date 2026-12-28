@@ -44,11 +44,17 @@ import (
 // gate 由 Server 单例持有（C2）：阈值预警的已发记录必须跨 provider 重建存活，
 // 每条链各建一个 gate 会把「已预警」的记忆打散。
 func installQuotaGate(prov llm.Provider, gate *llmrec.QuotaGate) llm.Provider {
+	if gate != nil {
+		// P1-12 / P1-13：刷新旧语义开关的装配期快照（env + settings 单一真相源），
+		// 供无 *DB 的纯函数（预算池/阈值口径）与 *DB 闸门读同一份判定。
+		db.InitLegacyBudgetWarnOnly(gate.PG())
+	}
 	if prov == nil || gate == nil {
 		return prov
 	}
 	// 任务 1.6：任务级 reserve_budget 装在最外层（先于群组预扣），收尾用途
 	// 由 ctx 标记 ⇒ 主池耗尽时动用独立 10% 缓冲池完成终态总结。
+	// 显式旧语义开关下该 provider 只告警不拦截（见 db/budget_legacy_gate.go）。
 	return llmrec.NewQuotaProvider(llmrec.NewTaskBudgetProvider(prov, gate.PG()), gate)
 }
 

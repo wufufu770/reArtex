@@ -20,6 +20,10 @@ import (
 //
 // 未配置 token_budgets 限额时 db.ReserveTaskBudget 返回 (0, nil)，本层不拦截，
 // 保持「无预算部署」既有行为；一旦配置即严格执行。
+//
+// P1-12 / P1-13：仅显式开启 ARTEX_LEGACY_BUDGET_WARN_ONLY / settings.legacy_budget_warn_only
+// 时，token_budgets 退回「只告警不拦截」旧语义（见 db/budget_legacy_gate.go）；
+// 缺省与非法值一律保持上述 fail-closed 新语义。
 
 type finalizationPurposeKey struct{}
 
@@ -87,6 +91,12 @@ func (p *TaskBudgetProvider) reserve(ctx context.Context, req llm.CompletionRequ
 	}
 	id, err := p.pg.ReserveTaskBudget(taskID, estimate.TotalTokens, QuotaPurposeFromContext(ctx))
 	if err != nil {
+		// P1-12 旧语义：仅显式开启时，即使切换瞬间的残留预扣拒绝也降级为预警放行；
+		// 默认新语义/非法开关值绝不进入此分支，仍严格 fail-closed。
+		if p.pg.LegacyBudgetWarnOnly() {
+			log.Printf("[taskbudget] 旧语义预警：任务 %s 预算预扣失败但按旧口径仅告警不拦截: %v", taskID, err)
+			return 0, estimate, nil
+		}
 		return 0, estimate, GroupQuotaRefusal(taskQuotaRefusalCause(err))
 	}
 	return id, estimate, nil

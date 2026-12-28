@@ -26,6 +26,10 @@ import (
 //
 // 未配置 token_budgets 限额时 ReserveTaskBudget 返回 (0, nil)：任务级闸门不启用，
 // 不破坏既有「无配置部署」行为；一旦配置即按 fail-closed 执行预扣。
+//
+// P1-12 / P1-13 旧语义开关（仅显式开启）：恢复 0.18.522 之前口径——
+// token_budgets 只告警不拦截、不另留 10% 终态缓冲、不做 25% 全局扩展冻结。
+// 见 db/budget_legacy_gate.go；默认档位与非法值一律保持上述新语义。
 
 const (
 	QuotaPurposeExecution           = "execution"    // 常规执行（主池 90%）
@@ -52,7 +56,11 @@ func normalizeQuotaPurpose(p string) string {
 }
 
 // FinalizationBuffer 返回 10% 收尾缓冲额度（向上取整，budget<10 时至少留 1）。
+// 显式旧语义开关下返回 0：终态不另留缓冲，群组/任务执行池回归 100%。
 func FinalizationBuffer(budget int64) int64 {
+	if LegacyBudgetWarnOnly() {
+		return 0
+	}
 	if budget <= 0 {
 		return 0
 	}
@@ -68,7 +76,11 @@ func AvailableBudget(budget int64) int64 {
 }
 
 // ExpansionFreezeFloor 返回全局可用池的 25% 冻结线（向上取整）。
+// 显式旧语义开关下返回 0（旧口径无 25% 二级扩展冻结线）。
 func ExpansionFreezeFloor(available int64) int64 {
+	if LegacyBudgetWarnOnly() {
+		return 0
+	}
 	if available <= 0 {
 		return 0
 	}
@@ -78,7 +90,24 @@ func ExpansionFreezeFloor(available int64) int64 {
 // BudgetThresholdLevels 统一 50%/80% 预警与 25% 冻结线的计算口径：
 // 全部基于「扣 10% 缓冲后的可用池」，remaining 是 budget-consumed-reserved
 // （含未用缓冲），因此先扣掉缓冲再算比例。
+// 显式旧语义开关下回落到全量预算的 50%/80% 预警（无缓冲扣减、无 freeze 档）。
 func BudgetThresholdLevels(budget, remaining int64) []string {
+	if LegacyBudgetWarnOnly() {
+		if budget <= 0 {
+			return nil
+		}
+		if remaining < 0 {
+			remaining = 0
+		}
+		levels := make([]string, 0, 2)
+		if remaining*2 <= budget {
+			levels = append(levels, "50")
+		}
+		if remaining*5 <= budget {
+			levels = append(levels, "80")
+		}
+		return levels
+	}
 	avail := AvailableBudget(budget)
 	if avail <= 0 {
 		return nil
@@ -162,6 +191,13 @@ func (d *DB) ReserveTaskBudget(taskID string, estimatedMax int64, purpose string
 	}
 	if b == nil || b.TokenLimit == nil || *b.TokenLimit <= 0 {
 		return 0, nil // 未配置 ⇒ 不启用任务级预扣（不改变无预算部署）
+	}
+	if d.LegacyBudgetWarnOnly() {
+		// P1-12 旧语义：token_budgets 只告警不拦截——不预扣、不改周期账本、
+		// 不拒绝调用；仅记一条明确预警（G-06 的 EvaluateTokenBudget 告警作业照常）。
+		log.Printf("[taskbudget] 旧语义预警（%s / settings.%s）：任务 %s token_budgets=%d，仅告警不拦截",
+			LegacyBudgetWarnOnlyEnvKey, LegacyBudgetWarnOnlySettingKey, taskID, *b.TokenLimit)
+		return 0, nil
 	}
 	budget := *b.TokenLimit
 	buffer := FinalizationBuffer(budget)
