@@ -136,6 +136,25 @@ func databaseIdentity(dsn string) string {
 	return u.Host + u.Path
 }
 
+// databaseEpochKey 在 DSN 身份后附加目标库的 pg_database.oid。
+// 同名库被 DROP/CREATE 重建后 oid 必然变化，从而让 schemaApplied memo 失效并重放 schema.sql。
+func databaseEpochKey(ctx context.Context, conn *sql.Conn, dsn string) (string, error) {
+	base := databaseIdentity(dsn)
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return base, nil
+	}
+	name := strings.TrimPrefix(u.Path, "/")
+	if name == "" {
+		return base, nil
+	}
+	var oid uint32
+	if err := conn.QueryRowContext(ctx, `SELECT oid FROM pg_database WHERE datname=$1`, name).Scan(&oid); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s#oid=%d", base, oid), nil
+}
+
 func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action func(*sql.Conn) error) (err error) {
 	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
@@ -435,8 +454,14 @@ func Open(dsn string) (*DB, error) {
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
-	schemaKey := databaseIdentity(schemaDSN)
 	err = withSchemaMigrationLock(context.Background(), schemaPool, func(conn *sql.Conn) error {
+		// schemaKey 必须包含目标库的 pg_database.oid：测试派生库会被
+		// DROP/CREATE 复用同名，仅按 DSN 字符串做 memo 会在重建后误判
+		// 「schema 已应用」而跳过 schema.sql，导致 conversations 等核心表 42P01。
+		schemaKey, err := databaseEpochKey(context.Background(), conn, dsn)
+		if err != nil {
+			return fmt.Errorf("读取目标库 OID 失败: %w", err)
+		}
 		// schemaDB 的底层连接就是 schemaPool ⇒ 这里的每一次 DDL 都跑在有 DDL
 		// 权限的连接上（受限运行角色建不了表）。
 		schemaDB := &DB{DB: schemaPool}

@@ -1,3 +1,13 @@
+## 0.18.521 — fix(db/open)：schemaApplied memo 按库 oid 失效修复派生库重建 42P01
+
+**现状**：`db.Open` 的 `schemaApplied` memo 仅按 DSN 字符串做键；测试派生库同名 DROP/CREATE 重建后 oid 变化但 memo 仍命中，跳过 `schema.sql` 应用，导致 `EnsureChatGroupSchema` 报 `relation "conversations" does not exist (SQLSTATE 42P01)`，大量 `./db` 用例误 Skip 并拖慢全包。
+
+**落地**：`db/db.go` 新增 `databaseEpochKey`，在 DSN 身份后附加目标库 `pg_database.oid`；同名库重建后 oid 变化即令 memo 失效并重放 `schema.sql` 与内置种子。生产库 schema 应用语义不变。
+
+**验证**：`ARTEX_TEST_PG_DB=artex_test_db scripts/test-isolated.sh ./db -count=1 -timeout 25m` → `EXIT=0`（全包绿，无 42P01 Skip）；`gofmt`/`go build ./db` 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.520 — feat(arch/1.5)：PinnedConstraints 与压缩净释放门槛校验（A-16）
 
 **现状（架构任务 1.5）**：`agent/compact.go:285` before `EstimateTokens*4/3`、`:295` after `len(merged)/4` 口径不一致高估净释放，`:296-301` 只 meter+日志不拦截；`agent/constraints.go:18-21` 读失败静默空串；无 PinnedConstraints 结构体。
