@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
@@ -694,29 +695,88 @@ const (
 	maxQuotaErrorBodyBytes   = 1 << 20
 	quotaErrorBodyHeadBytes  = 64 << 10
 	quotaErrorScanChunkBytes = 8 << 10
+	// quotaErrorScanWindowBytes 是逐块扫描的滚动上下文窗口：覆盖最长配额
+	// marker 与否决正则的实际跨度（远小于 8KiB 块长），避免每块重建并小写化
+	// 整个 1MiB 前缀造成 O(n²) 成本。
+	quotaErrorScanWindowBytes = 1024
 )
 
+// quotaErrorUTF8Carry 返回 b 末尾最多 3 字节的不完整 UTF-8 序列；与下一块
+// 拼合后再入扫描/小写化，防止 8KiB 分块割裂中文配额关键字。
+func quotaErrorUTF8Carry(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return nil
+	}
+	cont := 0
+	for cont < 3 && n-1-cont >= 0 && b[n-1-cont]&0xC0 == 0x80 {
+		cont++
+	}
+	lead := n - 1 - cont
+	if lead < 0 {
+		return nil
+	}
+	want, ok := quotaErrorUTF8LeadLen(b[lead])
+	if !ok || want <= 1+cont {
+		return nil
+	}
+	return b[lead:]
+}
+
+func quotaErrorUTF8LeadLen(lead byte) (int, bool) {
+	switch {
+	case lead < 0x80:
+		return 1, true
+	case lead >= 0xC2 && lead <= 0xDF:
+		return 2, true
+	case lead >= 0xE0 && lead <= 0xEF:
+		return 3, true
+	case lead >= 0xF0 && lead <= 0xF4:
+		return 4, true
+	default:
+		return 0, false
+	}
+}
+
 // scanQuotaErrorBody 流式扫描 429 响应体，最多读 maxQuotaErrorBodyBytes：
-// 从第一块起逐块对已扫前缀做配额判定，跨块关键字与负向条件都能正确识别；
-// 只回传前 quotaErrorBodyHeadBytes 字节作为替换后的响应体。
+// 逐块在「窗口 + 上一块不完整 UTF-8 carry」上做配额与否决判定，跨块关键字与
+// 负向条件都能正确识别；只回传前 quotaErrorBodyHeadBytes 原始字节作为替换体。
 func scanQuotaErrorBody(rc io.ReadCloser) (head []byte, quota bool, readErr error) {
 	defer rc.Close()
 	limited := io.LimitReader(rc, maxQuotaErrorBodyBytes)
 	chunk := make([]byte, quotaErrorScanChunkBytes)
-	var scanned bytes.Buffer
+	var carry []byte
+	var window bytes.Buffer
 	for {
 		n, err := limited.Read(chunk)
 		if n > 0 {
+			data := chunk[:n]
 			if remain := quotaErrorBodyHeadBytes - len(head); remain > 0 {
-				head = append(head, chunk[:min(n, remain)]...)
+				head = append(head, data[:min(n, remain)]...)
 			}
-			scanned.Write(chunk[:n])
-			lower := strings.ToLower(scanned.String())
+			window.Write(carry)
+			window.Write(data)
+			lower := strings.ToLower(window.String())
 			if isQuotaVetoMessage(lower) {
 				// 负向否决单调：后续字节不可能翻案，立即停读。
 				return head, false, nil
 			}
-			quota = isQuotaExhaustedLower(lower)
+			if isQuotaExhaustedLower(lower) {
+				quota = true
+			}
+			// 滚动窗口收敛到尾部 quotaErrorScanWindowBytes（按 UTF-8 rune
+			// 边界切），末尾最多 3 字节不完整序列留作 carry 与下一块拼合。
+			b := window.Bytes()
+			if len(b) > quotaErrorScanWindowBytes {
+				cut := len(b) - quotaErrorScanWindowBytes
+				for cut < len(b) && !utf8.RuneStart(b[cut]) {
+					cut++
+				}
+				b = b[cut:]
+			}
+			carry = append(carry[:0], quotaErrorUTF8Carry(b)...)
+			window.Reset()
+			window.Write(b[:len(b)-len(carry)])
 		}
 		if err != nil {
 			if err == io.EOF {

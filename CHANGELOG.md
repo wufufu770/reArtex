@@ -1,3 +1,13 @@
+## 0.18.508 — fix(recon/nuclei/quota)：凭据回显收口与流式 UTF-8 窗口扫描（R23e）
+
+**现状（Step3 第 23 轮 S3-23B 发现 4/5 + S3-23C 发现 4）**：`recon_api.go` 底层 DB/传输错误原文回显响应/`verify_error`/审计链；Nuclei 订阅 URL 未拒 userinfo 且审计与失败 run 明文落凭据；`agent/provider.go` `scanQuotaErrorBody` 8KiB 分块割裂中文 UTF-8 并对已扫前缀 O(n²) 小写化（1MiB 实测 70MB 分配/108s）。
+
+**落地**：recon 除 verify 保留既有 200 `ok:false` + 固定原因外统一 `writeSourceErr` 500 固定文案 + 服务端日志，`verify_error`/`auditRecon` 只写固定脱敏原因；Nuclei 校验拒 userinfo/query/fragment，审计与 git/失败 run 错误统一 `redactExternalURL`/`redactExternalTransportError`；`scanQuotaErrorBody` 改 1024B 滚动窗口 + 末尾 ≤3B 不完整 UTF-8 carry，保持 64KiB 有界回传与 402 归一化。
+
+**验证**：先红后绿，`TestR23E*` 5/5 + `TestW3B*` 与既有配额/测绘/Nuclei 套件全绿（server 38.1s + agent 1.4s + 3.4s）；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.507 — fix(limiter/workspace)：登录限速有界/workspace FIFO/mp-runtime Cookie/验证错误归一（R23b）
 
 **现状（Step3 第 23 轮 S3-23A 发现 1/2/3 + S3-23B 发现 2）**：登录限速 maxKeys 裁剪受 2min TTL 清扫门控且按 IP+用户名建键，随机用户名可无界增长并驱逐 `ARTEX` 退避桶；workspace `O_NOFOLLOW` 无 `O_NONBLOCK` 致 FIFO 打开永久挂起请求 goroutine；`/mp-runtime/` 整段删 `Cookie` 打断被测运行时会话；`truncateValidationError` 未归一非法 UTF-8 仍可触发 PG 22021。

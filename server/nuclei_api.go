@@ -194,7 +194,7 @@ func (s *Server) nucleiSaveSourceHandler(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.auditNuclei("nuclei_subscription_saved", map[string]any{"id": id, "name": body.Name, "kind": body.Kind, "url": body.URL, "schedule": schedule, "enabled": enabled})
+	s.auditNuclei("nuclei_subscription_saved", map[string]any{"id": id, "name": body.Name, "kind": body.Kind, "url": redactExternalURL(body.URL), "schedule": schedule, "enabled": enabled})
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
 }
 
@@ -307,6 +307,10 @@ func (s *Server) nucleiRunsHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) auditNuclei(action string, payload map[string]any) {
 	if s.m == nil || s.m.pg == nil {
 		return
+	}
+	// 纵深：任何经本面落链的 URL 只保留 scheme://host/…。
+	if raw, ok := payload["url"].(string); ok {
+		payload["url"] = redactExternalURL(raw)
 	}
 	if _, err := s.m.pg.AppendAuditEvent(db.AuditEvent{
 		Actor: "operator", ToolName: "nuclei", Action: action,

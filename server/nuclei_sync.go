@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,13 +67,22 @@ func sanitizeNucleiSourceName(name string) string {
 }
 
 // validateNucleiSourceURL 校验订阅源 URL：https:// 或本地已存在目录。
+// 凭据不进 URL（与 :14 卡面口径对齐）：解析后拒 userinfo/query/fragment，
+// 错误文案固定不回显原 URL，避免凭据经 400/审计/失败 run 外泄。
 // 返回 (isLocal, error)。
-func validateNucleiSourceURL(url string) (bool, error) {
-	u := strings.TrimSpace(url)
+func validateNucleiSourceURL(raw string) (bool, error) {
+	u := strings.TrimSpace(raw)
 	if u == "" {
 		return false, errors.New("订阅源 URL 不能为空")
 	}
+	parsed, perr := url.Parse(u)
+	if perr != nil || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false, errors.New("订阅源 URL 不允许 userinfo、query 或 fragment（凭据不进 URL）")
+	}
 	if strings.HasPrefix(u, "https://") {
+		if parsed.Scheme != "https" || parsed.Host == "" {
+			return false, errors.New("订阅源 URL 不是合法的 https 地址")
+		}
 		return false, nil
 	}
 	// 本地目录（绝对路径）：必须已存在（测试夹具/内网镜像）。相对路径拒绝——
@@ -81,9 +91,9 @@ func validateNucleiSourceURL(url string) (bool, error) {
 		if st, err := os.Stat(u); err == nil && st.IsDir() {
 			return true, nil
 		}
-		return false, fmt.Errorf("本地订阅源目录不存在: %s", u)
+		return false, errors.New("本地订阅源目录不存在或不可读")
 	}
-	return false, fmt.Errorf("订阅源 URL 只允许 https:// 或本地绝对路径目录: %q", u)
+	return false, errors.New("订阅源 URL 只允许 https:// 或本地绝对路径目录")
 }
 
 // nucleiYAMLMeta 是模板文件里同步器关心的最小元数据子集。
@@ -200,7 +210,12 @@ func runNucleiGit(ctx context.Context, dir string, args ...string) error {
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, trunc(string(out), 300))
+		// git argv（clone URL 带 userinfo/query）与输出都可能回显凭据，
+		// 统一脱敏后上抛，调用方与失败 run 不得落明文。
+		return fmt.Errorf("git %s: %s: %s",
+			redactExternalURLsInText(strings.Join(args, " ")),
+			redactExternalTransportError(err),
+			redactExternalURLsInText(trunc(string(out), 300)))
 	}
 	return nil
 }
@@ -293,7 +308,7 @@ func SyncNucleiSource(ctx context.Context, pg *db.DB, dataDir string, sub *db.Nu
 func recordNucleiFailure(pg *db.DB, sourceID int64, started time.Time, cause error) {
 	_, _ = pg.RecordNucleiSyncRun(&db.NucleiSyncRun{
 		SourceID: sourceID, StartedAt: started,
-		Error: trunc(cause.Error(), 500),
+		Error: trunc(redactExternalURLsInText(cause.Error()), 500),
 	})
 }
 

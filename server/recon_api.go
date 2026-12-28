@@ -24,6 +24,11 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+// reconVerifyFailureReason 是验证失败落库/入审计链的固定脱敏原因：底层
+// DB/传输错误原文（可能含表名、SQL、端点 URL 或凭据路径）只经 writeSourceErr
+// 记服务端日志，绝不原样写给客户端、verify_error 或审计链。
+const reconVerifyFailureReason = "凭据或数据源不可用"
+
 // reconRoutes 注册 /api/recon/*（requireAuth 之内）。
 func (s *Server) reconRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/recon/sources", s.reconListHandler)
@@ -53,7 +58,7 @@ func (s *Server) reconListHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	sources, err := pg.ListReconSources()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeSourceErr(w, "recon", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sources": sources})
@@ -83,7 +88,7 @@ func (s *Server) reconCredentialHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := pg.SaveReconSourceCredential(name, body.Credential); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeSourceErr(w, "recon", err)
 		return
 	}
 	// 审计只记源名与动作，凭据值绝不入链。
@@ -106,25 +111,27 @@ func (s *Server) reconVerifyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	client, err := s.buildReconClient(name, "", "")
 	if err != nil {
-		if merr := pg.MarkReconSourceVerified(name, err.Error()); merr != nil {
+		if merr := pg.MarkReconSourceVerified(name, reconVerifyFailureReason); merr != nil {
 			log.Printf("[recon] 验证失败态落库失败 source=%s: %v", name, merr)
 		}
-		s.auditRecon("recon_verify_failed", map[string]any{"source": name, "error": trunc(err.Error(), 200)})
+		s.auditRecon("recon_verify_failed", map[string]any{"source": name, "error": reconVerifyFailureReason})
 		agent.InvalidateAssembly()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		log.Printf("[recon] 验证客户端构建失败 source=%s: %v", name, err)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": reconVerifyFailureReason})
 		return
 	}
 	if verr := client.Verify(r.Context()); verr != nil {
-		if merr := pg.MarkReconSourceVerified(name, verr.Error()); merr != nil {
+		if merr := pg.MarkReconSourceVerified(name, reconVerifyFailureReason); merr != nil {
 			log.Printf("[recon] 验证失败态落库失败 source=%s: %v", name, merr)
 		}
-		s.auditRecon("recon_verify_failed", map[string]any{"source": name, "error": trunc(verr.Error(), 200)})
+		s.auditRecon("recon_verify_failed", map[string]any{"source": name, "error": reconVerifyFailureReason})
 		agent.InvalidateAssembly()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": verr.Error()})
+		log.Printf("[recon] 验证失败 source=%s: %v", name, verr)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": reconVerifyFailureReason})
 		return
 	}
 	if err := pg.MarkReconSourceVerified(name, ""); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeSourceErr(w, "recon", err)
 		return
 	}
 	s.seedReconTools()         // 首次验证成功即播种工具行（首插默认绑定）
@@ -152,7 +159,7 @@ func (s *Server) reconToggleHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.SetReconSourceEnabled(name, *body.Enabled); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeSourceErr(w, "recon", err)
 		return
 	}
 	s.auditRecon("recon_source_toggled", map[string]any{"source": name, "enabled": *body.Enabled})
