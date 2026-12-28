@@ -81,7 +81,8 @@ const (
 var blobHashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Store 实现 BlobStore。mu 串行化本进程的 Put 与 GC，避免「先写物理、后写
-// 逻辑引用」窗口内 GC 误删刚落盘的字节；跨进程由 GC 的 TTL + 引用集合兜底。
+// 逻辑引用」窗口内 GC 误删刚落盘的字节；跨进程由 GC 的 TTL + 引用集合兜底
+// （P1-18：请求路径失败时绝不做跨进程 os.Remove）。
 type Store struct {
 	Root string
 	DB   *db.DB
@@ -204,6 +205,8 @@ func hardenDir(root, dir string) error {
 
 // writeBlob 按内容寻址落一份物理文件。已存在同 hash 文件时校验长度与 sha256，
 // 不重写正文，只收紧权限到 0600；任何软链/非常规文件/内容不符一律拒绝。
+// 唯一的 os.Remove 只针对 O_EXCL 本调用独占新建但写失败的半截文件（其 hash
+// 校验必然不过，不可能已有任何逻辑引用），绝不删已完整落盘的共享物理文件。
 func writeBlob(root, hash string, data []byte) (created bool, err error) {
 	// 先以 0700 建好 _blobs 根（Lstat 排除预置软链），再逐段检查目标路径。
 	if err := hardenDir(root, filepath.Join(root, "_blobs")); err != nil {
@@ -288,21 +291,15 @@ func (s *Store) Put(taskID int64, data []byte) (BlobRef, error) {
 	if err := s.DB.EnsureBlobStoreSchema(); err != nil {
 		return BlobRef{}, err
 	}
-	created, err := writeBlob(s.Root, hash, data)
-	if err != nil {
+	// P1-18：物理文件是跨进程内容寻址共享的，逻辑引用在下面的事务才提交。
+	// 本进程事务失败时不得按「本进程可见的 count(*)=0」做 os.Remove ——
+	// 另一进程可能恰好在同一物理文件上提交了引用（或紧接着提交），删除会制造
+	// 悬空引用。失败只丢弃本进程局部状态（created 标记），已完整落盘的物理文件
+	// 统一交给 GC 按 live 集合（blobstore_refs / traffic_evidence_snapshots /
+	// Protected）+ TTL 回收。
+	if _, err := writeBlob(s.Root, hash, data); err != nil {
 		return BlobRef{}, err
 	}
-	// 若逻辑引用未登记成功且物理文件是本调用新建的、全库也无其它引用，清理孤儿文件。
-	committed := false
-	defer func() {
-		if committed || !created {
-			return
-		}
-		var n int
-		if err := s.DB.QueryRow(`SELECT count(*) FROM blobstore_refs WHERE blob_hash=$1`, hash).Scan(&n); err == nil && n == 0 {
-			_ = os.Remove(filepath.Join(s.blobsRoot(), "sha256", hash[:2], hash+".bin"))
-		}
-	}()
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return BlobRef{}, err
@@ -348,7 +345,6 @@ VALUES($1,$2,$3,'temp',$4,$4) ON CONFLICT (task_id, blob_hash) DO NOTHING`,
 	if err := tx.Commit(); err != nil {
 		return BlobRef{}, err
 	}
-	committed = true
 	return ref, nil
 }
 
@@ -545,7 +541,8 @@ ON CONFLICT (task_id) DO UPDATE SET quota_bytes=EXCLUDED.quota_bytes, updated_at
 }
 
 // GC 只回收超过 TTL 的 temp 未引用逻辑行及其不再被任何逻辑引用/证据/宿主保护
-// 的物理文件；已挂证据对象（state='evidence'）与未到期临时输出一律保留。
+// 的物理文件（含 Put 事务失败留下的孤儿物理文件，见 P1-18）；已挂证据对象
+// （state='evidence'）与未到期临时输出一律保留。
 func (s *Store) GC(ctx context.Context) error {
 	if s == nil || s.DB == nil {
 		return errors.New("blobstore 未装配数据库")

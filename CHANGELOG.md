@@ -1,3 +1,13 @@
+## 0.18.541 — fix(p1-18)：BlobStore Put 失败不再跨进程删物理文件
+
+**现状（上线前问题清单 P1-18）**：`blobstore.Store.Put` 事务失败后按进程内视图 `SELECT count(*) FROM blobstore_refs` 为 0 即 `os.Remove` 物理文件，可误删另一进程刚提交引用的同 hash 正文。
+
+**落地**：请求路径删除该跨进程清理与 `committed` 标记，仅丢弃本进程局部 `created`；`writeBlob` 只清理本调用 `O_EXCL` 新建且写失败的半截文件；完整孤儿物理文件统一由带 live 集合（PG refs + traffic SQLite `Protected` + TTL）的 GC 回收。
+
+**验证**：红断言精确复现误删；修复后 `TestP118*` 2 例与 `./blobstore` 全包 9/9（44.4s）全绿；`go build ./...`/`go vet ./blobstore`/gofmt/`GOOS=windows go build ./blobstore` 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.540 — fix(p1-14)：traffic_blob 归属门 fail-closed 收口
 
 **现状（上线前问题清单 P1-14）**：`traffic/traffic.go` `callerTaskID` 在范围门未实现 `TaskScopeGate` 时返回 `(0,false,nil)`，`traffic_blob` 仅在 `hasTask` 时做 `(task_id, blob_hash)` 归属校验，任何只注入普通 `ScopeGate` 的宿主/新路径可退回仅 host 判定跨任务读 blob。
