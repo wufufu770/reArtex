@@ -2,10 +2,14 @@ package llmrec
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"iter"
 	"log"
 	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
@@ -77,6 +81,106 @@ func taskQuotaRefusalCause(err error) error {
 	}
 }
 
+// P1-17：任务级请求指纹。只纳入语义字段（任务、预算池、system、messages、
+// tools、采样参数），排除 provider 注入的 CacheControl 等非语义状态；JSON 键序
+// 与工具输入 JSON 格式先规范化，再取 sha256，保证同一逻辑请求重试命中同一
+// request_id（幂等判重），不同请求互不冲突。
+type taskBudgetCanonicalRequest struct {
+	TaskID          string                       `json:"task_id"`
+	Purpose         string                       `json:"purpose"`
+	System          []string                     `json:"system,omitempty"`
+	DynamicBoundary int                          `json:"dynamic_boundary"`
+	Messages        []taskBudgetCanonicalMessage `json:"messages,omitempty"`
+	Tools           []llm.ToolSchema             `json:"tools,omitempty"`
+	MaxTokens       int                          `json:"max_tokens"`
+	Temperature     *float64                     `json:"temperature,omitempty"`
+	Stop            []string                     `json:"stop,omitempty"`
+	Thinking        string                       `json:"thinking,omitempty"`
+	ReasoningEffort string                       `json:"reasoning_effort,omitempty"`
+}
+
+type taskBudgetCanonicalMessage struct {
+	Role    llm.Role                   `json:"role"`
+	Content []taskBudgetCanonicalBlock `json:"content,omitempty"`
+}
+
+type taskBudgetCanonicalBlock struct {
+	Type      llm.BlockType              `json:"type"`
+	Text      string                     `json:"text,omitempty"`
+	Thinking  string                     `json:"thinking,omitempty"`
+	Signature string                     `json:"signature,omitempty"`
+	ID        string                     `json:"id,omitempty"`
+	Name      string                     `json:"name,omitempty"`
+	Input     any                        `json:"input,omitempty"`
+	ToolUseID string                     `json:"tool_use_id,omitempty"`
+	Content   []taskBudgetCanonicalBlock `json:"content,omitempty"`
+	IsError   bool                       `json:"is_error,omitempty"`
+}
+
+func canonicalTaskBudgetToolInput(raw json.RawMessage) any {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return trimmed // 无法解析时原样保留，避免不同非法载荷碰撞
+	}
+	return v
+}
+
+func canonicalTaskBudgetBlocks(blocks []llm.ContentBlock) []taskBudgetCanonicalBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]taskBudgetCanonicalBlock, 0, len(blocks))
+	for _, b := range blocks {
+		out = append(out, taskBudgetCanonicalBlock{
+			Type:      b.Type,
+			Text:      b.Text,
+			Thinking:  b.Thinking,
+			Signature: b.Signature,
+			ID:        b.ID,
+			Name:      b.Name,
+			Input:     canonicalTaskBudgetToolInput(b.Input),
+			ToolUseID: b.ToolUseID,
+			Content:   canonicalTaskBudgetBlocks(b.Content),
+			IsError:   b.IsError,
+		})
+	}
+	return out
+}
+
+func taskBudgetRequestFingerprint(taskID, purpose string, req llm.CompletionRequest) string {
+	payload := taskBudgetCanonicalRequest{
+		TaskID:          strings.TrimSpace(taskID),
+		Purpose:         purpose,
+		System:          req.System,
+		DynamicBoundary: req.DynamicBoundary,
+		Tools:           req.Tools,
+		MaxTokens:       req.MaxTokens,
+		Temperature:     req.Temperature,
+		Stop:            req.Stop,
+		Thinking:        req.Thinking,
+		ReasoningEffort: req.ReasoningEffort,
+	}
+	if len(req.Messages) > 0 {
+		payload.Messages = make([]taskBudgetCanonicalMessage, 0, len(req.Messages))
+		for _, m := range req.Messages {
+			payload.Messages = append(payload.Messages, taskBudgetCanonicalMessage{
+				Role:    m.Role,
+				Content: canonicalTaskBudgetBlocks(m.Content),
+			})
+		}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "" // fail-closed：空 request_id 会让 ReserveTaskBudget 拒绝
+	}
+	sum := sha256.Sum256(raw)
+	return "tb-req-" + hex.EncodeToString(sum[:])
+}
+
 func (p *TaskBudgetProvider) reserve(ctx context.Context, req llm.CompletionRequest) (int64, QuotaEstimate, error) {
 	if p == nil || p.pg == nil {
 		return 0, QuotaEstimate{}, nil
@@ -89,7 +193,12 @@ func (p *TaskBudgetProvider) reserve(ctx context.Context, req llm.CompletionRequ
 	if taskID == "" {
 		return 0, estimate, nil
 	}
-	id, err := p.pg.ReserveTaskBudget(taskID, estimate.TotalTokens, QuotaPurposeFromContext(ctx))
+	purpose := QuotaPurposeFromContext(ctx)
+	requestID := taskBudgetRequestFingerprint(taskID, purpose, req)
+	if requestID == "" {
+		return 0, estimate, GroupQuotaRefusal(errors.New("模型请求指纹计算失败"))
+	}
+	id, err := p.pg.ReserveTaskBudget(taskID, estimate.TotalTokens, purpose, requestID)
 	if err != nil {
 		// P1-12 旧语义：仅显式开启时，即使切换瞬间的残留预扣拒绝也降级为预警放行；
 		// 默认新语义/非法开关值绝不进入此分支，仍严格 fail-closed。

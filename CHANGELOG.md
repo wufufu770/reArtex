@@ -1,3 +1,13 @@
+## 0.18.549 — fix(p1-17)：任务预算预扣稳定 request_id 与幂等判重
+
+**现状（上线前问题清单 P1-17）**：`db/task_budget.go:169 ReserveTaskBudget` 每次随机生成 request_id，`ErrTaskBudgetDuplicateRequest` 幂等分支永不触发；上层重试未 settle 会多次占额。
+
+**落地**：`ReserveTaskBudget(..., requestID ...string)` 向后兼容变参，显式 ID 经 `normalizeTaskBudgetRequestID`（trim/≤128/`[A-Za-z0-9._:-]`，非法 fail-closed），事务内按 `request_id` 判重**优先于额度守卫**，并发同 ID 由唯一冲突兜底；`llmrec/task_budget_gate.go` 由 `CompletionRequest` 规范化结构派生 `tb-req-<sha256>` 稳定指纹（剔除 `CacheControl` 等非语义字段），同一逻辑请求重试得同一 ID。配额原子不超支、TTL 清扫、旧语义开关与错误分类零放宽。
+
+**验证**：12 条新增红→绿断言（含 8 并发同 ID 恰好 1 成功、额度耗尽仍判重、Complete/Stream 重试不触达底层模型、128 边界与 fail-closed 规范化）与 `./llmrec` 全包 58.4s、`./db` 预算定向 62.1s 全绿；`go build ./...`/`go vet`/gofmt 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.548 — fix(p1-7)：任务 scope fail-closed 下沉 DB 与全建任务入口收口
 
 **现状（上线前问题清单 P1-7）**：3.3 的 `createTask` scope fail-closed 仅在 HTTP 单点生效，`db/tasks.go CreateTaskWithOptions` 用 `NormalizeOptionalTaskCompanyIDs` 空即放行，另有 6 个入口（task_hall/session_api/monitor_findings/session_waker/orchestration/edge_tools）可建无 company scope 任务。红断言实证 6 路全部建成空 scope 任务。

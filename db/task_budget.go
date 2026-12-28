@@ -47,6 +47,30 @@ var (
 
 var taskBudgetSeq atomic.Uint64
 
+const taskBudgetRequestIDMaxLen = 128
+
+// normalizeTaskBudgetRequestID 对显式传入的 request_id 做 fail-closed 规范化：
+// trim、限长 ≤128、仅安全字符 [A-Za-z0-9._:-]。非法值直接拒绝而不是回落随机——
+// 回落随机会让调用方误以为请求幂等，实际却每次占一份新额度。
+func normalizeTaskBudgetRequestID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", errors.New("显式传入的任务预算 request_id 不能为空")
+	}
+	if len(id) > taskBudgetRequestIDMaxLen {
+		return "", fmt.Errorf("任务预算 request_id 超长（上限 %d）", taskBudgetRequestIDMaxLen)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':' {
+			continue
+		}
+		return "", errors.New("任务预算 request_id 含非法字符")
+	}
+	return id, nil
+}
+
 // normalizeQuotaPurpose 把空/未知用途收敛成常规执行（fail-closed：未知不升级为缓冲）。
 func normalizeQuotaPurpose(p string) string {
 	if p == QuotaPurposeFinalization {
@@ -171,9 +195,13 @@ func taskBudgetPeriodKey(b *TokenBudget) string {
 
 // ReserveTaskBudget 在高成本调用前原子预扣任务预算（reserve_budget(task_id, estimated_max)）。
 //
+// requestID 为向后兼容变参：不传时生成随机 id（沿用既有调用点）；显式传入时
+// 做 fail-closed 规范化并作为幂等键——同一 request_id 再次预扣返回
+// ErrTaskBudgetDuplicateRequest 且不重复占额（P1-17）。
+//
 // 返回 (0, nil) 表示未配置任务/全局 token_budgets 限额 ⇒ 本闸门不启用；
 // 任何配置存在时的失败（额度不足/重复 request/DB 错）一律返回错误（fail closed）。
-func (d *DB) ReserveTaskBudget(taskID string, estimatedMax int64, purpose string) (int64, error) {
+func (d *DB) ReserveTaskBudget(taskID string, estimatedMax int64, purpose string, requestID ...string) (int64, error) {
 	if err := d.ensureQuotaSchema(); err != nil {
 		return 0, err
 	}
@@ -183,6 +211,19 @@ func (d *DB) ReserveTaskBudget(taskID string, estimatedMax int64, purpose string
 	}
 	if estimatedMax <= 0 {
 		return 0, errors.New("预扣 token 数必须为正")
+	}
+	var reqID string
+	switch len(requestID) {
+	case 0:
+		reqID = fmt.Sprintf("tb-%s-%d-%d", taskID, time.Now().UnixNano(), taskBudgetSeq.Add(1))
+	case 1:
+		var err error
+		reqID, err = normalizeTaskBudgetRequestID(requestID[0])
+		if err != nil {
+			return 0, err
+		}
+	default:
+		return 0, errors.New("任务预算预扣最多传入一个 request_id")
 	}
 	purpose = normalizeQuotaPurpose(purpose)
 	b, err := d.effectiveTaskBudget(taskID)
@@ -202,13 +243,24 @@ func (d *DB) ReserveTaskBudget(taskID string, estimatedMax int64, purpose string
 	budget := *b.TokenLimit
 	buffer := FinalizationBuffer(budget)
 	periodKey := taskBudgetPeriodKey(b)
-	requestID := fmt.Sprintf("tb-%s-%d-%d", taskID, time.Now().UnixNano(), taskBudgetSeq.Add(1))
 
 	tx, err := d.Begin()
 	if err != nil {
 		return 0, fmt.Errorf("开启任务预算预扣事务失败: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
+
+	// 去重优先于额度守卫：即使前一次预扣已用满主池，重复请求也必须判为
+	// ErrTaskBudgetDuplicateRequest，而不是被 ErrTaskBudgetExceeded 掩盖。
+	// 并发同 request_id 由下方 INSERT 的唯一约束兜住。
+	var existingID int64
+	err = tx.QueryRow(`SELECT id FROM task_budget_reservations WHERE request_id=$1`, reqID).Scan(&existingID)
+	if err == nil {
+		return 0, ErrTaskBudgetDuplicateRequest
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("检查任务预扣请求去重失败: %w", err)
+	}
 
 	if _, err := tx.Exec(`
 INSERT INTO task_budget_periods(task_id, period_key, budget_tokens, buffer_tokens)
@@ -247,7 +299,7 @@ UPDATE task_budget_periods p
 	err = tx.QueryRow(`
 INSERT INTO task_budget_reservations(task_id, period_key, request_id, reserved_tokens, purpose, expires_at)
 VALUES ($1,$2,$3,$4,$5, now() + $6::interval)
-RETURNING id`, taskID, periodKey, requestID, estimatedMax, purpose, QuotaReservationTTL).Scan(&resID)
+RETURNING id`, taskID, periodKey, reqID, estimatedMax, purpose, QuotaReservationTTL).Scan(&resID)
 	if err != nil {
 		if quotaUniqueViolation(err) {
 			return 0, ErrTaskBudgetDuplicateRequest
@@ -256,14 +308,14 @@ RETURNING id`, taskID, periodKey, requestID, estimatedMax, purpose, QuotaReserva
 	}
 	// 与群组预扣同走 TI-06 同事务事件入口（不写 audit_events）。
 	payload, err := json.Marshal(map[string]any{
-		"reservation_id": resID, "task_id": taskID, "request_id": requestID,
+		"reservation_id": resID, "task_id": taskID, "request_id": reqID,
 		"tokens": estimatedMax, "purpose": purpose, "period_key": periodKey,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("组装任务预扣事件失败: %w", err)
 	}
 	if _, _, err := d.EnqueueEventTx(tx, &DomainEventRecord{
-		EventID: fmt.Sprintf("taskbudget:reserve:%s:%s", taskID, requestID),
+		EventID: fmt.Sprintf("taskbudget:reserve:%s:%s", taskID, reqID),
 		Type:    EventQuotaReserved,
 		Payload: payload,
 	}); err != nil {
