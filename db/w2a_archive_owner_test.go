@@ -452,35 +452,38 @@ func TestArchiveValidOwnerRowsBoundToTask(t *testing.T) {
 		t.Fatalf("合法归档恢复失败: %v", err)
 	}
 
+	// 仅核查本夹具插入并由归档恢复的行（共享派生库可能含其它任务的存量行）。
 	direct := []struct {
-		table  string
-		column string
-		want   int64
-		text   bool
+		table    string
+		column   string
+		want     int64
+		text     bool
+		pkColumn string
+		pkValue  any
 	}{
-		{"exploration_nodes", "exploration_id", fx.task.ExplorationID, false},
-		{"exploration_edges", "exploration_id", fx.task.ExplorationID, false},
-		{"task_constraints", "exploration_id", fx.task.ExplorationID, false},
-		{"activity", "exploration_id", fx.task.ExplorationID, false},
-		{"side_question_sessions", "task_id", fx.task.ID, false},
-		{"side_question_sessions", "exploration_id", fx.task.ExplorationID, false},
-		{"task_asset_links", "task_id", fx.task.ID, false},
-		{"findings", "task_id", fx.task.ID, false},
-		{"llm_records", "task_id", fx.task.ID, true},
-		{"llm_usage", "task_id", fx.task.ID, true},
-		{"skill_usage", "task_id", fx.task.ID, false},
-		{"tool_usage", "task_id", fx.task.ID, false},
+		{"exploration_nodes", "exploration_id", fx.task.ExplorationID, false, "id", fx.rows.nodeID},
+		{"exploration_edges", "exploration_id", fx.task.ExplorationID, false, "src_id", fx.rows.beginNodeID},
+		{"task_constraints", "exploration_id", fx.task.ExplorationID, false, "id", fx.rows.constraintID},
+		{"activity", "exploration_id", fx.task.ExplorationID, false, "id", fx.rows.activityID},
+		{"side_question_sessions", "task_id", fx.task.ID, false, "session_key", fx.rows.sessionKey},
+		{"side_question_sessions", "exploration_id", fx.task.ExplorationID, false, "session_key", fx.rows.sessionKey},
+		{"task_asset_links", "task_id", fx.task.ID, false, "asset_id", fx.rows.linkAssetID},
+		{"findings", "task_id", fx.task.ID, false, "id", fx.rows.childFindingID},
+		{"llm_records", "task_id", fx.task.ID, true, "id", fx.rows.llmRecordID},
+		{"llm_usage", "task_id", fx.task.ID, true, "id", fx.rows.llmUsageID},
+		{"skill_usage", "task_id", fx.task.ID, false, "id", fx.rows.skillUsageID},
+		{"tool_usage", "task_id", fx.task.ID, false, "id", fx.rows.toolUsageID},
 	}
 	for _, item := range direct {
 		var bad int
 		want := fmt.Sprint(item.want)
 		if item.text {
-			err := fx.d.QueryRow(`SELECT count(*) FROM `+item.table+` WHERE COALESCE(`+item.column+`,'')<>$1`, want).Scan(&bad)
+			err := fx.d.QueryRow(`SELECT count(*) FROM `+item.table+` WHERE `+item.pkColumn+`=$1 AND COALESCE(`+item.column+`,'')<>$2`, item.pkValue, want).Scan(&bad)
 			if err != nil {
 				t.Fatal(err)
 			}
 		} else {
-			err := fx.d.QueryRow(`SELECT count(*) FROM `+item.table+` WHERE COALESCE(`+item.column+`,0)<>$1`, item.want).Scan(&bad)
+			err := fx.d.QueryRow(`SELECT count(*) FROM `+item.table+` WHERE `+item.pkColumn+`=$1 AND COALESCE(`+item.column+`,0)<>$2`, item.pkValue, item.want).Scan(&bad)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -492,7 +495,7 @@ func TestArchiveValidOwnerRowsBoundToTask(t *testing.T) {
 	var badIndirect int
 	if err := fx.d.QueryRow(`SELECT count(*) FROM side_question_requests r
  LEFT JOIN side_question_sessions s ON s.session_key=r.session_key
- WHERE s.task_id IS DISTINCT FROM $1 OR s.exploration_id IS DISTINCT FROM $2`, fx.task.ID, fx.task.ExplorationID).Scan(&badIndirect); err != nil {
+ WHERE r.id=$3 AND (s.task_id IS DISTINCT FROM $1 OR s.exploration_id IS DISTINCT FROM $2)`, fx.task.ID, fx.task.ExplorationID, fx.rows.requestID).Scan(&badIndirect); err != nil {
 		t.Fatal(err)
 	}
 	if badIndirect != 0 {
@@ -500,7 +503,7 @@ func TestArchiveValidOwnerRowsBoundToTask(t *testing.T) {
 	}
 	if err := fx.d.QueryRow(`SELECT count(*) FROM exploration_anchors a
  LEFT JOIN exploration_nodes n ON n.id=a.node_id
- WHERE n.exploration_id IS DISTINCT FROM $1 OR a.asset_id<>$2`, fx.task.ExplorationID, fx.rows.assetID).Scan(&badIndirect); err != nil {
+ WHERE a.node_id=$3 AND (n.exploration_id IS DISTINCT FROM $1 OR a.asset_id<>$2)`, fx.task.ExplorationID, fx.rows.assetID, fx.rows.nodeID).Scan(&badIndirect); err != nil {
 		t.Fatal(err)
 	}
 	if badIndirect != 0 {

@@ -1,3 +1,13 @@
+## 0.18.502 — test(isolation)：测试主密钥/环回逃生/审计密钥派生与归档断言收口（full_serial_501）
+
+**现状（`full_serial_501` 暴露）**：`server/testmain_test.go` 注入的测试主密钥为 32 hex 字符（base64 解为 24 字节）而非 64 hex/32 字节；W1b 出网守卫使套件内环回 httptest 需无条件逃生；`TestArchiveValidOwnerRowsBoundToTask` 对共享派生库全表统计foreign任务的存量行导致假红；直接 `db.Open(dsn)` 的用例未派生审计 HMAC 密钥，撞套件内 HMAC 行误报断裂。
+
+**落地**：测试主密钥改 64 hex（32 字节）；`server/TestMain` 测试进程设 `ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK=1`（生产默认 fail-closed 不变）；`db.Open` 仅 `testing.Testing()` 时按 `config.MasterKey()` 派生 `auditKey`（生产语义不变）；归档归属断言改为仅核查本夹具插入的行（按主键/request_id 过滤）。
+
+**验证**：`TestArchiveValidOwnerRowsBoundToTask`、`TestLLMCheckTriage`、`TestLLMCheckNoKeyFallback`、`TestLLMCheckAudit`、`TestRecorderPersistsRawWireBodies`、`TestStrategyProposalDecideRecordsAudit`、`TestToolLayerSecretPathDeniedAndAudited`、`TestCurrentRolePolicyHotReloadAndFailoverRevision`、`TestAdjudicatorClientLaneMetering` 定向全绿；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.501 — fix(agent/bg-task)：身份持久化/哨兵计数/chatSID 净化/429 流式扫描（W4d）
 
 **现状（替换后审查报告 §3.2 发现 2a/2b/2c/6/7）**：后台任务 PID 身份账纯内存态致重启后旧 running 行只标 lost、孤儿进程组常驻；`killBgProcess` 身份分支 `return nil` 被记成已杀且错误 `%w` 包错变量；`sessionID` 净化只覆盖会话目录，noa/transcript 可路径穿越；429 错误体只读 64KiB 漏判后续配额提示。

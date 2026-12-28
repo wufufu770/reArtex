@@ -46,10 +46,16 @@ func TestMain(m *testing.M) {
 	if strings.TrimSpace(os.Getenv("ARTEX_MASTER_KEY_FILE")) == "" {
 		if dir, err := os.MkdirTemp("", "artex-server-test-master-"); err == nil {
 			p := filepath.Join(dir, "master.key")
-			if err := os.WriteFile(p, []byte("0123456789abcdef0123456789abcdef"), 0o600); err == nil {
+			// config.MasterKey 期望 64 hex 字符（32 字节）或等价 base64。
+			if err := os.WriteFile(p, []byte(strings.Repeat("0123456789abcdef", 4)), 0o600); err == nil {
 				_ = os.Setenv("ARTEX_MASTER_KEY_FILE", p)
 			}
 		}
+	}
+	// 套件内大量 httptest 环回端点（LLM/裁决/录制等）依赖 netguard 环回逃生；
+	// 生产默认仍 fail-closed，仅测试进程显式放开。
+	if strings.TrimSpace(os.Getenv("ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK")) == "" {
+		_ = os.Setenv("ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK", "1")
 	}
 
 	code := runSuite(m, dsn)

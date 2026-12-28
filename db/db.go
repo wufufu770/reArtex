@@ -403,6 +403,14 @@ func Open(dsn string) (*DB, error) {
 	// 注意：这里【不】先 ping 运行期池——全新库上运行角色还不存在，得等下面
 	// 的迁移闭包自举（v9 批次1④）之后再验连通性，否则冷启动被误杀。
 	d := &DB{DB: sqlDB}
+	// 测试期：不少用例直接 db.Open(dsn) 而不经 NewManager；若套件注入了主密钥，
+	// 这里同步派生审计链 HMAC 密钥，避免同派生库内 HMAC 行在「无密钥句柄」下
+	// VerifyAuditChain 误报断裂。生产路径 testing.Testing() 为假，语义逐字不变。
+	if testing.Testing() {
+		if master, err := config.MasterKey(); err == nil && len(master) > 0 {
+			d.auditKey = DeriveAuditKey(master)
+		}
+	}
 	// 迁移连接池：只在配置了迁移连接串时存在。没有它 ⇒ schema 应用走运行期连接。
 	schemaPool := sqlDB
 	if adminDSN != "" {
