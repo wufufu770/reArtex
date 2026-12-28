@@ -36,6 +36,15 @@ func (g scopeGateStub) AllowedHosts(ctx context.Context) ([]string, error) {
 	return g.hosts[id], nil
 }
 
+// TaskID implements TaskScopeGate（1.1 归属门 / P1-14 fail-closed）。
+func (g scopeGateStub) TaskID(ctx context.Context) (int64, error) {
+	id, _ := ctx.Value(scopeTaskKey{}).(int64)
+	if id <= 0 {
+		return 0, fmt.Errorf("缺少任务上下文：读取流量必须绑定到具体任务")
+	}
+	return id, nil
+}
+
 // scopeCtx 造一个带任务号的 ctx。
 func scopeCtx(taskID int64) context.Context {
 	return context.WithValue(context.Background(), scopeTaskKey{}, taskID)
@@ -85,22 +94,22 @@ VALUES(?,'GET / HTTP/1.1','HTTP/1.1 200 OK','',?)`, id, []byte(body)); err != ni
 	write("a-1", "a.example.com", "task A secret body")
 	write("b-1", "b.example.com", "task B credential body")
 
-	blob := func(id, body string) string {
+	blob := func(id, body string, taskID int64) string {
 		sum := sha256.Sum256([]byte(body))
 		hash := hex.EncodeToString(sum[:])
 		path := filepath.Join(dir, "_blobs", "sha256", hash[:2], hash+".bin")
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tr.DB().Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, id); err != nil {
+		if _, err := tr.DB().Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id,task_id) VALUES(?,?,?)`, hash, id, taskID); err != nil {
 			t.Fatal(err)
 		}
 		return hash
 	}
-	return "a-1", "b-1", blob("a-1", "task A spilled body"), blob("b-1", "task B spilled body")
+	return "a-1", "b-1", blob("a-1", "task A spilled body", 1), blob("b-1", "task B spilled body", 2)
 }
 
 // TestTrafficSearchRefusesHostOutsideCallerScope pins the L2 core guarantee:

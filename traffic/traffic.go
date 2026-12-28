@@ -3138,8 +3138,8 @@ UNION SELECT DISTINCT e.host FROM exchange_bodies b JOIN exchanges e ON e.id=b.i
 	return hosts, rows.Err()
 }
 
-// callerTaskID 在范围门提供任务身份时解析调用者 taskID；门未实现 TaskScopeGate
-// 时返回 (0, false)，由调用方保留原有 host 范围判定。
+// callerTaskID 解析范围门的任务身份；门未实现 TaskScopeGate 时 fail-closed
+// 返回 errTrafficScopeUnavailable，禁止退回仅 host 范围判定绕过 (task_id, blob_hash) 归属。
 func (t *Traffic) callerTaskID(ctx context.Context) (int64, bool, error) {
 	holder := t.scope.Load()
 	if holder == nil || holder.gate == nil {
@@ -3147,7 +3147,7 @@ func (t *Traffic) callerTaskID(ctx context.Context) (int64, bool, error) {
 	}
 	tg, ok := holder.gate.(TaskScopeGate)
 	if !ok {
-		return 0, false, nil
+		return 0, false, errTrafficScopeUnavailable
 	}
 	id, err := tg.TaskID(ctx)
 	if err != nil {
@@ -3310,14 +3310,15 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			if hasTask {
-				owned, err := t.blobOwnedByTask(a.Hash, taskID)
-				if err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-				if !owned {
-					return actool.Errorf(errTrafficOutOfScope.Error()), nil
-				}
+			if !hasTask {
+				return actool.Errorf(errTrafficScopeUnavailable.Error()), nil
+			}
+			owned, err := t.blobOwnedByTask(a.Hash, taskID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if !owned {
+				return actool.Errorf(errTrafficOutOfScope.Error()), nil
 			}
 			// 范围门：blob 由内容寻址，落在范围内的引用即可读（字节完全相同）。
 			blobHosts, err := t.blobHosts(a.Hash)

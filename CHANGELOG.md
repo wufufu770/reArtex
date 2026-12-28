@@ -1,3 +1,13 @@
+## 0.18.540 — fix(p1-14)：traffic_blob 归属门 fail-closed 收口
+
+**现状（上线前问题清单 P1-14）**：`traffic/traffic.go` `callerTaskID` 在范围门未实现 `TaskScopeGate` 时返回 `(0,false,nil)`，`traffic_blob` 仅在 `hasTask` 时做 `(task_id, blob_hash)` 归属校验，任何只注入普通 `ScopeGate` 的宿主/新路径可退回仅 host 判定跨任务读 blob。
+
+**落地**：`callerTaskID` 对未实现 `TaskScopeGate`（或门缺失）一律 fail-closed 返回 `errTrafficScopeUnavailable`；`traffic_blob` 强制要求任务归属并移除 `if hasTask` 条件分支；`traffic_scope_test.go` `scopeGateStub` 实现 `TaskID(ctx)` 并在 `blob_refs` Fixture 中写入 `task_id` 与 0700/0600 权限。
+
+**验证**：`go test ./traffic -count=1` 全绿（47.5s，含 `TestTrafficReadsRequireTaskContext`/`TestTrafficSearchRefusesHostOutsideCallerScope`/`TestTrafficBlobEnforcesTaskOwnership`）；`gofmt` 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.539 — fix(p1-6)：WebFuzz 证据同任务/意图归属校验
 
 **现状（上线前问题清单 P1-6）**：`server/webfuzz_gate.go:142-178` 的 exchange SQL 无 `task_id`/`intent_id` 谓词，`findingHint` 仅 `EXISTS(findings.id)` 不校验 `findings.task_id`，兜底取「该任务最新 finding」→ 同项目多任务并发可跨任务错挂证据。
