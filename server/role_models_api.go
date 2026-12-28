@@ -149,6 +149,7 @@ func (s *Server) roleModelsSetHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "profile 无法构建 provider（缺少 API key 或配置非法）："+profile.Name)
 		return
 	}
+	actor := runProfileOperator(r, s.jwtKey)
 	m := &db.RoleModel{
 		Role: role, Vendor: vendorForBaseURL(profile.BaseURL), Model: profile.Model,
 		ProfileName: profile.Name, UpdatedBy: "operator",
@@ -161,14 +162,17 @@ func (s *Server) roleModelsSetHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// ROLE-1：绑定变更留审计（对照 role_policy 的审计口径）。
-	_, _ = s.m.pg.AppendAuditEvent(db.AuditEvent{
-		Actor: "operator", ToolName: "role-models", Action: "role_models.set",
-		Reason: "角色 " + role + " 绑定 " + profile.Name,
-	})
+	// ROLE-1：绑定变更留审计（对照 role_policy 的审计口径）；actor 从已验签 JWT 派生。
 	st := roleCallPoints[role]
-	writeJSON(w, 200, map[string]any{"role": role, "profile_name": profile.Name,
-		"model": profile.Model, "call_point": st.CallPoint, "note": st.Note})
+	out := map[string]any{"role": role, "profile_name": profile.Name,
+		"model": profile.Model, "call_point": st.CallPoint, "note": st.Note}
+	if _, aerr := appendSecurityAudit(s.m.pg, db.AuditEvent{
+		Actor: actor, ToolName: "role-models", Action: "role_models.set",
+		Reason: "角色 " + role + " 绑定 " + profile.Name,
+	}); aerr != nil {
+		out["audit_recorded"] = false
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) roleModelsDeleteHandler(w http.ResponseWriter, r *http.Request) {
@@ -181,12 +185,15 @@ func (s *Server) roleModelsDeleteHandler(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// ROLE-1（0.18.108）：解绑同样留审计。
-	_, _ = s.m.pg.AppendAuditEvent(db.AuditEvent{
-		Actor: "operator", ToolName: "role-models", Action: "role_models.delete",
+	// ROLE-1（0.18.108）：解绑同样留审计，actor 从已验签 JWT 派生。
+	out := map[string]any{"role": role, "fallback": true}
+	if _, aerr := appendSecurityAudit(s.m.pg, db.AuditEvent{
+		Actor: runProfileOperator(r, s.jwtKey), ToolName: "role-models", Action: "role_models.delete",
 		Reason: "角色 " + role + " 解绑（回退默认主模型）",
-	})
-	writeJSON(w, 200, map[string]any{"role": role, "fallback": true})
+	}); aerr != nil {
+		out["audit_recorded"] = false
+	}
+	writeJSON(w, 200, out)
 }
 
 // vendorForBaseURL 按 base_url 在厂商预设表里认家（K-06 注册表的展示性快照；

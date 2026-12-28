@@ -1,3 +1,13 @@
+## 0.18.515 — fix(audit)：11 处安全审计显式判错与硬编码 actor 收口（TODO-B）
+
+**现状（替换后审查报告 §3.4 P2-2 + P1-2 残留硬编码归因）**：11 处 `_, _ = ...AppendAuditEvent` 静默丢弃安全审计失败；4 处 `Actor: "operator"` 未走 JWT 派生。先钉红断言（PG 触发器真实注入审计写失败）实测响应无 `audit_recorded=false`、actor 为 `"operator"`。
+
+**落地**：`server/strategy_learn.go:38-49` 新增 `appendSecurityAudit` 显式判错并 `log.Printf("[audit] 安全审计写入失败 ...")`；11 处清零，凭据拒绝/委派/熔断等面审计失败显式 `audit_recorded=false` 或 fail-closed（`credbreaker.auditFailed` 禁止 `forget` 清冷却窗）；4 处硬编码 `"operator"` 改 `runProfileOperator(r, s.jwtKey)`（`role_models_api.go:154 UpdatedBy` 保留既有测试契约）。
+
+**验证**：`TestTodoP22*` 红→绿（21.4s），`TestRoleModels`/`TestSkillTrust`/`TestPersonalDelegation`/`TestBreaker`/`TestP12`/`TestAuditChain` 定向全绿；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.514 — feat(arch/1.3)：TI-06 事件流重建与同事务入队（生产/消费/Dispatcher）
 
 **现状（架构任务 1.3 / TI-06 事件流重建，审查报告 §1/§4）**：`db/events.go` 只有存储层，`events/` 包已删，零生产/消费方，无同事务入队；`ClaimDueEvents` 已有 60s 租约但 `MarkEventFailed` 与认领重复累加 `attempts`（红测 attempts=2）。

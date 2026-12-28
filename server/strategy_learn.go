@@ -31,6 +31,24 @@ func mustJSONValue(v any) json.RawMessage {
 	return b
 }
 
+// appendSecurityAudit 是安全相关审计写入的统一出口：显式判 err 并以 `[audit]`
+// 错误日志留痕，返回 (digest, err)，杜绝 `_, _ = ...AppendAuditEvent` 静默丢弃。
+// 调用方按安全面语义决定 best-effort（响应/日志明示未入链）还是 fail-closed
+// （合并错误上抛、禁止清除持久化冷却窗）。
+func appendSecurityAudit(pg *db.DB, ev db.AuditEvent) (string, error) {
+	if pg == nil {
+		err := errors.New("审计链未装配（pg=nil）")
+		log.Printf("[audit] 安全审计写入失败 actor=%s action=%s: %v", ev.Actor, ev.Action, err)
+		return "", err
+	}
+	digest, err := pg.AppendAuditEvent(ev)
+	if err != nil {
+		log.Printf("[audit] 安全审计写入失败 actor=%s action=%s: %v", ev.Actor, ev.Action, err)
+		return "", err
+	}
+	return digest, nil
+}
+
 // dbUpdateStrategyEditable 是 PATCH 的落库（版本化：version=version+1）。
 func (s *Server) dbUpdateStrategyEditable(id int64, sets map[string]any) (int64, error) {
 	if len(sets) == 0 {
@@ -112,8 +130,10 @@ func (s *Server) strategyEdit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	_, _ = s.m.pg.AppendAuditEvent(db.AuditEvent{
-		Actor: "operator", ToolName: "strategies", Action: "strategy.edit",
+	actor := runProfileOperator(r, s.jwtKey)
+	out := map[string]any{"ok": true, "version": version}
+	if _, aerr := appendSecurityAudit(s.m.pg, db.AuditEvent{
+		Actor: actor, ToolName: "strategies", Action: "strategy.edit",
 		Reason: fmt.Sprintf("人工编辑策略 #%d（版本化写）", id),
 		Payload: mustJSONValue(map[string]any{"id": id, "fields": func() []string {
 			ks := []string{}
@@ -122,8 +142,11 @@ func (s *Server) strategyEdit(w http.ResponseWriter, r *http.Request) {
 			}
 			return ks
 		}(), "version": version}),
-	})
-	writeJSON(w, 200, map[string]any{"ok": true, "version": version})
+	}); aerr != nil {
+		// 策略版本已落库；审计入链失败必须在响应中明示，不静默当成功。
+		out["audit_recorded"] = false
+	}
+	writeJSON(w, 200, out)
 }
 
 // strategyIngest POST /api/strategies/ingest —— 报告/网址 → 总结学习 → 候选策略提议。
@@ -218,8 +241,8 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 	if firstErr != nil {
 		errMsg = firstErr.Error()
 	}
-	_, _ = s.m.pg.AppendAuditEvent(db.AuditEvent{
-		Actor: "operator", ToolName: "strategies", Action: "strategy.ingest",
+	_, auditErr := appendSecurityAudit(s.m.pg, db.AuditEvent{
+		Actor: runProfileOperator(r, s.jwtKey), ToolName: "strategies", Action: "strategy.ingest",
 		Reason: "摄入学习产出候选策略",
 		Payload: mustJSONValue(map[string]any{
 			"source": source, "count": len(created), "failed": failed,
@@ -227,10 +250,18 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 		}),
 	})
 	if firstErr != nil {
-		writeErr(w, 500, fmt.Sprintf("策略摄入写入部分失败（成功 %d / 失败 %d）：%v", len(created), failed, llmRedact(firstErr.Error(), "")))
+		msg := fmt.Sprintf("策略摄入写入部分失败（成功 %d / 失败 %d）：%v", len(created), failed, llmRedact(firstErr.Error(), ""))
+		if auditErr != nil {
+			msg += "（安全审计入链失败，audit_recorded=false）"
+		}
+		writeErr(w, 500, msg)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "proposals": len(created), "ids": created})
+	out := map[string]any{"ok": true, "proposals": len(created), "ids": created}
+	if auditErr != nil {
+		out["audit_recorded"] = false
+	}
+	writeJSON(w, 200, out)
 }
 
 // ingestEgressPolicy 是平台侧策略摄入抓取的出网口径：不冒充任务出网，默认只放行

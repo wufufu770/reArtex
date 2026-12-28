@@ -142,9 +142,10 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 		return credbreaker.New(nil, nil, nil)
 	}
 	mirror := newCredBreakerMirror(pg)
-	// fail-closed：启动恢复读库失败时，禁止 clear 抹掉库里可能仍有效的凭据冷却窗，
-	// 避免重启后放大对外部 API 配额/凭据的消耗。
+	// fail-closed：启动恢复读库失败或熔断审计入链失败时，禁止 clear 抹掉库里
+	// 可能仍有效的凭据冷却窗，避免审计盲区下放大对外部 API 配额/凭据的消耗。
 	var restoreFailed atomic.Bool
+	var auditFailed atomic.Bool
 	persist := func(k credbreaker.Key, st credbreaker.State) {
 		s := db.CredBreakerState{ProfileID: k.ProfileID, Host: k.Host,
 			Consecutive: st.Consecutive, LastReason: st.LastReason, LastAt: st.LastAt}
@@ -155,8 +156,8 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 		mirror.enqueue(credBreakerMirrorJob{kind: "save", state: s})
 	}
 	forget := func(k credbreaker.Key) {
-		if restoreFailed.Load() {
-			log.Printf("[credbreaker] 断路恢复读库失败期间拒绝清除 profile #%d 对 %s 的持久化冷却窗（fail-closed）", k.ProfileID, k.Host)
+		if restoreFailed.Load() || auditFailed.Load() {
+			log.Printf("[credbreaker] 启动恢复读库或审计入链失败期间拒绝清除 profile #%d 对 %s 的持久化冷却窗（fail-closed）", k.ProfileID, k.Host)
 			return
 		}
 		mirror.enqueue(credBreakerMirrorJob{kind: "clear", profileID: k.ProfileID, host: k.Host})
@@ -167,11 +168,15 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 			"consecutive": st.Consecutive, "last_reason": st.LastReason,
 			"open_until": st.OpenUntil.Format(time.RFC3339),
 		})
-		_, _ = pg.AppendAuditEvent(db.AuditEvent{
+		errText := msg
+		if _, aerr := appendSecurityAudit(pg, db.AuditEvent{
 			Actor: "platform", ToolName: "llm", Action: action, Reason: msg,
 			Payload: payload, Source: "credbreaker",
-		})
-		_ = pg.InsertLLMRecord(&db.LLMRecord{Worker: "governance", Model: fmt.Sprintf("profile #%d → %s", k.ProfileID, k.Host), Status: status, Error: msg})
+		}); aerr != nil {
+			auditFailed.Store(true)
+			errText += "（安全审计写入失败，audit_recorded=false）"
+		}
+		_ = pg.InsertLLMRecord(&db.LLMRecord{Worker: "governance", Model: fmt.Sprintf("profile #%d → %s", k.ProfileID, k.Host), Status: status, Error: errText})
 	}
 	onOpen := func(k credbreaker.Key, st credbreaker.State) {
 		msg := fmt.Sprintf("凭据熔断：profile #%d 对 %s 连续 %d 次 401/403，断路至 %s（更换凭据或等待后自动恢复）",

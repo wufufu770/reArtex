@@ -649,12 +649,15 @@ func (s *Server) personalPutProfile(w http.ResponseWriter, r *http.Request) {
 	for key, val := range map[string]string{"display_name": req.DisplayName, "notes": req.Notes} {
 		if hit := credentialHit(val); hit != "" {
 			err := fmt.Errorf("档案字段 %s 命中凭据特征（%s），拒绝写入", key, hit)
-			_, _ = pg.AppendAuditEvent(db.AuditEvent{
+			msg := err.Error()
+			if _, aerr := appendSecurityAudit(pg, db.AuditEvent{
 				Actor: "owner", ToolName: "personal_profile", Action: "credential_rejected",
 				Reason: err.Error(), Source: "personal",
 				Payload: mustJSONValue(map[string]any{"field": key}),
-			})
-			writeErr(w, 400, err.Error())
+			}); aerr != nil {
+				msg += "（安全审计写入失败，audit_recorded=false）"
+			}
+			writeErr(w, 400, msg)
 			return
 		}
 	}
@@ -1195,8 +1198,8 @@ func delegationTransitionAllowed(from, to string) bool {
 
 // auditDelegationActionRejected 记录干预被前置校验拒绝的事实（与 TransitionDelegation
 // 的拒绝审计同口径，便于排障时区分「没动过 engine」与「engine 已动但迁移失败」）。
-func auditDelegationActionRejected(pg *db.DB, id int64, action, from, to, reason string) {
-	_, _ = pg.AppendAuditEvent(db.AuditEvent{
+func auditDelegationActionRejected(pg *db.DB, id int64, action, from, to, reason string) error {
+	_, err := appendSecurityAudit(pg, db.AuditEvent{
 		Actor:    "owner",
 		ToolName: "personal_delegation",
 		Action:   "delegation_transition_rejected",
@@ -1206,6 +1209,7 @@ func auditDelegationActionRejected(pg *db.DB, id int64, action, from, to, reason
 			"delegation_id": id, "action": action, "from": from, "to": to, "engine_touched": false,
 		}),
 	})
+	return err
 }
 
 // delegationEngineAction 是 pause/resume/cancel 三个干预端点的公共骨架：
@@ -1249,7 +1253,9 @@ func (s *Server) delegationEngineAction(w http.ResponseWriter, r *http.Request, 
 		if g.State == "failed" || g.State == "reported" {
 			msg = "终态委派不可干预（" + action + "）"
 		}
-		auditDelegationActionRejected(pg, id, action, g.State, target, msg)
+		if aerr := auditDelegationActionRejected(pg, id, action, g.State, target, msg); aerr != nil {
+			msg += "（安全审计写入失败，audit_recorded=false）"
+		}
 		writeErr(w, 409, msg)
 		return
 	}
@@ -1974,16 +1980,17 @@ func (s *Server) personalListRoutines(w http.ResponseWriter, r *http.Request) {
 }
 
 // personalRoutineCredentialReject 对名称做凭据拦截并落审计（不放宽既有凭据纪律）。
-func personalRoutineCredentialReject(pg *db.DB, name string) bool {
+// 返回 (是否拒绝, 审计写入错误)：审计失败时调用方须在响应明示 audit_recorded=false。
+func personalRoutineCredentialReject(pg *db.DB, name string) (bool, error) {
 	if hit := credentialHit(name); hit != "" {
-		_, _ = pg.AppendAuditEvent(db.AuditEvent{
+		_, aerr := appendSecurityAudit(pg, db.AuditEvent{
 			Actor: "owner", ToolName: "personal_routine", Action: "credential_rejected",
 			Reason: "例行巡检名称命中凭据特征（" + hit + "），拒绝写入", Source: "personal",
 			Payload: mustJSONValue(map[string]any{"field": "name"}),
 		})
-		return true
+		return true, aerr
 	}
-	return false
+	return false, nil
 }
 
 // personalCreateRoutine 处理 POST /api/personal/routines。
@@ -2017,8 +2024,12 @@ func (s *Server) personalCreateRoutine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "interval_hours 须在 1..168 之间")
 		return
 	}
-	if personalRoutineCredentialReject(pg, req.Name) {
-		writeErr(w, 400, "例行巡检名称命中凭据特征，拒绝写入")
+	if rejected, aerr := personalRoutineCredentialReject(pg, req.Name); rejected {
+		msg := "例行巡检名称命中凭据特征，拒绝写入"
+		if aerr != nil {
+			msg += "（安全审计写入失败，audit_recorded=false）"
+		}
+		writeErr(w, 400, msg)
 		return
 	}
 	enabled := true
@@ -2080,8 +2091,12 @@ func (s *Server) personalUpdateRoutine(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "name 不可为空且不超过 120 字")
 			return
 		}
-		if personalRoutineCredentialReject(pg, name) {
-			writeErr(w, 400, "例行巡检名称命中凭据特征，拒绝写入")
+		if rejected, aerr := personalRoutineCredentialReject(pg, name); rejected {
+			msg := "例行巡检名称命中凭据特征，拒绝写入"
+			if aerr != nil {
+				msg += "（安全审计写入失败，audit_recorded=false）"
+			}
+			writeErr(w, 400, msg)
 			return
 		}
 		if name != old.Name {

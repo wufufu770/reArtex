@@ -113,15 +113,19 @@ func TransitionDelegation(pg *db.DB, id int64, to string, reason string) error {
 	}
 	if !allowed {
 		_ = tx.Rollback()
-		_, _ = pg.AppendAuditEvent(db.AuditEvent{
+		msg := fmt.Sprintf("非法状态迁移 %s -> %s（迁移表外一律拒绝）", from, to)
+		if _, aerr := appendSecurityAudit(pg, db.AuditEvent{
 			Actor:    "owner",
 			ToolName: "personal_delegation",
 			Action:   "delegation_transition_rejected",
 			Reason:   fmt.Sprintf("非法迁移 %s -> %s（不在迁移表）", from, to),
 			Source:   "personal",
 			Payload:  mustJSONValue(map[string]any{"delegation_id": id, "from": from, "to": to}),
-		})
-		return fmt.Errorf("非法状态迁移 %s -> %s（迁移表外一律拒绝）", from, to)
+		}); aerr != nil {
+			// 迁移已被拒且库内状态不变；审计再失败必须上抛明示，不静默当已留痕。
+			msg += "（安全审计写入失败，audit_recorded=false）"
+		}
+		return fmt.Errorf("%s", msg)
 	}
 	if to == "failed" && reason == "" {
 		return fmt.Errorf("进 failed 原因必填（异常委派必须可追溯）")

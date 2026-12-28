@@ -304,14 +304,17 @@ func (m *PersonalMemory) SetPreference(scope MemoryScope, scopeRef int64, key, v
 	}
 	if hit := credentialHit(value); hit != "" {
 		err := fmt.Errorf("偏好值命中凭据特征（%s），拒绝写入", hit)
-		_, _ = m.pg.AppendAuditEvent(db.AuditEvent{
+		if _, aerr := appendSecurityAudit(m.pg, db.AuditEvent{
 			Actor:    "owner",
 			ToolName: "personal_pref",
 			Action:   "credential_rejected",
 			Reason:   err.Error(),
 			Source:   "personal",
 			Payload:  mustJSONValue(map[string]any{"pref_key": key}),
-		})
+		}); aerr != nil {
+			// 凭据已被拒且未落库；审计失败随错误上抛，不静默当已留痕。
+			return fmt.Errorf("%w（安全审计写入失败，audit_recorded=false: %v）", err, aerr)
+		}
 		return err
 	}
 	ref := int64(0)

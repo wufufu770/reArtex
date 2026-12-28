@@ -275,14 +275,16 @@ func recordSkillCreateAndAlert(pg *db.DB, name string) {
 		return
 	}
 	log.Printf("[skills][alert] skill 批量创建超速：1 小时内已创建 %d 个（阈值 %d），最近创建 %s", count, threshold, name)
-	_, _ = pg.AppendAuditEvent(db.AuditEvent{
+	if _, aerr := appendSecurityAudit(pg, db.AuditEvent{
 		Actor:    "platform",
 		ToolName: "create_skill",
 		Action:   "skill.create_rate_alert",
 		Source:   "platform",
 		Reason:   fmt.Sprintf("skill 批量创建超速：1 小时内 %d 个（阈值 %d），最近创建 %s——批量自撰内容默认 untrusted，请复核", count, threshold, name),
 		Payload:  []byte(fmt.Sprintf(`{"count":%d,"threshold":%d,"last":%q}`, count, threshold, name)),
-	})
+	}); aerr != nil {
+		log.Printf("[skills][alert] 批量创建超速审计入链失败（告警日志已留痕）: %v", aerr)
+	}
 }
 
 // resetSkillCreateRate 供测试重置窗口状态。
