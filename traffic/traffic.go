@@ -27,7 +27,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -1175,7 +1174,7 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if info, err := os.Lstat(blobPath); os.IsNotExist(err) {
-		f, err := os.OpenFile(blobPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+		f, err := os.OpenFile(blobPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|openNoFollow, 0o600)
 		if err != nil {
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
@@ -1363,7 +1362,7 @@ func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 		return nil, 0, err
 	}
 	// O_NOFOLLOW 兜住 Lstat 与 Open 之间的叶软链替换窗口。
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(p, os.O_RDONLY|openNoFollow, 0)
 	if err != nil {
 		return nil, 0, err
 	}

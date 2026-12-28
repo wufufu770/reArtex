@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 )
 
 // ArchiveSnapshot is the portable traffic subset embedded in one task archive.
@@ -184,7 +183,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 				return 0, err
 			}
 			// O_EXCL|O_NOFOLLOW：绝不覆盖或跟随预置软链；0600 与 Open/hardenBlobTree 口径一致。
-			f, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+			f, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY|openNoFollow, 0o600)
 			if err != nil {
 				return 0, err
 			}

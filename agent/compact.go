@@ -38,7 +38,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/blobstore"
@@ -1066,7 +1065,7 @@ func writeContextScratchpad(scope contextKnobScope, counts contextLayerCounts) {
 	// P1-6：RunDir 由 agentcred.ChownToAgent 交给 UID 65534，agent 可预置
 	// context-scratchpad.md.tmp 软链指向任意 root 可写文件。O_EXCL|O_NOFOLLOW
 	// 在 fd 级拒绝已存在文件与软链；写失败一律保留现场，不再 os.Remove(tmp)。
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openNoFollow, 0o600)
 	if err != nil {
 		log.Printf("[context-knobs] scratchpad 临时文件安全打开失败（best-effort）: %v", err)
 		return
@@ -1117,8 +1116,7 @@ func contextScratchpadOwnerOK(fi os.FileInfo) bool {
 	if os.Geteuid() != 0 {
 		return true
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == 0
+	return contextScratchpadOwnerIsRoot(fi)
 }
 
 // contextLayerCompactor 包裹任意 norma/harness Compactor，仅从前后消息数组

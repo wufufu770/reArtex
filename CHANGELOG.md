@@ -1,3 +1,13 @@
+## 0.18.534 — fix(p0-1/p1-5)：Windows 平台 shim 与 CI 交叉编译防线（发版阻塞）
+
+**现状（上线前问题清单 P0-1 / P1-5）**：`agent/compact.go`、`blobstore/blobstore.go`、`traffic/archive.go`、`traffic/traffic.go` 共 7 处字面 `syscall.O_NOFOLLOW` 与 1 处 `*syscall.Stat_t` 断言无 build tag；Windows `syscall` 无这些符号，`release.yml:51` 的 windows/amd64 矩阵必然编译失败，而 `ci.yml` 不构建 Windows 致 CI 不可见。改前 `GOOS=windows GOARCH=amd64 go build ./...` 报 6 处错误。
+
+**落地**：仿 `server/nofollow_unix.go`/`nofollow_windows.go`，在 `agent`、`blobstore`、`traffic` 三包各加平台 shim（`openNoFollow` unix=`syscall.O_NOFOLLOW`/windows=`0`，`contextScratchpadOwnerIsRoot` unix 判 UID 0/windows 返 false fail-closed），替换 7 处字面量与 `Stat_t` 断言；`ci.yml` 的 `go-test` job 增 `GOOS=windows GOARCH=amd64 go build ./...`。Linux `O_NOFOLLOW`/`O_EXCL`/逐段 Lstat/root 属主校验零放宽。
+
+**验证**：`GOOS=windows GOARCH=amd64 go build ./...` EXIT=0；Linux `go build ./...`/`go vet ./...` 与 `./agent`/`./blobstore`/`./traffic` 定向全绿（34.5s/27.4s/18.3s）。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.533 — fix(p0-3)：受限角色回读工具白名单收口
 
 **现状（上线前问题清单 P0-3）**：1.2 大输出卸载后 `agent/compact.go:636` 返回「按 read_artifact_slice 回读」指针，但 `agent/roledispatch.go` 五个受限角色白名单（planner/bizmodeler/edge/edge_exec/arbiter）均无 `read_artifact_slice`/`search_artifact`，被 `filterToolsForRole` 从 out/Deferred/GlobalNames 剔除，导致模型拿到调不了的指针。

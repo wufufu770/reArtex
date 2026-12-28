@@ -25,7 +25,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -234,7 +233,7 @@ func writeBlob(root, hash string, data []byte) (created bool, err error) {
 		if st.Size() != int64(len(data)) {
 			return false, fmt.Errorf("blob %s 既有文件大小与内容不符", hash)
 		}
-		existing, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		existing, err := os.OpenFile(target, os.O_RDONLY|openNoFollow, 0)
 		if err != nil {
 			return false, err
 		}
@@ -252,7 +251,7 @@ func writeBlob(root, hash string, data []byte) (created bool, err error) {
 	if !os.IsNotExist(err) {
 		return false, err
 	}
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY|openNoFollow, 0o600)
 	if err != nil {
 		return false, err
 	}
@@ -383,7 +382,7 @@ func (s *Store) openBlob(hash string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(p, os.O_RDONLY|openNoFollow, 0)
 	if err != nil {
 		return nil, err
 	}
