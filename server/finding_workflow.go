@@ -176,16 +176,27 @@ type trafficScopeGate struct {
 	pg *db.DB
 }
 
-// AllowedHosts implements traffic.ScopeGate.
-func (g trafficScopeGate) AllowedHosts(ctx context.Context) ([]string, error) {
+// TaskID implements traffic.TaskScopeGate：把调用上下文里的任务身份交给
+// traffic_blob 做 (task_id, blob_hash) 归属校验（任务 1.1）。
+func (g trafficScopeGate) TaskID(ctx context.Context) (int64, error) {
 	ri := agent.RunInfoFrom(ctx)
 	if ri.TaskID <= 0 {
-		return nil, errors.New("缺少任务上下文：读取流量必须绑定到具体任务")
+		return 0, errors.New("缺少任务上下文：读取流量必须绑定到具体任务")
 	}
-	return g.pg.TrafficScopeHosts(ri.TaskID)
+	return ri.TaskID, nil
+}
+
+// AllowedHosts implements traffic.ScopeGate.
+func (g trafficScopeGate) AllowedHosts(ctx context.Context) ([]string, error) {
+	taskID, err := g.TaskID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return g.pg.TrafficScopeHosts(taskID)
 }
 
 var _ traffic.ScopeGate = trafficScopeGate{}
+var _ traffic.TaskScopeGate = trafficScopeGate{}
 
 func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 	return wrTool("bind_finding_traffic", "为已登记漏洞补绑经核实的真实 HTTP 流量。finding_id 使用独立漏洞记录 ID；不要传探索节点 ID。同批引用全部成功或全部失败，重复引用不覆盖已有说明。可选 step_index 显式指定 1 基复现步骤号（不猜测、不自动推断）。补绑会使已有报告标记待更新；不要为补包重新探测或重复创建漏洞。",

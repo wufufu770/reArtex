@@ -101,9 +101,11 @@ CREATE TABLE IF NOT EXISTS exchange_bodies (
 CREATE TABLE IF NOT EXISTS blob_refs (
   hash        TEXT NOT NULL,
   exchange_id TEXT NOT NULL,
-  PRIMARY KEY (hash, exchange_id)
+  task_id     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (hash, exchange_id, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
+CREATE INDEX IF NOT EXISTS idx_blob_refs_task ON blob_refs(task_id, hash);
 `
 
 // ftsSchema is applied separately from indexSchema: a driver build without FTS5
@@ -178,6 +180,14 @@ type ScopeGate interface {
 	// AllowedHosts 返回本次调用可读的 host 集合（域名或 IP，不含端口）。
 	// 返回 error 表示调用方没有可用的授权上下文（例如没有任务上下文）—— 必须拒绝。
 	AllowedHosts(ctx context.Context) ([]string, error)
+}
+
+// TaskScopeGate 是 ScopeGate 的可选扩展：宿主能从 ctx 解析本次调用的任务身份时
+// 实现它，traffic_blob 就会在 host 范围门之上再强制 (task_id, blob_hash) 归属
+// 校验（任务 1.1 归属收口）。不实现时保留原有 host 范围门，不放宽任何既有拒绝。
+type TaskScopeGate interface {
+	ScopeGate
+	TaskID(ctx context.Context) (int64, error)
 }
 
 // scopeGateHolder 装范围门。用指针容器是为了能原子替换（scope 是 atomic.Pointer）。
@@ -461,6 +471,9 @@ func (t *Traffic) initIndex() error {
 	if err := ensureEgressColumns(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureBlobRefsTaskColumn(ctx, conn); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		log.Printf("[traffic] 全文索引不可用，正文搜索将被禁用（元数据搜索不受影响）：%v", err)
 		return nil
@@ -510,6 +523,57 @@ func ensureEgressColumns(ctx context.Context, conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, c.ddl); err != nil {
 			return fmt.Errorf("补出网治理列 %s: %w", c.name, err)
 		}
+	}
+	return nil
+}
+
+// ensureBlobRefsTaskColumn 给存量 blob_refs 补 task_id 列（SQLite 无 ADD COLUMN
+// IF NOT EXISTS，沿用 ensureEgressColumns 的 PRAGMA 口径），并把历史引用按
+// exchanges.egress_task_id 回填；同时补齐从 exchange_bodies 反查的漏登记引用。
+// task_id=0 表示未归属（例如平台通道放行的流量），读取侧一律fail-closed拒绝。
+func ensureBlobRefsTaskColumn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(blob_refs)`)
+	if err != nil {
+		return fmt.Errorf("检查 blob_refs.task_id 列: %w", err)
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("检查 blob_refs.task_id 列: %w", err)
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !existing["task_id"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE blob_refs ADD COLUMN task_id INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("补 blob_refs.task_id 列: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE blob_refs SET task_id=COALESCE(
+(SELECT e.egress_task_id FROM exchanges e WHERE e.id=blob_refs.exchange_id), 0)
+WHERE task_id=0`); err != nil {
+		return fmt.Errorf("回填 blob_refs.task_id: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO blob_refs(hash,exchange_id,task_id)
+SELECT b.req_blob, b.id, COALESCE(e.egress_task_id,0) FROM exchange_bodies b JOIN exchanges e ON e.id=b.id
+WHERE b.req_blob IS NOT NULL AND b.req_blob<>''
+UNION
+SELECT b.resp_blob, b.id, COALESCE(e.egress_task_id,0) FROM exchange_bodies b JOIN exchanges e ON e.id=b.id
+WHERE b.resp_blob IS NOT NULL AND b.resp_blob<>''`); err != nil {
+		return fmt.Errorf("回填历史 blob_refs: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_blob_refs_task ON blob_refs(task_id, hash)`); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1013,7 +1077,7 @@ VALUES(?,?,?,?,?,?,?)`,
 		if h == "" {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id,task_id) VALUES(?,?,?)`, h, id, meta.TaskID); err != nil {
 			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", url, err)
 			return
 		}
@@ -3052,6 +3116,41 @@ UNION SELECT DISTINCT e.host FROM exchange_bodies b JOIN exchanges e ON e.id=b.i
 	return hosts, rows.Err()
 }
 
+// callerTaskID 在范围门提供任务身份时解析调用者 taskID；门未实现 TaskScopeGate
+// 时返回 (0, false)，由调用方保留原有 host 范围判定。
+func (t *Traffic) callerTaskID(ctx context.Context) (int64, bool, error) {
+	holder := t.scope.Load()
+	if holder == nil || holder.gate == nil {
+		return 0, false, errTrafficScopeUnavailable
+	}
+	tg, ok := holder.gate.(TaskScopeGate)
+	if !ok {
+		return 0, false, nil
+	}
+	id, err := tg.TaskID(ctx)
+	if err != nil {
+		return 0, true, err
+	}
+	if id <= 0 {
+		return 0, true, errTrafficScopeUnavailable
+	}
+	return id, true, nil
+}
+
+// blobOwnedByTask 判定 (task_id, blob_hash) 归属记录是否存在，且 task_id>0。
+// 同内容不同任务的 blob 只有各自登记过的任务可读；未归属（task_id=0）一律拒绝。
+func (t *Traffic) blobOwnedByTask(hash string, taskID int64) (bool, error) {
+	if taskID <= 0 || !blobHashRe.MatchString(strings.ToLower(strings.TrimSpace(hash))) {
+		return false, nil
+	}
+	var n int
+	if err := t.db.QueryRow(`SELECT count(*) FROM blob_refs WHERE hash=? AND task_id=?`,
+		strings.ToLower(strings.TrimSpace(hash)), taskID).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // Tools exposes traffic lookup to work agents so they query already-captured
 // traffic instead of re-curling the same resource (token + dedup win).
 func (t *Traffic) Tools() []actool.CoreTool {
@@ -3182,6 +3281,22 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				Length int64
 			}
 			_ = json.Unmarshal(in, &a)
+			// 归属门（任务 1.1）：具备任务身份时先按 (task_id, blob_hash) 校验
+			// 归属；同一份内容寻址文件可被多任务引用，但只有登记过归属的任务可读。
+			// 拒绝文案与范围外统一，不提供 blob 存在性探测器。
+			taskID, hasTask, err := t.callerTaskID(ctx)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if hasTask {
+				owned, err := t.blobOwnedByTask(a.Hash, taskID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if !owned {
+					return actool.Errorf(errTrafficOutOfScope.Error()), nil
+				}
+			}
 			// 范围门：blob 由内容寻址，落在范围内的引用即可读（字节完全相同）。
 			blobHosts, err := t.blobHosts(a.Hash)
 			if err != nil {

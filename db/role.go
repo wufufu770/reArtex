@@ -409,4 +409,7 @@ func markRuntimeSchemasReady(pool *sql.DB) {
 	// D 组 2C：DB 原生幂等步骤账（db/run_steps.go）：启动期已由迁移连接建表，
 	// 运行期懒执行变空操作。
 	runStepsSchemaReady.Store(pool, struct{}{}) // db/run_steps.go
+	// 任务 1.1 统一 BlobStore 逻辑归属与单任务配额（db/blobstore_schema.go）：
+	// 启动期已由迁移连接建表，运行期懒执行变空操作。
+	blobstoreSchemaReady.Store(pool, struct{}{}) // db/blobstore_schema.go
 }

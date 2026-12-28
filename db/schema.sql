@@ -1271,6 +1271,10 @@ CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     unreferenced_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 任务 1.1 归属收口：存量快照的 task_id 为 NULL，新绑定写入 findings.task_id；
+-- NULL 视为未归属，不参与跨任务读取（fail-closed）。
+ALTER TABLE traffic_evidence_snapshots ADD COLUMN IF NOT EXISTS task_id BIGINT;
+CREATE INDEX IF NOT EXISTS idx_traffic_evidence_snapshots_task ON traffic_evidence_snapshots(task_id);
 CREATE TABLE IF NOT EXISTS finding_traffic_bindings (
     id BIGSERIAL PRIMARY KEY,
     finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,

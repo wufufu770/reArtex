@@ -938,6 +938,10 @@ func Open(dsn string) (*DB, error) {
 		if err := schemaDB.EnsureFindingValidationQueueSchema(); err != nil {
 			return fmt.Errorf("apply finding-validation-queue schema: %w", err)
 		}
+		// 任务 1.1 统一 BlobStore 的 (task_id, blob_hash) 逻辑归属与单任务配额。
+		if err := schemaDB.EnsureBlobStoreSchema(); err != nil {
+			return fmt.Errorf("apply blobstore schema: %w", err)
+		}
 		// RSI 合并台账（db/schema_rsi.sql）：D-15-W1 卡面「启动期不接线」是当卡
 		// 的单文件 diff 约束（不动 db.go），不是部署语义约束；受限角色部署下首次
 		// 消费方懒执行同样 42501（日志 [rsi] schema 应用失败（下一窗口重试））

@@ -1,3 +1,16 @@
+## 0.18.517 — feat(arch/1.1)：统一 BlobStore 与 (task_id, blob_hash) 归属/配额/TTL
+
+**现状（架构任务 1.1）**：三套 CAS 各自为政，`blob_refs` 仅 `(hash, exchange_id)` 无 task 归属，无单任务配额与统一 TTL，traffic host 范围门允许同范围不同任务互读 blob/证据快照。
+
+**落地（每任务一提交）**：
+- 新建 `blobstore/`（非 Tier-0）：`BlobStore` 接口 `Put/ReadSlice/Search/GC(ctx)` + `Store`，物理复用 `_blobs/sha256/<h[:2]>/<h>.bin`（0700/0600、`O_NOFOLLOW`、逐段 `Lstat`），逻辑 `(task_id, blob_hash)` 引用表 + 按任务行锁原子配额 + 未引用临时输出 TTL 回收（保护已挂证据）。
+- `db/schema_blobstore.sql` + `EnsureBlobStoreSchema()` 启动迁移与就绪登记（严禁触碰 `audit_events`/`audit_anchors`）；`blob_refs.task_id` 与 `traffic_evidence_snapshots.task_id` 补列及回填。
+- `traffic/traffic.go` `TaskScopeGate` 与 `traffic_blob` 在 host 门之前强制 `(task_id, blob_hash)` 归属校验（生产调用点核查无跨任务读依赖），`server/finding_workflow.go` 复用 `RunInfoFrom(ctx)` 的任务身份。
+
+**验证**：先红后绿，`./blobstore` 5/5（跨任务拒绝、单物理双引用、配额、TTL、权限/软链）、`./traffic` 整包 26.2s、`./db` 迁移就绪与快照套件、`./server` traffic 门定向全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿。`renderstore`/`evidence` 物理布局与 HTTP blob 下载端点登记待 1.2 收口。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.516 — fix(attachment/convert)：受控替换页图与无引用旧 hash 回收（TODO-A3）
 
 **现状（替换后审查报告 §6 尾巴）**：`attachment/convert.go:578-604` 直接 `BeginTx` + 裸 SQL DELETE/INSERT `render_images`，绕过 `findings.task_id` 与附件归属校验；`:348,534` 只删临时目录，重复转换遗留无引用旧 hash PNG。先钉断言实测旧 hash 未回收、跨 finding 借用附件 id 未被拒。

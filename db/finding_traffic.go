@@ -230,6 +230,12 @@ func AddFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTraffic
 		if err := InsertEvidenceSnapshotTx(tx, item.Snapshot); err != nil {
 			return err
 		}
+		// 任务 1.1 归属收口：将所属 finding 的任务号登记到证据快照（不改快照
+		// 元数据哈希口径；findings.task_id 为 NULL 的孤儿 finding 保持 NULL）。
+		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots s SET task_id=f.task_id
+FROM findings f WHERE s.id=$1 AND f.id=$2 AND s.task_id IS NULL`, item.Snapshot.ID, findingID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1`, item.Snapshot.ID); err != nil {
 			return err
 		}
