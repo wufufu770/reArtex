@@ -1,3 +1,13 @@
+## 0.18.544 — fix(p1-3)：/api/llm/models 与 testLLM 同源归一化端点判据
+
+**现状（上线前问题清单 P1-3 / 4.1-#4）**：`server/server_mgmt.go:2485-2515 pgListModels` 用逐字 `baseURL != ""` 比对，profile `base_url` 留空（厂商默认端点）时不复用已存 key，与 `server/server.go:2450-2454 testLLM` 经 `agent.ConfigFrom` 归一化的口径不一致，导致「获取模型列表」失败而「测试连接」可用。
+
+**落地**：`pgListModels` 改用 `agent.ConfigFrom` 归一化后的 `BaseURL` 与 `Proxy` 逐项比较（与 `testLLM` 同源），空 `base_url` 双方归一化为空可复用已存 key；请求方自定义/未绑定端点或代理仍 fail-closed 不外带凭据；已存 key `TrimSpace` 防空白 key 外发。
+
+**验证**：3 条 `TestLLMPModelsP1*` 红→绿全 PASS（进程内 MITM 代理实测 openai/anthropic 默认端点带凭据、自定义代理 0 命中）及 `TestW1BModels`/`TestW1ALLMTestStoredKeyIsolation` 回归绿；`go build ./...`/`go vet ./server`/gofmt 干净。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.543 — fix(p1-2)：登录 (host,username) 双桶限流与 30s 退避封顶
 
 **现状（上线前问题清单 P1-2）**：登录限流仅按 `RemoteAddr` host 归桶且退避封顶 5min，反代/同 NAT 下 7 次错密码可锁死唯一管理员；随机 username 可驱逐退避桶。

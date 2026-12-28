@@ -2497,15 +2497,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	proxyAddr := strings.TrimSpace(req.Proxy)
 	provider := strings.TrimSpace(req.Provider)
-	// P1-7：仅当请求方的 base_url/proxy 与 profile 已存绑定逐字一致时，才允许
-	// 在空 key 时复用已存 key。自定义 base_url/proxy + profile_id 不得把已存
-	// 凭据外带到请求方指定的端点（原本是拿 key 打任意 URL 的凭据外带面）。
+	// P1-7 / P1-3：仅当请求方实际出网端点与代理和 profile 已存绑定一致时，才允许
+	// 在空 key 时复用已存 key。判据与 /api/llm/test 同源：两边都过 agent.ConfigFrom
+	// 归一化（剥 /v1/messages、/chat/completions、/responses 与尾斜杠），空 base_url
+	// 与空已存 base_url 均落到厂商默认端点（归一化为 ""），故可复用；请求方自定义或
+	// 未绑定的 base_url/proxy 仍绝不外带已存凭据。
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" && req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if baseURL != "" && baseURL == strings.TrimRight(strings.TrimSpace(p.BaseURL), "/") &&
-				proxyAddr == strings.TrimSpace(p.Proxy) {
-				apiKey = p.APIKey
+			reqCfg := agent.ConfigFrom(provider, "", baseURL, "", proxyAddr)
+			profileCfg := agent.ConfigFrom(p.Format, "", p.BaseURL, "", p.Proxy)
+			if reqCfg.BaseURL == profileCfg.BaseURL && reqCfg.Proxy == profileCfg.Proxy {
+				apiKey = strings.TrimSpace(p.APIKey)
 			}
 		}
 	}

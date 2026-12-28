@@ -39,6 +39,9 @@ const (
 //     第二个任务发现同一资产则产出带新 task_id 的新事件，不再被 ON CONFLICT
 //     DO NOTHING 压掉；
 //   - 无 task_id 沿用历史形态，兼容既有 event_id 契约与无归属 Upsert 去重。
+//
+// 跨任务同一资产因此各自带自己的 task_id 落入 outbox，ON CONFLICT DO NOTHING
+// 只压同任务重复入队；消毒门与 audit_events 零改动。
 func assetDiscoveredEventID(assetType, key string, taskID int64) string {
 	if taskID > 0 {
 		return fmt.Sprintf("asset:discovered:%s:%d:%s", assetType, taskID, key)
