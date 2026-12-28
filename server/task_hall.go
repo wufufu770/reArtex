@@ -66,6 +66,9 @@ type PublishTaskRequest struct {
 	// **可见**（而不只是落在 DB 的唯一约束上），发布必须能指着一个已有任务来：
 	// 第一次发布建大厅，第二次发布报冲突。
 	TaskID int64 `json:"task_id,omitempty"`
+	// P1-7：显式企业授权面 + 唯一企业快照显式确认位；与 HTTP createTask 同口径。
+	CompanyIDs          []int64 `json:"company_ids,omitempty"`
+	ConfirmCompanyScope bool    `json:"confirm_company_scope,omitempty"`
 }
 
 // PublishTask creates the task, declares the selected asset scope, creates the
@@ -142,10 +145,25 @@ func (s *Server) PublishTask(req PublishTaskRequest) (taskID int64, groupID int6
 			return 0, 0, fmt.Errorf("%w: %d", ErrTaskHallTaskNotFound, req.TaskID)
 		}
 	} else {
+		// P1-7：新建任务与 HTTP createTask 同口径 fail-closed。显式 company_ids
+		// 优先；否则按勾选资产所属企业做 0 Token 继承；再否则唯一企业快照 +
+		// 显式确认；都不满足 ⇒ ErrTaskHallInvalidRequest（400）包装 ErrScopeRequired。
+		companyIDs, scopeErr := s.resolveTaskCompanyScope(req.CompanyIDs, nil, req.ConfirmCompanyScope)
+		if errors.Is(scopeErr, ErrScopeRequired) {
+			derived, derr := taskHallAssetCompanyIDs(pg, assetIDs)
+			if derr != nil {
+				return 0, 0, derr
+			}
+			companyIDs, scopeErr = s.resolveTaskCompanyScope(derived, nil, req.ConfirmCompanyScope)
+		}
+		if scopeErr != nil {
+			return 0, 0, fmt.Errorf("%w: %w", ErrTaskHallInvalidRequest, scopeErr)
+		}
 		// 用 manager 层创建：任务必须进 Manager 内存注册表，否则 launchTask 的
 		// s.m.Task 查不到（实测：db 层创建的任务在 admitTaskWhen 被静默拒准入）。
 		mt, merr := s.m.CreateTaskWithOptions(taskHallDescription(req), taskHallGoal(req),
-			db.TaskCreateOptions{Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID, TimeoutSeconds: taskHallTimeout})
+			db.TaskCreateOptions{Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
+				CompanyIDs: companyIDs, TimeoutSeconds: taskHallTimeout})
 		if merr != nil {
 			return 0, 0, fmt.Errorf("建任务失败: %w", merr)
 		}
@@ -291,6 +309,37 @@ func taskHallResolveAssetIDs(pg *db.DB, raw []int64) ([]int64, error) {
 		return nil, fmt.Errorf("%w: 资产不存在: %v", ErrTaskHallInvalidRequest, missing)
 	}
 	return ids, nil
+}
+
+// taskHallAssetCompanyIDs 0 Token 从勾选资产读取所属企业（去重、升序、有界），
+// 作为大厅发布的确定性 scope 来源；资产未归属企业时不猜，交由上层 fail-closed。
+func taskHallAssetCompanyIDs(pg *db.DB, assetIDs []int64) ([]int64, error) {
+	if len(assetIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := pg.Query(`
+SELECT DISTINCT company_id FROM assets
+WHERE id=ANY($1::bigint[]) AND company_id IS NOT NULL
+ORDER BY company_id LIMIT $2`, assetIDs, db.MaxTaskCompanyCount+1)
+	if err != nil {
+		return nil, fmt.Errorf("读勾选资产企业失败: %w", err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) > db.MaxTaskCompanyCount {
+		return nil, fmt.Errorf("%w: 勾选资产归属企业超过 %d 个", db.ErrTaskCompanyIDsInvalid, db.MaxTaskCompanyCount)
+	}
+	return out, nil
 }
 
 // taskHallResolveMembers 归一成员列表：去空白、去重、剔除 auto（auto 恒为分发者），

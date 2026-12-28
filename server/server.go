@@ -2553,6 +2553,52 @@ type createTaskReq struct {
 	EngagementProfile string `json:"engagement_profile,omitempty"`
 }
 
+// errTaskCompanySnapshotRead 标记「唯一企业快照读取失败」——HTTP 面回 500，
+// 与参数/scope 缺失（400）区分；逻辑错误本身绝不回显给调用方。
+var errTaskCompanySnapshotRead = errors.New("读取企业快照失败")
+
+// resolveTaskCompanyScope 是 P1-7 全部任务创建入口共用的 0 Token scope 判定
+// （与 TaskIntake ErrScopeRequired 同口径）：
+// 显式 company_ids → 来源任务企业范围继承 → 唯一企业快照 + 显式确认 → fail-closed。
+// 绝不猜目标范围，也绝不调用模型。
+func (s *Server) resolveTaskCompanyScope(companyIDs, sourceTaskIDs []int64, confirm bool) ([]int64, error) {
+	out, err := db.NormalizeTaskCompanyIDs(companyIDs)
+	if err == nil {
+		return out, nil
+	}
+	if !errors.Is(err, db.ErrTaskCompanyIDsEmpty) {
+		return nil, fmt.Errorf("关联企业无效：最多选择 %d 个有效企业", db.MaxTaskCompanyCount)
+	}
+	if s.m == nil || s.m.pg == nil {
+		return nil, errors.New("数据库未连接")
+	}
+	if len(sourceTaskIDs) > db.MaxTaskSourceCount {
+		return nil, fmt.Errorf("关联任务最多选择 %d 个", db.MaxTaskSourceCount)
+	}
+	if len(sourceTaskIDs) > 0 {
+		inherited, ierr := s.m.pg.InheritTaskCompanyIDs(sourceTaskIDs)
+		if ierr != nil {
+			return nil, fmt.Errorf("继承关联企业失败：%w", ierr)
+		}
+		if len(inherited) > 0 {
+			log.Printf("[task] 新建任务按关联任务继承企业 scope: %v", inherited)
+			return inherited, nil
+		}
+	}
+	if confirm {
+		cid, ok, serr := s.m.pg.SingleCompanySnapshot()
+		if serr != nil {
+			return nil, fmt.Errorf("%w: %v", errTaskCompanySnapshotRead, serr)
+		}
+		if !ok {
+			return nil, errors.New("企业快照不唯一或不存在，请显式指定 company_ids")
+		}
+		log.Printf("[task] 新建任务按显式确认的唯一企业快照归属: company=%d", cid)
+		return []int64{cid}, nil
+	}
+	return nil, ErrScopeRequired
+}
+
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2591,41 +2637,14 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		seenSources[id] = true
 		sourceIDs = append(sourceIDs, id)
 	}
-	// ARCH-3.3 createTask 强制 scope：空输入不再静默放行，按「来源任务 0 Token
-	// 继承 → 唯一企业快照 + 显式确认 → 400」确定性收敛；与 TaskIntake
-	// ErrScopeRequired 同口径，绝不猜目标范围，也不调用模型。
-	companyIDs, err := db.NormalizeTaskCompanyIDs(req.CompanyIDs)
-	if errors.Is(err, db.ErrTaskCompanyIDsEmpty) {
-		if len(sourceIDs) > 0 {
-			inherited, ierr := s.m.pg.InheritTaskCompanyIDs(sourceIDs)
-			if ierr != nil {
-				writeErr(w, 400, "继承关联企业失败："+ierr.Error())
-				return
-			}
-			if len(inherited) > 0 {
-				companyIDs = inherited
-				log.Printf("[task] 新建任务按关联任务继承企业 scope: %v", companyIDs)
-			}
+	// ARCH-3.3 / P1-7 createTask 强制 scope：与其余五个建任务入口共用同一判定。
+	companyIDs, scopeErr := s.resolveTaskCompanyScope(req.CompanyIDs, sourceIDs, req.ConfirmCompanyScope)
+	if scopeErr != nil {
+		if errors.Is(scopeErr, errTaskCompanySnapshotRead) {
+			writeErr(w, 500, "读取企业快照失败")
+		} else {
+			writeErr(w, 400, scopeErr.Error())
 		}
-		if len(companyIDs) == 0 && req.ConfirmCompanyScope {
-			cid, ok, serr := s.m.pg.SingleCompanySnapshot()
-			if serr != nil {
-				writeErr(w, 500, "读取企业快照失败")
-				return
-			}
-			if !ok {
-				writeErr(w, 400, "企业快照不唯一或不存在，请显式指定 company_ids")
-				return
-			}
-			companyIDs = []int64{cid}
-			log.Printf("[task] 新建任务按显式确认的唯一企业快照归属: company=%d", cid)
-		}
-		if len(companyIDs) == 0 {
-			writeErr(w, 400, ErrScopeRequired.Error())
-			return
-		}
-	} else if err != nil {
-		writeErr(w, 400, fmt.Sprintf("关联企业无效：最多选择 %d 个有效企业", db.MaxTaskCompanyCount))
 		return
 	}
 	req.CompanyIDs = companyIDs

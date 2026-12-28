@@ -452,7 +452,23 @@ func (s *Server) spawnFallbackTaskForMentions(sessionID int64, from string, keys
 		labeled = append(labeled, "@"+strings.TrimSpace(key))
 	}
 	desc := "兜底任务（" + strings.Join(labeled, "、") + " 不存在，转交意图改为任务承接）"
-	t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{})
+	// P1-7：兜底挂靠会话已绑定的授权任务，继承其企业 scope；无来源或继承为空
+	// 一律拒绝建任务（与 HTTP createTask / TaskIntake ErrScopeRequired 同口径）。
+	var companyIDs []int64
+	var sourceTaskIDs []int64
+	if s.m.pg != nil {
+		if boundTaskID, bound, terr := s.m.pg.SessionTaskID(sessionID); terr == nil && bound && boundTaskID > 0 {
+			sourceTaskIDs = append(sourceTaskIDs, boundTaskID)
+		}
+	}
+	companyIDs, serr := s.resolveTaskCompanyScope(nil, sourceTaskIDs, false)
+	if serr != nil {
+		log.Printf("[session-wake] session %d 兜底建任务被 scope 闸拒绝: %v", sessionID, serr)
+		s.say(sessionID, 0, from, from,
+			strings.Join(labeled, "、")+" 不存在，未自动建兜底任务：缺少企业授权范围（请从已授权任务发起或显式指定 company_ids）。")
+		return
+	}
+	t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{CompanyIDs: companyIDs})
 	if err != nil {
 		log.Printf("[session-wake] session %d 兜底建任务失败: %v", sessionID, err)
 		return

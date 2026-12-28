@@ -476,7 +476,7 @@ func (s *Server) toolEdgeConsult() actool.CoreTool {
 // StartEdgeExploration 是发起偏锋探索的宿主函数（0.15.2 抽取：edge_run 工具与
 // REST POST /api/edge/run 共用同一条链——CreateTask(edge 类别,不限时) →
 // edge_mode → StartEdgeRun → 绑会话播报 → launchTask → 执行体排队）。
-func (s *Server) StartEdgeExploration(goal, description, methodologyID string, companyIDs, sourceTaskIDs []int64) (int64, int64, error) {
+func (s *Server) StartEdgeExploration(goal, description, methodologyID string, companyIDs, sourceTaskIDs []int64, confirmCompanyScope ...bool) (int64, int64, error) {
 	// 方法论校验：必须已注册且启用（agent/REST 都不得自选未启用的条目）。
 	if methodologyID != "" {
 		if m, ok := edge.Get(methodologyID); !ok || !m.Enabled {
@@ -488,6 +488,13 @@ func (s *Server) StartEdgeExploration(goal, description, methodologyID string, c
 	category, err := s.m.pg.TaskCategoryByName(db.TaskCategoryEdgeExploration)
 	if err != nil || category == nil {
 		return 0, 0, fmt.Errorf("「偏锋探索」任务类别不存在（种子缺失）")
+	}
+	// P1-7：edge_run 工具与 REST POST /api/edge/run 共用同一 fail-closed 口径：
+	// 显式 company_ids → 来源任务继承 → 唯一企业快照 + 显式确认 → ErrScopeRequired。
+	confirm := len(confirmCompanyScope) > 0 && confirmCompanyScope[0]
+	companyIDs, scopeErr := s.resolveTaskCompanyScope(companyIDs, sourceTaskIDs, confirm)
+	if scopeErr != nil {
+		return 0, 0, scopeErr
 	}
 	t, err := s.m.CreateTaskWithOptions(description, goal, db.TaskCreateOptions{
 		CategoryID:    &category.ID,
@@ -565,7 +572,9 @@ func (s *Server) toolEdgeRun() actool.CoreTool {
 			s.appendEdgeAudit("edge-run", "edge_auto_run",
 				fmt.Sprintf("parent=%d streak=%d remaining=%d", parentID, cond.NoProgressStreak, cond.RemainingMainTokens),
 				map[string]any{"parent_task_id": parentID, "auto": true, "anchor_source": "run_context", "conditions": cond})
-			taskID, runID, err := s.StartEdgeExploration(a.Goal, a.Description, a.MethodologyID, a.CompanyIDs, a.SourceTaskIDs)
+			// 门槛锚点任务同时是 scope 继承来源（0 Token，绝不猜测目标范围）。
+			sources := append(append([]int64(nil), a.SourceTaskIDs...), parentID)
+			taskID, runID, err := s.StartEdgeExploration(a.Goal, a.Description, a.MethodologyID, a.CompanyIDs, sources)
 			if err != nil {
 				s.refundEdgeAutoEntry(parentID)
 				return actool.Errorf(err.Error()), nil

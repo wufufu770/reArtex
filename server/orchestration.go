@@ -272,6 +272,8 @@ type spawnArgs struct {
 	Category             string          `json:"category"`
 	ParentRef            string          `json:"parent_ref"`
 	SourceTaskIDs        []string        `json:"source_task_ids"`
+	CompanyIDs           []int64         `json:"company_ids"`
+	ConfirmCompanyScope  bool            `json:"confirm_company_scope"`
 	LLMProfileID         json.RawMessage `json:"llm_profile_id"`
 	TimeoutSeconds       int             `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
@@ -337,8 +339,33 @@ func (s *Server) spawnTaskCore(ctx context.Context, a spawnArgs) (*Task, error) 
 	if pin != nil {
 		llmIDs = []int64{*pin}
 	}
+	// P1-7：spawn_task 的企业 scope 来源只允许「显式 company_ids → 来源/父任务
+	// 0 Token 继承 → 唯一企业快照 + 显式确认 → 拒绝」，绝不替模型猜范围。
+	scopeSources := append([]int64(nil), sourceIDs...)
+	if a.ParentRef != "" {
+		if parentID, perr := strconv.ParseInt(strings.TrimSpace(a.ParentRef), 10, 64); perr == nil && parentID > 0 {
+			scopeSources = append(scopeSources, parentID)
+		}
+	}
+	ri := agent.RunInfoFrom(ctx)
+	if ri.TaskID > 0 {
+		scopeSources = append(scopeSources, ri.TaskID)
+	} else if strings.HasPrefix(ri.SessionID, "conv-") {
+		if convID, cerr := strconv.ParseInt(strings.TrimPrefix(ri.SessionID, "conv-"), 10, 64); cerr == nil && convID > 0 {
+			if sess, serr := s.m.pg.SessionByConversation(convID); serr == nil && sess != nil {
+				if taskID, bound, berr := s.m.pg.SessionTaskID(sess.ID); berr == nil && bound && taskID > 0 {
+					scopeSources = append(scopeSources, taskID)
+				}
+			}
+		}
+	}
+	companyIDs, scopeErr := s.resolveTaskCompanyScope(a.CompanyIDs, scopeSources, a.ConfirmCompanyScope)
+	if scopeErr != nil {
+		return nil, scopeErr
+	}
 	t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
 		CategoryID:           categoryID,
+		CompanyIDs:           companyIDs,
 		SourceTaskIDs:        sourceIDs,
 		LLMProfileIDs:        llmIDs,
 		TimeoutSeconds:       a.TimeoutSeconds,
@@ -377,7 +404,8 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"goal":                   strParam("任务目标(要达成什么)"),
 			"category":               strParam("可选：任务类别名(如「资产收集」)。按名字解析(空白折叠、不分大小写)；不存在则整个 spawn 失败"),
 			"parent_ref":             strParam("可选：父任务 id(做父子关联)"),
-			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("可选：只读继承的来源任务 id 列表(最多 %d 个)。子任务可只读引用这些任务已探明的资产/结论作为起点；与 parent_ref 的纯父子指针不同，这是内容继承。", db.MaxTaskSourceCount)},
+			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("可选：只读继承的来源任务 id 列表(最多 %d 个)。子任务可只读引用这些任务已探明的资产/结论作为起点，并继承其企业 scope；与 parent_ref 的纯父子指针不同，这是内容继承。", db.MaxTaskSourceCount)},
+			"company_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选：子任务的企业授权范围；留空时按来源任务/父任务继承，无授权范围则拒绝建任务"},
 			"llm_profile_id":         map[string]any{"type": "integer", "description": "可选：指定本子任务 planner/worker 用的 LLM 配置 id(见 list_llm_profiles)；留空则继承父任务、再回退全局激活配置"},
 			"timeout_seconds":        map[string]any{"type": "integer", "description": "可选：任务级超时(秒)。到点后触发优雅收尾并进入 timeout 终态；留空或 0 = 不限时"},
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "可选：planner 心跳触发间隔(秒)。距上轮规划结束/任务开始满该值且期间无触发 → 触发一轮规划(兜底死锁 + 唤醒去监督飞行中的 worker)。留空或 0 = 默认 600(10min)；"},

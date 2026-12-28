@@ -1,3 +1,13 @@
+## 0.18.548 — fix(p1-7)：任务 scope fail-closed 下沉 DB 与全建任务入口收口
+
+**现状（上线前问题清单 P1-7）**：3.3 的 `createTask` scope fail-closed 仅在 HTTP 单点生效，`db/tasks.go CreateTaskWithOptions` 用 `NormalizeOptionalTaskCompanyIDs` 空即放行，另有 6 个入口（task_hall/session_api/monitor_findings/session_waker/orchestration/edge_tools）可建无 company scope 任务。红断言实证 6 路全部建成空 scope 任务。
+
+**落地**：`db/tasks.go` 下沉严格 scope 校验到唯一构造入口 `CreateTaskWithOptions`（空 scope 默认 `ErrTaskCompanyIDsEmpty`，仅显式 `InternalEmptyScopeOptions(actor,reason)` 带审计留痕放行，生产无环境变量旁路）；`server/server.go` 抽共用 `resolveTaskCompanyScope`（显式 company_ids → 来源任务 0 Token 继承 → 唯一企业快照+显式确认 → 400 `ErrScopeRequired`），6 个旁路入口全部接线，`insertTaskCompanies`/`task_asset_links` 快照语义不变。
+
+**验证**：`TestScopeAllEntries|TestArch33|TestUserJourneyE2ESmoke|TestCreateTask` 20/20、`./db` 8/20 全绿（6 路空 scope 拒绝 + 合法继承/确认/审计留痕）；`go build ./...`/`go vet ./...`/gofmt 干净，未触 Tier-0/停上报条件。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.547 — feat(p1-12/p1-13)：预算旧语义兼容开关（默认保持架构1.6硬拦截）
 
 **现状（上线前问题清单 P1-12 / P1-13，用户拍板「增加旧语义开关」）**：架构 1.6 使 `token_budgets` 从「只告警」变为 provider 层硬拦截，群组执行池收紧至 90% 留 10% 终态缓冲，属明确语义变更。

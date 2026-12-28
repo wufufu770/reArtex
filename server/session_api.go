@@ -282,6 +282,9 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		// Goal 只对 kind='master'（总控）有意义：非空 ⇒ 创建会话的同时按这个目标
 		// 起一个任务并绑定（launchTask 共享路径），后续规划/执行进展直接播报进会话流。
 		Goal string `json:"goal"`
+		// P1-7：建总控任务的企业 scope 显式面，与 HTTP createTask 同口径。
+		CompanyIDs          []int64 `json:"company_ids,omitempty"`
+		ConfirmCompanyScope bool    `json:"confirm_company_scope,omitempty"`
 	}
 	if !decodeSessionRequest(w, r, &req) {
 		return
@@ -303,6 +306,34 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// P1-7：总控 goal 会建任务 ⇒ 先按「显式 company_ids → 来源任务/资产企业继承
+	// → 唯一企业快照 + 显式确认 → 400」收敛 scope，绝不建无授权范围的会话/任务。
+	var masterCompanyIDs []int64
+	if kind == db.SessionKindMaster && goal != "" {
+		var sourceTaskIDs []int64
+		if req.TaskID != nil && *req.TaskID > 0 {
+			sourceTaskIDs = append(sourceTaskIDs, *req.TaskID)
+		}
+		companyIDs := req.CompanyIDs
+		if len(companyIDs) == 0 && req.AssetID != nil && *req.AssetID > 0 {
+			assetCompanies, aerr := taskHallAssetCompanyIDs(pg, []int64{*req.AssetID})
+			if aerr != nil {
+				writeErr(w, 400, aerr.Error())
+				return
+			}
+			companyIDs = assetCompanies
+		}
+		var serr error
+		masterCompanyIDs, serr = s.resolveTaskCompanyScope(companyIDs, sourceTaskIDs, req.ConfirmCompanyScope)
+		if serr != nil {
+			if errors.Is(serr, errTaskCompanySnapshotRead) {
+				writeErr(w, 500, "读取企业快照失败")
+			} else {
+				writeErr(w, 400, serr.Error())
+			}
+			return
+		}
 	}
 	sess := &db.Session{
 		Name:       strings.TrimSpace(req.Name),
@@ -345,7 +376,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	}()
 	if kind == db.SessionKindMaster && goal != "" {
 		t, err := s.m.CreateTaskWithOptions("总控会话目标："+firstLine(goal, 40), goal, db.TaskCreateOptions{
-			Name: strings.TrimSpace(req.Name),
+			Name:       strings.TrimSpace(req.Name),
+			CompanyIDs: masterCompanyIDs,
 		})
 		if err != nil {
 			writeErr(w, 500, "创建总控任务失败: "+err.Error())

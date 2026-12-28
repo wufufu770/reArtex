@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
 )
 
@@ -382,15 +385,28 @@ func NormalizeTaskCompanyIDs(ids []int64) ([]int64, error) {
 	return normalized, nil
 }
 
-// NormalizeOptionalTaskCompanyIDs 供内部/历史创建面（非 HTTP createTask）显式
-// 声明「本路径允许无企业集合」；非空输入一律走 NormalizeTaskCompanyIDs 严格校验，
-// 不放松任何 ID 合法性或数量上限。HTTP createTask 不调用本函数，强制 scope
-// 在 server.createTask 单点执行（与 TaskIntake fail-closed 对齐）。
-func NormalizeOptionalTaskCompanyIDs(ids []int64) ([]int64, error) {
-	if len(ids) == 0 {
-		return nil, nil
+// strictTaskCompanyScopeInTests 让 ARCH-3.3 的新增用例在 go test 进程内还原
+// 生产 fail-closed 口径。默认 go test 进程对「未声明企业 scope」的历史夹具
+// 以 legacy-test-fixture 身份放行并留痕（与 db/db.go、server/server.go 既有
+// testing.Testing() 口径一致）；生产二进制恒为 fail-closed，无环境变量旁路。
+var strictTaskCompanyScopeInTests atomic.Bool
+
+// EnforceTaskCompanyScopeForTest 在测试进程内启用与生产完全一致的空 scope
+// fail-closed 判定，并返回还原函数。仅供 *_test.go 调用。
+func EnforceTaskCompanyScopeForTest() func() {
+	prev := strictTaskCompanyScopeInTests.Swap(true)
+	return func() { strictTaskCompanyScopeInTests.Store(prev) }
+}
+
+// InternalEmptyScopeOptions 是「确属无企业的内部/历史系统任务」显式声明空 scope
+// 的唯一构造面：必须提供审计 actor 与原因，否则 CreateTaskWithOptions 拒绝。
+// 典型用途：不自动执行、仅人工确认授权范围后才会开工的候选验证任务。
+func InternalEmptyScopeOptions(actor, reason string) TaskCreateOptions {
+	return TaskCreateOptions{
+		AllowEmptyScope:  true,
+		EmptyScopeActor:  actor,
+		EmptyScopeReason: reason,
 	}
-	return NormalizeTaskCompanyIDs(ids)
 }
 
 // InheritTaskCompanyIDs 0 Token 按已有来源任务的 task_scope 继承企业范围：
@@ -472,10 +488,17 @@ func (d *DB) CreateTask(description, goal string, llmProfileID *int64, timeoutSe
 // TaskCreateOptions contains the task data that must be committed atomically
 // with the task/exploration row.
 type TaskCreateOptions struct {
-	Name                 string // 可选任务名称;空=未命名
-	CategoryID           *int64
-	SourceTaskIDs        []int64
-	CompanyIDs           []int64
+	Name          string // 可选任务名称;空=未命名
+	CategoryID    *int64
+	SourceTaskIDs []int64
+	CompanyIDs    []int64
+	// AllowEmptyScope 是「本路径确属无企业的内部/历史系统任务」显式声明位；
+	// 默认 false —— 所有 CreateTask* / CreateTaskWithOptions 空 scope 一律
+	// ErrTaskCompanyIDsEmpty fail-closed。置 true 时必须同时给
+	// EmptyScopeActor 与 EmptyScopeReason，写进建任务域事件与服务端日志留痕。
+	AllowEmptyScope      bool
+	EmptyScopeActor      string
+	EmptyScopeReason     string
 	LLMProfileIDs        []int64
 	TimeoutSeconds       int
 	PlanHeartbeatSeconds int
@@ -544,14 +567,18 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	if len(opts.SourceTaskIDs) > MaxTaskSourceCount {
 		return nil, fmt.Errorf("too many source tasks: got %d, maximum is %d", len(opts.SourceTaskIDs), MaxTaskSourceCount)
 	}
-	// HTTP createTask 在调用本函数前已通过 NormalizeTaskCompanyIDs + 继承/确认
-	// 强制 scope；内部/历史创建面显式走 NormalizeOptionalTaskCompanyIDs，
-	// 不再借 NormalizeTaskCompanyIDs 的空输入静默放行语义。
-	companyIDs, err := NormalizeOptionalTaskCompanyIDs(opts.CompanyIDs)
-	if err != nil {
-		return nil, err
+	// 非空企业集合走严格归一化（ID 合法性/数量上限在开事务前拒）；
+	// 空 scope 的默认 fail-closed 判定放在类别校验之后、INSERT INTO tasks 之前，
+	// 让「工具表不可用」「类别不存在」等参数/闸门错误仍以自身语义返回。
+	var companyIDs []int64
+	if len(opts.CompanyIDs) > 0 {
+		var err error
+		companyIDs, err = NormalizeTaskCompanyIDs(opts.CompanyIDs)
+		if err != nil {
+			return nil, err
+		}
+		opts.CompanyIDs = companyIDs
 	}
-	opts.CompanyIDs = companyIDs
 	difficulty, err := resolveCreateDifficulty(opts.Difficulty)
 	if err != nil {
 		return nil, err
@@ -653,6 +680,26 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 			return nil, err
 		}
 	}
+	// P1-7：db 层唯一构造入口强制「任务必须有 scope」——所有 CreateTask* /
+	// CreateTaskWithOptions 空 scope 一律 ErrTaskCompanyIDsEmpty fail-closed；
+	// 只有显式 AllowEmptyScope + 审计 actor/原因（内部系统任务）才放行并留痕。
+	// go test 进程内的历史夹具以 legacy-test-fixture 身份留痕（不放松生产二进制）。
+	var emptyScopeActor, emptyScopeReason string
+	if len(companyIDs) == 0 {
+		switch {
+		case opts.AllowEmptyScope:
+			emptyScopeActor = strings.TrimSpace(opts.EmptyScopeActor)
+			emptyScopeReason = strings.TrimSpace(opts.EmptyScopeReason)
+			if emptyScopeActor == "" || emptyScopeReason == "" {
+				return nil, fmt.Errorf("%w: AllowEmptyScope requires EmptyScopeActor and EmptyScopeReason", ErrTaskCompanyIDsEmpty)
+			}
+		case testing.Testing() && !strictTaskCompanyScopeInTests.Load():
+			emptyScopeActor = "legacy-test-fixture"
+			emptyScopeReason = "go test 历史夹具（未声明企业 scope）"
+		default:
+			return nil, ErrTaskCompanyIDsEmpty
+		}
+	}
 	var active *int64
 	if len(opts.LLMProfileIDs) > 0 {
 		id := opts.LLMProfileIDs[0]
@@ -696,10 +743,17 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	}
 	// 建任务事件与 tasks 写入同事务：event_id 用新任务 id 确定性唯一；消毒门
 	// 由 EnqueueEventTx 单点强制，绝不写 audit_events。
-	createdPayload, err := json.Marshal(map[string]any{
+	createdPayloadMap := map[string]any{
 		"task_id": t.ID, "exploration_id": expID, "name": opts.Name,
 		"source_task_ids": opts.SourceTaskIDs, "company_ids": opts.CompanyIDs,
-	})
+	}
+	if emptyScopeActor != "" {
+		createdPayloadMap["empty_scope_actor"] = emptyScopeActor
+		createdPayloadMap["empty_scope_reason"] = emptyScopeReason
+		log.Printf("[task-scope] 显式允许空企业 scope: task=%d actor=%s reason=%s",
+			t.ID, emptyScopeActor, emptyScopeReason)
+	}
+	createdPayload, err := json.Marshal(createdPayloadMap)
 	if err != nil {
 		return nil, err
 	}

@@ -18,8 +18,9 @@ package server
 //     reproduced 写入路径就是复现操作本体，任务创建成功才落状态）；
 //   - 复现=经 s.m.CreateTaskWithOptions（POST /api/tasks 同一入口函数）创建
 //     未启动验证任务：不调 launchTask、不 seed scope、不 admit——绝不自动扩
-//     scope（CompanyIDs 恒空）绝不绕过既有 scope/approval 流程（启动与范围
-//     配置完全是操作者在既有任务面的人工动作）；
+//     scope；P1-7 起显式支持 company_ids/来源继承/唯一企业确认，空体时以
+//     db.InternalEmptyScopeOptions 显式声明内部待验证任务并写审计留痕
+//     （启动与范围配置完全是操作者在既有任务面的人工动作）；
 //   - 重判材料：经 B-09D 客户端按 sha 现拉提交详情（GetCommitDetail 单请求
 //     有界摘要）——拉取失败/判定器未装配/判定失败一律 fail-closed 落
 //     pending_review（卡要求 2 逐字「失败继续 pending_review」），绝不默认
@@ -37,6 +38,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"sort"
@@ -176,8 +178,9 @@ func (s *Server) monitorFindingList(w http.ResponseWriter, r *http.Request) {
 // monitorFindingReproduce 是 POST /api/monitor/findings/{id}/reproduce：经现有
 // 人工建任务入口（s.m.CreateTaskWithOptions——POST /api/tasks 同一函数）创建
 // 未启动待验证任务；任务创建成功才落 reproduced（绝不空翻状态）；绝不自动
-// 执行/扩 scope（CompanyIDs 恒空、不 launchTask 不 seed 不 admit）。重复操作
-// 幂等拒绝（已处置态 409，不产重复任务）。
+// 执行/扩 scope（不 launchTask 不 seed 不 admit；空体经显式 AllowEmptyScope + 审计
+// 留痕创建内部待验证任务，显式 company_ids/继承/确认走同一 fail-closed 口径）。
+// 重复操作幂等拒绝（已处置态 409，不产重复任务）。
 func (s *Server) monitorFindingReproduce(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -209,9 +212,34 @@ func (s *Server) monitorFindingReproduce(w http.ResponseWriter, r *http.Request)
 		"CVE：" + f.CVEID + "\nGHSA：" + f.GHSAID + "\n标题：" + title + "\n" +
 		"说明：本任务来自 Monitor 监测候选发现，仅代表上游提交疑似安全更新；" +
 		"验证目标与授权范围由操作者在既有任务面显式配置。本操作不自动执行任何测试或利用。"
-	// 现有人工建任务入口（POST /api/tasks 同一函数）：零 CompanyIDs（绝不自动
-	// 扩 scope）、零 LLM 绑定（沿用默认解析）、零 InterceptRules。
-	t, err := s.m.CreateTaskWithOptions(description, goal, db.TaskCreateOptions{})
+	// P1-7：显式 company_ids / 来源任务继承 / 唯一企业快照显式确认；
+	// 空体时本入口属于「不自动执行、不扩 scope 的内部候选验证任务」，
+	// 必须显式声明 AllowEmptyScope + 审计 actor/reason（db 层落建任务域事件）。
+	var req struct {
+		CompanyIDs          []int64 `json:"company_ids"`
+		SourceTaskIDs       []int64 `json:"source_task_ids"`
+		ConfirmCompanyScope bool    `json:"confirm_company_scope"`
+	}
+	if body := http.MaxBytesReader(w, r.Body, monitorFindingMaxBody); body != nil {
+		_ = json.NewDecoder(body).Decode(&req)
+	}
+	opts := db.TaskCreateOptions{}
+	if len(req.CompanyIDs) > 0 || len(req.SourceTaskIDs) > 0 || req.ConfirmCompanyScope {
+		companyIDs, serr := s.resolveTaskCompanyScope(req.CompanyIDs, req.SourceTaskIDs, req.ConfirmCompanyScope)
+		if serr != nil {
+			if errors.Is(serr, errTaskCompanySnapshotRead) {
+				writeErr(w, http.StatusInternalServerError, "读取企业快照失败")
+			} else {
+				writeErr(w, http.StatusBadRequest, serr.Error())
+			}
+			return
+		}
+		opts.CompanyIDs = companyIDs
+	} else {
+		opts = db.InternalEmptyScopeOptions("monitor-finding-reproduce",
+			"上游安全更新候选待人工配置授权范围后验证，本操作不自动执行任何测试或利用")
+	}
+	t, err := s.m.CreateTaskWithOptions(description, goal, opts)
 	if err != nil {
 		log.Printf("[monitor] 复现建任务失败 finding=%d: %v", id, err)
 		writeErr(w, http.StatusInternalServerError, "创建验证任务失败，请稍后重试")
