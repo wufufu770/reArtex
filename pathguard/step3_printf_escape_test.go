@@ -110,3 +110,39 @@ func TestStep3PrintfRepeatedFormatNoCPUDoS(t *testing.T) {
 		t.Fatalf("CheckInputPaths 对 %d 字节长格式多参数 printf 输入耗时 %s（≥1s，疑似 O(|format|×|args|) DoS）", len(raw), elapsed)
 	}
 }
+
+// S3-24C 发现 1（P1）：非法 printf 转换字符（如 %p / %m）使 printfParseDirective
+// 返回 argCount=0，compilePrintfFormat 仍生成 spec!=0 的 printfSeg，printfFormat
+// 取 args[ai+seg.argCount-1] 变成 args[-1] 越界 panic；Stage-1 CheckInputPaths 与
+// guard.ShortCircuit 双入口可达且 Stage-1 无 recover。此处钉住无 panic 且良性放行。
+func TestStep3PrintfInvalidConversionNoPanic(t *testing.T) {
+	for _, cmd := range []string{
+		`cat $(printf '%p')`,
+		`cat $(printf '%m')`,
+		`cat $(printf '%p' '/app/data/sessions/conv-1/notes.md')`,
+		`cat $(printf '%m' 'hello')`,
+		`cat $(printf '%05p' 'hello')`,
+		`printf -v p '%p'; echo "$p"`,
+	} {
+		raw, err := json.Marshal(map[string]string{"command": cmd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckInputPaths("Bash", raw, "/app/data/sessions/conv-1"); err != nil {
+			t.Fatalf("良性 printf 非法转换形态被误拒 %q: %v", cmd, err)
+		}
+	}
+	// 直接钉住 printfFormat：零/负 argCount 指令不得消费参数，也不得越界取 args[-1]。
+	for _, tc := range []struct {
+		format string
+		args   []string
+	}{
+		{"%p", nil},
+		{"%m", nil},
+		{"%p", []string{"x"}},
+		{"a%p%sb", []string{"x"}},
+		{"%05m", []string{"x"}},
+	} {
+		_ = printfFormat(tc.format, tc.args)
+	}
+}

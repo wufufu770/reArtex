@@ -694,6 +694,9 @@ func printfFormat(format string, args []string) string {
 				}
 				continue
 			}
+			if seg.argCount <= 0 {
+				continue // 防御：零/负 argCount 指令不得消费参数（避免 args[-1] 越界）
+			}
 			if ai+seg.argCount > len(args) {
 				exhausted = true // 参数不足，结束输出
 				break
@@ -764,14 +767,17 @@ func compilePrintfFormat(format string) ([]printfSeg, bool, bool) {
 			if spec == '%' {
 				lit.WriteByte('%')
 				i = last
+			} else if spec == 0 || argCount <= 0 {
+				// 非法转换字符（如 %p/%m）或末尾孤立 %：按字面保留整条 % 指令，
+				// 不生成 argCount<=0 的消费参数 printfSeg（否则 printfFormat 取 args[-1] panic）。
+				lit.WriteString(format[i : last+1])
+				i = last
 			} else {
 				if !flush() {
 					return nil, false, false
 				}
 				segs = append(segs, printfSeg{spec: spec, argCount: argCount})
-				if argCount > 0 {
-					hasArg = true
-				}
+				hasArg = true
 				i = last
 			}
 		}

@@ -1,3 +1,13 @@
+## 0.18.509 — fix(tier0/printf)：非法转换指令 args[-1] 越界 panic 修复（R24a，A-16）
+
+**现状（Step3 第 24 轮 S3-24C 发现 1，P1）**：0.18.504 的 `printfParseDirective` 对非法转换字符（`%p`/`%m`）返回 `argCount=0`，`compilePrintfFormat` 仍生成消费参数的 `printfSeg`，`printfFormat` 取 `args[ai+0-1]` → `args[-1]` 越界 panic（Stage-1 `CheckInputPaths` 与 `guard.ShortCircuit` 双入口可达且无 recover；先钉断言实测复现 panic）。
+
+**落地**：`compilePrintfFormat` 仅在 `argCount>0` 时生成 `printfSeg`，非法转换与末尾孤立 `%` 按字面保留进 `lit`（宁多判且保留转义供扫描）；`printfFormat` 取参前加 `seg.argCount<=0` 防御（A-16）。秘密清单/glob/SoD/ActionGate 判定、既有 20 条 P1 正例与 1MiB/DoS 预算零改动。
+
+**验证**：先红后绿，`./pathguard ./guard -run TestStep3Printf` 全绿（P1 正例各 20 条、良性负向、DoS 与新增 `%p`/`%m` 无 panic 断言）；`go vet`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.508 — fix(recon/nuclei/quota)：凭据回显收口与流式 UTF-8 窗口扫描（R23e）
 
 **现状（Step3 第 23 轮 S3-23B 发现 4/5 + S3-23C 发现 4）**：`recon_api.go` 底层 DB/传输错误原文回显响应/`verify_error`/审计链；Nuclei 订阅 URL 未拒 userinfo 且审计与失败 run 明文落凭据；`agent/provider.go` `scanQuotaErrorBody` 8KiB 分块割裂中文 UTF-8 并对已扫前缀 O(n²) 小写化（1MiB 实测 70MB 分配/108s）。
