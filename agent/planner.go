@@ -874,6 +874,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// 不带的话 planner 的出网属于「未归属」，不受范围校验（见 egress_governance.go）。
 		BashEnv:       proxyEnv(p.proxyAddr, p.proxyCACert, egressTaskID(ctx, taskID)), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:    taskDir,                                                         // 本任务工作目录 <workDir>/tasks/<taskID>
+		TaskID:        egressTaskID(ctx, taskID),
 		ToolOutputDir: cmdOutDir(taskDir),
 		MaxTurns:      p.scaledMaxTurns(ts), // 0 = 不限；正数按本轮现读的资源画像缩放
 		MaxDuration:   maxDur,               // 0=不限;有 deadline 时=距 deadline 剩余

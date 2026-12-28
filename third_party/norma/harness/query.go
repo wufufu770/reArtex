@@ -47,7 +47,10 @@ type QueryInput struct {
 	AgentID      string
 	// ToolOutputDir, when set, makes oversized tool output spill to a file there
 	// (full content kept) instead of being discarded; MaxToolOutputChars sets the
-	// per-tool output budget (head size; 0 = default 30000). See tool.Capture.
+	// per-tool byte budget (0 = default 8KB; line threshold is 200). TaskID is
+	// the owning task passed into ToolContext for attributed host spilling.
+	// See tool.Capture.
+	TaskID             int64
 	ToolOutputDir      string
 	MaxToolOutputChars int
 

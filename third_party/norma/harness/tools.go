@@ -87,6 +87,7 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 		AgentID:        l.in.AgentID,
 		ToolUseID:      use.ID,
 		Emit:           emitProgress,
+		TaskID:         l.in.TaskID,
 		OutputDir:      l.in.ToolOutputDir,
 		MaxOutputChars: l.in.MaxToolOutputChars,
 		Tasks:          l.in.Tasks,

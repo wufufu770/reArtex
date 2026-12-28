@@ -163,12 +163,12 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 			if strings.TrimSpace(output) == "" {
 				output = "(no output)"
 			}
-			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", Capture(tc, output), info.ExitCode)), nil
+			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", CaptureWithExitCode(tc, output, info.ExitCode), info.ExitCode)), nil
 		}
 		if strings.TrimSpace(output) == "" {
 			output = "(command produced no output)"
 		}
-		return Text(Capture(tc, output)), nil
+		return Text(CaptureWithExitCode(tc, output, 0)), nil
 	}
 
 	// Timed out while still running.
@@ -181,7 +181,7 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 	out, _ := tc.Tasks.Output(t.ID, 0)
 	tc.Tasks.Kill(t.ID)
 	tc.Tasks.Forget(t.ID)
-	return Errorf(Capture(tc, out) + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
+	return Errorf(CaptureWithExitCode(tc, out, -1) + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
 }
 
 // maxSyncBashOutputBytes 是同步 Bash 的 stdout/stderr 合并缓冲上限，防单条命令

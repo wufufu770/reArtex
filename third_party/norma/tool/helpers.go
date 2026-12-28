@@ -5,12 +5,54 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
 
-const defaultMaxOutput = 30000
+const (
+	// defaultMaxOutput is the unified byte threshold (8KB) for offloading a
+	// tool's output out of the model context (task 1.2). ToolContext.MaxOutputChars
+	// may tighten it, never widen the line threshold.
+	defaultMaxOutput = 8 << 10
+	// defaultMaxOutputLines is the unified line threshold (200 lines).
+	defaultMaxOutputLines = 200
+	// artifactPreviewLines is how many head + tail lines survive in the summary.
+	artifactPreviewLines = 30
+	// previewCap bounds preview bytes when maxOut is the 8KB default, so the
+	// structured summary plus previews never approach the original output size.
+	previewCap = 4 << 10
+)
+
+// SpillHook persists oversized tool output in the host and returns an opaque
+// blob_ref (never a filesystem path). The host is responsible for task
+// ownership; norma passes ToolContext.TaskID so an unattributed run never
+// writes host-owned blobs. A hook failure falls back to the bounded local spill
+// / truncation path — overflow is never let through unbounded.
+type SpillHook func(taskID int64, data []byte) (ref string, err error)
+
+var (
+	spillHookMu sync.RWMutex
+	spillHook   SpillHook
+	spillSeq    atomic.Int64
+)
+
+// SetSpillHook installs (or clears with nil) the host's output persistence hook.
+func SetSpillHook(h SpillHook) {
+	spillHookMu.Lock()
+	defer spillHookMu.Unlock()
+	spillHook = h
+}
+
+func activeSpillHook(tc *ToolContext) SpillHook {
+	if tc == nil || tc.TaskID <= 0 {
+		return nil // fail-closed: no task identity ⇒ no attributed spill
+	}
+	spillHookMu.RLock()
+	defer spillHookMu.RUnlock()
+	return spillHook
+}
 
 func maxOut(tc *ToolContext) int {
 	if tc != nil && tc.MaxOutputChars > 0 {
@@ -19,37 +61,117 @@ func maxOut(tc *ToolContext) int {
 	return defaultMaxOutput
 }
 
-var spillSeq atomic.Int64
-
-// Capture bounds a tool's textual output for the model. When the output exceeds
-// the limit (ToolContext.MaxOutputChars, default 30000) and the host configured
-// an OutputDir, the FULL output is written to a file there and a tight head + a
-// pointer to that file is returned — so the model can read slices on demand
-// (grep/sed) instead of losing the overflow. Without an OutputDir it falls back
-// to a head+tail truncation (the overflow is discarded). Tools that produce
-// potentially large output should return Capture(tc, output) rather than the raw
-// string.
+// Capture bounds a tool's textual output for the model. Output exceeding 8KB OR
+// 200 lines is persisted and replaced in context by a structured summary
+// (exit_code / total_bytes / total_lines / blob_ref) plus the first and last 30
+// lines — so the model reads on demand through the host's deferred readback
+// tools instead of overflowing the context window.
 //
-// The pointer is always an ABSOLUTE path: a relative one only resolves from the
-// working directory it was computed against, and the reader is often somewhere
-// else — a later command after a `cd`, a resumed session with a different
-// WorkingDir, or an out-of-band tool (grep/sed) the model runs itself. Heads cut
-// by Capture and tail-fallbacks in truncate() are aligned to UTF-8 rune
-// boundaries, so a bounded result never carries a half-encoded character.
+// Persistence order: registered SpillHook (with positive ToolContext.TaskID) →
+// local OutputDir spill (absolute path, legacy fallback) → head+tail line
+// truncation (overflow discarded, still bounded and rune-safe).
 func Capture(tc *ToolContext, s string) string {
+	return capture(tc, s, 0)
+}
+
+// CaptureWithExitCode is Capture with the tool's exit code included in the
+// structured summary.
+func CaptureWithExitCode(tc *ToolContext, s string, exitCode int) string {
+	return capture(tc, s, exitCode)
+}
+
+func capture(tc *ToolContext, s string, exitCode int) string {
 	max := maxOut(tc)
-	if len(s) <= max {
+	totalBytes := len(s)
+	totalLines := strings.Count(s, "\n") + 1
+	if totalBytes <= max && totalLines <= defaultMaxOutputLines {
 		return s
 	}
-	if tc != nil && tc.OutputDir != "" {
-		if path, err := spillOutput(tc.OutputDir, s); err == nil {
-			lines := strings.Count(s, "\n") + 1
-			return cutHead(s, max) + fmt.Sprintf(
-				"\n\n... <persisted-output>[Output too large: full %d bytes / %d lines.Full output saved to  %s </persisted-output>",
-				len(s), lines, path)
+	head, tail := linePreview(s, artifactPreviewLines, artifactPreviewLines)
+	head, tail = boundPreview(head, tail, s, max)
+
+	var ref string
+	var err error
+	if hook := activeSpillHook(tc); hook != nil {
+		ref, err = hook(tc.TaskID, []byte(s))
+	}
+	if (ref == "" || err != nil) && tc != nil && tc.OutputDir != "" {
+		ref, err = spillOutput(tc.OutputDir, s)
+	}
+	if ref == "" || err != nil {
+		return truncateWithLines(s, max, defaultMaxOutputLines)
+	}
+	shown := countLines(head) + countLines(tail)
+	omitted := totalLines - shown
+	if omitted < 0 {
+		omitted = 0
+	}
+	var b strings.Builder
+	if head != "" {
+		b.WriteString(head)
+		if !strings.HasSuffix(head, "\n") {
+			b.WriteByte('\n')
 		}
 	}
-	return truncate(s, max)
+	if omitted > 0 {
+		fmt.Fprintf(&b, "... [%d lines omitted] ...\n", omitted)
+	}
+	if tail != "" {
+		b.WriteString(tail)
+		if !strings.HasSuffix(tail, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	fmt.Fprintf(&b, "\n... <persisted-output>[Output too large: exit_code=%d total_bytes=%d total_lines=%d blob_ref=%s.Full output saved to  %s </persisted-output>",
+		exitCode, totalBytes, totalLines, ref, ref)
+	return b.String()
+}
+
+func countLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+// linePreview returns disjoint head (first headN lines) and tail (last tailN
+// lines). When the output has at most headN+tailN lines the whole string is the
+// head and the tail is empty.
+func linePreview(s string, headN, tailN int) (head, tail string) {
+	lines := strings.Split(s, "\n")
+	if len(lines) <= headN+tailN {
+		return s, ""
+	}
+	return strings.Join(lines[:headN], "\n"), strings.Join(lines[len(lines)-tailN:], "\n")
+}
+
+// boundPreview caps head+tail to max (and previewCap) while aligning every cut
+// to UTF-8 rune boundaries. When only a head exists, its tail companion is cut
+// from the original string so a short, single-line output still shows its end.
+func boundPreview(head, tail, s string, max int) (string, string) {
+	budget := max
+	if budget > previewCap {
+		budget = previewCap
+	}
+	if budget <= 0 {
+		return "", ""
+	}
+	if len(head)+len(tail) <= budget {
+		return head, tail
+	}
+	if tail == "" {
+		return cutHead(head, budget), cutTail(s, budget/2)
+	}
+	hBudget := budget / 2
+	tBudget := budget - hBudget
+	h := cutHead(head, hBudget)
+	t := cutTail(tail, tBudget)
+	if len(h) < hBudget {
+		t = cutTail(tail, budget-len(h))
+	} else if len(t) < tBudget {
+		h = cutHead(head, budget-len(t))
+	}
+	return h, t
 }
 
 // alreadyCaptured reports whether s already carries a marker Capture leaves
@@ -109,16 +231,33 @@ func resolvePath(tc *ToolContext, p string) string {
 	return filepath.Join(tc.WorkingDir, p)
 }
 
-// truncate trims s to max bytes, keeping head and tail. Both cuts are aligned to
-// rune boundaries (see cutHead/cutTail): slicing bytes blindly can split a
-// multi-byte character, and the mojibake then travels into the model's context
-// (and into transcripts) as invalid UTF-8.
+// truncate trims s to max bytes, keeping head and tail LINES (first/last 30)
+// when the output is multi-line. Both cuts are aligned to rune boundaries (see
+// cutHead/cutTail): slicing bytes blindly can split a multi-byte character, and
+// the mojibake then travels into the model's context (and into transcripts) as
+// invalid UTF-8.
 func truncate(s string, max int) string {
-	if max <= 0 || len(s) <= max {
+	return truncateWithLines(s, max, 0)
+}
+
+// truncateWithLines is the line-aware bounded fallback. lineLimit > 0 also
+// triggers truncation when the line count alone exceeds the unified threshold.
+func truncateWithLines(s string, max, lineLimit int) string {
+	totalLines := countLines(s)
+	if max <= 0 || (len(s) <= max && (lineLimit <= 0 || totalLines <= lineLimit)) {
 		return s
 	}
-	half := max / 2
-	return cutHead(s, half) + fmt.Sprintf("\n\n... [%d characters truncated] ...\n\n", len(s)-max) + cutTail(s, half)
+	head, tail := linePreview(s, artifactPreviewLines, artifactPreviewLines)
+	head, tail = boundPreview(head, tail, s, max)
+	omitted := totalLines - countLines(head) - countLines(tail)
+	if omitted < 0 {
+		omitted = 0
+	}
+	notice := fmt.Sprintf("\n\n... [%d characters truncated] ...\n\n", len(s)-max)
+	if omitted > 0 {
+		notice = fmt.Sprintf("\n\n... [%d characters truncated]; [%d lines omitted] ...\n\n", len(s)-max, omitted)
+	}
+	return head + notice + tail
 }
 
 // byteSeq is string or []byte: both index to a byte, so the rune-boundary

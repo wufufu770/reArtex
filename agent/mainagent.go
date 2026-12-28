@@ -195,6 +195,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		// 带 taskID ⇒ 子进程出网带任务身份 ⇒ 录制代理能按任务范围判定目的地。
 		BashEnv:       proxyEnv(m.proxyAddr, m.proxyCACert, egressTaskID(ctx, taskID)), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:    mainDir,                                                         // 本任务工作目录 <workDir>/tasks/<taskID>
+		TaskID:        egressTaskID(ctx, taskID),
 		ToolOutputDir: cmdOutDir(mainDir),
 		MaxTurns:      m.maxTurns,                                           // 0 = unlimited (configurable in agent management)
 		Compaction:    compactionConfigFor(m.compactionWindow(), knobScope), // 1C 按 lane 旋钮；默认与基线一致

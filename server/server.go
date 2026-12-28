@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/blobstore"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/events"
@@ -491,6 +492,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// enabled/disabled 是 switch 形态（强制思考开关），其余是 effort 档位。
 		// 0.15.13：经 SetThinkingOverride 原子注入（装配重入不再有数据竞态）。
 		keepLegacyWiring(func() { agent.SetThinkingOverride(thinkingOverride) })
+		// 任务 1.2：统一 BlobStore 物理布局只读复用 <dataDir>/traffic/_blobs，
+		// 启动期把 Store.Put 注册为 norma SpillHook；每次装配显式重注册。
+		agent.InstallBlobSpillStore(blobstore.New(filepath.Join(dataDir, "traffic"), m.pg))
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值

@@ -165,9 +165,11 @@ type Options struct {
 	WorkingDir     string
 
 	// ToolOutputDir, when set, makes oversized tool output spill to a file there
-	// (full content preserved) and the tool return a head + pointer instead of
-	// discarding the overflow (tool.Capture). MaxToolOutputChars caps the head
-	// size fed to the model (0 = default 30000).
+	// (full content preserved) and the tool return a structured summary + pointer
+	// instead of discarding the overflow (tool.Capture). MaxToolOutputChars caps
+	// the preview byte budget (0 = default 8KB; line threshold is 200). TaskID
+	// binds persisted output to an owning task.
+	TaskID             int64
 	ToolOutputDir      string
 	MaxToolOutputChars int
 
@@ -520,6 +522,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		MaxConcurrency:     s.opts.MaxConcurrency,
 		WorkingDir:         s.opts.WorkingDir,
 		Todos:              s.opts.Todos,
+		TaskID:             s.opts.TaskID,
 		ToolOutputDir:      s.opts.ToolOutputDir,
 		MaxToolOutputChars: s.opts.MaxToolOutputChars,
 		Tasks:              s.tasks,

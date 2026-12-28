@@ -1,3 +1,16 @@
+## 0.18.518 — feat(arch/1.2)：全工具大输出卸载与 deferred 回读工具（A-16）
+
+**现状（架构任务 1.2）**：`third_party/norma/tool/helpers.go:13` `defaultMaxOutput=30000` 仅按字节，`spillOutput` 写 `output-<unix>-<seq>.txt` 0644 绝对路径，无任务归属/引用表；`harness/tools.go capOutput` 无 taskID 透传，无通用行切片/检索回读工具。
+
+**落地（每任务一提交）**：
+- 先钉红断言：`TestCaptureArtifactThresholdAndStructuredSummary`、`TestCaptureSpillHookRequiresTaskID`、`TestTruncateKeepsHeadAndTailLinesRuneSafe`、`TestExecOnePassesTaskIDAndCapsArtifact`、`TestArtifactTools*` 与 `TestInstallBlobSpillStoreAndDeferredTools`。
+- norma（Tier-0，A-16）：阈值收至 `8KB / 200 行`；`Capture`/`spillOutput` 改走可注册 `SpillHook`（`TaskID>0` 时由 reArtex 侧桥接 `blobstore.Store.Put` 返回 `blob_ref`，无 hook 退回本地有界 spill），上下文只回 `exit_code/total_bytes/total_lines/blob_ref` + 首尾各 30 行 rune 对齐预览，`CaptureOnce` 幂等不变；`ToolContext.TaskID` 经 harness/agentcore/worker/planner/mainagent/chat/batchtools 全链透传。
+- reArtex：`agent/assembly.go InstallBlobSpillStore` 与 `server/server.go` 启动装配；`blobstore/artifact_tools.go` 实现 deferred `read_artifact_slice`/`search_artifact`（强制 task 归属、拒绝对路径与跨任务），`server/assembly.go` 注册进 `UnlockSet`/`DeferredInfo.GlobalNames`；不改 worker 移除 Glob/Grep 决策。
+
+**验证**：norma `./tool ./harness`、blobstore、agent/server 定向全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2 --allow-tier0` 与 12 条绕过单测全绿。
+
+**对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
+
 ## 0.18.517 — feat(arch/1.1)：统一 BlobStore 与 (task_id, blob_hash) 归属/配额/TTL
 
 **现状（架构任务 1.1）**：三套 CAS 各自为政，`blob_refs` 仅 `(hash, exchange_id)` 无 task 归属，无单任务配额与统一 TTL，traffic host 范围门允许同范围不同任务互读 blob/证据快照。

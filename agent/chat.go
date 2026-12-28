@@ -333,8 +333,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		MaxDuration: maxDuration,
 		Compaction:  compactionConfigFor(c.window, knobScope),
 		Todos:       actool.NewTodoStore(),
-		// large tool output spills to cmd-output/ under the session dir.
-		// 截断上限用 SDK 默认(tool.Capture 的 30000 字符)。
+		// 任务 1.2：>8KB 或 >200 行的大输出经 SpillHook 按任务归属落统一 BlobStore；
+		// 无任务身份(TaskID=0)或无 hook 时退回 cmd-output/ 本地有界 spill。
+		TaskID:        egressTaskID(ctx, taskID),
 		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),
 		// 命中预算(步数)→ SDK 跑收尾:输出一句总结。Prompt 与收尾轮数按本 agent key 后台可编辑
 		// (自定义 agent 各自一份;留空/0 用通用默认:10 轮)。
@@ -402,6 +403,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		Hooks:          batchHooks,
 		WorkingDir:     sessionWorkDir,
 		CanUseTool:     opts.CanUseTool,
+		TaskID:         opts.TaskID,
 		MaxOutputChars: opts.MaxToolOutputChars,
 	}
 	// A-P2-9：batch_tools 在 AugmentTools 之后追加，必须补过同一道角色闸与

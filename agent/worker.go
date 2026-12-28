@@ -819,8 +819,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// clamped(被任务 deadline 夹逼)时用 PromptByReason:因超时=任务到点→任务超时词,
 		// 因步数=夹逼窗口内步数先耗尽→回落 per-run 词。非 clamped 维持纯 per-run。
 		Settlement: settle,
-		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
-		// full output preserved on disk. 截断上限用 SDK 默认(30000 字符)。
+		// 任务 1.2：>8KB 或 >200 行的大输出经 SpillHook 落统一 BlobStore（按 TaskID
+		// 归属），上下文仅留结构化摘要；无 hook 时退回 cmd-output/ 本地有界 spill。
+		TaskID:        egressTaskID(ctx, taskID),
 		ToolOutputDir: cmdOutDir(runDir),
 		Compaction:    compactionConfigFor(w.compactionWindow(), knobScope), // 1C 按 lane/类别旋钮；默认与基线一致
 		Todos:         actool.NewTodoStore(),                                // 会话级临时待办（TodoWrite），纯规划用，退出即丢

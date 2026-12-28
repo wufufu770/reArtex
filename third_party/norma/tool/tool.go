@@ -27,9 +27,15 @@ type ToolContext struct {
 	// something to it, or to recognise it later — read it here.
 	ToolUseID      string
 	MaxOutputChars int
+	// TaskID is the owning task of this run (0 = no task identity). The host's
+	// SpillHook uses it to attribute persisted output; without a positive TaskID
+	// no hook is called and oversized output falls back to a bounded local spill
+	// or truncation (fail-closed).
+	TaskID int64
 	// OutputDir, when set, makes oversized tool output spill to a file there
 	// (full content preserved) instead of being discarded by truncation; the
-	// tool returns a head + a pointer to the file. Empty disables spilling.
+	// tool returns a structured summary + a pointer to the file. Empty disables
+	// local spilling (and the host hook remains the only persistence path).
 	OutputDir string
 	// Emit reports progress; may be nil. Safe to call from the tool goroutine.
 	Emit func(ProgressInfo)

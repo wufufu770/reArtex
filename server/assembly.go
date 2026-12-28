@@ -445,6 +445,18 @@ func (asm *agentAssembly) rebuild(ctx context.Context, pg *db.DB, skillDir strin
 		}
 	}
 
+	// 任务 1.2：大输出回读工具进 deferred 层——名字块进稳定段（DeferredInfo.GlobalNames
+	// + UnlockSet），schema 不占常驻工具列表，也不改 worker 刻意移除 Glob/Grep 的决策。
+	if spillTools, spillNames := agent.BlobSpillTools(); len(spillTools) > 0 {
+		extra = append(extra, spillTools...)
+		for _, name := range spillNames {
+			allNames = append(allNames, name)
+			globalNames = append(globalNames, name)
+			globalSet[name] = true
+			unlock.Add(name)
+		}
+	}
+
 	def := agent.DeferredInfo{
 		Deferred:        allNames,
 		GlobalNames:     globalNames,

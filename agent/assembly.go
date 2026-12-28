@@ -9,6 +9,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
+	"github.com/Autumn-27/artex/blobstore"
 	"github.com/Autumn-27/artex/internal/sod"
 )
 
@@ -127,6 +128,48 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// （InvalidateAssembly ⇒ match 按代清空），不另建失效通道。
 	fingerprintAssembly(agentKey, out, def.Unlock)
 	return out, def, cleanup
+}
+
+// blobSpillStore 是启动期装配的统一 BlobStore（任务 1.2）；nil 表示未装配，
+// norma 侧 SpillHook 随之注销，退回有界的本地 spill / 截断降级。
+var blobSpillStore blobstore.BlobStore
+
+// InstallBlobSpillStore 把 blobstore.Store.Put 注册为 norma tool 的 SpillHook：
+// >8KB 或 >200 行的全工具输出由宿主按 taskID 归属落盘，上下文只留结构化摘要
+// 与 blob_ref 指针。传 nil 显式注销（测试隔离 / 无库部署）。
+//
+// 返回已安装的 hook（便于装配自检）；hook 未注册或 TaskID<=0 时 norma 侧不调用
+// hook，保持既有本地 OutputDir spill 降级，绝不放行无界输出。
+func InstallBlobSpillStore(s blobstore.BlobStore) actool.SpillHook {
+	blobSpillStore = s
+	if s == nil {
+		actool.SetSpillHook(nil)
+		return nil
+	}
+	hook := func(taskID int64, data []byte) (string, error) {
+		if taskID <= 0 {
+			return "", blobstore.ErrBlobOwnership
+		}
+		ref, err := s.Put(taskID, data)
+		if err != nil {
+			return "", err
+		}
+		return blobstore.FormatRef(ref), nil
+	}
+	actool.SetSpillHook(hook)
+	return hook
+}
+
+// BlobSpillTools 返回装配在 deferred 层的两个大输出回读工具及其稳定段名字块。
+// 名字进 UnlockSet / DeferredInfo.GlobalNames，schema 不占常驻工具列表。
+func BlobSpillTools() ([]actool.CoreTool, []string) {
+	if blobSpillStore == nil {
+		return nil, nil
+	}
+	return []actool.CoreTool{
+		blobstore.NewReadArtifactSliceTool(blobSpillStore),
+		blobstore.NewSearchArtifactTool(blobSpillStore),
+	}, []string{blobstore.ReadArtifactSliceName, blobstore.SearchArtifactName}
 }
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The

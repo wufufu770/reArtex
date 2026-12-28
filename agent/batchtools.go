@@ -73,6 +73,7 @@ type BatchEnv struct {
 	Hooks          harness.HookRunner // 会话钩子链（opts.Hooks 同一条；nil=无守卫链部署）
 	WorkingDir     string
 	CanUseTool     acperm.CanUseTool // 与 opts.CanUseTool 同源（chat 为 nil）
+	TaskID         int64             // 与 opts.TaskID 同源（大输出卸载归属）
 	MaxOutputChars int
 }
 
@@ -199,7 +200,7 @@ func executeBatchStep(ctx context.Context, env BatchEnv, loop *LoopGuard, st Bat
 	}
 	// ⑥ 装饰实例 Call：guardPanic（panic→错误）与 SoD executor 在实例内，
 	// 与单步调用同一条执行路径，无批量快车道。
-	r, cerr := t.Call(ctx, st.Args, &actool.ToolContext{WorkingDir: env.WorkingDir, MaxOutputChars: env.MaxOutputChars})
+	r, cerr := t.Call(ctx, st.Args, &actool.ToolContext{WorkingDir: env.WorkingDir, TaskID: env.TaskID, MaxOutputChars: env.MaxOutputChars})
 	if cerr != nil {
 		r = actool.Errorf("Error: " + cerr.Error())
 	}
