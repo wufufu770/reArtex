@@ -22,6 +22,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -573,34 +574,48 @@ func (p *Pipeline) convert(ctx context.Context, att *db.FindingAttachment) ([]Co
 		}
 		ready = append(ready, readyPage{w: w, h: h, size: info.Size(), hash: hash})
 	}
-	// 重复转换幂等：按 (finding_id, source_name, kind) 清理旧页图索引行后，
-	// 在同一事务内插入新页序，绝不重复追加行；旧行仅在本次转换成功后才移除。
-	tx, err := p.Store.DB.BeginTx(ctx, nil)
+	// 重复转换幂等：由 db 层受控事务按 (finding_id, source_name, kind) 原子替换
+	// 旧页图索引，并复核 findings.task_id / finding_attachments 归属与页图入参；
+	// 返回新 image_id 与替换后全局无引用的旧 hash。任一失败整体回滚，不留半套行。
+	inputs := make([]db.AttachmentPageInput, 0, len(ready))
+	for _, pg := range ready {
+		inputs = append(inputs, db.AttachmentPageInput{
+			Hash: pg.hash, Width: pg.w, Height: pg.h, Size: pg.size,
+		})
+	}
+	res, err := p.Store.DB.ReplaceAttachmentPages(ctx, db.ReplaceAttachmentPagesInput{
+		FindingID:    att.FindingID,
+		AttachmentID: att.ID,
+		TaskID:       att.TaskID,
+		SourceName:   att.Name,
+		Pages:        inputs,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if _, err := tx.Exec(`DELETE FROM render_images
-		WHERE finding_id=$1 AND source_name=$2 AND kind=$3`,
-		att.FindingID, att.Name, db.RenderImageAttachmentPage); err != nil {
-		return nil, fmt.Errorf("清理旧附件页图索引失败: %w", err)
-	}
-	out := make([]ConvertedPage, 0, len(ready))
-	for i, pg := range ready {
-		var id int64
-		err := tx.QueryRow(`INSERT INTO render_images
-			(finding_id, kind, side, snapshot_id, summary, hash, width, height, size, page, source_name)
-			VALUES ($1,$2,'','',$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-			att.FindingID, db.RenderImageAttachmentPage,
-			fmt.Sprintf("附件 %s 第 %d 页", att.Name, i+1),
-			pg.hash, pg.w, pg.h, pg.size, i+1, att.Name).Scan(&id)
-		if err != nil {
-			return nil, fmt.Errorf("登记渲染图失败: %w", err)
+	// 事务已提交：对无引用的旧 hash 字节做有界 GC（上限 = 旧页数 ≤ 100）。
+	// 删前再按 DB 现存 render_images 引用集合复核，仅删本 finding 的旧 hash，
+	// 绝不删仍被引用的文件；GC 失败只记日志，不回滚已提交的主流程。
+	for _, h := range res.StaleHashes {
+		referenced, refErr := p.Store.DB.RenderImageHashReferenced(h)
+		if refErr != nil {
+			log.Printf("[attachment-convert] 旧页图引用复核失败 finding_id=%d hash=%s: %v",
+				att.FindingID, h, refErr)
+			continue
 		}
-		out = append(out, ConvertedPage{Page: i + 1, ImageID: id, Source: att.Name, SHA256: pg.hash})
+		if referenced {
+			continue
+		}
+		if rmErr := p.Images.Remove(h); rmErr != nil {
+			log.Printf("[attachment-convert] 旧页图字节回收失败 finding_id=%d hash=%s: %v",
+				att.FindingID, h, rmErr)
+		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
+	out := make([]ConvertedPage, 0, len(res.ImageIDs))
+	for i, id := range res.ImageIDs {
+		out = append(out, ConvertedPage{
+			Page: i + 1, ImageID: id, Source: att.Name, SHA256: ready[i].hash,
+		})
 	}
 	return out, nil
 }

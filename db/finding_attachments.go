@@ -5,10 +5,13 @@ package db
 // 拒绝不静默覆盖；附件删除只删行与字节，render_images 页图不动（证据链不断）。
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -202,4 +205,197 @@ func (d *DB) DeleteFindingAttachment(findingID, id int64) (*FindingAttachment, e
 		return nil, fmt.Errorf("删除附件失败: %w", err)
 	}
 	return &att, nil
+}
+
+// AttachmentPageInput 是一页待登记的转换结果（PNG 字节已由 renderstore 按 Hash 落盘）。
+type AttachmentPageInput struct {
+	Hash   string // 64 位小写 hex SHA-256
+	Width  int
+	Height int
+	Size   int64
+}
+
+// ReplaceAttachmentPagesInput 是一次受控替换的入参。AttachmentID/TaskID 用于
+// 在 db 层复核归属，禁止上层用裸 SQL 绕过校验直接写 render_images。
+type ReplaceAttachmentPagesInput struct {
+	FindingID    int64
+	AttachmentID int64
+	TaskID       *int64
+	SourceName   string
+	Pages        []AttachmentPageInput
+}
+
+// ReplaceAttachmentPagesResult 含新登记页的 image_id 与替换后全局无引用的旧 hash。
+// StaleHashes 仅取自本 (finding_id, source_name) 的旧页图集合，供调用方在事务
+// 提交成功后对 renderstore 物理字节做有界 GC；仍被任何 render_images 行引用的
+// hash 绝不会出现在这里。
+type ReplaceAttachmentPagesResult struct {
+	ImageIDs    []int64
+	StaleHashes []string
+}
+
+// maxAttachmentPagesPerReplace 是单事务可登记页数的硬上界（与 attachment 的
+// maxPDFPages=50 留出余量），避免无界 INSERT 与无界后续 GC。
+const maxAttachmentPagesPerReplace = 100
+
+// validateAttachmentPageHash 与 renderstore.hashPath 同口径：64 位小写 hex。
+func validateAttachmentPageHash(hash string) error {
+	if len(hash) != 64 {
+		return fmt.Errorf("页图 hash 非法：长度 %d", len(hash))
+	}
+	if _, err := hex.DecodeString(hash); err != nil || strings.ToLower(hash) != hash {
+		return fmt.Errorf("页图 hash 非法：不是 64 位小写 hex")
+	}
+	return nil
+}
+
+// ReplaceAttachmentPages 在单事务内替换某 (finding_id, source_name) 的全部
+// attachment_page 索引行：先按 findings.task_id 与 finding_attachments 行复核归属
+// （与 InsertFindingAttachment 同口径），再删旧插新，最后按 DB 现存 render_images
+// 全局引用集合算出无引用的旧 hash。任一失败整体回滚；WithEvidenceTx 的事务级咨询
+// 锁串行化并发替换与 GC 引用判定，避免重复转换产生半套行或误删共享字节。
+func (d *DB) ReplaceAttachmentPages(ctx context.Context, in ReplaceAttachmentPagesInput) (*ReplaceAttachmentPagesResult, error) {
+	if err := d.ensureFindingAttachmentsSchema(); err != nil {
+		return nil, err
+	}
+	if err := d.ensureRenderImagesSchema(); err != nil {
+		return nil, err
+	}
+	if in.FindingID <= 0 || in.AttachmentID <= 0 || in.SourceName == "" {
+		return nil, fmt.Errorf("finding_id / attachment_id / source_name 必填")
+	}
+	if len(in.Pages) == 0 || len(in.Pages) > maxAttachmentPagesPerReplace {
+		return nil, fmt.Errorf("附件页数量非法：%d", len(in.Pages))
+	}
+	for i, pg := range in.Pages {
+		if err := validateAttachmentPageHash(pg.Hash); err != nil {
+			return nil, fmt.Errorf("第 %d 页: %w", i+1, err)
+		}
+		if pg.Width <= 0 || pg.Height <= 0 || pg.Size < 0 {
+			return nil, fmt.Errorf("第 %d 页尺寸/体积非法：%dx%d %d", i+1, pg.Width, pg.Height, pg.Size)
+		}
+	}
+	// findings.task_id 是任务归属的唯一权威；与 InsertFindingAttachment 一致。
+	var owner sql.NullInt64
+	if err := d.QueryRowContext(ctx, `SELECT task_id FROM findings WHERE id=$1`, in.FindingID).Scan(&owner); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("finding %d 不存在，拒绝登记附件页图", in.FindingID)
+		}
+		return nil, fmt.Errorf("校验 finding 归属失败: %w", err)
+	}
+	taskID := in.TaskID
+	if in.TaskID != nil {
+		if !owner.Valid || owner.Int64 != *in.TaskID {
+			return nil, fmt.Errorf("附件 task_id=%d 与 finding %d 所属任务不一致", *in.TaskID, in.FindingID)
+		}
+	} else if owner.Valid {
+		v := owner.Int64
+		taskID = &v
+	}
+
+	res := &ReplaceAttachmentPagesResult{ImageIDs: make([]int64, 0, len(in.Pages))}
+	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		// 附件行必须真实属于该 finding 且同名，排除跨 finding 借用 id/名字写入。
+		var owned bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM finding_attachments a
+			JOIN findings f ON f.id = a.finding_id
+			WHERE a.id=$1 AND a.finding_id=$2 AND a.name=$3
+			  AND f.task_id IS NOT DISTINCT FROM $4::bigint)`,
+			in.AttachmentID, in.FindingID, in.SourceName, taskID).Scan(&owned); err != nil {
+			return fmt.Errorf("校验附件归属失败: %w", err)
+		}
+		if !owned {
+			return fmt.Errorf("附件 #%d/%s 不属于 finding %d 或归属不一致，拒绝登记页图",
+				in.AttachmentID, in.SourceName, in.FindingID)
+		}
+		// 旧 hash 集合严格限于本 (finding_id, source_name) 的 attachment_page 行。
+		oldRows, err := tx.QueryContext(ctx, `SELECT DISTINCT hash FROM render_images
+			WHERE finding_id=$1 AND source_name=$2 AND kind=$3`,
+			in.FindingID, in.SourceName, RenderImageAttachmentPage)
+		if err != nil {
+			return fmt.Errorf("读取旧附件页图 hash 失败: %w", err)
+		}
+		var oldHashes []string
+		for oldRows.Next() {
+			var h string
+			if err := oldRows.Scan(&h); err != nil {
+				oldRows.Close()
+				return err
+			}
+			oldHashes = append(oldHashes, h)
+		}
+		if err := oldRows.Err(); err != nil {
+			oldRows.Close()
+			return err
+		}
+		oldRows.Close()
+
+		if _, err := tx.ExecContext(ctx, `DELETE FROM render_images
+			WHERE finding_id=$1 AND source_name=$2 AND kind=$3`,
+			in.FindingID, in.SourceName, RenderImageAttachmentPage); err != nil {
+			return fmt.Errorf("清理旧附件页图索引失败: %w", err)
+		}
+		for i, pg := range in.Pages {
+			var id int64
+			err := tx.QueryRowContext(ctx, `INSERT INTO render_images
+				(finding_id, kind, side, snapshot_id, summary, hash, width, height, size, page, source_name)
+				SELECT $1,$2,'','',$3,$4,$5,$6,$7,$8,$9
+				WHERE EXISTS (SELECT 1 FROM findings f WHERE f.id=$1 AND f.task_id IS NOT DISTINCT FROM $10::bigint)
+				RETURNING id`,
+				in.FindingID, RenderImageAttachmentPage,
+				fmt.Sprintf("附件 %s 第 %d 页", in.SourceName, i+1),
+				pg.Hash, pg.Width, pg.Height, pg.Size, i+1, in.SourceName, taskID).Scan(&id)
+			if err != nil {
+				return fmt.Errorf("登记渲染图失败: %w", err)
+			}
+			if id <= 0 {
+				return fmt.Errorf("登记渲染图返回非法 image_id=%d", id)
+			}
+			res.ImageIDs = append(res.ImageIDs, id)
+		}
+		// 全局引用集合：同 hash 可被其它 finding 的页图或 annotation 共用，
+		// 只有 render_images 中彻底无引用的旧 hash 才允许调用方 GC 字节。
+		if len(oldHashes) > 0 {
+			refRows, err := tx.QueryContext(ctx, `SELECT DISTINCT hash FROM render_images WHERE hash = ANY($1::text[])`, oldHashes)
+			if err != nil {
+				return fmt.Errorf("查询页图引用失败: %w", err)
+			}
+			referenced := make(map[string]bool, len(oldHashes))
+			for refRows.Next() {
+				var h string
+				if err := refRows.Scan(&h); err != nil {
+					refRows.Close()
+					return err
+				}
+				referenced[h] = true
+			}
+			if err := refRows.Err(); err != nil {
+				refRows.Close()
+				return err
+			}
+			refRows.Close()
+			for _, h := range oldHashes {
+				if !referenced[h] {
+					res.StaleHashes = append(res.StaleHashes, h)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// RenderImageHashReferenced 复核 render_images 中是否仍有行引用该 hash
+// （物理 GC 前的二次闸，避免提交后新引用把字节带走）。
+func (d *DB) RenderImageHashReferenced(hash string) (bool, error) {
+	if err := validateAttachmentPageHash(hash); err != nil {
+		return false, err
+	}
+	var exists bool
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM render_images WHERE hash=$1)`, hash).Scan(&exists)
+	return exists, err
 }

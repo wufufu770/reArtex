@@ -1,3 +1,13 @@
+## 0.18.516 — fix(attachment/convert)：受控替换页图与无引用旧 hash 回收（TODO-A3）
+
+**现状（替换后审查报告 §6 尾巴）**：`attachment/convert.go:578-604` 直接 `BeginTx` + 裸 SQL DELETE/INSERT `render_images`，绕过 `findings.task_id` 与附件归属校验；`:348,534` 只删临时目录，重复转换遗留无引用旧 hash PNG。先钉断言实测旧 hash 未回收、跨 finding 借用附件 id 未被拒。
+
+**落地**：`db/finding_attachments.go` 新增 `ReplaceAttachmentPages` 与 `RenderImageHashReferenced`——以 `findings.task_id` 为权威经 `WithEvidenceTx` 复核附件归属与 hash/尺寸/页数上界，单事务删旧插新 + `INSERT ... WHERE EXISTS` 防 TOCTOU，返回无全局引用的 `StaleHashes`；`attachment/convert.go` 改调该受控方法，提交后再次复核引用再 `Images.Remove`（失败只记日志不回滚主流程）；并发闸、有界读与 PNG 上限未动。
+
+**验证**：先红后绿，`TestTodoConvert*` 2/2 与 `./attachment` 整包 10/10 全绿（隔离库 `artex_test_s3_todoa3`）；`go build ./...`/`go vet ./attachment ./db`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.515 — fix(audit)：11 处安全审计显式判错与硬编码 actor 收口（TODO-B）
 
 **现状（替换后审查报告 §3.4 P2-2 + P1-2 残留硬编码归因）**：11 处 `_, _ = ...AppendAuditEvent` 静默丢弃安全审计失败；4 处 `Actor: "operator"` 未走 JWT 派生。先钉红断言（PG 触发器真实注入审计写失败）实测响应无 `audit_recorded=false`、actor 为 `"operator"`。
