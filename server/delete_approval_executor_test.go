@@ -18,12 +18,9 @@ package server
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -42,15 +39,7 @@ import (
 // 所以「先起 Server、后设密钥」两边都对，且不污染共享审计链。
 func execMasterKey(t *testing.T) {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "master.key")
-	raw := make([]byte, 32)
-	for i := range raw {
-		raw[i] = byte(i + 11)
-	}
-	if err := os.WriteFile(p, []byte(hex.EncodeToString(raw)), 0o600); err != nil {
-		t.Fatalf("写主密钥文件: %v", err)
-	}
-	t.Setenv("ARTEX_MASTER_KEY_FILE", p)
+	useStableTestMasterKey(t)
 }
 
 // execFixture 起真实 Server + 真实任务，并装上真实删除闸（db 台账适配器）。

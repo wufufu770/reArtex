@@ -1,3 +1,13 @@
+## 0.18.503 — test(server)：统一套件内审计 HMAC 主密钥消除混合密钥断链（full_serial_502）
+
+**现状（`full_serial_502` 暴露）**：`server` 套件内 3 个用例辅助函数（`mk1MasterKey`、`execMasterKey`、`reconTestMasterKey`）各写随机主密钥，与 `TestMain` 注入的稳定主密钥不同，在同一派生库审计链上写出不同密钥的 HMAC 行，导致后续 4 个 `VerifyAuditChain` 用例在 seq=242 断裂。
+
+**落地**：`server/testmain_test.go` 将稳定 32 字节主密钥路径同时登记为 `ARTEX_TEST_MASTER_KEY_FILE` 并提供 `useStableTestMasterKey(t)`；上述 3 个辅助函数统一复用该稳定密钥（仅测试进程，生产语义不变），清理无用导入。
+
+**验证**：`TestDeleteApproval|TestMK1|TestRecon|TestStrategyProposalDecideRecordsAudit|TestStrategyManualUnpinRequiresReasonAndActor|TestManualPinReleaseRequiresActorAndReasonAndIsAudited|TestToolLayerSecretPathDeniedAndAudited|TestW1A|TestW1BModels|TestLLMCheckTriage` 同进程定向全绿（27.5s）；`go vet ./server`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.502 — test(isolation)：测试主密钥/环回逃生/审计密钥派生与归档断言收口（full_serial_501）
 
 **现状（`full_serial_501` 暴露）**：`server/testmain_test.go` 注入的测试主密钥为 32 hex 字符（base64 解为 24 字节）而非 64 hex/32 字节；W1b 出网守卫使套件内环回 httptest 需无条件逃生；`TestArchiveValidOwnerRowsBoundToTask` 对共享派生库全表统计foreign任务的存量行导致假红；直接 `db.Open(dsn)` 的用例未派生审计 HMAC 密钥，撞套件内 HMAC 行误报断裂。

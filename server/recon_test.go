@@ -10,12 +10,8 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -26,15 +22,7 @@ import (
 // reconTestMasterKey 临时主密钥文件（32 字节 hex）——凭据加解密需要。
 func reconTestMasterKey(t *testing.T) {
 	t.Helper()
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		t.Fatal(err)
-	}
-	p := filepath.Join(t.TempDir(), "master.key")
-	if err := os.WriteFile(p, []byte(hex.EncodeToString(raw)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("ARTEX_MASTER_KEY_FILE", p)
+	useStableTestMasterKey(t)
 	// httptest 假端点都在 127.0.0.1——段守卫需放行环回（customtool_test 同款）。
 	t.Setenv("ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK", "1")
 }

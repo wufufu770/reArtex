@@ -49,6 +49,7 @@ func TestMain(m *testing.M) {
 			// config.MasterKey 期望 64 hex 字符（32 字节）或等价 base64。
 			if err := os.WriteFile(p, []byte(strings.Repeat("0123456789abcdef", 4)), 0o600); err == nil {
 				_ = os.Setenv("ARTEX_MASTER_KEY_FILE", p)
+				_ = os.Setenv("ARTEX_TEST_MASTER_KEY_FILE", p)
 			}
 		}
 	}
@@ -78,4 +79,15 @@ func runSuite(m *testing.M, dsn string) int {
 	}
 	defer conn.Close()
 	return m.Run()
+}
+
+// useStableTestMasterKey 让用例在当前派生库里复用 TestMain 的统一主密钥，
+// 避免多个不同随机密钥在同一审计链上写出不可互验的 HMAC 行。
+func useStableTestMasterKey(t *testing.T) {
+	t.Helper()
+	p := strings.TrimSpace(os.Getenv("ARTEX_TEST_MASTER_KEY_FILE"))
+	if p == "" {
+		t.Fatal("TestMain 未注入 ARTEX_TEST_MASTER_KEY_FILE（统一测试主密钥缺失）")
+	}
+	t.Setenv("ARTEX_MASTER_KEY_FILE", p)
 }

@@ -10,12 +10,9 @@ package server
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,15 +29,7 @@ import (
 // 判闸都是每次调用现读 config.MasterKey()，所以「先起 Server、后设密钥」两边都成立。
 func mk1MasterKey(t *testing.T) {
 	t.Helper()
-	raw := make([]byte, 32)
-	for i := range raw {
-		raw[i] = byte(i + 37)
-	}
-	p := filepath.Join(t.TempDir(), "master.key")
-	if err := os.WriteFile(p, []byte(hex.EncodeToString(raw)), 0o600); err != nil {
-		t.Fatalf("写主密钥文件: %v", err)
-	}
-	t.Setenv("ARTEX_MASTER_KEY_FILE", p)
+	useStableTestMasterKey(t)
 }
 
 // mk1SetRequireMasterKey 设置 settings 键 require_master_key，并在用例结束时恢复
