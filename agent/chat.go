@@ -242,6 +242,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// 平台属主父目录只阻止在父目录增删目录项。跨会话写由 SoD 分类器与 pathguard
 	// 判定，而非文件系统权限。
 	taskID := egressTaskID(ctx, 0)
+	// arch/2.4：任务级预算账本的身份来源。chat lane（edge / edge_exec / auto /
+	// mainagent）此前只把任务号放在 RunInfo 里，llmrec.TaskIDFrom 恒空 ⇒
+	// 共享 provider 链上的 TaskBudgetProvider（ReserveTaskBudget）对偏锋调用零命中。
+	// 与 server/task_llm.go 的 taskLLMRuntime 同源挂 id，主 Loop 与 pianfeng
+	// 走同一张任务预算表（未配置限额时 ReserveTaskBudget 返回 0,nil，行为不变）。
+	if taskID > 0 {
+		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(taskID, 10))
+	}
 	// arch/1.5：钉死约束的确定性数据源挂 ctx（经 DynamicTailEnrich 进动态尾块，
 	// 经 compactReleaseGuard 参与压缩后净释放统一口径计算）。
 	ctx = WithPinnedConstraintsSource(ctx, c.memoryDB, taskID, RunInfoFrom(ctx).ExplorationID)
@@ -378,24 +386,31 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		sessionMode = SessionModeSingleLoop
 		opts.DisallowedTools = append(opts.DisallowedTools, SingleLoopForbiddenToolNames()...)
 	}
-	var singleLoopGuard *LoopGuard
+	// arch/2.4：偏锋角色与所有带任务身份的 chat lane 均挂主 Loop 同款两层
+	// LoopGuard（精确签名层 + 归一目标层，第 2 次提醒经 loopguardResultWrap
+	// 进入模型上下文，新去重事实/资产写入才 ResetOnProgress）。每枚 per-run
+	// 随 Chat 丢弃；edge 宿主侧另有一枚进程级守卫把 halt 持久化进 scheduler_state。
+	useLoopGuard := singleLoop || RoleUsesLoopGuard(agentKey) || taskID > 0
+	var chatLoopGuard *LoopGuard
 	var batchHooks harness.HookRunner
+	var h harness.HookRunner
 	if c.guard != nil {
 		// SEC-01（A-03 第一批，0.15.95）：宿主注入了链包装器则先包一层——顺序
 		// 与 worker 一致（guard 短路在前、SoD 链在后，链看到的入参是 guard 可能
 		// 改写后的最终字节）。接口类型声明：Guard.Hooks() 返回具体类型
 		// *hook.Registry，包装器返回 harness.HookRunner 接口。
-		var h harness.HookRunner = c.guard.Hooks()
-		if singleLoop {
-			// H-03（0.15.199）：单循环会话在钩子层挂重复调用守卫（与 worker 同构：
-			// 每次 Chat = 一枚 LoopGuard，per-run 计数；链外层顺序与 worker 一致——
-			// loopguard 在 SoD 包装之内）。卡面「多 agent 的 Tasks 不受其约束」
-			// 不回退 worker 侧既有覆盖（0.15.34 起 worker 一直挂着——不删现有能力）。
-			// H-04（0.15.200）：loopguard 之内再挂空转停止（链序与 worker 一致：
-			// loopguard → idlestop → guard）。
-			singleLoopGuard = NewLoopGuard()
-			h = NewLoopGuardRunner(NewIdleStopRunner(h, NewIdleStop()), singleLoopGuard)
-		}
+		h = c.guard.Hooks()
+	}
+	if useLoopGuard {
+		// H-03（0.15.199）+ arch/2.4：每次 Chat = 一枚 LoopGuard（per-run 计数；
+		// 链外层顺序与 worker 一致——loopguard 在 SoD 包装之内；不回退 worker
+		// 侧 0.15.34 起的既有覆盖）。
+		// H-04（0.15.200）：loopguard 之内再挂空转停止（链序与 worker 一致：
+		// loopguard → idlestop → guard）。
+		chatLoopGuard = NewLoopGuard()
+		h = NewLoopGuardRunner(NewIdleStopRunner(h, NewIdleStop()), chatLoopGuard)
+	}
+	if h != nil {
 		if c.hookWrapper != nil {
 			h = c.hookWrapper(h)
 		}
@@ -477,8 +492,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	ctx = llmrec.WithPrefixObservation(ctx, obs)
 	attachContextLayerCompactor(&opts, sessionKey)
 	ctx = attachSideCapture(ctx, &opts)
-	if singleLoopGuard != nil {
-		ctx = WithLoopGuard(ctx, singleLoopGuard)
+	if chatLoopGuard != nil {
+		ctx = WithLoopGuard(ctx, chatLoopGuard)
 	}
 	s := agentcore.NewSession(opts)
 	defer s.Close()

@@ -124,6 +124,25 @@ func (sc *Scheduler) fireEdgeWake() {
 		}
 		// 停滞对账输入：本对账轮哈希与上轮是否相同（放行轮才推进计数）。
 		st := sc.s.loadEdgeBreaker(run.TaskID)
+		// arch/2.4：主 Loop 两层 LoopGuard 的 halt 已持久在 scheduler_state；
+		// 重启后仍不再唤醒控制轮，按七类 stop_reason 收尾并保留 loopguard 附加分类。
+		if st.LoopGuardHalted {
+			reason := db.StopReasonOperatorGuard
+			if st.LoopGuardLayer == 2 {
+				reason = db.StopReasonStalled
+			}
+			schedCounters.circuitBreaks.Add(1)
+			_ = sc.pg.ConcludeEdgeRun(run.ID, reason, sc.s.edgeEvidenceStopDetail(run.TaskID, map[string]any{
+				"reason": st.LoopGuardReason,
+				"loopguard": map[string]any{
+					"halt": true, "layer": st.LoopGuardLayer, "blocked": st.LoopGuardBlocked,
+				},
+			}))
+			sc.s.appendEdgeAudit("edge-circuit-breaker", "fireEdgeWake",
+				fmt.Sprintf("task=%d 持久化 LoopGuard halt，按 %s 收尾", run.TaskID, reason),
+				map[string]any{"task_id": run.TaskID, "stop_reason": reason, "loopguard": true})
+			continue
+		}
 		hash := edge.CriterionHash(edgeCellHashes(cells))
 		stallAdvances := st.StallLastHash != "" && hash == st.StallLastHash
 		// ②.5 控制轮在飞/在排队（0.15.53）：edge_exec 串行单飞——排在别的任务
@@ -140,9 +159,10 @@ func (sc *Scheduler) fireEdgeWake() {
 		switch verdict {
 		case edgeWakeDoctrine:
 			schedCounters.doctrineDone.Add(1)
-			_ = sc.pg.ConcludeEdgeRun(run.ID, db.StopReasonDoctrine, map[string]any{
-				"reason": "全部格点到达终态（调度器机械判定）",
-			})
+			_ = sc.pg.ConcludeEdgeRun(run.ID, db.StopReasonDoctrine,
+				sc.s.edgeEvidenceStopDetail(run.TaskID, map[string]any{
+					"reason": "全部格点到达终态（调度器机械判定）",
+				}))
 			_, _ = sc.s.engine.ConcludeTask(strconv.FormatInt(run.TaskID, 10), "偏锋判据成立：全部格点到达终态，任务收尾（doctrine_complete）。")
 			sc.s.appendEdgeAudit("edge-run", "fireEdgeWake",
 				fmt.Sprintf("task=%d doctrine_complete（调度器判定）", run.TaskID),
@@ -172,6 +192,22 @@ func (sc *Scheduler) fireEdgeWake() {
 		// 上方 switch 内处理，不受影响。
 		if t.Paused {
 			schedCounters.pausedSkips.Add(1)
+			continue
+		}
+		// ③.5 arch/2.4：唤醒高成本控制轮前过主 Loop 同一 ReserveTaskBudget
+		// 账本的原子预扣探测（探测后立即释放，不重复计费）。预算耗尽或读库失败
+		// 一律 fail-closed 收尾，不继续烧 token。
+		budgetOK, budgetErr := sc.pg.ProbeEdgeTaskBudget(run.TaskID, db.EdgeWakeBudgetProbeTokens, db.QuotaPurposeExecution)
+		if budgetErr != nil || !budgetOK {
+			schedCounters.circuitBreaks.Add(1)
+			_ = sc.pg.ConcludeEdgeRun(run.ID, db.StopReasonOperatorGuard,
+				sc.s.edgeEvidenceStopDetail(run.TaskID, map[string]any{
+					"reason":          "可用预算不足（与主 Loop 同一 ReserveTaskBudget 账本）",
+					"budget_probe_ok": budgetOK,
+				}))
+			sc.s.appendEdgeAudit("edge-circuit-breaker", "fireEdgeWake",
+				fmt.Sprintf("task=%d 预算不足停止唤醒（operator_guard）", run.TaskID),
+				map[string]any{"task_id": run.TaskID, "stop_reason": db.StopReasonOperatorGuard, "budget_probe_ok": budgetOK})
 			continue
 		}
 		// ③ 放行：记水位 → 推进停滞对账（推进即落库，0.13.2 修复语义）。
@@ -296,8 +332,14 @@ func (e *Engine) settleEdgeCellOnIntentDone(t *Task, intentID int64, state strin
 		}
 		settlement.Verdict = terminal
 	}
-	if _, err := e.m.pg.SettleEdgeCellByIntent(settlement); err != nil {
+	changed, err := e.m.pg.SettleEdgeCellByIntent(settlement)
+	if err != nil {
 		log.Printf("[edge] task %s 格点 %s 判据回写失败（忽略）: %v", t.ID, cellID, err)
+		return
+	}
+	// 新格点终态（实质状态变更）⇒ 按去重键清零宿主侧 LoopGuard；幂等命中不重复清零。
+	if changed && (state == "done" || state == "blocked" || state == "exhausted" || state == "stopped") {
+		resetEdgeLoopGuardOnProgress(taskID, fmt.Sprintf("edge-cell-final:%d:%s:%s", taskID, cellID, settlement.Verdict))
 	}
 }
 

@@ -82,6 +82,25 @@ const (
 // 同理：熔断参数是安全属性，不是调优项）。
 const EdgeCellMaxAttempts = 2
 
+// arch/2.4：主 Loop → pianfeng 强门槛与共用账本常量（编译期常量，不进热改面）。
+const (
+	// EdgeAutoHighPriorityThreshold 是「常规高优意图」的 priority 下限；
+	// edge_dispatch 默认 priority=6，刻意不把偏锋假设算作常规高优意图。
+	EdgeAutoHighPriorityThreshold = 7
+	// EdgeAutoNoProgressRounds 是自动切入要求的连续无进展终态意图条数。
+	// 跨 run 复用 exploration_nodes.attempts / outcomes（与 edge_cells.attempts
+	// 语义严格隔离——后者只是单任务上的格点尝试数）。
+	EdgeAutoNoProgressRounds = 3
+	// EdgeAutoMinRemainingTokens 是自动切入要求的主池剩余 token 下限
+	// （AvailableBudget 已扣掉独立 10% 收尾缓冲池）。
+	EdgeAutoMinRemainingTokens = 500
+	// EdgeWakeBudgetProbeTokens 是 fireEdgeWake 唤醒一轮 edge_exec 之前的
+	// 原子预扣探测额度（同一 ReserveTaskBudget 三段式账本，探测后立即释放）。
+	EdgeWakeBudgetProbeTokens = 200
+)
+
+func edgeAutoEntryKey(taskID int64) string { return fmt.Sprintf("edge_auto_entry:%d", taskID) }
+
 // EdgeCell 是 edge_cells 的一行。
 type EdgeCell struct {
 	ID             int64           `json:"id"`
@@ -727,4 +746,220 @@ ORDER BY t.id DESC`)
 	}
 	stopRows.Close()
 	return out, nil
+}
+
+// ---------- arch/2.4：共用预算账本 + 自动切入强门槛 + 证据格式口径 ----------
+
+// ReserveEdgeTaskBudget 让偏锋宿主调用与主 Loop 共用同一 ReserveTaskBudget
+// 三段式账本（任务级优先、全局兜底；未配置限额返回 (0,nil) 不改无预算部署）。
+func (d *DB) ReserveEdgeTaskBudget(taskID int64, estimatedMax int64, purpose string) (int64, error) {
+	if taskID <= 0 {
+		return 0, errors.New("偏锋预算预扣必须带 task_id")
+	}
+	return d.ReserveTaskBudget(strconv.FormatInt(taskID, 10), estimatedMax, purpose)
+}
+
+// ProbeEdgeTaskBudget 用同一账本做「这一轮是否还有可用额度」的原子预扣探测：
+// 预扣成功即释放，不重复计费；主池（含并发在飞预扣）不足时返回 false。
+// 非 ErrTaskBudgetExceeded 的错误原样返回，由调用方 fail-closed 处理。
+func (d *DB) ProbeEdgeTaskBudget(taskID int64, estimatedMax int64, purpose string) (bool, error) {
+	id, err := d.ReserveEdgeTaskBudget(taskID, estimatedMax, purpose)
+	if errors.Is(err, ErrTaskBudgetExceeded) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if id == 0 {
+		return true, nil // 未配置任务预算 ⇒ 不启用预扣
+	}
+	if err := d.ReleaseTaskBudget(id); err != nil {
+		return false, fmt.Errorf("释放偏锋预算探测预扣失败: %w", err)
+	}
+	return true, nil
+}
+
+// HasActiveRegularHighPriorityIntent 查任务的探索图上是否仍有【常规高优意图】
+// 在途（state ∈ open/running/paused、priority ≥ EdgeAutoHighPriorityThreshold、
+// 非 edge_cell 偏锋假设）。自动切入条件①。
+func (d *DB) HasActiveRegularHighPriorityIntent(taskID int64) (bool, error) {
+	if taskID <= 0 {
+		return false, errors.New("查询常规高优意图必须带 task_id")
+	}
+	var exists bool
+	err := d.QueryRow(`
+SELECT EXISTS (
+  SELECT 1 FROM exploration_nodes n
+  JOIN tasks t ON t.exploration_id = n.exploration_id
+  WHERE t.id = $1 AND t.deleted_at IS NULL
+    AND n.kind = 'intent'
+    AND n.state IN ('open','running','paused')
+    AND n.priority >= $2
+    AND NOT (n.payload ? 'edge_cell')
+)`, taskID, EdgeAutoHighPriorityThreshold).Scan(&exists)
+	return exists, err
+}
+
+// RecentNoProgressStreak 数探索图上【连续】无进展的常规终态意图条数（跨 run）：
+// 由近及远读终态意图，遇到 state='done'（有实际产出进展）即停；其余
+// exhausted/blocked/stopped 且 attempts>0、outcomes 末项非 done 的计一条。
+// 严格复用 exploration_nodes.attempts / outcomes，不碰 edge_cells.attempts。
+// 自动切入条件②。
+func (d *DB) RecentNoProgressStreak(taskID int64, limit int) (int, error) {
+	if taskID <= 0 {
+		return 0, errors.New("查询连续无进展必须带 task_id")
+	}
+	if limit <= 0 {
+		limit = EdgeAutoNoProgressRounds
+	}
+	rows, err := d.Query(`
+SELECT n.state, n.attempts, COALESCE(n.outcomes, '[]'::jsonb)
+FROM exploration_nodes n
+JOIN tasks t ON t.exploration_id = n.exploration_id
+WHERE t.id = $1 AND t.deleted_at IS NULL
+  AND n.kind = 'intent'
+  AND n.state IN ('done','blocked','exhausted','stopped')
+  AND NOT (n.payload ? 'edge_cell')
+ORDER BY n.completed_at DESC NULLS LAST, n.id DESC
+LIMIT $2`, taskID, limit)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	streak := 0
+	for rows.Next() {
+		var state, outcomes string
+		var attempts int
+		if err := rows.Scan(&state, &attempts, &outcomes); err != nil {
+			return 0, err
+		}
+		if state == "done" {
+			break
+		}
+		if attempts <= 0 {
+			break
+		}
+		var list []string
+		if err := json.Unmarshal([]byte(outcomes), &list); err != nil {
+			break
+		}
+		if len(list) > 0 && list[len(list)-1] == "done" {
+			break
+		}
+		streak++
+	}
+	return streak, rows.Err()
+}
+
+// EdgeAutoGateConditions 是自动切入偏锋的三条件逐项判定（失败原因可审计）。
+type EdgeAutoGateConditions struct {
+	RegularHighPriorityCleared bool  `json:"regular_high_priority_cleared"`
+	NoProgressStreak           int   `json:"no_progress_streak"`
+	BudgetSufficient           bool  `json:"budget_sufficient"`
+	BudgetConfigured           bool  `json:"budget_configured"`
+	RemainingMainTokens        int64 `json:"remaining_main_tokens"`
+}
+
+// Allowed 报三条件是否全部满足。任何读库错误都已把对应条件置 false（fail-closed）。
+func (c EdgeAutoGateConditions) Allowed() bool {
+	return c.RegularHighPriorityCleared &&
+		c.NoProgressStreak >= EdgeAutoNoProgressRounds &&
+		c.BudgetSufficient
+}
+
+// EvaluateEdgeAutoGate 确定性评估自动切入强门槛，不改任何状态。
+// 预算未配置时按 1.6 既定语义视为不设限（条件③成立）；一旦配置即要求
+// 主池剩余 ≥ EdgeAutoMinRemainingTokens 且全局二级扩展未冻结。
+func (d *DB) EvaluateEdgeAutoGate(taskID int64) (EdgeAutoGateConditions, error) {
+	c := EdgeAutoGateConditions{}
+	hasHigh, err := d.HasActiveRegularHighPriorityIntent(taskID)
+	if err != nil {
+		return c, fmt.Errorf("自动切入条件①读探索图失败: %w", err)
+	}
+	c.RegularHighPriorityCleared = !hasHigh
+	streak, err := d.RecentNoProgressStreak(taskID, EdgeAutoNoProgressRounds)
+	if err != nil {
+		return c, fmt.Errorf("自动切入条件②读探索图失败: %w", err)
+	}
+	c.NoProgressStreak = streak
+	snap, err := d.TaskBudgetSnapshot(strconv.FormatInt(taskID, 10))
+	if err != nil {
+		return c, fmt.Errorf("自动切入条件③读任务预算失败: %w", err)
+	}
+	c.BudgetConfigured = snap.BudgetTokens > 0
+	c.RemainingMainTokens = snap.RemainingMainTokens
+	if !c.BudgetConfigured {
+		c.BudgetSufficient = true
+	} else {
+		frozen, err := d.GlobalExpansionFrozen()
+		if err != nil {
+			return c, fmt.Errorf("自动切入条件③读全局冻结失败: %w", err)
+		}
+		c.BudgetSufficient = !frozen && snap.RemainingMainTokens >= EdgeAutoMinRemainingTokens
+	}
+	return c, nil
+}
+
+// EdgeAutoEntryUsed 读 scheduler_state 中单任务自动切入额度是否已用掉（跨重启持久）。
+func (d *DB) EdgeAutoEntryUsed(taskID int64) (bool, error) {
+	v, err := d.GetSchedState(edgeAutoEntryKey(taskID))
+	return v == "1", err
+}
+
+// ClaimEdgeAutoEntry 原子领取单任务仅 1 次的自动切入额度（持久化在
+// scheduler_state，与 edge_breaker/edge_wake 同款重启语义）。返回 false
+// 表示该任务已自动切入过；手动切入不调本函数、不受此限。
+func (d *DB) ClaimEdgeAutoEntry(taskID int64) (bool, error) {
+	if taskID <= 0 {
+		return false, errors.New("领取自动切入额度必须带 task_id")
+	}
+	res, err := d.Exec(`INSERT INTO scheduler_state(key,value) VALUES ($1,'1')
+		ON CONFLICT (key) DO NOTHING`, edgeAutoEntryKey(taskID))
+	if err != nil {
+		return false, fmt.Errorf("领取自动切入额度失败: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("读取自动切入额度结果失败: %w", err)
+	}
+	return n > 0, nil
+}
+
+// EdgeEvidenceSummary 是偏锋产出的漏洞证据与主 Loop 同格式的机械核对
+// （evidence.Store.Record 同事务写 root_cause_key / evidence_status，
+//
+//	Bind 追加 finding_traffic_bindings 并递增 findings.evidence_version）。
+type EdgeEvidenceSummary struct {
+	Format        string `json:"format"`
+	Total         int    `json:"evidence_total"`
+	WithRootCause int    `json:"evidence_with_root_cause_key"`
+	Bound         int    `json:"evidence_bound"`
+	NonConforming int    `json:"evidence_non_conforming"`
+}
+
+// EdgeEvidenceSummary 汇总一个偏锋任务的证据格式口径，写进 edge_runs.stop_detail，
+// 让 doctrine_complete 的统计同时可核对「证据是否走了统一 Store」。
+func (d *DB) EdgeEvidenceSummary(taskID int64) (EdgeEvidenceSummary, error) {
+	s := EdgeEvidenceSummary{Format: "evidence_store"}
+	if taskID <= 0 {
+		return s, nil
+	}
+	err := d.QueryRow(`
+SELECT count(*),
+       count(*) FILTER (WHERE COALESCE(f.root_cause_key,'') <> ''),
+       count(*) FILTER (WHERE f.evidence_version > 0
+          OR EXISTS (SELECT 1 FROM finding_traffic_bindings b WHERE b.finding_id = f.id)),
+       count(*) FILTER (WHERE COALESCE(f.root_cause_key,'') = ''
+          OR COALESCE(f.evidence_status,'') NOT IN ('verified','unverified','na')
+          OR (f.evidence_version > 0
+              AND NOT EXISTS (SELECT 1 FROM finding_traffic_bindings b WHERE b.finding_id = f.id)))
+FROM findings f WHERE f.task_id = $1`, taskID).
+		Scan(&s.Total, &s.WithRootCause, &s.Bound, &s.NonConforming)
+	if err != nil {
+		return s, fmt.Errorf("汇总偏锋证据格式失败: %w", err)
+	}
+	if s.NonConforming > 0 {
+		s.Format = "mixed"
+	}
+	return s, nil
 }

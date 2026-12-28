@@ -46,6 +46,10 @@ import (
 // DegenerateTracker / StallTracker 是内存计数器；跨重启的连续性由 scheduler_state
 // 的 JSON 键承载（fireEdgeWake 每轮读写）。重启清零的语义是「重启即人工已介入」，
 // 与 role_policy lane 游标的 restart-reset 是同一取舍（文档如实声明）。
+//
+// arch/2.4：偏锋宿主另挂主 Loop 同款两层 agent.LoopGuard（精确签名 + 归一目标），
+// 其 halt 结果一并持久化进 edge_breaker:<taskID>；edge 三熔断与七类 stop_reason
+// 保留，LoopGuard 只作附加分类写 stop_detail，不删持久化状态。
 
 // degenerateTrackerEntry 给连续退化计数器附最近更新时间（MEM-MAP-BOUND-1）。
 type degenerateTrackerEntry struct {
@@ -53,24 +57,63 @@ type degenerateTrackerEntry struct {
 	at      time.Time
 }
 
+// edgeLoopGuardEntry 给每任务的宿主侧 LoopGuard 附最近活动时间（同款 TTL/容量上界）。
+type edgeLoopGuardEntry struct {
+	guard *agent.LoopGuard
+	at    time.Time
+}
+
 var (
 	edgeBreakerMu sync.Mutex
 	// degenerateTrackers[taskID] 连续假设退化计数（T1：连续 ≥3 条退化 ⇒ 熔断），
 	// 带 TTL/容量上界，避免长驻进程随任务数无界增长。
 	degenerateTrackers = map[int64]degenerateTrackerEntry{}
+	// edgeLoopGuards[taskID] 宿主侧两层 LoopGuard（与 chat lane 的 per-run 守卫
+	// 同构实现；跨轮连续重复在下发工具边界由本表记账，halt 落 scheduler_state）。
+	edgeLoopGuards = map[int64]edgeLoopGuardEntry{}
 	// cellDispatchTrackers 不需要：attempts 持久在 edge_cells.attempts。
 )
 
 func sweepDegenerateTrackersLocked(now time.Time) {
 	sweepStateMapLocked(degenerateTrackers, now, memMapStateTTL, memMapMaxTrackedKey,
 		func(e degenerateTrackerEntry) time.Time { return e.at })
+	sweepStateMapLocked(edgeLoopGuards, now, memMapStateTTL, memMapMaxTrackedKey,
+		func(e edgeLoopGuardEntry) time.Time { return e.at })
 }
 
-// forgetEdgeTask 在任务终态立即清掉该任务的退化计数器。
+// forgetEdgeTask 在任务终态立即清掉该任务的退化计数器与宿主 LoopGuard。
 func forgetEdgeTask(taskID int64) {
 	edgeBreakerMu.Lock()
 	delete(degenerateTrackers, taskID)
+	delete(edgeLoopGuards, taskID)
 	edgeBreakerMu.Unlock()
+}
+
+func edgeLoopGuardFor(taskID int64) *agent.LoopGuard {
+	edgeBreakerMu.Lock()
+	defer edgeBreakerMu.Unlock()
+	sweepDegenerateTrackersLocked(time.Now())
+	e, ok := edgeLoopGuards[taskID]
+	if !ok || e.guard == nil {
+		e = edgeLoopGuardEntry{guard: agent.NewLoopGuard(), at: time.Now()}
+		edgeLoopGuards[taskID] = e
+	} else {
+		e.at = time.Now()
+		edgeLoopGuards[taskID] = e
+	}
+	return e.guard
+}
+
+// resetEdgeLoopGuardOnProgress 仅在写入新去重格点终态/新假设意图时清零宿主守卫
+// （严格按 key 去重；纯备注不清零，与 agent.LoopGuard.ResetOnProgress 同口径）。
+func resetEdgeLoopGuardOnProgress(taskID int64, key string) {
+	edgeBreakerMu.Lock()
+	defer edgeBreakerMu.Unlock()
+	if e, ok := edgeLoopGuards[taskID]; ok && e.guard != nil {
+		e.guard.ResetOnProgress(key)
+		e.at = time.Now()
+		edgeLoopGuards[taskID] = e
+	}
 }
 
 // edgeBreakerState 是 scheduler_state 里持久化的熔断状态（键 edge_breaker:<taskID>）。
@@ -78,6 +121,11 @@ type edgeBreakerState struct {
 	DegenerateConsecutive int    `json:"degenerate_consecutive"`
 	StallLastHash         string `json:"stall_last_hash"`
 	StallRounds           int    `json:"stall_rounds"`
+	// arch/2.4：主 Loop 两层 LoopGuard 的持久化附加分类。
+	LoopGuardHalted  bool   `json:"loopguard_halted,omitempty"`
+	LoopGuardReason  string `json:"loopguard_reason,omitempty"`
+	LoopGuardLayer   int    `json:"loopguard_layer,omitempty"`
+	LoopGuardBlocked int    `json:"loopguard_blocked,omitempty"`
 }
 
 func edgeBreakerKey(taskID int64) string { return fmt.Sprintf("edge_breaker:%d", taskID) }
@@ -96,6 +144,113 @@ func (s *Server) loadEdgeBreaker(taskID int64) *edgeBreakerState {
 func (s *Server) saveEdgeBreaker(taskID int64, st *edgeBreakerState) {
 	b, _ := json.Marshal(st)
 	_ = s.m.pg.SetSetting(edgeBreakerKey(taskID), string(b))
+}
+
+// observeEdgeHostTool 把偏锋宿主重复动作过主 Loop 同款两层 LoopGuard。
+// 命中硬拦/目标切换时保留七类 stop_reason（层 2 归 criterion_stalled、层 1
+// 升级归 operator_guard），把 loopguard 判定作为附加分类写 stop_detail 与
+// scheduler_state；不清掉 edge 三熔断与原有审计链。
+func (s *Server) observeEdgeHostTool(taskID int64, tool string, in []byte) agent.LoopVerdict {
+	g := edgeLoopGuardFor(taskID)
+	v := g.Observe(tool, in)
+	if !v.Block {
+		return v
+	}
+	reason := db.StopReasonOperatorGuard
+	if v.Layer == 2 {
+		reason = db.StopReasonStalled
+	}
+	if s.m != nil && s.m.pg != nil {
+		if run, err := s.m.pg.OpenEdgeRun(taskID); err == nil && run != nil {
+			_ = s.m.pg.ConcludeEdgeRun(run.ID, reason, map[string]any{
+				"reason":    v.Message,
+				"loopguard": map[string]any{"halt": true, "layer": v.Layer, "switch_intent": v.SwitchIntent},
+			})
+		}
+		st := s.loadEdgeBreaker(taskID)
+		st.LoopGuardHalted = true
+		st.LoopGuardReason = v.Message
+		st.LoopGuardLayer = v.Layer
+		st.LoopGuardBlocked = g.BlockedCount()
+		s.saveEdgeBreaker(taskID, st)
+		s.appendEdgeAudit("edge-circuit-breaker", tool,
+			fmt.Sprintf("task=%d loopguard 熔断 layer=%d", taskID, v.Layer),
+			map[string]any{"task_id": taskID, "breaker": "loopguard", "layer": v.Layer, "stop_reason": reason})
+	}
+	return v
+}
+
+// clearEdgeLoopGuardHalt 在开启一条新偏锋运行时清掉上一条运行的 LoopGuard halt
+// 标记与进程内计数（新运行是新策略，不继承上一轮的熔断结论）。
+func (s *Server) clearEdgeLoopGuardHalt(taskID int64) {
+	edgeBreakerMu.Lock()
+	delete(edgeLoopGuards, taskID)
+	edgeBreakerMu.Unlock()
+	if s.m != nil && s.m.pg != nil {
+		if st := s.loadEdgeBreaker(taskID); st.LoopGuardHalted {
+			st.LoopGuardHalted = false
+			st.LoopGuardReason = ""
+			st.LoopGuardLayer = 0
+			st.LoopGuardBlocked = 0
+			s.saveEdgeBreaker(taskID, st)
+		}
+	}
+}
+
+// edgeEvidenceStopDetail 把偏锋产出的证据格式口径（与主 Loop 同一
+// evidence.Store.Record/Bind）附进 stop_detail，供判据触发率与证据可比性对账。
+func (s *Server) edgeEvidenceStopDetail(taskID int64, base map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range base {
+		out[k] = v
+	}
+	if s.m == nil || s.m.pg == nil {
+		out["evidence_format"] = "unavailable"
+		return out
+	}
+	ev, err := s.m.pg.EdgeEvidenceSummary(taskID)
+	if err != nil {
+		log.Printf("[edge] task %d 证据格式汇总失败: %v", taskID, err)
+		out["evidence_format"] = "unavailable"
+		return out
+	}
+	out["evidence_format"] = ev.Format
+	out["evidence_total"] = ev.Total
+	out["evidence_bound"] = ev.Bound
+	out["evidence_non_conforming"] = ev.NonConforming
+	return out
+}
+
+// checkEdgeAutoEntry 在自动切入路径上前置三条件强门槛 + 单任务 ≤1 次持久化额度。
+// 手动路径不调本函数（不受限）；任何读库错误 fail-closed 拒绝。
+func (s *Server) checkEdgeAutoEntry(taskID int64) (db.EdgeAutoGateConditions, error) {
+	cond := db.EdgeAutoGateConditions{}
+	if taskID <= 0 {
+		return cond, fmt.Errorf("自动切入必须锚定一个已存在的任务")
+	}
+	cond, err := s.m.pg.EvaluateEdgeAutoGate(taskID)
+	if err != nil {
+		return cond, err
+	}
+	if !cond.Allowed() {
+		return cond, fmt.Errorf("自动切入强门槛未满足（常规高优意图清空=%v、连续无进展=%d/%d、可用预算充足=%v）",
+			cond.RegularHighPriorityCleared, cond.NoProgressStreak, db.EdgeAutoNoProgressRounds, cond.BudgetSufficient)
+	}
+	used, err := s.m.pg.EdgeAutoEntryUsed(taskID)
+	if err != nil {
+		return cond, fmt.Errorf("读自动切入额度失败: %w", err)
+	}
+	if used {
+		return cond, fmt.Errorf("任务 #%d 已用过 1 次自动切入额度；再次切入请手动触发", taskID)
+	}
+	claimed, err := s.m.pg.ClaimEdgeAutoEntry(taskID)
+	if err != nil {
+		return cond, fmt.Errorf("领取自动切入额度失败: %w", err)
+	}
+	if !claimed {
+		return cond, fmt.Errorf("任务 #%d 已用过 1 次自动切入额度；再次切入请手动触发", taskID)
+	}
+	return cond, nil
 }
 
 // ---------- 工具全集与种子 ----------
@@ -286,6 +441,8 @@ func (s *Server) StartEdgeExploration(goal, description, methodologyID string, c
 	if err := s.m.pg.SetTaskEdgeMode(taskID, true, methodologyID); err != nil {
 		log.Printf("[edge] task %d 写 edge_mode 失败: %v", taskID, err)
 	}
+	// 新运行是新策略：清掉上一条运行持久化的 LoopGuard halt 与进程内计数。
+	s.clearEdgeLoopGuardHalt(taskID)
 	runID, err := s.m.pg.StartEdgeRun(taskID, methodologyID)
 	if err != nil {
 		log.Printf("[edge] task %d 开运行失败: %v", taskID, err)
@@ -315,7 +472,8 @@ func (s *Server) toolEdgeRun() actool.CoreTool {
 			"description":     strParam("任务描述/范围说明（必填）"),
 			"methodology_id":  strParam("方法论 id（可选；不传用轮换表首位）"),
 			"company_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "公司范围 id（可选，绑定资产范围）"},
-			"source_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "只读继承的来源任务 id（可选）"},
+			"source_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "只读继承的来源任务 id（可选；自动切入时用作门槛锚点）"},
+			"auto":            map[string]any{"type": "boolean", "description": "自动切入标记（默认 false=手动，不受自动额度限制；true 时须满足三条件且单任务 ≤1 次）"},
 		}, "goal", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -324,8 +482,22 @@ func (s *Server) toolEdgeRun() actool.CoreTool {
 				MethodologyID string  `json:"methodology_id"`
 				CompanyIDs    []int64 `json:"company_ids"`
 				SourceTaskIDs []int64 `json:"source_task_ids"`
+				Auto          bool    `json:"auto"`
 			}
 			_ = json.Unmarshal(in, &a)
+			if a.Auto {
+				parentID := int64(0)
+				if len(a.SourceTaskIDs) > 0 {
+					parentID = a.SourceTaskIDs[0]
+				}
+				cond, err := s.checkEdgeAutoEntry(parentID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				s.appendEdgeAudit("edge-run", "edge_auto_run",
+					fmt.Sprintf("parent=%d streak=%d remaining=%d", parentID, cond.NoProgressStreak, cond.RemainingMainTokens),
+					map[string]any{"parent_task_id": parentID, "auto": true, "conditions": cond})
+			}
 			taskID, runID, err := s.StartEdgeExploration(a.Goal, a.Description, a.MethodologyID, a.CompanyIDs, a.SourceTaskIDs)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -343,17 +515,28 @@ func (s *Server) toolEdgeActivate() actool.CoreTool {
 			"methodology_id": strParam("方法论 id（可选；不传保持/用轮换表首位）"),
 			"cells": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 				"description": "要初始化的格点 id 清单（可选，如 [\"auth:uca-1\",\"auth:uca-2\"]；不传则只切模式不建格）"},
+			"auto": map[string]any{"type": "boolean", "description": "自动切入标记（默认 false=手动，不受自动额度限制；true 时须满足三条件且单任务 ≤1 次）"},
 		}, "task_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID        int64    `json:"task_id"`
 				MethodologyID string   `json:"methodology_id"`
 				Cells         []string `json:"cells"`
+				Auto          bool     `json:"auto"`
 			}
 			_ = json.Unmarshal(in, &a)
 			t, ok := s.m.Task(strconv.FormatInt(a.TaskID, 10))
 			if !ok {
 				return actool.Errorf("task 不存在: " + strconv.FormatInt(a.TaskID, 10)), nil
+			}
+			if a.Auto {
+				cond, err := s.checkEdgeAutoEntry(a.TaskID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				s.appendEdgeAudit("edge-run", "edge_auto_activate",
+					fmt.Sprintf("task=%d streak=%d remaining=%d", a.TaskID, cond.NoProgressStreak, cond.RemainingMainTokens),
+					map[string]any{"task_id": a.TaskID, "auto": true, "conditions": cond})
 			}
 			// 方法论解析：显式 > 任务存量 > 轮换表首位。
 			methID := a.MethodologyID
@@ -387,6 +570,7 @@ func (s *Server) toolEdgeActivate() actool.CoreTool {
 				_ = s.m.pg.UpsertEdgeCell(a.TaskID, c, methID, map[string]any{})
 			}
 			if run, _ := s.m.pg.OpenEdgeRun(a.TaskID); run == nil {
+				s.clearEdgeLoopGuardHalt(a.TaskID)
 				if _, err := s.m.pg.StartEdgeRun(a.TaskID, methID); err != nil {
 					log.Printf("[edge] task %d 开运行失败: %v", a.TaskID, err)
 				}
@@ -445,6 +629,9 @@ func (s *Server) toolEdgeInitCells() actool.CoreTool {
 			} else if enabled := edge.ListEnabled(); len(enabled) > 0 {
 				methID = enabled[0].ID
 			}
+			if v := s.observeEdgeHostTool(a.TaskID, "edge_init_cells", in); v.Block {
+				return actool.Text("【LoopGuard 熔断】" + v.Message), nil
+			}
 			before, _ := s.m.pg.ListEdgeCells(a.TaskID)
 			existed := map[string]bool{}
 			for _, e := range before {
@@ -461,6 +648,7 @@ func (s *Server) toolEdgeInitCells() actool.CoreTool {
 				}
 				if !existed[cellID] {
 					created++
+					resetEdgeLoopGuardOnProgress(a.TaskID, fmt.Sprintf("edge-cell:%d:%s", a.TaskID, cellID))
 				}
 			}
 			s.appendEdgeAudit("edge-run", "edge_init_cells",
@@ -544,6 +732,12 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 				degenerateTrackers[a.TaskID] = entry
 			}
 			edgeBreakerMu.Unlock()
+			// ①.5 arch/2.4：宿主侧两层 LoopGuard（与 chat lane / 主 Loop 同构）。
+			// 放在溯因门禁之后、去重/在飞门之前：重复提交同签名下发光是流程空转，
+			// 即使被去重跳过也应计入守卫，3 次即 halt 并持久化进 scheduler_state。
+			if v := s.observeEdgeHostTool(a.TaskID, "edge_dispatch", in); v.Block {
+				return actool.Text("【LoopGuard 熔断】" + v.Message), nil
+			}
 			// ② 去重（与 planner 同源闸门）。回执如实：不改判格点——重复下发只是
 			// 跳过（0.15.54 修正：此前回执宣称「本格点改判 disproven」却根本没改，
 			// 撒谎回执会误导控制轮当格点已关）。
@@ -644,6 +838,8 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 			if intentID <= 0 {
 				return actool.Errorf(fmt.Sprintf("格点 %q 下发未落库", a.CellID)), nil
 			}
+			// 新假设意图落图 = 实质进展 ⇒ 按去重键清零宿主守卫（纯备注/重复跳过不清零）。
+			resetEdgeLoopGuardOnProgress(a.TaskID, fmt.Sprintf("edge-intent:%d", intentID))
 			// 0.15.53：预测落 intent_predictions（提交后 best-effort；F1 登记面
 			// 此前只接了 add_intent 路径——偏锋假设不登记 ⇒ 兑现判定/矛盾对照拿
 			// 不到预测全靠瞎猜）。
@@ -683,7 +879,8 @@ func (s *Server) toolEdgeConclude() actool.CoreTool {
 			}
 			// 兜底熔断路径：调度器/上游已判定，直接落账并走任务收尾。
 			if a.StopReason != "" {
-				if err := s.m.pg.ConcludeEdgeRun(run.ID, a.StopReason, map[string]any{"summary": a.Summary}); err != nil {
+				if err := s.m.pg.ConcludeEdgeRun(run.ID, a.StopReason,
+					s.edgeEvidenceStopDetail(a.TaskID, map[string]any{"summary": a.Summary})); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
 				if ok, msg := s.engine.ConcludeTask(strconv.FormatInt(a.TaskID, 10), a.Summary); !ok {
@@ -714,7 +911,8 @@ func (s *Server) toolEdgeConclude() actool.CoreTool {
 					return actool.Text("第四门未过：格点虽已全终态，但仍有假设在验证（在飞意图未落定）——等验证回写落定后判据才算成立。"), nil
 				}
 			}
-			if err := s.m.pg.ConcludeEdgeRun(run.ID, db.StopReasonDoctrine, map[string]any{"summary": a.Summary}); err != nil {
+			if err := s.m.pg.ConcludeEdgeRun(run.ID, db.StopReasonDoctrine,
+				s.edgeEvidenceStopDetail(a.TaskID, map[string]any{"summary": a.Summary})); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if ok, msg := s.engine.ConcludeTask(strconv.FormatInt(a.TaskID, 10), a.Summary); !ok {

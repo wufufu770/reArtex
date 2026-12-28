@@ -196,6 +196,23 @@ func filterToolsForRole(agentKey string, out []actool.CoreTool, def DeferredInfo
 	return kept, def
 }
 
+// ---------- 角色 → 两层 LoopGuard（arch/2.4：主 Loop 与 pianfeng 同一熔断）----------
+
+// loopGuardRoleAllow 是装配期恒挂主 Loop 两层 LoopGuard 的角色集合
+// （精确签名层 + 归一目标层；与 roleToolAllow 同为编译期常量，DB/settings 改不动）。
+// 其余 chat lane 在带任务身份（RunInfo.TaskID>0）或单循环锁时也挂同一守卫。
+var loopGuardRoleAllow = map[string]bool{
+	"edge":      true,
+	"edge_exec": true,
+	"mainagent": true,
+	"auto":      true,
+}
+
+// RoleUsesLoopGuard 报某 agent key 是否恒挂两层 LoopGuard。
+func RoleUsesLoopGuard(agentKey string) bool {
+	return loopGuardRoleAllow[strings.TrimSpace(agentKey)]
+}
+
 // ---------- agent key 的 ctx 传递（调用期副闸的身份来源）----------
 
 type agentKeyCtxKey struct{}

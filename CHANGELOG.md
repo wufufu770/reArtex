@@ -1,3 +1,18 @@
+## 0.18.525 — feat(arch/2.4)：收编 pianfeng 复用主 Loop 账本/熔断/证据格式
+
+**现状（架构任务 2.4）**：`db/edge_run.go`/`server/edge_tools.go` 复用探索图 intent 但有独立三熔断与七类 `stop_reason`，不接主 Loop 预算/熔断/证据格式；自动切入无强门槛。
+
+**落地（每任务一提交）**：
+- 先钉 10 条红断言再改实现转绿。
+- 统一账本：`agent/chat.go` 注入 `llmrec.WithTaskID` 使 edge/edge_exec chat 走同一 `ReserveTaskBudget`；`db/edge_run.go ReserveEdgeTaskBudget`/`ProbeEdgeTaskBudget`（原子预扣→立即释放不重复计费，非预算错误 fail-closed）；`server/edge_wake.go` 唤醒前探针，耗尽/读错按 `operator_guard` 收尾。
+- 统一两层熔断：`agent/roledispatch.go`、`agent/chat.go`、`server/edge_tools.go` 进程级 `edgeLoopGuards`（有界清扫）与 `edgeBreakerState`（`scheduler_state` 持久化保留），命中硬拦映射七类 `stop_reason` + `loopguard` 附加分类；新格点/新意图才 `ResetOnProgress`，`edge_cells.attempts` 与 `exploration_nodes.attempts` 语义隔离不变。
+- 证据格式统一：`db/edge_run.go EdgeEvidenceSummary` 查 `findings.evidence_version` + `finding_traffic_bindings`（`format="evidence_store"`），`stop_detail` 落 `edge_conclude` 与 `edge_wake`，`doctrine_complete` 指标口径保留。
+- 强门槛：`EvaluateEdgeAutoGate` 三条件（常规高优意图清空 + 连续 3 次无进展 + 剩余预算 ≥500）+ `ClaimEdgeAutoEntry` 单任务 ≤1 次持久领取，默认手动，`agent_triggers` 六条件默认 false 不变。
+
+**验证**：10 条 `TestEdge*` 与 `./db`/`./agent`/`./server` 相关定向全绿；`go build ./...`/`go vet ./...`/gofmt 干净，未触 Tier-0。
+
+**对齐检查**：版本链四件套一致；Tier-2 + Tier-1 提示词；未 `git push`。
+
 ## 0.18.524 — feat(arch/2.1)：Playwright 每任务隔离与 shm/僵死自愈（A-16）
 
 **现状（架构任务 2.1）**：全仓零 `BrowserContext`/`--isolated`，MCP 浏览器跨 run 复用 profile/连接，无 `/dev/shm` 内存监控与卡死强杀重建；`renderpipeline/render.go` 超时只杀直接子进程。
