@@ -61,23 +61,28 @@ type loginRateEntry struct {
 	lastSeen     time.Time
 }
 
-// loginLimiter 是进程内按 IP+用户名分桶的登录限流账本（有界 map + TTL 清扫）。
-// 不信任 X-Forwarded-For（可伪造），只按内核给出的 RemoteAddr 主机部分归桶。
+// loginLimiter 是进程内按 host 分桶的登录限流账本（有界 map + TTL 清扫 +
+// 每次访问无条件 maxKeys 裁剪）。不信任 X-Forwarded-For（可伪造），只按内核给出的
+// RemoteAddr 主机部分归桶；用户名不参与键构造，避免随机用户名打爆内存并驱逐
+// 合法 ARTEX 退避桶（S3-23A 发现 1）。
 var loginLimiter = struct {
 	mu        sync.Mutex
 	entries   map[string]*loginRateEntry
 	lastSweep time.Time
 }{entries: make(map[string]*loginRateEntry)}
 
-// loginRateKey 去掉端口：同一 IP 换源端口不能绕过限流预算。
+// loginRateKey 去掉端口，只用 host 归桶：同一 IP 换源端口或随机用户名都不能绕过
+// 限流预算。username 参数保留以兼容调用方，不参与键构造。
 func loginRateKey(remoteAddr, username string) string {
+	_ = username
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
 	}
-	return host + "\x00" + username
+	return host
 }
 
+// loginLimiterSweepLocked 按 2min 周期清扫过期桶（到期且已不在退避窗口）。
 func loginLimiterSweepLocked(now time.Time, keepKey string) {
 	if !loginLimiter.lastSweep.IsZero() && now.Sub(loginLimiter.lastSweep) < loginLimiterSweepEvery {
 		return
@@ -88,21 +93,44 @@ func loginLimiterSweepLocked(now time.Time, keepKey string) {
 			delete(loginLimiter.entries, k)
 		}
 	}
+}
+
+// loginLimiterPruneLocked 每次持锁访问都无条件执行，不受 loginLimiterSweepEvery
+// 早退影响：先清掉已过期的桶，再在达到 maxKeys 时优先淘汰最老的非退避（非活跃）
+// 桶，保证 map 长度始终有界且现有退避窗口尽量不被驱逐。
+func loginLimiterPruneLocked(now time.Time, keepKey string) {
+	for k, e := range loginLimiter.entries {
+		if k != keepKey && !now.Before(e.blockedUntil) && now.Sub(e.lastSeen) > loginLimiterTTL {
+			delete(loginLimiter.entries, k)
+		}
+	}
 	for len(loginLimiter.entries) >= loginLimiterMaxKeys {
-		var oldestKey string
-		var oldest time.Time
+		var victimKey string
+		var victim *loginRateEntry
 		for k, e := range loginLimiter.entries {
 			if k == keepKey {
 				continue
 			}
-			if oldestKey == "" || e.lastSeen.Before(oldest) {
-				oldestKey, oldest = k, e.lastSeen
+			if victim == nil {
+				victimKey, victim = k, e
+				continue
+			}
+			vBlocked := now.Before(victim.blockedUntil)
+			eBlocked := now.Before(e.blockedUntil)
+			if eBlocked != vBlocked {
+				if !eBlocked { // 优先淘汰非退避桶
+					victimKey, victim = k, e
+				}
+				continue
+			}
+			if e.lastSeen.Before(victim.lastSeen) {
+				victimKey, victim = k, e
 			}
 		}
-		if oldestKey == "" {
+		if victim == nil {
 			return
 		}
-		delete(loginLimiter.entries, oldestKey)
+		delete(loginLimiter.entries, victimKey)
 	}
 }
 
@@ -111,6 +139,7 @@ func allowLogin(key string, now time.Time) (bool, time.Duration) {
 	loginLimiter.mu.Lock()
 	defer loginLimiter.mu.Unlock()
 	loginLimiterSweepLocked(now, key)
+	loginLimiterPruneLocked(now, key)
 	e := loginLimiter.entries[key]
 	if e == nil {
 		e = &loginRateEntry{tokens: float64(loginBucketCapacity), lastRefill: now}
@@ -142,6 +171,7 @@ func allowLogin(key string, now time.Time) (bool, time.Duration) {
 func recordLoginFailure(key string, now time.Time) {
 	loginLimiter.mu.Lock()
 	defer loginLimiter.mu.Unlock()
+	loginLimiterPruneLocked(now, key)
 	e := loginLimiter.entries[key]
 	if e == nil {
 		e = &loginRateEntry{tokens: float64(loginBucketCapacity), lastRefill: now}
@@ -429,8 +459,9 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	// P2-6：未认证登录每次一次 bcrypt，先按 IP+用户名做令牌桶/失败退避，
-	// 超限直接 429，不再进入 bcrypt；有界 map + TTL 清扫防内存泄漏。
+	// P2-6 / S3-23A：未认证登录每次一次 bcrypt，先按 host（与用户名无关）做令牌桶/
+	// 失败退避，超限直接 429，不再进入 bcrypt；有界 map + TTL 清扫 + 无条件 maxKeys
+	// 裁剪防内存泄漏与退避桶驱逐；放行后再判用户名。
 	key := loginRateKey(r.RemoteAddr, req.Username)
 	if allowed, wait := allowLogin(key, time.Now()); !allowed {
 		secs := int(math.Ceil(wait.Seconds()))
@@ -438,7 +469,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 			secs = 1
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		log.Printf("[auth][audit] 登录被限流（IP+用户名令牌桶/失败指数退避）remote=%q user=%q retry_after=%ds",
+		log.Printf("[auth][audit] 登录被限流（host 令牌桶/失败指数退避）remote=%q user=%q retry_after=%ds",
 			r.RemoteAddr, req.Username, secs)
 		writeErr(w, 429, "登录尝试过于频繁，请稍后重试")
 		return

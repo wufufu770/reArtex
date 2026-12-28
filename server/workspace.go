@@ -10,10 +10,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -147,9 +149,36 @@ func (s *Server) checkWorkspaceFD(f *os.File, wantDir bool) error {
 	return nil
 }
 
+// clearWorkspaceNonBlock 在 checkWorkspaceFD 确认是常规文件后清除 O_NONBLOCK，
+// 恢复常规文件句柄的阻塞 I/O 语义。syscall.SetNonblock 的 fd 参数在 Unix 为 int、
+// Windows 为 syscall.Handle，用反射转换以在单一文件内保持跨平台可编译。
+func clearWorkspaceNonBlock(f *os.File) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	fn := reflect.ValueOf(syscall.SetNonblock)
+	var setErr error
+	if err := raw.Control(func(fd uintptr) {
+		arg := reflect.ValueOf(fd).Convert(fn.Type().In(0))
+		out := fn.Call([]reflect.Value{arg, reflect.ValueOf(false)})
+		if !out[0].IsNil() {
+			setErr = out[0].Interface().(error)
+		}
+	}); err != nil {
+		return err
+	}
+	return setErr
+}
+
 // openWorkspaceControlled 统一受控打开工作区常规文件：os.Root.OpenFile 对每级
-// 父目录用 openat(O_NOFOLLOW|O_DIRECTORY)、叶节点带 O_NOFOLLOW，再经
-// checkWorkspaceFD 做 /proc/self/fd 实路径与常规文件复核。
+// 父目录用 openat(O_NOFOLLOW|O_DIRECTORY)、叶节点带 O_NOFOLLOW|O_NONBLOCK，
+// 再经 checkWorkspaceFD 做 /proc/self/fd 实路径与常规文件复核，通过后清掉
+// O_NONBLOCK。O_NONBLOCK 防止 agent 预置的 FIFO 在打开阶段永久阻塞且无法被
+// ctx 唤醒（S3-23B 发现 2）；Windows 侧无 O_NONBLOCK 语义，先 Lstat 拒非普通文件。
 func (s *Server) openWorkspaceControlled(abs string, flags int) (*os.File, error) {
 	rel := s.wsRel(abs)
 	if rel == "" {
@@ -160,13 +189,25 @@ func (s *Server) openWorkspaceControlled(abs string, flags int) (*os.File, error
 		return nil, err
 	}
 	defer root.Close()
-	f, err := root.OpenFile(rel, flags|openNoFollow, 0o644)
+	openFlags := flags | openNoFollow
+	if runtime.GOOS != "windows" {
+		openFlags |= syscall.O_NONBLOCK
+	} else if st, err := root.Lstat(rel); err == nil && !st.Mode().IsRegular() {
+		return nil, errors.New("工作区目标不是常规文件")
+	}
+	f, err := root.OpenFile(rel, openFlags, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.checkWorkspaceFD(f, false); err != nil {
 		_ = f.Close()
 		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := clearWorkspaceNonBlock(f); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	return f, nil
 }

@@ -1,3 +1,13 @@
+## 0.18.507 — fix(limiter/workspace)：登录限速有界/workspace FIFO/mp-runtime Cookie/验证错误归一（R23b）
+
+**现状（Step3 第 23 轮 S3-23A 发现 1/2/3 + S3-23B 发现 2）**：登录限速 maxKeys 裁剪受 2min TTL 清扫门控且按 IP+用户名建键，随机用户名可无界增长并驱逐 `ARTEX` 退避桶；workspace `O_NOFOLLOW` 无 `O_NONBLOCK` 致 FIFO 打开永久挂起请求 goroutine；`/mp-runtime/` 整段删 `Cookie` 打断被测运行时会话；`truncateValidationError` 未归一非法 UTF-8 仍可触发 PG 22021。
+
+**落地**：限流键改仅 host 并新增每次 `allowLogin` 无条件执行的 `loginLimiterPruneLocked`（保护在途退避桶）；`openWorkspaceControlled` 加 `O_NONBLOCK` 且 fd 类型校验后 `SetNonblock(false)`；`mpRuntimeStripCookie` 仅剔除 `artex_token` 保留运行时 Cookie；`truncateValidationError` 入口 `strings.ToValidUTF8` 归一。合法登录、鉴权边界、NOFOLLOW 与 fail-closed 零放宽。
+
+**验证**：先红后绿，`TestR23B*`、`TestW1AMPRuntimeStripsCredentials`、`TestW3D*`、`TestW3A*` 等定向全绿（server 23.8s + db 20.1s）；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.506 — fix(scope/proxy)：逐条范围闸门与代理空闲连接释放（R23d，A-16）
 
 **现状（Step3 第 23 轮 S3-23B 发现 1/3）**：`proxyURLGuardTransport` 未转发 `CloseIdleConnections()` 且代理 Transport `IdleConnTimeout=0`，customtool/recon 路径的 `client.CloseIdleConnections()` 空操作致空闲连接/协程泄漏；范围闸第 1 层把整批 `inputs` 合并后只调一次 `db.EvaluateAssetGate`，命中 allow 的候选可夹带同批越权候选（红测返回 200 且落库 2 行）。

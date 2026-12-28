@@ -428,11 +428,13 @@ func (d *DB) execValidationCAS(ctx context.Context, id int64, owner, setClause s
 	return nil
 }
 
-// truncateValidationError 按 UTF-8 字符边界把失败原因截到 limit 字节以内。
-// 直接按字节切片会在多字节汉字中间劈碎码点，PG（UTF8 编码）报 22021
-// invalid byte sequence，导致状态迁移失败、行滞留在 leased（S3-22A P2-3）。
-// 从 limit 向前回退到 utf8.RuneStart 边界，保留合法的字节上界。
+// truncateValidationError 先把非法 UTF-8 归一为 U+FFFD，再按 UTF-8 字符边界把
+// 失败原因截到 limit 字节以内。直接按字节切片会在多字节汉字中间劈碎码点，PG
+// （UTF8 编码）报 22021 invalid byte sequence，导致状态迁移失败、行滞留在 leased
+// （S3-22A P2-3）；上游错误文本自身含非法 UTF-8 时即便未触发截断同样会 22021
+// （S3-23A 发现 3），故入口必须先 strings.ToValidUTF8。
 func truncateValidationError(s string, limit int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	if limit <= 0 || len(s) <= limit {
 		return s
 	}

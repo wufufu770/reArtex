@@ -146,9 +146,13 @@ func TestW1AMPRuntimeStripsCredentials(t *testing.T) {
 		t.Fatalf("未认证 /mp-runtime/ 期望 401，实得 %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	// ② 同源 iframe 口径：仅 cookie 携带 JWT，亦须通过 artex 鉴权且不外带 cookie。
+	const runtimeCookie = "w1a_runtime_session=runtime-sid-42; w1a_theme=dark"
+
+	// ② 同源 iframe 口径：cookie 携带 JWT 与运行时自身 Cookie，须通过 artex 鉴权，
+	// 且只剥 artex_token、保留被测运行时的 Cookie 原样转发。
 	cookieReq := httptest.NewRequest("GET", "/mp-runtime/pages/index?path=pages/a&token="+url.QueryEscape(tok), nil)
 	cookieReq.AddCookie(&http.Cookie{Name: "artex_token", Value: tok})
+	cookieReq.Header.Add("Cookie", runtimeCookie)
 	cookieRec := httptest.NewRecorder()
 	h.ServeHTTP(cookieRec, cookieReq)
 	if cookieRec.Code != 200 {
@@ -157,7 +161,14 @@ func TestW1AMPRuntimeStripsCredentials(t *testing.T) {
 	captureMu.Lock()
 	cookieHeader, cookieQuery, cookiePath := gotHeader.Clone(), gotRawQuery, gotPath
 	captureMu.Unlock()
-	for _, k := range []string{"Cookie", "Authorization", "X-KB-Token", "Proxy-Authorization"} {
+	cookieGot := strings.Join(cookieHeader.Values("Cookie"), "; ")
+	if strings.Contains(cookieGot, "artex_token") || strings.Contains(cookieGot, tok) {
+		t.Errorf("cookie 口径反代仍外带 artex_token：%q", cookieGot)
+	}
+	if cookieGot != runtimeCookie {
+		t.Errorf("被测运行时自身 Cookie 应原样保留，期望 %q，实得 %q", runtimeCookie, cookieGot)
+	}
+	for _, k := range []string{"Authorization", "X-KB-Token", "Proxy-Authorization"} {
 		if v := cookieHeader.Get(k); v != "" {
 			t.Errorf("cookie 口径反代仍外带 %s=%q", k, v)
 		}
@@ -172,6 +183,7 @@ func TestW1AMPRuntimeStripsCredentials(t *testing.T) {
 	// ③ 同时携带四种凭据头 + ?token=（含 Authorization Bearer 与 X-KB-Token）。
 	req := httptest.NewRequest("GET", "/mp-runtime/pages/index?path=pages/detail/detail&id=7&token="+url.QueryEscape(tok)+"&keep=1", nil)
 	req.AddCookie(&http.Cookie{Name: "artex_token", Value: tok})
+	req.Header.Add("Cookie", runtimeCookie)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("X-KB-Token", "w1a-kb-service-token")
 	req.Header.Set("Proxy-Authorization", "Basic d3AxYTpwcm94eQ==")
@@ -185,7 +197,14 @@ func TestW1AMPRuntimeStripsCredentials(t *testing.T) {
 	if hits != 2 {
 		t.Fatalf("期望上游收到 2 次反代请求，实得 %d", hits)
 	}
-	for _, k := range []string{"Cookie", "Authorization", "X-KB-Token", "Proxy-Authorization"} {
+	allCookie := strings.Join(gotHeader.Values("Cookie"), "; ")
+	if strings.Contains(allCookie, "artex_token") || strings.Contains(allCookie, tok) {
+		t.Errorf("上游仍收到 artex_token：%q", allCookie)
+	}
+	if allCookie != runtimeCookie {
+		t.Errorf("上游应原样收到运行时 Cookie：期望 %q，实得 %q", runtimeCookie, allCookie)
+	}
+	for _, k := range []string{"Authorization", "X-KB-Token", "Proxy-Authorization"} {
 		if v := gotHeader.Get(k); v != "" {
 			t.Errorf("上游仍收到 %s=%q", k, v)
 		}

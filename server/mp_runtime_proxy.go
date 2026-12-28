@@ -14,9 +14,10 @@ package server
 //   - 运行时（wxa-runner dev server）部署在 artex 同机，环回目标是部署形态的
 //     必然形态（与 DB DSN、MCP stdio 的本机语义同类）；远端运行时同样支持
 //     （配置成远端 http URL 即可，此时目标在受管网段由部署方授权）；
-//   - 鉴权与凭据隔离（P1-1）：路由在 requireAuth 之内，且转发前剥离 Cookie /
-//     Authorization / X-KB-Token / Proxy-Authorization 与 ?token=，避免同源
-//     iframe 携带的控制台 JWT 被反代到被测运行时；
+//   - 鉴权与凭据隔离（P1-1）：路由在 requireAuth 之内，且转发前剔除 Cookie 中的
+//     artex_token、剥离 Authorization / X-KB-Token / Proxy-Authorization 与 ?token=，
+//     避免同源 iframe 携带的控制台 JWT 被反代到被测运行时；被测运行时自身的 Cookie
+//     原样保留，不打断运行中的会话（S3-23A 发现 2）；
 //   - 残留取舍：同源 iframe 使用 sandbox="allow-scripts allow-same-origin"
 //     （web/src/app/(main)/function/miniprogram/page.tsx），运行时页面脚本仍
 //     可能读取宿主同源 localStorage/cookie；彻底隔离需独立源部署 + postMessage
@@ -90,13 +91,46 @@ func mpRuntimeGetURL() string {
 	return mpRuntime.url.String()
 }
 
+// mpRuntimeStripCookie 只从 Cookie 头剔除 artex_token（web/src/lib/auth.ts path=/），
+// 其余被测运行时自身的 Cookie 原样转发，避免整段删 Cookie 打断被测会话。
+func mpRuntimeStripCookie(r *http.Request) {
+	values := r.Header.Values("Cookie")
+	if len(values) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(values))
+	for _, raw := range values {
+		parts := strings.Split(raw, ";")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			name := part
+			if i := strings.IndexByte(part, '='); i >= 0 {
+				name = part[:i]
+			}
+			if strings.EqualFold(strings.TrimSpace(name), "artex_token") {
+				continue
+			}
+			out = append(out, part)
+		}
+		if len(out) > 0 {
+			kept = append(kept, strings.TrimSpace(strings.Join(out, ";")))
+		}
+	}
+	if len(kept) == 0 {
+		r.Header.Del("Cookie")
+		return
+	}
+	r.Header["Cookie"] = kept
+}
+
 // mpRuntimeStripCredentials 剥掉 artex 自身的鉴权凭据后再转发：
 // 同源 iframe 会自动带 artex_token cookie（web/src/lib/auth.ts path=/），
 // requireAuth 也接受 Authorization / ?token=；这些是 artex 控制台的 JWT，
 // 绝不能随反代落到被测运行时 dev server 上。X-KB-Token / Proxy-Authorization
 // 同理属于平台侧服务凭据，不让被测应用拿到。
 func mpRuntimeStripCredentials(r *http.Request) {
-	for _, k := range []string{"Cookie", "Authorization", "X-KB-Token", "Proxy-Authorization"} {
+	mpRuntimeStripCookie(r)
+	for _, k := range []string{"Authorization", "X-KB-Token", "Proxy-Authorization"} {
 		r.Header.Del(k)
 	}
 	// 按原始键值对过滤，仅剥 token，其余查询串（含编码形态与顺序）保持原样。
