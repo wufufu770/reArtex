@@ -1,3 +1,13 @@
+## 0.18.533 — fix(p0-3)：受限角色回读工具白名单收口
+
+**现状（上线前问题清单 P0-3）**：1.2 大输出卸载后 `agent/compact.go:636` 返回「按 read_artifact_slice 回读」指针，但 `agent/roledispatch.go` 五个受限角色白名单（planner/bizmodeler/edge/edge_exec/arbiter）均无 `read_artifact_slice`/`search_artifact`，被 `filterToolsForRole` 从 out/Deferred/GlobalNames 剔除，导致模型拿到调不了的指针。
+
+**落地**：`agent/roledispatch.go` 新增 `artifactReadbackAllow` 与 `allowArtifactReadback`，把两个只读回读工具并入五个受限角色白名单；`roleToolAllow`/`filterToolsForRole`/调用期角色副闸与 `Permissions: artifactReadOnly` 跨任务归属校验零改动，`agent/worker.go` 移除 Glob/Grep 决策未动。
+
+**验证**：红断言实测 60 行受限角色缺失/副闸拒绝；修复后 `TestConstrainedRolesKeepArtifactReadback`、`TestConstrainedRolesReadbackNoNewEscalation`（13 个宿主写/扩权工具仍拒）、`TestConstrainedRoleArtifactReadbackOwnership`（真实 PG 跨任务拒绝）与 1.2/1.6 定向套件全绿（28.2s）；`go build ./...`/`go vet ./...`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.532 — fix(p1-9/p1-10)：spillOutput 安全落盘与设备 pcap 私有权限（A-16）
 
 **现状（上线前问题清单 P1-9 / P1-10）**：`third_party/norma/tool/helpers.go:201-224 spillOutput` 可预测文件名 + `os.WriteFile 0644` 跟随软链、目录 0755（agent 可写 cmd-output），可越权覆写同 UID 文件；`device/droid.go:280-297` pcap 落 0755 目录且无 chmod，同机 65534 可读明文设备流量。

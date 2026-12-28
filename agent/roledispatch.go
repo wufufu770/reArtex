@@ -24,7 +24,32 @@ import (
 	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/blobstore"
 )
+
+// artifactReadbackAllow 是 P0-3 给全部受限角色统一补入的大输出回读允许集。
+// agent/compact.go blobRefForLargeOutput 对 >8KB / >200 行输出返回
+// 「按 read_artifact_slice 回读」指针，若角色白名单剔除这两个工具，模型只能
+// 拿到 8KB/30 行预览 + 调不了的指针（相对有界截断是可用性回归）。
+// 安全口径不变：两工具 Permissions=artifactReadOnly（只读），且由
+// blobstore/artifact_tools.go 的 toolTaskID + Store.ResolveRef 强制
+// 当前任务身份与 (task_id, blob_hash) 逻辑归属，不放宽宿主 FS / 写 / 跨任务读面。
+var artifactReadbackAllow = []string{
+	blobstore.ReadArtifactSliceName,
+	blobstore.SearchArtifactName,
+}
+
+func allowArtifactReadback(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m)+len(artifactReadbackAllow))
+	for name, ok := range m {
+		out[name] = ok
+	}
+	for _, name := range artifactReadbackAllow {
+		out[name] = true
+	}
+	return out
+}
 
 // plannerToolAllow 是 planner 的允许集（v2 §5.1 终版清单 + 回归修订）。
 // 相对 PlannerTools+DefaultTools 现状的显式变更（全部刻意，红队 P1-1 声明）：
@@ -42,7 +67,7 @@ import (
 //	  合法路径，不是旁路；它有 evidence 强校验 + 落 findings 表审计，不是执行面。
 //	补回 Skill 元工具 —— 技能可见性是 per-agent 机制，只是加载技能说明文本；
 //	  不给 planner 收敛它等于砍掉 planner 的技能能力。
-var plannerToolAllow = map[string]bool{
+var plannerToolAllow = allowArtifactReadback(map[string]bool{
 	"graph_overview":           true,
 	"list_facts":               true,
 	"node_detail":              true,
@@ -63,14 +88,14 @@ var plannerToolAllow = map[string]bool{
 	"goal_met":                 true,
 	"report_finding":           true,
 	"Skill":                    true,
-}
+})
 
 // bizModelerToolAllow 是业务建模 agent 的允许集（BIZ 合并施工）。
 // 与 planner 同款收敛：宿主 FS 与进程接触面清零（无 Bash/Write/Edit/MultiEdit/
 // Glob/Sleep——设计产物读取走 read_design_artifacts 的服务端实现，不经 Read
 // 工具碰宿主 FS）。写组是参数化 server 工具（task_id 入参 + 锚点范围判定前置），
 // 不是 ToolSet 任务工具。
-var bizModelerToolAllow = map[string]bool{
+var bizModelerToolAllow = allowArtifactReadback(map[string]bool{
 	// 业务图读写组（server/biz_tools.go）
 	"read_biz_graph":        true,
 	"read_design_artifacts": true,
@@ -89,10 +114,10 @@ var bizModelerToolAllow = map[string]bool{
 	"get_task_worker_trace": true,
 	// 技能可见性是 per-agent 机制，只是加载技能说明文本（与 planner 回归修订同理）。
 	"Skill": true,
-}
+})
 
 // edgeToolAllow 是偏锋探索方法论顾问的允许集（EDGE）：咨询与发起，不下发不收尾。
-var edgeToolAllow = map[string]bool{
+var edgeToolAllow = allowArtifactReadback(map[string]bool{
 	"edge_methodologies": true,
 	"edge_coverage":      true,
 	"edge_consult":       true,
@@ -100,11 +125,11 @@ var edgeToolAllow = map[string]bool{
 	"list_assets":        true,
 	"list_companies":     true,
 	"Skill":              true,
-}
+})
 
 // edgeExecToolAllow 是偏锋探索执行体的允许集（EDGE）：总控轮五件事——查进度、
 // 建格、下发、收尾、换方法论；跨任务读组让它能看到目标任务的图。
-var edgeExecToolAllow = map[string]bool{
+var edgeExecToolAllow = allowArtifactReadback(map[string]bool{
 	"edge_methodologies":    true,
 	"edge_coverage":         true,
 	"edge_init_cells":       true,
@@ -115,12 +140,12 @@ var edgeExecToolAllow = map[string]bool{
 	"list_task_findings":    true,
 	"get_task_worker_trace": true,
 	"Skill":                 true,
-}
+})
 
 // arbiterToolAllow 是意图仲裁者的允许集（0.14.1）：调研全只读（意图细节/任务
 // 图/发现/业务图读面）+ 唯一写工具 arbiter_resolve（宿主落笔）。agent 无任何
 // 直接改库路径——红线：仲裁只决定「谁先做」，不触碰闸门层。
-var arbiterToolAllow = map[string]bool{
+var arbiterToolAllow = allowArtifactReadback(map[string]bool{
 	"arbiter_resolve":       true,
 	"get_task_graph":        true,
 	"list_task_findings":    true,
@@ -129,7 +154,7 @@ var arbiterToolAllow = map[string]bool{
 	"read_biz_graph":        true,
 	"get_task_worker_trace": true,
 	"Skill":                 true,
-}
+})
 
 // roleToolAllow 是角色→允许集的总表；值 nil = 该角色不收敛（维持现状）。
 // 新增受钉角色时在这里加一行——不要在调用点写 if。
