@@ -272,71 +272,140 @@ func newEgressSecret() []byte {
 	return b
 }
 
-// SignEgressTaskToken 为任务签发出网身份令牌。
+// SignEgressToken 为任务/意图签发出网身份令牌。
 //
-// 格式：t<taskID>.<base64url(HMAC-SHA256(密钥, "t<taskID>"))>。放进代理 URL 的
-// userinfo 里，curl / go / python 都会把它变成 Proxy-Authorization 发给代理。
+// 格式：t<taskID>.<base64url(HMAC-SHA256(密钥, "t<taskID>"))>（兼容旧格式），或
+// 带意图时 t<taskID>i<intentID>.<base64url(HMAC-SHA256(密钥, "t<taskID>i<intentID>"))>。
+// 放进代理 URL 的 userinfo 里，curl / go / python 都会把它变成 Proxy-Authorization
+// 发给代理；意图号纳入签名，agent 无法自报他人意图。
 // taskID<=0 不签发 —— 没有任务就没有身份。
-func SignEgressTaskToken(taskID int64) string {
+func SignEgressToken(taskID, intentID int64) string {
 	if taskID <= 0 {
 		return ""
 	}
 	msg := "t" + strconv.FormatInt(taskID, 10)
+	if intentID > 0 {
+		msg += "i" + strconv.FormatInt(intentID, 10)
+	}
 	mac := hmac.New(sha256.New, egressSecret)
 	mac.Write([]byte(msg))
 	return msg + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// parseEgressTaskToken 校验令牌并解出任务号。校验不过一律当「没有身份」。
-func parseEgressTaskToken(token string) (int64, bool) {
+// SignEgressTaskToken 为任务签发出网身份令牌（旧入口，等价于不带意图的
+// SignEgressToken，保持所有既有调用向后兼容）。
+func SignEgressTaskToken(taskID int64) string {
+	return SignEgressToken(taskID, 0)
+}
+
+// ParseEgressToken 校验令牌并解出任务号与意图号。意图号 0 表示旧令牌/无意图。
+// 校验不过一律当「没有身份」。
+func ParseEgressToken(token string) (int64, int64, bool) {
 	msg, sig, ok := strings.Cut(strings.TrimSpace(token), ".")
 	if !ok || !strings.HasPrefix(msg, "t") {
-		return 0, false
+		return 0, 0, false
 	}
-	taskID, err := strconv.ParseInt(msg[1:], 10, 64)
+	rest := msg[1:]
+	var intentID int64
+	if taskPart, intentPart, hasIntent := strings.Cut(rest, "i"); hasIntent {
+		var err error
+		intentID, err = strconv.ParseInt(intentPart, 10, 64)
+		if err != nil || intentID <= 0 {
+			return 0, 0, false
+		}
+		rest = taskPart
+	}
+	taskID, err := strconv.ParseInt(rest, 10, 64)
 	if err != nil || taskID <= 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	mac := hmac.New(sha256.New, egressSecret)
 	mac.Write([]byte(msg))
 	want := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(sig), []byte(want)) {
-		return 0, false
+		return 0, 0, false
 	}
-	return taskID, true
+	return taskID, intentID, true
+}
+
+// parseEgressTaskToken 校验令牌并解出任务号（忽略意图号）。
+func parseEgressTaskToken(token string) (int64, bool) {
+	taskID, _, ok := ParseEgressToken(token)
+	return taskID, ok
 }
 
 // egressTaskTokenHeader 是客户端可以直接带的任务身份头（给能设置请求头的客户端）。
 const egressTaskTokenHeader = "X-Artex-Task-Token"
 
-// egressTaskOf 从请求里解出任务身份。
+// EgressIntentHeader 是内部意图关联头：携带与代理令牌同一口径的签名身份串，
+// 供能设置请求头的进程内客户端透传 intent_id。它是能力凭据，出口必须剥离。
+const EgressIntentHeader = "X-Artex-Intent-ID"
+
+const egressIntentHeader = EgressIntentHeader
+
+// egressIdentityOf 从请求里解出任务与意图身份。
 //
-// 两个来源：显式的 X-Artex-Task-Token 头，以及代理 URL 的 userinfo（各 HTTP
-// 客户端都会把它变成 Proxy-Authorization: Basic base64("令牌:")）。两者都要
-// 验签：认得出来不等于有资格声称。
-func egressTaskOf(req *http.Request) (int64, bool) {
+// 来源：显式的 X-Artex-Task-Token 头、代理 URL 的 userinfo（各 HTTP 客户端都会
+// 把它变成 Proxy-Authorization: Basic base64("令牌:")）、以及 X-Artex-Intent-ID
+// 内部关联头。全部验签：认得出来不等于有资格声称；旧 t<taskID> 令牌解出
+// intentID=0，若同时带同任务的带意图签名头/令牌则补齐意图号。
+func egressIdentityOf(req *http.Request) (int64, int64, bool) {
 	if req == nil {
-		return 0, false
+		return 0, 0, false
 	}
-	if h := strings.TrimSpace(req.Header.Get(egressTaskTokenHeader)); h != "" {
-		return parseEgressTaskToken(h)
+	tokens := []string{
+		strings.TrimSpace(req.Header.Get(egressTaskTokenHeader)),
+		proxyAuthToken(req.Header.Get("Proxy-Authorization")),
+		strings.TrimSpace(req.Header.Get(egressIntentHeader)),
 	}
-	return parseProxyAuthTask(req.Header.Get("Proxy-Authorization"))
+	var taskID, intentID int64
+	var ok bool
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		t, i, valid := ParseEgressToken(tok)
+		if !valid {
+			return 0, 0, false // 伪造/过期的关联头直接不认，不放宽
+		}
+		if !ok {
+			taskID, intentID, ok = t, i, true
+			continue
+		}
+		if t != taskID {
+			return 0, 0, false // 任务身份冲突 ⇒ 不认
+		}
+		if i > intentID {
+			intentID = i
+		}
+	}
+	return taskID, intentID, ok
+}
+
+// egressTaskOf 从请求里解出任务身份（忽略意图号）。
+func egressTaskOf(req *http.Request) (int64, bool) {
+	taskID, _, ok := egressIdentityOf(req)
+	return taskID, ok
+}
+
+// proxyAuthToken 从 Proxy-Authorization 头里取任务令牌。
+func proxyAuthToken(header string) string {
+	const prefix = "Basic "
+	if len(header) <= len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(header[len(prefix):]))
+	if err != nil {
+		return ""
+	}
+	// Basic 认证的明文形如 "user:password"，令牌放在 user 位。
+	user, _, _ := strings.Cut(string(raw), ":")
+	return user
 }
 
 // parseProxyAuthTask 从 Proxy-Authorization 头里取任务令牌。
 func parseProxyAuthTask(header string) (int64, bool) {
-	const prefix = "Basic "
-	if len(header) <= len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
-		return 0, false
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(header[len(prefix):]))
-	if err != nil {
-		return 0, false
-	}
-	// Basic 认证的明文形如 "user:password"，令牌放在 user 位。
-	user, _, _ := strings.Cut(string(raw), ":")
-	return parseEgressTaskToken(user)
+	return parseEgressTaskToken(proxyAuthToken(header))
 }
 
 // stripEgressIdentity 把身份头从请求里摘掉。
@@ -348,6 +417,7 @@ func stripEgressIdentity(req *http.Request) {
 		return
 	}
 	req.Header.Del(egressTaskTokenHeader)
+	req.Header.Del(egressIntentHeader)
 	req.Header.Del("Proxy-Authorization")
 	// 平台通道的两个内部头一并摘除：通道声明头（X-Artex-Channel）不该跟着请求
 	// 转给目标；判定传递头（X-Artex-Channel-Decided）摘除前已被 Requestheaders
@@ -864,6 +934,7 @@ func egressTaskLabel(taskID int64) string {
 // 与 stripEgressIdentity 同一口径）。
 func stripEgressIdentityHeader(h http.Header) {
 	h.Del(egressTaskTokenHeader)
+	h.Del(egressIntentHeader)
 	h.Del("Proxy-Authorization")
 	h.Del(platformChannelHeader)
 	h.Del(platformChannelDecidedHeader)

@@ -39,7 +39,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// egressColumns 是出网治理新增的两列：这条流量属于哪个任务、出网判定是什么。
+// egressColumns 是出网治理与意图归属新增的列：流量属于哪个任务/哪个意图、出网判定是什么。
 //
 // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，所以旧库必须显式 ALTER。
 var egressColumns = []struct {
@@ -48,6 +48,7 @@ var egressColumns = []struct {
 }{
 	{"egress_task_id", `ALTER TABLE exchanges ADD COLUMN egress_task_id INTEGER NOT NULL DEFAULT 0`},
 	{"egress_decision", `ALTER TABLE exchanges ADD COLUMN egress_decision TEXT NOT NULL DEFAULT ''`},
+	{"intent_id", `ALTER TABLE exchanges ADD COLUMN intent_id INTEGER NOT NULL DEFAULT 0`},
 }
 
 // 出网判定的取值。
@@ -80,9 +81,11 @@ CREATE TABLE IF NOT EXISTS exchanges (
   resp_len     INTEGER,
   path         TEXT,
   egress_task_id INTEGER NOT NULL DEFAULT 0,
-  egress_decision TEXT NOT NULL DEFAULT ''
+  egress_decision TEXT NOT NULL DEFAULT '',
+  intent_id      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
+CREATE INDEX IF NOT EXISTS idx_ex_intent ON exchanges(intent_id);
 CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
@@ -267,6 +270,12 @@ type Traffic struct {
 	// platformChannels 是「未归属」出网的平台通道白名单（A-01，启动期装配，
 	// 进程内不再变）。未注入（nil）时按空白名单处理 = 未归属请求全部拒绝。
 	platformChannels atomic.Pointer[platformChannelSet]
+	// assetIngestor 是 allowlist/非静态过滤命中的流量入图入口（资产图 + 探索图锚定）。
+	// 未注入（nil）时只录制证据，不写 PG。
+	assetIngestor atomic.Pointer[exchangeAssetIngestorHolder]
+	// exchangeAttributor 为无任务令牌的平台通道流量（浏览器）按活动轨迹解析
+	// task/intent 归属，只用于交换记录回填与入图，绝不参与出网授权判定。
+	exchangeAttributor atomic.Pointer[exchangeAttributorHolder]
 }
 
 // hardenBlobTree 对历史 0755/0644 的 _blobs 树做最小 chmod 兼容迁移：
@@ -491,10 +500,10 @@ func hostOnly(hostport string) string {
 	return hostport
 }
 
-// ensureEgressColumns 给旧库补上出网治理的两列。
+// ensureEgressColumns 给旧库补上出网治理与意图归属的列。
 //
 // SQLite 的 ALTER TABLE ADD COLUMN 没有 IF NOT EXISTS，所以先查列在不在，再决定
-// 补不补；新装的库在 indexSchema 里已经带上了这两列，这里是 no-op。
+// 补不补；新装的库在 indexSchema 里已经带上了这些列，这里是 no-op。
 func ensureEgressColumns(ctx context.Context, conn *sql.Conn) error {
 	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(exchanges)`)
 	if err != nil {
@@ -689,12 +698,12 @@ type sink struct {
 	t *Traffic
 	// mu 保护下面几张表：请求与响应可能在不同 goroutine 上碰到。
 	mu sync.Mutex
-	// tasks 记本次请求携带的任务身份（按 flow 索引，响应回来时取用）。
-	tasks map[*mproxy.Flow]int64
-	// tunnels 记 CONNECT 隧道的任务身份：隧道建立之后，内层请求不再带身份头，
+	// tasks 记本次请求携带的任务/意图身份（按 flow 索引，响应回来时取用）。
+	tasks map[*mproxy.Flow]egressIdentity
+	// tunnels 记 CONNECT 隧道的任务/意图身份：隧道建立之后，内层请求不再带身份头，
 	// 靠它继承 —— 否则 HTTPS 流量的记录全是「未归属」，等于 HTTPS 流量没有归属。
 	// 按连接 id 索引：连接断开时（ClientDisconnected）才拿得到同一个键。
-	tunnels map[uuid.UUID]int64
+	tunnels map[uuid.UUID]egressIdentity
 	// channels/tasksChannels 记平台通道白名单的放行（A-01）：gate 判定通道放行后
 	// 把通道名写到请求头（写的就是闸门判过的那个请求对象，通道名不经 agent 之手），
 	// Requestheaders 摘下并按 flow/隧道记下，Response 据此把 exchange 记成
@@ -729,7 +738,13 @@ func (t *Traffic) reapFlowsLoop(s *sink) {
 	}
 }
 
-// Requestheaders 在请求进入代理时就解出任务身份，并把身份头摘掉。
+// egressIdentity 是一次出网请求携带的已验签归属（任务 + 意图；意图 0 = 旧令牌/无意图）。
+type egressIdentity struct {
+	TaskID   int64
+	IntentID int64
+}
+
+// Requestheaders 在请求进入代理时就解出任务/意图身份，并把身份头摘掉。
 //
 // 摘头的原因：身份令牌是能力凭据（拿到就能声称那个任务的身份），不能跟着
 // 请求转给目标，也不该落进流量抓取里。
@@ -745,17 +760,17 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if raw == nil {
 		return
 	}
-	taskID, attributed := egressTaskOf(raw)
+	taskID, intentID, attributed := egressIdentityOf(raw)
 	if !attributed {
 		// CONNECT 隧道内的请求不带身份头，继承隧道建立时的身份。
-		if inherited := s.tunnelTask(f.ConnContext); inherited > 0 {
-			taskID, attributed = inherited, true
+		if inherited := s.tunnelTask(f.ConnContext); inherited.TaskID > 0 {
+			taskID, intentID, attributed = inherited.TaskID, inherited.IntentID, true
 		}
 	}
 	if attributed {
-		s.setFlowTask(f, taskID)
+		s.setFlowTask(f, egressIdentity{TaskID: taskID, IntentID: intentID})
 		if raw.Method == http.MethodConnect {
-			s.setTunnelTask(f.ConnContext, taskID)
+			s.setTunnelTask(f.ConnContext, egressIdentity{TaskID: taskID, IntentID: intentID})
 		}
 	} else {
 		// A-01：平台通道放行的留痕。通道名是 egressGate 判定放行时写在请求上的
@@ -787,45 +802,45 @@ func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 	delete(s.channelsTunnels, uuid.UUID(c.Id))
 }
 
-func (s *sink) setFlowTask(f *mproxy.Flow, taskID int64) {
+func (s *sink) setFlowTask(f *mproxy.Flow, ident egressIdentity) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tasks == nil {
-		s.tasks = map[*mproxy.Flow]int64{}
+		s.tasks = map[*mproxy.Flow]egressIdentity{}
 	}
 	if s.flowAt == nil {
 		s.flowAt = map[*mproxy.Flow]time.Time{}
 	}
-	s.tasks[f] = taskID
+	s.tasks[f] = ident
 	s.flowAt[f] = time.Now()
 }
 
-func (s *sink) takeFlowTask(f *mproxy.Flow) int64 {
+func (s *sink) takeFlowTask(f *mproxy.Flow) egressIdentity {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	taskID := s.tasks[f]
+	ident := s.tasks[f]
 	delete(s.tasks, f)
 	delete(s.flowAt, f)
-	return taskID
+	return ident
 }
 
-func (s *sink) setTunnelTask(c *mproxy.ConnContext, taskID int64) {
+func (s *sink) setTunnelTask(c *mproxy.ConnContext, ident egressIdentity) {
 	if c == nil || c.ClientConn == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tunnels == nil {
-		s.tunnels = map[uuid.UUID]int64{}
+		s.tunnels = map[uuid.UUID]egressIdentity{}
 	}
 	// go-mitmproxy 的 ConnContext.Id 是 satori/go.uuid.UUID；两者底层同为 [16]byte，
 	// 显式转到统一使用的 google/uuid.UUID，避免本包直接依赖已停更的 satori。
-	s.tunnels[uuid.UUID(c.ClientConn.Id)] = taskID
+	s.tunnels[uuid.UUID(c.ClientConn.Id)] = ident
 }
 
-func (s *sink) tunnelTask(c *mproxy.ConnContext) int64 {
+func (s *sink) tunnelTask(c *mproxy.ConnContext) egressIdentity {
 	if c == nil || c.ClientConn == nil {
-		return 0
+		return egressIdentity{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -951,10 +966,10 @@ func (s *sink) Response(f *mproxy.Flow) {
 	if f == nil || f.Request == nil || f.Response == nil {
 		return
 	}
-	taskID := s.takeFlowTask(f)
+	ident := s.takeFlowTask(f)
 	ch := s.takeFlowChannel(f)
 	decision := egressDecisionUnattributed
-	if taskID > 0 {
+	if ident.TaskID > 0 {
 		decision = egressDecisionAllow
 	} else if ch != "" {
 		// A-01：白名单通道的放行单独记 channel——未归属出网翻转后，任何「有响应
@@ -962,7 +977,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 		// unattributed 的话，泄漏和放行就没法区分了。
 		decision = egressDecisionChannel
 	}
-	s.t.recordExchange(f, exchangeMeta{TaskID: taskID, Decision: decision})
+	s.t.recordExchange(f, exchangeMeta{TaskID: ident.TaskID, IntentID: ident.IntentID, Decision: decision})
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -1007,6 +1022,8 @@ func proxyCausedErr(err error) bool {
 type exchangeMeta struct {
 	// TaskID 是这条流量所属的任务（0 = 未归属）。
 	TaskID int64
+	// IntentID 是该流量携带的已验签意图号（0 = 旧令牌/浏览器通道，入图时按活动轨迹回填）。
+	IntentID int64
 	// Decision 是出网判定（allow / unattributed / deny）。
 	Decision string
 }
@@ -1052,10 +1069,10 @@ func (t *Traffic) recordExchange(f *mproxy.Flow, meta exchangeMeta) {
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
 	// 显式 INSERT：id 冲突必须报错放弃，绝不 REPLACE 覆盖既有取证记录。
-	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,egress_task_id,egress_decision)
-VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
+	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,egress_task_id,egress_decision,intent_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body), meta.TaskID, meta.Decision)
+		len(f.Request.Body), len(f.Response.Body), meta.TaskID, meta.Decision, meta.IntentID)
 	if err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
 		return
@@ -1102,8 +1119,12 @@ VALUES(?,?,?,?,?,?,?)`,
 	if h := t.flowObserver.Load(); h != nil {
 		h.fn(ExchangeMeta{ID: id, TS: now.Unix(), Host: host, Method: method,
 			URLTemplate: tmpl, URL: url, Status: f.Response.StatusCode,
-			ContentType: ct, RespLen: len(f.Response.Body)})
+			ContentType: ct, RespLen: len(f.Response.Body),
+			TaskID: meta.TaskID, IntentID: meta.IntentID})
 	}
+	// 纯 Go 0 Token 过滤与入图：allowlist + 非静态资源才提取 endpoint/参数写资产图，
+	// 静态资源与范围外主机已经完整落证据，这里零影响。
+	t.ingestExchangeAsset(f, id, meta)
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -1395,6 +1416,8 @@ type ExchangeMeta struct {
 	ContentType string `json:"content_type"`
 	RespLen     int    `json:"resp_len"`
 	Path        string `json:"path"`
+	TaskID      int64  `json:"task_id,omitempty"`
+	IntentID    int64  `json:"intent_id,omitempty"`
 }
 
 // Search returns paged exchange metadata (never bodies).

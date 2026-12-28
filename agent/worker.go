@@ -236,18 +236,35 @@ func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 // taskID 可选：给了就把出网身份令牌塞进代理 URL 的 userinfo。录制代理据此把这次
 // 出网归属到任务，才能按任务范围判定目的地（见 traffic.SignEgressTaskToken）。
 // 没给就没有身份 —— 那次出网会被记成「未归属」，不受任务范围校验。
-// egressProxyURL 给代理地址带上任务身份令牌。
+// egressRunIdentity 从 RunInfo(ctx) 透传本次运行的任务/意图归属。
+//
+// 只有 RunInfo.TaskID 与显式 taskID 一致（或显式 taskID<=0 时直接采用 RunInfo）
+// 才带出 IntentID，防止把别的任务的意图号塞进令牌；无 RunInfo 或任务号不匹配时
+// 意图号为 0，仍由录制代理/入图侧按活动轨迹回填。
+func egressRunIdentity(ctx context.Context, taskID int64) (int64, int64) {
+	id := egressTaskID(ctx, taskID)
+	ri := RunInfoFrom(ctx)
+	if ri.IntentID <= 0 || id <= 0 {
+		return id, 0
+	}
+	if ri.TaskID > 0 && ri.TaskID != id {
+		return id, 0
+	}
+	return id, ri.IntentID
+}
+
+// egressProxyURL 给代理地址带上任务/意图身份令牌。
 //
 // 为什么需要它：录制代理靠 Proxy-Authorization 头里的令牌识别请求属于哪个任务
-// （traffic/egress.go 的 egressTaskOf）。不带令牌 ⇒ 请求被判为「未归属」⇒
+// （traffic/egress.go 的 egressIdentityOf）。不带令牌 ⇒ 请求被判为「未归属」⇒
 // 按既有语义放行并留痕 ⇒ **不受任务范围校验**。凡是要经代理出网的通道，
-// 都得用这个函数把身份带上。
+// 都得用这个函数把身份带上。可选 intentID 纳入签名令牌（向后兼容旧二元调用）。
 //
 // 只对 http/https 代理生效：socks5 的 userinfo 是另一套认证，塞进去会把代理弄坏
 // （见 TestProxyEnvKeepsSocks5ProxyIntact）。
 //
 // taskID <= 0 ⇒ 不加身份（没有任务就没有范围边界，不伪造身份）。
-func egressProxyURL(proxyAddr string, taskID int64) string {
+func egressProxyURL(proxyAddr string, taskID int64, intentID ...int64) string {
 	if proxyAddr == "" || taskID <= 0 {
 		return proxyAddr
 	}
@@ -255,19 +272,31 @@ func egressProxyURL(proxyAddr string, taskID int64) string {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return proxyAddr
 	}
-	u.User = url.User(traffic.SignEgressTaskToken(taskID))
+	var id int64
+	if len(intentID) > 0 {
+		id = intentID[0]
+	}
+	u.User = url.User(traffic.SignEgressToken(taskID, id))
 	return u.String()
+}
+
+// proxyEnvWithIdentity 与 proxyEnv 同口径，额外携带已校验的意图号。
+func proxyEnvWithIdentity(proxyAddr, caCert string, taskID, intentID int64) []string {
+	return proxyEnv(proxyAddr, caCert, taskID, intentID)
 }
 
 func proxyEnv(proxyAddr, caCert string, taskID ...int64) []string {
 	if proxyAddr == "" {
 		return nil
 	}
-	var id int64
+	var id, intentID int64
 	if len(taskID) > 0 {
 		id = taskID[0]
 	}
-	addr := egressProxyURL(proxyAddr, id)
+	if len(taskID) > 1 {
+		intentID = taskID[1]
+	}
+	addr := egressProxyURL(proxyAddr, id, intentID)
 	env := []string{
 		"HTTP_PROXY=" + addr, "HTTPS_PROXY=" + addr,
 		"http_proxy=" + addr, "https_proxy=" + addr,
@@ -296,11 +325,11 @@ func proxyEnv(proxyAddr, caCert string, taskID ...int64) []string {
 // 一期尚不能被平台看见（这正是卡片二期 per-task netns 要封的口，部署可行性待
 // 核，本版暂缓）；凡是仍走到代理的请求，则由 egress gate 按 A-01（未归属拒绝/
 // 范围外拒绝）判定。
-func validateProxyEnv(env []string, proxyAddr string, taskID int64) error {
+func validateProxyEnv(env []string, proxyAddr string, taskID int64, intentID ...int64) error {
 	if proxyAddr == "" {
 		return nil
 	}
-	want := egressProxyURL(proxyAddr, taskID)
+	want := egressProxyURL(proxyAddr, taskID, intentID...)
 	required := []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"}
 	have := map[string]string{}
 	for _, kv := range env {
@@ -809,8 +838,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// A-01 一期启动期校验：代理变量被清空/改写 ⇒ 本次 run 拒绝启动 + 审计留痕，
 	// 绝不带病出网（一次改道/无身份的出网就是一次脱离判定的越界）。
-	bashEnv := proxyEnv(w.proxyAddr, w.proxyCACert, taskID)
-	if err := validateProxyEnv(bashEnv, w.proxyAddr, taskID); err != nil {
+	_, runIntentID := egressRunIdentity(ctx, taskID)
+	bashEnv := proxyEnvWithIdentity(w.proxyAddr, w.proxyCACert, taskID, runIntentID)
+	if err := validateProxyEnv(bashEnv, w.proxyAddr, taskID, runIntentID); err != nil {
 		w.auditProxyEnvViolation(taskID, err)
 		return "", WriteCounts{}, fmt.Errorf("worker 拒绝启动：出网代理环境校验失败（%v）——A-01 fail-closed，请检查平台代理装配", err)
 	}
@@ -825,7 +855,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
 		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
 		EnableWebFetch: true,
-		WebFetchProxy:  egressProxyURL(w.proxyAddr, taskID),
+		WebFetchProxy:  egressProxyURL(w.proxyAddr, taskID, runIntentID),
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// R1（A-15B 收口）：与 planner 同口径——独立出口代理缺失即禁用（「空则

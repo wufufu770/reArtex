@@ -1,3 +1,16 @@
+## 0.18.526 — feat(arch/2.2)：intent_id 归属与纯 Go 0 Token 静态过滤入图
+
+**现状（架构任务 2.2）**：`exchanges` 无 `intent_id`，`traffic_blob` 仅 host 范围门；`recordExchange` 无条件记录且不提取接口/参数，静态资源与动态接口同等待遇，无 0 Token 入图管线。
+
+**落地（每任务一提交，提取路径零 LLM）**：
+- 先钉红断言 4 组（`TestArch22StaticAssetRecordedButNotIngested`/`TestArch22EndpointDedupAndAllowlist`/`TestArch22IntentTokenAndEgressStrip`/`TestArch22ResolveTrafficIntent`/`TestArch22RecordTrafficEndpointDedupAndAnchor`/`TestArch22RunInfoIntentPassesToEgressProxy`/`TestArch22RecordingProxyIngestsIntoAssetGraph`）。
+- intent 归属：`traffic/egress.go` `SignEgressToken(taskID,intentID)`（`t<id>i<intent>.HMAC` 兼容旧 `t<id>`）、`EgressIntentHeader = X-Artex-Intent-ID` 三源验签冲突即拒、`stripEgressIdentity`/`stripEgressIdentityHeader` 与 `server/webfuzz_api.go` 剥离新头；`exchanges` 增 `intent_id` 与索引，sink 按 flow/CONNECT 隧道继承；`agent/worker.go` `egressRunIdentity` 透传 `RunInfoFrom(ctx).IntentID`；`db/traffic_attribution.go ResolveTrafficIntent`/`ActiveIntentForTasks` 按活动轨迹回填与唯一性校验。
+- 纯 Go 0 Token 入图：`traffic/asset_ingest.go` 26 扩展名静态清单 + 埋点清单（静态仅录证据不建资产）、`ExtractAssetEndpoint`（`db.TemplatePath` + `url.ParseQuery`，只存参数名与位置不存值）、`ingestExchangeAsset` 按 `TrafficScopeHosts`/scopeChannel 单一 allowlist 源现查；`db/traffic_attribution.go RecordTrafficEndpoint` 复用 `UpsertEndpoint ON CONFLICT(url,method)` 去重并幂等锚定 `exploration_anchors`；`server/manager.go`/`mitm_api.go` 接线。
+
+**验证**：`./traffic`、`./db`、`./agent`、`./server` 相关定向全绿（含真实 MITM+PG 端到端：5 条证据带 intent、静态 0 资产、同 endpoint 1 资产、目标站零关联头）；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2` 全绿，未触 Tier-0。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.525 — feat(arch/2.4)：收编 pianfeng 复用主 Loop 账本/熔断/证据格式
 
 **现状（架构任务 2.4）**：`db/edge_run.go`/`server/edge_tools.go` 复用探索图 intent 但有独立三熔断与七类 `stop_reason`，不接主 Loop 预算/熔断/证据格式；自动切入无强门槛。

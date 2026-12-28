@@ -26,6 +26,7 @@ package server
 //     这是设计而非缺陷：先把任务委派给项目）。
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -172,6 +173,12 @@ func (m *Manager) mitmStart(projectID int64) (*mitmRun, error) {
 	chanTasks := tasks
 	tr.SetScopeChannel(chanName, func() ([]string, error) {
 		return mitmProjectScopeHosts(m.pg, chanTasks)
+	})
+	// 任务 2.2：浏览器通道流量无任务令牌，按项目委派任务的活动轨迹回填
+	// task/intent 归属；仅用于 exchanges.intent_id 与入图，不放宽出网闸。
+	tr.SetExchangeAssetIngestor(traffic.DBAssetIngestor{PG: m.pg})
+	tr.SetExchangeAttributor(func(ctx context.Context) (int64, int64) {
+		return m.pg.ActiveIntentForTasks(ctx, chanTasks)
 	})
 	run := &mitmRun{projectID: projectID, tr: tr, addr: addr,
 		startedAt: time.Now(), flows: newMitmFlowBus(), tasks: chanTasks}
