@@ -144,7 +144,10 @@ func (s *Server) nucleiListSourcesHandler(w http.ResponseWriter, r *http.Request
 		}
 		row.Templates = n
 		if runs, rerr := pg.ListNucleiSyncRuns(sub.ID, 1); rerr == nil && len(runs) > 0 {
-			row.LastRun = &runs[0]
+			// 历史 run.error 可能含明文凭据 URL，读面统一脱敏（DB 历史行不动）。
+			last := runs[0]
+			last.Error = redactExternalURLsInText(last.Error)
+			row.LastRun = &last
 		}
 		rows = append(rows, row)
 	}
@@ -308,6 +311,10 @@ func (s *Server) nucleiRunsHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// 与订阅列表 last_run.error 同口径：只脱敏读面响应，不改写历史 run。
+	for i := range runs {
+		runs[i].Error = redactExternalURLsInText(runs[i].Error)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }

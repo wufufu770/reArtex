@@ -1,3 +1,13 @@
+## 0.18.512 — fix(nuclei/blobs)：历史错误信息读面脱敏与中间桶软链读侧防护（S3-25）
+
+**现状（Step3 第 25 轮残余 2 项 P2）**：`nucleiListSourcesHandler`/`nucleiRunsHandler` 直接回显历史 `nuclei_sync_runs.error` 中的明文凭据 URL；`traffic/traffic.go` `blobPath` 仅 `Lstat` 叶节点、未逐段校验中间桶软链，`hardenBlobTree` 不拒树内目录软链，`ExportHosts` 用 `os.ReadFile(blobPath)` 存在 TOCTOU。
+
+**落地**：两个 Nuclei GET 读面副本对 `Error` 应用 `redactExternalURLsInText`（不改 DB 历史行）；`blobPath` 返回前调用 `checkNoSymlinkPath`，`hardenBlobTree` 拒树内目录软链，`ExportHosts` 改走 `t.Blob` 受控 fd 读取。证明完整性校验与 fail-closed 零放宽。
+
+**验证**：先红后绿，`TestR25*` 与 `TestR24C*`/`TestR23C*`/`TestR24BNuclei`/`TestR23ENuclei` 及 `./traffic` 整包（26.6s）全绿；`go build`/`go vet`/gofmt 干净。
+
+**对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
+
 ## 0.18.511 — fix(workspace/queue/nuclei/recon)：目录 FIFO/NUL 清理/读面脱敏/工具错误固定文案（R24b）
 
 **现状（Step3 第 24 轮 S3-24A 发现 1/2 + S3-24B 发现 1/2）**：`openWorkspaceDirControlled` 用 `root.Open` 未带 `O_NONBLOCK`，以 FIFO 作目录参数仍挂死请求；`truncateValidationError` 只归一非法 UTF-8 未清 NUL 且 `reason_code` 未归一，仍可触发 PG 22021 滞留 `leased`；Nuclei GET 列表回显历史凭据 URL 且 PATCH 不复核 URL；`recon_api.go` agent 工具面拼底层错误原文进 `actool.Errorf`。

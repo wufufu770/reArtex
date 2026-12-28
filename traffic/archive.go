@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -104,13 +105,19 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 		return 0, err
 	}
 	for hash := range blobs {
-		source, err := t.blobPath(hash)
+		// 走 t.Blob 受控 fd（逐段无软链 + O_NOFOLLOW + 常规文件校验），
+		// 避免 os.ReadFile(blobPath) 的 TOCTOU。
+		f, _, err := t.Blob(hash)
 		if err != nil {
 			return 0, err
 		}
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return 0, err
+		data, rerr := io.ReadAll(f)
+		cerr := f.Close()
+		if rerr != nil {
+			return 0, rerr
+		}
+		if cerr != nil {
+			return 0, cerr
 		}
 		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
 			return 0, err

@@ -272,6 +272,9 @@ func hardenBlobTree(root string) error {
 			return ierr
 		}
 		switch {
+		case d.Type()&os.ModeSymlink != 0:
+			// WalkDir 不跟随软链；目录型软链会引向 _blobs 树外，直接报错而非静默跳过。
+			return fmt.Errorf("拒绝 _blobs 树内符号链接 %s", path)
 		case d.IsDir():
 			if info.Mode().Perm() != 0o700 {
 				return os.Chmod(path, 0o700)
@@ -1253,6 +1256,11 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin"),
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash[2:4], hash+".bin"),
 	} {
+		// 逐段 Lstat 排除中间桶/叶软链（与写侧同口径），一旦命中软链直接失败，
+		// 不再探测下一种布局。
+		if err := checkNoSymlinkPath(filepath.Join(t.dir, "_blobs"), p); err != nil {
+			return "", err
+		}
 		// Lstat 排除符号链接（os.Stat 会跟随预置叶软链读到外部文件）。
 		if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() {
 			return p, nil
