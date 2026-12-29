@@ -457,7 +457,8 @@ func (asm *agentAssembly) toolOrder(fullName string) string {
 func (asm *agentAssembly) rebuild(ctx context.Context, pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), cleanup func()) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 	var extra []actool.CoreTool
 	extra = append(extra, asm.mcpTools...)
-	// 2.1：浏览器 MCP 按 run 现起独立隔离进程（--isolated + 按任务 storage-state），
+	// 2.1：浏览器 MCP 按 run 现起独立隔离进程（--isolated；仅当操作者预先放置
+	// 对应任务的 storage-state 文件时才注入该文件，平台无自动生成/写入方），
 	// 不与缓存产物共享浏览器 profile/cookie/localStorage；cleanup 关掉本 run 连接。
 	// 失败/冷却沿用 mcpFailTTL 与 mcpDown 既有语义，不放宽 fail-closed。
 	if asm.browserMCP != nil {

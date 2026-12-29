@@ -9,7 +9,7 @@
 | 配置矫正 | recon | fix_miniprogram_config.py：五关两开 + componentFramework/plugins/__plugin__ 矫正 |
 | 运行时 | recon | wxa-runner 吃源码工程（Node≥18）；直连页面用 `?path=...`；运行时 URL 告知用户可内嵌到小程序渗透页调试 |
 | 接口发现 | recon | chrome-devtools MCP 驱动 Chrome 做一次认证态的接口发现与敏感信息提取（基准账号） |
-| 越权矩阵 | exploit | **Burp 重放层**：mp_token_get(reveal) 取使用时刻明文构造 replacement，逐请求换角色凭据比对响应差异。**跨角色破坏性请求必须走任务路径**（ask 门 + 审计） |
+| 越权矩阵 | exploit | 逐请求换角色凭据比对响应差异（凭据仅经 mp_token_get(reveal) 在使用时刻取用，不写入 hints/消息）。**当前无独立 Burp 通道任务令牌归属实现**：跨角色破坏性请求必须走任务路径（ask 门 + 审计），不得借 Burp MCP 绕过任务范围门 |
 | 结论复核 | verify | 发现过评级基准与 severity/status 白名单；业务逻辑类差异交业务建模出 biz_layer_diffs |
 
 ## 工具面
