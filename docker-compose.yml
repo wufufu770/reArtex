@@ -52,13 +52,14 @@ services:
       ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
       ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
       ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
-      # B-01F：CVE 情报 sidecar 的冻结服务地址（compose 内网服务名）。此刻单体
-      # 还没有消费方（客户端接线属 B-03G），多这一行行为零变化；sidecar 不在
-      # 或不可达时单体照常启动，不得因它阻塞。
+      # B-01F：CVE 情报 sidecar 的冻结服务地址与 Bearer 凭据（P2-4）：
+      # sidecar 不再开放私网免 token；凭据走 0600 secret 文件不进环境块。
       CVE_MCP_URL: http://cve-mcp:8400
+      CVE_MCP_TOKEN_FILE: /run/secrets/cve_mcp_token
     secrets:
       - pg_dsn
       - pg_dsn_admin
+      - cve_mcp_token
       - anthropic_api_key
       - openai_api_key
     ports:
@@ -95,8 +96,8 @@ services:
     command: ["serve", ":8400"]
     environment:
       CVE_MCP_DB: /app/data/cve-mcp.db
-      # compose 独立内网（未映射宿主端口）放行同网容器访问；独立部署默认仅环回/token。
-      CVE_MCP_ALLOW_PRIVATE_NET: "1"
+      # P2-4：取消私网免 token，同网容器也必须持与 artex 一致的 Bearer 凭据。
+      CVE_MCP_TOKEN: ${CVE_MCP_TOKEN:?请在 .env 设置 CVE_MCP_TOKEN 并与 secrets/cve_mcp_token 一致}
       # 同步凭据（可选）只经 .env 注入，不写 compose 明文：
       NVD_API_KEY: ${NVD_API_KEY:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
@@ -132,6 +133,9 @@ secrets:
   # 只在启动期用来补 Go 侧那批 DDL；运行期一律用受限角色。
   pg_dsn_admin:
     file: ${PG_ADMIN_DSN_SECRET_FILE:-./secrets/pg_dsn_admin}
+  # CVE sidecar Bearer token（0600，由部署脚本从 .env 生成）。
+  cve_mcp_token:
+    file: ${CVE_MCP_TOKEN_SECRET_FILE:-./secrets/cve_mcp_token}
   # LLM API Key（可以是空文件 = 未配置 env 来源，之后在 Web UI 配）：
   # 由 init-llm-key-secret.sh 从 .env 生成（0600）。
   anthropic_api_key:

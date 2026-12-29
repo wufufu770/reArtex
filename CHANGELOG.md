@@ -1,3 +1,7 @@
+## 0.18.581 — fix(P2-4)：compose sidecar 取消私网免 token 并接线 Bearer 凭据
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.580 — fix(P2-11/Tier-0)：SoD scratch 豁免收口到当前任务绑定会话（A-16）
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。

@@ -223,6 +223,16 @@ func (c *Client) sharedPut(key, scope, component, exactVersion, verdict, source,
 	}
 }
 
+// mcpAuthToken 读 CVE sidecar bearer token：优先 0600 文件，兼容显式 env。
+func mcpAuthToken() string {
+	if p := strings.TrimSpace(os.Getenv("CVE_MCP_TOKEN_FILE")); p != "" {
+		if b, err := os.ReadFile(p); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	return strings.TrimSpace(os.Getenv("CVE_MCP_TOKEN"))
+}
+
 // URLFromEnv 读 CVE_MCP_URL（运维配置的唯一入口；空 = 未配置——调用方据此
 // 走降级路径，绝不回退写死地址）。
 func URLFromEnv() string {
@@ -335,6 +345,10 @@ func (c *Client) call(ctx context.Context, tool string, args map[string]any) (st
 		return "", fmt.Errorf("cveintel: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// P2-4：固定 sidecar 端点带 Bearer token（优先 0600 secret 文件，避免进进程环境块）。
+	if tok := mcpAuthToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrUnavailable, err)
