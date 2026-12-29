@@ -372,7 +372,19 @@ func (p *QuotaProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 		// 之前的缺口：预留从未标记 ⇒ 崩溃残留的 held 预扣会被清扫器当成「没发出」
 		// 整块释放，多算了预算余量。本地 dispatched 取自标记结果，零事件/
 		// 首事件前退出时同样走输入估算结算，与清扫器口径一致。
-		dispatched := p.gate.MarkDispatched(reservationID)
+		dispatched := false
+		var once sync.Once
+		prev := DispatchHookFrom(ctx)
+		ctx = WithDispatchHook(ctx, func() {
+			if prev != nil {
+				prev()
+			}
+			once.Do(func() {
+				if p.gate.MarkDispatched(reservationID) {
+					dispatched = true
+				}
+			})
+		})
 		defer func() { p.settle(reservationID, estimate, dispatched, usage) }()
 
 		for ev, err := range p.inner.Stream(ctx, req) {
@@ -404,8 +416,21 @@ func (p *QuotaProvider) Complete(ctx context.Context, req llm.CompletionRequest)
 	if err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}
-	// W10（方案 v10 §6）：派发权威点——请求出网前落 dispatched 标记（与 Stream 同款）。
-	dispatched := p.gate.MarkDispatched(reservationID)
+	// P2-45：群组 dispatched 同样在底层 HTTP 真实收到上游响应时置位，
+	// 连接阶段失败释放预扣而非按估算扣群组预算。
+	dispatched := false
+	var once sync.Once
+	prev := DispatchHookFrom(ctx)
+	ctx = WithDispatchHook(ctx, func() {
+		if prev != nil {
+			prev()
+		}
+		once.Do(func() {
+			if p.gate.MarkDispatched(reservationID) {
+				dispatched = true
+			}
+		})
+	})
 	msg, stopReason, usage, err := p.inner.Complete(ctx, req)
 	p.settle(reservationID, estimate, dispatched, usage)
 	return msg, stopReason, usage, err

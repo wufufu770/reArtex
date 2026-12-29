@@ -796,6 +796,11 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if err != nil || resp == nil {
 		return resp, err
 	}
+	// P2-45：上游已返回响应即证明请求真正发出，触发任务预算 dispatched 标记；
+	// 连接/握手失败不触发，使预扣被释放而非按估算计费。
+	if hook := llmrec.DispatchHookFrom(req.Context()); hook != nil {
+		hook()
+	}
 	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
 	// 429 branch below reads through this wrapper, so its body lands in the
 	// capture before being replaced.

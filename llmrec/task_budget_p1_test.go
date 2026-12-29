@@ -46,14 +46,22 @@ type taskBudgetP1CountingProvider struct {
 	calls int
 }
 
-func (p *taskBudgetP1CountingProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+func (p *taskBudgetP1CountingProvider) Complete(ctx context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.calls++
+	if hook := DispatchHookFrom(ctx); hook != nil {
+		hook() // 模拟底层 HTTP 已真正发出请求
+	}
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("ok")}},
 		"stop", llm.Usage{InputTokens: 10, OutputTokens: 5}, nil
 }
 
-func (p *taskBudgetP1CountingProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	return func(func(llm.StreamEvent, error) bool) { p.calls++ }
+func (p *taskBudgetP1CountingProvider) Stream(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(func(llm.StreamEvent, error) bool) {
+		p.calls++
+		if hook := DispatchHookFrom(ctx); hook != nil {
+			hook()
+		}
+	}
 }
 
 func TestTaskBudgetProviderP1SameRequestUnsettledRetryDeduplicates(t *testing.T) {

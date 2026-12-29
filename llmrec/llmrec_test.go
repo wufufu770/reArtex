@@ -18,7 +18,10 @@ func (completeProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2
 	return func(func(llm.StreamEvent, error) bool) {}
 }
 
-func (completeProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+func (completeProvider) Complete(ctx context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if hook := DispatchHookFrom(ctx); hook != nil {
+		hook() // 模拟底层 HTTP 已真正发出请求
+	}
 	return llm.Message{
 		Role: llm.RoleAssistant,
 		Content: []llm.ContentBlock{

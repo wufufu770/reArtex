@@ -10,6 +10,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
@@ -54,6 +55,22 @@ func QuotaPurposeFromContext(ctx context.Context) string {
 		return db.QuotaPurposeFinalization
 	}
 	return db.QuotaPurposeExecution
+}
+
+type dispatchHookKey struct{}
+
+// WithDispatchHook 在 ctx 挂「请求真正发出」一次性回调（P2-45）：
+// 由底层 HTTP RoundTripper 在收到响应时触发，避免发包前就按估算计费。
+func WithDispatchHook(ctx context.Context, fn func()) context.Context {
+	return context.WithValue(ctx, dispatchHookKey{}, fn)
+}
+
+// DispatchHookFrom 取出本次请求的一次性发出回调。
+func DispatchHookFrom(ctx context.Context) func() {
+	if fn, ok := ctx.Value(dispatchHookKey{}).(func()); ok {
+		return fn
+	}
+	return nil
 }
 
 // TaskBudgetProvider 在模型调用前后挂任务级预算闸门。
@@ -252,9 +269,18 @@ func (p *TaskBudgetProvider) Complete(ctx context.Context, req llm.CompletionReq
 	if err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}
+	// P2-45：dispatched 只在底层 HTTP 真正收到上游响应时由 hook 置位；
+	// 连接/TLS/认证失败未发出请求 ⇒ 释放预扣而不是按估算扣费。
 	dispatched := false
+	var once sync.Once
 	if reservationID > 0 {
-		dispatched, _ = p.pg.MarkTaskBudgetDispatched(reservationID)
+		ctx = WithDispatchHook(ctx, func() {
+			once.Do(func() {
+				if ok, derr := p.pg.MarkTaskBudgetDispatched(reservationID); derr == nil && ok {
+					dispatched = true
+				}
+			})
+		})
 	}
 	msg, stopReason, usage, err := p.inner.Complete(ctx, req)
 	p.settle(reservationID, estimate, dispatched, usage)
@@ -273,8 +299,15 @@ func (p *TaskBudgetProvider) Stream(ctx context.Context, req llm.CompletionReque
 			return
 		}
 		dispatched := false
+		var once sync.Once
 		if reservationID > 0 {
-			dispatched, _ = p.pg.MarkTaskBudgetDispatched(reservationID)
+			ctx = WithDispatchHook(ctx, func() {
+				once.Do(func() {
+					if ok, derr := p.pg.MarkTaskBudgetDispatched(reservationID); derr == nil && ok {
+						dispatched = true
+					}
+				})
+			})
 		}
 		var usage llm.Usage
 		defer func() { p.settle(reservationID, estimate, dispatched, usage) }()
