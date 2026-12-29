@@ -398,7 +398,8 @@ func (s *Server) mitmFlowDetailHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"req": req, "resp": resp})
+	taskID, _ := run.tr.ExchangeTaskID(id)
+	writeJSON(w, 200, map[string]any{"req": req, "resp": resp, "task_id": taskID})
 }
 
 // mitmFlowBlobHandler 本项目 blob 分段下载，口径同 /api/traffic/blob。
@@ -408,8 +409,18 @@ func (s *Server) mitmFlowBlobHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := strings.TrimSpace(r.URL.Query().Get("hash"))
-	if hash == "" {
-		writeErr(w, 400, "missing hash")
+	taskID, terr := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("task_id")), 10, 64)
+	if hash == "" || terr != nil || taskID <= 0 {
+		writeErr(w, 400, "hash 与正整数 task_id 必填")
+		return
+	}
+	owned, oerr := run.tr.BlobOwnedByTask(hash, taskID)
+	if oerr != nil {
+		writeErr(w, 500, "校验 blob 归属失败")
+		return
+	}
+	if !owned {
+		writeErr(w, 403, "blob 不属于指定任务或已无引用")
 		return
 	}
 	f, size, err := run.tr.Blob(hash)

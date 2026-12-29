@@ -65,11 +65,12 @@ export default function WebfuzzPage() {
 
   // 来源正文若含 @blob 指针，必须从项目 blob 端点取完整正文；
   // 绝不能把 "…[truncated] @blob sha256:..." 当真实请求体发出去。
-  const resolveFullRequest = React.useCallback(async (pid: number, raw: string): Promise<string | null> => {
+  const resolveFullRequest = React.useCallback(async (pid: number, raw: string, taskId: number): Promise<string | null> => {
     const hash = extractBlobHash(raw);
     if (!hash) return raw;
     try {
-      const blob = await api.mitmFlowBlob(pid, hash);
+      if (!taskId) throw new Error("该流量没有任务归属，禁止下载正文");
+      const blob = await api.mitmFlowBlob(pid, hash, taskId);
       const full = replaceTruncatedBody(raw, await blob.text());
       if (extractBlobHash(full)) throw new Error("取回的正文仍含截断指针");
       toast.info("来源请求正文超过内联阈值，已从 blob 取回完整正文");
@@ -91,7 +92,7 @@ export default function WebfuzzPage() {
     api
       .mitmFlowDetail(pid, flow)
       .then(async (d) => {
-        const full = await resolveFullRequest(pid, d.req);
+        const full = await resolveFullRequest(pid, d.req, d.task_id);
         if (full !== null) setRequest(full);
       })
       .catch((e) => toast.error(`读取来源流量失败：${(e as Error).message}`));

@@ -1393,6 +1393,28 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 // Blob opens a spilled body for streaming; the caller must close the file.
 // Streaming matters here: the driver exposes no incremental BLOB API, so keeping
 // large bodies on disk is what lets them be served without loading them whole.
+// BlobOwnedByTask 校验 (task_id, blob_hash) 归属（P2-1）：
+// HTTP 下载面必须按任务核对 blob_refs，不能只凭 hash 取物理正文。
+func (t *Traffic) BlobOwnedByTask(hash string, taskID int64) (bool, error) {
+	if hash == "" || taskID <= 0 {
+		return false, nil
+	}
+	var exists bool
+	if err := t.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash=? AND task_id=?)`, hash, taskID).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// ExchangeTaskID 读取一条 exchange 的归属任务（供 HTTP 详情面回传下载授权锚点）。
+func (t *Traffic) ExchangeTaskID(id string) (int64, error) {
+	var taskID int64
+	if err := t.db.QueryRow(`SELECT COALESCE(egress_task_id,0) FROM exchanges WHERE id=?`, id).Scan(&taskID); err != nil {
+		return 0, err
+	}
+	return taskID, nil
+}
+
 func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 	p, err := t.blobPath(hash)
 	if err != nil {

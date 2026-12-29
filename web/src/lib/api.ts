@@ -264,8 +264,8 @@ export function replaceTruncatedBody(raw: string, fullBody: string): string {
   return `${head}${fullBody}`;
 }
 
-async function fetchBlob(path: string, hash: string): Promise<Blob> {
-  const r = await httpRequest(`${path}?hash=${encodeURIComponent(hash)}`);
+async function fetchBlob(path: string, hash: string, taskId: number): Promise<Blob> {
+  const r = await httpRequest(`${path}?hash=${encodeURIComponent(hash)}&task_id=${encodeURIComponent(String(taskId))}`);
   const declared = Number(r.headers.get("Content-Length"));
   const limitMiB = BLOB_FETCH_LIMIT / 1024 / 1024;
   if (Number.isFinite(declared) && declared > BLOB_FETCH_LIMIT) {
@@ -1513,7 +1513,8 @@ export const api = {
     const detail = await get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`);
     const hash = extractBlobHash(side === "request" ? detail.req : detail.resp);
     if (!hash) throw new Error("该侧正文没有 @blob 指针，无需取回完整正文");
-    const blob = await fetchBlob("/traffic/blob", hash);
+    if (!detail.task_id) throw new Error("该条流量没有任务归属，禁止下载正文");
+    const blob = await fetchBlob("/traffic/blob", hash, detail.task_id);
     return { hash, blob };
   },
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
@@ -1633,9 +1634,10 @@ export const api = {
     }));
   },
   mitmFlowDetail: (projectId: number, id: string) =>
-    get<{ req: string; resp: string }>(`/mitm/projects/${projectId}/flow?id=${encodeURIComponent(id)}`),
-  // 项目级 blob 取回（口径同 GET /api/traffic/blob，绑定同一项目代理的流量库）。
-  mitmFlowBlob: (projectId: number, hash: string) => fetchBlob(`/mitm/projects/${projectId}/blob`, hash),
+    get<{ req: string; resp: string; task_id: number }>(`/mitm/projects/${projectId}/flow?id=${encodeURIComponent(id)}`),
+  // 项目级 blob 取回（口径同 GET /api/traffic/blob，强制 (task_id, blob_hash) 归属）。
+  mitmFlowBlob: (projectId: number, hash: string, taskId: number) =>
+    fetchBlob(`/mitm/projects/${projectId}/blob`, hash, taskId),
   // CA 证书下载（只有公钥；私钥没有对应端点）：fetch+blob 触发浏览器保存。
   mitmDownloadCA: async (projectId: number) => {
     const token = getToken();

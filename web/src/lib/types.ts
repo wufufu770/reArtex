@@ -977,6 +977,7 @@ export interface TrafficResp {
 export interface TrafficDetail {
   req: string;
   resp: string;
+  task_id: number;
 }
 
 // One distinct recorded host with its exchange count (target picker).

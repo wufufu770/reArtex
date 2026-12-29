@@ -448,7 +448,10 @@ export default function MitmPage() {
               <HttpCodeBlock
                 raw={detail?.req ?? ""}
                 className="mx-0 my-1"
-                onFetchBlob={(hash) => api.mitmFlowBlob(projectID, hash)}
+                onFetchBlob={(hash) => {
+                  if (!detail?.task_id) return Promise.reject(new Error("该流量没有任务归属，禁止下载正文"));
+                  return api.mitmFlowBlob(projectID, hash, detail.task_id);
+                }}
               />
             </div>
             <div className="grid gap-1">
@@ -456,7 +459,10 @@ export default function MitmPage() {
               <HttpCodeBlock
                 raw={detail?.resp ?? ""}
                 className="mx-0 my-1"
-                onFetchBlob={(hash) => api.mitmFlowBlob(projectID, hash)}
+                onFetchBlob={(hash) => {
+                  if (!detail?.task_id) return Promise.reject(new Error("该流量没有任务归属，禁止下载正文"));
+                  return api.mitmFlowBlob(projectID, hash, detail.task_id);
+                }}
               />
               <p className="text-muted-foreground text-xs">
                 超长正文以「…[truncated] @blob」预览，可点「取回完整正文」走本项目 blob 端点读取。

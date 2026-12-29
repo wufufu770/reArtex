@@ -1,3 +1,7 @@
+## 0.18.578 — fix(P2-1)：HTTP blob 下载强制 (task_id, blob_hash) 归属与前端契约同步
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.577 — fix(test)：档位放宽 confirm 语义红断言校准
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
