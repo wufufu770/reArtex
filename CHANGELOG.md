@@ -1,3 +1,9 @@
+## 0.18.557 — fix(test)：策略摘要接线用例显式装配宿主 provider
+
+`full_serial_556` 仅余 `TestStrategySummaryInjectedIntoPlannerRound` 在共享库顺序下失败；测试侧显式调用 `planner.SetStrategyContextProvider(s.engine.strategyProvider)` 并加失败诊断，不改任何生产判定。
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.556 — fix(test)：full_serial_555 暴露的 5 例旧断言按新语义校准
 
 **不改任何生产判定**：`arch31_shared_cache_test.go` 直调 handler 注入已过双要素与四条件的闸门上下文；`event_p1_test.go` / `external_channels_events_test.go` 按 N-7 skip 语义断言 `dispatched` + 消费台账；`w1_gc_test.go` 按 N-3 断言 traffic 未装配返回 `(false,nil)`；`strategy_wiring_test.go` 同步生成非空策略快照消除共享库顺序竞争。

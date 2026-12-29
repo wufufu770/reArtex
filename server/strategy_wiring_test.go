@@ -486,6 +486,8 @@ func TestStrategySummaryInjectedIntoPlannerRound(t *testing.T) {
 	planner := agent.NewPlanner(wiringProvider{requests: requests, reply: "本轮无可执行动作"},
 		"wiring-planner", t.TempDir(), nil, 10000, 1)
 	planner.SetNonStreaming(func() bool { return true })
+	// 显式装配宿主侧策略摘要回调，避免共享库顺序污染导致 wireStrategyContext 被跳过。
+	planner.SetStrategyContextProvider(s.engine.strategyProvider)
 	s.engine.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
 		return planner, nil
 	})
@@ -507,7 +509,8 @@ func TestStrategySummaryInjectedIntoPlannerRound(t *testing.T) {
 	}
 	text := string(blob)
 	if !strings.Contains(text, summary) {
-		t.Fatalf("planner 的输入里没有策略摘要 %q", summary)
+		t.Fatalf("planner 的输入里没有策略摘要 %q；provider=%q；消息长度=%d",
+			summary, s.engine.strategyProvider(wiringTaskID(t, task)), len(text))
 	}
 	if strings.Contains(text, "WIRINGSTEPBODY") {
 		t.Fatalf("planner 的输入里出现了策略正文（steps）：注入路径只能带摘要")
