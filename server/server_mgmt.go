@@ -2507,7 +2507,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			reqCfg := agent.ConfigFrom(provider, "", baseURL, "", proxyAddr)
 			profileCfg := agent.ConfigFrom(p.Format, "", p.BaseURL, "", p.Proxy)
-			if reqCfg.BaseURL == profileCfg.BaseURL && reqCfg.Proxy == profileCfg.Proxy {
+			// P1-3 复核：除端点/代理一致外还必须同 Format（provider），
+			// 禁止把 Anthropic key 换 Bearer 头发往 OpenAI 官方端点或反向外带。
+			if reqCfg.Format == profileCfg.Format && reqCfg.BaseURL == profileCfg.BaseURL && reqCfg.Proxy == profileCfg.Proxy {
 				apiKey = strings.TrimSpace(p.APIKey)
 			}
 		}
@@ -2584,6 +2586,16 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		pu, err := url.Parse(proxyAddr)
 		if err != nil || pu.Scheme == "" || pu.Host == "" {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": redact("代理地址无效")})
+			return
+		}
+		// P1-4 复核：代理地址本身必须过 netguard 字面 + DNS 解析级守卫，
+		// 禁止借请求方代理拨号直达内网/元数据地址。
+		if err := netguard.AgentEgress.CheckURLHost(pu.String()); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": redact("代理地址被出网守卫拒绝")})
+			return
+		}
+		if err := netguard.AgentEgress.CheckHost(r.Context(), pu.Hostname()); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": redact("代理地址解析被出网守卫拒绝")})
 			return
 		}
 		tr := http.DefaultTransport.(*http.Transport).Clone()

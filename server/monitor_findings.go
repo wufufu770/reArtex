@@ -39,6 +39,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -220,8 +221,16 @@ func (s *Server) monitorFindingReproduce(w http.ResponseWriter, r *http.Request)
 		SourceTaskIDs       []int64 `json:"source_task_ids"`
 		ConfirmCompanyScope bool    `json:"confirm_company_scope"`
 	}
-	if body := http.MaxBytesReader(w, r.Body, monitorFindingMaxBody); body != nil {
-		_ = json.NewDecoder(body).Decode(&req)
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, monitorFindingMaxBody))
+	if rerr != nil {
+		writeErr(w, http.StatusBadRequest, "请求体读取失败或超出上限")
+		return
+	}
+	if trimmed := strings.TrimSpace(string(raw)); trimmed != "" && trimmed != "{}" {
+		if jerr := json.Unmarshal(raw, &req); jerr != nil {
+			writeErr(w, http.StatusBadRequest, "bad json: "+jerr.Error())
+			return
+		}
 	}
 	opts := db.TaskCreateOptions{}
 	if len(req.CompanyIDs) > 0 || len(req.SourceTaskIDs) > 0 || req.ConfirmCompanyScope {
@@ -239,16 +248,23 @@ func (s *Server) monitorFindingReproduce(w http.ResponseWriter, r *http.Request)
 		opts = db.InternalEmptyScopeOptions("monitor-finding-reproduce",
 			"上游安全更新候选待人工配置授权范围后验证，本操作不自动执行任何测试或利用")
 	}
-	t, err := s.m.CreateTaskWithOptions(description, goal, opts)
+	// 原子 CAS 抢占 reproduced（并发同 finding 仅一个胜者）；建任务失败则补偿回退状态。
+	won, err := pg.ClaimMonitorFindingReproduce(f.ID)
 	if err != nil {
-		log.Printf("[monitor] 复现建任务失败 finding=%d: %v", id, err)
-		writeErr(w, http.StatusInternalServerError, "创建验证任务失败，请稍后重试")
+		writeErr(w, http.StatusInternalServerError, "复现抢占失败，请稍后重试")
 		return
 	}
-	// 任务创建成功才落 reproduced——reproduced 唯一写入路径就是本操作本体。
-	if err := pg.SetMonitorFindingStatus(f.ID, db.MonitorStatusReproduced); err != nil {
-		log.Printf("[monitor] 复现落状态失败 finding=%d task=%s: %v", id, t.ID, err)
-		writeErr(w, http.StatusInternalServerError, "验证任务已创建（task="+t.ID+"）但发现状态更新失败，请人工核对")
+	if !won {
+		writeErr(w, http.StatusConflict, "该发现已被并发复现或状态已变更")
+		return
+	}
+	t, err := s.m.CreateTaskWithOptions(description, goal, opts)
+	if err != nil {
+		if rerr := pg.SetMonitorFindingStatus(f.ID, f.Status); rerr != nil {
+			log.Printf("[monitor] 复现建任务失败且状态回退异常 finding=%d: err=%v revert=%v", id, err, rerr)
+		}
+		log.Printf("[monitor] 复现建任务失败 finding=%d: %v", id, err)
+		writeErr(w, http.StatusInternalServerError, "创建验证任务失败，请稍后重试")
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)

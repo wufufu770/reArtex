@@ -468,6 +468,25 @@ func (d *DB) ListMonitorFindings(status string, limit int) ([]*MonitorFinding, e
 	return out, rows.Err()
 }
 
+// ClaimMonitorFindingReproduce 原子抢占复现权：仅 new/pending_review 可翻为
+// reproduced，0 行命中表示已被并发请求抢占或状态已处置（防重复建空 scope 任务）。
+func (d *DB) ClaimMonitorFindingReproduce(id int64) (bool, error) {
+	if id <= 0 {
+		return false, fmt.Errorf("monitor: finding id 必须为正")
+	}
+	if err := d.EnsureMonitorSchema(); err != nil {
+		return false, err
+	}
+	res, err := d.Exec(`
+UPDATE monitor_findings SET status=$2
+ WHERE id=$1 AND status IN ('new','pending_review')`, id, MonitorStatusReproduced)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n > 0, err
+}
+
 // SetMonitorFindingStatus 人工处置状态转移（B-09G 操作面的存储入口）。白名单
 // 四态（CHECK 约束数据层终闸）；行不存在报错（不静默）。
 func (d *DB) SetMonitorFindingStatus(id int64, status string) error {

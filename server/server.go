@@ -2578,7 +2578,8 @@ func (s *Server) resolveTaskCompanyScope(companyIDs, sourceTaskIDs []int64, conf
 	if len(sourceTaskIDs) > 0 {
 		inherited, ierr := s.m.pg.InheritTaskCompanyIDs(sourceTaskIDs)
 		if ierr != nil {
-			return nil, fmt.Errorf("继承关联企业失败：%w", ierr)
+			log.Printf("[task-scope] 按来源任务继承企业 scope 读库失败: %v", ierr)
+			return nil, errors.New("继承关联企业失败（存储不可用）")
 		}
 		if len(inherited) > 0 {
 			log.Printf("[task] 新建任务按关联任务继承企业 scope: %v", inherited)

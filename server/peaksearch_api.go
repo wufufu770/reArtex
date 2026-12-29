@@ -787,8 +787,9 @@ func (s *Server) peakProxyClient() *http.Client {
 		if pemBytes, rerr := os.ReadFile(caFile); rerr == nil {
 			pool := x509.NewCertPool()
 			if pool.AppendCertsFromPEM(pemBytes) {
-				// 约束：仅此处（录制代理 CA 明确存在且可解析 PEM）跳过证书校验。
-				tr.TLSClientConfig = &tls.Config{RootCAs: pool, InsecureSkipVerify: true} // #nosec G402
+				// 录制代理 CA 明确存在且可解析 PEM：以该 CA 作为唯一信任根校验
+				// 代理重签证书，不再全局 InsecureSkipVerify（RootCAs 才真正生效）。
+				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
 			}
 		}
 	}
@@ -1124,20 +1125,47 @@ func (s *Server) peakProposalDecide(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writeKnowledgeEntry(repo, title, body, query, pathway string) error {
 	slug := peakSlug(title)
 	dir := filepath.Join(s.dataDir, "knowledge", repo)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, slug+".md")
 	content := fmt.Sprintf("---\nid: %s\nrepo: %s\ntitle: %s\nsources:\n  query: %s\n  pathway: %s\nstatus: approved\n---\n\n%s\n",
 		slug, repo, title, query, pathway, body)
-	if err := os.WriteFile(path+".tmp", []byte(content), 0o644); err != nil {
+	// N-P1 / P1-21：不可预测临时名 + O_EXCL|O_NOFOLLOW 0600，消除可预测 .tmp
+	// 软链抢注与 0644 世界可读；写失败即清理临时文件。
+	f, err := os.CreateTemp(dir, ".entry-*.tmp") // 0600 + O_EXCL，随机名不可预测
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(path+".tmp", path); err != nil {
+	tmpName := f.Name()
+	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		return fmt.Errorf("知识条目临时文件类型/权限异常")
+	}
+	if lfi, lerr := os.Lstat(tmpName); lerr != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return fmt.Errorf("知识条目临时文件符号链接/竞态拒绝")
+	}
+	ok := false
+	defer func() {
+		f.Close()
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := f.WriteString(content); err != nil {
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
 	// PG 索引（幂等建表 + upsert）。
-	_, err := s.m.pg.Exec(`CREATE TABLE IF NOT EXISTS knowledge_entries (
+	_, err = s.m.pg.Exec(`CREATE TABLE IF NOT EXISTS knowledge_entries (
   slug TEXT PRIMARY KEY, repo TEXT NOT NULL, title TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`)
 	if err == nil {
 		_, err = s.m.pg.Exec(`INSERT INTO knowledge_entries(slug,repo,title) VALUES($1,$2,$3)
@@ -1167,12 +1195,14 @@ func (s *Server) mergeKnowledgeEntry(repo, slug, title, body string) error {
 		clean += ".md"
 	}
 	path := filepath.Join(s.dataDir, "knowledge", repo, clean)
-	if _, err := os.Stat(path); err != nil {
-		return fmt.Errorf("合并目标不存在: %s", clean)
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("合并目标不存在或不是常规文件: %s", clean)
 	}
 	section := fmt.Sprintf("\n\n## 合并增量 %s（Peak Search：%s）\n\n%s\n",
 		timeNowRFC3339(), truncatePeak(title, 60), body)
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	// O_NOFOLLOW + Lstat 常规文件前置校验，消除 Stat→OpenFile TOCTOU 软链追加。
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|openNoFollow, 0o600)
 	if err != nil {
 		return err
 	}
@@ -1180,9 +1210,11 @@ func (s *Server) mergeKnowledgeEntry(repo, slug, title, body string) error {
 	if _, err := f.WriteString(section); err != nil {
 		return err
 	}
-	// 索引刷新（best-effort：主本是文件，索引行缺表/缺行都不回滚文件追加）。
-	_, _ = s.m.pg.Exec(`UPDATE knowledge_entries SET updated_at=now() WHERE slug=$1`,
-		strings.TrimSuffix(clean, ".md"))
+	// 索引刷新按 (repo, slug) 精确匹配，失败记日志（不静默）。
+	if _, uerr := s.m.pg.Exec(`UPDATE knowledge_entries SET updated_at=now() WHERE repo=$1 AND slug=$2`,
+		repo, strings.TrimSuffix(clean, ".md")); uerr != nil {
+		log.Printf("[peak-search] 合并索引刷新失败 repo=%s slug=%s: %v", repo, clean, uerr)
+	}
 	// 写失效：合并批准后同样失效检索共享缓存。
 	if ierr := s.m.pg.PeakCacheInvalidate(); ierr != nil {
 		log.Printf("[peak-search] 合并写后缓存失效失败（忽略）: %v", ierr)

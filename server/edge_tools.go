@@ -133,8 +133,16 @@ func edgeWakeKey(taskID int64) string    { return fmt.Sprintf("edge_wake:%d", ta
 func edgeWakeMinInterval() time.Duration { return 60 * time.Second }
 
 func (s *Server) loadEdgeBreaker(taskID int64) *edgeBreakerState {
-	raw, _, _ := s.m.pg.GetSetting(edgeBreakerKey(taskID))
 	st := &edgeBreakerState{}
+	if s.m == nil || s.m.pg == nil {
+		return st
+	}
+	// P2-48：熔断状态与 edge_wake 水位统一落 scheduler_state（而非 settings）。
+	raw, err := s.m.pg.GetSchedState(edgeBreakerKey(taskID))
+	if err != nil {
+		log.Printf("[edge] task %d 读熔断状态失败: %v", taskID, err)
+		return st
+	}
 	if raw != "" {
 		_ = json.Unmarshal([]byte(raw), st)
 	}
@@ -142,8 +150,13 @@ func (s *Server) loadEdgeBreaker(taskID int64) *edgeBreakerState {
 }
 
 func (s *Server) saveEdgeBreaker(taskID int64, st *edgeBreakerState) {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
 	b, _ := json.Marshal(st)
-	_ = s.m.pg.SetSetting(edgeBreakerKey(taskID), string(b))
+	if err := s.m.pg.SetSchedState(edgeBreakerKey(taskID), string(b)); err != nil {
+		log.Printf("[edge] task %d 写熔断状态失败: %v", taskID, err)
+	}
 }
 
 // observeEdgeHostTool 把偏锋宿主重复动作过主 Loop 同款两层 LoopGuard。

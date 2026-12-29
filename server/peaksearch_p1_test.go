@@ -145,11 +145,11 @@ func TestPeakP1ProxyGuardAndRecordingCA(t *testing.T) {
 		t.Fatalf("直连分支受限段必须被拨号守卫拒绝: %v", derr)
 	}
 
-	// 合法录制代理 CA（存在且可解析 PEM）才允许跳过 TLS 校验。
+	// 合法录制代理 CA（存在且可解析 PEM）：加载 RootCAs 且必须保留 TLS 校验。
 	rec := (&Server{m: w4eRecordingCA(t, "127.0.0.1:0")}).peakProxyClient()
 	rtr, ok := peakP1BaseTransport(rec.Transport)
-	if !ok || rtr.TLSClientConfig == nil || !rtr.TLSClientConfig.InsecureSkipVerify || rtr.TLSClientConfig.RootCAs == nil {
-		t.Fatalf("合法录制 CA 应加载 RootCAs 并保留 InsecureSkipVerify: %+v", rtr.TLSClientConfig)
+	if !ok || rtr.TLSClientConfig == nil || rtr.TLSClientConfig.InsecureSkipVerify || rtr.TLSClientConfig.RootCAs == nil {
+		t.Fatalf("合法录制 CA 应加载 RootCAs 且不得跳过 TLS 校验: %+v", rtr.TLSClientConfig)
 	}
 
 	// 录制态打开但 CA 文件内容不是合法 PEM ⇒ 不得跳过校验（fail-closed）。

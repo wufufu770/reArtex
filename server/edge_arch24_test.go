@@ -140,7 +140,7 @@ func TestEdgeHostLoopGuardHaltsAndPersists(t *testing.T) {
 			t.Fatalf("第 3 次同签名重投应被两层 LoopGuard 拦下并提示 loopguard，实际: %s", r.Flatten())
 		}
 	}
-	raw, _, err := pg.GetSetting(edgeBreakerKey(tid))
+	raw, err := pg.GetSchedState(edgeBreakerKey(tid))
 	if err != nil || !strings.Contains(raw, `"loopguard_halted":true`) {
 		t.Fatalf("LoopGuard 熔断状态必须持久化进 scheduler_state，got %q err=%v", raw, err)
 	}
