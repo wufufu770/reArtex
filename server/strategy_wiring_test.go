@@ -462,12 +462,18 @@ func TestStrategySummaryInjectedIntoPlannerRound(t *testing.T) {
 	task := wiringTask(t, s, "planner 轮次注入策略摘要")
 	_, summary := wiringStrategy(t, pg, task, wiringSuffix())
 	// 共享测试库里前序用例泄漏的后台监督环可能已为本任务抢占过空策略快照收据；
-	// 清掉本任务的快照收据，保证策略落库后重新生成快照。
-	if _, err := pg.Exec(`DELETE FROM task_strategy_snapshot WHERE task_id=$1`, wiringTaskID(t, task)); err != nil {
+	// 清掉后立刻同步生成正确快照并落收据，使后续任何读取（含泄漏 goroutine）
+	// 都复用这份非空快照，消除顺序竞争。
+	tid := wiringTaskID(t, task)
+	if _, err := pg.Exec(`DELETE FROM task_strategy_snapshot WHERE task_id=$1`, tid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pg.Exec(`DELETE FROM task_strategy_snapshot_meta WHERE task_id=$1`, wiringTaskID(t, task)); err != nil {
+	if _, err := pg.Exec(`DELETE FROM task_strategy_snapshot_meta WHERE task_id=$1`, tid); err != nil {
 		t.Fatal(err)
+	}
+	snap, err := pg.EnsureTaskStrategySnapshot(tid)
+	if err != nil || len(snap) == 0 {
+		t.Fatalf("策略落库后快照应非空: n=%d err=%v", len(snap), err)
 	}
 
 	// 任务要有 open 目标，否则 plannerLoop 走 goalless 分支、根本不会规划。

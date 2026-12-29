@@ -246,14 +246,15 @@ func TestW1GCProtectedFailClosedOnReadError(t *testing.T) {
 	if _, err := os.Lstat(p); err != nil {
 		t.Fatalf("Protected 读错时不得删除物理 blob: %v", err)
 	}
-	// 句柄缺失同样 fail-closed；纯函数支持直接注入 run.tr.DB() 句柄。
+	// N-3：traffic 未装配时不存在抓包引用，不应全保护致 GC 永久空转；
+	// 句柄存在但查询失败才继续 fail-closed（见上方断言）。
 	fx.m.traffic = nil
 	protected, err = fx.s.trafficBlobProtected(ref.Hash)
-	if err != nil || !protected {
-		t.Fatalf("SQLite 句柄缺失必须 fail-closed 返回 (true,nil)，实际 (%v,%v)", protected, err)
+	if err != nil || protected {
+		t.Fatalf("traffic 未装配应返回 (false,nil)，实际 (%v,%v)", protected, err)
 	}
 	protected, err = trafficBlobRefsProtected(nil, ref.Hash)
-	if err != nil || !protected {
-		t.Fatalf("nil 句柄必须 fail-closed，实际 (%v,%v)", protected, err)
+	if err != nil || protected {
+		t.Fatalf("nil 句柄应返回 (false,nil)，实际 (%v,%v)", protected, err)
 	}
 }

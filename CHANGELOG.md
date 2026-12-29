@@ -1,3 +1,9 @@
+## 0.18.556 — fix(test)：full_serial_555 暴露的 5 例旧断言按新语义校准
+
+**不改任何生产判定**：`arch31_shared_cache_test.go` 直调 handler 注入已过双要素与四条件的闸门上下文；`event_p1_test.go` / `external_channels_events_test.go` 按 N-7 skip 语义断言 `dispatched` + 消费台账；`w1_gc_test.go` 按 N-3 断言 traffic 未装配返回 `(false,nil)`；`strategy_wiring_test.go` 同步生成非空策略快照消除共享库顺序竞争。
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.555 — fix(batch4/5)：审计吞错收口、部署配置示例与 CI 第五腿负向探针
 
 **批次 4（P2 观测收口）**：`knowledge_engine.go` sink 路径合并审计错误；`skill_trust_admin.go` 改 JWT 派生 actor + `appendSecurityAudit`；`credbreaker.go`/`conversations.go`/`agent/knowledge.go` 治理与删键写入失败补日志。

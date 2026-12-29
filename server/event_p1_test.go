@@ -222,8 +222,8 @@ func TestP15AllConsumersPropagateRetryableFailures(t *testing.T) {
 	}
 }
 
-// ③ 非法订阅/载荷必须返回明确的跳过标记（非 nil），不记消费台账且落失败观测；
-// 不得对外部通道产生任何副作用。
+// ③ 非法订阅/载荷返回不可重试跳过标记；N-7 起 Dispatcher 记消费台账并跳过该消费者，
+// 事件标 dispatched、不退避重投/不入 dead，且不得对外部通道产生任何副作用。
 func TestP15InvalidPayloadSkipMarkerNotProcessed(t *testing.T) {
 	s, pg, _, deliveries := p15ExternalChannelFixture(t)
 	invalid := []struct {
@@ -243,15 +243,12 @@ func TestP15InvalidPayloadSkipMarkerNotProcessed(t *testing.T) {
 		t.Fatalf("派发失败: n=%d err=%v", n, err)
 	}
 	for _, c := range invalid {
-		st, lastErr, _, _ := p15EventState(t, pg, c.id)
-		if st != "failed" {
-			t.Fatalf("非法事件不得标 dispatched (吞错): %s status=%s", c.id, st)
+		st, _, _, _ := p15EventState(t, pg, c.id)
+		if st != "dispatched" {
+			t.Fatalf("不可重试跳过事件应标 dispatched（不入 failed/dead）: %s status=%s", c.id, st)
 		}
-		if !strings.Contains(lastErr, c.wantMarker) {
-			t.Fatalf("非法事件失败观测应含明确跳过/拒绝标记: %s last_error=%s", c.id, lastErr)
-		}
-		if done, _ := pg.HasConsumerProcessed(c.id, c.consumer); done {
-			t.Fatalf("非法事件不得记消费台账: %s", c.id)
+		if done, _ := pg.HasConsumerProcessed(c.id, c.consumer); !done {
+			t.Fatalf("不可重试跳过事件应记消费台账以避免重投: %s", c.id)
 		}
 	}
 	if got := len(deliveries()); got != 0 {

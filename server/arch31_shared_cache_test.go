@@ -8,6 +8,7 @@ package server
 //    X-Peak-Search-UI: 1 与人工批准门槛零放宽。
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -179,6 +180,13 @@ func arch31PeakSearch(t *testing.T, s *Server, query string, taskID int64, withU
 	r := httptest.NewRequest("POST", "/api/peak-search/search", strings.NewReader(string(body)))
 	if withUI {
 		r.Header.Set(peakSearchUIHeader, "1")
+		// 本用例直调 handler 专测共享缓存/配额，不经 peakOperatorGate；
+		// 注入通过双要素与四条件的闸门上下文（真实 HTTP 路由仍由 peakOperatorGate fail-closed）。
+		nonce := peakIssueNonce("ARTEX")
+		r = r.WithContext(context.WithValue(r.Context(), peakGateContextKey{}, peakGateInfo{
+			Session:    peakOperatorSession{Subject: "ARTEX", Role: "operator", Nonce: nonce},
+			Conditions: peakFourConditions{EgressApplicable: true},
+		}))
 	}
 	rec := httptest.NewRecorder()
 	s.peakSearch(rec, r)
