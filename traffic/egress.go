@@ -203,11 +203,17 @@ type egressHostsCache struct {
 	entries map[int64]egressHostsEntry
 }
 
+const egressHostsCacheMaxEntries = 4096
+
 func (c *egressHostsCache) get(taskID int64) ([]string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[taskID]
-	if !ok || time.Now().After(e.expireAt) {
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(e.expireAt) {
+		delete(c.entries, taskID) // P2-20：过期即删，不永久堆积
 		return nil, false
 	}
 	return e.hosts, true
@@ -218,6 +224,20 @@ func (c *egressHostsCache) put(taskID int64, hosts []string) {
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = map[int64]egressHostsEntry{}
+	}
+	if len(c.entries) >= egressHostsCacheMaxEntries {
+		now := time.Now()
+		for k, e := range c.entries {
+			if now.After(e.expireAt) {
+				delete(c.entries, k)
+			}
+		}
+		for len(c.entries) >= egressHostsCacheMaxEntries {
+			for k := range c.entries {
+				delete(c.entries, k)
+				break
+			}
+		}
 	}
 	c.entries[taskID] = egressHostsEntry{hosts: hosts, expireAt: time.Now().Add(egressHostsCacheTTL)}
 }

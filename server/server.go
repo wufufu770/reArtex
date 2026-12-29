@@ -81,7 +81,8 @@ type Server struct {
 	eventDispatcher *events.Dispatcher
 	// channelsWireOnce 保证外部通道订阅只装配一次（ARCH-3.3：重复装配不得
 	// 叠加消费者造成重复投递）。
-	channelsWireOnce sync.Once
+	channelsWireMu  sync.Mutex
+	channelsWired   bool
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM

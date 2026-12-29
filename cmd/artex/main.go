@@ -254,6 +254,11 @@ func run() int {
 	// 再 shutdown(ctx)（取消后台循环），存在循环在池已关闭后继续写库的窗口。
 	// 这里显式先取消 ctx（CancelCauseFunc 幂等），再让 defer mgr.Close 收池。
 	shutdown(agent.AbortShutdown)
+	// P2-33：先等事件派发器退出再让 defer mgr.Close 关闭 PG 池，
+	// 消除在途事件消费者写已关闭连接池的窗口。
+	if srv != nil {
+		srv.Stop()
+	}
 	return code
 }
 

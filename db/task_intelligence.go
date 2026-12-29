@@ -37,8 +37,20 @@ func (d *DB) EnsureTaskIntelligenceSchema() error {
 	if _, ok := tiSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(taskIntelligenceSchemaSQL); err != nil {
+	// P2-23：懒执行 DDL 纳入启动迁移 advisory 锁域，避免多实例并发 DDL 竞态。
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := coordinateWithSchemaMigration(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(taskIntelligenceSchemaSQL); err != nil {
 		return fmt.Errorf("应用 task intelligence schema 失败: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	tiSchemaReady.Store(d.DB, struct{}{})
 	return nil

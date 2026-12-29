@@ -374,8 +374,13 @@ func (s *Server) deviceMitmAttach(ctx context.Context, row *db.DeviceRow, req de
 			d.CaptureDir = abs
 		}
 	}
-	// 与 WebFuzz 同一签名任务令牌；出网身份只进转发端的 Proxy-Authorization。
-	token := traffic.SignEgressTaskToken(req.TaskID)
+	// P2-49：与 WebFuzz 同口径解析当前任务唯一 running intent 并签进令牌，
+	// 使设备流量 exchanges 带 (egress_task_id, intent_id) 归属；歧义/无意图为 0。
+	intentTask, intentID := s.m.pg.ActiveIntentForTasks(ctx, []int64{req.TaskID})
+	if intentTask != req.TaskID {
+		intentID = 0
+	}
+	token := traffic.SignEgressToken(req.TaskID, intentID)
 	addr, err := s.m.deviceProxyAttach(row.ID, req.ProjectID, req.TaskID, run.addr, token)
 	if err != nil {
 		return fail(err.Error(), err)

@@ -156,7 +156,9 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	blobSet := make(map[string]bool, len(snapshot.Blobs))
 	for _, hash := range snapshot.Blobs {
+		blobSet[hash] = true
 		if !blobHashRe.MatchString(hash) {
 			return 0, fmt.Errorf("invalid archived traffic blob %q", hash)
 		}
@@ -216,6 +218,12 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.
 		n, _ := res.RowsAffected()
 		if n == 0 {
 			continue
+		}
+		// P2-37：行引用的 blob hash 必须在 snapshot.Blobs 集合内，拒绝悬空引用。
+		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
+			if hash != "" && !blobSet[hash] {
+				return imported, fmt.Errorf("归档 exchange %s 引用了未在包内的 blob %s", item.ID, hash)
+			}
 		}
 		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),

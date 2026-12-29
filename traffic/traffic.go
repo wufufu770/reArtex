@@ -240,7 +240,7 @@ type Traffic struct {
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
-	pass sync.Map // hostname(string) -> struct{}
+	pass sync.Map // hostname(string) -> time.Time（P2-21：10min 过期 + 容量上界）
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets through the in-process guarded dialer below).
 	// Both the intercepted and the transparent-passthrough paths honor it
@@ -410,8 +410,14 @@ func Open(dir, addr string) (*Traffic, error) {
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		_, tunnel := t.pass.Load(hostOnly(req.Host))
-		return !tunnel
+		exp, tunnel := t.pass.Load(hostOnly(req.Host))
+		if tunnel && time.Now().Before(exp.(time.Time)) {
+			return false
+		}
+		if tunnel {
+			t.pass.Delete(hostOnly(req.Host))
+		}
+		return true
 	})
 	// 出网准入闸：目的地不在任务范围内就不许走（见 egressGate）。
 	p.SetAuthProxy(t.egressGate)
@@ -1000,8 +1006,23 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if host == "" {
 		return
 	}
-	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {
-		log.Printf("[traffic] 与 %s 的 MITM 出错，改为透传（该 host 后续直连目标、不再记录，但请求照常）：%v", host, err)
+	if _, loaded := t.pass.Load(host); !loaded {
+		// 有界：超过上限先清过期项，避免永久透传盲区与无界增长。
+		count := 0
+		now := time.Now()
+		t.pass.Range(func(k, v any) bool {
+			if now.After(v.(time.Time)) {
+				t.pass.Delete(k)
+			} else {
+				count++
+			}
+			return true
+		})
+		if count >= 1024 {
+			return
+		}
+		t.pass.Store(host, now.Add(10*time.Minute))
+		log.Printf("[traffic] 与 %s 的 MITM 出错，10min 内改为透传（该 host 期间直连目标、不再记录，但请求照常）：%v", host, err)
 	}
 }
 
@@ -1980,7 +2001,8 @@ func (t *Traffic) Count() (int, error) {
 func (t *Traffic) DeleteHost(host string) (int64, error) {
 	// instr(host, ?) > 0 是字面子串匹配：host 形如 "%" 或 "_" 时不会被当成
 	// LIKE 通配符删光全库，与 UI 的包含筛选语义一致。
-	const match = `instr(host, ?) > 0`
+	// P2-36：与列表面 LIKE（不区分大小写）同口径，避免「筛得到却删不掉」。
+	const match = `instr(lower(host), lower(?)) > 0`
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	// Resolved before the rows go away: with a substring match, the index is the

@@ -619,42 +619,43 @@ func (s *Server) broadcastChannelNoteErr(title, detail string) error {
 // 不阻塞审批主链。ARCH-3.3：订阅表先自检（重复/非法通道拒绝装配），
 // sync.Once 防重复装配。
 func (s *Server) wireExternalChannels() {
-	s.channelsWireOnce.Do(func() {
-		if s.m == nil || s.m.interceptor == nil {
+	s.channelsWireMu.Lock()
+	defer s.channelsWireMu.Unlock()
+	if s.channelsWired {
+		return
+	}
+	if s.m == nil || s.m.interceptor == nil || s.m.pg == nil {
+		return // 依赖未就绪：不置 wired，启动后续调用可重试装配
+	}
+	if err := validateExternalChannelRegistry(); err != nil {
+		log.Printf("[channels] 外部通道订阅表校验失败，拒绝装配: %v", err)
+		return
+	}
+	s.m.interceptor.SetAskListener(s.externalChannelListener)
+	d := events.NewDispatcher(s.m.pg, events.DispatcherOptions{})
+	register := func(name string, types []string, fn events.EventHandler) {
+		// 只允许注册订阅表内已登记的事件类型，禁止通配（空 types = 全类型）。
+		if len(types) == 0 {
+			log.Printf("[channels] 拒绝通配订阅 %s（必须逐项登记事件类型）", name)
 			return
 		}
-		s.m.interceptor.SetAskListener(s.externalChannelListener)
-		if s.m.pg == nil {
-			return
-		}
-		if err := validateExternalChannelRegistry(); err != nil {
-			log.Printf("[channels] 外部通道订阅表校验失败，拒绝装配: %v", err)
-			return
-		}
-		d := events.NewDispatcher(s.m.pg, events.DispatcherOptions{})
-		register := func(name string, types []string, fn events.EventHandler) {
-			// 只允许注册订阅表内已登记的事件类型，禁止通配（空 types = 全类型）。
-			if len(types) == 0 {
-				log.Printf("[channels] 拒绝通配订阅 %s（必须逐项登记事件类型）", name)
+		for _, t := range types {
+			if !isRegisteredExternalSubscription(name, t, channelFeishu) {
+				log.Printf("[channels] 拒绝未登记的消费者订阅 %s|%s", name, t)
 				return
 			}
-			for _, t := range types {
-				if !isRegisteredExternalSubscription(name, t, channelFeishu) {
-					log.Printf("[channels] 拒绝未登记的消费者订阅 %s|%s", name, t)
-					return
-				}
-			}
-			if err := d.RegisterConsumer(name, types, fn); err != nil {
-				log.Printf("[events] 注册消费者 %s 失败: %v", name, err)
-			}
 		}
-		register(consumerApprovalBroadcast, []string{events.EventApprovalAskBroadcast}, s.consumeApprovalBroadcast)
-		register(consumerTaskInheritance, []string{events.EventTaskInheritanceLinked}, s.consumeTaskInheritance)
-		register(consumerExternalWakeup, []string{
-			events.EventIntentStateChanged, events.EventTaskCreated, events.EventExternalChannelWakeup,
-		}, s.consumeExternalWakeup)
-		s.eventDispatcher = d
-	})
+		if err := d.RegisterConsumer(name, types, fn); err != nil {
+			log.Printf("[events] 注册消费者 %s 失败: %v", name, err)
+		}
+	}
+	register(consumerApprovalBroadcast, []string{events.EventApprovalAskBroadcast}, s.consumeApprovalBroadcast)
+	register(consumerTaskInheritance, []string{events.EventTaskInheritanceLinked}, s.consumeTaskInheritance)
+	register(consumerExternalWakeup, []string{
+		events.EventIntentStateChanged, events.EventTaskCreated, events.EventExternalChannelWakeup,
+	}, s.consumeExternalWakeup)
+	s.eventDispatcher = d
+	s.channelsWired = true
 }
 
 // Stop 停止 TI-06 事件派发器并等待其轮询退出（server 关闭期 best-effort）。
