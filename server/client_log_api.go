@@ -95,12 +95,7 @@ func (s *Server) clientLogIngest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 429, "上报过于频繁，本条丢弃")
 		return
 	}
-	clip := func(s string, n int) string {
-		if len(s) > n {
-			return s[:n]
-		}
-		return s
-	}
+	clip := clipUTF8Bytes
 	text := clip(msg, clientLogMaxMessage)
 	if u := clip(strings.TrimSpace(req.URL), clientLogMaxURL); u != "" {
 		text += " | url=" + u

@@ -436,6 +436,7 @@ func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, cou
 
 func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
 	go func() {
+		defer serverRecover("engine")()
 		defer rt.wg.Done()
 		fn(rt.ctx)
 	}()
@@ -2062,6 +2063,7 @@ func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
 			intentID = *r.NodeID
 		}
 		go func() {
+		defer serverRecover("engine")()
 			defer func() {
 				if rec := recover(); rec != nil {
 					log.Printf("[escalation] panic（task %s）: %v", t.ID, rec)
@@ -2078,6 +2080,7 @@ func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
 			intentID = *r.NodeID
 		}
 		go func() {
+		defer serverRecover("engine")()
 			defer func() {
 				if rec := recover(); rec != nil {
 					log.Printf("[escalation] 成功清零 panic（task %s）: %v", t.ID, rec)
@@ -3425,6 +3428,7 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	e.emitActivity(t, db.Activity{NodeID: &uid, Worker: "user", Kind: "user", Summary: message, Detail: message})
 	release = false // ownership of the admission passes to the goroutine
 	go func() {
+		defer serverRecover("engine")()
 		defer e.decInflight(t.ID)
 		// 已在 paused→running 的同条 UPDATE 里原子接管租约（claimed_by="chat"、
 		// lease_expires_at 已刷新）：心跳按 "chat" 续租，结算走带归属 CAS（B2），

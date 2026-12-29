@@ -113,6 +113,7 @@ func (m *credBreakerMirror) apply(job credBreakerMirrorJob) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
+		defer serverRecover("credbreaker")()
 		defer func() { <-m.inflight }() // 仅在 DB 操作真正结束后释放令牌
 		switch job.kind {
 		case "save":

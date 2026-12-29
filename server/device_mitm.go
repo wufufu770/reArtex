@@ -182,6 +182,7 @@ func (f *deviceProxyForwarder) serve() {
 			return
 		}
 		go func(conn net.Conn) {
+		defer serverRecover("device_mitm")()
 			defer f.untrack(conn)
 			f.handleClient(conn)
 		}(c)

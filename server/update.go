@@ -293,6 +293,7 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	go func() {
+		defer serverRecover("update")()
 		var err error
 		// 首层收尾：无论 Stage 正常返回还是 panic，updHub.finish 都必须执行，
 		// 否则 running 永久为 true，后续更新只能靠重启恢复。requestRestart 只在成功路径。
@@ -334,6 +335,7 @@ func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[update] 已手动回滚到上一版本，即将退出以完成切换")
 	writeJSON(w, 202, map[string]any{"ok": true})
 	go func() {
+		defer serverRecover("update")()
 		time.Sleep(500 * time.Millisecond)
 		requestRestart()
 	}()

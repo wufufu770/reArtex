@@ -418,6 +418,7 @@ func isConnectError(err error) bool {
 // StartEndpointProbing 启动主地址恢复回切探测（60s 周期，连续 3 次可达回切）。
 func (f *endpointFailover) StartEndpointProbing(stop <-chan struct{}) {
 	go func() {
+		defer serverRecover("endpoint_failover")()
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
 		consecOK := 0

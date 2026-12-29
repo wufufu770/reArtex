@@ -112,6 +112,7 @@ func (s *Server) uploadFindingAttachment(w http.ResponseWriter, r *http.Request)
 	// 兜底，Server 关闭时不追杀在途转换（短任务，跑完即止）。
 	s.attWG.Add(1)
 	go func() {
+		defer serverRecover("finding_attachments")()
 		defer s.attWG.Done()
 		defer releaseConvert()
 		pages, _ := s.convertPipeline().ConvertAttachment(context.Background(), att)

@@ -592,6 +592,7 @@ func (s *Server) enrichPlatformAssets(taskID int64, jobs []platformEnrichJob) {
 		return
 	}
 	go func() {
+		defer serverRecover("assets")()
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[enrich] 平台侧补全 panic: %v", r)
@@ -603,6 +604,7 @@ func (s *Server) enrichPlatformAssets(taskID int64, jobs []platformEnrichJob) {
 		defer cancel()
 		done := make(chan struct{})
 		go func() {
+		defer serverRecover("assets")()
 			defer close(done)
 			var domains, urls int
 			for _, j := range jobs {

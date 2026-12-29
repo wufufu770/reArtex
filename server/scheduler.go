@@ -31,6 +31,7 @@ func recoverBackgroundPanic(label string) {
 // defer 顺序：先注册 recover，再注册 reset ⇒ panic 时两层 defer 都会执行。
 func runGuardedGoroutine(label string, reset func(), fn func()) {
 	go func() {
+		defer serverRecover("scheduler")()
 		defer recoverBackgroundPanic(label)
 		if reset != nil {
 			defer reset()

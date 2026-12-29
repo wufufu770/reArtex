@@ -556,6 +556,7 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 // (empty on early bail-outs) plus the run error, if any. The session waker mirrors
 // the text back into the group stream; the chat path discards it.
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) (string, error) {
+	defer serverRecover("conversations.runConversationTurn")()
 	log.Printf("[chat] conv %d turn 开始 agent=%s busy=%s", c.ID, c.AgentKey, busyKey)
 	defer func() {
 		log.Printf("[chat] conv %d turn 结束", c.ID)
@@ -726,17 +727,21 @@ func (s *Server) pumpLocked(agentKey string) {
 // runAndPump runs one fire to completion, then decrements the active counter and
 // re-pumps to fill the freed slot (cleaning up the agent's maps when fully idle).
 func (s *Server) runAndPump(agentKey string, item triggeredRun) {
+	defer serverRecover("conversations.runAndPump")()
+	// P2-21：defer 保证即使 runTriggeredRun 异常退出也递减 triggerActive，防触发队列永久卡死。
+	defer func() {
+		s.queueMu.Lock()
+		s.triggerActive[agentKey]--
+		if s.triggerActive[agentKey] <= 0 && len(s.triggerQ[agentKey]) == 0 {
+			delete(s.triggerActive, agentKey)
+			delete(s.triggerQ, agentKey)
+			delete(s.triggerCfg, agentKey)
+		} else {
+			s.pumpLocked(agentKey)
+		}
+		s.queueMu.Unlock()
+	}()
 	s.runTriggeredRun(item)
-	s.queueMu.Lock()
-	s.triggerActive[agentKey]--
-	if s.triggerActive[agentKey] <= 0 && len(s.triggerQ[agentKey]) == 0 {
-		delete(s.triggerActive, agentKey)
-		delete(s.triggerQ, agentKey)
-		delete(s.triggerCfg, agentKey)
-	} else {
-		s.pumpLocked(agentKey)
-	}
-	s.queueMu.Unlock()
 }
 
 // nextTriggerRun pops the next run from the agent's queue per the merge mode:

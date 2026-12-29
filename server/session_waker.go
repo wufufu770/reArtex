@@ -238,6 +238,7 @@ func (s *Server) launchSessionWakeTurn(sessionID int64, agentKey, prompt string,
 		log.Printf("[session-wake] session %d 置 %s 为 working 失败: %v", sessionID, agentKey, err)
 	}
 	go func() {
+		defer serverRecover("session_waker")()
 		s.chatMu.Lock()
 		s.sessionWakeChain[busyKey] = depth + 1
 		s.chatMu.Unlock()

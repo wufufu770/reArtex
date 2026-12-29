@@ -162,6 +162,7 @@ func (s *Server) initSideQuestions() {
 		s.side.pending[key] = snap
 	})
 	go func() {
+		defer serverRecover("side_questions")()
 		defer close(s.side.done)
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
@@ -577,6 +578,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 }
 
 func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sidequestion.Exchange, parent sidequestion.Parent, provider llm.Provider, snapshot sidequestion.Snapshot, agentQuestion string) {
+	defer serverRecover("side_questions.runSide")()
 	defer cancel()
 	defer func() {
 		s.side.mu.Lock()
@@ -596,6 +598,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	// Deletions can race between request insertion and registration. Observe the
 	// persisted lifecycle even while a provider is blocked without emitting text.
 	go func() {
+		defer serverRecover("side_questions")()
 		tick := time.NewTicker(500 * time.Millisecond)
 		defer tick.Stop()
 		for {

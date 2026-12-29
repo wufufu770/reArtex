@@ -206,6 +206,7 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		// Async writer: picks from channel and inserts into server_logs.
 		// Uses os.Stderr directly to report errors and avoids recursive log calls.
 		go func() {
+		defer serverRecover("logsink")()
 			for {
 				select {
 				case req, ok := <-ch:

@@ -89,6 +89,7 @@ func (s *Server) DistillLegacyExperience(t *Task) {
 		return // 已蒸馏过
 	}
 	go func() {
+		defer serverRecover("legacy")()
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[legacy] task %s 蒸馏 panic: %v", t.ID, r)

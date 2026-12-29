@@ -342,6 +342,7 @@ func (s *Server) runFindingRetestBaseline(r *db.FindingRetest) {
 	}
 	s.retestBaselineWG.Add(1)
 	go func() {
+		defer serverRecover("finding_retests")()
 		defer s.retestBaselineWG.Done()
 		defer func() {
 			if v := recover(); v != nil {

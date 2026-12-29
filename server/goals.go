@@ -324,6 +324,7 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 			s.engine.Resume(t)
 		}
 		go func() {
+		defer serverRecover("goals")()
 			defer s.engine.decInflight(t.ID)
 			s.startTaskEngine(t)
 		}()

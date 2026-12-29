@@ -146,6 +146,7 @@ func mustExplorationID(pg *db.DB, taskID int64) int64 {
 // （resolved_by=host-rule，写审计），裁不了的保持 open 等调度器唤醒 arbiter。
 // 派生钩子异步调用——检测失败不影响意图派生本身。
 func (s *Server) scanAndRecordConflicts(taskID, explorationID int64) {
+	defer serverRecover("intent_arbitration.scanAndRecordConflicts")()
 	pg := s.m.pg
 	if explorationID <= 0 {
 		return

@@ -32,6 +32,7 @@ import (
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmregistry"
+	"github.com/Autumn-27/artex/netguard"
 )
 
 // llmReasoningSourceRegistry：推理判定来路——既有的思考档位注册表
@@ -167,6 +168,30 @@ func (s *Server) llmCheckHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxy := strings.TrimSpace(req.Proxy)
+	// P2-22：operator 面探测同样过 netguard 字面 + DNS 解析级出网守卫，
+	// 禁止借 /api/llm/check 将内网/元数据地址当目标或代理探测。
+	if err := netguard.AgentEgress.CheckURLHost(target.baseURL); err != nil {
+		writeErr(w, 400, "出网守卫拒绝目标地址")
+		return
+	}
+	if u, perr := url.Parse(target.baseURL); perr == nil {
+		if err := netguard.AgentEgress.CheckHost(r.Context(), u.Hostname()); err != nil {
+			writeErr(w, 400, "出网守卫拒绝目标解析地址")
+			return
+		}
+	}
+	if proxy != "" {
+		if err := netguard.AgentEgress.CheckURLHost(proxy); err != nil {
+			writeErr(w, 400, "出网守卫拒绝代理地址")
+			return
+		}
+		if pu, perr := url.Parse(proxy); perr == nil {
+			if err := netguard.AgentEgress.CheckHost(r.Context(), pu.Hostname()); err != nil {
+				writeErr(w, 400, "出网守卫拒绝代理解析地址")
+				return
+			}
+		}
+	}
 	cfg := agent.ConfigFrom(target.format, target.model, target.baseURL, apiKey, proxy)
 	cfg.Retry.ConnectAttempts = -1 // 单次尝试（负 = 关闭）：分诊看第一次失败的原始形态
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)

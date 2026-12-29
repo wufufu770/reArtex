@@ -175,6 +175,7 @@ func (m *llmHealthMirror) apply(job llmHealthMirrorJob) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
+		defer serverRecover("llmpool")()
 		defer func() { <-m.inflight }() // 仅在 DB 操作真正结束后释放令牌
 		switch job.kind {
 		case "save":

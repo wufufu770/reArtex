@@ -5487,6 +5487,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		// steps + final answer stream back live via SSE (worker="mainagent"), so the
 		// handler returns immediately and the browser never needs to hold the request.
 		go func() {
+		defer serverRecover("server")()
 			// 先注册 recover：兜住整条后台 turn（含 finishTaskChat），
 			// 防止主 Agent / 工具链的 panic 打崩整个服务进程。
 			defer func() {

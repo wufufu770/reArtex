@@ -358,7 +358,7 @@ func webfuzzResponseHead(resp *http.Response, bodyLen int, truncated bool) strin
 func clipString(s string, n int) string {
 	s = strings.TrimSpace(s)
 	if len(s) > n {
-		s = s[:n] + "…"
+		return clipUTF8Bytes(s, n) + "…"
 	}
 	return s
 }

@@ -185,6 +185,7 @@ func (m *Manager) mitmStart(projectID int64) (*mitmRun, error) {
 	tr.SetFlowObserver(func(meta traffic.ExchangeMeta) { run.flows.publish(meta) })
 	m.mitmRuns[projectID] = run
 	go func() {
+		defer serverRecover("mitm_api")()
 		if err := tr.Start(); err != nil {
 			log.Printf("[mitm] 项目 %d 代理退出: %v", projectID, err)
 			// 意外退出也要摘注册：端口已死，留着只会让 flows/replay 打在空气上。

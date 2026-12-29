@@ -163,6 +163,7 @@ func (sc *Scheduler) maybeMonitorPoll() {
 	}
 	if p.running.CompareAndSwap(false, true) {
 		go func() {
+		defer serverRecover("monitor_poller")()
 			defer p.running.Store(false)
 			ctx, cancel := context.WithTimeout(p.baseCtx, p.roundTimeout)
 			defer cancel()
@@ -241,7 +242,7 @@ func (p *MonitorPoller) pollRepo(ctx context.Context, repo *db.MonitorRepo, stat
 			if _, serr := p.store(repo.ID, c.SHA, title, cve, ghsa, db.MonitorStatusPendingReview); serr != nil {
 				stats.StorageFailures++
 				log.Printf("[monitor-poll] repo=%s sha=%s 落 pending_review 失败（游标不动，下轮重试不丢）: %v",
-					repo.RepoURL, c.SHA[:8], serr)
+					repo.RepoURL, monitorShortSHA(c.SHA), serr)
 				return
 			}
 			stats.PendingReview++
@@ -250,7 +251,7 @@ func (p *MonitorPoller) pollRepo(ctx context.Context, repo *db.MonitorRepo, stat
 			if _, serr := p.store(repo.ID, c.SHA, "安全更新候选："+title, cve, ghsa, db.MonitorStatusNew); serr != nil {
 				stats.StorageFailures++
 				log.Printf("[monitor-poll] repo=%s sha=%s 落候选失败（游标不动，下轮重试不丢）: %v",
-					repo.RepoURL, c.SHA[:8], serr)
+					repo.RepoURL, monitorShortSHA(c.SHA), serr)
 				return
 			}
 			stats.FindingsNew++
@@ -261,7 +262,7 @@ func (p *MonitorPoller) pollRepo(ctx context.Context, repo *db.MonitorRepo, stat
 		if cerr := p.cursor(repo.ID, c.SHA); cerr != nil {
 			stats.StorageFailures++
 			log.Printf("[monitor-poll] repo=%s sha=%s 游标推进失败（下轮同窗重拉，幂等闸兜底）: %v",
-				repo.RepoURL, c.SHA[:8], cerr)
+				repo.RepoURL, monitorShortSHA(c.SHA), cerr)
 			return
 		}
 		stats.CursorAdvanced++
@@ -282,4 +283,12 @@ func extractMonitorIDs(message string) (string, string) {
 		ghsa = m
 	}
 	return cve, ghsa
+}
+
+// monitorShortSHA 安全截取短 SHA，避免上游返回 <8 字节 SHA 时切片 panic。
+func monitorShortSHA(sha string) string {
+	if len(sha) > 8 {
+		return sha[:8]
+	}
+	return sha
 }

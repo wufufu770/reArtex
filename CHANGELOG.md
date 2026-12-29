@@ -1,3 +1,7 @@
+## 0.18.586 — fix(P2/P3)：detached goroutine panic 隔离、LLM check 出网守卫与 UTF-8 安全裁剪
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.585 — fix(P2/db)：78 个懒 DDL 纳入迁移锁、findings/exploration 锁序与非法验证开关 fail-closed
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
