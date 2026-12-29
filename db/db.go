@@ -1058,12 +1058,13 @@ func Open(dsn string) (*DB, error) {
 		// 所以每次启动都重授一次：新增的表自动进授权范围，不用重跑脚本。
 		if adminDSN != "" {
 			// 冷启动自举（v9 批次1④）：角色缺失即自建、口令漂移即对齐——
-			// 全新库不再需要手工 CREATE ROLE。
+			// 全新库不再需要手工 CREATE ROLE。授权失败一律 fail-closed 阻断启动，
+			// 绝不在权限收敛失效的情况下打满运行期就绪标记。
 			if err := ensureRuntimeRole(context.Background(), conn, RuntimeRoleName(), dsn); err != nil {
-				log.Printf("[pg] 运行角色自举失败: %v（请重跑 scripts/db-role-bootstrap.sh）", err)
+				return fmt.Errorf("运行角色自举失败（请重跑 scripts/db-role-bootstrap.sh）: %w", err)
 			}
 			if err := applyRuntimeRoleGrants(context.Background(), conn, RuntimeRoleName()); err != nil {
-				log.Printf("[pg] 给受限运行角色 %s 授权失败: %v（请重跑 scripts/db-role-bootstrap.sh）", RuntimeRoleName(), err)
+				return fmt.Errorf("给受限运行角色 %s 授权失败（请重跑 scripts/db-role-bootstrap.sh）: %w", RuntimeRoleName(), err)
 			}
 		}
 		return nil

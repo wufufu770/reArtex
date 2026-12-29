@@ -60,6 +60,13 @@ var schemaProbeTables = []string{
 	"llm_records", "llm_usage",
 	"strategy_proposals", "strategy_usage", "strategy_replay_corpus",
 	"task_strategy_snapshot", "task_strategy_snapshot_meta",
+	// 后续架构层（1.1/1.3/3.1/3.2/审计链）由 Go DDL / schema_*.sql 建的表：
+	// bootstrap-only 模式必须验证它们全部就位才允许打满运行期就绪标记。
+	"blobstore_refs", "blobstore_task_quotas", "domain_events", "domain_event_consumers",
+	"peak_search_cache", "peak_task_usage", "knowledge_cache", "finding_validation_queue",
+	"cve_component_cache", "task_budget_periods", "task_budget_reservations",
+	"group_quota_reservations", "edge_runs", "edge_cells", "miniprogram_tokens",
+	"notification_deliveries", "replay_flows", "veto_runs", "audit_events", "audit_anchors",
 }
 
 // coreSchemaPresenceSQL 判定「schema 已经在库里」的探针。

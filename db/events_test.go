@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"testing"
 	"time"
@@ -290,4 +291,44 @@ func TestMarkEventFailedAttemptsAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(2, "dead") // dead 分支同样不得再 +1
+}
+
+// 红断言：事件租约过期被二次认领后，旧代次的终态写回命中 CAS 拒绝，
+// 不覆写新认领的状态与 attempts。
+func TestEventClaimGenerationCASRejectsStaleFinalization(t *testing.T) {
+	d := openTestDB(t)
+	ev := &DomainEventRecord{
+		EventID: "cas-stale-" + strconv.FormatInt(time.Now().UnixNano(), 10),
+		Type:    EventTaskCreated,
+		Payload: json.RawMessage(`{"k":"v"}`),
+	}
+	if _, _, err := d.EnqueueEvent(ev); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM domain_events WHERE event_id=$1`, ev.EventID) })
+	first, err := d.ClaimDueEvents(t.Context(), 10)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("首次认领: n=%d err=%v", len(first), err)
+	}
+	// 让租约过期以模拟长消费者 >60s。
+	if _, err := d.Exec(`UPDATE domain_events SET next_attempt_at=now()-interval '1 second' WHERE event_id=$1`, ev.EventID); err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.ClaimDueEvents(t.Context(), 10)
+	if err != nil || len(second) != 1 {
+		t.Fatalf("二次认领: n=%d err=%v", len(second), err)
+	}
+	if first[0].Attempts+1 != second[0].Attempts {
+		t.Fatalf("代次应递增: first=%d second=%d", first[0].Attempts, second[0].Attempts)
+	}
+	if err := d.MarkEventFailed(ev.EventID, "stale", time.Now().Add(time.Hour), true, first[0].Attempts); !errors.Is(err, ErrEventClaimStale) {
+		t.Fatalf("旧代次终态写回必须返回 ErrEventClaimStale，got=%v", err)
+	}
+	if err := d.MarkEventDispatched(ev.EventID, second[0].Attempts); err != nil {
+		t.Fatalf("新代次终态写回应成功: %v", err)
+	}
+	var status string
+	if err := d.QueryRow(`SELECT status FROM domain_events WHERE event_id=$1`, ev.EventID).Scan(&status); err != nil || status != "dispatched" {
+		t.Fatalf("最终状态应为 dispatched: status=%s err=%v", status, err)
+	}
 }

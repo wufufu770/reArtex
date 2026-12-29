@@ -40,8 +40,8 @@ const (
 // OutboxStore 是派发器对 outbox 的窄依赖（*db.DB 结构性满足；测试用 fake）。
 type OutboxStore interface {
 	ClaimDueEvents(ctx context.Context, limit int) ([]*db.DomainEventRecord, error)
-	MarkEventDispatched(eventID string) error
-	MarkEventFailed(eventID, lastErr string, nextAttemptAt time.Time, dead bool) error
+	MarkEventDispatched(eventID string, attempts ...int) error
+	MarkEventFailed(eventID, lastErr string, nextAttemptAt time.Time, dead bool, attempts ...int) error
 	MarkConsumerProcessed(eventID, consumer string) error
 	HasConsumerProcessed(eventID, consumer string) (bool, error)
 }
@@ -217,7 +217,11 @@ func (d *Dispatcher) dispatch(ctx context.Context, rec *db.DomainEventRecord) {
 	}
 
 	if firstErr == nil {
-		if err := d.store.MarkEventDispatched(rec.EventID); err != nil {
+		if err := d.store.MarkEventDispatched(rec.EventID, rec.Attempts); err != nil {
+			if errors.Is(err, db.ErrEventClaimStale) {
+				log.Printf("[events] 事件 %s 认领代次已易主，跳过过期 dispatched 写回", rec.EventID)
+				return
+			}
 			// 事件已全部消费成功、只是状态列没写成功：按失败重投处理，
 			// 重投后消费者被台账跳过，幂等性保证不产生二次副作用。
 			log.Printf("[events] 事件 %s 标记 dispatched 失败（将重投，消费幂等兜底）: %v", rec.EventID, err)
@@ -225,24 +229,26 @@ func (d *Dispatcher) dispatch(ctx context.Context, rec *db.DomainEventRecord) {
 		}
 		return
 	}
-	log.Printf("[events] 事件 %s 第 %d 次处理失败: %v", rec.EventID, rec.Attempts+1, firstErr)
+	log.Printf("[events] 事件 %s 第 %d 次处理失败: %v", rec.EventID, rec.Attempts, firstErr)
 	_ = d.fail(rec, firstErr.Error())
 }
 
 // fail 计算退避并落失败态；超 MaxEventAttempts 入 dead。
-// rec.Attempts 是认领前的 attempts 快照（ClaimDueEvents 在同事务 UPDATE 后
-// 仍返回 SELECT 时的旧值），因此本次投递的实际 attempts = rec.Attempts+1；
-// MarkEventFailed 不再重复累加。
+// rec.Attempts 是 ClaimDueEvents 认领同事务推进后的代次，终态写回带 CAS，
+// 过期重领后迟到的写回命中 0 行并返回 ErrEventClaimStale（不覆写新状态）。
 func (d *Dispatcher) fail(rec *db.DomainEventRecord, msg string) error {
-	attempts := rec.Attempts + 1
+	attempts := rec.Attempts
+	if attempts <= 0 {
+		attempts = 1
+	}
 	if attempts >= MaxEventAttempts {
-		return d.store.MarkEventFailed(rec.EventID, msg, time.Time{}, true)
+		return d.store.MarkEventFailed(rec.EventID, msg, time.Time{}, true, attempts)
 	}
 	backoff := RetryBackoffBase << (attempts - 1) // 30s, 60s, 120s, 240s
 	if backoff > RetryBackoffCap {
 		backoff = RetryBackoffCap
 	}
-	return d.store.MarkEventFailed(rec.EventID, msg, time.Now().Add(backoff), false)
+	return d.store.MarkEventFailed(rec.EventID, msg, time.Now().Add(backoff), false, attempts)
 }
 
 // runHandler 带 panic 隔离地执行一个消费者回调。

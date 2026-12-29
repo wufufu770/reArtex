@@ -1,3 +1,7 @@
+## 0.18.564 — fix(P1/db)：事件代次 CAS、归档统一锁序与受限角色授权 fail-closed
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.563 — fix(P1/Tier-0)：SoD readOnlyCommand 改严格只读白名单（A-16）
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。

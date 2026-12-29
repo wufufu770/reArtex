@@ -234,18 +234,25 @@ FOR UPDATE SKIP LOCKED`, limit)
 UPDATE domain_events
 SET attempts=attempts+1, next_attempt_at=now()+make_interval(secs=>$2)
 WHERE id=ANY($1::bigint[]) AND status IN ('pending','failed') AND next_attempt_at<=now()
-RETURNING id`, ids, float64(eventClaimLeaseSeconds))
+RETURNING id, attempts, next_attempt_at`, ids, float64(eventClaimLeaseSeconds))
 		if err != nil {
 			return nil, err
 		}
-		claimed := 0
+		claimed := map[int64]struct {
+			attempts      int
+			nextAttemptAt time.Time
+		}{}
 		for leaseRows.Next() {
-			var id int64
-			if err := leaseRows.Scan(&id); err != nil {
+			var id, attempts int64
+			var next time.Time
+			if err := leaseRows.Scan(&id, &attempts, &next); err != nil {
 				leaseRows.Close()
 				return nil, err
 			}
-			claimed++
+			claimed[id] = struct {
+				attempts      int
+				nextAttemptAt time.Time
+			}{int(attempts), next}
 		}
 		if err := leaseRows.Err(); err != nil {
 			leaseRows.Close()
@@ -254,8 +261,16 @@ RETURNING id`, ids, float64(eventClaimLeaseSeconds))
 		if err := leaseRows.Close(); err != nil {
 			return nil, err
 		}
-		if claimed != len(ids) {
-			return nil, fmt.Errorf("认领事件租约更新不完整：期望 %d 行，实际 %d 行", len(ids), claimed)
+		if len(claimed) != len(ids) {
+			return nil, fmt.Errorf("认领事件租约更新不完整：期望 %d 行，实际 %d 行", len(ids), len(claimed))
+		}
+		// 把认领后的代次（attempts）与租约写回记录，供终态 CAS 校验，
+		// 过期重领后迟到的旧 dispatcher 写回命中 0 行而不覆写新状态。
+		for _, r := range out {
+			if c, ok := claimed[r.ID]; ok {
+				r.Attempts = c.attempts
+				r.NextAttemptAt = c.nextAttemptAt
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -264,32 +279,65 @@ RETURNING id`, ids, float64(eventClaimLeaseSeconds))
 	return out, nil
 }
 
-// MarkEventDispatched 派发成功收尾。
-func (d *DB) MarkEventDispatched(eventID string) error {
+// ErrEventClaimStale 表示终态写回时认领代次已易主（租约过期被其它实例重领）。
+var ErrEventClaimStale = errors.New("事件认领代次已易主，跳过过期写回")
+
+// MarkEventDispatched 派发成功收尾；带 attempts 时执行代次 CAS，0 行命中返回
+// ErrEventClaimStale，绝不把已被新实例认领的事件覆写为 dispatched。
+func (d *DB) MarkEventDispatched(eventID string, attempts ...int) error {
 	if err := d.ensureTaskIntelligenceSchema(); err != nil {
 		return err
 	}
-	_, err := d.Exec(`UPDATE domain_events SET status='dispatched', last_error='', next_attempt_at=now() WHERE event_id=$1`,
-		eventID)
-	return err
+	q := `UPDATE domain_events SET status='dispatched', last_error='', next_attempt_at=now() WHERE event_id=$1 AND status IN ('pending','failed')`
+	args := []any{eventID}
+	if len(attempts) > 0 && attempts[0] > 0 {
+		q += ` AND attempts=$2`
+		args = append(args, attempts[0])
+	}
+	tag, err := d.Exec(q, args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := tag.RowsAffected(); n == 0 && len(attempts) > 0 && attempts[0] > 0 {
+		return ErrEventClaimStale
+	}
+	return nil
 }
 
 // MarkEventFailed 失败收尾：dead=true 直接入死信（不再重试）；否则置 failed 并
 // 写派发器算好的 next_attempt_at（退避策略在 events.Dispatcher，存储层不算策略）。
-func (d *DB) MarkEventFailed(eventID, lastErr string, nextAttemptAt time.Time, dead bool) error {
+// 带 attempts 时同样执行代次 CAS。
+func (d *DB) MarkEventFailed(eventID, lastErr string, nextAttemptAt time.Time, dead bool, attempts ...int) error {
 	if err := d.ensureTaskIntelligenceSchema(); err != nil {
 		return err
 	}
-	// attempts 已在 ClaimDueEvents 认领时同事务记过一次，这里只改状态/退避/
-	// last_error，不再累加（否则一次投递双计）。
+	casAttempt := len(attempts) > 0 && attempts[0] > 0
+	guard := ` AND status IN ('pending','failed')`
+	var q string
+	var args []any
 	if dead {
-		_, err := d.Exec(`UPDATE domain_events SET status='dead', last_error=$2 WHERE event_id=$1`,
-			eventID, lastErr)
+		q = `UPDATE domain_events SET status='dead', last_error=$2 WHERE event_id=$1` + guard
+		args = []any{eventID, lastErr}
+		if casAttempt {
+			q += ` AND attempts=$3`
+			args = append(args, attempts[0])
+		}
+	} else {
+		q = `UPDATE domain_events SET status='failed', last_error=$2, next_attempt_at=$3 WHERE event_id=$1` + guard
+		args = []any{eventID, lastErr, nextAttemptAt}
+		if casAttempt {
+			q += ` AND attempts=$4`
+			args = append(args, attempts[0])
+		}
+	}
+	tag, err := d.Exec(q, args...)
+	if err != nil {
 		return err
 	}
-	_, err := d.Exec(`UPDATE domain_events SET status='failed', last_error=$2, next_attempt_at=$3 WHERE event_id=$1`,
-		eventID, lastErr, nextAttemptAt)
-	return err
+	if n, _ := tag.RowsAffected(); n == 0 && len(attempts) > 0 && attempts[0] > 0 {
+		return ErrEventClaimStale
+	}
+	return nil
 }
 
 // MarkConsumerProcessed 记消费幂等台账（主键 event_id+consumer；重复记是 no-op）。

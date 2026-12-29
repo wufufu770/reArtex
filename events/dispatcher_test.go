@@ -48,26 +48,34 @@ func (f *fakeOutbox) ClaimDueEvents(_ context.Context, limit int) ([]*db.DomainE
 			break
 		}
 		if (e.Status == "pending" || e.Status == "failed") && !e.NextAttemptAt.After(time.Now()) {
-			snapshot := *e // 与库层 SELECT 先行同口径：返回认领前快照
 			e.Attempts++
 			e.NextAttemptAt = time.Now().Add(60 * time.Second)
+			snapshot := *e // 与库层 UPDATE RETURNING 同口径：返回认领后代次+租约
 			out = append(out, &snapshot)
 		}
 	}
 	return out, nil
 }
 
-func (f *fakeOutbox) MarkEventDispatched(eventID string) error {
+func (f *fakeOutbox) MarkEventDispatched(eventID string, attempts ...int) error {
 	f.marks = append(f.marks, eventID+":dispatched")
 	for _, e := range f.events {
 		if e.EventID == eventID {
+			if len(attempts) > 0 && attempts[0] > 0 && e.Attempts != attempts[0] {
+				return db.ErrEventClaimStale
+			}
 			e.Status = "dispatched"
 		}
 	}
 	return nil
 }
 
-func (f *fakeOutbox) MarkEventFailed(eventID, lastErr string, next time.Time, dead bool) error {
+func (f *fakeOutbox) MarkEventFailed(eventID, lastErr string, next time.Time, dead bool, attempts ...int) error {
+	for _, e := range f.events {
+		if e.EventID == eventID && len(attempts) > 0 && attempts[0] > 0 && e.Attempts != attempts[0] {
+			return db.ErrEventClaimStale
+		}
+	}
 	s := eventID + ":failed"
 	for _, e := range f.events {
 		if e.EventID == eventID {

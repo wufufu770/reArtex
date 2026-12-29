@@ -13,6 +13,22 @@ import (
 	"time"
 )
 
+// lockArchiveAndTaskTx 统一锁序 tasks → task_archives（与 QueueTaskArchive 一致），
+// 避免「归档排队持 tasks 等 task_archives」与「归档恢复持 task_archives 等 tasks」
+// 构成 AB-BA 40P01 死锁。先按 archive.id 无锁读出 task_id，再依次 FOR UPDATE。
+func lockArchiveAndTaskTx(tx *sql.Tx, archiveID int64) (taskID, expID int64, state string, err error) {
+	if err := tx.QueryRow(`SELECT task_id, state FROM task_archives WHERE id=$1`, archiveID).Scan(&taskID, &state); err != nil {
+		return 0, 0, "", err
+	}
+	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&expID); err != nil {
+		return 0, 0, "", err
+	}
+	if err := tx.QueryRow(`SELECT state FROM task_archives WHERE id=$1 FOR UPDATE`, archiveID).Scan(&state); err != nil {
+		return 0, 0, "", err
+	}
+	return taskID, expID, state, nil
+}
+
 // CompleteTaskArchive performs the hot-store compaction only after the external
 // package has been fully written and checksummed. The task/exploration rows remain
 // as minimal ID stubs; all heavyweight task-owned rows move into the package.
@@ -51,11 +67,8 @@ func (d *DB) CompleteTaskArchive(
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	var taskID, expID int64
-	var state string
-	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state
-FROM task_archives archive JOIN tasks task ON task.id=archive.task_id
-WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID, &state); err != nil {
+	taskID, expID, state, err := lockArchiveAndTaskTx(tx, archiveID)
+	if err != nil {
 		return err
 	}
 	if state != Archiving || taskID != snapshot.TaskID || expID != snapshot.ExplorationID {
@@ -195,11 +208,8 @@ func (d *DB) restoreTaskArchive(
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return nil, err
 	}
-	var taskID, expID int64
-	var state string
-	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state
-FROM task_archives archive JOIN tasks task ON task.id=archive.task_id
-WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID, &state); err != nil {
+	taskID, expID, state, err := lockArchiveAndTaskTx(tx, archiveID)
+	if err != nil {
 		return nil, err
 	}
 	if state != Restoring || taskID != snapshot.TaskID || expID != snapshot.ExplorationID {
@@ -1282,11 +1292,8 @@ func (d *DB) DeleteTaskArchiveStub(archiveID int64) error {
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	var taskID, expID int64
-	var state string
-	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state
-FROM task_archives archive JOIN tasks task ON task.id=archive.task_id
-WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID, &state); err != nil {
+	taskID, expID, state, err := lockArchiveAndTaskTx(tx, archiveID)
+	if err != nil {
 		return err
 	}
 	if state != Deleting {
