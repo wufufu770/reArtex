@@ -132,7 +132,11 @@ func scopedScratch(taskID int64, tool, tok string) bool {
 		sessionBase := path.Join(path.Dir(taskDirBase), "sessions") + "/"
 		if rest, ok := strings.CutPrefix(clean, sessionBase); ok {
 			if id, tail, found := strings.Cut(rest, "/"); found && id != "" && tail != "" {
-				return true
+				// P2-11：只放行与当前任务绑定的会话目录，禁止任意跨会话 scratch 写豁免。
+				sid := strconv.FormatInt(taskID, 10)
+				if id == sid || id == "conv-"+sid {
+					return true
+				}
 			}
 		}
 	}

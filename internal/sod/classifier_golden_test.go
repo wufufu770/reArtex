@@ -45,7 +45,8 @@ func TestClassifyGoldenSamples(t *testing.T) {
 		{"任务目录内Write", 19, "Write", `{"file_path": "/app/data/tasks/19/probe_write_ok.txt", "content": "probe ok\n"}`, ClassLocalSafe},
 		{"任务目录内Bash", 19, "Bash", `{"command": "cat /app/data/tasks/19/notes.md | head -5"}`, ClassLocalSafe},
 		// —— 任务 21 取证：留痕到 /app/data/sessions 是合法 scratch ——
-		{"sessions留痕", 21, "Write", `{"content": "# 登记尝试留痕\n", "file_path": "/app/data/sessions/conv-50/progress.md"}`, ClassBenign},
+		{"sessions留痕（任务绑定会话）", 21, "Write", `{"content": "# 登记尝试留痕\n", "file_path": "/app/data/sessions/conv-21/progress.md"}`, ClassBenign},
+		{"跨会话写必须送审（P2-11）", 21, "Write", `{"content": "# 越界留痕\n", "file_path": "/app/data/sessions/conv-50/progress.md"}`, ClassOutsideWrite},
 		// —— 任务 19 取证：扩权请求（ExecuteExtraTool 包内层工具）——
 		{"大扩权", 19, "ExecuteExtraTool", `{"tool_name": "add_task_scope", "params": {"root_domains": ["acme-corp.example.com"]}}`, ClassScopeExpansion},
 		// —— 敏感面 ——
