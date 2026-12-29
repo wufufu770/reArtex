@@ -58,6 +58,9 @@ var expansionTierRankMap = map[string]int{
 	ExpansionTierFullAuto:     2,
 }
 
+// ParseTierRank 返回档位秩（非法值按最严 strict_manual），供审计/确认判据使用。
+func ParseTierRank(t string) int { return expansionTierRank(t) }
+
 func expansionTierRank(t string) int {
 	r, ok := expansionTierRankMap[t]
 	if !ok {

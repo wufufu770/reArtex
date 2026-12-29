@@ -68,12 +68,12 @@ func (s *Server) governanceTools() []actool.CoreTool {
 
 // toolSodAdjustCap 调整某类每任务配额（clamp [0,500]；locked 拒绝）。
 func (s *Server) toolSodAdjustCap() actool.CoreTool {
-	return wrTool("sod_adjust_cap", "调整某拦截种类的每任务配额(cap)。用于监督环：某类调用被 cap 频繁误伤时放宽，或失控时收紧。clamp [0,500]；锁定基线类不可调。",
+	return wrTool("sod_adjust_cap", "收紧某非锁定拦截种类的每任务配额(cap)。仅允许下调（1..500）；锁定基线类与放宽配额需操作者人工通道。",
 		objSchema(map[string]any{
 			"category": strParam("种类名（如 出网新主机/目录外写）"),
-			"cap":      map[string]any{"type": "integer", "description": "新配额（0=不限）"},
-			"reason":   strParam("调整理由（进审计与群播报）"),
-		}, "category", "cap"),
+			"cap":      map[string]any{"type": "integer", "description": "新配额（1..500，仅允许小于当前值；0=不限禁用）"},
+			"reason":   strParam("调整理由（必填，进审计与群播报）"),
+		}, "category", "cap", "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Category string `json:"category"`
@@ -103,7 +103,18 @@ func (s *Server) toolSodAdjustCap() actool.CoreTool {
 			if target.Locked {
 				return actool.Errorf("种类「" + target.Name + "」是锁定基线，不可调整"), nil
 			}
+			// P2-7：模型不得把配额放宽为 0（不限）或上调，reason 必填；
+			// 放宽仅走带操作者身份的人工配置面。
+			if strings.TrimSpace(a.Reason) == "" {
+				return actool.Errorf("调整 sod cap 必须写明 reason"), nil
+			}
+			if a.Cap <= 0 || a.Cap >= target.CapPerTask {
+				return actool.Errorf(fmt.Sprintf("sod cap 仅允许收紧到 1..%d（0=不限/放宽需操作者人工批准）", target.CapPerTask-1)), nil
+			}
 			newCap := governanceCapClamp(a.Cap)
+			if newCap <= 0 || newCap >= target.CapPerTask {
+				return actool.Errorf("clamp 后 cap 仍不满足收紧要求"), nil
+			}
 			if _, err := pg.UpdateSodCategory(target.ID, target.Action, newCap, target.Fallback, nil, nil, nil); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

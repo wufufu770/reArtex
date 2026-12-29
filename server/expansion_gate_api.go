@@ -6,11 +6,13 @@ package server
 //   POST /api/expansion-tier/refresh              从 settings/env 热加载启动快照
 //   POST /api/exploration/findings/validation-queue/drain  显式关闭 worker 后人工接管收口
 //
-// 单一真相源与启动快照/热更新口径见 db/expansion_gate.go；本文件不写
-// audit_events/audit_anchors，不改 ApplyRetestVerdict 默认路径。
+// 单一真相源与启动快照/热更新口径见 db/expansion_gate.go；档位热更新写
+// audit_events（放宽需 confirm=true），不改 ApplyRetestVerdict 默认路径。
 
 import (
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/Autumn-27/artex/db"
@@ -57,7 +59,8 @@ func (s *Server) expansionTierPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Tier string `json:"tier"`
+		Tier    string `json:"tier"`
+		Confirm bool   `json:"confirm"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		writeErr(w, 400, "invalid body")
@@ -67,10 +70,29 @@ func (s *Server) expansionTierPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法门槛档位（只收 strict_manual/guarded_auto/full_auto）")
 		return
 	}
+	prev, _, err := db.EffectiveExpansionTier(pg)
+	if err != nil {
+		writeErr(w, 500, "读取当前档位失败")
+		return
+	}
+	// P2-6：放宽档位要求显式 confirm 并写审计链；收紧可免确认但仍留痕。
+	relaxing := db.ParseTierRank(req.Tier) > db.ParseTierRank(prev)
+	if relaxing && !req.Confirm {
+		writeErr(w, 400, "放宽门槛档位需要显式 confirm=true")
+		return
+	}
 	effective, err := db.SetExpansionTier(pg, req.Tier)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if _, aerr := appendSecurityAudit(pg, db.AuditEvent{
+		Actor: runProfileOperator(r, s.jwtKey), ToolName: "expansion_tier",
+		Action: "expansion_tier_changed", Reason: fmt.Sprintf("档位 %s → %s", prev, effective),
+		Payload: []byte(fmt.Sprintf(`{"from":%q,"to":%q,"confirm":%v}`, prev, effective, req.Confirm)),
+		Source: "operator",
+	}); aerr != nil {
+		log.Printf("[expansion-gate] 档位变更审计写入失败: %v", aerr)
 	}
 	payload, err := arch32TierPayload(pg)
 	if err != nil {

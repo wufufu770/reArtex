@@ -343,6 +343,8 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 			RawResponse: fmt.Sprintf(`{"event":"failover","from":%q,"to":%q,"reason":%q}`, fromName, toName, reason)})
 	}
 	pool.OnHardTrip = func(memberName, errMsg, kind string) {
+		// P2-4：上游错误原文可能携带 base_url userinfo / ?api_key=，群播与治理账本前统一脱敏。
+		errMsg = llmRedact(redactExternalURLsInText(errMsg), "")
 		// 按失败类别给准确处置指引（0.15.9 审计修复：此前一律「鉴权失效请轮换
 		// Key」，429 配额耗尽也这么喊，误导运维方向）。
 		var msg string

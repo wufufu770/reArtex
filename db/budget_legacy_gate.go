@@ -41,6 +41,7 @@ type legacyBudgetWarnOnlySnapshot struct {
 }
 
 var legacyBudgetWarnOnlyState atomic.Value
+var legacyBudgetWarnOnlySnapshotSeq atomic.Uint64
 
 // parseLegacyBudgetBool 严格解析旧语义开关；空串视同未配置，非法值返回 ok=false。
 func parseLegacyBudgetBool(raw string) (bool, bool) {
@@ -98,6 +99,8 @@ func LegacyBudgetWarnOnly() bool {
 
 // LegacyBudgetWarnOnly 现读 env + settings 求当前开关，并同步刷新纯函数快照。
 // 读 settings 失败一律 fail-closed 到新语义（false）。
+var legacyBudgetWarnOnlyReadSeq atomic.Uint64
+
 func (d *DB) LegacyBudgetWarnOnly() bool {
 	envVal, envOK := os.LookupEnv(LegacyBudgetWarnOnlyEnvKey)
 	var settingVal string
@@ -110,9 +113,14 @@ func (d *DB) LegacyBudgetWarnOnly() bool {
 			settingVal, settingOK = val, ok
 		}
 	}
-	legacyBudgetWarnOnlyState.Store(legacyBudgetWarnOnlySnapshot{
-		envVal: envVal, envOK: envOK, settingVal: settingVal, settingOK: settingOK,
-	})
+	// 单调读序号：并发慢读不得用旧值覆盖较新的纯函数快照。
+	seq := legacyBudgetWarnOnlyReadSeq.Add(1)
+	if seq >= legacyBudgetWarnOnlySnapshotSeq.Load() {
+		legacyBudgetWarnOnlySnapshotSeq.Store(seq)
+		legacyBudgetWarnOnlyState.Store(legacyBudgetWarnOnlySnapshot{
+			envVal: envVal, envOK: envOK, settingVal: settingVal, settingOK: settingOK,
+		})
+	}
 	return ResolveLegacyBudgetWarnOnly(settingVal, settingOK, envVal, envOK)
 }
 
@@ -120,7 +128,11 @@ func (d *DB) LegacyBudgetWarnOnly() bool {
 func RefreshLegacyBudgetWarnOnly(d *DB) bool {
 	if d == nil {
 		envVal, envOK := os.LookupEnv(LegacyBudgetWarnOnlyEnvKey)
-		legacyBudgetWarnOnlyState.Store(legacyBudgetWarnOnlySnapshot{envVal: envVal, envOK: envOK})
+		seq := legacyBudgetWarnOnlyReadSeq.Add(1)
+		if seq >= legacyBudgetWarnOnlySnapshotSeq.Load() {
+			legacyBudgetWarnOnlySnapshotSeq.Store(seq)
+			legacyBudgetWarnOnlyState.Store(legacyBudgetWarnOnlySnapshot{envVal: envVal, envOK: envOK})
+		}
 		return LegacyBudgetWarnOnly()
 	}
 	return d.LegacyBudgetWarnOnly()

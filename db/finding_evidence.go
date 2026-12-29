@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"log"
 )
 
 // E-03（0.15.170）证据逐字比对的增量层。
@@ -66,7 +67,9 @@ func (d *DB) SetFindingEvidenceStatus(id int64, status string) (int64, error) {
 	}
 	n, err := d.setFindingCol(id, "evidence_status", "evidence_status", status)
 	if err == nil && status == FindingEvidenceStatusVerified {
-		_ = d.EnqueueFindingValidationIfVerifiable(context.Background(), id)
+		if ierr := d.EnqueueFindingValidationIfVerifiable(context.Background(), id); ierr != nil {
+			log.Printf("[validation-queue] finding %d 入队失败（入队函数已尝试留痕）: %v", id, ierr)
+		}
 	}
 	return n, err
 }

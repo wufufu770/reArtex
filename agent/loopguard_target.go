@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -60,11 +61,37 @@ func loopExtractTarget(input []byte) (string, string) {
 	return method, loopNormalizeHostPath(rawTarget)
 }
 
-// loopWalkTarget 递归找 URL/路径/命令与 method 字段（键序无关）。
+// loopTargetKeyRank 固定签名提取优先级：显式 method > 显式 url > path > command > 其它。
+func loopTargetKeyRank(k string) int {
+	switch strings.ToLower(k) {
+	case "method", "http_method", "req_method":
+		return 0
+	case "url", "uri", "target", "endpoint", "raw_url":
+		return 1
+	case "path":
+		return 2
+	case "command", "cmd":
+		return 3
+	default:
+		return 4
+	}
+}
+
+// loopWalkTarget 递归找 URL/路径/命令与 method 字段（确定性键序）。
 func loopWalkTarget(v any, method, rawTarget *string) {
 	switch t := v.(type) {
 	case map[string]any:
-		for k, val := range t {
+		// 固定键优先顺序，消除 Go map 随机遍历造成的 target/method 签名抖动。
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			return loopTargetKeyRank(keys[i]) < loopTargetKeyRank(keys[j]) ||
+				(loopTargetKeyRank(keys[i]) == loopTargetKeyRank(keys[j]) && keys[i] < keys[j])
+		})
+		for _, k := range keys {
+			val := t[k]
 			key := strings.ToLower(k)
 			s, ok := val.(string)
 			switch {
