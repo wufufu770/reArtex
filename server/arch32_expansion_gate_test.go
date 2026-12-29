@@ -74,8 +74,13 @@ func TestArch32ExpansionTierAPISnapshotAndHotUpdate(t *testing.T) {
 		t.Fatalf("验证队列 worker 默认必须常开: %s", raw)
 	}
 
+	// P2-6：放宽档位必须显式 confirm；缺省确认应 400 且不改生效档位。
+	code, _, raw = arch32TierHTTP(t, h, tok, http.MethodPut, "/api/expansion-tier", `{"tier":"guarded_auto"}`)
+	if code != http.StatusBadRequest || db.CachedExpansionTier() != db.ExpansionTierStrictManual {
+		t.Fatalf("放宽档位缺省 confirm 必须 400 且不改档位: %d %s cached=%q", code, raw, db.CachedExpansionTier())
+	}
 	// 热更新到 guarded_auto → 启动后缓存快照同步生效。
-	code, body, raw = arch32TierHTTP(t, h, tok, http.MethodPut, "/api/expansion-tier", `{"tier":"guarded_auto"}`)
+	code, body, raw = arch32TierHTTP(t, h, tok, http.MethodPut, "/api/expansion-tier", `{"tier":"guarded_auto","confirm":true}`)
 	if code != http.StatusOK || body["tier"] != db.ExpansionTierGuardedAuto || db.CachedExpansionTier() != db.ExpansionTierGuardedAuto {
 		t.Fatalf("热更新 guarded_auto 失败: %d %s cached=%q", code, raw, db.CachedExpansionTier())
 	}
