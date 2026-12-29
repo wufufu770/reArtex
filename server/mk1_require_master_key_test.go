@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -124,7 +125,7 @@ func TestMK1MpTokenSaveRequireMasterKey(t *testing.T) {
 		raw, _ := json.Marshal(map[string]any{
 			"task_id": task.ID, "app_id": appID, "label": label, "value": value,
 		})
-		res, err := saveTool.Call(context.Background(), raw, nil)
+		res, err := saveTool.Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: task.ID}), raw, nil)
 		if err != nil {
 			t.Fatalf("mp_token_save 执行返回 error: %v", err)
 		}
