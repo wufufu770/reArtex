@@ -22,6 +22,9 @@ type arch24CaptureProvider struct {
 
 func (p *arch24CaptureProvider) Complete(ctx context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.ctx = ctx
+	if hook := llmrec.DispatchHookFrom(ctx); hook != nil {
+		hook() // 模拟底层 HTTP 已真正发出请求
+	}
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("done")}}, "end_turn", llm.Usage{}, nil
 }
 

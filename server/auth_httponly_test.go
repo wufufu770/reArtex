@@ -17,6 +17,17 @@ func TestAuthLoginSetsHttpOnlyCookie(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	prev, had, err := pg.GetSetting(authPassKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if had {
+			_ = pg.SetSetting(authPassKey, prev)
+		} else {
+			_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
+		}
+	})
 	if err := pg.SetSetting(authPassKey, string(hash)); err != nil {
 		t.Fatal(err)
 	}
