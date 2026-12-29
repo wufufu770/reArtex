@@ -1035,6 +1035,21 @@ func (t *Traffic) record(f *mproxy.Flow) {
 }
 
 // recordExchange 记一条流量，并带上出网归属与判定。
+
+// safeURLForLog 去掉 userinfo/query/fragment，避免 ?api_key= / ?token= 或代理令牌
+// 随录制失败日志明文落盘（P2-68）。
+func safeURLForLog(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
 func (t *Traffic) recordExchange(f *mproxy.Flow, meta exchangeMeta) {
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
@@ -1051,6 +1066,7 @@ func (t *Traffic) recordExchange(f *mproxy.Flow, meta exchangeMeta) {
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
+	safeLogURL := safeURLForLog(url)
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
@@ -1060,7 +1076,7 @@ func (t *Traffic) recordExchange(f *mproxy.Flow, meta exchangeMeta) {
 
 	tx, err := t.db.Begin()
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", safeLogURL, err)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
@@ -1073,19 +1089,19 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
 		len(f.Request.Body), len(f.Response.Body), meta.TaskID, meta.Decision, meta.IntentID)
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", safeLogURL, err)
 		return
 	}
 	rowid, err := res.LastInsertId()
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", safeLogURL, err)
 		return
 	}
 
 	if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", safeLogURL, err)
 		return
 	}
 
@@ -1094,7 +1110,7 @@ VALUES(?,?,?,?,?,?,?)`,
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id,task_id) VALUES(?,?,?)`, h, id, meta.TaskID); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", url, err)
+			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", safeLogURL, err)
 			return
 		}
 	}
@@ -1104,13 +1120,13 @@ VALUES(?,?,?,?,?,?,?)`,
 		// fully searchable even though only its preview is stored inline.
 		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", url, err)
+			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", safeLogURL, err)
 			return
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（提交）：%v", safeLogURL, err)
 		return
 	}
 	// 观察者在提交成功之后叫：只报真落了库的流量，通知与事实一致。在录制写锁内

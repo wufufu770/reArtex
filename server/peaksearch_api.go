@@ -995,10 +995,10 @@ func peakSourceURLs(docs []peaksearch.SourceDocument) []string {
 
 // peakAudit 审计留痕（I-04 增量③）：audit_events 哈希链，Actor 标人工面
 // （单用户 JWT 模型无 caller 区分——差异登记），payload 只含摘要与哈希不含正文。
-func (s *Server) peakAudit(action string, detail map[string]any) {
+func (s *Server) peakAudit(action string, detail map[string]any) error {
 	pg := s.m.pg
 	if pg == nil {
-		return
+		return errors.New("审计链未装配")
 	}
 	if body, ok := detail["body"].(string); ok && body != "" {
 		sum := sha256.Sum256([]byte(body))
@@ -1013,8 +1013,10 @@ func (s *Server) peakAudit(action string, detail map[string]any) {
 		Payload:  payload,
 		Source:   "peaksearch",
 	}); err != nil {
-		_ = err // 审计失败不阻塞检索/写面（best-effort；失败有 db 侧日志）
+		log.Printf("[peak-search] 审计写入失败 action=%s: %v", action, err)
+		return err
 	}
+	return nil
 }
 
 // peakDistill 蒸馏草稿（LLM 可用时提炼，否则原文摘录兜底）。
@@ -1081,6 +1083,12 @@ func (s *Server) peakProposalDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "提议不存在或已裁决")
 		return
 	}
+	// P2-69：任何校验失败或写盘失败都回填提议，避免人工草稿永久丢失。
+	restore := func() {
+		peakState.mu.Lock()
+		peakState.proposals[id] = p
+		peakState.mu.Unlock()
+	}
 	if req.Action == "reject" {
 		// 审阅日志：拒绝不写任何东西（文件与索引均无变化，卡面验收）。
 		s.peakAudit("reject", map[string]any{"proposal": id, "query": p.Query, "pathway": p.Pathway})
@@ -1088,12 +1096,14 @@ func (s *Server) peakProposalDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Action != "approve" && req.Action != "edit_approve" {
+		restore()
 		writeErr(w, 400, "action 必须是 approve|edit_approve|reject")
 		return
 	}
 	title, body, repo := p.Draft.Title, p.Draft.Body, p.Draft.Repo
 	if req.Action == "edit_approve" {
 		if strings.TrimSpace(req.Body) == "" {
+			restore()
 			writeErr(w, 400, "edit_approve 需要 body")
 			return
 		}
@@ -1102,21 +1112,31 @@ func (s *Server) peakProposalDecide(w http.ResponseWriter, r *http.Request) {
 	// 合并：新内容追加进既有条目（版本语义=文件内日期小节 + 索引 updated_at 刷新）。
 	if mergeInto := strings.TrimSpace(req.MergeInto); mergeInto != "" {
 		if err := s.mergeKnowledgeEntry(repo, mergeInto, title, body); err != nil {
+			restore()
 			writeErr(w, 500, "合并写入失败: "+err.Error())
 			return
 		}
-		s.peakAudit("merge", map[string]any{"proposal": id, "repo": repo, "slug": mergeInto,
-			"query": p.Query, "pathway": p.Pathway, "sources": peakSourceURLs(p.Sources), "body": body})
+		if aerr := s.peakAudit("merge", map[string]any{"proposal": id, "repo": repo, "slug": mergeInto,
+			"query": p.Query, "pathway": p.Pathway, "sources": peakSourceURLs(p.Sources), "body": body}); aerr != nil {
+			restore()
+			writeErr(w, 503, "写入审计失败（提议保留待审）")
+			return
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "action": "merged", "repo": repo, "slug": mergeInto})
 		return
 	}
 	if err := s.writeKnowledgeEntry(repo, title, body, p.Query, p.Pathway); err != nil {
+		restore()
 		writeErr(w, 500, "知识条目写入失败: "+err.Error())
 		return
 	}
 	slug := peakSlug(title)
-	s.peakAudit("commit", map[string]any{"proposal": id, "repo": repo, "slug": slug,
-		"query": p.Query, "pathway": p.Pathway, "sources": peakSourceURLs(p.Sources), "body": body})
+	if aerr := s.peakAudit("commit", map[string]any{"proposal": id, "repo": repo, "slug": slug,
+		"query": p.Query, "pathway": p.Pathway, "sources": peakSourceURLs(p.Sources), "body": body}); aerr != nil {
+		restore()
+		writeErr(w, 503, "写入审计失败（提议保留待审）")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "action": "committed", "repo": repo})
 }
 

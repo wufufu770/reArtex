@@ -96,6 +96,11 @@ func scanValq(scanner interface{ Scan(...any) error }) (*QueuedValidation, error
 // EnqueueFindingValidation 入队（重复入队 no-op：在途唯一索引兜底）。失败记
 // validation_enqueue_failed 审计（卡面：入队失败不阻塞 finding 落库，但必须留痕）。
 func (d *DB) EnqueueFindingValidation(ctx context.Context, findingID int64, priority int) error {
+	// P2-56：验证 worker 显式关闭时不再产生新的 queued 台账行
+	//（存量行由 drain/人工接管收口）。
+	if !CachedValidationWorkerEnabled() {
+		return nil
+	}
 	if err := d.EnsureFindingValidationQueueSchema(); err != nil {
 		return err
 	}

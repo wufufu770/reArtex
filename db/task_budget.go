@@ -607,8 +607,9 @@ func (d *DB) GlobalBudgetSnapshot() (GlobalBudgetSnapshot, error) {
 	g.Buffer = FinalizationBuffer(g.Limit)
 	g.Available = AvailableBudget(g.Limit)
 	periodKey := taskBudgetPeriodKey(b)
+	// P2-46：全局冻结判定必须计入 10% 终态缓冲池用量，否则缓冲耗尽不冻结二级扩展。
 	if err := d.QueryRow(`
-SELECT COALESCE(SUM(consumed_tokens + reserved_tokens), 0)
+SELECT COALESCE(SUM(consumed_tokens + reserved_tokens + buffer_consumed_tokens + buffer_reserved_tokens), 0)
 FROM task_budget_periods WHERE period_key=$1`, periodKey).Scan(&g.Used); err != nil {
 		return g, fmt.Errorf("聚合全局任务用量失败: %w", err)
 	}

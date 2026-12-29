@@ -1253,40 +1253,58 @@ func (d *DB) SkillAgents(skillName string) ([]int64, error) {
 	return out, rows.Err()
 }
 
+// invalidateKBOnVisibilityChange 在技能/资源可见性写入成功后失效 KB 缓存作用域，
+// 消除 30min TTL 内继续吐出已隐藏技能正文的窗口（纯优化层，失效失败仅记日志）。
+func (d *DB) invalidateKBOnVisibilityChange(write func() error) error {
+	if err := write(); err != nil {
+		return err
+	}
+	if ierr := d.KnowledgeCacheInvalidateScope(KnowledgeScopeKB); ierr != nil {
+		log.Printf("[knowledge-cache] 可见性变更后失效 KB 失败（仅告警）: %v", ierr)
+	}
+	return nil
+}
+
 // SetAgentSkillVisibility replaces all skill visibility for an agent.
 func (d *DB) SetAgentSkillVisibility(agentID int64, names []string) error {
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1`, agentID); err != nil {
-		return err
-	}
-	for _, name := range names {
-		if _, err := tx.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
-ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); err != nil {
+	return d.invalidateKBOnVisibilityChange(func() error {
+		tx, err := d.Begin()
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		defer tx.Rollback()
+		if _, err := tx.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1`, agentID); err != nil {
+			return err
+		}
+		for _, name := range names {
+			if _, err := tx.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
+ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
 }
 
 // ToggleSkillVisibility sets one (agent, skill_name) visibility on/off.
 func (d *DB) ToggleSkillVisibility(agentID int64, skillName string, on bool) error {
-	if on {
-		_, err := d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
+	return d.invalidateKBOnVisibilityChange(func() error {
+		if on {
+			_, err := d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
 ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, skillName)
+			return err
+		}
+		_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name=$2`, agentID, skillName)
 		return err
-	}
-	_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name=$2`, agentID, skillName)
-	return err
+	})
 }
 
 // DeleteSkillVisibility removes all visibility rows for a skill (called on skill delete).
 func (d *DB) DeleteSkillVisibility(skillName string) error {
-	_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE skill_name=$1`, skillName)
-	return err
+	return d.invalidateKBOnVisibilityChange(func() error {
+		_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE skill_name=$1`, skillName)
+		return err
+	})
 }
 
 // ---------- Visibility (agent × mcp) ----------
@@ -1331,32 +1349,36 @@ func (d *DB) ResourceAgents(kind string, resourceID int64) ([]int64, error) {
 // an agent (agent-side bulk write). Bidirectional with the resource-side view —
 // both read/write the same agent_visibility rows.
 func (d *DB) SetAgentVisibilityKind(agentID int64, kind string, resourceIDs []int64) error {
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); err != nil {
-		return err
-	}
-	for _, rid := range resourceIDs {
-		if _, err := tx.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
-ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, rid); err != nil {
+	return d.invalidateKBOnVisibilityChange(func() error {
+		tx, err := d.Begin()
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		defer tx.Rollback()
+		if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); err != nil {
+			return err
+		}
+		for _, rid := range resourceIDs {
+			if _, err := tx.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, rid); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
 }
 
 // ToggleVisibility sets one (agent, kind, resource) visibility on/off (idempotent).
 func (d *DB) ToggleVisibility(agentID int64, kind string, resourceID int64, on bool) error {
-	if on {
-		_, err := d.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+	return d.invalidateKBOnVisibilityChange(func() error {
+		if on {
+			_, err := d.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
 ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, resourceID)
+			return err
+		}
+		_, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
 		return err
-	}
-	_, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
-	return err
+	})
 }
 
 // resolveProfileAPIKey 把密文解成明文 key。

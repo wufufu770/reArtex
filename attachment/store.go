@@ -177,7 +177,7 @@ func (s *Store) Save(ctx context.Context, findingID int64, name string, r io.Rea
 	}
 	// 落盘（原子：临时文件 + rename）。
 	fdir := s.findingDir(findingID)
-	if err := os.MkdirAll(fdir, 0o755); err != nil {
+	if err := os.MkdirAll(fdir, 0o700); err != nil {
 		return nil, err
 	}
 	dst := s.fileFor(findingID, shaHex)
@@ -193,7 +193,7 @@ func (s *Store) Save(ctx context.Context, findingID int64, name string, r io.Rea
 			os.Remove(tmpName)
 			return nil, err
 		}
-		if err := tmp.Chmod(0o644); err != nil {
+		if err := tmp.Chmod(0o600); err != nil {
 			tmp.Close()
 			os.Remove(tmpName)
 			return nil, err

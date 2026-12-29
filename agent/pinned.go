@@ -439,14 +439,19 @@ func clipPinnedLines(lines []string, maxLines, maxRunes int) []string {
 
 // clipToTokenBudget 用同一个 compactEstimateTokens 口径把文本硬截到上限内。
 func clipToTokenBudget(s string, maxTokens int) string {
+	const tailMarker = "\n…[钉死约束超上限截断]"
 	runes := []rune(s)
-	for len(runes) > 0 && compactEstimateTokens([]llm.Message{llm.UserText(string(runes))}) > maxTokens {
-		runes = runes[:len(runes)*9/10]
-		if len(runes) == 0 {
-			break
+	for len(runes) > 0 && compactEstimateTokens([]llm.Message{llm.UserText(string(runes) + tailMarker)}) > maxTokens {
+		next := len(runes) * 9 / 10
+		if next >= len(runes) {
+			next = len(runes) - 1
 		}
+		runes = runes[:next]
 	}
-	return string(runes) + "\n…[钉死约束超上限截断]"
+	if len(runes) == 0 {
+		return ""
+	}
+	return string(runes) + tailMarker
 }
 
 func clipRunes(s string, max int) string {

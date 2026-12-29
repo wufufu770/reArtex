@@ -42,9 +42,11 @@ const (
 	// LoopGuardEscalateAfter 是累计硬拦达到该数后，拒绝消息升级为收尾指引，
 	// 且 Stop 边界优雅 halt（runner 消费——本轮不再调模型，返回结构化摘要）。
 	LoopGuardEscalateAfter = 4
-	// LoopGuardTargetSwitchAfter 是归一目标层连续命中后的「挂起/终止当前意图并
-	// 切换方向」阈值（3–4 次：3 次即挂起并指示换方向，4 次连同累计硬拦升级 halt）。
-	LoopGuardTargetSwitchAfter = 3
+	// LoopGuardTargetSwitchAfter 是归一目标层【硬拦次数】达到后切换意图的阈值。
+	// 目标层同签名第 3 次命中即产生 1 次硬拦（targetBlocked=1），故阈值为 1；
+	// 与 ShouldSwitchIntent 的 targetBlocked >= LoopGuardTargetSwitchAfter 同口径，
+	// 不把「3 次命中」与「3 次硬拦」混为一谈而放宽容错。
+	LoopGuardTargetSwitchAfter = 1
 	// loopguardRecentCap 是振荡检测的记忆长度（周期 2 只需最近 3 条，上限给
 	// 余量；签名串不进模型上下文，纯内存）。
 	loopguardRecentCap = 64
@@ -227,7 +229,7 @@ func (g *LoopGuard) ShouldSwitchIntent() bool {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.targetBlocked > 0 || g.blocked >= LoopGuardEscalateAfter
+	return g.targetBlocked >= LoopGuardTargetSwitchAfter || g.blocked >= LoopGuardEscalateAfter
 }
 
 // BlockedCount 返回本 run 已硬拦次数（runner 的 Stop 边界 halt 判定用）。

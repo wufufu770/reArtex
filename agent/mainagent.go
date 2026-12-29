@@ -155,6 +155,12 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
 	ctx = WithAgentKey(WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)}), "mainagent")
+	// P2-42：mainagent lane 同样挂钉死约束数据源，避免压缩后静默丢约束。
+	var pinnedDB *db.DB
+	if ts != nil {
+		pinnedDB = ts.DB()
+	}
+	ctx = WithPinnedConstraintsSource(ctx, pinnedDB, taskID, explorationID(ts))
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	// arch/1.4：核心工具按字典序固化，同任务内 tools 数组顺序不随轮次漂移。

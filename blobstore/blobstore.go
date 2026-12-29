@@ -322,10 +322,12 @@ func (s *Store) Put(taskID int64, data []byte) (BlobRef, error) {
 	if err := tx.QueryRow(`SELECT COALESCE(SUM(byte_size),0) FROM blobstore_refs WHERE task_id=$1`, taskID).Scan(&used); err != nil {
 		return BlobRef{}, err
 	}
-	quota := s.DefaultQuotaBytes
+	// P2-40：注释声明 <=0 拒绝写入；直接构造结构体时不得静默回落 256MB（fail-open）。
+	// 需要默认配额的调用方应走 New()（它会显式赋 DefaultQuotaBytes）。
 	if s.DefaultQuotaBytes <= 0 {
-		quota = DefaultQuotaBytes
+		return BlobRef{}, ErrQuotaExceeded
 	}
+	quota := s.DefaultQuotaBytes
 	var dbQuota sql.NullInt64
 	if err := tx.QueryRow(`SELECT quota_bytes FROM blobstore_task_quotas WHERE task_id=$1`, taskID).Scan(&dbQuota); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return BlobRef{}, err
