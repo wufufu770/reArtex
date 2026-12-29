@@ -1205,22 +1205,33 @@ func writeContextScratchpad(scope contextKnobScope, counts contextLayerCounts) {
 		return
 	}
 	fi, err := f.Stat()
+	// P2-32：仅在确认 .tmp 仍是本进程创建的 root 属主普通文件时清理，
+	// 避免预置软链/第三方文件被 os.Remove 株连，同时消除永久 EEXIST。
+	cleanupTmp := func() {
+		if lfi, lerr := os.Lstat(tmp); lerr == nil && contextScratchpadOwnerOK(lfi) && os.SameFile(fi, lfi) {
+			_ = os.Remove(tmp)
+		}
+	}
 	if err != nil || !contextScratchpadOwnerOK(fi) {
 		_ = f.Close()
+		cleanupTmp()
 		log.Printf("[context-knobs] scratchpad 临时文件校验失败（best-effort）: fi=%v err=%v", fi, err)
 		return
 	}
 	if n, err := f.Write([]byte(body)); err != nil || n != len(body) {
 		_ = f.Close()
+		cleanupTmp()
 		log.Printf("[context-knobs] scratchpad 写入失败（best-effort）: n=%d err=%v", n, err)
 		return
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		cleanupTmp()
 		log.Printf("[context-knobs] scratchpad 落盘同步失败（best-effort）: %v", err)
 		return
 	}
 	if err := f.Close(); err != nil {
+		cleanupTmp()
 		log.Printf("[context-knobs] scratchpad 关闭失败（best-effort）: %v", err)
 		return
 	}

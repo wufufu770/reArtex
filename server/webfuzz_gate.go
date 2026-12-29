@@ -191,12 +191,12 @@ func webfuzzRecordedExchangeID(ctx context.Context, run *mitmRun, taskID, intent
 // 命中 host / 本次 exchange URL。全部值经占位符绑定，不做 SQL 拼接。
 // $1=taskID，$2=host，$3=exchange URL。
 const webfuzzFindingHostMatch = `(
-	strpos(lower(f.name || ' ' || f.summary || ' ' || f.evidence || ' ' || f.report), lower($2)) > 0
+	strpos(' ' || lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,'')) || ' ', ' ' || lower($2) || ' ') > 0
 	OR EXISTS (
 		SELECT 1 FROM finding_traffic_bindings b
 		JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
-		WHERE b.finding_id=f.id AND (s.task_id=$1 OR s.task_id IS NULL)
-		  AND (strpos(lower(s.url), lower($2)) > 0 OR strpos(lower(s.url), lower($3)) > 0)
+		WHERE b.finding_id=f.id AND s.task_id=$1
+		  AND (strpos(lower(s.url), '://' || lower($2)) > 0 OR lower(s.url)=lower($3))
 	)
 )`
 
@@ -233,8 +233,8 @@ func (s *Server) webfuzzEvidenceFinding(ctx context.Context, store *evidence.Sto
 		ORDER BY EXISTS (
 			SELECT 1 FROM finding_traffic_bindings b
 			JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
-			WHERE b.finding_id=f.id AND (s.task_id=$1 OR s.task_id IS NULL)
-			  AND strpos(lower(s.url), lower($2)) > 0
+			WHERE b.finding_id=f.id AND s.task_id=$1
+			  AND strpos(lower(s.url), '://' || lower($2)) > 0
 		) DESC, f.id DESC
 		LIMIT 1`, taskID, ex.Host, ex.URL).Scan(&findingID)
 	if err == nil && findingID > 0 {

@@ -228,6 +228,11 @@ func VerifyAndRebuildIndexWithRefs(ctx context.Context, root string, dryRun bool
 	// 3) 索引核查与仅追加重建（读-判-写同一把锁，防并发重复索引行）。
 	blobIndexMu.Lock()
 	defer blobIndexMu.Unlock()
+	unlock, err := lockIndexFile(report.IndexPath)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	entries, invalidLines, err := readBlobIndex(report.IndexPath)
 	if err != nil {
 		return nil, err

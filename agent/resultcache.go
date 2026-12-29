@@ -145,12 +145,30 @@ type ResultCache struct {
 	size  atomic.Int64
 	hits  sync.Map // tool -> *atomic.Int64（命中计数）
 	drops sync.Map // tool -> *atomic.Int64（秘密丢弃计数）
-	gen   sync.Map // taskID -> *atomic.Uint64（写后失效的代际号）
+	gen      sync.Map // taskID -> *atomic.Uint64（写后失效的代际号）
+	genCount atomic.Int64
 }
 
 // generation 返回某任务的当前缓存代际号（首次访问时建 0 代）。
 func (c *ResultCache) generation(taskID int64) *atomic.Uint64 {
-	v, _ := c.gen.LoadOrStore(taskID, &atomic.Uint64{})
+	if v, ok := c.gen.Load(taskID); ok {
+		return v.(*atomic.Uint64)
+	}
+	// P2-19：无在途缓存结果时清扫陈旧代际条目，避免历史 taskID 无限堆积；
+	// 有缓存结果时不淘汰，防止代际号重置导致旧结果被误命中。
+	if c.size.Load() == 0 && c.genCount.Load() > 8192 {
+		removed := 0
+		c.gen.Range(func(k, _ any) bool {
+			c.gen.Delete(k)
+			c.genCount.Add(-1)
+			removed++
+			return removed < 1024
+		})
+	}
+	v, loaded := c.gen.LoadOrStore(taskID, &atomic.Uint64{})
+	if !loaded {
+		c.genCount.Add(1)
+	}
 	return v.(*atomic.Uint64)
 }
 

@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -241,6 +242,10 @@ func (s *Server) webfuzzReplayHandler(w http.ResponseWriter, r *http.Request) {
 		if saveErr != nil {
 			writeErr(w, 500, saveErr.Error())
 			return
+		}
+		// P2-54：连接层失败（未触达目标）返还预留配额，不消耗单任务 ≤20 次预算。
+		if rerr := s.m.pg.RefundWebfuzzQuota(chosenTask); rerr != nil {
+			log.Printf("[webfuzz] 失败返还配额失败 task=%d: %v", chosenTask, rerr)
 		}
 		writeJSON(w, 200, webfuzzReplay{ID: id, FlowID: req.FlowID, Error: err.Error(),
 			HighValueTags: tags, Trigger: trigger})

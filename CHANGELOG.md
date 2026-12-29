@@ -1,3 +1,7 @@
+## 0.18.570 — fix(P2)：证据单 fd/跨进程锁/上限、WebFuzz 配额与 host、终态导出留痕等 12 项
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.569 — fix(test)：MK1 小程序 token 夹具补 RunInfo 任务身份
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。

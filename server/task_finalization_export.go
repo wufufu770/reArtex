@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -96,6 +97,8 @@ func (e *Engine) runFinalizationExport(t *Task, reason string) finalizationExpor
 	dir := filepath.Join(e.m.dir, finalizationArtifactDir, taskIDStr)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Printf("[finalization] task %s 产物目录创建失败: %v", taskIDStr, err)
+		outcome.SkipReason = "产物目录创建失败：" + err.Error()
+		e.persistFinalizationOutcome(t, outcome)
 		return outcome
 	}
 	export, err := e.m.pg.ListFindingsForExportResult(db.FindingFilter{TaskID: taskIDStr}, nil)
@@ -158,10 +161,20 @@ func (e *Engine) runFinalizationExport(t *Task, reason string) finalizationExpor
 		zipPath := filepath.Join(dir, "evidence.zip")
 		if err := buildFindingsEvidenceZip(zipPath, fs, stage, now); err != nil {
 			skips = append(skips, "证据包 ZIP 生成失败："+err.Error())
-		} else if body, err := os.ReadFile(zipPath); err != nil {
-			skips = append(skips, "证据包 ZIP 回读失败："+err.Error())
+		} else if fi, serr := os.Stat(zipPath); serr != nil {
+			skips = append(skips, "证据包 ZIP 回读失败："+serr.Error())
+		} else if fi.Size() > 32<<20 {
+			skips = append(skips, "证据包 ZIP 超过 32MiB 上限，跳过")
+		} else if f, oerr := os.Open(zipPath); oerr != nil {
+			skips = append(skips, "证据包 ZIP 回读失败："+oerr.Error())
 		} else {
-			put("evidence.zip", body)
+			body, rerr := io.ReadAll(io.LimitReader(f, 32<<20+1))
+			f.Close()
+			if rerr != nil || len(body) > 32<<20 {
+				skips = append(skips, "证据包 ZIP 回读失败或超限")
+			} else {
+				put("evidence.zip", body)
+			}
 		}
 	}
 	for _, b := range files {
@@ -309,25 +322,33 @@ func (e *Engine) persistFinalizationOutcome(t *Task, outcome finalizationExportO
 	}
 	dir := filepath.Join(e.m.dir, finalizationArtifactDir, t.ID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("[finalization] task %s 留痕目录创建失败: %v", t.ID, err)
 		return
 	}
 	body, err := json.MarshalIndent(outcome, "", "  ")
 	if err != nil {
+		log.Printf("[finalization] task %s 留痕序列化失败: %v", t.ID, err)
 		return
 	}
 	tmp, err := os.CreateTemp(dir, ".finalization-*.json")
 	if err != nil {
+		log.Printf("[finalization] task %s 留痕临时文件创建失败: %v", t.ID, err)
 		return
 	}
 	tmpName := tmp.Name()
 	if _, err := tmp.Write(body); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
+		log.Printf("[finalization] task %s 留痕写入失败: %v", t.ID, err)
 		return
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)
+		log.Printf("[finalization] task %s 留痕关闭失败: %v", t.ID, err)
 		return
 	}
-	_ = os.Rename(tmpName, filepath.Join(dir, "finalization.json"))
+	if err := os.Rename(tmpName, filepath.Join(dir, "finalization.json")); err != nil {
+		os.Remove(tmpName)
+		log.Printf("[finalization] task %s 留痕落定失败: %v", t.ID, err)
+	}
 }

@@ -682,6 +682,7 @@ func (r *BgTaskRegistry) Reap(ctx context.Context) (BgReapResult, error) {
 	}
 	now := r.now()
 	for _, row := range rows {
+		killFailed := false
 		expired, reason := bgTaskExpired(row, now, r.ttl)
 		if !expired {
 			continue
@@ -719,13 +720,20 @@ func (r *BgTaskRegistry) Reap(ctx context.Context) (BgReapResult, error) {
 					result.Errors = append(result.Errors, msg)
 					log.Printf("[bg_task] %s", msg)
 				default:
-					// 账本已闭合，杀不掉也不会被每轮重复扫；错误照记，运维看得见。
+					// P2-31：瞬时 kill 失败时保留 PID 身份并把行退回 running，
+					// 让下一轮 Reap 有界重试；绝不把杀不掉的进程变成无人看管的孤儿。
+					killFailed = true
+					if serr := r.store.UpdateBgTaskState(ctx, row.ID, db.BgTaskStateRunning, nil, "", now, false); serr != nil {
+						log.Printf("[bg_task] 回收失败后回退 running 失败 id=%d: %v", row.ID, serr)
+					}
 					result.Errors = append(result.Errors,
-						fmt.Sprintf("杀后台进程 %d 失败（%s）: %v", row.PID, row.SdkTaskID, killErr))
+						fmt.Sprintf("杀后台进程 %d 失败（%s，已保留身份待下轮重试）: %v", row.PID, row.SdkTaskID, killErr))
 				}
 			}
 		}
-		forgetBgProcessIdentity(row.SessionID, row.SdkTaskID)
+		if !killFailed {
+			forgetBgProcessIdentity(row.SessionID, row.SdkTaskID)
+		}
 	}
 	return result, nil
 }

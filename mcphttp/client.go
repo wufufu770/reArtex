@@ -37,9 +37,9 @@ const legacySSEProtocolVersion = "2024-11-05"
 
 const (
 	// MCP 响应体资源上界：SSE 单行/单事件与 JSON 响应体都不得无限增长。
-	maxMCPSSELineBytes      = 1 << 20  // 1 MiB
-	maxMCPSSEEventBytes     = 4 << 20  // 4 MiB（跨行累积）
-	maxMCPJSONResponseBytes = 16 << 20 // 16 MiB
+	maxMCPSSELineBytes      = 4 << 20  // 4 MiB（P2-29：兼容含大段代码/工具 schema 的单行）
+	maxMCPSSEEventBytes     = 16 << 20 // 16 MiB（跨行累积）
+	maxMCPJSONResponseBytes = 32 << 20 // 32 MiB
 )
 
 // readBoundedLine 以固定上界读取一行（含 '\n'），替代无界的 ReadString。

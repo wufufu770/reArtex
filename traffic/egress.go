@@ -808,9 +808,31 @@ var canonicalEgressHeaders = map[string]bool{
 // host 统一按 egressDestinationHost 口径小写去空白：签侧走判定结果（小写），
 // 验侧可能拿到 URL.Hostname()/资产原始 URL 保留大小写，不归一化会让大写主机
 // 的合法拒绝证明验真失败。
+// canonicalEgressURL 规范化签/验两侧 URL：scheme/host 小写、去默认端口与
+// fragment、空路径归一为 "/"（P2-38），消除重定向/代理改写导致的证明失配。
+func canonicalEgressURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return strings.TrimSpace(raw)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	if port := u.Port(); (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		if h := u.Hostname(); h != "" {
+			u.Host = h
+		}
+	}
+	u.Fragment = ""
+	u.RawFragment = ""
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	return u.String()
+}
+
 func egressDenialProof(method, rawURL string, d EgressDecision) string {
 	msg := strings.Join([]string{
-		"artex-egress-deny-v1", method, rawURL, strings.ToLower(strings.TrimSpace(d.Host)), d.ReasonCode, egressTaskHeader(d.TaskID),
+		"artex-egress-deny-v1", strings.ToUpper(method), canonicalEgressURL(rawURL), strings.ToLower(strings.TrimSpace(d.Host)), d.ReasonCode, egressTaskHeader(d.TaskID),
 	}, "\n")
 	mac := hmac.New(sha256.New, egressSecret)
 	mac.Write([]byte(msg))

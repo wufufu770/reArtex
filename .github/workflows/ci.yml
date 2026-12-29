@@ -305,13 +305,14 @@ jobs:
             BASE=$(git rev-parse --verify "${{ github.event.before }}^{commit}" 2>/dev/null || true)
           fi
           if [ -z "$BASE" ]; then
-            # 发版/tag 场景的 before 常是已被强推移除的 tag 对象（无区间可 diff）。
-            # 这里**不做大区间回落**（不用 merge-base 默认分支、也不用上一个 tag）：
-            # 本地分支可能长期领先远端（本仓实测领先 90 个提交、最近 tag 仍是
-            # v0.17.3），任何大区间都会把历史里早已按 A-16 例外流程放行的 Tier-0
-            # 触碰重新扫出来误报，把发版卡死。保持跳过但**响亮说明**，不再静默。
-            echo "⚠️ 无可用基线（event.before 不可解析为 commit）——本次区间硬锁未执行；内容/测试面由 secret-scan all（整树+全历史）、go-test、e2e-smoke 覆盖" >&2
-            exit 0
+            # P2-71：tag 推送/强推场景 event.before 常不可解析；不做大区间回落
+            # （避免历史 A-16 例外误报），但收窄到 HEAD^..HEAD 仍执行区间硬锁。
+            BASE=$(git rev-parse --verify "HEAD^^{commit}" 2>/dev/null || true)
+            if [ -z "$BASE" ]; then
+              echo "⚠️ 连 HEAD^ 都无法解析（浅克隆/初始提交）——本次区间硬锁未执行；由 secret-scan all、go-test、e2e-smoke 覆盖" >&2
+              exit 0
+            fi
+            echo "⚠️ event.before 不可解析，改用窄区间 HEAD^..HEAD 执行 Tier-0 区间硬锁" >&2
           fi
           echo "Tier-0 区间硬锁基线：$BASE（事件 ${{ github.event_name }}）"
           if [ -n "${RSI_ALLOW_TIER0:-}" ]; then

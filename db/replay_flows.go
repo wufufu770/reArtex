@@ -119,6 +119,19 @@ func (d *DB) ReserveWebfuzzQuota(taskID int64, limit int) (int, error) {
 	return used, err
 }
 
+// RefundWebfuzzQuota 连接层失败时返还一次预留配额（P2-54）。
+func (d *DB) RefundWebfuzzQuota(taskID int64) error {
+	if err := d.ensureReplayFlowsSchema(); err != nil {
+		return err
+	}
+	if taskID <= 0 {
+		return nil
+	}
+	_, err := d.Exec(`UPDATE webfuzz_task_budget SET used = used - 1, updated_at = now()
+		WHERE task_id=$1 AND used > 0`, taskID)
+	return err
+}
+
 // CountWebfuzzTaskReplays 查单任务已预留的重放次数（观测面）。
 func (d *DB) CountWebfuzzTaskReplays(taskID int64) (int, error) {
 	if err := d.ensureReplayFlowsSchema(); err != nil {

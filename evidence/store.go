@@ -61,7 +61,13 @@ func verifyFile(path, hash string, length int64) error {
 
 // A new body becomes visible only after a durable write. Failed SQL commits may
 // leave unreferenced files; GC reaps those after a full day's grace period.
+const maxEvidenceBodyBytes = 32 << 20
+
 func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string) (hash string, err error) {
+	// P2-26：读前按期望长度/硬上限约束，防止恶意或损坏归档先写满磁盘再校验。
+	if expectedLength > maxEvidenceBodyBytes {
+		return "", fmt.Errorf("正文超过单文件上限 %d 字节", maxEvidenceBodyBytes)
+	}
 	stage := filepath.Join(s.Dir, ".staging")
 	if err = os.MkdirAll(stage, 0o700); err != nil {
 		return
@@ -72,9 +78,12 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	}
 	defer func() { f.Close(); os.Remove(f.Name()) }()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), r)
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, maxEvidenceBodyBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if n > maxEvidenceBodyBytes {
+		return "", fmt.Errorf("正文超过单文件上限 %d 字节", maxEvidenceBodyBytes)
 	}
 	hash = hex.EncodeToString(h.Sum(nil))
 	if n != expectedLength {
@@ -331,11 +340,28 @@ func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.
 	if err != nil {
 		return nil, 0, err
 	}
-	if err = verifyFile(path, hash, length); err != nil {
+	// P2-24：单 fd 完成常规文件/长度/哈希校验并 Seek(0)，消除
+	// verifyFile → 二次 os.Open 的 TOCTOU 窗口。
+	f, err := os.Open(path)
+	if err != nil {
 		return nil, 0, err
 	}
-	f, err := os.Open(path)
-	return f, length, err
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, 0, fmt.Errorf("证据正文不是常规文件: %s", hash)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil || n != length || hex.EncodeToString(h.Sum(nil)) != hash {
+		f.Close()
+		return nil, 0, fmt.Errorf("证据正文校验失败: %s", hash)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	return f, length, nil
 }
 
 // CopySnapshots is used by both report downloads and portable task archives.
@@ -392,7 +418,23 @@ func (s *Store) InstallSnapshots(ctx context.Context, snapshots []db.TrafficEvid
 
 // WithInstalledSnapshots pins installed bodies until the metadata restore finishes.
 // The callback must not acquire another evidence advisory lock.
+const (
+	maxEvidenceSnapshots   = 1000
+	maxEvidenceTotalBytes  = 256 << 20
+)
+
 func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, source string, restore func() error) error {
+	// P2-26：条目数/总字节上限前置校验，拒绝恶意或损坏归档打满磁盘。
+	if len(snapshots) > maxEvidenceSnapshots {
+		return fmt.Errorf("归档证据快照数 %d 超过上限 %d", len(snapshots), maxEvidenceSnapshots)
+	}
+	var total int64
+	for _, v := range snapshots {
+		total += v.ReqLen + v.RespLen
+		if total > maxEvidenceTotalBytes {
+			return fmt.Errorf("归档证据总字节超过上限 %d", maxEvidenceTotalBytes)
+		}
+	}
 	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error {
 		for _, v := range snapshots {
 			if v.ID != db.TrafficSnapshotID(v) {
