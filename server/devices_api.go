@@ -258,6 +258,11 @@ func (s *Server) devicesCallHandler(w http.ResponseWriter, r *http.Request) {
 			callErr = errDeviceDiagnosticBypassRequired
 			break
 		}
+		// P2-7：诊断旁路绕过出网闸与范围判定，必须叠加操作者身份复核（fail-closed）。
+		if _, deny := s.peakOperatorSession(r); deny != "" {
+			callErr = errors.New("诊断旁路抓包仅限操作者会话：" + deny)
+			break
+		}
 		var cid string
 		cid, callErr = bridge.StartCapture(ctx, id)
 		if callErr == nil {

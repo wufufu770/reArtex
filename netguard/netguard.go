@@ -354,6 +354,10 @@ func (p Policy) checkHostGuard(ctx context.Context, host string) error {
 		if err := checkForbiddenIP(ip); err != nil {
 			return fmt.Errorf("[%s] %w", p.Name, err)
 		}
+		// P2-10：字面 IP 与解析结果同口径过受限段/逃生开关判定。
+		if p.blockedResolvedIP(ip) {
+			return fmt.Errorf("[%s] 目的地字面 IP %s 落在策略受限段", p.Name, ip)
+		}
 		return nil
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, h)
