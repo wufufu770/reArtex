@@ -191,7 +191,12 @@ func webfuzzRecordedExchangeID(ctx context.Context, run *mitmRun, taskID, intent
 // 命中 host / 本次 exchange URL。全部值经占位符绑定，不做 SQL 拼接。
 // $1=taskID，$2=host，$3=exchange URL。
 const webfuzzFindingHostMatch = `(
-	strpos(' ' || lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,'')) || ' ', ' ' || lower($2) || ' ') > 0
+	(strpos(' ' || lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,'')) || ' ',
+	       ' ' || lower($2) || ' ') > 0
+	 OR strpos(' ' || lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,'')) || ' ',
+	       ' ' || lower($2) || ':') > 0
+	 OR strpos(lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,'')),
+	       '://' || lower($2)) > 0)
 	OR EXISTS (
 		SELECT 1 FROM finding_traffic_bindings b
 		JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id

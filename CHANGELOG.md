@@ -1,3 +1,7 @@
+## 0.18.575 — fix(test/边界)：WebFuzz host 端口边界匹配与 netguard reason_code 口径保持
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.574 — fix(P2-50/51)：设备 MITM 启动对账与入图口径确认
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
