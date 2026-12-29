@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -311,5 +312,40 @@ func TestStartStopContext(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Stop 后 Start 未退出")
+	}
+}
+
+// N-7 / P1-15：包装 ErrSkip 的不可重试消费者按跳过记台账，
+// 不触发退避重投、不入 dead，且不中断同事件后续消费者。
+func TestPollOnceSkipDoesNotRetryOrDead(t *testing.T) {
+	fo := &fakeOutbox{processed: map[string]bool{}}
+	if _, err := fo.EnqueueEvent(newTestEvent("evt-skip-1")); err != nil {
+		t.Fatal(err)
+	}
+	d := NewDispatcher(fo, DispatcherOptions{})
+	if err := d.RegisterConsumer("poison", []string{EventHypothesisProposed}, func(_ context.Context, _ DomainEvent) error {
+		return fmt.Errorf("非法载荷: %w", ErrSkip)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	secondRan := false
+	if err := d.RegisterConsumer("healthy", []string{EventHypothesisProposed}, func(_ context.Context, _ DomainEvent) error {
+		secondRan = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := d.PollOnce(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("PollOnce: n=%d err=%v", n, err)
+	}
+	if !secondRan {
+		t.Fatal("不可重试跳过不得中断同事件后续消费者")
+	}
+	if len(fo.marks) != 1 || fo.marks[0] != "evt-skip-1:dispatched" {
+		t.Fatalf("毒丸事件不得入 failed/dead，实际标记=%v", fo.marks)
+	}
+	if !fo.processed["evt-skip-1|poison"] || !fo.processed["evt-skip-1|healthy"] {
+		t.Fatalf("两个消费者都应落台账: %v", fo.processed)
 	}
 }

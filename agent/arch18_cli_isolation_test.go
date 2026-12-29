@@ -111,21 +111,18 @@ func TestArch18BashPlaywrightCLIIsolation(t *testing.T) {
 		})
 	}
 
-	// 2) 显式 --isolated 且无持久化标志的 CLI 调用按既有 Bash 语义放行（不改字节、不破执行链）。
-	t.Run("allow/explicit-isolated", func(t *testing.T) {
+	// 2) P1-8：Bash 侧连同显式 --isolated 的 Playwright CLI 一并拒绝（无 watchdog/
+	// RSS/shm 装配），强制统一走 MCP 隔离通道。
+	t.Run("deny/explicit-isolated-no-watchdog", func(t *testing.T) {
 		_ = os.Remove(marker)
 		cmd := "playwright-cli --isolated open"
 		input := inputOf(cmd)
-		if dec := bash.CheckPermissions(t.Context(), input, pc); dec.Behavior == acperm.Deny {
-			t.Fatalf("显式 --isolated 的 CLI 调用不应被拒：%v", dec.Message)
+		if dec := bash.CheckPermissions(t.Context(), input, pc); dec.Behavior != acperm.Deny {
+			t.Fatalf("Bash 侧显式 --isolated 的 CLI 调用也必须拒绝：%v", dec)
 		}
 		res, err := bash.Call(t.Context(), input, &actool.ToolContext{WorkingDir: dir})
-		if err != nil || res.IsError {
-			t.Fatalf("显式 --isolated 的 CLI 调用应正常执行，err=%v res=%s", err, res.Flatten())
-		}
-		got, err := os.ReadFile(marker)
-		if err != nil || !strings.Contains(string(got), "--isolated open") {
-			t.Fatalf("底层命令未收到原始入参：marker=%q err=%v", got, err)
+		if err != nil || !res.IsError {
+			t.Fatalf("Bash 侧 CLI 调用应被拒绝，err=%v res=%s", err, res.Flatten())
 		}
 	})
 

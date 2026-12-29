@@ -206,7 +206,7 @@ func TestPeakP1OperatorSessionAndNonce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const body = `{"query":"matrix"}`
+	const body = `{"query":"matrix","text":"人工粘贴的方法论正文"}`
 
 	// 缺 UI 头 → 403（人工专属纪律不放宽）。
 	rec := peakP1OperatorHTTP(s, tok, http.MethodPost, "/api/peak-search/search", body, false)

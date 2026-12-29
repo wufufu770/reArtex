@@ -350,6 +350,7 @@ var validationWorkerEnabledState atomic.Int32
 
 func init() {
 	validationWorkerEnabledState.Store(1) // 未显式初始化时默认常开
+	RefreshFeatureSwitches()             // P1-20：分功能独立开关启动快照
 }
 
 // ValidationWorkerEnabled 自动验证队列开关：默认 true；env/settings 缺省或非法值一律 true；

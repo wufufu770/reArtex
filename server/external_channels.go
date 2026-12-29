@@ -61,9 +61,9 @@ const (
 // P1-15 消费者错误分类：events.Dispatcher 对非 nil 返回不记消费台账并退避，
 // 故「非法/不可重试」与「可重试失败」必须明确区分，绝不再 best-effort 返回 nil。
 var (
-	// errExternalChannelSkipped 标记非法事件订阅/载荷（不可重试）：单独记日志，
-	// 不标已处理并落失败观测（Dispatcher 暂无 skip 区分）。
-	errExternalChannelSkipped = errors.New("外部通道事件跳过（不可重试）")
+	// errExternalChannelSkipped 标记非法事件订阅/载荷（不可重试）：包装
+	// events.ErrSkip，Dispatcher 记台账跳过该消费者，不退避重投、不入 dead。
+	errExternalChannelSkipped = fmt.Errorf("外部通道事件跳过（不可重试）: %w", events.ErrSkip)
 	// errExternalChannelRetryable 标记可重试失败：设置读失败、组包失败、目标
 	// 不可达或非 2xx，向上返回触发 Dispatcher 退避重投。
 	errExternalChannelRetryable = errors.New("外部通道广播失败（可重试）")

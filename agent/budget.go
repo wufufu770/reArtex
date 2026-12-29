@@ -276,6 +276,10 @@ func (r *BudgetRunner) PreToolUse(ctx context.Context, name string, input []byte
 // strict_manual 默认全拒；guarded_auto 需四项条件同时满足；full_auto 仍受上游
 // 1.6 冻结与既有硬上限约束。读库失败一律拒绝（fail-closed）。
 func (r *BudgetRunner) expansionGateAllowed(name string, input []byte) (bool, string) {
+	// P1-20：分功能独立开关先于全局 tier 生效；非法值 fail-closed 关闭。
+	if !db.FeatureEnabled(name) {
+		return false, "feature_disabled:" + name
+	}
 	tier := db.CachedExpansionTier()
 	if tier == db.ExpansionTierStrictManual {
 		return db.EvaluateExpansionGate(db.ExpansionGateInput{Tier: tier})

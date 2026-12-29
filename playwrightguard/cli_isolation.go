@@ -9,8 +9,10 @@ import (
 // CLIIsolationGuidance 是 Bash 侧 Playwright CLI 隔离闸的 fail-closed 口径。
 // MCP 通道（mcp__playwright-cli__*）由 server 侧 EnsureMCPIsolation + watchdog
 // 统一装配 --isolated / storage-state / RSS 1.5GiB 整组强杀 / ≥1GB /dev/shm 告警；
-// Bash 路径没有这层装配，故对持久化 profile 与无 --isolated 的调用一律拒绝。
-const CLIIsolationGuidance = "必须显式 --isolated 且不得携带 --persistent/--profile=/--user-data-dir；" +
+// Bash 路径没有 watchdog/RSS/shm/整组回收装配，且词法闸可被 eval / 脚本文件 /
+// 解释器内联 / xargs / 进程替换 / 深度嵌套绕过，故 Bash 一律禁止起浏览器 CLI
+//（即使显式 --isolated 也不放行），浏览器自动化统一走 MCP 隔离通道。
+const CLIIsolationGuidance = "Bash 禁止直起 Playwright CLI（含 --isolated）；" +
 	"浏览器自动化请统一走 MCP 隔离通道 mcp__playwright-cli__*（--isolated + watchdog + " +
 	"RSS 1.5GiB 整组强杀 + /dev/shm ≥1GB 告警）"
 
@@ -18,16 +20,39 @@ const CLIIsolationGuidance = "必须显式 --isolated 且不得携带 --persiste
 type CLIIsolationError struct {
 	Command    string
 	Invocation string
-	Reason     string // "persistent-profile" / "missing-isolated"
+	Reason     string // "bash-cli-forbidden"
 }
 
 func (e *CLIIsolationError) Error() string {
-	switch e.Reason {
-	case "persistent-profile":
-		return fmt.Sprintf("playwrightguard: Bash 调用 %q 使用持久化 profile，违反会话隔离；%s", e.Invocation, CLIIsolationGuidance)
-	default:
-		return fmt.Sprintf("playwrightguard: Bash 调用 %q 缺少 --isolated，禁止经 Bash 起未隔离浏览器；%s", e.Invocation, CLIIsolationGuidance)
+	return fmt.Sprintf("playwrightguard: Bash 调用 %q 禁止直起浏览器 CLI；%s", e.Invocation, CLIIsolationGuidance)
+}
+
+// bashBrowserTokenRe / bashReadOnlyInspect 支撑保守间接调用检测：
+// 含浏览器 CLI 字面量且命令不是纯文本查看时，凡涉及解释器/eval/脚本/包装器/进程替换
+// 一律 fail-closed，堵住 eval / bash <file> / python -c / xargs / <(...) / 深度嵌套等变形。
+var bashBrowserTokenRe = regexp.MustCompile(`(?i)playwright(?:-cli|-mcp)?(?:\.(?:js|mjs|cjs|cmd|exe))?|chromium(?:-browser)?|google-chrome(?:-stable)?`)
+
+func bashBrowserIndirection(command string) bool {
+	if !bashBrowserTokenRe.MatchString(command) {
+		return false
 	}
+	segments, subs := splitShellSegments(command)
+	if len(subs) > 0 {
+		return true
+	}
+	for _, seg := range segments {
+		tokens := tokenizeShellWords(seg)
+		if len(tokens) == 0 {
+			continue
+		}
+		switch cliBaseName(tokens[0]) {
+		case "cat", "grep", "rg", "head", "tail", "sed", "less", "more",
+			"ls", "find", "echo", "printf", "git", "awk", "wc", "file", "stat", "npm":
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // cliForbiddenFlagRe 在已判定存在 Playwright CLI 调用的整条命令上兜底扫描持久化标志：
@@ -48,20 +73,15 @@ type cliInvocation struct {
 // 解析覆盖：分号/管道/&&/||/换行分段、引号与转义、命令替换 $(...)/`...`、
 // env/sudo/timeout 等包装器、npx/npm exec 的包参数、sh -c 嵌套脚本。
 func CheckCLIIsolation(command string) error {
+	if bashBrowserIndirection(command) {
+		return &CLIIsolationError{Command: command, Invocation: command, Reason: "bash-cli-forbidden"}
+	}
 	invs := findPlaywrightCLIInvocations(command, 0)
 	if len(invs) == 0 {
 		return nil
 	}
-	forbidden := cliForbiddenFlagRe.MatchString(command)
-	for _, inv := range invs {
-		if forbidden || hasForbiddenCLIFlag(inv.args) {
-			return &CLIIsolationError{Command: command, Invocation: inv.display, Reason: "persistent-profile"}
-		}
-		if !hasIsolatedCLIFlag(inv.args) {
-			return &CLIIsolationError{Command: command, Invocation: inv.display, Reason: "missing-isolated"}
-		}
-	}
-	return nil
+	// P1-8：Bash 侧一律禁止 Playwright CLI（含 --isolated），强制走 MCP 隔离通道。
+	return &CLIIsolationError{Command: command, Invocation: invs[0].display, Reason: "bash-cli-forbidden"}
 }
 
 func findPlaywrightCLIInvocations(text string, depth int) []cliInvocation {
@@ -185,7 +205,9 @@ func detectPlaywrightCLI(tokens []string) (bool, []string, []string) {
 					break
 				}
 				if strings.HasPrefix(t, "-") && len(t) > 2 && strings.HasSuffix(t, "c") {
-					nested = append(nested, tokens[j+1])
+					if j+1 < len(tokens) {
+						nested = append(nested, tokens[j+1])
+					}
 					break
 				}
 				if !strings.HasPrefix(t, "-") {

@@ -26,13 +26,21 @@ func TestPeakSearchRequiresUIHeader(t *testing.T) {
 	if rec.Code != 403 {
 		t.Fatalf("无 UI 头应 403: %d", rec.Code)
 	}
-	// 带 UI 头 → 通过守卫（检索阶段失败但不是 403）。
-	req = httptest.NewRequest("POST", "/api/peak-search/search", strings.NewReader(`{"query":"x"}`))
+	// 带 UI 头 + 离线粘贴 text → 通过守卫（走 ManualRetriever，不是 403）。
+	req = httptest.NewRequest("POST", "/api/peak-search/search", strings.NewReader(`{"query":"x","text":"人工粘贴正文"}`))
 	req.Header.Set("X-Peak-Search-UI", "1")
 	rec = httptest.NewRecorder()
 	s.peakSearch(rec, req)
 	if rec.Code == 403 {
-		t.Fatalf("带 UI 头不应 403: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("带 UI 头的离线粘贴不应 403: %d %s", rec.Code, rec.Body.String())
+	}
+	// P1-19：纯关键词查询（无 text、非 URL）一律四条件 fail-closed 403。
+	req = httptest.NewRequest("POST", "/api/peak-search/search", strings.NewReader(`{"query":"x"}`))
+	req.Header.Set("X-Peak-Search-UI", "1")
+	rec = httptest.NewRecorder()
+	s.peakSearch(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("纯关键词查询必须 403: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -130,7 +138,7 @@ func TestPeakSearchHumanOnlyMatrix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const body = `{"query":"matrix"}`
+	const body = `{"query":"matrix","text":"人工粘贴的方法论正文"}`
 	for _, tc := range []struct {
 		name   string
 		bearer string // "" = 不带
@@ -159,10 +167,9 @@ func TestPeakSearchHumanOnlyMatrix(t *testing.T) {
 	}
 }
 
-// TestPeakSearchAllNetworkPathwaysFail 全路失败如实报错（卡面：不返回「空结果当
-// 无结论」）：非 URL 关键词查询 → webfetch 拒、MCP 未注册不在链、域直取拒非 URL
-// ⇒ 502 带路径信息。
-func TestPeakSearchAllNetworkPathwaysFail(t *testing.T) {
+// TestPeakSearchKeywordQueryFailClosed P1-19：纯关键词查询不得装配网络检索链
+//（含 MCP 故障转移），前置四条件 fail-closed 403。
+func TestPeakSearchKeywordQueryFailClosed(t *testing.T) {
 	peakResetForTest()
 	s := newPeakTestServer(t)
 	req := httptest.NewRequest("POST", "/api/peak-search/search",
@@ -170,11 +177,8 @@ func TestPeakSearchAllNetworkPathwaysFail(t *testing.T) {
 	req.Header.Set("X-Peak-Search-UI", "1")
 	rec := httptest.NewRecorder()
 	s.peakSearch(rec, req)
-	if rec.Code != 502 {
-		t.Fatalf("全路失败应 502 如实报错: %d %s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), "检索失败") {
-		t.Fatalf("报错应带路径信息: %s", rec.Body.String())
+	if rec.Code != 403 {
+		t.Fatalf("纯关键词查询必须 fail-closed 403: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

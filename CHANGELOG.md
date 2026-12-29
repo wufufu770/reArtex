@@ -1,3 +1,12 @@
+## 0.18.554 — fix(P1-8/P1-15/P1-19/P1-20)：Bash CLI 全禁、事件 skip 语义、尖峰四条件与分功能开关
+
+**P1-8**：`playwrightguard.CheckCLIIsolation` 改为 Bash 侧一律拒绝任何 Playwright CLI（含显式 `--isolated`），并加间接调用保守扫描堵住 `eval`/脚本/解释器/`xargs`/进程替换/深度嵌套/here-string/包装器绕过，强制统一走 MCP 隔离通道；修复 `bash -lc` Stage-1 越界 panic。
+**P1-19**：`peakEvaluateFourConditions` 覆盖所有非粘贴路径，纯关键词查询 fail-closed 403，`task_id=0` 借他任务 finding 修复，`peakMCPRetriever` 端点必须命中 enrich 白名单。
+**P1-20**：新增 `db.FeatureEnabled` 分功能独立开关（`ARTEX_FEATURE_<NAME>_ENABLED`，默认 true 保持既有部署、非法值 fail-closed），在 `BudgetRunner.expansionGateAllowed` 先于全局 tier 生效；`ValidationWorkerEnabled` 默认保持 true。
+**P1-15/N-7**：`events.ErrSkip` sentinel + Dispatcher skip/retry 语义区分，不可重试毒丸事件落台账跳过而不退避入 dead、不中断后续消费者。
+
+**对齐检查**：版本链五处一致；Tier-2；未 `git push`。
+
 ## 0.18.553 — fix(N-1/N-2/N-3/N-4)：溢出目录 chmod 竞态、尖峰审计 fail-open、GC 空转与可信代理
 
 **N-1**：`third_party/norma/tool/helpers.go` `ensureSpillDir` 改用 `O_NOFOLLOW` 打开目录 fd 后 `f.Chmod`，消除 `Lstat→os.Chmod` 跟随软链 TOCTOU。

@@ -353,14 +353,18 @@ func peakEgressAllowed(rawURL string) (bool, string) {
 //  3. 已确认暴露面：finding.status=confirmed 且 asset_ids 关联到真实资产；
 //  4. 允许出网：目标过 netguard 段守卫且命中 enrich 通道最小主机表。
 //
-// 仅实际外网检索（非人工粘贴 + http(s) URL）触发；纯关键词查询与离线粘贴不触网、
-// 不占任务配额，维持人工即席知识查询形态。任一不满足则 DenyReason 非空 ⇒ 403。
+// P1-19（B-1 后复审收口）：所有非人工粘贴（text 为空）路径均属出网路径，
+// 一律过四条件；纯关键词查询与离线粘贴不触网，但纯关键词也不得装配网络检索链。
+// 任一不满足则 DenyReason 非空 ⇒ 403。
 func (s *Server) peakEvaluateFourConditions(ctx context.Context, findingID, taskID int64, query, text string) peakFourConditions {
 	out := peakFourConditions{}
 	target := strings.TrimSpace(query)
-	out.EgressApplicable = strings.TrimSpace(text) == "" &&
-		(strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://"))
+	out.EgressApplicable = strings.TrimSpace(text) == ""
 	if !out.EgressApplicable {
+		return out
+	}
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		out.DenyReason = "外网检索仅接受 http(s) URL；纯关键词查询请改用离线粘贴 text"
 		return out
 	}
 	if s.m == nil || s.m.pg == nil {
@@ -371,7 +375,7 @@ func (s *Server) peakEvaluateFourConditions(ctx context.Context, findingID, task
 	anchor := findingID
 	if anchor > 0 {
 		var ownerTask int64
-		if err := pg.QueryRowContext(ctx, `SELECT COALESCE(task_id,0) FROM findings WHERE id=$1`, anchor).Scan(&ownerTask); err != nil || (taskID > 0 && ownerTask != taskID) {
+		if err := pg.QueryRowContext(ctx, `SELECT COALESCE(task_id,0) FROM findings WHERE id=$1`, anchor).Scan(&ownerTask); err != nil || taskID <= 0 || ownerTask != taskID {
 			out.DenyReason = "锚点 finding_id 不存在或不属于当前 task_id"
 			return out
 		}
@@ -569,6 +573,11 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 		chain = peaksearch.NewChain(&peaksearch.ManualRetriever{})
 		q = req.Text
 	} else {
+		info, ok := peakGateFromCtx(r.Context())
+		if !ok || !info.Conditions.EgressApplicable || info.Conditions.DenyReason != "" {
+			writeErr(w, 403, "尖峰探索外网前置四条件未通过（禁止纯关键词/无锚点出网）")
+			return
+		}
 		retrievers, err := s.peakNetworkRetrievers()
 		if err != nil {
 			writeErr(w, 500, "检索链装配失败: "+err.Error())
@@ -690,6 +699,9 @@ SELECT name, COALESCE(url,'') FROM mcp_servers
 		hay := strings.ToLower(name + " " + endpoint)
 		for _, kw := range keywords {
 			if strings.Contains(hay, kw) {
+				if allowed, _ := peakEgressAllowed(endpoint); !allowed {
+					continue // 未命中 enrich 平台通道白名单的 MCP 端点一律不装配
+				}
 				return &peaksearch.MCPRetriever{NameStr: "mcp:" + name, Endpoint: endpoint, Client: s.peakProxyClient()}, nil
 			}
 		}

@@ -9,6 +9,7 @@ package events
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -17,6 +18,11 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 )
+
+// ErrSkip 标记「不可重试的毒丸事件/非法载荷」：消费者返回包装此错误时，
+// Dispatcher 记消费台账跳过该消费者并继续同事件后续消费者，不退避重投、不入 dead
+//（N-7 / P1-15 补齐 skip 与 retry 的语义区分）。
+var ErrSkip = errors.New("事件不可重试，按跳过处理")
 
 // 重试策略（可观测面与 domain_events 列一一对应）：
 //
@@ -193,6 +199,14 @@ func (d *Dispatcher) dispatch(ctx context.Context, rec *db.DomainEventRecord) {
 			continue
 		}
 		if err := runHandler(ctx, c.fn, ev); err != nil {
+			if errors.Is(err, ErrSkip) {
+				log.Printf("[events] 事件 %s 消费者 %s 判定不可重试，按跳过处理: %v", rec.EventID, c.name, err)
+				if merr := d.store.MarkConsumerProcessed(rec.EventID, c.name); merr != nil {
+					firstErr = fmt.Errorf("记消费台账失败（%s）: %w", c.name, merr)
+					break
+				}
+				continue
+			}
 			firstErr = fmt.Errorf("消费者 %s 处理失败: %w", c.name, err)
 			break
 		}
