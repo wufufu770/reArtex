@@ -505,7 +505,36 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
+	setAuthSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
+}
+
+// setAuthSessionCookie 下发 HttpOnly + Secure（https）+ SameSite=Strict 会话 cookie
+//（P2-8），浏览器侧不再需要把 JWT 放进 localStorage 或脚本可读 cookie。
+func setAuthSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "artex_token",
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   7 * 24 * 60 * 60,
+		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// authLogout 清除 HttpOnly 会话 cookie（前端退出调用）。
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "artex_token",
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // POST /api/auth/change-password — changes the admin password. Requires a valid
@@ -617,5 +646,6 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
+	setAuthSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }

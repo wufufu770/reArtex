@@ -178,8 +178,9 @@ import type {
 } from "@/lib/types";
 
 function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("artex_token");
+  // P2-8：凭据只存于后端 HttpOnly cookie，浏览器同源 fetch 自动携带，
+  // 不再从 localStorage 读取 JWT 或拼 Authorization 头。
+  return null;
 }
 
 // ApiError 带 HTTP 状态码。
@@ -211,10 +212,8 @@ export async function httpRequest(path: string, init?: RequestInit): Promise<Res
   if (r.status === 401) {
     const onLogin = typeof window !== "undefined" && window.location.pathname === "/login";
     if (typeof window !== "undefined" && !onLogin) {
-      localStorage.removeItem("artex_token");
-      const secure = typeof window !== "undefined" && window.location.protocol === "https:" ? "; Secure" : "";
-      // biome-ignore lint/suspicious/noDocumentCookie: 登出时清理 artex_token cookie
-      document.cookie = `artex_token=; path=/; max-age=0; SameSite=Lax${secure}`;
+      localStorage.removeItem("artex_session");
+      void fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
       window.location.href = "/login";
     }
     // 登录页的 401 表示用户名/密码错误；必须用 ApiError 让调用方按状态码分流，
@@ -294,7 +293,7 @@ async function fetchBlob(path: string, hash: string, taskId: number): Promise<Bl
 //
 // Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
 // 凭据绝不进 ?token= query（会落访问日志、Referer 与浏览器历史）：同源生产由
-// EventSource 自动携带 lib/auth.ts 写入的 artex_token cookie，后端 extractToken
+// EventSource 自动携带后端下发的 HttpOnly artex_token cookie，后端 extractToken
 // 已支持该 cookie。保留跨源 NEXT_PUBLIC_SSE_BASE / dev :8787 仅作兼容路径，
 // 风险：EventSource 不能自定义头，跨源不发 cookie（后端 CORS 为 * 且无
 // Allow-Credentials），因此该路径会 401；请通过同源反向代理接入，勿用 query token 绕过。

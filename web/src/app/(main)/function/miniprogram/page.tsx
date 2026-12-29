@@ -313,23 +313,16 @@ export default function MiniprogramPage() {
 
   let runtimeBody: React.ReactNode;
   if (runtimeUrl) {
-    // P2 前端：sandbox 含 allow-scripts + allow-same-origin 等于没有隔离——
-    // 同源文档可自行摘掉 sandbox，并读写宿主 DOM / localStorage / artex_token。
-    // 参照 (main)/mcp/page.tsx 的取舍说明，这里不做「已沙箱隔离」的假声明。
-    // 为何不能直接删 allow-same-origin：/mp-runtime/ 是 wxa-runner dev server
-    // 的同源反代（server/mp_runtime_proxy.go），小程序运行时依赖自身同源
-    // storage/cookie 与相对路径 XHR/WebSocket；去掉后 iframe 变成不透明源，
-    // 运行时会因读不到 storage 且跨源请求缺 CORS 而不可用。
-    // 安全前提：runtimeUrl 是操作者配置的唯一固定测试目标（非 agent 可控），
-    // 应视为与「在浏览器同源直接打开被测 dev server」等价的可信调试面；
-    // 仅对受控靶标启用，不把它当作隔离不可信页面的边界（真隔离需独立浏览器
-    // profile / 单独部署 + postMessage 桥接，属后续设计决策）。
+    // P2-9：移除 allow-same-origin，iframe 变为不透明源，无法摘除 sandbox、
+    // 读写宿主 DOM/cookie/localStorage（后端 JWT 亦已改 HttpOnly cookie）。
+    // /mp-runtime/ 反代会剥离 artex_token cookie（server/mp_runtime_proxy.go）；
+    // 若被测 wxa-runner 依赖同源 storage，需由部署侧将运行时迁至独立子域/端口。
     runtimeBody = (
       <iframe
         src="/mp-runtime/"
         title="小程序运行时"
         className="h-[60vh] w-full border-0"
-        sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+        sandbox="allow-scripts allow-forms allow-popups"
       />
     );
   } else if (runtimeError) {
