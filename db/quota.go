@@ -450,13 +450,20 @@ ON CONFLICT (group_id, period_key) DO NOTHING`, groupID, periodKey); err != nil 
 			limitExpr = "q.budget_tokens"
 		}
 	}
+	// P1-13：群组维度独立 10% 终态缓冲池，与执行主池分列计数；
+	// 旧语义开关下仍回落整池单列口径。
+	resCol, poolGuard := "reserved_tokens", "p.consumed_tokens + p.reserved_tokens + $3 <= "+limitExpr
+	if purpose == QuotaPurposeFinalization && !d.LegacyBudgetWarnOnly() {
+		resCol = "buffer_reserved_tokens"
+		poolGuard = "p.buffer_consumed_tokens + p.buffer_reserved_tokens + $3 <= ((q.budget_tokens + 9) / 10)"
+	}
 	guardSQL := `
 UPDATE group_quota_periods p
-   SET reserved_tokens = p.reserved_tokens + $3, updated_at = now()
+   SET ` + resCol + ` = p.` + resCol + ` + $3, updated_at = now()
   FROM group_quotas q
  WHERE p.group_id = $1 AND p.period_key = $2 AND q.group_id = p.group_id
    AND ` + stateGuard + `
-   AND p.consumed_tokens + p.reserved_tokens + $3 <= ` + limitExpr
+   AND ` + poolGuard
 	res, err := tx.Exec(guardSQL, groupID, periodKey, req.Tokens)
 	if err != nil {
 		return 0, fmt.Errorf("预扣预算失败: %w", err)
@@ -628,12 +635,12 @@ func (d *DB) SettleGroupQuota(reservationID int64, usage QuotaUsage) (QuotaSettl
 	defer tx.Rollback() //nolint:errcheck
 
 	var groupID int64
-	var periodKey, status string
+	var periodKey, status, purpose string
 	var reserved int64
 	err = tx.QueryRow(`
-SELECT group_id, period_key, status, reserved_tokens, COALESCE(task_id,'')
+SELECT group_id, period_key, status, reserved_tokens, COALESCE(task_id,''), purpose
 FROM group_quota_reservations WHERE id=$1 FOR UPDATE`, reservationID).
-		Scan(&groupID, &periodKey, &status, &reserved, &info.TaskID)
+		Scan(&groupID, &periodKey, &status, &reserved, &info.TaskID, &purpose)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return info, ErrQuotaReservationNotHeld
@@ -648,10 +655,14 @@ FROM group_quota_reservations WHERE id=$1 FOR UPDATE`, reservationID).
 	if total <= 0 {
 		total = usage.InputTokens + usage.OutputTokens
 	}
+	resCol, consCol := "reserved_tokens", "consumed_tokens"
+	if purpose == QuotaPurposeFinalization && !d.LegacyBudgetWarnOnly() {
+		resCol, consCol = "buffer_reserved_tokens", "buffer_consumed_tokens"
+	}
 	if _, err := tx.Exec(`
 UPDATE group_quota_periods
-   SET reserved_tokens = GREATEST(reserved_tokens - $3, 0),
-       consumed_tokens = consumed_tokens + $4,
+   SET `+resCol+` = GREATEST(`+resCol+` - $3, 0),
+       `+consCol+` = `+consCol+` + $4,
        updated_at = now()
  WHERE group_id = $1 AND period_key = $2`, groupID, periodKey, reserved, total); err != nil {
 		return info, fmt.Errorf("结算额度周期计数失败: %w", err)
@@ -668,10 +679,15 @@ UPDATE group_quota_reservations
 	// 结算后的瞬时剩余（供阈值预警）：budget - consumed - reserved(周期当前值，
 	// 含其它在途预扣)。
 	info.GroupID, info.PeriodKey = groupID, periodKey
-	var consumed int64
-	if qerr := d.QueryRow(`SELECT budget_tokens, consumed_tokens, reserved_tokens FROM group_quota_periods
-WHERE group_id=$1 AND period_key=$2`, groupID, periodKey).Scan(&info.Budget, &consumed, &reserved); qerr == nil {
-		info.Remaining = info.Budget - consumed - reserved
+	var consumed, bufConsumed, bufReserved int64
+	if qerr := d.QueryRow(`SELECT budget_tokens, consumed_tokens, reserved_tokens,
+		buffer_consumed_tokens, buffer_reserved_tokens FROM group_quota_periods
+WHERE group_id=$1 AND period_key=$2`, groupID, periodKey).Scan(&info.Budget, &consumed, &reserved, &bufConsumed, &bufReserved); qerr == nil {
+		// P1-13：Remaining 反映主池可用；终态缓冲单独计数（不混入主池预警）。
+		info.Remaining = info.Budget - ((info.Budget + 9) / 10) - consumed - reserved
+		if d.LegacyBudgetWarnOnly() {
+			info.Remaining = info.Budget - consumed - reserved - bufConsumed - bufReserved
+		}
 		if info.Remaining < 0 {
 			info.Remaining = 0
 		}
@@ -693,12 +709,12 @@ func (d *DB) ReleaseGroupQuota(reservationID int64) error {
 	defer tx.Rollback() //nolint:errcheck
 
 	var groupID int64
-	var periodKey, status string
+	var periodKey, status, purpose string
 	var reserved int64
 	err = tx.QueryRow(`
-SELECT group_id, period_key, status, reserved_tokens
+SELECT group_id, period_key, status, reserved_tokens, purpose
 FROM group_quota_reservations WHERE id=$1 FOR UPDATE`, reservationID).
-		Scan(&groupID, &periodKey, &status, &reserved)
+		Scan(&groupID, &periodKey, &status, &reserved, &purpose)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrQuotaReservationNotHeld
@@ -708,9 +724,13 @@ FROM group_quota_reservations WHERE id=$1 FOR UPDATE`, reservationID).
 	if status != "held" {
 		return tx.Commit()
 	}
+	resCol := "reserved_tokens"
+	if purpose == QuotaPurposeFinalization && !d.LegacyBudgetWarnOnly() {
+		resCol = "buffer_reserved_tokens"
+	}
 	if _, err := tx.Exec(`
 UPDATE group_quota_periods
-   SET reserved_tokens = GREATEST(reserved_tokens - $2, 0), updated_at = now()
+   SET `+resCol+` = GREATEST(`+resCol+` - $2, 0), updated_at = now()
  WHERE group_id = $1 AND period_key = $2`, groupID, periodKey, reserved); err != nil {
 		return fmt.Errorf("释放额度周期计数失败: %w", err)
 	}
@@ -773,7 +793,7 @@ func (d *DB) sweepExpiredQuotaReservationsOnce(now time.Time, limit int) (int, e
 	defer tx.Rollback() //nolint:errcheck
 
 	rows, err := tx.Query(`
-SELECT id, group_id, period_key, reserved_tokens, reserved_input_tokens, dispatched
+SELECT id, group_id, period_key, reserved_tokens, reserved_input_tokens, dispatched, purpose
 FROM group_quota_reservations
 WHERE status = 'held' AND expires_at <= $1
 ORDER BY id ASC LIMIT $2
@@ -788,11 +808,12 @@ FOR UPDATE SKIP LOCKED`, now, limit)
 		reserved  int64
 		input     int64
 		dispatch  bool
+		purpose   string
 	}
 	batch := []expired{}
 	for rows.Next() {
 		var e expired
-		if err := rows.Scan(&e.id, &e.groupID, &e.periodKey, &e.reserved, &e.input, &e.dispatch); err != nil {
+		if err := rows.Scan(&e.id, &e.groupID, &e.periodKey, &e.reserved, &e.input, &e.dispatch, &e.purpose); err != nil {
 			rows.Close()
 			return 0, fmt.Errorf("读取过期预扣失败: %w", err)
 		}
@@ -808,10 +829,14 @@ FOR UPDATE SKIP LOCKED`, now, limit)
 		if e.dispatch {
 			consumed = e.input
 		}
+		resCol, consCol := "reserved_tokens", "consumed_tokens"
+		if e.purpose == QuotaPurposeFinalization && !d.LegacyBudgetWarnOnly() {
+			resCol, consCol = "buffer_reserved_tokens", "buffer_consumed_tokens"
+		}
 		if _, err := tx.Exec(`
 UPDATE group_quota_periods
-   SET reserved_tokens = GREATEST(reserved_tokens - $3, 0),
-       consumed_tokens = consumed_tokens + $4,
+   SET `+resCol+` = GREATEST(`+resCol+` - $3, 0),
+       `+consCol+` = `+consCol+` + $4,
        updated_at = now()
  WHERE group_id = $1 AND period_key = $2`, e.groupID, e.periodKey, e.reserved, consumed); err != nil {
 			return 0, fmt.Errorf("清扫额度周期计数失败: %w", err)

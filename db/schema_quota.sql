@@ -55,9 +55,14 @@ CREATE TABLE IF NOT EXISTS group_quota_periods (
     period_key      TEXT NOT NULL,
     consumed_tokens BIGINT NOT NULL DEFAULT 0 CHECK (consumed_tokens >= 0),
     reserved_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reserved_tokens >= 0),
+    -- P1-13：群组维度独立 10% 终态缓冲池（与任务维度 task_budget_periods 同口径）
+    buffer_consumed_tokens BIGINT NOT NULL DEFAULT 0 CHECK (buffer_consumed_tokens >= 0),
+    buffer_reserved_tokens BIGINT NOT NULL DEFAULT 0 CHECK (buffer_reserved_tokens >= 0),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (group_id, period_key)
 );
+ALTER TABLE group_quota_periods ADD COLUMN IF NOT EXISTS buffer_consumed_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE group_quota_periods ADD COLUMN IF NOT EXISTS buffer_reserved_tokens BIGINT NOT NULL DEFAULT 0;
 
 -- ---------- group_quota_reservations ----------
 -- 预扣明细：reserve → settle / release 三段式。
