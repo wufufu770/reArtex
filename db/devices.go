@@ -220,6 +220,19 @@ func (d *DB) SetDeviceMITMBinding(deviceID string, projectID, taskID int64, capt
 	return err
 }
 
+// ReconcileAttachedDeviceMITM 启动期对账：进程内回环转发端不跨重启存活，
+// 把上次进程遗留的 attached 行统一标 failed，避免设备继续指向死端口（P2-50）。
+func (d *DB) ReconcileAttachedDeviceMITM(reason string) (int64, error) {
+	tag, err := d.Exec(`
+UPDATE devices SET mitm_state='failed', mitm_reason=$1, mitm_proxy_addr='',
+       mitm_project_id=NULL, mitm_task_id=NULL
+ WHERE mitm_state='attached'`, reason)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected()
+}
+
 // FailDeviceMITM 记录 MITM 代理下发的 fail-closed 判定：清空代理地址与任务归属，
 // 只留原因，杜绝「失败后仍沿用旧代理配置」的旁路。
 func (d *DB) FailDeviceMITM(deviceID, reason string) error {

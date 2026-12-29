@@ -239,6 +239,10 @@ func extractParams(u *url.URL, reqHeader http.Header, reqBody []byte) []map[stri
 
 // ingestExchangeAsset 在证据落库之后执行：allowlist + 非静态过滤 → 提取 → 入图/锚定。
 // 任何一步失败只记日志，绝不影响证据录制本身。
+//
+// P2-51 口径确认：仅在 f.Response != nil（收到响应或 tunnel 建立）时入图；
+// 连接失败与未建立响应的 CONNECT 隧道只保留录制与流量记录，不作为「已发现资产」
+// 入图，避免把不可达/被拒目的地污染资产拓扑。
 func (t *Traffic) ingestExchangeAsset(f *mproxy.Flow, id string, meta exchangeMeta) {
 	h := t.assetIngestor.Load()
 	if h == nil || f == nil || f.Request == nil || f.Request.URL == nil || f.Response == nil {

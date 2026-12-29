@@ -538,6 +538,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := m.pg.EnsureMemoryRetrievalSchema(); err != nil {
 			log.Printf("[boot] EnsureMemoryRetrievalSchema: %v（向量通道将不可用，全文检索不受影响）", err)
 		}
+		// P2-50：进程重启后 DB 遗留 attached 与进程内转发端失配，启动期统一对账为 failed。
+		if n, rerr := m.pg.ReconcileAttachedDeviceMITM("服务重启：进程内 MITM 转发端已失效，请重新 mitm_attach"); rerr != nil {
+			log.Printf("[boot] 设备 MITM attached 对账失败: %v", rerr)
+		} else if n > 0 {
+			log.Printf("[boot] 设备 MITM 启动对账：%d 条遗留 attached 已标 failed", n)
+		}
 		// 对抗复核队列的访问面。适配器把 db 的表形状挡在 agent 包之外 ——
 		// agent 只认「读队列 / 结案」这两个动作，不认表名与列名。
 		// 不注入时那两个工具会返回中文错误而不是崩，但 redteam 也就永远查不到队列。
