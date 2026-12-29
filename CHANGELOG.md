@@ -1,3 +1,7 @@
+## 0.18.587 — fix(P3)：GC 水位/裁决缓存竞态/产物有界读/monitor 归因与旧语义文案
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.586 — fix(P2/P3)：detached goroutine panic 隔离、LLM check 出网守卫与 UTF-8 安全裁剪
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。

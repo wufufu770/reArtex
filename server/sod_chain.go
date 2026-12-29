@@ -215,9 +215,11 @@ func (s *Server) installSoDChain() error {
 	}
 	// 合并闸（方案 v4.1）：三态开关/情报源/种类表/auditor 裁决岗/人工 ask/
 	// cap 计数/影子对照——off 态这些通路全部闲置，行为与旧链一致。
-	if s.auditorCache == nil {
-		s.auditorCache = newAuditorCache()
-	}
+	s.auditorCacheOnce.Do(func() {
+		if s.auditorCache == nil {
+			s.auditorCache = newAuditorCache()
+		}
+	})
 	s.ensureAuditorAgent()
 	s.wireMergedGateDeps(&deps)
 	if err := RegisterSoDChain(deps); err != nil {

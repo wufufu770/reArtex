@@ -152,7 +152,8 @@ type Server struct {
 
 	// 合并闸（方案 v4.1）：auditor 裁决缓存 + 情报源白名单缓存 + 种类表快照。
 	// 版本号失配 / TTL 到期才重查 DB；字段在装配时初始化（setupSoDChain）。
-	auditorCache *auditorCache
+	auditorCache      *auditorCache
+	auditorCacheOnce  sync.Once
 	intelMu      sync.Mutex
 	intelCache   []string
 	intelAt      time.Time

@@ -13,6 +13,7 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -51,14 +52,25 @@ func (s *Server) mpUnpackHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "临时目录创建失败")
 		return
 	}
-	_ = os.Chmod(tmpRoot, 0o700)
+	if err := os.Chmod(tmpRoot, 0o700); err != nil {
+		writeErr(w, 503, "临时目录权限收紧失败")
+		return
+	}
 	tmpDir, err := os.MkdirTemp(tmpRoot, "upload-*")
 	if err != nil {
 		writeErr(w, 503, "临时目录创建失败")
 		return
 	}
-	_ = os.Chmod(tmpDir, 0o700)
-	defer os.RemoveAll(tmpDir)
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		writeErr(w, 503, "临时目录权限收紧失败")
+		return
+	}
+	defer func() {
+		if err := os.RemoveAll(tmpDir); err != nil {
+			log.Printf("[miniprogram-audit] 临时目录清理失败 %s: %v", tmpDir, err)
+		}
+	}()
 	tmp, err := os.OpenFile(filepath.Join(tmpDir, "payload.wxapkg"), os.O_WRONLY|os.O_CREATE|os.O_EXCL|openNoFollow, 0o600)
 	if err != nil {
 		writeErr(w, 503, "临时文件创建失败")

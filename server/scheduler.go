@@ -760,7 +760,9 @@ func (sc *Scheduler) sweepBlobStoreGC() {
 		}
 		return
 	}
-	_ = sc.pg.SetSchedState(schedKeyBlobStoreGC, strconv.FormatInt(now, 10))
+	if err := sc.pg.SetSchedState(schedKeyBlobStoreGC, strconv.FormatInt(now, 10)); err != nil {
+		log.Printf("[blobstore] TTL GC 水位写入失败（下轮重试）: %v", err)
+	}
 }
 
 // sweepKnowledgeCache 每 30 分钟跑一次（G-04）：删 knowledge_cache 里已过期

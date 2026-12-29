@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -197,9 +198,15 @@ func (s *Server) toolReadDesignArtifacts() actool.CoreTool {
 				if !ok {
 					continue
 				}
-				raw, err := os.ReadFile(abs)
+				f, err := os.Open(abs)
 				if err != nil {
 					arts[name] = map[string]any{"path": rel, "error": err.Error()}
+					continue
+				}
+				raw, err := io.ReadAll(io.LimitReader(f, 8<<20+1))
+				f.Close()
+				if err != nil || len(raw) > 8<<20 {
+					arts[name] = map[string]any{"path": rel, "error": "产物超过 8MiB 读取上限"}
 					continue
 				}
 				base := name

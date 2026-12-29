@@ -84,8 +84,13 @@ func (s *Server) onQuotaThreshold(info db.QuotaSettleInfo, level string) {
 	}
 	var body string
 	if db.LegacyBudgetWarnOnly() {
-		// P1-12 / P1-13 旧语义：全量群组预算口径，无 10% 收尾缓冲与 25% 冻结线。
-		body = fmt.Sprintf("【预算预警】群组额度已消耗约 %s%%，剩余不足以支撑长时间任务，请关注或上调预算。", level)
+		// P1-12 / P1-13 旧语义：全量群组预算口径，无 10% 收尾缓冲与 25% 冻结线；
+		// 旧语义只接受数字百分比档位（freeze 单列文案，杜绝 "freeze%"）。
+		if level == "freeze" {
+			body = "【预算冻结】群组额度剩余不足以支撑长时间任务，已冻结二级扩展。"
+		} else {
+			body = fmt.Sprintf("【预算预警】群组额度已消耗约 %s%%，剩余不足以支撑长时间任务，请关注或上调预算。", level)
+		}
 	} else {
 		switch level {
 		case "freeze":

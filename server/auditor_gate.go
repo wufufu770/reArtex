@@ -332,9 +332,11 @@ func (s *Server) auditorCategoriesSummary() string {
 
 // sodAuditorAdjudicator 是装配进 ChainDeps.Adjudicator 的裁决入口。
 func (s *Server) sodAuditorAdjudicator(ctx context.Context, req sod.AuditorRequest) (sod.AuditorVerdict, error) {
-	if s.auditorCache == nil {
-		s.auditorCache = newAuditorCache()
-	}
+	s.auditorCacheOnce.Do(func() {
+		if s.auditorCache == nil {
+			s.auditorCache = newAuditorCache()
+		}
+	})
 	k := s.auditorCache.key(req)
 	if v, ok := s.auditorCache.get(k); ok {
 		return v, nil

@@ -156,10 +156,9 @@ func (s *Server) monitorRepoUpsert(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
-	createdBy := "operator"
-	if req.CreatedBy != nil && strings.TrimSpace(*req.CreatedBy) != "" {
-		createdBy = strings.TrimSpace(*req.CreatedBy)
-	}
+	// P3-8：登记人由服务端 JWT 权威归因，禁止采信客户端自报 created_by。
+	createdBy := runProfileOperator(r, s.jwtKey)
+	_ = req.CreatedBy
 	// API 层 SSRF 策略（存储层形态校验在 db.UpsertMonitorRepo 内再走一道）。
 	for _, u := range []string{req.RepoURL, req.GitHubBaseURL} {
 		if u == "" {
