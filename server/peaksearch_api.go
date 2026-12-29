@@ -518,7 +518,7 @@ func (s *Server) peakSearch(w http.ResponseWriter, r *http.Request) {
 		Repo   string `json:"repo,omitempty"`    // 目标库（strategy/legacy）
 		TaskID int64  `json:"task_id,omitempty"` // 任务 3.1：单任务配额键（>0 才计费）
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}

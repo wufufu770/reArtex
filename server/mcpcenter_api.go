@@ -230,7 +230,7 @@ func (s *Server) mcpPluginSaveHandler(w http.ResponseWriter, r *http.Request) {
 		FrontendEntry string `json:"frontend_entry"`
 		Enabled       *bool  `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}

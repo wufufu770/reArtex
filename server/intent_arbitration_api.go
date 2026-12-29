@@ -8,7 +8,6 @@ package server
 // 全部挂 requireAuth（bizRoutes 同层）。前端冲突块在 0.14.2 接入。
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -56,7 +55,7 @@ func (s *Server) intentConflictReopen(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = decode(r, &req)
 	}
 	if req.Reason == "" {
 		writeErr(w, 400, "重开理由必填（写审计链）")

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
 )
 
@@ -19,7 +18,7 @@ func (s *Server) findingsRerate(w http.ResponseWriter, r *http.Request) {
 		Apply  bool  `json:"apply"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body) // 空 body = 全库 dry-run
+		_ = decode(r, &body) // 空 body = 全库 dry-run
 	}
 	cands, err := pg.RerateFindingCandidates(body.TaskID)
 	if err != nil {

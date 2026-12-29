@@ -796,7 +796,7 @@ func (s *Server) controlCenterResolveException(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req ccExceptionResolveRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体 JSON 非法")
 		return
 	}

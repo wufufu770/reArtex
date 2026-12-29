@@ -8,7 +8,6 @@ package server
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -34,7 +33,7 @@ func (s *Server) mergeFinding(w http.ResponseWriter, r *http.Request) {
 		ChildID                   int64 `json:"child_id"`
 		OverrideSeverityConflict  bool  `json:"override_severity_conflict"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")

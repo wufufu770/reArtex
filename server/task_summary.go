@@ -430,7 +430,7 @@ func (s *Server) taskSummaryPatch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Headline string `json:"headline"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}

@@ -6,7 +6,6 @@ package server
 // 关闭恢复原样（recon 派任务等既有设计能力不受影响）。
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 )
@@ -30,7 +29,7 @@ func (s *Server) conversationSingleLoopSet(w http.ResponseWriter, r *http.Reques
 	var req struct {
 		On *bool `json:"on"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.On == nil {
+	if err := decode(r, &req); err != nil || req.On == nil {
 		writeErr(w, 400, "on 必填（true=锁（剥 spawn_task），false=恢复）")
 		return
 	}

@@ -17,7 +17,6 @@ package server
 // 任务引用关系——Asset.TaskIDs 明确不序列化（越过任务边界），本面不破例。
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -157,7 +156,7 @@ func (s *Server) idscanSignatureSaveHandler(w http.ResponseWriter, r *http.Reque
 		Confidence string `json:"confidence"`
 		Source     string `json:"source"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
@@ -275,7 +274,7 @@ func (s *Server) idscanReviewHandler(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Status string `json:"status"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}

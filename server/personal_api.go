@@ -281,7 +281,7 @@ func (s *Server) personalCreateProject(w http.ResponseWriter, r *http.Request) {
 		Description string `json:"description"`
 		CompanyID   *int64 `json:"company_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -314,7 +314,7 @@ func (s *Server) personalUpdateProject(w http.ResponseWriter, r *http.Request) {
 		Description *string `json:"description"`
 		Status      *string `json:"status"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -417,7 +417,7 @@ func (s *Server) personalCreateObjective(w http.ResponseWriter, r *http.Request)
 		Title     string `json:"title"`
 		Criterion string `json:"criterion"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -467,7 +467,7 @@ func (s *Server) personalUpdateObjective(w http.ResponseWriter, r *http.Request)
 		Criterion *string `json:"criterion"`
 		Status    *string `json:"status"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -636,7 +636,7 @@ func (s *Server) personalPutProfile(w http.ResponseWriter, r *http.Request) {
 		DisplayName string `json:"display_name"`
 		Notes       string `json:"notes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -710,7 +710,7 @@ func (s *Server) personalPutPreference(w http.ResponseWriter, r *http.Request) {
 		PrefKey   string `json:"pref_key"`
 		PrefValue string `json:"pref_value"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -850,7 +850,7 @@ func (s *Server) personalCreateDelegation(w http.ResponseWriter, r *http.Request
 		TaskID    int64           `json:"task_id"`
 		Payload   json.RawMessage `json:"payload"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -963,7 +963,7 @@ func (s *Server) personalApproveDelegationScope(w http.ResponseWriter, r *http.R
 		TaskID    int64  `json:"task_id"`
 		Reason    string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -1165,7 +1165,7 @@ func (s *Server) personalPatchDelegation(w http.ResponseWriter, r *http.Request)
 		State  string `json:"state"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -1326,7 +1326,7 @@ func (s *Server) personalFlagDelegation(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}

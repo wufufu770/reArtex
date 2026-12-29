@@ -9,7 +9,6 @@ package server
 // 矩阵，不存在半新半旧。
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -84,7 +83,7 @@ func (s *Server) notifyCreateTeam(w http.ResponseWriter, r *http.Request) {
 		Name string `json:"name"`
 		Note string `json:"note"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
@@ -149,7 +148,7 @@ func (s *Server) notifyPutTeamRoutes(w http.ResponseWriter, r *http.Request) {
 			Enabled   *bool  `json:"enabled"`
 		} `json:"routes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}

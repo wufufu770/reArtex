@@ -79,7 +79,7 @@ func (s *Server) reconCredentialHandler(w http.ResponseWriter, r *http.Request) 
 	var body struct {
 		Credential string `json:"credential"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
@@ -154,7 +154,7 @@ func (s *Server) reconToggleHandler(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enabled *bool `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enabled == nil {
+	if err := decode(r, &body); err != nil || body.Enabled == nil {
 		writeErr(w, http.StatusBadRequest, "enabled 必填（布尔）")
 		return
 	}

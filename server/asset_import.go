@@ -4,7 +4,6 @@ package server
 // import_assets_from_file 共用 agent.ParseTabularHosts 解析器。
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -26,7 +25,7 @@ func (s *Server) assetImportFile(w http.ResponseWriter, r *http.Request) {
 		TaskID string `json:"task_id"`
 		Path   string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		log.Printf("[assets] 文件导入请求体解析失败: %v", err)
 		writeErr(w, 400, "请求格式错误")
 		return

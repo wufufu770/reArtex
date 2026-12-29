@@ -11,7 +11,6 @@ package server
 // 身份（那由 agents.llm_profile_id 绑定裁定）——监督角色锁定天然成立。
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -73,7 +72,7 @@ func (s *Server) executionProfilePatch(w http.ResponseWriter, r *http.Request) {
 		Mode              *string `json:"mode,omitempty"`
 		EngagementProfile *string `json:"engagement_profile,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大")

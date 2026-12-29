@@ -59,7 +59,7 @@ func (s *Server) taskEscalationDecide(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action string `json:"action"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.Action != "approve" && req.Action != "reject") {
+	if err := decode(r, &req); err != nil || (req.Action != "approve" && req.Action != "reject") {
 		writeErr(w, 400, "action 必填（approve|reject）")
 		return
 	}

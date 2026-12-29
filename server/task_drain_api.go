@@ -13,7 +13,6 @@ package server
 // （source 标注人工）。前端「恢复派发」按钮与本端点同源（A3）。
 
 import (
-	"encoding/json"
 	"net/http"
 )
 
@@ -33,7 +32,7 @@ func (s *Server) taskDrainPost(w http.ResponseWriter, r *http.Request) {
 		Drain  *bool  `json:"drain"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Drain == nil {
+	if err := decode(r, &req); err != nil || req.Drain == nil {
 		writeErr(w, 400, "drain 必填（true=软截止，false=恢复派发）")
 		return
 	}

@@ -167,7 +167,7 @@ func (s *Server) nucleiSaveSourceHandler(w http.ResponseWriter, r *http.Request)
 		Schedule string `json:"schedule"`
 		Enabled  *bool  `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
@@ -224,7 +224,7 @@ func (s *Server) nucleiPatchSourceHandler(w http.ResponseWriter, r *http.Request
 		Enabled  *bool  `json:"enabled"`
 		Schedule string `json:"schedule"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}

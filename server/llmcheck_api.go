@@ -19,7 +19,6 @@ package server
 // 所有路由都在 requireAuth 之内（operator 配置面）。
 
 import (
-	"encoding/json"
 	"errors"
 	"log"
 	"net"
@@ -153,7 +152,7 @@ func llmResolveTarget(vendor, model, baseURL, format string) (llmCheckTarget, er
 func (s *Server) llmCheckHandler(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req llmCheckRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}

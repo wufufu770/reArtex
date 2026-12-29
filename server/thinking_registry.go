@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -182,7 +181,7 @@ func (s *Server) pgThinkingProbe(w http.ResponseWriter, r *http.Request) {
 		Shape            string   `json:"shape"`  // effort|switch（省略时按注册表）
 		Levels           []string `json:"levels"` // 待探测档位；空=用注册表全集
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}

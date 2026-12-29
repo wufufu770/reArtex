@@ -72,7 +72,7 @@ func (s *Server) gapClose(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = decode(r, &req)
 	}
 	if req.Reason == "" {
 		writeErr(w, 400, "闭合理由必填（写审计链）")

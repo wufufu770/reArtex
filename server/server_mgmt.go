@@ -287,7 +287,7 @@ func (s *Server) pgDeleteTasksBatch(w http.ResponseWriter, r *http.Request) {
 		TaskIDs []string `json:"task_ids"`
 		DeleteTaskOptions
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
@@ -503,7 +503,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		// 会话选择器可见性(EDGE E1):false = 藏出 chat 页选择器。
 		ChatVisible *bool `json:"chat_visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}

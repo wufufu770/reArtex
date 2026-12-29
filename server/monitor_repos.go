@@ -148,7 +148,7 @@ func (s *Server) monitorRepoUpsert(w http.ResponseWriter, r *http.Request) {
 	}
 	var req monitorUpsertReq
 	r.Body = http.MaxBytesReader(w, r.Body, monitorMaxBody)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求体不是合法 JSON 或超过大小上限")
 		return
 	}
@@ -249,7 +249,7 @@ func (s *Server) monitorRepoEnable(w http.ResponseWriter, r *http.Request) {
 		Enabled *bool `json:"enabled"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, monitorMaxBody)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+	if err := decode(r, &req); err != nil || req.Enabled == nil {
 		writeErr(w, 400, "请求体需要 {\"enabled\":bool}")
 		return
 	}

@@ -9,7 +9,6 @@ package server
 // 返回快照载荷并记审计——把载荷应用回活动会话的 UI 入口随 M-03。
 
 import (
-	"encoding/json"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -49,7 +48,7 @@ func (s *Server) contextSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req) // 空 body 合法（name 可选）
+	_ = decode(r, &req) // 空 body 合法（name 可选）
 	id, err := agent.SaveTranscriptSnapshot(s.m.pg, s.snapshotStore(), convSessionKey(convID),
 		req.Name, "manual", "human", nil)
 	if err != nil {
@@ -92,7 +91,7 @@ func (s *Server) contextSnapshotRestore(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = decode(r, &req)
 	snap, err := s.m.pg.RestoreContextSnapshot(id)
 	if err != nil {
 		writeErr(w, 404, err.Error())

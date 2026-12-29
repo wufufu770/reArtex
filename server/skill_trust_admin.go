@@ -15,7 +15,6 @@ package server
 //     的量变信号，值得一条显式留痕。
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -55,7 +54,7 @@ func (s *Server) fsSkillTrust(w http.ResponseWriter, r *http.Request) {
 		Tier   string `json:"tier"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, "请求体必须是 JSON: "+err.Error())
 		return
 	}

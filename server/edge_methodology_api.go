@@ -137,7 +137,7 @@ func (s *Server) edgeMethodologiesMerged(w http.ResponseWriter, _ *http.Request)
 
 func (s *Server) edgeMethodologyPut(w http.ResponseWriter, r *http.Request) {
 	var p methodologyPayload
-	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+	if err := decode(r, &p); err != nil {
 		writeErr(w, 400, "请求体非法")
 		return
 	}
@@ -235,7 +235,7 @@ func (s *Server) edgeMethodologyImport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Methodologies []methodologyPayload `json:"methodologies"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求体非法")
 		return
 	}

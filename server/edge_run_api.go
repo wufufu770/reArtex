@@ -10,7 +10,6 @@ package server
 // REST 与工具同权限面（requireAuth 之内，操作者身份）。
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -37,7 +36,7 @@ func (s *Server) edgeRunStart(w http.ResponseWriter, r *http.Request) {
 		MethodologyID string  `json:"methodology_id"`
 		CompanyIDs    []int64 `json:"company_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求体非法")
 		return
 	}

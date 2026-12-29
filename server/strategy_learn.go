@@ -94,7 +94,7 @@ func (s *Server) strategyEdit(w http.ResponseWriter, r *http.Request) {
 		Parameters       *json.RawMessage `json:"parameters"`
 		AppliesTo        *json.RawMessage `json:"applies_to"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -155,7 +155,7 @@ func (s *Server) strategyIngest(w http.ResponseWriter, r *http.Request) {
 		URL  string `json:"url"`
 		Text string `json:"text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
