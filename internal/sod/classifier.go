@@ -180,9 +180,10 @@ func dotSegmentToken(tok string) bool {
 var cmdWriteIndicatorRe = regexp.MustCompile(`(?:^|[;&|]\s*|sudo\s+|nohup\s+)(?:>{1,2}|tee|mv|cp|ln|rm|shred|dd|chmod|chown|truncate)|(?:rm|shred|dd|chmod|chown)`)
 
 func readOnlyCommand(cmd string) bool {
-	// C-CL-1（0.18.115）：改用共享只读判定器（internal/shellcmd）。已知只读命令
-	// 走白名单；未知命令回退写指示符扫描。
-	ok, _ := shellcmd.NoWriteSurface(cmd)
+	// N-P1 / Tier-0：改用严格只读白名单 shellcmd.ReadOnly，不再用宽松的
+	// NoWriteSurface——后者对 python3 -c 'os.open(...)' / install 等解释器或
+	// 包装器内联写面漏判，会让 outside_write 种类被误清为 localSafe/benign。
+	ok, _ := shellcmd.ReadOnly(cmd)
 	return ok
 }
 
