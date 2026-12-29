@@ -332,3 +332,33 @@ func TestEventClaimGenerationCASRejectsStaleFinalization(t *testing.T) {
 		t.Fatalf("最终状态应为 dispatched: status=%s err=%v", status, err)
 	}
 }
+
+func TestEventClaimRenewalStaleGuard(t *testing.T) {
+	d := openTestDB(t)
+	ev := &DomainEventRecord{
+		EventID: "renew-stale-" + strconv.FormatInt(time.Now().UnixNano(), 10),
+		Type:    EventTaskCreated,
+		Payload: json.RawMessage(`{"k":"v"}`),
+	}
+	if _, _, err := d.EnqueueEvent(ev); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM domain_events WHERE event_id=$1`, ev.EventID) })
+	first, err := d.ClaimDueEvents(t.Context(), 10)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("首次认领: n=%d err=%v", len(first), err)
+	}
+	if _, err := d.Exec(`UPDATE domain_events SET next_attempt_at=now()-interval '1 second' WHERE event_id=$1`, ev.EventID); err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.ClaimDueEvents(t.Context(), 10)
+	if err != nil || len(second) != 1 {
+		t.Fatalf("二次认领: n=%d err=%v", len(second), err)
+	}
+	if err := d.RenewEventClaim(ev.EventID, first[0].Attempts); !errors.Is(err, ErrEventClaimStale) {
+		t.Fatalf("旧代次续租必须返回 ErrEventClaimStale，got=%v", err)
+	}
+	if err := d.RenewEventClaim(ev.EventID, second[0].Attempts); err != nil {
+		t.Fatalf("新代次续租应成功: %v", err)
+	}
+}

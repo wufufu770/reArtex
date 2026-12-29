@@ -282,6 +282,26 @@ RETURNING id, attempts, next_attempt_at`, ids, float64(eventClaimLeaseSeconds))
 // ErrEventClaimStale 表示终态写回时认领代次已易主（租约过期被其它实例重领）。
 var ErrEventClaimStale = errors.New("事件认领代次已易主，跳过过期写回")
 
+// RenewEventClaim 心跳续租（P2-22）：只在认领代次未易主时推后租约，
+// 0 行命中返回 ErrEventClaimStale，长消费者不再被其它实例重复认领。
+func (d *DB) RenewEventClaim(eventID string, attempts int) error {
+	if err := d.ensureTaskIntelligenceSchema(); err != nil {
+		return err
+	}
+	tag, err := d.Exec(`
+UPDATE domain_events
+   SET next_attempt_at = now() + make_interval(secs=>$3)
+ WHERE event_id=$1 AND status IN ('pending','failed') AND attempts=$2`,
+		eventID, attempts, float64(eventClaimLeaseSeconds))
+	if err != nil {
+		return err
+	}
+	if n, _ := tag.RowsAffected(); n == 0 {
+		return ErrEventClaimStale
+	}
+	return nil
+}
+
 // MarkEventDispatched 派发成功收尾；带 attempts 时执行代次 CAS，0 行命中返回
 // ErrEventClaimStale，绝不把已被新实例认领的事件覆写为 dispatched。
 func (d *DB) MarkEventDispatched(eventID string, attempts ...int) error {

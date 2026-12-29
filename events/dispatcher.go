@@ -40,6 +40,7 @@ const (
 // OutboxStore 是派发器对 outbox 的窄依赖（*db.DB 结构性满足；测试用 fake）。
 type OutboxStore interface {
 	ClaimDueEvents(ctx context.Context, limit int) ([]*db.DomainEventRecord, error)
+	RenewEventClaim(eventID string, attempts int) error
 	MarkEventDispatched(eventID string, attempts ...int) error
 	MarkEventFailed(eventID, lastErr string, nextAttemptAt time.Time, dead bool, attempts ...int) error
 	MarkConsumerProcessed(eventID, consumer string) error
@@ -184,6 +185,28 @@ func (d *Dispatcher) dispatch(ctx context.Context, rec *db.DomainEventRecord) {
 	d.mu.RLock()
 	consumers := append([]*consumer(nil), d.consumers...)
 	d.mu.RUnlock()
+
+	// P2-22：消费者可能耗时 >60s 租约；每 20s 心跳续租，
+	// 代次易主则停止续租并让旧 dispatcher 收尾走 CAS 跳过写回。
+	renewCtx, stopRenew := context.WithCancel(ctx)
+	defer stopRenew()
+	if rec.Attempts > 0 {
+		go func() {
+			ticker := time.NewTicker(20 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-renewCtx.Done():
+					return
+				case <-ticker.C:
+					if err := d.store.RenewEventClaim(rec.EventID, rec.Attempts); err != nil {
+						log.Printf("[events] 事件 %s 续租失败（代次可能已易主）: %v", rec.EventID, err)
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	var firstErr error
 	for _, c := range consumers {

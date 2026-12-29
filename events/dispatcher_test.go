@@ -57,6 +57,8 @@ func (f *fakeOutbox) ClaimDueEvents(_ context.Context, limit int) ([]*db.DomainE
 	return out, nil
 }
 
+func (f *fakeOutbox) RenewEventClaim(eventID string, attempts int) error { return nil }
+
 func (f *fakeOutbox) MarkEventDispatched(eventID string, attempts ...int) error {
 	f.marks = append(f.marks, eventID+":dispatched")
 	for _, e := range f.events {
