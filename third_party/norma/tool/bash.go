@@ -256,13 +256,22 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 			if cmd.Process != nil {
 				treeKill(cmd.Process)
 			}
-			err = <-waitCh // 等子进程被回收后再读输出，避免竞态
+			// P2-30：kill 后有界等待回收，避免 D 状态/孙进程占着 pipe 使
+			// <-waitCh 永久阻塞 goroutine。
+			select {
+			case err = <-waitCh:
+			case <-time.After(3 * time.Second):
+				err = fmt.Errorf("command cancel wait timed out after kill")
+			}
 		}
 	}
 
 	out := Capture(tc, buf.String())
-	if cctx.Err() == context.DeadlineExceeded {
+	switch cctx.Err() {
+	case context.DeadlineExceeded:
 		return Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
+	case context.Canceled:
+		return Errorf(out + "\n\n[command canceled]"), nil
 	}
 	if err != nil {
 		var ee *exec.ExitError

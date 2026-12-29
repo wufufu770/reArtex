@@ -153,6 +153,7 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 		}
 		defer resp.Body.Close()
 		scan := newSSEScanner(resp.Body)
+		slots := map[int]string{} // output_index → item.id（P2-39 槽键反查）
 		for {
 			event, data, serr := scan.next()
 			if serr == io.EOF {
@@ -165,7 +166,7 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			if data == "" {
 				continue
 			}
-			ev, ok, perr := parseResponsesFrame(event, data)
+			ev, ok, perr := parseResponsesFrameWithSlots(event, data, slots)
 			if perr != nil {
 				yield(StreamEvent{}, perr)
 				return
@@ -196,6 +197,12 @@ func responsesToolSlot(itemID string, outputIndex int) string {
 // StreamEvent. Unrecognized events (response.created, *.in_progress, item.done,
 // content_part.*, etc.) return ok=false and are skipped.
 func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
+	return parseResponsesFrameWithSlots(event, data, nil)
+}
+
+// parseResponsesFrameWithSlots 维护 output_index → item.id 映射：
+// delta 缺 item_id 时反查已建立的 start 槽，避免 start/delta 槽键不一致丢参数。
+func parseResponsesFrameWithSlots(event, data string, slots map[int]string) (StreamEvent, bool, error) {
 	// The event name is authoritative; some gateways omit the SSE `event:` line
 	// and put the discriminator only in the JSON `type` field, so fall back to it.
 	var f struct {
@@ -232,6 +239,9 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	switch kind {
 	case "response.output_item.added":
 		if f.Item.Type == "function_call" {
+			if f.Item.ID != "" && slots != nil {
+				slots[f.OutputIndex] = f.Item.ID
+			}
 			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name, ToolSlot: responsesToolSlot(f.Item.ID, f.OutputIndex)}, true, nil
 		}
 	case "response.output_text.delta":
@@ -244,7 +254,11 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		}
 	case "response.function_call_arguments.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta, ToolSlot: responsesToolSlot(f.ItemID, f.OutputIndex)}, true, nil
+			itemID := f.ItemID
+			if itemID == "" && slots != nil {
+				itemID = slots[f.OutputIndex]
+			}
+			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta, ToolSlot: responsesToolSlot(itemID, f.OutputIndex)}, true, nil
 		}
 	case "response.completed", "response.incomplete":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: "end_turn"}

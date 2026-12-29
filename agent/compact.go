@@ -283,6 +283,14 @@ func summarizeBlocksParallel(ctx context.Context, prov llm.Provider, blocks [][]
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			blockID := fmt.Sprintf("B%d", i+1)
+			// P2-15：子 goroutine panic 必须就地隔离并回退确定性摘要，
+			// 否则未捕获的 goroutine panic 会直接终止整个服务进程。
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[compact] 块 %s 摘要 panic（已隔离）: %v", blockID, r)
+					out[i] = blockDigest(blockID, b)
+				}
+			}()
 			if cs, ok := summarizeBlock(ctx, prov, blockID, b, timeout); ok {
 				out[i] = cs
 			} else {

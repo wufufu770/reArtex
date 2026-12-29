@@ -25,7 +25,15 @@ func acceptsRawInput(t tool.CoreTool) bool {
 // failures become error results. It is safe to call from the streaming
 // executor's goroutines (read-only access to loop config; permission/hook
 // callbacks are the host's responsibility to make safe).
-func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo)) (llm.ContentBlock, []llm.Message) {
+func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo)) (resBlock llm.ContentBlock, extra []llm.Message) {
+	// P2-16：叶子处就地隔离工具 panic，转成 tool error 结果，避免流式执行器的
+	// 子 goroutine panic 终止宿主进程。
+	defer func() {
+		if r := recover(); r != nil {
+			resBlock = llm.ToolResultText(use.ID, fmt.Sprintf("Error: tool %q panic (isolated): %v", use.Name, r), true)
+			extra = nil
+		}
+	}()
 	t, ok := l.in.Tools.Get(use.Name)
 	if !ok {
 		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: unknown tool %q", use.Name), true), nil

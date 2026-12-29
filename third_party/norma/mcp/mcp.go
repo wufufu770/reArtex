@@ -118,6 +118,12 @@ func (c *conn) readLoop(r io.Reader) {
 		}
 	}
 	c.once.Do(func() { close(c.closeCh) })
+	c.mu.Lock()
+	for id, ch := range c.pending {
+		delete(c.pending, id)
+		close(ch)
+	}
+	c.mu.Unlock()
 }
 
 func (c *conn) notify(method string, params any) error {
@@ -133,16 +139,27 @@ func (c *conn) call(ctx context.Context, method string, params any) (json.RawMes
 	ch := make(chan rpcResponse, 1)
 	c.pending[id] = ch
 	err := c.writeLocked(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
+	if err != nil {
+		delete(c.pending, id)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	cleanup := func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}
 	select {
 	case <-ctx.Done():
+		cleanup()
 		return nil, ctx.Err()
 	case <-c.closeCh:
+		cleanup()
 		return nil, fmt.Errorf("mcp: connection closed")
 	case resp := <-ch:
+		cleanup()
 		if resp.Error != nil {
 			return nil, resp.Error
 		}

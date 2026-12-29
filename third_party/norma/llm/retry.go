@@ -43,7 +43,8 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 	retries := cfg.retries()
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient // 避免未配置 HTTPClient 时 nil panic
+		// P2-17：避免回退 http.DefaultClient（Timeout=0）导致上游黑洞挂死请求。
+		client = &http.Client{Timeout: 120 * time.Second}
 	}
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -77,6 +78,8 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 			return nil, fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, msg)
 		}
 		if resp != nil {
+			// 重试前有限排空，让上游可复用 TCP 连接，不让未读响应体堆积。
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 		}
 		if !backoffSleep(ctx, cfg.retryDelay(attempt)) {

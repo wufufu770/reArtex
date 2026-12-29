@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,16 +45,33 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		return Result{}, err
 	}
 	path := resolvePath(tc, in.FilePath)
-	info, err := os.Stat(path)
+	// P2-18：先以 O_NOFOLLOW 打开并 fstat 常规文件 + 字节上限，
+	// 有界读取，避免 GB 级文件/伪文件全量读入 OOM 或 Stat→ReadFile TOCTOU。
+	f, err := os.OpenFile(path, os.O_RDONLY|openNoFollow, 0)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
 	if info.IsDir() {
 		return Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
 	}
-	data, err := os.ReadFile(path)
+	if !info.Mode().IsRegular() {
+		return Errorf(fmt.Sprintf("Error reading %s: not a regular file", in.FilePath)), nil
+	}
+	const maxReadFileBytes = 8 << 20
+	if info.Size() > maxReadFileBytes {
+		return Errorf(fmt.Sprintf("Error reading %s: file exceeds %d bytes cap", in.FilePath, maxReadFileBytes)), nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxReadFileBytes+1))
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+	}
+	if len(data) > maxReadFileBytes {
+		return Errorf(fmt.Sprintf("Error reading %s: file exceeds %d bytes cap", in.FilePath, maxReadFileBytes)), nil
 	}
 	if isBinary(data) {
 		return Text(fmt.Sprintf("[binary file %s not shown — %d bytes]", in.FilePath, len(data))), nil

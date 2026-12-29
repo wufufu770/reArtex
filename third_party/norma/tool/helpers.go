@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -185,8 +186,15 @@ func boundPreview(head, tail, s string, max int) (string, string) {
 // A false negative (legitimate text that happens to contain a marker) only means
 // the guard fails to re-cap already-large output; it never corrupts. The markers
 // are distinctive enough that this is vanishingly rare.
+var (
+	persistedOutputMarkerRe = regexp.MustCompile(`<persisted-output>\[Output too large:[^\n]*?</persisted-output>`)
+	truncatedNoticeRe       = regexp.MustCompile(`(?m)^\.\.\. \[\d+ characters truncated\](?:; \[\d+ lines omitted\])? \.\.\.$`)
+)
+
 func alreadyCaptured(s string) bool {
-	return strings.Contains(s, "<persisted-output>") || strings.Contains(s, "characters truncated]")
+	// P2-2：只认 Capture 实际生成的结构化标记，不再用裸子串
+	//（任意工具输出带 "<persisted-output>" 字面量即可绕过全局输出上限）。
+	return persistedOutputMarkerRe.MatchString(s) || truncatedNoticeRe.MatchString(s)
 }
 
 // CaptureOnce is Capture with an idempotency guard: output a tool already ran
