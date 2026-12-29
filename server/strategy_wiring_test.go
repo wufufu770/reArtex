@@ -497,20 +497,26 @@ func TestStrategySummaryInjectedIntoPlannerRound(t *testing.T) {
 	go s.engine.plannerLoop(ctx, task)
 	task.Notify()
 
-	var req llm.CompletionRequest
-	select {
-	case req = <-requests:
-	case <-time.After(30 * time.Second):
-		t.Fatalf("planner 没有发起模型请求")
-	}
-	blob, err := json.Marshal(req.Messages)
-	if err != nil {
-		t.Fatalf("序列化请求: %v", err)
-	}
-	text := string(blob)
-	if !strings.Contains(text, summary) {
-		t.Fatalf("planner 的输入里没有策略摘要 %q；provider=%q；消息长度=%d",
-			summary, s.engine.strategyProvider(wiringTaskID(t, task)), len(text))
+	// 共享测试库里有前序用例泄漏的后台监督环，可能先发来一条尚未加载策略快照的
+	// 规划请求；在 30s 内等待真正包含本用例策略摘要的那条 planner 请求。
+	deadline := time.After(30 * time.Second)
+	var text, lastText string
+	for text == "" {
+		var req llm.CompletionRequest
+		select {
+		case req = <-requests:
+			blob, err := json.Marshal(req.Messages)
+			if err != nil {
+				t.Fatalf("序列化请求: %v", err)
+			}
+			lastText = string(blob)
+			if strings.Contains(lastText, summary) {
+				text = lastText
+			}
+		case <-deadline:
+			t.Fatalf("planner 的输入里没有策略摘要 %q；provider=%q；最后消息长度=%d 内容前 600=%s",
+				summary, s.engine.strategyProvider(wiringTaskID(t, task)), len(lastText), lastText[:min(600, len(lastText))])
+		}
 	}
 	if strings.Contains(text, "WIRINGSTEPBODY") {
 		t.Fatalf("planner 的输入里出现了策略正文（steps）：注入路径只能带摘要")

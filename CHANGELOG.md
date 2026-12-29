@@ -1,3 +1,9 @@
+## 0.18.558 — fix(test)：策略摘要接线用例容忍共享库顺序噪声
+
+`full_serial_557` 诊断证实宿主 `strategyProvider` 已返回本用例策略摘要，仅共享库前序用例泄漏的后台监督环先发来一条不含摘要的规划请求；用例改为在 30s 内等待真正包含策略摘要的请求，并保留失败诊断。不改任何生产判定。
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.557 — fix(test)：策略摘要接线用例显式装配宿主 provider
 
 `full_serial_556` 仅余 `TestStrategySummaryInjectedIntoPlannerRound` 在共享库顺序下失败；测试侧显式调用 `planner.SetStrategyContextProvider(s.engine.strategyProvider)` 并加失败诊断，不改任何生产判定。
