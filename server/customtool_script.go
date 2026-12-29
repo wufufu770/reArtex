@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -13,6 +14,9 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/internal/agentcred"
+	"github.com/Autumn-27/artex/internal/sodpolicy"
+	"github.com/Autumn-27/artex/pathguard"
+	"github.com/Autumn-27/artex/playwrightguard"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -63,6 +67,17 @@ func (s *Server) runScriptTool(ctx context.Context, call scriptToolCall) (actool
 			workDir = call.TC.WorkingDir
 		}
 		sessionEnv = call.TC.Env
+	}
+	// 自定义脚本同样补过 Bash 侧安全闸，防止经解释器内联代码绕过 CLI 隔离、
+	// 路径守卫与锁定安全基线。
+	if err := playwrightguard.CheckCLIIsolation(spec.Code); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if reason, hit := sodpolicy.BaselineHit("Bash", []byte(spec.Code)); reason != "" {
+		return actool.Errorf(fmt.Sprintf("自定义脚本命中锁定安全基线（%s: %s），拒绝执行", reason, hit)), nil
+	}
+	if err := pathguard.Check("Bash", []byte(spec.Code), workDir); err != nil {
+		return actool.Errorf("自定义脚本路径守卫拒绝: " + err.Error()), nil
 	}
 	body, err := execPython(ctx, pythonRun{
 		Interp:    interp,

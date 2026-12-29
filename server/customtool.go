@@ -16,7 +16,10 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/sodpolicy"
 	"github.com/Autumn-27/artex/netguard"
+	"github.com/Autumn-27/artex/pathguard"
+	"github.com/Autumn-27/artex/playwrightguard"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -349,8 +352,25 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 	}
 	cmd := renderTemplate(spec.Command, params, shellQuote)
 	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
-	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
+	// 代理 env/输出溢出。但渲染后的命令串必须补过 Bash 侧同款安全闸，
+	// 否则自定义工具成为 wrapCLIIsolation / pathguard / SoD 基线的结构性旁路。
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
+	if err := playwrightguard.CheckCLIIsolation(cmd); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if reason, hit := sodpolicy.BaselineHit("Bash", bashIn); reason != "" {
+		return actool.Errorf(fmt.Sprintf("自定义命令命中锁定安全基线（%s: %s），拒绝执行", reason, hit)), nil
+	}
+	workDir := ""
+	if tc != nil {
+		workDir = tc.WorkingDir
+	}
+	if err := pathguard.Check("Bash", bashIn, workDir); err != nil {
+		return actool.Errorf("自定义命令路径守卫拒绝: " + err.Error()), nil
+	}
+	if err := pathguard.CheckInputPaths("Bash", bashIn, workDir); err != nil {
+		return actool.Errorf("自定义命令入参路径守卫拒绝: " + err.Error()), nil
+	}
 	if spec.TimeoutMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
