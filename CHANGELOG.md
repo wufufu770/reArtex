@@ -1,3 +1,11 @@
+## 0.18.555 — fix(batch4/5)：审计吞错收口、部署配置示例与 CI 第五腿负向探针
+
+**批次 4（P2 观测收口）**：`knowledge_engine.go` sink 路径合并审计错误；`skill_trust_admin.go` 改 JWT 派生 actor + `appendSecurityAudit`；`credbreaker.go`/`conversations.go`/`agent/knowledge.go` 治理与删键写入失败补日志。
+
+**批次 5（文档/卫生）**：N-9 移除 `docs/SECURITY-HARDENING.md` 唯一 6 列错列行；P2-70 移除 `.gitignore` 的 `/docs/` 忽略；`.env.example` 补 `ARTEX_PLATFORM_CHANNELS`、`ARTEX_EXPANSION_TIER`、`ARTEX_VALIDATION_WORKER_ENABLED`、`ARTEX_TRUSTED_PROXY_CIDR`、`ARTEX_FEATURE_*_ENABLED` 注释示例；`ci.yml` 版本链负向探针补 `release_notes` / `missing_release_notes` 两腿。
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.554 — fix(P1-8/P1-15/P1-19/P1-20)：Bash CLI 全禁、事件 skip 语义、尖峰四条件与分功能开关
 
 **P1-8**：`playwrightguard.CheckCLIIsolation` 改为 Bash 侧一律拒绝任何 Playwright CLI（含显式 `--isolated`），并加间接调用保守扫描堵住 `eval`/脚本/解释器/`xargs`/进程替换/深度嵌套/here-string/包装器绕过，强制统一走 MCP 隔离通道；修复 `bash -lc` Stage-1 越界 panic。

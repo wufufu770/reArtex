@@ -640,8 +640,10 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	if err != nil {
 		finishReason = err.Error()
 		if ctx.Err() == nil {
-			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
-				Summary: "（出错：" + err.Error() + "）", Detail: err.Error()})
+			if _, aerr := pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+				Summary: "（出错：" + err.Error() + "）", Detail: err.Error()}); aerr != nil {
+				log.Printf("[conversations] 错误活动记录写入失败 conv=%d: %v", c.ID, aerr)
+			}
 		}
 	} else {
 		finishStatus, finishReason = "completed", ""

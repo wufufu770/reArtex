@@ -176,7 +176,9 @@ func newCredBreakerRegistry(pg *db.DB) *credbreaker.Breaker {
 			auditFailed.Store(true)
 			errText += "（安全审计写入失败，audit_recorded=false）"
 		}
-		_ = pg.InsertLLMRecord(&db.LLMRecord{Worker: "governance", Model: fmt.Sprintf("profile #%d → %s", k.ProfileID, k.Host), Status: status, Error: errText})
+		if ierr := pg.InsertLLMRecord(&db.LLMRecord{Worker: "governance", Model: fmt.Sprintf("profile #%d → %s", k.ProfileID, k.Host), Status: status, Error: errText}); ierr != nil {
+			log.Printf("[credbreaker] 熔断治理账本写入失败 profile=%d host=%s: %v", k.ProfileID, k.Host, ierr)
+		}
 	}
 	onOpen := func(k credbreaker.Key, st credbreaker.State) {
 		msg := fmt.Sprintf("凭据熔断：profile #%d 对 %s 连续 %d 次 401/403，断路至 %s（更换凭据或等待后自动恢复）",

@@ -74,8 +74,8 @@ func (s *Server) fsSkillTrust(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "写入信任记录失败: "+err.Error())
 		return
 	}
-	if _, err := pg.AppendAuditEvent(db.AuditEvent{
-		Actor:    "operator",
+	if _, err := appendSecurityAudit(pg, db.AuditEvent{
+		Actor:    runProfileOperator(r, s.jwtKey),
 		ToolName: "skills",
 		Action:   "skill.trust",
 		Source:   "operator",

@@ -94,7 +94,9 @@ func cachedKnowledgeRetrieveTTL(pg *db.DB, scope, query string, topK int, filter
 		}
 		if knowledgeResultSensitive(scope, out) {
 			// 命中敏感：删键弃用，按 miss 走真检索。
-			_, _ = pg.Exec(`DELETE FROM knowledge_cache WHERE cache_key=$1`, key)
+			if _, derr := pg.Exec(`DELETE FROM knowledge_cache WHERE cache_key=$1`, key); derr != nil {
+				log.Printf("[knowledge-cache] 敏感命中删键失败（按 miss 继续）: %v", derr)
+			}
 		} else {
 			return out, true, nil
 		}

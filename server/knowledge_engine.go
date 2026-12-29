@@ -304,7 +304,9 @@ func (e *KnowledgeEngine) RejectUnsafeWrite(target string) error {
 			Payload: payload, Source: "knowledge_engine",
 		}
 		if e.auditSink != nil {
-			_, _ = e.auditSink(ev)
+			if _, sinkErr := e.auditSink(ev); sinkErr != nil {
+				return fmt.Errorf("%w（审计留痕失败: %v）", ErrUnsafeKnowledgeWriteTarget, sinkErr)
+			}
 		} else if _, err := e.pg.AppendAuditEvent(ev); err != nil {
 			// 审计失败不掩盖拒绝本身：错误仍返回，拒绝已生效。
 			return fmt.Errorf("%w（审计留痕失败: %v）", ErrUnsafeKnowledgeWriteTarget, err)
