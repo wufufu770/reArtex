@@ -96,8 +96,19 @@ func (d *DB) EnsureDeleteApprovalCredentialsSchema() error {
 	if _, ok := deleteApprovalCredentialsSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(deleteApprovalCredentialsSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(deleteApprovalCredentialsSchemaSQL); err != nil {
 		return fmt.Errorf("应用删除审批回放凭证 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	deleteApprovalCredentialsSchemaReady.Store(d.DB, struct{}{})
 	return nil

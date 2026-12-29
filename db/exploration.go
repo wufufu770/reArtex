@@ -1260,6 +1260,27 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	}
 	defer tx.Rollback()
 
+	// P2-I：统一锁序 findings → exploration_nodes（与 ApplyFindingLevels 一致），
+	// 先按 id 升序锁住本探索下的 finding 行，再锁意图节点，避免 AB-BA 40P01 死锁。
+	rows, err := tx.Query(`SELECT id FROM findings
+		WHERE node_id IN (SELECT id FROM exploration_nodes WHERE exploration_id=$1)
+		ORDER BY id FOR UPDATE`, s.expID)
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		var fid int64
+		if err := rows.Scan(&fid); err != nil {
+			rows.Close()
+			return out, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return out, err
+	}
+	rows.Close()
+
 	// 锁定意图行确认存在(幂等:已删则 not found)。状态不校验——真删除对任何状态成立,
 	// running 的 worker 由调用方先停。
 	if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes

@@ -27,8 +27,19 @@ func (d *DB) EnsureHealthSchema() error {
 	if _, ok := healthSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(healthSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(healthSchemaSQL); err != nil {
 		return fmt.Errorf("应用 health schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	healthSchemaReady.Store(d.DB, struct{}{})
 	return nil

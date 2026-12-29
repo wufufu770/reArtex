@@ -233,8 +233,19 @@ var taskCommandRuleSchemaReady sync.Map
 //
 // 幂等：约束已放行 'command_regex' 时立刻返回，什么都不做。
 func (d *DB) EnsureTaskInterceptSchema() error {
-	if _, err := d.Exec(taskCommandRuleKindDDL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(taskCommandRuleKindDDL); err != nil {
 		return fmt.Errorf("放宽任务拦截规则 kind 约束失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	return nil
 }

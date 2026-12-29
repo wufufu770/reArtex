@@ -257,8 +257,19 @@ func (d *DB) EnsureSessionSchema() error {
 	if err := d.EnsureStrategySchema(); err != nil {
 		return fmt.Errorf("应用策略库 schema 失败: %w", err)
 	}
-	if _, err := d.Exec(sessionSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(sessionSchemaSQL); err != nil {
 		return fmt.Errorf("应用会话 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	if err := d.backfillSessions(); err != nil {
 		return fmt.Errorf("回填会话失败: %w", err)

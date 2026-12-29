@@ -24,8 +24,19 @@ func (d *DB) EnsureInterceptToolScopeSchema() error {
 	if _, ok := interceptScopeSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(interceptScopeSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(interceptScopeSchemaSQL); err != nil {
 		return fmt.Errorf("应用拦截规则 tool_scope schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	interceptScopeSchemaReady.Store(d.DB, struct{}{})
 	return nil

@@ -39,8 +39,19 @@ func (d *DB) EnsureWorkerKnowledgeSchema() error {
 	if _, ok := workerKnowledgeSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(workerKnowledgeSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(workerKnowledgeSchemaSQL); err != nil {
 		return fmt.Errorf("应用 worker knowledge schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	workerKnowledgeSchemaReady.Store(d.DB, struct{}{})
 	return nil

@@ -87,10 +87,21 @@ func (d *DB) EnsureInterceptReapSchema() error {
 	if d == nil || d.DB == nil {
 		return nil
 	}
-	if _, err := d.Exec(`
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(`
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS owner TEXT;
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;`); err != nil {
 		return fmt.Errorf("应用审批等待者 owner/心跳 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	return nil
 }

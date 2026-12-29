@@ -34,8 +34,19 @@ func (d *DB) EnsureMCPPluginsSchema() error {
 	if _, ok := mcpPluginsSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(mcpPluginsSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(mcpPluginsSchemaSQL); err != nil {
 		return err
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	mcpPluginsSchemaReady.Store(d.DB, struct{}{})
 	return nil

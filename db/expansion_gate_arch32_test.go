@@ -280,7 +280,7 @@ func TestArch32ValidationWorkerSwitchDefaultsOn(t *testing.T) {
 		env  string
 		want bool
 	}{
-		{"", true}, {"  ", true}, {"garbage", true}, {"true", true}, {"1", true},
+		{"", true}, {"  ", true}, {"garbage", false}, {"true", true}, {"1", true},
 		{"false", false}, {"0", false}, {"FALSE", false},
 	} {
 		t.Setenv(ValidationWorkerEnvKey, tc.env)
@@ -288,13 +288,13 @@ func TestArch32ValidationWorkerSwitchDefaultsOn(t *testing.T) {
 			t.Fatalf("ARTEX_VALIDATION_WORKER_ENABLED=%q → %v, want %v", tc.env, got, tc.want)
 		}
 	}
-	// 无效 settings 值同样回退 true（与 env 同口径：缺省/无效一律常开）。
+	// 无效 settings 值同样 fail-closed 关闭（与 env 同口径：缺省常开、非法关闭）。
 	t.Setenv(ValidationWorkerEnvKey, "")
 	if err := d.SetSetting(key, "bogus"); err != nil {
 		t.Fatal(err)
 	}
-	if !ValidationWorkerEnabled(d) {
-		t.Fatal("无效 settings 值不得关闭 worker（缺省/无效一律 true）")
+	if ValidationWorkerEnabled(d) {
+		t.Fatal("无效 settings 值必须 fail-closed 关闭 worker")
 	}
 	if err := d.SetSetting(key, "false"); err != nil {
 		t.Fatal(err)

@@ -24,8 +24,19 @@ func (d *DB) EnsureEdge2Schema() error {
 	if _, ok := edge2SchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(edge2SchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(edge2SchemaSQL); err != nil {
 		return fmt.Errorf("应用方法论配置 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	edge2SchemaReady.Store(d.DB, struct{}{})
 	return nil

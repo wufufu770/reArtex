@@ -69,8 +69,19 @@ func (d *DB) EnsureMemorySchema() error {
 	if _, ok := memorySchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(memorySchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(memorySchemaSQL); err != nil {
 		return fmt.Errorf("应用记忆 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	memorySchemaReady.Store(d.DB, struct{}{})
 	return nil

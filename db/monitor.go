@@ -42,8 +42,19 @@ func (d *DB) EnsureMonitorSchema() error {
 	if _, ok := monitorSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(monitorSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(monitorSchemaSQL); err != nil {
 		return fmt.Errorf("应用 monitor schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	monitorSchemaReady.Store(d.DB, struct{}{})
 	return nil

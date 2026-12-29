@@ -22,8 +22,19 @@ func (d *DB) EnsureRenderImagesSchema() error {
 	if _, ok := renderImagesSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(renderImagesSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(renderImagesSchemaSQL); err != nil {
 		return fmt.Errorf("应用渲染图 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	renderImagesSchemaReady.Store(d.DB, struct{}{})
 	return nil
@@ -49,7 +60,7 @@ type RenderImage struct {
 	Width      int       `json:"width"`
 	Height     int       `json:"height"`
 	Size       int64     `json:"size"`
-	Page       int       `json:"page"`       // 附件页页码（1 基）；标注图为 0
+	Page       int       `json:"page"`        // 附件页页码（1 基）；标注图为 0
 	SourceName string    `json:"source_name"` // attachment_page：源附件文件名
 	CreatedAt  time.Time `json:"created_at"`
 }

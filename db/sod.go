@@ -46,8 +46,19 @@ func (d *DB) EnsureSoDSchema() error {
 	if _, ok := sodSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(sodSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(sodSchemaSQL); err != nil {
 		return fmt.Errorf("应用 SoD schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	sodSchemaReady.Store(d.DB, struct{}{})
 	return nil

@@ -30,8 +30,19 @@ func (d *DB) EnsureInterceptRuleEpochSchema() error {
 	if _, ok := interceptRuleEpochSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(interceptRuleEpochSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(interceptRuleEpochSchemaSQL); err != nil {
 		return fmt.Errorf("应用拦截规则版本 epoch schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	interceptRuleEpochSchemaReady.Store(d.DB, struct{}{})
 	return nil

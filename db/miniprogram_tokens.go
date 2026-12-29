@@ -34,8 +34,19 @@ func (d *DB) EnsureMiniprogramSchema() error {
 	if _, ok := miniprogramSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(miniprogramSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(miniprogramSchemaSQL); err != nil {
 		return fmt.Errorf("应用小程序渗透 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	miniprogramSchemaReady.Store(d.DB, struct{}{})
 	return nil

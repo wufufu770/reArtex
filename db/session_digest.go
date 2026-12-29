@@ -41,8 +41,19 @@ func (d *DB) EnsureSessionDigestSchema() error {
 	if err := d.EnsureSessionSchema(); err != nil {
 		return fmt.Errorf("应用会话 schema 失败: %w", err)
 	}
-	if _, err := d.Exec(sessionDigestSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(sessionDigestSchemaSQL); err != nil {
 		return fmt.Errorf("应用收件条 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	sessionDigestSchemaReady.Store(d.DB, struct{}{})
 	return nil

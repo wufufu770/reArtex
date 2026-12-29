@@ -1,3 +1,7 @@
+## 0.18.585 — fix(P2/db)：78 个懒 DDL 纳入迁移锁、findings/exploration 锁序与非法验证开关 fail-closed
+
+**对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
+
 ## 0.18.584 — docs(P2-52/53/34)：移除 storage-state/Burp 通道虚假承诺与 Phase-4 死码状态声明
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。

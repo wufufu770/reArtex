@@ -34,8 +34,19 @@ func (d *DB) EnsureReconSchema() error {
 	if _, ok := reconSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(reconSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(reconSchemaSQL); err != nil {
 		return err
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	reconSchemaReady.Store(d.DB, struct{}{})
 	return nil

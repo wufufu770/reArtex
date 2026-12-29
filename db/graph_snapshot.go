@@ -50,8 +50,19 @@ func (d *DB) EnsureGraphSnapshotSchema() error {
 	if _, ok := graphSnapshotSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(graphSnapshotSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(graphSnapshotSchemaSQL); err != nil {
 		return fmt.Errorf("应用 graph snapshot schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	graphSnapshotSchemaReady.Store(d.DB, struct{}{})
 	return nil

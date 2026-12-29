@@ -216,8 +216,19 @@ func (d *DB) EnsureTaskDifficultySchema() error {
 	if _, ok := taskDifficultySchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(taskDifficultySchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(taskDifficultySchemaSQL); err != nil {
 		return fmt.Errorf("应用任务难度 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	taskDifficultySchemaReady.Store(d.DB, struct{}{})
 	return nil
@@ -232,8 +243,19 @@ func (d *DB) EnsureTaskExecutionModeSchema() error {
 	if _, ok := taskExecutionModeSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(taskExecutionModeSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(taskExecutionModeSchemaSQL); err != nil {
 		return fmt.Errorf("应用任务执行模式 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	taskExecutionModeSchemaReady.Store(d.DB, struct{}{})
 	return nil
@@ -248,8 +270,19 @@ func (d *DB) EnsureTaskGradeSchema() error {
 	if _, ok := taskGradeSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(taskGradeSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(taskGradeSchemaSQL); err != nil {
 		return fmt.Errorf("应用任务评级 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	taskGradeSchemaReady.Store(d.DB, struct{}{})
 	return nil
@@ -496,15 +529,15 @@ type TaskCreateOptions struct {
 	// 默认 false —— 所有 CreateTask* / CreateTaskWithOptions 空 scope 一律
 	// ErrTaskCompanyIDsEmpty fail-closed。置 true 时必须同时给
 	// EmptyScopeActor 与 EmptyScopeReason，写进建任务域事件与服务端日志留痕。
-	AllowEmptyScope      bool
-	EmptyScopeActor      string
-	EmptyScopeReason     string
+	AllowEmptyScope  bool
+	EmptyScopeActor  string
+	EmptyScopeReason string
 	// CompanyScopeSource / CompanyScopeReason 记录本任务企业 scope 的权威来源与理由，
 	// 写入 task_scope(source, reason)，使模型继承与人工授权在审计面可区分。
 	// 空值沿用历史默认 'manual'（向后兼容），非法来源 fail-closed 拒绝。
-	CompanyScopeSource string
-	CompanyScopeReason string
-	LLMProfileIDs      []int64
+	CompanyScopeSource   string
+	CompanyScopeReason   string
+	LLMProfileIDs        []int64
 	TimeoutSeconds       int
 	PlanHeartbeatSeconds int
 	// CoverageEnabled 是「资产覆盖度功能」开关;nil=默认开(true)，让不关心该开关的创建

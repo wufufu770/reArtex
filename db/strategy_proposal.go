@@ -258,8 +258,19 @@ func (d *DB) EnsureStrategyProposalSchema() error {
 	if _, ok := strategyProposalSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(strategyProposalSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(strategyProposalSchemaSQL); err != nil {
 		return fmt.Errorf("应用策略提议层 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	strategyProposalSchemaReady.Store(d.DB, struct{}{})
 	return nil

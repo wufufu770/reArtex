@@ -27,8 +27,19 @@ func (d *DB) EnsureIntent2Schema() error {
 	if _, ok := intent2SchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(intent2SchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(intent2SchemaSQL); err != nil {
 		return fmt.Errorf("应用意图冲突 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	intent2SchemaReady.Store(d.DB, struct{}{})
 	return nil

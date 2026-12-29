@@ -353,11 +353,12 @@ var validationWorkerEnabledState atomic.Int32
 
 func init() {
 	validationWorkerEnabledState.Store(1) // 未显式初始化时默认常开
-	RefreshFeatureSwitches()             // P1-20：分功能独立开关启动快照
+	RefreshFeatureSwitches()              // P1-20：分功能独立开关启动快照
 }
 
-// ValidationWorkerEnabled 自动验证队列开关：默认 true；env/settings 缺省或非法值一律 true；
-// 任一显式 false 才停 worker（调用方必须同时执行 drain/人工接管补偿）。
+// ValidationWorkerEnabled 自动验证队列开关：缺省（env/settings 未设置）默认 true 常开；
+// 显式 false 或**非法值**一律 fail-closed 关闭（调用方执行 drain/人工接管补偿），
+// 与同文件 ExpansionTier 非法值锁死 strict_manual 的纪律对齐。
 func ValidationWorkerEnabled(d *DB) bool {
 	envVal, envOK := os.LookupEnv(ValidationWorkerEnvKey)
 	envOn := true
@@ -365,7 +366,8 @@ func ValidationWorkerEnabled(d *DB) bool {
 		var valid bool
 		envOn, valid = parseStrictBool(envVal)
 		if !valid {
-			log.Printf("[arch32] %s=%q 不是合法布尔，按默认 true（常开）处理", ValidationWorkerEnvKey, envVal)
+			log.Printf("[arch32] %s=%q 不是合法布尔，按 fail-closed 关闭 worker", ValidationWorkerEnvKey, envVal)
+			envOn = false
 		}
 	}
 	if d == nil {
@@ -377,8 +379,8 @@ func ValidationWorkerEnabled(d *DB) bool {
 	}
 	val, valid := parseStrictBool(raw)
 	if !valid {
-		log.Printf("[arch32] %s=%q 不是合法布尔，按默认 true（常开）处理", ValidationWorkerSettingKey, raw)
-		return envOn
+		log.Printf("[arch32] %s=%q 不是合法布尔，按 fail-closed 关闭 worker", ValidationWorkerSettingKey, raw)
+		return false
 	}
 	return envOn && val
 }

@@ -31,8 +31,19 @@ func (d *DB) EnsureInterceptKindSchema() error {
 	if _, ok := interceptKindSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(interceptKindSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(interceptKindSchemaSQL); err != nil {
 		return fmt.Errorf("应用审批三档 decision_kind schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	interceptKindSchemaReady.Store(d.DB, struct{}{})
 	return nil

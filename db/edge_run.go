@@ -39,8 +39,19 @@ func (d *DB) EnsureEdgeSchema() error {
 	if _, ok := edgeSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(edgeSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(edgeSchemaSQL); err != nil {
 		return fmt.Errorf("应用偏锋探索 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	edgeSchemaReady.Store(d.DB, struct{}{})
 	return nil

@@ -115,8 +115,19 @@ func (d *DB) EnsureDeleteApprovalScopeVersionSchema() error {
 	if _, ok := deleteApprovalScopeVersionSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(deleteApprovalScopeVersionSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(deleteApprovalScopeVersionSchemaSQL); err != nil {
 		return fmt.Errorf("应用删除审批范围版本 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	deleteApprovalScopeVersionSchemaReady.Store(d.DB, struct{}{})
 	return nil
@@ -135,8 +146,19 @@ func (d *DB) EnsureDeleteApprovalStatesSchema() error {
 	if _, ok := deleteApprovalStatesSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(deleteApprovalStatesSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(deleteApprovalStatesSchemaSQL); err != nil {
 		return fmt.Errorf("应用删除审批状态机 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	deleteApprovalStatesSchemaReady.Store(d.DB, struct{}{})
 	return nil
@@ -150,8 +172,19 @@ func (d *DB) EnsureDeleteApprovalsSchema() error {
 	if _, ok := deleteApprovalsSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(deleteApprovalsSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(deleteApprovalsSchemaSQL); err != nil {
 		return fmt.Errorf("应用删除审批 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	deleteApprovalsSchemaReady.Store(d.DB, struct{}{})
 	return nil
@@ -178,8 +211,19 @@ func (d *DB) EnsureDeleteApprovalRunIdentitySchema() error {
 	if _, ok := deleteApprovalRunIdentitySchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(deleteApprovalRunIdentitySchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(deleteApprovalRunIdentitySchemaSQL); err != nil {
 		return fmt.Errorf("应用删除审批运行面身份 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	deleteApprovalRunIdentitySchemaReady.Store(d.DB, struct{}{})
 	return nil

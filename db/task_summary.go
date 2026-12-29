@@ -42,8 +42,19 @@ func (d *DB) EnsureTaskSummarySchema() error {
 	if _, ok := taskSummarySchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(taskSummarySchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(taskSummarySchemaSQL); err != nil {
 		return fmt.Errorf("应用任务总结 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	taskSummarySchemaReady.Store(d.DB, struct{}{})
 	return nil

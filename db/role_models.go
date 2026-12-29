@@ -82,8 +82,19 @@ func (d *DB) EnsureRoleModelsSchema() error {
 	if _, ok := roleModelsSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(roleModelsSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(roleModelsSchemaSQL); err != nil {
 		return fmt.Errorf("应用 role_models schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	roleModelsSchemaReady.Store(d.DB, struct{}{})
 	return nil

@@ -54,8 +54,19 @@ func (d *DB) EnsureMemoryRetrievalSchema() error {
 	if _, ok := memoryRetrievalSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(memoryRetrievalSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(memoryRetrievalSchemaSQL); err != nil {
 		return fmt.Errorf("应用记忆检索 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	memoryRetrievalSchemaReady.Store(d.DB, struct{}{})
 	return nil

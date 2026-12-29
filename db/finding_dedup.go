@@ -49,8 +49,19 @@ func (d *DB) EnsureFindingDedupSchema() error {
 	if _, ok := findingDedupSchemaReady.Load(d.DB); ok {
 		return nil
 	}
-	if _, err := d.Exec(findingDedupSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(findingDedupSchemaSQL); err != nil {
 		return fmt.Errorf("应用 finding 去重 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	findingDedupSchemaReady.Store(d.DB, struct{}{})
 	return nil

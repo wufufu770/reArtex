@@ -204,8 +204,19 @@ func (d *DB) EnsureQuotaSchema() error {
 	if err := d.EnsureChatGroupSchema(); err != nil {
 		return fmt.Errorf("应用群聊 schema 失败: %w", err)
 	}
-	if _, err := d.Exec(quotaSchemaSQL); err != nil {
+	tx, txErr := d.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if txErr := coordinateWithSchemaMigration(tx); txErr != nil {
+		return txErr
+	}
+	if _, err := tx.Exec(quotaSchemaSQL); err != nil {
 		return fmt.Errorf("应用预算 schema 失败: %w", err)
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
 	}
 	quotaSchemaReady.Store(d.DB, struct{}{})
 	return nil
