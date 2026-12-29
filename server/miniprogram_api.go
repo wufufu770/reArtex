@@ -99,7 +99,13 @@ func (s *Server) mpTokenDeleteHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "id 非法")
 		return
 	}
-	if err := pg.DeleteMiniprogramToken(id); err != nil {
+	// 跨任务凭据破坏面收口：删除必须声明所属任务并按 (id, task_id) 条件删除。
+	taskID, terr := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("task_id")), 10, 64)
+	if terr != nil || taskID <= 0 {
+		writeErr(w, 400, "删除 token 必须提供正整数 task_id（任务归属校验）")
+		return
+	}
+	if err := pg.DeleteMiniprogramToken(id, taskID); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}

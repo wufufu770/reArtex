@@ -14,12 +14,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
+
+// mpCallerTaskID 从宿主注入的 RunInfo 推导调用方任务身份（模型不可触碰）。
+// 无任务身份一律 fail-closed，杜绝跨任务明文凭据读取/写入。
+func mpCallerTaskID(ctx context.Context) (int64, error) {
+	id := agent.RunInfoFrom(ctx).TaskID
+	if id <= 0 {
+		return 0, fmt.Errorf("小程序 token 工具缺少运行上下文任务身份（fail-closed）")
+	}
+	return id, nil
+}
 
 // mpTools 返回小程序渗透工具全集。
 func (s *Server) mpTools() []actool.CoreTool {
@@ -56,7 +67,11 @@ func (s *Server) toolMpTokenSave() actool.CoreTool {
 			"value":   strParam("凭据值（必填；审计面只有指纹；配置主密钥（ARTEX_MASTER_KEY_FILE）后落库加密，未配置主密钥时明文落 token_plain 过渡列）"),
 			"scope":   strParam("作用域：task（默认）| company"),
 		}, "task_id", "app_id", "label", "value"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			callerTaskID, cerr := mpCallerTaskID(ctx)
+			if cerr != nil {
+				return actool.Errorf(cerr.Error()), nil
+			}
 			var a struct {
 				TaskID int64  `json:"task_id"`
 				AppID  string `json:"app_id"`
@@ -65,6 +80,12 @@ func (s *Server) toolMpTokenSave() actool.CoreTool {
 				Scope  string `json:"scope"`
 			}
 			_ = json.Unmarshal(in, &a)
+			if a.TaskID != callerTaskID {
+				return actool.Errorf(fmt.Sprintf("task_id=%d 与运行上下文任务 #%d 不一致，拒绝跨任务凭据写入", a.TaskID, callerTaskID)), nil
+			}
+			if strings.TrimSpace(a.Scope) != "" && strings.TrimSpace(a.Scope) != "task" {
+				return actool.Errorf("小程序 token 仅允许 task 作用域，禁止 company/跨任务共享"), nil
+			}
 			// 凭据强制加密模式（0.14.6 E2）：与 REST 入口 ①（POST /api/miniprogram/tokens）
 			// 同口径——开启后未配置主密钥时拒绝明文凭据写入；命中时不落库、不写审计。
 			// requireMasterKeyBlocked 对 GetSetting 读失败 fail-closed（未知=拒绝）。
@@ -75,8 +96,8 @@ func (s *Server) toolMpTokenSave() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			s.appendMpAudit("mp-token-save", fmt.Sprintf("task=%d app=%s label=%s", a.TaskID, a.AppID, a.Label),
-				map[string]any{"task_id": a.TaskID, "app_id": a.AppID, "label": a.Label, "fingerprint": fp})
+			s.appendMpAudit("mp-token-save", fmt.Sprintf("task=%d app=%s label=%s", callerTaskID, a.AppID, a.Label),
+				map[string]any{"task_id": callerTaskID, "app_id": a.AppID, "label": a.Label, "fingerprint": fp})
 			state := "已加密落库"
 			if !encrypted {
 				state = "未配置主密钥，明文落 token_plain 过渡列（配置 ARTEX_MASTER_KEY_FILE 后新写入即加密）"
@@ -93,13 +114,20 @@ func (s *Server) toolMpTokenList() actool.CoreTool {
 			"task_id": map[string]any{"type": "integer", "description": "任务 id（必填）"},
 			"app_id":  strParam("应用过滤（可选）"),
 		}, "task_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			callerTaskID, cerr := mpCallerTaskID(ctx)
+			if cerr != nil {
+				return actool.Errorf(cerr.Error()), nil
+			}
 			var a struct {
 				TaskID int64  `json:"task_id"`
 				AppID  string `json:"app_id"`
 			}
 			_ = json.Unmarshal(in, &a)
-			tokens, err := s.m.pg.ListMiniprogramTokens(a.TaskID, a.AppID)
+			if a.TaskID != callerTaskID {
+				return actool.Errorf(fmt.Sprintf("task_id=%d 与运行上下文任务 #%d 不一致，拒绝跨任务枚举", a.TaskID, callerTaskID)), nil
+			}
+			tokens, err := s.m.pg.ListMiniprogramTokens(callerTaskID, a.AppID)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -115,7 +143,11 @@ func (s *Server) toolMpTokenGet() actool.CoreTool {
 			"id":     map[string]any{"type": "integer", "description": "token id（mp_token_list 返回）"},
 			"reveal": map[string]any{"type": "boolean", "description": "是否取明文（默认 false）"},
 		}, "id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			callerTaskID, cerr := mpCallerTaskID(ctx)
+			if cerr != nil {
+				return actool.Errorf(cerr.Error()), nil
+			}
 			var a struct {
 				ID     int64 `json:"id"`
 				Reveal bool  `json:"reveal"`
@@ -125,11 +157,11 @@ func (s *Server) toolMpTokenGet() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			if meta == nil {
-				return actool.Errorf(fmt.Sprintf("token #%d 不存在", a.ID)), nil
+			if meta == nil || meta.TaskID != callerTaskID {
+				return actool.Errorf(fmt.Sprintf("token #%d 不存在或不属于当前任务 #%d（拒绝跨任务读取）", a.ID, callerTaskID)), nil
 			}
 			if !a.Reveal {
-				return jsonResult(map[string]any{"id": a.ID, "app_id": meta.AppID, "label": meta.Label,
+				return jsonResult(map[string]any{"id": a.ID, "task_id": meta.TaskID, "app_id": meta.AppID, "label": meta.Label,
 					"fingerprint": meta.Fingerprint, "scope": meta.Scope})
 			}
 			appID, label, value, err := s.m.pg.RevealMiniprogramToken(a.ID)
@@ -137,8 +169,8 @@ func (s *Server) toolMpTokenGet() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			fp := db.TokenFingerprint(value)
-			s.appendMpAudit("mp-token-reveal", fmt.Sprintf("id=%d app=%s label=%s fingerprint=%s", a.ID, appID, label, fp),
-				map[string]any{"id": a.ID, "app_id": appID, "label": label, "fingerprint": fp})
+			s.appendMpAudit("mp-token-reveal", fmt.Sprintf("task=%d id=%d app=%s label=%s fingerprint=%s", callerTaskID, a.ID, appID, label, fp),
+				map[string]any{"task_id": callerTaskID, "id": a.ID, "app_id": appID, "label": label, "fingerprint": fp})
 			return actool.Text(fmt.Sprintf("app=%s label=%s fingerprint=%s\nvalue=%s", appID, label, fp, value)), nil
 		})
 }

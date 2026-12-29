@@ -178,9 +178,13 @@ func (d *DB) RevealMiniprogramToken(id int64) (appID, label, value string, err e
 	return appID, label, plain, nil
 }
 
-// DeleteMiniprogramToken 删除一条 token。
-func (d *DB) DeleteMiniprogramToken(id int64) error {
+// DeleteMiniprogramToken 删除一条 token；传 taskID 时强制同任务归属（防跨任务删除）。
+func (d *DB) DeleteMiniprogramToken(id int64, taskID ...int64) error {
 	if err := d.ensureMiniprogramSchema(); err != nil {
+		return err
+	}
+	if len(taskID) > 0 && taskID[0] > 0 {
+		_, err := d.Exec(`DELETE FROM miniprogram_tokens WHERE id=$1 AND task_id=$2`, id, taskID[0])
 		return err
 	}
 	_, err := d.Exec(`DELETE FROM miniprogram_tokens WHERE id=$1`, id)
