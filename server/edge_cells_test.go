@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/edge"
 )
@@ -32,7 +33,7 @@ func TestEdgeInitCellsAndDispatchAutoCreate(t *testing.T) {
 	tid := strconv.FormatInt(taskID, 10)
 
 	// ① 建格。
-	res, err := s.toolEdgeInitCells().Call(context.Background(),
+	res, err := s.toolEdgeInitCells().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID}),
 		json.RawMessage(`{"task_id":`+tid+`,"cells":["neg:1","neg:2"]}`), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +49,7 @@ func TestEdgeInitCellsAndDispatchAutoCreate(t *testing.T) {
 		t.Fatalf("建格后应有 2 个格点, got %d", len(cells))
 	}
 	// 幂等：重复调用不新增。
-	res, err = s.toolEdgeInitCells().Call(context.Background(),
+	res, err = s.toolEdgeInitCells().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID}),
 		json.RawMessage(`{"task_id":`+tid+`,"cells":["neg:1","neg:2"]}`), nil)
 	if err != nil || res.IsError {
 		t.Fatalf("重复建格应幂等成功: %v %s", err, res.Flatten())
@@ -65,7 +66,7 @@ func TestEdgeInitCellsAndDispatchAutoCreate(t *testing.T) {
 		in := `{"task_id":` + tid + `,"cell_id":"` + cell + `","summary":"` + summary + `",` +
 			`"observation_basis":"task 事实图既有观察","predicted_vulnclass":"info_disclosure",` +
 			`"prediction":"可观察到 X","falsifier":"看不到 X 即证伪"}`
-		r, e := s.toolEdgeDispatch().Call(context.Background(), json.RawMessage(in), nil)
+		r, e := s.toolEdgeDispatch().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID}), json.RawMessage(in), nil)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -255,7 +256,7 @@ func TestEdgeDispatchInFlightGate(t *testing.T) {
 		in := `{"task_id":` + tid + `,"cell_id":"` + cell + `","summary":"` + summary + `",` +
 			`"observation_basis":"task 事实图既有观察","predicted_vulnclass":"info_disclosure",` +
 			`"prediction":"可观察到 X","falsifier":"看不到 X 即证伪"}`
-		r, e := s.toolEdgeDispatch().Call(context.Background(), json.RawMessage(in), nil)
+		r, e := s.toolEdgeDispatch().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID}), json.RawMessage(in), nil)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -323,7 +324,7 @@ func TestEdgeConcludeRefusesWhileInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	tid := strconv.FormatInt(taskID, 10)
-	res, err := s.toolEdgeConclude().Call(context.Background(),
+	res, err := s.toolEdgeConclude().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID}),
 		json.RawMessage(`{"task_id":`+tid+`,"summary":"测试收尾"}`), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -340,7 +341,7 @@ func TestEdgeConcludeRefusesWhileInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.engine.settleEdgeCellOnIntentDone(task, iid, "done")
-	res, err = s.toolEdgeConclude().Call(context.Background(),
+	res, err = s.toolEdgeConclude().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID}),
 		json.RawMessage(`{"task_id":`+tid+`,"summary":"测试收尾二"}`), nil)
 	if err != nil {
 		t.Fatal(err)

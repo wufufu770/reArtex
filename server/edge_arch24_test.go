@@ -132,7 +132,7 @@ func TestEdgeHostLoopGuardHaltsAndPersists(t *testing.T) {
 	// 第 1 次下发新建意图 ⇒ ResetOnProgress 清零；其后同签名重复提交
 	// 第 2 次软警告、第 3 次硬拦（与 agent.LoopGuard 两层口径一致）。
 	for i := 0; i < 4; i++ {
-		r, err := s.toolEdgeDispatch().Call(context.Background(), json.RawMessage(in), nil)
+		r, err := s.toolEdgeDispatch().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskIDNum(t, tidStr)}), json.RawMessage(in), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +253,7 @@ func TestEdgeConcludeCarriesEvidenceStoreFormat(t *testing.T) {
 		_, _ = pg.Exec(`DELETE FROM edge_cells WHERE task_id=$1`, tid)
 	})
 	in := `{"task_id":` + tidStr + `,"summary":"判据成立收尾"}`
-	r, err := s.toolEdgeConclude().Call(context.Background(), json.RawMessage(in), nil)
+	r, err := s.toolEdgeConclude().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskIDNum(t, tidStr)}), json.RawMessage(in), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

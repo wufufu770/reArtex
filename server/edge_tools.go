@@ -273,6 +273,22 @@ func (s *Server) checkEdgeAutoEntry(taskID int64) (db.EdgeAutoGateConditions, er
 	return cond, nil
 }
 
+// edgeToolAnchor 从服务端 RunInfo 推导 edge_exec 工具的目标任务身份，
+// 拒绝模型自报的跨任务 task_id（fail-closed）。
+func (s *Server) edgeToolAnchor(ctx context.Context, requested int64) (int64, error) {
+	anchor, err := s.edgeRunAnchorFromContext(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if anchor <= 0 {
+		return 0, fmt.Errorf("edge 执行工具缺少运行上下文任务身份（fail-closed）")
+	}
+	if requested > 0 && requested != anchor {
+		return 0, fmt.Errorf("task_id=%d 与运行上下文归属任务 #%d 不一致，拒绝跨任务下发/收尾", requested, anchor)
+	}
+	return anchor, nil
+}
+
 // edgeRunAnchorFromContext 从服务端工具调用上下文推导门槛/额度归属任务，
 // 绝不使用工具入参里的 auto / source_task_ids / parentID（P0-4）：
 //   - RunInfo.TaskID > 0：取本次运行所属任务；
@@ -709,16 +725,18 @@ func (s *Server) toolEdgeInitCells() actool.CoreTool {
 			"cells":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "格点 id 清单（必填，如 [\"auth:uca-1\",\"auth:uca-2\"]）"},
 			"methodology_id": strParam("方法论 id（可选；不传用任务当前生效的方法论）"),
 		}, "task_id", "cells"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID        int64    `json:"task_id"`
 				Cells         []string `json:"cells"`
 				MethodologyID string   `json:"methodology_id"`
 			}
 			_ = json.Unmarshal(in, &a)
-			if a.TaskID <= 0 {
-				return actool.Errorf("task_id 必填"), nil
+			anchor, aerr := s.edgeToolAnchor(ctx, a.TaskID)
+			if aerr != nil {
+				return actool.Errorf(aerr.Error()), nil
 			}
+			a.TaskID = anchor
 			if _, ok := s.m.Task(strconv.FormatInt(a.TaskID, 10)); !ok {
 				return actool.Errorf("task 不存在: " + strconv.FormatInt(a.TaskID, 10)), nil
 			}
@@ -783,7 +801,7 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 			"asset_ids":           map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "目标资产 id"},
 			"priority":            map[string]any{"type": "integer", "description": "优先级 0-10，默认 6（偏锋假设默认略高于常规）"},
 		}, "task_id", "cell_id", "summary", "observation_basis", "predicted_vulnclass", "prediction", "falsifier"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID             int64   `json:"task_id"`
 				CellID             string  `json:"cell_id"`
@@ -796,6 +814,11 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 				Priority           int     `json:"priority"`
 			}
 			_ = json.Unmarshal(in, &a)
+			anchor, aerr := s.edgeToolAnchor(ctx, a.TaskID)
+			if aerr != nil {
+				return actool.Errorf(aerr.Error()), nil
+			}
+			a.TaskID = anchor
 			t, ok := s.m.Task(strconv.FormatInt(a.TaskID, 10))
 			if !ok {
 				return actool.Errorf("task 不存在"), nil
@@ -970,13 +993,27 @@ func (s *Server) toolEdgeConclude() actool.CoreTool {
 			"summary":     strParam("收尾总结（必填）"),
 			"stop_reason": strParam("强制指定终止原因（可选；兜底熔断路径用，如 degenerate_hypothesis/criterion_stalled）"),
 		}, "task_id", "summary"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID     int64  `json:"task_id"`
 				Summary    string `json:"summary"`
 				StopReason string `json:"stop_reason"`
 			}
 			_ = json.Unmarshal(in, &a)
+			anchor, aerr := s.edgeToolAnchor(ctx, a.TaskID)
+			if aerr != nil {
+				return actool.Errorf(aerr.Error()), nil
+			}
+			a.TaskID = anchor
+			// stop_reason 只接受服务端熔断常量，不接受模型自由指定的终止原因。
+			if a.StopReason != "" {
+				switch a.StopReason {
+				case db.StopReasonDoctrine, db.StopReasonDegenerate, db.StopReasonStalled,
+					db.StopReasonCellExhausted, db.StopReasonOperatorGuard, db.StopReasonCancelled, db.StopReasonFailed:
+				default:
+					return actool.Errorf(fmt.Sprintf("stop_reason=%q 不在确定性熔断原因白名单内", a.StopReason)), nil
+				}
+			}
 			run, err := s.m.pg.OpenEdgeRun(a.TaskID)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -1042,7 +1079,7 @@ func (s *Server) toolEdgeSwitch() actool.CoreTool {
 			"fold_cells":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要强制封格的格点 id 清单（可选）"},
 			"reason":         strParam("切换/封格理由"),
 		}, "task_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID        int64    `json:"task_id"`
 				MethodologyID string   `json:"methodology_id"`
@@ -1050,6 +1087,11 @@ func (s *Server) toolEdgeSwitch() actool.CoreTool {
 				Reason        string   `json:"reason"`
 			}
 			_ = json.Unmarshal(in, &a)
+			anchor, aerr := s.edgeToolAnchor(ctx, a.TaskID)
+			if aerr != nil {
+				return actool.Errorf(aerr.Error()), nil
+			}
+			a.TaskID = anchor
 			if a.MethodologyID != "" {
 				if m, ok := edge.Get(a.MethodologyID); !ok || !m.Enabled {
 					return actool.Errorf(fmt.Sprintf("方法论 %q 未注册或未启用", a.MethodologyID)), nil
