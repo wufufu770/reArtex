@@ -57,7 +57,10 @@ jobs:
       # 平台专属符号（如 syscall.O_NOFOLLOW / Stat_t）漏了 build-tag 隔离时，
       # 推 v* tag 才会炸，故在此提前交叉编译兜住发布阻塞。
       - name: Windows 交叉编译防回归
-        run: GOOS=windows GOARCH=amd64 go build ./...
+        run: |
+          GOOS=windows GOARCH=amd64 go build ./...
+          # go vet 会编译测试文件，钉住 unix-only 测试的 !windows build tag。
+          GOOS=windows GOARCH=amd64 go vet ./...
       # F-09 附件页图转换依赖 pdftoppm（poppler-utils）：ubuntu runner 默认没有，
       # TestFindingAttachmentsAPI 断言转换真跑成功——装上才与开发机/镜像口径一致
       # （Dockerfile 同样预装，见仓库根 Dockerfile apt 清单）。

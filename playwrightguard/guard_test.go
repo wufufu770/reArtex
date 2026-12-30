@@ -1,3 +1,5 @@
+//go:build !windows
+
 // 任务 2.1（Playwright 隔离 + /dev/shm 监控 + 僵死自愈）红→绿断言。
 // 全夹具不依赖 PG/真实 Chromium：用假命令、可控 /proc 根与可控采样器驱动。
 package playwrightguard

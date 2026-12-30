@@ -1,3 +1,7 @@
+## 0.18.601 — fix(卡7/CI Windows)：补 unix-only 测试 build tag 并将共享测试 helper 移至无 tag 文件
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.600 — fix(卡6)：handler hygiene 静态门禁接入 CI 与预提交，补跨行检测与负向探针
 
 **对齐检查**：版本链六条腿一致；未 `git push`。

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package server
 
 // 任务 2.1 红→绿回归：
@@ -257,20 +259,3 @@ func readArch21FakeArgv(t *testing.T, argvDir, statePath string) ([]string, int)
 	return nil, 0
 }
 
-func containsArg(args []string, want string) bool {
-	for _, a := range args {
-		if a == want {
-			return true
-		}
-	}
-	return false
-}
-
-func hasArgPrefix(args []string, prefix string) bool {
-	for _, a := range args {
-		if strings.HasPrefix(a, prefix) {
-			return true
-		}
-	}
-	return false
-}

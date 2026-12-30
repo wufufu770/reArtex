@@ -1,3 +1,5 @@
+//go:build !windows
+
 package server
 
 // S3-24A 发现 1/2：openWorkspaceDirControlled 用 root.Open(rel) 未带 O_NONBLOCK，

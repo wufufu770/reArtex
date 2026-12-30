@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -53,4 +54,22 @@ func TestArch21BrowserMCPArgsIsolation(t *testing.T) {
 	if o := browserMCPArgs(ctx, other); len(o) != 1 || o[0] != "--user-data-dir=/keep" {
 		t.Fatalf("非浏览器 MCP 不应被改动: %v", o)
 	}
+}
+
+func containsArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasArgPrefix(args []string, prefix string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(a, prefix) {
+			return true
+		}
+	}
+	return false
 }

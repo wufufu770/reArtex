@@ -1,3 +1,5 @@
+//go:build !windows
+
 package server
 
 // S3-23B 发现 2：workspace 受控打开未带 O_NONBLOCK，agent 可写工作区内预置的
