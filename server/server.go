@@ -436,7 +436,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 轮询/开会话（测试库里 retester 种子是启用态），与测试断言互相踩。执行器逻辑
 	// 的可测面在 db 层（队列机制）与纯函数（共识矩阵），不经 goroutine。
 	if !testing.Testing() {
-		if db.CachedValidationWorkerEnabled() {
+		// 卡1/P1-20：worker 真实启动条件 = ARTEX_VALIDATION_WORKER_ENABLED 启动快照
+		// 与分功能独立开关 ARTEX_FEATURE_VALIDATION_WORKER_ENABLED 同时为真（AND），
+		// 任一为 false 即不启动 worker，走 drainDisabledValidationQueueLoop 收口存量队列。
+		if validationWorkerStartEnabled() {
 			go s.runValidationWorker()
 		} else {
 			// 仅显式 false 才停 worker；同步拉起 drain/人工接管循环，
@@ -5689,6 +5692,13 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 		msg = llmRedact(msg, "")
 	}
 	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+// validationWorkerStartEnabled 是自动验证 worker 启动的双开关 AND 判定（卡1/P1-20）：
+// ARTEX_VALIDATION_WORKER_ENABLED 的启动期快照与分功能独立开关
+// ARTEX_FEATURE_VALIDATION_WORKER_ENABLED 任一为 false 均不启动 worker。
+func validationWorkerStartEnabled() bool {
+	return db.CachedValidationWorkerEnabled() && db.FeatureEnabled("validation_worker")
 }
 
 func atoiDefault(s string, d int) int {

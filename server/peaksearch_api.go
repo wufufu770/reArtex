@@ -438,6 +438,14 @@ func (s *Server) peakOperatorGate(next http.Handler) http.Handler {
 			}
 			return true
 		}
+		// 卡1/P1-20：分功能独立开关，显式 false 即 403 并落拒绝审计。
+		if !db.FeatureEnabled("peak_search") {
+			if !audit("gate_denied", "", peakFourConditions{DenyReason: "feature_disabled:peak_search"}, "") {
+				return
+			}
+			writeErr(w, 403, "尖峰探索功能开关已关闭（feature_disabled:peak_search）")
+			return
+		}
 		if r.Header.Get(peakSearchUIHeader) != "1" {
 			writeErr(w, 403, "尖峰探索仅限人工界面（缺少 UI 标识头）")
 			return

@@ -1,3 +1,7 @@
+## 0.18.589 — fix(卡1/P1-20)：peak_search/pianfeng/validation_worker 三个死开关接上真实读取面
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.588 — fix(test)：dispatch 钩子夹具与 HttpOnly 测试密码隔离
 
 **对齐检查**：版本链五处一致；Tier-0 A-16 已校验；未 `git push`。
