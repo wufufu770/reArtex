@@ -186,22 +186,28 @@ func webfuzzRecordedExchangeID(ctx context.Context, run *mitmRun, taskID, intent
 	}
 }
 
+// webfuzzFindingTextSQL 与 webfuzzHostSuffixRe 为卡4右边界修复的公共片段：
+// host 出现在 "://" 后时，右侧必须是可选 :port 再接 '/'、串尾或非 host 字符
+// （[^a-z0-9.-]），堵住 host=example.com 误匹配 https://example.com.evil.net。
+// 全部值仍经占位符绑定，不做 SQL 拼接。
+const webfuzzFindingTextSQL = `lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,''))`
+const webfuzzHostSuffixRe = `'(:[0-9]+)?(/|$|[^a-z0-9.-])'`
+
 // webfuzzFindingHostMatch 判断 finding 是否与本次 host/URL 相关：
 // 文本（name/summary/evidence/report）出现 host，或其同任务证据快照的 URL
 // 命中 host / 本次 exchange URL。全部值经占位符绑定，不做 SQL 拼接。
 // $1=taskID，$2=host，$3=exchange URL。
 const webfuzzFindingHostMatch = `(
-	(strpos(' ' || lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,'')) || ' ',
+	(strpos(' ' || ` + webfuzzFindingTextSQL + ` || ' ',
 	       ' ' || lower($2) || ' ') > 0
-	 OR strpos(' ' || lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,'')) || ' ',
+	 OR strpos(' ' || ` + webfuzzFindingTextSQL + ` || ' ',
 	       ' ' || lower($2) || ':') > 0
-	 OR strpos(lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,'')),
-	       '://' || lower($2)) > 0)
+	 OR ` + webfuzzFindingTextSQL + ` ~ ('://' || lower($2) || ` + webfuzzHostSuffixRe + `))
 	OR EXISTS (
 		SELECT 1 FROM finding_traffic_bindings b
 		JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
 		WHERE b.finding_id=f.id AND s.task_id=$1
-		  AND (strpos(lower(s.url), '://' || lower($2)) > 0 OR lower(s.url)=lower($3))
+		  AND (lower(s.url) ~ ('://' || lower($2) || ` + webfuzzHostSuffixRe + `) OR lower(s.url)=lower($3))
 	)
 )`
 
@@ -239,7 +245,7 @@ func (s *Server) webfuzzEvidenceFinding(ctx context.Context, store *evidence.Sto
 			SELECT 1 FROM finding_traffic_bindings b
 			JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
 			WHERE b.finding_id=f.id AND s.task_id=$1
-			  AND strpos(lower(s.url), '://' || lower($2)) > 0
+			  AND (lower(s.url) ~ ('://' || lower($2) || ` + webfuzzHostSuffixRe + `) OR lower(s.url)=lower($3))
 		) DESC, f.id DESC
 		LIMIT 1`, taskID, ex.Host, ex.URL).Scan(&findingID)
 	if err == nil && findingID > 0 {
