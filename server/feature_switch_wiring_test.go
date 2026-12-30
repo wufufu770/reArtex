@@ -59,7 +59,11 @@ func TestCard1PeakSearchFeatureSwitchGate(t *testing.T) {
 		}
 	})
 	resetFeatureSwitchesForTest(t)
-	dsn := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
+	// db.DSN() 优先取启动期缓存（其他用例可能已 os.Unsetenv ARTEX_PG_DSN）。
+	dsn, _, dsnErr := db.DSN()
+	if dsnErr != nil || strings.TrimSpace(dsn) == "" {
+		dsn = strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
+	}
 	if dsn == "" {
 		t.Fatal("ARTEX_PG_DSN 未设置：卡1 peak_search 开关测试需要真实审计链")
 	}

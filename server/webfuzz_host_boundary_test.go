@@ -83,3 +83,47 @@ func TestCard4WebfuzzHostRightBoundary(t *testing.T) {
 		t.Fatalf("findingHint<=0 自动匹配失败: bind=%v err=%v", bind, err)
 	}
 }
+
+// 卡4 补：host 中的正则元字符必须按字面比较——'.' 不变成任意字符，
+// '.*' / 'a(b' 不得抛 SQL 正则错、更不得把相关性门变成空门。
+func TestCard4WebfuzzHostMetaCharsAreLiteral(t *testing.T) {
+	s, pg := taskHallTestServer(t)
+	task := drainTestTask(t, s, "卡4 host 元字符字面比较")
+	tid := taskIDNum(t, task.ID)
+	store := s.evidenceStore()
+	rec, err := store.Record(context.Background(), db.RecordFindingInput{
+		TaskID:        tid,
+		ExplorationID: task.ExpID,
+		Worker:        "card4-test",
+		VulnClass:     "CARD4_META",
+		Name:          "https://exampleXcom/path 与 https://totally-unrelated.org/x",
+		Severity:      db.SeverityLow,
+		Summary:       "元字符字面断言",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM findings WHERE id=$1`, rec.FindingID) })
+
+	// 给该 finding 绑一条无关快照，覆盖 EXISTS 子查询分支。
+	snap := "card4-meta-snap-" + itoa(rec.FindingID)
+	curatorSnapshot(t, pg, snap, "https://totally-unrelated.org/x")
+	if _, err := pg.Exec(`UPDATE traffic_evidence_snapshots SET task_id=$1 WHERE id=$2`, tid, snap); err != nil {
+		t.Fatal(err)
+	}
+	curatorBindSnapshot(t, pg, rec.FindingID, snap)
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM traffic_evidence_snapshots WHERE id=$1`, snap) })
+
+	for _, host := range []string{"example.com", "a(b", ".*", "[a-z]+"} {
+		for _, hint := range []int64{rec.FindingID, 0} {
+			_, bind, err := s.webfuzzEvidenceFinding(context.Background(), store, tid, hint,
+				webfuzzExchange{Host: host, URL: "https://probe.invalid/x"}, 500, "auth", "card4")
+			if err != nil {
+				t.Fatalf("host=%q hint=%d 不得抛 SQL 错: %v", host, hint, err)
+			}
+			if bind {
+				t.Fatalf("host=%q hint=%d 不得把无关文本/快照判为相关", host, hint)
+			}
+		}
+	}
+}

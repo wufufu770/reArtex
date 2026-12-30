@@ -1,3 +1,7 @@
+## 0.18.594 — fix(卡4 补)：WebFuzz host 右边界改纯 strpos 字面匹配，消除正则元字符放宽
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.593 — fix(卡1 补)：既有 peaksearch gate_denied 绝对计数改增量断言
 
 **对齐检查**：版本链六条腿一致；未 `git push`。

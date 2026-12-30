@@ -186,28 +186,39 @@ func webfuzzRecordedExchangeID(ctx context.Context, run *mitmRun, taskID, intent
 	}
 }
 
-// webfuzzFindingTextSQL 与 webfuzzHostSuffixRe 为卡4右边界修复的公共片段：
-// host 出现在 "://" 后时，右侧必须是可选 :port 再接 '/'、串尾或非 host 字符
-// （[^a-z0-9.-]），堵住 host=example.com 误匹配 https://example.com.evil.net。
-// 全部值仍经占位符绑定，不做 SQL 拼接。
+// webfuzzFindingTextSQL 为卡4右边界修复的 finding 文本公共片段。
 const webfuzzFindingTextSQL = `lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,''))`
-const webfuzzHostSuffixRe = `'(:[0-9]+)?(/|$|[^a-z0-9.-])'`
+
+// webfuzzHostSuffixMatch 用纯 strpos 判断 textExpr 中出现的 "://host" 是否紧跟
+// 合法右边界：'/'、':'、'?'、'#'、空格或串尾（用 right(...)=... 精确比较，
+// 不用 LIKE 以免 host 里的 _ / % 被当通配符）。不用正则 ⇒ host 中 . ( ) | * 等
+// 字符一律按字面比较，不会放宽相关性门、抛正则语法错或触发 ReDoS。
+// hostPlaceholder 为 $2 占位符，textExpr 为固定列/表达式，不接受外部输入。
+func webfuzzHostSuffixMatch(textExpr, hostPlaceholder string) string {
+	token := `'://' || lower(` + hostPlaceholder + `)`
+	return `(strpos(` + textExpr + `, ` + token + ` || '/') > 0
+	 OR strpos(` + textExpr + `, ` + token + ` || ':') > 0
+	 OR strpos(` + textExpr + `, ` + token + ` || '?') > 0
+	 OR strpos(` + textExpr + `, ` + token + ` || '#') > 0
+	 OR strpos(` + textExpr + `, ` + token + ` || ' ') > 0
+	 OR right(` + textExpr + `, length(` + token + `)) = ` + token + `)`
+}
 
 // webfuzzFindingHostMatch 判断 finding 是否与本次 host/URL 相关：
 // 文本（name/summary/evidence/report）出现 host，或其同任务证据快照的 URL
 // 命中 host / 本次 exchange URL。全部值经占位符绑定，不做 SQL 拼接。
 // $1=taskID，$2=host，$3=exchange URL。
-const webfuzzFindingHostMatch = `(
+var webfuzzFindingHostMatch = `(
 	(strpos(' ' || ` + webfuzzFindingTextSQL + ` || ' ',
 	       ' ' || lower($2) || ' ') > 0
 	 OR strpos(' ' || ` + webfuzzFindingTextSQL + ` || ' ',
 	       ' ' || lower($2) || ':') > 0
-	 OR ` + webfuzzFindingTextSQL + ` ~ ('://' || lower($2) || ` + webfuzzHostSuffixRe + `))
+	 OR ` + webfuzzHostSuffixMatch(webfuzzFindingTextSQL, "$2") + `)
 	OR EXISTS (
 		SELECT 1 FROM finding_traffic_bindings b
 		JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
 		WHERE b.finding_id=f.id AND s.task_id=$1
-		  AND (lower(s.url) ~ ('://' || lower($2) || ` + webfuzzHostSuffixRe + `) OR lower(s.url)=lower($3))
+		  AND (` + webfuzzHostSuffixMatch(`lower(s.url)`, "$2") + ` OR lower(s.url)=lower($3))
 	)
 )`
 
@@ -245,7 +256,7 @@ func (s *Server) webfuzzEvidenceFinding(ctx context.Context, store *evidence.Sto
 			SELECT 1 FROM finding_traffic_bindings b
 			JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
 			WHERE b.finding_id=f.id AND s.task_id=$1
-			  AND (lower(s.url) ~ ('://' || lower($2) || ` + webfuzzHostSuffixRe + `) OR lower(s.url)=lower($3))
+			  AND (` + webfuzzHostSuffixMatch(`lower(s.url)`, "$2") + ` OR lower(s.url)=lower($3))
 		) DESC, f.id DESC
 		LIMIT 1`, taskID, ex.Host, ex.URL).Scan(&findingID)
 	if err == nil && findingID > 0 {
