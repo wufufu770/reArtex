@@ -21,9 +21,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# D-P2-4：不硬编码单一机器的 Go 路径，优先 GO 覆盖 / PATH 中的 go。
-GO_BIN_DIR="${GO_BIN_DIR:-/home/analyst/sdk/go1.26.3/bin}"
-if [ -x "$GO_BIN_DIR/go" ]; then
+# D-P2-4：不硬编码单一机器的 Go 路径，优先 GO_BIN_DIR / GO 覆盖，否则用 PATH 中的 go。
+GO_BIN_DIR="${GO_BIN_DIR:-}"
+if [ -n "$GO_BIN_DIR" ] && [ -x "$GO_BIN_DIR/go" ]; then
   export PATH="$GO_BIN_DIR:$PATH"
 fi
 if [ -n "${GO:-}" ]; then

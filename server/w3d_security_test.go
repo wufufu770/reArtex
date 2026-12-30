@@ -330,7 +330,17 @@ func TestW3DReportsDownloadBoundedArtifact(t *testing.T) {
 // 不得落全局 /tmp，且失败后清理。
 func TestW3DMiniProgramUploadPrivateTmp(t *testing.T) {
 	s, _ := fixP0IsolatedServer(t)
-	dataDir, err := os.MkdirTemp("/home/analyst/.cache/gotmp", "w3d-mp-data-*")
+	// 平台用户缓存目录（非全局 /tmp）：私有 0700 父目录下建临时数据目录，
+	// 保持本用例「不得落全局 /tmp」的安全断言，不硬编码单一机器路径。
+	cacheBase, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(cacheBase) == "" {
+		t.Fatal("无法取得平台用户缓存目录（不得退回落全局 /tmp）")
+	}
+	privateBase := filepath.Join(cacheBase, "artex-w3d-test")
+	if err := os.MkdirAll(privateBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dataDir, err := os.MkdirTemp(privateBase, "w3d-mp-data-*")
 	if err != nil {
 		t.Fatal(err)
 	}

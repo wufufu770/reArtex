@@ -18,8 +18,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-GO_BIN_DIR="${GO_BIN_DIR:-/home/analyst/sdk/go1.26.3/bin}"
-if [ -x "$GO_BIN_DIR/go" ]; then
+GO_BIN_DIR="${GO_BIN_DIR:-}"
+if [ -n "$GO_BIN_DIR" ] && [ -x "$GO_BIN_DIR/go" ]; then
   export PATH="$GO_BIN_DIR:$PATH"
 fi
 GO_BIN="${GO:-go}"
