@@ -189,19 +189,19 @@ func webfuzzRecordedExchangeID(ctx context.Context, run *mitmRun, taskID, intent
 // webfuzzFindingTextSQL 为卡4右边界修复的 finding 文本公共片段。
 const webfuzzFindingTextSQL = `lower(COALESCE(f.name,'') || ' ' || COALESCE(f.summary,'') || ' ' || COALESCE(f.evidence,'') || ' ' || COALESCE(f.report,''))`
 
-// webfuzzHostSuffixMatch 用纯 strpos 判断 textExpr 中出现的 "://host" 是否紧跟
-// 合法右边界：'/'、':'、'?'、'#'、空格或串尾（用 right(...)=... 精确比较，
-// 不用 LIKE 以免 host 里的 _ / % 被当通配符）。不用正则 ⇒ host 中 . ( ) | * 等
-// 字符一律按字面比较，不会放宽相关性门、抛正则语法错或触发 ReDoS。
-// hostPlaceholder 为 $2 占位符，textExpr 为固定列/表达式，不接受外部输入。
+// webfuzzHostSuffixMatch 按字面切分 textExpr 中每一次 "://host" 出现，
+// 取其后 1 个字符用**常量**正则 '^[a-z0-9._-]$' 判是否为 host 合法字符；
+// 串尾或任意非 host 字符（/ : ? # 空格 , ) " ' ; > ] } 及中文标点等）均视为
+// 命中右边界，同时排除 . - _ 以免 example.com.evil.net / exampleXcom 误判。
+// host 只作为 string_to_array 的字面分隔符，绝不进入正则 ⇒ 无注入、无元字符
+// 放宽、无正则语法错/ReDoS；hostPlaceholder 为 $2 占位符，textExpr 为固定
+// 列/表达式，不接受外部输入。
 func webfuzzHostSuffixMatch(textExpr, hostPlaceholder string) string {
 	token := `'://' || lower(` + hostPlaceholder + `)`
-	return `(strpos(` + textExpr + `, ` + token + ` || '/') > 0
-	 OR strpos(` + textExpr + `, ` + token + ` || ':') > 0
-	 OR strpos(` + textExpr + `, ` + token + ` || '?') > 0
-	 OR strpos(` + textExpr + `, ` + token + ` || '#') > 0
-	 OR strpos(` + textExpr + `, ` + token + ` || ' ') > 0
-	 OR right(` + textExpr + `, length(` + token + `)) = ` + token + `)`
+	return `EXISTS (
+		SELECT 1 FROM unnest(string_to_array(` + textExpr + `, ` + token + `)) WITH ORDINALITY AS u(part, ord)
+		WHERE ord > 1 AND (u.part = '' OR NOT (left(u.part, 1) ~ '^[a-z0-9._-]$'))
+	)`
 }
 
 // webfuzzFindingHostMatch 判断 finding 是否与本次 host/URL 相关：

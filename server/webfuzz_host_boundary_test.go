@@ -127,3 +127,61 @@ func TestCard4WebfuzzHostMetaCharsAreLiteral(t *testing.T) {
 		}
 	}
 }
+
+// 卡4 补2：右边界应是「非 host 字符补集」——中文标点与常见分隔符均须命中，
+// 同时 . - _ 必须排除以防相似前缀域名绕过；常量正则只作用于 host 后 1 字符。
+func TestCard4WebfuzzHostBoundaryComplement(t *testing.T) {
+	s, pg := taskHallTestServer(t)
+	task := drainTestTask(t, s, "卡4 右边界补集")
+	tid := taskIDNum(t, task.ID)
+	store := s.evidenceStore()
+	ex := webfuzzExchange{Host: "example.com", URL: "https://probe.invalid/x"}
+
+	record := func(name string) int64 {
+		t.Helper()
+		rec, err := store.Record(context.Background(), db.RecordFindingInput{
+			TaskID:        tid,
+			ExplorationID: task.ExpID,
+			Worker:        "card4-test",
+			VulnClass:     "CARD4_BOUNDARY",
+			Name:          name,
+			Severity:      db.SeverityLow,
+			Summary:       "右边界补集测试",
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM findings WHERE id=$1`, rec.FindingID) })
+		return rec.FindingID
+	}
+	check := func(label string, findingID int64, wantBind bool) {
+		t.Helper()
+		_, bind, err := s.webfuzzEvidenceFinding(context.Background(), store, tid, findingID, ex, 500, "auth", "card4")
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if bind != wantBind {
+			t.Fatalf("%s: bind=%v want=%v", label, bind, wantBind)
+		}
+	}
+
+	cases := []struct {
+		label string
+		text  string
+		want  bool
+	}{
+		{"中文逗号", "证据见 https://example.com，点击", true},
+		{"圆括号", "(https://example.com)", true},
+		{"双引号", `"https://example.com"`, true},
+		{"单引号与分号与尖括号", "x='https://example.com';<a>", true},
+		{"中文句号顿号", "见 https://example.com。以及 https://example.com、其余", true},
+		{"相似前缀域名", "证据见 https://example.com.evil.net，点击", false},
+		{"点号替换字符", "https://exampleXcom/path", false},
+		{"连字符后缀", "https://example.com-evil.net/path", false},
+		{"下划线后缀", "https://example.com_evil/path", false},
+		{"同一文本内既有相似域名又有精确 host", "https://example.com.evil.net 与 https://example.com，点击", true},
+	}
+	for _, tc := range cases {
+		check(tc.label, record(tc.text), tc.want)
+	}
+}

@@ -1,3 +1,7 @@
+## 0.18.596 — fix(卡4 补2)：host 右边界改为非 host 字符补集，覆盖中文标点与常见分隔符
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.595 — fix(卡3)：traffic gcBlobs 注入只读 PG blobstore_refs 保护回调，堵住 spill blob 反向误删
 
 **对齐检查**：版本链六条腿一致；未 `git push`。
