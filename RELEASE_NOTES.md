@@ -1,14 +1,16 @@
-**reArtex** —— 自 v0.15.95 以来的累积发布（0.15.96 → 0.18.603）：任务执行地基（Supervisor 租约/意图生命周期/异常中心）、发现质量门与自动验证、报告导出、LLM 用量治理、单循环守卫、知识引擎与 Veto 评估、Owner 上下文、工具与集成、通知/审批/MITM、全量审计缺陷收敛，以及「0 Token 优先 + 成本守恒 + 有界扩张」14 项架构底座落地。
+**reArtex** —— 自 v0.15.95 以来的累积发布（0.15.96 → 0.18.604）：任务执行地基（Supervisor 租约/意图生命周期/异常中心）、发现质量门与自动验证、报告导出、LLM 用量治理、单循环守卫、知识引擎与 Veto 评估、Owner 上下文、工具与集成、通知/审批/MITM、全量审计缺陷收敛，以及「0 Token 优先 + 成本守恒 + 有界扩张」14 项架构底座落地。
 
 > 维护纪律：本文件描述「下一个 tag」要发布的内容（自 v0.15.95 起的全跨度累积）。
 > 标题**不钉版本号**——release 页的 tag 自带版本显示，钉版本就是旧描述
 > 陈旧那次的根源。每次发版有新内容时同步更新本文件。
 
-## 本轮变更（0.17.4 → 0.18.603）
+## 本轮变更（0.17.4 → 0.18.604）
 
 > 0.18.17–0.18.530 的逐卡变更记录见 `CHANGELOG.md`；发版正文取本文件，由 `.github/workflows/release.yml` 以 `body_path: RELEASE_NOTES.md` 发布。
 
-### 0.18.248–0.18.603 安全收敛与架构落地
+### 0.18.248–0.18.604 安全收敛与架构落地
+
+- **卡11 `.env.example` 配置预置与升级陷阱说明**（纯模板/文档 + `db/expansion_gate.go` 文件头注释校正，不改任何判定逻辑）：模板按过渡档预置 `ARTEX_LEGACY_BUDGET_WARN_ONLY=1`（只告警不拦截，同时关闭硬预扣/90%-10% 缓冲/<25% 冻结与 `db/quota.go` 6 处配额闸分支，校准后应移除回默认硬拦截）、`ARTEX_PLATFORM_CHANNELS=/run/secrets/platform_channels.json`（仅设路径不改变行为，必须另供 JSON 文件，否则空白名单全拒未归属出网）、`ARTEX_EXPANSION_TIER=guarded_auto`（settings 缺省且 env 合法时生效档位直接继承 env，四项条件缺一拒绝）、`ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK=1`（只放环回、云元数据仍拒，绝不预置 `*_ALLOW_LOCAL`）；`ARTEX_TRUSTED_PROXY`/`ARTEX_TRUSTED_PROXY_CIDR` 不预置；补 `ARTEX_FEATURE_*` 真实生效与 `ARTEX_SOD_DEGRADE_ENABLED` 启动期 env / 废弃 settings 键迁移说明。
 
 - **P1-12 预算语义升级迁移说明**（纯文档，本轮不改任何默认值或判定逻辑）：自架构 1.6（0.18.522）起 `token_budgets` 默认从「只告警不拦截」收紧为任务级硬预扣（90% 常规执行池 + 10% 终态收尾缓冲 + 全局剩余 <25% 冻结二级扩展），超额请求会被直接硬拒。存量部署若此前把 `token_budgets` 当告警阈值，升级后不开开关即被硬拒；仅在预算口径迁移过渡窗口需维持旧语义时显式设置 `ARTEX_LEGACY_BUDGET_WARN_ONLY=1`（或 settings `legacy_budget_warn_only=1`）回到只告警口径，缺省/空/非法/显式 false 一律保持硬拦截。校准真实用量与告警线后应移除回到默认档；详见 `.env.example` 与 `db/budget_legacy_gate.go`。
 

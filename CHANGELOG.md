@@ -1,3 +1,14 @@
+## 0.18.604 — docs(卡11)：.env.example 预置过渡档预算/平台通道/扩张档位/agent 环回逃生与升级陷阱说明
+
+**卡11 模板预置说明**（纯模板/文档 + 一处注释校正，不改任何判定逻辑）：
+- `ARTEX_LEGACY_BUDGET_WARN_ONLY=1`：模板预置过渡档 ⇒ 照抄模板部署默认 `token_budgets` 只告警不拦截，同时关闭任务级硬预扣、90%/10% 终态收尾缓冲、全局剩余 <25% 二级扩展冻结与 `db/quota.go` 6 处配额闸分支；校准 G-06 预算告警与真实用量后应移除本行回到代码默认硬拦截档。
+- `ARTEX_PLATFORM_CHANNELS=/run/secrets/platform_channels.json`：仅设路径不改变行为，必须同时提供 JSON 文件（模板注释给占位域名示例）；路径空/文件不存在/解析失败均为空白名单 ⇒ 未归属出网全部拒绝。
+- `ARTEX_EXPANSION_TIER=guarded_auto`：settings 缺省且 env 合法时生效档位直接继承 env，故会真的把默认档位从 `strict_manual` 放宽到 `guarded_auto`（四项自动联动条件缺一拒绝）；同步修正 `db/expansion_gate.go` 文件头注释与 `ResolveExpansionTier` 实现不一致处。
+- `ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK=1`：只放开环回，链路本地/云元数据 `169.254.169.254` 仍拒绝；绝不预置任何 `*_ALLOW_LOCAL`；其余通道同族变量仅在注释中列名。`ARTEX_TRUSTED_PROXY`/`ARTEX_TRUSTED_PROXY_CIDR` 保持不预置。
+- 补 `ARTEX_FEATURE_*` 自 0.18.589/0.18.590 起真实生效与非法值 fail-closed 静默关闭说明，以及 `ARTEX_SOD_DEGRADE_ENABLED` 启动期 env 口径与已废弃只读 settings 键 `sod.degrade_enabled` 的升级迁移说明。
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.603 — docs(卡5 补)：append-only 校正卡9 Tier-0 触碰归属提交 f583f692
 
 **对齐检查**：版本链六条腿一致；未 `git push`。

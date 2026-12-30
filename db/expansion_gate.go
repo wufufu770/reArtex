@@ -11,7 +11,8 @@ package db
 //
 // 单一真相源与快照/热更新口径：
 //   - 生效档位 = min(settings['arch32_expansion_tier'], env ARTEX_EXPANSION_TIER 封顶)；
-//     settings 缺省 = strict_manual；env 缺省 = full_auto 封顶（不额外收紧）；
+//     settings 缺省时继承 env 档位（settings 缺省且 env 合法 ⇒ 生效档位直接等于
+//     env 值）；env 缺省 = full_auto 封顶（不额外收紧）；
 //     settings / env 任一非法值一律 fail-closed 到 strict_manual（env 非法同时
 //     把封顶锁死在 strict_manual，禁止热更新越权放宽）。
 //   - 启动期 InitExpansionTier(pg) 取一次快照，运行期 PreToolUse 等高频路径读
