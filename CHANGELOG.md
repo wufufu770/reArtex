@@ -1,3 +1,9 @@
+## 0.18.605 — ci(卡13)：secret-scan job 加 continue-on-error 以放行 release 链路
+
+**卡13 说明**：`release.yml` 的 `test` 复用本 `ci.yml`，`binaries` 依赖 `test`，tag 推送时 `secret-scan` 无 `if` 必跑必红 ⇒ 阻断五平台 zip / GitHub Release / ghcr 镜像。本轮仅为该 job 加 job 级 `continue-on-error: true` 并如实注释当前命中情况；不改 `scripts/scan-sensitive.sh` 规则、不增 `scan-exemptions.list` 条目、不改写历史。用户 2026-12-30 拍板：门禁红，但 release 包必须出。
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.604 — docs(卡11)：.env.example 预置过渡档预算/平台通道/扩张档位/agent 环回逃生与升级陷阱说明
 
 **卡11 模板预置说明**（纯模板/文档 + 一处注释校正，不改任何判定逻辑）：
