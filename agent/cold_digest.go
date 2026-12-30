@@ -77,7 +77,7 @@ const (
 	// 把端点永久标死（因 fail-fast 不再发请求就永远无法成功清零）。
 	coldEndpointCooldown = 10 * time.Minute
 	// coldDigestMaxTokens 是压缩请求的输出上限。1500 时 thinking 开启的模型常把
-	// 预算吃光、返回空 body（内网实测 95% 空 body）。（COLD-DIGEST-1）
+	// 预算吃光、返回空 body。（COLD-DIGEST-1）
 	coldDigestMaxTokens = 4000
 	// coldFallbackMaxRunes 是确定性兜底摘要的长度上限。
 	coldFallbackMaxRunes = 800
@@ -799,7 +799,7 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 //
 // 0.15.9：不再硬编码 Thinking:"disabled"——MiniMax-M3.1-Flash 这类「必须
 // adaptive thinking」的模型直接 400（invalid params, thinking.type="disabled"
-// is not allowed）⇒ 压缩反复失败、上下文块永远压不动（实测靶场任务 exp=8/10
+// is not allowed）⇒ 压缩反复失败、上下文块永远压不动
 // 连续多块失败）。省下的那点输出 token 远抵不过压缩瘫痪。不带该字段 ⇒ 网关
 // 按模型默认行为走（MiniMax=思考开；不支持该字段的模型不受影响）。
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {

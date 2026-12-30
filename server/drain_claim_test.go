@@ -13,7 +13,7 @@ import (
 // TestDrainedTaskStillClaimsDispatchedWork 钉住 0.15.54 软截止语义修正：
 // drain 只停【规划面】（新意图不再产生），已派发未认领的工作照旧被认领自然
 // 收尾——此前 runWorkerStep 里也拦认领，「停派新意图」实际做成了「全停」，
-// 监督者一句软截止就把几十条已派发工作永久冻死（实测 task 5/6 被 drain 后
+// 监督者一句软截止就把几十条已派发工作永久冻死
 // 40 条已下发意图无人可领、任务整面静止）。完全冻结（含已派发工作）是
 // 暂停（pause）的语义，两个开关各管各的。
 func TestDrainedTaskStillClaimsDispatchedWork(t *testing.T) {

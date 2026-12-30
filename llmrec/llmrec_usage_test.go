@@ -103,7 +103,7 @@ func TestStreamFoldsFullyEchoedUsageWithoutDoubleCounting(t *testing.T) {
 	}
 }
 
-// Anthropic 兼容的模拟端点（实测 MiniMax 就是这个形状）：message_start 带全 0，
+// Anthropic 兼容的模拟端点：message_start 带全 0，
 // 全部用量只在 message_delta。
 //
 // 用量必须被**恢复**出来，而不是因为 start 是 0 就记成 0。

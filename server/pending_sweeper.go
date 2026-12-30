@@ -3,7 +3,7 @@ package server
 // PENDING-REAP-1：僵尸待审审批回收扫描（owner + 心跳，见 db/intercept_reap.go）。
 //
 // 缺口：进程崩溃/被强杀后，HandleAsk 的 goroutine 随进程消失，intercept_pending
-// 行却永远停在 pending（内网实测 95 条平均滞留 43.9h）。本文件把「回收无等待者
+// 行却永远停在 pending。本文件把「回收无等待者
 // 的待审审批」接成随 Server 生命周期启停的后台循环，形态照
 // server/delete_approval_sweeper.go / escalation_sweeper.go：启动 go 起一次、
 // ticker 驱动、ctx.Done() 退出、失败只记日志等下一轮。

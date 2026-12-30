@@ -130,7 +130,7 @@ var schemaMigrationHeld atomic.Int32
 //
 // 为什么值得记：schema 应用实测要 1 秒以上（首次 6 秒），而 db.Open 每个
 // 测试实例都会调一次 ⇒ 一个包里上百次 Open 就是两分多钟纯耗在重复建表上。
-// 实测 server 包因此跑到 553 秒，离 Go 默认的 600 秒包超时只差 47 秒 ——
+// ，离 Go 默认的 600 秒包超时只差 47 秒 ——
 // 任何额外负载都会把它顶过超时线。
 //
 // 边界：memo 只在**进程内**有效。跨进程仍由 withSchemaMigrationLock 的

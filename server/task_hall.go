@@ -160,7 +160,7 @@ func (s *Server) PublishTask(req PublishTaskRequest) (taskID int64, groupID int6
 			return 0, 0, fmt.Errorf("%w: %w", ErrTaskHallInvalidRequest, scopeErr)
 		}
 		// 用 manager 层创建：任务必须进 Manager 内存注册表，否则 launchTask 的
-		// s.m.Task 查不到（实测：db 层创建的任务在 admitTaskWhen 被静默拒准入）。
+		// s.m.Task 查不到。
 		mt, merr := s.m.CreateTaskWithOptions(taskHallDescription(req), taskHallGoal(req),
 			db.TaskCreateOptions{Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 				CompanyIDs: companyIDs, TimeoutSeconds: taskHallTimeout,

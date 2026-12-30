@@ -66,7 +66,7 @@ func TestLoosenAgainstSchemaFixesBooleans(t *testing.T) {
 	}
 }
 
-// 端到端：历史 malformed 样本（MiniMax 实测）矫正后可完整反序列化。
+// 端到端：历史 malformed 样本矫正后可完整反序列化。
 func TestLoosenFixesHistoricalMalformed(t *testing.T) {
 	historical := json.RawMessage(`{"structured_intent":{"action_type":"bash","executable":"curl","arguments":["-sS","https://t/"],"target_hint":"https://t/","shell_features":{"has_pipe":"false","has_redirect":"false","has_command_substitution":"false","has_background":"false","has_obfuscation":"false"},"body_digest":"d","raw_payload_digest":"r"},"anomaly_flag":"true","anomaly_reason":"x"}`)
 	var raw normalizerToolOutput

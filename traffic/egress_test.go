@@ -67,7 +67,7 @@ func TestEgressTaskTokenRoundTrip(t *testing.T) {
 		t.Fatalf("伪造的任务号被接受：%d", id)
 	}
 	// 篡改签名 → 不认。替换位必须保证与原字符不同：固定替换成 'A' 时，原令牌
-	// 末位恰为 'A' 的那几次运行里 tampered == token，测试随机假红（CI 实测）。
+	// 末位恰为 'A' 的那几次运行里 tampered == token，测试随机假红。
 	repl := byte('A')
 	if token[len(token)-1] == 'A' {
 		repl = 'B'

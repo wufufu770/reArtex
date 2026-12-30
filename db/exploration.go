@@ -524,7 +524,7 @@ WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running','paused
 //
 // 0.15.54 下发门：同格点同时只允许一条假设在飞——复投必须等上一条验证落定。
 // 此前没有这道门，控制器对着还在飞的格点连投，尝试数被瞬间烧到封顶、格点全被
-// 判 disproven（实测 task 6 一轮下来 20 格全灭，判据成色全失）。
+// 判 disproven。
 func (s *ExplorationStore) HasActiveEdgeCellIntent(cellID string) (int64, bool, error) {
 	if strings.TrimSpace(cellID) == "" {
 		return 0, false, nil

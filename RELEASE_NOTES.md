@@ -47,7 +47,7 @@
 
 ### 验证口径（本轮）
 
-- 全量回归 `go test ./db/ ./server/ -count=1 -timeout 30m` 实跑通过（db 264.9s / server 651.0s）；`go test ./internal/...` 全绿；`go build ./...` 与 `go vet ./server/ ./internal/... ./cmd/...` 干净；web `tsc --noEmit` exit 0。
+- 全量回归 `go test ./db/ ./server/ -count=1 -timeout 30m` 实跑通过（db 264.9s / server 651.0s）；`go build ./...` 与 `go vet ./server/ ./internal/... ./cmd/...` 干净；web `tsc --noEmit` exit 0
 - 版本门 `scripts/verify-readme-version.sh` exit 0；`scripts/rsi_guard.py --staged --enforce --tier 2` 逐卡通过；敏感信息闸 `scan-sensitive.sh push` 干净。
 - 发布冒烟门按 release.yml 同形态本地实跑：普通 exec exit 2（UNVERIFIED，不打 OK）/ `--privileged` exec exit 0（实读 2 个进程，无带值平台秘密）。
 

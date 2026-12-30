@@ -392,7 +392,7 @@ func buildAgentAssembly(pg *db.DB, skillDir, agentKey string, ctx context.Contex
 				continue
 			}
 			// v0.9.17 连接失败负缓存：冷却期内跳过该 server，其余装配照常缓存。
-			// 之前这里失败即 cacheable=false ⇒ 一台上游 504 的 server（burp 实测）
+			// 之前这里失败即 cacheable=false ⇒ 一台上游 504 的 server
 			// 会让每次认领都重拨全部 MCP、把 worker 启动拖住一分钟——空跑放大器。
 			// TTL 到期自动重试，恢复即回归；配置改动会清冷却（pgSaveMCP）。
 			if mcpDown(m.Name) {

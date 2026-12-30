@@ -79,7 +79,7 @@ func siblingScopeCheck(t *testing.T, rec *db.SoDDecision) string {
 
 // TestSiblingDNSDiscoveryAllowedForResolve 钉住放行面：范围只有一条精确子域行
 // 时，对兄弟子域的【解析】命令必须放行，且审计理由可回放（pass(
-// sibling_domain_dns(<基域>))）。此前这类命令一律 out_of_scope（实测 task 9
+// sibling_domain_dns(<基域>))）。此前这类命令一律 out_of_scope
 // 深夜连拒风暴，每分钟一次升级）。
 func TestSiblingDNSDiscoveryAllowedForResolve(t *testing.T) {
 	fx, _ := siblingDNSFixture(t, func(b string) string {

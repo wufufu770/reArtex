@@ -158,7 +158,7 @@ func TestHealthProbeThrottle(t *testing.T) {
 // TestProbeDBDoesNotLeakConnections：探针读侧必须自还连接（0.15.248）。
 // 旧实现 `if _, err := pg.Query(SELECT 1)` 把 *sql.Rows 整个丢弃——不迭代永不
 // EOF，连接只能等 GC 终结器回收。探针 60s 一拍、每拍漏一条：封顶池按
-// maxOpen 条数耗干（实测 32 条封顶 32 分钟挂死全服务，pg_stat_activity 全
+// maxOpen 条数耗干
 // idle 但池视角全 checkout）。本测试用 cap=2 专属池连打 8 拍——泄漏实现在
 // 第 3 拍就再也拿不到连接，看门狗 5s 内判红，不拖死测试套件。
 func TestProbeDBDoesNotLeakConnections(t *testing.T) {

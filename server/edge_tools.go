@@ -729,7 +729,7 @@ func (s *Server) toolEdgeActivate() actool.CoreTool {
 //
 // 为什么存在：StartEdgeExploration 的启动词一直让 edge_exec「建立格点坐标系」，
 // 但它的工具箱里没有任何建格入口——edge_activate（带 cells 参数）只绑
-// mainagent，edge_dispatch 要求格点已存在。实测 3 条偏锋运行全部卡死在
+// mainagent，edge_dispatch 要求格点已存在。
 // cells_total=0（判据哈希恒定 ⇒ criterion_stalled 熔断收场，worker 判据轨迹
 // 里留下「尝试通过现有工具初始化或获取初始化入口」的失败记录）。
 //
@@ -895,7 +895,7 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 			}
 			// ②.5 在飞门（0.15.54）：同格点同时只允许一条假设在飞——复投必须等
 			// 上一条验证落定。此前没有这道门：控制器对着还在飞的格点连投，尝试数
-			// 被瞬间烧到封顶、格点全被判 disproven（实测 task 6 一轮 20 格全灭）。
+			// 被瞬间烧到封顶、格点全被判 disproven。
 			if inflightID, has, ierr := store.HasActiveEdgeCellIntent(a.CellID); ierr == nil && has {
 				return actool.Text(fmt.Sprintf("格点 %s 有在飞假设（intent #%d）未落定，跳过下发——等它验证出终态后再复投。", a.CellID, inflightID)), nil
 			}
@@ -938,7 +938,7 @@ func (s *Server) toolEdgeDispatch() actool.CoreTool {
 					// 0.15.52 建格缺口：格点不存在时自动建格（坐标系随下发逐步建立）。
 					// 此前这里直接报「先用 edge_activate 的 cells 参数初始化坐标系」——
 					// 但 edge_activate 只绑 mainagent，edge_exec 的工具箱里没有任何建格
-					// 入口，坐标系永远建不起来（实测 3 条运行全部 criterion_stalled 收场）。
+					// 入口，坐标系永远建不起来。
 					_, methID, _ := s.m.pg.TaskEdgeFields(a.TaskID)
 					if uerr := s.m.pg.UpsertEdgeCell(a.TaskID, a.CellID, methID, map[string]any{}); uerr != nil {
 						return actool.Errorf(fmt.Sprintf("格点 %q 不存在且自动建格失败: %v", a.CellID, uerr)), nil

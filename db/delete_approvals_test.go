@@ -1803,7 +1803,7 @@ func TestRedactStringSecretsKeepsBenignIdentifiers(t *testing.T) {
 		// 长路径与长 URL：token 两侧是 / . : ? ⇒ 判定为路径/URL 的一部分
 		"/var/lib/artex/workspaces/task-000123/artifacts/2026-12-13/output.json",
 		"https://example.com/api/v1/workspaces/task-000123/artifacts?page=2",
-		// 长标识符：长度够但熵不够（实测 3.72 / 3.98 / 4.12 < 4.2）
+		// 长标识符：长度够但熵不够
 		"delete_approval_credentials_table_v2",
 		"my-very-long-identifier-name-1234",
 		"workspace-artifacts-2026-12-13-final-v2",

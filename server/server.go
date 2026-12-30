@@ -2998,7 +2998,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		// 只读回源（0.14.6 E1）：内存任务注册表 miss 时回 DB 读元信息——
-		// 直插 DB 的任务行此前对运行中的服务不可见（全量审查实测），管理面
+		// 直插 DB 的任务行此前对运行中的服务不可见，管理面
 		// 的只读查看不该因此 404。注意：不重建 manager 态（引擎/会话仍不可用），
 		// 返回的是基础元信息面。
 		if meta, err := s.m.PG().GetTaskMeta(r.PathValue("id")); err == nil && meta != nil {

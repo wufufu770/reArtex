@@ -35,7 +35,7 @@ import (
 // ⚠️ 必须在 execFixture **之后**调用：server/manager.go 在建 Manager 时读主密钥并
 // 调 pg.WithAuditKey + MigrateAuditChainToHMAC——若先设主密钥再起 Server，本用例
 // 追加的审计行会变成 HMAC 行并写创世锚点，同一轮里没配密钥的用例就再也验不了整条
-// 链（实测 5 条无关用例连环红）。凭证的封/解是每次调用现读 config.MasterKey()，
+// 链。凭证的封/解是每次调用现读 config.MasterKey()，
 // 所以「先起 Server、后设密钥」两边都对，且不污染共享审计链。
 func execMasterKey(t *testing.T) {
 	t.Helper()

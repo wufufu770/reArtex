@@ -15,7 +15,7 @@ import (
 //
 // 修法不是给 Open 加进程级一次性闸：那是项目刻意保留的自愈契约（见
 // db/auto_migration_acceptance_test.go：丢列后下一个 Open 必须把列补回来）。
-// 实测加闸后 db 包整片红（tasks.difficulty_mode 42703），因为自愈没了。
+// ，因为自愈没了。
 // 正确做法是分入口：Open（启动期，补 schema）+ OpenRuntime（运行期，不碰 DDL）。
 //
 // 观测手段：拿一张只由某层 Ensure*Schema 建的表当哨兵（db/thinking_flag.go 的
@@ -76,7 +76,7 @@ func TestOpenRuntimeDoesNotApplySchema(t *testing.T) {
 	dsn := testDSN(t)
 	pool := rawPool(t, dsn)
 	// 池在 t.Cleanup 里才关：defer 先于 Cleanup 执行，用 defer 关池会让下面的
-	// 恢复动作打在已关闭的句柄上（实测报 sql: database is closed）。
+	// 恢复动作打在已关闭的句柄上。
 	t.Cleanup(func() { pool.Close() })
 
 	startup, err := Open(dsn)

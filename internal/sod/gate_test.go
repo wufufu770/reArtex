@@ -364,7 +364,7 @@ func TestSoDGateLocalTaskDirScope(t *testing.T) {
 
 // TestSoDGateCompoundEvaluatedScopePass 钉住 0.15.5 复合动作整段复核缺陷：子段
 // 循环逐条裁决通过后，整段复核若再跑 scope，会拿首段（本地段，无目标）判出
-// 「无可判定目标」推翻已通过的复合动作（实测模式缓存复用放大成批误拒）。
+// 「无可判定目标」推翻已通过的复合动作。
 // 链侧以 ScopePassReason=compound_evaluated 跳过整段 scope——本测试钉住闸门
 // 对该理由的放行语义。
 func TestSoDGateCompoundEvaluatedScopePass(t *testing.T) {

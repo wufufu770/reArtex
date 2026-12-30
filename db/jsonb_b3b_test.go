@@ -179,7 +179,7 @@ func TestJSONBB3bConfigProfileJSONBCleaned(t *testing.T) {
 	}
 
 	// models 是 []string：Go 的 json.Marshal 已把非法 UTF-8 换成 U+FFFD，孤立代理项
-	// 不可能从字符串产生（实测 ["a\xed\xa0\x80b"] → ["a\ufffdb"]）。这里直接构造带
+	// 不可能从字符串产生。这里直接构造带
 	// 孤立代理项的 models 载荷，验证 CleanJSONB 修复后该列可写（SaveProfile 对
 	// modelsJSON 走的是同一个清洗函数）。
 	cleaned, err := CleanJSONB([]byte(`["gpt-4","lone\uD800surrogate"]`))

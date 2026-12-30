@@ -153,7 +153,7 @@ func run() int {
 
 	// 任务工作区前缀注入（0.15.5）：SoD 的「本地任务目录豁免」按
 	// <data_dir>/tasks 判定——不注入就用容器默认 /app/data/tasks，裸机部署
-	// 的本地文件操作会被当无目标动作全量拒绝（实测 授权测试靶场 靶场任务）。
+	// 的本地文件操作会被当无目标动作全量拒绝。
 	sod.SetTaskDirPrefix(filepath.Join(*dataDir, "tasks"))
 
 	// Surviving this long means a freshly swapped-in build actually works, so drop

@@ -8,7 +8,7 @@ package server
 //   ① ValidateLLMChannels：轮换池通道是否成池（≥2 且有 key）、单价是否配齐、
 //     熔断窗口状态；只列问题不阻断启动/运行（校验是告警面，不是闸）。
 //   ② 通道级归因视图：每通道 calls/tokens/缓存命中率/成本——命中率口径
-//     SUM(cache_read)/SUM(input_tokens)，对标 Pojun 93% 实测口径（那是实测值
+// SUM(cache_read)/SUM(input_tokens)，对标 Pojun 93% 实测口径
 //     不是本系统承诺值；本系统只承诺「可度量、可对比」）。
 //   ③ 熔断观测：熔断/恢复事件留痕（见 llmpool.go 的 persist/forget 接线）。
 //

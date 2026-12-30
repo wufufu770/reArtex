@@ -36,7 +36,7 @@ const derivedDBNamePrefix = "artex_test_"
 // 返回空串表示没有可用的数据库配置 —— 调用方应当照旧跳过需要库的用例。
 //
 // 锁只在重建库期间持有，跑用例时不持有：各包各用各的库，本来就不需要互斥，
-// 而把锁持到测试跑完会让整个套件退化成串行（全量实测 llmrec 包从 10 秒
+// 而把锁持到测试跑完会让整个套件退化成串行
 // 变成 304 秒，全靠排队等前面的包）。
 func Setup(pkg string) (dsn string, release func(), err error) {
 	base, source, err := config.PostgresDSN()

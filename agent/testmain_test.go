@@ -24,7 +24,7 @@ func failClosedIfExplicitDSN(what string, err error) {
 // TestMain 给本包准备一个独立的测试库。
 //
 // 各包共用同一个库时，前一个包留下的数据会让后一个包的用例莫名其妙地挂
-// （实测每次挂的用例都不一样）。派生独立库后各包互不可见，套件才可重复。
+// 。派生独立库后各包互不可见，套件才可重复。
 func TestMain(m *testing.M) {
 	dsn, release, err := testdb.Setup("agent")
 	if err != nil {

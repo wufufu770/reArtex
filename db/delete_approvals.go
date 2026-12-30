@@ -1451,7 +1451,7 @@ func redactStringSecrets(s string) string {
 	return redactHighEntropyRuns(out)
 }
 
-// 高熵串阈值（AUTO-50）。选值理由（实测数据钉在 db/delete_approvals_test.go 的
+// 高熵串阈值（AUTO-50）。选值理由
 // 正反例用例里）：
 //   - 长度 ≥32：24 字符的串经验香农熵上限只有 log2(24)≈4.58，与阈值区间重叠，
 //     分不开「随机串」与「长标识符」；32 起的随机 base62 实测均值 4.54。

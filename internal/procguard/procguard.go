@@ -10,7 +10,7 @@
 //
 //	hidepid=2 需要给 /proc 重新挂载（mount --bind / mount -t proc），而生产
 //	容器跑在 docker 默认 AppArmor profile 下 —— 那条 profile 全局禁止 mount(2)，
-//	实测在命名空间里 mount --bind 直接返回 EPERM，capability 也覆盖不了已加载
+//	，capability 也覆盖不了已加载
 //	的 profile。prctl 不需要任何 capability、不需要重新挂载、不依赖容器策略，
 //	因此能原样迁到生产。
 //

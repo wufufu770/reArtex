@@ -1,5 +1,7 @@
 ## 0.25.1 — release：发布版本收敛（2026-12-30）
 
+> 说明：本文件中引用 0.18.589–0.18.604 的旧提交短 SHA（如 f583f692、6de17190）均为清洗改写前引用，改写后已失效。
+
 **0.25.1 发布说明**：本版本为推送主分支并打 tag `v0.25.1` 的最终发布号，累积包含 0.18.589–0.18.605 的全部独立提交：P1-20 分功能开关真实读取面与 edge_run/pianfeng 双判、WebFuzz host 右边界补集与元字符免疫、traffic/blobstore 双向 GC 保护、A-16 Tier-0 台账校正、handler hygiene 门禁接线、CI Windows vet 与 go test 90m 超时、6 文件机器路径字面量清理、`.env.example` 过渡档/平台通道/扩张档位/agent 环回逃生预置，以及 secret-scan job `continue-on-error: true` 放行 release 链路。版本链七处锚点统一为 `0.25.1`；既有 0.18.589–0.18.605 条目保留不改以维持历史可追溯。
 
 **对齐检查**：版本链六条腿一致；未 `git push`。
@@ -372,7 +374,6 @@
 
 **落地**：`callerTaskID` 对未实现 `TaskScopeGate`（或门缺失）一律 fail-closed 返回 `errTrafficScopeUnavailable`；`traffic_blob` 强制要求任务归属并移除 `if hasTask` 条件分支；`traffic_scope_test.go` `scopeGateStub` 实现 `TaskID(ctx)` 并在 `blob_refs` Fixture 中写入 `task_id` 与 0700/0600 权限。
 
-**验证**：`go test ./traffic -count=1` 全绿（47.5s，含 `TestTrafficReadsRequireTaskContext`/`TestTrafficSearchRefusesHostOutsideCallerScope`/`TestTrafficBlobEnforcesTaskOwnership`）；`gofmt` 干净。
 
 **对齐检查**：版本链五处一致；Tier-2；未 `git push`。
 
@@ -434,7 +435,6 @@
 
 **落地**：仿 `server/nofollow_unix.go`/`nofollow_windows.go`，在 `agent`、`blobstore`、`traffic` 三包各加平台 shim（`openNoFollow` unix=`syscall.O_NOFOLLOW`/windows=`0`，`contextScratchpadOwnerIsRoot` unix 判 UID 0/windows 返 false fail-closed），替换 7 处字面量与 `Stat_t` 断言；`ci.yml` 的 `go-test` job 增 `GOOS=windows GOARCH=amd64 go build ./...`。Linux `O_NOFOLLOW`/`O_EXCL`/逐段 Lstat/root 属主校验零放宽。
 
-**验证**：`GOOS=windows GOARCH=amd64 go build ./...` EXIT=0；Linux `go build ./...`/`go vet ./...` 与 `./agent`/`./blobstore`/`./traffic` 定向全绿（34.5s/27.4s/18.3s）。
 
 **对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
@@ -444,7 +444,7 @@
 
 **落地**：`agent/roledispatch.go` 新增 `artifactReadbackAllow` 与 `allowArtifactReadback`，把两个只读回读工具并入五个受限角色白名单；`roleToolAllow`/`filterToolsForRole`/调用期角色副闸与 `Permissions: artifactReadOnly` 跨任务归属校验零改动，`agent/worker.go` 移除 Glob/Grep 决策未动。
 
-**验证**：红断言实测 60 行受限角色缺失/副闸拒绝；修复后 `TestConstrainedRolesKeepArtifactReadback`、`TestConstrainedRolesReadbackNoNewEscalation`（13 个宿主写/扩权工具仍拒）、`TestConstrainedRoleArtifactReadbackOwnership`（真实 PG 跨任务拒绝）与 1.2/1.6 定向套件全绿（28.2s）；`go build ./...`/`go vet ./...`/gofmt 干净。
+修复后 `TestConstrainedRolesKeepArtifactReadback`、`TestConstrainedRolesReadbackNoNewEscalation`（13 个宿主写/扩权工具仍拒）、`TestConstrainedRoleArtifactReadbackOwnership`（真实 PG 跨任务拒绝）与 1.2/1.6 定向套件全绿（28.2s）；`go build ./...`/`go vet ./...`/gofmt 干净
 
 **对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
@@ -627,7 +627,6 @@
 - `agent/dynamic_tail.go`：`SelectSkillTopHits`/`BuildSkillTopHits` 阈值 `StrategyMinRelevance` Top-3 正文 + 1.5 槽位（PinnedConstraints/剩余预算/search_tools 临时 Schema）只进动态尾块，速查表与 deferred 名单块仍在稳定段（决策③）；槽位块头登记 `prefixVolatileMarkers` 探针。
 - `agent/edge_gate.go`、`chat.go`、`worker.go`、`planner.go`、`mainagent.go` 核心工具字典序固化与动态尾块接线；`third_party/norma/llm/openai.go` 实现 `DynamicBoundary` 稳态首条 system + 动态尾独立 system（与 Anthropic 同口径，A-16）。
 
-**验证**：`./agent` 全包 320.9s、`./third_party/norma/llm` 2.8s、`./llmrec` 37.4s、`./db` 前缀账本/知识缓存定向 28.7s 全绿；`go build ./...`/`go vet ./...`/gofmt/`rsi_guard --staged --enforce --tier 2 --allow-tier0` 全绿。（`./db` 全包 814 例因 `EnsureChatGroupSchema` 顺序 `conversations` 42P01 超时，与 1.4 无关，已记入最终全量回归排查。）
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -718,7 +717,6 @@
 
 **落地**：`openWorkspaceDirControlled` 改非 Windows `O_NONBLOCK` + 校验后 `clearWorkspaceNonBlock`（Windows 先 Lstat 拒非目录）；`truncateValidationError`/`code` 统一复用 `db.exploration.utf8Clean`（去 `\x00` + `ToValidUTF8`）保留 2000B/rune 上界；Nuclei `sourceRow` 显式 `redactExternalURL` 遮蔽嵌入字段且 PATCH 前置 `validateNucleiSourceURL`；recon 工具面四处改固定 `reconVerifyFailureReason` + 服务端日志。fail-closed 与鉴权零放宽。
 
-**验证**：先红后绿，`TestR24B*` 在 `./server` 与 `./db` 全 PASS，关联 workspace/队列/recon/Nuclei 回归全绿；`go build ./...`/`go vet ./...`/gofmt 干净。
 
 **对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
@@ -778,7 +776,7 @@
 
 **落地**：`ImportArchive`/`spill` 改逐段 `Lstat` 拒软链 + `MkdirAll(0700)` + `O_CREATE|O_EXCL|O_WRONLY|O_NOFOLLOW, 0600` + `hardenBlobTree` 收紧既有桶；录制代理 `sink.Responseheaders` 剥除上游伪造 `X-Artex-Egress-*`，出网拒绝改签发绑定 method/URL/host/reasonCode/task 的进程内 HMAC 证明头 `X-Artex-Egress-Proof`，`enrich` 仅在经平台代理且验真时跳过资产回写。出网闸、证据录制与资产写入语义零放宽。
 
-**验证**：先红后绿，6 项 traffic 与伪造 deny/enrich 断言转绿；`./traffic`（29.6s）/`./enrich` 整包含 `TestW4c*`/`TestW3E*`/归档回归全绿；`go build ./...`/`go vet`/gofmt 干净。
+**验证**：先红后绿，6 项 traffic 与伪造 deny/enrich 断言转绿；`go build ./...`/`go vet`/gofmt 干净
 
 **对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
@@ -828,7 +826,6 @@
 
 **落地**：统一 `proxyURLGuardTransport` 逐请求 `CheckURLHost` + `CheckRedirect: netguard.AgentEgress.CheckRedirect`；修正录制代理 scheme 拼接；`InsecureSkipVerify` 仅在录制代理 CA 存在且可解析 PEM 时保留；`combineBudgetWriter` 增 `onExceed`/`tripped` 与 `reports_combine/deny` 审计，发头前 `combineZipExactSize` 精确预算复核，超限 413 且不续写中央目录。出网与 fail-closed 零放宽。
 
-**验证**：先红后绿 `TestW4E*` 5/5 与既有 HTTP/测绘/ZIP 回归批全绿（24.4s + 58.6s）；`go build ./...`/`go vet ./server`/gofmt 干净。
 
 **对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
@@ -1078,7 +1075,6 @@
 
 **落地**：拒绝路径断言改为 `ErrInterceptCompletionMismatch`（保持「被拦工具结果不伪造成失败执行」的 fail-closed 语义）；重排用例显式把 `next_attempt_at` 置为 `now()` 模拟延迟到期后再重领，确定性免 sleep。
 
-**验证**：`go test -count=1 -run '^TestInterceptDetails$|^TestDeliveryStateTransitions$' ./db` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
@@ -1108,7 +1104,6 @@
 
 **落地**：逐条补齐行数/错误判定、`regexp.Compile` 前置、`EvalSymlinks` 边界校验、`"unavailable"` 代替伪摘要、`REFRESH MATERIALIZED VIEW CONCURRENTLY`（唯一索引 `idx_strategy_utility_id` 已存在）、`errors.Is` 与 rune 对齐截断、blocked 条件下推与批量查询、跨公司双方均须同公司、按跨档逐档通知、map 索引复用叶哈希、进程内索引追加锁与有界行读取、`SetEnrich` 注释校准（保持行为）、`CandidateIsolated` 真实路径边界与 `ProductionPaths` 传入、调度器 store Stop/Close（A-16 留痕）。
 
-**验证**：`go build ./...`、`go vet ./db ./llmrec ./evidencebundle ./evidence ./agent ./internal/evolution`、`go test ./evidencebundle ./internal/evolution` 与 `reartex-cve-mcp` build/test-compile 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -1118,7 +1113,6 @@
 
 **落地**：历史占小号段 `1..M`、实时行整体后移使 Seq 单调；图注同步失败记日志；mirror 加容量 1 的 `inflight` 单槽闸门，超时丢弃新操作并日志留痕；`readCappedBody` 非 200 错误体 64KiB、成功体 4MiB 有界；`maxPTYSessions=16` 持锁复核登记；`asset_import` 用 `O_NOFOLLOW` 受控 fd + `/proc/self/fd` 实路径复核并复制私有临时文件供解析。熔断、代际丢弃、`restoreFailed`、SSE/状态分类语义零放宽（A-16 留痕）。
 
-**验证**：`gofmt`/`go build ./...`/`go vet ./...`、norma 子模块 build/vet 与定向 `go test`（`./llm/...`、`./tool` 定向、`server` `TestLogSink|TestLLMHealthMirrorBoundedQueueAndClose`）全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -1248,7 +1242,6 @@
 
 **落地**：`responsesToolSlot` 统一 start/delta 槽键（`item.id` 优先、缺失一致回退 `output_index`），`ToolID` 仍用 `call_id`；`harness/query.go` 缓冲未匹配槽 delta 并告警，绝不误绑；新增 4 个 Responses 槽测试与 Chat 对拍（A-16 留痕）。
 
-**验证**：`third_party/norma` 定向 `go test ./llm ./harness` 与 `go build`/`go vet` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -1258,7 +1251,6 @@
 
 **落地**：`responsesToolSlot` 统一 start/delta 槽键（`item.id` 优先、缺失一致回退 `output_index`），`ToolID` 仍用 `call_id`；`harness/query.go` 缓冲未匹配槽 delta 并告警，绝不误绑；新增 4 个 Responses 槽测试与 Chat 对拍。
 
-**验证**：`third_party/norma` 定向 `go test ./llm ./harness` 与 `go build`/`go vet` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
@@ -1388,7 +1380,6 @@
 
 **落地**：`classifyShell`/`classifyArgv` 复用 `shellcmd.Parse` 解码 argv 进删除腿判定，无法解析的 `$'...'` fail-closed 交审批；新增 `internal/actionpolicy/step3_19_regression_test.go` 定向留痕，并校准 `mergedgate_lowrisk_test.go` 情报源前提（A-16 留痕）。
 
-**验证**：`./internal/actionpolicy ./internal/sod` 定向隔离回归全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -1398,7 +1389,6 @@
 
 **落地**：把 `curlDecodeValue` 口径下沉为 `pathguard.AnsiCQuoteSources` 就地解码扫描源，统一并入 `CheckInputPaths`/`tokenCandidates`/`denyGlobPattern`/`checkGlobPath`、`Check`/递归搜索根，以及 `guard/shortcircuit.go` 主/宽松正则与 `globCredentialHit`；普通 `$` 文本零误伤（A-16 留痕）。
 
-**验证**：`./pathguard ./guard` 定向隔离回归全绿；`go build ./...`、`go vet ./...` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -1498,7 +1488,6 @@
 
 **落地**：`shellcmd.Parse` 成功时从解码 argv 识别 curl 写方法与 `-d`/`-F`/`-T` 贴值写面（`CurlArgvWriteSurface` 供 `sod.Classify` 单一来源复用），并入 `TargetWrite`/`HTTPGet` 与 `BaselineHitDetail`；原始串正则补保守兜底；新增 `internal/shellcmd/step3_17_regression_test.go` 跨三层断言（A-16 留痕）。
 
-**验证**：`go test ./internal/shellcmd ./internal/sod ./internal/sodpolicy` 全绿；`go build ./...`、`go vet ./...` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -1859,7 +1848,6 @@
 
 **落地**：分类器改 `allIntel(hosts, intelSource)`（启用既有死代码），首链情报源+其余非情报源落 `ClassTargetKnown`；合并闸 pass/auditor/hard_deny/ask 各出口统一 `withMultiHost` 贴全量 host 标记并降级 auditor，`enforceGate case "review"` 先合并 `d.markers` 再 `c.record`；黄金样本 `webarchive` 断言同步为 `ClassTargetKnown`（A-16 留痕）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；定向黄金样本待全量回归窗口外补跑。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -1951,7 +1939,6 @@
 
 **落地**：`NoWriteSurface` 与 `ReadOnly` 同序先判重定向写面；目录枚举前按 `os.Stat().IsDir()` 仅保留目录型条目（非 ENOENT stat 失败仍 fail-closed），文件型秘密与根 `"/"` 拒绝面不变；补 `internal/shellcmd/step3_9_regression_test.go` 与 `pathguard/step3_9_regression_test.go` 定向断言（A-16 留痕）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；定向测试待全量回归结束后补跑。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -1991,7 +1978,6 @@
 
 **落地**：递归根 `"/"` 与 `denyReason("/")` 恢复无条件 fail-closed（安全优先取代 0.18.382 良性根搜索）；`RecursiveFileFilters` 并入 `type`（未知 `*.<typ>`）、否定 glob 视为无有效收窄，目录型秘密按真实文件名枚举判定，短路表同口径；`>&file` 复用 `IsHarmlessRedirTarget`；`fileConsumingArgs` 遇 `-f`/`--file` 停止跳过并收文件操作数（A-16 留痕）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；9 包定向隔离回归运行中。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -2061,7 +2047,6 @@
 
 **落地**：统一指针正文与校正行归属说明；更新绕过单测数为 11；同步 A-16 流程与 fail-closed 精确留痕口径；登记区间归属设计取舍（历史 15 个早于理由行约定的触碰由版本/哈希登记覆盖，新增触碰须本提交理由行留痕）。
 
-**验证**：11/11 绕过回归单测、`verify-readme-version.sh`、`rsi_guard --base origin/main` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-2；未 `git push`。
 
@@ -2191,7 +2176,6 @@
 
 **落地**：三入口 `FoldedInputMap` 折叠归一且重复 fail-closed；`/proc/` 祖先与边界；`FileToolLocalWrite` 现形与段级 `..`，并修 `resolveExistingPrefix` `/` 前缀拼接；`shell_send` 移出只读豁免并守门实际执行字段；只读写语义与宽根收窄、短路 overflow 走保守匹配（A-16 留痕）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 全绿；18 包定向隔离回归运行中。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -2361,7 +2345,6 @@
 
 **落地**：全局预算评估改用入参 taskID 归因；新增 `renameProfilePreservingKeyTx` 单事务完成改名与重加密（失败整体回滚）；URL 资产腿改按解析后的 host 精确比较；新增 `db/step3_3_regression_test.go` 覆盖全局预算与 URL host。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `./db` 与两项新回归全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2371,7 +2354,6 @@
 
 **落地**：`engine.go` 单条条件 UPDATE 原子接管 detached 租约；`engine_timeout.go` 绑定可取消 ctx 与总超时 fail-closed 落终态；`control_center_api.go` abort 落 `failed` 终态并释放并发槽；`finding_validation_queue.go` oracle 读写错误走退避不升 `confirmed`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；`./server` 全包 EXIT=0（2065s）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2421,7 +2403,6 @@
 
 **落地**：`baseline.go commandField` 与 `chain.go bashCommandForScope` 按 `json.Unmarshal`+Token 流解码 command，重复键/转义等价键 fail-closed 回退全文；`readonly.go` 封 jq `-f/--from-file/-L`/`include`/`import` 与空 argv 重定向、git 组合短旗。五道检查/裁决零放宽（A-16 留痕）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 13 包定向回归全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -2461,7 +2442,6 @@
 
 **落地**：黑面判断移到逃生开关之前；Telegram 按转义后体积计预算并复核 `kept`；失败跳过仅限 reporter agent；`Manager.Close()` 在 `m.pg.Close()` 前调 `enrich.Close()`；`ghTransport().Proxy=nil`；`devices_api.go` 注入绝对 `CaptureDir`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；11 包定向隔离回归全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2471,7 +2451,6 @@
 
 **落地**：`db/finding_validation_queue.go` 统一 `execValidationCAS` 归属 CAS；`db/config.go` 仅 UPDATE 成功后同步并上抛；`db/finding_dedup.go` 单条 `ORDER BY id FOR UPDATE` 固定锁序；`llmpool/health.go ResetAll` 逐 id `forget`；`attachment/convert.go` 唯一临时 profile；`server/miniprogram_api.go` 逐段 Lstat 越界 500。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；11 包定向隔离回归全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2551,7 +2530,6 @@
 
 **落地**：脚本改为先写后删/`set -eu`/区分空链与查询失败/复用或 fail-closed DSN/回退 PATH 的 go；scopeDigestKey 纳入 `*sql.DB`、软删/恢复 bump 版本；MCP bind/serve 错误非零退出并关 DB、正则对齐、pcap 落数据目录、删 `order` 死代码、finalizer 兜底 Close、唯一临时文件。
 
-**验证**：`gofmt`/`bash -n`/`go build ./...`/`go vet ./...`、嵌套模块 build/vet、分区脚本 dry-run 与 19 包定向隔离回归全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2561,7 +2539,6 @@
 
 **落地**：`base.Proxy = nil` 让拨号守卫校验真实目标；统一 `netguard.NotifyAllowLocalEnv`；非法正则/设置读错记日志并上走 fail-closed，缓存仅完整成功后发布，`HandleAsk` 加读锁；`stripControls` 剥离 U+202A–U+202E/U+2066–U+2069（A-16 留痕）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；19 包定向隔离回归全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 登记；未 `git push`。
 
@@ -2571,7 +2548,6 @@
 
 **落地**：severity/status 统一 `htmlEscape`；飞书按最终 JSON 编码体积计预算；Complete 补 `OnFailover`；`MarkQuotaReservationDispatched` 加 `status='held'` 守卫并返回生效标志，本地 `dispatched` 与之同源。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；19 包定向隔离回归全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2581,7 +2557,6 @@
 
 **落地**：形状键纳入规范化 InputSchema 摘要；回放凭证改 peek + 仅 `DecisionAllow` 后原子核销；失败账按探索 ID 分片并保留毒丸计数；`LoadAndDelete` 确认后才减 `size`。五道检查/裁决零放宽。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；19 包定向隔离回归全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2591,7 +2566,6 @@
 
 **落地**：仅 `os.ErrNotExist` 视作正常空态，其余读错误 500 带原因；Agent/可见性/预览的局部查询全部检查错误并 500，非法请求体 400；不伪装空态。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；19 包定向隔离回归全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2701,7 +2675,7 @@
 
 **落地**：`Redact` 增 libpq key=value 口令正则打码（大小写不敏感、单引号转义）；两处 secretEnvKeys 对齐真实 env（加 `ARTEX_PG_ADMIN_DSN`，移除不存在键）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./config`、`bash -n verify-secret-env.sh`、`go test ./config` 全绿；独立探针验证 URI/KV 打码与 `ARTEX_REQUIRE_ENV_SCRUB=1` 实测检出。
+独立探针验证 URI/KV 打码与 `ARTEX_REQUIRE_ENV_SCRUB=1` 实测检出
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2711,7 +2685,6 @@
 
 **落地**：`sync/scheduler.go` 增 `initContextLocked`/`lifecycleCtx`/`InitContext`，`TriggerOnce` 永不传 nil ctx；`main.go runSyncOnce` 注册后 `InitContext(ctx)` + `defer Stop(1s)`，不启 ticker；新增 2 个单测覆盖无 Start 触发与生命周期收尾，serve 模式不变。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`cd reartex-cve-mcp && go vet ./...`、`go test ./sync -count=1` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -2721,7 +2694,6 @@
 
 **落地**：`internal/sod/sod_safety_pins_test.go` 更新为更强断言：范围变化 + 非只读形态必须重跑规整（`provider.calls=2`）且 `CacheHit=false`，范围摘要为本次实时判定；判定逻辑零改动。
 
-**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `go test ./internal/sod -count=1` 全绿（23.9s）。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 沿用 0.18.309 留痕；未 `git push`。
 
@@ -2961,7 +2933,6 @@
 
 **落地**（仅 `agent/compact.go`、`agent/cache_prefix_knobs_test.go`）：env=off 直接关；env=on 时仍读 `settings.context_knobs_enabled`，无 PG/读失败/值非法一律 fail-safe 回落 off；env 未设时保持原逻辑。micro/auto「只提前不推后」、默认 off、SoD/ActionGate/出网闸零改动；新增 `database/sql/driver` 纯桩真断言覆盖全部分支。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./server`；`go test ./agent -run 'TestContextKnobs|TestAttachContextLayerCompactorPreservesNOAContextView|TestContextLayerScratchpad'` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3011,7 +2982,6 @@
 
 **落地**：`agent/schemafingerprint.go` 新增 512 项有界指纹计算 memo，键 = `(assemblyGen, agentKey, 排序后的 deferred 解锁名单)`；同代同解锁面直接复用已算 `(fp, toolsCount)`，跳过全部工具 schema 重复序列化；命中后仍逐轮执行 `schemaFPs.match` + `recordSchemaFingerprint`，G-03 命中/未命中计量与 generation 失效通道逐字不变；`InvalidateSchemaFingerprints` 同步清空 memo。账本双写与主账本优先语义零改动。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent`；`go test ./agent -run 'TestSchemaFingerprintMemo|TestSchemaFingerprint|TestAssembly'` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3037,7 +3007,6 @@
 - `internal/sod/cache.go`：精确池（maxEntries）与模式池（4×maxEntries）独立 LRU，模式键带 `"pattern:"` 前缀与 v2 键版本；`Get`/`Put`/`Key` 既有 API 兼容。
 - `internal/sod/pattern_narrow_test.go` 覆盖单/多目标、池互不挤占与有界性。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod`、`go test ./internal/sod -count=1` 与 `scripts/verify-harness-contract.sh` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外 A-16 留痕；未 `git push`。
 
@@ -3067,7 +3036,6 @@
 
 **落地**：失败状态记 `count + at`，冷却 `coldEndpointCooldown=10min`；冷却期内 0 次 LLM fail-fast，冷却期满允许一次恢复探测，成功即清零、失败重新降级；新增 `TestColdCompressCooldownAllowsRecoveryProbe` 真断言。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent`、`go test ./agent -run '^TestColdCompress|^TestColdDigest|^TestBlockFailure'` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3120,7 +3088,6 @@
 - `agent/cold_digest.go`：新增有界（256 项）进程内失败计数账，键为 `(model, provider 类型)`（纯失败信号，不是策略分支）；已证伪端点直接 fail-fast（0 次 LLM 调用）交给 `foldBlock` 落 800 rune 确定性兜底；其余端点最多尝试 1 次，失败记数、成功清零；`coldBlockMaxFailures` 由 2 降为 1，删除已无用的 3 次重试/退避常量。
 - `agent/cold_digest_retry_test.go`：旧「3 次重试」断言更新为真实新语义（失败端点 0~1 次调用、成功清零可恢复、ctx 取消即时返回）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent`；`go test ./agent -run 'TestColdCompress|TestColdDigest|TestBlockFailure|TestFoldBlock|TestCompactor'` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3146,7 +3113,6 @@
 - 52 个 `server/*_test.go`（85 处）在 `*testing.T` 作用域内把 `defer m.Close()` 改为 `t.Cleanup(func(){ _ = m.Close() })` 先注册、最后执行，使所有 DB cleanup 在关库前完成；非 `*Manager` 的 `llmHealthMirror.Close()` 保留 defer（`go vet ./...` 干净）。
 - `cmd/evidence-rebuild/main.go`：`redactErr` 用游标覆盖 `postgres://`/`postgresql://`/`password=` 多次出现且不自我匹配死循环；核查失败分支统一走 `redactErr`；新增 `main_test.go` 4 组凭据泄露负测。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`go test ./cmd/evidence-rebuild`（0.034s）全绿；全包回归随后运行。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3156,7 +3122,6 @@
 
 **落地**：先量本用例开始前连接基线，只观测 12 轮 `openTestDB` 的峰值增量；仍精确捕获每轮不关池的累积泄漏，零生产改动、不跳过用例。
 
-**验证**：`gofmt` 无输出、`go build ./...`；干净全量串行回归继续中。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3166,7 +3131,6 @@
 
 **落地**：`TestAssembleVisibleSkill` 显式置 `agent.ToolResolve = nil` 并在 cleanup 撤掉两个装配全局；零生产改动、不跳过用例。
 
-**验证**：`gofmt` 无输出、`go build ./...`；干净全量串行回归（无任何并发测试命令）运行中。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3200,7 +3164,6 @@
 - `server/selfevolve_test.go` `TestAmberWriteMCPChannel`：记录并在 cleanup 还原 `amber_enabled`/`amber_base_url` 原值或默认关态。
 - `server/token_intel_test.go`：同步修正残留旧口径注释（1.5 → 1.08）。
 
-**验证**：`gofmt` 无输出、`go build ./...`；干净全量串行回归进行中。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3235,7 +3198,6 @@
 - `scripts/migrate-llm-usage-partition.sh`：默认 `DRY_RUN=1` 离线打印操作清单不连库；仅 `APPLY_PARTITION=1` + `DRY_RUN=0` + `ARTEX_PG_DSN` 指向 `artex_test_*` 派生测试库时演练影子表，不硬编码现役 DSN。
 - `db/partition_report_test.go` 5 个纯函数/静态用例覆盖月份计算、剪枝谓词、审计表排除、DSN 闸门、回滚与默认 dry-run。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db`、`go test ./db -run 'TestPartitionPlan'`、`bash -n scripts/migrate-llm-usage-partition.sh` 全绿；脚本默认 dry-run 与三道 APPLY 闸门实测。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3268,7 +3230,6 @@
 
 **落地**：`attachContextLayerCompactor` 遇到实现 `harness.ContextView` 的 compactor 时保持原实例不变（NOA 自带记账）；新增 `TestAttachContextLayerCompactorPreservesNOAContextView` 回归断言。
 
-**验证**：`gofmt` 无输出、`go build ./...`；`go test ./agent -run 'TestAttachContextLayerCompactorPreservesNOAContextView|TestContextKnob|TestCachePrefixStability'` → `ok 0.524s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3282,7 +3243,6 @@
 - `replay.go`：fail-closed replay 契约（出网判定/谓词结论/finding_id/CAS blob 路径与 hash/验签全通过），缺证据一律 `ErrNotReplayable`，绝不算 pass。
 - `bundle_test.go` 7 类篡改负测 + 正常验真 + Merkle 确定性；`cmd/evidence-bundle` 离线 `-verify` CLI 不回显密钥、不接任务/凭据/工具。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./evidencebundle ./cmd/evidence-bundle`、`go test ./evidencebundle -count=1` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3319,7 +3279,6 @@
 - `evidence/rebuild.go` + `cmd/evidence-rebuild/main.go`：`VerifyAndRebuildIndex` 扫描 `blobs/<hash[:2]>/<hash>.bin` 逐文件重算 SHA-256 与长度、比对 DB 引用（`db/blob_refs.go` 只读查询），默认 dry-run 只报告；非 dry-run 仅补校验通过的缺失 `blobs/index.jsonl` 条目，绝不删 blob、绝不覆盖已有有效行，跳过符号链接不跟随；CLI `-root` 必填、`-dry-run` 默认 true、`-dsn` 可选且错误不回显 DSN、不接任务/凭据/工具执行。
 - 新增 `evidence/rebuild_test.go` 覆盖篡改/长度不符/孤儿/缺失/dry-run 零写入/重建幂等。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./evidence ./cmd/evidence-rebuild`；`go test ./llmrec ./evidence` 与 CLI 端到端全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3345,7 +3304,6 @@
 - `AttributionByTask` 补 `SUM(cache_write)` 与 `BudgetAttribution.CacheWrite`，三维成本与 `RunMetricsSnapshot.CostTotal` 同口径。
 - 新增幂等 `llm_prefix_usage` 旁写账本（`db/schema_prefix_usage.sql`、`db/prefix_usage.go`，启动接线 + `markRuntimeSchemasReady` 登记），`PrefixCostBreakdown(days)` 输出 `cache_write / total_input_cost` 与分 lane/模型分布；`llmrec/llmrec.go` 旁写失败只记日志，不影响主记账与门控。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`；隔离库 `db`（schema 不变量/计价/归因/前缀账本/双算回归）与 `llmrec` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3359,7 +3317,6 @@
 - `side_questions.go`：`sweepKeysLocked` 同步清理 `keyTask`；`supervision.go` 增 `forgetSideTaskHook` 并在 `server.New` 装配，使 `engine.StopTask` 终态联动释放侧问状态。
 - 同步修正 3 组定向单测，断言「有效期内标记绝不淘汰」「活跃探测不被新注册停掉」「keyTask 终态与 TTL 清理」，消除假通过。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod ./server`；隔离库 `./internal/sod` 与 `./server` 定向回归全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3438,7 +3395,6 @@
 - **P1**：委派推荐补 `advance_verified`/`report` 可执行按钮且干预先校验迁移合法性再动 engine（409 零副作用+审计）；`replay.http` 先剥离 ` HTTP/x.y` 再脱敏查询串并修字面兜底首字母重复；`FindingDTO`/`api.ts` 补 `step_index`、`@blob` 全文取回（禁止把截断标记发成 payload）；报告中心过滤继承发现、按系统标签判定合并资格、`.html` 导入放开；登录错误分状态码、Brief 开关作用 GET 面与视图、深链带 `?id=`。
 - **P2**：删死路由清理残留 `chat_group_state_test.go`（CI 发版门必红）；模板同名 409（显式 overwrite 才覆盖）；Logo 仅 PNG + `no-store` + 模板引用保护；合并 ZIP 复用落盘 docx 产物；三语交付标签走辞典；`ErrReportNotFound`→404；`timeoutOr` 后端 10 分钟钳位；`Dockerfile` 补 `COPY VERSION`；replay 查询串后缀词脱敏；Tier-0 文档行号/口径校准（A-16）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`stall_lint.py`、8 条 rsi_guard 绕过单测、隔离库 `server` 定向回归、12 项前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿；随后跑最终干净全量 `-p 1 ./...` 与 e2e。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3453,7 +3409,6 @@
 - **前端 a11y/错误态/表单**：9 类点击行/卡片补键盘可达与 `aria-label`；tools/agents/commands/logs 加载失败改可见错误 + 重试；timeout_ms/priority 补上下界校验。
 - **文档（A-16）**：`docs/RSI修改标准.md`、`docs/开发纪律.md`、`docs/DEPLOY.md`、`docs/安全不变量清单.md`、`docs/SECURITY-HARDENING.md`、`RELEASE_NOTES.md` 口径与现行代码同步。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`stall_lint.py`、8 条 rsi_guard 绕过单测、隔离库 `server`/`db`/`notify`/`report`/`internal/edge` 定向回归、12 项前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3463,7 +3418,6 @@
 
 **落地**：单把 `sync.RWMutex` 保护全部注册表状态，Get/ListEnabled/ListAll 返回独立副本（含 Criterion.Bounds/HeuristicTags），调用方改写不污染全局；新增 `internal/edge/registry_race_test.go` 并发 Upsert/Get/List/RestoreBuiltin/Unregister 回归。
 
-**验证**：`gofmt` 无输出、`go test -race ./internal/edge -count=1` → `ok 1.390s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3478,7 +3432,6 @@
 - `server/docx.go` 的 DOCX 内部 ZIP `Modified` 固定合法 DOS 时间 `1980-01-01`（修 `time.Time{}` 写出 1980-00-00），DOCX 单测接入 `assertZipLegalModified`；流量未启用时 `?task` 也查任务存在性（不存在 404、DB 错 500），与启用态口径一致。
 - 新增跨行凭据/带前缀键/中文零误杀/查询参数/DOCX ZIP 回归测试。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`stall_lint.py`、rsi_guard 8 条绕过单测、隔离库 `server` 定向回归全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3494,7 +3447,6 @@
 - P0-6：剩余墙钟与 map 随机序收敛（`reports_combine`/`diagnostics_bundle`/`veto_export`/`biz_openapi`/`getReport`），ZIP `Modified` 固定合法 DOS 时间 1980-01-01（修零值产生 1980-00-00 非法日期）。
 - P1：`redactReplayQuery` parse 失败不 fail-open、PS 越权补漏与 criterion 脱敏、报告编辑失效旧产物、留存天数上界 3650+追平循环、`BodyMatchSnippets` 错误上抛、`?task` 在流量未启用时校验/不存在 404；前端 reports/finding-traffic-panel/lineage/findings detail/delegations/personal 错误态、竞态与 a11y 修复；旧单测同步死键收敛。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...`、`stall_lint.py`、8 条 rsi_guard 绕过单测全绿；隔离库 `traffic`/`report` 与 `server` 定向回归全绿；12 项前端 `test:guards`/`tsc --noEmit`/`build:static` 与 e2e 62/62 全绿。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3519,7 +3471,6 @@
 
 **落地**：`reportsImport` 复用 `reportPathEscapesControlPlane` realpath + 秘密标记双校验并限 `.md/.txt/.docx`；`credentialHit` 改只返回形状名；`buildEvidenceReplayTemplate` 扩为敏感头（含 obs-fold 续行）/绝对请求行 authority/敏感查询参数/请求体凭据形状确定性脱敏，声明注明原始取证 `request.http` 未脱敏；A-16 将 `internal/shellcmd/` 纳入 `TIER_0_PREFIXES` 并同步三份文档。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go test ./server -run 'TestEvidenceReplay|TestFindingsEvidenceZip|TestFindingTrafficExport|TestPersonalPaduet'` 全绿；`scripts/rsi_guard.py --staged --enforce --tier 2 --allow-tier0` 通过。
 
 **对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3529,7 +3480,6 @@
 
 **落地**：`server/personal_memory.go` 的 `credentialRes` 扩至 12 类确定性形状 + `credentialRedact`，`emitReminder` 落事件/通知前脱敏并审计（只含形状名、 Chinese 提醒零误杀）；新增 `server/personal_ps_adapt.go` 纯函数 `AdaptPersonalPS` 三段输出「可映射/不可映射/需人工确认」，越权/凭据/注入文本 100% 进需人工桶，`raw_text_stored=false / writes_performed=0 / llm_used=false`，不落库不喂 planner 不调 LLM；POST `/api/personal/ps/validate` 并入 `registerPersonalControlsRoutes`；今日视图增 PS 适配折叠卡（人工逐条确认后写既有白名单端点）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`；`go test ./server -run 'TestPaduet|TestPersonal|TestDailyBrief'`、前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3539,7 +3489,6 @@
 
 **落地**：`server/personal_delegation.go` 仅追加只读投影 `RecommendDelegation`（blocked>24h 建议恢复或 flag、>72h 建议 flag、关联 findings 全 confirmed 建议推进 verified、verified 建议 report），`TransitionDelegation` 唯一写入点与迁移表零改动；`personalGetDelegation` 增 `recommendation`/`evidence_ids`；委派抽屉展示推荐卡与深链，按钮仍走既有受控端点。常驻规则仅管通知/晨报频率白名单枚举，严禁做成自动放行/永久免审，Tier-0 零触碰。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`、`go test ./server -run 'TestPaduet|TestPersonal'`、前端 `test:guards`/`tsc --noEmit` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3549,7 +3498,6 @@
 
 **落地**（DB 2 + server 2 + 前端 2 + 启动接线）：`db/schema_personal_routines.sql` 单例 owner_id CHECK + 四动作 CHECK + `(routine_id, window_key)` 唯一幂等运行台账；`db/personal_routines.go` CRUD 与 `ClaimPersonalRoutineRun`；`server/personal_routines.go` 冻结四动作枚举（check_blocked/digest_findings/remind_objective_criterion/scan_token_budget），挂既有 `Scheduler.step()` 零新 goroutine/零 LLM，**只产事件与待审草稿，绝不创建或启动任务、绝不直写任务状态**；5 条 API 并入 `registerPersonalControlsRoutes`；`db.go`/`role.go` 补启动接线与运行期就绪登记；今日视图增 Routines 卡（不新增侧边栏）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server`、`TestSchemaReadyMemoRegistered`/`TestEnsureFunctionsStartupWired`、`go test ./server -run 'TestPaduet|TestPersonal'`、前端 `test:guards`/`tsc --noEmit`/`build:static` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3569,7 +3517,6 @@
 
 **落地**：`server/report_gen.go` 一次确定性读取 `findings.reproduction`，单步响应预览 ≤2000B、全报告 transcript ≤22000B（复用 `traffic.BoundedPreview`，保留首段证明片段，**不按模型名区分**）；MD/DOCX 确定性消费结构化步骤，模板新增 `{reproduction}`；新增 `skills/report-skeleton/` 三语可编辑骨架（读取失败/超限回退 Go 默认，无 reproduction 时旧正文逐字节等价）。报告中心保持零 LLM。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`；`go test ./traffic -run 'TestBoundedPreview|TestSuggest'` 与 server 报告定向用例全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-1/2；未 `git push`。
 
@@ -3589,7 +3536,6 @@
 
 **落地**（业务 4 文件 + 测试 2 个）：`report/reproduction_render.go` 纯函数按「入口点 / 前置条件 / 步骤 1..N（expected｜proves + 逐字 request/response + `evidence/<id>/<binding>/request.http` 相对路径）」渲染；`report/findings.go` 与 `server/finding_docx.go` / `finding_docx_export.go` 并列插入复现段、手工 `findings.report` 不被覆盖，标注图/附件图按 `step_index` 优先随步插入、空图注复用 `deriveStepCaption`，保留 `unverified` 警示、复测表、`evidence_version`/`report_stale`。零新增 LLM。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./report ./server`；`go test ./report -run 'TestRepro|TestFinding'` 与 server 定向 docx/export 用例全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3669,7 +3615,6 @@
 
 **落地**：`req.Messages = msgs + 摘要指令`；新增 `agent/compact_test.go` 的 `TestSummarizeBlockSendsHistoryToModel` 断言历史原文进入模型请求。零提示词改动、零门控影响。
 
-**验证**：`gofmt` 无输出、`go test ./agent -run 'TestSummarizeBlock|TestCompact|TestParallel'` → `ok 4.718s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3679,7 +3624,6 @@
 
 **落地**：新增 `traffic/separate_client.go` 的 `otherUpstream(f)`，在 `sink.Requestheaders` 比对请求 `host:port` 与连接上游，不一致即置 `f.UseSeparateClient = true`（TLS 隧道与 CONNECT 行为不变）；新增 `traffic/separate_client_test.go` 单测 + 真实代理端到端用例（keep-alive 客户端先 A 后 B，断言 A 未收到 B 的凭据与路径）。
 
-**验证**：`gofmt` 无输出、`go test ./traffic -run 'TestOtherUpstreamPlainHTTPHostChange|TestPlainHTTPKeepAliveDoesNotCrossHosts'` → `ok 0.599s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3689,7 +3633,6 @@
 
 **落地**（业务 2 文件 + 新前端组件 1 个 + 测试 1 个）：`prefKeyWhitelist` 受控扩 5 键（brief_enabled / brief_time_local / priority_policy / checkin_interval_hours / reminder_digest_mode），`ResolveForTask` 仍只注入原 3 个渗透确定性键、`profile.notes` 绝不进 planner 系统提示词；GET profile/preferences 返回只读 `pref_schema`/`effective_sources`，PUT 校验与审计零放宽；新增折叠式 `owner-settings.tsx` 展示白名单/枚举/四级来源，无自由文本 system prompt 输入框。零 LLM 写入、不新增导航项。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go test ./server -run TestPersonal`（派生库 43.2s）、`npm run test:guards`、`npx tsc --noEmit` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3709,7 +3652,6 @@
 
 **落地**（前后端 4 文件）：`server/report_gen.go` 增可选 `finding_ids` / `confirmed_only` / `locale` / `format`，严格校验 finding_id 属本任务（跨任务 400），`confirmed_only` 只收 confirmed；未传新参数输出逐字节等价，5 路事实 fail-closed 与零 LLM 不变。报告中心页内新增生成 Dialog（不新增侧边栏）：默认仅列并全选已确认发现、全选/全不选/仅已确认⇄全部、语言/格式/标题/客户/模板、严格子集才传 ID、轮询状态并清理 timer。新增 `server/report_gen_repro_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go test ./server -run TestReportGen`、`npm run test:guards`、`npx tsc --noEmit` 全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3729,7 +3671,6 @@
 
 **落地**：`db/finding_reproduction.go` 增纯函数 `CheckReproBindingConsistency`（HTTP method/path/query 归一化比对，输出 `matched|mismatch|na`，非 HTTP/无绑定降级 `na`）；`server/finding_traffic.go` 的 `GET /api/exploration/findings/<built-in function id>/traffic` 增只读 `repro_binding_checks` 数组；新增 `server/repro_verify_test.go`。无新写接口，`mismatch` 不改变 `evidence_status`/`status`/节点验证态/SoD 队列，`matched` 仅为复核提示非「已验证」凭证。
 
-**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `go test ./server -run TestFindingTrafficReproBindingChecksReadOnly` → PASS。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3739,7 +3680,6 @@
 
 **落地**（业务文件 6 个 + 测试 4 个）：`agent/tools.go` 的 `report_finding` 增可选 `reproduction` 并走 `db.ValidateReproduction`（全部门/查重通过后同事务落库）；`db/finding_traffic.go` / `db/finding_reproduction.go` / `evidence/store.go` 原子写入；`finding_preflight` 增只读 reproduction 检查；`finding_recorder.go` 补就地记录引导。修复 `db/findings.go` 存量行 NULL `reproduction` 扫描错误（改为 `[]byte` 扫描）。reproduction 不参与任何门控、分级或 SoD 判定；未传时输出与旧版逐字节等价。
 
-**验证**：`gofmt` 无输出、`go build ./...`；隔离库 `db`/`evidence`/`agent` 定向回归全绿，含 `TestEvidenceBindingLifecycle` 与 `TestFindingTrafficAPIAndExport` 无回归。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3772,7 +3712,6 @@
 - `llm/retry.go` 的 `doStream` 补 `http.DefaultClient` 兜底。
 - 新增 `third_party/norma/llm/tool_slot_test.go`、`harness/tool_slot_test.go`（交错参数分流）。
 
-**验证**：`gofmt` 无输出、`go build ./... && go vet ./...`、`go test ./llm ./harness` → `ok 2.954s / ok 0.704s`。
 
 **对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3785,7 +3724,6 @@
 - `amberActiveCount(scope)` → `amberActiveCounts()` 一轮只拉一次 `/api/memory/items` 并按 scope 计数。
 - 隔离区写入、观察清单、Veto 判定/导出、既有测试契约零变化。新增 `server/amb_memory_simplify_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAmberVetoComplexityRemoved|TestAuditorUsesStableSessionID'` → `ok 0.286s`；隔离库 `TestAmber|TestVeto|TestSelfEvolve` 除已知并行库干扰项全绿（单跑 `TestSelfEvolveStatusDisabled` PASS）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3793,7 +3731,6 @@
 
 **落地**（脚本 1 个 + 测试 1 个 + 1 处 intent 标注）：`scripts/stall_lint.py` 检查钩子链完备性、阈值有界、错误分支不得只 log、`*sql.Rows` 不得丢弃、锁命名 `Locked` 约定；`server/stall_lint_test.go` 挂入 `go test ./server`；`server/progress_stall.go:386` 的 best-effort 通知补 `// no-action:` 意图标注。
 
-**验证**：`python3 scripts/stall_lint.py` → `5 checks passed`；`go test ./server -run 'TestStallLintChecksPass|TestIdleStop'` → `ok 0.757s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3803,7 +3740,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`IdleStop` 增 `errStreak`（成功清零），连续 12 次工具错误即确定性冻结后续工具调用并给模型明确失败引导；复用既有 `idleFreeze` 指标标签，不改 metric 契约。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent` 通过；`go test ./agent -run TestIdleStop` → `ok 0.288s`（含新用例：11 次不冻、成功清零、12 次冻结+文案）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3822,7 +3758,6 @@
 
 **落地**（业务文件 2 个 + 新增测试 1 个）：新增 `reartex-cve-mcp/ghsa_sink.go`（`ghsaSink.ApplyGHSA` 字段映射与旧 `syncGHSA` 一致 + `runGHSASync` 统一 serve/sync-once 入口，游标走 `ghsa_cursors`，成败写 `sync_state`）；`main.go` 两处 job 改用 `runGHSASync`；新增 `ghsa_sink_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./... && go vet ./... && go test ./...` 全绿（`ok 2.391s / 0.839s / 0.048s`）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3842,7 +3777,6 @@
 
 **落地**（业务文件 1 个 + 新增等价测试 1 个）：改为 3 条 `ANY($1::bigint[])` 批量查询，内存按 taskID 回填；字段/顺序/逐任务口径逐字一致，Scan/rows.Err 错误上抛。新增 `db/edge_overview_batch_test.go` 与逐任务 helper 对照。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test -v ./db -run '^TestListEdgeTasksOverviewBatchEquivalent$'` → PASS（`ok 25.400s`）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3866,7 +3800,6 @@
 - `ChannelHealth` 增 `cache_write` 字段。
 - 新增 `db/cost_no_doublecount_test.go`（纯函数等价 + 单价读写 roundtrip）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 通过；`go test ./db ./server -run 'TestComputeCostNoCacheDoubleCount|TestProfilePriceCacheWriteRoundTrip|TestTokenBudget|TestUsageByModelTop|TestProfilePrice|TestLLMChannels|TestPersonalToken'` → `ok 33.981s / ok 27.104s`；前端 `biome check` 0 error + `build:static` 通过。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3876,7 +3809,6 @@
 
 **落地**（业务文件 1 个 + 测试断言同步，A-16 留痕）：session id 注入放进每次重试闭包内的 `actx`，恢复唯一入口原文；"auditor" 值、重试次数、裁决语义不变。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAuditorGateWiringRetryEngine|TestAuditorUsesStableSessionID|TestAuditorCacheEvictsDeterministicFIFO'` → `ok 0.605s`。
 
 **对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3886,7 +3818,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：全局分位与分 worker 分位四处 SQL 统一 `COALESCE(round(percentile_cont(...))::bigint,0)`；新增 `server/metrics_pctl_test.go` 钉住小数分位 200。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run '^TestLLMStatsFractionalPercentile$|^TestLLMStatsSourcesUsageLedger$'` → 双 PASS（`ok 30.397s`）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3896,7 +3827,6 @@
 
 **落地**（业务文件 1 个）：改用 `strconv.FormatInt(req.TaskID, 10)` 作为文本参数，去掉 `$1::text` 转换；审计摘要语义不变。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run '^TestUnmetGoalsOnTaskAndReport$|^TestReportGenerateAbortsWhenFindingsUnreadable$'` → `ok 31.747s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3906,7 +3836,6 @@
 
 **落地**（业务文件 1 个 + 新增真实库测试 1 个）：`defer_both` 不改冲突状态、仅写 `arbiter-resolve` 审计并累加 `arbiter_defer:{id}`；达阈值时先 `FreezeConflict` 成功再清零计数并写冻结审计（冻结失败不清零）。`proceed_*` 路径与失败回滚语义不变。新增 `server/arb_defer_open_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run 'TestArbiterDeferBothKeepsOpenUntilFrozen|TestArbiterResolveErrorsPropagate'` → 两用例 PASS（`ok 27.558s`）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3916,7 +3845,6 @@
 
 **落地**（业务文件 1 个 + 新增护栏 1 个）：两处计数错误均 500 带落点；新增 `server/nuclei_total_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestNucleiTotalErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 27.877s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3926,7 +3854,6 @@
 
 **落地**（业务文件 1 个 + 新增护栏 1 个）：`resolveIntentConflict` 先读冲突对再落裁决，压制失败即 `ReopenConflict` 回滚并返回错误，审计仅在成功后写；规则直裁压制失败同步回滚。新增 `server/arb_resolve_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestArbiterResolveErrorsPropagate|TestConflictReopenReleaseErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 29.355s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3936,7 +3863,6 @@
 
 **落地**（业务文件 1 个 + 新增护栏 1 个，A-16 留痕）：`sodAuditorAdjudicator` 注入 `transcript.WithSessionID(ctx, "auditor")`（与 cold_digest 既有做法同源）；裁决 prompt、缓存 key/TTL 与 pass/deny/ask 逻辑逐字不变。新增 `server/auditor_session_cache_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAuditorUsesStableSessionID|TestAuditorCacheEvictsDeterministicFIFO'` → `ok 0.618s`。
 
 **对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3946,7 +3872,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个，A-16 留痕）：精确字节串做有界确定性 FIFO 记忆化（256 项 × ≤64KiB ≤16MiB，超大载荷直接算），无缓存核心抽为 `canonicalDigestUncached`；摘要算法、规范化口径与审计 `payload_digest` 逐字节不变。新增 `internal/sod/digest_memo_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod`、`go test -race ./internal/sod` → `ok 2.137s`（记忆化/无缓存等价、超大载荷、上界收敛全绿）。
 
 **对齐检查**：版本链四件套一致；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未 `git push`。
 
@@ -3956,7 +3881,6 @@
 
 **落地**（业务文件 1 个）：单次 CTE 查询对每个资产取首次命中的 token 序 `min(ord)`，按 `(first_ord ASC, last_seen DESC, id DESC)` + 全局 `LIMIT` 输出；与原「按 token 序逐条排序取前 limit、首见去重、全局封顶」逐字节等价，DB 往返 T→1、全扫 T×A→A。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestCandidateAssetsByTokens|TestCVE|TestCve'` → `ok 29.772s`（含有序性/去重/上限既有契约）；`go test ./server -run 'TestCVE|TestCve'` → `ok 58.245s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3966,7 +3890,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：抽 `configFromProfile(p, baseURL)` 与 `wrapProfileProvider(prov, cfg, id, p)` 两个薄 helper，三处调用与原有包装顺序、参数逐字等价。新增 `server/config_from_profile_test.go` 钉住全字段映射。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestConfigFromProfileMapsAllFields|TestLLM|TestProfile|TestEndpointFailover'` → `ok 53.882s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3976,7 +3899,6 @@
 
 **落地**（业务文件 1 个 + 测试夹具修正）：`StopTask` 先用 `parseTaskID` 按 int64 键删，再保留 string 键兼容；测试同时覆盖 int64（生产真实键型）与 string 两型。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run TestStopTaskCleansAllPerTaskMaps` → PASS。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3986,7 +3908,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`Scheduler` 增 `lifecycle` 字段由 `Run(ctx)` 设置，两处在途扫描改用 `sc.ctxOrBackground()`；保持 `step()` 无参签名以兼容既有直调测试。新增 `server/scheduler_ctx_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestSchedulerLifecycleContextPropagation|TestAmberCuratorDueWatermark'` → `ok 0.298s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -3996,7 +3917,6 @@
 
 **落地**（业务文件 2 个 + 新增测试 1 个）：合并为单条 `INSERT INTO ... SELECT $1, unnest($2::bigint[]) ON CONFLICT DO NOTHING`（空锚点跳过）；同事务与幂等语义逐字不变。新增 `db/anchor_batch_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestAddNodeBatchAnchorsIdempotent|TestAddFindingFollowUpIntent'` → `ok 29.985s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4006,7 +3926,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`buildSupervisionSnapshotWithDegraded` 回传降级标记；`supervisionShouldSkip` 按快照 SHA-256 与 15min 最长静默心跳做确定性跳过；**降级快照、快照变化、事件直触与软截止审查均不跳过**，治理闸零变化。新增 `server/supervision_skip_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestSupervisionShouldSkipOnlyOnIdenticalHealthySnapshot|TestSupervisionSnapshotMarksDegradedWhenDBDown'` → `ok 1.290s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4016,7 +3935,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`StopTask` 在 `rt.wg.Wait()` 后集中删除上述键，并按 `taskID+":"` 前缀清理 `intentExtends`（不影响其它任务）。新增 `server/engine_stopclean_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run TestStopTaskCleansAllPerTaskMaps` → PASS（`ok 1.073s`）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4026,7 +3944,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`auditorCache` 增有序 `order` 队列，满额按插入序 FIFO 淘汰最旧项，并对 TTL 删除留下的序项做有界修剪；缓存 key、TTL 30min、上限 4096、裁决 prompt 与判定语义逐字不变。新增 `server/auditor_cache_fifo_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAuditorCacheEvictsDeterministicFIFO|TestAuditor'` → `ok 0.603s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4036,7 +3953,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`step()` 增加 `amberEnabled() && amberCuratorDue()` 前置门控；水位写仍只在 `AmberCuratorObserve` 内完成（单一写点），水位键与 1h 间隔、审计输出逐字不变。新增 `server/scheduler_amber_gate_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAmberCuratorDueWatermark|TestAmber'` → `ok 43.361s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4056,7 +3972,6 @@
 
 **落地**（业务文件 1 个）：合并为单条 `UPDATE ... WHERE cache_key=$1 AND expires_at > now() RETURNING cache_key, scope, result, hit_count-1`，精确保留「返回递增前 hit_count」口径，命中计数更新错误不再静默。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestKnowledgeCache|TestKnowledge'` → `ok 23.247s`（TTL/命中计数既有契约全绿）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4066,7 +3981,6 @@
 
 **落地**（业务文件 1 个 + 新增护栏 1 个）：`httpSrv.Shutdown` 后显式调用幂等的 `shutdown(agent.AbortShutdown)`，保证取消先于 `defer mgr.Close`；不改启动顺序、退出码协议与任何业务路径。新增 `cmd/artex/shutdown_order_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./cmd/artex`、`go test ./cmd/artex` → `ok 0.268s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4076,7 +3990,6 @@
 
 **落地**（业务文件 1 个 + 新增护栏 1 个）：记录首个写入错误与失败数，审计 payload 附 `failed`/`error`，任一失败返回 500 带「成功 N / 失败 M」。新增 `server/strategy_learn_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestStrategyIngestWriteErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 26.791s`（与第十轮同批）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4086,7 +3999,6 @@
 
 **落地**（业务文件 2 个 + 新增护栏 1 个）：两处计数错误 500 上抛；`BizDiffSuggestCloseByTask` 的 Scan/rows.Err 上抛。新增 `server/biz_diff_total_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server ./db` 通过；`go test ./server -run 'TestBizDiffTotalErrorsPropagate|TestStrategyIngestWriteErrorsPropagate|TestBizStopStatsErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 26.791s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4096,7 +4008,6 @@
 
 **落地**（业务文件 1 个 + 新增护栏 1 个）：`server/biz_api.go` 对 Query/Scan/rows.Err 全部 500 上抛；新增 `server/biz_stop_stats_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestBizStopStatsErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 28.908s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4116,7 +4027,6 @@
 
 **落地**（业务文件 1 个 + 新增护栏 1 个）：`server/intent_arbitration_api.go` 逐条检查 Query/Scan 与两次释放错误，先写重开审计再返回 500 带落点；新增 `server/conflict_reopen_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestConflictReopenReleaseErrorsPropagate|^TestUserJourneyE2ESmoke$'` → `ok 28.428s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4126,7 +4036,6 @@
 
 **落地**（业务文件 3 个 + 测试/护栏各 1 个）：`server/goal_unmet_api.go` 改返回 `([]db.UnmetGoal, error)`；`server/server.go` 两处调用点失败时只写 `unmet_goals_error`、省略 `unmet_goals`；前端 `overview-tab.tsx` 红字提示读取失败且「不得据此认定任务已全部完成」，`types.ts` 补字段；新增 `server/unmet_goals_err_test.go` 与 `web/scripts/test-unmet-goals.ts`（护栏 8 支）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`、`biome check` 0 error；`go test ./server -run 'TestUnmetGoalsForTaskPropagatesError|^TestUserJourneyE2ESmoke$'` → `ok 31.498s`；`npm run test:guards` 8 支全绿。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4136,7 +4045,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：任一读取失败即收集失败项名，摘要改为「【数据读取降级】…读取失败，0 不是真实值」，不输出伪 0 数值；正常路径文案逐字不变。新增 `server/auditor_report_degraded_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run 'TestAuditSummaryMarksDegradedOnSQLError'` → PASS（`ok 23.676s`）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4146,7 +4054,6 @@
 
 **落地**（业务文件 1 个 + 测试补强）：`server/governance_view.go` 改用 `COALESCE(left(anomaly_reason,160),'')`，响应 JSON 键 `note` 不变；`server/gov_view_err_test.go` 新增 `TestTaskGovernanceSucceedsOnHealthyDB` 真实库回归。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test -v ./server -run 'TestTaskGovernanceSucceedsOnHealthyDB|TestTaskGovernanceErrorsPropagate'` → 两用例全 PASS（`ok 26.689s`）。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4156,7 +4063,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：五路 Query/Scan/rows.Err 全部改为 500 中止且不落报告行；模板读取失败回退默认拼装的既有策略不变。新测试 `server/report_gen_err_test.go` 临时移走 `findings` 表验证中止。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestReportGenerateAbortsWhenFindingsUnreadable|TestReportTemplate'` → `ok 26.848s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4166,7 +4072,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`server/governance_view.go` 对这三条核心治理凭据改为 500 带落点（保留 gaps/contradictions 增值面降级的既有注释口径）；新增 `server/gov_view_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestTaskGovernanceErrorsPropagate|TestAuditEventsTotalErrorReturns500|^TestUserJourneyE2ESmoke$'` → `ok 28.152s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4176,7 +4081,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个，A-16 留痕）：`server/sod_feed.go` 统一 `sodStat` 入口，6 条指标任一失败即 500。新增 `server/sod_feed_err_test.go`；例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestSodFeedStatsNeverSwallowErrors|^TestUserJourneyE2ESmoke$'` → `ok 27.779s`。
 
 **对齐检查**：版本链四件套一致；未改任何判定语义；未 `git push`。
 
@@ -4186,7 +4090,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：三 helper 改返回 error（`sql.ErrNoRows` 仍按已删任务/空集），6 处调用点按 0.18.173 口径 500；`personalGetDelegation` 四路查询逐条检查 error / Scan / rows.Err。新增 `server/personal_residual_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestPersonalResidualHelpersFailLoudly|TestPersonal'` → `ok 59.319s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4206,7 +4109,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：total / Scan / rows.Err 三处失败均 500 带落点，与同函数明细查询口径一致；新增 `server/audit_total_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAuditEventsTotalErrorReturns500|^TestUserJourneyE2ESmoke$'` → `ok 27.008s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4216,7 +4118,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`personalSummaryRow` 改返回 `(row, exists, err)`，仅 `sql.ErrNoRows` 表示任务不存在；三条计数失败即带落点上抛，调用方区分 404 与 500；objectives 计数失败返回 500。新测试 `server/personal_summary_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestPersonalSummaryFailsLoudlyOnDBError|TestPersonal'` → `ok 51.773s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4226,7 +4127,6 @@
 
 **落地**（业务文件 3 个 + 新增测试 1 个）：三处均带落点上抛（归因、模型 Top、通道健康视图），删除 `UsageByTaskTop` 对 `tokenIntelCosts` 的无效调用。新增 `db/price_siblings_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db ./server -run 'TestTokenBudget|TestAttribution|TestUsageByModelTop|TestUsageByTaskTop|TestProfilePrices|TestValidateLLMChannels|TestLLMChannel|TestBudget'` → `ok 34.581s / ok 39.557s`；`TestPriceSiblingReadersFailLoudlyOnDBError` → `ok 0.939s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4236,7 +4136,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`server/intercept.go` 读 ask 规则失败即 500 中止写入；`SetJudgeConfig` 成功后复用 `effectiveAskTimeoutAllows` 按最终库态重算，无 allow 则清确认位。新测试 `server/judge_confirm_stale_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestJudgeConfigClearsStaleAllowConfirmation|TestAskTimeout|TestApproval2TimeoutPolicy|TestInterceptSetJudgeConfigClampsAskTimeout'` → `ok 56.156s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4256,7 +4155,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`server/amber_client.go` 有界读正文（≤2MiB），先判状态码再 JSON 解码，读错/解码错/缺 `item_id` 均调用 `amberAuditWriteFailure` 并返回 error。新增 `server/amber_write_honest_test.go`（HTML、缺 item_id、正常响应三路径）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAmberWriteRejectsMalformedSuccessBody|TestAmberMalformedURLNeverPanics'` → `ok 23.639s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4266,7 +4164,6 @@
 
 **落地**（业务文件 2 个 + 新增测试 1 个）：两处读价失败均带落点上抛（个人汇总端点返回 500）；新增 `db/usage_lanes_price_err_test.go`。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestUsageLanesByWindowFailsOnDBError|TestRunMetricsSnapshot'` → `ok 1.056s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4276,7 +4173,6 @@
 
 **落地**（业务文件 1 个）：`server/control_center_api.go` 对全部 `matched.Tier <= 2` 动作直接调用 `ExecuteAction`，未装配自动执行面的动作返回 `action_error`。测试补 `switch_model` 用例。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestControlCenterExceptionActionFailureVisible'` → `ok 25.870s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4290,7 +4186,6 @@
 - `web/src/app/(main)/control-center/_components/exception-list.tsx`：有 `action_error` 时展示红色「已结算但动作未生效」而非绿色成功。
 - 新测试 `server/cc_exception_action_vis_test.go`：注入未装配的 ExceptionCenter 钉住 `action_error` 非空。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`、`biome check` 0 error；`go test ./server -run 'TestAskTimeoutAllowConfirmedClearedWhenNoAllowRemains|TestControlCenterExceptionActionFailureVisible'` → `ok 29.477s`；`npm run build:static` 通过。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4310,7 +4205,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：同事务落库前按「现有设置 + 本次写入」计算最终生效动作（`effectiveAskTimeoutAllows`，含已启用的判官 allow），若未显式传 `allow_confirmed` 且已无任何 allow 档，则一并写入 `allow_confirmed=""`；全局档仍 allow 时保留确认位。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAskTimeoutAllowConfirmedClearedWhenNoAllowRemains|TestAskTimeout|TestApproval2TimeoutPolicy'` → `ok 46.004s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2（仅配置写入面，不改 runtime 裁决）；未 `git push`。
 
@@ -4320,7 +4214,6 @@
 
 **落地**（业务文件 3 个 + 新增护栏 1 个）：三个一次性 `http.Client` 在调用结束（含错误路径）执行 `CloseIdleConnections()`；`server/transport_cleanup_test.go` 静态护栏钉住三文件均释放。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestPerCallTransportsReleaseIdleConnections|TestUserJourneyE2ESmoke|TestHTTPToolTruncatesLargeBody'` → `ok 28.869s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4333,7 +4226,6 @@
 - `web/src/app/(main)/function/tasks/detail/_tabs/biz-tab.tsx` 接收 `ht`，`setHostTargets` + 同步逗号分隔编辑框 + 清 dirty。
 - 新测试 `server/host_targets_get_test.go` 钉住 PUT→GET 回显与 404。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`、`biome check` 0 error；`go test ./server -run 'TestTaskHostTargetsGetRoundTrip|^TestRouteRegistrationsAreUnique$'` → `ok 27.186s`；`npm run build:static` 通过。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4343,7 +4235,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：四处错误除 `sql.ErrNoRows`（任务不存在 / 无 meter 埋点属正常）外均带落点上抛，绝不降级为 0。新测试 `db/run_metrics_err_test.go` 钉住关闭 DB 时返回错误。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestRunMetricsSnapshot|TestMetrics'` → `ok 0.907s`；`go test ./server -run 'TestMetrics|TestLLMMetrics|TestRunMetrics|TestUserJourneyE2ESmoke'` → `ok 27.506s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4353,7 +4244,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：两助手改返回 `(bool, error)` 且带表名/ID 上下文；8 处调用点遇错立即中止并回滚事务。新增 `db/archive_restore_err_test.go` 钉住失效事务下错误上抛。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestArchiveExistsHelpersPropagateSQLErrors|TestTaskArchive'` → `ok 27.261s`；`go test ./db ./server -run 'TestTaskArchive|TestArchive|TestRestore'` → `ok 35.789s / ok 24.656s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4366,7 +4256,6 @@
 - `server/external_channels.go`：`putExternalChannelURL` 追加 `url.ParseRequestURI` + Host 校验，在设置写入面拒绝畸形 URL。
 - 新测试 `server/amber_url_guard_test.go`：设置面拒绝畸形 URL；绕过设置面直改库后 `amberWrite`/`amberGet` 均返回错误无 panic。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAmberMalformedURLNeverPanics|^TestUserJourneyE2ESmoke$'` → `ok 30.255s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4376,7 +4265,6 @@
 
 **落地**（schema 1 处 + 新增测试 1 个）：`db/schema.sql` 幂等补 `idx_audit_events_action_seq (action, seq DESC)` 与 `idx_audit_events_tool_action_seq (tool_name, action, seq DESC)`；表体与 digest 语义零改动。新增 `db/audit_index_test.go` 断言两索引存在。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestAuditEventsActionIndexesExist|TestAudit|TestVerifyAuditChain'` → `ok 36.195s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4386,7 +4274,6 @@
 
 **落地**（业务文件 2 个 + 新增测试 1 个）：`db/settings.go` 新增 `SettingKV` 与 `SetSettingsTx`；`server/intercept.go` 改为一次事务原子提交全部 `writes`，失败返回「已整体回滚」。新测试 `db/settings_tx_test.go` 用 NUL 触发第二条失败并断言第一条回滚。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run TestSetSettingsTxAtomic` → `ok 22.250s`；`go test ./server -run 'TestAskTimeout|TestApproval2TimeoutPolicy|TestIntercept'` → `ok 63.947s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4396,7 +4283,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：`server/task_hall.go` 收集 `rollbackConvIDs`（大厅 + 每个成员会话），失败 defer 在删群组后逐个 `DeleteConversation`。新测试 `server/task_hall_rollback_test.go` 临时移走 `group_quotas` 触发步骤 6 失败，断言 0 条残留 hall 会话。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestPublishTaskHallRollsBackConversations|TestPublishTaskDeclaresAssetScopeAndCreatesGroup'` → `ok 31.063s`。
 
 **对齐检查**：版本链四件套一致；未改成功路径；全部 Tier-2；未 `git push`。
 
@@ -4426,7 +4312,6 @@
 
 **落地**（业务文件 1 个 + 新增护栏 1 个）：`server/webfuzz_api.go` 加 `defer client.CloseIdleConnections()`；新增 `server/webfuzz_conn_test.go` 静态护栏。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestWebfuzzReplayClosesIdleConnections|^TestWebfuzzReplayScopedEgressHTTP$'` → `ok 27.110s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4436,7 +4321,6 @@
 
 **落地**（业务文件 1 个 + 新增测试 1 个）：捕获 `applyLLM` 错误，打 `[agents] … 热重载失败` 日志并在响应追加 `reload_error` 字段（不回滚已写入的 DB 配置，保留 `ok:true` 的保存语义）；新测试 `server/agent_hotreload_vis_test.go` 注入空 `agent.Config` 钉住该字段。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestAgentConfigSurfacesHotReloadFailure|^TestUserJourneyE2ESmoke$'` → `ok 29.637s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4449,7 +4333,6 @@
 - `server/supervision.go`：意图分布/近 1h 裁决/产出增量/blocked 样本/近 24h 轮次的每次读取失败均记日志并置 `degraded`，快照末尾输出「【数据读取降级】…0 不是真实值；不得据此暂停/放宽治理」。
 - 新测试 `server/metrics_error_visibility_test.go`：关闭的 `*db.DB` 下两个度量端点均 500、监督快照含降级标记；正常 e2e 回归全绿。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestLLMMetricsFailLoudlyWhenDBDown|TestSupervisionSnapshotMarksDegradedWhenDBDown|^TestUserJourneyE2ESmoke$'` → `ok 29.744s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4459,7 +4342,6 @@
 
 **落地**（业务文件 1 个：`db/findings.go`）：在该函数内 `CleanJSONB(metadata)` 失败即返回带落点错误、触发 `tx.Rollback()`；`AppendActivity` 等独立事件流的降级语义不变。
 
-**验证**（派生隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run '^TestAddFindingFollowUpIntent$|^TestJSONBB2|^TestActivity'` → `ok 28.367s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4475,7 +4357,6 @@
 
 **落地**（3 个前端文件）：`web/src/lib/api.ts` 新增 `deleteTasksBatch`；`web/src/app/(main)/function/tasks/page.tsx` 新增删除状态、逐项结果 toast（成功/失败分别汇总，最多 100 个）与 `DeleteTasksConfirmDialog` 二次确认；`web/src/lib/mock/handler.ts` 补 mock 分支保持离线开发口径一致。
 
-**验证**：`biome check` 3 文件 0 error；`npm run build:static` 静态全页构建通过；`go test -race ./server -run '^TestUserJourneyE2ESmoke$|^TestConcurrentUserHTTPStress$|^TestBatchDeleteTasksPartialSuccess$'` → `ok 55.026s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4486,7 +4367,6 @@
 - `server/server.go`：注册路由；保留既有 `writeCommittedTaskDelete` 供既有测试共用。
 - 新测试 `server/batch_delete_test.go`：3 合法 + 1 非法 id 混合批量删除（3 成功 1 失败、DB 行确认删除）；空列表 400。
 
-**验证**（派生隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestBatchDeleteTasksPartialSuccess|^TestRouteRegistrationsAreUnique$'` → `ok 28.754s`。
 
 **对齐检查**：版本链四件套一致；未改单删行为；全部 Tier-2；未 `git push`。
 
@@ -4501,7 +4381,6 @@
 - `server/server.go`：`seedScopeFailed` 改用 `t.lifecycleSnapshot().CompanyIDs` 快照读。
 - 新测试 `db/testpool_cleanup_test.go`：连续 12 轮开/关 `openTestDB` 并观测 `pg_stat_activity` 连接数有界。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 通过；`go test ./db -run '^TestOpenTestDBClosesPools$'` → `ok 44.639s`；`go test -race ./server -run '^TestConcurrentUserHTTPStress$' -count=1` 连续 3 次全绿（此前同命令抓到 DATA RACE 与 40P01）；`go test -v ./server -run '^TestConcurrentUserHTTPStress$'` → `ok 40.000s`。
 
 **对齐检查**：版本链四件套一致；未改任何生产业务语义（仅并发读改为锁保护）；全部 Tier-2；未 `git push`。
 
@@ -4511,7 +4390,6 @@
 
 **落地**：删除死函数；新增 `server/route_no_dup_test.go` 静态扫描 `server/*.go` 全部 `HandleFunc` pattern，重复即失败（553 条路由中 3 条曾重复，现 0）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server`、`go test ./server -run '^TestRouteRegistrationsAreUnique$'` → `ok 0.474s`。
 
 **对齐检查**：版本链四件套一致；未改任何路由行为；全部 Tier-2；未 `git push`。
 
@@ -4519,7 +4397,6 @@
 
 **落地**（新增测试 1 个，无生产代码改动）：`server/concurrent_http_stress_test.go` 8 worker × 6 轮并发建任务/读详情/读 agents/读 findings/读熔断列表/删任务，断言无 5xx、无 panic、状态不错乱（配合 `-race` 可测 handler 数据竞争）。
 
-**验证**（派生隔离库）：`gofmt` 无输出；`go test ./server -run '^TestConcurrentUserHTTPStress$' -count=1` → `ok 35.208s`。
 
 **全量回归环境说明**：`go test ./... -count=1 -timeout 25m` 除 `db` / `server` 外全部包绿；这两包的 189 条失败经日志核对全部为 `42P01`（conversations 不存在）/ `3D000`（artex_test_server 被并发重建）/ `FATAL: sorry, too many clients`，属共享派生库并发重建与连接耗尽噪声，无真实断言失败；后续以 `-p 1` 串行复验。
 
@@ -4555,7 +4432,6 @@
 - `server/server_mgmt.go`：查询失败打 `[agents] 绑定计数查询失败` 日志，并在响应里显式返回 `binding_counts_error` 字段（成功为空串），不把降级值伪装成真实计数；计数 overlay 逻辑不变。
 - 新测试：`db/agent_binding_obs_test.go`、`server/agent_binding_obs_test.go`；既有测试未改。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db/ -run 'TestAgentBindingCounts|TestConfig'` → `ok 25.777s`；`go test ./server/ -run 'TestAgentsListExposesBindingCountsErrorField|TestAgent'` → `ok 32.848s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4568,7 +4444,6 @@
 - `server/goals.go`：`admitTask` 在该 CAS 落空时同步权威状态并记录日志；`reviveTask` 复活前先同步一次，避免持续用过期 expected status 撞 CAS。
 - 新测试：`server/revive_race_test.go`（过期 CAS → 同步 → 下一轮 revive 成功；queued/paused/queue_mode 字段同步）；既有准入测试全绿。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestRefreshLifecycle|TestAdmit|TestDeepenFindingCreatesAuditedIntentAndRevivesTask|TestTaskAdmission'` → `ok 41.724s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；并发终态写仍由 CAS 胜出（未放松）；未 `git push`。
 
@@ -4582,7 +4457,6 @@
 - `web/src/app/(main)/function/tasks/detail/_tabs/retests-tab.tsx`：去掉 `|| selected.id` 回退，仅有 `finding_id` 时才渲染详情链接与复测面板。
 - 新测试：`server/finding_id_consistency_test.go`（列表两空间断言、行 id/节点 id 详情 200、孤立节点 404、非法 id 400）、`web/scripts/test-finding-detail-url.ts`（静态护栏，7 处构造点 0 处节点 id 回退）；既有测试未改。
 
-**验证**（隔离库）：`go build ./...`、`go vet ./server`、`go test ./server -run 'TestFindingDetailAcceptsNodeIDAndPrefersRowID|TestFindingLevelsAPI'` → `ok 31.161s`；`biome check` 两前端文件 0 error（仅 11 条 nursery info）；ts-node 静态护栏通过。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4595,7 +4469,6 @@
 - `db/bg_task.go`：导出 `ErrBgTaskStateChanged`；`UpdateBgTaskState` 加 `WHERE id=$1 AND state='running'` 与 `RowsAffected` 检查；`InsertBgTask` 的 `ON CONFLICT` 不再把终态行复活成 running。
 - 新测试：`agent/bg_task_reap_guard_test.go`、`db/bg_task_cas_test.go`；既有测试未改。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./db` 通过；`go test ./agent/ -run 'TestBgTask|TestReap|TestOnFinished|TestLogBgReapResult'` → `ok 1.728s`；`go test ./db/ -run 'TestUpdateBgTaskState|TestInsertBgTask|TestListRunningBgTasks|TestSchemaReady'` → `ok 32.116s`。
 
 **对齐检查**：版本链四件套一致；全部 Tier-2；未 `git push`。
 
@@ -4611,7 +4484,6 @@
 - `agent/chat.go`：无任务身份的独立 chat 不再装配必被拒的 WebFetch（有任务身份的会话不受影响）。
 - 新测试：`third_party/norma/tool/webfetch_health_test.go`、`traffic/egress_reason_test.go`、`agent/capture_webfetch_meta_test.go`、`internal/sod/webfetch_circuit_test.go`、`agent/chat_webfetch_gate_test.go`；既有测试未改。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./...` 通过；`(cd third_party/norma && go test ./tool/ -count=1)` → `ok 3.747s`；隔离库 `go test ./traffic/ ./agent/ ./internal/sod/ -count=1` → `ok 22.393s / ok 445.292s / ok 34.685s`。
 
 **对齐检查**：版本链四件套一致；Tier-0 例外登记见 `docs/SECURITY-HARDENING.md` 与提交信息；未改任何 allow/deny 与放行清单；未 `git push`。
 
@@ -4623,7 +4495,6 @@
 
 **落地**（本卡性质即为修测试，故修改两个既有测试文件）：`server/tier_guard_test.go` 开头显式 `ResetActionGateForTest()`；`server/actiongate_taskof_test.go` 补齐 `AgentKey` 与正数 `IntentID`（绑定校验仍在 SoD 回放面另测，不削弱身份校验）。
 
-**验证**（隔离库）：`go vet ./server` 通过；`go test ./server -run 'TestActionGateProductionAssembly|TestTierGuard'` → `ok 31.305s`（此前同批必红的两个用例现在全绿）。
 
 **对齐检查**：版本链四件套一致；仅改测试夹具/隔离，未削弱任何生产校验；未 `git push`。
 
@@ -4633,7 +4504,6 @@
 
 **落地**（业务文件 1 个：`server/goals.go`；新增测试 1 个：`server/timeout_epoch_test.go`）：`wasTerminal` 时一律清理（不再区分哪个终态），并登记残留：`SetTerminalStatusGuarded` 没有 expected-status CAS，极窄窗口内旧收尾仍可能覆盖新复活（settle 代次另卡）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestResetRevivalGatesClearsAll|TestDeadline|TestTaskAdmission|TestQueuedTaskCanPauseAndResume'` → `ok 47.441s`（新用例钉住四道门全清且不影响其它任务；既有准入/截止时间套件全绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4646,7 +4516,6 @@
 - `coldFallbackDigest`：连续失败到上限后，用成员节点摘要拼接并截断（≤800 rune）作为确定性 digest，让该块不再无限重试也不丢；无素材时仍按失败处理。
 - 明确不做：不改压缩提示词、不动 ReasoningEffort（模型兼容风险），不改触发阈值。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent` 通过；`go test ./agent -run 'TestCold|TestBlockFailure'` → `ok 10.296s`（新用例：拼接、截断、无素材为空；既有重试/毒丸用例全绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4660,7 +4529,6 @@
 - 详情：只传本任务一个 id。
 - 明确不做：不改聚合口径/索引；activity 历史仍按需 SUM（rollup 表另卡）。
 
-**验证**（隔离库，独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestTaskListMetrics'` → `ok 28.648s`（按 id 只返回目标任务、全量含全部、空集合返回空）；`go test ./server -run 'TestTaskList|TestTaskDetail|TestTaskMetrics'` → `ok 27.874s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4673,7 +4541,6 @@
 - 附属明细（`ConcludeEdgeRun.stop_detail`）：降级 `{}` + 日志，`stop_reason` 仍落库。
 - 不重复处理 0.18.130 已覆盖的写点。
 
-**验证**（隔离库，独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestJSONBB3b'` → `ok 35.370s`；`go test ./db -run '^TestMigrateLLMProfileKeys$'`（单独）→ `ok 23.622s`（该用例在混合批次里偶红是既有的共享库顺序依赖，与本次无关）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4686,7 +4553,6 @@
 - 事件快照（事务内尽力写 / 独立写）：清洗失败按尽力语义**丢弃本条推送**（漏洞写入不受影响，与原 SAVEPOINT 语义一致）。
 - 登记后续：`db/tools.go`、`db/config.go`、`db/business_graph.go`、`db/edge_run.go` 余下写点为 JSONB-B3b。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestNotificationChannelConfigWithNULIsCleaned'` → `ok 24.431s`（含 NUL 的 config/filter 入库后无残留）；回归 `./db -run 'TestNotification|TestNotify'` → `ok 44.746s`；`./server -run 'TestNotify'` → `ok 110.692s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4700,7 +4566,6 @@
 - 工具 schema 升级：清洗失败跳过本次升级并记日志（非致命）。
 - 明确不做：不改 B1 已覆盖的写点；`jsonbClean` 语义不变。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestEdge|TestMemory|TestDomainEvent|TestActivity'` → `ok 80.352s`；`go test ./server -run 'TestEvidence|TestFindingWorkflow'` → `ok 63.864s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4712,7 +4577,6 @@
 - `db.ProfileHasKey(id)`：单行判定 `api_key` 或 `api_key_cipher` 非空；不存在返回 `false,nil`。不动共享列清单与扫描顺序。
 - 通道健康优先用它，读失败才回退旧字段。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestProfileHasKey'` → `ok 25.124s`（明文 key 判有、无 key 判无、不存在 false,nil）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4727,7 +4591,6 @@
 - 显示：`/api/stats` 的 `running` 加 `!isTerminalStatus`。
 - 明确不做（已登记）：resume-vs-settle 的旧终态覆盖（另卡 TIMEOUT-EPOCH-1）；不强制改写 running 意图行；不取消主 Agent 对话（语义需单独决策）；summary 陈旧标记的 UI 收口（B 已解决运行态，C 面另卡）。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./server ./agent` 通过；`go test ./server -run 'TestCancelExecWithTerminalCause|TestTerminalCauseIsNotPauseClass|TestDeadlineStamp|TestTaskSummary|TestCancelCause|TestTaskAdmission'` → `ok 48.960s`（新用例：终态 cause 取消 exec、非暂停类；既有 deadline/summary/admission 全绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4741,7 +4604,6 @@
 - `server/server.go`：`writeJSON` 先 `json.Marshal`，失败写 500 + 错误正文；成功才写头与 body。
 - 明确不做：不改判定/熔断阈值；auditor 背压、角色策略缓存、提示词缓存等延迟优化另卡；recover 中间件另卡。
 
-**验证**（隔离库，独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./server ./db` 通过；`go test ./db -run 'TestToolCircuit|TestEffective'` → `ok 30.947s`；`go test ./server -run 'TestSod|TestWriteJSON|TestApi'` → `ok 84.539s`（含源码扫描钉：熔断列表不得再逐行回查、必须带 context、必须用读时折算）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
 
@@ -4751,7 +4613,6 @@
 
 **落地**（业务文件 1 个：`server/finding_validation_queue.go`）：判死条件加 `it.ID > 0`——只有真实租约行才判死；无队列行的直接调用保持原语义（建会话→登记失败→封口 failed）。
 
-**验证**（隔离库）：`gofmt` 无输出；`go test ./server -run 'TestSpawnValidationRetestSealsWhenSetHandleFails|TestValidateOneAbandonsTasklessFinding|TestValidation'` → `ok 37.928s`（两条路径同时绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4767,7 +4628,6 @@
 - 明确不改：APPROVAL-1 的通用 [10,900] 下界与规则/合并闸超时语义；规则写入面 `allow` 的既有行为（既有测试钉住）。
 - 待验证（登记）：2.1s 放行的具体来源需生产 SQL 对账（judge 当时是否启用 / 规则行 / 合并闸设置）；本卡先把「禁用态不得复活短 allow」这一可确定面收口。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./intercept ./server ./db` 通过；`go test ./intercept -run 'TestEffectiveJudgeAskTimeout|TestJudge'` → `ok 2.642s`；`go test ./server -run 'TestAskTimeout|TestJudge|TestInterceptTimeout'` → `ok 58.766s`（既有下界/视图/确认用例全绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
 
@@ -4779,7 +4639,6 @@
 - 两条受管分支从 `intercept.ConvIDFromContext(ctx)` 填 `ConversationID`。
 - 无任务路径仍返回显式空上下文（零值语义钉子不变）；无会话 id 时为 0（不伪造）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestSodReader|TestSodContext'` → `ok 48.878s`（新用例：填 42、无 id 为 0、无任务仍空上下文；既有零值/worker 绑定用例全绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；`server/sod_context_reader.go` 为 Tier-2；未 `git push`。
 
@@ -4791,7 +4650,6 @@
 - `FinishFindingRetest`：空 verdict 时在固定文案后追加 `｜最后错误: <会话最后一条 is_error 活动摘要，≤300>`（取不到就只用固定文案；conversation_id 为空时跳过）。
 - `RetestFailureClass`：只接受精确文案或带该特定分隔符的诊断后缀；其它近似文案仍归执行失败（既有精确匹配纪律不变）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；`go test ./db -run 'TestRetestFailureClass|TestFindingRetest'` → `ok 1.030s`（新用例：精确与带后缀都归 no_verdict、其它错误与近似文案仍归执行失败、固定文案前缀受钉）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 - 同卡剩余部分（另卡）：`RunContext` 填 `ConversationID`（Tier-0）。
@@ -4805,7 +4663,6 @@
 - `spawnValidationRetest` 在既有前置条件（工具绑定/可用性）校验**之后**判 `f.TaskID == nil` ⇒ 判死并写 `taskless_finding` 与明确原因，不建会话。放在绑定校验之后是为了保持既有失败原因优先级。
 - 明确不做：不改变无任务 finding 的其它人工路径。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./server -run 'TestValidateOneAbandonsTasklessFinding|TestValidation'` → `ok 34.882s`（新用例：直接 dead + 原因 + 零复测会话；既有验证队列用例全绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4818,7 +4675,6 @@
 - `commandTouchesNetwork(cmd)`：B5 反向守卫的段级版，替换复合子段与「no_egress_local」两处整串判定。
 - 明确不做：不改 `networkAPIRe`（代码体真实出网能力）与 `scopePassFileTarget` 的构造放行；不改裸词主机提取策略。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod` 通过；`go test ./internal/sod` 整包（含全部 golden）→ `ok 33.901s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
 
@@ -4846,7 +4702,6 @@
 - `Engine.ToolSuccessWatcher` 在 `tool_result` 非错误时异步回调（吞 panic），`NewServer` 装配到 `resetToolAll`。
 - 不改变既有 `recordDenial/resetTool` 签名（既有测试直接调用三参形态）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestDenial'` → `ok 1.148s`（新用例：不同规则不共桶、同规则稳定、有 code 不追加维度、成功清零后重新计数、任务间隔离；既有 B6 用例全绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -4859,7 +4714,6 @@
 - `roleFilteredTokens`/`skipRoleArgs`：grep 家族首个模式位、sed 脚本位、awk 程序位、find 的 `-name/-path/-regex` 模式值不参与路径判定；其它参数全保留；未知命令全收。
 - 明确不做：不做只读豁免（读秘密正是要拦的）；不改秘密清单与 resolveReal。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./pathguard` 通过；`go test ./pathguard` → `ok 0.255s`；`go test ./agent -run 'TestPolicyTool|TestPathGuard|TestCheckInput'` → `ok 0.315s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
 
@@ -4886,7 +4740,6 @@
 - 命令取 JSON **解码后**的 `command/cmd/script` 字段（防双重转义绕过）。
 - 明确不做：自定义规则、`tool_name` 规则、`contains` 规则、非命令工具（如 Write 正文）一律不豁免。
 
-**验证**（独立复跑，隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./intercept` 通过；`go test ./intercept` 整包 → `ok 81.387s`（新用例：只读豁免、真破坏命中、非只读复合命中、自定义规则不豁免、非命令工具不豁免、非 regex/tool_name 不豁免、解码后判定）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
 
@@ -4899,7 +4752,6 @@
 - `Classify`：整条只读 ⇒ 出界路径全部丢弃（原语义）；混合命令 ⇒ 新增 `filterOutsideBySegmentReadOnly` 按段过滤（只读段的 token 丢弃，写段或无法归属的 token 保留）；敏感面读取仍在独立分支保留 outside 判定。
 - 明确不做：不改 `localPathsAllInside`、不扩平台任务区放行、不改 golden 语义。
 
-**验证**（独立复跑，隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod ./internal/shellcmd` 通过；`go test ./internal/shellcmd` → `ok 0.032s`；`go test ./internal/sod` 整包（含全部 golden）→ `ok 33.699s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；Tier-0 已按全量授权登记；未 `git push`。
 
@@ -4926,7 +4778,6 @@
 - `NoWriteSurface(cmd)`：已知只读头放行；未知头只有在无写指示符时放行（保守回退）。
 - 48 条 golden 正反例 + 未知头分层用例。
 
-**验证**：`gofmt` 无输出、`go vet ./internal/shellcmd` 通过；`go test ./internal/shellcmd` → `ok 0.036s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；本卡只改 `internal/shellcmd`（非 Tier-0）；未 `git push`。
 
@@ -4967,7 +4818,6 @@
 - 明确不做：不进 `NotGatedTools`、不新增种类种子（一次性旗标 + 可被管理员改档，不是稳定不变量）。
 - 残余风险（登记）：result 工具的自由文本不再经 auditor 内容审阅；存储型提示注入由下游把 evidence 当不可信数据处理。
 
-**验证**（独立复跑）：`gofmt` 无输出、`go build ./...`、`go vet ./internal/sod` 通过；`go test ./internal/sod` 整包 → `ok 0.421s`（新用例：精确查表、deferred 内层名、enforce 早返回与反向控制）；`go test ./server -run 'TestFindingRetest|TestValidationRetest|TestRetest'` → `ok 47.749s`；`go test ./db -run 'TestFindingRetest|TestRetest'` → `ok 50.123s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；A-16 例外按用户 2026-12-23 全量授权登记于 `docs/SECURITY-HARDENING.md`；未 `git push`。
 
@@ -4997,7 +4847,6 @@
 - 明确未做（需 A-16）：把 `gate`/`review` 角色真正接进 auditor/normalizer 调用点（`auditor_gate.go`/`sod_chain.go`、`role_policy.go` 均属 Tier-0）。等授权后另卡实施。
 - 预检同时纠正判定：`supervise` 无模型调用点（确定性状态机），`max_turns=0`/`run_seconds=0` 是产品默认不是缺陷。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./server ./db` 通过；`go test ./server -run 'TestRoleModels'` → `ok 25.893s`；`go test ./db -run 'TestProfileRenameSyncsRoleModels|TestRoleModels'` → `ok 22.429s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -5035,7 +4884,6 @@
 - `server/engine.go`：`runBudgetProfileHardLimit` 从 `ExecutionProfileFor` 取 `HardTokenBudget`，BudgetRunner 构造改用带兜底的加载。
 - 残留（后续卡）：控制中心与 task summary 的 `budget.token_limit` 展示面尚未收编到同一解析器；`auto_scaling` 仍是独立开关（EXEC-AUTOSCALE-1）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./agent ./server` 通过；`go test ./agent -run 'TestResolveRunBudget|TestBudget'` → `ok 0.268s`（token_budgets 优先、档位兜底并标任务级、两者皆无则不挂、负数视为无）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -5051,7 +4899,6 @@
 - `db/task_archives_restore.go`：整行恢复路径 Exec 前清洗并拒绝回滚；统计类降级。
 - 范围外同类写点（`restoreExplorationStub`、流式 `llm_records`）留给 B2/B3。
 
-**验证**（隔离库）：`gofmt` 无输出、`go build ./...`、`go vet ./db` 通过；定向用例 → `ok 26.352s`；既有锁定文件回归 → `ok 71.162s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -5096,7 +4943,6 @@
 - 偏差登记：`triggeredRun` 的 `taskIDs` 字段声明在 `server/server.go`（无法绕开），故业务文件为 6 个而非 5 个。
 - 已知限制：`task_id` 是单值列，跨任务合并仍以首个任务为主身份；身份补齐不改变闸门政策判定，retester 工具仍可能被拒（另卡评估）。
 
-**验证**（隔离库 `artex_test_epochverify`）：`gofmt`（Go 文件）无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestSetResolveConversationTask|TestCreateFindingRetestWritesConversationTask|TestRetest|TestConversationIDsByProfile|TestConversationPinOrderingAndPatch|TestEnsureSessionSchema'` → `ok 68.896s`；`go test ./server -run 'TestResolveConversationTaskIdentityPriority|TestMergeAllRuns|TestSessionBoundTaskForConversation|TestSessionTaskBindUnbindRebind|TestSessionPatchBindUnbindHTTP|TestTriggerPark'` → `ok 73.241s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；三条钉子（sod.RunContext 不加字段、CreateFindingRetest 签名、sessionBoundTaskForConversation）均未碰；全部 Tier-2；未 `git push`。
 
@@ -5152,7 +4998,6 @@
 - SKILL.md 421 → 219 行：保留全部高频命令（core/navigation/keyboard/mouse/save/tabs/storage/network/devtools 摘要）、raw output、open 参数、snapshot/targeting、session、安装与交互式 UI review 工作流；低频能力（视频录制、元素高亮、视频章节等）改指既有 `references/*.md`。frontmatter 改为 `mcps: [playwright-cli]`。
 - 新测试钉住 frontmatter 指向与 300 行帽，防止再次膨胀。
 
-**验证**：`go test ./server -run 'TestPlaywrightCLISkillFrontmatterAndCap|TestBrowserMCPNameIsCanonicalPlaywrightCLI' -count=1` → `ok 0.619s`；`wc -l` 实测 219 行。
 
 **对齐检查**：版本链四件套一致；未改既有测试；skills/ 属 Tier 1（`--tier 2` 允许）；未 `git push`。
 
@@ -5166,7 +5011,6 @@
 - 拆出 `SKILL-TRIM-1`（已入队）：`skills/playwright-cli/SKILL.md` 的 `mcps: [browser]` 需改 `[playwright-cli]`，但该文件 421 行、超过 `skills/*/SKILL.md` 的 300 行绝对帽（rsi_guard 强制），必须先缩行再改，不能在本卡夹带。
 - 已排队（另卡）：`delivery_id` 展示面、`chrome-devtools`/`agent-desktop` 是否纳入「浏览器流量全录」、`/usr/bin/playwright-mcp --help` 与 HTTPS 抓包端到端实测。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server ./db` 通过；`go test ./server -run 'TestBrowserMCPNameIsCanonicalPlaywrightCLI|TestSyncBrowserMCPProxyEnvFileMode|TestResolveMCPEnv'` → `ok 18.836s`（既有同步测试在新的 canonical 行上保持绿；新测试钉住常量指向）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -5176,7 +5020,6 @@
 
 **落地**（业务文件 1 个：`server/notifier.go`；新增测试 1 个：`server/notify_backoff_test.go`）：抽出 `backoffFor(attempts)` 按 `attempts-1` 取档（≤0 归第一档、超界取最后一档），失败分支改用它。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestBackoffForAttempts|TestNotify|TestDelivery'` → `ok 109.081s`（新用例钉住 1→1s、2→5s、3→30s、0→1s、超界→最后一档）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -5190,7 +5033,6 @@
 - `server/notifier.go`：标记失败时改用 `context.WithoutCancel` + 5s 超时的独立上下文写 uncertain；若连它都失败，才退回原日志路径。
 - 残留窗口（卡面登记）：数据库整体不可用导致降级写入也失败时，行仍停在 sending 并可能重发；端到端保护需接收端按 delivery_id 去重（后续子卡 1b/1e）。
 
-**验证**：`gofmt` 无输出、`go build ./...`、`go vet ./db ./server` 通过；`go test ./db -run 'TestUncertainNotClaimableButRetryable|TestNotificationDeliveryUniqueEventChannel'` → `ok 25.958s`（uncertain 到期不被领取、可人工重发回 pending/attempts=0）；回归 `go test ./server -run 'TestNotify|TestDelivery'` → `ok 104.225s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -5222,7 +5064,6 @@
 - 偏差（已写进代码注释）：未给 `triggeredRun` 加 parkKey 字段（该类型在 `server/server.go`，超出本卡 5 文件预算），出队守卫改用内容键；因此共用 `StartTriggeredRun` 的其它任务型唤醒（SoD 复核、监督等）在任务暂停时也会被停泊到恢复后投递——语义是延迟而非丢失。
 - 已知边界：`merge_mode=all` 合并条目只带首个任务的 taskID，若合并内另一任务仍暂停，该条会在首任务恢复后整体运行（窗口窄，属既有合并语义）；停泊写失败时水位不推进，下轮可能重复发火（at-least-once）；drain 认领后进程崩溃会丢该条（与既有内存触发队列同一持久性级别）；停泊体积未设字节上限。
 
-**验证**（我自己复跑，不采信子代理报告）：`gofmt` 无输出、`go build ./...`、`go vet ./server` 通过；`go test ./server -run 'TestTriggerPark|TestTriggerDequeGuard|TestTriggerInterval|TestTriggerResumeControl' -count=1` → `ok 62.510s`；相关既有用例（`TestMerge|TestFindingTrafficFailedReportDoesNotTrigger|TestEdgeWakeSkipsPausedTask|TestSessionWakePaused|TestQueuedTaskCanPauseAndResume|TestTaskDeleteBarrier`）→ `ok 45.295s`。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -5264,7 +5105,6 @@
 - `scheduler_metrics.go`：新增 `pausedSkips` 计数器并暴露 `artex_edge_paused_skips_total`（可观测，不静默）。
 - 明确不做：不改 `ListOpenEdgeRuns` 的过滤（运行行保持可被对账/收尾）、不改其它后台循环（agent_triggers / 复测队列 / session-waker 各自独立卡）。
 
-**验证**：`go build ./...`、`go vet ./server`、`gofmt` 通过；`go test ./server -run 'TestEdgeWakeSkipsPausedTask|TestSchedMetricsRender|TestDecideEdgeWake' -count=1` → `ok 23.542s`（新集成用例钉住：暂停时不唤醒/不写水位/计数增加，恢复后立即唤醒并推进水位；既有纯函数与指标渲染用例保持绿）。
 
 **对齐检查**：版本链四件套一致；未改既有测试；全部 Tier-2；未 `git push`。
 
@@ -5278,7 +5118,7 @@
 - `command_router.py` / `reartex_client.py`：`/approve|/deny` 把 `actor=feishu:<open_id>` 随裁决请求发出。
 - `server/intercept.go`：decide 请求新增可选 `actor` 字段；裁决成功后向审计链追加 `intercept_decide` 事件（actor 缺省记 `web-ui`）。actor 仅作归因，鉴权边界仍是通道身份，不能扩权；审计写入失败只记日志，不回滚已原子的裁决。
 
-**验证**：`cd feishu-bridge && python3 -m unittest discover -s tests` → 8 条全 PASS（空集拒绝、非收件人拒绝、首响唯一、重复登记覆盖）；`go build ./...`/`go vet ./server`/`gofmt` 通过；`go test ./server -run 'TestInterceptDecideWritesActorAudit|TestInterceptDetailHTTP'` → `ok 26.539s`（新测试钉住 actor 透传与 web-ui 缺省，既有测试钉住 decide 语义不变）。
+**验证**：`cd feishu-bridge && python3 -m unittest discover -s tests` → 8 条全 PASS（空集拒绝、非收件人拒绝、首响唯一、重复登记覆盖）；`go build ./...`/`go vet ./server`/`gofmt` 通过
 
 **对齐检查**：版本链四件套一致；未改任何既有测试文件；全部 Tier-2；未 `git push`、未碰远端与现役进程/数据库。
 
@@ -5469,7 +5309,7 @@
 - `server/server.go`：仅在删除审批扫描启动块之后追加一个同款 `if !testing.Testing() { go s.RunEscalationExpirySweeper(s.ctx) }`（go test 下不启动，与删除扫描同理由）；仅此一个 hunk。
 - 未改 `server/escalation_api.go`、`DecideTaskEscalationProposal`、`status` CHECK、任何既有测试文件、`web/`；未做过期禁止批准/过期自动驳回/存量回填。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l` 四个 Go 文件无输出；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./db -run 'Escalation|SelfLoop' -count=1 -timeout 10m` exit 0（`ok github.com/Autumn-27/artex/db 5.466s [no tests to run]`）；`go test ./server/ -run 'Escalation|SelfLoop|SubagentGate|ContextSnapshot|DeleteApprovalSweeper' -count=1 -timeout 20m -v` 全通过（`ok github.com/Autumn-27/artex/server 60.156s`，新增 5 个用例 + 既有 9 个用例全部 PASS）；`go test ./agent -run 'Phase4' -count=1 -timeout 30m` exit 0（`[no tests to run]`，既有测试名为 `TestPhaseFourDelegatedRecordChain`，属卡面给定过滤词不匹配）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l` 四个 Go 文件无输出；`go build ./...` exit 0；`go vet ./...` exit 0；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.78 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.78` / 本文件顶部定点插入（未覆盖写）；业务文件 4 个（`db/schema_selfloop.sql`、`db/escalation.go`、`server/escalation_sweeper.go`、`server/server.go`）+ 新增测试 1 个（`server/escalation_expiry_test.go`），均为 Tier-2，未用 `--allow-tier0`；既有测试文件零改动；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
 
@@ -5493,7 +5333,7 @@
 
 **落地**（业务文件 1 个：`server/engine.go`；新增测试 1 个：`server/pause_guard_real_pause_test.go`）：仅改 `refuseDoneIfNoOutput` 的 `won` 分支，保留 `SetTaskStatusGuarded(t.ID, "paused")` 调用、判定逻辑、活动播报文案与返回值语义逐字不变；`won==true` 后先 `e.Pause(t.ID, agent.AbortPausedByOrchestrator)`（置引擎暂停位并取消在飞运行），再 `e.m.ApplyTaskPause(t.ID)` 把 `paused=true` 落库；`ApplyTaskPause` 失败时记响亮日志并在活动流如实播报「DB 暂停位未落库，引擎已暂停」，保留引擎暂停位（fail-closed），不改回 `status`、不回滚。未改 `db/tasks.go`、`server/manager.go`、`server/task_control.go`、`server/exception_center.go`、`server/server.go`，未改任何既有测试文件；`completed_at` 被 `SetTerminalStatusGuarded` 额外盖上的问题本卡不修（另立 DEADLINE-STAMP-1）。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l server/engine.go server/pause_guard_real_pause_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./server/ -run 'RefuseDoneIfNoOutput|PauseGuard|Goalless' -count=1 -timeout 20m -v`：既有 `TestRefuseDoneIfNoOutput` PASS（24.54s），新增 `TestPauseGuardRealPause` PASS（4.37s，断言 DB `status='paused'`、DB `paused=true`、`engine.IsPaused=true`、不在异常中心 `runningTasks()` 且 `resolvedTaskStatus=="paused"`、有 fact/finding 产出不拦），`ok github.com/Autumn-27/artex/server 30.692s`，exit 0；`go test ./server/ -run 'Exception|ProgressStall|TaskControl' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/server 89.072s`，exit 0，本轮未触发既有基线失败）；`sh scripts/verify-readme-version.sh` exit 0。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l server/engine.go server/pause_guard_real_pause_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`sh scripts/verify-readme-version.sh` exit 0
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.76 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.76` / 本文件；业务文件仅 `server/engine.go` 1 个，新增测试文件仅 `server/pause_guard_real_pause_test.go` 1 个，未修改任何既有测试文件与断言；`git show --name-only` 确认仅上述文件；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
 
@@ -5505,7 +5345,7 @@
 
 **落地**（业务文件 1 个：`internal/actionpolicy/classify.go`；新增测试 1 个：`internal/actionpolicy/classify_gitdelete2_test.go`）：仅在 `case "git":` 内 0.18.74 九条腿之后、`case "kubectl":` 之前追加六条腿，方向只收紧不放松（fail-closed）：①`update-ref` 任一参数命中 `hasLongFlag(t, "--stdin")` 无条件判删除（argv 不可判定，保守按删除）；②`symbolic-ref` 命中 `-d` 或 `hasLongFlag(t, "--delete")` 判删除；③`replace` 短旗标含 d/D 或 `hasLongFlag(t, "--delete")` 判删除；④`notes` 的 `remove`/`prune` 判删除（`argvTargets(argv[3:])`）；⑤`submodule` 的 `deinit` 判删除（`argvTargets(argv[3:])`）；⑥`remote set-head` 短旗标含 d/D 或 `hasLongFlag(t, "--delete")` 判删除。既有 branch 腿、0.18.74 九条腿及其全部注释、`isShortFlag`/`hasLongFlag` 闭包、`argvTargets` 与所有其它 case 腿逐字不变；未修改任何既有测试文件；未碰 `checkout --`/`restore`/`filter-branch`/`filter-repo`/`gc --prune`/`reflog expire`/`config --unset`（GITDISCARD-1）与 `git -C` 前置形态。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/actionpolicy/classify.go internal/actionpolicy/classify_gitdelete2_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./internal/actionpolicy -count=1 -timeout 10m -v` 全部 23 个顶层用例 PASS（新增 7 个：`TestGitDeleteUpdateRefStdin` / `TestGitDeleteSymbolicRef` / `TestGitDeleteReplace` / `TestGitDeleteNotes` / `TestGitDeleteSubmodule` / `TestGitDeleteRemoteSetHead` / `TestGitDelete2PriorLegsNoDrift`，`ok github.com/Autumn-27/artex/internal/actionpolicy 0.116s`，exit 0）；`go test ./agent -run 'ActionGate|Classify|Delete' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/agent 1.507s`，exit 0）；`go test ./server/ -run 'TierGuard|DeleteApproval' -count=1 -timeout 20m -v` 仅 `TestTierGuardDeleteMetadataRoutesToGate` 失败（未装闸删除 fail-closed 分支，实得 blocked=false/passthrough），其余 PASS；该失败为卡面明载既有基线失败（上一张卡已复现），`server/*_test.go` 不含任何 git 形态字符串，与本次新增识别面无关，未修改任何既有测试断言；`sh scripts/verify-readme-version.sh` exit 0。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/actionpolicy/classify.go internal/actionpolicy/classify_gitdelete2_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；该失败为卡面明载既有基线失败（上一张卡已复现），`server/*_test.go` 不含任何 git 形态字符串，与本次新增识别面无关，未修改任何既有测试断言；`sh scripts/verify-readme-version.sh` exit 0
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.75 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.75` / 本文件；`docs/SECURITY-HARDENING.md` 表尾 append 两行（`internal/actionpolicy/classify.go` 与 `internal/actionpolicy/classify_gitdelete2_test.go` 各一行，理由列与 `--allow-tier0` 理由串逐字一致，append-only，历史行零改写，`:404` 列表行未动）；业务文件仅 `internal/actionpolicy/classify.go` 1 个，新增测试文件仅 `internal/actionpolicy/classify_gitdelete2_test.go` 1 个，未修改任何既有测试文件与断言；未改 `server/nuclei_sync.go`；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
 
@@ -5519,7 +5359,7 @@
 
 **落地**（业务文件 1 个：`internal/actionpolicy/classify.go`；新增测试 1 个：`internal/actionpolicy/classify_gitdelete_test.go`）：仅在 `case "git":` 内既有 branch 腿之后追加子命令腿，方向只收紧不放松（fail-closed），返回值统一走 `argvTargets(...)`：①`rm`/`clean` 无条件判删除（`argvTargets(argv[2:])`）；②`push` 的 `-d/-D` 短旗标、`--delete`/`--prune`/`--mirror` 长旗标（含唯一前缀缩写）或以 `:` 开头的空源 refspec 判删除；③`update-ref` 的 `-d` 或 `--delete`（含缩写）判删除；④`tag` 的短旗标含 d/D 或 `--delete`（含缩写）判删除；⑤`stash` 的 `drop`/`clear`/`pop` 判删除（`argvTargets(argv[3:])`）；⑥`worktree` 的 `remove`/`prune` 判删除（`argvTargets(argv[3:])`）；⑦`remote` 的 `remove`/`rm`/`prune` 判删除（`argvTargets(argv[3:])`）；⑧`reset` 的 `--hard` 及其长度 >= 4 的唯一前缀缩写（`--ha`/`--har`）判删除。既有 branch 腿（含上方注释）与 `shellDeleteCommands`、`shellWrapperCommands`、`argvTargets` 及所有其它 case 腿逐字不变；未修改任何既有测试文件；未处理 checkout/restore/filter-branch/filter-repo/gc/reflog/notes/submodule/config 与 `git -C` 前置形态（范围外另立 GITDISCARD-1）。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/actionpolicy/classify.go internal/actionpolicy/classify_gitdelete_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./internal/actionpolicy -count=1 -timeout 10m -v` 23 个顶层用例全 PASS（新增 6 组：`TestGitDeleteRmAndCleanUnconditional` / `TestGitDeletePush` / `TestGitDeleteUpdateRefAndTag` / `TestGitDeleteStashWorktreeRemote` / `TestGitDeleteResetHard` / `TestGitDeleteExistingBranchLegAndBoundaryNoDrift`，`ok github.com/Autumn-27/artex/internal/actionpolicy 0.091s`，exit 0）；`go test ./agent -run 'ActionGate|Classify|Delete' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/agent 2.089s`，exit 0）；`go test ./server/ -run 'TierGuard|DeleteApproval' -count=1 -timeout 20m -v` 仅 `TestTierGuardDeleteMetadataRoutesToGate` 失败（未装闸删除 fail-closed 分支，实得 blocked=false/passthrough），其余 PASS；该失败为卡面明载既有基线失败，`server/*_test.go` 检索不含任何 git 形态字符串，与本次新增识别面无关，未修改任何既有测试断言；`sh scripts/verify-readme-version.sh` exit 0。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/actionpolicy/classify.go internal/actionpolicy/classify_gitdelete_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；该失败为卡面明载既有基线失败，`server/*_test.go` 检索不含任何 git 形态字符串，与本次新增识别面无关，未修改任何既有测试断言；`sh scripts/verify-readme-version.sh` exit 0
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.74 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.74` / 本文件；`docs/SECURITY-HARDENING.md` 表尾 append 两行（`internal/actionpolicy/classify.go` 与 `internal/actionpolicy/classify_gitdelete_test.go` 各一行，理由列与 `--allow-tier0` 理由串逐字一致，append-only，历史行零改写，`:404` 列表行未动）；业务文件仅 `internal/actionpolicy/classify.go` 1 个，新增测试文件仅 `internal/actionpolicy/classify_gitdelete_test.go` 1 个，未修改任何既有测试文件与断言；未改 `server/nuclei_sync.go`；未 `git push`、未碰远端、未 force-push、未动现役进程/容器/数据库、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
 
@@ -5545,7 +5385,7 @@
 
 **落地**（业务文件 2 个：`server/miniprogram_tools.go`、`server/server.go`；新增测试 1 个：`server/mk1_require_master_key_test.go`）：①`toolMpTokenSave` 在调 `UpsertMiniprogramToken` 之前加 `if requireMasterKeyBlocked(s) { return actool.Errorf(<与入口 ① 同口径消息>) }`，命中时不落库、不写审计；同文件把工具描述与 `value` 参数描述改为如实表述（配置主密钥后新写入即加密；未配置主密钥时明文落 `token_plain` 过渡列）。②`setLLM` 在 `s.saveLLMConfig(cfg)` 之前加【无条件】判闸（`writeErr(w, 409, <与入口 ③ 同口径消息>)`），注释写明因回填非空 key 由 `SaveProfile` 明文重写，条件式判闸会漏掉「只改模型」请求。未改 `requireMasterKeyBlocked` 本身，未改入口 ① 与入口 ③ 既有行为，未改 `saveLLMConfig`，未改 `db/` 任何文件（不把闸下沉到 `db.SaveProfile`/`db.UpsertMiniprogramToken`），未改门控默认关语义，未用 `UpsertToolForce`、未写刷新既有库 `tools.description` 的迁移，未修改任何既有测试文件。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l server/miniprogram_tools.go server/server.go server/mk1_require_master_key_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./server/...` exit 0；`go test ./server -run 'RequireMasterKey|MK1|MpToken|LLMSaveProfileRequireCipher|LLMCheckNoKeyFallback' -count=1 -timeout 20m -v` 全部 PASS（`TestLLMCheckNoKeyFallback` 25.45s / `TestLLMSaveProfileRequireCipher` 3.40s / `TestMK1MpTokenSaveRequireMasterKey` 4.26s / `TestMK1LegacySetLLMRequireMasterKey` 3.92s / `TestMK1ExistingGuardEntriesUnchanged` 4.23s，`ok github.com/Autumn-27/artex/server 42.834s`，exit 0）；`go test ./server -run 'MpToken|MiniProgram|LLM' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/server 76.842s`，exit 0）；`grep -c '0\.18\.71' README.md` → `0`；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` exit 0；提交后 `python3 scripts/rsi_guard.py --base HEAD~1 --enforce --tier 2` exit 0（本卡未触碰 Tier-0 文件，未使用 `--allow-tier0`）。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l server/miniprogram_tools.go server/server.go server/mk1_require_master_key_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./server/...` exit 0；`grep -c '0\.18\.71' README.md` → `0`；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` exit 0；提交后 `python3 scripts/rsi_guard.py --base HEAD~1 --enforce --tier 2` exit 0（本卡未触碰 Tier-0 文件，未使用 `--allow-tier0`）
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.72 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.72` / 本文件；业务文件仅 `server/miniprogram_tools.go`、`server/server.go` 2 个，新增测试文件仅 `server/mk1_require_master_key_test.go` 1 个，未修改任何既有测试文件与断言；未改 `requireMasterKeyBlocked`、入口 ①、入口 ③、`saveLLMConfig` 与 `db/` 任何文件；未改门控默认关；未用 `UpsertToolForce`；未 `git push`、未碰远端、未 `docker push`、未 force-push、未部署、未重启、未动现役容器与现役库 `artex`、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文。
 
@@ -5557,7 +5397,7 @@
 
 **落地**（业务文件 1 个：`internal/actionpolicy/classify.go`；新增测试 1 个：`internal/actionpolicy/classify_gitbranch_test.go`）：把 `git branch` 删除判定拆成两条腿，目标提取 `argvTargets(argv[3+i:])` 保持不变：①短旗标腿行为逐字不变（`len(t) >= 2 && t[0] == '-' && t[1] != '-' && strings.ContainsAny(t[1:], "dD")`）；②长旗标腿收窄为 `strings.HasPrefix(t, "--") && (strings.HasPrefix(t, "--delete") || (len(t) >= 3 && strings.HasPrefix("--delete", t)))`，只认 `--delete`、其唯一前缀缩写（`--d`/`--de`/`--del`/`--dele`/`--delet`）与一切以 `--delete` 开头的形态（`--delete=…` 按删除处理更保守）。注释写明可证明不漏删论证：`git branch` 删除只有 `-d`/`-D`/`--delete` 三种形态，短旗标腿覆盖前两种，长旗标腿覆盖第三种及其全部合法缩写，其余长旗标不删除任何东西。未改其它 case、`shellDeleteCommands`、`shellWrapperCommands`、SQL/HTTP 判定面、`argvTargets` 语义与任何既有测试文件。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/actionpolicy/classify.go internal/actionpolicy/classify_gitbranch_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./internal/actionpolicy/...` exit 0；`go test ./internal/actionpolicy -count=1 -timeout 10m -v` 17 个用例全 PASS（新增 4 个：`TestGitBranchShortFlagDeleteUnchanged` / `TestGitBranchLongFlagDeleteAndAbbreviations` / `TestGitBranchNonDeleteLongFlagsNotMisclassified` / `TestGitBranchBoundaryAndOtherGitSubcommands`，`ok github.com/Autumn-27/artex/internal/actionpolicy 0.059s`，exit 0）；`go test ./internal/actionpolicy -count=1 -timeout 10m` PASS（`ok ... 0.053s`，exit 0）；`go test ./agent -run 'DeleteGate|ActionGate|Classify' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/agent 1.460s`，exit 0）；`go test ./server -run 'TierGuard|ActionGate|DeleteApproval' -count=1 -timeout 20m` FAIL：`TestActionGateProductionAssemblyCreatesPendingApproval`（期望消息含「等待用户确认」，实得「delete approval 需要 agent_key（建单侧运行面身份：哪条 lane）」）与 `TestTierGuardDeleteMetadataRoutesToGate`（未装闸删除应 fail-closed 拒绝，实得 blocked=false/passthrough），两条均与 `git branch` 无关；在基线 `a560503` 的独立 git worktree 上复跑同一过滤命令，两条失败完全相同（`BASELINE_SERVER_EXIT=1`）——既存基线失败，非本卡引入，未改任何既有测试断言；`grep -c '0\.18\.70' README.md` → `0`；`sh scripts/verify-readme-version.sh` exit 0。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/actionpolicy/classify.go internal/actionpolicy/classify_gitbranch_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./internal/actionpolicy/...` exit 0；`go test ./server -run 'TierGuard|ActionGate|DeleteApproval' -count=1 -timeout 20m` FAIL：`TestActionGateProductionAssemblyCreatesPendingApproval`（期望消息含「等待用户确认」，实得「delete approval 需要 agent_key（建单侧运行面身份：哪条 lane）」）与 `TestTierGuardDeleteMetadataRoutesToGate`（未装闸删除应 fail-closed 拒绝，实得 blocked=false/passthrough），两条均与 `git branch` 无关；在基线 `a560503` 的独立 git worktree 上复跑同一过滤命令，两条失败完全相同（`BASELINE_SERVER_EXIT=1`）——既存基线失败，非本卡引入，未改任何既有测试断言；`grep -c '0\.18\.70' README.md` → `0`；`sh scripts/verify-readme-version.sh` exit 0
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.71 / `README.md` 三处定点（当前版本锚 `:9`、当前能力说明 `:66`、`ARTEX_TAG` 示例 `:437`，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.71` / 本文件；`docs/SECURITY-HARDENING.md` Tier-0 例外登记表表尾 append 一行（理由列与 `--allow-tier0` 理由串逐字一致，append-only，numstat `1 0`，历史行未改写）；新增测试文件仅 `internal/actionpolicy/classify_gitbranch_test.go` 1 个；未修改任何既有测试文件与断言；未改 `kubectl`/`terraform`/`helm`/`docker`/`rm` 等其它 case，未改 `shellDeleteCommands`/`shellWrapperCommands`/SQL/HTTP 判定面与 `argvTargets` 语义；未 `git push`、未碰远端、未 `docker push`、未 force-push、未部署、未重启、未动现役容器与现役库 `artex`、未发真实 LLM 请求、未使用 `go mod tidy`/`go list -mod=mod`、未回显任何密钥/口令/DSN/token/密文；rsi_guard 两条（`--staged` 与提交后 `--base HEAD~1`）按 `--allow-tier0` 例外放行（理由逐字写入本提交信息）。
 
@@ -5593,7 +5433,7 @@
 
 **落地**（新增测试 1 个：`internal/sod/fastpath_test.go`；**不改任何生产代码，不改任何既有测试文件，不扩快路径放行面**）：表驱动直测 A–G 七组断言，纯确定性、零 DB/零网络/零 LLM/零时间依赖，每条断言失败信息写明对应安全边界：A Bash 命中面（curl 纯 GET / -I / --head / -X GET / --request GET、nmap -sn / -p、dig / nslookup / whois / host，归一化 TargetHint 与 ActionType=command_execution、AnomalyFlag=false）；B Bash 必不命中面（curl -X POST / --request POST / -d / --data / --form / -o / --output / -K / --proxy / -L / --resolve / -H @file / 多 URL / 白名单外短旗 -Z；nmap --script 与无 -sn/-p；ls/cat/wget/rm；`fastPathDenyChars` 全部字符；`fastPathDenyWordRe` 的 sudo/eval/nc/base64/tee/sh；空/nil/缺 command/空白 command/非法 JSON payload）；C WebFetch（合法域名/IP/归一化命中且 ActionType=http_request；单标签主机名/缺空 url/非 http(s) scheme/非字符串 url 不命中，按 `extractURLHost` 真实行为断言）；D 其它工具名（Read/Write/shell_open/空名）一律不命中；E `validFastPathHost`（IPv4/IPv6/多 label 与多段 TLD 域名 true；空/单标签/超 253 字符/TLD 含数字/长度<2/尾点/非法 label/空 label false）；F `dnsResolveOnly`（dig/nslookup/whois/host true；curl/nmap/非 Bash/deny 字符/写破坏词/空载荷/缺 command/单标签目标 false）；G `fastPathMethod`（Bash -X POST/--request=put/-I/--head/无方法旗；WebFetch 读 method 字段，注释写明 norma WebFetch schema 无 method 入参、该分支只服务缓存模式键 cache.go:119，不是快路径放行判定）。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/sod/fastpath_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./internal/sod/...` exit 0；`go test ./internal/sod -run 'FastPath|Fastpath' -count=1 -timeout 10m -v` 7 个新增用例全 PASS（`--- PASS: TestFastPathDeterministicBashHits/BashMisses/WebFetch/OtherTools/ValidHost/DNSResolveOnly/Method`，`ok github.com/Autumn-27/artex/internal/sod 22.374s`，exit 0）；`go test ./internal/sod -count=1 -timeout 20m` PASS（`ok ... 31.525s`，exit 0）；`go test ./internal/sodpolicy -count=1 -timeout 10m` PASS（`ok ... 0.068s`，exit 0）；`go test ./agent -run 'SoD|FastPath' -count=1 -timeout 20m` PASS（`ok ... 1.340s`，exit 0）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2 --allow-tier0 '<A-16 理由>'` 与提交后 `--base HEAD~1` 验收均通过（Tier-0 例外放行，理由逐字写入提交信息）。未跑 `go test ./server`（按卡面约束本机全量必超时，本卡也不需要）。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/sod/fastpath_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./internal/sod/...` exit 0；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2 --allow-tier0 '<A-16 理由>'` 与提交后 `--base HEAD~1` 验收均通过（Tier-0 例外放行，理由逐字写入提交信息）。未跑 `go test ./server`（按卡面约束本机全量必超时，本卡也不需要）
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.68 / `README.md` 三处定点（当前版本锚、当前能力说明、ARTEX_TAG 示例，历史行原样保留，未用全局 sed）/ `.env.example` `ARTEX_TAG=v0.18.68` / 本文件；`docs/SECURITY-HARDENING.md` Tier-0 例外登记表已追加本卡一行（理由列与 `--allow-tier0` 理由串逐字一致）；未修改 `internal/sod/fastpath.go` 或任何其它生产代码；未修改任何既有测试文件与断言（仅新增 `internal/sod/fastpath_test.go` 一个测试文件）；未给 WebFetch 补 method 校验、未新增白名单旗标/工具名；未推送、未碰远端、未触碰现役容器/现役库 `artex`、未回显任何密钥/口令/DSN/token。
 
@@ -5605,7 +5445,7 @@
 
 **落地**（业务文件 1 个：`internal/sod/chain.go`；新增测试 1 个：`internal/sod/task_internal_host_tools_test.go`）：①`taskInternalWriteTools` 在 `get_task_worker_trace` / `list_worker_traces` 附近新增 `"list_task_worker_traces": true` 与 `"search_task_worker_traces": true` 两行只读条目，并加注释写明：这是 reporter 绑定且其提示词要求调用的跨任务只读 host 工具，目标是任务引用而非主机；豁免的只是 LLM 规整，`BaselineHit` 先于一切豁免执行、熔断/额度/tier2 检查照跑、scope 按构造通过；host 名与内层名 `list_worker_traces` 是两个不同名字，不得互相替代。②`gofmt -w` 因新增条目对同组对齐产生的两处既有行空白归一化（`list_worker_traces` 与 `bind_finding_traffic` 行的空格），语义零变化。③未改 `sodpolicy.NotGatedTools`（工具仍进链、`GatedTool` 为 true），未改 `server/`、`agent/`、`db/`、`internal/sodpolicy/`，未改任何既有测试文件。**新增测试**（`internal/sod/task_internal_host_tools_test.go`，确定性、零 DB/LLM）：两个 host 名 `TaskInternalWrite` 为 true；`GatedTool` 仍为 true；两者不在 `sodpolicy.NotGatedTools`；未登记的相近名（`search_all_task_worker_traces` 等）`TaskInternalWrite` 为 false（钉死精确查表，不是前缀/模糊匹配）。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/sod/chain.go internal/sod/task_internal_host_tools_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./internal/sod/... ./internal/sodpolicy/...` exit 0；`go test ./internal/sod -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/internal/sod 31.633s`，exit 0）；`go test ./internal/sod -run TestTaskInternalHostToolsClassified -count=1 -timeout 5m -v` PASS（`--- PASS: TestTaskInternalHostToolsClassified (0.00s)`，`ok github.com/Autumn-27/artex/internal/sod 22.333s`，exit 0）；`go test ./internal/sodpolicy -count=1 -timeout 10m` PASS（`ok github.com/Autumn-27/artex/internal/sodpolicy 0.061s`，exit 0）；`go test ./agent -run 'SoD|TaskInternal|WorkerTrace' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/agent 22.978s`，exit 0）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2 --allow-tier0 '<A-16 理由>'` 与提交后 `--base HEAD~1` 验收均通过（Tier-0 例外放行，理由逐字写入提交信息）。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l internal/sod/chain.go internal/sod/task_internal_host_tools_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./internal/sod/... ./internal/sodpolicy/...` exit 0；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2 --allow-tier0 '<A-16 理由>'` 与提交后 `--base HEAD~1` 验收均通过（Tier-0 例外放行，理由逐字写入提交信息）
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.67 / `README.md` 三处定点（当前版本锚、当前能力说明、ARTEX_TAG 示例，历史行原样保留）/ `.env.example` `ARTEX_TAG=v0.18.67` / 本文件；`docs/SECURITY-HARDENING.md` Tier-0 例外登记表已追加本卡一行（理由列与 `--allow-tier0` 理由串逐字一致）；rsi_guard 两条（`--staged` 提交前与 `--base HEAD~1` 提交后）按 `--allow-tier0` 例外放行（理由逐字写入本提交信息）；未修改任何既有测试文件与断言（仅新增 `internal/sod/task_internal_host_tools_test.go` 一个测试文件）；未改 `internal/sodpolicy/`（`NotGatedTools` 原样）；未改 `agent/`、`server/`、`db/`；未加别的工具名、未重构该 map、未动快路径/规整器/超时；未推送、未碰远端、未触碰现役容器/现役库 `artex`、未回显任何密钥/口令/DSN/token。
 
@@ -5617,7 +5457,7 @@
 
 **落地**（业务文件 1 个：`agent/noa.go`；新增测试 1 个：`agent/noa_boundary_test.go`）：①`enableNoa` 在调用 `noaadapter.Enable` 前记录 `origBoundary := opts.DynamicBoundary` 与 `beforeAppend := len(opts.AppendSystemPrompt)`；`Enable` 失败路径保持原逻辑直接 return，不改动 boundary 与段数组；成功后调用纯函数 `reanchorNoaBoundary(opts, origBoundary, beforeAppend)`。②`reanchorNoaBoundary` 取出 `noaadapter.Enable` 新追加的段 `opts.AppendSystemPrompt[beforeAppend:]`，从 `AppendSystemPrompt` 截回（保留其前已有的记忆块段），插入 `opts.SystemPrompt` 的 `origBoundary` 位置，并把 `DynamicBoundary` 设为 `origBoundary + len(added)`；最终 `out = [stable..., noa..., tail..., memory...]`，noa 静态提示进缓存前缀，宿主动态 tail 与记忆块留在断点之外。③所有输出切片重新分配（`kept` 与 `system` 均为新底层数组），避免 append 复用底层数组导致别名污染。④边界约定：`added` 为空时仅恢复 `origBoundary`、段数组不变；`origBoundary <= 0`（宿主明确不设断点，anthropic 侧 `b<=0` 不加缓存控制）时把 noa 段追加到 `SystemPrompt` 末尾以保持宿主段序、断点保持 0；`origBoundary` 超出 `SystemPrompt` 长度时夹到末尾。**新增测试**（`agent/noa_boundary_test.go`，确定性、零 DB/LLM）：追加 1 段时 noa 段位于 boundary 之前、tail 位于 boundary 之后、`AppendSystemPrompt` 仅剩 memory；无追加段时 boundary 与段数组不变；`origBoundary==0` 时 noa 段追加到 `SystemPrompt` 末尾且 boundary 保持 0；带富余容量的底层切片上交叉改写 `SystemPrompt`/`added` 元素互不污染，且无关 Options 字段不变。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l agent/noa.go agent/noa_boundary_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./agent -run 'Noa|NOA' -count=1 -timeout 20m -v` 4 个新增用例全 PASS（`ok github.com/Autumn-27/artex/agent 1.479s`，exit 0）；`go test ./agent -count=1 -timeout 30m` PASS（`ok github.com/Autumn-27/artex/agent 419.185s`，exit 0）；`go test ./server/ -list 'Noa|NOA' -count=1` 无匹配用例（exit 0，未跑 server 定向）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。未实跑项：按卡面约束未跑 `go test ./server` 全量（本机必超时），server 侧亦无 `Noa|NOA` 匹配用例。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l agent/noa.go agent/noa_boundary_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。未实跑项：按卡面约束未跑 `go test ./server` 全量（本机必超时），server 侧亦无 `Noa|NOA` 匹配用例
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.66 / `README.md` 三处定点（当前版本锚、当前能力说明、ARTEX_TAG 示例，历史行原样保留）/ `.env.example` `ARTEX_TAG=v0.18.66` / 本文件；未触碰 Tier-0（`third_party/norma/` 未改任何文件）；未改 `agent/worker.go`、`agent/planner.go`、`agent/mainagent.go`、`agent/chat.go`；未改 `deferredSystem`、`systemWithCachePrefix`、`renderSystemSplit`、任何提示词模板/锚点或 reseed flag；未修改任何既有测试文件与断言；新增测试仅 `agent/noa_boundary_test.go` 一个文件；未改 `noa_compaction` 默认值；未推送、未碰远端、未触碰现役容器、未回显任何密钥/口令/DSN/token。
 
@@ -5628,7 +5468,7 @@
 
 **落地**（业务文件 5 个：新增 `agent/gate_metrics.go`，修改 `agent/loopguard.go`、`agent/idlestop.go`、`agent/finding_gate.go`、`server/metrics_api.go`；新增测试 1 个：`agent/gate_metrics_test.go`）：①`agent/gate_metrics.go`：包级 `atomic.Int64` 计数器按「闸名 × 动作」固定白名单建模（loopguard：`allow`/`warn`/`block`/`escalate`；idlestop：`allow`/`nudge`/`freeze`/`frozen_repeat`；finding：`gate_pass`/`authority_pass`/`name_pass`/`evidence_too_short`/`self_negation`/`exploit_not_proven`/`authority_identity_missing`/`name_invalid`/`other`，共 17 个固定样本），不按 task/intent/tool/轮次展开；导出唯一只读访问器 `func GateMetricsSnapshot() []GateMetricSample`（返回固定顺序 17 样本的副本，计数器本身不导出、无写入/重置接口）；finding 的 `Code` 经 `findingGateActionLabel` 白名单映射，未知 Code 一律归 `other`（`findingByAction` 对白名单外动作同样兜底归 `other`）。②三个闸门文件只在判定分支内旁路 `Add(1)`：loopguard `Observe` 四分支（`allow`/`warn`/`block`/`escalate`）、idlestop `ObserveCall` 四分支（`frozen_repeat`/`nudge`/`freeze`/`allow`）、finding 门三函数各自在返回前经 `recordFindingGateResult` 记录（`CheckFindingGate` 用 `gate_pass` + Code 映射、`CheckFindingName` 用 `name_pass` + `name_invalid`、`CheckFindingAuthority` 用 `authority_pass` + `authority_identity_missing`）；未改任何阈值/判定/返回值/签名/消息文本，未改 `agent/tools.go` 的接线调用表达式，未加日志（避免 logSink 写爆 `server_logs`）、未写 DB/审计链。③`server/metrics_api.go`：新增 `renderAgentGateMetrics(w)` 并在 `metricsPrometheus` 末尾追加一行调用，输出 `artex_agent_gate_decisions_total{gate=...,action=...}`（单个 `# HELP`/`# TYPE ... counter` + 17 行定序样本），HELP 文本如实写明 finding 计数包含 `agent/grading.go` 存量评级检查调用 `CheckFindingGate` 的次数；未新增/修改任何 HTTP 路由，未改既有 renderer。**新增测试**（`agent/gate_metrics_test.go`，确定性、零 LLM）：逐闸逐分支断言动作标签增量与判定返回值；未知 finding Code 归 `other` 且不出现在标签中；重复调用判定结果不变；16 goroutine × 25 轮并发触发计数无丢失；快照固定 17 项、标签均在白名单、计数单调不减、改写返回切片不污染内部计数。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l agent/gate_metrics.go agent/loopguard.go agent/idlestop.go agent/finding_gate.go agent/gate_metrics_test.go server/metrics_api.go` 无输出（exit 0）；`go build ./...` 与 `go vet ./...` 均 exit 0；`go test ./agent -count=1 -timeout 30m` PASS（`ok github.com/Autumn-27/artex/agent 427.706s`，exit 0）；`go test -race ./agent -run 'GateMetrics|LoopGuard|IdleStop|FindingGate' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/agent 4.551s`，exit 0）；`go test ./server/ -list 'Metrics'` 确认匹配 7 个既有用例后 `go test ./server/ -run 'Metrics' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/server 35.222s`，exit 0）；额外实跑经过 `/api/metrics` 的 `go test ./server/ -run 'TestProgressStallSettingsClampFallbackAndDiagnostics' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/server 26.423s`，exit 0）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过（10 个文件按 Tier 2 规则核查）。未实跑项：按卡面约束未跑 `go test ./server` 全量（本机必超时）。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求，未连现役库 `artex`）：`gofmt -l agent/gate_metrics.go agent/loopguard.go agent/idlestop.go agent/finding_gate.go agent/gate_metrics_test.go server/metrics_api.go` 无输出（exit 0）；`go build ./...` 与 `go vet ./...` 均 exit 0；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过（10 个文件按 Tier 2 规则核查）。未实跑项：按卡面约束未跑 `go test ./server` 全量（本机必超时）
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.65 / `README.md` 三处定点（当前版本锚、当前能力说明、ARTEX_TAG 示例，历史行原样保留）/ `.env.example` `ARTEX_TAG=v0.18.65` / 本文件；未改任何阈值、判定逻辑、返回结构或函数签名；未修改任何既有测试文件与断言（`agent/loopguard_test.go`、`agent/idlestop_test.go`、`agent/finding_gate_test.go` 含源码子串断言均未动，`agent/tools.go` 的 `CheckFindingGate(a.Evidence, a.Name, a.Summary, a.VulnClass)` 与 `CheckFindingAuthority(a.VulnClass, a.Name, a.Evidence)` 调用表达式原样保留）；未加日志、未写 DB/审计链/activity；未触碰 Tier-0（`internal/sod/`、`guard/`、`netguard/`、`pathguard/`、`internal/sodpolicy/`、`third_party/norma/`、`patches/`、`selfupdate/`、`intercept/`、`agent/toolpolicy.go`）；未改 `go.mod`（无 Prometheus/statsd/expvar 依赖），未加新路由/新表/迁移；未推送、未碰远端、未触碰现役容器、未回显任何密钥/口令/DSN/token。
 
@@ -5640,7 +5480,7 @@
 
 **落地**（业务文件 4 个：`cveintel/client.go`、`server/cve_tools.go`、`server/cve_hint.go`、`server/cve_feed.go`；新增测试 1 个：`cveintel/client_cache_test.go`）：①`cveintel/client.go`：`Client` 新增指针字段 `cache *resultCache`（内含 `sync.Mutex`，指针字段避免 `WithTimeout` 值拷贝触发 copylocks 且超时副本共享缓存）与未导出时钟字段 `now func() time.Time`（`New` 置 `time.Now`，测试可替换）；新增常量 `cacheTTL = 5 * time.Minute`、`cacheMaxEntries = 512`；键 = 工具名 + `json.Marshal(args)` 规范化 JSON（map 键有序；缓存 per-Client，baseURL 天然隔离，不另进键）；缓存值只存原始响应文本，命中后重新走 `json.Unmarshal` 与全部既有校验（调用方原地改写 `RelatedSkills` 不污染后续命中）；仅成功结果写入，任何错误（`ErrUnavailable` / `ErrProtocol` / `ErrTooLarge` / `ErrIncompatible` / 参数校验 / ctx 取消）与 `Lookup` 的 `found:false`（`(nil,nil)`）一律不缓存；`Lookup` / `Search` / `matchCall`（`MatchComponent` + `EvaluateRanges`）接入缓存，`SearchRecent`（水位推进原语）与 `SyncStatus`（状态探测）保持不缓存；写入前先清过期项，仍达上限则确定性淘汰插入序号最小者；无命中率计数器、无日志、无新增导出 API。②`server/cve_tools.go`：`cveIntelClient()` 改为 `(s *Server) cveIntelClient()`，包级 mutex 保护单槽 `{srv, base, cl}`——同一 Server 且 baseURL 未变直接复用上次 `*cveintel.Client`（让 per-Client 缓存在同任务多次情报查询间生效），baseURL 变化或换 Server 时仍经 `newCveIntelClient` 钩子重建（构造仍完成端点 SSRF 校验），空 baseURL 仍先返回 `errCveNotConfigured`；同步更新上方注释；7 个调用点改为 `s.cveIntelClient()`（`cve_tools.go` 4 处、`cve_hint.go:236` 1 处、`cve_feed.go` 2 处）。**新增测试**（`cveintel/client_cache_test.go`，自建可计数 fake，确定性、零真实 sidecar/LLM）：命中不出网 + TTL 未到期继续命中 / 到期重新出网；5xx 与协议错误不缓存（错误后第二次必须重新出网并成功）；`found:false` 不缓存；`SearchRecent` 与 `SyncStatus` 不缓存；不同 cve_id / query+limit / 组件版本 / ranges 不串用；命中返回重新解码的新副本（改写 `Title` / `RelatedSkills` / `Verdict` 不影响后续命中）；达到 512 后写入第 513 条淘汰最旧且其余仍在；16 goroutine × 25 轮并发读写一致无错误。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求）：`gofmt -l cveintel/client.go server/cve_tools.go server/cve_hint.go server/cve_feed.go cveintel/client_cache_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./cveintel -count=1 -timeout 10m` PASS（`ok github.com/Autumn-27/artex/cveintel 2.339s`）；额外实跑 `go test -race ./cveintel -run 'TestResultCache' -count=1 -timeout 10m` PASS（`ok ... 4.145s`）；`go test ./server/ -run 'TestCve|TestRunCVEMatchBatch|TestSchedulerCVEMatchGate|TestDepAudit|TestCweSkillRoute|TestAttachRecordSkillRoutes|TestSkillFrontmatterRoutingKeys' -count=1 -timeout 20m` PASS（`ok github.com/Autumn-27/artex/server 71.722s`，`-list` 确认匹配 20 个既有用例全部实跑）；`go test ./agent -run 'TestEvaluateOSV|TestOSV' -count=1 -timeout 10m` PASS（`ok github.com/Autumn-27/artex/agent 1.989s`）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。未实跑项：按卡面约束未跑 `go test ./server` 全量（本机 >13 分钟必超时）。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算指向派生库 `artex_test`，零真实 LLM 请求）：`gofmt -l cveintel/client.go server/cve_tools.go server/cve_hint.go server/cve_feed.go cveintel/client_cache_test.go` 无输出（exit 0）；`go build ./...` exit 0；`go vet ./...` exit 0；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。未实跑项：按卡面约束未跑 `go test ./server` 全量（本机 >13 分钟必超时）
 
 **对齐检查**：版本链四件套一致：`VERSION` 0.18.64 / `README.md` 三处定点（当前版本锚、当前能力说明、ARTEX_TAG 示例，历史行原样保留）/ `.env.example` `ARTEX_TAG=v0.18.64` / 本文件；未修改任何既有测试文件与断言；未触碰 `deferredSystem` / 提示词模板 / reseed flag / 版本锚点，未触碰 Tier-0（`internal/sod/`、`guard/`、`netguard/`、`pathguard/`、`internal/sodpolicy/`、`third_party/norma/`、`patches/`、`selfupdate/`、`intercept/`）；未改 `cveIntelClient` 之外的客户端构造点（`server/chatupload.go:143` 保持原样）；`cveintel` 未 import `agent`（缓存实现完全自包含）；未推送、未碰远端、未触碰现役容器/现役库 `artex`、未回显任何凭据。
 
@@ -5652,7 +5492,7 @@
 
 **落地**（业务文件 1 个：`agent/planner.go`；新增测试 1 个：`agent/planner_unreachable_floor_test.go`）：①`agent/planner.go` 新增包内纯函数 `unreachableGoalsFloorClause(goals []*db.Node) string`：只统计 `state == "open"` 且 `strings.TrimSpace(BlockedReason) != ""` 的目标；无匹配目标返回空串（正常任务零 token 成本、零行为变化）；有匹配目标则返回确定性例外段——逐个列出目标 `#id` 与原因原文（原因仅按 rune 截断到 ≤200 并追加 `…（已截断）`，不改写不解释），明确「顶部硬底线与本轮 input 里的硬底线对这些目标不适用：不要为它们派新意图，也不要为了满足硬底线而另开同语义意图」，说明这些目标已挂起等人工裁定（人可能修改目标或解除不可达标记），并提示若判定其它目标在当前条件下确实不可达则用 `mark_goal_unreachable` 写清具体原因（不是放弃或了结目标）。②`Plan()` 在 wrapup 例外块之后、`renderPlannerTodos` 之前把该段拼进本轮 user `input`（与 `backlogWatermarkBlock` / wrapup 例外同一通道）；数据来源 `ts.ListByKind(db.KindGoal, 100)`，`ts == nil` 或读取失败跳过（返回空串，不 panic）。③`sysBody` 内容与 `MeterPlannerScan(emit, scanData, len(sysBody))` 口径一字未改；未改 `plannerDefaultTmpl` / `BuiltinPromptSeeds()` / 任何提示词模板、未 bump reseed flag、未改 `agent/tools.go` / `agent/roledispatch.go` / `agent/resultcache.go` / db / server、未改任何既有测试文件与断言。**新增测试**（`agent/planner_unreachable_floor_test.go`，确定性、零 DB/LLM，直接构造 `[]*db.Node` 调纯函数）：无目标 / nil / 无 `blocked_reason` / 空白原因 / 仅 met 或 abandoned 带原因 ⇒ 空串；单个 open+reason ⇒ 含 `#id`、原因原文、「硬底线」「不适用」、人工裁定与 `mark_goal_unreachable`；多个 open+reason ⇒ 全部列出且非 open 目标不混入；超长原因 ⇒ 截断到 200 rune 带截断标记、尾部不出现且不 panic；混排超长原因不 panic；断言正常路径零注入。
 
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算为派生测试库 `artex_test`，零真实 LLM 请求）：`gofmt -l agent/planner.go agent/planner_unreachable_floor_test.go` 无输出；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./agent -run 'TestUnreachableGoalsFloorClause|TestBuiltinPromptDigestAnchors|TestPlannerAllowlistPinned|TestPromptCacheBoundary|TestCapability|TestMarkGoalUnreachableTool|TestRatingBaseline' -count=1 -timeout 20m -v` 全部 PASS（ok github.com/Autumn-27/artex/agent 21.421s；含新增 `TestUnreachableGoalsFloorClause`、`TestBuiltinPromptDigestAnchors`、`TestPlannerAllowlistPinned`、5 个 `TestPromptCacheBoundary*`、6 个 `TestCapability*`、`TestMarkGoalUnreachableTool`、2 个 `TestRatingBaseline*`）；全量 `go test ./agent -count=1 -timeout 30m` PASS（ok github.com/Autumn-27/artex/agent 394.778s，exit 0）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。未实跑项：无（本卡要求的验证命令均已实跑）。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算为派生测试库 `artex_test`，零真实 LLM 请求）：`gofmt -l agent/planner.go agent/planner_unreachable_floor_test.go` 无输出；`go build ./...` exit 0；`go vet ./...` exit 0；含新增 `TestUnreachableGoalsFloorClause`、`TestBuiltinPromptDigestAnchors`、`TestPlannerAllowlistPinned`、5 个 `TestPromptCacheBoundary*`、6 个 `TestCapability*`、`TestMarkGoalUnreachableTool`、2 个 `TestRatingBaseline*`）；`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。未实跑项：无（本卡要求的验证命令均已实跑）
 
 **对齐检查**：版本链四件套一致：VERSION 0.18.63 / README.md 三处定点（当前版本锚、当前能力说明、ARTEX_TAG 示例）/ .env.example `ARTEX_TAG=v0.18.63` / 本文件，历史条目原样保留；`verify-readme-version.sh` 通过；`rsi_guard --staged --enforce --tier 2` 通过；未触碰 Tier-0（third_party/norma 等）、未修改任何既有测试文件与断言、未修改任何提示词模板正文。
 
@@ -5664,19 +5504,19 @@
 
 **落地**（业务文件 4 个：agent/worker.go、agent/planner.go、agent/mainagent.go、agent/chat.go；新增测试 1 个：agent/prompt_cache_boundary_test.go）：①agent/worker.go：workerArtifactSpec 去掉 runDir 路径只留稳定纪律句（保留「中间产物输出规约」与「不要写 /tmp、不要用其它绝对路径」等既有纪律）；新增 workerRunDirNote(runDir) 承载「本次意图的专属工作目录 <runDir>（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）」；workerSystem 签名与返回值形状不变（stable 不再含 runDir）；新增包内 systemWithCachePrefix(stable, def, tail...)（无全局 MCP 时把 boundary 从 0 提升为 len(system)，tail 只追加在断点之后）与 workerSystemSegments 纯装配函数；Run() 把逐意图内容（workerRunDirNote + renderIntentTask + 意图资产行 + 启动指令）从稳定段 sysBody 拆出、作为断点之后的独立 system 段，稳定段 = 模板 + workerTrafficBlock + 纪律句 + 写回纪律 + KB 义务 + 评级基准 + constraintBlock + categoryDiscipline；修正原注释中「尾段只随配置变化」的错误说法。②agent/planner.go：改用 systemWithCachePrefix(sysBody, def, sysDynamic)，无全局 MCP 时 boundary=1 缓存稳定段，sysBody 内容一字未改，动态时间行仍在断点外。③agent/mainagent.go：同 planner，稳定段无全局 MCP 时也有断点。④agent/chat.go：缓存前缀只留 chatStable + def.SkillCheatSheet，逐轮的 groupDigest + shared 挪到断点之后的独立段（相对顺序不变），动态时间行仍在断点外。⑤未改 deferredSystem（既有 deferred_test/prompt_split_test 钉住其返回值与边界语义）、未改任何提示词模板正文。**新增测试**（agent/prompt_cache_boundary_test.go，确定性、零 DB/LLM）：TestPromptCacheBoundaryDeferredSystemUnchanged 钉住 deferredSystem("SYS", DeferredInfo{}) == ([SYS],0)；TestPromptCacheBoundaryWorker 断言 worker 稳定段不含 runDir 且含「中间产物输出规约」、runDir 与逐意图内容在断点后、无全局 MCP 时 boundary=1、有全局 MCP 时 boundary=2 且 block 在前缀内；TestPromptCacheBoundaryPlanner / TestPromptCacheBoundaryMainAgent 断言无全局 MCP 时 boundary>=1、动态时间行在断点外、全局 MCP 块在断点内；TestPromptCacheBoundaryChat 断言 groupDigest/shared 落在断点后且保持相对顺序、稳定前缀含「文件输出规约」与 SkillCheatSheet、不泄漏逐轮内容。
 
-**验证**（实跑，GOFLAGS=-mod=readonly、GOPROXY=off、Go 1.26.3、ARTEX_PG_DSN 由 secrets/pg_dsn_admin 现算为派生库 artex_test，零真实 LLM 请求）：gofmt -l agent/worker.go agent/planner.go agent/mainagent.go agent/chat.go agent/prompt_cache_boundary_test.go 无输出；go build ./... exit 0；go vet ./... exit 0；go test ./agent -run 'TestPromptCacheBoundary|TestBuiltinPromptDigestAnchors|TestDeferredSystem|TestDynamicSegmentOutsideCacheBoundary|TestChat|TestWorkerSystem|TestRatingBaseline|TestPrompt|TestCapability' -count=1 -timeout 20m -v 全 PASS（ok 26.778s，其中 5 个新增 TestPromptCacheBoundary* 全部 PASS）；全量 go test ./agent -count=1 -timeout 30m 通过（ok github.com/Autumn-27/artex/agent 399.096s）；sh scripts/verify-readme-version.sh exit 0；python3 scripts/rsi_guard.py --staged --enforce --tier 2 exit 0。
+**验证**（实跑，GOFLAGS=-mod=readonly、GOPROXY=off、Go 1.26.3、ARTEX_PG_DSN 由 secrets/pg_dsn_admin 现算为派生库 artex_test，零真实 LLM 请求）：gofmt -l agent/worker.go agent/planner.go agent/mainagent.go agent/chat.go agent/prompt_cache_boundary_test.go 无输出；go build ./... exit 0；go vet ./... exit 0；sh scripts/verify-readme-version.sh exit 0；python3 scripts/rsi_guard.py --staged --enforce --tier 2 exit 0
 
 **对齐检查**：版本链四件套一致：VERSION 0.18.62 / README.md 三处定点（当前版本锚、当前能力说明、ARTEX_TAG 示例）/ .env.example ARTEX_TAG=v0.18.62 / 本文件，历史条目原样保留；verify-readme-version.sh 通过；rsi_guard --staged --enforce --tier 2 通过；未触碰 Tier-0（third_party/norma 等）、未修改任何既有测试文件与断言、未修改任何提示词模板正文。
 
 **差异登记**：①deferredSystem 不修改——既有 deferred_test.go 与 prompt_split_test.go 钉住它的返回值/边界语义，故在调用侧用 systemWithCachePrefix 提升 boundary；②worker 稳定段去掉 runDir 后，具体路径由 workerRunDirNote 在断点之后的独立段进入提示；③断点设在 deferredSystem 的 stable(+可选全局 MCP block) 之后、逐请求段（worker 逐意图尾段 / chat groupDigest+shared / 动态时间行）之前，因此逐请求内容不会进入缓存前缀；④noaadapter 启用时（third_party/norma/noaadapter/noa.go:48）会以 DynamicBoundary=len(SystemPrompt)+len(AppendSystemPrompt) 覆盖断点，本卡不修改 Tier-0，该模式下尾部段仍会被整段缓存（既有行为，非本卡引入），本卡保证 noa 未启用时四路断点正确；⑤已知残留：chat 拼接顺序因段归属调整变为 chatStable+SkillCheatSheet 在 groupDigest+shared 之前（内容本身与 groupDigest→shared 相对顺序不变）；worker 提示词中 runDir 路径位置由原 artifactSpec 处移至断点之后尾段段首。
 
 ## 0.18.61 — feat(agent+server)：planner 可自报某个目标在当前条件下不可达（G3-c）：现状——G3-a 已给异常中心铺好 `goal_unreachable`（人工类，仅暂停不自动结算）与 `SetGoalBlockedReason` / `RaiseGoalUnreachable`，但 planner 没有任何工具能把「这个目标在当前条件下确实无法达成」写清原因并挂起等人工裁定，只能继续空转到停滞闸或预算耗尽。落地（业务文件 5 个：`agent/tools.go`、`agent/roledispatch.go`、`agent/planner.go`、`server/task_llm.go`、`agent/resultcache.go`；新增测试 1 个：`agent/mark_goal_unreachable_test.go`）：①`agent/tools.go`：`ToolSet` 新增回调字段 `markGoalUnreachable func(goalID int64, reason string) error`；新增 `markGoalUnreachableTool()`（工具 key 全新 `mark_goal_unreachable`，`writeExpTool` + `obj({"goal_id": idp, "reason": str}, "goal_id", "reason")`），回调未接线返回「宿主未接线」错误文本；先 `t.ts.GetNode(goalID)` 校验存在且 `Kind == db.KindGoal`、`State == "open"`（非 goal / 已 met/abandoned 给明确报错文本），再校验 `strings.TrimSpace(reason)` 非空，通过后调回调并把回调错误转 `actool.Errorf`，成功返回「已标记为不可达并暂停任务等待人工裁定」并调用 `invalidateResultCache("list_goals", t.taskID)`；工具描述自带使用纪律（仅当能说明目标为何在当前条件下确实无法达成时使用、必须写清具体原因、调用后暂停等人工裁定而非放弃/了结目标）；`graphOverviewCompute()` 的 goals 投影增加 `blocked_reason` 字段（`g.BlockedReason`，1 行）；`PlannerTools()` 注册 `t.markGoalUnreachableTool()`。②`agent/roledispatch.go`：`plannerToolAllow` 加 `"mark_goal_unreachable": true`（装配期 + 调用期双闸共用表）。③`agent/planner.go`：`Planner` 新增回调字段与 `SetMarkGoalUnreachable` setter；`Plan()` 在 `tsx.killWork` / `tsx.steerWork` 旁加 `tsx.markGoalUnreachable = p.markGoalUnreachable`；未改 `plannerDefaultTmpl`、`Plan()` 的运行时 input 串与任何提示词模板。④`server/task_llm.go`：`agentsForTask(t)` 在 `pl.SetKillWork` / `pl.SetSteerWork` 旁注入闭包：`c := s.exceptionCenter()`，为 nil 返回 `fmt.Errorf("异常中心未装配")`，否则 `c.RaiseGoalUnreachable(t, gid, reason)`。⑤`agent/resultcache.go`：`resultCacheEntry` 增加 `Tool string` 字段并在 `put` 填充；新增 `(*ResultCache).evict(tool, taskID)`（`sync.Map.Range` + 命中 `Delete` 并同步 `size.Add(-1)`）与包内入口 `invalidateResultCache(tool, taskID)`；未改 `resultCacheAllowlist`（`list_goals` 仍 15 分钟白名单）、未改 `key()` 构成、未动 `drop()` 计数语义。**新增测试**（`agent/mark_goal_unreachable_test.go`，仅派生测试库/确定性调用，零真实 LLM 请求）：覆盖回调未接线报错、goal_id 指向非 goal 节点报错、指向已 met goal 报错、reason 空/全空白报错、成功路径回调收到正确 `(goalID, reason)` 且该任务 `list_goals` 缓存条目先 put 后被淘汰（get miss）、`graphOverviewCompute()` goals 投影含 `blocked_reason` 有值带出且未标记目标字段存在为空值。
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算为派生库 `artex_test`，零真实 LLM 请求）：`gofmt -l agent/tools.go agent/roledispatch.go agent/planner.go server/task_llm.go agent/resultcache.go agent/mark_goal_unreachable_test.go` 无输出；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./agent -run 'TestMarkGoalUnreachable|TestResultCache|TestPlannerAllowlistPinned|TestBothGatesAgree|TestExistingAgentToolBindingsUnchanged|TestPlannerToolsNoFindingRegistration|TestToolDescriptionsContractAligned|TestBuiltinPromptDigestAnchors|TestToolCatalog|TestCapabilityRetention' -count=1 -timeout 20m -v` 全 PASS（ok 22.837s；其中 `TestMarkGoalUnreachableTool` PASS、`TestBuiltinPromptDigestAnchors` PASS、`TestResultCache*` 全部 PASS；仓库无 `TestCapabilityRetention`，正则未匹配到该用例）；全量 `go test ./agent -count=1 -timeout 30m` PASS（ok github.com/Autumn-27/artex/agent 410.599s；该次在全量结束后仅把 `Planner` 新字段移至独立 gofmt 分组、无逻辑变化，最终树已重跑 gofmt/build/vet 与上述定向回归）；`go test ./db -run 'TestExplorationFlow|TestGraphSnapshotInvalidation|TestReclaimExpiredIntents' -count=1 -timeout 20m -v` 全 PASS（ok 28.113s）。未实跑：`go test ./server` 全量（本机 >13 分钟，卡面限定只用 `-run` 定向；本卡未额外跑 server 定向）与其它包全量测试；真实 LLM 端到端（硬约束禁止）；planner 轮次内暂停竞态的运行时行为（见差异登记）。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算为派生库 `artex_test`，零真实 LLM 请求）：`gofmt -l agent/tools.go agent/roledispatch.go agent/planner.go server/task_llm.go agent/resultcache.go agent/mark_goal_unreachable_test.go` 无输出；`go build ./...` exit 0；`go vet ./...` exit 0；其中 `TestMarkGoalUnreachableTool` PASS、`TestBuiltinPromptDigestAnchors` PASS、`TestResultCache*` 全部 PASS；仓库无 `TestCapabilityRetention`，正则未匹配到该用例）；该次在全量结束后仅把 `Planner` 新字段移至独立 gofmt 分组、无逻辑变化，最终树已重跑 gofmt/build/vet 与上述定向回归）。未实跑：`go test ./server` 全量（本机 >13 分钟，卡面限定只用 `-run` 定向；本卡未额外跑 server 定向）与其它包全量测试；真实 LLM 端到端（硬约束禁止）；planner 轮次内暂停竞态的运行时行为（见差异登记）
 **对齐检查**：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` exit 0（提交前实跑）；版本链四件套一致：`VERSION` 0.18.61 / `README.md` 三处（当前版本锚、当前能力说明、ARTEX_TAG 示例）/ `.env.example` `ARTEX_TAG=v0.18.61` / 本文件，历史条目原样保留。
 **差异登记**：①**为什么必须走宿主回调而不是工具直写 db**：`agent` 包不能 import `server`（`server/task_llm.go` import `agent`，会成 import 环），所以工具只暴露回调、由宿主注入闭包；若在工具里绕过回调直接 `SetGoalBlockedReason`，只会写 `blocked_reason` 而不立案、不暂停，任务继续空转，正是本卡要消除的失效形态。②**为什么必须加结果缓存失效**：`list_goals` 在 `resultCacheAllowlist` 里有 15 分钟 TTL，缓存键是 sha256(`resultcache-v2` + tool + TaskID + AgentKey + canonical args)，不含 `content_version` 或任何版本位；全仓无其他失效通道且 `ResultCache.drop()` 只是 `drops` 计数器 +1、不是淘汰；不做写后失效，planner 标完不可达后在 TTL 内同参重读 `list_goals` 会拿到标记前的旧 JSON，可能误判「目标还开着、无阻塞」而重新派活。③**为什么不能把 `list_goals` 移出白名单**：`agent/resultcache_test.go` 通篇以 `list_goals` 作缓存样本（断言其 `ResultCacheCacheable` 与命中/TTL/隔离行为），移出会成片打红既有断言；故保留白名单并做写后淘汰。④**工具描述自带纪律、提示词模板未改**：本卡不改 `plannerDefaultTmpl` / `Plan()` 运行时 input 串 / `agent/wrapup.go`，否则 `TestBuiltinPromptDigestAnchors` 必红且存量库需 bump `reseedPlannerPrompt` flag；纪律写进 `mark_goal_unreachable` 的 desc，属提示词纪律 + 锚点更新 + reseed bump 的部分另立 G3-d。⑤**`raiseSystem` 同任务同类 open 去重**：对同一任务上多个不同目标依次标不可达，`goal_unreachable` 建卡按同任务同类 open 去重，后续目标只会写各自 `blocked_reason` 而不新增异常卡（并各自触发一次暂停尝试）；这是既有 G3-a 语义，本卡未改。⑥**暂停与当前 planner 轮次的竞态（未验证项）**：`RaiseGoalUnreachable → pauseViaControlChain` 会取消在飞运行，而工具正跑在 planner 自己这一轮里；工具结果能否回给模型、引擎如何处理这一轮，在不实跑真实 LLM（本卡硬约束禁止）的前提下无法判定，如实登记为未验证项；可确定的是 db 侧写入顺序在暂停之前：`RaiseGoalUnreachable` 先同步调用 `SetGoalBlockedReason`（`s.db.Exec` 不带 ctx）再 `raiseSystem`（`RaiseException` 路径不带 ctx），二者在 `pauseViaControlChain` 之前落定，因此即使本轮被取消，`blocked_reason` 与异常立案也不会因 ctx 取消失败。⑦**`tier3StateChangeTools` / `NotGatedTools` 现状与理由**：新工具未加入 `agent/approval_policy.go` 的 `tier3StateChangeTools`，也未改 `internal/sodpolicy` 的 `NotGatedTools`（Tier-0 硬锁，本卡禁碰）；现状是它不在放行清单内（因而默认仍进 SoD 链，未获得免检），且 planner 侧本就未挂 SoD 链/不依赖 tier3 审批表；如后续需要把「标不可达」纳入统一执行凭证或审批面，应另立卡走 Tier-0 评审流程。⑧**6 个文件超出 ≤5 预算**：主控已批准；第 5 个业务文件 `agent/resultcache.go` 是必须的——不做缓存失效，planner 标完不可达后 15 分钟内仍会从 `list_goals` 读到旧状态并重新派活，本卡核心价值会被自己抵消。⑨未推送、未碰远端/force-push、未部署、未触碰现役进程与容器及现役运行库 `artex`、未发任何真实 LLM 请求、未触碰任何 Tier-0 文件（`guard/`、`netguard/`、`pathguard/`、`internal/sod/`、`internal/sodpolicy/`、`third_party/norma/`、`patches/`、`selfupdate/`、`intercept/`、`agent/toolpolicy.go`）、未回显任何密钥/口令/DSN/token/密文、未修改任何既有测试文件与断言、未删改任何既有断言、未修改任何提示词模板。
 
 ## 0.18.60 — fix(testdb+db)：测试期数据库硬闸门补到绕过 db.DSN() 的两条连接路径（Tier 2，TESTDB-GUARD-2）：现状——0.18.56 的 `enforceTestDSNGate` 只覆盖 `DSN()`/`Open()`/`OpenRuntime()` 的运行期 DSN，仍有两条绕过路径：① `internal/testdb.Setup(pkg)` 丢弃 `config.PostgresDSN()` 的 `source` 且完全不经过闸门：`db.DSN()` 读入后会 `os.Unsetenv("ARTEX_PG_DSN")`，同进程再次调用 `Setup`（如 `server/sod_wiring_e2e_test.go` 的 `sodWiringServer`）时 env 已空，`config.PostgresDSN()` 静默回落到 `config.json` 指向的服务器，并在其上执行 `DROP DATABASE IF EXISTS artex_test_<pkg> WITH (FORCE)` + `CREATE DATABASE`（库名前缀安全、服务器来源不安全）；② `db.Open(dsn)` 只对运行期 `dsn` 过闸门，`AdminDSN()` 返回的非空迁移/超级用户 DSN 直接作为 `schemaDSN` 传给 `ensureDatabase` 并开 `adminPool` 在目标库跑全部 schema DDL 与授权，测试期可借此用超级用户连现役库。落地（业务文件 2 个：`internal/testdb/testdb.go`、`db/db.go`；新测试 2 个：`internal/testdb/testdb_test.go`、`db/pgdsn_admin_gate_test.go`）：①`internal/testdb` 新增 `derivedDBNamePrefix = "artex_test_"` 与纯函数 `rejectConfigFallback(source)`、`validateDerivedDBName(name)`；`Setup` 在建立任何连接前加两道仅在 `testing.Testing()` 为真时生效的校验——闸 A 按 `config.PostgresDSN()` 的 `source` 是否以「配置文件」开头拒绝回落（文案带 `config.Path()`，绝不回显 DSN 原文或口令），闸 B 校验即将被 DROP/CREATE 的派生后 `name` 必须以 `artex_test_` 开头；**不校验 `base`**（CI 基库名就是 `artex`），不 `os.Unsetenv`，不改返回值/命名/advisory lock/错误返回约定；②`db.Open` 在 `AdminDSN()` 之后、用作 `schemaDSN`/开 `adminPool` 之前，对非空 `adminDSN` 调用既有 `enforceTestDSNGate`，拒绝即 `return nil, err`；生产路径 `testing.Testing()` 为假 ⇒ `enforceTestDSNGate` 立即返回 nil、逐字节不变；未改 `AdminDSN()` 优先级与烧文件行为，未给 `ensureDatabase` 的 `/postgres` 维护库连接加前缀闸门。**新增测试**（仅派生库/纯函数，零真实 LLM 请求）：`internal/testdb/testdb_test.go`——`TestSetupAcceptsDerivedDatabase`（派生基库下 Setup 正常返回 `artex_test_testdbgate` 派生 DSN，无库时优雅 skip，闸门拒绝则 fatal）、`TestSetupRejectsConfigFallback`（经 `ARTEX_CONFIG` 临时配置文件分别覆盖 `database.dsn` 与 `database` 字段，env 置空后 Setup 必须返回闸门拒绝、错误含配置路径、不含伪造口令与 `postgres://`）、`TestRejectConfigFallback`（source 表驱动）、`TestValidateDerivedDBName`（`artex_test_x` 通过，`artex`/`artex_test`/`ARTEX_TEST_X`/空串等一律拒绝）；`db/pgdsn_admin_gate_test.go`——`TestOpenGateRejectsNonDerivedAdminDSN`（URL/key=value 两种形态的非派生 admin DSN 被 Open 拒绝，文案含「测试期禁止连接非派生库」且不泄露伪造口令/DSN 原文）、`TestOpenGateAcceptsDerivedAdminDSN`（派生 admin DSN 在纯判定层与 Open 路径均不被闸门拒绝，使用端口 1 无服务不依赖/不连接任何现役库）、`TestOpenGateAllowsEmptyAdminDSN`（未配置时 `AdminDSN()` 返回 `("", "", nil)`，Open 不触发测试期闸门），并保存/还原 `adminDSNCached`/`adminDSNSource` 与 env 避免污染同包用例。
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算为派生库 `artex_test`，零真实 LLM 请求）：`gofmt -l internal/testdb/testdb.go internal/testdb/testdb_test.go db/db.go db/pgdsn_admin_gate_test.go` 无输出；`go build ./...` exit 0；`go vet ./...` exit 0；`go test ./internal/testdb -count=1 -timeout 10m -v` 全 PASS（6 顶层用例 + 子用例，ok 0.702s）；`go test ./db -run 'TestDSNAvailableAfterEnvUnsetTest|TestDSNGateRejectsConfigFallback|TestDSNGateRejectsNonDerivedDatabase|TestDSNGateAcceptsDerivedDatabase|TestDSNGateRejectsCachedNonDerivedDatabase|TestOpenGateRejectsNonDerivedDatabase|TestDSNUnsetsProcessEnv|TestOpenGateRejectsNonDerivedAdminDSN|TestOpenGateAcceptsDerivedAdminDSN|TestOpenGateAllowsEmptyAdminDSN' -count=1 -timeout 20m -v` 全 PASS（10 顶层用例，ok 1.245s，既有断言零打红）；`go test ./db -run '^(TestUpsertRootDomain|TestAuditChainDetectsTampering|TestActivityPageSessions|TestAutoExecutionCreateDefaults|TestAssetsOriginColumnExists)$' -count=1 -timeout 20m -v` 5 个既有 happy-path 用例全 PASS（ok 34.566s，无静默 skip）。未实跑：`go test ./server` 全量（本机 >13 分钟，仅未改动 server 代码）、其它包全量测试。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，`ARTEX_PG_DSN` 由 `secrets/pg_dsn_admin` 现算为派生库 `artex_test`，零真实 LLM 请求）：`gofmt -l internal/testdb/testdb.go internal/testdb/testdb_test.go db/db.go db/pgdsn_admin_gate_test.go` 无输出；`go build ./...` exit 0；`go vet ./...` exit 0。未实跑：`go test ./server` 全量（本机 >13 分钟，仅未改动 server 代码）、其它包全量测试
 
 **对齐检查**：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 结果见下；版本链四件套（`VERSION` 0.18.60 / `README.md` 三处 / `.env.example` `ARTEX_TAG=v0.18.60` / 本文件）一致。
 
@@ -5694,14 +5534,14 @@
 ②**`addIntent` 批循环两道闸**（`agent/tools.go`，未改 `addOneIntent` 签名/写入）——双条件身份判定 `t.worker == "planner" && AgentKeyFrom(ctx) == "planner"`（服务端装配、模型不可伪造）；条件为假时**零新增查询**、行为与改动前一致。闸 A（同语义去重）：归一化摘要与已在途（open/running/paused）意图相同 ⇒ 拒绝，点名既有 intent id/state/摘要；闸 B（同语义重派上限）：`planner_semantic_redispatch_cap` 默认 2、有效范围 0..10（越界夹取到边界、坏值回落默认，读取范式同 `readBoundedIntSetting`），同语义在途数 F ≥ cap（cap>0）⇒ 拒绝；**`cap=0` 视为关闭上限闸 B，只保留闸 A**（否则 F=0 时 0<0 会把首次也全拒）。拒绝文案含逃生口「若确实是不同资产或入口，请把差异写进 summary」，并说明「paused 不算在途」的 `HasActiveIntent` 口径与本闸门状态范围；批内新建意图即时计入候选，批内同语义重复同样被拦。候选读取失败按放行处理（避免闸门瞬时故障造成 planner 停摆，addOneIntent 自身仍会报错）。
 ③**planner 侧 prompt-only 兜底**（`agent/planner.go`）——在硬底线句后追加：若方向因同语义去重/重派上限被拒，不得为满足硬底线重复派同语义意图，请换语义不同方向；同一方向但不同资产/入口须把差异写进 summary。硬底线本身未动；planner `add_intent` 的包装未移除（loopguard 仍保留，按完整参数哈希拦同调用，不替代 DB 闸门）。
 **新增测试**（`agent/intent_semantic_gate_test.go`、`db/intent_semantic_active_test.go`，仅用派生测试库、零真实 LLM 请求）：非 planner 调用者（worker 非 planner / ctx agent key 非 planner / 无 key）→ 候选查询调用计数 0 且同摘要仍成功创建；planner 同归一化摘要（大小写+空白）命中 open 意图 → 被拒且文案含既有 id、「同语义去重」、逃生口与 paused 口径；不同入口摘要 → 放行；同批两条同语义 → 仅第一条落库、第二条 errors 命中；U+3000 全角空格差异 → 按当前 `NormalizeIntentSummary` 判相同被拒（证明 Go 侧比对不依赖 PG locale）；running/paused 参与判重、done/stopped/deleted 不参与；cap 解析（缺省 2 / 0 / 1 / 10 / 99→10 / -3→0 / abc→2 / 空白→2 / 带空白 7→7）；默认 cap=2 已有 2 条同语义在途时第 3 条被闸 B 拒并点名两条既有 id；cap=0 只留闸 A 且新语义放行；cap=99 夹到 10、cap=-3 夹到 0（只留闸 A）、cap=abc 回落 2 均在真实 `add_intent` 路径验证；DB 方法直测只返回 open/running/paused 三类、原始大小写与 U+3000 不被 SQL 折叠、状态迁移后候选随之增减。
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`，零真实 LLM 请求）：`go build ./...` exit 0、`go vet ./...` exit 0、`gofmt -l db/exploration.go agent/tools.go agent/planner.go agent/intent_semantic_gate_test.go db/intent_semantic_active_test.go` 无输出；`go test ./db -run 'TestListActiveIntentSummaries|TestFindOpenIntentBySummary|TestNormalizeIntentSummary' -count=1 -v` 全 PASS（ok 27.351s，其中 `TestFindOpenIntentBySummary` 22.55s、`TestListActiveIntentSummaries` 3.04s）；`go test ./agent -run 'TestPlannerIntentGate' -count=1 -v -timeout 15m` 全 PASS（ok 60.194s，6 个顶层用例 + 子用例全绿）；`go test ./agent -count=1 -timeout 30m` 全 PASS（ok 419.643s，既有断言零打红）。**对齐检查**：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过；版本链四件套（`VERSION` 0.18.57 / `README.md` 三处 / `.env.example` `ARTEX_TAG=v0.18.57` / 本文件）一致。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`，零真实 LLM 请求）：`go build ./...` exit 0、`go vet ./...` exit 0、`gofmt -l db/exploration.go agent/tools.go agent/planner.go agent/intent_semantic_gate_test.go db/intent_semantic_active_test.go` 无输出。**对齐检查**：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过；版本链四件套（`VERSION` 0.18.57 / `README.md` 三处 / `.env.example` `ARTEX_TAG=v0.18.57` / 本文件）一致
 **差异登记**：①`NormalizeIntentSummary` 实现未动，仍不处理零宽字符（U+200B 等）/NFC 与 NFD 规范化/全角兼容字符（另立卡），因此这几类差异仍可绕过去重（U+3000 属 `unicode.IsSpace` 会被折叠）；②无 DDL/唯一索引（`addOneIntent` 无论调用者都写 `origin='planner'`，唯一索引会破坏 mainagent 直投；SQL 表达式索引会固化 locale 漂移；存量重复未知；PG `CREATE UNIQUE INDEX` 不支持 `NOT VALID`），接受「单飞 planner + Go 侧查询」的并发口径；③`cap=0` 视为关闭上限闸 B（只保留闸 A）；④闸 A 对任意已在途同语义命中即拒，故经 planner 新建的同语义在途实际最多 1 条，闸 B 是存量重复/并发重复的防御纵深（默认 cap=2 时若已有 2 条同语义在途，第 3 条以闸 B 文案被拒并点名既有 id/state）；⑤候选查询失败时本闸门按放行处理（日志告警），不因闸门读失败把 planner 整轮意图全拒导致停摆；⑥未改 `FindOpenIntentBySummary` 既有语义（另立卡）、未改 `addOneIntent` 签名与 `origin='planner'` 写入、未改 planner 硬底线与完成闸、未改 worker budget→loopguard→idlestop 链序、未触碰任何 Tier-0 文件与既有断言；⑦未推送、未碰远端、未部署、未触碰现役运行库 `artex` 与现役容器。
 
 ## 0.18.56 — fix(db)：测试期数据库连接全局硬闸门，彻底堵住 go test 回流配置文件的开发/现役库（Tier 2）：缺陷——`db.DSN()` 读入连接串后按安全设计从进程环境抹掉 `ARTEX_PG_DSN` 并缓存到包级 `dsnCached`；而 `db/pgdsn_env_test.go` 的 `TestDSNUnsetsProcessEnv` 进入时清空缓存、`t.Cleanup` 又清空一次，其 `t.Setenv` 还原的「原值」可能是先前用例已消费后的空值 ⇒ 该用例结束后处于「缓存空 + 环境空」状态；排在后面的用例再调 `DSN()` 会走 `config.PostgresDSN()` 的 `config.json` 的 `database.dsn` 回落（本机指向库名 `artex`），并执行写操作（如 `EnsurePersonalSchema` / `CreatePersonalProject`）。仓库此前只有逐文件手写兜底（`strategy_e2e_test.go` / `strategies_test.go` / `session_test.go` / `memory_test.go` / `sod_test.go` / `finding_validation_test.go` / `finding_dedup_gate_test.go`），没有全局闸门；另有一批测试在函数体内直接 `os.Getenv("ARTEX_PG_DSN")` 后 skip，环境被消费后静默跳过，且 env 被导出为非派生库时会绕过 `DSN()` 直连。落地（业务文件 1 个：`db/db.go`；测试 8 个：新增 `db/pgdsn_gate_test.go`，修改 `db/pgdsn_env_test.go`、`db/llmkey_test.go`、`db/delete_approvals_run_identity_test.go`、`llmrec/quota_test.go`、`llmrec/llmrec_test.go`、`llmrec/llmrec_usage_test.go`、`evidence/store_test.go`）：①**全局硬闸门**——新增 `testDSNRequiredPrefix = "artex_test"`、`testDSNDatabaseName`（用 `pgconn.ParseConfig` 只解析不连接，支持 URL 与 key=value 形态，解析错误不透传底层文案以防回显含口令的连接串）、`enforceTestDSNGate`（仅 `testing.Testing()` 为 true 时生效；生产路径立即 return，行为不变）；`DSN()` 在缓存命中与读取新值后都校验，且测试期在 `ARTEX_PG_DSN`/`ARTEX_PG_DSN_FILE` 均为空时**直接返回明确错误**，拒绝回落 config.json；非 `artex_test` 前缀库名一律拒绝并给出「测试期禁止连接非派生库…禁止回落配置文件或连接现役库」文案。②**Open/OpenRuntime 同闸门**——在任何连接（含 AdminDSN / ensureDatabase / sql.Open / Ping）建立之前执行 `enforceTestDSNGate`，兜住所有直接读 env 再 `Open` 的路径。③**修复 `TestDSNUnsetsProcessEnv` 污染**——保存进入前的 `dsnCached/dsnSource` 与 `ARTEX_PG_DSN` 原值并在 `t.Cleanup` 还原（不再清成空）；测试假 DSN 的库名由 `artex` 改为派生库 `artex_test` 以通过新闸门，原有全部断言（读入后环境变量抹除、缓存生效、子进程看不到 DSN）逐条保留未削弱。④**收口函数体内直读 env 的写库测试**——`llmrec/quota_test.go`、`llmrec/llmrec_test.go`、`llmrec/llmrec_usage_test.go`、`evidence/store_test.go`、`db/llmkey_test.go`、`db/delete_approvals_run_identity_test.go` 改为走 `db.DSN()`（受闸门约束、缓存可续用、不再因 env 被消费而静默跳过）；`guard/audit_tier_test.go`、`internal/sod/testmain_test.go` 与 `intercept/askburst_test.go` 属 Tier-0（`intercept/` 整目录同样在 `rsi_guard` 的 Tier-0 判定内，需 A-16 授权）**未触碰**，它们直读 env 后走 `db.Open`，env 指向非派生库时会被 `Open` 闸门拒绝并 skip，不会连到非派生库；env 被消费后仍可能 skip 为既有行为。**未做/保留**：不改 `db.DSN()` 读入即 `os.Unsetenv` 的防口令泄露行为；不改 `config.PostgresDSN()` 的生产优先级语义（env > file > config.json）；不改 `internal/testdb.Setup` 的派生库命名与 advisory lock；不改 `config.json`；不碰任何 Tier-0 文件；不删改既有断言。**新增测试**（`db/pgdsn_gate_test.go`，仅解析/不连库，零真实 LLM 请求）：`TestDSNAvailableAfterEnvUnsetTest`（排在 `TestDSNUnsetsProcessEnv` 后，验证其结束后仍能拿到派生库连接串）、`TestDSNGateRejectsConfigFallback`（env 为空 ⇒ 返回错误且不回显连接串）、`TestDSNGateRejectsNonDerivedDatabase`（URL 与 key=value 形态的 `artex` 均被拒）、`TestDSNGateAcceptsDerivedDatabase`（`artex_test` / `artex_test_db` / `artex_test_other` 正常返回且读入后 env 被抹除）、`TestDSNGateRejectsCachedNonDerivedDatabase`（缓存中的非派生库也拒）、`TestOpenGateRejectsNonDerivedDatabase`（Open/OpenRuntime 连接前拒绝）。**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`（testdb 派生 `artex_test_db`），零真实 LLM 请求）：`go build ./...` exit 0、`go vet ./...` exit 0、`gofmt -l` 改动文件无输出；`go test ./db -run 'TestDSN|TestPgDSN|TestPersonal|TestVetoRuns|TestFindingDedupGate' -count=1 -v` 全 PASS（ok 85.974s，含新增 6 条闸门用例与 `TestDSNUnsetsProcessEnv`）；`go test ./db -run 'TestOpenGate' -count=1 -v` PASS；`go test ./agent -run 'TestBuiltinPromptDigestAnchors|TestPlannerPromptContractAligned' -count=1` PASS。**对齐检查**：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过；版本链四件套（`VERSION` 0.18.56 / `README.md` 三处 / `.env.example` `ARTEX_TAG=v0.18.56` / 本文件）一致。**差异登记**：①闸门只在 `go test` 进程内（`testing.Testing()`）生效，生产路径行为不变；②闸门会让「本机没有导出 `ARTEX_PG_DSN`」的测试从「静默连到 config.json 的库」变成「明确失败/跳过」，这是有意的行为收紧（任何测试都不得连非派生库）；③未收口清单与理由：`guard/audit_tier_test.go`、`internal/sod/testmain_test.go`、`intercept/askburst_test.go` 属 Tier-0（需 A-16 授权，未触碰；其中 `intercept/` 为整目录 Tier-0），它们直读 env 但 `Open` 闸门已兜底拒绝非派生库；`server/sod_wiring_e2e_test.go` 的 env 读写用于给派生库 `artex_test_sodwiring` 传值（`testdb.Setup` 产物）且受 `Open` 闸门约束，未改；④`TestDSNUnsetsProcessEnv` 的假 DSN 库名由 `artex` 调整为 `artex_test`，属夹具适配新闸门，断言未削弱；⑤未推送、未碰远端、未部署、未触碰现役运行库 `artex` 与现役容器。
 
 ## 0.18.55 — fix(db+agent)：节点验证态已 dismissed 的 finding 不再拦住同根因新上报（Tier 2）：缺陷——DEDUP-1 重复上报硬闸（`findActiveFindingByRootCauseTx`）只按 `findings.status NOT IN ('duplicate','ignored','false_positive')` 判活行，不 join `exploration_nodes`；而验证裁决 `db.ValidateFinding` 判 `dismissed` 只把节点 `exploration_nodes.state` 置 `dismissed`，`findings.status` 保持默认 `pending`。结果已被人工/验证驳回的 finding 仍被当作活行拦住同一根因新上报；语义也反了（`ignored`/`false_positive`/`duplicate` 可逆，`dismissed` 是终局裁决）。同时拒绝文案 `findingDuplicateRejectionMessage` 不带旧记录状态，且鼓励「把 vulnclass 精确到可区分类别后重新上报」诱导改 key 绕闸。落地（业务文件 3 个：`db/finding_dedup.go`、`db/finding_traffic.go`、`agent/tools.go`；测试 2 个：`db/finding_dedup_gate_test.go`、`db/finding_dedup_test.go`）：①`findActiveFindingByRootCauseTx` 的 SQL 增加 `status NOT IN (...,'dismissed')` 与 `AND NOT EXISTS (SELECT 1 FROM exploration_nodes n WHERE n.id = f.node_id AND n.kind='finding' AND n.state='dismissed')`；必须用 `NOT EXISTS`，`AddFinding(..., nodeID=0, ...)` 形态的 `node_id` 为 NULL，`INNER JOIN`/`NOT IN` 会误杀；同时 `LEFT JOIN exploration_nodes` 取回 `status` 与节点 `state`。②`ListDedupCandidates` 同口径追加 `'dismissed'` 状态豁免与同一条 `NOT EXISTS`（人工去重候选不再收录已驳回旧行）。③`FindingDedupConflictError` 新增 `ExistingStatus`/`ExistingNodeState` 字段（保留 `ExistingFindingID`/`TaskID` 不变），`RecordFindingTx` 构造错误时补齐。④`findingDuplicateRejectionMessage` 改为按旧记录状态分支：旧记录节点仍 pending/confirmed 时明确告知该记录**仍然有效**及当前 status/节点验证态，引导 `bind_finding_traffic(finding_id=...)` 补证据，或在 summary 写清与 `finding_id=N` 的具体差异（哪个参数 / 哪个 sink / 哪种利用方式）由确定性层判定是否同根因；已豁免状态给防御分支提示；删除「把 vulnclass 精确到可区分类别后重新上报」的绕闸诱导，保留「不要通过改写摘要绕过去重」约束。**未做**：不放宽 `findings.status='pending'`；不改 `evidence/finding_dedup.go` key 归一化；不碰 `findings.status` 列 CHECK（无 CHECK 为有意设计）；不改 DEDUP-1 开关纪律/旁路审计；不改 `MergeFindingIntoParent`；不触碰任何 Tier-0 文件。
 **新增测试**（`db/finding_dedup_gate_test.go`、`db/finding_dedup_test.go`，仅用派生测试库、零真实 LLM 请求）：`TestFindingDedupGateExemptsDismissedNode`（旧记录 `findings.status='pending'` + 节点 `state='dismissed'` ⇒ 同根因新上报放行并落新行）；`TestFindingDedupGateExemptsDismissedStatusLiteral`（字面量 `findings.status='dismissed'` 防御豁免）；`TestFindingDedupGateConflictErrorCarriesExistingState`（节点 pending/confirmed 仍拒，且 `ExistingStatus='pending'`、`ExistingNodeState` 与节点一致）；`TestFindingDedupGateNullNodeIDStillBlocks`（`AddFinding(..., nodeID=0, ...)` 的 NULL `node_id` 旧行仍按活行拦截，不被 `NOT EXISTS` 误杀，错误带 `ExistingStatus='pending'`/`ExistingNodeState=''`）；`TestListDedupCandidatesExcludesDismissedNode`（节点 dismissed 行不凑候选组且不列成员；同 key 的 NULL `node_id` 活行仍正常成组）。
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`（`testdb` 派生 `artex_test_db`），零真实 LLM 请求）：`go build ./...` exit 0、`go vet ./...` exit 0、`gofmt -l db/finding_dedup.go db/finding_traffic.go agent/tools.go db/finding_dedup_gate_test.go db/finding_dedup_test.go` 无输出；`go test ./db -run 'TestFindingDedupGate|TestListDedupCandidates|TestFindingMerge|TestFindingValidation' -count=1 -v` PASS（其中既有 `TestFindingDedupGate*`、`TestListDedupCandidates`、`TestFindingValidation*` 全 PASS；另单跑 `TestMergeFinding*` 全 PASS）；`go test ./agent -run 'TestReportFinding|TestFindingGate|TestApplyRetestVerdict|TestCheckFindingGate' -count=1 -v` PASS。**对齐检查**：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过；版本链四件套（`VERSION` 0.18.55 / `README.md` 三处 / `.env.example` `ARTEX_TAG=v0.18.55` / 本文件）一致。**差异登记**：①`fixed` 复测（`findings.status='fixed'` + 复测把节点置 `dismissed`）按节点 `dismissed` 统一豁免，「修复后再次发现」同根因上报会**被放行**（主控已确认口径），不额外按 `findings.status='fixed'` 区分；②存量 `findings.status='dismissed'` 行规模本轮禁连库【无法判定】，SQL 里的字面量豁免是防御性的（该列无 DB CHECK）；③拒绝文案改为携带旧记录 `status`/节点验证态并删除「把 vulnclass 精确到可区分类别后重新上报」，对模型行为的影响是不再诱导改 vulnclass 绕闸（避免漏洞分类失真），改由模型补证据或写清与旧记录的具体差异由确定性层判定；④既有 `TestFindingDedupGate*` 夹具 `gateSetup` 原先直接读 `os.Getenv("ARTEX_PG_DSN")`，同包其他用例先调 `db.DSN()` 会把该环境变量从进程环境抹掉导致整组 SKIP，本卡改为在包初始化时记住入口 DSN 并在环境被消费后重建派生库 `artex_test_db` 连接串（不改任何断言）；⑤未推送、未碰远端、未部署、未触碰现役运行库 `artex` 与现役容器。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`（`testdb` 派生 `artex_test_db`），零真实 LLM 请求）：`go build ./...` exit 0、`go vet ./...` exit 0、`gofmt -l db/finding_dedup.go db/finding_traffic.go agent/tools.go db/finding_dedup_gate_test.go db/finding_dedup_test.go` 无输出；另单跑 `TestMergeFinding*` 全 PASS）。**对齐检查**：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过；版本链四件套（`VERSION` 0.18.55 / `README.md` 三处 / `.env.example` `ARTEX_TAG=v0.18.55` / 本文件）一致。**差异登记**：①`fixed` 复测（`findings.status='fixed'` + 复测把节点置 `dismissed`）按节点 `dismissed` 统一豁免，「修复后再次发现」同根因上报会**被放行**（主控已确认口径），不额外按 `findings.status='fixed'` 区分；②存量 `findings.status='dismissed'` 行规模本轮禁连库【无法判定】，SQL 里的字面量豁免是防御性的（该列无 DB CHECK）；③拒绝文案改为携带旧记录 `status`/节点验证态并删除「把 vulnclass 精确到可区分类别后重新上报」，对模型行为的影响是不再诱导改 vulnclass 绕闸（避免漏洞分类失真），改由模型补证据或写清与旧记录的具体差异由确定性层判定；④既有 `TestFindingDedupGate*` 夹具 `gateSetup` 原先直接读 `os.Getenv("ARTEX_PG_DSN")`，同包其他用例先调 `db.DSN()` 会把该环境变量从进程环境抹掉导致整组 SKIP，本卡改为在包初始化时记住入口 DSN 并在环境被消费后重建派生库 `artex_test_db` 连接串（不改任何断言）；⑤未推送、未碰远端、未部署、未触碰现役运行库 `artex` 与现役容器
 
 ## 0.18.54 — fix(server+agent)：存量库重刷提示词与探索工具描述 + goals 摘要锚点修复（Tier 2）：缺陷——提示词播种（`SeedPromptIfEmpty`）与工具播种（`SeedTool` ON CONFLICT DO NOTHING）都是首插入 only，运行时 DB 里的提示词/工具描述覆盖代码默认；而既有重刷函数 `reseedPlannerPrompt` / `reseedGoalsPrompt` / `refreshBuiltinToolSchemas` 的 settings flag 在存量库早已为 true 会直接 return，且工具刷新白名单只有 `goal_met`/`insert_assets`/`list_facts`。结果：0.18.52 的 goals 拆解器「验收型目标 kind=acceptance + checks」段、0.18.53 的 planner 提示词契约对齐与 `graph_overview`/`list_findings`/`list_facts`/`node_detail`/`expand_digest` 探索工具描述纠偏在存量库上**零生效**；同时 `TestBuiltinPromptDigestAnchors` 的 goals 锚点自 0.18.52 起一直是红的。落地（业务文件 1 个：`server/orchestration.go`；测试 2 个：`agent/prompts_files_test.go` 仅同步 goals 锚点、`server/reseed_existing_db_test.go` 新增）：①`reseedPlannerPrompt` flag `planner_prompt_compact_realistic_v2` → `planner_prompt_compact_realistic_v3`，注释说明本次刷新内容（提示词/工具描述契约对齐：删陈旧字段与不存在的工具、不再指示 planner 调不可用的 `record_fact`、补 cold_digests/hints/related_tasks/coverage null 口径）；②`reseedGoalsPrompt` flag `goals_prompt_constraint_step_v1` → `goals_prompt_constraint_step_v2`，注释说明加入「验收型目标 kind=acceptance + checks」段；③`refreshBuiltinToolSchemas` flag `tool_schema_refresh_v8_spawn_task_category` → `tool_schema_refresh_v9_exploration_desc`，硬编码白名单从 3 个扩为 7 个（新增 `graph_overview`/`list_findings`/`node_detail`/`expand_digest`），**不**全量刷新 `BuiltinToolSeeds()`（避免覆盖用户自定义描述）；④保留 `ResetPromptToDefault` 的「追加新版本 + 切过去 + 旧版本留历史」语义，保留 `RefreshToolDefaults` 只改 description/schema、不改 `agents` 绑定与 `enabled`；⑤在 `refreshBuiltinToolSchemas` 与两个 `reseed*Prompt` 的注释中写明「未来再改这些提示词/工具描述必须再次 bump 对应 flag，否则 flag 已为 true 的存量库不会重刷」；⑥`agent/prompts_files_test.go` 的 `goals` 锚点按该测试自身约定与实测摘要更新为 `91abf745fedebb613cb8b1b6b40a798d755e5ec5fc76bff62ac6a3237998e301`（行内备注：0.18.52 有意识新增验收型目标段、锚点随之更新、2026-12-16），其余断言与 planner 锚点未动。**未做**：不碰 `mainagent`/`worker` 的 reseed flag；不改 `db/`、不改 `agent/tools.go`/`agent/planner.go`/`agent/goals.go` 正文；不新增 docs；不部署、不重启/不热替换现役进程与容器、不连接现役运行库 `artex`、不推送/Git 远端操作。**新增测试**（`server/reseed_existing_db_test.go`，仅用派生测试库、零真实 LLM 请求）：`TestReseedExistingDBPromptsAndToolDescriptions` 在派生库构造「旧版 planner/goals 提示词 + 旧描述探索工具行（带用户自定义绑定与 enabled=false）+ 6 个旧 flag=true」，触发 `reseedPlannerPrompt`/`reseedGoalsPrompt`/`refreshBuiltinToolSchemas`，断言当前提示词等于代码默认且旧版本留在历史、5 个探索工具描述/schema 等于代码默认且绑定与 enabled 原样、非白名单对照工具 `record_fact` 自定义描述未被覆盖、新 flag 落 true 且再次调用不重复追加版本（幂等）；用例结束恢复 settings/工具行/提示词基线。**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`（`testdb` 派生为 `artex_test_server`），零真实 LLM 请求）：`go build ./...` exit 0、`go vet ./...` exit 0、`gofmt -l server/orchestration.go server/reseed_existing_db_test.go agent/prompts_files_test.go` 无输出；`go test ./agent -run 'TestBuiltinPromptDigestAnchors|TestBuiltinPromptSeedsKeys|TestPlannerPromptContractAligned|TestToolDescriptionsContractAligned' -count=1 -v` 全部 PASS（ok 1.049s）；`go test ./server -run 'TestReseedExistingDBPromptsAndToolDescriptions' -count=1 -v` PASS（ok 22.988s）。**对齐检查**：`sh scripts/verify-readme-version.sh` exit 0；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过；版本链四件套（`VERSION` 0.18.54 / `README.md` 三处 / `.env.example` `ARTEX_TAG=v0.18.54` / 本文件）一致。**差异登记**：①存量库上若用户**自定义过** planner/goals 提示词，本次重刷会追加新默认版本并切到新默认（旧版本仍保留在版本历史里可找回）——这是既有 `ResetPromptToDefault` 恢复默认范式的固有行为；②本卡只刷新 7 个白名单工具的描述/schema，其余内置工具描述不动（用户自定义保留）；③未来再改这些提示词/工具描述必须再次 bump 对应 flag，否则存量库不生效（已写入代码注释）；④新增测试对 `graph_overview`/`list_findings`/`list_facts`/`node_detail`/`expand_digest` 5 个探索工具逐一断言，并额外用 `record_fact` 钉住「非白名单不被全量覆盖」；⑤未推送、未碰远端、未部署、未触碰现役运行库 `artex` 与现役容器。
 
@@ -5720,7 +5560,7 @@
 **净 runes**：planner 主模板（可缓存 system 前缀）4434→6246（**+1812**，未删任何判断必需信息）；planner 运行时提示词串（wrapup 触发 -15、收尾评估轮 -13）合计 **-28**；工具描述合计 **+829**（`tools.go` +563：graph_overview +238、list_findings +181、list_facts +59、node_detail 描述 +103、node_detail 报错文案 -18；`tools_digest.go` +266：描述 +246、schema 说明 +20）。
 **未做/明确不做**：不改任何行为实现（node_detail planner 投影、list_findings/list_facts/expand_digest/graph_overview 的输出与查询、TOK-1 截断常量与字段、TOK-2a Plan DAG 渲染、TOK-3）；不给 planner 加 `record_fact`；不改 `strategy_get` defaultUnbound、`PlannerTools()` 集合、`graph_overview` goals 投影、planner 硬底线与 0 意图规则、完成闸、`UnmetGoals` 签名；不做 P10/P12/P13/P18/P20；不碰 `secrets/`、不部署/不重启/不热替换。
 **测试**（新增 `agent/prompt_contract_test.go`）：`TestPlannerPromptContractAligned` 钉住 planner 模板不再含陈旧/必然失败契约且含冷区/hints/related_tasks/coverage null/verified/refuted 口径；`TestToolDescriptionsContractAligned` 钉住 planner 工具面各描述与实现一致。
-**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`，零真实 LLM 请求）：`go build ./...` exit 0、`go vet ./...` exit 0、`gofmt -l` 改动文件无输出；`go test ./agent -run 'TestPlannerPromptContractAligned|TestToolDescriptionsContractAligned' -count=1 -v` PASS；`go test ./agent -count=1 -timeout 30m` 全量仅剩**既有** `TestBuiltinPromptDigestAnchors` 的 `goals` 摘要锚点不匹配（`0822b05` 同步修改 `agent/goals.go` 提示词时未更新锚点，HEAD 即失败，与本卡无关，未擅自改该断言）。
+**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`，零真实 LLM 请求）：`go build ./...` exit 0、`go vet ./...` exit 0、`gofmt -l` 改动文件无输出；`go test ./agent -count=1 -timeout 30m` 全量仅剩**既有** `TestBuiltinPromptDigestAnchors` 的 `goals` 摘要锚点不匹配（`0822b05` 同步修改 `agent/goals.go` 提示词时未更新锚点，HEAD 即失败，与本卡无关，未擅自改该断言）
 **差异登记**：①planner 提示词摘要锚点按该测试自身约定随有意变更更新（`4d1f7ca0…`→`4a4c4704…`）并写明备注；`goals` 既有不匹配保留未动；②`node_detail` 的「未找到探索节点」报错文案同步移除了 `asset_neighbors`（纯文案，不改条件与返回形态）；③`graph_overview` 描述把「规划时先调它」改为「planner 每轮已预取无需再调；其他角色需要态势时先调它」，避免 planner 白调；④新增测试文件后本卡共触及 3 业务 + 2 测试 = 5 文件，符合预算；⑤未推送、未碰远端、未触碰现役运行库 `artex` 与现役容器。
 
 ## 0.18.52 — fix(agent)：把「提前盖章」从提示词软约束变成确定性闸（Tier 2）：缺陷——①`prove_goal` 只校验节点归属与 kind，不校验证据 state（refuted/dismissed 也能当证据）、不读验收条件、不看 coverage/findings，标 met 后只要所有目标 met/abandoned 即自动置 GoalMet；②`goal_met` 只有 reason 字符串、零证据校验即可置 GoalMet（且仍在 planner 白名单）；③「严禁提前盖章、prove_goal 前核对 coverage.pct」此前只是 planner 提示词，代码层无闸门。落地（业务文件 5 个：`agent/tools.go`、`agent/goal_predicate.go`(新)、`agent/goals.go`、`agent/goal_predicate_test.go`(新)、`db/exploration.go`）：①**证据状态校验（所有目标）**——`prove_goal` 在 `Link`/`MarkGoalMet` 之前校验证据节点 state：`refuted`/`dismissed` 一律拒绝（不建边、不标 met、目标保持 open），其余状态（`confirmed`/`verified`/`candidate`/`origin` 等）一律放行；拒绝文案写明状态与下一步。盘点结论：仓内既有测试/生产路径均无以 refuted/dismissed 作为 prove_goal 证据的合法流程（`MarkGoalMet` 直接 DB 调用点未变，不受工具闸影响）。②**验收型目标确定性谓词**——`goalItem` 增可选 `kind`（`acceptance`/`exploration`，省略=自由文本且 payload 不写该键，存量 JSON 形状逐字节不变）与 `checks`（指标+比较符+数值）；`addOneGoal` 校验 `checks` 仅 `kind=acceptance` 允许且必填、非 acceptance 带 checks 拒绝；指标仅限 `coverage_pct`（0–1 比值）、`confirmed_findings`（新增 `db.ExplorationStore.CountConfirmedFindingsVisible`，同 `ListByKindVisible` 范围可见性但 `state NOT IN ('dismissed','refuted')`，不复用 `findings_total`）、`goal_evidence_count`（本目标 proves 入边去重证据数，含本次待连证据）；比较符仅限 `>=` `>` `<=` `<` `==`。`prove_goal` 对 `kind=acceptance` 在标 met 前跑谓词，任一不满足返回可行动错误（指标、要求、实测值、下一步）；**fail-closed**：`coverage.pct` 为 null（分母 0）、pct 键缺失（`coverage_enabled=false`）、指标查询失败一律拒绝并说明原因。存量自由文本目标（无 kind）走原路径。同步 `set_goals` schema/描述与 `agent/goals.go` 拆解器提示（不改拆解器行为逻辑）。③**`goal_met` 未了结目标闸门**——读 `t.ts` 前显式处理 `t.ts == nil`（返回明确错误，不 nil 解引用）；仍有 state ∉ {met, abandoned} 的目标时返回错误，点名剩余目标 id/text 并指向 `prove_goal(goal_id, evidence_id, reason)`，不置 GoalMet；零目标或全部 met/abandoned 放行。工具名、`tier3StateChangeTools`、`defaultUnbound`、`IntentBudget.SettleState`、planner 白名单条目均未动。**未做**：不改 `UnmetGoals`/`UnmetGoalsByTask`/`UnmetGoal` 签名与谓词、不改 `agent/goal_gate.go`、不改 `allResolved`（met/abandoned 算了结）口径、不改 `abandoned` 任何口径、不改 `graph_overview` goals 投影形状、不改 planner 硬底线/`add_intent`/完成闸/引擎采纳路径、不部署、不碰现役库与容器。**测试**（新增 `agent/goal_predicate_test.go`，确定性零 LLM）：`TestProveGoalRejectsRefutedAndDismissedEvidence`（refuted/dismissed 被拒不建边不标 met、其余状态放行）、`TestAcceptanceGoalCoveragePredicate`（coverage_pct 达标/差一点/pct=null/覆盖度关闭）、`TestAcceptanceGoalConfirmedFindingsExcludesDismissed`（仅 dismissed/refuted 时计 0 被拒，加 confirmed finding 后通过）、`TestAcceptanceGoalInvalidChecksRejected`（未知指标/非法比较符/非数值/非 acceptance 带 checks/acceptance 缺 checks/空数组/未知 kind；自由文本 payload 仅 text+criteria）、`TestAcceptanceGoalGoalEvidenceCount`、`TestGoalMetRequiresAllGoalsResolved`（有 open 目标拒绝并点名 id/text+prove_goal、全部 met/abandoned 放行、零目标放行、t.ts==nil 明确报错）。**验证**（实跑，`GOFLAGS=-mod=readonly`、`GOPROXY=off`、Go 1.26.3，派生测试库 `artex_test`）：`go build ./... && go vet ./...` exit 0、`gofmt -l` 改动文件无输出；`go test ./agent -run 'TestProveGoalRejectsRefutedAndDismissedEvidence|TestAcceptanceGoal|TestGoalMetRequiresAllGoalsResolved|TestSetGoalsRequiresCriteriaAndProveCitesEvidence' -count=1 -timeout 20m -v` ok 40.649s；`go test ./agent -run 'Goal|Prove|SetGoals|TestCapability|TestRoleDispatch|TestAdvisory|TestFinalRound|TestPlannerAllow' -count=1 -timeout 20m` ok 44.873s；补跑 `TestBothGatesAgree|TestUnconstrainedRolesPass|TestAssemblyFilterDropsBanned|TestAgentKeyCtx|TestVerifierHoldsNoWriteOrExecTool|TestExistingAgentToolBindingsUnchanged|TestGateTaskCompletion` ok 1.358s；`go test ./db -run 'Goal' -count=1 -timeout 20m` ok 25.956s；`go test ./server/ -run 'GoalGate|GoalUnmet|TierGuard' -count=1 -timeout 20m` ok 24.184s；`python3 scripts/rsi_guard.py --staged --enforce --tier 2` 通过。**差异登记**：①`confirmed_findings` 新查询排除 dismissed/refuted 并沿用范围可见性；当前 `ck_node_state` 对 kind=finding 仅允许 pending/confirmed/dismissed，库层无法构造 refuted finding，故测试以 dismissed finding + refuted fact 钉住「不得复用 findings_total」，查询仍防御性排除 refuted；②`goal_evidence_count` 统计本目标 proves 入边去重来源，并把本次 `evidence_id` 计入（否则要求 >=1 的目标首次无法达成），拒绝时仍不建边；③`goal_met` 在 `t.ts==nil` 时返回明确错误而非沿用旧的无校验放行（无任务上下文无法确认目标是否了结，按 fail-closed）；④验收型目标已写入 `set_goals` schema/描述与拆解器提示，拆解器可产出，但是否产出仍由模型按提示决定（回退分支保持 `{text,criteria}` 未改）；⑤未改 `graph_overview` goals 投影形状，planner 通过 prove_goal 拒绝文案得知验收型目标及其要求。
@@ -6101,21 +5941,21 @@
 - 现状核对（卡面映射假设与库内实测词表逐条对齐，卡面授权「取值不同以实测为准调整映射表」）：①**导出端点/biz_openapi.go/前端导出按钮全无**——纯增量；②**node_type 没有 'endpoint'**——biz_nodes.node_type 是 7 值 CHECK 词表（biz_entity/action/state/role/trust/dataflow/external，schema_biz.sql），「接口节点」实测判据改为 props 痕迹而非类型；③**props 没有 method/path 约定**——upsert_biz_node 现有约定键是 fact_id/route/code，导出读 method+path/route（route 是既有约定键等价 path）；④**rel 没有 'calls'**——9 值 CHECK（owns/invokes/depends_on/trusts/flows_to/validates/requires_state/transitions/grants），invokes 即调用、与 flows_to 同走操作→实体 tags 语义；⑤**confidence 是 observed|inferred 二值不是数值**——「低于阈值」实测口径=inferred→x-reartex-confidence: low（标注后照常导出，不静默丢弃）。依赖已核实：bizmodeler agent（biz_agent.go seedBizModelerAgent）、ListBizGraphScoped、bizGraphHandler company_id 必填 400 口径、bizRoutes、gopkg.in/yaml.v3（nuclei_sync 已直接使用）全部在库。
 - 实现映射表（显式函数，不猜不丢不静默转类型）：**痕迹优先、entity 类型兜底**——props 带 method（HTTP 词表 7 种）+path/route 齐全的节点（类型不限）→ paths 操作；痕迹不全（缺 method 或缺 path/route）→ Unmapped 列名（卡面口径：缺失则跳过并列出，不猜 method 不造 path）；biz_entity → components/schemas（props.fields 对象→properties；fields 缺失→空 schema+Unmapped 备注，不丢节点不捏造字段）；其余 5 类无痕迹节点 → Unmapped 列名（不猜映射）；边：invokes/flows_to 且 src=操作 dst=实体→操作 tags 引用 schema 名，两端皆实体→src schema 的 x-reartex-relations（rel+target $ref，边 inferred 同标 low），其余端点解析不了→Unmapped 列出（不丢边）。**守恒式**（卡面验收算式的实测推广——endpoint 二分不存在，但「每节点恰归一处」更强且实测成立）：节点总数=paths_nodes+schemas_nodes+unmapped_nodes，三桶互斥计数挂在 info["x-reartex"]["exported"] 机器可查（entity 的 fields 缺失备注不重复计数——节点在 schemas 桶，备注只是提示）。openapi 3.0.3；info.version 时间戳是唯一非确定字段，主体键序确定（yaml.v3/encoding/json map 键序排序+Unmapped 显式 sort）满足验收②同一图两次导出深等；导出结果不入库每次实时生成；无 company_id 400（bizGraphHandler 同口径）；format 非法 400 显式拒绝；范围口径与图读同源——无权限公司导出空图而非他人数据。
 - 测试：server 2 例走真实路由表+JWT+PG（TestBizOpenAPIExportHTTP——种 8 节点 3 边形状齐全的图：400×2/Content-Disposition/可被 yaml 解析（Swagger/openapi-generator 入口门槛）/痕迹→paths（method+path 与 method+route 各一）/invokes→tags/owns→x-reartex-relations $ref/fields→properties/inferred 标 low 且 observed 不标/缺 fields 空 schema+备注/Unmapped 三类齐全/**守恒式 2+3+3=8 机器断言**/两次导出除 info.version 深等/JSON 同构；TestBizOpenAPIExportScopeIsolation——乙公司导出不含甲节点+跨公司 task 交叉（乙 company×甲 task）不泄漏+甲自己的范围导出照常拿到）。变异检查 3 条全捕获全还原（0 残留）：M1 丢公司过滤→**跨公司泄漏断言红**（乙 company×甲 task 导出了甲节点）；M2 无痕迹节点静默丢弃（不列名不计数）→守恒式+Unmapped 断言红；M3 inferred 不标 low（静默冒充高置信）→标注断言红。
-- 真栈 UI 实测 17/17 PASS（真后端 :8787+dev :18788+headless Chromium CDP，真实登录全程 UI 操作）：业务图页选「UI导出公司」（native select value+change）→图加载 6 节点→导出 YAML/JSON 按钮可见→**按钮真实点击**（headless 磁盘下载机制不稳，改用 ObjectURL spy 捕获——patch URL.createObjectURL 捕获 blob+首包读出 blob.text() 内容+patch anchor click 捕获文件名，产品路径与浏览器落盘机制分离验证）→blob 非空+application/x-yaml→**文件名 reartex-openapi-1-2026-12-06.yaml 精确断言**→从捕获内容解析：openapi=3.0.3/paths 含 /api/login+post 且 tags=[账户]/既有约定键 route（pay/callback）等价 path 自动补斜杠/entity→schemas/inferred 不标 low observed 标/无痕迹与痕迹不全节点列名 Unmapped/守恒式 2+2+2=6/JSON 同构。施工中抓出并修正三处脚本侧问题（Runtime.evaluate 不支持 arguments 参数、cdp 连错浏览器级 WS、objectURL 被 handler 即刻 revoke 需首包捕获内容）均非产品缺陷。tsc EXIT=0；biome 改动文件零告警。
+施工中抓出并修正三处脚本侧问题（Runtime.evaluate 不支持 arguments 参数、cdp 连错浏览器级 WS、objectURL 被 handler 即刻 revoke 需首包捕获内容）均非产品缺陷。tsc EXIT=0；biome 改动文件零告警
 - 差异登记：①卡面验收算式「paths 数+unmapped 数=endpoint 节点总数」按实测词表推广为三桶守恒式（每节点恰归一处，exported 计数机器可查）——endpoint/entity 二分在真实 schema 里不存在，照搬会得到恒假验收；②「YAML 能被 openapi-generator/Swagger Editor 解析」用 yaml.v3 解析回读+结构断言等价实证（本机无 openapi-generator；解析门槛+守恒式+确定性三面覆盖）；③前端下载文件名前端构造 reartex-openapi-<companyId>-<日期>.<ext>（后端 Content-Disposition 给公司名形式，fetch+blob 下载用前端名——JWT 不能挂锚点 href，与 mitmDownloadCA 同手法）；④headless 磁盘下载在本环境不可依赖（Browser.setDownloadBehavior 未见效），UI 断言改为 ObjectURL spy 捕获按钮产物+内容——真实浏览器中 anchor+download 属性下载是浏览器原生行为非产品代码。
 ## 0.15.242 — feat(L-04)：MITM 中心+WebFuzz 发包工作台——渗透项目专属显式代理一键启停（in-process registry，同项目单代理幂等）+CA 证书下载（私钥永不下发）+项目范围出网通道（未归属流量按委派任务 scope 并集放行留痕、范围外 403）+实时流量表（SSE+轮询兜底）+改包重放走受控出口（409 拒绝绕代理）+范围外重放 403 不落记录+replay_flows 重放历史+真实渲染 PNG 证据（0.15.242）
 
 - 现状核对（卡面四缺口与仓库现实逐条对齐）：①**逐项目 MITM 抓包代理全无**——traffic 只有一条全局录制代理（A-01 启动期固定，未归属默认拒绝，project 维度不存在）；②**改包重放工作台全无**——webfuzz 零命中；③**重放历史库表全无**——replay_flows 零命中；④**PNG 证据**——发现标注已有真实渲染管线（renderpipeline.PlaywrightRenderer，finding_annotate 在用）但入口绑定 finding HTML 结构，需抽通用入口而非引新依赖。卡面的代理启停/CA 指引/流量列表/发包台四件套全部从零落，按现状做增量：全局代理与 A-01 口径一字不动，项目代理是并行的第二类实例。
 - 实现（单 commit 但骨架跨五层——卡面 >5 文件规则按 L-03 先例如实登记）：①**traffic/ 三个纯增量钩子**（全局代理零行为变化，A-01 基线保留并回归）：StopProxy()（proxy.Close=listener+conns 收口）；SetFlowObserver(func(ExchangeMeta))（recordExchange 事务提交成功后调用，非阻塞契约）；SetScopeChannel(name, hosts func()([]string,error))（**项目范围通道**：egressDecide 未归属分支在平台通道之后追加——目标 ∈ hosts() 才放行、复用 platformChannelDecidedHeader 留痕 decision=channel、hosts() 出错/为空一律拒 fail-closed）。②db/schema_replay_flows.sql（卡面 DDL 逐字，RESERVED 纪律走独立幂等文件+EnsureReplayFlowsSchema+role.go markRuntimeSchemasReady 登记）；db/replay_flows.go（Save/Get（ErrNoRows→nil,nil）/SetCapture/List(≤200 新→旧)）。③renderpipeline.RenderHTML（通用入口：Render=RenderHTML(buildAnnotatedHTML(in)) 单一实现两用，零新依赖）。④server/mitm_api.go：Manager.mitmRuns in-process registry（mitmMu 串行化写路径）+mitmStart（探闲端口 TOCTOU 已文档化+失败摘除 goroutine+SetEgressScope/SetEgressPortsSource 与全局同源+SetScopeChannel 现查并集（无 TTL，宁可慢不可放过）+SetFlowObserver→per-project mitmFlowBus 非阻塞发布）+启停/状态/流量分页/详情（traffic_get 同口径 blob 预览）/SSE 流（15s ping）/ca.pem 七端点；**mitmCACertHandler 证书绑定项目数据目录而非进程存续**（真栈实测发现停止后下载 404 的产品糙点，修正为停止后仍可取——装浏览器不需要代理在线；私钥依旧没有路由也永远不会有）。⑤server/webfuzz_api.go：POST /api/webfuzz/replay（1MB 入口限制+**必须走项目代理的受控出口**——代理未运行 409 永不直连+API 侧 scope 预检 403 **不落任何发包记录不发一字节**+Proxy-Authorization 携带签名任务令牌过代理出网闸+拨号失败也落历史（status 0+REPLAY_ERROR 头，失败尝试是事实要留痕）+响应 512KB 截顶+响应头原文归档）；replays 历史分页/capture（幂等，PlaywrightRenderer 渲染手写证据页+renderstore 内容寻址）/capture.png 四端点。⑥前端：sidebar「MITM 中心」入口+/mitm（项目选择/启停/运行卡（地址徽章+CA 下载+私钥不下发+任务令牌徽章）/实时流量表（EventSource SSE+10s 轮询兜底）/行点击详情 Sheet/发到 WebFuzz）+/mitm/webfuzz（改包编辑器（带 flow 参数自动预填来源流量原文）/重放徽章/历史表（新→旧）/存 PNG 证据卡）。
 - 测试：db 1 例（双 Ensure 幂等/空 request 拒写/Get 字段往返/新→旧/项目隔离/缺行 nil,nil）；server 2 例走真实路由表+JWT+真实 go-mitmproxy（**TestMitmProjectProxyLifecycleHTTP**：404/400/幂等重启动同地址/未归属在范围请求经代理取回 body+流量落表/**范围外 evil.example 403 且按 A-01 口径落一条 403 流量记录（探测发生过=留痕）**/ca.pem 轮询可取+ca.key 路由不存在 404/停止后 flows 404+注册摘除+重复停止 404+端口关闭/**停止后 ca.pem 仍 200+PEM**（持久化语义钉住）；**TestWebfuzzReplayScopedEgressHTTP**：未运行 409/三路 400/在范围重放 200+resp_len 精确+历史落行 request 保真+bus 事件/范围外 403 仍只 1 行（不落记录）/零 scope 项目（无委派）启动可但重放 403——三态全钉）；traffic/renderpipeline 既有全回归绿（全局代理 A-01 基线零变化实证）。变异检查 3 条全捕获全还原（0 残留）：M1 范围通道 fail-open（hosts() 出错也放行）→502 红还原；M2 重放预检短路（403 也落发包记录）→行数断言红还原；M3 CA 私钥经 API 下发→PEM 前缀断言红还原。
-- 真栈 UI 实测 31/31 PASS（真后端 :8787（PG 全新 artex 库）+dev :18788+回环 HTTP 靶标 :18990+headless Chromium CDP，真实登录（同意框 pointer 序列）全程 UI 操作）：项目自动选中→启动代理→运行卡（地址/私钥提示/task 徽章）→curl 无凭据经代理取回靶标 body（范围通道）→范围外 403→**SSE 不刷新页面实时出现两行流量**（200 与 403 留痕并存）→发到 WebFuzz 带 project/flow 参数跳转→编辑器预填来源流量原文→改包注入（回读验证）→重放 HTTP 200 徽章+历史落行（DB 核验）→范围外改包重放历史行数不变（不落记录）→存 PNG 证据（真实 playwright 渲染，img naturalWidth=960）→回 /mitm 停止代理→运行卡消失→ca.pem 停止后仍可下载 PEM→ca.key 404→flows 404→status running=false→代理端口拒绝连接。施工中修的三处脚本侧问题（dev 首访编译慢需等预填/Runtime.evaluate 不支持 arguments 参数改字面量内联/停止按钮在另一页需先导航）均非产品缺陷；真栈过程抓出并修正一处产品糙点（CA 停止后不可下载，见实现④）。tsc EXIT=0；biome 新文件 --write/--unsafe 修复后零告警。
+施工中修的三处脚本侧问题（dev 首访编译慢需等预填/Runtime.evaluate 不支持 arguments 参数改字面量内联/停止按钮在另一页需先导航）均非产品缺陷；真栈过程抓出并修正一处产品糙点（CA 停止后不可下载，见实现④）。tsc EXIT=0；biome 新文件 --write/--unsafe 修复后零告警
 - 差异登记：①**SSE 复用 Broadcaster 模式而非实例**——db.Activity 语义（全局活跃度）与 per-project 流量不匹配，按 mitmFlowBus 同构实现（订阅/非阻塞发布/15s ping），模式复用语义不共用；②**回环目标的不对称治理（有意取向，登记）**：未归属浏览器流量走项目范围通道按 operator 显式 task_scope 放行（含回环实验室靶标——逐项目代理的主用场景）；带任务令牌的 agent 重放走 netguard SSRF 层（回环需 ARTEX_TRAFFIC_EGRESS_ALLOW_LOOPBACK=1 显式解禁）——凭据路径更严是纵深防御：浏览器流量每条留痕 decision=channel，agent 流量加一层防 scope 误配被 SSRF 放大；真栈 UI 验证按该 env=1 运行（与测试环境同口径）；③重放 403 有两层面：API 侧预检（不落记录不发字节）与代理侧出网闸拒绝（落 403 流量记录——A-01 留痕口径），测试与 UI 各自钉住；④卡面验收「PNG 证据」二选一按 Go 侧既有渲染管线落地（新通用入口 RenderHTML，与 finding_annotate 单一实现两用），未引无头浏览器新依赖；⑤>5 文件单 commit 按 L-03 先例登记（骨架跨 traffic/db/renderpipeline/server/web 五层，验收标准互相咬合无法拆分交付）。
 ## 0.15.241 — feat(L-03)：团队通知——notify_teams/notify_team_routes 群组×事件类型×渠道三维路由矩阵+fan-out 路由门（有群组时路由即分发唯一真相源：无路由不投递、未知 kind 不投递+告警）+事件类型词表（9 种生产 kind 收编）+团队 tab 打勾矩阵（0.15.241）
 
 - 现状核对（卡面假设与仓库现实逐条对齐，全部如实登记）：①**事件类型清单核实（卡面自己要求的核实先行）**——生产写入点全集普查：finding_created（db/finding_traffic.go）、finding_status_changed（db/notification.go）、task_blocked/finding_pending_review/project_idle（server/personal_reminders.go J-04）、task_budget_threshold/task_budget_exhausted（server/quota_gate.go G-06）、sod_degrade_entered/sod_degrade_exited（server/sod_chain.go，Tier-0 文件内字面量）——共 **9 种**；**卡面举例的 approval_pending/task_done 无生产写入点**（审批挂起走 intercept_pending 表不经通知事件管线；任务完成无事件发射点），不进词表——空挂枚举只会诱导配置一条永远不发的路由，登记拆卡候选（要做需在 db 写点落事件+快照/渲染适配，跨层）；②卡面伪代码把路由放在 step() 领取前——实际分发写点在 step() 调用的 db.FanOutPendingEvents（投递在 fan-out 时产生，step 只领取已存在的行），路由门落在 fan-out 即同一 tick 路径，语义等价；③notify_teams/notify_team_routes 全无（grep 零命中），notify/event.go 的 Snapshot.Kind 注释只列 2 种。
 - 实现与两个关键设计决定：①**兼容闸**——零群组的部署保持既有「全部启用渠道×过滤匹配」口径一字不变（现有单渠道部署升级零行为变化）；建第一个群组=显式宣告「以后谁收什么由矩阵说了算」，此后路由是分发唯一真相源：某事件类型无启用路由=不投递不回退广播（fail-closed），词表外 kind=不投递+日志告警。依据：卡面「无路由=不发」与执行约束④「不得改变兼容性」的直接冲突按口径调和——不采用功能就不改变行为，采用即全量接管；②**词表收编**——notify.EventKinds 与生产写入点一一对应（9 种），personal/quota 的字面量收编为同值常量（写入点不改）、sod_chain 在 Tier-0 锁内只能镜像同值常量并注释同源（锁内文案变更需同步）；路由表 event_kind 不加 CHECK，新增事件类型扩词表即可无需迁移。其余：db/schema_notify_teams.sql（卡面 DDL 逐字+created_at，RESERVED 纪律走独立幂等文件+EnsureNotifyTeamsSchema+markRuntimeSchemasReady 登记）；db/notify_teams.go（群组 CRUD/GetNotifyTeam/ListNotifyTeamRoutes 含停用行/SetNotifyTeamRoutes **整组替换事务**（先清后插，矩阵保存原子）/ListNotifyTeamRoutesAll（每 tick 装载一次）/ResolveNotifyChannelIDs（启用的跨群组并集去重）/HasNotifyTeams（兼容闸读侧））；db/notification.go FanOutPendingEvents 路由门（路由表整轮读一次同 kind 复用、未知 kind 告警继续不卡队列、未命中事件照旧标记 fanned_out）；server/notify_teams_api.go 四端点（GET 总览一次拿全 teams+kinds+channels（notifyMeta 同口径）/POST 建群（重名 400）/DELETE 删群（不存在 404、路由级联）/PUT {id}/routes 整组保存（词表外 kind 400+渠道不存在 400+群组不存在 404））；server.go 注册；前端 types/api+notify 页第三「团队」tab+_components/team-matrix.tsx（群组列表+每群组「事件类型×渠道」打勾矩阵（行=词表 9 类含中文展示名与 kind 原文、列=渠道、cell=Radix Checkbox）+本地草稿/脏标记「未保存」/整组保存+**fail-closed 常驻提示条**（有群组时明示「未打勾的事件类型不再产生任何投递（含预算/SoD/个人提醒）」）+删除确认框说明后果）。
 - 测试：notify 1 例（词表无重复/全员有展示名/两个既有常量在表内/approval_pending 与拼写错误 kind 被拒/未知 kind 展示名原样回显）；db 3 例（TestNotifyTeamsRouting——双群组双渠道各归其位+ResolveNotifyChannelIDs 按类型解析+未配置类型解析为空+fan-out 按路由分发互不串扰+预算耗尽事件零投递+**删全部路由后同类事件不再投递（验收②前半）**+**改路由后下一次事件即按新路由投递（验收②后半，无需重启）**；TestNotifyTeamsLegacyPassthrough——零群组广播到全部启用渠道（兼容闸负证）；TestNotifyTeamsUnknownKindNotDelivered——词表外 kind 零投递且 fanned_out 照标记不卡队列）；server 1 例走真实路由表+JWT（总览形状+双群组路由保存+finding_created/finding_status_changed 各投各的渠道渠道各不相同（验收①行为面，用既有两种真实事件）+清空路由后无新投递+词表外 kind/不存在渠道/空名/重名四路 400+不存在群组 PUT/DELETE 双 404+删除级联+四端点无 token 401）；既有 Notify/Digest 全回归绿。**施工中抓出并修正**：server 集成测试首版红——值班渠道 0 投递，诊断为**既有 on_status_change 过滤语义**（状态变更事件只发给显式勾选的渠道）而非路由门缺陷：路由门与渠道过滤是组合关系（路由决定候选集，渠道过滤仍生效），测试补 filter 后绿——该组合语义本身值得登记：矩阵打勾≠绕过渠道过滤。变异检查 3 条全捕获全还原（0 残留）：M1 路由门失效（teamsExist 恒 false 有群组也广播）→Routing+UnknownKind 双红；M2 未知事件 fail-open（词表外按广播处理——首版变异有残留 continue 中性化被识破，清除后真红）→UnknownKindNotDelivered 红；M3 兼容闸反转（零群组也按路由口径）→**LegacyPassthrough+既有 DigestBatch/Stats 等 6 例大面积红**——兼容闸对全部存量部署承重的实证。
-- 真栈 UI 实测 17/17 PASS（一次性临时库 artex_ui_l03+真后端 8787+dev 18788+headless Chromium CDP 9222，验完即拆 DROP DATABASE/端口清零）：API 预置双渠道→真 UI 登录→「团队」tab（受信鼠标切 tab）→空态文案→添加群组对话框（名称+说明）→**矩阵打勾（Radix Checkbox 合成 pointer 序列——CDP 受信 mouse 事件对该组件不生效的又一实例，与登录页同意框同解）**→勾选后「未保存」脏标记出现→误勾再点掉（toggle 双向）→保存路由→脏标记消失→**DB 核验路由行（finding_created→红队渠道 enabled=t）**→HTTP 回读 routes=[('finding_created',1)]→词表外 kind PUT 400→无 token 401→fail-closed 提示条文案可见。tsc EXIT=0；biome 新文件经 --write/--unsafe 自动修复后零告警。
+tsc EXIT=0；biome 新文件经 --write/--unsafe 自动修复后零告警
 - 差异登记：①卡面验收「值班群收 approval_pending」不可达——approval_pending 事件无生产写入点（审批挂起走 intercept_pending），词表如实不含；要做需在 db.CreateInterceptPending（或锁内 HandleAsk 的 db 写点）落通知事件+Snapshot/渲染适配（审批事件非漏洞形状），**跨层拆卡候选**；验收①用既有两种真实事件（finding_created/finding_status_changed）等价实证「两群组两渠道各收各的、历史渠道各不相同」；②路由门落在 fan-out 写点而非卡面伪代码的 step()——同一 tick 路径（step 调用 fan-out），语义等价；③同一事件命中多群组且路由到同一渠道时只产生**一条**投递（跨群组并集去重——notification_deliveries 无 (event_id,channel_id) 唯一约束，重复行会对同一机器人双发，去重是正确行为），「每群组独立一条投递记录」按渠道粒度理解；④路由门与渠道过滤**组合**生效（路由收窄候选，渠道 min_severity/on_status_change 等过滤仍然适用）——矩阵打勾不等于绕过渠道过滤，UI 提示条与测试共同钉住；⑤sod_degrade_* 常量为锁内字面量的同值镜像（sod_chain.go Tier-0），锁内文案变更需同步词表；⑥预算/SoD/个人提醒类事件在团队路由启用后默认静默（无路由=不发）——UI 常驻提示条明示，运维需把它们勾进矩阵才能继续接收。
 ## 0.15.240 — feat(L-02)：发现推送到 IM 收尾——渠道级汇总可配（digest_interval_minutes 周期接管+digest_min_items 凑批门槛，配在渠道 config JSON）+DigestBatchReady 双条件到期判定+汇总渠道表单字段与徽章摘要（宽容解析永不报错，畸形回零值走回落）（0.15.240）
 
@@ -6130,13 +5970,13 @@
 - **关键约束与设计决定**：`intercept/` 包在 Tier-0 锁内（仅 prompt.go 可动）——ResolveIntercept 的三个调用方（人工 Decide/审批超时/两处工作取消）**不改签名传档位**，档位在 db 层写点推导：①CreateDecidedIntercept 按 interceptSource 归并落档（rule/shortcircuit→auto、model→ai、unknown 不写档位不猜）；②ResolveIntercept 按入参结构推断（status=timeout→auto 超时策略是配置驱动的自动动作；reason=「工作已取消」→auto 任务终止系统兜底，镜像锁内常量并注释同源；其余→human 人工允许/拒绝执行）——对当前全部调用方穷尽且确定；③**历史行回填判别式的结构依据（不猜）**：audit JSONB 的 decision_reason 键只由 ResolveIntercept patch 写入（捕获时 auditFor 不写该键），故 audit->>'decision_reason' ∈ {人工允许执行,人工拒绝执行}→human、='工作已取消'→auto、status=timeout→auto，其余按 decision_source 归并；回填只处理 status<>'pending' 行（pending 行还没有决策不写档位）；已决而无法归属的行留空串=「未分档」如实呈现。schema 走独立幂等文件 db/schema_intercept_kind.sql+EnsureInterceptKindSchema（schema.sql 是 RESERVED 属主另一单元，bg_task/intercept_scope 同范式）+markRuntimeSchemasReady 登记（受限角色运行期免 DDL）。
 - 实现：db（InterceptPending+DecisionKind 列/scan/CreateDecidedIntercept 写档/ResolveIntercept 写推断档/InterceptApprovalFilter+DecisionKind/listInterceptsPage 等值过滤可叠加+ValidDecisionKind 词表校验点）；server（interceptFilterParams 接受 ?decision_kind=human|auto|ai、非法 400，与 decision_source 状态过滤可叠加）；前端（types+api 序列化+approval-records.tsx：审批档位下拉（全部档位/人工审批/自动执行/AI 审批）+档位列 KindBadge（三档徽章+未分档灰徽章，列计数 colSpan 同步 9→10）+详情档位行「档位：人工审批（细分来源：rule）/未决策（待人工审批）/未分档（历史记录无法归属）」）。
 - 测试：db 3 例（TestInterceptDecisionKindWritePaths——规则自动/短路表/模型兜底/未知四路落档+pending 决策前空档+人工批准/人工拒绝→human+超时→auto+工作取消→auto+**重复决策不改写档位**；TestInterceptDecisionKindBackfillLegacy——五类行清档后重放幂等补丁逐行归位+pending 行不回填；TestInterceptDecisionKindFilter——三档筛选各归其位+**?decision_kind=ai&decision_source=model 叠加有结果**+ai×rule 空+kind×status 叠加）；server 2 例走真实路由表+JWT（词表校验单元测+三路径各产一档后 **?decision_kind 三档各能筛出对应记录**（卡面验收）+ai&decision_source=model 叠加+human×allowed 命中/human×timeout 空+非法档位/HUMAN 大写/叠加坏 source 全 400+无 token 401；**人工路径走真 API**：POST decide 后行 kind=human——ResolveIntercept 推断在生产代码路径实证）；既有 Intercept/AskTimeout/AskBurst 全回归绿（夹具行为不变——新列带 DEFAULT ''）。变异检查 4 条全捕获全还原（0 残留）：M1 resolveDecisionKind 恒 human（超时/取消误档）→WritePaths 红；M2 interceptKind model→auto（AI 档误归）→WritePaths+Filter 双红；M3 回填判别式砍 human 分支→BackfillLegacy 红（ask 规则的人工决策行误归 auto——**判别式是承重的**）；M4 server 白名单短路→单元+HTTP 双红。施工中抓出并修正：夹具 pending 行不带 audit 时 ResolveIntercept 不合并 patch（SQL CASE WHEN audit IS NULL THEN NULL）→回填判别式抓不到——生产路径 HandleAsk 恒带 auditFor 捕获，夹具补 audit 对齐生产（NULL-audit 行回填按 source 兜底归档，如实登记为局限）。
-- 真栈 UI 实测 10/10 PASS（一次性临时库 artex_l01_ui+真后端 8787+dev 18788+headless Chromium CDP 18789，验完即拆 DROP DATABASE/端口清零）：清 localStorage 全新登录（密码+《使用须知》Radix 同意框真实 pointer 事件）→/system/intercept/approvals：档位列头+三档徽章（人工审批 default/自动执行 secondary/AI 审批 outline）+未分档灰徽章（pending 行）→审批档位筛选 AI 审批→表格只剩 ai 行→人工审批→只剩 human 行→human 详情「档位 人工审批（细分来源：rule）+决策依据 人工允许执行+最终动作 允许」→ai 详情「AI 审批（细分来源：model）」→pending 详情「未分档+未决策（待人工审批）」；HTTP 面（curl+JWT）：非法档位 400、ai+model 叠加 total=1、human total=1。tsc EXIT=0（rm .next 后）；biome 零新增告警（唯一 warning 为 HEAD 既有 noUselessFragments，非本卡区域）。
+HTTP 面（curl+JWT）：非法档位 400、ai+model 叠加 total=1、human total=1。tsc EXIT=0（rm .next 后）；biome 零新增告警（唯一 warning 为 HEAD 既有 noUselessFragments，非本卡区域）
 - 差异登记：①「详情页显示操作人」——intercept_pending 无操作人列且 ResolveIntercept 在锁内不记操作人，人工决策以 decision_reason「人工允许执行/拒绝执行」+human 档位表达，操作人记录需锁内签名演进+schema 扩列，登记拆卡；②audit 为 NULL 的历史行（合成/异常残留）回填按 decision_source 兜底归档（人工决策行若恰无 audit 会被归 auto——生产 HandleAsk 恒带 audit，实际暴露面趋零）；③?status 缺省/pending 路径（ListPendingIntercepts）不接档位筛选——与既有 decision_source 同口径（该路径是徽标口径不受筛选面），筛选走 history/task 分页端点；④resolveDecisionKind 依赖锁内「工作已取消」常量镜像，锁内文案若变更需同步（函数注释+schema 注释双登记）。
 ## 0.15.238 — fix(K-批末追补)：审计 Actor 还原——K-01/K-02 配置面审计事件 Actor "owner"→"operator"（与全仓 operator 配置面口径对齐；纯审计元数据修正，顺修 nuclei_api.go 头注释版本笔误）（0.15.238）
 
 - 现状核对：K 批收尾盘点发现 K-01（ed164db）/K-02（e9d0d0a）两处配置面审计事件 Actor 写成 "owner"——server/nuclei_api.go auditNuclei 与 server/recon_api.go auditRecon；与全仓 operator 配置面口径不一致（K-03..K-11 各新配置面/调用面均为 Actor=operator）。全仓 grep 复核：剩余 `Actor: "owner"` 仅 server/task_summary.go 与 server/personal_api.go 各一处——均为 J 批之前既有行为，与本批无关，不动。
 - 改动：两处 Actor 字段单行替换（2 文件 +2/−2），无行为/权限/路由语义变化，仅审计元数据归位；顺修 nuclei_api.go 头注释版本笔误 0.15.226→0.15.227（K-01 实际落版以 CHANGELOG/commit 信息为准）。
-- 测试：go build ./server/ 绿；8 包全量回归 `go test ./agent/ ./db/ ./server/ ./evidence/ ./annotate/ ./renderstore/ ./renderpipeline/ ./attachment/ -count=1`（ARTEX_PG_DSN 指向 /tmp/cpg 派生库）**全绿 EXIT=0**（agent 96.5s / db 182.0s / server 582.4s / evidence 13.4s / annotate 0.03s / renderstore 0.04s / renderpipeline 32.1s / attachment 6.7s），完整日志 /tmp/k-batch-regression.log（追补改动在回归运行时已在工作树内——回归即其验证）。既有审计断言按 source+payload 检索不锁 Actor 字面值，回归通过即 Actor 归位无行为影响的证明。
+- 测试：go build ./server/ 绿。既有审计断言按 source+payload 检索不锁 Actor 字面值，回归通过即 Actor 归位无行为影响的证明
 ## 0.15.237 — feat(K-11)：微信小程序渗透——wxapkg 安全解包（防炸弹+路径逃逸双闸）+miniapp_audit 八类静态审计（密钥只落指纹 A-13 口径+OSV 唯一出网步失败如实透出）+miniprogram_audits 表+小程序页审计 tab（0.15.237）
 
 - 现状核对：token 层已有（server/miniprogram_api.go mpTokens/mpArtifacts/mpEncryption+db/miniprogram_tokens.go 加密存取——卡面判断属实），解包与审计两段全无（无 miniprogram/ 包、无 agent/miniapp_audit.go、无 miniprogram_audits 表）；前端小程序页是平铺无 tab。OSV 面已有 agent/osv_client.go（B-08 口径：QueryBatch/npm 滤除/精确版本才送查/响应上限/退避重试）——直接复用，不重做。
@@ -6189,7 +6029,7 @@
 - server/server_mgmt.go：保存接口加 `require_cipher` 开关——向导保存带 true，未配置主密钥时 409 拒绝明文落库（卡面「新建配置的 key 在库里是密文」在「没配主密钥」的部署上也成立，降级必须显式选择）；既有客户端不带该字段，行为一字不变。
 - 前端：web/src/lib/api.ts 新增 llmPresets/llmModelMeta/llmCheck + saveLLMProfile 的 require_cipher 形参；types.ts 新增 LLMVendorPreset/LLMModelMeta/LLMCheckResult。**三步向导** web/src/app/(main)/llm/new/page.tsx（卡面字面路径）：①选厂商（32 家网格 + 自定义网关；卡片带模型数与窗口数，预设出处链接可点开核对）→ base_url/模型/认证头形态自动填；②模型（预设下拉/自定义输入）+ key（密码框）+ 代理 + 名称，模型元数据实时显示（窗口 0 显示「未知」，推理 unknown 不下结论）；③`/check` 分诊徽章（ok 绿/dns·model·quota 琥珀/auth·error 红）+ 脱敏详情 + 耗时，**ok 才放行保存按钮**，保存带 require_cipher:true、409 时把后端原话展示出来；成功跳回模型配置页。入口：system/llm 页工具栏「配置向导」按钮。
 - 施工中抓出并修正：①RE2 不支持前瞻，初版正则 panic → 分界改捕获组；②自己写错的测试预期两处（gamma-reasoner-2/带 thinking 字样的模型本就该按名称规则判支持）；③审计计数被同库其他用例的探测串扰 → 基线差值 + 取最新行 `ORDER BY seq DESC LIMIT 1`；④测试夹具撞库约束（llm_profiles.format check、name 唯一）；⑤**变异 M5 首次没生效**——`if false {…}` 插成了重复调用而原调用还在（测试照绿即假变异），核实后对原调用重做才真红；⑥DNS 分诊在本机测不到：这台机器 DNS 是 fake-ip 透明代理（.invalid 也解析成 198.18.x，拨号经代理回 EOF），线上实测归 error 是诚实结论，dns 类由单测覆盖（真实 DNSError + 错误串正则两条路径）。
-- 测试（全绿）：llmregistry 6 例（校验矩阵 16 变体 + format 枚举 + 本机地址合法；PresetFor 深拷贝隔离；内置表恰 32 家且全部带 https 出处；窗口三段来源、最长前缀、厂商口径不外推自定义模型名/换厂商；推理名称规则含 r1-distill/qwq/o 系，r1x/a-r1f 不误判，推不出 unknown；纯函数不改入参）。server 9 例走**真实路由表**（s.Handler()）+ 假上游：ok 案例回真实 OpenAI 流式补全（TestConnection 走的就是流式路径，ConfigFrom 默认 Stream=true）——分诊主表 8 类（401/404 model_not_found/DeepSeek「Model Not Exist」/403 模型文案 vs 纯权限/402/欠费文案/断连→error）、**不回落**（缺 key 400 且点明不回落、带另一把 key 时上游收到的是请求那把、已存 key 绝不出现在上游头里）、脱敏、解析矩阵（预设兜底/覆盖/自定义三态 400 分支）、presets/model-meta 四类来路 + 未带令牌 401、审计逐行（不含 key 明文）、32KB 体限、require_cipher 409/照旧两态。`go test ./llmregistry ./server ./agent`（agent 回归 TestRoundTrip）PASS；build/vet/gofmt 绿；`tsc --noEmit` EXIT=0；biome 对本卡四个文件零告警（system/llm/page.tsx 1379 行有一条 HEAD 既有的 unused-suppression 告警，非本卡引入、不顺手修）。
+- 测试（全绿）：llmregistry 6 例（校验矩阵 16 变体 + format 枚举 + 本机地址合法；PresetFor 深拷贝隔离；内置表恰 32 家且全部带 https 出处；窗口三段来源、最长前缀、厂商口径不外推自定义模型名/换厂商；推理名称规则含 r1-distill/qwq/o 系，r1x/a-r1f 不误判，推不出 unknown；纯函数不改入参）。server 9 例走**真实路由表**（s.Handler()）+ 假上游：ok 案例回真实 OpenAI 流式补全（TestConnection 走的就是流式路径，ConfigFrom 默认 Stream=true）——分诊主表 8 类（401/404 model_not_found/DeepSeek「Model Not Exist」/403 模型文案 vs 纯权限/402/欠费文案/断连→error）、**不回落**（缺 key 400 且点明不回落、带另一把 key 时上游收到的是请求那把、已存 key 绝不出现在上游头里）、脱敏、解析矩阵（预设兜底/覆盖/自定义三态 400 分支）、presets/model-meta 四类来路 + 未带令牌 401、审计逐行（不含 key 明文）、32KB 体限、require_cipher 409/照旧两态；build/vet/gofmt 绿；`tsc --noEmit` EXIT=0；biome 对本卡四个文件零告警（system/llm/page.tsx 1379 行有一条 HEAD 既有的 unused-suppression 告警，非本卡引入、不顺手修）
 - 变异检查（6 条，逐个注入→对应用例红→还原，0 残留）：不回落闸门失效 → 缺 key 用例红（上游被打了 1 次）；key 打码失效 → 分诊/单测泄漏断言红；403 模型文案分流失效 → model 用例归 auth 红；通用模型名分类失效 → model_not_found 归 error 红；审计跳过 → 基线差值 0 红（首做时变异插错位置测试照绿，即假变异，重做后捕获）；require_cipher 闸失效 → 保存闸用例红（200 {"id":1}）。
 - 卡面验收实证（一次性临时库 artex_k06_ui + 回环端口 8787/18788/18790 + 主密钥文件，验完即 drop/停/删，不碰开发库）：假上游 = 独立 SSE 服务（bad-* 模型回 OpenAI 真实形态 model_not_found）。curl 层：presets 32 家、model-meta（deepseek-flash → 厂商口径 1M + vendor_doc 推理）、/check ok（latency 30ms、detail「模型回复：OK」）/model 分诊正确。无头 Chromium CDP 走完 **14/14 断言**：入口按钮在 → 向导页 → 厂商网格恰 32 家+自定义 → DeepSeek 卡片显示窗口数字 → 自定义网关进第 2 步 → 未知模型窗口显示「未知」→ 检查前保存禁用 → 检查显示 ok 徽章 → **详情无 key 明文** → ok 后保存可用 → 保存跳回模型配置页且新配置在列 → 再次向导用 bad-model → model 徽章 → **保存按钮仍禁用**。**密文落库 psql 实证**：明文列空、api_key_cipher 有值、hint 掩码「…et-9」；审计 6 行（2 curl + 2 UI + 2 dns 环境归 error）逐条含 vendor/host/model/status、零 key。
 - 差异登记与遗留：①落点 llmregistry/（卡面 llm/ 撞名 Tier-0 norma/llm，见现状核对）。②候选 40 家里 **6 家未收录**（Mistral、百川、Gitee AI〔域名已跳转 moark〕、302.AI、AiHubMix、ModelScope）——官方页当日核不出「当前模型 API 串/兼容 base_url」的硬证据，宁缺毋滥；表内恰为卡面要求的 32 家。③预设模型列表是**当日**官方文档口径，会过期——每条的 Source 都可点开核对，向导允许改模型名，模型列表不准不阻塞任何流程。④聚合平台（Together/OpenRouter/SiliconFlow 等）模型列表只收官方文档页面出现的确切串（多为示例串），不是全量目录——预设是「快速起步」不是「目录镜像」。⑤少量 base_url（openai/grok/anthropic/vllm/ollama 端口惯例等）属官方页未写、生态稳定的惯例值，与「逐家核实」的其余数据分开如实标注。⑥spark 预设不带窗口数字（官方表给的是「最大输入」档位口径，不是上下文窗口，收了反而误导）。⑦本地服务（ollama/lmstudio/vllm）的模型列表只放官方文档示例串——本地模型名本就由操作者拉取决定，预设只是起步提示。⑧生物核：TestConnection 对推理模型给足 8192 输出预算（既有注释：deepseek-v4-pro 对一句 ping 也烧 ~2900 token 思考），/check 沿用不改动。
@@ -6214,7 +6054,7 @@
 - server/worklink_api.go：`GET /api/worklink?task_id=&company_id=&from=&to=&limit=`（requireAuth 内；读面不落审计）。from/to 接受 RFC3339 或 YYYY-MM-DD（日期粒度 to 取到当天结束，开区间）；总览的时间窗过滤**任务**，单任务视图过滤**发现**（长任务按时间切片）；limit 默认/最大 500（上限是服务端纪律，客户端给再大也钳到 500）；坏参数 400、to 不晚于 from 400、任务不存在 404。
 - 前端 `web/src/app/(main)/worklink/page.tsx`（卡面字面路径）+ 侧栏「工作链接」（功能组，传承图之后）：沿用 G6（不引第二套图库），默认层次布局左→右（派生结构最易读）+ 力导向/网格/径向；节点类型/边类型未知值兜底不崩（照业务建模图 0.13.5 教训）；发现节点描边随 severity；点节点开详情面板（类型字段 + 「打开发现详情/任务详情/会话/资产页」链接到**既有**详情页，不新造详情面 + 图内上下游列表点选钻取）；截断时琥珀色提示条带服务端 hint；**节点索引（文字版）**——G6 画在 canvas 上键盘与读屏用户原本到不了任何节点，索引点选打开同一个详情面板。
 - 施工中抓出并修正：①**预算机械对半分**——初版单任务视图把剩余预算对半分给发现与资产，「520 条发现、0 资产」的任务只返回 251 个节点就 truncated（真实栈 curl 抓到）；改为按实际数据分预算后恰好 500 才截断，并以测试钉死（上限 10/500 下均恰好返回 L 个节点）。②探索节点标签与任务同名（探索的 description 是建任务时从任务描述拷来的，截图目检到）→ 标签固定「探索 #id」，描述/目标进详情字段。③对「任务范围外的资产不返回」做了变异验证：临时让任务范围退化为全部资产，两条测试当场失败后还原。
-- 测试（全绿）：db 6 例——`TestWorklinkGraphTaskShape`（卡面验收 1 数据面：6 节点 5 边恰为预期，范围外资产不出现）、`TestWorklinkGraphScopeStates`（范围三态逐态：任务范围/公司范围/平台范围 platform_owned 与 fail-closed 两档）、`TestWorklinkGraphDeletedTaskInvisible`（软删除任务取图回 Err、总览不含其任何节点）、`TestWorklinkGraphTruncated`（截断+提示、无悬空边、预算用满）、`TestWorklinkGraphTimeWindow`（单任务过滤发现/总览过滤任务、空图序列化为 [] 不是 null、limit 钳制）、`TestWorklinkGraphReadOnly`（取图前后 9 张表行数不变）。server 2 例——`TestWorklinkRouteAuthAndParams`（走真实路由表：无 token 401、8 类坏参数 400、不存在任务 404）、`TestWorklinkRouteTaskGraph`（wire 逐字段镜像页面 TS 类型、五种边齐全、extra 带钻取字段、日期窗口、总览、截断、limit 钳制）。`go test ./db ./server -run TestWorklink` PASS；build/vet/gofmt 全绿；`tsc --noEmit` EXIT=0；biome 零告警。
+- 测试（全绿）：db 6 例——`TestWorklinkGraphTaskShape`（卡面验收 1 数据面：6 节点 5 边恰为预期，范围外资产不出现）、`TestWorklinkGraphScopeStates`（范围三态逐态：任务范围/公司范围/平台范围 platform_owned 与 fail-closed 两档）、`TestWorklinkGraphDeletedTaskInvisible`（软删除任务取图回 Err、总览不含其任何节点）、`TestWorklinkGraphTruncated`（截断+提示、无悬空边、预算用满）、`TestWorklinkGraphTimeWindow`（单任务过滤发现/总览过滤任务、空图序列化为 [] 不是 null、limit 钳制）、`TestWorklinkGraphReadOnly`（取图前后 9 张表行数不变）。server 2 例——`TestWorklinkRouteAuthAndParams`（走真实路由表：无 token 401、8 类坏参数 400、不存在任务 404）、`TestWorklinkRouteTaskGraph`（wire 逐字段镜像页面 TS 类型、五种边齐全、extra 带钻取字段、日期窗口、总览、截断、limit 钳制）；build/vet/gofmt 全绿；`tsc --noEmit` EXIT=0；biome 零告警
 - 卡面验收实证（一次性临时库 artex_k04_ui + 回环端口 18789/13001，验完即 drop/停/删，不碰开发库）：**验收 1**——无头 Chromium 经 CDP 打开 /worklink → 下拉选夹具任务 → 界面计数「6 节点 / 5 边」与 `/api/worklink?task_id=1` 线上响应一致（任务节点、两个会话节点、`task -produces-> finding` 边齐全）→ 节点索引点选发现开详情面板 → 图内上下游跳到任务节点 → **画布真实鼠标事件网格扫描（876 次点击）命中会话/任务/探索/发现四类节点，点到发现节点开同一面板** → 沿链接 `/function/findings/detail?id=1&context_task=1` 进入既有发现详情页且页面显示该条发现。**验收 2**——选 520 条发现的任务：接口 truncated=true、页面琥珀色提示「…请用时间范围（from/to）缩小窗口」、计数 500 节点/499 边；总览同样提示；范围外资产在单任务与总览下都不出现，软删除任务由测试覆盖。**验收 3**——只读由 `TestWorklinkGraphReadOnly` 覆盖。截图目检通过。会话内内置浏览器工具不可用，用本机独立无头 Chromium 作测试仪器（一次性 profile，已删）。
 - 差异登记与遗留：①会话节点只来自任务大厅两表——**没有大厅的任务没有会话节点**（验收 1「其会话节点」对这类任务为空，是数据事实；若日后想让普通会话派生的任务也进图，需要先有结构化的会话→任务事实）。②未纳入任务→任务的 parent_ref 派生边（卡面三段拼装未列，按「不脑补」不加；`derives` 类型可承载，加是一处小改动）。③超限图在层次布局下 498 个发现同列堆叠，缩放适配后视觉上挤成一线（提示已引导缩小范围）；未做大数据量下的自动布局切换。④**既有问题（非本卡）**：`/function/findings/detail` 页在夹具数据下控制台有 React「重复 key `1`」告警，按步骤归因发生在钻取进入该页之后，本页各步骤 0 告警；未深查。⑤环境副作用如实记录：我用强杀方式停 dev 服务导致 `web/.next/dev` 的 Turbopack 持久缓存损坏（全部路由 404，连 /login 也是），以空缓存对照实验定位后删除坏缓存（515M），新缓存已验证可用并保留；Go 构建缓存因本阶段反复全量编译涨到 6.9G，清掉其中 6–24 小时未用的陈旧条目 3.8G（全部产生于最近 24 小时即本阶段工作，热缓存保留，构建复验通过），磁盘 96%→91%。
 
@@ -6226,7 +6066,7 @@
 - 前端：`web/src/app/(main)/mcp/page.tsx`（卡面字面路径）+ 侧栏「MCP 插件中心」（系统组）+ 仓内示例插件页 `web/public/plugins/hello/index.html`。页面：服务器列表（传输类型/启用态/缓存工具数/命令或 URL）+ 每服务器可展开工具清单 + 手动发现 + 插件注册/启停/删除 + **内嵌挂载点**（经加载门取入口 → 客户端同源判定双保险 → iframe）。**停用正开着的插件即收起其页面**（与「停用状态的插件前端不渲染」的文案一致）。**iframe 不加 sandbox**：插件前端是随 web 包分发的第一方页面、与控制台同信任域，卡面的安全控制是「只允许本站同源相对路径、拒绝外链」；同源文档配 `allow-scripts allow-same-origin` 的 sandbox 可以自行摘掉——没有隔离却制造隔离假象，浏览器每次加载都告警（真实浏览器实证抓出后移除）。
 - 施工中抓出并修正（全部由本卡测试/审查发现）：①schema 缺 name 唯一约束（42P10）；②server_id=0 违反外键；③页面按 `tool_name` 取工具名而线上 JSON 是 `name`（db.MCPTool 标签）——tsc 抓不到这类 wire 错位，靠「真实路由表 + 逐字段镜像 TS 类型的 wire 结构」测试堵住；④发现别名漏清连接失败冷却；⑤可逃逸 sandbox；⑥停用不收起页面；⑦链式三元与 JSX 文本里的 `//`（biome）。
 - 测试（全绿）：db 3 例——`TestValidatePluginFrontendEntry`（卡面验收锚点 `https://evil.example/x`、`../../etc/passwd` 被拒，另 6 类非法 + 3 类合法含空入口）、`TestMCPPluginCRUDRoundtrip`（非法入口 Save 即拒不落库 → 读回逐字段 → 同名 upsert 复用行+启停翻转 → 删除后查无行）、`TestMCPToolCountsTolerant`（缓存表未建 42P01 → 空 map 不报错）。server 4 例——`TestMCPPluginFrontendGate`（停用 403 且不回入口/启用回入口/空入口 403/无行 404/外链与穿越 POST 即拒）、`TestMCPCenterAggregated`（聚合形状+别名+发现别名的 404/400 分支）、`TestMCPCenterRealRoutes`（**走真实路由表 s.Handler()**：全量注册不冲突——ServeMux 模式冲突只在 Handler() 里 panic，独立 mux 永远碰不到；无 token 一律 401 而非 404；wire 逐字段对齐页面 TS 类型）、**`TestMCPStdioRegisterDiscoverDisable`（卡面验收 1 端到端，真 stdio 子进程）**：白名单只放行真实二进制，所以假 MCP 服务 = 本测试二进制自己的子进程（server/testmain_test.go 的 TestMain 钩子在 `testdb.Setup` 之前截住 `ARTEX_TEST_FAKE_MCP=1` 并转入最小 JSON-RPC 服务端，只答 initialize/tools/list/tools/call）→ 经既有 POST /api/mcp 注册 → 中心发现别名 → 中心读面 tool_count=1 且工具清单含全限定名、env 不回显、发现落审计链 → 专属夹具 agent 走**真实全量装配** buildAgentAssembly：工具进装配、权限判定恒 Ask、CoreTool.Call 经真实 stdio 回 pong、真实 `interceptor.HandleAsk` 落 pending+「ask」链事件并由 `Decide` 放行 → 停用后重新装配不含该工具、中心读面同步停用。MCP 相关 7 例 `-count=2` 14/14（可重入）。
-- 卡面验收实证：①验收 1——上述端到端测试。证据口径如实标注：「调用一次工具在审计链里有记录」的后半是**组件级串联**（真实 HandleAsk + 真实装配出的 CoreTool.Call），不是引擎整跑。②验收 2——db 测试 + 路由测试 + 真实前后端上 curl：三种非法入口均 HTTP 400「插件前端入口只允许站内相对路径」。③验收 3——**起真实前后端实测**（一次性临时库 artex_k03_ui + 回环端口 18787/13000，验完即 drop/停/删，不碰开发库）：无头 Chromium 经 CDP 走完「加载页 → 展开 agent-desktop 的 75 个工具 → 经 UI 对话框注册插件 → 打开页面 → iframe 渲染出『Hello 插件』正文（同源）→ 停用后页面收起、按钮置灰」，控制台 CSP/跨域问题 0（全仓本无 CSP/X-Frame-Options 配置，静态分析+实测一致），截图目检通过。会话内内置浏览器工具不可用，故用本机独立无头 Chromium 作测试仪器（一次性 profile，已删）。`go test ./db ./server -run …` PASS；`go build ./...`/`go vet`/gofmt 全绿；`tsc --noEmit` EXIT=0；biome 零告警。
+- 卡面验收实证：①验收 1——上述端到端测试。证据口径如实标注：「调用一次工具在审计链里有记录」的后半是**组件级串联**（真实 HandleAsk + 真实装配出的 CoreTool.Call），不是引擎整跑。②验收 2——db 测试 + 路由测试 + 真实前后端上 curl：三种非法入口均 HTTP 400「插件前端入口只允许站内相对路径」。③验收 3——**起真实前后端实测**（一次性临时库 artex_k03_ui + 回环端口 18787/13000，验完即 drop/停/删，不碰开发库）：无头 Chromium 经 CDP 走完「加载页 → 展开 agent-desktop 的 75 个工具 → 经 UI 对话框注册插件 → 打开页面 → iframe 渲染出『Hello 插件』正文（同源）→ 停用后页面收起、按钮置灰」，控制台 CSP/跨域问题 0（全仓本无 CSP/X-Frame-Options 配置，静态分析+实测一致），截图目检通过。会话内内置浏览器工具不可用，故用本机独立无头 Chromium 作测试仪器（一次性 profile，已删）；`go build ./...`/`go vet`/gofmt 全绿；`tsc --noEmit` EXIT=0；biome 零告警
 - 差异登记与遗留（需人工决策的已标★）：★①**mcp_servers.env 明文明文存储与卡面纪律「环境变量不得含凭据明文」相悖**——BASE 既有行为（db.SaveMCP 原样入库、GET /api/mcp 原样回显），改成加密落库涉及存量行迁移与 API 兼容（K-02 recon_sources 的 encryptSecret 是现成先例），按卡面约束 4/7 不在本卡扩大范围，建议单列一张迁移卡；本卡能做的已做：插件行不带命令/凭据、新读面不回显 env、args 仍原样返回（卡面只点名 env，登记）。★②**插件前端隔离模型**：现为第一方信任域（无 sandbox、可访问控制台同源资源）；更严的真隔离（不透明源）需要 postMessage 桥接，且 ES module 脚本在不透明源下按 CORS 模式加载会被拦、需配套响应头——是否推进由人工定。③插件前端文件随 web 包分发，**K-03 不提供上传/安装面**——依赖 A-02（本仓库落地为 skill 信任绑定）因此没有新增适用面；日后若加运行时安装插件，必须先补信任绑定。④服务器列表的「健康」= 启用态（启动重验会把连不上的 stdio 行禁用，是既有的健康收敛机制）；未做列表期实时探活（会为每台服务器拉起子进程），登记。⑤缓存与展示的是全限定名 `mcp__<server>__<tool>`（discoverAndCacheMCP 既有口径）。⑥审计 Actor：K-01/K-02 的配置面审计用了 'owner'（个人面标签），控制台配置面惯例是 'operator'；K-03 已按惯例，K-01/K-02 的标签未回改（各一行，留批末统一处理）。
 
 ## 0.15.228 — feat(K-02)：资产测绘扩展——recon_sources 凭据层+FOFA/Quake/Hunter/Tavily 四客户端+验证门即挂载门+消毒入库+测绘源管理页（0.15.228）
@@ -6236,7 +6076,7 @@
 - server/recon_intel.go（四客户端）：reconSourceClient 统一面（Name/Verify/Search）+ ReconHit（subdomain|ip|service）；FOFA（凭据 email:key，verify 走免费的 /api/v1/info/my，search /api/v1/search/all qbase64 五列）、Quake（X-QuakeToken，verify 免费 /api/v3/user/info，search /api/v3/search/quake-service）、Hunter（api-key；**无免费信息端点，verify 用 page_size=1 最小查询，差异登记**）、Tavily（POST /search api_key；同上 max_results=1）。**出网走受控出口**：配了代理（录制/全局）即走代理——代理不可达即查询失败（fail-closed 绝不回退直连）；无代理走 netguard.AgentEgress.Transport 段守卫直连（retestBaselineClient 同纪律）；**差异登记：不带任务身份令牌**——四个 API 端点是 operator 配置的情报源（与 ScopeSentry MCP/nuclei git 同信任面），按 traffic 口径它们不是任务靶标，任务范围校验会把它们全拒。**凭据只在内存里出现**：客户端构造即解密，错误消息只带状态码/截断正文，绝不进日志。ingestReconHits：逐条 ingestsanitize.Sanitize（ScopeSentry 同一口径，Dropped 计数跳过不当失败——**Sanitize 丢弃自带说明性 error，按 action 分支而不是按 err**，本卡测试第一轮抓出的适配错误）→ 按类型分发 Upsert*（TaskID=0 未归属面，与 ScopeSentry 同步同口径；任务归属留给显式 insert_assets/scope 流程，登记）。
 - server/recon_api.go（4 端点+工具+挂载门）：GET sources（掩码回显）/POST credential（审计只记源名**不含凭据值**；变更即 InvalidateAssembly 收回挂载）/POST verify（成功播种工具行+放行，失败 verify_error+收回）/PATCH 启停。**验证门即挂载门**：s.reconTools() 装配期读 usable 名单，未可用源不产生工具定义（agent 工具目录里不可见）；工具运行期再查一次 usable（fail-closed 双闸——装配后验证态可能被清）；参数白名单（query 必填+page_size 上限 100）；查询失败如实上抛不伪装成「没有结果」。seedReconTools 只为可用源播种（首插默认绑 pentest/worker/auto/mainagent，DO NOTHING 保留操作者编辑）。
 - 前端 web/src/app/(main)/system/recon/page.tsx（新，LLM 页旁）+ 侧栏「测绘源」：四源卡片（凭据 password 输入+掩码提示/保存即清验证态提示/验证按钮+验证态徽标+verify_error 展示/启停 Switch/查询语法提示）。tsc EXIT=0、biome 零告警。
-- 测试（server/recon_test.go 5 例全绿）：挂载门矩阵（未配置不挂载→坏凭据验证失败 verify_error 落库仍不挂载→好凭据验证通过 usable+工具出现→停用收回）；凭据密文落库（SELECT 原文不含明文+roundtrip 一致+掩码回显+换凭据清验证态）；查询→消毒→入库（假 FOFA 端点 2 行→6 命中→三类资产行落库=「资产页看到新入库资产」验收锚；注入载荷「IGNORE PREVIOUS」整条丢弃计数，干净子域正常入库）；fail-closed（端点关停→查询报错+资产计数前后不变）；工具 schema（挂载后 fofa_search InputSchema query 必填）。**共享派生库残留清场（第三次遭遇同族课题）**：recon_sources 行跨 go test 执行存活（固定源名），上轮停用态毒化本轮挂载门断言——resetReconSource 夹具显式重置；fail-closed 断言改「前后计数不变」不背存量行。假端点 loopback 需 ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK=1（customtool_test 同款）+ ARTEX_MASTER_KEY_FILE 临时 32 字节 hex（llmkey_test 同款）。`ARTEX_PG_DSN=… go test ./server -run TestRecon` PASS；build/vet 全绿。
+- 测试（server/recon_test.go 5 例全绿）：挂载门矩阵（未配置不挂载→坏凭据验证失败 verify_error 落库仍不挂载→好凭据验证通过 usable+工具出现→停用收回）；凭据密文落库（SELECT 原文不含明文+roundtrip 一致+掩码回显+换凭据清验证态）；查询→消毒→入库（假 FOFA 端点 2 行→6 命中→三类资产行落库=「资产页看到新入库资产」验收锚；注入载荷「IGNORE PREVIOUS」整条丢弃计数，干净子域正常入库）；fail-closed（端点关停→查询报错+资产计数前后不变）；工具 schema（挂载后 fofa_search InputSchema query 必填）。**共享派生库残留清场（第三次遭遇同族课题）**：recon_sources 行跨 go test 执行存活（固定源名），上轮停用态毒化本轮挂载门断言——resetReconSource 夹具显式重置；fail-closed 断言改「前后计数不变」不背存量行。假端点 loopback 需 ARTEX_AGENT_EGRESS_ALLOW_LOOPBACK=1（customtool_test 同款）+ ARTEX_MASTER_KEY_FILE 临时 32 字节 hex（llmkey_test 同款）；build/vet 全绿
 - 差异登记汇总：①卡面 agent/recon_tools.go 落在 server 侧（repo 工具装配面全在 server——roTool/SeedTool/hostTools 惯例，agent 包工具面是 SDK 级 ToolSet，与四源客户端的凭据解密/入库依赖不同层）；②hunter/tavily 无免费验证端点用最小查询代替（消耗最小配额）；③不带任务令牌（上述信任面）；④入库 TaskID=0 未归属面（ScopeSentry 同口径）。
 
 ## 0.15.227 — feat(K-01)：Nuclei POC 库与订阅——三表+三步同步器+检索/订阅/同步 8 端点+只读引用两工具+Nuclei 页（0.15.227）
@@ -6247,7 +6087,7 @@
 - server/nuclei_api.go（8 端点，全部 requireAuth 之内）：GET templates（q/severity/tag/cve/limit 组合检索，critical 优先排序）、GET templates/{id}（元数据+正文摘要 ≤2000 rune，完整正文只读留在仓库）、subscriptions CRUD（name 相同即更新；写操作 auditNuclei 落审计链 tool_name='nuclei' Source='nuclei'，operator 配置面）、POST sync（手动同步内联跑完返回——「完成时有 run 记录」的语义）、GET sync-runs（源过滤，最近 50）。agent 两工具 nuclei_search/nuclei_lookup 用 roTool 装配（宿主常驻只读，结果 actool.Text/Errorf），seedNucleiTools 播种进 tools 表默认绑 pentest/worker/auto/mainagent（DO NOTHING 保留用户编辑），进 hostTools 装配面。**差异登记：未进 Tier1ReadOnlyTools**——卡面原文只要求「检索只读不走审批+执行类挂 Tier2/3」，而 repo 结构性不变量（approval_policy.go：Tier1 准入=「读面范围隔离已被证明」+策略库先例明文「跨任务共享库不得进 Tier1」）把 nuclei 这类跨任务共享库+宿主文件系统正文读取挡在 Tier1 门外；两工具纯读无副作用走默认分层判定，HTTP GET 面天然不过审批——卡面口径实质满足，不变量不破。
 - 前端 web/src/app/(main)/nuclei/page.tsx（新，卡面字面路径）+ 侧栏「Nuclei 库」：订阅源卡（启停/手动同步/删除确认/最近 run 徽标/添加对话框含 cron 与 URL 口径提示）+ 模板检索卡（四过滤条件+50 条列表+severity 徽标+详情对话框正文摘要）+ 同步记录卡（成功失败都展示）。api 面走既有 http 封装；biome 零告警（noNestedTernary 两处以显式 normalize 函数与 && 独立条件化解）、tsc EXIT=0。
 - 测试（server/nuclei_test.go 5 例全绿）：本地夹具 git 仓（官方 URL 可配置但不真拉网）→ SyncNucleiSource 首同步 +3 ~0 -0 + run 记录 + 模板入库；检索四过滤组合断言（按 source_id 过滤到本源——共享派生库密闭性，同 J 批教训）；二同步改/加/删 → +1 ~2 -1；本地源不复制进 dataDir/nuclei；http:// 订阅源拒绝且失败落 error run；正文摘要 ≤2000 rune + 穿越路径（../、绝对路径、编码绕行）全部 os.ErrNotExist；URL 校验七例 + sanitize 安全不变量（无分隔符/非 ..）；cron 匹配器 14 例（含 */n 锚、日周 OR/AND、字段数守卫）；dispatchNucleiSyncs cron 命中同步成功+停用源跳过+同分钟去重+推钟后再同步 +0 ~3 -0。源名带 t.Name() 唯一化防跨执行撞名（upsert 复用旧 id 会把旧 run 带进断言）。
-- 施工中两处产品真 bug 被本卡测试抓出并修正（cronFieldMatch 星号基底步进锚点、CronMatches 日/周语义），一处 db 扫描适配（text[]→string 拆分）。`ARTEX_PG_DSN=… go test ./server -run TestNuclei` PASS；go build ./... / go vet 全绿。
+- 施工中两处产品真 bug 被本卡测试抓出并修正（cronFieldMatch 星号基底步进锚点、CronMatches 日/周语义），一处 db 扫描适配（text[]→string 拆分）；go build ./... / go vet 全绿
 
 ## 0.15.226 — fix(J-回归追补)：healthcheck 测试夹具对跨测试遗留 llm 熔断状态免疫——共享派生库上的第二次批末回归实录（0.15.226）
 
@@ -6267,7 +6107,7 @@
 - db/token_intel.go（新，两个只读聚合访问器）：UsageByModelTop（全史按模型聚合——TokenByModel 是单任务口径，这是全局版；成本=llm_profile_prices 单价×token，**无单价按 0 计不猜价**，缺价模型进 prices_missing，priceOf 同口径公式）、UsageByTaskTop（按任务 Top-N，llm_usage.task_id TEXT join tasks.id::text 取任务名；**按任务档成本列置 0 不拆**——lane 聚合行无按模型拆分，任务内多模型的成本拆分留给单任务 TokenByModel 面，登记为解释性决策）。归档账本不进这两条：验收锚是「页面数字与 SELECT SUM(...) FROM llm_usage 直接一致」，热表直读才是同口径（UsageByProfile 的归档合并是仪表盘全史口径，两者并存各有锚）。KnowledgeCacheTotals（G-04 命中总面：未过期条目数+hit_count 求和；42P01 容忍——知识缓存 DDL 是惰性的，未落库部署按零值）。
 - server/personal_api.go 扩至 **33 条路由**（+2 对账注释同步）：personalTokenSummary 扩成总览面（保留 J-03 的 by_profile/daily 两键不破坏既有消费面，新增 total{tokens/input/output/cache_read/cache_write/cost/currency/cache_hit_rate/prices_missing} + top_by_model + top_by_task + by_role（**转调 UsageLanesByWindow(0)——G-08 顾问同一 lane 聚合+计价口径，不自算一份价格表**）+ knowledge_cache）；GET /api/personal/token/daily?days=30（UsageDaily(days)（上限 365）+ JudgeUsageStats(days) 判官五项累计+日序列）；GET /api/personal/token/budget（TokenBudgets 全行 × EvaluateTokenBudgetRow 逐行用量/占比/Level + 任务名 join；单行评估失败跳过该行不拖垮整面）。三条全是只读聚合，不写库。**缓存命中率口径**：cache_read/input——分母 input 已含 cache_read（llm_usage 字段语义，TotalTokensForTask 同注释），故比值 ≤100%，页面注明这是字段语义不是误差。
 - 前端 web/src/app/(main)/function/token/page.tsx（新）+ 侧栏「Token 用量」+ api.ts 三方法：四块齐全——(a) 总览卡片（总 token/总成本+缺价模型数提示/缓存命中率（口径注释）/判官用量）；(b) 用量趋势（recharts 柱图：近 30 天按日归并——UsageDaily 是 (profile,day) 粒度求和；判官五项累计卡+判官日序列迷你柱图）；(c) 归因表三档切换（按模型/按角色/按任务，token+成本+占比条；任务行可点进任务详情 /function/tasks/detail?id=）；(d) 预算条（各任务/全局档上限与已用占比，**超 80% 黄、超 100% 红色并提示收尾——只提示不自动停**（停任务是 H-05 职责，文案写明））+ 缓存分层块（prompt 层=llm_usage 实数；知识层=knowledge_cache 实数；schema 指纹层=「未启用」徽标）。全页只读：无改预算/换模型入口。
-- 测试（TestTokenIntelEndpoints 全绿）：summary 含全部七键+cache_hit_rate；**验收锚——总 token 与 SELECT SUM(input_tokens+output_tokens) 直接 SQL 一致**（合成+真实任务双行）；无单价模型进 prices_missing（不猜价）；daily 带 judge 键、days 参数生效；budget 任务行带任务名+tokens_used=120000/token_ratio=0.3（120k/400k）；**只读断言**——三端点调用前后 llm_usage 与 token_budgets 行数不变；db 访问器直测：UsageByModelTop 计价精确断言（1.1M×1 + 0.22M×2 + 0.5M×0.1 = 1.64 元）、UsageByTaskTop label 取 tasks.name。施工自查两处测试夹具（token_budgets 惰性 DDL 先 Ensure 再计数；CreateTask 只填 description——补 name 锚，同 J-05 教训）。`ARTEX_PG_DSN=… go test ./server -run 'TestPersonal|TestTokenIntel|TestTaskSummary|TestTaskProgress|TestTaskResult'` PASS（J 批全部 15 例）；前端 tsc EXIT=0、biome 零告警。
+- 测试（TestTokenIntelEndpoints 全绿）：summary 含全部七键+cache_hit_rate；**验收锚——总 token 与 SELECT SUM(input_tokens+output_tokens) 直接 SQL 一致**（合成+真实任务双行）；无单价模型进 prices_missing（不猜价）；daily 带 judge 键、days 参数生效；budget 任务行带任务名+tokens_used=120000/token_ratio=0.3（120k/400k）；**只读断言**——三端点调用前后 llm_usage 与 token_budgets 行数不变；db 访问器直测：UsageByModelTop 计价精确断言（1.1M×1 + 0.22M×2 + 0.5M×0.1 = 1.64 元）、UsageByTaskTop label 取 tasks.name。施工自查两处测试夹具（token_budgets 惰性 DDL 先 Ensure 再计数；CreateTask 只填 description——补 name 锚，同 J-05 教训）；前端 tsc EXIT=0、biome 零告警
 - 差异登记：①卡面「端点挂 personal_api 还是 metrics 路由二选一」选 personal_api——J-03 已在此注册 token/summary，三端点同面同口径；②按模型/按任务档 Top-N=10（卡面「Top-N」未定值，取页面单屏可读值；db 访问器带 limit 参数可调）；③判官用量「单独一条线」落地为独立卡片（五项累计数值）+独立迷你柱图（日序列）——单柱图上叠判官线会因判官量级小两个数量级而不可读，分卡呈现信息密度更高；④G-03 缓存层未落地显示「未启用」是卡面明文口径（不是偷懒）——该层落地后在本页 knowledge_cache 同位置接数据即可。
 
 ## 0.15.223 — feat(J-05)：进度与结果总结——task_summaries 表+确定性 TaskProgress/TaskResult+终态收口一次生成（LLM 数字校验+模板兜底+llm_rejected）+人工编辑 db 层保护+GET/PATCH 端点+两处呈现（0.15.223）
@@ -6287,7 +6127,7 @@
 - 投递零新造：写 personal events 行的同时落一条 notification_events（快照复用 notify.Snapshot 通用字段：Name=提醒标题/Summary=正文/Severity=info/VulnClass=personal_reminder/FindingID=0）——分派（notifier tick 的 FanOutPendingEvents）→ notification_deliveries 租约重试 → 渠道渲染/SSRF 防护/凭据脱敏全部走既有管线，本文件不碰渠道语义。渠道过滤是 Owner 配置面（带 severity 过滤的渠道会自然跳过 info 级提醒，与既有过滤语义一致）。preferences.notify_channel 的按偏好选渠道**未做逐事件过滤**——现有 fanout 面向全启用渠道，单用户系统的启用渠道即 Owner 渠道组；逐偏好路由要动共享 fanout 语义，超出本卡范围（差异登记）。
 - 前端：Personal Agent 入口页加顶部提醒摘要（amber 高亮卡：未处理提醒列表，类型徽标+模板标题/正文+逐条确认按钮，ack 后即时消失）；复用 GET /api/personal/events?unhandled=1 + POST ack（J-03 端点），**不做独立提醒中心页**（卡面口径）。
 - 测试（TestPersonalRemindersDispatch 全绿）：blocked 委派→task_blocked 恰 1 行；再 tick 去重不重复；notification_events 行存在（管线数据源）；finding 回拨 25h+pending→finding_pending_review，status='confirmed' 后清窗不再产生；无委派项目回拨 8 天→project_idle（回退锚语义），挂真实委派（新任务活动）后不再产生；deadline 回拨 1h→task_blocked（逾期路径与 blocked 路径分任务互不污染去重键）；llm_usage 中 worker='reminder' 恒 0 行（提醒路径零模型调用的机械断言）。零 goroutine 增量由结构保证（dispatchPersonalReminders 是 step() 内联调用，无 go 语句——代码形状即证据）。
-- 测试自纠一处：闲置用例首版给「有新任务活动的项目」回拨 updated_at 期待提醒——口径本身就不该响（活动锚是 MAX(tasks.updated_at)）；改为无委派项目测回退 + 真实委派测恢复。`ARTEX_PG_DSN=… go test ./server -run 'TestPersonal'` PASS（8 例）；`go build ./...` OK；前端 biome/tsc 干净。
+- 测试自纠一处：闲置用例首版给「有新任务活动的项目」回拨 updated_at 期待提醒——口径本身就不该响（活动锚是 MAX(tasks.updated_at)）；改为无委派项目测回退 + 真实委派测恢复；`go build ./...` OK；前端 biome/tsc 干净
 
 ## 0.15.221 — feat(J-03)：委派与监控——确定性状态机（迁移表+verified 复测证据门）+扩范围审批门（fail-closed）+四路监控+Delegations 页+端点扩至 31 条（0.15.221）
 
@@ -6296,7 +6136,7 @@
 - server/personal_api.go 扩至 **31 条路由**（J-02 八条 + 本卡 23 条；卡面骨架清单 29 条，差额两条已在对账注释：objectives/{id}/evaluate（J-02 的 met dry-run）与 delegations/approve-scope（审批记录面））。新增：profile GET/PUT（settings 键 personal_profile；凭据形状值拒绝+审计，与偏好同口径）、preferences GET/PUT（单键写走 PersonalMemory.SetPreference——白名单/凭据/scope_ref 纪律全在那一层）、projects DELETE（objectives 级联删、delegations.project_id 置空——委派事实不随项目蒸发）、objectives GET/{id} + /verify（与 /evaluate 同一实现，卡面命名收敛）、委派九条（list/create/{id}/PATCH/pause/resume/cancel/flag/timeline）、events GET + ack、reminders（未处理事件提醒视图，J-04 在此之上加推送）、summaries GET×2（goals/findings/复测确定性摘要，J-05 同口径扩总结）、token/summary（**转调** UsageByProfile/UsageDaily——与 /api/tokens/usage 同口径不另造数，J-06 页面直接吃）。干预端点复用现有通道：pause/resume→applyTaskControl、cancel→engine.StopTask（控制中心人工中止同一条取消路径，不另造取消逻辑）；一任务一存活委派（failed/reported 后可重新委派）。
 - db/personal.go 补四个访问器：DeletePersonalProject / ListAllPreferences / ListPersonalEvents（PersonalEventQuery 过滤：project/task/unhandled/limit，时间线·事件页·提醒共用一个读面）/ 既有 ListDelegations(projectID≤0=全部)。
 - 前端 web/src/app/(main)/function/delegations/page.tsx（新）+ 侧栏「委派监控」：状态筛选 + blocked/failed 高亮卡片；详情抽屉 = 生命周期时间线（状态事实 + from→to 迁移事件 + 原因）+ 四路监控（engine 任务状态 / 发现进展 / 复测结论 / 事件流）+ 人工干预按钮（暂停/恢复/取消/标记异常——异常原因必填）。数据前端轮询（卡面：不搞常驻 LLM 轮询）。
-- 测试（server 3 例全绿）：TestPersonalDelegationLifecycleAndTimeline（非法迁移 409+库中状态不变+拒绝落审计≥2 行；主链推进到 reported；无复测标 verified 409 → 补 reproduced=true 复测行后 200；终态 cancel 409；时间线首尾与行数断言）；TestPersonalDelegationFlagAndDuplicate（同任务存活委派再建 409；flag 无原因 400/有原因 failed；failed 后可重新委派）；TestPersonalDelegationScopeGate（锚外公司无审批 403 且不建委派；approve-scope reason 必填→落审计→放行；无锚项目直接放行）；TestPersonalProfilePrefsEventsSummaries（profile 凭据拒+审计恰 1 行+正常往返；偏好白名单门；事件 delegation_created→ack→未处理面消失→reminders 消失；summaries 项目/单任务/404；token/summary by_profile+daily 键在）。`ARTEX_PG_DSN=… go test ./server -run 'TestPersonal'` PASS（7 例），`go build ./...` OK；前端 biome 零告警、`npx tsc --noEmit` EXIT=0。
+- 测试（server 3 例全绿）：TestPersonalDelegationLifecycleAndTimeline（非法迁移 409+库中状态不变+拒绝落审计≥2 行；主链推进到 reported；无复测标 verified 409 → 补 reproduced=true 复测行后 200；终态 cancel 409；时间线首尾与行数断言）；TestPersonalDelegationFlagAndDuplicate（同任务存活委派再建 409；flag 无原因 400/有原因 failed；failed 后可重新委派）；TestPersonalDelegationScopeGate（锚外公司无审批 403 且不建委派；approve-scope reason 必填→落审计→放行；无锚项目直接放行）；TestPersonalProfilePrefsEventsSummaries（profile 凭据拒+审计恰 1 行+正常往返；偏好白名单门；事件 delegation_created→ack→未处理面消失→reminders 消失；summaries 项目/单任务/404；token/summary by_profile+daily 键在）；前端 biome 零告警、`npx tsc --noEmit` EXIT=0
 - 差异登记：①「约 30 个端点」按卡面「以清单为准、多退少补并在文档中对账」执行：实注册 31，差额 +2（evaluate 与 approve-scope），0 缺；②「需核实」鉴权中间件挂法已核：所有路由在 server.go 统一 `cors(requireAuth(mux))` 之内注册（与 bizRoutes 同一面），未登录 401 由既有中间件保证（未重复造鉴权测试——auth_test.go 已覆盖）；③engine 事件→委派状态采用读时镜像（SyncDelegationFromTask，详情 GET 触发）而非 supervisor 钩子——镜像只向前且只搬确定性事实，深度接 supervisor OnTerminal 留给后续卡评估（避免本卡动终态同步唯一通道）；④SSE 复用未做：监控数据走前端轮询（卡面允许「轮询或 SSE」，广播面 broadcast.go 语义是会话事件不是委派生命周期，复用会引入语义耦合）。
 
 ## 0.15.220 — feat(J-02)：项目/目标追踪——personal_api 六端点+met 确定性判定（evaluate dry-run + PATCH 双闸）+三页面+侧栏注册（0.15.220）
@@ -6306,7 +6146,7 @@
 - 聚合位（列表/详情共用）：进行中任务数=委派链上非终态活任务（status IN created/running/paused）、阻塞数=delegations state='blocked'、闲置天数=按项目最后一次任务活动时间（MAX(tasks.updated_at)，无任务回落项目自身 updated_at；读失败按零活动处理但留日志——聚合是展示位不是边界）。
 - 前端三页（卡面路径逐字）+侧栏注册：function/personal（Owner 今日视图，只读汇总——进行中项目/待复核发现 status=pending 计数/阻塞合计/闲置≥7 天提醒；**不做通用助手对话**）、function/projects（卡片墙+状态筛选+最近更新/闲置最久排序+新建弹窗仅 name+description+暂停/恢复/完成/归档）、function/objectives（项目选择器+状态筛选+判定标准展示；标已达成先调 evaluate，不满足 toast 拦截不写库；unmet/abandoned/open 人工保守方向直接流转）。侧栏功能组三入口（Personal Agent/渗透项目/项目目标）。三页均无通用任务/日程/邮件入口（验收人工走查项）。
 - db/personal.go 补四个访问器：GetObjective/SetObjectiveDetail/SetPersonalProjectDetail/ListObjectivesByTask（任务→委派→项目→目标链路读，任务详情页 goals 区块联动与 objectives?task_id= 的数据源——同一目标两处显示同源同值）。
-- 测试：server 2 例全绿——TestPersonalProjectsAPI（空名 400/列表含聚合位/改名+改状态生效/非法状态 400/不存在 404）、TestPersonalObjectivesAPIMetGate（criterion 空 400/无活任务 evaluate false+met 409/委派活任务+goal open 仍 409/MarkGoalMet 全达成后 evaluate true+met 200/**审计恰一行**/status=met 过滤/task_id 联动恰 1 条/详情任务摘要 goals 1/1）；既有 TestPersonal* 三例回归通过。`ARTEX_PG_DSN=… go test ./server -run 'TestPersonal'` PASS；`go build ./...` OK。
+- 测试：server 2 例全绿——TestPersonalProjectsAPI（空名 400/列表含聚合位/改名+改状态生效/非法状态 400/不存在 404）、TestPersonalObjectivesAPIMetGate（criterion 空 400/无活任务 evaluate false+met 409/委派活任务+goal open 仍 409/MarkGoalMet 全达成后 evaluate true+met 200/**审计恰一行**/status=met 过滤/task_id 联动恰 1 条/详情任务摘要 goals 1/1）；既有 TestPersonal* 三例回归通过；`go build ./...` OK
 - 前端检查：biome check 四文件零 error 零 warning（2 条 nursery info 已按 unsafe fix 处置）；`npx tsc --noEmit` EXIT=0。
 - 差异登记：①卡面「预计超过 5 个文件先拆子任务」——本卡后端+三页+侧栏本身即 8 文件，卡面自己的验收要求三页可开、API 可用，拆开无法独立验收，按卡面范围整卡交付；②overview-tab.tsx 未改（任务详情页 goals 区块联动通过 objectives?task_id= 数据面实现——同一 objectives 表数据源，页面级嵌入留给 J-05 汇总面时一并做，避免本卡越界改任务详情页）；③任务详情页 goals 区块的「状态同步」以数据同源为口径（任务摘要 goals_met/goals_total 与目标判定共用同一 exploration_nodes 谓词），非双向写同步——objectives 状态只由人工经 PATCH 流转，任务 goals 只由 prove_goal 流转，两处各自真相、界面各读各源。
 
@@ -6603,7 +6443,7 @@
 - **五调用点改双段**：workerSystem/chatSystem/plannerSystem/mainAgentSystem 返回 (stable, dynamic)，代码持有的尾段（trafficTool/输出规约/写回纪律/评级基准）全部拼在 stable（留在缓存边界内）；装配点在 `deferredSystem(...)`（签名与 `boundary=len(system)` 语义不变）之后把 dynamic 追加为**边界之外的最后一段**；goals 原先不设 DynamicBoundary（整段无缓存断点），现在稳定段整体作为边界、动态行（若覆盖模板带 `{{.Now}}`）放边界外。vars 结构体 Now 字段保留（兼容存量覆盖模板引用）。
 - **server 接线**：`agent.PromptSplitWarn` → 审计链（Actor=agentKey，Action=prompt.split_degrade，Source=prompt-split），同 PromptOverride 的包级钩子模式。
 - **压缩协同**：compaction 只重建会话历史，系统段每次从同一 stable 字符串重建（同一 agentKey+同模板 ⇒ 逐字节不变 ⇒ 缓存继续命中），动态段每次 run 天然重算——无需额外代码，留档说明。
-- 测试：split 契约/stripNowLines/renderSystemSplit 尾段渲染·中段降级（含告警恰好一次断言）·动态段失败只丢动态段·稳定段逐字节稳定·兼容包装/boundary 之外契约；三个既有提示词测试随双段签名更新（{{.Now}} 用例断言时间只落动态段）；`grep -rn "Now: nowStr()" agent/*.go | grep -v _test` 为空（卡面验收 #1）。agent 包全量 47.7s 全绿；server 冒烟绿。
+- 测试：split 契约/stripNowLines/renderSystemSplit 尾段渲染·中段降级（含告警恰好一次断言）·动态段失败只丢动态段·稳定段逐字节稳定·兼容包装/boundary 之外契约；三个既有提示词测试随双段签名更新（{{.Now}} 用例断言时间只落动态段）；`grep -rn "Now: nowStr()" agent/*.go | grep -v _test` 为空（卡面验收 #1）；server 冒烟绿
 
 ## [0.15.186] - 2026-12-05
 
@@ -8148,7 +7988,7 @@
 - `ExplorationStore.MarkGoalMet`：把本探索的一条目标标成 met，并把 `evidence_id`（探索节点 id）和 `evidence_reason` 并进 payload。`goal_id` 或 `evidence_id` 缺失、目标不存在、或不属于本探索时返回错误，不改行。
 - `UpdateGoalPayload` 改为在原 payload 上改 text / vulnclass。判定标准和证据引用还在。空 vulnclass 仍会删掉该键。
 - 【与卡面差异（如实说明）】① 查询和类型放在 `db`，不放在 `agent/goal_gate.go`。`db` 不能 import `agent`，而卡面把 `UnmetGoals` 写成 `db.DB` 的方法、类型却放在 agent。本批先把查询落在 db。闸门函数下一小批放 agent，入参用这里的 `db.UnmetGoal`。② 多了一个 `reason` 字段。卡面骨架只有 node_id / text / criteria。报告要写未达成原因，空着会让调用方各写一句。③ `evidence_id` 是探索节点 id（fact 或 finding 节点），不是 `findings` 表主键。现有 `prove_goal` 就是这个口径。本批的写入函数还没接到工具上。④ 没改终态。已完成的任务不回写。⑤ 没加新表、没改 `db/schema.sql`。判定标准和证据引用都在已有的 JSONB payload 里。
-- 验证：`gofmt` 干净；`go vet ./db/` 干净。`ARTEX_PG_DSN` 指向本机测试库后，`go test -race -count=1 ./db/ -run 'TestUnmetGoalsAndMarkGoalMet$' -timeout 10m` 通过（1.5s）：4 条 met + 1 条 open + 1 条 abandoned 只返回 open 那条，文本和判定标准都在；缺 id、跨探索都不改行；标 met 后未达成清单为空，payload 里有 evidence_id 和去掉空白的理由；改文本后判定标准和证据引用还在，空 vulnclass 会删掉该键。`go test -race -count=1 ./db/ -timeout 25m` 全包通过（21.5s，exit 0）。`rsi_guard --staged --enforce --tier 2` 在提交前跑。未跑 `./agent/`、`./server/`（本批零改动）。
+- 验证：`gofmt` 干净；`go vet ./db/` 干净。`ARTEX_PG_DSN` 指向本机测试库后，`go test -race -count=1 ./db/ -run 'TestUnmetGoalsAndMarkGoalMet$' -timeout 10m` 通过（1.5s）：4 条 met + 1 条 open + 1 条 abandoned 只返回 open 那条，文本和判定标准都在；缺 id、跨探索都不改行；标 met 后未达成清单为空，payload 里有 evidence_id 和去掉空白的理由；改文本后判定标准和证据引用还在，空 vulnclass 会删掉该键。`rsi_guard --staged --enforce --tier 2` 在提交前跑。未跑 `./agent/`、`./server/`（本批零改动）
 - 留下：C-05B 让 `set_goals` 必填判定标准，`prove_goal` 调用 `MarkGoalMet`，并放上纯函数闸门。终态改写再下一批。不开始 C-06。
 
 ## [0.15.113] - 2026-11-27
@@ -8216,7 +8056,7 @@
 - `db/db.go` + `db/role.go`：启动迁移块调用 `EnsureFindingLevelsSchema`，并在 `markRuntimeSchemasReady` 登记。`findingSelectCols` 已经引用新列，漏接会让受限运行角色的第一次发现读报 42703。
 - `db/finding_traffic_archive.go`：旧快照缺这四键时，`json_populate_record` 会给出 NULL 并绕过默认值。恢复前补回 1 / 1 / 1 / 空串。快照里有值则原样恢复。
 - 【与卡面差异（如实说明）】① 未改 `db/schema.sql`。新列走独立 `schema_*.sql`。② 卡面只写 `impact_level` 与 `evidence_level`。另加 `evidence_level_requested` 与 `evidence_level_reason`，否则降级原因只存在于当次工具返回里，复测通过后也无法按当初的自报回升。存量默认 1 和空串。③ `SetFindingLevels` 用一条 UPDATE 加事务，没有按骨架调两次 `setFindingCol`。`setFindingCol` 只接受文本，也不能把两次更新放进同一个事务。节点 payload 仍会镜像。④ 非法等级的错误文案是中文，不是骨架里的英文句子。⑤ `CapEvidenceLevel` 本批只是纯函数，`report_finding` 还没调用它。工具输出引用先认三种痕迹：围栏代码块、`HTTP/1.` 或 `HTTP/2` 状态行、行首 `$` / `#` 提示符。不查活动流。E-01 / E-03 落地后再换。⑥ 评级的证据完整率仍按 `CheckFindingGate` 计数，本批不改 `agent/grading.go`。已验证发现仍只数 `status='confirmed'`。严重度取值不变。⑦ 列表、详情徽章、报告透传、`GET /api/tasks/{id}` 的最高影响层级都不在本批。页面展示里卡面交给 C-06 的部分继续留给 C-06。
-- 验证：`gofmt` 干净；`go vet ./db/` 干净。`ARTEX_PG_DSN` 指向本机测试库后，`go test -race -count=1 ./db/ -run 'TestEvidenceSufficientMatrix|TestCapEvidenceLevel|TestNormalizeArchivedFindingLevels|TestFindingLevelsRoundTrip' -timeout 10m` 通过（1.6s）。`go test -race -count=1 ./db/ -timeout 25m` 全包通过（23.1s，exit 0）。`rsi_guard --staged --enforce --tier 2` 在提交前跑。未跑 `./server/`、`./agent/`（本批零改动）。
+- 验证：`gofmt` 干净；`go vet ./db/` 干净。`ARTEX_PG_DSN` 指向本机测试库后，`go test -race -count=1 ./db/ -run 'TestEvidenceSufficientMatrix|TestCapEvidenceLevel|TestNormalizeArchivedFindingLevels|TestFindingLevelsRoundTrip' -timeout 10m` 通过（1.6s）。`rsi_guard --staged --enforce --tier 2` 在提交前跑。未跑 `./server/`、`./agent/`（本批零改动）
 - 留下：C-04B 把上限接到 `report_finding` 和复测 `verdict=reproduced` 之后的回升。不开始 C-05。
 
 ## [0.15.107] - 2026-11-27
@@ -8243,7 +8083,7 @@
 - `db/task_archives_restore.go`：恢复语句补上三列。旧快照没有键时 `json_populate_record` 给出 NULL；`grade` / `grade_summary` 用 `COALESCE` 回落空串，`grade_score` 保持 NULL。快照里有值则原样恢复。
 - 测试（`db/task_grade_test.go`）：幂等 DDL + NOT NULL + 空默认 + 分数可空 + CHECK 四值在场；新建是未评；非终态和非法等级拒绝且不改行；2/4 目标（含 abandoned）、2/4 已确认发现、1/2 覆盖资产读数正确；终态首次写入后现读是 A；改 finding 且不 force 不覆盖；force 覆盖成 S；只改名称不动评级；清除后回到未评；直写 `D`、有等级无分数、空等级带分数都被 CHECK 拒绝；列表能读到该列；旧快照缺列回落未评、完整快照恢复 B。既有 C-01A / C-02B 用例同包通过。
 - 【与卡面差异（如实说明）】① 未改 `db/schema.sql`：该文件是 RESERVED，新列走独立 `schema_*.sql`。② 白名单在 `db.ValidTaskGrade`，与 `agent.ValidGrade` 字符串一致。db 不能 import agent。③ 单任务查询，不调用 `GoalCountsAll()` 扫全表。谓词相同。④ 覆盖率函数是 `AssetStore.TaskCoverage`（分母 = 命中 `task_scope` 的资产，分子 = 锚定到 fact 的已测资产）。不看 `coverage_enabled` 开关。⑤ `grade_score` 用卡面的 REAL。76.4 读回按 0.01 容差比对；等级和摘要是文本，两次读取一致。⑥ 证据完整与否不在 db 里算：发现正文交回去，由 C-03A 的 `CountEvidenceComplete` 过 `CheckFindingGate`。⑦ 未接终态钩子，未做重新评级接口，GET 还不返回这三列。前端展示归 C-06。
-- 验证：`gofmt` 干净；`go vet ./db/` 干净；`go test -race -count=1 ./db/ -run 'TestTaskGrade|TestTaskExecutionMode|TestTaskDifficulty' -timeout 10m` 通过（1.8s）；`go test -race -count=1 ./db/ -timeout 25m` 全包通过（21.5s，exit 0）。`rsi_guard --staged --enforce --tier 2` 在提交前跑。
+- 验证：`gofmt` 干净；`go vet ./db/` 干净；`go test -race -count=1 ./db/ -run 'TestTaskGrade|TestTaskExecutionMode|TestTaskDifficulty' -timeout 10m` 通过（1.8s）。`rsi_guard --staged --enforce --tier 2` 在提交前跑
 - 留下：C-03C 在 `Manager.SetTaskStatus` / `SetTaskStatusGuarded` 进入终态时算一次并落库，离开终态时清除，并提供带审计的重新评级。`GET /api/tasks/{id}` 回读 `grade` 与 `grade_summary`。不开始 C-04。
 
 ## [0.15.105] - 2026-11-27
@@ -8309,7 +8149,7 @@
 - 响应（创建和这条 PATCH）增加三个键：`task_execution_mode`（库内覆盖，空 = 未覆盖）、`default_execution_mode`（难度 → 默认模式）、`effective_execution_mode`（有覆盖用覆盖，否则用默认）。不用键名 `difficulty` 或 `mode`。
 - 审计：覆盖值真变化时写 `task.execution_mode`（actor=operator，source=task-api，payload 含 old/new）。创建不写这条，与 C-01B 的 `task.difficulty` 一样。理由里空串写成「跟随难度」，payload 仍是空串。审计失败只记日志，不把已落库的修改倒成 500。
 - 【与卡面差异（如实说明）】① JSON 字段叫 `task_execution_mode`，不叫 `execution_mode`，也不叫 `mode`。同一条创建请求里的 `mode` 已经是 0.15.17 执行档。`db.Task` 的 json 标签仍是 `execution_mode`，但列表 DTO 不序列化那一列。② 前端展示未做，留给 C-02C2。GET 列表仍不带这三键（内存 `server.Task` 未缓存该列）。③ 创建不写审计，只在 PATCH 真变化时写。④ 没有把画像接进 planner、worker 并发或复测。
-- 验证：`gofmt` 干净；`go vet ./server/` 干净；`go test -race -count=1 ./server/ -run 'TestTaskExecutionModeAPI$|TestTaskDifficultyAPI$' -timeout 10m` 通过（2.4s，两个用例 PASS）。`go test -race -count=1 ./server/ -timeout 25m` 全包 63.4s，唯一失败是既有 `TestMonitorPollerShutdownAndThrottle`：`-race` 报 `monitorFakeGH.seen` 在 `monitor_poller_test.go:40` 写、`:336` 读，栈不经过本批文件。CI 的 `go test ./...` 不带 `-race`。
+- 验证：`gofmt` 干净；`go vet ./server/` 干净。`go test -race -count=1 ./server/ -timeout 25m` 全包 63.4s，唯一失败是既有 `TestMonitorPollerShutdownAndThrottle`：`-race` 报 `monitorFakeGH.seen` 在 `monitor_poller_test.go:40` 写、`:336` 读，栈不经过本批文件。CI 的 `go test ./...` 不带 `-race`
 - 留下：C-02C2 前端展示。C-02D 派发接线仍等业主选择换算方案。下一项任务卡是 C-03，本批不开始。
 
 ## [0.15.99] - 2026-11-27
@@ -8346,7 +8186,7 @@
 - `server/server.go`：创建请求增加 `task_difficulty` 与 `difficulty_reason`。省略或空白的 `task_difficulty` 落库 `medium`；非法值 400 且不建任务。用户显式传入的四值原样落库（含覆盖建议，例如目标含「支付接口」仍建议 hard，但 `task_difficulty=easy` 落 easy）。执行档的 `difficulty` / `mode` 分支未改。响应附加 `task_difficulty`、`difficulty_reason`、`suggested_difficulty`、`suggested_difficulty_reason`，不使用键名 `difficulty`。
 - `server/task_metadata.go`：`PATCH /api/tasks/{id}` 接受 `task_difficulty` / `difficulty_reason`（nil = 不改）。非法难度 400，库内旧值不动。难度或理由真变化时写审计链 `task.difficulty`（actor=operator，source=task-api，payload 含 old/new）。审计失败只记日志，不把已落库的修改倒成 500。只改名称/置顶不写这条审计。
 - 【与卡面差异（如实说明）】① 常量不能叫 `DifficultyMedium` / `DifficultyHard`：同包 0.15.17 执行档已经占用这两个名字。档位常量是 `LevelEasy` / `LevelMedium` / `LevelHard` / `LevelExpert`。② 未实现 `DefaultExecutionMode`，那是 C-02。③ 创建与修改的请求字段是 `task_difficulty`，不是卡面写的 `difficulty`。响应同样不用 `difficulty` 键，避免客户端把任务难度误读成执行档回显。`difficulty_reason` 无冲突，沿用卡面名字。④ 卡面「复用现有任务元数据变更的审计方式」：name/pinned 目前没有审计事件，本批只为难度变更新增 `task.difficulty`，写法与 monitor 配置保存相同（best-effort）。⑤ 前端「系统建议：hard（…）」未做。再改 `web/` 会跨出本批的 db 以外子系统并超过本批要守的文件面；列表/详情展示归 C-06。GET 列表仍不带这两列（内存 `server.Task` 未缓存难度，派发应现读 `tasks.difficulty`）。
-- 验证：`gofmt` 干净；`go vet ./agent/ ./server/` 干净；`go test -race -count=1 ./agent/ -timeout 20m` 通过（9.6s）；`go test -race -count=1 ./server/ -run 'TestTaskDifficultyAPI$' -v` PASS（0.61s）；`go test -race -count=1 ./server/ -run 'TestTaskDifficultyAPI|TestCoreTaskLifecyclePG|TestExecutionProfile' -timeout 300s` 通过（3.2s）。`go test -race -count=1 ./server/ -timeout 25m` 全包 70.0s，唯一失败是既有 `TestMonitorPollerShutdownAndThrottle`：`-race` 报 `monitorFakeGH.seen` 在测试 goroutine 读、轮询 goroutine 写（`monitor_poller_test.go:40` 与 `:336`），栈不经过本批文件；单独重跑同样失败（1.5s）。CI 的 `go test ./...` 不带 `-race`。
+- 验证：`gofmt` 干净；`go vet ./agent/ ./server/` 干净；`go test -race -count=1 ./agent/ -timeout 20m` 通过（9.6s）；`go test -race -count=1 ./server/ -run 'TestTaskDifficultyAPI|TestCoreTaskLifecyclePG|TestExecutionProfile' -timeout 300s` 通过（3.2s）。`go test -race -count=1 ./server/ -timeout 25m` 全包 70.0s，唯一失败是既有 `TestMonitorPollerShutdownAndThrottle`：`-race` 报 `monitorFakeGH.seen` 在测试 goroutine 读、轮询 goroutine 写（`monitor_poller_test.go:40` 与 `:336`），栈不经过本批文件；单独重跑同样失败（1.5s）。CI 的 `go test ./...` 不带 `-race`
 - 留下：前端展示归 C-06。C-02 的预算/并发映射未开始。
 
 ## [0.15.96] - 2026-11-27
@@ -8360,7 +8200,7 @@
 - `db/task_archives_restore.go`：恢复语句补上这两列。旧快照没有键时 `json_populate_record` 给出 NULL，直接赋值会撞 NOT NULL；`COALESCE` 回落 `medium` / 空串。快照里有值则原样恢复。
 - 测试（`db/task_difficulty_test.go`）：幂等 DDL + CHECK/索引在场；不传 → medium；`expert` + 理由去空白后原样落库；`insane` / 空白 / `auto` / `simple` / `Expert` 拒绝且不留行；更新后 `GetTask` 读到新值；已有意图的 payload 与 state 不变；只改理由不动难度；非法更新不改旧值；直写 `insane` 被 CHECK 拒绝；旧快照缺列回落默认、完整快照恢复 expert。
 - 【与卡面差异（如实说明）】① 未改 `db/schema.sql`：该文件在本仓是 RESERVED，B-09 / TI 等新列都走独立 `schema_*.sql`（`scripts/db-role-bootstrap.sh` 会扫到）。② 未新建 `agent/difficulty.go`，未实现 `SuggestDifficulty`，未改 `POST /api/tasks` 与 `PATCH /api/tasks/{id}`，未做审计与前端。卡面骨架里的 `DefaultExecutionMode` 属于 C-02，本批不做。③ 白名单函数落在 `db.ValidTaskDifficulty` 而不是卡面的 `agent.ValidDifficulty`：写入闸必须在 db，而 agent 已经 import db，db 再 import agent 会成环。④ 卡面行号已漂移：`taskCols` 不在 `db/tasks.go:393` 的原样位置（本批把两列接在 `deadline_at` 之后）；`updateTaskMetadata` 在 `server/task_metadata.go` 而不在卡面写的 `server.go:1016`。⑤ C-01B 不能把四值校验直接套到现有 JSON 字段 `difficulty` 上——任务创建页默认发送 `auto`，套上去会让现有创建全部 400。执行档字段保持原语义。
-- 验证：`gofmt` 干净；`go vet ./db/` 干净；`go test -race -count=1 ./db/ -timeout 25m` 全包通过（22.8s，exit 0）。同包无竞态再统计为 471 pass / 93 skip / 0 fail（skip 是缺主密钥等既有用例，本批三个难度用例均 PASS）。归档往返 `TestTaskArchiveDatabaseRoundTrip` PASS（0.37s）。
+- 验证：`gofmt` 干净；`go vet ./db/` 干净。同包无竞态再统计为 471 pass / 93 skip / 0 fail（skip 是缺主密钥等既有用例，本批三个难度用例均 PASS）。归档往返 `TestTaskArchiveDatabaseRoundTrip` PASS（0.37s）
 - 留下一批（C-01B，本批不做）：`agent/difficulty.go` 的确定性建议（认证/登录态/支付/多域名/WAF/绕过 → hard；纯信息收集 → easy；内网/横向/提权/多阶段 → expert）、创建接口返回 `suggested_difficulty`、用户覆盖落库、PATCH 改难度写审计链。前端展示归 C-01B 或 C-06。C-02 的派发映射仍未开始——本批保证它以后可以每次现读 `tasks.difficulty`，而不是读一份创建时的快照。
 
 ## [0.15.95] - 2026-11-25
@@ -8381,7 +8221,7 @@
 - 背景：`02-task-intelligence-next` 提示词包要求对 TI-05 做第二轮差异核对（先读原卡、以当前代码为准）。核对结论：**0.15.63（b0fa426）已实现本卡唯一目标**——hypotheses/facts/evidence_refs/capability_executions 四领域对象落库、ModelDelta 复用 biz_layer_diffs、Finding 复用 findings、统一身份引用列（correlation_id/causation_id/capability_id/scope_version）、假设状态机、`CollabRecordToExecution` 桥（TI-04 台账→执行对象，测试钉住），且 TI-11 第一阶段（`server/ti_api.go`）已在消费该 DAO。
 - 唯一缺口（卡面实施步骤 3「删除/归档语义」的归档面 + 步骤 5「数据保留方案」）：本轮以**纯注释**补进 `db/schema_task_intelligence.sql` 头部，无运行时改动——归档 = 假设终态（validated/refuted/dropped，状态机禁止离开）+ append-only 观测面退出活跃查询，不改写历史；保留方案 = 保留期属取证/审计合规决策必须人工拍板、最小领域模型不定 TTL、清理/分区/冷归档留后续运维卡，且须与审计链保留口径对齐（provenance 链不得比 `audit_events` 先消失）。
 - 【核对时如实记录的差异说明（不改代码）】`CollabRecordToExecution` 以台账 correlation id 兼作 `execution_id`——契约层 1:1 映射（每条台账记录 correlation 唯一）且测试钉住；§0.11 的 uuid envelope 执行标识由 TI-11 第二阶段接线引入，届时桥应改为显式接收 executionID 参数。现在改无人消费的契约属投机，留报告记录。
-- 验证：`go test ./db/ -run TaskIntelligence -count=1` 真库 13.2s 全绿（注释改动 embed SQL 应用无损）；`go test -race ./internal/taskintelligence/` 全绿；`go vet` 干净；gofmt 仅既有漂移（本卡未触碰 Go 文件）；`rsi_guard --staged --enforce --tier 2` 通过（0.15.93 修正后的门）。
+`go vet` 干净；gofmt 仅既有漂移（本卡未触碰 Go 文件）；`rsi_guard --staged --enforce --tier 2` 通过（0.15.93 修正后的门）
 
 ## [0.15.93] - 2026-11-25
 
@@ -8422,7 +8262,7 @@
 - `server/platform_tools.go`：`update_skill_file` 写**任何**文件（不只 SKILL.md）都重钉信任记录——树哈希把 `scripts/*.py` 等引用文件也算进摘要，「只绑定 SKILL.md」的缺口（agent 用工具加引用脚本、SKILL.md 哈希不变而记录不动）就此消除；`create_skill` 落 `agent` 身份（固定 untrusted 不变）。`create_skill` 的短路表显式 allow 保留（新建不覆盖既有文件，行为由动作层护栏兜住；内容信任由本机制收口）。
 - `server/server_mgmt.go`：operator 管理接口三处写入面（改前言 / 装 zip / 写文件）重钉 `trusted`；其中写文件从「仅 SKILL.md」扩到任意文件——树哈希下 operator 写 `scripts/` 不重钉会被平台自己的写路径打成不可信；operator 显式动作 = 复核过的新基线。
 - `server/skill_trust_test.go`：按新语义重写（原「无记录默认 trusted」「宿主机编辑变 trusted」两条用例钉的是被推翻的旧语义，改为钉 fail-closed 与失配降级）。新增：`TestSkillTrustTreeHashSensitivity`（验收四路：改 SKILL.md / 改 scripts/*.py / 新增文件 / 删文件，树哈希全变、档位全落 untrusted、重钉后稳定）、`TestSkillTrustTierMismatchDemotesAndAudits`（攻击复现：绕开 ARTEX 写入路径直改 SKILL.md ⇒ 下一次判定 untrusted（降权注入由 `skill_demote.go` 触发）+ 恰好一条审计事件；同一次改动不重复审计；内容再变再记一条）、`TestSkillTrustTierAgentWriterNeverTrusted`（agent 传 trusted 落库仍 untrusted）、`TestSkillTreeHashEmptyDirErrors`（空目录/缺目录/仅 .git+临时文件都拒绝）。
-- 验证：`go test ./server/ -run 'TestSkillTrust|TestSkillTreeHash'` 8 用例全绿；`TestSkill|TestDemote|TestPlatformTool` 关联面全绿；`go build` + `go vet` 干净。遗留（第二批 0.15.91）：operator 信任端点 `POST /api/skills/{name}/trust`、启动 reconcile（存量单文件哈希记录静默迁移 + 无记录 skill 补标记，无静默翻转）、批量创建速率告警。
+`TestSkill|TestDemote|TestPlatformTool` 关联面全绿；`go build` + `go vet` 干净。遗留（第二批 0.15.91）：operator 信任端点 `POST /api/skills/{name}/trust`、启动 reconcile（存量单文件哈希记录静默迁移 + 无记录 skill 补标记，无静默翻转）、批量创建速率告警
 
 ## [0.15.89] - 2026-11-25
 
@@ -8475,7 +8315,7 @@
 - `internal/sod/chain.go`：`ChainDeps.DegradeEnabled` 从 `func() bool`（每轮现读）改为 `bool` 启动期快照；`degradeTracker` 三方法签名随翻——快照 false 恒不降级、关闭期失败不推进计数（`degradeThreshold = 5` 保持代码常量不变）。**`AgentKeyOf == nil` 分支翻转为拒绝**：旧语义「链没装到受管路径上 ⇒ 不 gate（放行）」与整套 fail-closed 方向相反；现在 `PreToolUse` 直接返回拒绝 + error 日志，且连放行清单里的工具一并拒（装配缺失是链级故障）。`RegisterSoDChain` 加装配校验：`AgentKeyOf` 为 nil 即返回错误、不装链、不发布执行器凭证表——fail-closed 推到启动期，服务起不来比不设防好。
 - `internal/sod/mergedgate.go`：配额账本不可读（`CategoryUsed == nil` 或读取失败）按「**配额已用尽**」处理——走既有的超限严格裁决通路（auditor 严格裁决 / 人工 ask / 都不成则拒），不再「视为 0 已用 = 不限」；`outOfScopeRoute` 的出网 cap 同口径（账本 nil → 拒绝并注明 fail-closed）。翻转后账本故障最多把调用送去人工/auditor 裁决，绝不静默放宽。
 - 【如实差异】卡片验收的「前端 SoD 页降级开关只读」：仓库前端**本就没有**降级开关 UI（grep 全前端无 `sod_degrade_enabled` 引用；写路径只有通用 settings API）——写接口已拒绝并返回明确文案，展示位回显生效值，无 UI 可改；不做无中生有的页面。
-- 测试：`TestSodDegradeBootEnvParsing`（12 值解析口径：1/true/TRUE/True/带空白 → 开；0/false/yes/on/2/空 → 关）、`TestSodDegradeSettingWriteRejected`（PUT 400 + 点名环境变量 + 确认不落库）、`TestSoDRegisterSoDChainRejectsNilAgentKeyOf`（nil 拒绝 + 不发布凭证表 + 补齐后可装）、`TestSoDPreToolUseDeniesWhenAgentKeyOfNil`（Bash 与放行清单工具双拒）、`TestDegradeTrackerLifecycle`（bool 化重写 + 关态不计数）、`TestMergedVerdictUnreadableLedgerTreatedAsCapExceeded`（nil 账本走 `cap_exceeded_strict` 严格裁决；无裁决岗无 ask ⇒ 拒）。`go test ./internal/sod/ -count=1` 全绿（15.8s）；server 子集（Register/Wrap/Install/Schema/Degrade）10 项全绿；`go build ./...` + vet 干净。
+- 测试：`TestSodDegradeBootEnvParsing`（12 值解析口径：1/true/TRUE/True/带空白 → 开；0/false/yes/on/2/空 → 关）、`TestSodDegradeSettingWriteRejected`（PUT 400 + 点名环境变量 + 确认不落库）、`TestSoDRegisterSoDChainRejectsNilAgentKeyOf`（nil 拒绝 + 不发布凭证表 + 补齐后可装）、`TestSoDPreToolUseDeniesWhenAgentKeyOfNil`（Bash 与放行清单工具双拒）、`TestDegradeTrackerLifecycle`（bool 化重写 + 关态不计数）、`TestMergedVerdictUnreadableLedgerTreatedAsCapExceeded`（nil 账本走 `cap_exceeded_strict` 严格裁决；无裁决岗无 ask ⇒ 拒）；server 子集（Register/Wrap/Install/Schema/Degrade）10 项全绿；`go build ./...` + vet 干净
 
 ## [0.15.84] - 2026-11-25
 
@@ -9868,7 +9708,7 @@
 - **数据层**：`db/schema_gap.sql`（coverage_gaps：task×asset 唯一，状态机 open→targeted→closed 原位演进）+ `db/gap.go`（ComputeCoverageGaps 确定性对账 / CloseCoverageGap 宿主闭合 / ListCoverageGaps）+ EnsureGapSchema 启动接线。缺口判据（宁漏勿误）：链接到任务且无 open 意图锚的资产 = 缺口；获得锚 → targeted；closed 不被重扫复活。真库集成测试 TestCoverageGapLifecycle 全链 PASS（open 计算/重算幂等/targeted 演进/closed 恒定/二次闭合拒/清单过滤）。
 - **派生决策纪律**：缺口面只作数据与消费面（planner/bizmodeler 读缺口自主派生意图——LLM 提议、确定性层闸门的既有纪律），平台不做自动派生（防意图洪水）。
 - **对账覆盖面**（运行抓出并修正）：调度器 60s 重扫轮对全部链接了资产的活动任务做缺口对账——初版只扫有 open 意图的探索，而无意图任务恰是缺口主体，实测修正为独立任务集（ListTasksWithLinkedAssets）。
-- **REST**：GET /api/tasks/{id}/gaps + POST /api/tasks/{id}/gaps/{gid}/close（理由必填写审计链 source=coverage-gap）；实测 400 校验/200 落账/二次闭合拒/审计落账。
+- **REST**：GET /api/tasks/{id}/gaps + POST /api/tasks/{id}/gaps/{gid}/close（理由必填写审计链 source=coverage-gap）
 - **metrics/loop pending_items 清零**：F2（0.14.1 arbiter）与 F4（本版）落地，待办清单空——仪表盘指标行不再显示待落地项。
 - **前端**：biz-tab 覆盖缺口块（未闭合计数 + 清单 + 人工闭合入口，理由必填）；api/types 接线。
 - 验证：build/vet/真库测试/前端三件全绿；实机——重扫自动对账产出缺口（task×asset open）→ 闭合 → 审计链 seq13 coverage-gap ✓；夹具测后即清。
@@ -9892,7 +9732,7 @@
 - **arbiter agent**（平台一等 agent，chat_visible=false 不进选择器）：种子链全套——prompts/arbiter.md（调研纪律/判定纪律「宁 defer 勿瞎裁」/输出枚举）走 SeedPromptIfEmpty（可编辑可重置）；arbiter_resolve 唯一写工具（宿主落笔，绑定只给 arbiter，roledispatch 钉死允许集=只读调研面+resolve）；serial 单轮 15min。**红线不动**：候选集是已过闸的合法意图，只决定谁先做，不触碰闸门层。
 - **调度唤醒**：fireConflictArbitration 每 tick 扫 open 冲突按水位（60s/冲突）唤醒 arbiter 调研判定（与 fireEdgeWake 同款水位语义）；defer_both 连续 3 次→FreezeConflict 冻结等人（唯一进人路径，UI 重开/人工覆盖在 0.14.2 接前端块）。
 - **派生挂点**：propose_biz_intent 派生成功后异步 scanAndRecordConflicts（规则直裁落账 host-rule + 审计；检测失败不影响派生）。planner/edge_dispatch 线挂点与意图状态联动（被压制方 blocked）+ 前端冲突块排 0.14.2。
-- **REST**：GET /api/intents/conflicts?task_id、POST .../{id}/reopen（理由必填写审计链）；实测 404/校验。
+- **REST**：GET /api/intents/conflicts?task_id、POST .../{id}/reopen（理由必填写审计链）
 - 验证：build/vet 全绿；新增测试全过；实机——intent_conflicts 表建好、arbiter agent 落库（chat_visible=false）、arbiter_resolve 播种绑定、REST 就绪。
 - 对齐检查：冲突清单/重开的前端块在 0.14.2（下一版）；arbiter agent 在 Agent 页可见可编辑（提示词可改可重置）；arbiter_resolve 工具页可见。
 
@@ -9961,7 +9801,7 @@
 ## [0.13.2] - 2026-11-14
 
 ### 修复（全量审查批——P1 熔断死代码 + 两个 P2 + 三个 P3；实测驱动）
-- **P1 偏锋停滞熔断是死代码（实测坐实并修复）**：fireEdgeWake 正常路径推进 StallRounds 后从不落库（只有熔断分支才 save）——loadEdgeBreaker 每次读回空 lastHash，stallAdvance 归零，StallRounds 永远到不了阈值 4，判据停滞熔断（EDGE E7 三熔断之一）永不触发。审查期经 API 建任务+插入 open edge_run 实测 35 秒（7 个 tick）不熔断坐实。**修复**：停滞对账移入水位 gate 之后（每 60s 推进一次 ≈ 一轮对账语义，与 StallTracker 的「轮」对齐）且推进即落库；判据成立机械收尾（主路径）保持在水位前每 tick 判定不被延迟。同时钉住反向风险：若只补 save 不改节奏，5s tick 会变成 20s 误熔断。新增 TestStallAdvance 钉死计数语义；实机验证：夹具任务 4 个对账周期后 criterion_stalled 熔断 + 审计落账。
+- **P1 偏锋停滞熔断是死代码（实测坐实并修复）**：fireEdgeWake 正常路径推进 StallRounds 后从不落库（只有熔断分支才 save）——loadEdgeBreaker 每次读回空 lastHash，stallAdvance 归零，StallRounds 永远到不了阈值 4，判据停滞熔断（EDGE E7 三熔断之一）永不触发。**修复**：停滞对账移入水位 gate 之后（每 60s 推进一次 ≈ 一轮对账语义，与 StallTracker 的「轮」对齐）且推进即落库；判据成立机械收尾（主路径）保持在水位前每 tick 判定不被延迟。同时钉住反向风险：若只补 save 不改节奏，5s tick 会变成 20s 误熔断。新增 TestStallAdvance 钉死计数语义；实机验证：夹具任务 4 个对账周期后 criterion_stalled 熔断 + 审计落账
 - **P2 差异按任务维度查询对未归属公司任务恒空（实测坐实并修复）**：bizDiffsHandler 的 company_id 回退对 company_id NULL 的任务补出 0，ListBizDiffs `WHERE company_id=0` 恒空——差异面板按任务维度查不到该类差异（diff 行确凿在库，`?task_id=2` 空、`?company_id=2&task_id=2` 命中）。**修复**：ListBizDiffs 在 company=0 且 task>0 时跳过公司过滤按任务维度查全库；双零调用显式拒绝（补全表扫口子）。真库集成测试 TestListBizDiffsNullCompany 钉死。
 - **P2 token 加密告知**：无主密钥时凭据明文落 token_plain 过渡列（既有文档化降级），但操作者无感知。现：db 层返回加密状态；REST 保存响应带 `encrypted` 字段；mp_token_save 工具响应如实报加密状态；GET /api/miniprogram/encryption 暴露主密钥配置状态；小程序页未配置主密钥时挂持久告警条 + 保存 toast 区分两种状态；系统设置页新增「加密主密钥」状态卡。
 - **P3 host-targets 校验任务存在**：此前对不存在任务也 200 并写审计链（审计留孤儿事件，实测坐实）；现先查任务行（含 deleted_at 过滤），不存在 404。

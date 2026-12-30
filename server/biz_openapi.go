@@ -2,7 +2,7 @@ package server
 
 // L-05（0.15.243）业务建模图 → OpenAPI 3.0 导出。
 //
-// 卡面映射假设与库内实测词表的差异（卡面授权「以实测为准调整映射表」，全部
+// 卡面映射假设与库内实测词表的差异
 // 在这里显式落成常量与函数，不猜、不丢、不静默转类型）：
 //   - node_type 没有 'endpoint'：biz_nodes.node_type 是 7 值 CHECK 词表
 //     （biz_entity/action/state/role/trust/dataflow/external，schema_biz.sql）。
@@ -16,7 +16,7 @@ package server
 //   - confidence 是 observed|inferred 二值不是数值：实测口径 inferred →
 //     x-reartex-confidence: low（不静默丢弃，标注后照常导出）。
 //
-// 守恒式（验收算式的实测推广）：节点总数 = paths 操作数 + schemas 数 +
+// 守恒式：节点总数 = paths 操作数 + schemas 数 +
 // Unmapped 条数——每个节点恰好归入三者之一（HTTP 痕迹优先，entity 类型兜底，
 // 其余列名 Unmapped）。
 

@@ -233,7 +233,7 @@ func (sc *Scheduler) fireEdgeWake() {
 //
 // 0.15.53 起吃三件：判据状态 + 格点状态 + 尝试数——下发（attempts+1、
 // state→dispatched）与终态回写都算推进。此前只吃 criterion_state：dispatch
-// 不动哈希、建完格就冻结，criterion_stalled 必然误杀（实测 3 条运行全灭）。
+// 不动哈希、建完格就冻结，criterion_stalled 必然误杀。
 func edgeCellHashes(cells []*db.EdgeCell) map[string]any {
 	agg := map[string]any{}
 	for _, c := range cells {

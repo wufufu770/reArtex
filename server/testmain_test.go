@@ -25,7 +25,7 @@ func failClosedIfExplicitDSN(what string, err error) {
 // TestMain 给本包准备一个独立的测试库。
 //
 // 各包共用同一个库时，前一个包留下的数据会让后一个包的用例莫名其妙地挂
-// （实测每次挂的用例都不一样）。派生独立库后各包互不可见，套件才可重复。
+// 。派生独立库后各包互不可见，套件才可重复。
 func TestMain(m *testing.M) {
 	// K-03：本测试二进制兼作假 stdio MCP 服务（子进程形态，fakeMCPServeStdio）——
 	// 必须排在 testdb.Setup 之前：子进程不该再派生一个测试库。

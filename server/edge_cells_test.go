@@ -222,7 +222,7 @@ func TestSettleEdgeCellOnIntentDone(t *testing.T) {
 
 // TestEdgeCellHashesMovesOnBookkeeping 钉住 0.15.53 哈希拓宽：下发记账
 // （attempts/state）与判据状态同权重算推进——只吃 criterion_state 时建完格
-// 哈希就冻结，停滞熔断必然误杀（实测 3 条运行全灭）。
+// 哈希就冻结，停滞熔断必然误杀。
 func TestEdgeCellHashesMovesOnBookkeeping(t *testing.T) {
 	base := &db.EdgeCell{CellID: "c1", State: db.EdgeCellOpen, Attempts: 0, CriterionState: json.RawMessage(`{}`)}
 	dispatched := &db.EdgeCell{CellID: "c1", State: db.EdgeCellDispatched, Attempts: 1, CriterionState: json.RawMessage(`{}`)}
@@ -240,7 +240,7 @@ func TestEdgeCellHashesMovesOnBookkeeping(t *testing.T) {
 
 // TestEdgeDispatchInFlightGate 钉住 0.15.54 在飞门：同格点同时只允许一条假设
 // 在飞——复投必须等上一条验证落定。此前没有这道门，控制器对着还在飞的格点
-// 连投，尝试数被瞬间烧到封顶、格点全被判 disproven（实测 task 6 一轮 20 格全灭）。
+// 连投，尝试数被瞬间烧到封顶、格点全被判 disproven。
 func TestEdgeDispatchInFlightGate(t *testing.T) {
 	s, _ := taskHallTestServer(t)
 	task := drainTestTask(t, s, "edge 在飞门")

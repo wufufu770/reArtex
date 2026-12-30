@@ -862,13 +862,13 @@ func (c *Chain) PreToolUse(ctx context.Context, name string, input []byte) (bool
 		!commandTouchesNetwork(extractCommandField(string(call.payload))) {
 		// 单意图 Bash：无目标线索且载荷无网络指示符 ⇒ 纯本地命令（无法出网），
 		// scope 按构造通过（no_egress_local）——否则一切本地分析命令被「无可
-		// 判定目标」拒绝（实测 授权测试靶场 任务的 grep/tshark/排序全被拦）。
+		// 判定目标」拒绝。
 		scopePass = "no_egress_local"
 	} else if scopePassFileTarget(normalized.StructuredIntent, call.payload, fastHit) {
 		// 0.15.48：规整器把本地文件名当「目标」填进 target_hint 的构造放行
 		// （local_file_target）——与复合子段同根因：正则字面量误触网络指示符
 		// ⇒ 本地豁免（B5/no_egress_local）全灭 ⇒ 文件名被当主机名对 scope
-		// 裁决，本地分析命令成批误拒（真实渗透首日实测）。前置条件见
+		// 裁决，本地分析命令成批误拒。前置条件见
 		// scopePassFileTarget：非快路径 + 载荷无出网能力 + 文件形目标。
 		scopePass = "local_file_target"
 	} else if base, ok := c.siblingDNSBase(call, normalized); ok {
@@ -1409,7 +1409,7 @@ var taskInternalWriteTools = map[string]bool{
 	"add_hint":        true,
 	"message_group":   true,
 	// report_finding（0.15.5）：发现清单是任务自己的账本——worker 把验证过的
-	// 漏洞写回平台，与 record_fact 同性质（不触网、无外部目标）。实测靶场任务
+	// 漏洞写回平台，与 record_fact 同性质（不触网、无外部目标）。
 	// 中 LFI/注入证据被规整器标「evidence 里嵌了 shell 命令」→ needs_review →
 	// 复核拒绝 ⇒ 平台的核心产出物（findings）丢失。闸门其余检查（熔断/额度/
 	// tier2）照跑；账本写入的正确性由 findings 域自身的校验管（资产绑定/证据
@@ -1670,7 +1670,7 @@ func BashLocalTaskDir(taskID int64, payload []byte) bool {
 // taskDirBase 是任务工作区根（<data_dir>/tasks，B5 判定依据）。默认值是容器
 // 部署的约定路径；宿主/裸机部署必须在启动时经 SetTaskDirPrefix 注入实际值
 // ——前缀错了 ⇒ 本地任务目录豁免永不命中 ⇒ 全部本地文件操作（grep/排序/读
-// 改写）被当「无可判定目标」越界拒绝（0.15.5 实测：授权测试靶场 靶场任务在本
+// 改写）被当「无可判定目标」越界拒绝
 // 机部署全量被 out_of_scope 拒绝，worker 无法对自己下载的产物做任何本地分析；
 // classifier 的 taskDirPrefix() 同源）。
 var taskDirBase = "/app/data/tasks"

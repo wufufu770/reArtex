@@ -2,7 +2,7 @@ package sod
 
 // 本地文件形 target_hint 的判定（0.15.48，0.15.49 判别粒度修正）。
 //
-// 背景（真实渗透首日实测的成批误拒）：worker 的本地分析命令（python 读下载
+// 背景：worker 的本地分析命令（python 读下载
 // 的 HTML/JSON 做正则扫描）里，正则字面量含 URL 形字符串（如
 // `inet=re.compile(r'https?://…')`）⇒ networkIndicatorRe 误判「命令在碰网络」
 // ⇒ B5 本地任务目录豁免被反向守卫杀掉、复合动作的 compound_local_segment

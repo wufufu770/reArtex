@@ -216,17 +216,8 @@ jobs:
   # （scripts/scan-sensitive.sh），两边不会漂移；本机私有字面量只存在于本地
   # 规则文件（secrets/scan-*.local，不进版本库）。
   #
-  # 卡13（0.18.605）：本 job 加 job 级 continue-on-error: true，不放宽规则本身。
-  # 原因：release.yml 的 test job 复用本 ci.yml，binaries needs [frontend, test]，
-  # release / docker 又依赖 binaries——本 job 无 if 条件、tag 推送时必跑必红会
-  # 让 test 失败，从而跳过五平台 zip / GitHub Release / ghcr 镜像全部产出。
-  # 当前命中情况（用户已核）：HEAD 树未豁免命中已清零，只剩已豁免的
-  # patches/norma-z-backfill-drift.patch blob；但全部历史旧 blob 与 7 条提交信息
-  # （f94de08d、61eee4dd、5c2e0a0b、aa5fcb8a、a2c16cda、23e00f6e、d35f769a）
-  # 仍命中，scan_messages 无豁免机制，且历史不动。
-  # 用户 2026-12-30 拍板：门禁红，但 release 包必须出；不改 scan-sensitive.sh
-  # 规则、不增 scan-exemptions.list 条目、不改写历史。
-  secret-scan:
+  # 卡13：历史 blob 与旧提交信息命中 scan-sensitive（规则/豁免名单/历史均不动）。
+  # 用户 2026-12-30 拍板：门禁红但 release 包必须出，故本 job 仅 continue-on-error: true。
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:

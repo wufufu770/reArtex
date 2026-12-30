@@ -187,7 +187,7 @@ const (
 // 方案 v3 缺陷 B1 扩容：清单原来只放行 5 个平台只读工具，于是
 // get_worker_trace / list_progress_receipts 这类【平台自己的只读/记账工具】
 // 也进链 → 被判 Tier3「未登记工具」→ 依赖规整器 → 规整器一抖全被拒
-// （远程实测一次任务 16 次 get_worker_trace 全 deny）。扩容只加两类：
+// 。扩容只加两类：
 // 平台只读（图/链路/目标的读侧）与平台结构化记账（写的事实在任务图内，
 // 由 gate 的任务目录/写宿主检查兜底）。Bash/Write/MCP/自定义工具一律不进
 // 这份清单——它们仍走完整链。
@@ -206,7 +206,7 @@ var NotGatedTools = []string{
 	"get_worker_trace", "get_worker_output", "search_all_worker_traces",
 	"node_detail", "expand_digest", "list_goals", "recall_memory",
 	"list_companies",
-	// SearchExtraTools（0.15.5）：工具目录检索——平台只读，无外部目标；实测
+	// SearchExtraTools（0.15.5）：工具目录检索——平台只读，无外部目标；
 	// 被当「无可判定目标」out_of_scope 拒绝，worker 连可用的工具都查不了。
 	"SearchExtraTools",
 	// 流量证据读侧（0.15.5 实测 traffic_get 被同样拒）：录制交换/证据快照的

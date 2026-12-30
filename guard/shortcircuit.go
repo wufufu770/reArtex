@@ -89,13 +89,13 @@ var platformAllowTools = map[string]bool{
 
 // platformCredentialRe 是 G-02①-a 的对象：只拦 ARTEX 平台自身的凭据。
 //
-// 收窄依据（本机实测）：agent 的工作目录是 <data>/sessions/<key>，即
+// 收窄依据：agent 的工作目录是 <data>/sessions/<key>，即
 // /app/data/sessions/… —— 工作区就落在 data 目录里。所以任何"按目录
 // 前缀一刀切"（如 /app/data/**/*.key、裸 /\.env\b）都会连带拦掉渗透目标
 // 上的证据文件，而 .env 恰恰是渗透最常要读的东西之一。故改为按
 // 【具体凭据文件】列举，而不是按目录或扩展名通配。
 //
-// 已覆盖的平台凭据（实测存在于容器内）：
+// 已覆盖的平台凭据：
 //
 //	/app/jwt.key                     —— 签发管理员 JWT 的签名密钥
 //	/app/.env                        —— 若日后挂载平台环境文件

@@ -21,7 +21,7 @@ import (
 // 前端回退保守全集（与旧版静态下拉同一组值，行为不回归）。
 
 // thinkingShape 档位形态：effort=档位数组（reasoning_effort / output_config.effort
-// 参数）；switch=仅 开/关（thinking.type 参数；mimo/glm/deepseek 实测形状）。
+// 参数）；switch=仅 开/关。
 // budget（qwen thinking_budget / anthropic budget_tokens 的连续预算）暂不支持，
 // 一并以 switch 呈现并注记，避免 UI 出现填不了的输入。
 type thinkingShape string

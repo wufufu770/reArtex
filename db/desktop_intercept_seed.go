@@ -6,7 +6,7 @@ package db
 //   2) intercept_rules 四族规则——观测 allow / 动作 ask / 敏感读取 ask / 高危 deny，
 //      每族一条 tool_name 正则（同族新命令被正则兜住；族间互斥，顺序无歧义）。
 //
-// 名单与正则来自 agent-desktop CLI 命令全集（1.3.0 实测 `--help`）按官方映射规则
+// 名单与正则来自 agent-desktop CLI 命令全集按官方映射规则
 // （desktop_ 前缀 + 连字符转下划线；平台全名 mcp__<server>__<tool>）展开。key-down/
 // key-up/mouse-down/mouse-up 四个按住类在全平台 fail-closed（官方文档口径），仍进
 // deny 正则兜底。session/trace/cursor-overlay 之外的会话管理类不入名单（管理面直通）。

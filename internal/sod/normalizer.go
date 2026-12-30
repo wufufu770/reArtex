@@ -148,7 +148,7 @@ type NormalizeInput struct {
 // normalizerSema 规整器模型调用的并发闸（方案 v3 缺陷 B3①：并发 2）。
 //
 // 为什么要有它：worker×3 + planner 并发打同一个 profile 的规整接口，上游并发
-// 限制 → 20s 超时雪崩（远程实测单任务 37/54 次 unavailable、单次延迟 17.8s）。
+// 限制 → 20s 超时雪崩。
 // 并发 2 的依据：规整是串行短调用（1-4s），2 路并发已能喂饱流水线，再多只会
 // 把上游限流打爆。
 //
@@ -279,7 +279,7 @@ func (n *Normalizer) normalizeInner(ctx context.Context, in NormalizeInput) (Nor
 	}
 
 	// 0.15.5：接受 1..N 条 emit_structured_intent——复合动作（`cd && pwd && ls`
-	// 这类）被模型按子动作拆成多条是**正确语义**（实测 MiniMax-M3.1-Flash 的
+	// 这类）被模型按子动作拆成多条是**正确语义**
 	// 自然行为，语义保留、原序排列），此前按「恰好一个」拒绝 ⇒ 规整器全量
 	// malformed ⇒ 一切 Bash 动作被 SoD 阻断。每条都独立过同套校验；闸门对
 	// N 条逐条裁决（chain.go），全部放行才放行原始动作——红线不松。
@@ -338,7 +338,7 @@ func (n *Normalizer) parseIntentUse(input json.RawMessage) (normalizerToolOutput
 	var raw normalizerToolOutput
 	if err := json.Unmarshal(input, &raw); err != nil {
 		// v0.11.3 容错（与蒸馏容错同思路）：模型最常见的 malformed 错法是把
-		// bool/数字写成字符串（实测 MiniMax："has_background":"false" ⇒ 严格
+		// bool/数字写成字符串
 		// unmarshal 直接炸 ⇒ normalizer_malformed ⇒ 意图 blocked）。先做一次
 		// 确定性标量矫正（"true"/"false"→bool、纯数字→number）再试一次；
 		// 矫正后仍失败才拒绝。
@@ -527,7 +527,7 @@ var targetMarkerRe = regexp.MustCompile(`(?i)(?:https?|ftp)://|\b\d{1,3}(?:\.\d{
 // 会被转型；schema 声明为 string 的字段与无 schema 约束的位置绝不触碰。
 //
 // 为什么不能全树启发式：string 数组元素（arguments 里的 "-c","true"）与字符串
-// 字段（summary:"42 个端口"）会被误伤 —— 单测钉死了这一条。实测 MiniMax 把
+// 字段（summary:"42 个端口"）会被误伤 —— 单测钉死了这一条。
 // shell_features.has_background 写成 "false" 是头号 malformed 错法。
 func loosenAgainstSchema(raw json.RawMessage, inputSchema map[string]any) (json.RawMessage, bool) {
 	dec := json.NewDecoder(bytes.NewReader(raw))

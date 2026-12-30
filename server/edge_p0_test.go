@@ -2,7 +2,7 @@ package server
 
 // P0-4 红→绿断言：edge_run 的「自动/手动」与门槛锚点不得由模型入参决定。
 //
-// 现状缺陷（HEAD ccd1c3de / 0.18.531，server/edge_tools.go:484-525）：
+// 现状缺陷（HEAD ccd1c3de / 0.18.531，server/edge_tools.go:484-525）：（该 SHA 为清洗改写前引用，已失效）
 //   - a.Auto==false 完全跳过 checkEdgeAutoEntry（模型自报「手动」即绕过自动门槛）；
 //   - parentID := a.SourceTaskIDs[0]（模型可指定他人任务借用自动额度）。
 //

@@ -9,7 +9,7 @@ import (
 // TestTruncateUTF8NeverSplitsAMultiByteCharacter 钉住「按字节上限截断时，绝不把一个
 // 多字节字符切成两半」。
 //
-// 为什么这条重要（真机实测抓到的）：截断结果会被写进 PostgreSQL 的 payload_preview
+// 为什么这条重要：截断结果会被写进 PostgreSQL 的 payload_preview
 // 列 ⇒ 若留下半个 UTF-8 字符，PG 直接报
 // `invalid byte sequence for encoding "UTF8": 0xe8`（SQLSTATE 22021）⇒ **整条裁决
 // 记录写不进账本** ⇒ 审计链断裂（而裁决本身是发生了的）。

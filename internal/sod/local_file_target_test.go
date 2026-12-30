@@ -102,11 +102,11 @@ func TestScopePassFileTarget(t *testing.T) {
 	if !scopePassFileTarget(cat, mixedCompound, false) {
 		t.Fatal("混合复合命令的纯本地图小子段应构造放行（#1304 实测形态）")
 	}
-	// 写探针脚本：内容里有 curl 但执行体是 cat（无法出网）⇒ 放行（#1257 实测）。
+	// 写探针脚本：内容里有 curl 但执行体是 cat（无法出网）⇒ 放行。
 	if !scopePassFileTarget(probeWrite, probeBody, false) {
 		t.Fatal("本地文件写入（内容含 curl 字样）应构造放行（#1257 实测形态）")
 	}
-	// 解释器内联代码：正则字面量不是出网 ⇒ 放行（#763/#776 实测形态）。
+	// 解释器内联代码：正则字面量不是出网 ⇒ 放行。
 	if !scopePassFileTarget(pyLocal, pyLocalBody, false) {
 		t.Fatal("解释器内联本地分析（无出网 API）应构造放行")
 	}
