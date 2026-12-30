@@ -17,6 +17,7 @@ import (
 // 卡1 + 卡2/P1-20：edge_run（agent 工具面）与 pianfeng（服务端自动切入）双开关
 // AND 语义；任一 false 即拒 toolEdgeRun / toolEdgeActivate，且失败发生在门槛/额度之前。
 func TestCard2EdgeAutoEntryFeatureSwitchesAND(t *testing.T) {
+	resetFeatureSwitchesForTest(t)
 	s, pg := taskHallTestServer(t)
 	edgeP0SetGuardedTier(t, pg)
 	task := drainTestTask(t, s, "卡1/2 功能开关自动切入")
@@ -74,6 +75,7 @@ func TestCard2EdgeAutoEntryFeatureSwitchesAND(t *testing.T) {
 
 // 卡2/P1-20：人工 operator POST /api/edge/run 不经 checkEdgeAutoEntry，双开关 false 不受影响。
 func TestCard2OperatorEdgeRunUnaffectedByFeatureSwitch(t *testing.T) {
+	resetFeatureSwitchesForTest(t)
 	s, pg := taskHallTestServer(t)
 	cid := arch33HTTPScopeCompany(t, pg)
 	setExpansionFeatureSwitchForTest(t, "edge_run", "false")
