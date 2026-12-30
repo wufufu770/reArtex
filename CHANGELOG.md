@@ -1,3 +1,7 @@
+## 0.18.590 — fix(卡2/P1-20)：checkEdgeAutoEntry 前置 edge_run 与 pianfeng 双功能开关 AND
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.589 — fix(卡1/P1-20)：peak_search/pianfeng/validation_worker 三个死开关接上真实读取面
 
 **对齐检查**：版本链六条腿一致；未 `git push`。

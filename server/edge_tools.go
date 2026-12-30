@@ -243,6 +243,12 @@ func (s *Server) checkEdgeAutoEntry(taskID int64) (db.EdgeAutoGateConditions, er
 	if taskID <= 0 {
 		return cond, fmt.Errorf("自动切入必须锚定一个已存在的任务")
 	}
+	// 卡1 + 卡2/P1-20：edge_run 管 agent 工具面（agent/budget.go:280 按工具名判），
+	// pianfeng 管服务端自动切入通道总开关；两者为「任一 false 即拒」的 AND 语义，
+	// 前置在既有强门槛/额度领取之前。人工手动切入 POST /api/edge/run 不经本函数。
+	if !db.FeatureEnabled("edge_run") || !db.FeatureEnabled("pianfeng") {
+		return cond, fmt.Errorf("偏锋自动切入功能开关已关闭（feature_disabled:edge_run 或 feature_disabled:pianfeng）；人工手动切入不受本闸门限制")
+	}
 	cond, err := s.m.pg.EvaluateEdgeAutoGate(taskID)
 	if err != nil {
 		return cond, err
