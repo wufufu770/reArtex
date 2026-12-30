@@ -227,6 +227,11 @@ type Traffic struct {
 	// reclaiming keeps a single background reclamation in flight. Concurrent ones
 	// would only contend for wmu, never finish sooner.
 	reclaiming atomic.Bool
+	// blobProtected 是宿主注入的只读保护回调（与 blobstore.Store.Protected 同形，
+	// 卡3）：gcBlobs 的 live 集合只看 traffic 自己的 SQLite blob_refs，看不到
+	// 同目录 _blobs 树下只被 PG blobstore_refs 引用的 spill 产物。回调返回
+	// (true, _) 或 (false, err) 一律跳过该 hash 不删（fail-closed）。
+	blobProtected func(hash string) (bool, error)
 	// lastReclaimAt / lastReclaimedPages 是 K-08（0.15.234）的可观测计数：上次
 	// 后台回收把多少空闲页还回文件系统、何时完成。原子读写，ReclaimStatus()
 	// 不持锁读取。
@@ -2890,6 +2895,15 @@ func (t *Traffic) gcBlobs() error {
 		}
 		h := strings.TrimSuffix(d.Name(), ".bin")
 		if _, ok := refs[h]; !ok {
+			// 卡3：删前先问宿主只读保护回调（PG blobstore_refs）；判真或读错
+			// 一律跳过不删，避免 traffic GC 误删只被 PG 引用的 spill 产物。
+			if t.blobProtected != nil {
+				protected, perr := t.blobProtected(h)
+				if perr != nil || protected {
+					log.Printf("[traffic] GC 跳过受保护/判定失败的 blob hash=%s protected=%v err=%v（fail-closed）", h, protected, perr)
+					return nil
+				}
+			}
 			os.Remove(p)
 		}
 		return nil
@@ -3056,6 +3070,13 @@ func normalizeSearchHost(raw string) (host, port string, err error) {
 		port = strconv.Itoa(p)
 	}
 	return strings.ToLower(host), port, nil
+}
+
+// SetBlobProtected 注入宿主只读 blob 保护回调（卡3，与 blobstore.Store.Protected
+// 反向对称）。生产在 NewManager 装配 traffic 后调用，须在 GC 启动前设置；nil 表示
+// 无额外保护，保持既有 traffic SQLite blob_refs 回收语义。
+func (t *Traffic) SetBlobProtected(fn func(hash string) (bool, error)) {
+	t.blobProtected = fn
 }
 
 // SetScopeGate 注入流量的范围门。门缺失时读取按拒绝处理（fail-closed）。

@@ -1,3 +1,7 @@
+## 0.18.595 — fix(卡3)：traffic gcBlobs 注入只读 PG blobstore_refs 保护回调，堵住 spill blob 反向误删
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.594 — fix(卡4 补)：WebFuzz host 右边界改纯 strpos 字面匹配，消除正则元字符放宽
 
 **对齐检查**：版本链六条腿一致；未 `git push`。

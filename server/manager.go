@@ -499,6 +499,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
+			// 卡3：反向保护——traffic 与 blobstore 共用 <dataDir>/traffic/_blobs，
+			// traffic GC 删前只读询问 PG blobstore_refs，读错 fail-closed 不删。
+			tr.SetBlobProtected(func(hash string) (bool, error) {
+				return blobstoreRefsProtected(pg, hash)
+			})
 			// 注入出网范围判定：带任务身份的请求按「该任务已收录资产的 host」放行，
 			// 范围查不到就拒（fail-closed）。
 			//

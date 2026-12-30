@@ -73,6 +73,23 @@ func (s *Server) trafficBlobProtected(hash string) (bool, error) {
 	return trafficBlobRefsProtected(sqlite, hash)
 }
 
+// blobstoreRefsProtected 是 traffic.SetBlobProtected 的生产回调（卡3，与
+// trafficBlobProtected 反向对称）：GC 只按 PG 的 blobstore_refs 只读判定某个
+// hash 是否仍被 blobstore/spill 产物引用，不写库、不动物理文件；PG 未装配返回
+// false（无 PG 引用），查询失败一律 fail-closed 返回 protected=true + 日志，
+// 绝不让 traffic GC 删掉只被 PG 引用的 spill blob。
+func blobstoreRefsProtected(pg *db.DB, hash string) (bool, error) {
+	if pg == nil {
+		return false, nil
+	}
+	var exists bool
+	if err := pg.QueryRow(`SELECT EXISTS(SELECT 1 FROM blobstore_refs WHERE blob_hash=$1)`, hash).Scan(&exists); err != nil {
+		log.Printf("[traffic] 读取 PG blobstore_refs 失败，hash=%s 按受保护处理（fail-closed）: %v", hash, err)
+		return true, nil
+	}
+	return exists, nil
+}
+
 // trafficBlobRefsProtected 供 s.m.traffic / run.tr 等 traffic SQLite 句柄复用的
 // 纯保护判定：只做 SELECT EXISTS，不写库、不动物理文件；读错返回 (true, nil)
 // 让 GC 跳过该 hash 而不是把它当孤儿回收。
