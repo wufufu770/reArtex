@@ -1,3 +1,9 @@
+## 0.25.1 — release：发布版本收敛（2026-12-30）
+
+**0.25.1 发布说明**：本版本为推送主分支并打 tag `v0.25.1` 的最终发布号，累积包含 0.18.589–0.18.605 的全部独立提交：P1-20 分功能开关真实读取面与 edge_run/pianfeng 双判、WebFuzz host 右边界补集与元字符免疫、traffic/blobstore 双向 GC 保护、A-16 Tier-0 台账校正、handler hygiene 门禁接线、CI Windows vet 与 go test 90m 超时、6 文件机器路径字面量清理、`.env.example` 过渡档/平台通道/扩张档位/agent 环回逃生预置，以及 secret-scan job `continue-on-error: true` 放行 release 链路。版本链七处锚点统一为 `0.25.1`；既有 0.18.589–0.18.605 条目保留不改以维持历史可追溯。
+
+**对齐检查**：版本链六条腿一致；未 `git push`。
+
 ## 0.18.605 — ci(卡13)：secret-scan job 加 continue-on-error 以放行 release 链路
 
 **卡13 说明**：`release.yml` 的 `test` 复用本 `ci.yml`，`binaries` 依赖 `test`，tag 推送时 `secret-scan` 无 `if` 必跑必红 ⇒ 阻断五平台 zip / GitHub Release / ghcr 镜像。本轮仅为该 job 加 job 级 `continue-on-error: true` 并如实注释当前命中情况；不改 `scripts/scan-sensitive.sh` 规则、不增 `scan-exemptions.list` 条目、不改写历史。用户 2026-12-30 拍板：门禁红，但 release 包必须出。
