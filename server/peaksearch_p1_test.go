@@ -255,6 +255,14 @@ func TestPeakP1OperatorSessionAndNonce(t *testing.T) {
 func TestPeakP1FourConditionsPrecheck(t *testing.T) {
 	peakResetForTest()
 	s, pg := taskHallTestServer(t)
+	// 审计链 append-only 且全包共享派生库，gate_denied 计数跨用例单调累积；
+	// 用本用例执行前后增量断言，防止既有拒绝行喂饱断言造成假绿。
+	const gateDeniedSQL = `SELECT count(*) FROM audit_events
+		WHERE tool_name='peak_search' AND action='gate_denied'`
+	var gateDenialsBefore int
+	if err := pg.QueryRow(gateDeniedSQL).Scan(&gateDenialsBefore); err != nil {
+		t.Fatal(err)
+	}
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -353,13 +361,13 @@ func TestPeakP1FourConditionsPrecheck(t *testing.T) {
 	if auditCount < 1 {
 		t.Fatal("四条件满足时必须落审计字段 four_conditions")
 	}
-	var gateDenials int
-	if err := pg.QueryRow(`SELECT count(*) FROM audit_events
-		WHERE tool_name='peak_search' AND action='gate_denied'`).Scan(&gateDenials); err != nil {
+	var gateDenialsAfter int
+	if err := pg.QueryRow(gateDeniedSQL).Scan(&gateDenialsAfter); err != nil {
 		t.Fatal(err)
 	}
-	if gateDenials < 5 {
-		t.Fatalf("四条件不满足的每次拒绝都应留审计: %d", gateDenials)
+	if delta := gateDenialsAfter - gateDenialsBefore; delta < 5 {
+		t.Fatalf("四条件不满足的每次拒绝都应留审计: 增量=%d want>=5 (before=%d after=%d)",
+			delta, gateDenialsBefore, gateDenialsAfter)
 	}
 	var operatorAudit int
 	if err := pg.QueryRow(`SELECT count(*) FROM audit_events
