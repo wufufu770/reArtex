@@ -85,8 +85,11 @@ jobs:
           if ./verify-binary-version.sh /tmp/artex-probe; then
             echo "参数不全竟被放行"; exit 1
           fi
-      # -timeout 30m：db / server 两个包要跑真实数据库读写，加班时单包可能
-      # 逼近 go test 默认的 10 分钟上限而被打断 —— 那是超时不是失败。
+      # -timeout 90m：db / server 两个包要跑真实数据库读写，单包耗时远高于
+      # go test 默认的 10 分钟上限。0.18.588 本地实测 server 包 2713.9s
+      # （45.2 分钟）、db 包 1593.9s（26.6 分钟），全包合计约 83 分钟；
+      # 原先的超时上限会在 server 包中途超时打断（那是超时不是失败），抬到 90m
+      # 留足余量并与本地 -timeout 60m 全量口径兼容。
       #
       # 不排除任何用例：各测试包现在各自用独立的库（internal/testdb 按包名派生并
       # 重建），互不可见，套件可重复。此前排除过的两条
@@ -100,7 +103,7 @@ jobs:
       # 各包独立派生库，但并行编译/执行仍会争抢本地端口与共享测试资源；
       # 统一 -p 1 让 CI 与本地 full_serial 口径一致，减少偶发竞态红。
       - name: go test
-        run: go test -p 1 ./... -timeout 30m
+        run: go test -p 1 ./... -timeout 90m
 
   # ② 前端：静态构建 + lint 门
   #
