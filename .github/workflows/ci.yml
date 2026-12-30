@@ -104,6 +104,30 @@ jobs:
       # 统一 -p 1 让 CI 与本地 full_serial 口径一致，减少偶发竞态红。
       - name: go test
         run: go test -p 1 ./... -timeout 90m
+      # 卡6：handler hygiene 静态门禁接入 CI；负向探针与 readme-version 同款，
+      # 在临时副本里造违规写法，探针放行即视为门禁失效（红）。
+      - name: handler hygiene
+        run: |
+          sh scripts/check-handler-hygiene.sh
+          probe=$(mktemp -d)
+          trap 'rm -rf "$probe"' EXIT
+          mkdir -p "$probe/scripts" "$probe/server"
+          cp scripts/check-handler-hygiene.sh "$probe/scripts/"
+          printf 'package server\nfunc probe() { _ = json.NewDecoder(r.Body) }\n' > "$probe/server/probe_violation.go"
+          if sh "$probe/scripts/check-handler-hygiene.sh"; then
+            echo "裸 Decode 违规竟被放行"; exit 1
+          fi
+          # 跨行写法探针：复制真实 server 目录（基线窗口 711）后再加 12 处跨行
+          # err.Error() ⇒ 723 > 720，既验证跨行检测又验证门禁会红。
+          rm -rf "$probe/server"
+          cp -r server "$probe/server"
+          printf 'package server\n' > "$probe/server/probe_violation.go"
+          for i in $(seq 1 12); do
+            printf 'func probe%d() {\n  writeErr(w, 500,\n    err.Error())\n}\n' "$i" >> "$probe/server/probe_violation.go"
+          done
+          if sh "$probe/scripts/check-handler-hygiene.sh"; then
+            echo "跨行 500 err.Error() 违规竟被放行"; exit 1
+          fi
 
   # ② 前端：静态构建 + lint 门
   #

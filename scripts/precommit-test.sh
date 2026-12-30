@@ -42,6 +42,31 @@ $GO_BIN build ./...
 echo "── [3/6] go vet ./..."
 $GO_BIN vet ./...
 
+echo "── [3.6/6] handler hygiene 静态门禁（含负向探针）"
+sh scripts/check-handler-hygiene.sh
+PROBE_DIR="$(mktemp -d)"
+trap 'rm -rf "$PROBE_DIR"' EXIT
+mkdir -p "$PROBE_DIR/scripts" "$PROBE_DIR/server"
+cp scripts/check-handler-hygiene.sh "$PROBE_DIR/scripts/"
+printf 'package server\nfunc probe() { _ = json.NewDecoder(r.Body) }\n' > "$PROBE_DIR/server/probe_violation.go"
+if sh "$PROBE_DIR/scripts/check-handler-hygiene.sh"; then
+  echo "裸 Decode 违规竟被放行" >&2
+  exit 1
+fi
+# 跨行写法探针：复制真实 server 目录再加 12 处跨行 err.Error() ⇒ 超过基线 720。
+rm -rf "$PROBE_DIR/server"
+cp -r server "$PROBE_DIR/server"
+printf 'package server\n' > "$PROBE_DIR/server/probe_violation.go"
+for i in $(seq 1 12); do
+  printf 'func probe%d() {\n  writeErr(w, 500,\n    err.Error())\n}\n' "$i" >> "$PROBE_DIR/server/probe_violation.go"
+done
+if sh "$PROBE_DIR/scripts/check-handler-hygiene.sh"; then
+  echo "跨行 500 err.Error() 违规竟被放行" >&2
+  exit 1
+fi
+rm -rf "$PROBE_DIR"
+trap - EXIT
+
 echo "── [3.5/6] 跨模型 harness 契约门禁（D 组 4B/5C；零 LLM/无靶场；复用显式派生库 DSN）"
 if [ "${1:-}" = "--quick" ] && [ -z "${ARTEX_PG_DSN:-}" ] && [ -z "${PRECOMMIT_PG_DSN:-}" ]; then
   echo "   （--quick：显式跳过契约门禁；未设置 ARTEX_PG_DSN/PRECOMMIT_PG_DSN，不硬编码单一 PG 主机；全量模式强制门禁）"
