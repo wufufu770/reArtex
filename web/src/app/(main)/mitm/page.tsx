@@ -59,7 +59,9 @@ export default function MitmPage() {
   const [appliedHost, setAppliedHost] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [copiedTaskID, setCopiedTaskID] = React.useState<number | null>(null);
-  const [detail, setDetail] = React.useState<{ flow: MitmFlow; req: string; resp: string; task_id: number } | null>(null);
+  const [detail, setDetail] = React.useState<{ flow: MitmFlow; req: string; resp: string; task_id: number } | null>(
+    null,
+  );
   const statusSeqRef = React.useRef(0);
   const flowsSeqRef = React.useRef(0);
   const detailSeqRef = React.useRef(0);
