@@ -27,6 +27,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/llmregistry"
 	"github.com/Autumn-27/artex/netguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
@@ -492,6 +493,25 @@ func FromEnv() (Config, bool) {
 		return Config{}, false
 	}
 	return c, true
+}
+
+// KnownProviderFormats 返回本仓支持的线协议取值（委托 llmregistry 的唯一事实源）。
+func KnownProviderFormats() []string {
+	return append([]string(nil), llmregistry.KnownFormats...)
+}
+
+// IsKnownProviderFormat 报告 provider 取值是否是已支持的线协议。
+//
+// 为什么需要它（灵活#1）：ConfigFrom / FromEnv 的 default 分支把**任何**未识别
+// 取值静默降级成 Anthropic（见 ConfigFrom 的 default）。ConfigFrom 又被
+// /api/llm/* 的两处入口直接用**请求里的** provider 调用，于是拼错或过期的
+// provider 不会报错，而是把请求悄悄按 Anthropic 形态发出去——失败模式是「静默
+// 发错协议」，比显式拒绝难发现得多。
+//
+// 边界校验一律用本函数在**调用 ConfigFrom 之前**拦下未知取值；ConfigFrom 本身的
+// default 保持原样（env 推断路径与既有测试依赖它），不改签名。
+func IsKnownProviderFormat(provider string) bool {
+	return llmregistry.IsKnownFormat(strings.TrimSpace(provider))
 }
 
 // ConfigFrom builds a Config from UI-provided strings (provider defaults to

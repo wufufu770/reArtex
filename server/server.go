@@ -2298,6 +2298,13 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// 灵活#1：ConfigFrom 的 default 会把未识别取值**静默降级成 Anthropic**，这里在
+	// 调用前拦下未知协议——拼错/过期的 provider 必须是显式 400，而不是悄悄按
+	// Anthropic 形态把请求发出去。空串保留既有语义（缺省 = Anthropic）。
+	if p := strings.TrimSpace(req.Provider); p != "" && !agent.IsKnownProviderFormat(p) {
+		writeErr(w, 400, "未知的线协议 provider："+p+"（可用："+strings.Join(agent.KnownProviderFormats(), "|")+"）")
+		return
+	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
@@ -2446,6 +2453,14 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 				req.SessionHeaderKey = p.SessionHeaderKey
 			}
 		}
+	}
+	// 灵活#1：同 /api/llm 配置入口——未识别协议必须显式失败，不能静默降级成
+	// Anthropic 形态去探测（否则「测试通过」是假的：真正发请求时协议是错的）。
+	// 空串保留既有语义（缺省 = Anthropic）。
+	if p := strings.TrimSpace(req.Provider); p != "" && !agent.IsKnownProviderFormat(p) {
+		writeJSON(w, 200, map[string]any{"ok": false,
+			"error": "未知的线协议 provider：" + p + "（可用：" + strings.Join(agent.KnownProviderFormats(), "|") + "）"})
+		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	// mirror production: send the SAME thinking params so a provider that rejects the

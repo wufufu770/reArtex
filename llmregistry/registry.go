@@ -25,6 +25,29 @@ const (
 	FormatAnthropic       = "anthropic"
 )
 
+// KnownFormats 是线协议取值的**唯一事实源**（灵活#1）。
+//
+// 改造前这个枚举散落在至少 5 处独立白名单里（db/schema.sql 的 CHECK、
+// 本包的 ValidatePresets、server/llmcheck_api.go、agent/provider.go 的两个
+// switch、server/server_mgmt.go 的模型探测 switch），每处各写一遍三值；新增一种
+// 协议要同步改 5 处，漏改任何一处的失败模式还各不相同（DB 报 23514、预设表让
+// 进程起不来、探测用错请求头、agent 侧**静默降级成 Anthropic**）。
+//
+// 这里收敛成一份：判断一律走 IsKnownFormat，错误文案一律走 KnownFormats，
+// 于是新增协议时枚举只改这一处，其余各处自动跟随。
+//
+// ⚠️ 边界：加一个取值到这里**不等于**新增一种线协议。真正的请求字节形态由
+// Tier-0 锁定的 third_party/norma/llm 实现（go.mod 里 replace 指向本仓
+// third_party/norma）；没有对应的 provider 实现时，DB CHECK 与本表都必须继续
+// 拒绝该取值，否则会写进库里一个永远发不出请求的 format。
+var KnownFormats = []string{FormatOpenAI, FormatOpenAIResponses, FormatAnthropic}
+
+// IsKnownFormat 报告取值是否在枚举内（大小写与首尾空白按各调用点既有口径处理：
+// 本函数**不做**归一化，调用方自行 TrimSpace/ToLower 后再问）。
+func IsKnownFormat(format string) bool {
+	return slices.Contains(KnownFormats, format)
+}
+
 // VendorPreset 是一家厂商的预设。
 type VendorPreset struct {
 	Vendor        string   `json:"vendor"` // 规范 id（小写英文），业务代码只用它查表
@@ -74,10 +97,8 @@ func ValidatePresets(presets []VendorPreset) error {
 		if strings.TrimSpace(p.AuthHeader) == "" {
 			return fmt.Errorf("%s：auth_header 为空", p.Vendor)
 		}
-		switch p.Format {
-		case FormatOpenAI, FormatOpenAIResponses, FormatAnthropic:
-		default:
-			return fmt.Errorf("%s：format %q 不在枚举内", p.Vendor, p.Format)
+		if !IsKnownFormat(p.Format) {
+			return fmt.Errorf("%s：format %q 不在枚举内（可用：%s）", p.Vendor, p.Format, strings.Join(KnownFormats, "|"))
 		}
 		if len(p.Models) == 0 {
 			return fmt.Errorf("%s：模型列表为空", p.Vendor)

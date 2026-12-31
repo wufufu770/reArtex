@@ -131,10 +131,10 @@ func llmResolveTarget(vendor, model, baseURL, format string) (llmCheckTarget, er
 		return llmCheckTarget{vendor: p.Vendor, format: p.Format, baseURL: baseURL, model: model}, nil
 	}
 	format = strings.ToLower(strings.TrimSpace(format))
-	switch format {
-	case llmregistry.FormatOpenAI, llmregistry.FormatOpenAIResponses, llmregistry.FormatAnthropic:
-	default:
-		return llmCheckTarget{}, errors.New("厂商不在预设表里：请提供 format（openai|openai-responses|anthropic）")
+	// 灵活#1：改用 llmregistry 的唯一事实源（原先这里又抄了一份三值白名单，
+	// 新增协议时漏改即显式拒绝——与 agent 侧静默降级是两种不同的失败模式）。
+	if !llmregistry.IsKnownFormat(format) {
+		return llmCheckTarget{}, errors.New("厂商不在预设表里：请提供 format（" + strings.Join(llmregistry.KnownFormats, "|") + "）")
 	}
 	if baseURL == "" {
 		return llmCheckTarget{}, errors.New("自定义网关必须提供 base_url")

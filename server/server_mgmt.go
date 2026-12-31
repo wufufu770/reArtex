@@ -26,6 +26,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/attachment"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmregistry"
 	"github.com/Autumn-27/artex/miniprogram"
 	"github.com/Autumn-27/artex/netguard"
 	"github.com/Autumn-27/norma/llm"
@@ -2252,6 +2253,14 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			p.PoolExclude = cur.PoolExclude // 更新缺省=保持原值，绝不悄悄改语义
 		}
 	}
+	// 灵活#1：format 在 API 边界做白名单校验。此前写路径**没有任何** format 校验，
+	// 非法取值一路走到 DB CHECK（db/schema.sql 的 llm_profiles_format_check）才被
+	// 23514 拒掉，再以 500 + PG 原文报错甩给用户。这里提前拦成 400，判定口径与
+	// llmregistry 的唯一事实源一致（空串同样拒：DB CHECK 本来就不接受它）。
+	if !llmregistry.IsKnownFormat(strings.TrimSpace(p.Format)) {
+		writeErr(w, 400, "未知的线协议 format："+p.Format+"（可用："+strings.Join(llmregistry.KnownFormats, "|")+"）")
+		return
+	}
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
@@ -2545,6 +2554,15 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		return h
 	}
 
+	// 灵活#1：下面 switch 的 default 分支是 anthropic——未识别取值会**用 Anthropic
+	// 的请求头与路径**去探模型列表（x-api-key + anthropic-version + /v1/models），
+	// 失败模式是「静默按错协议探测」。这里在 switch 前拦下未知取值；空串保留既有
+	// 语义（缺省 = anthropic）。
+	if provider != "" && !llmregistry.IsKnownFormat(provider) {
+		writeJSON(w, 200, map[string]any{"ok": false,
+			"error": "未知的线协议 provider：" + provider + "（可用：" + strings.Join(llmregistry.KnownFormats, "|") + "）"})
+		return
+	}
 	var candidates []candidate
 	switch provider {
 	case "openai", "openai-responses":
