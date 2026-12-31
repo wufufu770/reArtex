@@ -42,6 +42,61 @@ jobs:
       ARTEX_PG_DSN: postgres://artex:artex@localhost:5432/artex?sslmode=disable
     steps:
       - uses: actions/checkout@v4
+      # 卡17：runner 默认 DNS（127.0.0.53）不解析 *.example.com / *.invalid 等
+      # 测试域名，而 netguard / traffic 的解析后 IP 段守卫测试依赖这些主机名；
+      # 这里仅提供确定性 /etc/hosts 解析（198.18.2.x），不改被测代码与任何安全判定。
+      - name: 固定测试域名解析（netguard / traffic 测试依赖主机名解析）
+        run: |
+          set -eu
+          while read -r ip host; do
+            [ -n "$ip" ] || continue
+            printf '%s\t%s\n' "$ip" "$host" | sudo tee -a /etc/hosts >/dev/null
+          done <<'HOSTS'
+          198.18.2.31 a.example.com
+          198.18.2.32 mirror.assets.example.com
+          198.18.2.33 b.example.com
+          198.18.2.34 allowed.example.com
+          198.18.2.36 anything.example.com
+          198.18.2.37 out-of-scope.invalid
+          198.18.2.100 a.assets.example.com
+          198.18.2.101 again.example.com
+          198.18.2.102 api.example.com
+          198.18.2.103 app.example.com
+          198.18.2.104 assets.example.com
+          198.18.2.105 blocked.example.com
+          198.18.2.106 bulk.example.com
+          198.18.2.107 c.example.com
+          198.18.2.108 card.example.com
+          198.18.2.109 compact.example.com
+          198.18.2.110 d.example.com
+          198.18.2.111 evil.example.com
+          198.18.2.112 first.example.com
+          198.18.2.113 fts.example.test
+          198.18.2.114 keep.example.com
+          198.18.2.115 legacy.example.com
+          198.18.2.116 live.example.com
+          198.18.2.117 new.example.com
+          198.18.2.118 notassets.example.com
+          198.18.2.119 old.example.com
+          198.18.2.120 orphan.example.com
+          198.18.2.121 other.example.com
+          198.18.2.122 override.example.com
+          198.18.2.123 perm.example.com
+          198.18.2.124 plain.example.com
+          198.18.2.125 post.example.com
+          198.18.2.126 proxy.example.com
+          198.18.2.127 reclaim-block.example.com
+          198.18.2.128 score.example.com
+          198.18.2.129 second.example.com
+          198.18.2.130 sentinel.example.com
+          198.18.2.131 shared.example.com
+          198.18.2.132 status.example.com
+          198.18.2.133 target.example.com
+          198.18.2.134 target.test
+          198.18.2.135 third.example.com
+          HOSTS
+          getent hosts a.example.com
+
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
@@ -380,6 +435,61 @@ jobs:
       ARTEX_PG_DSN: postgres://artex:artex@localhost:5432/artex?sslmode=disable
     steps:
       - uses: actions/checkout@v4
+      # 卡17：runner 默认 DNS（127.0.0.53）不解析 *.example.com / *.invalid 等
+      # 测试域名，而 netguard / traffic 的解析后 IP 段守卫测试依赖这些主机名；
+      # 这里仅提供确定性 /etc/hosts 解析（198.18.2.x），不改被测代码与任何安全判定。
+      - name: 固定测试域名解析（netguard / traffic 测试依赖主机名解析）
+        run: |
+          set -eu
+          while read -r ip host; do
+            [ -n "$ip" ] || continue
+            printf '%s\t%s\n' "$ip" "$host" | sudo tee -a /etc/hosts >/dev/null
+          done <<'HOSTS'
+          198.18.2.31 a.example.com
+          198.18.2.32 mirror.assets.example.com
+          198.18.2.33 b.example.com
+          198.18.2.34 allowed.example.com
+          198.18.2.36 anything.example.com
+          198.18.2.37 out-of-scope.invalid
+          198.18.2.100 a.assets.example.com
+          198.18.2.101 again.example.com
+          198.18.2.102 api.example.com
+          198.18.2.103 app.example.com
+          198.18.2.104 assets.example.com
+          198.18.2.105 blocked.example.com
+          198.18.2.106 bulk.example.com
+          198.18.2.107 c.example.com
+          198.18.2.108 card.example.com
+          198.18.2.109 compact.example.com
+          198.18.2.110 d.example.com
+          198.18.2.111 evil.example.com
+          198.18.2.112 first.example.com
+          198.18.2.113 fts.example.test
+          198.18.2.114 keep.example.com
+          198.18.2.115 legacy.example.com
+          198.18.2.116 live.example.com
+          198.18.2.117 new.example.com
+          198.18.2.118 notassets.example.com
+          198.18.2.119 old.example.com
+          198.18.2.120 orphan.example.com
+          198.18.2.121 other.example.com
+          198.18.2.122 override.example.com
+          198.18.2.123 perm.example.com
+          198.18.2.124 plain.example.com
+          198.18.2.125 post.example.com
+          198.18.2.126 proxy.example.com
+          198.18.2.127 reclaim-block.example.com
+          198.18.2.128 score.example.com
+          198.18.2.129 second.example.com
+          198.18.2.130 sentinel.example.com
+          198.18.2.131 shared.example.com
+          198.18.2.132 status.example.com
+          198.18.2.133 target.example.com
+          198.18.2.134 target.test
+          198.18.2.135 third.example.com
+          HOSTS
+          getent hosts a.example.com
+
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
