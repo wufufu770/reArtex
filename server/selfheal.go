@@ -356,15 +356,18 @@ func (e *Engine) selfHealEnqueueWeakFindings(t *Task, intentID int64) {
 	if len(ids) == 0 {
 		return
 	}
-	enqueued := 0
+	// 逐条入队失败不能只 log：计数并在收尾行里报出来（stall_lint L3 要求错误分支
+	// 计数/审计/暂停之一）。仍是 best-effort——不因单条失败中断其余条目。
+	enqueued, failed := 0, 0
 	for _, id := range ids {
 		if err := pg.EnqueueFindingValidationIfVerifiable(ctx, id); err != nil {
 			log.Printf("[selfheal] task %s finding #%d 入验证队列失败（忽略）: %v", t.ID, id, err)
+			failed++
 			continue
 		}
 		enqueued++
 	}
-	log.Printf("[selfheal] task %s 意图 #%d 证据不足 → 关联 finding %d 条已交验证面门控（受理 %d 条）", t.ID, intentID, len(ids), enqueued)
+	log.Printf("[selfheal] task %s 意图 #%d 证据不足 → 关联 finding %d 条已交验证面门控（受理 %d 条，失败 %d 条）", t.ID, intentID, len(ids), enqueued, failed)
 }
 
 // auditSelfHeal 落一条自愈审计（打开/停止/标注——绝不静默同款纪律）。
