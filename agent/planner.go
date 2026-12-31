@@ -966,8 +966,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 新意图」段（照 hint/终局收尾的注入通道：拼进本轮 user 输入，不进 system）。
 	// 与硬底线无冲突：硬底线只在 frontier_open=0 时强制产意图，水位条件意味着
 	// open > 水位 ≥ 1。
-	if blk := backlogWatermarkBlock(ts); blk != "" {
-		input += blk
+	backlogBlock := backlogWatermarkBlock(ts)
+	if backlogBlock != "" {
+		input += backlogBlock
 	}
 	// 1B/1C：只读观测挂 ctx + 三层事件记账包裹（不动请求字节与策略）。
 	sessionKey := prefixSessionKey(ctx)
@@ -977,13 +978,41 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	attachContextLayerCompactor(&opts, sessionKey)
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
-	_, _, err = captureRun(ctx, opts, input,
-		func(r db.Activity) {
+	emitPlanner := func(r db.Activity) {
+		if emit != nil {
+			r.Worker = "planner" // planner activity has no intent_id (it generates them)
+			emit(r)
+		}
+	}
+	_, _, err = captureRun(ctx, opts, input, emitPlanner)
+	// 硬底线确定性闸（agent/planner_floor_gate.go）：提示词里的「目标未达成 +
+	// 无在途意图时必须产出意图」此前没有代码级后果——模型不照做，任务就静默
+	// 停摆到下一次唤醒。这里按图判定，违反则起**一次**有界纠正轮，仍违反只留痕。
+	// 例外与提示词口径一致：收尾评估轮（wrapup）、终局轮（工具面已摘 add_intent）、
+	// 积压水位触发（本轮禁止新增方向）、本轮已判目标达成 ⇒ 闸不动作。
+	if err == nil && !wrapupRound && !tc.Final && backlogBlock == "" && !tsx.GoalMet {
+		if violated, ok := plannerFloorViolation(ts); ok && violated {
+			log.Printf("[planner-floor] task %d 硬底线被违反（目标未达成且无在途意图）", taskID)
 			if emit != nil {
-				r.Worker = "planner" // planner activity has no intent_id (it generates them)
-				emit(r)
+				emit(db.Activity{Worker: "planner", Kind: "text", Summary: "【硬底线违规】本轮未产出意图且目标未达成，起一次纠正轮"})
 			}
-		})
+			// 有界：只纠正一次；任务 deadline 已夹逼本轮时长（clamped）时不多跑一轮。
+			if !clamped {
+				_, _, rerr := captureRun(ctx, opts,
+					input+plannerFloorCorrectiveInput(p.markGoalUnreachable != nil), emitPlanner)
+				if rerr != nil {
+					log.Printf("[planner-floor] task %d 纠正轮失败（按停摆留痕）: %v", taskID, rerr)
+				}
+			}
+			if still, ok := plannerFloorViolation(ts); ok && still && !tsx.GoalMet {
+				log.Printf("[planner-floor] task %d 纠正轮后仍停摆（硬底线未满足），仅留痕不再重试", taskID)
+				if emit != nil {
+					emit(db.Activity{Worker: "planner", Kind: "text", IsError: true,
+						Summary: "【硬底线未满足】纠正轮后仍无在途意图且目标未达成：任务停摆，等下一次唤醒"})
+				}
+			}
+		}
+	}
 	// D-02（0.15.127）：本轮规划结束写一条 DAG 快照检查点（每轮一个；意图结算侧
 	// 的检查点在 engine 迁移咽喉点）。best-effort——检查点是加速物不是权威。
 	writePlannerCheckpoint(taskID, ts)
