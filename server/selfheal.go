@@ -95,13 +95,22 @@ func (e *Engine) selfHealOnSettlement(t *Task, intent *db.Node, state string, re
 	case healFail:
 		return // 已终态，不恢复
 	case healEscalate:
-		// 升级人工（D-12 未落地前=人工日志；「绝不静默」同款：日志必落）。
+		// 升级人工（D-12 异常中心未落地 ⇒ 仍是人工日志；但「绝不静默」要求可审计，
+		// 原先只有 log.Printf、没有审计事件 ⇒ 升级事件在审计链上查不到）。这里补上
+		// 审计落库，动作与既有 evidence_weak / retry_exhausted 同款，不改任何判定。
 		log.Printf("[selfheal] task %s 意图 #%d 失败升级人工（%s，终态 %s）——需人工判定是否重派", t.ID, intent.ID, fail.Kind, state)
+		e.auditSelfHeal(t, intent.ID, "escalate", fmt.Sprintf("%s（终态 %s）", fail.Kind, state))
 		return
 	case healVerifyQueueAnnot:
-		// EVIDENCE_WEAK：验证队列标注（E-05 验证面未落地前，标注+终态维持）。
+		// EVIDENCE_WEAK：证据不足 → 终态维持 + 本意图产出的 finding 送验证队列。
+		// 注释原先写「E-05 验证面未落地前，标注+终态维持」——E-05 早已落地
+		// （db/finding_validation_queue.go + EnqueueFindingValidationIfVerifiable），
+		// 而 agent/worker_errors.go 对 ErrEvidenceWeak 的语义就是「进验证队列」，
+		// 于是这条分支一直停在「只标注」：审计记了、队列里没有，验证 worker 永远
+		// 看不到这些证据不足的 finding。这里把闭环接上。
 		log.Printf("[selfheal] task %s 意图 #%d 证据不足（EVIDENCE_WEAK），终态 %s 维持、待验证面接手", t.ID, intent.ID, state)
 		e.auditSelfHeal(t, intent.ID, "evidence_weak", string(fail.Kind))
+		e.selfHealEnqueueWeakFindings(t, intent.ID)
 		return
 	case healRetryCheckpoint, healRetryOtherModel:
 		// 可重试：显式计账 → 预算判定 → requeue。
@@ -306,6 +315,56 @@ func planRetryBudget(ps *db.PlanStore, intentID int64) (used, maxN int, err erro
 		}
 	}
 	return 0, 0, nil
+}
+
+// selfHealEnqueueWeakFindings 把某意图产出的 finding 送进验证队列（E-05）。
+//
+// 关联口径：findings.node_id → exploration_nodes(id)，即产出该 finding 的意图。
+// 入队走 EnqueueFindingValidationIfVerifiable——finding 不存在 / 不在待验证状态 /
+// 验证 worker 关闭时它都是 no-op，因此这里**不**自行判定该不该验，只把「证据不足」
+// 这个信号交给验证面的既有门控，绝不绕过它直接写队列行。
+//
+// best-effort：任何失败只记日志，不影响结算本身（与本文件既有纪律一致）。
+func (e *Engine) selfHealEnqueueWeakFindings(t *Task, intentID int64) {
+	pg := e.selfHealRunStepsDB(t)
+	if pg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := pg.QueryContext(ctx, "SELECT id FROM findings WHERE node_id=$1 ORDER BY id", intentID)
+	if err != nil {
+		log.Printf("[selfheal] task %s 意图 #%d 读取关联 finding 失败（跳过入验证队列）: %v", t.ID, intentID, err)
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			log.Printf("[selfheal] task %s 意图 #%d 扫描关联 finding 失败（跳过入验证队列）: %v", t.ID, intentID, err)
+			return
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		log.Printf("[selfheal] task %s 意图 #%d 遍历关联 finding 失败（跳过入验证队列）: %v", t.ID, intentID, err)
+		return
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return
+	}
+	enqueued := 0
+	for _, id := range ids {
+		if err := pg.EnqueueFindingValidationIfVerifiable(ctx, id); err != nil {
+			log.Printf("[selfheal] task %s finding #%d 入验证队列失败（忽略）: %v", t.ID, id, err)
+			continue
+		}
+		enqueued++
+	}
+	log.Printf("[selfheal] task %s 意图 #%d 证据不足 → 关联 finding %d 条已交验证面门控（受理 %d 条）", t.ID, intentID, len(ids), enqueued)
 }
 
 // auditSelfHeal 落一条自愈审计（打开/停止/标注——绝不静默同款纪律）。
