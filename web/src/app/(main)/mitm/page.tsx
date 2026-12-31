@@ -59,7 +59,7 @@ export default function MitmPage() {
   const [appliedHost, setAppliedHost] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [copiedTaskID, setCopiedTaskID] = React.useState<number | null>(null);
-  const [detail, setDetail] = React.useState<{ flow: MitmFlow; req: string; resp: string } | null>(null);
+  const [detail, setDetail] = React.useState<{ flow: MitmFlow; req: string; resp: string; task_id: number } | null>(null);
   const statusSeqRef = React.useRef(0);
   const flowsSeqRef = React.useRef(0);
   const detailSeqRef = React.useRef(0);
@@ -216,7 +216,7 @@ export default function MitmPage() {
     try {
       const d = await api.mitmFlowDetail(pid, flow.id);
       if (seq === detailSeqRef.current && pid === projectIDRef.current) {
-        setDetail({ flow, req: d.req, resp: d.resp });
+        setDetail({ flow, req: d.req, resp: d.resp, task_id: d.task_id });
       }
     } catch (e) {
       if (seq === detailSeqRef.current) toast.error(`读取流量详情失败：${(e as Error).message}`);

@@ -116,7 +116,9 @@ export default function WebfuzzPage() {
       return;
     }
     // 禁止把截断预览 / @blob 标记当作真实 payload 发送：先尝试取回完整正文。
-    const payload = await resolveFullRequest(projectID, request);
+    // replay 手上没有来源流量的任务归属：正文若仍含 @blob 指针，resolveFullRequest 会按
+    // 既有 fail-closed（!taskId 即抛错）拒绝发送，不会把截断标记当真实 payload 发出去。
+    const payload = await resolveFullRequest(projectID, request, 0);
     if (payload === null) return;
     if (extractBlobHash(payload)) {
       toast.error("请求原文仍含 @blob 截断标记，已阻止发送");
