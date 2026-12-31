@@ -48,6 +48,13 @@ type UserTaskRequest struct {
 	// CompanyIDs 是显式授权面：公司 scope（创建时随任务关联）。空 = scope
 	// 缺失 = ErrScopeRequired。
 	CompanyIDs []int64
+	// ScopeSource / ScopeReason 记本次授权面的权威来源与理由，写进
+	// task_scope(source, reason)，与 POST /api/tasks 同口径（operator →
+	// manual + "[operator]" 前缀，见 db.normalizeCompanyScopeProvenance）。
+	// 空 = 沿用 db 层历史默认 manual。**宿主面字段**：由触发入口填，不由
+	// 模型填——db 层「不给模型伪造授权来源的空间」的前提是来源不经模型手。
+	ScopeSource string
+	ScopeReason string
 	// Features 是宿主解析的结构化特征面（AUTO-04）。ScopeKnown 由 EnsureTask
 	// 按 scope 门结果统一置位（宿主传值被覆盖——scope 判定单一事实源）。
 	Features agent.TaskAutoFeatures
@@ -105,7 +112,8 @@ func (i *TaskIntake) EnsureTask(ctx context.Context, sessionID int64, req UserTa
 	}
 	if bound {
 		if t, ok := i.s.m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil {
-			return &TaskIntakeResult{Task: t, Reused: true}, nil
+			// Bound=true：会话的主绑定任务就是它（复用腿不重绑、不重判）。
+			return &TaskIntakeResult{Task: t, Reused: true, Bound: true}, nil
 		}
 	}
 	// ② scope 门（第 5 步唯一不可猜前置）：无显式授权面 → 停止并请求补充
@@ -117,6 +125,8 @@ func (i *TaskIntake) EnsureTask(ctx context.Context, sessionID int64, req UserTa
 	// ③ 创建任务（+探索），显式授权面随任务关联。
 	task, err := i.s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		CompanyIDs:           req.CompanyIDs,
+		CompanyScopeSource:   req.ScopeSource,
+		CompanyScopeReason:   req.ScopeReason,
 		LLMProfileIDs:        req.LLMProfileIDs,
 		TimeoutSeconds:       req.TimeoutSeconds,
 		PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
@@ -132,6 +142,12 @@ func (i *TaskIntake) EnsureTask(ctx context.Context, sessionID int64, req UserTa
 			log.Printf("[task-intake] session %d 绑定任务 %d 失败: %v", sessionID, id, err)
 		} else {
 			res.Bound = ok
+			if ok {
+				// 内存播报路由登记（任务→会话）：本模块持有 *Server 正是为了
+				// 这一步——只写路由缓存，DB 绑定已在上面落库，首个为准语义
+				// 由 db.BindSessionTask 保证。缺这一步任务进展不会镜像进会话。
+				i.s.registerTaskSessionBinding(id, sessionID)
+			}
 		}
 	}
 	// ⑤ 创建后自动判难度/深度/拓扑并落库（AUTO-03 六步的分类器实现；模型

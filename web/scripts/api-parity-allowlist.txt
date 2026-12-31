@@ -41,6 +41,7 @@
 /api/personal/summaries/{} | 内部/运维契约，非用户操作入口
 /api/self-evolve/veto/exports/{} | 外部侧车/脚本契约（按用户裁定保持仓外，不开放 beta UI）
 /api/sessions/attachments/{}/{}/sessions | 内部/运维契约，非用户操作入口
+/api/sessions/{}/task-intake | 会话任务入口（TaskIntake 生产接线）：操作者显式给目标+授权面时由宿主调用的建任务/绑定/自动判定面，beta UI 尚未接入
 /api/side-questions/{}/cancel | 前端经动态路径拼接调用（fetchBlob/side-questions 等），静态 AST 不展开
 /api/strategies/curation | 内部/运维契约，策略库 curator 仲裁只读观测面（晋级/退役由裁决写路径完成），beta UI 不开放
 /api/strategies/edges | 内部/运维契约，策略关系边只读观测面（图谱分析/运维核查），beta UI 不开放

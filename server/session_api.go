@@ -145,6 +145,8 @@ func (s *Server) RegisterSessionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/sessions/{id}/members/{agent}", s.patchSessionMember)
 	mux.HandleFunc("DELETE /api/sessions/{id}/members/{agent}", s.deleteSessionMember)
 	mux.HandleFunc("GET /api/sessions/{id}/presence", s.getSessionPresence)
+	// 会话任务入口（TaskIntake 生产接线，handler 在 server/task_intake_api.go）。
+	mux.HandleFunc("POST /api/sessions/{id}/task-intake", s.sessionTaskIntake)
 	mux.HandleFunc("GET /api/sessions/attachments/{type}/{key}/sessions", s.listSessionsByAttachment)
 }
 
