@@ -5048,7 +5048,26 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		AmberEnabled *bool   `json:"amber_enabled"`
 		AmberBaseURL *string `json:"amber_base_url"`
 	}
-	if err := decode(r, &req); err != nil {
+	// 灵活#2：请求体只读一次——类型化结构体与通用热改键各解一次（decode 只能消费
+	// 一次 body）。上限沿用 decode 的 maxDecodeBodyBytes，语义不变。
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxDecodeBodyBytes))
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var hotRaw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &hotRaw); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// 通用热改面：白名单键按声明类型校验后写库；拒绝表键显式 400（改造前它们与
+	// 未知键一样被静默忽略并返回 200，调用方会以为改成了）。放在类型化分支之前，
+	// 让「整单被拒」发生在任何写入之前。
+	if err := applyHotSettings(s.m.pg, hotRaw); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
