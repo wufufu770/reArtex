@@ -59,7 +59,8 @@ function collectBackend(): Set<string> {
     const src = fs.readFileSync(path.join(serverDir, entry.name), "utf8");
     const bases = new Map<string, string>();
     for (const m of src.matchAll(/^\s*(\w+)\s*:?=\s*"(\/api\/[^"]+)"/gm)) bases.set(m[1], m[2]);
-    for (const m of src.matchAll(/HandleFunc\(/g)) {
+    for (const m of src.matchAll(/(HandleFunc|Handle)\(/g)) {
+      const isPlainHandle = m[1] === "Handle";
       let i = m.index + m[0].length;
       let depth = 1;
       while (i < src.length && depth > 0) {
@@ -84,7 +85,7 @@ function collectBackend(): Set<string> {
       const trimmed = val.trim();
       const mm = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/api\/.+)$/.exec(trimmed);
       if (mm) routes.add(normalize(mm[2]));
-      else if (trimmed.startsWith("/api/")) routes.add(normalize(trimmed)); // 无方法限制注册
+      else if (!isPlainHandle && trimmed.startsWith("/api/")) routes.add(normalize(trimmed)); // 无方法限制注册
     }
     // side_questions.go 的循环注册：mux.HandleFunc(methodVar + "/api/...")
     for (const m of src.matchAll(/mux\.HandleFunc\(\s*(\w+)\s*\+\s*"\s*(\/api\/[^"]+)"/g)) {

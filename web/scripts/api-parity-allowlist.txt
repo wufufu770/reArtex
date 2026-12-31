@@ -16,8 +16,11 @@
 /api/diagnostics | 内部/运维契约，非用户操作入口
 /api/diagnostics/bundle | 内部/运维契约，非用户操作入口
 /api/diagnostics/progress-stall | 内部/运维契约，非用户操作入口
+/api/expansion-tier | 扩容档位治理面（GET 读当前生效档位与 env 封顶及 worker 开关，PUT 热更新档位并受 env 封顶钳制），运维契约，beta UI 不开放
+/api/expansion-tier/refresh | 扩容档位启动快照热加载（从 settings 与 env 重新装载），运维契约，beta UI 不开放
 /api/exploration/findings/dedup-candidates | 内部/运维契约，E-04 同根因人工合并候选读面，由合并裁决侧车/运维消费，beta UI 不开放
 /api/exploration/findings/validation-queue | 内部/运维契约，E-05 自动验证队列状态读面，供复测执行器与运维观测，beta UI 不开放
+/api/exploration/findings/validation-queue/drain | E-05 验证队列显式关闭 worker 后的人工接管收口，运维契约，beta UI 不开放
 /api/exploration/findings/{}/merge | 内部/运维契约，非用户操作入口
 /api/exploration/frontier | 内部/运维契约，非用户操作入口
 /api/gc | 内部/运维契约，非用户操作入口
