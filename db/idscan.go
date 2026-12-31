@@ -211,31 +211,50 @@ func BuiltinIDScanSignatures() []IDScanSignature {
 
 // SeedIDScanSignatures 把内置指纹入库（首插优先：operator 改过的条目不被覆盖）。
 // 回新插入的条数。
+//
+// 一次往返而不是逐条往返：db.Open 每次启动都调它，而首插优先意味着绝大多数
+// 启动是全量 ON CONFLICT DO NOTHING 的空转——逐条 INSERT 把 N 次网络往返摊到
+// 每一次启动上（server 套件实测 741 次 Open）。改成单条 UNNEST 批量插入后语义
+// 不变：校验仍逐条先做（内置条目自身不合规仍是代码错误，直接暴露）、冲突仍是
+// DO NOTHING（operator 改写不被覆盖）、返回值仍是新插入条数。唯一差别是校验
+// 失败时**一条都不插**（原来会留下前 k 条）——内置条目是常量，校验失败只可能是
+// 代码错误，全有或全无比留半份更正确。
 func (d *DB) SeedIDScanSignatures() (int, error) {
 	if err := d.EnsureIDScanSchema(); err != nil {
 		return 0, err
 	}
-	inserted := 0
-	for _, s := range BuiltinIDScanSignatures() {
+	builtins := BuiltinIDScanSignatures()
+	if len(builtins) == 0 {
+		return 0, nil
+	}
+	products := make([]string, 0, len(builtins))
+	fields := make([]string, 0, len(builtins))
+	patterns := make([]string, 0, len(builtins))
+	confidences := make([]string, 0, len(builtins))
+	sources := make([]string, 0, len(builtins))
+	for _, s := range builtins {
 		row := s
 		if err := ValidateIDScanSignature(&row); err != nil {
-			return inserted, err // 内置条目自身不合规=代码错误，直接暴露
+			return 0, err // 内置条目自身不合规=代码错误，直接暴露
 		}
-		res, err := d.Exec(`INSERT INTO idscan_signatures(product, field, pattern, confidence, source)
-VALUES ($1,$2,$3,$4,$5) ON CONFLICT (product, field, pattern) DO NOTHING`,
-			row.Product, row.Field, row.Pattern, row.Confidence, row.Source)
-		if err != nil {
-			return inserted, err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return inserted, fmt.Errorf("读取内置指纹入库结果失败: %w", err)
-		}
-		if n > 0 {
-			inserted++
-		}
+		products = append(products, row.Product)
+		fields = append(fields, row.Field)
+		patterns = append(patterns, row.Pattern)
+		confidences = append(confidences, row.Confidence)
+		sources = append(sources, row.Source)
 	}
-	return inserted, nil
+	res, err := d.Exec(`INSERT INTO idscan_signatures(product, field, pattern, confidence, source)
+SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+ON CONFLICT (product, field, pattern) DO NOTHING`,
+		products, fields, patterns, confidences, sources)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("读取内置指纹入库结果失败: %w", err)
+	}
+	return int(n), nil
 }
 
 // ListIDScanSignatures 读全部指纹（产品名、字段序）。
