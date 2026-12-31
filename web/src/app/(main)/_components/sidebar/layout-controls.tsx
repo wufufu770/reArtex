@@ -3,10 +3,13 @@
 import { GripVertical, Settings } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useSidebarHidden } from "@/hooks/use-sidebar-hidden";
 import { type FontKey, fontOptions } from "@/lib/fonts/registry";
 import type { ContentLayout, NavbarStyle, SidebarCollapsible, SidebarVariant } from "@/lib/preferences/layout";
 import {
@@ -21,6 +24,8 @@ import { persistPreference } from "@/lib/preferences/preferences-storage";
 import { THEME_PRESET_OPTIONS, type ThemeMode, type ThemePreset } from "@/lib/preferences/theme";
 import { applyThemePreset } from "@/lib/preferences/theme-utils";
 import { resetSidebarOrder } from "@/lib/sidebar-order";
+import { deployHiddenSidebarIds, resetSidebarHidden } from "@/lib/sidebar-visibility";
+import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 export function LayoutControls() {
@@ -87,6 +92,17 @@ export function LayoutControls() {
     void persistPreference("font", value);
   };
 
+  // 导航入口可见性（灵活#5）：勾选=显示。部署级隐藏项（sidebar.config.json）
+  // 置灰不可改——那是部署决定，不是用户偏好。
+  const { userHidden, hidden, setUserHidden } = useSidebarHidden();
+  const deployHidden = deployHiddenSidebarIds();
+  const toggleNavItem = (id: string, show: boolean) => {
+    const next = new Set(userHidden);
+    if (show) next.delete(id);
+    else next.add(id);
+    setUserHidden([...next]);
+  };
+
   const handleRestore = () => {
     onThemePresetChange(PREFERENCE_DEFAULTS.theme_preset);
     onThemeModeChange(PREFERENCE_DEFAULTS.theme_mode);
@@ -96,6 +112,7 @@ export function LayoutControls() {
     onSidebarCollapseModeChange(PREFERENCE_DEFAULTS.sidebar_collapsible);
     onFontChange(PREFERENCE_DEFAULTS.font);
     resetSidebarOrder();
+    resetSidebarHidden();
   };
 
   return (
@@ -254,6 +271,37 @@ export function LayoutControls() {
                   OffCanvas
                 </ToggleGroupItem>
               </ToggleGroup>
+            </div>
+
+            <div className="space-y-1">
+              <Label className="font-medium text-xs">导航入口</Label>
+              <ScrollArea className="h-48 rounded-md border p-2">
+                {sidebarItems.map((group) => (
+                  <div key={group.id} className="mb-2 last:mb-0">
+                    {group.label && <p className="text-[11px] text-muted-foreground">{group.label}</p>}
+                    {group.items.map((item) => (
+                      <div key={item.id} className="flex items-center gap-2 py-0.5 text-xs">
+                        <Checkbox
+                          aria-label={item.title}
+                          checked={!hidden.has(item.id)}
+                          disabled={deployHidden.includes(item.id)}
+                          onCheckedChange={(v) => toggleNavItem(item.id, v === true)}
+                        />
+                        <span>{item.title}</span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </ScrollArea>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="w-full text-xs"
+                onClick={() => resetSidebarHidden()}
+              >
+                恢复全部显示
+              </Button>
             </div>
 
             <Button

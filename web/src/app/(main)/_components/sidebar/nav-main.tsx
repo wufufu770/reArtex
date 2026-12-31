@@ -2,24 +2,19 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+
 import {
   closestCorners,
   DndContext,
   type DragEndEvent,
   PointerSensor,
+  useDroppable,
   useSensor,
   useSensors,
-  useDroppable,
 } from "@dnd-kit/core";
-import { CSS } from "@dnd-kit/utilities";
-import {
-  SortableContext,
-  useSortable,
-  verticalListSortingStrategy,
-} from "@dnd-kit/sortable";
-import Link from "next/link";
-import { usePathname } from "next/navigation";
-
+import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { ChevronRight, GripVertical } from "lucide-react";
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -43,15 +38,17 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { useSidebarHidden } from "@/hooks/use-sidebar-hidden";
 import { api } from "@/lib/api";
 import {
   applySidebarOrder,
   loadSidebarOrder,
   moveSidebarItem,
-  saveSidebarOrder,
   SIDEBAR_ORDER_RESET_EVENT,
   type SidebarOrderMap,
+  saveSidebarOrder,
 } from "@/lib/sidebar-order";
+import { applySidebarVisibility } from "@/lib/sidebar-visibility";
 import { cn } from "@/lib/utils";
 import { visibleSetInterval } from "@/lib/visible-interval";
 import type {
@@ -98,6 +95,17 @@ interface NavCollapsibleItemProps {
   readonly isSubItemActive: (url: string) => boolean;
 }
 
+// dnd-kit 的 CSS.Transform.toString（@dnd-kit/utilities v3.2.2）内联版：
+// 该包是 @dnd-kit/sortable 的传递依赖、未在 package.json 声明，biome 的
+// noUndeclaredDependencies 会报错。这里按原实现逐字复刻（Math.round + scaleX/
+// scaleY 分离），行为不变；改动只是把一个 3 行纯函数从幽灵依赖里搬出来。
+function transformToCss(t: { x: number; y: number; scaleX: number; scaleY: number } | null): string | undefined {
+  if (!t) return undefined;
+  const tx = t.x ? Math.round(t.x) : 0;
+  const ty = t.y ? Math.round(t.y) : 0;
+  return `translate3d(${tx}px, ${ty}px, 0) scaleX(${t.scaleX}) scaleY(${t.scaleY})`;
+}
+
 function CollapsedIconFallback({ title }: { title: string }) {
   return (
     <span className="flex size-4 shrink-0 items-center justify-center rounded-xs font-medium text-[10px] outline">
@@ -124,16 +132,32 @@ export function NavMain({ items }: NavMainProps) {
   // 同 URL 双入口消歧（0.13.7，审查 F7）：「业务建模」与「偏锋探索」共享
   // /function/business-graph——按 pathname 判定两者同时高亮。记录最近点击的
   // 入口 id；刚进入（未点击）时只亮同 URL 组的第一个。
+  // 自定义排序（0.17.87）：拖拽调整上下顺序（组内/跨组），顺序存 localStorage；
+  // 「恢复默认排序」清存储后经 SIDEBAR_ORDER_RESET_EVENT 立即回默认序。
+  const [order, setOrder] = React.useState<SidebarOrderMap>({});
+  React.useEffect(() => {
+    setOrder(loadSidebarOrder());
+    const onReset = () => setOrder(loadSidebarOrder());
+    window.addEventListener(SIDEBAR_ORDER_RESET_EVENT, onReset);
+    return () => window.removeEventListener(SIDEBAR_ORDER_RESET_EVENT, onReset);
+  }, []);
+  const merged = React.useMemo(() => applySidebarOrder(items, order), [items, order]);
+  // 可见性配置（部署级 sidebar.config.json ∪ 用户级 localStorage）：**只在渲染时
+  // 过滤**，排序仍按全部条目算（拖拽落点也按全部条目）——所以取消隐藏后条目
+  // 回到它原来的位置，不会被甩到组末。
+  const { hidden } = useSidebarHidden();
+  const visible = React.useMemo(() => applySidebarVisibility(merged, hidden), [merged, hidden]);
+
   const [activeEntryId, setActiveEntryId] = React.useState<string | null>(null);
   const firstLinkIdForUrl = React.useMemo(() => {
     const m = new Map<string, string>();
-    for (const g of items) {
+    for (const g of visible) {
       for (const it of g.items) {
         if (!hasSubItems(it) && !m.has(it.url)) m.set(it.url, it.id);
       }
     }
     return m;
-  }, [items]);
+  }, [visible]);
 
   const isItemActive = (item: NavMainItem) => {
     if (hasSubItems(item)) {
@@ -141,7 +165,7 @@ export function NavMain({ items }: NavMainProps) {
     }
 
     if (path !== item.url) return false;
-    const ambiguous = items.some((g) =>
+    const ambiguous = visible.some((g) =>
       g.items.some((it) => !hasSubItems(it) && it.url === item.url && it.id !== item.id),
     );
     if (!ambiguous) return true;
@@ -156,17 +180,6 @@ export function NavMain({ items }: NavMainProps) {
   const isSubmenuOpen = (item: NavMainParentItem) => {
     return item.subItems.some((sub) => path.startsWith(sub.url));
   };
-
-  // 自定义排序（0.17.87）：拖拽调整上下顺序（组内/跨组），顺序存 localStorage；
-  // 「恢复默认排序」清存储后经 SIDEBAR_ORDER_RESET_EVENT 立即回默认序。
-  const [order, setOrder] = React.useState<SidebarOrderMap>({});
-  React.useEffect(() => {
-    setOrder(loadSidebarOrder());
-    const onReset = () => setOrder(loadSidebarOrder());
-    window.addEventListener(SIDEBAR_ORDER_RESET_EVENT, onReset);
-    return () => window.removeEventListener(SIDEBAR_ORDER_RESET_EVENT, onReset);
-  }, []);
-  const merged = React.useMemo(() => applySidebarOrder(items, order), [items, order]);
   const { state, isMobile } = useSidebar();
   const dragDisabled = state === "collapsed" && !isMobile;
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
@@ -183,7 +196,7 @@ export function NavMain({ items }: NavMainProps) {
 
   return (
     <DndContext sensors={sensors} collisionDetection={closestCorners} onDragEnd={onDragEnd}>
-      {merged.map((group) => (
+      {visible.map((group) => (
         <SortableContext
           key={group.id}
           items={group.items.map((item) => item.id)}
@@ -226,15 +239,7 @@ function GroupDropZone({ groupId, children }: { groupId: number; children: React
 }
 
 // SortableRow 是一条可拖拽的导航行：拖拽只走手柄（行内点击照常跳转）。
-function SortableRow({
-  id,
-  disabled,
-  children,
-}: {
-  id: string;
-  disabled: boolean;
-  children: React.ReactNode;
-}) {
+function SortableRow({ id, disabled, children }: { id: string; disabled: boolean; children: React.ReactNode }) {
   const { setNodeRef, transform, transition, listeners, attributes, isDragging } = useSortable({
     id,
     disabled,
@@ -242,7 +247,7 @@ function SortableRow({
   return (
     <div
       ref={setNodeRef}
-      style={{ transform: CSS.Transform.toString(transform), transition }}
+      style={{ transform: transformToCss(transform), transition }}
       className={cn("group/row relative", isDragging && "z-50 opacity-70")}
     >
       {children}
@@ -251,7 +256,7 @@ function SortableRow({
           type="button"
           {...listeners}
           {...attributes}
-          className="absolute top-1/2 right-5 z-10 -translate-y-1/2 cursor-grab touch-none rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/row:opacity-100 active:cursor-grabbing"
+          className="absolute top-1/2 right-5 z-10 -translate-y-1/2 cursor-grab touch-none rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground active:cursor-grabbing group-hover/row:opacity-100"
           aria-label="拖动调整顺序"
         >
           <GripVertical className="size-3" />
