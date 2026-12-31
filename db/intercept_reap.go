@@ -3,8 +3,8 @@ package db
 // PENDING-REAP-1：僵尸待审审批回收（owner + 心跳，方案 B）。
 //
 // 缺口：intercept_pending 的 pending 行此前没有任何「等待者还在不在」的信息。
-// 进程崩溃/被强杀后，HandleAsk 的 goroutine 随进程消失，行却永远停在 pending：
-// ，审批页被僵尸淹没，任务看起来还在等一个
+// 进程崩溃/被强杀后，HandleAsk 的 goroutine 随进程消失，行却永远停在 pending，
+// 审批页被僵尸淹没，任务看起来还在等一个
 // 永远不会来的裁决。
 //
 // 方案（owner + 心跳）：

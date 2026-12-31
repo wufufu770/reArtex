@@ -14,8 +14,8 @@ import (
 // EXISTS 对热表拿 ACCESS EXCLUSIVE）。
 //
 // 修法不是给 Open 加进程级一次性闸：那是项目刻意保留的自愈契约（见
-// db/auto_migration_acceptance_test.go：丢列后下一个 Open 必须把列补回来）。
-// ，因为自愈没了。
+// db/auto_migration_acceptance_test.go：丢列后下一个 Open 必须把列补回来）——
+// 加进程级一次性闸等于把这条自愈契约丢掉。
 // 正确做法是分入口：Open（启动期，补 schema）+ OpenRuntime（运行期，不碰 DDL）。
 //
 // 观测手段：拿一张只由某层 Ensure*Schema 建的表当哨兵（db/thinking_flag.go 的

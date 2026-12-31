@@ -218,6 +218,7 @@ jobs:
   #
   # 卡13：历史 blob 与旧提交信息命中 scan-sensitive（规则/豁免名单/历史均不动）。
   # 用户 2026-12-30 拍板：门禁红但 release 包必须出，故本 job 仅 continue-on-error: true。
+  secret-scan:
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
