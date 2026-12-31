@@ -201,6 +201,76 @@ func databaseEpochKey(ctx context.Context, conn *sql.Conn, dsn string) (string, 
 	return fmt.Sprintf("%s#oid=%d", base, oid), nil
 }
 
+// schemaLayersApplied 记录某个【数据库】的全量 DDL 层（各 Ensure*Schema）已经
+// 应用完成，以及应用完成那一刻的目录指纹。键与 schemaApplied 同（库身份+oid）。
+//
+// 为什么需要它：schemaApplied 只闸住 schema.sql + seedBuiltins，而其后还有 93 个
+// Ensure*Schema 一直裸跑在每一次 db.Open 上。它们各自「已就位」标记的键是**连接池
+// 指针**，而每次 Open 都新建池 ⇒ 标记必然全 miss ⇒ 93 层 DDL 每次都真跑一遍
+// （db.OpenRuntime 的注释已实测记录过这个代价：ALTER TABLE ... ADD COLUMN IF NOT
+// EXISTS 对 tasks/findings/assets 等热表拿 ACCESS EXCLUSIVE，阻塞该表全部读写）。
+//
+// 为什么不能像 schemaApplied 那样「按库无条件只做一次」：自愈契约要求「丢列后
+// 下一个 Open 必须把列补回来」（db/auto_migration_acceptance_test.go 把它当契约
+// 钉住，且仓内多处以 DROP COLUMN/TABLE/INDEX/CONSTRAINT/TRIGGER 造 pre-upgrade
+// 形状再靠下一次 Open 还原）。纯 memo 会把这条契约打断。
+//
+// ⇒ 这里用**目录指纹**做闸：记录应用完成后的 public schema 目录指纹（表/列/索引/
+// 约束/触发器），下次 Open 先重算指纹，一致才跳过。目录有任何漂移（人工丢列、测试
+// 造 pre-upgrade 形状、别的进程改了库）都会让指纹不等 ⇒ 全量重放，自愈语义逐字
+// 保留。指纹算不出来时同样全量重放（fail-safe，绝不因优化而漏建表）。
+//
+// 边界：memo 只在**进程内**有效 ⇒ 进程重启后第一次 Open 仍然全量重放，存量库升级
+// 的自愈路径不受影响。
+var schemaLayersApplied sync.Map
+
+// schemaCatalogFingerprint 计算 public schema 的结构指纹（表/视图/物化视图、列、
+// 索引、约束、触发器）。只读 pg_catalog，任何角色都可执行。
+//
+// 刻意**不**纳入：函数体、行数据、序列当前值、统计信息——这些不属于「DDL 层是否
+// 已就位」的判定面，纳入只会让指纹无谓失配。
+const schemaCatalogFingerprintSQL = `
+SELECT md5(COALESCE(string_agg(part, E'
+' ORDER BY part), ''))
+FROM (
+	SELECT 'rel:' || c.relkind::text || ':' || c.relname AS part
+	  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+	 WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm')
+	UNION ALL
+	SELECT 'col:' || c.relname || '.' || a.attname
+	  FROM pg_attribute a
+	  JOIN pg_class c ON c.oid = a.attrelid
+	  JOIN pg_namespace n ON n.oid = c.relnamespace
+	 WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+	   AND a.attnum > 0 AND NOT a.attisdropped
+	UNION ALL
+	SELECT 'idx:' || i.relname
+	  FROM pg_index x
+	  JOIN pg_class i ON i.oid = x.indexrelid
+	  JOIN pg_class c ON c.oid = x.indrelid
+	  JOIN pg_namespace n ON n.oid = c.relnamespace
+	 WHERE n.nspname = 'public'
+	UNION ALL
+	SELECT 'con:' || con.contype::text || ':' || con.conname
+	  FROM pg_constraint con JOIN pg_namespace n ON n.oid = con.connamespace
+	 WHERE n.nspname = 'public'
+	UNION ALL
+	SELECT 'trg:' || t.tgname
+	  FROM pg_trigger t
+	  JOIN pg_class c ON c.oid = t.tgrelid
+	  JOIN pg_namespace n ON n.oid = c.relnamespace
+	 WHERE n.nspname = 'public' AND NOT t.tgisinternal
+) s
+`
+
+func schemaCatalogFingerprint(ctx context.Context, conn *sql.Conn) (string, error) {
+	var fp string
+	if err := conn.QueryRowContext(ctx, schemaCatalogFingerprintSQL).Scan(&fp); err != nil {
+		return "", err
+	}
+	return fp, nil
+}
+
 func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action func(*sql.Conn) error) (err error) {
 	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
@@ -545,525 +615,555 @@ func Open(dsn string) (*DB, error) {
 			}
 			schemaApplied.Store(schemaKey, struct{}{})
 		}
-		// 群组预算 DDL：与 db/schema.sql 并行应用（见 db/quota.go 的
-		// EnsureQuotaSchema）。预算表外键指向 chat_groups，因此它内部会先
-		// 补齐群聊 DDL。
-		if err := schemaDB.EnsureQuotaSchema(); err != nil {
-			return fmt.Errorf("apply quota schema: %w", err)
-		}
-		// 记忆层（方案 B）DDL：append-only 的版本化记忆索引，走独立幂等文件
-		// （db/schema_memory.sql）。启动时接 ⇒ 库里没有这张表这件事在启动期就暴露，
-		// 而不是等某个接口运行期才报「关系不存在」。
-		if err := schemaDB.EnsureMemorySchema(); err != nil {
-			return fmt.Errorf("apply memory schema: %w", err)
-		}
-		// 奇点循环执行层（方案 v10 §12+§16 批次 F2-F5）DDL：intent_predictions /
-		// contradictions / gaps 三表，走独立幂等文件（db/schema_loop.sql）。
-		// 启动时接的理由与其余 Ensure*Schema 相同：库里没表这件事要在启动期暴露，
-		// 而不是等矛盾检测器在 worker 终态路径上运行期报「关系不存在」。
-		if err := schemaDB.EnsureLoopSchema(); err != nil {
-			return fmt.Errorf("apply loop schema: %w", err)
-		}
-		// 经验权重卡（方案 v10 §6 T1/X1）DDL：experience_weights 记账表。
-		// ⚠️ v0.9.16 事故：这层漏接启动流程 ⇒ 生产库（受限运行角色）首次记账时
-		// 运行期懒执行 DDL 被 permission denied for schema public 拒掉（日志
-		// 「[legacy] 经验 #N 权重命中记账失败」），经验权重在生产永远记不上。
-		// 与上面 EnsureLoopSchema 同理：必须在启动期用有 DDL 权限的连接建好，
-		// 运行期只标记就位（markRuntimeSchemasReady）。
-		if err := schemaDB.EnsureExperienceWeightSchema(); err != nil {
-			return fmt.Errorf("apply experience weight schema: %w", err)
-		}
-		// finding 级验证态与返工边（方案书 §7 的 P0-2）：三态 + rework 边，
-		// 走独立幂等文件（db/schema_finding_validation.sql）。
-		if err := schemaDB.EnsureFindingValidationSchema(); err != nil {
-			return fmt.Errorf("apply finding validation schema: %w", err)
-		}
-		// 会话实体化 DDL：会话成为第一类对象（sessions / session_members /
-		// session_attachments / session_messages），走独立幂等文件
-		// （db/schema_session.sql）。
+		// ── 全量 DDL 层（93 个 Ensure*Schema）按「库 + 目录指纹」闸 ──────────
 		//
-		// 为什么必须在这里接：会话表不接启动流程 ⇒ 库里没有这几张表 ⇒ 会话相关
-		// 接口全在运行期才报「关系不存在」，而不是启动期就报出来。幂等
-		// （CREATE TABLE IF NOT EXISTS）⇒ 重复调用无副作用。
-		if err := schemaDB.EnsureSessionSchema(); err != nil {
-			return fmt.Errorf("apply session schema: %w", err)
-		}
-		// 策略库（L4）DDL：同样走独立幂等文件（db/schema_strategy.sql）。
+		// 判定：先重算 public schema 的目录指纹，与上次**全部应用完成**时记下的
+		// 指纹逐字节比对；一致才跳过这 93 层。目录有任何漂移（人工丢列、测试造
+		// pre-upgrade 形状、别的进程改了库）⇒ 指纹不等 ⇒ 全量重放，自愈语义逐字
+		// 保留（见 schemaLayersApplied 的说明）。指纹算不出来同样全量重放。
 		//
-		// 为什么必须在这里接：策略表不接启动流程 ⇒ 库里没有这几张表 ⇒
-		// 策略相关接口全在运行期才报「关系不存在」，而不是启动期就报出来。
-		// 失败即启动失败，不静默跳过。
-		if err := schemaDB.EnsureStrategySchema(); err != nil {
-			return fmt.Errorf("apply strategy schema: %w", err)
+		// 闸只在**进程内**有效：进程重启后第一次 Open 仍全量重放，存量库升级的
+		// 自愈路径不受影响。
+		layersApplied := false
+		if fp, fpErr := schemaCatalogFingerprint(context.Background(), conn); fpErr == nil {
+			if prev, ok := schemaLayersApplied.Load(schemaKey); ok && prev.(string) == fp {
+				layersApplied = true
+			}
 		}
-		// 策略库的第二批表（strategy_proposals / strategy_usage /
-		// strategy_replay_corpus / task_strategy_snapshot）的 DDL。
+		if !layersApplied {
+			// 群组预算 DDL：与 db/schema.sql 并行应用（见 db/quota.go 的
+			// EnsureQuotaSchema）。预算表外键指向 chat_groups，因此它内部会先
+			// 补齐群聊 DDL。
+			if err := schemaDB.EnsureQuotaSchema(); err != nil {
+				return fmt.Errorf("apply quota schema: %w", err)
+			}
+			// 记忆层（方案 B）DDL：append-only 的版本化记忆索引，走独立幂等文件
+			// （db/schema_memory.sql）。启动时接 ⇒ 库里没有这张表这件事在启动期就暴露，
+			// 而不是等某个接口运行期才报「关系不存在」。
+			if err := schemaDB.EnsureMemorySchema(); err != nil {
+				return fmt.Errorf("apply memory schema: %w", err)
+			}
+			// 奇点循环执行层（方案 v10 §12+§16 批次 F2-F5）DDL：intent_predictions /
+			// contradictions / gaps 三表，走独立幂等文件（db/schema_loop.sql）。
+			// 启动时接的理由与其余 Ensure*Schema 相同：库里没表这件事要在启动期暴露，
+			// 而不是等矛盾检测器在 worker 终态路径上运行期报「关系不存在」。
+			if err := schemaDB.EnsureLoopSchema(); err != nil {
+				return fmt.Errorf("apply loop schema: %w", err)
+			}
+			// 经验权重卡（方案 v10 §6 T1/X1）DDL：experience_weights 记账表。
+			// ⚠️ v0.9.16 事故：这层漏接启动流程 ⇒ 生产库（受限运行角色）首次记账时
+			// 运行期懒执行 DDL 被 permission denied for schema public 拒掉（日志
+			// 「[legacy] 经验 #N 权重命中记账失败」），经验权重在生产永远记不上。
+			// 与上面 EnsureLoopSchema 同理：必须在启动期用有 DDL 权限的连接建好，
+			// 运行期只标记就位（markRuntimeSchemasReady）。
+			if err := schemaDB.EnsureExperienceWeightSchema(); err != nil {
+				return fmt.Errorf("apply experience weight schema: %w", err)
+			}
+			// finding 级验证态与返工边（方案书 §7 的 P0-2）：三态 + rework 边，
+			// 走独立幂等文件（db/schema_finding_validation.sql）。
+			if err := schemaDB.EnsureFindingValidationSchema(); err != nil {
+				return fmt.Errorf("apply finding validation schema: %w", err)
+			}
+			// 会话实体化 DDL：会话成为第一类对象（sessions / session_members /
+			// session_attachments / session_messages），走独立幂等文件
+			// （db/schema_session.sql）。
+			//
+			// 为什么必须在这里接：会话表不接启动流程 ⇒ 库里没有这几张表 ⇒ 会话相关
+			// 接口全在运行期才报「关系不存在」，而不是启动期就报出来。幂等
+			// （CREATE TABLE IF NOT EXISTS）⇒ 重复调用无副作用。
+			if err := schemaDB.EnsureSessionSchema(); err != nil {
+				return fmt.Errorf("apply session schema: %w", err)
+			}
+			// 策略库（L4）DDL：同样走独立幂等文件（db/schema_strategy.sql）。
+			//
+			// 为什么必须在这里接：策略表不接启动流程 ⇒ 库里没有这几张表 ⇒
+			// 策略相关接口全在运行期才报「关系不存在」，而不是启动期就报出来。
+			// 失败即启动失败，不静默跳过。
+			if err := schemaDB.EnsureStrategySchema(); err != nil {
+				return fmt.Errorf("apply strategy schema: %w", err)
+			}
+			// 策略库的第二批表（strategy_proposals / strategy_usage /
+			// strategy_replay_corpus / task_strategy_snapshot）的 DDL。
+			//
+			// 为什么必须在启动时接：它们的 DDL 写在 Go 字符串常量里（访问层就近定义），
+			// 于是它们原本是**懒执行**的 —— 只有第一次用到该表时才建。懒执行的坏处是
+			// 「库里没有这张表」这件事只在运行期的某个接口上暴露，而不是启动期 ⇒
+			// 排障时看到的是「关系不存在」这种底层报错，而不是「启动期就报出来」。
+			// 幂等（CREATE TABLE IF NOT EXISTS）⇒ 重复调用无副作用。
+			if err := schemaDB.EnsureStrategySnapshotSchema(); err != nil {
+				return fmt.Errorf("apply strategy snapshot schema: %w", err)
+			}
+			// skills/kb 记账与草稿（I-03，0.15.213）+ Veto 评估台账（I-06，0.15.216）
+			// 的 DDL：与上面同一理由接进启动流程——受限运行角色建不了表，懒执行会在
+			// 生产运行期才报 permission denied（db.go v0.9.16 经验权重同款事故形态）。
+			// kb_ledger 外键引用 strategies ⇒ 排在 EnsureStrategySchema 之后。
+			if err := schemaDB.EnsureKBSchema(); err != nil {
+				return fmt.Errorf("apply kb schema: %w", err)
+			}
+			if err := schemaDB.EnsureVetoSchema(); err != nil {
+				return fmt.Errorf("apply veto schema: %w", err)
+			}
+			// 持久 Owner 上下文（J-01，0.15.219）五张表：同一启动期建表纪律。
+			if err := schemaDB.EnsurePersonalSchema(); err != nil {
+				return fmt.Errorf("apply personal schema: %w", err)
+			}
+			// PA-DUET-3：Owner routines 与幂等运行台账（db/schema_personal_routines.sql）。
+			if err := schemaDB.EnsurePersonalRoutinesSchema(); err != nil {
+				return fmt.Errorf("apply personal routines schema: %w", err)
+			}
+			// 职责分离链的 DDL：裁决留痕、待对抗复核队列、工具熔断状态。
+			//
+			// 为什么必须在这里接：不接 ⇒ 库里没有这三张表 ⇒ 闸门写裁决时运行期才报
+			// 「关系不存在」，而不是启动期就报出来。
+			if err := schemaDB.EnsureSoDSchema(); err != nil {
+				return fmt.Errorf("apply sod schema: %w", err)
+			}
+			// 任务拦截规则的 kind 枚举放宽（含命令级唯一索引）：在启动时补一次。
+			// 不能留在写路径上懒执行 —— 重建 CHECK 约束要拿这张热表的表级锁，
+			// 同库并发时互相排队。
+			if err := schemaDB.EnsureTaskInterceptSchema(); err != nil {
+				return fmt.Errorf("apply task intercept schema: %w", err)
+			}
+			// A-10（0.15.76）：intercept_rules.tool_scope 列（按工具限定规则作用域）。
+			// 幂等 ALTER + GIN 索引，启动期补一次即可。
+			if err := schemaDB.EnsureInterceptToolScopeSchema(); err != nil {
+				return fmt.Errorf("apply intercept tool scope schema: %w", err)
+			}
+			// INTERCEPT-EPOCH-1：拦截规则版本 epoch（单行表 + 递增触发器）。
+			// 必须在 applySchema 之后：触发器引用 intercept_rules 与 settings。
+			if err := schemaDB.EnsureInterceptRuleEpochSchema(); err != nil {
+				return fmt.Errorf("apply intercept rule epoch schema: %w", err)
+			}
+			// L-01（0.15.239）：intercept_pending.decision_kind 三档口径（人工/自动/AI）
+			// 列+历史行回填+检索索引。幂等，启动期补一次即可。
+			if err := schemaDB.EnsureInterceptKindSchema(); err != nil {
+				return fmt.Errorf("apply intercept decision kind schema: %w", err)
+			}
+			// PENDING-REAP-1：intercept_pending 的等待者身份 owner + 心跳 heartbeat_at。
+			// 两列可空（归档恢复对旧 archive 缺键填 NULL）；回收扫描靠它们区分活等待
+			// 与僵尸行（见 db/intercept_reap.go）。幂等，启动期补一次即可。
+			if err := schemaDB.EnsureInterceptReapSchema(); err != nil {
+				return fmt.Errorf("apply intercept reap schema: %w", err)
+			}
+			// L-03（0.15.241）：notify_teams + notify_team_routes 团队路由矩阵。
+			// 幂等，启动期补一次即可。
+			if err := schemaDB.EnsureNotifyTeamsSchema(); err != nil {
+				return fmt.Errorf("apply notify teams schema: %w", err)
+			}
+			// NOTIF-IDEM-1a（0.18.93）：notification_deliveries 的 (event_id, channel_id)
+			// 唯一身份 + 历史重复行一次性去重备份。幂等，启动期补一次即可。
+			if err := schemaDB.EnsureNotifyDeliverySchema(); err != nil {
+				return fmt.Errorf("apply notify delivery schema: %w", err)
+			}
+			// L-04（0.15.242）：replay_flows WebFuzz 重放历史。幂等，启动期补一次即可。
+			if err := schemaDB.EnsureReplayFlowsSchema(); err != nil {
+				return fmt.Errorf("apply replay flows schema: %w", err)
+			}
+			// A-13（0.15.82）：凭据熔断状态表（profile+host 维度，冷却窗跨重启）。
+			if err := schemaDB.EnsureCredBreakerSchema(); err != nil {
+				return fmt.Errorf("apply cred breaker schema: %w", err)
+			}
+			// C-01A（0.15.96）：tasks.difficulty / difficulty_reason。列不在
+			// db/schema.sql（RESERVED），taskCols 已引用这两列——漏接启动期会让
+			// 首个任务读在受限角色下报 42703。
+			if err := schemaDB.EnsureTaskDifficultySchema(); err != nil {
+				return fmt.Errorf("apply task difficulty schema: %w", err)
+			}
+			// C-02B（0.15.99）：tasks.execution_mode。列不在 db/schema.sql（RESERVED），
+			// taskCols 已引用该列——漏接启动期会让首个任务读在受限角色下报 42703。
+			if err := schemaDB.EnsureTaskExecutionModeSchema(); err != nil {
+				return fmt.Errorf("apply task execution mode schema: %w", err)
+			}
+			// C-03B：tasks.grade / grade_summary / grade_score。列不在
+			// db/schema.sql（RESERVED），taskCols 已引用这三列——漏接启动期会让
+			// 首个任务读在受限角色下报 42703。
+			if err := schemaDB.EnsureTaskGradeSchema(); err != nil {
+				return fmt.Errorf("apply task grade schema: %w", err)
+			}
+			// AUTO-05（0.17.10）：tasks 的 AUTO 执行档九列。同款理由：taskCols
+			// 已引用，漏接启动期会让首个任务读在受限角色下报 42703。
+			if err := schemaDB.EnsureAutoExecutionSchema(); err != nil {
+				return fmt.Errorf("apply auto execution schema: %w", err)
+			}
+			// CRSI-05（0.17.54）：SIM 主账本五表（evolution_runs/problems/attempts/
+			// eval_trials/lineage）。同款理由：库里没表这件事要在启动期暴露，而不
+			// 是等演化面在运行期报「关系不存在」。幂等 DDL，见 db/schema_evolution.sql。
+			if err := schemaDB.EnsureEvolutionSchema(); err != nil {
+				return fmt.Errorf("apply evolution schema: %w", err)
+			}
+			// AUTO-25（0.17.29）：delete_approvals 删除审批台账（ActionGate 删除
+			// 闸的存储面）。同款理由：库里没表这件事要在启动期暴露，而不是等删除
+			// 闸在运行期报「关系不存在」。幂等 DDL，见 db/schema_delete_approvals.sql。
+			if err := schemaDB.EnsureDeleteApprovalsSchema(); err != nil {
+				return fmt.Errorf("apply delete approvals schema: %w", err)
+			}
+			// AUTO-56（0.18.25）：delete_approval_credentials 删除审批回放凭证（原始
+			// 入参的短期密文 + TTL + 销毁）。同款理由：库里没表这件事要在启动期暴露，
+			// 而不是等回放侧在运行期报「关系不存在」。幂等 DDL，见
+			// db/schema_delete_approval_credentials.sql。
+			if err := schemaDB.EnsureDeleteApprovalCredentialsSchema(); err != nil {
+				return fmt.Errorf("apply delete approval credentials schema: %w", err)
+			}
+			// AUTO-48（0.18.26）：delete_approvals.scope_version（审批单绑定任务授权
+			// 范围版本；回放核销时必须等于当前版本）。同款理由：列不在要在启动期暴露，
+			// 而不是等回放核销在运行期报「列不存在」。幂等 DDL，见
+			// db/schema_delete_approval_scope_version.sql。
+			if err := schemaDB.EnsureDeleteApprovalScopeVersionSchema(); err != nil {
+				return fmt.Errorf("apply delete approval scope version schema: %w", err)
+			}
+			// AUTO-49（0.18.27）：delete_approvals 的状态 CHECK 从五值扩到八值（补
+			// queued / executing / failed）。同款理由：约束没扩要在启动期暴露，而不是
+			// 等批准路径写 queued 时在运行期报 23514。幂等 DDL（已就位则不重排热表
+			// 约束），见 db/schema_delete_approval_states.sql。
+			if err := schemaDB.EnsureDeleteApprovalStatesSchema(); err != nil {
+				return fmt.Errorf("apply delete approval states schema: %w", err)
+			}
+			// AUTO-59（0.18.38）：delete_approvals 的建单侧运行面身份三列（agent_key /
+			// intent_id / working_dir）+ 兜底 CHECK 约束。同款理由：读面统一列序已引用这三
+			// 列，漏接启动期会让首个读在受限角色下报 42703。幂等 DDL（含并发首启的 42710
+			// 捕获），见 db/schema_delete_approval_run_identity.sql。
+			if err := schemaDB.EnsureDeleteApprovalRunIdentitySchema(); err != nil {
+				return fmt.Errorf("apply delete approval run identity schema: %w", err)
+			}
+			// J-05（0.15.223）：task_summaries（任务进度/结果总结，终态收口一次生成）。
+			// 幂等 DDL，见 db/schema_task_summary.sql。
+			if err := schemaDB.EnsureTaskSummarySchema(); err != nil {
+				return fmt.Errorf("apply task summary schema: %w", err)
+			}
+			// K-01（0.15.226）：nuclei 三表（POC 库与订阅，模板只读引用面）。
+			// 幂等 DDL，见 db/schema_nuclei.sql。
+			if err := schemaDB.EnsureNucleiSchema(); err != nil {
+				return fmt.Errorf("apply nuclei schema: %w", err)
+			}
+			// K-02（0.15.228）：recon_sources（外部测绘源凭据层，密文落库）。
+			// 幂等 DDL，见 db/schema_recon.sql。
+			if err := schemaDB.EnsureReconSchema(); err != nil {
+				return fmt.Errorf("apply recon schema: %w", err)
+			}
+			// K-03（0.15.229）：mcp_plugins（插件注册表，前端入口同源相对路径）。
+			// 幂等 DDL，见 db/schema_mcp_plugins.sql。
+			if err := schemaDB.EnsureMCPPluginsSchema(); err != nil {
+				return fmt.Errorf("apply mcp plugins schema: %w", err)
+			}
+			// K-05（0.15.231）：idscan 两表（离线身份扫描的指纹库与候选表）+ 内置指纹
+			// 首插（首插优先，幂等）。见 db/schema_idscan.sql。
+			if err := schemaDB.EnsureIDScanSchema(); err != nil {
+				return fmt.Errorf("apply idscan schema: %w", err)
+			}
+			// K-09（0.15.235）：role_models（六角色模型分配，角色名六值枚举）。
+			// 幂等 DDL，见 db/schema_role_models.sql。
+			if err := schemaDB.EnsureRoleModelsSchema(); err != nil {
+				return fmt.Errorf("apply role models schema: %w", err)
+			}
+			// K-10（0.15.236）：devices（设备登记 + 抓包会话）。幂等 DDL，
+			// 见 db/schema_devices.sql。启动期接入：库里没表这件事要在启动期暴露。
+			if err := schemaDB.EnsureDevicesSchema(); err != nil {
+				return fmt.Errorf("apply devices schema: %w", err)
+			}
+			// K-11（0.15.237）：miniprogram_audits（小程序静态审计结果）。
+			// 幂等 DDL，见 db/schema_miniprogram_audits.sql。
+			if err := schemaDB.EnsureMiniprogramAuditSchema(); err != nil {
+				return fmt.Errorf("apply miniprogram audits schema: %w", err)
+			}
+			// C-04A：findings.impact_level / evidence_level（及自报值、降级原因）。
+			// 列不在 db/schema.sql（RESERVED）。findingSelectCols 已引用这些列，
+			// 漏接会让受限运行角色的第一次发现读报 42703。
+			if err := schemaDB.EnsureFindingLevelsSchema(); err != nil {
+				return fmt.Errorf("apply finding levels schema: %w", err)
+			}
+			// REPRO-SCHEMA-1：findings.reproduction（结构化复现配方）。
+			// GetFinding / ListFindingsForExport 直接 SELECT 该列，漏接启动期会让详情读报 42703。
+			if err := schemaDB.EnsureFindingReproductionSchema(); err != nil {
+				return fmt.Errorf("apply finding reproduction schema: %w", err)
+			}
+			// D-01B/D-02/D-05（0.15.126-128）：Plan DAG 三表 + Supervisor 落库列 +
+			// exploration_nodes.lease_expires_at。认领路径（ClaimIntent 与
+			// claimIntentInTx）与 planning 镜像都引用这些列/表——漏接启动期会让
+			// 第一次认领直接报 42703（2026-11-28 实证：漏接时 auto dispatcher
+			// 测试的群组认领全断）。幂等 DDL，见 db/schema_plan_dag.sql。
+			if err := schemaDB.EnsurePlanDagSchema(); err != nil {
+				return fmt.Errorf("apply plan dag schema: %w", err)
+			}
+			// D-04-W2（0.15.134）：worker 能力注册表（claimNext 能力匹配的数据落点）。
+			// 认领路径按 (task_id, worker_name) 读注册——漏接启动期会让第一次读注册
+			// 直接报 42P01（表不存在），与 Plan DAG 同款教训。幂等 DDL，见
+			// db/schema_worker_capabilities.sql。
+			if err := schemaDB.EnsureWorkerCapabilitiesSchema(); err != nil {
+				return fmt.Errorf("apply worker capabilities schema: %w", err)
+			}
+			// D-04-W3（0.15.135）：worker 结构化共享知识（planner Top-N 注入的数据
+			// 落点）。首次写入在意图 done 结算点——漏接启动期会让第一个 done 意图
+			// 的知识提取报 42P01。受限运行角色建不了表，必须启动期用有 DDL 权限的
+			// 连接建好。幂等 DDL，见 db/schema_worker_knowledge.sql。
+			if err := schemaDB.EnsureWorkerKnowledgeSchema(); err != nil {
+				return fmt.Errorf("apply worker knowledge schema: %w", err)
+			}
+			// D-08-W1（0.15.137）：攻击链续跳映射表（含六条验证语义种子）。首次读
+			// 取在 finding confirmed 的派发点——漏接启动期会让第一个 confirmed
+			// finding 的续跳派发报 42P01。受限运行角色建不了表，必须启动期建。
+			// 幂等 DDL+种子，见 db/schema_chain_hops.sql。
+			if err := schemaDB.EnsureChainHopsSchema(); err != nil {
+				return fmt.Errorf("apply chain hops schema: %w", err)
+			}
+			// D-09-W2（0.15.140）：健康探针结果表（scheduler 60s 节流写，D-10 控制中心
+			// 读）。漏接启动期会让第一轮探针落表报 42P01。受限运行角色建不了表，
+			// 必须启动期建。幂等 DDL，见 db/schema_health.sql。
+			if err := schemaDB.EnsureHealthSchema(); err != nil {
+				return fmt.Errorf("apply health schema: %w", err)
+			}
+			// D-03-W1（0.15.142）：运行档位表（claimNext/runIntent 的 Gate 裁决数据
+			// 落点，D-03-W2 接线）。漏接启动期会让第一次读档报 42P01。受限运行角色
+			// 建不了表，必须启动期建。幂等 DDL，见 db/schema_run_profile.sql。
+			if err := schemaDB.EnsureRunProfileSchema(); err != nil {
+				return fmt.Errorf("apply run profile schema: %w", err)
+			}
+			// D-07-W1（0.15.145）：图读快照表（graphOverviewData 增量改造的落点，
+			// D-07-W2 接线；exploration_nodes 是图权威，本表只是读加速）。漏接启动期
+			// 会让第一次读写快照报 42P01。受限运行角色建不了表，必须启动期建。幂等
+			// DDL，见 db/schema_graph_snapshot.sql。
+			if err := schemaDB.EnsureGraphSnapshotSchema(); err != nil {
+				return fmt.Errorf("apply graph snapshot schema: %w", err)
+			}
+			// D-12-W1（0.15.150）：异常登记表（Exception Center 数据面，D-12-W2 接
+			// 触发点；五类白名单 kind CHECK + llm-proposal 初始 pending_review）。
+			// 漏接启动期会让第一次立案报 42P01。受限运行角色建不了表，必须启动期建。
+			// 幂等 DDL，见 db/schema_exceptions.sql。
+			if err := schemaDB.EnsureExceptionsSchema(); err != nil {
+				return fmt.Errorf("apply exceptions schema: %w", err)
+			}
+			// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
+			// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
+			// 有 DDL 权限的连接建好：受限运行角色建不了表。
+			if err := schemaDB.EnsureLLMRecordsTable(); err != nil {
+				return fmt.Errorf("apply llm_records schema: %w", err)
+			}
+			if err := schemaDB.EnsureLLMUsageTable(); err != nil {
+				return fmt.Errorf("apply llm_usage schema: %w", err)
+			}
+			// 运行度量（P0）：llm_profile_prices 单价表，同为 Go 侧幂等 DDL。
+			if err := schemaDB.EnsureMetricsSchema(); err != nil {
+				return fmt.Errorf("apply metrics schema: %w", err)
+			}
+			// 1A 前缀净成本账本（纯观测旁写）：启动期用迁移连接建表，受限运行角色
+			// 运行期只打就绪标记、免 DDL（db/role.go markRuntimeSchemasReady）。
+			if err := schemaDB.EnsurePrefixUsageSchema(); err != nil {
+				return fmt.Errorf("apply prefix usage schema: %w", err)
+			}
+			// D 组 4A 模型能力契约表（证明式探测只读诊断面）。
+			if err := schemaDB.EnsureModelCapabilities(); err != nil {
+				return fmt.Errorf("apply model capabilities schema: %w", err)
+			}
+			// 传承图（P5，第三张图）：legacy_nodes/edges/usage。
+			if err := schemaDB.EnsureLegacySchema(); err != nil {
+				return fmt.Errorf("apply legacy schema: %w", err)
+			}
+			// 报告中心（/system/reports）：reports 表，独立幂等文件
+			// （db/schema_reports.sql）。正文整篇存库——必须在启动期用有 DDL 权限的
+			// 连接建好（与上方各 Ensure*Schema 同理，受限运行角色建不了表）。
+			if err := schemaDB.EnsureReportsSchema(); err != nil {
+				return fmt.Errorf("apply reports schema: %w", err)
+			}
+			// RC-2/RC-3：出具方设置单例表 + 报告产物元数据列（db/schema_report_settings.sql）。
+			// 含 ALTER TABLE reports，必须排在 EnsureReportsSchema 之后。
+			if err := schemaDB.EnsureReportSettingsSchema(); err != nil {
+				return fmt.Errorf("apply report settings schema: %w", err)
+			}
+			// 后台命令（bg_task，db/bg_task.go）：memo 名单里有但启动序列漏接的第三例
+			//（reports 之后）——主控 bg 命令登记/查询在受限角色下 42P01。同款修法。
+			if err := schemaDB.EnsureBgTaskSchema(); err != nil {
+				return fmt.Errorf("apply bg_task schema: %w", err)
+			}
+			// 业务建模（第三张图）的 DDL：biz_nodes/edges/anchors/layer_diffs/
+			// model_versions 五表（db/schema_biz.sql）。启动期建好的理由同上各层：
+			// 受限运行角色建不了表，懒执行会在建模 agent 第一次写图时报 42P01。
+			if err := schemaDB.EnsureBizSchema(); err != nil {
+				return fmt.Errorf("apply biz schema: %w", err)
+			}
+			// 偏锋探索的 DDL：edge_cells/edge_runs 两表（db/schema_edge.sql）。同上。
+			if err := schemaDB.EnsureEdgeSchema(); err != nil {
+				return fmt.Errorf("apply edge schema: %w", err)
+			}
+			// Task Intelligence 统一领域对象的 DDL：hypotheses / facts /
+			// evidence_refs / capability_executions 四表 + edge_runs、
+			// biz_layer_diffs 的统一身份引用列（db/schema_task_intelligence.sql，
+			// 0.15.63 批次 TI-05）。启动期建好的理由同上各层：受限运行角色建不了
+			// 表，懒执行会在 TI 层第一次写对象时报 42P01。
+			if err := schemaDB.EnsureTaskIntelligenceSchema(); err != nil {
+				return fmt.Errorf("apply task intelligence schema: %w", err)
+			}
+			// 小程序渗透的 DDL：miniprogram_tokens 一表（db/schema_miniprogram.sql）。
+			// 同上——token 池的表要在启动期建好，受限运行角色建不了表。
+			if err := schemaDB.EnsureMiniprogramSchema(); err != nil {
+				return fmt.Errorf("apply miniprogram schema: %w", err)
+			}
+			// 会话单循环硬锁 + 升级提议（0.15.44 #12，db/schema_selfloop.sql）：
+			// conversations.single_loop 列 + task_escalation_proposals 表。启动期
+			// 建好——ListConversations 的 convCols 已含该列，懒执行会让首个会话
+			// 列表请求报 42703（列不存在）。
+			if err := schemaDB.EnsureSelfLoopSchema(); err != nil {
+				return fmt.Errorf("apply selfloop schema: %w", err)
+			}
+			// 意图冲突仲裁的 DDL：intent_conflicts 一表（db/schema_intent2.sql）。
+			// 同上——冲突登记发生在意图派生钩子（确定性层），懒执行会撞 42P01。
+			if err := schemaDB.EnsureIntent2Schema(); err != nil {
+				return fmt.Errorf("apply intent-conflict schema: %w", err)
+			}
+			// 覆盖缺口的 DDL：coverage_gaps 一表（db/schema_gap.sql）。同上——缺口
+			// 对账跑在调度器重扫轮（确定性层），懒执行会撞 42P01。
+			if err := schemaDB.EnsureGapSchema(); err != nil {
+				return fmt.Errorf("apply gap schema: %w", err)
+			}
+			// 方法论配置的 DDL：edge_methodologies 一表（db/schema_edge2.sql）。
+			// 同上——内置本体留代码常量，DB 只存启停/排序覆盖与用户自定义。
+			if err := schemaDB.EnsureEdge2Schema(); err != nil {
+				return fmt.Errorf("apply edge-methodology schema: %w", err)
+			}
+			// ── 懒执行层补接启动期（0.17.83）────────────────────────────────
+			// 以下各层的 Ensure* 原是「首次消费方才建表」的懒执行范式。受限运行角色
+			// （artex_app，无 CREATE）下运行期懒执行 DDL 会被 permission denied for
+			// schema public（SQLSTATE 42501）拒掉——PostgreSQL 对**已存在**的表跑
+			// CREATE TABLE IF NOT EXISTS 也先验 schema 的 CREATE 权限，表在不在都
+			// 过不去（部署日志 [rsi] / [nuclei] / [validation-queue] 三处循环即此）。
+			// v0.9.16 事故同款结论：启动期用迁移连接建好，运行期懒执行由
+			// markRuntimeSchemasReady 变空操作。db/schema_ready_test.go 按函数名
+			// 逐个核对这份接线，漏接即红。
+			//
+			// 群组与策略提案：EnsureQuotaSchema / EnsureStrategySnapshotSchema 内部
+			// 会先带它们（表间外键次序），这里点名调用只为接线一一对应（幂等空跑）。
+			if err := schemaDB.EnsureChatGroupSchema(); err != nil {
+				return fmt.Errorf("apply chat-group schema: %w", err)
+			}
+			if err := schemaDB.EnsureStrategyProposalSchema(); err != nil {
+				return fmt.Errorf("apply strategy-proposal schema: %w", err)
+			}
+			// 会话共享/摘要（db/schema_session_share.sql / schema_session_digest.sql）：
+			// 外键指向 sessions（EnsureSessionSchema 已在上面建好）。
+			if err := schemaDB.EnsureSessionShareSchema(); err != nil {
+				return fmt.Errorf("apply session-share schema: %w", err)
+			}
+			if err := schemaDB.EnsureSessionDigestSchema(); err != nil {
+				return fmt.Errorf("apply session-digest schema: %w", err)
+			}
+			// 记忆向量检索（db/schema_memory_retrieval.sql）：外键指向 memory_index
+			//（EnsureMemorySchema 已建）；pgvector 缺席时其 DO 块自动跳过。
+			if err := schemaDB.EnsureMemoryRetrievalSchema(); err != nil {
+				return fmt.Errorf("apply memory-retrieval schema: %w", err)
+			}
+			// 上下文快照 / CVE 匹配 / 监控源 / 剧本 / 渲染图 / 报告模板：外键都在
+			// 核心 schema 或本组内（monitor→monitor_repos 同文件）。
+			if err := schemaDB.EnsureContextSnapshotSchema(); err != nil {
+				return fmt.Errorf("apply context-snapshot schema: %w", err)
+			}
+			if err := schemaDB.EnsureCVEMatchSchema(); err != nil {
+				return fmt.Errorf("apply cve-match schema: %w", err)
+			}
+			// 任务 3.1：peaksearch 跨任务共享缓存 + 单任务配额（与 knowledge_cache
+			// 同款启动期应用，避免受限运行角色懒执行时 42501/42P01）。
+			if err := schemaDB.EnsurePeakSearchCacheSchema(); err != nil {
+				return fmt.Errorf("apply peak-search-cache schema: %w", err)
+			}
+			if err := schemaDB.EnsureMonitorSchema(); err != nil {
+				return fmt.Errorf("apply monitor schema: %w", err)
+			}
+			if err := schemaDB.EnsurePlaybookSchema(); err != nil {
+				return fmt.Errorf("apply playbook schema: %w", err)
+			}
+			if err := schemaDB.EnsureRenderImagesSchema(); err != nil {
+				return fmt.Errorf("apply render-images schema: %w", err)
+			}
+			if err := schemaDB.EnsureReportTemplatesSchema(); err != nil {
+				return fmt.Errorf("apply report-templates schema: %w", err)
+			}
+			// finding 周边五件（adversarial / attachments / dedup / oracle / 验证队列）：
+			// 外键全部指向 findings / tasks（核心 schema 已建）。
+			if err := schemaDB.EnsureFindingAdversarialSchema(); err != nil {
+				return fmt.Errorf("apply finding-adversarial schema: %w", err)
+			}
+			if err := schemaDB.EnsureFindingAttachmentsSchema(); err != nil {
+				return fmt.Errorf("apply finding-attachments schema: %w", err)
+			}
+			if err := schemaDB.EnsureFindingDedupSchema(); err != nil {
+				return fmt.Errorf("apply finding-dedup schema: %w", err)
+			}
+			if err := schemaDB.EnsureFindingOracleSchema(); err != nil {
+				return fmt.Errorf("apply finding-oracle schema: %w", err)
+			}
+			if err := schemaDB.EnsureFindingValidationQueueSchema(); err != nil {
+				return fmt.Errorf("apply finding-validation-queue schema: %w", err)
+			}
+			// 任务 1.1 统一 BlobStore 的 (task_id, blob_hash) 逻辑归属与单任务配额。
+			if err := schemaDB.EnsureBlobStoreSchema(); err != nil {
+				return fmt.Errorf("apply blobstore schema: %w", err)
+			}
+			// RSI 合并台账（db/schema_rsi.sql）：D-15-W1 卡面「启动期不接线」是当卡
+			// 的单文件 diff 约束（不动 db.go），不是部署语义约束；受限角色部署下首次
+			// 消费方懒执行同样 42501（日志 [rsi] schema 应用失败（下一窗口重试））
+			// ⇒ 按 v0.9.16 同款补接。EnsureRSIMergesSchema 的消费方懒调用面保留
+			//（幂等空跑，首次消费方语义不变）。
+			if err := schemaDB.EnsureRSIMergesSchema(); err != nil {
+				return fmt.Errorf("apply rsi-merges schema: %w", err)
+			}
+			// Go 侧 DDL 五层（knowledge_cache / osv_events / thinking_flag /
+			// token_advisor / token_budget）：DDL 写在 Go 常量里、不在任何 .sql 文件
+			// ⇒ scripts/db-role-bootstrap.sh 补不了（该脚本注释同款结论），只此启动期
+			// 一条接线；tx 走 coordinateWithSchemaMigration，启动锁内自动放行。
+			if err := schemaDB.EnsureKnowledgeCacheSchema(); err != nil {
+				return fmt.Errorf("apply knowledge-cache schema: %w", err)
+			}
+			if err := schemaDB.EnsureOSVEventsSchema(); err != nil {
+				return fmt.Errorf("apply osv-events schema: %w", err)
+			}
+			if err := schemaDB.EnsureThinkingFlagSchema(); err != nil {
+				return fmt.Errorf("apply thinking-flag schema: %w", err)
+			}
+			if err := schemaDB.EnsureTokenAdvisorSchema(); err != nil {
+				return fmt.Errorf("apply token-advisor schema: %w", err)
+			}
+			if err := schemaDB.EnsureTokenBudgetSchema(); err != nil {
+				return fmt.Errorf("apply token-budget schema: %w", err)
+			}
+			// AUTO-45（0.18.21）任务授权范围版本：task_scope_version 表 +
+			// task_scope 行级触发器（INSERT/UPDATE/DELETE，含外键级联删除）+ 历史回填
+			// （db/schema_task_scope_version.sql）。启动期接的理由同上各层：受限运行
+			// 角色建不了表也建不了触发器，懒执行会在第一次范围写入时报 42501/42P01；
+			// 且触发器必须在任何 task_scope 写入之前就位，否则那一段写入的版本会漏记。
+			if err := schemaDB.EnsureTaskScopeVersionSchema(); err != nil {
+				return fmt.Errorf("apply task-scope-version schema: %w", err)
+			}
+			// CARD-08：补全 task_relations / 来源任务软删对 task_scope_version 的覆盖。
+			if err := schemaDB.EnsureScopeVersionRelations(); err != nil {
+				return fmt.Errorf("apply scope-version relations triggers: %w", err)
+			}
+			// D 组 2C：DB 原生幂等步骤账（db/schema_run_steps.sql）。只承载可安全幂等
+			// 重放的业务步骤，不存一次性 SoD 凭证、不进审计链。启动期用迁移连接建好，
+			// 受限运行角色运行期免 DDL（db/role.go markRuntimeSchemasReady 登记）。
+			if err := schemaDB.EnsureRunStepsSchema(); err != nil {
+				return fmt.Errorf("apply run steps schema: %w", err)
+			}
+			// 全部 DDL 层成功 ⇒ 记下此刻的目录指纹。下次同库 Open 指纹一致即整段跳过。
+			// 记的是**应用之后**的指纹，且只在全层成功时记 ⇒ 中途失败下一轮必然重放。
+			if fp, fpErr := schemaCatalogFingerprint(context.Background(), conn); fpErr == nil {
+				schemaLayersApplied.Store(schemaKey, fp)
+			}
+		} // ← 全量 DDL 层闸结束（!layersApplied）
+
+		// ── 数据层（不进目录指纹闸）：每次 Open 都跑 ────────────────────────
 		//
-		// 为什么必须在启动时接：它们的 DDL 写在 Go 字符串常量里（访问层就近定义），
-		// 于是它们原本是**懒执行**的 —— 只有第一次用到该表时才建。懒执行的坏处是
-		// 「库里没有这张表」这件事只在运行期的某个接口上暴露，而不是启动期 ⇒
-		// 排障时看到的是「关系不存在」这种底层报错，而不是「启动期就报出来」。
-		// 幂等（CREATE TABLE IF NOT EXISTS）⇒ 重复调用无副作用。
-		if err := schemaDB.EnsureStrategySnapshotSchema(); err != nil {
-			return fmt.Errorf("apply strategy snapshot schema: %w", err)
-		}
-		// skills/kb 记账与草稿（I-03，0.15.213）+ Veto 评估台账（I-06，0.15.216）
-		// 的 DDL：与上面同一理由接进启动流程——受限运行角色建不了表，懒执行会在
-		// 生产运行期才报 permission denied（db.go v0.9.16 经验权重同款事故形态）。
-		// kb_ledger 外键引用 strategies ⇒ 排在 EnsureStrategySchema 之后。
-		if err := schemaDB.EnsureKBSchema(); err != nil {
-			return fmt.Errorf("apply kb schema: %w", err)
-		}
-		if err := schemaDB.EnsureVetoSchema(); err != nil {
-			return fmt.Errorf("apply veto schema: %w", err)
-		}
-		// 持久 Owner 上下文（J-01，0.15.219）五张表：同一启动期建表纪律。
-		if err := schemaDB.EnsurePersonalSchema(); err != nil {
-			return fmt.Errorf("apply personal schema: %w", err)
-		}
-		// PA-DUET-3：Owner routines 与幂等运行台账（db/schema_personal_routines.sql）。
-		if err := schemaDB.EnsurePersonalRoutinesSchema(); err != nil {
-			return fmt.Errorf("apply personal routines schema: %w", err)
-		}
-		// 职责分离链的 DDL：裁决留痕、待对抗复核队列、工具熔断状态。
-		//
-		// 为什么必须在这里接：不接 ⇒ 库里没有这三张表 ⇒ 闸门写裁决时运行期才报
-		// 「关系不存在」，而不是启动期就报出来。
-		if err := schemaDB.EnsureSoDSchema(); err != nil {
-			return fmt.Errorf("apply sod schema: %w", err)
-		}
-		// 任务拦截规则的 kind 枚举放宽（含命令级唯一索引）：在启动时补一次。
-		// 不能留在写路径上懒执行 —— 重建 CHECK 约束要拿这张热表的表级锁，
-		// 同库并发时互相排队。
-		if err := schemaDB.EnsureTaskInterceptSchema(); err != nil {
-			return fmt.Errorf("apply task intercept schema: %w", err)
-		}
-		// A-10（0.15.76）：intercept_rules.tool_scope 列（按工具限定规则作用域）。
-		// 幂等 ALTER + GIN 索引，启动期补一次即可。
-		if err := schemaDB.EnsureInterceptToolScopeSchema(); err != nil {
-			return fmt.Errorf("apply intercept tool scope schema: %w", err)
-		}
-		// INTERCEPT-EPOCH-1：拦截规则版本 epoch（单行表 + 递增触发器）。
-		// 必须在 applySchema 之后：触发器引用 intercept_rules 与 settings。
-		if err := schemaDB.EnsureInterceptRuleEpochSchema(); err != nil {
-			return fmt.Errorf("apply intercept rule epoch schema: %w", err)
-		}
-		// L-01（0.15.239）：intercept_pending.decision_kind 三档口径（人工/自动/AI）
-		// 列+历史行回填+检索索引。幂等，启动期补一次即可。
-		if err := schemaDB.EnsureInterceptKindSchema(); err != nil {
-			return fmt.Errorf("apply intercept decision kind schema: %w", err)
-		}
-		// PENDING-REAP-1：intercept_pending 的等待者身份 owner + 心跳 heartbeat_at。
-		// 两列可空（归档恢复对旧 archive 缺键填 NULL）；回收扫描靠它们区分活等待
-		// 与僵尸行（见 db/intercept_reap.go）。幂等，启动期补一次即可。
-		if err := schemaDB.EnsureInterceptReapSchema(); err != nil {
-			return fmt.Errorf("apply intercept reap schema: %w", err)
-		}
-		// L-03（0.15.241）：notify_teams + notify_team_routes 团队路由矩阵。
-		// 幂等，启动期补一次即可。
-		if err := schemaDB.EnsureNotifyTeamsSchema(); err != nil {
-			return fmt.Errorf("apply notify teams schema: %w", err)
-		}
-		// NOTIF-IDEM-1a（0.18.93）：notification_deliveries 的 (event_id, channel_id)
-		// 唯一身份 + 历史重复行一次性去重备份。幂等，启动期补一次即可。
-		if err := schemaDB.EnsureNotifyDeliverySchema(); err != nil {
-			return fmt.Errorf("apply notify delivery schema: %w", err)
-		}
-		// L-04（0.15.242）：replay_flows WebFuzz 重放历史。幂等，启动期补一次即可。
-		if err := schemaDB.EnsureReplayFlowsSchema(); err != nil {
-			return fmt.Errorf("apply replay flows schema: %w", err)
-		}
-		// A-13（0.15.82）：凭据熔断状态表（profile+host 维度，冷却窗跨重启）。
-		if err := schemaDB.EnsureCredBreakerSchema(); err != nil {
-			return fmt.Errorf("apply cred breaker schema: %w", err)
-		}
-		// C-01A（0.15.96）：tasks.difficulty / difficulty_reason。列不在
-		// db/schema.sql（RESERVED），taskCols 已引用这两列——漏接启动期会让
-		// 首个任务读在受限角色下报 42703。
-		if err := schemaDB.EnsureTaskDifficultySchema(); err != nil {
-			return fmt.Errorf("apply task difficulty schema: %w", err)
-		}
-		// C-02B（0.15.99）：tasks.execution_mode。列不在 db/schema.sql（RESERVED），
-		// taskCols 已引用该列——漏接启动期会让首个任务读在受限角色下报 42703。
-		if err := schemaDB.EnsureTaskExecutionModeSchema(); err != nil {
-			return fmt.Errorf("apply task execution mode schema: %w", err)
-		}
-		// C-03B：tasks.grade / grade_summary / grade_score。列不在
-		// db/schema.sql（RESERVED），taskCols 已引用这三列——漏接启动期会让
-		// 首个任务读在受限角色下报 42703。
-		if err := schemaDB.EnsureTaskGradeSchema(); err != nil {
-			return fmt.Errorf("apply task grade schema: %w", err)
-		}
-		// AUTO-05（0.17.10）：tasks 的 AUTO 执行档九列。同款理由：taskCols
-		// 已引用，漏接启动期会让首个任务读在受限角色下报 42703。
-		if err := schemaDB.EnsureAutoExecutionSchema(); err != nil {
-			return fmt.Errorf("apply auto execution schema: %w", err)
-		}
-		// CRSI-05（0.17.54）：SIM 主账本五表（evolution_runs/problems/attempts/
-		// eval_trials/lineage）。同款理由：库里没表这件事要在启动期暴露，而不
-		// 是等演化面在运行期报「关系不存在」。幂等 DDL，见 db/schema_evolution.sql。
-		if err := schemaDB.EnsureEvolutionSchema(); err != nil {
-			return fmt.Errorf("apply evolution schema: %w", err)
-		}
-		// AUTO-25（0.17.29）：delete_approvals 删除审批台账（ActionGate 删除
-		// 闸的存储面）。同款理由：库里没表这件事要在启动期暴露，而不是等删除
-		// 闸在运行期报「关系不存在」。幂等 DDL，见 db/schema_delete_approvals.sql。
-		if err := schemaDB.EnsureDeleteApprovalsSchema(); err != nil {
-			return fmt.Errorf("apply delete approvals schema: %w", err)
-		}
-		// AUTO-56（0.18.25）：delete_approval_credentials 删除审批回放凭证（原始
-		// 入参的短期密文 + TTL + 销毁）。同款理由：库里没表这件事要在启动期暴露，
-		// 而不是等回放侧在运行期报「关系不存在」。幂等 DDL，见
-		// db/schema_delete_approval_credentials.sql。
-		if err := schemaDB.EnsureDeleteApprovalCredentialsSchema(); err != nil {
-			return fmt.Errorf("apply delete approval credentials schema: %w", err)
-		}
-		// AUTO-48（0.18.26）：delete_approvals.scope_version（审批单绑定任务授权
-		// 范围版本；回放核销时必须等于当前版本）。同款理由：列不在要在启动期暴露，
-		// 而不是等回放核销在运行期报「列不存在」。幂等 DDL，见
-		// db/schema_delete_approval_scope_version.sql。
-		if err := schemaDB.EnsureDeleteApprovalScopeVersionSchema(); err != nil {
-			return fmt.Errorf("apply delete approval scope version schema: %w", err)
-		}
-		// AUTO-49（0.18.27）：delete_approvals 的状态 CHECK 从五值扩到八值（补
-		// queued / executing / failed）。同款理由：约束没扩要在启动期暴露，而不是
-		// 等批准路径写 queued 时在运行期报 23514。幂等 DDL（已就位则不重排热表
-		// 约束），见 db/schema_delete_approval_states.sql。
-		if err := schemaDB.EnsureDeleteApprovalStatesSchema(); err != nil {
-			return fmt.Errorf("apply delete approval states schema: %w", err)
-		}
-		// AUTO-59（0.18.38）：delete_approvals 的建单侧运行面身份三列（agent_key /
-		// intent_id / working_dir）+ 兜底 CHECK 约束。同款理由：读面统一列序已引用这三
-		// 列，漏接启动期会让首个读在受限角色下报 42703。幂等 DDL（含并发首启的 42710
-		// 捕获），见 db/schema_delete_approval_run_identity.sql。
-		if err := schemaDB.EnsureDeleteApprovalRunIdentitySchema(); err != nil {
-			return fmt.Errorf("apply delete approval run identity schema: %w", err)
-		}
-		// J-05（0.15.223）：task_summaries（任务进度/结果总结，终态收口一次生成）。
-		// 幂等 DDL，见 db/schema_task_summary.sql。
-		if err := schemaDB.EnsureTaskSummarySchema(); err != nil {
-			return fmt.Errorf("apply task summary schema: %w", err)
-		}
-		// K-01（0.15.226）：nuclei 三表（POC 库与订阅，模板只读引用面）。
-		// 幂等 DDL，见 db/schema_nuclei.sql。
-		if err := schemaDB.EnsureNucleiSchema(); err != nil {
-			return fmt.Errorf("apply nuclei schema: %w", err)
-		}
-		// K-02（0.15.228）：recon_sources（外部测绘源凭据层，密文落库）。
-		// 幂等 DDL，见 db/schema_recon.sql。
-		if err := schemaDB.EnsureReconSchema(); err != nil {
-			return fmt.Errorf("apply recon schema: %w", err)
-		}
-		// K-03（0.15.229）：mcp_plugins（插件注册表，前端入口同源相对路径）。
-		// 幂等 DDL，见 db/schema_mcp_plugins.sql。
-		if err := schemaDB.EnsureMCPPluginsSchema(); err != nil {
-			return fmt.Errorf("apply mcp plugins schema: %w", err)
-		}
-		// K-05（0.15.231）：idscan 两表（离线身份扫描的指纹库与候选表）+ 内置指纹
-		// 首插（首插优先，幂等）。见 db/schema_idscan.sql。
-		if err := schemaDB.EnsureIDScanSchema(); err != nil {
-			return fmt.Errorf("apply idscan schema: %w", err)
-		}
+		// 这两件事改的是**行**不是目录结构，指纹看不见它们的漂移，因此不能被
+		// 「目录没变」这个判据跳过：
+		//   - SeedIDScanSignatures：内置指纹首插优先（operator 改过的条目不被
+		//     覆盖）。指纹库被清空后，下一次 Open 必须补回来。
+		//   - MigrateLLMPoolOptIn：LLM 轮询池成员语义的一次性数据迁移（水位
+		//     防重跑，db/config.go）——非激活配置退出故障转移链（pool_exclude=
+		//     true）。迁移前凡配了 key 的配置自动进链，激活只定链首，全局路径
+		//     一报错就被静默切到从未激活的配置；与其他 Ensure* 同理必须在启动期
+		//     做，不能等第一个 failover 请求把流量送进未激活配置才暴露。迁移后
+		//     用户手动勾选的「参与轮询」绝不会被改写。水位行被删时同样要能重跑。
 		if _, err := schemaDB.SeedIDScanSignatures(); err != nil {
 			return fmt.Errorf("seed idscan signatures: %w", err)
 		}
-		// K-09（0.15.235）：role_models（六角色模型分配，角色名六值枚举）。
-		// 幂等 DDL，见 db/schema_role_models.sql。
-		if err := schemaDB.EnsureRoleModelsSchema(); err != nil {
-			return fmt.Errorf("apply role models schema: %w", err)
-		}
-		// K-10（0.15.236）：devices（设备登记 + 抓包会话）。幂等 DDL，
-		// 见 db/schema_devices.sql。启动期接入：库里没表这件事要在启动期暴露。
-		if err := schemaDB.EnsureDevicesSchema(); err != nil {
-			return fmt.Errorf("apply devices schema: %w", err)
-		}
-		// K-11（0.15.237）：miniprogram_audits（小程序静态审计结果）。
-		// 幂等 DDL，见 db/schema_miniprogram_audits.sql。
-		if err := schemaDB.EnsureMiniprogramAuditSchema(); err != nil {
-			return fmt.Errorf("apply miniprogram audits schema: %w", err)
-		}
-		// C-04A：findings.impact_level / evidence_level（及自报值、降级原因）。
-		// 列不在 db/schema.sql（RESERVED）。findingSelectCols 已引用这些列，
-		// 漏接会让受限运行角色的第一次发现读报 42703。
-		if err := schemaDB.EnsureFindingLevelsSchema(); err != nil {
-			return fmt.Errorf("apply finding levels schema: %w", err)
-		}
-		// REPRO-SCHEMA-1：findings.reproduction（结构化复现配方）。
-		// GetFinding / ListFindingsForExport 直接 SELECT 该列，漏接启动期会让详情读报 42703。
-		if err := schemaDB.EnsureFindingReproductionSchema(); err != nil {
-			return fmt.Errorf("apply finding reproduction schema: %w", err)
-		}
-		// D-01B/D-02/D-05（0.15.126-128）：Plan DAG 三表 + Supervisor 落库列 +
-		// exploration_nodes.lease_expires_at。认领路径（ClaimIntent 与
-		// claimIntentInTx）与 planning 镜像都引用这些列/表——漏接启动期会让
-		// 第一次认领直接报 42703（2026-11-28 实证：漏接时 auto dispatcher
-		// 测试的群组认领全断）。幂等 DDL，见 db/schema_plan_dag.sql。
-		if err := schemaDB.EnsurePlanDagSchema(); err != nil {
-			return fmt.Errorf("apply plan dag schema: %w", err)
-		}
-		// D-04-W2（0.15.134）：worker 能力注册表（claimNext 能力匹配的数据落点）。
-		// 认领路径按 (task_id, worker_name) 读注册——漏接启动期会让第一次读注册
-		// 直接报 42P01（表不存在），与 Plan DAG 同款教训。幂等 DDL，见
-		// db/schema_worker_capabilities.sql。
-		if err := schemaDB.EnsureWorkerCapabilitiesSchema(); err != nil {
-			return fmt.Errorf("apply worker capabilities schema: %w", err)
-		}
-		// D-04-W3（0.15.135）：worker 结构化共享知识（planner Top-N 注入的数据
-		// 落点）。首次写入在意图 done 结算点——漏接启动期会让第一个 done 意图
-		// 的知识提取报 42P01。受限运行角色建不了表，必须启动期用有 DDL 权限的
-		// 连接建好。幂等 DDL，见 db/schema_worker_knowledge.sql。
-		if err := schemaDB.EnsureWorkerKnowledgeSchema(); err != nil {
-			return fmt.Errorf("apply worker knowledge schema: %w", err)
-		}
-		// D-08-W1（0.15.137）：攻击链续跳映射表（含六条验证语义种子）。首次读
-		// 取在 finding confirmed 的派发点——漏接启动期会让第一个 confirmed
-		// finding 的续跳派发报 42P01。受限运行角色建不了表，必须启动期建。
-		// 幂等 DDL+种子，见 db/schema_chain_hops.sql。
-		if err := schemaDB.EnsureChainHopsSchema(); err != nil {
-			return fmt.Errorf("apply chain hops schema: %w", err)
-		}
-		// D-09-W2（0.15.140）：健康探针结果表（scheduler 60s 节流写，D-10 控制中心
-		// 读）。漏接启动期会让第一轮探针落表报 42P01。受限运行角色建不了表，
-		// 必须启动期建。幂等 DDL，见 db/schema_health.sql。
-		if err := schemaDB.EnsureHealthSchema(); err != nil {
-			return fmt.Errorf("apply health schema: %w", err)
-		}
-		// D-03-W1（0.15.142）：运行档位表（claimNext/runIntent 的 Gate 裁决数据
-		// 落点，D-03-W2 接线）。漏接启动期会让第一次读档报 42P01。受限运行角色
-		// 建不了表，必须启动期建。幂等 DDL，见 db/schema_run_profile.sql。
-		if err := schemaDB.EnsureRunProfileSchema(); err != nil {
-			return fmt.Errorf("apply run profile schema: %w", err)
-		}
-		// D-07-W1（0.15.145）：图读快照表（graphOverviewData 增量改造的落点，
-		// D-07-W2 接线；exploration_nodes 是图权威，本表只是读加速）。漏接启动期
-		// 会让第一次读写快照报 42P01。受限运行角色建不了表，必须启动期建。幂等
-		// DDL，见 db/schema_graph_snapshot.sql。
-		if err := schemaDB.EnsureGraphSnapshotSchema(); err != nil {
-			return fmt.Errorf("apply graph snapshot schema: %w", err)
-		}
-		// D-12-W1（0.15.150）：异常登记表（Exception Center 数据面，D-12-W2 接
-		// 触发点；五类白名单 kind CHECK + llm-proposal 初始 pending_review）。
-		// 漏接启动期会让第一次立案报 42P01。受限运行角色建不了表，必须启动期建。
-		// 幂等 DDL，见 db/schema_exceptions.sql。
-		if err := schemaDB.EnsureExceptionsSchema(); err != nil {
-			return fmt.Errorf("apply exceptions schema: %w", err)
-		}
-		// llm_records / llm_usage 不在 db/schema.sql 里（这两张表由它们自己的
-		// 幂等 DDL 建，见 db/commands.go 与 db/llm_usage.go）⇒ 必须在启动期用
-		// 有 DDL 权限的连接建好：受限运行角色建不了表。
-		if err := schemaDB.EnsureLLMRecordsTable(); err != nil {
-			return fmt.Errorf("apply llm_records schema: %w", err)
-		}
-		if err := schemaDB.EnsureLLMUsageTable(); err != nil {
-			return fmt.Errorf("apply llm_usage schema: %w", err)
-		}
-		// LLM 轮询池成员语义的一次性数据迁移（水位防重跑，db/config.go）：非激活
-		// 配置退出故障转移链（pool_exclude=true）——迁移前凡配了 key 的配置自动
-		// 进链，激活只定链首，全局路径一报错就被静默切到从未激活的配置。与其他
-		// Ensure* 同理必须在启动期做：不能等第一个 failover 请求把流量送进未激活
-		// 配置才暴露。迁移后用户手动勾选的「参与轮询」绝不会被改写。
 		if err := schemaDB.MigrateLLMPoolOptIn(); err != nil {
 			return fmt.Errorf("migrate llm pool opt-in: %w", err)
-		}
-		// 运行度量（P0）：llm_profile_prices 单价表，同为 Go 侧幂等 DDL。
-		if err := schemaDB.EnsureMetricsSchema(); err != nil {
-			return fmt.Errorf("apply metrics schema: %w", err)
-		}
-		// 1A 前缀净成本账本（纯观测旁写）：启动期用迁移连接建表，受限运行角色
-		// 运行期只打就绪标记、免 DDL（db/role.go markRuntimeSchemasReady）。
-		if err := schemaDB.EnsurePrefixUsageSchema(); err != nil {
-			return fmt.Errorf("apply prefix usage schema: %w", err)
-		}
-		// D 组 4A 模型能力契约表（证明式探测只读诊断面）。
-		if err := schemaDB.EnsureModelCapabilities(); err != nil {
-			return fmt.Errorf("apply model capabilities schema: %w", err)
-		}
-		// 传承图（P5，第三张图）：legacy_nodes/edges/usage。
-		if err := schemaDB.EnsureLegacySchema(); err != nil {
-			return fmt.Errorf("apply legacy schema: %w", err)
-		}
-		// 报告中心（/system/reports）：reports 表，独立幂等文件
-		// （db/schema_reports.sql）。正文整篇存库——必须在启动期用有 DDL 权限的
-		// 连接建好（与上方各 Ensure*Schema 同理，受限运行角色建不了表）。
-		if err := schemaDB.EnsureReportsSchema(); err != nil {
-			return fmt.Errorf("apply reports schema: %w", err)
-		}
-		// RC-2/RC-3：出具方设置单例表 + 报告产物元数据列（db/schema_report_settings.sql）。
-		// 含 ALTER TABLE reports，必须排在 EnsureReportsSchema 之后。
-		if err := schemaDB.EnsureReportSettingsSchema(); err != nil {
-			return fmt.Errorf("apply report settings schema: %w", err)
-		}
-		// 后台命令（bg_task，db/bg_task.go）：memo 名单里有但启动序列漏接的第三例
-		//（reports 之后）——主控 bg 命令登记/查询在受限角色下 42P01。同款修法。
-		if err := schemaDB.EnsureBgTaskSchema(); err != nil {
-			return fmt.Errorf("apply bg_task schema: %w", err)
-		}
-		// 业务建模（第三张图）的 DDL：biz_nodes/edges/anchors/layer_diffs/
-		// model_versions 五表（db/schema_biz.sql）。启动期建好的理由同上各层：
-		// 受限运行角色建不了表，懒执行会在建模 agent 第一次写图时报 42P01。
-		if err := schemaDB.EnsureBizSchema(); err != nil {
-			return fmt.Errorf("apply biz schema: %w", err)
-		}
-		// 偏锋探索的 DDL：edge_cells/edge_runs 两表（db/schema_edge.sql）。同上。
-		if err := schemaDB.EnsureEdgeSchema(); err != nil {
-			return fmt.Errorf("apply edge schema: %w", err)
-		}
-		// Task Intelligence 统一领域对象的 DDL：hypotheses / facts /
-		// evidence_refs / capability_executions 四表 + edge_runs、
-		// biz_layer_diffs 的统一身份引用列（db/schema_task_intelligence.sql，
-		// 0.15.63 批次 TI-05）。启动期建好的理由同上各层：受限运行角色建不了
-		// 表，懒执行会在 TI 层第一次写对象时报 42P01。
-		if err := schemaDB.EnsureTaskIntelligenceSchema(); err != nil {
-			return fmt.Errorf("apply task intelligence schema: %w", err)
-		}
-		// 小程序渗透的 DDL：miniprogram_tokens 一表（db/schema_miniprogram.sql）。
-		// 同上——token 池的表要在启动期建好，受限运行角色建不了表。
-		if err := schemaDB.EnsureMiniprogramSchema(); err != nil {
-			return fmt.Errorf("apply miniprogram schema: %w", err)
-		}
-		// 会话单循环硬锁 + 升级提议（0.15.44 #12，db/schema_selfloop.sql）：
-		// conversations.single_loop 列 + task_escalation_proposals 表。启动期
-		// 建好——ListConversations 的 convCols 已含该列，懒执行会让首个会话
-		// 列表请求报 42703（列不存在）。
-		if err := schemaDB.EnsureSelfLoopSchema(); err != nil {
-			return fmt.Errorf("apply selfloop schema: %w", err)
-		}
-		// 意图冲突仲裁的 DDL：intent_conflicts 一表（db/schema_intent2.sql）。
-		// 同上——冲突登记发生在意图派生钩子（确定性层），懒执行会撞 42P01。
-		if err := schemaDB.EnsureIntent2Schema(); err != nil {
-			return fmt.Errorf("apply intent-conflict schema: %w", err)
-		}
-		// 覆盖缺口的 DDL：coverage_gaps 一表（db/schema_gap.sql）。同上——缺口
-		// 对账跑在调度器重扫轮（确定性层），懒执行会撞 42P01。
-		if err := schemaDB.EnsureGapSchema(); err != nil {
-			return fmt.Errorf("apply gap schema: %w", err)
-		}
-		// 方法论配置的 DDL：edge_methodologies 一表（db/schema_edge2.sql）。
-		// 同上——内置本体留代码常量，DB 只存启停/排序覆盖与用户自定义。
-		if err := schemaDB.EnsureEdge2Schema(); err != nil {
-			return fmt.Errorf("apply edge-methodology schema: %w", err)
-		}
-		// ── 懒执行层补接启动期（0.17.83）────────────────────────────────
-		// 以下各层的 Ensure* 原是「首次消费方才建表」的懒执行范式。受限运行角色
-		// （artex_app，无 CREATE）下运行期懒执行 DDL 会被 permission denied for
-		// schema public（SQLSTATE 42501）拒掉——PostgreSQL 对**已存在**的表跑
-		// CREATE TABLE IF NOT EXISTS 也先验 schema 的 CREATE 权限，表在不在都
-		// 过不去（部署日志 [rsi] / [nuclei] / [validation-queue] 三处循环即此）。
-		// v0.9.16 事故同款结论：启动期用迁移连接建好，运行期懒执行由
-		// markRuntimeSchemasReady 变空操作。db/schema_ready_test.go 按函数名
-		// 逐个核对这份接线，漏接即红。
-		//
-		// 群组与策略提案：EnsureQuotaSchema / EnsureStrategySnapshotSchema 内部
-		// 会先带它们（表间外键次序），这里点名调用只为接线一一对应（幂等空跑）。
-		if err := schemaDB.EnsureChatGroupSchema(); err != nil {
-			return fmt.Errorf("apply chat-group schema: %w", err)
-		}
-		if err := schemaDB.EnsureStrategyProposalSchema(); err != nil {
-			return fmt.Errorf("apply strategy-proposal schema: %w", err)
-		}
-		// 会话共享/摘要（db/schema_session_share.sql / schema_session_digest.sql）：
-		// 外键指向 sessions（EnsureSessionSchema 已在上面建好）。
-		if err := schemaDB.EnsureSessionShareSchema(); err != nil {
-			return fmt.Errorf("apply session-share schema: %w", err)
-		}
-		if err := schemaDB.EnsureSessionDigestSchema(); err != nil {
-			return fmt.Errorf("apply session-digest schema: %w", err)
-		}
-		// 记忆向量检索（db/schema_memory_retrieval.sql）：外键指向 memory_index
-		//（EnsureMemorySchema 已建）；pgvector 缺席时其 DO 块自动跳过。
-		if err := schemaDB.EnsureMemoryRetrievalSchema(); err != nil {
-			return fmt.Errorf("apply memory-retrieval schema: %w", err)
-		}
-		// 上下文快照 / CVE 匹配 / 监控源 / 剧本 / 渲染图 / 报告模板：外键都在
-		// 核心 schema 或本组内（monitor→monitor_repos 同文件）。
-		if err := schemaDB.EnsureContextSnapshotSchema(); err != nil {
-			return fmt.Errorf("apply context-snapshot schema: %w", err)
-		}
-		if err := schemaDB.EnsureCVEMatchSchema(); err != nil {
-			return fmt.Errorf("apply cve-match schema: %w", err)
-		}
-		// 任务 3.1：peaksearch 跨任务共享缓存 + 单任务配额（与 knowledge_cache
-		// 同款启动期应用，避免受限运行角色懒执行时 42501/42P01）。
-		if err := schemaDB.EnsurePeakSearchCacheSchema(); err != nil {
-			return fmt.Errorf("apply peak-search-cache schema: %w", err)
-		}
-		if err := schemaDB.EnsureMonitorSchema(); err != nil {
-			return fmt.Errorf("apply monitor schema: %w", err)
-		}
-		if err := schemaDB.EnsurePlaybookSchema(); err != nil {
-			return fmt.Errorf("apply playbook schema: %w", err)
-		}
-		if err := schemaDB.EnsureRenderImagesSchema(); err != nil {
-			return fmt.Errorf("apply render-images schema: %w", err)
-		}
-		if err := schemaDB.EnsureReportTemplatesSchema(); err != nil {
-			return fmt.Errorf("apply report-templates schema: %w", err)
-		}
-		// finding 周边五件（adversarial / attachments / dedup / oracle / 验证队列）：
-		// 外键全部指向 findings / tasks（核心 schema 已建）。
-		if err := schemaDB.EnsureFindingAdversarialSchema(); err != nil {
-			return fmt.Errorf("apply finding-adversarial schema: %w", err)
-		}
-		if err := schemaDB.EnsureFindingAttachmentsSchema(); err != nil {
-			return fmt.Errorf("apply finding-attachments schema: %w", err)
-		}
-		if err := schemaDB.EnsureFindingDedupSchema(); err != nil {
-			return fmt.Errorf("apply finding-dedup schema: %w", err)
-		}
-		if err := schemaDB.EnsureFindingOracleSchema(); err != nil {
-			return fmt.Errorf("apply finding-oracle schema: %w", err)
-		}
-		if err := schemaDB.EnsureFindingValidationQueueSchema(); err != nil {
-			return fmt.Errorf("apply finding-validation-queue schema: %w", err)
-		}
-		// 任务 1.1 统一 BlobStore 的 (task_id, blob_hash) 逻辑归属与单任务配额。
-		if err := schemaDB.EnsureBlobStoreSchema(); err != nil {
-			return fmt.Errorf("apply blobstore schema: %w", err)
-		}
-		// RSI 合并台账（db/schema_rsi.sql）：D-15-W1 卡面「启动期不接线」是当卡
-		// 的单文件 diff 约束（不动 db.go），不是部署语义约束；受限角色部署下首次
-		// 消费方懒执行同样 42501（日志 [rsi] schema 应用失败（下一窗口重试））
-		// ⇒ 按 v0.9.16 同款补接。EnsureRSIMergesSchema 的消费方懒调用面保留
-		//（幂等空跑，首次消费方语义不变）。
-		if err := schemaDB.EnsureRSIMergesSchema(); err != nil {
-			return fmt.Errorf("apply rsi-merges schema: %w", err)
-		}
-		// Go 侧 DDL 五层（knowledge_cache / osv_events / thinking_flag /
-		// token_advisor / token_budget）：DDL 写在 Go 常量里、不在任何 .sql 文件
-		// ⇒ scripts/db-role-bootstrap.sh 补不了（该脚本注释同款结论），只此启动期
-		// 一条接线；tx 走 coordinateWithSchemaMigration，启动锁内自动放行。
-		if err := schemaDB.EnsureKnowledgeCacheSchema(); err != nil {
-			return fmt.Errorf("apply knowledge-cache schema: %w", err)
-		}
-		if err := schemaDB.EnsureOSVEventsSchema(); err != nil {
-			return fmt.Errorf("apply osv-events schema: %w", err)
-		}
-		if err := schemaDB.EnsureThinkingFlagSchema(); err != nil {
-			return fmt.Errorf("apply thinking-flag schema: %w", err)
-		}
-		if err := schemaDB.EnsureTokenAdvisorSchema(); err != nil {
-			return fmt.Errorf("apply token-advisor schema: %w", err)
-		}
-		if err := schemaDB.EnsureTokenBudgetSchema(); err != nil {
-			return fmt.Errorf("apply token-budget schema: %w", err)
-		}
-		// AUTO-45（0.18.21）任务授权范围版本：task_scope_version 表 +
-		// task_scope 行级触发器（INSERT/UPDATE/DELETE，含外键级联删除）+ 历史回填
-		// （db/schema_task_scope_version.sql）。启动期接的理由同上各层：受限运行
-		// 角色建不了表也建不了触发器，懒执行会在第一次范围写入时报 42501/42P01；
-		// 且触发器必须在任何 task_scope 写入之前就位，否则那一段写入的版本会漏记。
-		if err := schemaDB.EnsureTaskScopeVersionSchema(); err != nil {
-			return fmt.Errorf("apply task-scope-version schema: %w", err)
-		}
-		// CARD-08：补全 task_relations / 来源任务软删对 task_scope_version 的覆盖。
-		if err := schemaDB.EnsureScopeVersionRelations(); err != nil {
-			return fmt.Errorf("apply scope-version relations triggers: %w", err)
-		}
-		// D 组 2C：DB 原生幂等步骤账（db/schema_run_steps.sql）。只承载可安全幂等
-		// 重放的业务步骤，不存一次性 SoD 凭证、不进审计链。启动期用迁移连接建好，
-		// 受限运行角色运行期免 DDL（db/role.go markRuntimeSchemasReady 登记）。
-		if err := schemaDB.EnsureRunStepsSchema(); err != nil {
-			return fmt.Errorf("apply run steps schema: %w", err)
 		}
 		// 把受限运行角色的权限收敛到最小集（幂等）。表集随 schema 演进，
 		// 所以每次启动都重授一次：新增的表自动进授权范围，不用重跑脚本。
