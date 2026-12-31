@@ -18,7 +18,9 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import { useSidebarHidden } from "@/hooks/use-sidebar-hidden";
+import { useI18n } from "@/lib/i18n";
 import { applySidebarVisibility } from "@/lib/sidebar-visibility";
+import { localizeSidebarGroups, type Translate } from "@/navigation/sidebar/localize";
 import type { NavGroup, NavMainItem } from "@/navigation/sidebar/sidebar-items";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
@@ -35,10 +37,11 @@ type SearchItem = {
 // buildSearchItems 从【生效的】分组派生搜索项。改造前这里是模块级常量（在
 // import 期就把目录冻结），配置化之后必须改成运行时派生——否则被隐藏的入口
 // 仍然能被 ⌘J 搜到，侧边栏与搜索面就变成两份真相。
-function buildSearchItems(groups: readonly NavGroup[]): SearchItem[] {
+function buildSearchItems(groups: readonly NavGroup[], t: Translate): SearchItem[] {
+  const other = t("search.other", "Other");
   const groupLabels = new Set(groups.flatMap((group) => (group.label ? [group.label] : [])));
   const subItemGroup = (groupLabel: string | undefined, itemTitle: string) =>
-    groupLabels.has(itemTitle) ? (groupLabel ?? "Other") : itemTitle;
+    groupLabels.has(itemTitle) ? (groupLabel ?? other) : itemTitle;
   return groups.flatMap((group) =>
     group.items.flatMap((item) => {
       if (item.subItems) {
@@ -55,7 +58,7 @@ function buildSearchItems(groups: readonly NavGroup[]): SearchItem[] {
       return [
         {
           id: item.id,
-          group: group.label ?? "Other",
+          group: group.label ?? other,
           label: item.title,
           url: item.url,
           icon: item.icon,
@@ -85,7 +88,11 @@ export function SearchDialog() {
   const router = useRouter();
   // 与侧边栏同一份生效配置：隐藏的入口不该还能被搜到。
   const { hidden } = useSidebarHidden();
-  const searchItems = React.useMemo(() => buildSearchItems(applySidebarVisibility(sidebarItems, hidden)), [hidden]);
+  const { t } = useI18n();
+  const searchItems = React.useMemo(
+    () => buildSearchItems(localizeSidebarGroups(applySidebarVisibility(sidebarItems, hidden), t), t),
+    [hidden, t],
+  );
   const recommendations = React.useMemo(() => getAvailableItems(searchItems), [searchItems]);
 
   React.useEffect(() => {
@@ -144,16 +151,20 @@ export function SearchDialog() {
         className="px-0! font-normal text-muted-foreground hover:no-underline"
       >
         <Search data-icon="inline-start" />
-        Search
+        {t("search.button", "Search")}
         <kbd className="inline-flex h-5 select-none items-center gap-1 rounded border bg-muted px-1.5 font-medium text-[10px]">
           <span className="text-xs">⌘</span>J
         </kbd>
       </Button>
       <CommandDialog open={open} onOpenChange={handleOpenChange}>
         <Command>
-          <CommandInput placeholder="Search dashboards, users, and more…" value={query} onValueChange={setQuery} />
+          <CommandInput
+            placeholder={t("search.placeholder", "Search dashboards, users, and more…")}
+            value={query}
+            onValueChange={setQuery}
+          />
           <CommandList>
-            <CommandEmpty>No results found.</CommandEmpty>
+            <CommandEmpty>{t("search.empty", "No results found.")}</CommandEmpty>
             {query ? renderGroups(searchItems) : renderGroups(recommendations)}
           </CommandList>
         </Command>

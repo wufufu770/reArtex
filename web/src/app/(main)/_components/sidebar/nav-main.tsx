@@ -40,6 +40,7 @@ import {
 } from "@/components/ui/sidebar";
 import { useSidebarHidden } from "@/hooks/use-sidebar-hidden";
 import { api } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import {
   applySidebarOrder,
   loadSidebarOrder,
@@ -51,6 +52,7 @@ import {
 import { applySidebarVisibility } from "@/lib/sidebar-visibility";
 import { cn } from "@/lib/utils";
 import { visibleSetInterval } from "@/lib/visible-interval";
+import { localizeSidebarGroups } from "@/navigation/sidebar/localize";
 import type {
   NavBadge,
   NavGroup,
@@ -146,7 +148,13 @@ export function NavMain({ items }: NavMainProps) {
   // 过滤**，排序仍按全部条目算（拖拽落点也按全部条目）——所以取消隐藏后条目
   // 回到它原来的位置，不会被甩到组末。
   const { hidden } = useSidebarHidden();
-  const visible = React.useMemo(() => applySidebarVisibility(merged, hidden), [merged, hidden]);
+  const { t } = useI18n();
+  // 文案本地化放在可见性过滤之后：只换 title/label，不动 id——排序与可见性都按 id
+  // 存，所以切语言不会打乱用户的自定义顺序。
+  const visible = React.useMemo(
+    () => localizeSidebarGroups(applySidebarVisibility(merged, hidden), t),
+    [merged, hidden, t],
+  );
 
   const [activeEntryId, setActiveEntryId] = React.useState<string | null>(null);
   const firstLinkIdForUrl = React.useMemo(() => {
@@ -240,6 +248,7 @@ function GroupDropZone({ groupId, children }: { groupId: number; children: React
 
 // SortableRow 是一条可拖拽的导航行：拖拽只走手柄（行内点击照常跳转）。
 function SortableRow({ id, disabled, children }: { id: string; disabled: boolean; children: React.ReactNode }) {
+  const { t } = useI18n();
   const { setNodeRef, transform, transition, listeners, attributes, isDragging } = useSortable({
     id,
     disabled,
@@ -257,7 +266,7 @@ function SortableRow({ id, disabled, children }: { id: string; disabled: boolean
           {...listeners}
           {...attributes}
           className="absolute top-1/2 right-5 z-10 -translate-y-1/2 cursor-grab touch-none rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground active:cursor-grabbing group-hover/row:opacity-100"
-          aria-label="拖动调整顺序"
+          aria-label={t("panel.dragHandle", "拖动调整顺序")}
         >
           <GripVertical className="size-3" />
         </button>
