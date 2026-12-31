@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -30,24 +32,137 @@ func jsonResult(v any) (actool.Result, error) {
 // 并 Call 其对应工具),从而复用完全相同的逻辑;控制类(spawn/pause)直接调 Manager/Engine。
 // 它们像流量工具一样 seed 进 tools 表、按 agent 绑定(只绑给编排 agent 才可见)。
 
-// hostTools is the runtime host-tool provider fed to ToolAugment: traffic tools
-// (gated by capture) + cross-task orchestration tools + user-defined custom tools.
-// The second return is the names of custom tools flagged `deferred` (schema
-// withheld, routed via SearchExtraTools/ExecuteExtraTool). Per-agent binding still
-// decides who actually sees any of them.
+// ── 内置工具组注册表（灵活#4）─────────────────────────────────────────────
+//
+// 原先 hostTools() 是一条写死的 append 链：新增一个内置工具组必须改这个聚合函数
+// 本体。改成注册表后，每组在自己的文件里 registerHostToolGroup 一次即可，聚合
+// 函数不再为新组改动。
+//
+// order 显式给出而不是靠注册先后：Go 的包内 init 顺序不保证，按注册顺序装配会让
+// 工具次序在两次构建之间漂移。order 取值与原 append 链逐项对应 ⇒ 装配次序不变。
+type hostToolGroup struct {
+	name     string
+	order    int
+	provider func(*Server) []actool.CoreTool
+}
+
+var (
+	hostToolGroupMu       sync.Mutex
+	hostToolGroupRegistry []hostToolGroup
+)
+
+// registerHostToolGroup 登记一个内置工具组（各组文件在 init 里调用）。
+// 重名登记是编程错误：保留先登记者并记日志，绝不静默产生第二份同名工具。
+func registerHostToolGroup(name string, order int, provider func(*Server) []actool.CoreTool) {
+	if name == "" || provider == nil {
+		log.Printf("[host-tools] 忽略非法工具组登记（name=%q providerNil=%v）", name, provider == nil)
+		return
+	}
+	hostToolGroupMu.Lock()
+	defer hostToolGroupMu.Unlock()
+	for _, g := range hostToolGroupRegistry {
+		if g.name == name {
+			log.Printf("[host-tools] 工具组 %q 重复登记（保留先登记者，忽略后者）", name)
+			return
+		}
+	}
+	hostToolGroupRegistry = append(hostToolGroupRegistry, hostToolGroup{name: name, order: order, provider: provider})
+}
+
+// registeredHostToolGroups 按 order 稳定排序返回注册表快照。
+func registeredHostToolGroups() []hostToolGroup {
+	hostToolGroupMu.Lock()
+	defer hostToolGroupMu.Unlock()
+	out := append([]hostToolGroup(nil), hostToolGroupRegistry...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].order < out[j].order })
+	return out
+}
+
+// 既有 11 个内置工具组按原 append 次序登记（order 步长 10，便于以后在两组之间插入）。
+//
+// 组名 → 原注释（保持可查）：
+//
+//	manager-host   traffic 工具（按 capture 门控）
+//	orchestration  跨任务编排工具集
+//	finding-retest finding 返工/重测
+//	platform       平台操作工具（建改 skill/工具/MCP，给 Auto 用）
+//	biz            业务建模工具（BIZ；tools 表按绑定过滤，默认 bizmodeler）
+//	edge           偏锋探索工具（EDGE；绑定矩阵见 seedEdgeTools）
+//	mp             小程序渗透工具（MP；token 池作用域工具，绑 pentest/worker/auto/mainagent）
+//	arbiter        意图仲裁工具（0.14.1；绑 arbiter，宿主落笔）
+//	cve            CVE 情报只读工具（B-03G；经 cveintel 客户端走 sidecar，默认零绑定，绑定后走 deferred 披露）
+//	nuclei         Nuclei POC 库只读引用工具（K-01；检索/摘要纯读，模板执行仍走现有渗透工具与审批分层）
+//	recon          测绘源查询工具（K-02；装配期挂载门=验证门——未验证源不产生工具定义）
+func init() {
+	registerHostToolGroup("manager-host", 10, func(s *Server) []actool.CoreTool { return s.m.HostTools() })
+	registerHostToolGroup("orchestration", 20, func(s *Server) []actool.CoreTool { return s.orchestrationTools() })
+	registerHostToolGroup("finding-retest", 30, func(s *Server) []actool.CoreTool { return s.findingRetestTools() })
+	registerHostToolGroup("platform", 40, func(s *Server) []actool.CoreTool { return s.platformTools() })
+	registerHostToolGroup("biz", 50, func(s *Server) []actool.CoreTool { return s.bizTools() })
+	registerHostToolGroup("edge", 60, func(s *Server) []actool.CoreTool { return s.edgeTools() })
+	registerHostToolGroup("mp", 70, func(s *Server) []actool.CoreTool { return s.mpTools() })
+	registerHostToolGroup("arbiter", 80, func(s *Server) []actool.CoreTool { return s.arbiterTools() })
+	registerHostToolGroup("cve", 90, func(s *Server) []actool.CoreTool { return s.cveTools() })
+	registerHostToolGroup("nuclei", 100, func(s *Server) []actool.CoreTool { return s.nucleiTools() })
+	registerHostToolGroup("recon", 110, func(s *Server) []actool.CoreTool { return s.reconTools() })
+}
+
+// settingHostToolGroupsDisabled 是「停用内置工具组」的设置键（逗号分隔组名）。
+//
+// 口径：
+//   - 未设置 / 读失败 ⇒ 一个组都不停用（与既有 settings 读取口径一致，默认行为
+//     与改造前逐字相同）；
+//   - 只能**停用**，不能凭此启用注册表之外的组——它不是新工具的入口；
+//   - 未知组名记日志后忽略（fail-safe：拼错不会静默停掉别的组）；
+//   - 这是运维便利旋钮，**不是**安全控制：停用只减少能力、不放宽任何门禁；
+//     需要强约束的场景仍走 tools 表的 per-agent 绑定与各组自带的装配门。
+const settingHostToolGroupsDisabled = "host_tool_groups_disabled"
+
+func (s *Server) disabledHostToolGroups() map[string]bool {
+	out := map[string]bool{}
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return out
+	}
+	v, ok, err := s.m.pg.GetSetting(settingHostToolGroupsDisabled)
+	if err != nil || !ok {
+		return out
+	}
+	known := map[string]bool{}
+	for _, g := range registeredHostToolGroups() {
+		known[g.name] = true
+	}
+	for _, raw := range strings.Split(v, ",") {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if !known[name] {
+			log.Printf("[host-tools] 停用清单里的未知工具组 %q（忽略）", name)
+			continue
+		}
+		out[name] = true
+	}
+	if len(out) > 0 {
+		log.Printf("[host-tools] 按设置停用内置工具组: %v", out)
+	}
+	return out
+}
+
+// hostTools is the runtime host-tool provider fed to ToolAugment: 内置工具组
+// （注册表）+ user-defined custom tools. The second return is the names of custom
+// tools flagged `deferred` (schema withheld, routed via SearchExtraTools/
+// ExecuteExtraTool). Per-agent binding still decides who actually sees any of them.
 //
 //nolint:unused // used as the hostTools provider in wireAgentAugment
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
-	tools := append(s.m.HostTools(), s.orchestrationTools()...)
-	tools = append(tools, s.findingRetestTools()...)
-	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
-	tools = append(tools, s.bizTools()...)      // 业务建模工具(BIZ；tools 表按绑定过滤，默认 bizmodeler)
-	tools = append(tools, s.edgeTools()...)     // 偏锋探索工具(EDGE；绑定矩阵见 seedEdgeTools)
-	tools = append(tools, s.mpTools()...)       // 小程序渗透工具(MP；token 池作用域工具，绑 pentest/worker/auto/mainagent)
-	tools = append(tools, s.arbiterTools()...)  // 意图仲裁工具(0.14.1；绑 arbiter，宿主落笔)
-	tools = append(tools, s.cveTools()...)      // CVE 情报只读工具(B-03G；经 cveintel 客户端走 sidecar，默认零绑定，绑定后走 deferred 披露)
-	tools = append(tools, s.nucleiTools()...)   // Nuclei POC 库只读引用工具(K-01；检索/摘要纯读，模板执行仍走现有渗透工具与审批分层)
-	tools = append(tools, s.reconTools()...)    // 测绘源查询工具(K-02；装配期挂载门=验证门——未验证源不产生工具定义)
+	disabled := s.disabledHostToolGroups()
+	var tools []actool.CoreTool
+	for _, g := range registeredHostToolGroups() {
+		if disabled[g.name] {
+			continue
+		}
+		tools = append(tools, g.provider(s)...)
+	}
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] 加载失败: %v", err)
@@ -69,6 +184,20 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	for name, agents := range s.cveDeferredBinds() {
 		if len(agents) > 0 {
 			deferred[name] = agents
+		}
+	}
+	// 有组被停用时，deferred 块不得继续替已不存在的工具做披露（否则模型会看到
+	// 一个 SearchExtraTools 永远取不到 schema 的名字）。只在停用清单非空时过滤
+	// ⇒ 未配置停用时行为与改造前逐字相同。
+	if len(disabled) > 0 {
+		present := map[string]bool{}
+		for _, t := range tools {
+			present[t.Name()] = true
+		}
+		for name := range deferred {
+			if !present[name] {
+				delete(deferred, name)
+			}
 		}
 	}
 	return tools, deferred
