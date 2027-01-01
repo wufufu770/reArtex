@@ -1,12 +1,29 @@
-**reArtex** —— 自 v0.15.95 以来的累积发布（0.15.96 → 0.25.1）：任务执行地基（Supervisor 租约/意图生命周期/异常中心）、发现质量门与自动验证、报告导出、LLM 用量治理、单循环守卫、知识引擎与 Veto 评估、Owner 上下文、工具与集成、通知/审批/MITM、全量审计缺陷收敛，以及「0 Token 优先 + 成本守恒 + 有界扩张」14 项架构底座落地。
+**reArtex** —— 自 v0.15.95 以来的累积发布（0.15.96 → 0.25.3）：任务执行地基（Supervisor 租约/意图生命周期/异常中心）、发现质量门与自动验证、报告导出、LLM 用量治理、单循环守卫、知识引擎与 Veto 评估、Owner 上下文、工具与集成、通知/审批/MITM、全量审计缺陷收敛，以及「0 Token 优先 + 成本守恒 + 有界扩张」14 项架构底座落地。
 
 > 维护纪律：本文件描述「下一个 tag」要发布的内容（自 v0.15.95 起的全跨度累积）。
 > 标题**不钉版本号**——release 页的 tag 自带版本显示，钉版本就是旧描述
 > 陈旧那次的根源。每次发版有新内容时同步更新本文件。
 
-## 本轮变更（0.17.4 → 0.25.1）
+## 本轮变更（0.17.4 → 0.25.3）
 
 > 0.18.17–0.18.530 的逐卡变更记录见 `CHANGELOG.md`；发版正文取本文件，由 `.github/workflows/release.yml` 以 `body_path: RELEASE_NOTES.md` 发布。
+
+### 0.25.1 → 0.25.3 本轮增量（卡20–卡31）
+
+- **本轮发布号 0.25.3**（0.25.2 未发布，跳号）：版本链七处锚点统一为 `0.25.3`；推送与 tag `v0.25.3` 由维护者执行。下方 `0.18.248–0.25.1` 段落保留为该阶段的收敛记录，不改写。
+- **卡20** `53a2971b`：补 4 组 benchmark 基线（`agent/loopguard` / `agent/resultcache` / `renderstore`，纯 `_test.go`，不触生产代码、不改判定语义）。
+- **卡21** `b403760b`：93 层 `Ensure*Schema` 收进目录指纹闸 —— 目录有任何漂移即全量重放，指纹算不出来同样全量重放（fail-safe），自愈契约逐字保留；重复 `db.Open` 1.95s → 0.35s。
+- **卡22** `5774f214`：selfheal 两条「只记日志」的分支接上闭环 —— escalate 补 `auditSelfHeal` 事件；EVIDENCE_WEAK 走 `EnqueueFindingValidationIfVerifiable` 入队，不自判该不该验、不绕过验证面门控。
+- **卡23** `e49ed4ac`：内置工具组装配改具名注册表（order 显式给出 ⇒ 装配次序不变；重名保留先登记者并记日志）+ 可选停用清单 `host_tool_groups_disabled`（只能停用、不放宽任何门禁）。
+- **卡24** `8be10fab`：线协议枚举收敛为单一事实源 `llmregistry.KnownFormats` + 边界 fail-closed —— 未知 provider 不再静默降级成 Anthropic，API 边界显式 400 / `ok:false`；未新增第 4 种线协议（`third_party/norma/` 是 Tier-0 前缀，不动）。
+- **卡25** `df3eb540`：`PUT /api/settings` 通用热改面 = 白名单表（首批 10 键，逐个核实读取点格式）+ 显式拒绝表（26 键，拒绝表先判、显式 400）—— 顺带修掉「拒绝表里的键被静默忽略并返回 200」的真实缺陷。
+- **卡26** `c8f26a6b`：TaskIntake 接进生产 = `POST /api/sessions/{id}/task-intake`（显式授权面，scope 缺失 400 且一个任务都不建；不新增任何 agent 工具）。
+- **卡27** `6e480043`：planner 硬底线从提示词升级为确定性闸 —— 违反起**一次**有界纠正轮，仍违反只留痕；不代替模型派意图、不无限重试。
+- **卡28** `38eefb4d`：侧边栏入口可配置 = 部署级 `sidebar.config.json` + 用户级 localStorage 可见性 + 管理面板（只减不增；搜索面改运行时派生，避免侧边栏与搜索变成两份真相）。
+- **卡29** `3f3a3ed7`：前端 i18n 框架（零依赖客户端 provider + 字典，en 声明为 `Record<DictKey, string>` 编译期钉漏译）+ 集中管理点文案抽取（导航 7 组 35 项 / 搜索弹窗 / 布局面板；页面级散点未抽取，如实登记）。
+- **卡30** `21e450c0`：修卡22 引入的 `stall_lint` L3 回归 —— selfheal 入队失败分支补 `failed` 计数，`TestStallLintChecksPass` 转绿。
+- **卡31** `c052d25a`：测试提速 = 实测纠偏（db 包 512.5s，非 45 分钟级；真正 45 分钟级的 server 包已由卡21 解决）+ `SeedIDScanSignatures` 改单条 `UNNEST` 批量往返（唯一语义差别：校验失败时一条都不插）。
+- **验证口径（0.25.1 → 0.25.3）**：全量 server 套件复跑 1555 通过 / 0 失败 / 28 跳过，1543.5s（基线 `b6b114be` 2845.6s，−45.8%）；`go build ./...` 与 `go vet` 干净；`scripts/stall_lint.py` 5 checks passed；`scripts/verify-readme-version.sh` exit 0；`scripts/rsi_guard.py --base b6b114be --enforce --tier 2` 通过（35 个文件，未触碰 Tier-0）；`scan-sensitive.sh push` 干净。
 
 ### 0.18.248–0.25.1 安全收敛与架构落地
 
